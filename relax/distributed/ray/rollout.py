@@ -1469,6 +1469,7 @@ class RolloutManager(EvalJudgeMixin, ReloadableMixin):
     def _initialize_rollout(self, data_source=None):
         args, pg = self.args, self.pg
         inference_only = self._inference_only
+        self.recovering = False
         self._engine_shutdown_confirmed = False
         self._unconfirmed_rollback_engines = []
         self.servers: dict[str, RolloutServer] = {}
@@ -1834,7 +1835,9 @@ class RolloutManager(EvalJudgeMixin, ReloadableMixin):
                 self.mark_synced(self._sync_replicas.get(head, {head}))
         return result
 
-    async def close_managed(self, worker: Any = None) -> None:
+    async def close_managed(self, worker: Any = None, *, recovering: bool = False) -> None:
+        if recovering:
+            self.recovering = True
         self._closing = True
         self.ledger.fences.add("shutdown")
         self._readiness_changed.set()
@@ -2410,7 +2413,8 @@ class RolloutManager(EvalJudgeMixin, ReloadableMixin):
         failures = []
         for engine in all_engines:
             try:
-                ref = engine.shutdown.remote()
+                shutdown = engine.shutdown_for_recovery if self.recovering else engine.shutdown
+                ref = shutdown.remote()
                 shutdown_refs.append((engine, ref))
             except Exception as e:
                 failures.append(e)

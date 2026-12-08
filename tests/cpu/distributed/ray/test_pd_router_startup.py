@@ -403,6 +403,7 @@ def test_engine_shutdown_uses_one_deadline_for_all_pd_workers(monkeypatch, rollo
     manager = create_test_manager()
     engines = [make_mock_engine() for _ in range(4)]
     manager.servers = {"default": SimpleNamespace(engine_groups=[SimpleNamespace(all_engines=engines)])}
+    manager.recovering = True
     timeouts = []
 
     def get(ref, timeout):
@@ -416,6 +417,8 @@ def test_engine_shutdown_uses_one_deadline_for_all_pd_workers(monkeypatch, rollo
     with pytest.raises(RuntimeError, match="release is unconfirmed"):
         manager._shutdown_all_engines(timeout=15.0)
     assert manager.servers["default"].engine_groups[0].all_engines == engines
+    for engine in engines:
+        engine.shutdown_for_recovery.remote.assert_called_once_with()
     assert timeouts == [15.0, 0.0, 0.0, 0.0]
     assert rollout_module.time.now == 15.0
     killed.assert_not_called()
