@@ -45,8 +45,8 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOBS_ADDRESS:-http://1
     --sft-invalid-multimodal-strategy error --sft-oversize-strategy skip \
     --num-epoch 1 --global-batch-size "${GLOBAL_BATCH_SIZE:-1024}" --micro-batch-size 1 \
     --seq-length "$seq_length" --rollout-max-context-len "$seq_length" --max-tokens-per-gpu "$seq_length" \
-    --use-dynamic-batch-size --calculate-per-token-loss --data-pad-size-multiplier 128 --per-rank-fetch \
-    --sft-prefetch-num-workers 16 --sft-train-data-prefetch --sft-max-in-flight-steps 2 --num-data-storage-units 2 \
+    --use-dynamic-batch-size --calculate-per-token-loss --data-pad-size-multiplier 128 \
+    --sft-prefetch-num-workers 16 --sft-max-in-flight-steps 2 --num-data-storage-units 2 \
     --freeze-vision-model --freeze-vision-projection --freeze-params-name-list '(^|\.)per_layer_embedding\.|self_attention\.indexer\.' \
     --enable-mtp-training --mtp-num-layers 1 --mtp-loss-scaling-factor 0.1 --mtp-detach-paths none \
     --tensor-model-parallel-size 2 --pipeline-model-parallel-size 1 --context-parallel-size 1 \
