@@ -122,6 +122,69 @@ def _trace_transfer(method: Callable[..., Any], index: int, operation: str) -> C
     return traced
 
 
+class _MetadataFirstOffload:
+    """Defer TE bulk copies until the next MoE metadata event is recorded.
+
+    This only changes forward enqueue order. TE still owns tensor references,
+    completion events, release deadlines and backward reload. An earlier bulk
+    copy already in flight cannot be preempted by this gate.
+    """
+
+    def __init__(self, synchronizer: Any, dispatchers: list[tuple[int, Any]]) -> None:
+        self.pending: dict[int, Callable[[], None]] = {}
+        self.stream = synchronizer.offload_stream
+        for index, state in synchronizer.layer_states.items():
+            self._wrap_state(index, state)
+        for index, dispatcher in dispatchers:
+            self._wrap_dispatcher(index, dispatcher)
+
+    def _wrap_state(self, index: int, state: Any) -> None:
+        start = state.start_offload
+        release = state.release_activation_forward_gpu_memory
+
+        def defer() -> None:
+            if not state.fwd_gpu_tensor_group.tensor_list:
+                start()
+                return
+            if index in self.pending:
+                raise RuntimeError("Activation offload was queued twice before metadata completion")
+            # Keep TE's original GPU tensor group alive until start() runs.
+            self.pending[index] = start
+
+        def release_after_start() -> None:
+            # Some paths may skip metadata (e.g. no transfer on this layer).
+            # Never let TE release an unstarted copy or postpone its deadline.
+            pending = self.pending.pop(index, None)
+            if pending is not None:
+                with torch.profiler.record_function(f"[Offload]L{index + 1}/metadata_gate_fallback"):
+                    pending()
+            release()
+
+        state.start_offload = defer
+        state.release_activation_forward_gpu_memory = release_after_start
+
+    def _wrap_dispatcher(self, index: int, dispatcher: Any) -> None:
+        native = dispatcher._maybe_dtoh_and_synchronize
+
+        @wraps(native)
+        def metadata_ready(point: str, *args: Any, **kwargs: Any) -> Any:
+            with torch.profiler.record_function(f"[MoEMetadata]L{index + 1}/{point}"):
+                result = native(point, *args, **kwargs)
+                if point == dispatcher.cuda_dtoh_point and self.pending:
+                    # Record/order metadata BEFORE starting bulk copies. Do not
+                    # replace the dispatcher's CPU wait, which protects CPU reads.
+                    event = getattr(dispatcher, "d2h_event", None)
+                    if event is None:
+                        raise RuntimeError("MoE dispatcher did not record its metadata completion event")
+                    self.stream.wait_event(event)
+                    for layer in list(self.pending):
+                        with torch.profiler.record_function(f"[Offload]L{layer + 1}/after_moe_metadata"):
+                            self.pending.pop(layer)()
+                return result
+
+        dispatcher._maybe_dtoh_and_synchronize = metadata_ready
+
+
 class _DecoderOffload:
     """Adapt TE's saved tensor hooks without transferring FSDP weight views."""
 
@@ -130,6 +193,7 @@ class _DecoderOffload:
         layers: list[torch.nn.Module],
         offload_layers: set[int] | None = None,
         checkpoint_layers: set[int] | None = None,
+        metadata_dispatchers: list[tuple[int, Any]] | None = None,
     ) -> None:
         resident_layers = Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD_RESIDENT_LAYERS
         if not 2 <= resident_layers < len(layers):
@@ -154,6 +218,9 @@ class _DecoderOffload:
             for index, state in self.synchronizer.layer_states.items():
                 for method in ("start_offload", "release_activation_forward_gpu_memory", "start_reload", "pop_tensor"):
                     setattr(state, method, _trace_transfer(getattr(state, method), index, method))
+        self.metadata_gate = (
+            _MetadataFirstOffload(self.synchronizer, metadata_dispatchers) if metadata_dispatchers else None
+        )
         self.next_layer = 0
         self.pending_backward = False
         for index, layer in enumerate(layers):
@@ -253,10 +320,20 @@ def install(chunks: list[torch.nn.Module]) -> None:
             isinstance(layer.self_attention, GatedDeltaNet) and layer.self_attention.recompute_gdn
         ):
             raise ValueError("Activation offload requires native GDN recomputation in non-QSA layers")
-    for layer in layers:
+    metadata_dispatchers = []
+    for layer_index, layer in enumerate(layers):
         moes = [module for module in layer.modules() if isinstance(module, MoELayer)]
         if not moes or any(not module.moe_layer_recompute for module in moes):
             raise ValueError("Activation offload requires native MoE recomputation in every decoder layer")
+        for moe in moes:
+            dispatcher = getattr(moe, "token_dispatcher", None)
+            if (
+                type(dispatcher).__name__ == "MoEAlltoAllTokenDispatcher"
+                and getattr(dispatcher, "drop_and_pad", True) is False
+                and callable(getattr(dispatcher, "_maybe_dtoh_and_synchronize", None))
+                and getattr(dispatcher, "cuda_dtoh_point", None) is not None
+            ):
+                metadata_dispatchers.append((layer_index, dispatcher))
         moe_modules = {child for moe in moes for child in moe.modules()}
         for module in layer.modules():
             if (
@@ -282,7 +359,14 @@ def install(chunks: list[torch.nn.Module]) -> None:
         for module in layers[index].modules():
             if isinstance(module, MoELayer):
                 module.moe_layer_recompute = False
-    stack._relax_activation_offload = _DecoderOffload(layers, offload_layers, checkpoint_layers)
+    # Only use the gate when every decoder layer exposes the known native
+    # metadata protocol. Other dispatchers retain the existing TE schedule.
+    if {index for index, _ in metadata_dispatchers} != set(range(len(layers))):
+        metadata_dispatchers = []
+        logger.warning("MoE metadata-first offload unavailable for this dispatcher; retaining native TE scheduling")
+    stack._relax_activation_offload = _DecoderOffload(layers, offload_layers, checkpoint_layers, metadata_dispatchers)
+    if metadata_dispatchers:
+        logger.info("Activation D2H deferred until the following MoE metadata completion event")
     if scope == "all_non_moe":
         logger.info(
             "Qwen3.8 all_non_moe offload: first %d decoder layers eligible; native MoE recomputation retained. "

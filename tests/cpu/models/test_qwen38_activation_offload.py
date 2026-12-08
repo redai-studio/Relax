@@ -80,3 +80,58 @@ def test_activation_offload_preserves_parameter_gradients_with_frozen_inputs():
     output = _checkpoint_layer(forward, (), {"hidden_states": torch.tensor([5.0, 7.0])})
     output.sum().backward()
     torch.testing.assert_close(weight.grad, torch.tensor([5.0, 7.0]))
+
+
+def test_metadata_gate_orders_bulk_copy_after_metadata_without_changing_result():
+    # CUDA/TE are boundaries here: verify enqueue order and ownership callbacks,
+    # not GPU completion or performance. Real transfer/gradient checks need CUDA.
+    from relax.models.qwen3_8.activation_offload import _MetadataFirstOffload
+
+    calls = []
+    event = object()
+    result = object()
+    state = SimpleNamespace(
+        fwd_gpu_tensor_group=SimpleNamespace(tensor_list=[object()]),
+        start_offload=lambda: calls.append("bulk"),
+        release_activation_forward_gpu_memory=lambda: calls.append("release"),
+    )
+    dispatcher = SimpleNamespace(cuda_dtoh_point="before_permutation_1")
+
+    def metadata(point, tokens_per_expert):
+        assert tokens_per_expert is result
+        calls.append("metadata")
+        dispatcher.d2h_event = event
+        return tokens_per_expert
+
+    def wait(actual_event):
+        assert actual_event is event
+        calls.append("wait_metadata")
+
+    dispatcher._maybe_dtoh_and_synchronize = metadata
+    gate = _MetadataFirstOffload(
+        SimpleNamespace(layer_states={0: state}, offload_stream=SimpleNamespace(wait_event=wait)), [(1, dispatcher)]
+    )
+    for _ in range(2):
+        calls.clear()
+        state.start_offload()
+        assert calls == []
+        assert dispatcher._maybe_dtoh_and_synchronize("before_permutation_1", result) is result
+        state.release_activation_forward_gpu_memory()
+        assert calls == ["metadata", "wait_metadata", "bulk", "release"]
+        assert not gate.pending
+
+
+def test_metadata_gate_honors_te_release_deadline_when_metadata_is_skipped():
+    from relax.models.qwen3_8.activation_offload import _MetadataFirstOffload
+
+    calls = []
+    state = SimpleNamespace(
+        fwd_gpu_tensor_group=SimpleNamespace(tensor_list=[object()]),
+        start_offload=lambda: calls.append("bulk"),
+        release_activation_forward_gpu_memory=lambda: calls.append("release"),
+    )
+    gate = _MetadataFirstOffload(SimpleNamespace(layer_states={0: state}, offload_stream=None), [])
+    state.start_offload()
+    state.release_activation_forward_gpu_memory()
+    assert calls == ["bulk", "release"]
+    assert not gate.pending

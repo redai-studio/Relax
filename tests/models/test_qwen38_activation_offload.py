@@ -30,16 +30,40 @@ class _CheckpointedBranch(torch.nn.Module):
         return torch.sin(hidden @ self.weight)
 
 
+class _MetadataDispatcher:
+    """CUDA boundary with the native dispatcher's metadata-event contract.
+
+    This exercises real D2H/event ordering, not MCore routing or collectives.
+    """
+
+    cuda_dtoh_point = "before_permutation_1"
+
+    def __init__(self):
+        self.stream = torch.cuda.Stream()
+        self.source = torch.arange(64, device="cuda", dtype=torch.int64)
+        self.target = torch.empty(64, pin_memory=True, dtype=torch.int64)
+
+    def _maybe_dtoh_and_synchronize(self, point):
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            self.target.copy_(self.source, non_blocking=True)
+            self.d2h_event = self.stream.record_event()
+        self.d2h_event.synchronize()
+
+
 class _Layer(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.randn(512, 512, device="cuda", dtype=torch.bfloat16) / 512**0.5)
         self.branch = _CheckpointedBranch()
         self.checkpoint_branch = True
+        self.metadata_dispatcher = None
         self.calls = 0
 
     def forward(self, hidden):
         self.calls += 1
+        if self.metadata_dispatcher is not None:
+            self.metadata_dispatcher._maybe_dtoh_and_synchronize("before_permutation_1")
         # Ordinary contiguous weight views must remain under FSDP ownership.
         hidden = torch.sin(hidden @ self.weight.view_as(self.weight))
         branch = checkpoint(self.branch, hidden, use_reentrant=True) if self.checkpoint_branch else self.branch(hidden)
@@ -48,11 +72,17 @@ class _Layer(torch.nn.Module):
 
 
 @pytest.mark.parametrize(
-    "offload_layers,checkpoint_layers,resident_layers,layer_count",
-    [(None, None, 2, 4), ({1, 3}, None, 2, 4), ({1, 3}, {0, 2}, 2, 4), (None, None, 4, 6)],
+    "offload_layers,checkpoint_layers,resident_layers,layer_count,metadata_first",
+    [
+        (None, None, 2, 4, False),
+        ({1, 3}, None, 2, 4, False),
+        ({1, 3}, {0, 2}, 2, 4, False),
+        (None, None, 4, 6, False),
+        (None, None, 2, 4, True),
+    ],
 )
 def test_activation_offload_transfers_and_preserves_gradients_across_microbatches(
-    monkeypatch, offload_layers, checkpoint_layers, resident_layers, layer_count
+    monkeypatch, offload_layers, checkpoint_layers, resident_layers, layer_count, metadata_first
 ):
     monkeypatch.setenv("RELAX_QWEN38_ACTIVATION_OFFLOAD_TRACE", "1")
     monkeypatch.setenv("RELAX_QWEN38_ACTIVATION_OFFLOAD_RESIDENT_LAYERS", str(resident_layers))
@@ -66,7 +96,12 @@ def test_activation_offload_transfers_and_preserves_gradients_across_microbatche
         pytest.importorskip("megatron.core.tensor_parallel")
         for index in checkpoint_layers:
             actual[index].checkpoint_branch = False
-    adapter = _DecoderOffload(list(actual), offload_layers, checkpoint_layers)
+    dispatchers = []
+    if metadata_first:
+        for index, layer in enumerate(actual):
+            layer.metadata_dispatcher = _MetadataDispatcher()
+            dispatchers.append((index, layer.metadata_dispatcher))
+    adapter = _DecoderOffload(list(actual), offload_layers, checkpoint_layers, dispatchers)
     for iteration, rows in enumerate((1024, 1280), start=1):
         x = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         y = x.detach().clone().requires_grad_()
@@ -76,6 +111,10 @@ def test_activation_offload_transfers_and_preserves_gradients_across_microbatche
         for layer in actual:
             result = layer(hidden=result)[0]
         assert adapter.synchronizer.get_offloaded_total_size_mb() > 0
+        for _, dispatcher in dispatchers:
+            torch.testing.assert_close(dispatcher.target, torch.arange(64))
+        if metadata_first:
+            assert not adapter.metadata_gate.pending
         # Unselected/resident groups stay empty; weight views never become CPU saves.
         for index, state in adapter.synchronizer.layer_states.items():
             assert all(tensor.shape != (512, 512) for tensor in state.cpu_tensor_group.tensor_list)
