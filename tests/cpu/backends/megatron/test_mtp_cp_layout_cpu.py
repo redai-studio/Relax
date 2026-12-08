@@ -22,6 +22,8 @@ import torch
 import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
 
+from relax.utils.training.packing_metrics import record_head_rows
+
 
 ROOT = Path(__file__).resolve().parents[4]
 
@@ -66,6 +68,7 @@ def production_namespace(cp_size, rank, tp_size=2):
         "pad_sequence": pad_sequence,
         "move_tensors_to_device": lambda batch, device: batch,
         "ce_implementation": lambda _: "native",
+        "record_head_rows": record_head_rows,
         "_COMPUTE_MTP_ACCEPTANCE_COUNTS": None,
     }
     load_functions(ROOT / "relax/backends/megatron/cp_utils.py", ["slice_with_cp"], namespace)
