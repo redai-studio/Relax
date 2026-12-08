@@ -75,7 +75,7 @@ def test_packing_preserves_rl_prompt_boundary_for_visual_embedding(monkeypatch, 
 
     data = _load_data_module(monkeypatch)
     monkeypatch.setattr(data, "PackedSeqParams", SimpleNamespace)
-    monkeypatch.setattr(data, "get_args", lambda: SimpleNamespace(loss_type=loss_type))
+    monkeypatch.setattr(data, "get_args", lambda: SimpleNamespace(loss_type=loss_type, qwen38_sft_mok_packing=False))
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: cp_size, raising=False)
     monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: 0, raising=False)
     monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)

@@ -2,9 +2,12 @@
 
 """Exercise routed IPC error handling without connecting to Ray."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 
 
 @pytest.fixture
@@ -19,11 +22,11 @@ def module():
 
 
 def test_cpu_snapshot_recovery_reconnects_after_receiver_loses_fence(module, monkeypatch):
-    from types import SimpleNamespace
 
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, offload_train=False, use_direct_gpu_weight_sync=True)
     updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = True
+    updater._hf_weight_iterator = SimpleNamespace(param_filter=WeightSyncFilter(updater.args, []))
     updater.lora_enabled = updater._route_experts = False
     updater.actor_weight_retention_fallback_reason = updater.quantization_config = None
     updater._ipc_placement = updater._ipc_gather_group = updater._ipc_gather_src = updater._ipc_engine = None
@@ -109,7 +112,6 @@ def test_legacy_ipc_wait_does_not_add_collectives(module):
 @pytest.mark.parametrize("mode", ["disabled", "colocate", "hybrid"])
 @pytest.mark.parametrize("automatic_bf16", [False, True])
 def test_routed_update_publishes_version_only_after_all_loads(module, fail_load, mode, automatic_bf16):
-    from types import SimpleNamespace
 
     events = []
     engine = Mock()
@@ -147,7 +149,9 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
             completed_reads.append(True)
         return refs
 
-    updater._hf_weight_iterator = SimpleNamespace(get_hf_weight_chunks=chunks)
+    updater._hf_weight_iterator = SimpleNamespace(
+        get_hf_weight_chunks=chunks, param_filter=WeightSyncFilter(updater.args, [])
+    )
 
     def send(tensors, *, dispatch_errors=None, pack_error_group=None):
         events.append(("send", {}))
@@ -200,7 +204,6 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
 
 @pytest.mark.parametrize("failure", [None, "fence", "repack"])
 def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch, failure):
-    from types import SimpleNamespace
 
     import torch
 
@@ -236,7 +239,9 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
     updater.weights_getter = Mock(side_effect=AssertionError("retained sync read CPU backup"))
     updater._ipc_engine, updater._ipc_gather_src, updater._ipc_gather_group = engine, 0, object()
     chunk = [("weight", torch.ones(1))]
-    updater._hf_weight_iterator = SimpleNamespace(get_hf_weight_chunks=lambda *a, **kw: iter([chunk, chunk]))
+    updater._hf_weight_iterator = SimpleNamespace(
+        get_hf_weight_chunks=lambda *a, **kw: iter([chunk, chunk]), param_filter=WeightSyncFilter(updater.args, [])
+    )
 
     monkeypatch.setattr(module.ray, "get", lambda refs: [record(ref) if ref in data_acks else ref for ref in refs])
     monkeypatch.setattr(module, "make_current_torch_device", lambda: torch.device("cpu"))
