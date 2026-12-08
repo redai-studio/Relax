@@ -4,6 +4,7 @@
 """Fused Triton kernels for GDN CP head/sequence reorder, A2A pack/unpack, and
 4-way QKV/gate split."""
 
+import inspect
 import threading
 from functools import lru_cache
 
@@ -701,6 +702,38 @@ def _hp_to_cp(
     return _FusedA2AHp2CpAndUnpack.apply(norm_out, cp_size, cp_group)
 
 
+def _is_blackwell_cuda_tensor(tensor: object) -> bool:
+    if not getattr(tensor, "is_cuda", False):
+        return False
+    return torch.cuda.get_device_capability(tensor.device)[0] == 10
+
+
+def _inspect_accepts_grouped_qk(prepare_fn: object) -> bool:
+    try:
+        params = inspect.signature(prepare_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "grouped_qk" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+@lru_cache(maxsize=32)
+def _prepare_accepts_grouped_qk_cached(prepare_fn: object) -> bool:
+    return _inspect_accepts_grouped_qk(prepare_fn)
+
+
+def _supports_blackwell_fused_split4(module: object, tensor: object) -> bool:
+    if not _is_blackwell_cuda_tensor(tensor) or not hasattr(module, "grouped_qk"):
+        return False
+    prepare = getattr(module, "_prepare_input_for_gated_delta_rule", None)
+    if prepare is None:
+        return False
+    target = getattr(prepare, "__func__", prepare)
+    try:
+        return _prepare_accepts_grouped_qk_cached(target)
+    except TypeError:
+        return _inspect_accepts_grouped_qk(target)
+
+
 def _make_pre_gated_delta_rule_wrapper(orig_pre):
     common = mcore_gdn.common
 
@@ -740,7 +773,7 @@ def _make_pre_gated_delta_rule_wrapper(orig_pre):
             or qkvzba.shape[1] != 1
             or qkvzba.shape[-1] != sum(sections)
             or idx.shape[0] != qkvzba.shape[0]
-            or not qkvzba.is_cuda
+            or not _supports_blackwell_fused_split4(self, qkvzba)
             or self.config.deterministic_mode
             or getattr(self.config, "_relax_qwen35_optimized", False)
         ):
@@ -791,7 +824,8 @@ def _make_pre_gated_delta_rule_wrapper(orig_pre):
         conv_input = qkv  # Already contiguous from _FusedGatherRowsAndSplit4!
         conv_cu_seqlens = cu_seqlens_q
         conv_cp_context = chunkwise_cp_context
-        if self.config.gdn_conv_pad_alignment is not None:
+        conv_pad_alignment = getattr(self.config, "gdn_conv_pad_alignment", None)
+        if conv_pad_alignment is not None:
             if packed_seq_params is None or cu_seqlens_q is None:
                 raise ValueError(
                     "gdn_conv_pad_alignment is only supported with packed sequence "
@@ -802,7 +836,7 @@ def _make_pre_gated_delta_rule_wrapper(orig_pre):
                     "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. Padding "
                     "chunk-local causal-conv inputs can change later chunk numerics."
                 )
-            pad_n = -orig_seq % self.config.gdn_conv_pad_alignment
+            pad_n = -orig_seq % conv_pad_alignment
         if pad_n > 0:
             conv_input = F.pad(conv_input, (0, 0, 0, pad_n))
             conv_cu_seqlens = cu_seqlens_q.clone()
@@ -874,7 +908,7 @@ def _make_forward_compute_wrapper(orig_fc):
             and batch == 1
             and packed_seq_params is not None
             and packed_seq_params.qkv_format == "thd"
-            and hidden_states.is_cuda
+            and _supports_blackwell_fused_split4(self, hidden_states)
         )
         prev_allow = getattr(_DEFERRED_PERM_STATE, "allow", False)
         prev_pending = getattr(_DEFERRED_PERM_STATE, "pending", None)

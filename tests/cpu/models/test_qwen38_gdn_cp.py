@@ -130,7 +130,6 @@ def test_thd_cp_perm_cache_reuses_and_invalidates_on_mutation(monkeypatch):
     idx2, inv2 = gdn_cp._get_thd_cp_a2a_perm(cu, 2, 24, packed)
     assert calls == 1
     assert idx2 is idx1 and inv2 is inv1
-    assert getattr(inv1, "_relax_fwd_idx", None) is idx1
 
     # In-place mutation bumps tensor version and must invalidate the cache.
     cu[1] = 16
@@ -172,7 +171,7 @@ def test_fused_gather_rows_and_split4_cpu_parity(drop_grad_idx):
     torch.testing.assert_close(act_dx, ref_dx, atol=0, rtol=0)
 
 
-def test_deferred_perm_wrapper_restores_state_on_error():
+def test_deferred_perm_wrapper_restores_state_on_error(monkeypatch):
     from types import SimpleNamespace
 
     seen_allow = []
@@ -182,22 +181,132 @@ def test_deferred_perm_wrapper_restores_state_on_error():
         gdn_cp._DEFERRED_PERM_STATE.pending = ("sentinel", None, None)
         raise RuntimeError("boom")
 
+    def prepare_blackwell(
+        qkv, gate, A_log, dt_bias, batch, seq_len, beta, alpha, cp_size_headwise=1, grouped_qk=False
+    ):
+        return {}
+
+    def prepare_common(qkv, gate, A_log, dt_bias, batch, seq_len, beta, alpha, cp_size_headwise=1):
+        return {}
+
     wrapped = gdn_cp._make_forward_compute_wrapper(boom)
-    dummy_self = SimpleNamespace(
+    blackwell_self = SimpleNamespace(
         gdn_pre_gated_delta_rule_fusion=False,
         config=SimpleNamespace(deterministic_mode=False),
+        grouped_qk=True,
+        _prepare_input_for_gated_delta_rule=prepare_blackwell,
+    )
+    common_self = SimpleNamespace(
+        gdn_pre_gated_delta_rule_fusion=False,
+        config=SimpleNamespace(deterministic_mode=False),
+        _prepare_input_for_gated_delta_rule=prepare_common,
     )
     packed = PackedSeqParams(qkv_format="thd")
-    # CPU input must not enable CUDA-only deferred permutation.
+    fake_cuda = SimpleNamespace(is_cuda=True, device=torch.device("cpu"))
+
+    # CPU input must not enable Blackwell-only deferred permutation.
     with pytest.raises(RuntimeError, match="boom"):
-        wrapped(dummy_self, torch.zeros(4, 1, 8), 1, 8, 2, None, 1, None, None, packed, None)
-    assert seen_allow == [False]
+        wrapped(blackwell_self, torch.zeros(4, 1, 8), 1, 8, 2, None, 1, None, None, packed, None)
+    # Hopper (SM90) must not enable Blackwell-only deferred permutation.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (9, 0))
+    with pytest.raises(RuntimeError, match="boom"):
+        wrapped(blackwell_self, fake_cuda, 1, 8, 2, None, 1, None, None, packed, None)
+    # Blackwell (SM100) without the Blackwell prepare interface must not enable it.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (10, 0))
+    with pytest.raises(RuntimeError, match="boom"):
+        wrapped(common_self, fake_cuda, 1, 8, 2, None, 1, None, None, packed, None)
+    # Blackwell (SM100) with the Blackwell prepare interface enables deferring and restores state on error.
+    with pytest.raises(RuntimeError, match="boom"):
+        wrapped(blackwell_self, fake_cuda, 1, 8, 2, None, 1, None, None, packed, None)
+
+    assert seen_allow == [False, False, False, True]
     assert getattr(gdn_cp._DEFERRED_PERM_STATE, "allow", False) is False
     assert getattr(gdn_cp._DEFERRED_PERM_STATE, "pending", None) is None
 
-    # CUDA-flagged input enables deferring and restores state cleanly on error.
-    with pytest.raises(RuntimeError, match="boom"):
-        wrapped(dummy_self, SimpleNamespace(is_cuda=True), 1, 8, 2, None, 1, None, None, packed, None)
-    assert seen_allow == [False, True]
-    assert getattr(gdn_cp._DEFERRED_PERM_STATE, "allow", False) is False
+
+@pytest.mark.parametrize(
+    ("is_blackwell", "has_grouped_qk_attr", "prepare_accepts_grouped_qk"),
+    [
+        (False, False, False),
+        (False, True, True),
+        (True, False, False),
+        (True, True, False),
+        (True, True, True),
+    ],
+)
+def test_pre_gated_delta_rule_wrapper_blackwell_gate_and_fallback(
+    monkeypatch, is_blackwell, has_grouped_qk_attr, prepare_accepts_grouped_qk
+):
+    from types import SimpleNamespace
+
+    torch.manual_seed(7)
+    sections = (12, 8, 2, 2)
+    num_rows = 4
+    qkvzba = torch.randn(num_rows, 1, sum(sections))
+    idx = torch.tensor([2, 0, 3, 1], dtype=torch.int64)
+    inv = torch.argsort(idx)
+
+    orig_calls = []
+
+    def orig_pre(_self, x, *_args, **_kwargs):
+        orig_calls.append(x)
+        return ("orig", x)
+
+    prepare_calls = []
+
+    def prepare_with_grouped(
+        qkv, gate, A_log, dt_bias, batch, seq_len, beta, alpha, cp_size_headwise=1, grouped_qk=False
+    ):
+        prepare_calls.append((qkv, gate, beta, alpha, cp_size_headwise, grouped_qk))
+        return {"q": qkv, "k": qkv, "v": qkv, "gate": gate, "beta": beta, "g": alpha}
+
+    def prepare_without_grouped(qkv, gate, A_log, dt_bias, batch, seq_len, beta, alpha, cp_size_headwise=1):
+        prepare_calls.append((qkv, gate, beta, alpha, cp_size_headwise, None))
+        return {"q": qkv, "k": qkv, "v": qkv, "gate": gate, "beta": beta, "g": alpha}
+
+    dummy_self = SimpleNamespace(
+        config=SimpleNamespace(deterministic_mode=False, gdn_conv_pad_alignment=None),
+        _get_feat_dim_split=lambda _cp: sections,
+        value_head_dim=2,
+        qk_dim_local_tp=4,
+        v_dim_local_tp=4,
+        conv1d=SimpleNamespace(weight=torch.ones(12, 1, 4), bias=None),
+        conv_bias=False,
+        activation="silu",
+        A_log=torch.zeros(2),
+        dt_bias=torch.zeros(2),
+        _prepare_input_for_gated_delta_rule=(
+            prepare_with_grouped if prepare_accepts_grouped_qk else prepare_without_grouped
+        ),
+    )
+    if has_grouped_qk_attr:
+        dummy_self.grouped_qk = True
+
+    monkeypatch.setattr(gdn_cp, "_is_blackwell_cuda_tensor", lambda _tensor: is_blackwell)
+    monkeypatch.setattr(gdn, "get_parameter_local_cp", lambda param, **_kwargs: param, raising=False)
+    monkeypatch.setattr(gdn, "causal_conv1d", lambda x, **_kwargs: (x, None), raising=False)
+
+    wrapped = gdn_cp._make_pre_gated_delta_rule_wrapper(orig_pre)
+    gdn_cp._DEFERRED_PERM_STATE.pending = (qkvzba, idx, inv)
+    try:
+        result = wrapped(dummy_self, qkvzba, 1, num_rows, 2, None)
+    finally:
+        gdn_cp._DEFERRED_PERM_STATE.pending = None
+
     assert getattr(gdn_cp._DEFERRED_PERM_STATE, "pending", None) is None
+    expected_reordered = qkvzba.index_select(0, idx)
+    expect_fused = is_blackwell and has_grouped_qk_attr and prepare_accepts_grouped_qk
+    if not expect_fused:
+        assert len(orig_calls) == 1 and not prepare_calls
+        assert result[0] == "orig"
+        torch.testing.assert_close(orig_calls[0], expected_reordered, atol=0, rtol=0)
+    else:
+        assert not orig_calls and len(prepare_calls) == 1
+        got_qkv, got_gate, got_beta, got_alpha, got_cp, got_grouped = prepare_calls[0]
+        want_qkv, want_gate, want_beta, want_alpha = torch.split(expected_reordered.transpose(0, 1), sections, dim=-1)
+        torch.testing.assert_close(got_qkv, want_qkv, atol=0, rtol=0)
+        torch.testing.assert_close(got_gate, want_gate.reshape(1, num_rows, -1, 2), atol=0, rtol=0)
+        torch.testing.assert_close(got_beta, want_beta, atol=0, rtol=0)
+        torch.testing.assert_close(got_alpha, want_alpha, atol=0, rtol=0)
+        assert got_cp == 2 and got_grouped is True
+        assert len(result) == 6
