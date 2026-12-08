@@ -439,10 +439,11 @@ class DeviceDirectBackend(CommBackend):
         if self._model_update_groups is not None:
             dist.destroy_process_group(self._model_update_groups)
             self._model_update_groups = None
-        # These are HTTP proxy actors, not the inference engines themselves.
+        # Kill only owned HTTP proxies; registered controls borrow manager-owned engines.
         # Do not use _cleanup_rollout_engines: it suppresses cleanup failures.
         for rank, engine in list(self.rollout_engines.items()):
-            ray.kill(engine, no_restart=True)
+            if not isinstance(engine, _RegisteredRolloutControl):
+                ray.kill(engine, no_restart=True)
             del self.rollout_engines[rank]
         self.rollout_topology = {}
         self._rollout_topology_signature = None

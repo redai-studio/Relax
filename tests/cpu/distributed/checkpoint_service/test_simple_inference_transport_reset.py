@@ -57,6 +57,8 @@ def test_unregister_is_strict(mode):
 @pytest.mark.parametrize("role", ["rollout", "actor_fwd"])
 def test_reset_destroys_only_the_requested_transport(monkeypatch, role):
     backend = _backend()
+    proxies = list(backend.rollout_engines.values())
+    backend.rollout_engines[2] = device_direct._RegisteredRolloutControl(object(), (2, "127.0.0.1", 9000, 1, "owner"))
     before = vars(backend).copy()
     destroy, kill = Mock(), Mock()
     monkeypatch.setattr(device_direct.dist, "destroy_process_group", destroy)
@@ -70,7 +72,7 @@ def test_reset_destroys_only_the_requested_transport(monkeypatch, role):
         destroy.assert_called_once_with(before["_model_update_groups"])
         assert backend._model_update_groups is None
         assert backend._model_update_groups_for_actor_fwd_ref is before["_model_update_groups_for_actor_fwd_ref"]
-        assert kill.call_count == 2
+        assert [call.args[0] for call in kill.call_args_list] == proxies
         assert all(call.kwargs == {"no_restart": True} for call in kill.call_args_list)
         assert backend.rollout_engines == backend.rollout_topology == {}
         assert backend._rollout_topology_signature is None
