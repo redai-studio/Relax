@@ -57,7 +57,7 @@ class InferenceManager:
         self._cleanup_task = None
 
     async def start(self, args: Any, binding: Any, *, static_placements: tuple = ()) -> dict:
-        from relax.distributed.ray.rollout import EnginePool
+        from relax.distributed.ray.rollout import RolloutEnginePool
 
         async with self._registration:
             if self._closing:
@@ -68,7 +68,7 @@ class InferenceManager:
                     self.placement.plan_rollout(args)
                     for role, model_id, offset, total, tp, phase, role_binding in static_placements:
                         self.placement.plan(role, model_id, offset, total, tp, phase, binding=role_binding)
-                pool = self.models[key] = EnginePool()
+                pool = self.models[key] = RolloutEnginePool()
                 pool.reserve_scale_placement = self._reserve_scale_placement
                 pool.release_scale_placement = self._release_scale_placement
             address = await self.models[key].initialize(args, binding)
@@ -201,6 +201,9 @@ class InferenceManager:
             raise RuntimeError("Inference manager is closing")
         await self._coordinator.switch(phase)
 
+    def get_rollout_worker(self) -> Any:
+        return self._worker
+
     def attach_worker(self, worker: Any) -> None:
         if self._closing:
             raise RuntimeError("Inference manager is closing")
@@ -244,19 +247,11 @@ class InferenceManager:
                 self._worker = None
 
 
-@ray.remote(num_cpus=0)
-def dispose_managed_rollout(manager: Any, worker: Any) -> None:
-    """Release the CPU owner after cleanup, including on global restarts."""
-    ray.get(manager.dispose.remote(worker))
-    ray.kill(manager)
-
-
-def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: Any) -> tuple[Any, Any]:
+def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: Any) -> tuple[Any, Any, int]:
     """Create a complete managed task, rolling back every partial startup."""
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
     from relax.core.node_group_affinity import require_control_plane_resource_on_node, with_control_plane_affinity
-    from relax.distributed.ray.inference_handle import ManagedRolloutHandle
     from relax.distributed.ray.placement_group import _get_head_node_id
     from relax.distributed.ray.rollout_worker import RolloutWorker
     from relax.utils.agentic_obs.startup import record_run_startup
@@ -286,8 +281,7 @@ def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: An
         worker_args._inference_manager_handle = manager
         worker = RolloutWorker.options(**options).remote(worker_args, data_source, manager)
         ray.get(manager.attach_worker.remote(worker))
-        handle = ManagedRolloutHandle(manager, worker)
-        count = ray.get(handle.get_num_rollout_per_epoch.remote())
+        count = ray.get(worker.get_num_rollout_per_epoch.remote())
         args.num_rollout_per_epoch = count
         if args.num_epoch is not None:
             epoch_count = count * args.num_epoch
@@ -303,11 +297,11 @@ def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: An
         ray.get(worker.configure.remote(args.num_rollout, count))
         record_run_startup(args)
         if args.check_weight_update_equal:
-            ray.get(handle.check_weights.remote(action="snapshot"))
-            ray.get(handle.check_weights.remote(action="reset_tensors"))
+            ray.get(manager.pool_call.remote("check_weights", action="snapshot"))
+            ray.get(manager.pool_call.remote("check_weights", action="reset_tensors"))
         if args.offload_rollout:
-            ray.get(handle.offload.remote())
-        return handle, count
+            ray.get(manager.offload.remote())
+        return manager, worker, count
     except BaseException:
         if prepared:
             # Record the worker even when startup fails before attachment. The
