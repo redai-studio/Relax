@@ -28,7 +28,13 @@ def component(request, monkeypatch):
     obj.role = module_name
     obj.step = 0
     obj.config = Namespace(
-        num_rollout=1, fully_async=True, loss_type="policy_loss", use_health_check=False, generation_task=None
+        num_rollout=1,
+        fully_async=True,
+        loss_type="policy_loss",
+        use_health_check=False,
+        generation_task=None,
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
     )
     obj._recovery = RecoveryGate(obj.config, obj.role)
     obj.healthy = Mock()
@@ -210,6 +216,10 @@ async def test_component_constructor_initializes_shared_runner(component, monkey
     monkeypatch.setitem(namespace, "allocate_train_group", Mock(return_value=train_group))
     monkeypatch.setitem(namespace, "attach_tq_client", Mock(return_value=Mock()))
     config = Namespace(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
         tq_config={},
         kl_coef=0,
         megatron_to_hf_mode="raw",
