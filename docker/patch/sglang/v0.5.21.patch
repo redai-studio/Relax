@@ -18731,3 +18731,37 @@ diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang
 
 
  def get_tokenizer_worker_class(server_args: ServerArgs) -> Type[TokenizerWorker]:
+
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -5831,7 +5831,14 @@
+         )
+
+     def _prepare_resume_generation(self, recv_req):
+-        self.weight_updater.finalize_pending_bf16_weights()
++        if getattr(self, "_resume_requires_restart", False):
++            raise RuntimeError("Resume preparation partially failed; restart the scheduler")
++        try:
++            self.weight_updater.finalize_pending_bf16_weights()
++        except Exception:
++            # A later expert can fail after earlier experts were repacked in place.
++            self._resume_requires_restart = True
++            raise
+         if recv_req.torch_empty_cache:
+             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
+             torch.cuda.empty_cache()
+@@ -5850,7 +5857,12 @@
+             self.disaggregation_mode == DisaggregationMode.DECODE
+             and self.disagg_decode_prealloc_queue is not None
+         ):
+-            self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
++            try:
++                self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
++            except Exception:
++                # A prefix of the detached request list may already be enqueued.
++                self._resume_requires_restart = True
++                raise
+
+     def handle_scale_elastic_ep(
+         self, recv_req: ScaleElasticEPReqInput

@@ -181,6 +181,35 @@ async def test_superseded_resume_only_completes_its_origin_waiter(monkeypatch):
     assert error.value.status_code == 409 and not worker.is_pause
 
 
+@pytest.mark.parametrize("failure", ["repack", "rebootstrap", "empty_cache"])
+def test_resume_retry_after_preparation_failure(monkeypatch, failure):
+    from unittest.mock import Mock
+
+    with monkeypatch.context() as imports:
+        imports.setattr(asyncio, "set_event_loop_policy", lambda _: None)
+        native = pytest.importorskip("sglang.srt.managers.scheduler")
+    scheduler = object.__new__(native.Scheduler)
+    scheduler.tp_group = SimpleNamespace(world_size=1)
+    scheduler._engine_paused = True
+    scheduler.disaggregation_mode = native.DisaggregationMode.DECODE
+    failing = Mock(side_effect=[RuntimeError("injected preparation failure"), None])
+    repack = failing if failure == "repack" else Mock()
+    rebootstrap = failing if failure == "rebootstrap" else Mock()
+    scheduler.weight_updater = SimpleNamespace(finalize_pending_bf16_weights=repack)
+    scheduler.disagg_decode_prealloc_queue = SimpleNamespace(enqueue_held_rebootstrap=rebootstrap)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", failing if failure == "empty_cache" else Mock())
+    req = SimpleNamespace(lookup_publication=None, torch_empty_cache=True)
+
+    assert not scheduler.continue_generation(req).success
+    assert scheduler._engine_paused
+    retryable = failure == "empty_cache"
+    assert scheduler.continue_generation(req).success is retryable
+    assert scheduler._engine_paused is not retryable
+    assert failing.call_count == (2 if retryable else 1)
+    assert repack.call_count == (2 if retryable else 1)
+
+
 def _pipeline_resume_rank(rank, rendezvous):
     import time
     from collections import deque

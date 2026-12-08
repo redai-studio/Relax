@@ -567,6 +567,7 @@ def _scheduler_lookup_worker(rank: int, rendezvous: str) -> None:
             tp_worker=SimpleNamespace(model_runner=runner),
             server_args=Namespace(dp_size=1),
             pp_group=SimpleNamespace(world_size=1),
+            _pp_resumes=None,
             tp_group=SimpleNamespace(world_size=dist.get_world_size()),
             tp_cpu_group=dist.group.WORLD,
             draft_worker=None,
