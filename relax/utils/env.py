@@ -37,6 +37,11 @@ OWNED_ENV_PREFIXES: Tuple[str, ...] = (
 # here even in principle.
 IGNORED_ENV_PREFIXES: Tuple[str, ...] = ("SLIME_SCRIPT_",)
 
+# Third-party settings and their worker defaults when the driver omits them.
+PROPAGATE_OUTSIDE_ENVS: Mapping[str, str] = {
+    "TOKENIZERS_PARALLELISM": "true",
+}
+
 _TRUE_VALUES = frozenset({"1", "t", "true", "y", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "f", "false", "n", "no", "off"})
 
@@ -543,13 +548,15 @@ def iter_env_properties() -> Iterator[Tuple[str, EnvProperty]]:
 
 
 def propagated_env_vars() -> Dict[str, str]:
-    """Collect explicitly exported values for the shared Ray runtime
-    environment."""
-    return {
+    """Collect driver settings and third-party defaults for Ray workers."""
+    env_vars = {
         prop.env: value
         for _, prop in iter_env_properties()
         if prop.propagate and (value := os.environ.get(prop.env)) is not None
     }
+    for name, default in PROPAGATE_OUTSIDE_ENVS.items():
+        env_vars[name] = os.environ.get(name, default)
+    return env_vars
 
 
 def known_env_names() -> FrozenSet[str]:

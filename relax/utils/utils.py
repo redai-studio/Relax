@@ -613,10 +613,6 @@ def post_process_env(args, env):
         if val is not None:
             env["env_vars"][var] = val
 
-    # Apply the default after passthrough so preprocessing pools can disable
-    # tokenizer threads without overriding an explicit runtime configuration.
-    env["env_vars"].setdefault("TOKENIZERS_PARALLELISM", "true")
-
     logger.info("Ray runtime env variable names: %s", sorted(env["env_vars"]))
 
     # Last point where both env sources are merged and still on the driver:
