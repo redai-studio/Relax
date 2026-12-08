@@ -27,7 +27,10 @@ def test_sft_reasoning_mask_is_opt_in(arguments_module):
 
 def test_sft_legacy_prepack_allows_single_in_flight_step(arguments_module):
     args = SimpleNamespace(
-        sft_max_in_flight_steps=1, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+        sft_max_in_flight_steps=1,
+        sft_async_prepack=True,
+        max_staleness=0,
+        data_pad_size_multiplier=128,
     )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
@@ -36,7 +39,10 @@ def test_sft_legacy_prepack_allows_single_in_flight_step(arguments_module):
 
 def test_sft_legacy_prepack_allows_zero_max_staleness_without_alias(arguments_module):
     args = SimpleNamespace(
-        sft_max_in_flight_steps=None, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+        sft_max_in_flight_steps=None,
+        sft_async_prepack=True,
+        max_staleness=0,
+        data_pad_size_multiplier=128,
     )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
@@ -45,7 +51,10 @@ def test_sft_legacy_prepack_allows_zero_max_staleness_without_alias(arguments_mo
 
 def test_sft_async_prepack_maps_two_in_flight_steps_to_one_stale_step(arguments_module):
     args = SimpleNamespace(
-        sft_max_in_flight_steps=2, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+        sft_max_in_flight_steps=2,
+        sft_async_prepack=True,
+        max_staleness=0,
+        data_pad_size_multiplier=128,
     )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
@@ -55,7 +64,10 @@ def test_sft_async_prepack_maps_two_in_flight_steps_to_one_stale_step(arguments_
 
 def test_sft_without_async_prepack_allows_one_in_flight_step(arguments_module):
     args = SimpleNamespace(
-        sft_max_in_flight_steps=1, sft_async_prepack=False, max_staleness=0, data_pad_size_multiplier=128
+        sft_max_in_flight_steps=1,
+        sft_async_prepack=False,
+        max_staleness=0,
+        data_pad_size_multiplier=128,
     )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
