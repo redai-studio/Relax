@@ -4,7 +4,8 @@
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
-ARG BASE_IMAGE=lmsysorg/sglang:v0.5.21
+ARG BASE_IMAGE=lmsysorg/sglang:v1.0.0@sha256:02dea624d027bf1ecd8bbab4638b7c8481f8bb90a882c5b187e609c6b7110c97
+ARG SGLANG_COMMIT=168f85b3a1d85935da845cef2dd7fdd777329db1
 ARG TRAIN_IMAGE=train
 ARG HYBRID_EP_COMMIT=eb9cee7de5a24193bf09500668d3a619d3d3f3fb
 ARG DEEP_EP_V2_COMMIT=099d5f2bad488b9c534ea785062b12f2e91d1d41
@@ -215,14 +216,12 @@ COPY docker/patch/sglang-router /tmp/router-patch
 COPY docker/scripts/build_sglang_router.sh /tmp/build_sglang_router.sh
 RUN bash /tmp/build_sglang_router.sh /tmp/router-patch /opt/router-wheels
 
-# Build the deferred HiCache completion binding with the final runtime's Torch ABI.
+# Build the matching cache binding with the final runtime's Torch ABI.
 FROM router_builder as tree_core_builder
-COPY docker/patch/sglang/v0.5.21.patch /tmp/tree-core.patch
+ARG SGLANG_COMMIT
 COPY docker/scripts/build_sglang_tree_core.py /tmp/build_sglang_tree_core.py
 RUN cd /sgl-workspace/sglang && \
-    test "$(git rev-parse HEAD)" = "e00930c5489053f26d86b179cee0d087f846acbb" && \
-    git apply --exclude=python/sglang/kernels/aot/CMakeLists.txt --check /tmp/tree-core.patch && \
-    git apply --exclude=python/sglang/kernels/aot/CMakeLists.txt /tmp/tree-core.patch && \
+    test "$(git rev-parse HEAD)" = "$SGLANG_COMMIT" && \
     python /tmp/build_sglang_tree_core.py build /sgl-workspace/sglang /opt/relax-tree-core
 
 # Build the pinned TransferQueue fixes into one verified wheel.
@@ -242,8 +241,9 @@ WORKDIR /root
 
 ARG GPU_ARCH=blackwell
 ARG PATCH_VERSION=latest
+ARG SGLANG_COMMIT
 ENV RELAX_GPU_ARCH=${GPU_ARCH} \
-    RELAX_SGLANG_VERSION=0.5.21 \
+    RELAX_SGLANG_VERSION=1.0.0 \
     SGLANG_RUST_BUILD_MODE=never
 
 # Keep related installs and their cleanup in the same layer. Bind build inputs
@@ -251,15 +251,8 @@ ENV RELAX_GPU_ARCH=${GPU_ARCH} \
 # Reused train images must match this CUDA 13 runtime generation. Protobuf 6 is
 # required by CUTLASS DSL/gRPC. Cache the kernel build independently of TE patches.
 RUN --mount=type=bind,source=docker/scripts/ensure_sgl_kernel_sm103.py,target=/tmp/ensure_sgl_kernel_sm103.py \
-    --mount=type=bind,source=docker/patch/sglang/v0.5.21.patch,target=/tmp/sglang.patch \
-    cd /sgl-workspace/sglang && \
-    if git apply --include=python/sglang/kernels/aot/CMakeLists.txt --check /tmp/sglang.patch; then \
-        git apply --include=python/sglang/kernels/aot/CMakeLists.txt /tmp/sglang.patch; \
-    else \
-        git apply --reverse --include=python/sglang/kernels/aot/CMakeLists.txt --check /tmp/sglang.patch; \
-    fi && cd /root && \
     python -c "import importlib.metadata as m; \
-assert m.version('sglang') == '0.5.21' and m.version('tilelang') == '0.1.12', \
+import os; assert m.version('sglang') == os.environ['RELAX_SGLANG_VERSION'] and m.version('tilelang') == '0.1.12', \
 'Build the train target from this Dockerfile before reusing TRAIN_IMAGE'" && \
     sed -i '/^protobuf[<=>!~]/d' "$PIP_CONSTRAINT" && \
     printf '%s\n' 'protobuf>=6.33.5,<7' >> "$PIP_CONSTRAINT" && \
@@ -315,18 +308,18 @@ RUN curl -fL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 180 \
     && rm -rf /var/lib/apt/lists/*
 
 # Patch and install SGLang, then replace its tree core with the ABI-checked build.
-RUN --mount=type=bind,source=docker/patch/sglang/v0.5.21.patch,target=/tmp/sglang.patch \
+RUN --mount=type=bind,source=docker/patch/sglang/v1.0.0.patch,target=/tmp/sglang.patch \
     --mount=type=bind,from=tree_core_builder,source=/opt/relax-tree-core,target=/tmp/relax-tree-core \
     --mount=type=bind,source=docker/scripts/build_sglang_tree_core.py,target=/tmp/build_sglang_tree_core.py \
     cd /sgl-workspace/sglang && \
-    test "$(git rev-parse HEAD)" = "e00930c5489053f26d86b179cee0d087f846acbb" && \
-    git apply --exclude=python/sglang/kernels/aot/CMakeLists.txt --check /tmp/sglang.patch && \
-    git apply --exclude=python/sglang/kernels/aot/CMakeLists.txt /tmp/sglang.patch && \
+    test "$(git rev-parse HEAD)" = "$SGLANG_COMMIT" && \
+    git apply --check /tmp/sglang.patch && \
+    git apply /tmp/sglang.patch && \
     sha256sum /tmp/sglang.patch > /etc/relax-sglang-patch.sha256 && \
     pip install --no-cache-dir setuptools-scm==9.2.2 && \
-    SGLANG_BUILD_RUST_EXTS=none SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=0.5.21 \
+    SGLANG_BUILD_RUST_EXTS=none SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG="$RELAX_SGLANG_VERSION" \
         pip install --no-cache-dir --no-deps --no-build-isolation -e ./python && \
-    pip install --no-cache-dir transformers==5.16.0 tokenizers==0.23.2 && \
+    pip install --no-cache-dir transformers==5.19.0 tokenizers==0.23.2 && \
     cd /root && python /tmp/build_sglang_tree_core.py install /tmp/relax-tree-core
 
 # Install runtime requirements and the router without retaining temporary inputs.
@@ -339,7 +332,7 @@ RUN --mount=type=bind,from=transferqueue_builder,source=/opt/tq-wheels,target=/t
     -e 's/^clearml==2\.1\.3$/clearml==2.3.0/' \
     -e 's/numpy<2/numpy==2.2.6/g' \
     -e 's/pyarrow==14\.0\.2/pyarrow==20.0.0/g' \
-    -e 's/huggingface_hub==1\.7\.2/huggingface_hub==1.10.0/g' \
+    -e 's/huggingface_hub==1\.7\.2/huggingface_hub==1.33.0/g' \
     /tmp/requirements.txt && \
     pip install --no-cache-dir --ignore-installed 'PyJWT>=2.10.1,<3' && \
     pip install -r /tmp/requirements.txt --no-cache-dir && \
@@ -395,7 +388,7 @@ RUN NIXL_VERSION=$(python -c 'import importlib.metadata as m; print(m.version("n
         "s3fs==2025.3.0" "fsspec==2025.3.0" "boto3==1.41.5" "botocore==1.41.5" \
         "packaging==25.0" "pillow==11.3.0" "audioread==3.1.0" "cuda-pathfinder==1.5.4" \
         "grpcio-tools==1.81.1" "grpcio-health-checking==1.81.1" "grpcio-reflection==1.81.1" \
-        "typeguard>=4.0.1" "imageio>=2.37.0" "quack-kernels==0.6.4" && \
+        "typeguard>=4.0.1" "imageio>=2.37.0" "quack-kernels==0.6.5" && \
     pip uninstall -y opencv-python-headless && \
     pip install --no-cache-dir opencv-python==4.10.0.84
 
@@ -480,8 +473,8 @@ RUN --mount=type=bind,source=docker/scripts/record_qwen35_runtime.py,target=/tmp
     cp /tmp/relax-docker/patch/flash-attention/fa4-source-pins.json /tmp/fa4-source-pins.json && \
     cp /tmp/relax-docker/patch/cublas/13.3.0.5-library-pins.json /tmp/cublas-library-pins.json && \
     sed -i '/^nvidia-cutlass-dsl==/d' "$PIP_CONSTRAINT" && \
-    printf '%s\n' 'nvidia-cutlass-dsl==4.6.2' >> "$PIP_CONSTRAINT" && \
-    pip install --no-cache-dir 'nvidia-cutlass-dsl[cu13]==4.6.2' && \
+    printf '%s\n' 'nvidia-cutlass-dsl==4.8.0' >> "$PIP_CONSTRAINT" && \
+    pip install --no-cache-dir 'nvidia-cutlass-dsl[cu13]==4.8.0' && \
     pip install --no-cache-dir --no-deps --target /opt/relax/cublas13.3 'nvidia-cublas==13.3.0.5' && \
     python -m pip check && \
     pip install --force-reinstall --no-deps nvidia-nccl-cu13==2.30.7 && \
@@ -523,7 +516,9 @@ FROM relax_${GPU_ARCH} as relax
 # MCore's cuDNN DSA backend uses FlashMLA sparse forward on both architectures.
 # Rebuild the same pinned source as CUDA 12 against this image's Torch/CUDA ABI.
 ARG FLASH_MLA_COMMIT=b7643bd54521f563b839b98289b5cd048c062ba2
-RUN case "$RELAX_GPU_ARCH" in \
+RUN --mount=type=bind,source=docker/scripts/preserve_sgl_flash_mla.py,target=/tmp/preserve_sgl_flash_mla.py \
+    python /tmp/preserve_sgl_flash_mla.py && \
+    case "$RELAX_GPU_ARCH" in \
         hopper) export FLASH_MLA_DISABLE_SM100=1 ;; \
         blackwell) export FLASH_MLA_DISABLE_SM90=1 ;; \
     esac && \
@@ -552,13 +547,13 @@ RUN . /etc/relax_build.env && \
 # SM90 can share DSA backward signatures after making the length clamp dynamic;
 # SM100 kernels retain width-dependent compile-time tuning.
 # The Blackwell Muon recipes use the delivery wheel with the image's existing Torch and Triton.
-RUN --mount=type=bind,source=docker/patch/cudnn/1.30.0-dsa-sm90-signature-cache.patch,target=/tmp/cudnn-dsa.patch \
+RUN --mount=type=bind,source=docker/patch/cudnn/1.32.0-dsa-sm90-signature-cache.patch,target=/tmp/cudnn-dsa.patch \
     pip install --no-cache-dir --force-reinstall --no-deps nvidia-nccl-cu13==2.30.7 && \
     python -c "import importlib.metadata as m; assert m.version('nvidia-nccl-cu13') == '2.30.7'" && \
     if [ "$RELAX_GPU_ARCH" = "hopper" ]; then \
         CUDNN_SITE="$(python -c 'import importlib.metadata as m; \
-            assert m.version("nvidia-cudnn-frontend") == "1.30.0", "DSA SM90 patch requires cuDNN Frontend 1.30.0"; \
-            assert m.version("nvidia-cutlass-dsl") == "4.6.2", "DSA SM90 patch requires CuTe DSL 4.6.2"; \
+            assert m.version("nvidia-cudnn-frontend") == "1.32.0", "DSA SM90 patch requires cuDNN Frontend 1.32.0"; \
+            assert m.version("nvidia-cutlass-dsl") == "4.8.0", "DSA SM90 patch requires CuTe DSL 4.8.0"; \
             print(m.distribution("nvidia-cudnn-frontend").locate_file(""))')" && \
         patch --batch --forward --fuzz=0 -d "$CUDNN_SITE" -p1 < /tmp/cudnn-dsa.patch && \
         python -m py_compile "$CUDNN_SITE/cudnn/deepseek_sparse_attention/sparse_attention_backward/_interface_sm90.py" \

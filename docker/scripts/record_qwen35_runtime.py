@@ -98,7 +98,7 @@ def main() -> None:
         assert hashlib.sha256((cublas / name).read_bytes()).hexdigest() == digest, name
     versions = {
         "relax-deep-ep-v2": "2.1.0",
-        "nvidia-cutlass-dsl": "4.6.2",
+        "nvidia-cutlass-dsl": "4.8.0",
         "tilelang": "0.1.12",
         "flash-qla": "0.1.3",
         "nvidia-nccl-cu13": "2.30.7",

@@ -63,7 +63,8 @@ def kernel_source(root: Path, version: str) -> Path:
 
 
 def require_sm103_target(cmake: Path) -> None:
-    if '"-gencode=arch=compute_103a,code=sm_103a"' not in cmake.read_text():
+    targets = ('"-gencode=arch=compute_103a,code=sm_103a"', '"-gencode=arch=compute_100f,code=sm_100f"')
+    if not any(target in cmake.read_text() for target in targets):
         raise RuntimeError("SGLang patch is missing the SM103 build target")
 
 

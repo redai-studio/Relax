@@ -45,6 +45,7 @@ async def test_sglang_weight_update_control_polling(monkeypatch: pytest.MonkeyPa
         monkeypatch.setattr(module, "asyncio", timers)
 
     manager = object.__new__(tokenizer_manager.TokenizerManager)
+    manager.tokenizer_ipc_name = None
     manager.is_pause_cond = asyncio.Condition()
     manager.model_update_lock = lock
     manager.abort_request = abort_request

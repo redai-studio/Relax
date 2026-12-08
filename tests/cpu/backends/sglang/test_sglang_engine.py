@@ -418,6 +418,33 @@ def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engi
     response.raise_for_status.assert_called_once()
 
 
+def test_expert_sync_layout_loads_revision_and_overrides_with_runtime_config(monkeypatch, expert_sync_engine_module):
+    module = expert_sync_engine_module
+    engine = object.__new__(module.SGLangEngine)
+    engine.node_rank, engine.worker_type = 0, "regular"
+    engine.server_host, engine.server_port = "localhost", 1234
+    response = Mock()
+    response.json.return_value = {
+        "model_path": "/test/runtime-model",
+        "revision": "checkpoint-revision",
+        "json_model_override_args": '{"num_experts": 128}',
+    }
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=response))
+    config_module = ModuleType("sglang.srt.hf_transformers.config")
+    config_module.get_config = Mock(return_value=SimpleNamespace(num_experts=128))
+    monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
+
+    result = engine.get_expert_weight_sync_layout()
+
+    assert result["num_experts"] == 128
+    config_module.get_config.assert_called_once_with(
+        "/test/runtime-model",
+        trust_remote_code=True,
+        revision="checkpoint-revision",
+        model_override_args={"num_experts": 128},
+    )
+
+
 @pytest.mark.parametrize(
     ("algorithm", "draft_model_path", "draft_revision", "external_draft", "selector"),
     [

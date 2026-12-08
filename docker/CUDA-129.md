@@ -3,15 +3,7 @@
 **先构建可复用的 CUDA / Torch 基础层，再针对目标 SGLang tag 构建 kernel、原生依赖和
 Python / Rust 包，最后组装 SGLang 基镜像。Relax 通过 `BASE_IMAGE` 使用它。**
 
-这里整理官方 **v0.5.20、v0.5.21** 的分层流程。附录包含构建所需 Dockerfile、适配脚本和
-GPU 检查脚本，不需要另一个构建仓库。后续版本沿用此流程，但需要重新核对依赖、源码
-接口和补丁；不能只修改版本号就认定兼容。
-
-**已发布的 SGLang 基镜像：`ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129`**，
-Relax 的 CUDA 12 Dockerfile 默认使用它，可直接拉取，无需先从源码编译。
-Relax 公开运行镜像为 **`ghcr.io/redai-studio/relaxrl:latest`**。本文源码构建仍使用
-`sglang:v0.5.21-cu129` 等本地输出名，通过 `BASE_IMAGE` 可切换为自行构建的镜像。
-训练 wheel 的导出和复用见[第 6 节](#6-导出与复用训练-wheel-缓存)。
+本文配方固定 SGLang **v1.0.0**，构建本地镜像 `sglang:v1.0.0-cu129`，供默认 `docker/Dockerfile` 使用。先完成基镜像和 GPU 验证，再构建 Relax。v0.5.20/v0.5.21 的历史配方可通过 `git show 93e28902:docker/CUDA-129.md` 查看；已发布的旧镜像为 `ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129`。
 
 ## 构建环境与版本
 
@@ -38,14 +30,14 @@ Torch 从[官方 cu129 索引](https://download.pytorch.org/whl/cu129/torch/)安
 
 ## 分层产物
 
-| 阶段                               | 产物                                              | 升级 SGLang 时                           |
-| ---------------------------------- | ------------------------------------------------- | ---------------------------------------- |
-| `base`                             | CUDA、Python、Torch、NCCL、编译工具链镜像         | ABI 不变时复用                           |
-| `deps`                             | 根据目标 pyproject 解析的 Python 依赖镜像         | 重新解析                                 |
-| `kernel`                           | 目标源码中的 `sglang-kernel` wheel，含 Hopper FA3 | 按目标源码重建；FA3 可严格校验后单独复用 |
-| `deepgemm` / `deepep` / `flashmla` | 固定源码版本的原生扩展 wheel                      | 固定值和 ABI 不变时复用                  |
-| `package`                          | SGLang wheel，包含其 Rust 扩展                    | 按目标源码重建                           |
-| `extensions` / `runtime`           | 组合依赖、源码、原生扩展的最终 SGLang 镜像        | 每个 SGLang 版本重新组装                 |
+| 阶段                               | 产物                                                             | 升级 SGLang 时              |
+| ---------------------------------- | ---------------------------------------------------------------- | --------------------------- |
+| `base`                             | CUDA、Python、Torch、NCCL、编译工具链镜像                        | ABI 不变时复用              |
+| `deps`                             | 根据目标 pyproject 解析的 Python 依赖镜像                        | 重新解析                    |
+| `kernel`                           | 目标源码中的 `sglang-kernel` wheel 和独立 Hopper `sgl-fa3` wheel | 按各自源码与 Torch ABI 重建 |
+| `deepgemm` / `deepep` / `flashmla` | 固定源码版本的原生扩展 wheel                                     | 固定值和 ABI 不变时复用     |
+| `package`                          | SGLang wheel，包含其 Rust 扩展                                   | 按目标源码重建              |
+| `extensions` / `runtime`           | 组合依赖、源码、原生扩展的最终 SGLang 镜像                       | 每个 SGLang 版本重新组装    |
 
 最终镜像保留 `/sgl-workspace/sglang`、独立的 `.git` 目录、editable 安装，以及 `git`、
 `wget` 和工具链，便于下游应用源码补丁。runtime 直接复用 package 中的 Rust `.so`，
@@ -71,7 +63,7 @@ for name, content in files:
 print(f"已写入 {len(files)} 个文件：{destination.resolve()}")
 PY
 
-SGLANG_VERSION=0.5.21  # 首次构建 0.5.20 时改为 0.5.20
+SGLANG_VERSION=1.0.0
 mkdir -p build/sources
 git clone --depth=1 --branch "v${SGLANG_VERSION}" --single-branch \
   https://github.com/sgl-project/sglang.git "build/sources/sglang-${SGLANG_VERSION}"
@@ -79,7 +71,7 @@ git clone --depth=1 --branch "v${SGLANG_VERSION}" --single-branch \
 export SOURCE_DIR="$(realpath "build/sources/sglang-${SGLANG_VERSION}")"
 export BUILD_DIR="$PWD/build/sglang-${SGLANG_VERSION}-cu129"
 export PACKAGE_VERSION="$SGLANG_VERSION"
-export BASE_IMAGE=sglang-cu129:torch2.13.0-nccl2.30.7-py312-r1
+export CU129_TORCH_BASE_IMAGE=sglang-cu129:torch2.13.0-nccl2.30.7-py312-r1
 export IMAGE="sglang:v${SGLANG_VERSION}-cu129"
 export TORCH_INDEX_URL=https://download.pytorch.org/whl/cu129
 export PYPI_INDEX_URL=https://pypi.org/simple
@@ -89,14 +81,12 @@ git -C "$SOURCE_DIR" rev-parse HEAD
 test -d "$SOURCE_DIR/.git"
 ````
 
-必须使用官方目标 tag，而不是名字相似的开发分支。包版本由精确 tag 推导，显式
-`PACKAGE_VERSION` 与 tag 不一致时会失败。源码需要独立 `.git` **目录**，不能把指向
+必须使用官方目标 tag，而不是名字相似的开发分支。构建脚本校验发布 commit 和 `PACKAGE_VERSION`。源码需要独立 `.git` **目录**，不能把指向
 宿主机其他位置的 worktree `.git` 文件直接复制进镜像。
 
 | 官方 tag | 源码 commit                                |
 | -------- | ------------------------------------------ |
-| v0.5.20  | `94602c9c2b7cbdb8efd5c52802dac6a1c180089e` |
-| v0.5.21  | `e00930c5489053f26d86b179cee0d087f846acbb` |
+| v1.0.0   | `168f85b3a1d85935da845cef2dd7fdd777329db1` |
 
 ## 2. 首次构建基础层
 
@@ -104,8 +94,8 @@ test -d "$SOURCE_DIR/.git"
 bash build/cu129-tools/build.sh base
 ```
 
-得到 `$BASE_IMAGE` 和 `${BASE_IMAGE}-compat`。后续版本继续使用同一基础层时跳过此步；
-已经有满足版本和 ABI 要求的基础层，也可以直接将 `BASE_IMAGE` 设为它的镜像名。
+得到 `$CU129_TORCH_BASE_IMAGE` 和 `${CU129_TORCH_BASE_IMAGE}-compat`。后续版本继续使用同一基础层时跳过此步；
+已经有满足版本和 ABI 要求的基础层，也可以直接将 `CU129_TORCH_BASE_IMAGE` 设为它的镜像名。
 不要把已经包含其他 SGLang 开发版本的成品误当成纯 CUDA / Torch 基础层。
 
 `compat` 变体提供 CUDA forward compatibility 库路径和保守的 NCCL 配置。
@@ -129,38 +119,19 @@ done
 CUDA 12.9 的适配集中在附录脚本中：
 
 - 从目标 pyproject 生成 CUDA 12 依赖，使用 cu12 的 FlashInfer、NVSHMEM、CUTLASS DSL。
-- kernel 仅编译 SM90 / SM90a，并一起裁掉 FlashMLA API 中的 SM100 分派，避免未定义符号。
+- kernel 针对 SM90 / SM90a 编译。独立的 sgl-fa3 与 FlashMLA 也使用同一 Torch/CUDA ABI。
+- kernel 与 FA3 默认并行编译 4 个目标，可设置 `CMAKE_BUILD_PARALLEL_LEVEL` 调整构建内存用量。
 - DeepEP 实现和打包目录分别固定源码 commit；打包代码不替换选定版本的实现。
-- cuDNN frontend 1.31.0 的适配先校验上游 wheel SHA256，仅修改版本和 CUDA 依赖 metadata，
+- cuDNN frontend 1.32.0 的适配先校验上游 wheel SHA256，仅修改版本和 CUDA 依赖 metadata，
   保留 payload 并重新生成 RECORD。
 - package 构建完整 Rust 扩展；runtime 复用这些 `.so`，再安装目标版本的 editable 源码。
-- torchaudio 在 runtime 最后一层选择 `+cu129` wheel，避免从默认索引装入 CUDA 13 变体。
+- deps 阶段从 PyTorch cu129 索引获取 torchaudio 和 torchcodec，runtime 阶段验证导入。
 
 ## 4. 复用与升级
 
-升级时重新准备目标官方 tag，设置新的 `SOURCE_DIR`、`BUILD_DIR`、`PACKAGE_VERSION`
-和 `IMAGE`，继续使用同一 `BASE_IMAGE`。
+升级到下一个官方 tag 时，同步更新 `build.sh` 中的版本和提交校验，以及 `sources.env` 中的依赖版本。Torch ABI 相同时可复用 `CU129_TORCH_BASE_IMAGE`。
 
-先检查目标版本的 `python/pyproject.toml`、kernel CMake 和官方构建工作流，再决定是否更新
-`sources.env` 中的原生扩展 commit / 包版本。v0.5.20 和 v0.5.21 使用附录中的固定值；
-后续版本不应直接沿用而不核对。
-
-重跑第 3 步。未变化的原生组件会命中 Docker 缓存；SGLang wheel、Rust 扩展和 runtime
-跟随新源码更新。Torch / CUDA / NCCL / Python 或编译 ABI 变化时，先重建基础层和所有原生
-扩展，再导出新的 Relax 训练 wheel 缓存。
-
-### 单独复用 FA3
-
-有同 ABI 的既有 kernel builder 镜像时，可在 kernel 阶段显式指定它：
-
-```bash
-PREBUILT_FA3_IMAGE=sglang-cu129:kernel-94602c9c2b7c-torch213 \
-  bash build/cu129-tools/build.sh kernel
-```
-
-这里只复用 `flash_ops.abi3.so`。`reuse_fa3.py` 比较 FA3 / CUTLASS 固定源码、接口、构建块和
-完整 Torch / CUDA / NCCL 约束；全部相同才会装入目标版本的新 kernel wheel，并重建 RECORD。
-其余 kernel 和版本 metadata 来自目标源码。校验失败时去掉 `PREBUILT_FA3_IMAGE`，完整重编。
+原生扩展的源码 commit 与包版本记录在 `sources.env`。v1 的 kernel 阶段构建独立的 FA3，使用新包名和 Torch 算子注册。依赖或 ABI 变化后重建相关 wheel。
 
 ## 5. 验证与交给 Relax
 
@@ -171,27 +142,14 @@ GPU_DEVICE=0 bash build/cu129-tools/build.sh verify
 验证包含 Triton、RMSNorm、FA3、FlashInfer、DeepGEMM、FlashMLA GPU 运算，以及离线 tiny
 Llama 生成；FA3 / FlashInfer 的生成 token 与 Transformers 参考结果逐个比较。
 
-下面的 Relax 示例使用已发布的 **0.5.21 CUDA 12.9 / Hopper 基镜像**，
-与当前 Dockerfile 的源码补丁和 Rust 绑定一致。
-0.5.20 的 SGLang 基镜像可按前文独立构建；接入 Relax 时需使用与其配套的 Dockerfile 和 patch。
-在 Relax 根目录执行：
+在已完成前述构建的同一 Docker daemon 上运行：
 
 ```bash
-docker pull ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129
-
-TRAIN_IMAGE=ghcr.io/redai-studio/relaxrl:train-sgl0521-cu129
-DEV_IMAGE=ghcr.io/redai-studio/relaxrl:dev-sgl0521-cu129
-
-docker build --progress=plain -f docker/Dockerfile --target train \
-  --build-arg BASE_IMAGE=ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129 -t "$TRAIN_IMAGE" .
-
-docker build --progress=plain -f docker/Dockerfile --target relax \
-  --build-arg BASE_IMAGE=ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129 \
-  --build-arg TRAIN_IMAGE="$TRAIN_IMAGE" -t "$DEV_IMAGE" .
+docker build --progress=plain -f docker/Dockerfile --target train -t relax:train-sgl100-cu129 .
+docker build --progress=plain -f docker/Dockerfile --target relax --build-arg TRAIN_IMAGE=relax:train-sgl100-cu129 -t relax:dev-sgl100-cu129 .
 ```
 
-Relax 的 SGLang patch 必须与目标版本一致，例如 v0.5.20 使用 `v0.5.20.patch`，
-v0.5.21 使用 `v0.5.21.patch`；构建前核对 `PATCH_VERSION` 和对应 patch 链接。
+默认入口直接使用 `docker/patch/sglang/v1.0.0.patch`。跨机构建时，先将自建基镜像载入目标 daemon，或通过 `BASE_IMAGE` 指向已发布的同一产物。
 升级后仍需联合验证 rollout、前后向训练、权重同步、显存恢复和 checkpoint 保存。
 训练 wheel 缓存只跳过训练扩展的编译，不代替这些验证。
 
@@ -207,8 +165,8 @@ v0.5.21 使用 `v0.5.21.patch`；构建前核对 `PATCH_VERSION` 和对应 patch
 镜像。
 
 ```bash
-BASE_IMAGE=ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129
-TRAIN_IMAGE=ghcr.io/redai-studio/relaxrl:train-sgl0521-cu129
+BASE_IMAGE=sglang:v1.0.0-cu129
+TRAIN_IMAGE=relax:train-sgl100-cu129
 
 docker build --progress=plain -f docker/Dockerfile --target train \
   --build-arg BASE_IMAGE="$BASE_IMAGE" \
@@ -246,9 +204,9 @@ tar 根目录包含 `manifest.json` 和以下 11 个包的 wheel：
 将 tar 放到构建机器可下载的 HTTP(S) 地址。存储方式自行选择；下面的地址仅为占位示例。
 
 ```bash
-BASE_IMAGE=ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129
-TRAIN_IMAGE=ghcr.io/redai-studio/relaxrl:train-sgl0521-cu129
-DEV_IMAGE=ghcr.io/redai-studio/relaxrl:dev-sgl0521-cu129
+BASE_IMAGE=sglang:v1.0.0-cu129
+TRAIN_IMAGE=relax:train-sgl100-cu129
+DEV_IMAGE=relax:dev-sgl100-cu129
 CACHE_URL=https://downloads.example.com/cache/cu129-hopper-train-wheels.tar
 
 docker build --progress=plain -f docker/Dockerfile --target train \
@@ -313,17 +271,19 @@ Hadamard、FlashMLA、TE、Apex 更新、INT4、ModelOpt 量化，以及 Memory 
 <!-- cu129-file: sources.env -->
 
 ```bash
-# Source commits and package versions for the official SGLang v0.5.20 tag.
+# Source commits and package versions for the official SGLang v1.0.0 tag.
 # Update each pair against the selected SGLang revision's dependencies.
-DEEPGEMM_REF=7fec51c2eeb29b755a27d86b851c9996b6b5dca5
-DEEPGEMM_VERSION=0.2.0
+DEEPGEMM_REF=d66c3ada7739c496c23638f93e0b3b3ec761adf0
+DEEPGEMM_VERSION=0.2.9
 
 DEEPEP_REF=8fe7c01e2bc1026be37eea496e5b33969b945ea8
-DEEPEP_VERSION=0.1.2
+DEEPEP_VERSION=0.1.2.post1
 DEEPEP_PACKAGING_REF=fde9a813271be9b4e66251a8dbf8f26fd274b4f4
 
-FLASHMLA_REF=5ddc685e5ed5bee5934657ada3513678b012ef66
-FLASHMLA_VERSION=1.0.0
+FA3_REF=4d03021a0ffc92b6bf76cdab97a680d33dcba8a5
+FA3_VERSION=0.1.0
+FLASHMLA_REF=85b5264bbe2fe66327afc8a94f1eed80629937ca
+FLASHMLA_VERSION=1.0.5
 ```
 
 </details>
@@ -350,18 +310,12 @@ mkdir -p "${build_dir}"/{logs,sources,wheelhouse}
 
 commit="$(git -C "${source_dir}" rev-parse HEAD)"
 short_commit="${commit:0:12}"
-source_tag="$(git -C "${source_dir}" describe --tags --exact-match 2>/dev/null || true)"
-package_version="${PACKAGE_VERSION:-${source_tag#v}}"
-if [[ -z "${package_version}" ]]; then
-    echo "Use a release tag checkout, or explicitly set PACKAGE_VERSION for a development build." >&2
+package_version=1.0.0
+if [[ "${commit}" != 168f85b3a1d85935da845cef2dd7fdd777329db1 || "${PACKAGE_VERSION:-1.0.0}" != "${package_version}" ]]; then
+    echo "This CU129 recipe requires the exact SGLang v1.0.0 release commit." >&2
     exit 1
 fi
-if [[ -n "${source_tag}" && "${package_version%%+*}" != "${source_tag#v}" ]]; then
-    printf 'Version mismatch: source tag=%s, PACKAGE_VERSION=%s\n' "${source_tag}" "${package_version}" >&2
-    exit 1
-fi
-printf 'Source: %s @ %s; package version: %s\n' "${source_tag:-development}" "${commit}" "${package_version}"
-base_image="${BASE_IMAGE:-sglang-cu129:torch2.13.0-nccl2.30.7-py312-r1}"
+base_image="${CU129_TORCH_BASE_IMAGE:-${BASE_IMAGE:-sglang-cu129:torch2.13.0-nccl2.30.7-py312-r1}}"
 dependency_key="$({ sha256sum "${source_dir}/python/pyproject.toml" "${script_dir}/adapt.py" | awk '{print $1}'; printf '%s\n' "${base_image}"; } | sha256sum | cut -c1-12)"
 deps_image="${DEPS_IMAGE:-sglang-cu129:deps-${dependency_key}}"
 kernel_image="sglang-cu129:kernel-${short_commit}-torch213"
@@ -370,7 +324,7 @@ deepep_image="sglang-cu129:deepep-${DEEPEP_REF:0:12}-torch213-nccl2307"
 flashmla_image="sglang-cu129:flashmla-${FLASHMLA_REF:0:12}-torch213"
 extensions_image="${EXTENSIONS_IMAGE:-sglang-cu129:extensions-${short_commit}-torch213}"
 package_image="sglang-cu129:package-${short_commit}-torch213"
-runtime_image="${IMAGE:-sglang-cu129:v${package_version}-torch213-hopper-compat}"
+runtime_image="${IMAGE:-sglang:v${package_version}-cu129}"
 
 build() {
     local name="$1"
@@ -395,7 +349,10 @@ fetch_source() {
         git -C "${path}" fetch --depth=1 origin "${ref}"
         git -C "${path}" checkout --detach FETCH_HEAD
     fi
-    git -C "${path}" submodule update --init --recursive --depth=1
+    case "${name}" in
+        sgl-flash-attn|DeepEP-packaging) ;;  # Only the standalone packaging sources are copied.
+        *) git -C "${path}" submodule update --init --recursive --depth=1 ;;
+    esac
 }
 
 export_wheels() {
@@ -418,14 +375,10 @@ build_stage() {
             build deps -f "${script_dir}/Dockerfile.deps" --build-arg BASE_IMAGE="${base_image}" -t "${deps_image}"
             ;;
         kernel)
-            local kernel_target=builder
-            local -a kernel_context=()
-            if [[ -n "${PREBUILT_FA3_IMAGE:-}" ]]; then
-                kernel_target=cached-fa3
-                kernel_context+=(--build-arg BUILD_FA3=OFF --build-context "prebuilt-fa3=docker-image://${PREBUILT_FA3_IMAGE}")
-            fi
-            build kernel -f "${script_dir}/Dockerfile.kernel" --target "${kernel_target}" \
-                "${kernel_context[@]}" \
+            fetch_source sgl-flash-attn "${FA3_REF}"
+            build kernel -f "${script_dir}/Dockerfile.kernel" --target builder \
+                --build-arg CMAKE_BUILD_PARALLEL_LEVEL \
+                --build-context "fa3-source=${build_dir}/sources/sgl-flash-attn" --build-arg FA3_VERSION="${FA3_VERSION}" \
                 --build-arg BASE_IMAGE="${base_image}" --build-arg KERNEL_CACHE_KEY="${short_commit}-torch213" -t "${kernel_image}"
             export_wheels "${kernel_image}" kernel
             ;;
@@ -635,18 +588,21 @@ ARG PYPI_INDEX_URL=https://pypi.org/simple
 COPY --from=cu129-build adapt_cudnn.py /opt/cu129/adapt_cudnn.py
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -m pip download --no-deps --index-url ${PYPI_INDEX_URL} \
-        'nvidia-cudnn-frontend===1.31.0' --dest /tmp/frontend \
+        'nvidia-cudnn-frontend===1.32.0' --dest /tmp/frontend \
     && python /opt/cu129/adapt_cudnn.py /tmp/frontend /wheelhouse
 
 FROM ${BASE_IMAGE}
 ARG PYPI_INDEX_URL=https://pypi.org/simple
 COPY --from=cudnn-frontend /wheelhouse /opt/cu129/wheelhouse/
 COPY --from=cu129-build adapt.py /opt/cu129/adapt.py
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu129
 COPY python/pyproject.toml /tmp/spec/python/pyproject.toml
 RUN python /opt/cu129/adapt.py /tmp/spec \
     && cp /tmp/spec/requirements-cu129.txt /opt/cu129/requirements.txt \
     && cp /tmp/spec/extensions-cu129.json /opt/cu129/extensions.json
 RUN --mount=type=cache,target=/root/.cache/uv \
+    python -m pip download --only-binary=:all: --no-deps --index-url ${TORCH_INDEX_URL} \
+        torchaudio==2.11.0+cu129 torchcodec==0.16.0+cu129 --dest /opt/cu129/wheelhouse && \
     uv pip install --python /opt/venv/bin/python --index-url ${PYPI_INDEX_URL} \
         --find-links /opt/cu129/wheelhouse \
         --constraint /opt/cu129/torch-constraints.txt \
@@ -667,31 +623,28 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # syntax=docker/dockerfile:1
 ARG BASE_IMAGE=sglang-cu129:torch2.13.0-py312-r1
 FROM ${BASE_IMAGE} AS builder
-COPY --from=cu129-build adapt.py flashmla-hopper.patch /opt/cu129/
+COPY --from=cu129-build adapt.py /opt/cu129/
 COPY python/pyproject.toml /build/sglang/python/pyproject.toml
 COPY python/sglang/kernels/aot /build/sglang/python/sglang/kernels/aot
 RUN python /opt/cu129/adapt.py /build/sglang --kernel
 WORKDIR /build/sglang/python/sglang/kernels/aot
-ARG BUILD_FA3=ON
-ENV CMAKE_ARGS="-DENABLE_BELOW_SM90=OFF -DSGL_KERNEL_ENABLE_FA3=${BUILD_FA3} -DSGL_KERNEL_COMPILE_THREADS=2" \
-    CCACHE_DIR=/root/.cache/ccache \
-    CMAKE_BUILD_PARALLEL_LEVEL=96
+ENV CMAKE_ARGS="-DENABLE_BELOW_SM90=OFF -DSGL_KERNEL_COMPILE_THREADS=2" \
+    CCACHE_DIR=/root/.cache/ccache
+ARG CMAKE_BUILD_PARALLEL_LEVEL=4
 ARG KERNEL_CACHE_KEY=cu129
-# SM90a also applies to common_ops; retain it when reusing a prebuilt FA3.
-RUN if [ "${BUILD_FA3}" = OFF ]; then \
-      sed -i 's/if ("${CUDA_VERSION}" VERSION_GREATER_EQUAL "12.4" AND SGL_KERNEL_ENABLE_FA3)/if ("${CUDA_VERSION}" VERSION_GREATER_EQUAL "12.4")/' CMakeLists.txt; \
-    fi
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/root/.cache/ccache \
     --mount=type=cache,id=sglang-cu129-kernel-${KERNEL_CACHE_KEY},target=/build/kernel \
     python -m pip wheel . --config-settings=build-dir=/build/kernel --no-build-isolation --no-deps --wheel-dir /wheelhouse
 
-FROM builder AS cached-fa3
-COPY --from=prebuilt-fa3 /build/sglang/python/sglang/kernels/aot/ /tmp/fa3-cache/source/
-COPY --from=prebuilt-fa3 /opt/cu129/torch-constraints.txt /tmp/fa3-cache/torch-constraints.txt
-COPY --from=prebuilt-fa3 /wheelhouse/ /tmp/fa3-cache/wheelhouse/
-COPY --from=cu129-build reuse_fa3.py /opt/cu129/reuse_fa3.py
-RUN python /opt/cu129/reuse_fa3.py
+COPY --from=fa3-source /sgl_fa3 /build/flash-attn/sgl_fa3
+COPY --from=fa3-source /hopper /build/flash-attn/hopper
+WORKDIR /build/flash-attn/sgl_fa3
+ARG FA3_VERSION
+RUN --mount=type=cache,target=/root/.cache/ccache \
+    sed -i 's/torch==2\.14\.1/torch==2.13.0/g' pyproject.toml && \
+    printf '__version__ = "%s+cu129"\n' "${FA3_VERSION}" > python/sgl_fa3/_version.py && \
+    CMAKE_ARGS="-DSGL_FA3_ENABLE_SM8X=OFF" python -m pip wheel . --no-build-isolation --no-deps --wheel-dir /wheelhouse
 
 FROM scratch AS wheels
 COPY --from=builder /wheelhouse /
@@ -841,12 +794,7 @@ ENV LD_LIBRARY_PATH=/usr/local/cuda/compat:/usr/local/cuda/lib64:/usr/local/nvid
     NCCL_CUMEM_HOST_ENABLE=0 \
     SGLANG_USE_SGL_FA3_KERNEL=1
 
-# Keep the compiled layers cached; select the CUDA 12 audio wheel at the end.
-ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu129
-RUN TORCHAUDIO_VERSION=$(python -c 'import importlib.metadata as m; print(m.version("torchaudio").split("+")[0])') \
-    && python -m pip install --no-deps --index-url ${TORCH_INDEX_URL} \
-        "torchaudio==${TORCHAUDIO_VERSION}+cu129" \
-    && python -c 'import torch, torchaudio; assert torchaudio.__version__.endswith("+cu129")'
+RUN python -c 'import torch, torchcodec, torchaudio; assert torch.version.cuda == "12.9" and torchaudio.__version__.endswith("+cu129")'
 ```
 
 </details>
@@ -862,7 +810,6 @@ RUN TORCHAUDIO_VERSION=$(python -c 'import importlib.metadata as m; print(m.vers
 import argparse
 import json
 import re
-import shutil
 import tomllib
 from pathlib import Path
 
@@ -877,6 +824,8 @@ def adapt_metadata(root: Path):
             continue
         original = path.read_text()
         updated = re.sub(r"torch==2\.\d+\.\d+", "torch==2.13.0", original)
+        updated = updated.replace("torchcodec==0.17.0", "torchcodec==0.16.0+cu129")
+        updated = updated.replace("torchaudio==2.11.0", "torchaudio==2.11.0+cu129")
         updated = updated.replace("cuda-python>=13.0", "cuda-python==12.9.0")
         updated = updated.replace("[cu13]", "[cu12]")
         # An exact public version avoids unrelated local builds on package mirrors.
@@ -888,7 +837,7 @@ def adapt_metadata(root: Path):
             path.write_text(updated)
             changes.append(str(path.relative_to(root)))
     spec = tomllib.loads((root / "python/pyproject.toml").read_text())
-    native = {"sglang-kernel", "sgl-deep-gemm", "sgl-deep-ep", "sgl-flash-mla"}
+    native = {"sglang-kernel", "sgl-fa3", "sgl-deep-gemm", "sgl-deep-ep", "sgl-flash-mla"}
     requirements = []
     extensions = {}
     for requirement in spec["project"]["dependencies"]:
@@ -897,8 +846,8 @@ def adapt_metadata(root: Path):
             extensions[name] = requirement
         else:
             requirements.append(requirement)
-    # Keep frontend >=1.31 for FlashInfer, using its CUDA 12 metadata variant.
-    requirements.append("nvidia-cudnn-frontend==1.31.0+cu12")
+    # Keep frontend >=1.32 for FlashInfer, using its CUDA 12 metadata variant.
+    requirements.append("nvidia-cudnn-frontend==1.32.0+cu12")
     (root / "requirements-cu129.txt").write_text("\n".join(requirements) + "\n")
     (root / "extensions-cu129.json").write_text(json.dumps(extensions, indent=2) + "\n")
     print(
@@ -948,39 +897,6 @@ def adapt_kernel(root: Path):
             "Upstream SM100 target changed; review the Hopper adaptation"
         )
     path.write_text(source)
-    path = root / "python/sglang/kernels/aot/cmake/flashmla.cmake"
-    source = path.read_text()
-    source, count = (
-        source.replace(
-            "if(${CUDA_VERSION} VERSION_GREATER 12.8)",
-            "if(FALSE) # cu129 Hopper build: omit Blackwell FlashMLA",
-        ),
-        source.count("if(${CUDA_VERSION} VERSION_GREATER 12.8)"),
-    )
-    if count != 1:
-        raise RuntimeError("Upstream FlashMLA architecture condition changed")
-    # The v0.5.20 FlashMLA API also references SM100 kernels unconditionally.
-    # Guard those dispatches along with omitting the SM100 translation units.
-    anchor = "FetchContent_Populate(repo-flashmla)"
-    if source.count(anchor) != 1:
-        raise RuntimeError("Upstream FlashMLA fetch declaration changed")
-    source = source.replace(
-        anchor,
-        """FetchContent_GetProperties(repo-flashmla)
-if(NOT repo-flashmla_POPULATED)
-    FetchContent_Populate(repo-flashmla)
-endif()
-file(READ "${repo-flashmla_SOURCE_DIR}/csrc/api/sparse_prefill.cpp" FLASHMLA_API)
-if(NOT FLASHMLA_API MATCHES "#ifdef FLASHMLA_ENABLE_SM100")
-    execute_process(
-        COMMAND patch --batch --forward --fuzz=0 -p1 -i "${CMAKE_CURRENT_LIST_DIR}/flashmla-hopper.patch"
-        WORKING_DIRECTORY "${repo-flashmla_SOURCE_DIR}"
-        COMMAND_ERROR_IS_FATAL ANY
-    )
-endif()""",
-    )
-    shutil.copyfile(Path(__file__).with_name("flashmla-hopper.patch"), path.with_name("flashmla-hopper.patch"))
-    path.write_text(source)
 
 
 if __name__ == "__main__":
@@ -1020,6 +936,9 @@ def adapt_deepep(root: Path):
         'export TORCH_CUDA_ARCH_LIST="9.0a"',
     )
     path.write_text(source)
+    path = root / "setup.py"
+    source = path.read_text()
+    path.write_text(source.replace("'/usr/local/cuda/include/cccl'", "os.path.join(os.environ['CUDA_HOME'], 'include')"))
 
 
 def adapt_flashmla(root: Path):
@@ -1075,13 +994,13 @@ from wheel.wheelfile import WheelFile
 
 source = next(Path(sys.argv[1]).glob("*.whl"))
 assert hashlib.sha256(source.read_bytes()).hexdigest() == (
-    "3171f102254136418f24b4470dfa5419f34b03d9d792a4b773cf65c7a37e6bf8"
+    "8b354a8e550c083eb247f1eb39a7d69a4a269075f5a01e4fcbd2531680b17239"
 )
 target = Path(sys.argv[2])
 target.mkdir(parents=True, exist_ok=True)
-old_info = "nvidia_cudnn_frontend-1.31.0.dist-info"
-new_info = "nvidia_cudnn_frontend-1.31.0+cu12.dist-info"
-target /= source.name.replace("-1.31.0-", "-1.31.0+cu12-")
+old_info = "nvidia_cudnn_frontend-1.32.0.dist-info"
+new_info = "nvidia_cudnn_frontend-1.32.0+cu12.dist-info"
+target /= source.name.replace("-1.32.0-", "-1.32.0+cu12-")
 preserved = 0
 with WheelFile(source) as original, WheelFile(target, "w") as adapted:
     for entry in original.infolist():
@@ -1091,151 +1010,13 @@ with WheelFile(source) as original, WheelFile(target, "w") as adapted:
         if entry.filename == f"{old_info}/METADATA":
             assert data.count(b"nvidia-cutlass-dsl[cu13]") == 1
             data = data.replace(b"nvidia-cutlass-dsl[cu13]", b"nvidia-cutlass-dsl")
-            data = data.replace(b"Version: 1.31.0\n", b"Version: 1.31.0+cu12\n")
+            data = data.replace(b"Version: 1.32.0\n", b"Version: 1.32.0+cu12\n")
         elif not entry.filename.startswith(old_info + "/"):
             preserved += 1
         output_entry = copy.copy(entry)
         output_entry.filename = entry.filename.replace(old_info + "/", new_info + "/")
         adapted.writestr(output_entry, data)
 print(f"Preserved {preserved} frontend payload files; adapted metadata: {target}")
-```
-
-</details>
-
-<details>
-<summary><code>flashmla-hopper.patch</code></summary>
-
-<!-- cu129-file: flashmla-hopper.patch -->
-
-```diff
---- a/csrc/api/sparse_prefill.cpp
-+++ b/csrc/api/sparse_prefill.cpp
-@@ -43,6 +43,7 @@
-     }
- };
- 
-+#ifdef FLASHMLA_ENABLE_SM100
- class Fwd_Sm100_Head64_Impl : public FwdImplBase {
-     DECLARE_SUPPORTED_FEATURES(
-         FwdFeatures::HEAD_64,
-@@ -91,6 +92,8 @@
-         sm100::prefill::sparse_fwd_for_small_topk::head128::run_sparse_fwd_for_small_topk_phase1_kernel<SparseAttnFwdMode::Prefill, 512>(params);
-     }
- };
-+
-+#endif
- 
- std::vector<at::Tensor> sparse_attn_prefill_interface(
-     const at::Tensor &q,
-@@ -207,7 +210,9 @@
-     if (is_sm90a) {
-         Fwd_Sm90_Impl fwd_impl;
-         fwd_impl.run(params, required_features);
--    } else if (is_sm100f) {
-+    }
-+#ifdef FLASHMLA_ENABLE_SM100
-+    else if (is_sm100f) {
-         if (h_q == 64) {
-             Fwd_Sm100_Head64_Impl fwd_impl;
-             fwd_impl.run(params, required_features);
-@@ -229,7 +234,9 @@
-         } else {
-             TORCH_CHECK(false, "Unsupported h_q: ", h_q);
-         }
--    } else {
-+    }
-+#endif
-+    else {
-         TORCH_CHECK(false, "Unsupported architecture");
-     }
- 
---- a/csrc/api/sparse_decode.cpp
-+++ b/csrc/api/sparse_decode.cpp
-@@ -86,6 +86,7 @@
-     }
- };
- 
-+#ifdef FLASHMLA_ENABLE_SM100
- class Decode_Sm100_Head64_Impl : public DecodeImplBase {
-     DECLARE_SUPPORTED_FEATURES(
-         DecodeFeatures::HEAD_64,
-@@ -221,6 +222,8 @@
- };
- 
- 
-+#endif
-+
- std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, std::optional<at::Tensor>>
- sparse_attn_decode_interface(
-     const at::Tensor &q,   // [b, s_q, h_q, d_qk]
-@@ -413,6 +416,7 @@
-     }
- 
-     DecodeImplBase* impl;
-+#ifdef FLASHMLA_ENABLE_SM100
-     if (arch.is_sm100f()) {
-         if (h_q == 64) {
-             impl = new Decode_Sm100_Head64_Impl();
-@@ -427,7 +431,9 @@
-         } else {
-             TORCH_CHECK(false, "Unsupported h_q: ", h_q);
-         }
--    } else if (arch.is_sm90a()) {
-+    } else
-+#endif
-+    if (arch.is_sm90a()) {
-         impl = new Decode_Sm90_Impl();
-     } else {
-         TORCH_CHECK(false, "Unsupported architecture for sparse decode fwd");
-```
-
-</details>
-
-<details>
-<summary><code>reuse_fa3.py</code></summary>
-
-<!-- cu129-file: reuse_fa3.py -->
-
-```python
-"""Reuse only FA3 when its sources, interface and Torch ABI match exactly."""
-
-import re
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
-from zipfile import ZipFile
-
-current = Path("/build/sglang/python/sglang/kernels/aot")
-cached = Path("/tmp/fa3-cache/source")
-for relative in ("csrc/flash_extension.cc", "python/sgl_kernel/flash_attn.py"):
-    assert (current / relative).read_bytes() == (cached / relative).read_bytes(), relative
-assert Path("/opt/cu129/torch-constraints.txt").read_bytes() == Path(
-    "/tmp/fa3-cache/torch-constraints.txt"
-).read_bytes(), "Torch/CUDA/NCCL constraints differ"
-
-current_cmake = (current / "CMakeLists.txt").read_text()
-cached_cmake = (cached / "CMakeLists.txt").read_text()
-for dependency in ("repo-cutlass", "repo-flash-attention"):
-    pattern = rf"FetchContent_Declare\(\s*{dependency}\s+.*?\)"
-    assert re.search(pattern, current_cmake, re.S)[0] == re.search(
-        pattern, cached_cmake, re.S
-    )[0], dependency
-pattern = r"# =+ Optional Install: FA3 .*?(?=# =+ InfLLM)"
-assert re.search(pattern, current_cmake, re.S)[0] == re.search(
-    pattern, cached_cmake, re.S
-)[0], "FA3 build options differ"
-
-wheel = next(Path("/wheelhouse").glob("sglang_kernel-*.whl"))
-previous = next(Path("/tmp/fa3-cache/wheelhouse").glob("sglang_kernel-*.whl"))
-with tempfile.TemporaryDirectory() as directory:
-    subprocess.run([sys.executable, "-m", "wheel", "unpack", str(wheel), "-d", directory], check=True)
-    unpacked = next(Path(directory).iterdir())
-    relative = "sgl_kernel/flash_ops.abi3.so"
-    with ZipFile(previous) as archive:
-        (unpacked / relative).write_bytes(archive.read(relative))
-    subprocess.run([sys.executable, "-m", "wheel", "pack", str(unpacked), "-d", "/wheelhouse"], check=True)
-print("Reused FA3 only; all other kernels and wheel metadata come from the target SGLang source.")
 ```
 
 </details>
@@ -1270,7 +1051,7 @@ def verify_deep_gemm_and_mla():
     import deep_gemm
     import flash_mla
 
-    from sgl_kernel.flash_mla import (
+    from sglang.kernels.ops.attention.flash_mla_interface import (
         flash_mla_with_kvcache,
         get_mla_metadata,
     )
@@ -1339,7 +1120,7 @@ def verify():
     actual = flashinfer.single_prefill_with_kv_cache(q, k, v, causal=True)
     torch.testing.assert_close(actual, reference, atol=0.03, rtol=0.02)
 
-    from sgl_kernel.flash_attn import flash_attn_varlen_func
+    from sgl_fa3 import flash_attn_varlen_func
 
     lengths = torch.tensor([0, 16], device="cuda", dtype=torch.int32)
     actual = flash_attn_varlen_func(q, k, v, lengths, lengths, 16, 16, causal=True)
@@ -1369,6 +1150,7 @@ def verify():
                 "sglang",
                 "sglang-kernel",
                 "flashinfer-python",
+                "sgl-fa3",
                 "sgl-deep-gemm",
                 "sgl-deep-ep",
                 "sgl-flash-mla",

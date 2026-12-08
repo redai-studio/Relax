@@ -18,8 +18,8 @@ export RAY_NO_WAIT="${RAY_NO_WAIT-0}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../../.." &>/dev/null && pwd)"
 MODEL_CONFIG_DIR="${MODEL_CONFIG_DIR:-${RELAX_ROOT}/scripts/models}"
-source "${MODEL_CONFIG_DIR}/kimi-k3.sh"
-HF_CHECKPOINT="${HF_CHECKPOINT:-${MODEL_DIR:?Set MODEL_DIR to the HF model directory}/Kimi-K3}"
+source "${MODEL_CONFIG_DIR}/${KIMI_MODEL_CONFIG:-kimi-k3}.sh"
+HF_CHECKPOINT="${HF_CHECKPOINT:-${MODEL_DIR:?Set MODEL_DIR to the HF model directory}/${KIMI_MODEL_SUBDIR:-Kimi-K3}}"
 PROMPT_SET="${PROMPT_SET:-${DATA_DIR:?Set DATA_DIR to the prepared dataset directory}/multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet}"
 now=$(date '+%Y-%m-%d-%H-%M-%S')
 EXP_NAME="${EXP_NAME:-kimi-k3-openr1mm-grpo-128xblackwell-280g}"
@@ -33,9 +33,11 @@ CKPT_ARGS=(
     --megatron-to-hf-mode bridge
     --save "${CHECKPOINT_DIR}"
     --save-interval "${SAVE_INTERVAL:-200}"
-    --no-save-optim
     --max-actor-ckpt-to-keep "${MAX_ACTOR_CKPT_TO_KEEP:-1}"
 )
+if [ "${SAVE_OPTIMIZER:-0}" = "0" ]; then
+    CKPT_ARGS+=(--no-save-optim)
+fi
 if [ -n "${LOAD_DIR:-}" ]; then
     CKPT_ARGS+=(--load "${LOAD_DIR}")
 fi
