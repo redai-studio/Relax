@@ -5,7 +5,6 @@
 import asyncio
 import json
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -122,7 +121,19 @@ async def test_shared_prefix_export_matches_report():
 
     samples = export(shard, session, leaves[:2])
     result = compute_spec_metrics(shard.args, samples)
-    expected = json.loads((Path(__file__).parent / "fixtures/speculative_metrics.json").read_text())
+    expected = {
+        "spec/generation_count": 3,
+        "spec/sample_block_count": 0,
+        "spec/legacy_sample_count": 0,
+        "spec/accepted_tokens": 12,
+        "spec/proposed_tokens": 16,
+        "spec/acceptance_observed_count": 3,
+        "spec_accept_rate": 0.75,
+        "spec/completion_tokens": 15,
+        "spec/verify_count": 4,
+        "spec/length_observed_count": 3,
+        "spec_accept_length": 3.75,
+    }
     assert result == expected
     assert compute_spec_metrics(shard.args, samples + samples) == expected
     assert compute_spec_metrics(shard.args, list(reversed(samples))) == expected

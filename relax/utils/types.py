@@ -140,6 +140,12 @@ class Sample:
         # None means a legacy dump with unknown coverage. EMPTY has no attempts yet.
         missing_fields: list[str] | _SpecCoverage | None = _SpecCoverage.EMPTY
 
+        @property
+        def is_empty(self) -> bool:
+            """Whether no backend attempt has contributed to this
+            accumulator."""
+            return self.missing_fields is _SpecCoverage.EMPTY
+
         def _missing_counter_names(self) -> list[str] | tuple[str, ...]:
             if self.missing_fields is None:
                 return _SPEC_FIELDS

@@ -41,7 +41,7 @@ def compute_spec_metrics(args: Any, samples: list[Sample]) -> dict[str, int | fl
             info = sample.spec_info
             if info.missing_fields is None:
                 legacy_count += 1
-            else:
+            elif not info.is_empty:
                 blocks.append(info.observed_counts())
             continue
         for record in records:

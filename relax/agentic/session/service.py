@@ -3160,7 +3160,8 @@ class AgenticSessionShard:
             if ir.pending_topk_support_complete_delta
             else None,
             weight_version_delta=ir.pending_weight_version_delta,
-            spec_delta=ir.pending_spec_info.to_dict(),
+            request_id=ir.request_id,
+            spec_info=ir.pending_spec_info,
             prefix_cache_delta=ir.pending_prefix_cache_delta,
             wall_elapsed_s=time.monotonic() - ir.wall_started_at,
             generation_elapsed_s=ir.pending_generation_elapsed_s,
