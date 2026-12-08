@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Qwen4-35B-A3B DQA-VLM GRPO with MTP, 8 nodes x 8 H800.
 # Launch on the existing Ray cluster:
-# RELAX_SKIP_CLUSTER_CLEANUP=1 bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-qwen4-35B-A3B-dqa-64xh800-cp2.sh
+# bash scripts/training/multimodal/run-qwen4-35B-A3B-dqa-64xh800-cp2.sh
 # DRY_RUN=1 bash <this-script> prints the resolved argv and rewards without GPU/Ray calls.
 
 set -eo pipefail
@@ -41,8 +41,25 @@ DRY_RUN="${DRY_RUN:-0}"
 case "${DRY_RUN}" in
     1) ;;
     0)
+        if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
+            export RELAX="${RELAX_ROOT}"
+            export RELAX_SKIP_CLUSTER_CLEANUP=1
+            if [[ -z "${MEGATRON:-}" ]]; then
+                MEGATRON=$(python3 - <<'PY_MEGATRON'
+from importlib.util import find_spec
+from pathlib import Path
+
+native = find_spec("megatron.core") if find_spec("megatron") else None
+if native is not None and native.origin:
+    print(Path(native.origin).resolve().parents[2])
+PY_MEGATRON
+)
+                export MEGATRON
+            fi
+            exec bash "${RELAX_ROOT}/scripts/entrypoint/ray-job.sh" "${SCRIPT_DIR}/${BASH_SOURCE[0]##*/}" "$@"
+        fi
         if [[ "${RELAX_ENTRYPOINT_MODE:-}" != ray-job ]]; then
-            echo 'Launch this recipe with RELAX_SKIP_CLUSTER_CLEANUP=1 via scripts/entrypoint/ray-job.sh.' >&2
+            echo 'This recipe requires the Ray Jobs entrypoint for an existing cluster.' >&2
             exit 2
         fi
         : "${RUNTIME_ENV_JSON:?The Ray entrypoint must initialize RUNTIME_ENV_JSON}"
