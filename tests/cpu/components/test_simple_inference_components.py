@@ -6,7 +6,6 @@ dependencies."""
 import ast
 import asyncio
 import threading
-from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -56,26 +55,23 @@ class Gate:
 
 @pytest.mark.parametrize("hybrid", [False, True])
 def test_actor_commits_next_step_and_clears_partition_before_leaving_operation(hybrid, monkeypatch):
-    from relax.utils.tq.lifecycle import clear_training_partition
+    from relax.components.actor import Actor
 
     monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "0")
+    monkeypatch.setattr("relax.utils.tq.lifecycle.detach_tq_client", Mock())
     events = []
-    actor = component_methods(
-        "actor.py",
-        "Actor",
-        ["_background_run", "_run_training_step"],
-        suppress=suppress,
-        build_async_train_data_fields=lambda config: ["advantages"],
-        build_data_fields=lambda config, **kwargs: ["tokens"],
-        sft_partition_ids=lambda config, step: [f"train_{step}"],
-        clear_training_partition=clear_training_partition,
-        run=asyncio.run,
+    cls = Actor.func_or_class.__mro__[1]
+    monkeypatch.setitem(
+        cls._background_run.__globals__, "build_async_train_data_fields", lambda config: ["advantages"]
     )
+    monkeypatch.setitem(cls._background_run.__globals__, "build_data_fields", lambda config, **kwargs: ["tokens"])
+    actor = object.__new__(cls)
     actor.config = SimpleNamespace(num_rollout=1, fully_async=True, hybrid=hybrid, use_health_check=True)
     actor.step = 0
+    actor._pending_sft_clear = None
     actor._lock = threading.RLock()
     actor._stop_event = threading.Event()
-    actor._logger = Mock()
+    actor._logger_instance = Mock()
     actor._recovery = Gate(events)
     admit = actor._recovery.admit
 
@@ -96,23 +92,25 @@ def test_actor_commits_next_step_and_clears_partition_before_leaving_operation(h
     assert events == ["admit", "train", ("clear", "train_0"), ("leave", 1)]
 
 
-def test_actor_failure_pauses_before_leaving_and_is_not_swallowed_by_health_check():
+def test_actor_failure_pauses_before_leaving_and_is_not_swallowed_by_health_check(monkeypatch):
+    from relax.components.actor import Actor
+
     events = []
+    monkeypatch.setattr("relax.utils.tq.lifecycle.detach_tq_client", Mock())
     report_ack = Mock()
-    actor = component_methods(
-        "actor.py",
-        "Actor",
-        ["_background_run", "_run_training_step"],
-        suppress=suppress,
-        ray=SimpleNamespace(get=report_ack),
-        build_async_train_data_fields=lambda config: ["advantages"],
+    cls = Actor.func_or_class.__mro__[1]
+    monkeypatch.setitem(cls._background_run.__globals__, "ray", SimpleNamespace(get=report_ack))
+    monkeypatch.setitem(
+        cls._background_run.__globals__, "build_async_train_data_fields", lambda config: ["advantages"]
     )
+    actor = object.__new__(cls)
     actor.config = SimpleNamespace(num_rollout=1, fully_async=True, use_health_check=True)
     actor.step = 0
+    actor._pending_sft_clear = None
     actor._lock = threading.RLock()
     actor._stop_event = threading.Event()
     actor._stop_event.wait = Mock()
-    actor._logger = Mock()
+    actor._logger_instance = Mock()
     actor._recovery = Gate(events)
     actor._execute_training = Mock(side_effect=ValueError("training-failed"))
     actor.data_system_client = Mock()
@@ -249,7 +247,12 @@ def test_forward_receive_error_requires_global_even_after_sender_finishes(failed
 def test_hybrid_training_uses_the_same_stages_with_or_without_recovery(enabled):
     wait, get = Mock(), Mock()
     actor = component_methods("actor.py", "Actor", ["_execute_training"], ray=SimpleNamespace(get=get))
-    actor.config = SimpleNamespace(hybrid=True, fully_async=True, num_critic_only_steps=0, train_backend="megatron")
+    actor.config = SimpleNamespace(
+        hybrid=True,
+        fully_async=True,
+        num_critic_only_steps=0,
+        train_backend="megatron",
+    )
     actor.step = 4
     actor._recovery = SimpleNamespace(
         state=object() if enabled else None, wait=wait, synchronize=Mock(return_value=True)
@@ -267,6 +270,7 @@ def test_hybrid_training_uses_the_same_stages_with_or_without_recovery(enabled):
     "mode,outcome",
     [
         ("colocate", "success"),
+        ("colocate", "paused"),
         ("hybrid", "success"),
         ("fully_async", "success"),
         ("fully_async", "paused"),
@@ -318,6 +322,7 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
         rank.update_weights.remote.return_value = "tail"
     rank.record_inference_wait.remote.return_value = "wait_recorded"
     rank.finish_training_metrics.remote.return_value = "flushed"
+    rank.finish_training_after_skipped_sync.remote.return_value = "skipped_sync"
     group = object.__new__(RayTrainGroup)
     group._actor_handlers = [rank]
     actor = SimpleNamespace(
@@ -360,7 +365,7 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
                 if enabled:
                     expected += ["release"]
         else:
-            expected += ["flushed"]
+            expected += ["skipped_sync"]
         if mode == "fully_async" and outcome in {"success", "paused"}:
             expected += ["save"]
     assert events == expected
@@ -389,7 +394,9 @@ def test_failed_weight_sync_does_not_commit_training_step(monkeypatch, failure):
         num_rollout=6,
         debug_train_only=False,
         debug_rollout_only=False,
+        true_on_policy_mode=False,
         inference_recovery=True,
+        use_fault_tolerance=False,
         rollout_http_timeout=2,
         inference_recovery_state=SimpleNamespace(begin_sync=remote(state.begin_sync), end_sync=remote(state.end_sync)),
     )
@@ -478,7 +485,12 @@ async def test_rollout_discard_window_waits_for_its_data_source(monkeypatch, dis
 
 def test_fsdp_component_does_not_dispatch_megatron_tail():
     actor = component_methods("actor.py", "Actor", ["_execute_training"])
-    actor.config = SimpleNamespace(train_backend="fsdp", hybrid=False, fully_async=False, num_critic_only_steps=0)
+    actor.config = SimpleNamespace(
+        train_backend="fsdp",
+        hybrid=False,
+        fully_async=False,
+        num_critic_only_steps=0,
+    )
     actor.step = 2
     actor.actor_model = SimpleNamespace(async_train=Mock(return_value=["fsdp-step"]))
     actor._recovery = SimpleNamespace(wait=Mock(), synchronize=Mock())

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import torch
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.client import engine as engine_module
 
@@ -61,13 +62,20 @@ def rollout_backend(monkeypatch):
     backend._group_name = "pp0"
     backend._is_pp_src_rank = True
     backend.args = SimpleNamespace(num_experts=4)
+    backend.param_filter = WeightSyncFilter(backend.args, [])
     backend.quantization_config = None
     backend.rollout_engines = {0: Mock()}
+    backend.rollout_topology = {0: {"metadata": {"weight_versioned_hicache": True}}}
     events = []
     backend._named_params_and_buffers = lambda **kw: iter(())
     backend._run_expert_pass = lambda **kw: events.append("push")
     backend._batch_request = lambda endpoint, payload=None: events.append((endpoint, payload)) or [endpoint]
-    backend.rollout_engines[0].flush_cache.remote.side_effect = lambda: events.append("flush")
+
+    def flush(**kwargs):
+        assert kwargs == {"weight_version": str(backend.weight_version)}
+        events.append("flush")
+
+    backend.rollout_engines[0].flush_cache.remote.side_effect = flush
     monkeypatch.setattr(device_direct.dist, "get_rank", lambda *a, **kw: 0)
     monkeypatch.setattr(device_direct.dist, "barrier", lambda **kw: None)
     monkeypatch.setattr(device_direct.dist, "broadcast_object_list", lambda *a, **kw: None)
@@ -226,3 +234,20 @@ def test_replacement_sync_requires_every_pp_source_and_expected_engine(
         ) == ["A", "B"]
     assert len(broadcasts) == 2
     client._backend.update_weights_for_rollout.assert_called_once_with(True, False)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_dcs_namespace_failure_is_shared_before_weights_or_resume(rollout_backend, monkeypatch, rank):
+    backend, events, _ = rollout_backend
+    monkeypatch.setattr(device_direct.dist, "get_rank", lambda **kw: rank)
+    backend.rollout_engines[0].flush_cache.remote.side_effect = RuntimeError("namespace unconfirmed")
+
+    def broadcast(status, **kwargs):
+        if rank == 1:
+            status[0] = "RuntimeError: namespace unconfirmed"
+
+    monkeypatch.setattr(device_direct.dist, "broadcast_object_list", broadcast)
+    with pytest.raises(RuntimeError, match="namespace unconfirmed"):
+        backend.update_weights_for_rollout(rollout_only=True)
+    assert "push" not in events
+    assert ("/continue_generation", None) not in events

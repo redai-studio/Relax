@@ -31,10 +31,12 @@ def test_checkpoint_sender_uses_effective_rollout_quantization(monkeypatch, tmp_
     (tmp_path / "config.json").write_text(json.dumps({"quantization_config": checkpoint_quantization}))
     actor.args = SimpleNamespace(
         sglang_json_model_override_args=None if overrides is None else json.dumps(overrides),
+        sglang_hf_checkpoint=None,
         hf_checkpoint=str(tmp_path),
         coordinator_url="http://coordinator.test",
         model_name="test-model",
         checkpoint_engine_backend="test",
+        sglang_config=None,
     )
     actor.model = []
     actor.lock = object()

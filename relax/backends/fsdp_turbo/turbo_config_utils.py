@@ -101,7 +101,7 @@ def get_turbo_dp_size(args) -> int:
     shards = int(distributed.get("fully_shard_parallel_size") or 1)
     context = int(distributed.get("ulysses_parallel_size") or 1)
     tensor = int(distributed.get("tensor_parallel_size") or 1)
-    resource = getattr(args, "resource", None) or {}
+    resource = args.resource or {}
     world_size = int(resource["actor"][1]) if "actor" in resource else replicas * shards * tensor
     if (
         min(replicas, shards, context, tensor) < 1
@@ -230,17 +230,17 @@ def validate_fsdp_turbo_args(args) -> None:
         problems.append("fsdp_turbo SFT only supports --task-type causal_lm")
     if getattr(args, "loss_type", None) not in ("sft", "policy_loss"):
         problems.append("only --loss-type sft and policy_loss are supported")
-    if not getattr(args, "colocate", False):
+    if not args.colocate:
         problems.append("--colocate is required (fsdp_turbo is colocate-only)")
-    if getattr(args, "fully_async", False):
+    if args.fully_async:
         problems.append("--fully-async is not supported")
-    if getattr(args, "hybrid", False):
+    if args.hybrid:
         problems.append("--hybrid is not supported")
-    if getattr(args, "sft_predict_interval", None) is not None:
+    if args.sft_predict_interval is not None:
         problems.append("--sft-predict-interval is not supported (SFT on fsdp_turbo runs no rollout service)")
-    if getattr(args, "kl_coef", 0.0) != 0:
+    if args.kl_coef != 0:
         problems.append("--kl-coef must be 0 (reference model is not supported)")
-    if getattr(args, "use_kl_loss", False):
+    if args.use_kl_loss:
         problems.append("--use-kl-loss is not supported")
     if not is_sft and algorithm_needs_critic(args):
         problems.append("critic-based advantage estimators are not supported; use a GRPO-family estimator")
@@ -253,18 +253,18 @@ def validate_fsdp_turbo_args(args) -> None:
             problems.append("fsdp_turbo weight synchronization requires --sglang-dp-size 1")
         if int(getattr(args, "sglang_attn_dp_size", 1) or 1) != 1:
             problems.append("fsdp_turbo weight synchronization requires --sglang-attn-dp-size 1")
-        rows = int(getattr(args, "rollout_batch_size", 0) or 0) * int(getattr(args, "n_samples_per_prompt", 1) or 1)
+        rows = int(args.rollout_batch_size or 0) * int(args.n_samples_per_prompt or 1)
         if rows != int(args.global_batch_size or rows):
             problems.append(
                 "fsdp_turbo requires rollout_batch_size * n_samples_per_prompt == global_batch_size "
                 "(one optimizer batch per rollout)"
             )
-        if getattr(args, "advantage_estimator", "grpo") != "grpo":
+        if args.advantage_estimator != "grpo":
             problems.append("only --advantage-estimator grpo is implemented for fsdp_turbo RL")
         for name in ("normalize_advantages", "use_tis", "use_opd", "use_opsm", "custom_pg_loss_reducer_function_path"):
             if getattr(args, name, False):
                 problems.append(f"--{name.replace('_', '-')} is not implemented for fsdp_turbo RL")
-        if getattr(args, "entropy_coef", 0.0) != 0:
+        if args.entropy_coef != 0:
             problems.append("--entropy-coef must be 0 (entropy regularization is not implemented)")
         if float(getattr(args, "rollout_temperature", 1.0)) <= 0:
             problems.append("--rollout-temperature must be positive for RL log-probabilities")

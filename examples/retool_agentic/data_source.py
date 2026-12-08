@@ -18,16 +18,16 @@ from relax.utils.types import Sample
 class ReToolAgenticDataSource(DataSource):
     def __init__(self, args: Any) -> None:
         self.hybrid = bool(args.hybrid)
-        if getattr(args, "partial_rollout", False) or (
+        if args.partial_rollout or (
             not self.hybrid and any(getattr(args, key, False) for key in ("agentic_prelaunch", "fully_async"))
         ):
             raise ValueError("This recipe requires synchronous complete batches without prelaunch or partial replay")
-        if self.hybrid and (getattr(args, "start_rollout_id", 0) or 0) != 0:
+        if self.hybrid and (args.start_rollout_id or 0) != 0:
             raise ValueError("The hybrid recipe starts fresh; resident agent state is not checkpointed")
         if getattr(args, "eval_datasets", None):
             raise ValueError("This initial Agentic recipe supports training only; do not configure Eval datasets")
-        if getattr(args, "dynamic_sampling_filter_path", None) or (
-            not self.hybrid and getattr(args, "over_sampling_batch_size", None) not in (None, args.rollout_batch_size)
+        if args.dynamic_sampling_filter_path or (
+            not self.hybrid and args.over_sampling_batch_size not in (None, args.rollout_batch_size)
         ):
             raise ValueError(
                 "ReTool checkpoint accounting requires complete batches without filtering or oversampling"
@@ -61,7 +61,7 @@ class ReToolAgenticDataSource(DataSource):
             if render_prompt(case["prompt"]) != prompt:
                 raise ValueError("Agentic template differs from the model's original initial prompt")
         self.group_cursor = 0
-        start_rollout_id = getattr(args, "start_rollout_id", 0) or 0
+        start_rollout_id = args.start_rollout_id or 0
         if start_rollout_id > 0:
             if args.load is None:
                 raise ValueError("Resume requires a ReTool checkpoint directory")

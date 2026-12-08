@@ -9,6 +9,7 @@ import copy
 import time
 from argparse import Namespace
 from contextlib import nullcontext
+from numbers import Real
 from typing import Any, AsyncContextManager, Callable, Iterable, Literal
 
 from relax.agentic import format_agentic_status
@@ -53,6 +54,8 @@ class RewardDomain:
         # Set by finalize_group; see the invariant documented there.
         self.last_filter_drop_reason: str | None = None
         self._metric_gatherer = MetricGatherer()
+        self._pre_filter_raw_reward_sum = 0.0
+        self._pre_filter_raw_reward_count = 0
         self._scored_session_ids: set[str] = set()
         self._progress_callback: Callable[[], None] = lambda: None
 
@@ -130,6 +133,21 @@ class RewardDomain:
                 sample.reward = reward
                 mark_sample_agentic_event(sample, "reward_end_at", reward_end_at)
 
+    def observe_pre_filter_raw_reward(self, group: GroupExport) -> None:
+        if self._evaluation:
+            return
+        for sample in group.samples:
+            if sample.reward is None:
+                continue
+            try:
+                value = sample.get_reward_value(self.args)
+            except (KeyError, TypeError):
+                # Custom filters can consume rewards outside the scalar RM contract.
+                continue
+            if isinstance(value, Real):
+                self._pre_filter_raw_reward_sum += float(value)
+                self._pre_filter_raw_reward_count += 1
+
     async def apply_custom_advantage(self, group: GroupExport) -> bool:
         """Write per-export custom advantage values or reject the whole
         Group."""
@@ -175,15 +193,25 @@ class RewardDomain:
                 # between it returning None and the caller reading the reason.
                 self.last_filter_drop_reason = filter_output.reason
                 return None
+            self._metric_gatherer.on_group_accepted()
             return group
         finally:
             finalize_end_at = time.time()
             for sample in samples:
                 mark_sample_agentic_event(sample, "group_finalize_end_at", finalize_end_at)
 
-    def collect_metrics(self) -> dict[str, int]:
+    def collect_metrics(self) -> dict[str, int | float]:
+        """Drain completed logical Group selection decisions since the last
+        report."""
+
         metrics = self._metric_gatherer.collect()
         self._metric_gatherer = MetricGatherer()
+        if self._pre_filter_raw_reward_count:
+            metrics["rollout/pre_filter/raw_reward"] = (
+                self._pre_filter_raw_reward_sum / self._pre_filter_raw_reward_count
+            )
+        self._pre_filter_raw_reward_sum = 0.0
+        self._pre_filter_raw_reward_count = 0
         return metrics
 
     async def _score_session(

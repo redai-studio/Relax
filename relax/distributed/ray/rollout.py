@@ -417,7 +417,7 @@ class EngineGroup:
             and self.skip_router_registration
             and self.router_ip
             and self.router_port
-            and self.sglang_overrides.get("dp_size", getattr(self.args, "sglang_dp_size", 1)) == 1
+            and self.sglang_overrides.get("dp_size", self.args.sglang_dp_size) == 1
             and parse(sglang_router.__version__) >= parse("0.3.0")
         )
 
@@ -557,6 +557,26 @@ class EngineGroup:
                 key: os.environ.get(key, default_val)
                 for key, default_val in {
                     "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
+                    "SGLANG_QSA_DETERMINISTIC_TOPK": "0",
+                    "SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE": "0",
+                    "RELAX_QWEN38_FP32_ROUTER": "0",
+                    "RELAX_QWEN_ROUTED_FP32_REDUCE": "0",
+                    "RELAX_SG_ATTN_TP_FP32_REDUCE": "0",
+                    "RELAX_GDN_PREFILL_FP32_PRODUCT": "0",
+                    "RELAX_GDN_DECODE_FP32_PRODUCT": "0",
+                    "RELAX_GDN_NORM_BF16_ROUND": "0",
+                    "RELAX_HC_MCORE_PRECISION": "0",
+                    "RELAX_HC_MCORE_PRECISION_SCOPE": "both",
+                    "RELAX_GDN_MATCH_TRAINING_CONV": "0",
+                    "RELAX_HC_MATCH_TRAINING": "0",
+                    "RELAX_MOE_MCORE_WEIGHTED_ACTIVATION": "0",
+                    "RELAX_QWEN38_PLE_MCORE_GATE": "0",
+                    "RELAX_QWEN38_HC_FIXED_DOWN": "0",
+                    "RELAX_GDN_STABLE_SOFTPLUS": "0",
+                    "RELAX_GDN_PREFILL_BETA_BF16": "0",
+                    "RELAX_GDN_PREFILL_FULLCORE": "0",
+                    "RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT": "0",
+                    "RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT": "0",
                     # Mooncake's default 15000-17000 overlaps allocated HTTP ports
                     # before they bind. Use the upper range reserved by ray-job.sh.
                     "MC_MIN_RPC_PORT": "65001",
@@ -1239,7 +1259,7 @@ class RolloutManager(ReloadableMixin):
                 or not self.args.use_agentic_rollout
                 or not is_lora_adapter_mode(self.args)
                 or self.args.use_fault_tolerance
-                or getattr(self.args, "use_health_check", False)
+                or self.args.use_health_check
                 or len(self.servers) != 1
             ):
                 raise ValueError(
@@ -1322,7 +1342,7 @@ class RolloutManager(ReloadableMixin):
             if (
                 not self.args.use_agentic_rollout
                 or self.args.use_fault_tolerance
-                or getattr(self.args, "use_health_check", False)
+                or self.args.use_health_check
                 or len(self.servers) != 1
             ):
                 raise ValueError("managed LoRA requires Agentic rollout, one model, and disabled automatic recovery")
@@ -1789,7 +1809,7 @@ class RolloutManager(ReloadableMixin):
         async def _one(idx: int, prompt: str, mm: dict | None) -> str:
             url = f"{worker_urls[idx % len(worker_urls)]}/generate"
             payload: dict[str, Any] = {"text": prompt, "sampling_params": sampling_params}
-            if getattr(self.args, "lora_rank", 0) > 0 and getattr(self.args, "lora_adapter_mode", False):
+            if self.args.lora_rank > 0 and self.args.lora_adapter_mode:
                 from relax.utils.megatron_peft_utils import LORA_ADAPTER_NAME
 
                 payload["lora_path"] = LORA_ADAPTER_NAME
@@ -3002,7 +3022,7 @@ class RolloutManager(ReloadableMixin):
             engines,
             timeout=sync_timeout,
             model_name=request.model_name,
-            run_precheck=(engine_group is not None and getattr(self.args, "scale_weight_sync_precheck", True)),
+            run_precheck=(engine_group is not None and self.args.scale_weight_sync_precheck),
             reason_sink=sync_reasons,
         )
         if not sync_ok:
@@ -4379,7 +4399,7 @@ class RolloutManager(ReloadableMixin):
             model_name=model_name,
             num_replicas=num_replicas,
             engine_urls=engine_urls or [],
-            timeout_secs=timeout_secs or getattr(self.args, "scale_in_drain_timeout", 30.0) + 60.0,
+            timeout_secs=timeout_secs or self.args.scale_in_drain_timeout + 60.0,
             force=force,
             dry_run=dry_run,
         )
@@ -4482,8 +4502,8 @@ class RolloutManager(ReloadableMixin):
                     return
                 await asyncio.sleep(min(1.0, request.timeout_secs - elapsed))
 
-            drain_timeout = getattr(self.args, "scale_in_drain_timeout", 30.0)
-            shutdown_timeout = getattr(self.args, "scale_in_shutdown_timeout", 20.0)
+            drain_timeout = self.args.scale_in_drain_timeout
+            shutdown_timeout = self.args.scale_in_shutdown_timeout
 
             request.update_status(ScaleInStatus.DRAINING)
             removed, failed = await self._remove_live_engines(
@@ -5075,7 +5095,7 @@ class RolloutManager(ReloadableMixin):
         engine_ids = [f"group_{group.rank_offset}_engine_{idx}" for _, _, group, idx in claimed]
         logger.info("[Eviction] Gracefully removing engines %s", engine_ids)
         try:
-            wait_timeout = getattr(self.args, "scale_in_drain_timeout", 30.0) + 60.0
+            wait_timeout = self.args.scale_in_drain_timeout + 60.0
             deadline = time.monotonic() + wait_timeout
             while self._is_weight_updating:
                 remaining = deadline - time.monotonic()
@@ -5097,8 +5117,8 @@ class RolloutManager(ReloadableMixin):
                         self._remove_live_engines(
                             srv,
                             infos,
-                            drain_timeout=getattr(self.args, "scale_in_drain_timeout", 30.0),
-                            shutdown_timeout=getattr(self.args, "scale_in_shutdown_timeout", 20.0),
+                            drain_timeout=self.args.scale_in_drain_timeout,
+                            shutdown_timeout=self.args.scale_in_shutdown_timeout,
                             force=False,
                         )
                         for _, (srv, infos) in batch_items
@@ -5168,10 +5188,8 @@ def _allocate_rollout_engine_addr_and_ports_normal(
 
     genrm_instances = getattr(args, "_genrm_instances_resolved", None)
     if genrm_instances is None:
-        genrm_instances = getattr(args, "genrm_instances", None)
-    genrm_count = (
-        len(genrm_instances) if genrm_instances is not None else int(bool(getattr(args, "genrm_model_path", None)))
-    )
+        genrm_instances = args.genrm_instances
+    genrm_count = len(genrm_instances) if genrm_instances is not None else int(bool(args.genrm_model_path))
     genrm_ports = None
     if genrm_count:
         from .genrm import _GENRM_PORT_BASE, _GENRM_PORT_WINDOW_SIZE
@@ -5237,7 +5255,7 @@ def _start_router(
     if (
         getattr(args, "use_rollout_routing_replay", False)
         and not args.debug_train_only
-        and not getattr(args, "load_debug_rollout_data", None)
+        and not args.load_debug_rollout_data
     ):
         # The Ray worker can have a different installation from the driver.
         from relax.backends.sglang.arguments import validate_router_replay_support
@@ -5546,7 +5564,7 @@ def start_rollout_servers(args, pg) -> dict[str, RolloutServer]:
     routers_before = tuple(_LAUNCHED_ROUTER_PROCESSES)
     try:
         servers = _start_rollout_servers_impl(args, pg, groups)
-        if getattr(args, "use_agentic_rollout", False):
+        if args.use_agentic_rollout:
             from relax.agentic.rollout import bind_agentic_router
 
             bind_agentic_router(args.sglang_router_ip, args.sglang_router_port)
@@ -5578,7 +5596,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
     for model_idx, model_cfg in enumerate(config.models):
         model_cfg.resolve(args)
 
-        if model_idx == 0 and getattr(args, "train_backend", None) == "fsdp_turbo":
+        if model_idx == 0 and args.train_backend == "fsdp_turbo":
             for group in model_cfg.engine_groups:
                 if group.worker_type == "placeholder":
                     continue
@@ -5616,7 +5634,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             if decode_count < 2 or any(group.worker_type == "regular" for group in model_cfg.engine_groups):
                 raise ValueError("Managed power-of-two startup requires at least two D engines and only PD groups")
             if any(
-                group.overrides.get("dp_size", getattr(args, "sglang_dp_size", 1)) != 1
+                group.overrides.get("dp_size", args.sglang_dp_size) != 1
                 for group in model_cfg.engine_groups
                 if group.worker_type != "placeholder"
             ):
@@ -5667,7 +5685,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             _wait_engine_init_with_progress(
                 all_init_handles,
                 model_name=model_cfg.name,
-                timeout=getattr(args, "rollout_engine_init_timeout", 3600.0),
+                timeout=args.rollout_engine_init_timeout,
                 log_interval=60.0,
             )
 
@@ -5688,13 +5706,13 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
 
 def _resolve_sglang_config(args) -> SglangConfig:
     """Build a SglangConfig from args, choosing the right source."""
-    if getattr(args, "sglang_config", None) is not None:
+    if args.sglang_config is not None:
         config = SglangConfig.from_yaml(args.sglang_config)
         # Validate total GPUs match.
         expected = args.rollout_num_gpus
         actual = config.total_num_gpus
         assert actual == expected, f"sglang_config total GPUs ({actual}) != rollout_num_gpus ({expected})"
-    elif getattr(args, "prefill_num_servers", None) is not None:
+    elif args.prefill_num_servers is not None:
         config = SglangConfig.from_prefill_num_servers(args)
     else:
         # Default: single regular group.

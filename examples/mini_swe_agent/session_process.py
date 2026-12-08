@@ -18,11 +18,31 @@ import sys
 import time
 from pathlib import Path
 
+import psutil
+
 
 def enable_subreaper() -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
+
+
+def direct_children() -> list[psutil.Process]:
+    """Enumerate our children even when procfs hides other users' processes."""
+    parent = psutil.Process()
+    try:
+        return parent.children()
+    except psutil.AccessDenied:
+        # The bulk lookup aborts if even an unrelated PID is unreadable.
+        children = []
+        for pid in psutil.pids():
+            try:
+                process = psutil.Process(pid)
+                if process.ppid() == parent.pid:
+                    children.append(process)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return children
 
 
 def reap_exited_children(worker_pid: int) -> None:
@@ -32,14 +52,14 @@ def reap_exited_children(worker_pid: int) -> None:
     worker exits would make its cleanup falsely fail. Never steal the Popen
     worker's status and never terminate live children here.
     """
-    for child in Path(f"/proc/self/task/{os.getpid()}/children").read_text().split():
-        pid = int(child)
-        if pid == worker_pid:
-            continue
+    while True:
         try:
-            os.waitpid(pid, os.WNOHANG)
+            child = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         except ChildProcessError:
-            pass
+            return
+        if child is None or child.si_pid == worker_pid:
+            return
+        os.waitpid(child.si_pid, 0)
 
 
 def reap_children(deadline: float) -> bool:
@@ -51,16 +71,11 @@ def reap_children(deadline: float) -> bool:
             return True
         if pid:
             continue
-        # WNOHANG=0 means at least one child is still alive, not clean.
-        children = Path(f"/proc/self/task/{os.getpid()}/children").read_text().split()
-        for child in children:
+        # WNOHANG=0 means at least one child is still alive.
+        for child in direct_children():
             try:
-                # Parentage is the authority; PID reuse cannot adopt an unrelated process.
-                status = Path(f"/proc/{child}/status").read_text().splitlines()
-                ppid = next(int(line.split()[1]) for line in status if line.startswith("PPid:"))
-                if ppid == os.getpid():
-                    os.kill(int(child), signal.SIGKILL)
-            except OSError:
+                child.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
         time.sleep(0.02)
     return False

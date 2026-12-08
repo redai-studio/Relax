@@ -22,7 +22,10 @@ def ple_converter(monkeypatch, request):
 
     PLENGramEmbeddingMapping = provider_module.PLENGramEmbeddingMapping
 
+    from relax.backends.megatron.weight_update import bridge_converter
     from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+
+    monkeypatch.setattr(bridge_converter.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
 
     tp_group = SimpleNamespace(size=lambda: 4, rank=lambda: tp_rank)
     pp_group = SimpleNamespace(size=lambda: 4, rank=lambda: 0 if owner else 1)

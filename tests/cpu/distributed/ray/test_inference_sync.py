@@ -98,7 +98,12 @@ def test_check_services_health_swallows_timeout(monkeypatch):
     _patch_health_common(monkeypatch, _timeout_get)
 
     shell = SimpleNamespace()
-    shell.args = Namespace(true_on_policy_mode=False, hybrid=False, rollout_http_timeout=120.0)
+    shell.args = Namespace(
+        true_on_policy_mode=False,
+        hybrid=False,
+        rollout_http_timeout=120.0,
+        use_fault_tolerance=False,
+    )
 
     # Timeout swallowed by the two ``except Exception`` blocks -> degrades to
     # actor_fwd_only / rollout_only rather than crashing.
@@ -123,7 +128,11 @@ def test_check_services_health_retries_scale_in_fence(monkeypatch, component_rec
     _patch_health_common(monkeypatch, _get)
     shell = SimpleNamespace()
     shell.args = Namespace(
-        true_on_policy_mode=True, hybrid=False, rollout_http_timeout=120.0, inference_recovery=component_recovery
+        true_on_policy_mode=True,
+        hybrid=False,
+        rollout_http_timeout=120.0,
+        inference_recovery=component_recovery,
+        use_fault_tolerance=False,
     )
 
     assert inference_sync.check_services_health(shell.args) == (True, False)
@@ -152,7 +161,12 @@ def test_check_services_health_resets_fence_deadline_after_non_503(monkeypatch):
     _patch_health_common(monkeypatch, _get)
     monkeypatch.setattr(inference_sync.time, "monotonic", MagicMock(side_effect=[0.0, 0.0, 1.0, 3.0]))
     shell = SimpleNamespace()
-    shell.args = Namespace(true_on_policy_mode=True, hybrid=False, rollout_http_timeout=2.0)
+    shell.args = Namespace(
+        true_on_policy_mode=True,
+        hybrid=False,
+        rollout_http_timeout=2.0,
+        use_fault_tolerance=False,
+    )
 
     assert inference_sync.check_services_health(shell.args) == (True, False)
     assert sum(url.endswith("/can_do_update_weight_for_async") for url in calls) == 4
@@ -199,7 +213,7 @@ def test_run_step_evaluation_ends_update_weight_even_if_evaluate_fails(monkeypat
     monkeypatch.setattr(inference_sync, "get_serve_url", lambda *_a, **_k: "http://svc:0")
     monkeypatch.setattr(inference_sync.requests, "get", _get)
 
-    args = SimpleNamespace(rollout_http_timeout=120.0)
+    args = SimpleNamespace(rollout_http_timeout=120.0, true_on_policy_mode=False)
     inference_sync._evaluate_rollout(args, 3, asynchronous=True, managed=managed)
 
     assert any(u.endswith("/evaluate") for u in calls)
@@ -253,7 +267,13 @@ def test_managed_health_check_never_enters_legacy_rollout_pause(monkeypatch, act
 
 @pytest.mark.parametrize("mode", ["sft", "dpo", "rm", "debug", "unbound"])
 def test_offline_and_no_peer_training_never_enter_rl_sync(monkeypatch, mode):
-    args = SimpleNamespace(loss_type=mode, debug_train_only=mode == "debug", debug_rollout_only=False)
+    args = SimpleNamespace(
+        loss_type=mode,
+        train_backend="megatron",
+        debug_train_only=mode == "debug",
+        debug_rollout_only=False,
+        true_on_policy_mode=False,
+    )
     methods = []
     group = SimpleNamespace(async_inference_call=lambda method, step: methods.append((method, step)) or [])
     request = MagicMock(side_effect=AssertionError("unexpected RL peer request"))

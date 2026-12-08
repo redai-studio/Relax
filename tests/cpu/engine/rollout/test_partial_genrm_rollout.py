@@ -47,13 +47,18 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         custom_rm_path=f"{module.__name__}.reward",
         genrm_model_path="judge",
         genrm_sampling_config={"max_response_len": 5},
+        defer_reward_to_post_process=False,
+        reward_max_concurrency=64,
+        reward_num_workers=4,
+        custom_generate_function_path=None,
     )
-    state = SimpleNamespace(abort_event=asyncio.Event())
+    state = SimpleNamespace(abort_event=asyncio.Event(), custom_rm_path=None)
     state.partial_genrm = PartialGenRM.from_args(args, state)
     state.partial_genrm.tokenizers["__default__"] = SimpleNamespace(
         apply_chat_template=lambda *args, **kwargs: [10],
         eos_token_id=99,
         decode=lambda ids, **kwargs: "".join({1: "pre", 2: "fix"}[i] for i in ids),
+        custom_rm_path=None,
     )
     monkeypatch.setattr(state.partial_genrm, "_get_engine_urls", AsyncMock(return_value=["http://judge"]))
     monkeypatch.setattr(sglang_rollout, "GenerateState", lambda args: state)
@@ -105,7 +110,7 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
     [(RuntimeError("scoring failed"), RuntimeError("close failed")), (asyncio.CancelledError(), None)],
 )
 async def test_partial_genrm_closes_transport_without_hiding_rollout_failure(monkeypatch, error, close_error):
-    helper = PartialGenRM(Namespace(), None)
+    helper = PartialGenRM(Namespace(genrm_sampling_config=None), None)
     client = AsyncMock()
     client.aclose.side_effect = close_error
     helper._client = client
@@ -166,9 +171,11 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
         genrm_model_path="judge",
         genrm_sampling_config={},
         reward_max_concurrency=1,
+        reward_num_workers=4,
         partial_rollout=True,
         sglang_router_ip="127.0.0.1",
         sglang_router_port=port,
+        defer_reward_to_post_process=False,
     )
     state = SimpleNamespace(
         abort_event=asyncio.Event(), aborted=False, evaluating=0, protected_pendings=set(), pendings=set()

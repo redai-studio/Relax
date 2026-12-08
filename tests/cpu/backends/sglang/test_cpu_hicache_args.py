@@ -21,6 +21,7 @@ def test_cpu_cache_is_independent_of_pd_topology(request, monkeypatch, worker_ty
     monkeypatch.setattr(sys.modules["sglang.srt.server_args"], "ServerArgs", dataclasses.make_dataclass("ServerArgs", fields))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu: gpu)
     args = SimpleNamespace(
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=2,
         num_gpus_per_node=8,
         hf_checkpoint="model",
@@ -33,6 +34,7 @@ def test_cpu_cache_is_independent_of_pd_topology(request, monkeypatch, worker_ty
         fp16=False,
         sglang_enable_hierarchical_cache=True,
         sglang_hicache_storage_backend=None,
+        use_rollout_indexer_replay=False,
     )
     overrides = {} if override is None else {"enable_hierarchical_cache": override}
     actual, _ = module._compute_server_args(

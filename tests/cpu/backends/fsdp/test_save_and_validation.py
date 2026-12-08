@@ -333,6 +333,8 @@ def _valid_args(**over):
         load_debug_rollout_data=None,
         save_debug_train_data=None,
         fsdp_lr_scheduler="constant",
+        async_save=False,
+        save=None,
     )
     base.update(over)
     return Namespace(**base)
@@ -520,7 +522,7 @@ def test_validate_warns_but_accepts_inert_flags(caplog):
 def test_lr_at_step_constant_by_default():
     from relax.backends.fsdp.actor import lr_at_step
 
-    args = Namespace(lr_warmup_iters=0, fsdp_lr_scheduler="constant", lr_decay_iters=None, min_lr=0.0)
+    args = Namespace(lr_warmup_iters=0, fsdp_lr_scheduler="constant", lr_decay_iters=None, min_lr=0.0, kl_coef=0.0)
     assert lr_at_step(args, 0, 1e-5) == 1e-5
     assert lr_at_step(args, 500, 1e-5) == 1e-5
 
@@ -528,7 +530,7 @@ def test_lr_at_step_constant_by_default():
 def test_lr_at_step_warmup_then_cosine_decays_to_min():
     from relax.backends.fsdp.actor import lr_at_step
 
-    args = Namespace(lr_warmup_iters=10, fsdp_lr_scheduler="cosine", lr_decay_iters=110, min_lr=1e-6)
+    args = Namespace(lr_warmup_iters=10, fsdp_lr_scheduler="cosine", lr_decay_iters=110, min_lr=1e-6, kl_coef=0.0)
     assert lr_at_step(args, 0, 1e-4) == pytest.approx(1e-5)  # first warmup step
     assert lr_at_step(args, 9, 1e-4) == pytest.approx(1e-4)  # warmup complete
     assert lr_at_step(args, 110, 1e-4) == pytest.approx(1e-6)  # decayed to the floor

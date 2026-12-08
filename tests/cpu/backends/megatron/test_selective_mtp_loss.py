@@ -136,6 +136,10 @@ def test_fused_mtp_preserves_selective_mask_gradients_and_acceptance(monkeypatch
 @pytest.mark.parametrize("chunk_size", [1, 3, 16])
 @pytest.mark.parametrize("teacher_mask", [False, True])
 def test_selective_mtp_masked_loss_and_gradients(rows, chunk_size, teacher_mask, monkeypatch):
+    # Isolate the distributed transport; real multi-rank reduction is covered
+    # by test_packing_metrics. Assert the public metrics consumed by training.
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda _group: 1)
     torch.manual_seed(12)
     hidden = torch.randn(10, 1, 5, requires_grad=True)
     labels = torch.randint(11, (1, 10))
@@ -152,22 +156,29 @@ def test_selective_mtp_masked_loss_and_gradients(rows, chunk_size, teacher_mask,
         return ((logits[:, 0].argmax(-1) == labels[0]) & mask[0].bool()).sum(), mask.bool().sum()
 
     monkeypatch.setattr(patch, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", acceptance)
+    from relax.utils.training.packing_metrics import PackingMetrics
+
     outputs = []
     for indices in (None, torch.tensor(rows, dtype=torch.long)):
         head.rows.clear()
-        loss, correct, total = patch._chunked_head_ce(
-            hidden,
-            labels,
-            head,
-            None,
-            None,
-            ce,
-            lambda logits: logits * 0.7,
-            chunk_size,
-            loss_mask=mask,
-            selected_rows=indices,
+        metrics = PackingMetrics()
+        with metrics.collect_head_rows():
+            loss, correct, total = patch._chunked_head_ce(
+                hidden,
+                labels,
+                head,
+                None,
+                None,
+                ce,
+                lambda logits: logits * 0.7,
+                chunk_size,
+                loss_mask=mask,
+                selected_rows=indices,
+            )
+            grads = torch.autograd.grad((loss * mask).sum(), (hidden, head.weight))
+        assert metrics.reduce(None, torch.device("cpu"))["mtp_head_tokens"] == (
+            len(rows) if indices is not None and rows else 10
         )
-        grads = torch.autograd.grad((loss * mask).sum(), (hidden, head.weight))
         outputs.append(((loss * mask).detach(), correct, total, grads, sum(head.rows)))
     ref, got = outputs
     for actual, expected in zip(got[:3], ref[:3]):
@@ -216,10 +227,11 @@ def test_selective_mtp_gathers_sp_before_selection(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "fallback", [None, "disabled", "eval", "teacher", "derived", "cp2", "bad_length", "bad_depth"]
+    "fallback", [None, "disabled", "eval", "teacher", "derived", "cp2", "cp2_local_plan", "bad_length", "bad_depth"]
 )
 def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
-    cp_group = SimpleNamespace(size=lambda: 2 if fallback == "cp2" else 1)
+    cp_size = 2 if fallback in ("cp2", "cp2_local_plan") else 1
+    cp_group = SimpleNamespace(size=lambda: cp_size)
     reductions = []
 
     def all_reduce(counts, *, group):
@@ -245,6 +257,7 @@ def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
         qkv_format="thd",
         relax_sft_selective_mtp_rows=rows[:1] if fallback == "bad_depth" else rows,
         relax_sft_selective_full_rows=7 if fallback == "bad_length" else 8,
+        relax_sft_selective_mtp_cp_size=2 if fallback == "cp2_local_plan" else 1,
     )
 
     def roll(tensor, **_kwargs):
@@ -264,6 +277,7 @@ def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
     monkeypatch.setattr(patch, "_chunked_head_ce", chunked)
     config = SimpleNamespace(
         mtp_num_layers=2,
+        megatron_to_hf_mode="raw",
         mtp_loss_scaling_factor=0.3,
         calculate_per_token_loss=True,
         cross_entropy_loss_fusion=False,
@@ -287,10 +301,10 @@ def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
         input_ids=labels,
         mtp_input_mask=torch.tensor([[1, 1, 0, 1, 1, 0, 1, 1]]) if fallback == "teacher" else None,
     )
-    assert len(reductions) == (2 if fallback == "cp2" else 0)
+    assert len(reductions) == (2 if cp_size == 2 else 0)
     assert len(seen) == 2
     for depth, (selected, rolled_mask) in enumerate(seen):
-        if fallback in (None, "teacher"):
+        if fallback in (None, "teacher", "cp2_local_plan"):
             torch.testing.assert_close(selected, rows[depth])
             if fallback == "teacher":
                 expected = torch.tensor([[1, 0, 0, 0, 0, 1, 0, 0]]) if depth == 0 else torch.zeros(1, 8)
@@ -299,6 +313,65 @@ def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
                 torch.testing.assert_close(selected, rolled_mask[0].nonzero().flatten())
         else:
             assert selected is None
+
+
+def test_mxfp8_mtp_projects_aligned_chunks_with_a_sparse_cp_plan(monkeypatch):
+    te = pytest.importorskip("megatron.core.extensions.transformer_engine")
+    if not hasattr(te, "TELMHeadColumnParallelLinear"):
+        pytest.skip("Megatron does not provide an MXFP8 output head")
+    if not hasattr(patch._mtp_mod, "get_mtp_normalization_counts"):
+        pytest.skip("CP requires the MCore MTP normalization patch")
+
+    class Head(te.TELMHeadColumnParallelLinear):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.weight = torch.nn.Parameter(torch.randn(11, 5))
+            self.sequence_parallel = False
+            self.rows = []
+
+        def forward(self, hidden, weight=None, runtime_gather_output=None):
+            self.rows.append(len(hidden))
+            assert len(hidden) % 8 == 0
+            return F.linear(hidden, self.weight), None
+
+    cp_group = SimpleNamespace(size=lambda: 2)
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SFT_MTP_ACCEPTANCE_METRICS", "0")
+    monkeypatch.setattr(patch, "_resolve_chunk_size", lambda: 16)
+    monkeypatch.setattr(patch, "_main_update_token_normalization_enabled", lambda: False)
+    # Supply the post-exchange local roll and observe the actual MTP loss
+    # passed to autograd. The two chunks still execute the production scorer.
+    monkeypatch.setattr(patch, "_ROLL_TENSOR_PARAMETERS", {"tensors"})
+    monkeypatch.setattr(patch, "roll_tensor", lambda tensors, **_: [F.pad(t[:, 1:], (0, 1)) for t in tensors])
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda counts, *, group: counts.mul_(2))
+    monkeypatch.setattr(patch, "_save_mtp_loss_to_tracker", lambda *_args, **_kwargs: None)
+    captured = []
+
+    def capture_loss(hidden, loss):
+        captured.append(loss)
+        return hidden
+
+    monkeypatch.setattr(patch, "MTPLossAutoScaler", SimpleNamespace(apply=capture_loss))
+    torch.manual_seed(17)
+    head = Head()
+    hidden = torch.randn(64, 1, 5, requires_grad=True)
+    labels = (torch.arange(32) % 11).unsqueeze(0)
+    mask = torch.ones_like(labels)
+    config = SimpleNamespace(
+        mtp_num_layers=1, mtp_loss_scaling_factor=1.0, calculate_per_token_loss=True, mtp_detach_lm_head=False
+    )
+    packed = SimpleNamespace(
+        qkv_format="thd",
+        relax_sft_selective_mtp_rows=(torch.arange(31),),
+        relax_sft_selective_full_rows=32,
+        relax_sft_selective_mtp_cp_size=2,
+    )
+    patch.process_mtp_loss(
+        hidden, labels, mask, head, None, None, True, ce, config, cp_group=cp_group, packed_seq_params=packed
+    )
+    assert head.rows == [16, 16]
+    expected = F.cross_entropy(F.linear(hidden[32:-1, 0], head.weight), labels[0, 1:], reduction="none") * (32 / 31)
+    torch.testing.assert_close(captured[0], F.pad(expected[None], (0, 1)))
 
 
 @pytest.mark.parametrize("all_excluded", [False, True])
@@ -345,6 +418,7 @@ def test_teacher_mask_multi_depth_loss_gradients_and_acceptance(monkeypatch, all
     )
     config = SimpleNamespace(
         mtp_num_layers=2,
+        megatron_to_hf_mode="raw",
         mtp_loss_scaling_factor=0.3,
         calculate_per_token_loss=True,
         cross_entropy_loss_fusion=False,

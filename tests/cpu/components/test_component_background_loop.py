@@ -27,10 +27,14 @@ def component(request, monkeypatch):
     obj._logger_instance = Mock()
     obj.role = module_name
     obj.step = 0
-    obj.config = Namespace(num_rollout=1, fully_async=True, loss_type="policy_loss", use_health_check=False)
+    obj.config = Namespace(
+        num_rollout=1, fully_async=True, loss_type="policy_loss", use_health_check=False, generation_task=None
+    )
     obj._recovery = RecoveryGate(obj.config, obj.role)
     obj.healthy = Mock()
     obj.data_system_client = Mock()
+    if module_name == "actor":
+        obj._pending_sft_clear = None
     yield obj
     # Detach while this fixture still owns the process-global lifecycle mock.
     obj.__del__()
@@ -102,6 +106,52 @@ async def test_component_success_preserves_step_heartbeat_and_reset(component):
     assert await component._loop_runner.join(1)
 
 
+@pytest.mark.parametrize("component", [("actor", "Actor")], indirect=True)
+async def test_sft_partition_cleanup_overlaps_the_next_step_and_drains_on_exit(component, monkeypatch):
+    monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "0")
+    component.config = Namespace(
+        loss_type="sft",
+        train_backend="megatron",
+        debug_train_only=False,
+        sft_async_prepack=True,
+        fully_async=False,
+        hybrid=False,
+        colocate=False,
+        num_rollout=2,
+        use_health_check=False,
+        generation_task=None,
+        eval_prompt_data=None,
+        eval_size=None,
+        sft_predict_interval=None,
+    )
+    clear_started = threading.Event()
+    release_clear = threading.Event()
+    cleared = []
+
+    async def clear_partition(partition_id):
+        if partition_id == "sft_0":
+            clear_started.set()
+            assert await asyncio.to_thread(release_clear.wait, 5)
+        cleared.append(partition_id)
+
+    def train():
+        if component.step == 1:
+            assert clear_started.wait(5)
+            assert cleared == []
+            release_clear.set()
+        return True
+
+    component.data_system_client.async_clear_partition = clear_partition
+    component._execute_training = train
+
+    try:
+        await asyncio.wait_for(component.run(), 10)
+        assert cleared == ["sft_0", "sft_1"]
+        assert component.step == 2
+    finally:
+        release_clear.set()
+
+
 @pytest.mark.parametrize("joins", [[True], [False, True], [False, False]])
 async def test_component_stop_preserves_timeouts_and_logging(component, joins):
     if component.role == "critic":
@@ -162,11 +212,13 @@ async def test_component_constructor_initializes_shared_runner(component, monkey
     config = Namespace(
         tq_config={},
         kl_coef=0,
+        megatron_to_hf_mode="raw",
         use_kl_loss=False,
         opd_teacher_load=None,
         start_rollout_id=0,
         loss_type="policy_loss",
         num_rollout=0,
+        generation_task=None,
     )
     initialized = type(component)(healthy=Mock(), pgs=None, num_gpus=1, config=config, role=component.role)
     try:

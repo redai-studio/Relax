@@ -338,7 +338,9 @@ def _assert_qwen3_vl_native_layer_outputs_and_gradients(keep_last_k):
             for group in completed_groups(unit):
                 layer.chunkflow_runtime.release_group(group)
             continue
-        batch = slice_parent_batch(parent, unit, pad_token_id=0, args=SimpleNamespace(uses_unsplit_forward=True))
+        batch = slice_parent_batch(
+            parent, unit, pad_token_id=0, args=SimpleNamespace(uses_unsplit_forward=True, mtp_only_training=False)
+        )
         packed = batch["packed_seq_params"]
         setattr(packed, UNIT_ATTR, unit)
         setattr(packed, RECOMPUTE_ATTR, kind == "Fr")
@@ -393,6 +395,12 @@ def test_pp1_native_loss_callback_preserves_head_gradients_and_token_count(monke
     from relax.backends.megatron.loss import loss_function
 
     args = SimpleNamespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
         chunkflow_chunk_size=128,
         chunkflow_keep_last_k=1,
         data_pad_size_multiplier=128,
@@ -406,7 +414,9 @@ def test_pp1_native_loss_callback_preserves_head_gradients_and_token_count(monke
         recompute_loss_function=True,
         calculate_per_token_loss=True,
         rollout_temperature=0.7,
+        opd_log_prob_top_k=0,
         global_batch_size=3,
+        mtp_only_training=False,
     )
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
     with _megatron_context():
@@ -446,12 +456,12 @@ def test_pp1_native_loss_callback_preserves_head_gradients_and_token_count(monke
 
         logs = chunkflow_forward_backward_no_pipelining(
             forward_step_func=forward_step,
-            data_iterator=SimpleNamespace(get_next=lambda keys: parent),
+            data_iterator=SimpleNamespace(get_next=lambda keys: parent, mtp_only_training=False),
             model=model,
             num_microbatches=1,
             seq_length=325,
             micro_batch_size=1,
-            pg_collection=SimpleNamespace(),
+            pg_collection=SimpleNamespace(mtp_only_training=False),
         )
         expected_count = parent["full_loss_masks"].sum()
         assert len(finalized) == 1

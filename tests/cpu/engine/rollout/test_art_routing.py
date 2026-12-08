@@ -22,6 +22,7 @@ def _acquisition(monkeypatch, *, size=8, constant=False, invalid=()):
             "art": {"train_step_indices": [0, 2], "max_cache_bytes": 10**8, "max_replay_bytes": 10**8},
         },
         reward_component_weights={"ocr": 2.0, "lpips": -0.5},
+        reward_required_components=None,
         generative_advantage_std_mode="group",  # Must NOT normalize ART rewards.
         micro_batch_size=1,
         n_samples_per_prompt=size,
@@ -34,6 +35,8 @@ def _acquisition(monkeypatch, *, size=8, constant=False, invalid=()):
         num_updates_per_batch=2,
         rotate_ckpt=False,
         seed=7,
+        advantage_estimator="grpo",
+        train_backend="megatron",
     )
     samples, caches = [], {}
     for group in (3, 9):
@@ -435,6 +438,7 @@ def test_serial_art_failure_releases_only_unpublished_refs_and_owned_samples(mon
     args = SimpleNamespace(
         rollout_batch_size=2,
         generation_seed=42,
+        save_debug_rollout_data=None,
         sampling_config={
             "algorithm": "art",
             "wave_groups": 1,

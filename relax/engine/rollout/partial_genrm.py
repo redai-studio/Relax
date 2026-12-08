@@ -41,7 +41,7 @@ class PartialGenRM:
     @classmethod
     def from_args(cls, args: Namespace, state: Any) -> "PartialGenRM | None":
         """An explicit callback parameter opts an async custom reward in."""
-        if not getattr(args, "partial_rollout", False) or not getattr(args, "custom_rm_path", None):
+        if not args.partial_rollout or not args.custom_rm_path:
             return None
         reward = load_function(args.custom_rm_path)
         parameter = inspect.signature(reward).parameters.get("genrm_generate")
@@ -53,12 +53,12 @@ class PartialGenRM:
             raise ValueError("genrm_generate must default to None for evaluation and non-partial rollout")
         if not inspect.iscoroutinefunction(reward):
             raise ValueError("Partial GenRM requires an async custom reward")
-        if not (getattr(args, "genrm_model_path", None) or getattr(args, "_genrm_instances_resolved", None)):
+        if not (args.genrm_model_path or getattr(args, "_genrm_instances_resolved", None)):
             raise ValueError("Partial GenRM requires a configured local GenRM")
         if (
-            getattr(args, "group_rm", False)
-            or getattr(args, "custom_generate_function_path", None)
-            or getattr(args, "defer_reward_to_post_process", False)
+            args.group_rm
+            or args.custom_generate_function_path
+            or args.defer_reward_to_post_process
             or getattr(reward, "supports_async_eval", False)
         ):
             raise ValueError("Partial GenRM requires inline per-sample rewards and the default generation function")
@@ -116,7 +116,7 @@ class PartialGenRM:
         instances = getattr(self.args, "_genrm_instances_resolved", None) or {
             "__default__": {
                 "model_path": self.args.genrm_model_path,
-                "sampling_config": getattr(self.args, "genrm_sampling_config", None) or {},
+                "sampling_config": self.args.genrm_sampling_config or {},
             }
         }
         key = next(iter(instances)) if route_key is None and len(instances) == 1 else route_key or "__default__"
@@ -206,7 +206,7 @@ class PartialGenRM:
         }
         self._check_abort()
         if self._client is None:
-            concurrency = getattr(self.args, "reward_max_concurrency", None) or 64
+            concurrency = self.args.reward_max_concurrency or 64
             self._client = httpx.AsyncClient(limits=httpx.Limits(max_connections=concurrency), timeout=None)
         self.active[url] = self.active.get(url, 0) + 1
         try:
