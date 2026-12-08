@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, Literal
 
 
 if TYPE_CHECKING:
@@ -25,6 +28,16 @@ class PackingMetrics:
         self.packs = 0.0
         self.tokens = 0.0
         self.max_tokens = 0
+        self.head_rows: dict[str, int] = {}
+
+    @contextmanager
+    def collect_head_rows(self) -> Iterator[None]:
+        """Collect projection shapes outside checkpoint replay closures."""
+        token = _head_metrics.set(self)
+        try:
+            yield
+        finally:
+            _head_metrics.reset(token)
 
     def add(self, batch: dict[str, Any], static_cp_size: int) -> None:
         cp_size = batch.get("dynamic_cp_size", static_cp_size)
@@ -44,13 +57,41 @@ class PackingMetrics:
         import torch
         import torch.distributed as dist
 
-        totals = torch.tensor([self.microbatches, self.packs, self.tokens], dtype=torch.float64, device=device)
+        totals = torch.tensor(
+            [
+                self.microbatches,
+                self.packs,
+                self.tokens,
+                self.head_rows.get("lm", 0),
+                self.head_rows.get("mtp", 0),
+                int("lm" in self.head_rows),
+                int("mtp" in self.head_rows),
+            ],
+            dtype=torch.float64,
+            device=device,
+        )
         maximum = torch.tensor(self.max_tokens, dtype=torch.float64, device=device)
         dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=process_group)
         dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=process_group)
-        microbatches, packs, tokens = totals.tolist()
-        return {
+        microbatches, packs, tokens, lm_rows, mtp_rows, lm_seen, mtp_seen = totals.tolist()
+        result = {
             "num_microbatches_mean": microbatches / dist.get_world_size(process_group),
             "pack_tokens_mean": tokens / packs if packs else 0.0,
             "pack_tokens_max": maximum.item(),
         }
+        if lm_seen:
+            result["lm_head_tokens"] = lm_rows
+        if mtp_seen:
+            result["mtp_head_tokens"] = mtp_rows
+        return result
+
+
+_head_metrics: ContextVar[PackingMetrics | None] = ContextVar("head_projection_metrics", default=None)
+
+
+def record_head_rows(head: Literal["lm", "mtp"], rows: int) -> None:
+    """Record host shape metadata only while the training schedule is
+    active."""
+    metrics = _head_metrics.get()
+    if metrics is not None:
+        metrics.head_rows[head] = metrics.head_rows.get(head, 0) + rows

@@ -17,6 +17,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from relax.utils.timer import Timer
+
 
 _ROOT = Path(__file__).resolve().parents[4]
 
@@ -92,6 +94,7 @@ def test_reset_sgd_momentum_prevents_zero_gradient_update(reset):
         {"train"},
         {
             "get_args": lambda: args,
+            "Timer": Timer,
             "DataIterator": type("DataIterator", (), {}),
             "DDP": type("DDP", (), {}),
             "get_model_config": lambda model: SimpleNamespace(),

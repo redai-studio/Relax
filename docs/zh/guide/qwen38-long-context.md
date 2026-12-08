@@ -1,93 +1,100 @@
-# Qwen3.8 512K / 1M 训练
+# Qwen3.8 与 Qwen4 128K–1M 训练
 
-提供两套 32 卡原生 SFT recipe，直接读取真实的 512K / 1M 训练数据。依赖已安装 HybridEP、FlashQLA 小 head 修复及 PLE 局部计算补丁的 CUDA 13 Blackwell 镜像；旧 checkout 不能仅靠脚本启用这些功能。
+现有长上下文 SFT 入口默认使用 MoK BF16/FSDP，在 32 张 Blackwell 上支持 128K–1M。512K/1M 继续使用原脚本名，无需设置额外 profile。运行环境需包含 MoK/FSDP、HC/head 重计算、PLE 分块和 checkpoint 输入卸载实现。
+
+当前 MoK/FSDP recipe **仅支持 SM103**，与镜像提供的 MoK wheel 一致。入口在提交前检查所有存活 GPU 节点的计算能力；`DRY_RUN=1` 不做硬件检查。更换 MoK wheel 不会解除此限制。Qwen3.8 另有 native 配置；Qwen4 必须使用 MoK/FSDP，目前没有面向其他 GPU 架构的 recipe。MoK/FSDP 不支持 `RELAX_SKIP_NONFINITE_GRAD=1`。
+
+预检查保留 `RAY_ADDRESS` 中显式指定的 GCS 或 `ray://` 地址，并确认它属于 Ray 解析出的 Jobs 目标集群。若 `RAY_ADDRESS` 是 HTTP(S) 地址，则仅发现本地已有 Core 连接，再验证其集群归属；仅有远程 Jobs 地址不会自动发现远程 Core 地址，远程集群请显式设置 Core/Client 地址。整个预检查有 90 秒超时。
 
 ## 配置与数据
 
-共同配置：4 节点 × 8 GPU，TP1/PP2/EP8/ETP1，48 层按 24+24 划分，MTP1，GBS32/MBS1，seed9714。冻结 vision、projection、PLE 和 indexer；full uniform recompute2，优化器状态全量 offload。
+Qwen3.8 配置：4 节点 × 8 GPU，TP1/PP1/CP8/DP4/EP8/ETP1，48 层、MTP1、GBS32/MBS1，BF16 Adam，FSDP `optim_grads_params`，seed9714。冻结 vision、projection、PLE 和 indexer；使用 full uniform recompute2、DoSA ordinal-full、CuTe、HC Triton mix 和 head 重计算。
 
-| Recipe | CP / DP | 序列上限 | 每卡普通 packing 预算 | PLE 通信 |
-| --- | --- | --- | --- | --- |
-| 512K | 8 / 2 | 512K | 64K | `full` |
-| 1M | 16 / 1 | 1M | 32K | `adaptive` |
+| 序列上限 | 每卡 packing 预算 | PLE 分块行数 | checkpoint 输入卸载/异步预取 |
+| --- | --- | --- | --- |
+| 128K | 16K | 关闭 | 关闭 |
+| 256K | 32K | 关闭 | 关闭 |
+| 512K | 64K | 32768 | 开启 |
+| 1M | 128K | 32768 | 开启 |
 
-K=1024，M=1024²。使用原生 SFT 渲染、监督 mask 和数据恢复，不重复或填满样本。数据使用 `messages` 格式；混合长度或全长度由输入数据决定。渲染后超过序列上限的样本被过滤，其余完整保留。请提供足够的有效训练样本，原生数据初始化要求扣除验证集后的样本数至少为 GBS。
+K=1024，M=1024²。PLE 使用 halo 通信；可通过 `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`、`RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`、`RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` 和 `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH` 覆盖对应开关。
 
-1M recipe 的 32K 是普通 packing 预算，**不是每卡输入硬上限**。过长样本独占一个微批，1M 单样本在 CP16 下每卡仍有 64K token。`full` 仍采用 PLE 局部计算，参见 [PLE 使用说明](./qwen38-qsa.md#冻结-ple-的局部计算)。
+使用 `messages` 格式的纯文本数据。原生 SFT 负责渲染、监督 mask 和数据恢复，不重复或填满样本。渲染后超过序列上限的样本被过滤，其余完整保留；扣除验证集后至少需要 GBS 条有效样本。实际吞吐取决于样本长度及 packing。
 
 ## 运行
 
-先准备独占的 32 卡 Ray 集群和所有节点可访问的模型、数据、输出路径。入口不清理已有任务，也不保证能与其他训练共享 GPU。使用新构建镜像中的 Megatron 和 HybridEP；`RELAX_HYBRID_EP_COMMIT` 由镜像提供。
+准备独占的 32 卡 Ray 集群，以及所有节点可访问的模型、数据和输出路径。
 
 ```bash
 export MODEL_DIR=/shared/models/Qwen3.8-Flash-Next
 export DATA_DIR=/shared/data/train.jsonl
 export SAVE_DIR=/shared/output/qwen38
 export MEGATRON=/root/Megatron-LM
-# Ray Jobs 地址可选；不设置时由 Ray 解析现有集群。
+# 可选；不设置时由 Ray 解析现有集群。
 export RAY_API_SERVER_ADDRESS=http://127.0.0.1:8265
 
-# 先检查实际 argv 和 worker 环境；不会提交或创建输出目录。
+# 检查实际 argv 和 worker 环境，不提交任务或创建输出目录。
 DRY_RUN=1 bash scripts/training/sft/run-qwen38-512k-cp.sh
 
-# 默认上限 200 步；选择一个入口运行。
+# 选择一个入口，默认训练 200 步。
 bash scripts/training/sft/run-qwen38-512k-cp.sh
 bash scripts/training/sft/run-qwen38-1m-cp.sh
+CONTEXT_LENGTH=128k bash scripts/training/sft/run-qwen38-long-context.sh
+CONTEXT_LENGTH=256k bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-共享入口也支持 `CONTEXT_LENGTH=512k` 或 `CONTEXT_LENGTH=1m`。
+共享入口支持 `CONTEXT_LENGTH=128k|256k|512k|1m`，默认 512K。默认跟随任务日志并等待结束；`RAY_NO_WAIT=1` 可异步提交。日志和实际参数保存在 `$SAVE_DIR/$EXP_NAME/logs/`。常用变量包括 `NUM_STEPS`、`EXP_NAME`、`SAVE_INTERVAL`、`MAX_TOKENS_PER_GPU`；其他训练参数可追加到命令末尾。
 
-在 SM103 GPU 上复现已验证的 512K DoSA 边界选块配置时，启动前设置以下环境变量。两个入口都会将它们传给 Ray job 和训练 worker，并记录到 `logs/effective-config.json`。
+默认不主动清理 CUDA 缓存、不保存 checkpoint。`NUM_STEPS` 控制更新步数，原生数据迭代器按需跨轮读取。
+
+## Qwen4
+
+设置 `QWEN_LONG_CONTEXT_MODEL=qwen4`，并使用 Qwen4-35B-A3B 模型目录。Qwen4 仅支持 MoK BF16/FSDP，使用 40 层、TP1/PP1/EP8、DoSA boundary；128K/256K/512K/1M 分别使用 CP1/2/4/8。默认上下文为 128K，各长度的每卡 packing 预算均为 128K。默认 GBS 仍为 32，可独立于上下文长度覆盖。PLE 分块和 checkpoint 输入卸载沿用上表随长度变化的设置。
 
 ```bash
-export RELAX_QWEN38_QSA_SELECTOR_BACKEND=dosa
-export QWEN38_DOSA_VARIANT=boundary
-export QWEN38_DOSA_INTERVAL_CONFIG='{"coarse_rows":128,"coarse_keys":128,"chunk_rows":1024,"compact_tile":1024,"refine_tile":64,"capacity":256,"half_scores":true,"boundary_reuse_topk":true}'
+export QWEN_LONG_CONTEXT_MODEL=qwen4
+export MODEL_DIR=/shared/models/Qwen4-35B-A3B
+export SAVE_DIR=/shared/output/qwen4
+
+# 选择一种负载；DATA_DIR 中的有效样本数需满足对应 GBS。
+CONTEXT_LENGTH=128k GBS=512 EXP_NAME=qwen4-128k \
+  bash scripts/training/sft/run-qwen38-long-context.sh
+CONTEXT_LENGTH=1m GBS=32 EXP_NAME=qwen4-1m \
+  bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-默认等待任务结束并跟随日志；显式设置 `RAY_NO_WAIT=1` 可异步提交。两套 recipe 的默认 `EXP_NAME` 独立，`SUBMISSION_ID` 每次唯一；提交日志及实际参数保存在 `$SAVE_DIR/$EXP_NAME/logs/`。常用变量：`NUM_STEPS`、`EXP_NAME`、`SAVE_INTERVAL`、`MAX_TOKENS_PER_GPU`、`QWEN38_PLE_INPUT_HALO_TRANSPORT`。checkpoint 路径统一由 `SAVE_DIR`、`EXP_NAME` 和 `SAVE_INTERVAL` 设置，不接受附加 `--load` / `--save`。其他训练参数可追加在命令末尾，改变配置后需重新验证。
-
-默认不主动清理 CUDA 缓存（`--empty-unused-memory-level 0`），首步和后续步骤一致。默认不保存 checkpoint。`NUM_STEPS` 控制更新步数，数据由原生迭代器按需跨轮读取；不要把不足 GBS32 的尾批当成满批验证。
+两个模型入口默认均不启用 ClearML。如需使用，请配置运行环境的 ClearML，并显式设置 `USE_CLEARML=1`。默认项目为 `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`，可用 `PROJECT_NAME` 覆盖，`EXP_NAME` 作为运行名称。保存与续训遵循下文同一契约，包括模型选择和训练总步数保持一致。
 
 ## 保存与续训
 
 ```bash
-# 完成第 100/200 次更新时保存 iter_0000099 / iter_0000199。
-EXP_NAME=qwen38-512k-save SAVE_INTERVAL=100 \
+# 完成第 180/200 次更新时保存 iter_0000179 / iter_0000199。
+EXP_NAME=reference SAVE_INTERVAL=180 NUM_STEPS=200 \
   bash scripts/training/sft/run-qwen38-512k-cp.sh
 
-# 从第 100 次更新后的保存点恢复，训练总上限仍为 200。
-EXP_NAME=qwen38-512k-save RESUME=1 SAVE_INTERVAL=100 \
-  bash scripts/training/sft/run-qwen38-512k-cp.sh --ckpt-step 99
+# 从 checkpoint 179 恢复，保留原连续运行结果，写入独立输出目录。
+RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_STEPS=200 \
+  bash scripts/training/sft/run-qwen38-512k-cp.sh --ckpt-step 179
 ```
 
-新训练发现已有 checkpoint 时会拒绝自动恢复。续训要求显式 `RESUME=1`、原 `EXP_NAME`、checkpoint tracker 和入口生成的 `recipe-config.json`。入口检查序列上限、数据/模型路径、并行配置、packing 预算、GBS、seed、学习率及附加参数，防止加载不匹配的配置；不要修改该记录绕过检查。
+省略 `LOAD_DIR` 时从 `$SAVE_DIR/$EXP_NAME` 恢复。入口校验 checkpoint tracker 和 `recipe-config.json`，保持模型、数据、优化器、并行、训练总步数及功能开关一致；允许修改保存间隔、输出位置和恢复步数。新训练遇到已有 checkpoint 会拒绝隐式恢复；独立恢复输出目录也不能已有 checkpoint。路径通过 `SAVE_DIR`、`LOAD_DIR` 和 `EXP_NAME` 设置，不接受附加 `--load` / `--save`。
 
-续训自动添加 `--use-checkpoint-opt_param-scheduler`，恢复保存的 LR/WD 计划；`NUM_STEPS` 只控制训练停止位置，不重新定义恢复后的计划。模型、优化器和数据位置由框架原生 checkpoint 逻辑恢复。未设置 `SAVE_INTERVAL` 时不另存数据位置；本 recipe 不支持独立的数据位置目录。
+恢复自动启用 `--use-checkpoint-opt_param-scheduler`，模型、优化器、LR/WD 计划和数据位置使用原生 checkpoint 恢复。
 
-## 验证范围
+## 旧 checkpoint
 
-以下为此前带测试数据构造工具的 PR3 版本结果，不是移除该工具后原生 SFT 入口的 GPU 重测。混合长度最高 512K 使用原始样本；1M 混合长度由样本重复两次构造，全长度由重复填满构造。生产吞吐取决于真实数据分布和 packing。
+旧 PP2/native 配方的 checkpoint 续训需显式设置 `QWEN38_BACKEND_PROFILE=native`，并沿用原 `EXP_NAME` 和训练配置。该选项保留 512K 的 CP8/DP2、1M 的 CP16/DP1，以及原 HybridEP 和 optimizer offload 设置，要求镜像提供 `RELAX_HYBRID_EP_COMMIT`。旧 native checkpoint 不转换为默认的 FSDP checkpoint。
 
-此前在 4 节点 × 8 张 Blackwell GPU（每卡可见显存约 269 GiB） 上完成四场景各 20 步复测，首步及后续均不主动清缓存。以下 TPS/card 和 MFU 取 step5–19 的合计训练时间；显存取完整 20 步，空闲显存为 NVML 采样值。
+32K MXFP8/Muon 继续使用 `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh`。
 
-| 场景 | TPS/card | MFU | 峰值 reserved | 最低采样空闲显存 |
-| --- | ---: | ---: | ---: | ---: |
-| 混合长度最高 512K | 2624 | 5.52% | 219.33 GiB | 24.72 GiB |
-| 全 512K | 3314 | 7.07% | 229.51 GiB | 14.14 GiB |
-| 混合长度最高 1M | 2496 | 5.28% | 176.11 GiB | 66.93 GiB |
-| 全 1M | 2701 | 5.87% | 214.85 GiB | 25.29 GiB |
+## 已有 GPU 验证
 
-四场景均为完整 GBS32，loss/MTP loss/grad norm 有限，无报告的跳步。逐步对照历史运行的 loss、MTP loss、grad norm、LR 及 token/packing 指标。
+以下为本配方此前在 32 张 Blackwell 上的运行结果，MFU 和 TPS/card 使用完整训练步耗时。
 
-混合长度最高 512K、混合长度最高 1M 全部逐值一致；全 512K 前 20 步最大 loss 绝对差 3.59e-6、grad norm 相对差 0.41%，全 1M 分别为 3.30e-6、0.65%。
+| 长度 | 完成步数 | 统计窗口 | TPS/card | MFU |
+| --- | ---: | --- | ---: | ---: |
+| 256K | 27 | step3–26 | 5221 | 11.04% |
+| 512K | 200 | step3–178（保存前） | 4846 | 10.35% |
+| 1M | 5 | step2–4 | 4806 | 10.45% |
 
-全 512K 首轮延至 25 步时 grad norm 最大相对差 2.02%；另一次同配置 20 步复测与历史逐值一致。重复运行不保证逐值相同，差异原因尚未定位。
-
-混合长度最高 1M 另完成全程不主动清缓存的 100 步验证：step5–99 为 2580 TPS/card、MFU 5.46%，峰值 reserved 195.21 GiB，最低采样空闲 47.26 GiB。与历史相比，LR、token 和 packing 指标一致，最大 loss 绝对差 2.87e-4、MTP CE 绝对差 3.09e-4、grad norm 相对差 31.21%；均为有限值，但差异原因未定位，尚未证明长期数值等价。该运行未保存 checkpoint。
-
-同代码 混合长度最高 512K 的 10 步清缓存对照中，loss/MTP loss/grad norm/LR 逐值一致；step5–9 不主动清缓存为 2884 TPS/card，每步清缓存（level1）为 1444 TPS/card。
-
-此前长跑覆盖 混合长度最高 512K 200 步及恢复后 10 步、混合长度最高 1M 100 步、两个满长度场景各 40 步。混合长度最高 512K 恢复后的 loss/MTP loss/grad norm/LR/数据位置与连续训练逐值一致；其他场景未分别验证保存恢复。此次 20 步复测未重新验证 GPU checkpoint 恢复，也未重新构建镜像。
-
-原生 SFT 入口不兼容旧测试数据构造版本的续训记录；请使用新实验名。
+256K/1M 物理峰值显存分别为 143.2/231.1 GiB。512K 从 checkpoint 179 恢复至 step199：240 项训练指标、20 个数据边界逐值一致；32 rank 恢复前状态采样及 390 项最终磁盘状态检查一致，覆盖 model/main/Adam 采样、RNG、scheduler 和 optimizer 元数据。
