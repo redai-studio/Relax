@@ -1,4 +1,4 @@
-# PD DP-aware router compatibility
+# Native router support for R3 and PD DP-aware routing
 
 `v0.3.2-9daabcd-pd-dp-aware.patch` applies to the R3-capable
 [`zhuzilin/sgl-router` fork at `9daabcd801c861088d93b8ce8a2a831490ce4bee`](https://github.com/zhuzilin/sgl-router/tree/9daabcd801c861088d93b8ce8a2a831490ce4bee).
@@ -15,6 +15,21 @@ HTTP requests and KV bootstrap to physical endpoints. It passes independent
 decode. Raw native fields, including R3 `routed_experts`, remain intact. The
 paired SGLang patch also accepts the legacy `data_parallel_rank` field used by
 this router's regular path; an explicit `routed_dp_rank` takes precedence.
+
+## R3 installation requirement
+
+`--use-rollout-routing-replay` requires raw `/generate` JSON forwarding so
+`return_routed_experts` and `routed_experts_start_len` reach SGLang. The stock
+PyPI package accepted by the non-R3 dependency range can discard these fields.
+Increasing the version floor alone does not establish this capability.
+
+Relax checks for `0.3.2+slime.dpaware` and the pinned source commit above in
+`_relax_build.json` during argument validation and again on the Ray worker that
+starts a managed router. This is a supported-build check, not a generic remote
+capability probe. Keep the packaged record with the wheel. External router
+operators must deploy a router with the same R3 forwarding capability; Relax
+cannot infer that capability from the client's installed package. Non-R3 jobs
+continue to use the normal dependency range.
 
 ## Image build
 
@@ -47,14 +62,39 @@ export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 export CARGO_BUILD_JOBS=16
 bash "$RELAX_ROOT/docker/scripts/build_sglang_router.sh" \
   "$RELAX_ROOT/docker/patch/sglang-router" "$ROUTER_BUILD/wheels"
-python -m pip install --no-deps --target "$ROUTER_BUILD/python" "$ROUTER_BUILD"/wheels/*.whl
-export PYTHONPATH="$ROUTER_BUILD/python${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+After building the wheel, choose one of the following installation methods.
+
+### Install into the active training environment
+
+Install the wheel after `requirements.txt`, using the Python environment that
+will launch the router. If switching from an isolated installation, first
+remove its directory from `PYTHONPATH` so it cannot shadow this environment.
+
+```bash
+python -m pip install --no-deps --force-reinstall "$ROUTER_BUILD"/wheels/*.whl
 python -c 'import sglang_router, sglang_router.sglang_router_rs as native; print(sglang_router.__version__, native.__file__)'
 ```
 
+Use that environment on the driver and every host that starts a managed router.
+
+### Use an isolated installation
+
+Install into a separate directory and verify it with a command-scoped import
+path. This assignment does not change `PYTHONPATH` for later shell commands.
+
+```bash
+python -m pip install --no-deps --target "$ROUTER_BUILD/python" "$ROUTER_BUILD"/wheels/*.whl
+PYTHONPATH="$ROUTER_BUILD/python${PYTHONPATH:+:$PYTHONPATH}" \
+  python -c 'import sglang_router, sglang_router.sglang_router_rs as native; print(sglang_router.__version__, native.__file__)'
+```
+
+Prefix the training launch with the same
+`PYTHONPATH="$ROUTER_BUILD/python${PYTHONPATH:+:$PYTHONPATH}"` assignment.
 The Mini SWE Ray entry point preserves an existing `PYTHONPATH`. For a cluster,
-make an isolated installation available at the same path on every worker and
-inspect the actual imported module inside Ray processes. Also retain the
+make this installation available at the same path on the driver and every worker,
+and inspect the actual imported module inside Ray processes. Also retain the
 patched SGLang path when an isolated SGLang installation is used.
 
 ## Verify the routing contract
@@ -73,3 +113,39 @@ Remove a physical worker using its registration UUID so all its virtual ranks
 are removed together. Stable decode routing alone does not prove prefill
 affinity or CPU cache restoration. `X-SMG-Target-Worker` overrides the hashing
 policy; use separate requests without this header to validate session affinity.
+
+## PD failure and RID lifetime
+
+Once dual dispatch starts, the router never transparently replays that request,
+including after a 5xx response, transport error, or confirmed cancellation.
+Retries remain available for worker selection failures before dispatch. This
+does not change RID collision checks or session-key routing to decode DP owners.
+
+A P/D failure triggers targeted sibling aborts while the router continues to
+await the sibling's original response. Repeated aborts cover late registration.
+An abort HTTP acknowledgement is not terminal proof, and outstanding abort
+controls are joined before returning. Cleanup has a 30-second deadline plus a
+final one-second best-effort abort. Transport failures also trigger a best-effort
+abort of the uncertain origin; its termination cannot be inferred from that ACK.
+
+Ordinary HTTP/transport failures retain their original status and error even
+when cleanup fails. Such responses include
+`X-SGLang-PD-Cleanup: unconfirmed` when remote termination is not established.
+Exact native cancellation still returns 499 only after sibling settlement;
+unconfirmed cancellation retains the existing 424
+`pd_cancellation_unconfirmed` response. No automatic replay follows either.
+
+CPU regression tests run the actual native router with five retry attempts
+configured, two DP ranks per worker, and session-key affinity:
+
+```bash
+python -m pytest \
+  tests/cpu/backends/sglang/test_pd_failure_cleanup_router.py \
+  tests/cpu/backends/sglang/test_pd_routing_replay_router.py \
+  tests/cpu/backends/sglang/test_managed_request_lifecycle.py
+```
+
+They inject duplicate-RID rejection, P/D transport failures, truncated response
+bodies, delayed registration, delayed terminal responses and abort ACK races.
+Use an isolated build on `PYTHONPATH`; running these tests against an older
+installed router is a negative control, not verification of the source patch.

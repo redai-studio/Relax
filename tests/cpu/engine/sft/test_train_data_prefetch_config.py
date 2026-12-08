@@ -19,19 +19,24 @@ _SOURCE = Path(__file__).resolve().parents[4] / "relax/utils/arguments.py"
 def make_args(**overrides):
     values = dict(
         loss_type="sft",
+        task_type="causal_lm",
         train_backend="megatron",
         max_staleness=1,
         per_rank_fetch=False,
         sft_async_prepack=False,
         sft_train_data_prefetch=False,
+        sft_wholepack=False,
         distributed_backend="nccl",
         qkv_format="thd",
+        use_routing_replay=False,
+        use_rollout_routing_replay=False,
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
         virtual_pipeline_model_parallel_size=None,
         multimodal_keys=None,
     )
     values.update(overrides)
+    values.setdefault("use_rollout_indexer_replay", False)
     return SimpleNamespace(**values)
 
 
@@ -89,17 +94,28 @@ def test_rl_preserves_explicit_per_rank_fetch(per_rank):
 
 
 def test_pipeline_accepts_partial_non_sft_arguments():
-    args = SimpleNamespace(train_backend="megatron", per_rank_fetch=True)
+    args = SimpleNamespace(
+        train_backend="megatron",
+        per_rank_fetch=True,
+        loss_type="grpo",
+    )
     configure_sft_data_pipeline(args)
     assert args.per_rank_fetch is True
     assert args.sft_train_data_prefetch is False
     assert args.sft_image_preprocess_on_rank is False
-    assert not hasattr(args, "loss_type")
+    assert args.loss_type == "grpo"
     assert not hasattr(args, "sft_async_prepack")
 
 
 def test_pipeline_i2i_fsdp_does_not_require_megatron_arguments():
-    args = SimpleNamespace(loss_type="sft", generation_task="i2i", train_backend="fsdp", max_staleness=1)
+    args = SimpleNamespace(
+        loss_type="sft",
+        generation_task="i2i",
+        train_backend="fsdp",
+        max_staleness=1,
+        multimodal_keys=None,
+        sft_wholepack=False,
+    )
     configure_sft_data_pipeline(args)
     assert not args.per_rank_fetch
     assert not args.sft_async_prepack
@@ -116,7 +132,7 @@ def test_pipeline_selection_runs_after_custom_and_backend_validation():
         if isinstance(n, ast.Expr)
         and isinstance(n.value, ast.Call)
         and isinstance(n.value.func, ast.Name)
-        and n.value.func.id == "slime_validate_args"
+        and n.value.func.id == "relax_validate_args"
     )
     end = next(
         i
@@ -138,7 +154,7 @@ def test_pipeline_selection_runs_after_custom_and_backend_validation():
 
     namespace = dict(
         args=args,
-        slime_validate_args=custom,
+        relax_validate_args=custom,
         megatron_validate_args=backend,
         configure_sft_data_pipeline=configure_sft_data_pipeline,
     )
@@ -172,7 +188,7 @@ def test_late_custom_budget_controls_automatic_pipeline(steps, expected):
     normalize = next(
         n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_normalize_sft_max_in_flight_steps"
     )
-    validate = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "slime_validate_args")
+    validate = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "relax_validate_args")
     names = {"apply_custom_config_overrides", "_normalize_sft_max_in_flight_steps"}
     calls = [
         n
@@ -202,6 +218,7 @@ def test_wholepack_recipe_keeps_raw_prefetch_and_valid_geometry(tp, capacity):
         sft_wholepack=True,
         tensor_model_parallel_size=tp,
         global_batch_size=1600,
+        rollout_batch_size=1600,
         n_samples_per_prompt=1,
         expert_model_parallel_size=8,
         expert_tensor_parallel_size=1,

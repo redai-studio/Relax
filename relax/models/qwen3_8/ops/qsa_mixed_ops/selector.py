@@ -101,6 +101,9 @@ def forward(
         or any(parameter.requires_grad for parameter in self.parameters())
     ):
         raise NotImplementedError("TP selector supports CP1 frozen Stage-1 selected IDs")
+    selector_backend = os.environ.get("RELAX_QWEN38_QSA_SELECTOR_BACKEND", "torch")
+    if selector_backend not in ("torch", "radix", "dosa"):
+        raise ValueError("QSA selector backend must be torch, radix or dosa")
     if not self.config.layernorm_zero_centered_gamma:
         raise NotImplementedError("Gemma RMSNorm requires zero-centered gamma weights")
     if (
@@ -183,10 +186,32 @@ def forward(
         pooled = _apply_rotary_pos_emb_bshd(
             pooled[:, None, None, :], key_freqs, rotary_interleaved=self.config.rotary_interleaved
         )[:, 0, 0]
+        if selector_backend == "dosa":
+            from relax.models.qwen3_8.ops.qsa_cute.selector import select_ids
+
+            # CuTe constructs canonical block metadata from the selected set.
+            # Other attention consumers retain the ordered-ID contract.
+            boundary = (
+                os.environ.get("QWEN38_DOSA_VARIANT") == "boundary"
+                and os.environ.get("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND") == "cute"
+            )
+            selected[first - first_query : last - first_query] = select_ids(
+                q[first:last],
+                pooled,
+                positions[first:last],
+                topk,
+                impl="dosa-set" if boundary else "dosa",
+                chunk_dosa_fallback=True,
+            )
+            continue
         for a in range(first - start, last - start, 512):
             b = min(a + 512, last - start)
             local_positions = torch.arange(a, b, device=hidden.device)
-            if os.environ.get("RELAX_QWEN38_QSA_SELECTOR_COMPILE", "0") == "1":
+            if selector_backend == "radix":
+                from relax.models.qwen3_8.ops.qsa_cute.selector import select_ids
+
+                ids = select_ids(q[start + a : start + b], pooled, local_positions, topk)
+            elif os.environ.get("RELAX_QWEN38_QSA_SELECTOR_COMPILE", "0") == "1":
                 previous = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
                 try:
                     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False

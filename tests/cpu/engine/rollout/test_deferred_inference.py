@@ -124,6 +124,7 @@ async def test_teacher_failure_with_valid_stale_target_prevents_publication(monk
         opd_type="sglang",
         teacher_hf_checkpoint="teacher",
         colocate=True,
+        hybrid=False,
         resource={"actor": [1, 1], "rollout": [1, 1], "teacher": [1, 1]},
     )
     manager = SimpleNamespace(

@@ -16,11 +16,14 @@ Consolidates three previously separate suites:
   base/adapter prefix-join used by the merge lookup.
 """
 
+import ast
 import json
+import re
+import sys
 import tempfile
 from collections import namedtuple
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -321,6 +324,107 @@ class TestMergeContract:
         assert torch.allclose(merged, expected, atol=1e-5)
 
 
+@pytest.fixture
+def merge_entrypoints(monkeypatch):
+    """Execute the production merge methods without importing Megatron/CUDA."""
+    calls = []
+
+    class LoRAMerge:
+        # Deliberately use the Bridge API's strict signature: tp_size must fail.
+        def merge(self, base_weight, linear_out, linear_in, alpha, dim, *, tp_group, scale=None):
+            assert base_weight.dtype == linear_out.dtype == linear_in.dtype == torch.float32
+            calls.append(tp_group)
+            return base_weight + (alpha / dim) * (linear_out @ linear_in)
+
+    module = ModuleType("megatron.bridge.peft.lora_merge")
+    module.LoRAMerge = LoRAMerge
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    tp_group, etp_group = object(), object()
+    mpu = SimpleNamespace(
+        get_tensor_model_parallel_group=lambda: tp_group,
+        get_expert_tensor_parallel_group=lambda: etp_group,
+        get_expert_model_parallel_world_size=lambda: 2,
+        get_expert_model_parallel_rank=lambda: 1,
+    )
+    namespace = {"torch": torch, "re": re, "mpu": mpu, "LoRAMerge": LoRAMerge}
+    root = Path(__file__).resolve().parents[5]
+    for path, class_name, method_name in (
+        ("relax/distributed/checkpoint_service/backends/device_direct.py", "DeviceDirectBackend", "_merge_full_base"),
+        (
+            "relax/backends/megatron/weight_update/hf_weight_iterator_bridge.py",
+            "HfWeightIteratorBridge",
+            "_merge_base_with_adapter",
+        ),
+    ):
+        tree = ast.parse((root / path).read_text())
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
+        method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == method_name)
+        definitions = [
+            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_base_param_prefix"
+        ]
+        exec(compile(ast.Module(body=[*definitions, method], type_ignores=[]), str(root / path), "exec"), namespace)
+    return SimpleNamespace(**namespace, calls=calls, tp_group=tp_group, etp_group=etp_group)
+
+
+@pytest.mark.parametrize("expert", [False, True])
+@pytest.mark.parametrize("entrypoint", ["dcs", "iterator"])
+@pytest.mark.parametrize("paired", [False, True])
+def test_lora_merge_entrypoints_preserve_weights_and_parallel_groups(merge_entrypoints, expert, entrypoint, paired):
+    env = merge_entrypoints
+    name = "decoder.layers.0.mlp.experts.linear_fc1.to_wrap.weight3" if expert else "linear_qkv.to_wrap.weight"
+    prefix = env._base_param_prefix(name)
+    base = torch.arange(30, dtype=torch.bfloat16).reshape(6, 5)
+    original = base.clone()
+    a, b = torch.ones(2, 5), torch.full((6, 2), 3.0)
+    # EP rank 1 owns experts 2 and 3; weight3 must use local slice 1.
+    linear_in = torch.stack([a * 9, a]) if expert else a
+    linear_out = torch.stack([b * 7, b]) if expert else b
+    args = SimpleNamespace(lora_alpha=8, lora_rank=2, num_experts=4)
+    if entrypoint == "dcs":
+        instance = SimpleNamespace(
+            args=args,
+            _lora_adapter_full={prefix: {"in": linear_in, "out": linear_out}} if paired else {},
+            _megatron=SimpleNamespace(base_param_prefix=env._base_param_prefix, mpu=env.mpu),
+        )
+        result = env._merge_full_base(instance, name, base)
+        expected_group = None
+    else:
+        instance = SimpleNamespace(
+            args=args, lora_alpha=8, lora_dim=2, _adapter_map={prefix: {"in": "A", "out": "B"}} if paired else {}
+        )
+        info = SimpleNamespace(name=name, attrs={"tensor_model_parallel": True, "partition_dim": 0})
+        result = env._merge_base_with_adapter(instance, info, base, {"A": linear_in, "B": linear_out}, "cpu")
+        expected_group = env.etp_group if expert else env.tp_group
+        if paired:
+            assert not result.requires_grad
+            assert result.tensor_model_parallel
+            assert result.partition_dim == 0
+    assert torch.equal(base, original)
+    if paired:
+        assert env.calls == [expected_group]
+        assert result.dtype == base.dtype
+        torch.testing.assert_close(result, (original.float() + 4 * (b @ a)).to(base.dtype))
+    else:
+        assert result is base
+        assert env.calls == []
+
+
+def test_adapter_splice_wrapper_forwards_bridge_export_options():
+    from relax.utils.megatron_bridge_utils import _make_adapter_splice_wrapper
+
+    bridge, model, excluded = object(), object(), {"mtp.layers.0.eh_proj"}
+    tasks = {"layer": []}
+
+    def build_tasks(self, megatron_model, conversion_tasks, *, exclude_adapter_base_prefixes):
+        assert self is bridge
+        assert megatron_model is model
+        assert exclude_adapter_base_prefixes is excluded
+        return conversion_tasks
+
+    result = _make_adapter_splice_wrapper(build_tasks)(bridge, model, tasks, exclude_adapter_base_prefixes=excluded)
+    assert result is tasks
+
+
 class TestPrefixJoin:
     """Base weight and its adapter must resolve to the SAME prefix key for the
     merge lookup."""
@@ -343,3 +447,173 @@ class TestPrefixJoin:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def _consume_lora_tensor_payload(payload, result):
+    from sglang.srt.utils import MultiprocessingSerializer
+
+    tensors = MultiprocessingSerializer.deserialize(payload)
+    result.put({name: tensor.tolist() for name, tensor in tensors.items()})
+
+
+@pytest.fixture
+def adapter_server_args():
+    return SimpleNamespace(
+        custom_megatron_init_path=None,
+        enable_mtp_training=False,
+        rollout_num_gpus_per_engine=8,
+        num_gpus_per_node=8,
+        hf_checkpoint="/test/model",
+        sglang_hf_checkpoint=None,
+        seed=42,
+        offload_rollout=True,
+        sglang_pp_size=1,
+        sglang_dp_size=1,
+        sglang_ep_size=1,
+        use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        fp16=False,
+        lora_rank=4,
+        lora_adapter_mode=True,
+        lora_target_modules=["linear_qkv"],
+    )
+
+
+@pytest.mark.parametrize("tp_size,global_pp_size", [(1, 1), (4, 1), (4, 2)])
+def test_colocate_adapter_tensor_rpc_roundtrip(monkeypatch, tmp_path, adapter_server_args, tp_size, global_pp_size):
+    """Exercise the producer, HTTP body, installed schema, and independent TP
+    consumers."""
+    import multiprocessing
+
+    from pydantic import TypeAdapter
+    from sglang.srt.managers.io_struct import LoadLoRAAdapterFromTensorsReqInput
+    from torch.multiprocessing import get_sharing_strategy
+
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as sync_module
+    from relax.backends.sglang.sglang_engine import SGLangEngine, _compute_server_args
+    from relax.distributed.ray.rollout import SglangConfig
+
+    args = adapter_server_args
+    args.sglang_pp_size = global_pp_size
+    yaml_path = tmp_path / "sglang.yaml"
+    yaml_path.write_text(
+        f"""sglang:
+  - name: actor
+    engine_groups:
+      - worker_type: regular
+        num_gpus: {tp_size}
+        num_gpus_per_engine: {tp_size}
+        overrides:
+          tp_size: {tp_size}
+          pp_size: 1
+          dp_size: 1
+"""
+    )
+    model = SglangConfig.from_yaml(str(yaml_path)).models[0]
+    model.resolve(args)
+    group = model.engine_groups[0]
+    server_args, _ = _compute_server_args(
+        args,
+        0,
+        "localhost:8000",
+        8001,
+        "localhost",
+        8002,
+        base_gpu_id=0,
+        sglang_overrides=group.overrides,
+        num_gpus_per_engine=group.num_gpus_per_engine,
+    )
+
+    adapter = {
+        "base_model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.arange(16, dtype=torch.bfloat16).reshape(
+            4, 4
+        ),
+        "base_model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.arange(16, dtype=torch.bfloat16).reshape(
+            4, 4
+        ),
+    }
+    config = {"r": 4, "lora_alpha": 8, "target_modules": ["q_proj"]}
+    calls = []
+
+    def request(endpoint, body):
+        assert endpoint == "load_lora_adapter_from_tensors"
+        req = TypeAdapter(LoadLoRAAdapterFromTensorsReqInput).validate_python(json.loads(json.dumps(body)))
+        assert req.config_dict == config
+        assert len(req.serialized_named_tensors) == server_args["tp_size"] == tp_size
+        context = multiprocessing.get_context("spawn")
+        results = context.Queue()
+        processes = [
+            context.Process(target=_consume_lora_tensor_payload, args=(payload, results))
+            for payload in req.serialized_named_tensors
+        ]
+        for process in processes:
+            process.start()
+        try:
+            expected = {name: value.tolist() for name, value in adapter.items()}
+            for _ in processes:
+                assert results.get(timeout=120) == expected
+            for process in processes:
+                process.join(timeout=30)
+                assert process.exitcode == 0
+            assert {name: value.tolist() for name, value in adapter.items()} == expected
+        finally:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+                    process.join()
+            results.close()
+        calls.append(req)
+        return {"success": True}
+
+    engine = object.__new__(SGLangEngine)
+    engine._make_request = request
+    unload = MagicMock(return_value={"success": True})
+    updater = object.__new__(sync_module.UpdateWeightFromTensor)
+    updater.args = args
+    updater._ipc_gather_group = object()
+    updater._ipc_gather_src = 0
+    updater._ipc_engine = SimpleNamespace(
+        load_lora_adapter_from_tensors=SimpleNamespace(remote=engine.load_lora_adapter_from_tensors),
+        unload_lora_adapter=SimpleNamespace(remote=unload),
+    )
+    updater._lora_sync = SimpleNamespace(
+        export_local_adapter=lambda _: adapter,
+        gather_full_adapter=lambda value, all_gather: value,
+        config_dict=lambda: config,
+    )
+    monkeypatch.setattr(sync_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(sync_module.dist, "get_world_size", lambda _: group.num_gpus_per_engine)
+    monkeypatch.setattr(sync_module.ray, "get", lambda value: value)
+    strategy = get_sharing_strategy()
+    updater._push_lora_adapter({}, first_sync=True)
+    adapter[next(iter(adapter))].add_(1)
+    updater._push_lora_adapter({}, first_sync=False)
+    assert len(calls) == 2
+    unload.assert_called_once()
+    assert get_sharing_strategy() == strategy
+
+
+@pytest.mark.parametrize(
+    "overrides,adapter_mode,error",
+    [
+        ({"tp_size": 2, "pp_size": 2}, True, "pp_size=1"),
+        ({"tp_size": 4, "dp_size": 2}, True, "dp_size=1"),
+        ({"tp_size": 2}, True, "tp_size to equal num_gpus_per_engine"),
+        ({"tp_size": 2, "pp_size": 2}, False, None),
+    ],
+    ids=["pipeline-parallel", "data-parallel", "tp-allocation-mismatch", "merge-pp2"],
+)
+def test_lora_engine_effective_topology(adapter_server_args, overrides, adapter_mode, error):
+    from relax.backends.sglang.sglang_engine import _compute_server_args
+
+    args = adapter_server_args
+    args.lora_adapter_mode = adapter_mode
+    positional = (args, 0, "localhost:8000", 8001, "localhost", 8002)
+    kwargs = dict(base_gpu_id=0, sglang_overrides=overrides, num_gpus_per_engine=4)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            _compute_server_args(*positional, **kwargs)
+    else:
+        server_args, _ = _compute_server_args(*positional, **kwargs)
+        assert server_args["tp_size"] == 2
+        assert server_args["pp_size"] == 2

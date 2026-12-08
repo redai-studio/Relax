@@ -37,7 +37,7 @@ async def _transfer_batch_to_data_system(
     partition open at once.
     """
 
-    from relax.utils.utils import build_rollout_custom_meta, convert_samples_to_train_data
+    from relax.utils.utils import put_rollout_batch
 
     samples = [sample for group in batch_samples for sample in group]
     for sample in samples:
@@ -45,15 +45,8 @@ async def _transfer_batch_to_data_system(
     try:
         batch_samples.sort(key=lambda group: group[0].index)
         samples = [sample for group in batch_samples for sample in group]
-        rollout_batch = convert_samples_to_train_data(args, samples)
-        custom_meta = build_rollout_custom_meta(rollout_batch)
-        if on_put_started is not None:
-            on_put_started()
-        await data_system_client.async_put(
-            data=rollout_batch,
-            partition_id=f"train_{partition_id}",
-            custom_meta=custom_meta,
-            is_last=is_last,
+        await put_rollout_batch(
+            args, data_system_client, f"train_{partition_id}", samples, is_last=is_last, on_put_started=on_put_started
         )
     finally:
         for sample in samples:
@@ -102,11 +95,21 @@ class TransferDomain:
                 "Agentic dynamic global batch size requires partial rollout and over-sampling "
                 "(over_sampling_batch_size > rollout_batch_size), and is incompatible with fully-async mode."
             )
-        self._transfer_batch_group_count = (
-            args.global_batch_size // args.num_iters_per_train_update // args.n_samples_per_prompt
-            if args.fully_async
-            else args.rollout_batch_size
-        )
+        if (
+            args.fully_async
+            and getattr(args, "use_dynamic_batch_size", False)
+            and not getattr(args, "custom_reward_post_process_path", None)
+        ):
+            # The training iterator owns the update quota. Publish each complete
+            # Group as soon as it is ready, unless a custom reward hook needs the
+            # original complete update batch for cross-Group processing.
+            self._transfer_batch_group_count = 1
+        else:
+            self._transfer_batch_group_count = (
+                args.global_batch_size // args.num_iters_per_train_update // args.n_samples_per_prompt
+                if args.fully_async
+                else args.rollout_batch_size
+            )
         self._fully_async = args.fully_async
         self._previous_partition: Optional[_Partition] = None
         self._current_partition: Optional[_Partition] = None

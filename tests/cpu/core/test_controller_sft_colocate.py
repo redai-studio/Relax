@@ -77,6 +77,7 @@ def test_register_all_serve_sft_colocate_uses_optional_roles(
     controller = Namespace(
         config=Namespace(
             colocate=True,
+            use_opd=False,
             resource={role: (1, 1) for role in algo},
             data_source_path="test.data_source",
         ),

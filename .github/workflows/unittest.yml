@@ -2,9 +2,9 @@ name: Unit Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/*"]
   pull_request:
-    branches: [main]
+    branches: [main, "release/*"]
   workflow_dispatch:
 
 permissions:
@@ -39,11 +39,11 @@ jobs:
           - suite: cpu
             name: Unit Tests (CPU)
             gpus: 0
-            pytest-args: tests/cpu examples/chunkflow/test/cpu
+            pytest-args: tests/cpu examples/chunkflow/test/cpu -n 6 --dist loadfile --max-worker-restart=0
           - suite: gpux1
             name: Unit Tests (H20, 1 GPU)
             gpus: 1
-            pytest-args: tests/ examples/chunkflow/test/gpu --ignore=tests/cpu --ignore=tests/gpux4
+            pytest-args: tests/ examples/chunkflow/test/gpu --ignore=tests/cpu --ignore=tests/gpux4 -n 3 --dist loadfile --max-worker-restart=0
           - suite: gpux4
             name: Unit Tests (H20, 4 GPUs)
             gpus: 4
@@ -126,10 +126,15 @@ jobs:
       - name: Run unit tests
         timeout-minutes: 20
         env:
+          GPU_COUNT: ${{ matrix.gpus }}
           PYTEST_ARGS: ${{ matrix.pytest-args }}
         run: |
           read -r -a pytest_args <<< "$PYTEST_ARGS"
-          docker exec "$CI_CONTAINER_NAME" bash -euo pipefail -c '
+          docker exec -e GPU_COUNT="$GPU_COUNT" "$CI_CONTAINER_NAME" bash -euo pipefail -c '
+            if [[ $GPU_COUNT == 0 ]]; then
+              # CUDA-linked extensions still need libcuda at import time.
+              export LD_LIBRARY_PATH="${CUDA_HOME}/compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            fi
             python -m pytest "$@" -v -ra --tb=short --durations=50 --junitxml=/artifacts/junit.xml \
               2>&1 | tee /artifacts/pytest.log
           ' bash "${pytest_args[@]}"
