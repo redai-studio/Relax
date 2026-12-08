@@ -8,6 +8,7 @@ import torch
 from megatron.core.ssm.gated_delta_net import common
 
 from relax.models.qwen3_8 import gdn_cp
+from relax.models.qwen3_8.ops import gdn_cp_ops
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for GDN CP Triton kernels")
@@ -25,12 +26,12 @@ def test_pack_unpack_runs_a2a_triton_bitwise_parity(dtype, sections, cp_size):
     x = torch.randn(s_in, 1, c_full, dtype=dtype, device=device)
 
     expected_send = torch.cat(torch.split(x.index_select(-1, perm).reshape(-1, c_full), c_hp, dim=1), dim=0)
-    actual_send = gdn_cp._pack_runs_to_a2a_triton(x, a2a_runs, cp_size)
+    actual_send = gdn_cp_ops.pack_runs_to_a2a_triton(x, a2a_runs, cp_size)
     torch.testing.assert_close(actual_send, expected_send, atol=0, rtol=0)
 
     grad_a2a = torch.randn_like(actual_send)
     expected_dx = torch.cat(torch.split(grad_a2a, s_in, dim=0), dim=-1).reshape(x.shape).index_select(-1, inv)
-    actual_dx = gdn_cp._unpack_a2a_to_runs_triton(grad_a2a, a2a_runs, cp_size, tuple(x.shape))
+    actual_dx = gdn_cp_ops.unpack_a2a_to_runs_triton(grad_a2a, a2a_runs, cp_size, tuple(x.shape))
     torch.testing.assert_close(actual_dx, expected_dx, atol=0, rtol=0)
 
 
@@ -43,12 +44,12 @@ def test_cp_blocks_transpose_triton_bitwise_parity(dtype, c_hp, cp_size):
     blocks = torch.randn(cp_size * s_out, c_hp, dtype=dtype, device=device)
 
     expected_flat = torch.cat(torch.split(blocks, s_out, dim=0), dim=-1).reshape(s_out, 1, cp_size * c_hp)
-    actual_flat = gdn_cp._cp_blocks_to_last_dim_triton(blocks, cp_size, (s_out, 1, cp_size * c_hp))
+    actual_flat = gdn_cp_ops.cp_blocks_to_last_dim_triton(blocks, cp_size, (s_out, 1, cp_size * c_hp))
     torch.testing.assert_close(actual_flat, expected_flat, atol=0, rtol=0)
 
     grad_flat = torch.randn_like(actual_flat)
     expected_blocks = torch.cat(torch.split(grad_flat.reshape(-1, cp_size * c_hp), c_hp, dim=1), dim=0)
-    actual_blocks = gdn_cp._last_dim_to_cp_blocks_triton(grad_flat, cp_size)
+    actual_blocks = gdn_cp_ops.last_dim_to_cp_blocks_triton(grad_flat, cp_size)
     torch.testing.assert_close(actual_blocks, expected_blocks, atol=0, rtol=0)
 
 
@@ -60,7 +61,7 @@ def test_permute_dim0_triton_bitwise_parity(dtype, c_dim):
     num_rows = 64
     x = torch.randn(num_rows, 1, c_dim, dtype=dtype, device=device)
     idx = torch.randperm(num_rows, device=device)
-    actual = gdn_cp._permute_dim0_triton(x, idx)
+    actual = gdn_cp_ops.permute_dim0_triton(x, idx)
     expected = x.index_select(0, idx)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
@@ -78,7 +79,7 @@ def test_fused_gather_rows_and_split4_cuda_bitwise_parity(dtype, sections, drop_
     x_act = x_ref.detach().clone().requires_grad_(True)
 
     ref_outs = torch.split(x_ref.index_select(0, idx).transpose(0, 1), sections, dim=-1)
-    act_outs = gdn_cp._FusedGatherRowsAndSplit4.apply(x_act, idx, inv, sections)
+    act_outs = gdn_cp_ops.FusedGatherRowsAndSplit4.apply(x_act, idx, inv, sections)
     for got, want in zip(act_outs, ref_outs, strict=True):
         assert got.is_contiguous()
         torch.testing.assert_close(got, want, atol=0, rtol=0)
@@ -95,14 +96,14 @@ def test_gdn_cp_triton_kernels_handle_empty_inputs():
     device = torch.device("cuda")
     _, _, a2a_runs = gdn_cp._head_permutations((16, 8, 8), 2, device)
     empty_x = torch.empty((0, 1, 32), dtype=torch.bfloat16, device=device)
-    assert gdn_cp._pack_runs_to_a2a_triton(empty_x, a2a_runs, 2).shape == (0, 16)
+    assert gdn_cp_ops.pack_runs_to_a2a_triton(empty_x, a2a_runs, 2).shape == (0, 16)
     empty_g = torch.empty((0, 16), dtype=torch.bfloat16, device=device)
-    assert gdn_cp._unpack_a2a_to_runs_triton(empty_g, a2a_runs, 2, (0, 1, 32)).shape == (0, 1, 32)
-    assert gdn_cp._cp_blocks_to_last_dim_triton(empty_g, 2, (0, 1, 32)).shape == (0, 1, 32)
-    assert gdn_cp._last_dim_to_cp_blocks_triton(empty_x, 2).shape == (0, 16)
+    assert gdn_cp_ops.unpack_a2a_to_runs_triton(empty_g, a2a_runs, 2, (0, 1, 32)).shape == (0, 1, 32)
+    assert gdn_cp_ops.cp_blocks_to_last_dim_triton(empty_g, 2, (0, 1, 32)).shape == (0, 1, 32)
+    assert gdn_cp_ops.last_dim_to_cp_blocks_triton(empty_x, 2).shape == (0, 16)
     empty_idx = torch.empty((0,), dtype=torch.int64, device=device)
-    assert gdn_cp._permute_dim0_triton(empty_x, empty_idx).shape == (0, 1, 32)
-    y0, y1, y2, y3 = gdn_cp._gather_rows_split4_triton(empty_x, empty_idx, (16, 8, 4, 4))
+    assert gdn_cp_ops.permute_dim0_triton(empty_x, empty_idx).shape == (0, 1, 32)
+    y0, y1, y2, y3 = gdn_cp_ops.gather_rows_split4_triton(empty_x, empty_idx, (16, 8, 4, 4))
     assert (y0.shape, y1.shape, y2.shape, y3.shape) == ((1, 0, 16), (1, 0, 8), (1, 0, 4), (1, 0, 4))
-    assert gdn_cp._gather_split4_to_rows_triton(y0, y1, y2, y3, empty_idx, (16, 8, 4, 4)).shape == (0, 1, 32)
+    assert gdn_cp_ops.gather_split4_to_rows_triton(y0, y1, y2, y3, empty_idx, (16, 8, 4, 4)).shape == (0, 1, 32)
     assert common._build_head_perm_for_split_sections((16, 8, 8), 2, device).numel() == 32
