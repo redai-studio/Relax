@@ -447,17 +447,19 @@ class TestStripParamNamePrefix:
 class TestRemovePadding:
     """Test the real ``remove_padding`` function."""
 
-    def test_embedding_padding_removed(self):
+    @pytest.mark.parametrize("prefix", ["module.module.", "module.module.language_model."])
+    def test_embedding_padding_removed(self, prefix: str) -> None:
         vocab_size = 100
         padded = torch.randn(128, 64)
-        result = remove_padding("module.module.embedding.word_embeddings.weight", padded, vocab_size)
+        result = remove_padding(f"{prefix}embedding.word_embeddings.weight", padded, vocab_size)
         assert result.shape == (100, 64)
         assert torch.equal(result, padded[:100])
 
-    def test_output_layer_padding_removed(self):
+    @pytest.mark.parametrize("prefix", ["module.module.", "module.module.language_model."])
+    def test_output_layer_padding_removed(self, prefix: str) -> None:
         vocab_size = 100
         padded = torch.randn(128, 64)
-        result = remove_padding("module.module.output_layer.weight", padded, vocab_size)
+        result = remove_padding(f"{prefix}output_layer.weight", padded, vocab_size)
         assert result.shape == (100, 64)
         assert torch.equal(result, padded[:100])
 
