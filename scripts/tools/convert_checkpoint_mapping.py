@@ -76,7 +76,7 @@ def build_conversions(
 ) -> list[Conversion]:
     """Build a metadata-only plan; every supported model tensor is consumed."""
     standard_norm = config.get("model_type") in ("qwen3_5_moe", "qwen3_5_moe_text")
-    if not standard_norm and config.get("model_type") not in ("qwen4_exp", "qwen4_exp_text"):
+    if not standard_norm and config.get("model_type") not in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe"):
         raise ValueError(f"No CPU checkpoint mapping for model_type={config.get('model_type')!r}")
     names = {normalize_key(key): key for key in tensors}
     if len(names) != len(tensors):

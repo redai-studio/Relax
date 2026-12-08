@@ -224,9 +224,14 @@ def test_cpu_export_round_trip_without_model_or_cuda(
     assert not list(tmp_path.glob("export.incomplete-*"))
 
 
-@pytest.mark.parametrize("reference_layout", ["bf16", "fp8", "fp8_with_float_ple"])
+@pytest.mark.parametrize(
+    ("model_type", "reference_layout"),
+    [("qwen4_exp", "bf16"), ("qwen4_exp", "fp8"), ("qwen4_exp", "fp8_with_float_ple"), ("qwen4_moe", "bf16")],
+)
 @_cpu_only
-def test_cpu_export_merges_native_lora_before_hf_mapping(tmp_path: Path, reference_layout: str) -> None:
+def test_cpu_export_merges_native_lora_before_hf_mapping(
+    tmp_path: Path, model_type: str, reference_layout: str
+) -> None:
     import io
 
     model, checkpoint, output = (tmp_path / name for name in ("hf", "dcp", "output"))
@@ -236,7 +241,7 @@ def test_cpu_export_merges_native_lora_before_hf_mapping(tmp_path: Path, referen
     if fp8_reference:
         ple_dtype = "float32" if reference_layout == "fp8_with_float_ple" else "float8_e4m3fn"
         text.update(quantization_config={"quant_method": "fp8"}, ple_embedding_dtype=ple_dtype)
-    (model / "config.json").write_text(json.dumps({"model_type": "qwen4_exp", "text_config": text}))
+    (model / "config.json").write_text(json.dumps({"model_type": model_type, "text_config": text}))
     src = "language_model.decoder.layers.0."
     dst = "model.language_model.layers.0."
     gdn = src + "self_attention.in_proj"
@@ -267,6 +272,12 @@ def test_cpu_export_merges_native_lora_before_hf_mapping(tmp_path: Path, referen
     )
     for name, rows in (("q", [0, 2, 1, 3]), ("k", [4]), ("v", [5])):
         expected[f"mtp.layers.0.self_attn.{name}_proj.weight"] = fused[rows]
+    fc1 = src + "mlp.experts.experts.linear_fc1"
+    state[fc1 + ".weight"] = torch.zeros(2, 4, 2, dtype=torch.bfloat16)
+    state[fc1 + ".adapter.linear_in.weight"] = torch.stack((a, -a))
+    expert_b = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4, 1)
+    state[fc1 + ".adapter.linear_out.weight"] = expert_b
+    expected[dst + "mlp.experts.gate_up_proj"] = 3 * torch.stack((expert_b[0] @ a, -(expert_b[1] @ a)))
     ple = "ple.ple_embedding.ngram_embedding."
     state[src + "per_layer_embedding.ple_embedding.ngram_embedding.weight"] = a.clone()
     expected[dst + ple + "shard_0.weight"] = a
