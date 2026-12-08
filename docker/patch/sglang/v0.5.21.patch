@@ -18573,7 +18573,7 @@ diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/manager
 diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
 --- a/python/sglang/srt/managers/tokenizer_manager.py
 +++ b/python/sglang/srt/managers/tokenizer_manager.py
-@@ -2345,14 +2345,16 @@
+@@ -2345,14 +2345,17 @@
                          next_abort = now + 1.0
                      await asyncio.sleep(0.01)
 
@@ -18592,6 +18592,7 @@ diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt
 -            if not success:
 -                message = " | ".join(result.message for result in results if not result.success)
 -                raise fastapi.HTTPException(status_code=400, detail=message)
++            self.is_pause = True
 +            await self._await_scheduler_resume(obj)
              self.is_pause = False
              self.is_pause_cond.notify_all()
@@ -18613,47 +18614,47 @@ diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang
 
  import psutil
  import setproctitle
-@@ -507,6 +510,9 @@
+@@ -507,6 +510,8 @@
 
      async def router_worker_obj(self):
          """Forward path: workers → scheduler, with pause/continue broadcast."""
-+        # Each worker's communicator serializes scheduler resumes. Its final
-+        # broadcast request is sent on the same socket before its next resume.
-+        pending_resume = {}
++        # Only the most recently accepted control may reopen admission.
++        pending_resume = None
          while True:
              recv_obj = await async_sock_recv(self.receive_from_worker)
 
-@@ -520,7 +526,12 @@
+@@ -520,7 +525,12 @@
                  continue
 
              if isinstance(recv_obj, PauseContinueBroadcastReq):
 -                # The originating worker sends this only after scheduler ACKs.
 +                origin = recv_obj.http_worker_ipc
-+                if pending_resume.get(origin) != recv_obj.rid:
++                if pending_resume != (origin, recv_obj.rid):
 +                    recv_obj.superseded = True
 +                    self.socket_mapping.send_output(origin, recv_obj)
 +                    continue
-+                del pending_resume[origin]
++                pending_resume = None
                  for ipc_name in self.all_worker_ipcs:
                      self.socket_mapping.send_output(ipc_name, recv_obj)
                  continue
-@@ -529,9 +540,14 @@
+@@ -529,9 +539,14 @@
                  recv_obj, (PauseGenerationReqInput, ContinueGenerationReqInput)
              ):
                  if isinstance(recv_obj, PauseGenerationReqInput):
--                    broadcast = PauseContinueBroadcastReq(is_pause=True)
-+                    pending_resume.clear()
-+                    broadcast = PauseContinueBroadcastReq(
-+                        is_pause=True, rid=recv_obj.rid, http_worker_ipc=recv_obj.http_worker_ipc
-+                    )
-                     for ipc_name in self.all_worker_ipcs:
-                         self.socket_mapping.send_output(ipc_name, broadcast)
++                    pending_resume = None
++                    broadcast = PauseContinueBroadcastReq(is_pause=True, rid=recv_obj.rid)
 +                else:
-+                    pending_resume[recv_obj.http_worker_ipc] = recv_obj.rid
++                    pending_resume = (recv_obj.http_worker_ipc, recv_obj.rid)
++                    # Close admission during preparation without acknowledging any waiter.
+                     broadcast = PauseContinueBroadcastReq(is_pause=True)
+-                    for ipc_name in self.all_worker_ipcs:
+-                        self.socket_mapping.send_output(ipc_name, broadcast)
++                for ipc_name in self.all_worker_ipcs:
++                    self.socket_mapping.send_output(ipc_name, broadcast)
                  # Forward to scheduler rank 0 (it broadcasts to all TP/PP/DP
                  # ranks internally). Skip for abort mode which drains via polling.
                  if not (
-@@ -685,7 +701,7 @@
+@@ -685,7 +700,7 @@
          self._dispatch_to_scheduler(reg)
 
          # Future for awaiting pause/continue broadcast confirmation
@@ -18662,7 +18663,7 @@ diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang
 
          # Register PauseContinueBroadcastReq in the result dispatcher so
          # handle_loop routes it to _handle_pause_continue_broadcast
-@@ -695,13 +711,19 @@
+@@ -695,13 +710,19 @@
              [(PauseContinueBroadcastReq, self._handle_pause_continue_broadcast)]
          )
 
@@ -18672,7 +18673,7 @@ diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang
 +        try:
 +            self._dispatch_to_scheduler(obj)
 +            if not await waiter:
-+                raise HTTPException(status_code=409, detail="A newer pause superseded this resume")
++                raise HTTPException(status_code=409, detail="A newer generation control superseded this resume")
 +        finally:
 +            del self._pause_continue_waiters[obj.rid]
 +
@@ -18688,7 +18689,7 @@ diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang
 
          if obj.mode == "abort":
              # Abort polling: only the originator checks its own lock state
-@@ -713,11 +735,10 @@
+@@ -713,11 +734,10 @@
                  await asyncio.sleep(1.0)
 
      async def continue_generation(self, obj: ContinueGenerationReqInput):
@@ -18699,12 +18700,12 @@ diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang
 -        await self._pause_continue_future
 +        obj.rid = uuid.uuid4().hex
 +        await self._await_scheduler_resume(obj)
-+        # Only the router orders this completion against other workers' pauses.
++        # Only the router orders this completion against subsequent generation controls.
 +        await self._await_admission_broadcast(PauseContinueBroadcastReq(is_pause=False, rid=obj.rid))
 
      def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
          """Called from handle_loop when a broadcast arrives from the router."""
-@@ -726,17 +747,15 @@
+@@ -726,17 +746,15 @@
 
      async def _apply_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
          """Apply pause/continue state under the condition lock."""
