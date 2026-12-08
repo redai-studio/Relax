@@ -385,10 +385,9 @@ def test_sparse_ack_prefetch_borrows_bounded_views_and_fences_reuse(monkeypatch,
         for key, value in host.items()
     ]
     current = {key: value + 100 for key, value in host.items()}
-    visited, addresses, static = [], [], {}
-    with source._prefetch_rows(range(len(host)), previous, True, static=static) as rows:
+    visited, addresses = [], []
+    with source._prefetch_rows(range(len(host)), previous, True) as rows:
         for i in rows:
-            static["lease"] = i
             key = source.keys[i]
             active = previous.active.get(key)
             assert (active is None) == (key == "large")
@@ -402,15 +401,13 @@ def test_sparse_ack_prefetch_borrows_bounded_views_and_fences_reuse(monkeypatch,
             assert torch.equal(values, current[key])
             visited.append(i)
     assert visited == list(range(len(host))) and len(set(addresses)) == 2
-    assert not static
     assert not previous.active and all(slot.numel() <= 16 for slot in previous._slots if slot is not None)
     assert sum(event[:2] == (copies, "wait") for event in events) == 5
     with pytest.raises(RuntimeError, match="projection failed"):
-        with source._prefetch_rows(range(3), previous, True, static=static) as rows:
+        with source._prefetch_rows(range(3), previous, True) as rows:
             next(rows)
-            static["lease"] = object()
             raise RuntimeError("projection failed")
-    assert not static and not previous.active and events[-1] == (copies, "wait", compute)
+    assert not previous.active and events[-1] == (copies, "wait", compute)
     previous.join_prefetch(compute)
     assert events[-1] == (compute, "wait", copies)
     # Unpinned host inputs and a disabled prefetch slot retain ordinary reads.
@@ -436,59 +433,6 @@ def test_sparse_ack_prefetch_borrows_bounded_views_and_fences_reuse(monkeypatch,
         )
         assert [entry.name for chunk in chunks for entry in chunk] == list(host)
         assert all(torch.equal(entry.values, current[entry.name]) for chunk in chunks for entry in chunk)
-        assert source.metrics["static_nonzero_rows"] == 0  # ordinary CPU fallback
         assert source.metrics["groups"][0]["rows"] == len(host)
     finally:
         dist.destroy_process_group()
-
-
-def test_static_copy_group_matches_projection_with_empty_nan_and_overlapping_ranges(monkeypatch):
-    from relax.backends.megatron.weight_update.projection import McoreParamExport, ShardSpec
-
-    source = BridgeShardSource(None)
-    source.keys = ["empty", "mixed", "nan"]
-    before = {key: torch.ones(12, dtype=torch.bfloat16) for key in source.keys}
-    current = {key: value.clone() for key, value in before.items()}
-    current["mixed"][[0, 5, 6, 7, 11]] = torch.tensor([-0.0, float("inf"), 3, 0, 5]).bfloat16()
-    before["mixed"][2] = current["mixed"][2] = float("nan")
-    current["nan"].copy_(current["mixed"])
-    current["nan"][11] = float("nan")
-    ranges = {"gate": (0, 6), "up": (6, 12), "overlap": (3, 9)}
-    source.dtypes = source.output_dtypes = [torch.bfloat16] * 3
-    source.index = [
-        McoreParamExport(
-            key,
-            current[key],
-            ShardSpec((12,)),
-            None,
-            None,
-            [(name, (6,)) for name in ("other_expert", "up", "overlap", "gate")],
-            local_hf_ranges=ranges,
-        )
-        for key in source.keys
-    ]
-    expected = [source._project_local(i, current, before, "cpu", True) for i in range(3)]
-    previous = SimpleNamespace(active=before, device=torch.device("cpu"))
-    group = [SimpleNamespace(name=i, src_rank=0) for i in range(3)]
-    reads, cpu = [], torch.Tensor.cpu
-
-    def count_read(tensor, *args, **kwargs):
-        reads.append(tensor.numel())
-        return cpu(tensor, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(torch.Tensor, "cpu", count_read)
-        static = source._static_masks(group, current, previous)
-    assert len(reads) == 1 and set(static) == {0, 1}
-
-    def no_dynamic_nonzero(*args, **kwargs):
-        pytest.fail("eligible copy-group rows must not read dynamic nonzero counts")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(torch.Tensor, "nonzero", no_dynamic_nonzero)
-        actual = [source._project_local(i, current, before, "cpu", True, static=static[i]) for i in (0, 1)]
-    actual.append(source._project_local(2, current, before, "cpu", True, static=static.get(2)))
-    for result, reference in zip(actual, expected, strict=True):
-        assert result[0] == reference[0]
-        for value, want in zip(result[1:], reference[1:], strict=True):
-            assert torch.equal(value.view(torch.int16), want.view(torch.int16))
