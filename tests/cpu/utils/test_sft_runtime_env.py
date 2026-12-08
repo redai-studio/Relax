@@ -58,15 +58,21 @@ def test_post_process_env_propagates_sft_tq_shards(monkeypatch):
     assert runtime_env["env_vars"]["RELAX_SFT_TQ_SHARDS"] == "4"
 
 
-@pytest.mark.parametrize("override", [None, "1"])
-def test_post_process_env_forwards_wdm_checksum_policy(monkeypatch, override):
+@pytest.mark.parametrize(
+    "configured", [{}, {"WDM_MEDIA_BUNDLE_ROOTS": "/worker/bundles", "WDM_MEDIA_BUNDLE_VERIFY_SHA256": "1"}]
+)
+def test_post_process_env_forwards_wdm_settings(monkeypatch, configured):
+    driver_wdm = {"WDM_MEDIA_BUNDLE_ROOTS": "/driver/bundles", "WDM_MEDIA_BUNDLE_VERIFY_SHA256": "0"}
+    monkeypatch.setenv("RELAX_PROPAGATE_ENV_VARS", "OMP_NUM_THREADS")
+    monkeypatch.setenv("OMP_NUM_THREADS", "2")
+    monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", driver_wdm["WDM_MEDIA_BUNDLE_ROOTS"])
     monkeypatch.setenv("WDM_MEDIA_BUNDLE_VERIFY_SHA256", "0")
     monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
-    env_vars = {} if override is None else {"WDM_MEDIA_BUNDLE_VERIFY_SHA256": override}
 
-    worker_env = post_process_env(_make_args(), {"env_vars": env_vars})["env_vars"]
+    worker_env = post_process_env(_make_args(), {"env_vars": configured.copy()})["env_vars"]
 
-    assert worker_env["WDM_MEDIA_BUNDLE_VERIFY_SHA256"] == (override or "0")
+    assert {name: worker_env[name] for name in driver_wdm} == driver_wdm | configured
+    assert worker_env["OMP_NUM_THREADS"] == "2"
 
 
 @pytest.mark.parametrize(("configured_shards", "expected_capacity"), [("2", "4"), ("", "1"), (None, "2")])
