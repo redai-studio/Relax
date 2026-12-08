@@ -2809,6 +2809,17 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Allow dynamically adding frozen GenRM replicas on extra Ray GPUs.",
             )
             parser.add_argument(
+                "--genrm-elastic-config",
+                type=json.loads,
+                default=None,
+                help=(
+                    "Optional JSON overrides for elastic GenRM replicas. "
+                    "Supply num_gpus_per_engine, engine_config, or both. "
+                    "Omitted fields inherit from the fixed GenRM instance. "
+                    """Example: '{"num_gpus_per_engine": 4, "engine_config": {"mem_fraction_static": 0.8}}'."""
+                ),
+            )
+            parser.add_argument(
                 "--genrm-num-gpus",
                 type=int,
                 default=1,
@@ -2854,7 +2865,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "model_path (str, required), num_gpus (int, required), "
                     "num_gpus_per_engine (int, optional, defaults to --genrm-num-gpus-per-engine), "
                     "engine_config (dict, optional, defaults to --genrm-engine-config), "
-                    "sampling_config (dict, optional, defaults to --genrm-sampling-config). "
+                    "sampling_config (dict, optional, defaults to --genrm-sampling-config), "
+                    "elastic_config (dict, optional, overrides --genrm-elastic-config for this instance). "
                     'Example: \'{"quality": {"model_path": "/a", "num_gpus": 4}, '
                     '"safety": {"model_path": "/b", "num_gpus": 4}}\'. '
                     "When set, this takes priority over --genrm-model-path (and the latter is ignored "
@@ -3364,6 +3376,64 @@ _MTP_ONLY_PARAM_PATTERN = r"(^|\.)mtp(\.|$)"
 
 
 _GENRM_DEFAULT_INSTANCE_KEY = "__default__"
+_GENRM_ELASTIC_PLACEMENT_FIELDS = {
+    "tp_size",
+    "nnodes",
+    "node_rank",
+    "host",
+    "port",
+    "nccl_port",
+    "dist_init_addr",
+    "base_gpu_id",
+    "gpu_id_step",
+}
+
+
+def _parse_genrm_elastic_config(config: object, name: str) -> dict:
+    if config is None:
+        return {}
+    if not isinstance(config, dict):
+        raise ValueError(f"{name} must be a JSON object.")
+
+    unknown = config.keys() - {"num_gpus_per_engine", "engine_config"}
+    if unknown:
+        raise ValueError(f"Unknown fields in {name}: {', '.join(sorted(unknown))}.")
+    if "num_gpus_per_engine" in config:
+        width = config["num_gpus_per_engine"]
+        if type(width) is not int or width <= 0:
+            raise ValueError(f"{name}.num_gpus_per_engine must be a positive integer.")
+
+    engine_config = config.get("engine_config", {})
+    if not isinstance(engine_config, dict):
+        raise ValueError(f"{name}.engine_config must be a JSON object.")
+    reserved = engine_config.keys() & (
+        _GENRM_ELASTIC_PLACEMENT_FIELDS | {"model_path", "tokenizer_path", "revision", "tokenizer_revision"}
+    )
+    if reserved:
+        raise ValueError(f"{name}.engine_config cannot override these fields: {', '.join(sorted(reserved))}.")
+    return config
+
+
+def _resolve_genrm_elastic_config(
+    instance: dict, defaults: dict, overrides: dict, gpus_per_node: int, name: str
+) -> dict | None:
+    width = overrides.get("num_gpus_per_engine", defaults.get("num_gpus_per_engine"))
+    engine_overrides = {**defaults.get("engine_config", {}), **overrides.get("engine_config", {})}
+    if width is None and not engine_overrides:
+        return None
+    if width is None:
+        width = instance["num_gpus_per_engine"]
+    if gpus_per_node <= 0:
+        raise ValueError("--num-gpus-per-node must be positive for elastic GenRM.")
+    if width > gpus_per_node and width % gpus_per_node:
+        raise ValueError(f"{name} spans multiple nodes and requires a multiple of {gpus_per_node} GPUs per engine.")
+
+    # Placement fields describe the fixed engine. Derive them from the new placement group.
+    engine_config = {
+        key: value for key, value in instance["engine_config"].items() if key not in _GENRM_ELASTIC_PLACEMENT_FIELDS
+    }
+    engine_config.update(engine_overrides)
+    return {"num_gpus_per_engine": width, "engine_config": engine_config}
 
 
 def _resolve_genrm_instances(args) -> dict:
@@ -3372,8 +3442,11 @@ def _resolve_genrm_instances(args) -> dict:
 
     Returns an empty dict if genRM is not enabled at all. Each spec has keys
     ``model_path``, ``num_gpus``, ``num_gpus_per_engine``, ``engine_config``,
-    ``sampling_config``.
+    ``sampling_config``, and ``elastic_config``.
     """
+    elastic_defaults = _parse_genrm_elastic_config(
+        getattr(args, "genrm_elastic_config", None), "--genrm-elastic-config"
+    )
     instances = args.genrm_instances
     if instances is not None:
         if not isinstance(instances, dict) or not instances:
@@ -3402,27 +3475,35 @@ def _resolve_genrm_instances(args) -> dict:
                     "Each genRM instance must explicitly state its GPU budget "
                     "(no implicit even split across instances)."
                 )
-            resolved[key] = {
+            instance = {
                 "model_path": spec["model_path"],
                 "num_gpus": spec["num_gpus"],
                 "num_gpus_per_engine": spec.get("num_gpus_per_engine") or args.genrm_num_gpus_per_engine,
                 "engine_config": spec.get("engine_config", args.genrm_engine_config) or {},
                 "sampling_config": spec.get("sampling_config", args.genrm_sampling_config) or {},
             }
+            name = f"--genrm-instances[{key!r}].elastic_config"
+            overrides = _parse_genrm_elastic_config(spec.get("elastic_config"), name)
+            instance["elastic_config"] = _resolve_genrm_elastic_config(
+                instance, elastic_defaults, overrides, args.num_gpus_per_node, name
+            )
+            resolved[key] = instance
         return resolved
 
     if args.genrm_model_path is None:
         return {}
 
-    return {
-        _GENRM_DEFAULT_INSTANCE_KEY: {
-            "model_path": args.genrm_model_path,
-            "num_gpus": args.genrm_num_gpus,
-            "num_gpus_per_engine": args.genrm_num_gpus_per_engine,
-            "engine_config": args.genrm_engine_config or {},
-            "sampling_config": args.genrm_sampling_config or {},
-        }
+    instance = {
+        "model_path": args.genrm_model_path,
+        "num_gpus": args.genrm_num_gpus,
+        "num_gpus_per_engine": args.genrm_num_gpus_per_engine,
+        "engine_config": args.genrm_engine_config or {},
+        "sampling_config": args.genrm_sampling_config or {},
     }
+    instance["elastic_config"] = _resolve_genrm_elastic_config(
+        instance, elastic_defaults, {}, args.num_gpus_per_node, "--genrm-elastic-config"
+    )
+    return {_GENRM_DEFAULT_INSTANCE_KEY: instance}
 
 
 def _validate_genrm_resource_config(args, instance_specs: dict) -> None:

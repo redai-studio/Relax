@@ -316,7 +316,9 @@ def create_genrm_managers(args, pg, runtime_env=None):
 
     instance_specs = args._genrm_instances_resolved
     if list(instance_specs.keys()) == ["__default__"]:
-        return {"__default__": create_genrm_manager(args, pg, runtime_env=runtime_env)}
+        instance_args = copy.copy(args)
+        instance_args.genrm_elastic_config = instance_specs["__default__"].get("elastic_config")
+        return {"__default__": create_genrm_manager(instance_args, pg, runtime_env=runtime_env)}
     port_window_indices = {key: index for index, key in enumerate(instance_specs)}
 
     def _build_genrm_manager_args(base_args, key, spec):
@@ -326,6 +328,7 @@ def create_genrm_managers(args, pg, runtime_env=None):
         instance_args.genrm_num_gpus_per_engine = spec["num_gpus_per_engine"]
         instance_args.genrm_engine_config = spec["engine_config"]
         instance_args.genrm_sampling_config = spec["sampling_config"]
+        instance_args.genrm_elastic_config = spec.get("elastic_config")
         return instance_args
 
     def _spawn_genrm_manager(key, instance_args, bundle_offset, spec):

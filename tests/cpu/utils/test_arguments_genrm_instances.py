@@ -10,7 +10,9 @@ because it has no dependency on the rest of the argument surface.
 """
 
 import importlib
+import json
 import sys
+from argparse import ArgumentParser
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -20,7 +22,7 @@ import pytest
 def _arguments_module(monkeypatch):
     router_pkg = ModuleType("sglang_router")
     launch_router = ModuleType("sglang_router.launch_router")
-    launch_router.RouterArgs = object
+    launch_router.RouterArgs = SimpleNamespace(add_cli_args=lambda *args, **kwargs: None)
     monkeypatch.setitem(sys.modules, "sglang_router", router_pkg)
     monkeypatch.setitem(sys.modules, "sglang_router.launch_router", launch_router)
 
@@ -57,6 +59,7 @@ def _args(**overrides):
         genrm_model_path=None,
         genrm_num_gpus=1,
         genrm_num_gpus_per_engine=1,
+        num_gpus_per_node=8,
         genrm_engine_config=None,
         genrm_sampling_config=None,
     )
@@ -81,6 +84,7 @@ def test_legacy_single_model_path_normalizes_to_default_key(_resolve_genrm_insta
         "num_gpus_per_engine": 2,
         "engine_config": {},
         "sampling_config": {},
+        "elastic_config": None,
     }
 
 
@@ -126,6 +130,91 @@ def test_genrm_instances_per_instance_falls_back_to_global_defaults(_resolve_gen
     assert resolved["safety"]["num_gpus_per_engine"] == 2  # explicit override kept
     assert resolved["quality"]["engine_config"] == {"mem_fraction_static": 0.3}
     assert resolved["quality"]["sampling_config"] == {"temperature": 0.5}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "width", "memory_fraction"),
+    [
+        ({"num_gpus_per_engine": 4}, 4, 0.35),
+        ({"engine_config": {"mem_fraction_static": 0.8}}, 8, 0.8),
+        ({"num_gpus_per_engine": 4, "engine_config": {"mem_fraction_static": 0.8}}, 4, 0.8),
+    ],
+)
+def test_genrm_elastic_config_inherits_omitted_fields(_arguments_module, overrides, width, memory_fraction):
+    parser = _arguments_module.get_slime_extra_args_provider()(ArgumentParser())
+    args = parser.parse_args(
+        [
+            "--genrm-model-path",
+            "/judge",
+            "--genrm-num-gpus",
+            "8",
+            "--genrm-num-gpus-per-engine",
+            "8",
+            "--genrm-engine-config",
+            '{"tp_size": 8, "context_length": 16384, "mem_fraction_static": 0.35}',
+            "--genrm-sampling-config",
+            '{"temperature": 0}',
+            "--genrm-elastic-config",
+            json.dumps(overrides),
+        ]
+    )
+
+    instance = _arguments_module._resolve_genrm_instances(args)["__default__"]
+
+    assert instance["elastic_config"] == {
+        "num_gpus_per_engine": width,
+        "engine_config": {"context_length": 16384, "mem_fraction_static": memory_fraction},
+    }
+    assert instance["num_gpus_per_engine"] == 8
+    assert instance["engine_config"] == {"tp_size": 8, "context_length": 16384, "mem_fraction_static": 0.35}
+    assert instance["sampling_config"] == {"temperature": 0}
+
+
+def test_genrm_elastic_instance_config_overrides_only_its_fields(_resolve_genrm_instances):
+    args = _args(
+        genrm_elastic_config={"num_gpus_per_engine": 4, "engine_config": {"mem_fraction_static": 0.8}},
+        genrm_instances={
+            "quality": {
+                "model_path": "/quality",
+                "num_gpus": 8,
+                "num_gpus_per_engine": 8,
+                "engine_config": {"context_length": 16384},
+                "elastic_config": {"engine_config": {"max_running_requests": 96}},
+            },
+            "safety": {
+                "model_path": "/safety",
+                "num_gpus": 4,
+                "num_gpus_per_engine": 4,
+                "engine_config": {"context_length": 8192},
+                "elastic_config": {"num_gpus_per_engine": 2},
+            },
+        },
+    )
+
+    resolved = _resolve_genrm_instances(args)
+
+    assert resolved["quality"]["elastic_config"] == {
+        "num_gpus_per_engine": 4,
+        "engine_config": {"context_length": 16384, "mem_fraction_static": 0.8, "max_running_requests": 96},
+    }
+    assert resolved["safety"]["elastic_config"] == {
+        "num_gpus_per_engine": 2,
+        "engine_config": {"context_length": 8192, "mem_fraction_static": 0.8},
+    }
+
+
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        ({"num_gpus_per_engine": True}, "positive integer"),
+        ({"num_gpus_per_engine": 12}, "multiple of 8"),
+        ({"engine_config": {"tp_size": 8}}, "cannot override these fields: tp_size"),
+        ({"engine_config": {"model_path": "/other"}}, "cannot override these fields: model_path"),
+    ],
+)
+def test_genrm_elastic_config_rejects_invalid_placement_or_model_overrides(_resolve_genrm_instances, config, message):
+    with pytest.raises(ValueError, match=message):
+        _resolve_genrm_instances(_args(genrm_model_path="/judge", genrm_elastic_config=config))
 
 
 def test_genrm_instances_requires_model_path(_resolve_genrm_instances):

@@ -389,7 +389,10 @@ class GenRMManager(_GenRMEnginePool):
                 self._elastic.retry_cleanup(deadline=min(deadline, time.monotonic() + 2))
 
         wait = partial(wait_for_replica, poll=poll)
+        elastic_config = getattr(self.args, "genrm_elastic_config", None)
         width = self.args.genrm_num_gpus_per_engine
+        if elastic_config is not None:
+            width = elastic_config["num_gpus_per_engine"]
         binding = allocate_replica(
             replica,
             width,
@@ -400,6 +403,9 @@ class GenRMManager(_GenRMEnginePool):
         )
         config = copy.copy(self.args)
         config.genrm_num_gpus = width
+        config.genrm_num_gpus_per_engine = width
+        if elastic_config is not None:
+            config.genrm_engine_config = elastic_config["engine_config"]
         config._genrm_colocate_with_rollout = False
         config.colocate = False
         config._genrm_elastic_replica = True

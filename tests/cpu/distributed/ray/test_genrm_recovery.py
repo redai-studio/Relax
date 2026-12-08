@@ -25,7 +25,10 @@ import requests
 try:
     import ray
 
+    from relax.distributed.ray import genrm as genrm_module
     from relax.distributed.ray.genrm import GenRMManager, _is_engine_dead
+    from relax.distributed.ray.genrm_elastic import GenRMElasticPool
+    from relax.distributed.ray.placement_group import create_genrm_managers
 
     HAS_DEPS = True
 except ImportError:
@@ -159,3 +162,74 @@ def test_genrm_placement_keeps_engines_inside_their_gpu_region(
         assert owns_pg is False
         assert gpu_index == expected_index
         assert gpu_index + manager.num_gpu_per_engine <= len(pg[1])
+
+
+@pytest.mark.parametrize(
+    ("elastic_config", "expected_width", "expected_memory_fraction"),
+    [
+        (None, 8, 0.35),
+        ({"num_gpus_per_engine": 4, "engine_config": {"mem_fraction_static": 0.8}}, 4, 0.8),
+    ],
+    ids=["inherit-fixed-spec", "elastic-spec"],
+)
+def test_genrm_scale_out_uses_same_width_for_placement_and_engine(
+    monkeypatch, elastic_config, expected_width, expected_memory_fraction
+):
+    manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    fixed_engine_config = {"mem_fraction_static": 0.35, "context_length": 16384}
+    resolved_config = None
+    if elastic_config is not None:
+        resolved_config = {
+            **elastic_config,
+            "engine_config": {**fixed_engine_config, **elastic_config["engine_config"]},
+        }
+    args = SimpleNamespace(
+        enable_affinity=False,
+        offload_rollout=False,
+        genrm_num_gpus=8,
+        genrm_num_gpus_per_engine=8,
+        genrm_engine_config=fixed_engine_config,
+        genrm_elastic_config=elastic_config,
+        num_gpus_per_node=8,
+        _genrm_instances_resolved={"__default__": {"elastic_config": resolved_config}},
+    )
+
+    def spawn(config, _pg):
+        manager.args = config
+        return manager
+
+    manager_actor = SimpleNamespace(options=lambda **_: SimpleNamespace(remote=spawn))
+    monkeypatch.setattr(genrm_module, "GenRMManager", manager_actor)
+    manager = create_genrm_managers(args, "fixed-pg")["__default__"]
+    manager.port_window_index = 0
+    manager._elastic = GenRMElasticPool(1, {0: ("fixed", 16000)})
+    allocations = []
+    launches = []
+
+    def allocate(replica, width, *_):
+        allocations.append(width)
+        replica.nodes = ("elastic-node",)
+        return object()
+
+    def start_pool(config, _binding, **_):
+        launches.append((config.genrm_num_gpus, config.genrm_num_gpus_per_engine, config.genrm_engine_config))
+        return SimpleNamespace(
+            start_elastic=lambda _deadline: None,
+            get_engine_hosts_ports=lambda: [("elastic", 16500)],
+            eviction_requested=lambda **_: False,
+        )
+
+    monkeypatch.setattr(genrm_module, "allocate_replica", allocate)
+    monkeypatch.setattr(genrm_module, "_GenRMEnginePool", start_pool)
+    _, request_id = manager._elastic.reserve("out", 2, 10)
+
+    manager.execute_genrm_scale(request_id)
+
+    assert manager._elastic.status("out", request_id)["status"] == "ACTIVE"
+    assert allocations == [expected_width]
+    assert launches == [
+        (expected_width, expected_width, {"mem_fraction_static": expected_memory_fraction, "context_length": 16384}),
+    ]
+    assert args.genrm_elastic_config == elastic_config
+    assert manager.args.genrm_num_gpus_per_engine == 8
+    assert manager.args.genrm_engine_config == {"mem_fraction_static": 0.35, "context_length": 16384}
