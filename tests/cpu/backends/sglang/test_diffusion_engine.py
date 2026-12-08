@@ -42,6 +42,7 @@ def _build_static_patch_modules(
     omit_sampling_field: str | None = None,
     include_dance: bool = True,
     preserve_driver_sigmas: bool = True,
+    native_flow_controller: bool = False,
 ) -> dict[str, dict[str, object]]:
     field_kwargs = {
         "seed": (int | None, None),
@@ -83,6 +84,12 @@ def _build_static_patch_modules(
         value = getattr(sampling_params, "initial_noise_group_ids", None)
         return torch.as_tensor(value or [], dtype=torch.float32)
 
+    flow_module = (
+        "sglang.multimodal_gen.runtime.post_training.flow_rollout_controller"
+        if native_flow_controller
+        else "sglang.multimodal_gen.runtime.post_training.scheduler_rl_mixin"
+    )
+    flow_class = "FlowRolloutController" if native_flow_controller else "SchedulerRLMixin"
     return {
         "sglang.multimodal_gen.configs.pipeline_configs.qwen_image": {
             "_QWEN_MAX_SEQUENCE_LENGTH": 512,
@@ -105,9 +112,7 @@ def _build_static_patch_modules(
         "sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation": {
             "_driver_xt_recipe": lambda batch: None,
         },
-        "sglang.multimodal_gen.runtime.post_training.scheduler_rl_mixin": {
-            "SchedulerRLMixin": SchedulerRLMixin,
-        },
+        flow_module: {flow_class: SchedulerRLMixin},
     }
 
 
@@ -151,8 +156,9 @@ def fake_sglang_static_patch(**kwargs):
 # ---------------------------------------------------------------------------
 
 
-def test_verify_diffusion_patch_contract_accepts_static_patch():
-    with fake_sglang_static_patch():
+@pytest.mark.parametrize("native_flow_controller", [False, True], ids=["v0.5.21", "v1.0.0"])
+def test_verify_diffusion_patch_contract_accepts_static_patch(native_flow_controller):
+    with fake_sglang_static_patch(native_flow_controller=native_flow_controller):
         _verify_diffusion_patch_contract()
 
 

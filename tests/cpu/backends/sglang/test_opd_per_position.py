@@ -1,31 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import ast
+import importlib
 import inspect
-from enum import Enum, auto
-from types import SimpleNamespace
 
 import pytest
 
-from tests.backends.sglang.source_utils import sglang_source_path
-
 
 torch = pytest.importorskip("torch")
-_source = sglang_source_path("srt/layers/logprob_processor.py")
-_names = {
-    "LogprobStage",
-    "get_token_ids_logprobs_raw",
-    "get_token_ids_logprobs_chunk",
-    "get_token_ids_logprobs_batch_optimized",
-}
-_nodes = [node for node in ast.parse(_source.read_text()).body if getattr(node, "name", None) in _names]
-_namespace = {"torch": torch, "Enum": Enum, "auto": auto, "is_pin_memory_available": lambda _device: False}
-_module = ast.Module(
-    body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *_nodes],
-    type_ignores=[],
-)
-exec(compile(ast.fix_missing_locations(_module), str(_source), "exec"), _namespace)
-logprob = SimpleNamespace(**{name: _namespace[name] for name in _names})
+logprob = importlib.import_module("sglang.srt.layers.logprob_processor")
 
 
 @pytest.mark.parametrize("top_k", [1, 3])
@@ -46,7 +28,7 @@ def test_per_position_output_uses_final_dummy_query_row():
     values, ids = logprob.get_token_ids_logprobs_raw(scores, [[[3], [0]], [2, 8], None], logprob.LogprobStage.DECODE)
     assert ids == [[0], [2, 8], []]
     assert values == [[0.0], [12.0, 18.0], []]
-    packed_values, packed_ids = logprob.get_token_ids_logprobs_batch_optimized(scores, [[[3], [0]], [2, 8], None])
+    packed_values, packed_ids = logprob.get_token_ids_logprobs(scores, [[[3], [0]], [2, 8], None], no_copy_to_cpu=True)
     assert packed_ids == ids
     assert [row.tolist() for row in packed_values] == values
 

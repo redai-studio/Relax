@@ -17,11 +17,11 @@ def require_functions(path: Path, names: set[str]) -> None:
 
 def main() -> None:
     for name, version in {
-        "sglang": "0.5.21",
-        "transformers": "5.16.0",
+        "sglang": "1.0.0",
+        "transformers": "5.19.0",
         "tokenizers": "0.23.2",
         "tilelang": "0.1.12",
-        "quack-kernels": "0.6.4",
+        "quack-kernels": "0.6.5",
     }.items():
         if metadata.version(name) != version:
             raise ValueError(f"Expected {name}=={version}, found {metadata.version(name)}")

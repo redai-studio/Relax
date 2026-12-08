@@ -153,6 +153,18 @@ def test_kernel_unknown_cmake_flags_fail_closed(tmp_path):
         kernel.require_sm103_target(cmake)
 
 
+def test_kernel_rebuild_accepts_native_blackwell_family_target(build, monkeypatch):
+    source = make_source(kernel.SGLANG_SOURCE, "python/sglang/kernels/aot")
+    (source / "CMakeLists.txt").write_text('set(FLAGS "-gencode=arch=compute_100f,code=sm_100f")\n')
+    monkeypatch.setattr(
+        kernel.subprocess,
+        "check_output",
+        Mock(side_effect=["Fatbin elf code:\n====\narch = sm_100a\n", "Fatbin elf code:\n====\narch = sm_100f\n"]),
+    )
+    kernel.main()
+    assert build.commands.call_count == 2
+
+
 def test_kernel_missing_blackwell_library_is_not_hopper_success(build):
     build.metadata.distribution.return_value.files = [Path("sgl_kernel/sm90/common_ops.abi3.so")]
     with pytest.raises(RuntimeError, match="Blackwell common_ops library missing"):

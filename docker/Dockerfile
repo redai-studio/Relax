@@ -2,13 +2,13 @@
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
-ARG BASE_IMAGE=ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129
+ARG BASE_IMAGE=sglang:v1.0.0-cu129
 ARG TRAIN_IMAGE=train
 ARG HYBRID_EP_COMMIT=eb9cee7de5a24193bf09500668d3a619d3d3f3fb
 FROM ${BASE_IMAGE} as base
 
 ENV NVIDIA_PYTORCH_VERSION=25.06 \
-    PYTORCH_BUILD_VERSION=2.9.0 \
+    PYTORCH_BUILD_VERSION=2.13.0 \
     TARGETARCH=amd64 \
     PYVER=3.12 \
     PYSFX=3 \
@@ -44,6 +44,12 @@ FROM base as train
 
 ARG PREBUILD_CACHE_TAR_URL
 COPY docker/scripts/export_train_wheels.py /opt/relax/export_train_wheels.py
+
+# Save the inference fork before either training installation writes flash_mla.
+RUN --mount=type=bind,source=docker/scripts/preserve_sgl_flash_mla.py,target=/tmp/preserve_sgl_flash_mla.py \
+    --mount=type=bind,source=docker/patch/sglang/v1.0.0.patch,target=/tmp/sglang.patch \
+    python /tmp/preserve_sgl_flash_mla.py && \
+    git -C /sgl-workspace/sglang apply --include=python/sglang/kernels/ops/attention/flash_mla_interface.py /tmp/sglang.patch
 
 # Build for the base Torch ABI without relying on a guessed GitHub wheel URL.
 RUN if [ -n "${PREBUILD_CACHE_TAR_URL}" ]; then \
@@ -183,20 +189,6 @@ COPY docker/patch/sglang-router /tmp/router-patch
 COPY docker/scripts/build_sglang_router.sh /tmp/build_sglang_router.sh
 RUN bash /tmp/build_sglang_router.sh /tmp/router-patch /opt/router-wheels
 
-# Build the patched HiCache binding against the final cu129 Torch ABI.
-FROM router_builder as tree_core_builder
-ARG PATCH_VERSION=latest
-ARG ENABLE_SGLANG_PATCH=1
-COPY docker/patch/${PATCH_VERSION}/sglang.patch /tmp/tree-core.patch
-COPY docker/scripts/build_sglang_tree_core.py /tmp/build_sglang_tree_core.py
-RUN mkdir -p /opt/relax-tree-core && \
-    if [ "$ENABLE_SGLANG_PATCH" = "1" ]; then \
-        cd /sgl-workspace/sglang && \
-        test "$(git rev-parse HEAD)" = "e00930c5489053f26d86b179cee0d087f846acbb" && \
-        git apply /tmp/tree-core.patch && \
-        python /tmp/build_sglang_tree_core.py build /sgl-workspace/sglang /opt/relax-tree-core; \
-    fi
-
 # Build the pinned TransferQueue fixes into one verified wheel.
 FROM ${TRAIN_IMAGE} as transferqueue_builder
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl patch && \
@@ -240,6 +232,7 @@ COPY requirements.txt /tmp/requirements.txt
 RUN --mount=type=bind,from=transferqueue_builder,source=/opt/tq-wheels,target=/tmp/tq-wheels \
     pip install --no-cache-dir "ray[default,serve]==2.56.1" && \
     pip install --ignore-installed PyJWT && \
+    sed -i 's/^huggingface_hub==1\.7\.2$/huggingface_hub==1.33.0/' /tmp/requirements.txt && \
     pip install -r /tmp/requirements.txt --no-cache-dir && \
     pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
     python -m pip install --no-index --no-deps --force-reinstall \
@@ -281,17 +274,17 @@ RUN cd /root/Megatron-LM && \
     python -m compileall -q megatron && \
     apt update && apt install -y jq
 
-COPY docker/patch/${PATCH_VERSION}/sglang.patch /sgl-workspace/sglang/
+# The base recipe builds the v1 Rust extension with Torch 2.13+cu129.
+ENV RELAX_SGLANG_VERSION=1.0.0 SGLANG_RUST_BUILD_MODE=never
+COPY docker/patch/sglang/v1.0.0.patch /sgl-workspace/sglang/sglang.patch
 RUN cd /sgl-workspace/sglang && \
-    test "$(git rev-parse HEAD)" = "e00930c5489053f26d86b179cee0d087f846acbb" && \
+    test "$(git rev-parse HEAD)" = "168f85b3a1d85935da845cef2dd7fdd777329db1" && \
+    python -c 'import torch; assert torch.version.cuda == "12.9" and torch.__version__ == "2.13.0+cu129"' && \
+    git apply --reverse --check --include=python/sglang/kernels/ops/attention/flash_mla_interface.py sglang.patch && \
     if [ "$ENABLE_SGLANG_PATCH" = "1" ]; then \
-        git apply sglang.patch; \
-    else \
-        git apply --include=python/pyproject.toml sglang.patch; \
+        git apply --exclude=python/sglang/kernels/ops/attention/flash_mla_interface.py sglang.patch; \
     fi && \
-    sha256sum /sgl-workspace/sglang/sglang.patch > /etc/relax-sglang-patch.sha256
-
-ENV RELAX_SGLANG_VERSION=0.5.21 SGLANG_RUST_BUILD_MODE=never
+    sha256sum sglang.patch > /etc/relax-sglang-patch.sha256
 
 # Shared experiment fixes belong in the default CUDA 12 build as well. Keep its
 # NumPy<2, TE 2.14 and CUDA 12 libraries; do not install the 280G Blackwell cu13/v2 stack.
@@ -308,8 +301,8 @@ RUN python /opt/relax/install_legacy_fla.py --target /opt/relax/compat/fla-0.4.2
 COPY --from=hybridep_builder /opt/ep-wheels /tmp/ep-wheels
 COPY docker/cu12-runtime-requirements.txt /opt/relax/cu12-runtime-requirements.txt
 COPY docker/patch/transformer_engine/2.14.1-cu12-wheel-tag.patch /opt/relax/te-wheel-tag.patch
-# Frontend 1.31.0+cu12 uses the same SM90 top-k clamps as 1.30.0 with CuTe DSL 4.6.2.
-COPY docker/patch/cudnn/1.30.0-dsa-sm90-signature-cache.patch /tmp/cudnn-dsa-sm90-signature-cache.patch
+# The CU129 frontend wheel retains the upstream 1.32.0 Python sources.
+COPY docker/patch/cudnn/1.32.0-dsa-sm90-signature-cache.patch /tmp/cudnn-dsa-sm90-signature-cache.patch
 # Resolve late so existing compiled layers remain cached. NIXL packages both
 # backends, but dispatches to cu12 based on Torch; this does not change CUDA.
 # Pin Qwen3.8 HF support without replacing the CUDA/Torch/TE/DeepEP stack.
@@ -320,20 +313,20 @@ RUN python -c 'import importlib.metadata as m; print("\n".join("{}=={}".format(d
     pip install --force-reinstall --no-deps /tmp/ep-wheels/*.whl && \
     rm -r /tmp/ep-wheels && \
     pip install --no-cache-dir setuptools-scm==9.2.2 && \
-    SGLANG_BUILD_RUST_EXTS=none SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=0.5.21 \
+    SGLANG_BUILD_RUST_EXTS=none SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG="$RELAX_SGLANG_VERSION" \
         pip install --no-cache-dir --no-deps --no-build-isolation -e /sgl-workspace/sglang/python && \
-    pip install --no-cache-dir -c /tmp/cu12-abi-constraints.txt transformers==5.16.0 tokenizers==0.23.2 && \
+    pip install --no-cache-dir -c /tmp/cu12-abi-constraints.txt transformers==5.19.0 tokenizers==0.23.2 && \
     pip uninstall -y nvidia-cuda-nvcc && \
     python -c 'from importlib.metadata import version; \
-        assert version("transformers") == "5.16.0"; assert version("tokenizers") == "0.23.2"; \
-        assert version("sglang") == "0.5.21"; \
+        assert version("transformers") == "5.19.0"; assert version("tokenizers") == "0.23.2"; \
+        assert version("sglang") == "1.0.0"; \
         from transformers.models.auto.configuration_auto import CONFIG_MAPPING; \
         assert CONFIG_MAPPING["qwen4_exp"].model_type == "qwen4_exp"; \
         import sglang.srt.configs.qwen3_asr' && \
     python /opt/relax/validate_hybridep_install.py && \
     CUDNN_SITE="$(python -c 'import importlib.metadata as m; \
-        assert m.version("nvidia-cudnn-frontend") == "1.31.0+cu12", "DSA SM90 patch requires cuDNN Frontend 1.31.0+cu12"; \
-        assert m.version("nvidia-cutlass-dsl") == "4.6.2", "DSA SM90 patch requires CuTe DSL 4.6.2"; \
+        assert m.version("nvidia-cudnn-frontend") == "1.32.0+cu12", "DSA SM90 patch requires cuDNN Frontend 1.32.0+cu12"; \
+        assert m.version("nvidia-cutlass-dsl") == "4.8.0", "DSA SM90 patch requires CuTe DSL 4.8.0"; \
         print(m.distribution("nvidia-cudnn-frontend").locate_file(""))')" && \
     patch --batch --forward --fuzz=0 -d "$CUDNN_SITE" -p1 < /tmp/cudnn-dsa-sm90-signature-cache.patch && \
     python -m py_compile "$CUDNN_SITE/cudnn/deepseek_sparse_attention/sparse_attention_backward/_interface_sm90.py" \
@@ -351,11 +344,9 @@ RUN TMS_LIB_DIR="$(python -c 'from pathlib import Path; import torch_memory_save
     ln -sf torch_memory_saver_hook_mode_preload_cu12.abi3.so \
         "${TMS_LIB_DIR}/torch_memory_saver_hook_mode_preload.abi3.so"
 
-RUN --mount=type=bind,from=tree_core_builder,source=/opt/relax-tree-core,target=/tmp/relax-tree-core \
-    --mount=type=bind,source=docker/scripts/build_sglang_tree_core.py,target=/tmp/build_sglang_tree_core.py \
-    if [ "$ENABLE_SGLANG_PATCH" = "1" ]; then \
-        python /tmp/build_sglang_tree_core.py install /tmp/relax-tree-core; \
-    fi
+RUN python -c 'from sglang.srt.mem_cache.rust_tree_core.extension import bindings; \
+    assert all(hasattr(cls, method) for cls in (bindings.RustUnifiedTreeCoreBinding, bindings.RustBigramUnifiedTreeCoreBinding) \
+    for method in ("begin_insert", "resume_insert", "end_insert", "has_ongoing_insert"))'
 
 # Drop the SGLang base's default compat prefix. Launch scripts opt in on older hosts.
 ENV LD_LIBRARY_PATH=${LD_LIBRARY_PATH#/usr/local/cuda/compat:}
