@@ -341,6 +341,76 @@ def test_dependency_groups_replay_only_current_members_across_batches_and_source
     )
 
 
+def _hidden_source_dependencies(rank, rendezvous):
+    from relax.backends.megatron.weight_update.projection import McoreParamExport, ShardSpec, _exchange_slot_tables
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=20))
+    try:
+        for primary_changes, snapshot in ((False, False), (True, False), (False, True)):
+            previous = torch.tensor([1.0])
+            primary = torch.tensor([1.25 if primary_changes else 1.0])
+            peers = torch.nn.Module()
+            peers.register_buffer("post", torch.tensor([2.0]))
+            peers.register_buffer("res", torch.tensor([3.0]))
+
+            def convert(tensor, module):
+                return {"fused": torch.cat((tensor, module.post, module.res))}
+
+            # The second rank is a real PP placeholder. It must learn the
+            # owner's hidden dependencies through the existing metadata exchange.
+            rec = McoreParamExport(
+                "primary",
+                primary if rank == 0 else None,
+                ShardSpec((1,), gather_group=dist.group.WORLD, contributes=rank == 0),
+                SimpleNamespace(megatron_to_hf=convert),
+                peers,
+            )
+            _exchange_slot_tables([rec], {}, dist.group.WORLD, None)
+            peers.post[0], peers.res[0] = 2.25, 3.5
+            selected = {"primary": primary, "post": peers.post.clone(), "res": peers.res.clone()}
+            if snapshot:
+                # The selected backup has its own version. A dense replay must
+                # not mix its primary input with newer live module peers.
+                rec.module_sources = {"post": "post", "res": "res"}
+                peers.post[0], peers.res[0] = 4.0, 5.0
+            source = BridgeShardSource(SimpleNamespace())
+            source.schema = {"fused": ((3,), torch.float32)}
+            source.index, source.keys = [rec], ["primary" if rank == 0 else None]
+            source.dtypes = source.output_dtypes = [torch.float32]
+            frames = list(
+                source.chunks(
+                    selected if rank == 0 else {},
+                    {"primary": previous} if rank == 0 else {},
+                    full_names=set(),
+                    metadata_group=dist.group.WORLD,
+                    device="cpu",
+                    max_round_bytes=4096,
+                    staging_budget_bytes=4096,
+                )
+            )
+            if rank == 0:
+                weights = [entry for frame in frames for entry in frame]
+                assert len(weights) == 1
+                entry = weights[0]
+                assert entry.name == "fused" and entry.positions is None and entry.atomic
+                expected = torch.tensor([1.25 if primary_changes else 1.0, 2.25, 3.5])
+                assert torch.equal(entry.values.view(torch.uint8), expected.view(torch.uint8))
+            else:
+                assert frames == [[]]
+            if snapshot:
+                assert peers.post.item() == 4.0 and peers.res.item() == 5.0
+    finally:
+        dist.destroy_process_group()
+
+
+def test_native_full_replays_hidden_source_dependencies_even_when_primary_is_unchanged(tmp_path):
+    # Sparse projection alone cannot see module peers read by a native mapping.
+    # Exercise real slot discovery, PP exchange, dirty agreement and dense replay.
+    torch.multiprocessing.start_processes(
+        _hidden_source_dependencies, args=((tmp_path / "hidden-peers").as_uri(),), nprocs=2, start_method="fork"
+    )
+
+
 def test_sparse_ack_prefetch_borrows_bounded_views_and_fences_reuse(monkeypatch, tmp_path):
     from contextlib import nullcontext
 

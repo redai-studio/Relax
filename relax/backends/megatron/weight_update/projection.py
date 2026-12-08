@@ -216,6 +216,8 @@ class McoreParamExport:
     local_hf_views: frozenset[str] = frozenset()
     streamed_rows: StreamedRowTable | None = None
     local_hf_ranges: dict[str, tuple[int, int]] | None = None
+    native_full_slots: frozenset[str] = frozenset()
+    module_sources: dict[str, str] | None = None
 
 
 def _local_hf_views(mapping, name: str) -> frozenset[str]:
@@ -504,7 +506,12 @@ def _exchange_slot_tables(
             try:
                 empty_idx = torch.empty(0, dtype=torch.int64, device=rec.param.device)
                 empty_val = torch.empty(0, dtype=torch.bfloat16, device=rec.param.device)
-                mcore_hf_delta_entry(rec, 0, empty_idx, empty_val, slot_cache)
+                slots, _, counts, _, _ = mcore_hf_delta_entry(rec, 0, empty_idx, empty_val, slot_cache)
+                # Output surviving an all-NaN input reads live module peers
+                # (or constants), so this output cannot follow primary dirtiness.
+                rec.native_full_slots = frozenset(
+                    name for (name, _), count in zip(slots, counts.tolist(), strict=True) if count
+                )
             except Exception as exc:
                 error = f"{rec.megatron_name}: {type(exc).__name__}: {exc}"
                 break
@@ -522,22 +529,25 @@ def _exchange_slot_tables(
         for i, rec in enumerate(index)
         if rec.streamed_rows is not None
     }
-    torch.distributed.all_gather_object(gathered, (error, local_rows, streamed), group=metadata_group)
-    errors = [message for message, _, _ in gathered if message]
+    native_full = {i: rec.native_full_slots for i, rec in enumerate(index) if rec.native_full_slots}
+    torch.distributed.all_gather_object(gathered, (error, local_rows, streamed, native_full), group=metadata_group)
+    errors = [message for message, _, _, _ in gathered if message]
     if errors:
         if all(isinstance(message, UnsupportedStreamedLayout) for message in errors):
             raise UnsupportedStreamedLayout(", ".join(dict.fromkeys(map(str, errors))))
         raise RuntimeError(f"Native FULL projection setup failed across source ranks: {errors}")
-    streamed_tables = [tables for _, _, tables in gathered]
+    native_full_tables = [table for _, _, _, table in gathered]
+    streamed_tables = [tables for _, _, tables, _ in gathered]
     streamed_indices = set().union(*(table.keys() for table in streamed_tables))
     actor_ranks = torch.distributed.get_process_group_ranks(metadata_group) if streamed_indices else []
-    gathered = [rows for _, rows, _ in gathered]
+    gathered = [rows for _, rows, _, _ in gathered]
     n_rows = len(local_rows)
     assert all(len(rows) == n_rows for rows in gathered), (
         f"directory row counts diverge across ranks: {[len(r) for r in gathered]} -- "
         "the bridge's global enumeration is expected to be structurally parallel"
     )
     for k, rec in enumerate(index):
+        rec.native_full_slots = frozenset().union(*(table.get(k, ()) for table in native_full_tables))
         union: dict = {}
         for rows in gathered:  # rank order -> identical result on every rank
             row = rows[k]

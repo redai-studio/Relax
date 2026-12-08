@@ -9,7 +9,8 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
-from dataclasses import asdict
+from copy import copy
+from dataclasses import asdict, replace
 from itertools import islice
 from math import prod
 from time import perf_counter
@@ -116,6 +117,15 @@ class BridgeShardSource:
             key = by_object.get(id(rec.param)) or by_storage.get(identity(rec.param))
             if key is None and lookup_error is None:
                 lookup_error = f"No Actor-local weight for Bridge task {rec.megatron_name}"
+            if rec.native_full_slots:
+                rec.module_sources = {}
+                for name, tensor in (
+                    *rec.module.named_parameters(recurse=False),
+                    *rec.module.named_buffers(recurse=False),
+                ):
+                    source = by_object.get(id(tensor)) or by_storage.get(identity(tensor))
+                    if source is not None:
+                        rec.module_sources[name] = source
             keys.append(key)
             local_types.append(rec.param.dtype)
         types = [None] * dist.get_world_size(metadata_group)
@@ -206,6 +216,16 @@ class BridgeShardSource:
         else:
             indices = torch.empty(0, dtype=torch.int64, device=device)
             values = torch.empty(0, dtype=dtype, device=device)
+        if dense and rec.module_sources and rec.param is not None and rec.spec.contributes:
+            # A native mapping may read peer parameters. Replay the selected
+            # Actor snapshot without replacing tensors on the live module.
+            module = copy(rec.module)
+            module._parameters = dict(module._parameters)
+            module._buffers = dict(module._buffers)
+            for name, source in rec.module_sources.items():
+                table = module._parameters if name in module._parameters else module._buffers
+                table[name] = self._local(current, source, device).view_as(table[name])
+            rec = replace(rec, module=module)
         slots, _, counts, idx, val = mcore_hf_delta_entry(
             rec, 0, indices, values, {}, previous_shard=base, wire_dtype=self.output_dtypes[i]
         )
@@ -259,6 +279,7 @@ class BridgeShardSource:
             projection_bytes = sum(
                 (self.index[i].param.numel() * (self.dtypes[i].itemsize + 8) if self.index[i].param is not None else 0)
                 + sum(prod(shape) for _, shape in self.index[i].slots) * (self.dtypes[i].itemsize + 16)
+                + sum(getattr(self.index[i].module, name).nbytes for name in self.index[i].module_sources or ())
                 for i in rows
             )
             gather_bytes = min(max_round_bytes, sum(sizes.values()) * 6 * dist.get_world_size(metadata_group))
@@ -392,12 +413,15 @@ class BridgeShardSource:
         )
         limit = min(max_round_bytes, staging_budget_bytes)
         groups = fusion_groups(self.schema, getattr(self.iterator, "_hf_weight_fusion_groups", ()))
+        native_full = set().union(*(rec.native_full_slots for rec in self.index))
+        grouped = {name for names in groups for name in names}
+        groups += tuple((name,) for name in sorted(native_full - grouped))
         group_slots = {name: g for g, names in enumerate(groups) for name in names}
         group_rows = [[] for _ in groups]
         for i, rec in enumerate(self.index):
             for g in {group_slots[n] for n, _ in rec.slots if n in group_slots}:
                 group_rows[g].append(i)
-        dirty = [False] * len(groups)
+        dirty = [bool(native_full.intersection(names)) for names in groups]
         nonfinite = torch.zeros((), dtype=torch.bool, device=device)
         projection_s = gather_s = 0.0
         native_group_s = 0.0
