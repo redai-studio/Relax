@@ -542,12 +542,6 @@ def iter_env_properties() -> Iterator[Tuple[str, EnvProperty]]:
             yield name, value
 
 
-# Keep the existing cache name tuple in declaration order.
-KERNEL_CACHE_ENV_NAMES: Tuple[str, ...] = tuple(
-    prop.env for _, prop in iter_env_properties() if prop.env.startswith("RELAX_KERNEL_CACHE_")
-)
-
-
 def propagated_env_vars() -> Dict[str, str]:
     """Collect explicitly exported values for the shared Ray runtime
     environment."""
