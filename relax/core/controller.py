@@ -1853,6 +1853,11 @@ class Controller:
         if hasattr(self, "_health_manager"):
             self.stop_health_check()
 
+        # Join heartbeat submitters while Ray is still alive. A live submitter
+        # can otherwise enter the native worker after ray.shutdown destroys it.
+        for service in self.serve_dict.values():
+            service._stop_heartbeat_thread()
+
         from relax.engine.sft.runtime import is_i2i_sft
 
         if is_i2i_sft(getattr(self, "config", None)) and ROLES.sft in self.serve_dict:

@@ -183,3 +183,25 @@ def test_fill_routing_replay_cpu_int32_matches_legacy_int64_layout(
                         assert actual.dtype == torch.int32
                         assert actual.device.type == "cpu"
                         assert torch.equal(actual.to(torch.int64), expected)
+
+
+def test_bshd_routing_replay_interleaves_samples_in_local_sequence_order(replay_method):
+    from relax.backends.megatron.data import DataIterator
+
+    fill, parallel, _ = replay_method
+    parallel.get_context_parallel_world_size = lambda: 2
+    parallel.get_context_parallel_rank = lambda: 0
+    parallel.get_tensor_model_parallel_world_size = lambda: 1
+    layer = _RecordedLayer(0)
+    router = SimpleNamespace(layer_number=1, routing_replay=layer)
+    args = SimpleNamespace(
+        qkv_format="bshd", allgather_cp=True, sequence_parallel=False, num_layers=1, num_experts=32, moe_router_topk=1
+    )
+    actor = SimpleNamespace(args=args, model=[SimpleNamespace(modules=lambda: iter([router]))])
+    batch = {
+        "tokens": [torch.arange(6), torch.arange(3)],
+        "rollout_routed_experts": [torch.tensor(ids).view(-1, 1) for ids in ([10, 11, 12, 13, 14], [20, 21])],
+        "max_seq_lens": [8, 8],
+    }
+    fill(actor, [DataIterator(batch, micro_batch_size=2)], [1], batch)
+    assert layer.entries[0][:, 0].tolist() == [10, 20, 11, 21, 12, 0, 13, 1]
