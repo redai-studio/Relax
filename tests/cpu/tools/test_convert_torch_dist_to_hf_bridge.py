@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import importlib.util
+import io
 import json
 import sys
 import weakref
@@ -103,6 +104,99 @@ def test_build_lora_checkpoint_spec_rejects_incompatible_expert_factors(out_shap
     metadata = _metadata({prefix + "linear_in.weight": (2, 2, 4), prefix + "linear_out.weight": out_shape})
     with pytest.raises(ValueError, match="Incompatible LoRA factor shapes"):
         converter._build_lora_checkpoint_spec(metadata)
+
+
+def test_optimizer_moments_are_excluded_from_adapter_reconstruction(tmp_path):
+    import torch.distributed.checkpoint as dcp
+
+    prefix = "decoder.layers.0.linear.adapter."
+    adapters = {prefix + "linear_in.weight": torch.ones(2, 4), prefix + "linear_out.weight": torch.ones(4, 2)}
+    moments = {"chained_0.optimizer.state.exp_avg." + key: torch.zeros_like(value) for key, value in adapters.items()}
+    dcp.save({**adapters, **moments}, checkpoint_id=tmp_path, no_dist=True)
+    spec = converter._build_lora_checkpoint_spec(converter._read_checkpoint_metadata(tmp_path))
+    assert spec["adapter_keys"] == set(adapters)
+    assert spec["target_modules"] == ["decoder.layers.0.linear"]
+
+
+def test_lightweight_dcp_restores_adapters_and_preserves_frozen_weights(tmp_path, monkeypatch):
+    pytest.importorskip("megatron.bridge.training.checkpointing")
+    import torch.distributed as dist
+    import torch.distributed.checkpoint as dcp
+    from megatron.bridge.training import model_load_save
+    from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
+    from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
+
+    from relax.backends.megatron.checkpoint import _hf_checkpoint_identity
+
+    class Layer(torch.nn.Module):
+        def sharded_state_dict(self):
+            return {key: ShardedTensor.from_rank_offsets(key, value) for key, value in self.state_dict().items()}
+
+    layer = Layer()
+    layer.decoder = torch.nn.Module()
+    attention = layer.decoder.self_attention = torch.nn.Module()
+    attention.in_proj_split_names = ("query", "key", "value", "z", "beta", "alpha")
+    attention.in_proj_split_sections = (2, 2, 4, 4, 2, 2)
+    proj = attention.in_proj = torch.nn.Linear(2, 16, bias=False)
+    frozen = torch.arange(32, dtype=torch.float32).view_as(proj.weight)
+    a = torch.tensor([[2.0, 3.0]])
+    # TP=2 stores each rank's six local sections together.
+    stored_b = torch.tensor([0, 2, 4, 5, 8, 9, 12, 14, 1, 3, 6, 7, 10, 11, 13, 15]).float().view(-1, 1)
+    base = str(tmp_path / "hf")
+    metadata = {"format_version": 1, "base_hf_checkpoint": _hf_checkpoint_identity(base)}
+    args = dict(lora_rank=1, lora_alpha=2, tensor_model_parallel_size=2)
+    common = io.BytesIO()
+    torch.save([{"args": SimpleNamespace(**args, relax_lora_checkpoint_metadata=metadata | args)}], common)
+    common.seek(0)
+    common_key = ShardedObject("common_state", None, (1,), (0,)).unique_key
+    path = tmp_path / "checkpoint"
+    hooks = []
+
+    def wrap(chunks, training):
+        proj.adapter = torch.nn.Module()
+        proj.adapter.linear_in = torch.nn.Linear(2, 1, bias=False)
+        proj.adapter.linear_out = torch.nn.Linear(1, 16, bias=False)
+        return chunks
+
+    def provide(**kwargs):
+        chunks = [layer]
+        for hook in hooks:
+            chunks = hook(chunks)
+        return chunks
+
+    provider = SimpleNamespace(
+        register_pre_wrap_hook=hooks.append,
+        use_cpu_initialization=True,
+        finalize=lambda: None,
+        provide_distributed_model=provide,
+    )
+    bridge = SimpleNamespace(
+        to_megatron_provider=lambda load_weights: provider,
+        load_hf_weights=lambda chunks: proj.weight.copy_(frozen),
+        save_hf_pretrained=lambda chunks, output, **kwargs: torch.save(chunks[0].state_dict(), output),
+    )
+    monkeypatch.setitem(sys.modules, "megatron.bridge.peft.utils", SimpleNamespace(create_peft=lambda cfg: wrap))
+    monkeypatch.setattr(model_load_save, "temporary_distributed_context", lambda backend: nullcontext())
+    prefix = "decoder.self_attention.in_proj.adapter."
+    output = tmp_path / "export.pt"
+    owned_group = not dist.is_initialized()
+    if owned_group:
+        dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=0, world_size=1)
+    try:
+        dcp.save(
+            {prefix + "linear_in.weight": a, prefix + "linear_out.weight": stored_b, common_key: common},
+            checkpoint_id=path,
+        )
+        save_config(CheckpointingConfig("torch_dist", 1), str(path))
+        spec = converter._build_lora_checkpoint_spec(converter._read_checkpoint_metadata(path))
+        converter._export_checkpoint(bridge, str(path), output, strict=True, origin_hf_dir=base, lora_spec=spec)
+    finally:
+        if owned_group:
+            dist.destroy_process_group()
+    exported = torch.load(output, weights_only=True)
+    torch.testing.assert_close(exported["decoder.self_attention.in_proj.weight"], frozen)
+    torch.testing.assert_close(exported[prefix + "linear_in.weight"], a)
+    torch.testing.assert_close(exported[prefix + "linear_out.weight"], torch.arange(16).float().view(-1, 1))
 
 
 def test_assert_adapter_coverage_rejects_silent_adapter_drop():

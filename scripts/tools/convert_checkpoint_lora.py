@@ -76,7 +76,10 @@ def _load_common(source: Any) -> Any:
         )
     )
     allowed.extend((_MetadataEnum, f"{module}.{name}") for module, names in enum_names.items() for name in names)
-    with torch.serialization.safe_globals(allowed):
+    # PyTorch removes every entry supplied to the context on exit. Preserve
+    # entries already registered by Megatron for subsequent checkpoint loads.
+    registered = set(torch.serialization.get_safe_globals())
+    with torch.serialization.safe_globals([entry for entry in allowed if entry not in registered]):
         # Unknown runtime objects fail closed instead of importing Megatron/CUDA.
         return torch.load(source, map_location="cpu", weights_only=True)
 
