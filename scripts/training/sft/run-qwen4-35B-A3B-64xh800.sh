@@ -31,14 +31,6 @@ EXP_NAME="${EXP_NAME:-qwen4-35B-A3B-sft-64xh800}"
 now=$(date +%Y%m%d-%H%M%S)
 # The attempt ID changes on restart; checkpoint identity does not.
 export SUBMISSION_ID="${SUBMISSION_ID:-${EXP_NAME}-${now}-$$}"
-export RELAX_QWEN38_PLE_SHARDED="${RELAX_QWEN38_PLE_SHARDED:-1}"
-export QWEN4_SFT_GATE_MATH_ENV="${QWEN4_SFT_GATE_MATH_ENV:-1}"
-export QWEN4_SFT_GATE_WARM_MOE="${QWEN4_SFT_GATE_WARM_MOE:-1}"
-export QWEN4_SFT_GATE_ATEN_DETERMINISTIC="${QWEN4_SFT_GATE_ATEN_DETERMINISTIC:-1}"
-export QWEN4_SFT_GATE_DISABLE_UNINITIALIZED_FILL="${QWEN4_SFT_GATE_DISABLE_UNINITIALIZED_FILL:-1}"
-export QWEN4_SFT_GATE_AUDIT_ROLLOUTS="${QWEN4_SFT_GATE_AUDIT_ROLLOUTS-1}"
-export QWEN4_SFT_GATE_WARMUP_DIR="${QWEN4_SFT_GATE_WARMUP_DIR:-${SAVE_DIR}/${EXP_NAME}/logs/${SUBMISSION_ID}/moe-warmup}"
-export RELAX_AUTOTUNE_LOG_DIR="${RELAX_AUTOTUNE_LOG_DIR:-${SAVE_DIR}/${EXP_NAME}/logs/${SUBMISSION_ID}/autotune}"
 if [[ "${DRY_RUN:-0}" != 1 && -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     exec bash "${RELAX_ROOT}/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
 fi
@@ -51,19 +43,8 @@ CKPT_ARGS=(
     --trust-remote-code
     --megatron-to-hf-mode bridge
     --load "${SAVE_DIR}/${EXP_NAME}/native"
-)
-# Diagnostic probes can load a training checkpoint without scheduling a save.
-if [[ "${QWEN4_SFT_GATE_NO_SAVE:-0}" == 1 && -n "${QWEN4_SFT_GATE_ROUNDTRIP_SAVE_DIR:-}" ]]; then
-    echo "QWEN4_SFT_GATE_NO_SAVE cannot be combined with a roundtrip checkpoint probe" >&2
-    exit 2
-fi
-if [[ "${QWEN4_SFT_GATE_NO_SAVE:-0}" != 1 ]]; then
-    CKPT_ARGS+=(
-        --save "${SAVE_DIR}/${EXP_NAME}/native"
-        --save-interval "${SAVE_INTERVAL:-50}"
-    )
-fi
-CKPT_ARGS+=(
+    --save "${SAVE_DIR}/${EXP_NAME}/native"
+    --save-interval "${SAVE_INTERVAL:-50}"
     --max-actor-ckpt-to-keep "${MAX_ACTOR_CKPT_TO_KEEP:-2}"
     --dist-ckpt-optim-fully-reshardable
 )
@@ -163,11 +144,6 @@ OPTIMIZER_ARGS=(
     --moe-router-load-balancing-type global_aux_loss
     --moe-aux-loss-coeff 1e-6
 )
-if [[ -z "${QWEN4_SFT_GATE_AUDIT_ROLLOUTS:-}" &&
-      "${QWEN4_SFT_GATE_MATH_ENV:-0}" != 1 && "${QWEN4_SFT_GATE_WARM_MOE:-0}" != 1 ]]; then
-    OPTIMIZER_ARGS+=(--overlap-param-gather)
-fi
-
 TRAINING_ENV=(
     TOKENIZERS_PARALLELISM=false
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,garbage_collection_threshold:0.8
@@ -177,7 +153,9 @@ TRAINING_ENV=(
     QWEN38_PLE_CPU_OFFLOAD=1
     # Keep the table frozen while training PLE projections/norms/conv. Process
     # HC streams separately to bound the FP32 PLE norm temporary under CP2.
-    RELAX_QWEN38_PLE_STREAMED=1
+    RELAX_QWEN38_PLE_SHARDED=1
+    RELAX_QWEN38_PLE_STREAMED=0
+    QWEN38_PLE_INPUT_HALO_CP=0
     RELAX_QWEN38_PLE_FUSED_CONV=1
     # Qwen4's width-8192 mix uses generic Dynamo guards. Keep native HC math.
     RELAX_QWEN38_HC_FUSED_MIX=0
@@ -199,133 +177,15 @@ TRAINING_ENV=(
     RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT=1
     RELAX_LOGPROB_CE_IMPL=te
     RELAX_MTP_CE_IMPL=te
+    # Preserve the accepted math/cache settings; the hook scopes ATen changes to F/B.
+    NCCL_ALGO=Ring
+    CUBLAS_WORKSPACE_CONFIG=:4096:8
+    NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
+    TRITON_CACHE_AUTOTUNING=1
+    FLA_CACHE_RESULTS=1
+    RELAX_QWEN38_RECORD_FUNCTION_TAGS=0
     "TENSORBOARD_DIR=${SAVE_DIR}/${EXP_NAME}/tensorboard"
 )
-if [[ "${RELAX_QWEN38_PLE_SHARDED:-0}" == 1 ]]; then
-    # The sharded path replaces streamed PLE and needs its matching Megatron patch.
-    TRAINING_ENV+=(
-        RELAX_QWEN38_PLE_SHARDED=1
-        RELAX_QWEN38_PLE_STREAMED=0
-        QWEN38_PLE_INPUT_HALO_CP=0
-    )
-fi
-if [[ "${QWEN4_SFT_GATE_MATH_ENV:-0}" == 1 ]]; then
-    # Bound supported library choices without enabling GDN's unsupported
-    # deterministic_mode for packed THD. Custom kernels need separate traces.
-    TRAINING_ENV+=(
-        NCCL_ALGO=Ring
-        CUBLAS_WORKSPACE_CONFIG=:4096:8
-        NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
-        TRITON_CACHE_AUTOTUNING=1
-        TRITON_PRINT_AUTOTUNING=1
-        FLA_CACHE_RESULTS=1
-    )
-fi
-if [[ "${QWEN4_SFT_GATE_ATEN_DETERMINISTIC:-0}" == 1 ]]; then
-    if [[ "${QWEN4_SFT_GATE_MATH_ENV:-0}" != 1 ]]; then
-        echo "QWEN4_SFT_GATE_ATEN_DETERMINISTIC requires QWEN4_SFT_GATE_MATH_ENV=1" >&2
-        exit 2
-    fi
-    TRAINING_ENV+=(QWEN4_SFT_GATE_ATEN_DETERMINISTIC=1)
-fi
-if [[ "${QWEN4_SFT_GATE_DISABLE_UNINITIALIZED_FILL:-0}" == 1 ]]; then
-    if [[ "${QWEN4_SFT_GATE_ATEN_DETERMINISTIC:-0}" != 1 ]]; then
-        echo "QWEN4_SFT_GATE_DISABLE_UNINITIALIZED_FILL requires QWEN4_SFT_GATE_ATEN_DETERMINISTIC=1" >&2
-        exit 2
-    fi
-    TRAINING_ENV+=(QWEN4_SFT_GATE_DISABLE_UNINITIALIZED_FILL=1)
-fi
-if [[ -n "${QWEN4_SFT_GATE_AUDIT_ROLLOUTS:-}" ]]; then
-    TRAINING_ENV+=("QWEN4_SFT_GATE_AUDIT_ROLLOUTS=${QWEN4_SFT_GATE_AUDIT_ROLLOUTS}")
-fi
-if [[ "${QWEN4_SFT_GATE_COUNT_QSA:-0}" == 1 ]]; then
-    if [[ "${QWEN4_SFT_GATE_NO_SAVE:-0}" != 1 ||
-          ! "${QWEN4_SFT_GATE_AUDIT_ROLLOUTS:-}" =~ (^|,)[[:space:]]*3[[:space:]]*(,|$) ]]; then
-        echo "QWEN4_SFT_GATE_COUNT_QSA requires QWEN4_SFT_GATE_NO_SAVE=1 and rollout 3 in QWEN4_SFT_GATE_AUDIT_ROLLOUTS" >&2
-        exit 2
-    fi
-    TRAINING_ENV+=(QWEN4_SFT_GATE_COUNT_QSA=1)
-fi
-if [[ "${QWEN4_SFT_GATE_WARM_MOE:-0}" == 1 ]]; then
-    if [[ "${QWEN4_SFT_GATE_MATH_ENV:-0}" != 1 ]]; then
-        echo "QWEN4_SFT_GATE_WARM_MOE requires QWEN4_SFT_GATE_MATH_ENV=1" >&2
-        exit 2
-    fi
-    : "${QWEN4_SFT_GATE_WARMUP_DIR:?Set a fresh absolute directory for per-rank warmup receipts}"
-    TRAINING_ENV+=(
-        QWEN4_SFT_GATE_WARM_MOE=1
-        "QWEN4_SFT_GATE_WARMUP_DIR=${QWEN4_SFT_GATE_WARMUP_DIR}"
-    )
-fi
-if [[ -n "${QWEN4_SFT_GATE_TRACE_DIR:-}" ]]; then
-    if [[ ! "${QWEN4_SFT_GATE_AUDIT_ROLLOUTS:-}" =~ (^|,)[[:space:]]*3[[:space:]]*(,|$) ]]; then
-        echo "QWEN4_SFT_GATE_TRACE_DIR requires rollout 3 in QWEN4_SFT_GATE_AUDIT_ROLLOUTS" >&2
-        exit 2
-    fi
-    TRAINING_ENV+=("QWEN4_SFT_GATE_TRACE_DIR=${QWEN4_SFT_GATE_TRACE_DIR}")
-fi
-if [[ "${QWEN4_SFT_GATE_TRACE_ALL_INPUTS:-0}" == 1 ]]; then
-    if [[ -z "${QWEN4_SFT_GATE_TRACE_DIR:-}" || "${QWEN4_SFT_GATE_COUNT_QSA:-0}" == 1 ||
-          ! "${QWEN4_SFT_GATE_AUDIT_ROLLOUTS:-}" =~ (^|,)[[:space:]]*3[[:space:]]*(,|$) ]]; then
-        echo "QWEN4_SFT_GATE_TRACE_ALL_INPUTS requires TRACE_DIR, audit rollout 3, and COUNT_QSA disabled" >&2
-        exit 2
-    fi
-    TRAINING_ENV+=(QWEN4_SFT_GATE_TRACE_ALL_INPUTS=1)
-fi
-if [[ -n "${QWEN4_SFT_GATE_ROUTER_GRAD_DIR:-}" ]]; then
-    if [[ "${QWEN4_SFT_GATE_COUNT_QSA:-0}" == 1 ||
-          ! "${QWEN4_SFT_GATE_AUDIT_ROLLOUTS:-}" =~ (^|,)[[:space:]]*3[[:space:]]*(,|$) ]]; then
-        echo "QWEN4_SFT_GATE_ROUTER_GRAD_DIR requires audit rollout 3 with QSA counting disabled" >&2
-        exit 2
-    fi
-    TRAINING_ENV+=("QWEN4_SFT_GATE_ROUTER_GRAD_DIR=${QWEN4_SFT_GATE_ROUTER_GRAD_DIR}")
-fi
-if [[ -n "${RELAX_AUTOTUNE_LOG_DIR:-}" ]]; then
-    TRAINING_ENV+=("RELAX_AUTOTUNE_LOG_DIR=${RELAX_AUTOTUNE_LOG_DIR}")
-fi
-if [[ -n "${QWEN4_SFT_GATE_ROUNDTRIP_SAVE_DIR:-}" ]]; then
-    if [[ ! "${QWEN4_SFT_GATE_AUDIT_ROLLOUTS:-}" =~ (^|,)[[:space:]]*3[[:space:]]*(,|$) ]]; then
-        echo "QWEN4_SFT_GATE_ROUNDTRIP_SAVE_DIR requires rollout 3 in QWEN4_SFT_GATE_AUDIT_ROLLOUTS" >&2
-        exit 2
-    fi
-    TRAINING_ENV+=("QWEN4_SFT_GATE_ROUNDTRIP_SAVE_DIR=${QWEN4_SFT_GATE_ROUNDTRIP_SAVE_DIR}")
-fi
-if [[ "${QWEN4_SFT_PROFILE:-0}" == 1 ]]; then
-    if [[ "${QWEN4_SFT_PROFILE_DIR:-}" != /* ]]; then
-        echo "QWEN4_SFT_PROFILE=1 requires an absolute QWEN4_SFT_PROFILE_DIR" >&2
-        exit 2
-    fi
-    PROFILE_STEP="${QWEN4_SFT_PROFILE_STEP-2}"
-    PROFILE_WITH_STACK="${QWEN4_SFT_PROFILE_WITH_STACK-0}"
-    if [[ ! "${PROFILE_STEP}" =~ ^[0-9]+$ ]]; then
-        echo "QWEN4_SFT_PROFILE_STEP must be a nonnegative integer" >&2
-        exit 2
-    fi
-    if [[ "${PROFILE_WITH_STACK}" != 0 && "${PROFILE_WITH_STACK}" != 1 ]]; then
-        echo "QWEN4_SFT_PROFILE_WITH_STACK must be 0 or 1" >&2
-        exit 2
-    fi
-    # Profiler step indices start at zero for each job.
-    PROFILE_ARGS=(
-        --use-pytorch-profiler
-        --profile-target train_overall
-        --profile-step-start "${PROFILE_STEP}"
-        --profile-step-end "${PROFILE_STEP}"
-        --profile-ranks 0 8
-        --profile-output-dir "${QWEN4_SFT_PROFILE_DIR}"
-        # Synchronous Python-stack trace export can exceed the 30-minute collective timeout.
-        --distributed-timeout-minutes 120
-    )
-    if [[ "${PROFILE_WITH_STACK}" == 1 ]]; then
-        PROFILE_ARGS+=(--profile-with-stack)
-    fi
-    TRAINING_ENV+=(
-        RELAX_PROFILE_GZIP_LEVEL=1
-        RELAX_QWEN38_RECORD_FUNCTION_TAGS=1
-    )
-else
-    TRAINING_ENV+=(RELAX_QWEN38_RECORD_FUNCTION_TAGS=0)
-fi
 TRAIN_ENV_JSON=$(python3 - "${TRAINING_ENV[@]}" <<'PY'
 import json
 import sys
@@ -366,20 +226,11 @@ TRAIN_ARGS=(
     --accumulate-allreduce-grads-in-fp32
     --attention-softmax-in-fp32
     --train-env-vars "${TRAIN_ENV_JSON}"
+    --custom-megatron-before-train-step-hook-path scripts.training.sft.qwen4_sft_hooks.before_train_step
 )
 if [[ "${USE_CLEARML:-1}" == 1 ]]; then
     TRAIN_ARGS+=(--use-clearml)
 fi
-if [[ -n "${QWEN4_SFT_GATE_AUDIT_ROLLOUTS:-}" || "${QWEN4_SFT_GATE_WARM_MOE:-0}" == 1 ||
-      "${QWEN4_SFT_GATE_ATEN_DETERMINISTIC:-0}" == 1 ]]; then
-    TRAIN_ARGS+=(
-        --custom-megatron-before-train-step-hook-path scripts.training.sft.qwen4_sft_gate_audit.before_train_step
-    )
-fi
-if [[ "${QWEN4_SFT_PROFILE:-0}" == 1 ]]; then
-    TRAIN_ARGS+=("${PROFILE_ARGS[@]}")
-fi
-
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
     python3 - "${RUNTIME_ENV_JSON}" python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}" "$@" <<'PY'
 import json

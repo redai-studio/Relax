@@ -307,37 +307,29 @@ CP16 将 GDN 的 48 个 V heads 分到 16 张卡，每卡只有 3 个 heads。Fl
 
 ### Qwen4 多模态 SFT 的 64 卡入口
 
-[`run-qwen4-35B-A3B-64xh800.sh`](../../../scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh) 用于在已有的 8 节点、每节点 8 卡 Ray 集群上运行 BF16 Qwen4-35B-A3B SFT。所有 worker 需要以相同路径访问 Relax、HF 模型、数据、媒体文件和持久化输出目录。使用 CUDA 13 Hopper 运行环境，Megatron 必须包含本版本的配套补丁及 `PerLayerEmbedding.prepare_sharded`，并安装兼容的 Transformer Engine 和 DeepEP。只更新 Relax 不会修补旧 Megatron。脚本的 MoE 预热依赖 TE 2.18.0 / Triton 3.7.1 的 autotune cache 接口，接口不兼容时会报错。
+在已有的 8 节点、每节点 8 卡 Ray 集群 head 上使用 [`run-qwen4-35B-A3B-64xh800.sh`](../../../scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh)。所有 worker 需以相同路径访问代码、HF 模型、数据、媒体和持久化输出目录。使用 CUDA 13 Hopper 运行环境、兼容的 TE/DeepEP 和本版本配套 Megatron 补丁，包含 `PerLayerEmbedding.prepare_sharded`。预热使用 TE 2.18.0 / Triton 3.7.1 的 fused permutation 和 autotune cache 接口；只更新 Relax 不会修补旧镜像。
 
-在集群 head 的仓库根目录执行，替换下面的示例路径和 Jobs HTTP 地址：
+在仓库根目录执行，替换示例路径和 Jobs HTTP 地址：
 
 ```bash
 MODEL_DIR=/path/to/Qwen4-35B-A3B DATA_DIR=/path/to/train.jsonl SAVE_DIR=/path/to/checkpoints EXP_NAME=qwen4-sft-my-data-3ep NUM_STEPS=557 SCHEDULER_STEPS=557 MEGATRON=/path/to/image-patched/Megatron-LM RAY_JOBS_ADDRESS=http://ray-head:8265 bash scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh
 ```
 
-脚本自行初始化 `ray-job.sh`，将 `RELAX` 指向当前 checkout，跳过集群级清理，默认阻塞跟随训练日志。它不会释放其他任务占用的 GPU。只有需要异步提交时才设 `RAY_NO_WAIT=1`；`RAY_NO_WAIT=0` 同样是非空值，也会异步提交。在命令前加 `DRY_RUN=1` 可打印实际参数和 worker 环境，不连接 Ray，也不创建输出目录。
-
-`MODEL_DIR` 直接指向初始 HF checkpoint。`DATA_DIR` 可以是 JSONL 文件，也可以是包含 `train.jsonl` 的目录；样本使用 `messages`、可选的 `tools` 及 `images`。所有 worker 都要能读取图片路径。Chat 模板关闭 thinking 生成、保留已有 thinking 内容，并将 assistant media tags 作为文本监督。无效媒体报错，超长样本跳过；数据语义见 [SFT 训练](./sft-training.md)。
+`MODEL_DIR` 直接指向初始 HF checkpoint。`DATA_DIR` 是 JSONL 文件或包含 `train.jsonl` 的目录，样本使用 `messages`、可选的 `tools` 和 `images`。脚本保留已有 thinking 内容、关闭 thinking 生成，无效媒体报错，超长样本跳过。数据语义见 [SFT 训练](./sft-training.md)。
 
 | 脚本配置 | 值 |
 | --- | --- |
-| 并行 | DP8 / TP4 / PP1 / CP2 / EP8 / ETP1，静态 zigzag THD，开启 SP |
-| Batch 与 packing | GBS 512、MBS 1、dynamic batching；每个 CP rank 32,768 token，逻辑 pack 预算 65,536 |
-| 冻结范围 | Vision、vision projection、QSA indexer 和 PLE lookup 表；PLE 投影、Norm、卷积继续训练 |
-| PLE 与 QSA | Lookup 放在 CPU；开启 sharded PLE，关闭 streamed/input-halo PLE；显式 `triton_v2` QSA，开启 local query 和 replay |
-| MoE | `flex` + `deepep`、grouped GEMM、`NVTE_USE_CUTLASS_GROUPED_GEMM=1`；关闭 shared expert overlap |
-| 重算 | Full / uniform / 1 layer，另对分块 logits/loss 重算 |
-| MTP | 训练 1 层，loss scale 0.1，不 detach |
-| 优化器 | GPU Adam，状态分块卸载至 CPU，每块 512 MiB；LR 从 1e-5 余弦降至 1e-6，warmup 比例 0.05 |
-| 保存与评估 | 每 50 次更新保存 native checkpoint，保留 2 份；预留 512 条评估数据，每 100 次更新评估 |
+| 并行与 batch | DP8 / TP4 / PP1 / CP2 / EP8 / ETP1，静态 zigzag THD，开启 SP；GBS 512、MBS 1；每个 CP rank 32,768 token，逻辑 pack 预算 65,536 |
+| 冻结范围 | Vision、vision projection、QSA indexer 和 CPU PLE lookup；PLE 投影、Norm、卷积继续训练 |
+| 计算路径 | Sharded PLE、`triton_v2` QSA、selective logits；Flex + DeepEP、CUTLASS grouped GEMM；full/uniform/1 重算；关闭 shared expert overlap |
+| MTP 与优化器 | 1 层 MTP，scale 0.1，不 detach；GPU Adam，CPU 状态卸载分块 512 MiB；LR 从 1e-5 余弦降至 1e-6，warmup 比例 0.05 |
+| 保存与评估 | 每 50 次更新保存 native，保留 2 份，结束时保存；留出 512 条样本，每 100 次更新评估 |
 
-`--num-epoch 3` 定义数据预算，`NUM_STEPS` 是**总目标步数**，续训时不会额外追加这些步。根据真实训练 split 和完整 batch 策略计算步数；示例的 557 步只适用于 GBS 512、训练 split 为 95,068 行的情况，尾部不足一批不额外产生更新。`SCHEDULER_STEPS` 固定 LR horizon，短跑时可以大于 `NUM_STEPS`；未设置 `NUM_STEPS` 时默认等于该 horizon。续训要保留二者，包括历史上已接受但与数据步数不同的 horizon。
+Hook 在保留 RNG 的作用域中，按 host/cache 执行一次 MoE permutation 预热。每次 forward/backward schedule 和梯度汇总期间开启严格 ATen 模式、关闭未初始化内存填充，在 Adam 前恢复两项设置，异常时同样恢复。这不保证所有自定义 kernel 确定性。Profiler 和 record-function 标签关闭；本入口不包含实验专用审计和 trace 导出。
 
-默认 hook 协调 MoE permutation 预热、审计从零计数的 rollout 1，并仅在 forward/backward 和梯度汇总范围开启严格 ATen 模式、关闭未初始化内存填充，在 Adam 前恢复两项设置。这不保证所有自定义 kernel 确定性。脚本将这些变量传入 Actor，关闭 record-function 标签，默认不开 profiler。诊断覆盖项见脚本中的 `QWEN4_SFT_GATE_*` 变量；开启 profiler 后应重新区分吞吐测量条件。
+`--num-epoch 3` 定义数据预算。`NUM_STEPS` 是总目标步数，续训不会额外追加；557 只适用于训练 split 为 95,068 行、GBS 512 且丢弃尾部不足一批的情况。`SCHEDULER_STEPS` 固定 LR horizon，`NUM_STEPS` 默认等于它。短跑时可减小 `NUM_STEPS`，保留完整训练的 horizon。续训保持数据、模型、`SAVE_DIR`、`EXP_NAME`、总目标和 horizon 不变。Load/save 为 `${SAVE_DIR}/${EXP_NAME}/native`，新实验没有有效 native checkpoint 时才从 HF 初始化。更换数据集必须更换实验，重启前确认 checkpoint 与游标配对，不传 `--finetune`、`--no-load-optim` 或其他数据集的 `--load`。
 
-Native load/save 路径固定为 `${SAVE_DIR}/${EXP_NAME}/native`。新实验应确保该目录没有有效 native checkpoint，首次才会从 `MODEL_DIR` 初始化。更换数据集时使用不同的 `EXP_NAME` 或 `SAVE_DIR`，默认 load 始终留在本实验目录内。续训保持数据、模型、实验名、总目标步数和 scheduler horizon 不变，恢复模型、optimizer、scheduler、RNG 和 SFT 游标。重启前确认 checkpoint 与游标完整配对；不要传 `--finetune`、`--no-load-optim` 或其他数据集的 `--load`。每次调用自动生成新的 submission ID 和预热回执目录；显式覆盖时，每次尝试也需提供新值。
-
-`SAVE_INTERVAL`、`MAX_ACTOR_CKPT_TO_KEEP`、`EVAL_INTERVAL` 分别默认 50、2、100。正常训练还会走框架的结束保存路径。日志和 TensorBoard 位于 `${SAVE_DIR}/${EXP_NAME}`；默认开启 ClearML 和 metrics，project 为 `Relax/sft/qwen4`，可覆盖 `PROJECT_NAME`、`EXP_NAME`、`USE_CLEARML`。续训会新建 ClearML task，但保留 native checkpoint 身份。吞吐对比应使用相同步窗口，分别计算 Actor 和端到端 tokens/s，并除以全部 64 张 GPU；仅凭 GEMM 环境变量不能证明实际 kernel 命中或达成吞吐目标。
+脚本自行初始化 `ray-job.sh`，绑定本 checkout，跳过集群级清理，不释放其他任务的 GPU。默认阻塞跟随日志；`RAY_NO_WAIT=1` 异步提交，非空的 `0` 也会异步；命令前加 `DRY_RUN=1` 仅打印配置，不连接 Ray。每次启动生成新 submission ID 和 ClearML task。默认开启 ClearML、metrics 和 TensorBoard，project 为 `Relax/sft/qwen4`，日志位于 `${SAVE_DIR}/${EXP_NAME}`。可覆盖 `PROJECT_NAME`、`USE_CLEARML`、`SAVE_INTERVAL`、`MAX_ACTOR_CKPT_TO_KEEP`、`EVAL_INTERVAL`。对比 input tokens/s/GPU 时使用相同更新窗口，分别记录 Actor 与端到端耗时。
 
 ## 冻结 PLE 的局部计算
 
