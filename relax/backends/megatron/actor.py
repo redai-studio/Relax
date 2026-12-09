@@ -2158,9 +2158,6 @@ class MegatronTrainRayActor(TrainRayActor):
                 rollout_data,
                 region=replay_data_manager.region(sft_partition_id(self.args, rollout_id)),
             )
-        if use_indexer_replay:
-            self.fill_indexer_replay(data_iterator, num_microbatches, rollout_data)
-
         with inverse_timer("train_wait"), timer("train"):
             # All RL algorithms need ref/teacher/actor inline forwards to produce old_log_probs.
             standard_dpo = self._is_standard_dpo()

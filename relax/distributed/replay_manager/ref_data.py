@@ -13,7 +13,7 @@ from .codecs import replay_codec
 
 
 REFERENCE_FIELD = "rollout_replay_refs"
-FIELDS = {"moe": "rollout_routed_experts", "mm_embedding": "rollout_mm_embeddings"}
+FIELDS = {"moe": "rollout_routed_experts", "indexer": "rollout_indexer_topk", "mm_embedding": "rollout_mm_embeddings"}
 
 
 def register_kind(kind: str, field: str) -> None:
@@ -121,7 +121,7 @@ def merge_route_spans(
 def selection_route_spans(value: dict[str, Any], kind: str) -> tuple[MoERouteSpan, ...]:
     """Read immutable selection tails at their original document
     coordinates."""
-    if kind != "moe":
+    if kind not in {"moe", "indexer"}:
         raise ValueError("Unsupported selection trajectory kind")
     if "spans" not in value:
         ref = selection_ref(value)

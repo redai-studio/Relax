@@ -284,7 +284,7 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     producer = replay_data_manager.register_producer(rollout_kinds(args))
     train_data.update(producer.build_tq_fields(samples))
 
-    if args.use_rollout_indexer_replay:
+    if args.use_rollout_indexer_replay and not replay_data_manager.uses_references:
         indexer_topk = [getattr(sample, "rollout_indexer_topk", None) for sample in samples]
         if any(value is None for value in indexer_topk):
             raise RuntimeError("Every training sample must contain rollout_indexer_topk when replay is enabled")

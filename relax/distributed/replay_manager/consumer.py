@@ -195,7 +195,7 @@ class Consumer:
 
     def receive_tensors(self, batch: dict[str, Any], *, device: Any) -> None:
         self.manager._ensure_open()
-        for kind in ("moe",):
+        for kind in ("moe", "indexer"):
             field = FIELDS[kind]
             if field in batch and (kind == "moe" or kind in self.kinds):
                 batch[field] = self.manager.receive(field, batch[field], device=device)
@@ -314,6 +314,72 @@ class ConsumerTensorCache:
         self.gpu_bytes = self.gpu_peak_bytes = 0
         self.gpu_capacity_bytes = capacity_bytes
         self._read_ahead = _ConsumerReadAhead(self)
+        self._pinned_arena = None
+        self._arena_views: dict[Any, Any] = {}
+        self._arena_used: set[Any] = set()
+        self.pinned_arena_bytes = self.pinned_arena_peak_bytes = 0
+
+    def prepare_pinned_arena(self) -> None:
+        """Register one immutable host arena for a fully bound CUDA MoE batch.
+
+        Charge the backing allocation once, including unused slices. Keep
+        scratch headroom and fall back to ordinary bounded staging otherwise.
+        """
+        import torch
+
+        sources = tuple(self._read_ahead._sources.values())
+        if (
+            self._pinned_arena is not None
+            or self.entries
+            or not sources
+            or self._working_set_bytes > self.capacity_bytes
+        ):
+            return
+        if any(source.kind != "moe" or torch.device(source.device).type != "cuda" for source in sources):
+            return
+        plans = []
+        size = 0
+        for source in sources:
+            dtype = source._staging_dtype()
+            element_size = torch.empty((), dtype=dtype).element_size()
+            size = (size + 7) // 8 * 8
+            count = len(source.batch_layout) * source.reader.refs[0].topk
+            plans.append((source, size, count, dtype))
+            size += count * element_size
+        scratch = max(source.reader.read_scratch_bytes for source in sources)
+        if not size or size + scratch > self.capacity_bytes:
+            return
+        arena = torch.empty(size, dtype=torch.uint8, device="cpu", pin_memory=True)
+        views = {}
+        for source, offset, count, dtype in plans:
+            element_size = torch.empty((), dtype=dtype).element_size()
+            views[source._cache_key] = (
+                arena[offset : offset + count * element_size]
+                .view(dtype)
+                .view(len(source.batch_layout), source.reader.refs[0].topk)
+            )
+        self._pinned_arena = arena
+        self._arena_views = views
+        self.pinned_arena_bytes = size
+        self.pinned_arena_peak_bytes = max(self.pinned_arena_peak_bytes, size)
+        self.bytes += size
+        self.peak_bytes = max(self.peak_bytes, self.bytes)
+
+    def _staging_reservation(self, source: ConsumerLayerReader) -> int:
+        key = source._cache_key
+        if key in self._arena_views and key not in self._arena_used:
+            if self._arena_views[key].dtype == source._staging_dtype():
+                return 0
+        return 2 * self._source_bytes[key]
+
+    def _take_arena_view(self, source: ConsumerLayerReader) -> Any:
+        key = source._cache_key
+        view = self._arena_views.get(key)
+        if view is None or key in self._arena_used or view.dtype != source._staging_dtype():
+            return None
+        # A retry must never overwrite a slice whose H2D may still be in flight.
+        self._arena_used.add(key)
+        return view
 
     @property
     def prefetch_bytes(self) -> int:
@@ -334,6 +400,11 @@ class ConsumerTensorCache:
         if not self._source_bytes:
             for remaining in tuple(self.entries):
                 self.discard(remaining)
+            self.bytes -= self.pinned_arena_bytes
+            self.pinned_arena_bytes = 0
+            self._arena_views.clear()
+            self._arena_used.clear()
+            self._pinned_arena = None
 
     def get(self, key: Any) -> Any:
         value = self.entries.get(key)
@@ -353,12 +424,17 @@ class ConsumerTensorCache:
     def put(self, key: Any, value: tuple[torch.Tensor, torch.Tensor | None]) -> None:
         size = sum(t.numel() * t.element_size() for t in value if t is not None)
         on_gpu = any(t.is_cuda for t in value if t is not None)
-        if size > self.capacity_bytes or (on_gpu and size > self.gpu_capacity_bytes):
+        if value[0] is self._arena_views.get(key) and value[1] is None:
+            size = 0
+        if size > self.capacity_bytes - self.pinned_arena_bytes or (on_gpu and size > self.gpu_capacity_bytes):
             return
         while self.entries and (
             self.bytes + size > self.capacity_bytes or (on_gpu and self.gpu_bytes + size > self.gpu_capacity_bytes)
         ):
-            self.discard(next(iter(self.entries)))
+            victim = next((key for key, entry in self.entries.items() if entry[1]), None)
+            if victim is None:
+                return
+            self.discard(victim)
             self.evictions += 1
         self.entries[key] = (value, size)
         self.bytes += size
@@ -384,8 +460,9 @@ class ConsumerLayerReader(ConsumerSource):
         cache: ConsumerTensorCache | None = None,
     ) -> None:
         refs = reader.refs
-        if kind != "moe" or any(ref.codec not in {"int32", "uint8"} for ref in refs):
-            raise ValueError("The built-in layer consumer handles integer MoE routes only")
+        allowed_codecs = {"int32", "uint8"} if kind == "moe" else {"int32"}
+        if kind not in {"moe", "indexer"} or any(ref.codec not in allowed_codecs for ref in refs):
+            raise ValueError("The built-in layer consumer requires raw integer selections")
         if not refs or any(m.kind != kind or m.topk != refs[0].topk or not 0 <= layer < m.layers for m in refs):
             raise ValueError("Incompatible replay manifests for a layer")
         if any(rows.sample_index >= len(refs) for rows in batch_layout.samples):
@@ -438,11 +515,9 @@ class ConsumerLayerReader(ConsumerSource):
         self.reader._read_layer_into(self.batch_layout.samples, self.layer, staging.numpy())
         return self._finish_materialize(staging)
 
-    def _allocate_staging(self) -> torch.Tensor:
+    def _staging_dtype(self) -> Any:
         import torch
 
-        first = self.reader.refs[0]
-        device = torch.device(self.device)
         # Narrow only under cache pressure. Small working sets keep their
         # original representation to avoid an unnecessary per-read CUDA cast.
         compact_cache = self.cache is not None and 0 < self.cache.capacity_bytes < self.cache._working_set_bytes
@@ -451,13 +526,25 @@ class ConsumerLayerReader(ConsumerSource):
             staging_dtype = torch.uint8
         elif self.kind == "moe" and (not compact_cache or self.num_experts > 2**31):
             staging_dtype = torch.long
-        # Preserve the existing pinned MoE materialization path.
-        staging = torch.empty(
-            (len(self.batch_layout), first.topk),
-            dtype=staging_dtype,
-            device="cpu",
-            pin_memory=device.type == "cuda" and self.kind == "moe",
-        )
+        return staging_dtype
+
+    def _allocate_staging(self) -> torch.Tensor:
+        import torch
+
+        first = self.reader.refs[0]
+        device = torch.device(self.device)
+        staging = self.cache._take_arena_view(self) if self.cache is not None else None
+        if staging is None:
+            if self.cache is not None and self.cache.pinned_arena_bytes:
+                required = self.cache._staging_reservation(self) + self.reader.read_scratch_bytes
+                if self.cache.bytes + self.cache.prefetch_bytes + required > self.cache.capacity_bytes:
+                    raise RuntimeError("Replay retry exceeds pinned arena budget; rebuild the batch consumer cache")
+            staging = torch.empty(
+                (len(self.batch_layout), first.topk),
+                dtype=self._staging_dtype(),
+                device="cpu",
+                pin_memory=device.type == "cuda" and self.kind == "moe",
+            )
         output = staging.numpy()
         output.fill(0 if self._unsigned_staging else -1)
         return staging
@@ -487,6 +574,7 @@ class ConsumerLayerReader(ConsumerSource):
                 compact.numpy()[:] = output
                 staging = compact
             return staging, None
+        return staging, torch.from_numpy(self.batch_layout.valid.copy())
 
     def release(self) -> None:
         with self.cache._read_ahead.consumer_lock if self.cache is not None else nullcontext():

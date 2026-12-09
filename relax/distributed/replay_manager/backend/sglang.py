@@ -36,7 +36,7 @@ from ..ref_data import (
 )
 
 
-_CAPTURE_FIELDS = {"moe": "routed_experts"}
+_CAPTURE_FIELDS = {"moe": "routed_experts", "indexer": "indexer_topk"}
 ROUTE_ATTEMPT_PREFIX = "relax-r3-attempt-"
 AGENTIC_R3_REQUEST_PREFIX = "relax-agentic-r3-"
 AGENTIC_R3_MM_PREFIX = AGENTIC_R3_REQUEST_PREFIX + "mm-"
@@ -190,6 +190,8 @@ class SGLangProducer(Producer):
         media = "mm_embedding" in self.kinds and not evaluation
         if "moe" in self.kinds and not (evaluation and reference):
             options["return_routed_experts"] = True
+        if "indexer" in self.kinds and not evaluation:
+            options["return_indexer_topk"] = True
         if request_id is not None:
             if "moe" in self.kinds and reference:
                 # A retry of the same logical request can overlap an unacknowledged registry close.
@@ -201,7 +203,7 @@ class SGLangProducer(Producer):
             options["rid"] = request_id
         elif media:
             options["rid"] = ATTEMPT_PREFIX + uuid4().hex
-        elif reference and "moe" in self.kinds and not evaluation:
+        elif reference and self.kinds.intersection({"moe", "indexer"}) and not evaluation:
             options["rid"] = ROUTE_ATTEMPT_PREFIX + uuid4().hex
         if media:
             options["cache_salt"] = "relax-mm-embedding-replay"
@@ -257,14 +259,18 @@ class SGLangProducer(Producer):
                     raise ValueError("SGLang response contains unexpected replay kinds")
                 value = meta[field] = decoded[kind]
             if not isinstance(value, dict):
-                # External/unpatched SGLang keeps its original HTTP payload.
-                # Publish it at ingress; TQ still carries only a reference.
-                values = decode_routed_experts(meta, len(tokens) - 1, args.num_layers, args.moe_router_topk)
+                if kind == "indexer":
+                    topk = args.dsa_indexer_topk
+                    values = np.frombuffer(pybase64.b64decode(value, validate=True), dtype=np.int32)
+                    values = values.reshape(len(tokens) - 1, -1, topk)
+                    codec = "int32"
+                else:
+                    # External/unpatched SGLang keeps its original HTTP payload.
+                    values = decode_routed_experts(meta, len(tokens) - 1, args.num_layers, args.moe_router_topk)
+                    codec = moe_route_codec(getattr(args, "num_experts", None))
                 if hasattr(args, "tq_config"):
                     self.manager.store().register_local_owner(args.tq_config)
-                value = self._publish_response(
-                    values, kind=kind, tokens=capture, codec=moe_route_codec(getattr(args, "num_experts", None))
-                )
+                value = self._publish_response(values, kind=kind, tokens=capture, codec=codec)
                 # The enclosing response guard now owns cleanup on failure.
                 meta[field] = value
             if capture != tokens:
@@ -710,8 +716,11 @@ def _advance_publication(
                     kind=kind,
                     layers=buffer.shape[1],
                     topk=capturer.topk_size if codec is not None else buffer.shape[2],
-                    codec=codec.name if codec is not None else moe_route_codec(num_experts),
+                    codec=codec.name
+                    if codec is not None
+                    else (moe_route_codec(num_experts) if kind == "moe" else "int32"),
                     engine_publisher=engine_publisher,
+                    max_chunk_rows=getattr(capturer, "publication_chunk_rows", None),
                 )
             publication = streams[kind]
             if captured_rows < publication.rows:
@@ -802,7 +811,10 @@ def install_scheduler_patch(
     engine_publisher = tuple(json.loads(raw_publisher)) if raw_publisher is not None else None
     capturers = {
         kind: getattr(upstream, name)
-        for kind, name in (("moe", "get_global_experts_capturer"),)
+        for kind, name in (
+            ("moe", "get_global_experts_capturer"),
+            ("indexer", "get_global_indexer_capturer"),
+        )
         if kind in selected_kinds and hasattr(upstream, name)
     }
     collectors = {kind: getattr(cls, prefix + "maybe_collect_" + _CAPTURE_FIELDS[kind]) for kind in capturers}
@@ -893,7 +905,7 @@ def install_scheduler_patch(
                 # moved before publication. Clear holders so upstream won't redo.
                 if getattr(result, "copy_done", None) is not None:
                     result.copy_done.synchronize()
-                for field in ("routed_experts_output",):
+                for field in ("routed_experts_output", "indexer_topk_output"):
                     capture = getattr(result, field, None)
                     if capture is not None:
                         capture.finalize()

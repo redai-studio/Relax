@@ -66,7 +66,20 @@ class MegatronConsumer(Consumer):
                 fill_reference_replay(actor, data_iterator, num_microbatches, "moe", region or self.manager, cache)
             else:
                 fill_full_moe_replay(actor, data_iterator, num_microbatches, batch)
+        if "indexer" in self.kinds:
+            if REFERENCE_FIELD in batch:
+                if cache is None:
+                    cache = ConsumerTensorCache(self.manager.config.materialization_bytes)
+                fill_reference_replay(actor, data_iterator, num_microbatches, "indexer", region or self.manager, cache)
+            else:
+                actor.fill_indexer_replay(data_iterator, num_microbatches, batch)
         self.bind_batch_inputs(actor.model, batch, region)
+        if (
+            cache is not None
+            and not getattr(actor.args, "hybrid", False)
+            and not getattr(actor.args, "fully_async", False)
+        ):
+            cache.prepare_pinned_arena()
         return cache
 
     def bind_batch_inputs(self, models: Any, batch: dict[str, Any], region: ReplayRegion | None) -> None:
@@ -172,8 +185,11 @@ def log_reference_replay_metrics(cache: ConsumerTensorCache | None, args: Any, r
         "replay/cache_hits": cache.hits,
         "replay/cache_evictions": cache.evictions,
         "replay/cache_peak_bytes": cache.peak_bytes,
+        "replay/pinned_arena_peak_bytes": cache.pinned_arena_peak_bytes,
         "replay/prefetch_peak_bytes": cache.prefetch_peak_bytes,
     }
+    for name, value in getattr(cache, "_ordered_stats", {}).items():
+        metrics[f"replay/indexer_{name}"] = value
     coordinates = {
         "tp": mpu.get_tensor_model_parallel_rank(),
         "pp": mpu.get_pipeline_model_parallel_rank(),
@@ -430,9 +446,20 @@ def fill_reference_replay(
     readers: ReplayManager | ReplayRegion,
     cache: ConsumerTensorCache,
 ) -> None:
-    if kind != "moe":
-        raise ValueError("The built-in selection consumer handles MoE routes only")
-    layout = _moe_layout(actor.args, local_moe_routers(actor.model, actor.args.num_layers))
+    from relax.utils.training.indexer_replay import IndexerReplay
+
+    if kind == "indexer":
+        adapter = getattr(actor.model[0].module.config, "rollout_indexer_replay_prepare_path", None)
+        if adapter is not None:
+            from ..core import _load_adapter
+
+            _load_adapter(adapter)(actor, data_iterator, num_microbatches, readers, cache)
+            return
+        layout = _indexer_layout(actor)
+    elif kind == "moe":
+        layout = _moe_layout(actor.args, local_moe_routers(actor.model, actor.args.num_layers))
+    else:
+        raise ValueError(f"Unsupported selection replay kind {kind}")
     device = device_utils.make_current_torch_device()
     for iterator in data_iterator:
         iterator.reset()
@@ -447,13 +474,39 @@ def fill_reference_replay(
             _bind_reference_batch(actor.args, batch, batch["tokens"], layout, readers, cache, device, microbatch)
     except BaseException as primary_error:
         try:
-            RoutingReplay.clear_all()
+            IndexerReplay.clear() if kind == "indexer" else RoutingReplay.clear_all()
         except Exception as cleanup_error:
             raise primary_error from cleanup_error
         raise
     finally:
         for iterator in data_iterator:
             iterator.reset()
+
+
+def _indexer_layout(actor: Any) -> ConsumerModelLayout:
+    """DSV4 reference compatibility; other models supply their own adapter."""
+    from relax.utils.training.indexer_replay import IndexerReplay
+
+    local_layers = []
+    topk, capture_layers = None, None
+    for config, layers in _local_layer_ranges(actor.model):
+        ratios = getattr(config, "csa_compress_ratios", None)
+        if ratios is None or getattr(config, "dsa_indexer_loss_coeff", 0):
+            raise ValueError("Indexer reference replay requires a model adapter or zero-loss DSV4 indexers")
+        model_layers = tuple(i for i, ratio in enumerate(ratios[: config.num_layers]) if ratio == 4)
+        if topk is not None and (topk != config.dsa_indexer_topk or capture_layers != model_layers):
+            raise ValueError("Inconsistent indexer replay model layout")
+        topk, capture_layers = config.dsa_indexer_topk, model_layers
+        local_layers.extend((layer, model_layers.index(layer)) for layer in layers if layer in model_layers)
+    if topk is None or not capture_layers:
+        raise ValueError("No indexer replay model configuration")
+    IndexerReplay.begin_step([layer + 1 for layer, _ in local_layers])
+    for model in actor.model:
+        model.module.config.relax_use_indexer_replay = True
+    bindings = tuple(
+        ConsumerLayerBinding(slot, IndexerReplay._layers[layer + 1].channel) for layer, slot in local_layers
+    )
+    return ConsumerModelLayout("indexer", topk, len(capture_layers), bindings)
 
 
 def set_routing_replay(replay):

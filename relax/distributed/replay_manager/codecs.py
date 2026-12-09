@@ -44,7 +44,8 @@ class ReplayCodec:
 BF16_RAW = ReplayCodec("bf16-raw-v1", kind="mm_embedding", element_bytes=2)
 RAW = ReplayCodec("int32")
 UINT8 = ReplayCodec("uint8", kind="moe", element_bytes=1)
-_CODECS = {codec.name: codec for codec in (RAW, UINT8, BF16_RAW)}
+ORDERED_U16 = ReplayCodec("ordered-u16-v1", kind="indexer", topk=2048, max_encoded_width=1024)
+_CODECS = {codec.name: codec for codec in (RAW, UINT8, BF16_RAW, ORDERED_U16)}
 
 
 def moe_route_codec(num_experts: int | None) -> str:

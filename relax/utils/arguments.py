@@ -2349,7 +2349,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--use-rollout-indexer-replay",
                 action="store_true",
                 default=False,
-                help="Replay SGLang's DeepSeek-V4 C4 indexer top-k choices in Megatron training.",
+                help="Replay SGLang's indexer top-k choices in supported Megatron sparse-attention models.",
             )
             parser.add_argument(
                 "--use-rollout-mm-embedding-replay",
@@ -4394,53 +4394,9 @@ def relax_validate_args(args):
         validate_mm_embedding_replay_args(args, is_offline=is_offline)
 
     if args.use_rollout_indexer_replay:
-        unsupported = []
-        if is_offline:
-            unsupported.append(f"offline training ({args.loss_type})")
-        if args.train_backend != "megatron":
-            unsupported.append(f"train_backend={args.train_backend}")
-        if getattr(args, "multimodal_keys", None) is not None:
-            unsupported.append("multimodal model")
-        if not args.colocate:
-            unsupported.append("non-colocated deployment")
-        if args.partial_rollout:
-            unsupported.append("partial rollout")
-        if args.fully_async or args.hybrid:
-            unsupported.append("fully-async/hybrid")
-        if args.use_agentic_rollout:
-            unsupported.append("agentic rollout")
-        if args.rollout_function_path != "relax.engine.rollout.sglang_rollout.generate_rollout":
-            unsupported.append(f"custom rollout_function_path={args.rollout_function_path}")
-        if args.custom_generate_function_path is not None:
-            unsupported.append(f"custom generate_function_path={args.custom_generate_function_path}")
-        if args.qkv_format != "thd":
-            unsupported.append(f"qkv_format={args.qkv_format}")
-        if args.context_parallel_size <= 1:
-            unsupported.append(f"context_parallel_size={args.context_parallel_size}")
-        if not args.allgather_cp or args.cp_partition_mode != "contiguous":
-            unsupported.append("non-contiguous/non-allgather CP")
-        if args.tensor_model_parallel_size != 1 or args.sequence_parallel:
-            unsupported.append("TP>1/sequence parallel")
-        if args.dynamic_context_parallel:
-            unsupported.append("dynamic CP")
-        if args.enable_mtp_training or args.sglang_speculative_algorithm:
-            unsupported.append("MTP/speculative decoding")
-        if not args.sglang_enable_dp_attention:
-            unsupported.append("SGLang attention TP>1")
-        if getattr(args, "sglang_enable_hierarchical_cache", False):
-            unsupported.append("SGLang hierarchical cache")
-        if args.dsa_indexer_loss_coeff not in (None, 0, 0.0):
-            unsupported.append(f"dsa_indexer_loss_coeff={args.dsa_indexer_loss_coeff}")
-        if args.recompute_granularity == "full" and args.recompute_method != "uniform":
-            unsupported.append(f"full recompute_method={args.recompute_method}")
-        if getattr(args, "overlap_moe_expert_parallel_comm", False):
-            unsupported.append("combined-1f1b")
-        if unsupported:
-            raise ValueError(
-                "--use-rollout-indexer-replay currently supports only colocated Megatron DeepSeek-V4 "
-                "THD with static contiguous allgather CP, TP1, SGLang DP attention, no MTP, and zero "
-                f"indexer teacher-loss coefficient; unsupported settings: {', '.join(unsupported)}."
-            )
+        from relax.distributed.replay_manager.validation import validate_indexer_replay_args
+
+        validate_indexer_replay_args(args, is_offline=is_offline)
 
     validate_reward_side_kl(args, is_offline)
 
