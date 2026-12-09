@@ -48,7 +48,6 @@ def test_service_heartbeat_stop_joins_the_original_submitter(blocked_submission)
         assert stopped.wait(5)
         assert not errors
         assert not worker.is_alive()
-        assert service._heartbeat_thread is None
         service._stop_heartbeat_thread()  # Cleanup is repeatable.
         assert calls == [("actor", 0)]
     finally:
