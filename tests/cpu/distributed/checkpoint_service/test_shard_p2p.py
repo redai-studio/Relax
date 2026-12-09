@@ -390,7 +390,10 @@ def test_colocate_driver_zero_nccl_groups_and_cpu_fallback() -> None:
     driver.close()
 
 
-def test_tensor_backuper_packs_cpu_snapshots_contiguously() -> None:
+def test_tensor_backuper_packs_cpu_snapshots_contiguously(monkeypatch) -> None:
+    from relax.utils.training import tensor_backuper
+
+    monkeypatch.setattr(tensor_backuper, "_PIN_MEMORY", False)
     t1 = torch.arange(16, dtype=torch.bfloat16).view(4, 4)
     t2 = torch.arange(32, dtype=torch.bfloat16).view(4, 8)
     t3 = torch.arange(8, dtype=torch.float32)
@@ -482,7 +485,10 @@ def test_fused_target_connected_component_no_duplicate_writes_and_atomic_fallbac
     assert partial_sched.total_local_bytes == 0
 
 
-def test_vocab_padding_clip_and_bf16_expert_extraction_with_flat_storage() -> None:
+def test_vocab_padding_clip_and_bf16_expert_extraction_with_flat_storage(monkeypatch) -> None:
+    from relax.utils.training import tensor_backuper
+
+    monkeypatch.setattr(tensor_backuper, "_PIN_MEMORY", False)
     # 1. Vocab padding clipping: Megatron padded 152064 (TP8 -> 19008 rows/rank) -> SGLang 151936
     clipped_r7 = clip_vocab_region(
         "module.module.embedding.word_embeddings.weight",
