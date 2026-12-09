@@ -22,7 +22,7 @@ from relax.utils.agentic_obs import agentic_obs_enabled
 from relax.utils.agentic_obs.records import UNASSIGNED_SAMPLE_EXPORT_ID, encode_group_ids, group_ids_to_tensor
 from relax.utils.data.image_refs import MULTIMODAL_PAYLOAD_FIELDS
 from relax.utils.device import get_ray_accelerator_name
-from relax.utils.env import KERNEL_CACHE_ENV_NAMES, Envs, validate_env
+from relax.utils.env import Envs, propagated_env_vars, validate_env
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
 from relax.utils.types import Sample
@@ -580,36 +580,8 @@ def post_process_env(args, env):
 
     env["env_vars"]["PYTHONPATH"] = ":".join(python_paths)
 
-    # Propagate the extension-module hook so every Ray actor that loads
-    # ``relax.backends.megatron`` re-runs the imports listed here (analogue
-    # of ``--custom-generate-function-path``). Downstream packages register
-    # Megatron-Bridge converters / family-token tables this way.
-    extra_modules = Envs.RELAX_EXTRA_MODULES
-    if extra_modules and "RELAX_EXTRA_MODULES" not in env["env_vars"]:
-        env["env_vars"]["RELAX_EXTRA_MODULES"] = extra_modules
-
-    if "RELAX_ELASTIC_NODE_GROUP" in os.environ:
-        env["env_vars"].setdefault("RELAX_ELASTIC_NODE_GROUP", os.environ["RELAX_ELASTIC_NODE_GROUP"])
-
-    # Producer and consumer derive the same TransferQueue partition names from
-    # this value, so it must be identical in every Serve and Megatron actor.
-    if "RELAX_SFT_TQ_SHARDS" not in env["env_vars"]:
-        env["env_vars"]["RELAX_SFT_TQ_SHARDS"] = str(Envs.RELAX_SFT_TQ_SHARDS)
-    for name in ("RELAX_SFT_ROPE_FP32", "RELAX_SFT_ROUTER_FP32"):
-        if name in os.environ:
-            env["env_vars"].setdefault(name, os.environ[name])
-
-    # Use the same file-scanning concurrency in the driver and SFT replicas.
-    env["env_vars"].setdefault("RELAX_JSONL_INDEX_WORKERS", str(Envs.RELAX_JSONL_INDEX_WORKERS))
-
-    # ray-job.sh prepares the node-local cache before launching the inner Ray
-    # job. Carry its resolved session into the runtime env that Controller
-    # explicitly forwards through detached Serve deployments to TrainGroup.
-    # actor_group.py then exposes the compiler-specific paths only to training
-    # actors, so Serve/TQ workers do not write into the cache.
-    for name in KERNEL_CACHE_ENV_NAMES:
-        if name not in env["env_vars"] and (value := os.environ.get(name)) is not None:
-            env["env_vars"][name] = value
+    for name, value in propagated_env_vars().items():
+        env["env_vars"].setdefault(name, value)
 
     # Serve replicas are created before the engine/train worker envs. Carry
     # the replay mode and store identity across this first process boundary.
@@ -625,16 +597,8 @@ def post_process_env(args, env):
     # of env-var names the driver wants forwarded to every Ray actor. Each
     # name is copied from the driver's os.environ; missing names are
     # silently skipped.
-    propagate_names = Envs.RELAX_PROPAGATE_ENV_VARS.split(",")
-    # Both the SFT producer and vision ranks consume the WDM settings.
-    propagate_names.append("WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE")
-    if Envs.WDM_MEDIA_BUNDLE_ROOTS is not None:
-        propagate_names.append("WDM_MEDIA_BUNDLE_ROOTS")
-    # Training scripts may replace the generic passthrough list. Preserve the
-    # explicitly selected numerical-failure policy across detached Ray actors.
-    if (value := os.environ.get("RELAX_SKIP_NONFINITE_GRAD")) is not None:
-        env["env_vars"].setdefault("RELAX_SKIP_NONFINITE_GRAD", value)
-    for var in propagate_names:
+    propagate_list = Envs.RELAX_PROPAGATE_ENV_VARS
+    for var in propagate_list.split(","):
         var = var.strip()
         if not var or var in env["env_vars"]:
             continue
@@ -648,10 +612,6 @@ def post_process_env(args, env):
                 val = job_path
         if val is not None:
             env["env_vars"][var] = val
-
-    # Apply the default after passthrough so preprocessing pools can disable
-    # tokenizer threads without overriding an explicit runtime configuration.
-    env["env_vars"].setdefault("TOKENIZERS_PARALLELISM", "true")
 
     logger.info("Ray runtime env variable names: %s", sorted(env["env_vars"]))
 
