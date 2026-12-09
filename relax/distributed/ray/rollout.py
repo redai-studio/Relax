@@ -82,7 +82,7 @@ from relax.utils.s3_model_loader import (
     build_runai_streamer_env_for_load,
     prepare_model_maybe_update_args,
 )
-from relax.utils.scale_utils import PrecheckProbeCategory, ScaleOutFailure, ScaleOutFailureCategory
+from relax.utils.scale_utils import PrecheckProbeCategory, ScaleOutFailure, ScaleOutFailureCategory, is_sync_colocate
 from relax.utils.tq.lifecycle import attach_tq_client, detach_tq_client
 from relax.utils.tracking_utils import init_tracking
 from relax.utils.training.train_dump_utils import (
@@ -539,7 +539,7 @@ class EngineGroup:
         engine_args = copy.copy(self.args)
         engine_args._fsdp_turbo_policy_engine = self.is_policy_engine
         engine_class = _resolve_rollout_engine_class(self.args)
-        if self.is_scaled_out and _synchronous_colocate(self.args):
+        if self.is_scaled_out and is_sync_colocate(self.args):
             RolloutRayActor = ray.remote(concurrency_groups={"colocate_shutdown": 1})(engine_class)
         else:
             RolloutRayActor = ray.remote(engine_class)
@@ -791,14 +791,6 @@ class ScaleResult:
     reason: "ScaleOutFailure | None" = None
 
 
-def _synchronous_colocate(args: Any) -> bool:
-    return (
-        getattr(args, "colocate", False)
-        and not getattr(args, "hybrid", False)
-        and not getattr(args, "fully_async", False)
-    )
-
-
 class _WeightSyncTimeoutError(TimeoutError):
     """A remote weight-sync operation timed out and must not be retried."""
 
@@ -984,7 +976,7 @@ class RolloutServer:
                 continue
             logger.info(f"Recovered {g.num_new_engines} dead rollout engines (worker_type={g.worker_type})")
             assert g.num_new_engines == len(dead_indices), "num_new_engines does not match dead_indices length"
-            if g.args.offload_rollout and dead_indices and not (g.is_scaled_out and _synchronous_colocate(g.args)):
+            if g.args.offload_rollout and dead_indices and not (g.is_scaled_out and is_sync_colocate(g.args)):
                 new_engines = [g.all_engines[i] for i in dead_indices]
                 release_handles.extend(engine.release_memory_occupation.remote() for engine in new_engines)
                 new_engines_all.extend(new_engines)
@@ -999,7 +991,7 @@ class RolloutServer:
         """Release memory occupation across all groups (concurrent)."""
         handles = []
         for g in self.engine_groups:
-            if not (g.is_scaled_out and _synchronous_colocate(g.args)):
+            if not (g.is_scaled_out and is_sync_colocate(g.args)):
                 handles.extend(g.offload())
         return ray.get(handles) if handles else []
 
@@ -1007,7 +999,7 @@ class RolloutServer:
         """Resume memory occupation across all groups (concurrent)."""
         handles = []
         for g in self.engine_groups:
-            if not (g.is_scaled_out and _synchronous_colocate(g.args)):
+            if not (g.is_scaled_out and is_sync_colocate(g.args)):
                 handles.extend(g.onload(tags))
         return ray.get(handles) if handles else []
 
@@ -1516,7 +1508,7 @@ class RolloutManager(ReloadableMixin):
                 ray.get(host.close.remote())
                 ray.kill(host)
                 self._lora_runtime = None
-            if _synchronous_colocate(getattr(self, "args", None)):
+            if is_sync_colocate(getattr(self, "args", None)):
                 self._colocate.dispose(dispose_deadline, self.servers, self._shutdown_all_engines)
             else:
                 self._shutdown_all_engines()
@@ -1695,7 +1687,7 @@ class RolloutManager(ReloadableMixin):
         return [e for srv in self.servers.values() for e in srv.engines]
 
     def supports_colocate_scale_out(self) -> bool:
-        if not _synchronous_colocate(self.args) or len(self.servers) != 1 or not self._recovery_router_processes:
+        if not is_sync_colocate(self.args) or len(self.servers) != 1 or not self._recovery_router_processes:
             return False
         from relax.engine.sft.runtime import is_offline_mode
 
@@ -2578,15 +2570,19 @@ class RolloutManager(ReloadableMixin):
                 "message": "Scale-out is unavailable with --genrm-backend rollout.",
             }
 
-        if _synchronous_colocate(self.args) and (
+        if is_sync_colocate(self.args) and (
             scale_mode is not ScaleOutMode.RAY_NATIVE or not self.supports_colocate_scale_out()
         ):
-            raise ValueError(
-                "Colocate scale-out requires a training Actor and Ray-native Megatron/SGLang with "
-                "homogeneous regular engines using SGLang PP=DP=1, PG-derived placement, and automatically assigned "
-                "endpoints, a Relax-managed Router, and FULL weights "
-                "(without adapter mode, explicit expert routing, --use-fault-tolerance, or --use-direct-gpu-weight-sync)"
-            )
+            return {
+                "request_id": str(uuid.uuid4()),
+                "status": "CONFLICT",
+                "message": (
+                    "Colocate scale-out requires a training Actor and Ray-native Megatron/SGLang with "
+                    "homogeneous regular engines using SGLang PP=DP=1, PG-derived placement, and automatically assigned "
+                    "endpoints, a Relax-managed Router, and FULL weights "
+                    "(without adapter mode, explicit expert routing, --use-fault-tolerance, or --use-direct-gpu-weight-sync)"
+                ),
+            }
 
         # Mutual exclusion: reject if any scale operation is in progress
         active = self._find_active_scale_request()
@@ -2733,7 +2729,7 @@ class RolloutManager(ReloadableMixin):
 
         # Auto-detect mode: if num_replicas > 0, it's ray_native; if engine_urls is provided, it's external
         if request.num_replicas > 0:
-            if _synchronous_colocate(self.args):
+            if is_sync_colocate(self.args):
                 with self._engine_lifecycle_lock:
                     if request.status is not ScaleOutStatus.PENDING or request_id in self._colocate.active_requests:
                         return
@@ -2799,7 +2795,7 @@ class RolloutManager(ReloadableMixin):
             return
 
         per_replica_pgs = []
-        removal_submitted: set[ray.PlacementGroupID] | None = set() if _synchronous_colocate(self.args) else None
+        removal_submitted: set[ray.PlacementGroupID] | None = set() if is_sync_colocate(self.args) else None
 
         def try_remove_replica_pg(idx: int) -> None:
             pg = per_replica_pgs[idx]
@@ -2810,10 +2806,6 @@ class RolloutManager(ReloadableMixin):
                     self._colocate.submit_pg_removal(pg, removal_submitted)
             except Exception:
                 return
-
-        async def confirm_unused_pgs() -> None:
-            if removal_submitted is not None:
-                await self._colocate.confirm_unused_pgs(srv, per_replica_pgs, removal_submitted)
 
         try:
             # Step 1: Update status
@@ -2987,7 +2979,8 @@ class RolloutManager(ReloadableMixin):
                 try_remove_replica_pg(idx)
 
             # Phase C: Determine final status
-            await confirm_unused_pgs()
+            if removal_submitted is not None:
+                await self._colocate.confirm_unused_pgs(srv, per_replica_pgs, removal_submitted)
             with self._engine_lifecycle_lock:
                 if not request.is_terminal():
                     self._update_scale_out_final_status(
@@ -2995,7 +2988,8 @@ class RolloutManager(ReloadableMixin):
                     )
 
         except Exception as e:
-            await confirm_unused_pgs()
+            if removal_submitted is not None:
+                await self._colocate.confirm_unused_pgs(srv, per_replica_pgs, removal_submitted)
             # Surface only the exception type, never its args (may leak); full exc logged below.
             failure = ScaleOutFailure(ScaleOutFailureCategory.UNKNOWN, type(e).__name__)
             request.failure_categories = scale_utils._scale_out_failure_categories([failure])
@@ -3040,7 +3034,7 @@ class RolloutManager(ReloadableMixin):
             with probe_gpu_bundles(pg, gpus_per_engine) as refs:
                 placements = await asyncio.gather(*refs)
             ordered = order_gpu_bundles(placements)
-            if _synchronous_colocate(self.args):
+            if is_sync_colocate(self.args):
                 local_span = min(gpus_per_engine, self.args.num_gpus_per_node)
                 for start in range(0, gpus_per_engine, local_span):
                     span = ordered[start : start + local_span]
@@ -3101,7 +3095,7 @@ class RolloutManager(ReloadableMixin):
             )
 
             # Step 3: Start engines
-            if _synchronous_colocate(self.args) and self._colocate.disposing:
+            if is_sync_colocate(self.args) and self._colocate.disposing:
                 return ScaleResult(False, ScaleOutFailure(ScaleOutFailureCategory.PROVISION_TIMEOUT))
             init_handles, self._port_cursors = new_group.start_engines(self._port_cursors)
             if not init_handles:
@@ -3134,7 +3128,7 @@ class RolloutManager(ReloadableMixin):
             if not result.success:
                 # Keep the pre-created group: the finalizer returns None on
                 # failure, but these engine actors still require rollback.
-                if not (_synchronous_colocate(self.args) and self._colocate.owns_pg_cleanup(pg.id)):
+                if not (is_sync_colocate(self.args) and self._colocate.owns_pg_cleanup(pg.id)):
                     await self._rollback_engines(new_group)
                 return ScaleResult(
                     False,
@@ -3370,7 +3364,7 @@ class RolloutManager(ReloadableMixin):
             logger.error(f"{log_prefix} {replica_str}: health check failed")
             return EngineFinalizeResult(False, reason=ScaleOutFailure(ScaleOutFailureCategory.HEALTH_CHECK_FAILED))
 
-        if engine_group is not None and _synchronous_colocate(self.args):
+        if engine_group is not None and is_sync_colocate(self.args):
             return await self._colocate.wait_for_full(request, engine_group, self._rollback_engines)
 
         # Step 2: Sync weights from seed engine before publishing the engines
@@ -4905,6 +4899,7 @@ class RolloutManager(ReloadableMixin):
                 drain_timeout=drain_timeout,
                 shutdown_timeout=shutdown_timeout,
                 force=request.force,
+                disconnect_timeout=max(0.0, request.timeout_secs - (time.monotonic() - wait_start)),
             )
 
             request.update_status(ScaleInStatus.REMOVING)
@@ -5023,16 +5018,19 @@ class RolloutManager(ReloadableMixin):
         drain_timeout: float,
         shutdown_timeout: float,
         force: bool,
+        disconnect_timeout: float | None = None,
     ) -> tuple[list[str], list[str]]:
         """Remove live actors in Router -> drain -> DCS -> shutdown -> PG
         order."""
-        if _synchronous_colocate(self.args):
+        if is_sync_colocate(self.args):
             engine_ids = {
                 engine._actor_id.hex()
                 for group, node0_idx in engine_infos
                 for _, engine in self._get_live_engine_actors(group, node0_idx)
             }
-            await self._colocate.disconnect_group_for_removal(engine_ids, shutdown_timeout + 35.0)
+            await self._colocate.disconnect_group_for_removal(
+                engine_ids, shutdown_timeout + 35.0 if disconnect_timeout is None else disconnect_timeout
+            )
 
         unregistered_engine_infos, router_failed = await self._drain_engines(
             engine_infos,
