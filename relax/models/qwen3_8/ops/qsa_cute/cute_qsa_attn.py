@@ -43,8 +43,10 @@ def _cutlass_dtype(dtype):
 
 
 def cute_tile_queries(num_q_heads: int, num_kv_heads: int) -> int:
-    """Queries per forward/dq tile: ``BQ * G`` flattened rows fill the 128-row MMA tile."""
-    return max(1, 128 // (num_q_heads // num_kv_heads))
+    """Queries per forward/dq tile: ``BQ * G`` rows fit the 128-row MMA tile."""
+    group = num_q_heads // num_kv_heads
+    # Small groups use the fused metadata builder's byte membership masks.
+    return 8 if group <= 4 else max(1, 128 // group)
 
 
 def _fake(dtype, ndim: int, last: Optional[int] = None, div: int = 1, align: int = 4):
@@ -320,8 +322,8 @@ _FUSED_SUPERSET_MAX_BQ = 30
 def _superset_builder(static_shapes: bool, tile_queries: int):
     """Superset builder for ``tile_queries`` queries per tile.
 
-    ``BQ = 128 // G`` exceeds the
-    sort-free builder's limit for G <= 4; those use the (bit-identical) sort-based builder.
+    Tiles exceeding the sort-free builder's query-bitmask capacity use the
+    (bit-identical) sort-based builder.
     """
     if tile_queries > _FUSED_SUPERSET_MAX_BQ:
         if static_shapes:
@@ -341,6 +343,7 @@ def qsa_sparse_attention(
     scale: Optional[float] = None,
     q_positions: Optional[torch.Tensor] = None,
     static_shapes: bool = False,
+    precomputed_ss: Optional[tq.QSASupersets] = None,
 ) -> torch.Tensor:
     """Sparse GQA attention over per-query selected 4-token blocks.
 
@@ -370,8 +373,13 @@ def qsa_sparse_attention(
     HQ, H = q.shape[2], k.shape[2]
     num_blocks = block_bases.shape[0]
     bq = cute_tile_queries(HQ, H)
-    with profile_range("metadata/superset"):
-        ss = _superset_builder(static_shapes, bq)(block_indices, block_counts, block_bases, block_ends, num_blocks, bq)
+    if precomputed_ss is not None:
+        ss = precomputed_ss
+    else:
+        with profile_range("metadata/superset"):
+            ss = _superset_builder(static_shapes, bq)(
+                block_indices, block_counts, block_bases, block_ends, num_blocks, bq
+            )
     needs_grad = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
     kv_csr = None
     if needs_grad:

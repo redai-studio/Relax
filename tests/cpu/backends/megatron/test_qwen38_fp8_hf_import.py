@@ -460,12 +460,39 @@ def precision():
     return precision
 
 
-@pytest.mark.parametrize("source", ["bf16", "other_model", "fp8_patched", "fp8_unpatched", "fp8_nested_unpatched"])
+def test_mok_primary_weights_support_layer_wise_muon(precision):
+    args = SimpleNamespace(
+        fp8="e4m3",
+        bf16=True,
+        fp8_recipe="mxfp8",
+        fp8_param_gather=True,
+        moe_megakernel_backend="mok",
+        optimizer="muon",
+        use_layer_wise_distributed_optimizer=True,
+        use_distributed_optimizer=False,
+        reuse_grad_buf_for_mxfp8_param_ag=True,
+        overlap_param_gather=True,
+    )
+    model = torch.nn.Linear(32, 32, dtype=torch.bfloat16)
+    weight = model.weight
+    precision.configure_fp8(model, args)
+    assert model.weight is weight
+    args.use_layer_wise_distributed_optimizer = False
+    with pytest.raises(ValueError, match="use-distributed-optimizer"):
+        precision.configure_fp8(model, args)
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["bf16", "other_model", "fp8_patched", "fp8_unpatched", "fp8_nested_unpatched", "qwen4_moe", "qwen4_moe_text"],
+)
 def test_fp8_source_guard_requires_scale_aware_bridge(precision, source):
     config = SimpleNamespace(
         model_type="unrelated" if source == "other_model" else "qwen4_exp",
         quantization_config=None if source == "bf16" else {"quant_method": "fp8"},
     )
+    if source in {"qwen4_moe", "qwen4_moe_text"}:
+        config.model_type = source
     bridge = SimpleNamespace(
         hf_pretrained=SimpleNamespace(config=config),
         _model_bridge=SimpleNamespace(supports_fp8_hf_import=source == "fp8_patched"),
@@ -473,7 +500,7 @@ def test_fp8_source_guard_requires_scale_aware_bridge(precision, source):
     if source == "fp8_nested_unpatched":
         config.text_config = SimpleNamespace(quantization_config=config.quantization_config)
         config.quantization_config = None
-    if source in {"fp8_unpatched", "fp8_nested_unpatched"}:
+    if source in {"fp8_unpatched", "fp8_nested_unpatched", "qwen4_moe", "qwen4_moe_text"}:
         with pytest.raises(RuntimeError, match="scale-aware Megatron Bridge"):
             precision.validate_fp8_hf_import(bridge)
     else:
@@ -506,8 +533,9 @@ def test_fp8_master_guard_rejects_optimizers_that_ignore_captured_values(precisi
             precision.validate_fp8_hf_import(bridge, optimizer)
 
 
-@pytest.fixture
-def checkpoint_api(monkeypatch):
+def _load_isolated_checkpoint(monkeypatch):
+    from relax.utils.model_assets import checkpoint_base_requirements
+
     def stub(name, path=None, **attributes):
         module = ModuleType(name)
         module.__path__ = [] if path is None else [str(path)]
@@ -520,7 +548,7 @@ def checkpoint_api(monkeypatch):
     stub("megatron.training.checkpointing", load_checkpoint=lambda: None, save_checkpoint=lambda: None)
     stub("megatron.training.global_vars", get_args=lambda: None)
     stub("relax.backends.megatron", ROOT / "relax/backends/megatron")
-    stub("relax.models", ROOT / "relax/models")
+    stub("relax.models", ROOT / "relax/models", CHECKPOINT_BASE_REQUIREMENTS=checkpoint_base_requirements())
     from torch.distributed._shard.sharded_tensor import ShardedTensor
     from torch.distributed._shard.sharding_spec.api import EnumerableShardingSpec
 
@@ -534,6 +562,12 @@ def checkpoint_api(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def checkpoint_api(monkeypatch):
+    module = _load_isolated_checkpoint(monkeypatch)
     monkeypatch.setattr(module.megatron_bridge_utils, "patch_megatron_model", lambda model: nullcontext())
     return module
 
@@ -611,6 +645,7 @@ def test_hf_loader_passes_original_values_to_optimizer_and_releases_capture(chec
         megatron_to_hf_mode="bridge",
         hf_checkpoint="source",
         ref_load=None,
+        warm_hf_checkpoint_page_cache=False,
         fp8_param_gather=case in {"fp8_storage", "fsdp_storage", "critic", "seq_cls"},
         use_megatron_fsdp=case == "fsdp_storage",
         fp16=False,

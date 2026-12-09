@@ -200,6 +200,9 @@ def _make_args() -> SimpleNamespace:
         task_type="causal_lm",
         loss_type="policy_loss",
         advantage_estimator=None,
+        recompute_loss_function=False,
+        use_rollout_indexer_replay=False,
+        mtp_only_training=False,
     )
 
 
@@ -250,6 +253,7 @@ def test_train_one_step_preserves_logical_batch_and_capture(
         step=lambda: calls.__setitem__("optimizer", calls["optimizer"] + 1) or (True, 1.0, 0),
         zero_grad=lambda: None,
         param_groups=[],
+        mtp_only_training=False,
     )
     scheduler = SimpleNamespace(step=lambda increment: calls["scheduler"].append(increment))
     optimizer_observations = []
@@ -354,8 +358,12 @@ def _make_opd_policy_args(clip: str, per_token: bool, use_tis: bool = False) -> 
         opd_jsd_alpha=0.5,
         opd_token_selection="student_sampled",
         opd_log_prob_top_k=0,
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_fkl_entropy_threshold=0.8,
         opd_per_token_clip=0.5 if clip == "per_token" else None,
         opd_is_clip=1.0 if clip == "is" else None,
+        mtp_only_training=False,
     )
 
 

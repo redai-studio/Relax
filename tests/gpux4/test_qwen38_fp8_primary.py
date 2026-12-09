@@ -241,6 +241,8 @@ def _worker(rank: int, root: str, compact_muon: bool) -> None:
         hf_checkpoint=str(Path(root) / "hf"),
         ref_load=None,
         load_main_params_from_ckpt=False,
+        mtp_only_training=False,
+        warm_hf_checkpoint_page_cache=False,
     )
 
     class TinyModel(MegatronModule):

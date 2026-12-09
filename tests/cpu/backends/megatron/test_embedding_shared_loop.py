@@ -37,7 +37,8 @@ def _args(**overrides):
         use_opd=False,
     )
     values.update(overrides)
-    return Namespace(**values)
+    values.setdefault("use_rollout_indexer_replay", False)
+    return Namespace(**values, mtp_only_training=False)
 
 
 @pytest.mark.parametrize("peer", [None, (1, 4, 16, 128), (2, 4, 136, 128)])

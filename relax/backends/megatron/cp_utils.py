@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from argparse import Namespace
 from collections.abc import Callable
 
 import torch
@@ -14,6 +15,7 @@ except ModuleNotFoundError as exc:
         raise
     mpu = None
 
+from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
 from relax.utils.logging_utils import get_logger
 from relax.utils.reloadable_process_group import ReloadableProcessGroup
 
@@ -120,15 +122,24 @@ def warmup_static_cp_forward_neighbor_p2p() -> None:
     )
 
 
+def needs_unsplit_forward(args: Namespace, has_mm_inputs: bool = False) -> bool:
+    """Whether the model packs its own VL inputs and splits them across CP
+    ranks."""
+    return not getattr(args, "multimodal_input_packer_path", None) and (
+        has_mm_inputs or getattr(args, "is_vl_model", False) or getattr(args, "uses_unsplit_forward", False)
+    )
+
+
 def maybe_padded_total_lengths(
     total_lengths: list[int],
     qkv_format: str,
     is_vl_model: bool,
+    args: Namespace | None = None,
 ) -> list[int] | None:
-    """Per-sample tp*cp*2 padded lengths for the bridge VL+CP+thd path.
+    """Per-sample physical document lengths for the bridge VL+CP+thd path.
 
     Bridge's `preprocess_packed_seqs` (Qwen3-VL et al.) pads each sample to a
-    multiple of `tp*cp*2` before zigzag-splitting along CP, so the local logits
+    multiple of the document alignment before zigzag-splitting along CP, so the local logits
     returned by the bridge index per-sample chunks at `padded_len // (2*cp)`.
     Relax helpers that re-derive those chunks must agree.
 
@@ -139,8 +150,8 @@ def maybe_padded_total_lengths(
     if not (is_vl_model and cp_size > 1 and qkv_format == "thd"):
         return None
     tp_size = mpu.get_tensor_model_parallel_world_size()
-    align = tp_size * cp_size * 2
-    return [(t + align - 1) // align * align for t in total_lengths]
+    align = vl_cp_document_alignment(args, tp_size, cp_size)
+    return [padded_document_length(t, align) for t in total_lengths]
 
 
 def get_logits_and_tokens_offset_with_cp(
@@ -482,6 +493,27 @@ def all_gather_with_cp(
     assert full_tensor.shape[0] == response_length, f"Expected {response_length}, got {full_tensor.shape}"
     full_tensor = dist.nn.all_reduce(full_tensor, group=cp_group)
     return full_tensor
+
+
+def slice_bshd_contiguous_cp(
+    tensor: torch.Tensor,
+    pad_value: int | float,
+    max_seq_len: int,
+    *,
+    cp_size: int,
+    cp_rank: int,
+) -> torch.Tensor:
+    """Pad one BSHD sample and select its contiguous CP slice without global
+    process-group state."""
+    if cp_size < 1 or not 0 <= cp_rank < cp_size:
+        raise ValueError(f"Invalid contiguous CP rank/size: {cp_rank}/{cp_size}.")
+    if max_seq_len < tensor.size(0) or max_seq_len % cp_size:
+        raise ValueError("BSHD contiguous CP requires a padded length covering the sample and divisible by CP size.")
+    if tensor.size(0) < max_seq_len:
+        padding = (0, 0) * (tensor.dim() - 1) + (0, max_seq_len - tensor.size(0))
+        tensor = F.pad(tensor, padding, value=pad_value)
+    local_length = max_seq_len // cp_size
+    return tensor.narrow(0, cp_rank * local_length, local_length)
 
 
 def slice_with_cp(

@@ -38,7 +38,13 @@ from relax.distributed.ray.rollout_scale_types import (
     ScaleOutStatus,
 )
 from relax.distributed.ray.rollout_validation import validate_server_group_gpu_indices
-from relax.engine.rewards.async_eval import DeferredReward, EvalJudgeWorker, call_eval_with_deferred_rewards
+from relax.engine.rewards.async_eval import (
+    DeferredReward,
+    EvalJudgeError,
+    EvalJudgeWorker,
+    call_eval_with_deferred_rewards,
+    eval_judge_errors,
+)
 from relax.engine.rollout.base_types import DatasetStateMismatchError, call_rollout_fn
 from relax.utils import device as device_utils
 from relax.utils import scale_utils, tracking_utils
@@ -47,11 +53,10 @@ from relax.utils.health_monitor import RolloutHealthMonitor
 from relax.utils.http_utils import (
     _wrap_ipv6,
     find_available_port,
-    get,
     get_host_info,
+    get_router_worker_urls,
     init_http_client,
     post,
-    router_worker_base_urls,
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.metric_checker import MetricChecker
@@ -386,6 +391,7 @@ class EngineGroup:
     sglang_overrides: dict = dataclasses.field(default_factory=dict)
     router_ip: str | None = None
     router_port: int | None = None
+    is_policy_engine: bool = True
     is_scaled_out: bool = False  # True for groups added via scale-out, False for initial groups
     skip_dcs_registration: bool = False  # Skip DCS registration for scaled-out engines
     skip_router_registration: bool = False  # Skip router registration until weight sync completes
@@ -411,8 +417,7 @@ class EngineGroup:
             and self.skip_router_registration
             and self.router_ip
             and self.router_port
-            and not getattr(self.args, "use_slime_router", False)
-            and self.sglang_overrides.get("dp_size", getattr(self.args, "sglang_dp_size", 1)) == 1
+            and self.sglang_overrides.get("dp_size", self.args.sglang_dp_size) == 1
             and parse(sglang_router.__version__) >= parse("0.3.0")
         )
 
@@ -523,6 +528,8 @@ class EngineGroup:
             rollout_num_gpus_per_engine=self.args.rollout_num_gpus_per_engine,
         )
 
+        engine_args = copy.copy(self.args)
+        engine_args._fsdp_turbo_policy_engine = self.is_policy_engine
         RolloutRayActor = ray.remote(_resolve_rollout_engine_class(self.args))
 
         rollout_engines = []
@@ -550,6 +557,26 @@ class EngineGroup:
                 key: os.environ.get(key, default_val)
                 for key, default_val in {
                     "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
+                    "SGLANG_QSA_DETERMINISTIC_TOPK": "0",
+                    "SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE": "0",
+                    "RELAX_QWEN38_FP32_ROUTER": "0",
+                    "RELAX_QWEN_ROUTED_FP32_REDUCE": "0",
+                    "RELAX_SG_ATTN_TP_FP32_REDUCE": "0",
+                    "RELAX_GDN_PREFILL_FP32_PRODUCT": "0",
+                    "RELAX_GDN_DECODE_FP32_PRODUCT": "0",
+                    "RELAX_GDN_NORM_BF16_ROUND": "0",
+                    "RELAX_HC_MCORE_PRECISION": "0",
+                    "RELAX_HC_MCORE_PRECISION_SCOPE": "both",
+                    "RELAX_GDN_MATCH_TRAINING_CONV": "0",
+                    "RELAX_HC_MATCH_TRAINING": "0",
+                    "RELAX_MOE_MCORE_WEIGHTED_ACTIVATION": "0",
+                    "RELAX_QWEN38_PLE_MCORE_GATE": "0",
+                    "RELAX_QWEN38_HC_FIXED_DOWN": "0",
+                    "RELAX_GDN_STABLE_SOFTPLUS": "0",
+                    "RELAX_GDN_PREFILL_BETA_BF16": "0",
+                    "RELAX_GDN_PREFILL_FULLCORE": "0",
+                    "RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT": "0",
+                    "RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT": "0",
                     # Mooncake's default 15000-17000 overlaps allocated HTTP ports
                     # before they bind. Use the upper range reserved by ray-job.sh.
                     "MC_MIN_RPC_PORT": "65001",
@@ -577,6 +604,11 @@ class EngineGroup:
                     "SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2": "0",
                 }.items()
             }
+            # Rollout-only CANN/HCCL performance knobs can hang FSDP backward if training actors inherit them.
+            for spec in Envs.RELAX_ROLLOUT_EXTRA_ENV_VARS.split(","):
+                name, sep, value = spec.strip().partition("=")
+                if name:
+                    env_vars[name] = value
             from relax.distributed.replay_manager import reference_environment
 
             env_vars.update(reference_environment())
@@ -604,7 +636,7 @@ class EngineGroup:
                 },
                 **accelerator_kwargs,
             ).remote(
-                self.args,
+                engine_args,
                 rank=global_rank,
                 worker_type=self.worker_type,
                 base_gpu_id=base_gpu_id,
@@ -1016,6 +1048,8 @@ class RolloutManager(ReloadableMixin):
         self._eval_judge_init_lock = asyncio.Lock()
         self._eval_judge_tasks: set[asyncio.Task] = set()
         self._eval_judge_errors: list[str] = []
+        self._recovery_generate_active = False
+        self._recovery_router_processes: list[multiprocessing.Process] = []
         self._lora_runtime = None
         self._lora_configuring = False
         self._lora_training_config = None
@@ -1052,7 +1086,9 @@ class RolloutManager(ReloadableMixin):
             self.servers: dict[str, RolloutServer] = {}
         else:
             init_http_client(args)
+            previous_routers = len(_get_launched_router_processes())
             self.servers = start_rollout_servers(args, pg)
+            self._recovery_router_processes = _get_launched_router_processes()[previous_routers:]
         self.rollout_engine_lock = Lock.options(
             **with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})
         ).remote()
@@ -1067,7 +1103,11 @@ class RolloutManager(ReloadableMixin):
         )
 
         self._health_monitors = []
-        if not self.args.debug_train_only and self.args.use_fault_tolerance:
+        if (
+            not self.args.debug_train_only
+            and self.args.use_fault_tolerance
+            and not getattr(self.args, "inference_recovery", False)
+        ):
             for srv in self.servers.values():
                 for group in srv.engine_groups:
                     monitor = RolloutHealthMonitor(group, args)
@@ -1219,7 +1259,7 @@ class RolloutManager(ReloadableMixin):
                 or not self.args.use_agentic_rollout
                 or not is_lora_adapter_mode(self.args)
                 or self.args.use_fault_tolerance
-                or getattr(self.args, "use_health_check", False)
+                or self.args.use_health_check
                 or len(self.servers) != 1
             ):
                 raise ValueError(
@@ -1302,7 +1342,7 @@ class RolloutManager(ReloadableMixin):
             if (
                 not self.args.use_agentic_rollout
                 or self.args.use_fault_tolerance
-                or getattr(self.args, "use_health_check", False)
+                or self.args.use_health_check
                 or len(self.servers) != 1
             ):
                 raise ValueError("managed LoRA requires Agentic rollout, one model, and disabled automatic recovery")
@@ -1401,6 +1441,68 @@ class RolloutManager(ReloadableMixin):
                 # Routers are child processes of this Ray actor, so its process
                 # owns the registry; the Controller driver's registry is separate.
                 stop_launched_routers()
+
+    def get_recovery_children(self) -> list[Any]:
+        """Return owned Ray children; Router subprocesses stay in this
+        Manager."""
+        engines = [
+            engine
+            for server in self.servers.values()
+            for group in server.engine_groups
+            for engine in group.all_engines
+            if engine is not None
+        ]
+        return [*engines, self.rollout_engine_lock, self._weight_sync_lock]
+
+    def reset_data_window(self, timeout: float = 30.0) -> None:
+        """Discard native generation carryover after every old operation
+        settles."""
+        from relax.engine.rollout.sglang_rollout import reset_data_window
+
+        if self._recovery_generate_active or self._is_weight_updating:
+            raise RuntimeError("RolloutManager must be idle before resetting its data window")
+        reset_data_window(timeout)
+
+    def dispose_for_recovery(self, timeout: float = 30.0) -> None:
+        """Close idle native children, raising on any unconfirmed shutdown.
+
+        The caller owns Ray actor termination after this method returns and
+        must retain the shared training placement group.
+        """
+        from relax.distributed.settlement import wait_all
+
+        if self._recovery_generate_active or self._is_weight_updating:
+            raise RuntimeError("RolloutManager must be idle before local recovery disposal")
+        eviction_thread = self._eviction_monitor_thread
+        self._stop_eviction_monitor()
+        if eviction_thread is not None and eviction_thread.is_alive():
+            raise RuntimeError("Rollout eviction monitor did not stop")
+        for monitor in self._health_monitors:
+            monitor_thread = monitor._thread
+            monitor.stop()
+            if monitor_thread is not None and monitor_thread.is_alive():
+                raise RuntimeError("Rollout health monitor did not stop")
+
+        engines = [
+            engine
+            for server in self.servers.values()
+            for group in server.engine_groups
+            for engine in group.all_engines
+            if engine is not None
+        ]
+        wait_all([engine.shutdown_for_recovery.remote() for engine in engines], timeout=timeout)
+        # These are multiprocessing children of this Manager, so a driver-side
+        # stop_launched_routers() cannot observe them.
+        for process in self._recovery_router_processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=2)
+            if process.is_alive():
+                raise RuntimeError(f"Owned Router process {process.pid} did not stop")
+        self._recovery_router_processes.clear()
 
     def _shutdown_all_engines(self, timeout: float = 15.0):
         """Shut down all SGLang engine actors and their child processes.
@@ -1503,21 +1605,33 @@ class RolloutManager(ReloadableMixin):
         assert self.args.rollout_global_dataset
         return ray.get(self.data_source.lengths.remote()) // self.args.rollout_batch_size
 
+    def _generate_batch(self, rollout_id: int) -> Any:
+        try:
+            return call_rollout_fn(
+                self.generate_rollout,
+                self.args,
+                rollout_id,
+                self.data_source,
+                self.data_system_client,
+                evaluation=False,
+            )
+        finally:
+            self._recovery_generate_active = False
+
     async def generate(self, rollout_id):
         self._begin_generation()
         self.rollout_id = rollout_id
         self.health_monitoring_resume()
-        if self.args.ci_test and self.args.use_fault_tolerance and rollout_id >= 2:
+        if (
+            self.args.ci_test
+            and self.args.use_fault_tolerance
+            and not getattr(self.args, "inference_recovery", False)
+            and rollout_id >= 2
+        ):
             self._try_ci_fault_injection()
-        output = await asyncio.to_thread(
-            call_rollout_fn,
-            self.generate_rollout,
-            self.args,
-            rollout_id,
-            self.data_source,
-            self.data_system_client,
-            evaluation=False,
-        )
+
+        self._recovery_generate_active = True
+        output = await asyncio.to_thread(self._generate_batch, rollout_id)
         if self.args.partial_rollout and self.args.use_dynamic_global_batch_size:
             self._dynamic_global_batch_size = len(
                 {sample.index for sample_group in output.samples for sample in sample_group}
@@ -1528,16 +1642,21 @@ class RolloutManager(ReloadableMixin):
         self._begin_generation()
         self.health_monitoring_resume()
 
-        # TODO: add fault tolerance to eval
-        result, pending = await asyncio.to_thread(
-            call_eval_with_deferred_rewards,
-            self.eval_generate_rollout,
-            self.args,
-            rollout_id,
-            self.data_source,
-            self.data_system_client,
-        )
-        await self.submit_eval_result(rollout_id, result, pending)
+        try:
+            result, pending = await asyncio.to_thread(
+                call_eval_with_deferred_rewards,
+                self.eval_generate_rollout,
+                self.args,
+                rollout_id,
+                self.data_source,
+                self.data_system_client,
+            )
+            with eval_judge_errors(getattr(self.args, "inference_recovery", False)):
+                await self.submit_eval_result(rollout_id, result, pending)
+        except EvalJudgeError as exc:
+            # The drain can run before this submission's ObjectRef delivers the error.
+            self._eval_judge_errors.append(f"rollout {rollout_id}: {exc}")
+            raise
 
     async def submit_eval_result(self, rollout_id: int, result: Any, pending: list[DeferredReward]) -> None:
         """Record inline scores or enqueue captured judges from RL or SFT."""
@@ -1582,13 +1701,48 @@ class RolloutManager(ReloadableMixin):
             self._eval_judge_errors.append(f"rollout {rollout_id}: {exc}")
             logger.exception("Background eval judge failed for rollout %s", rollout_id)
 
-    async def drain_eval_judges(self) -> None:
-        """Finish scoring and reporting before the normal job shutdown."""
-        while self._eval_judge_tasks:
-            logger.info("Waiting for %d pending eval judges at training completion", len(self._eval_judge_tasks))
-            await asyncio.gather(*tuple(self._eval_judge_tasks))
-        if self._eval_judge_errors:
-            raise RuntimeError("Async eval judge failures: " + "; ".join(self._eval_judge_errors))
+    async def drain_eval_judges(
+        self,
+        eval_refs: list[ray.ObjectRef] | None = None,
+        *,
+        recovering: bool = False,
+        generation_failed: bool = False,
+    ) -> None:
+        """Drain accepted evaluations and their judges."""
+        submissions = {asyncio.ensure_future(ref) for ref in eval_refs or ()}
+        generation_error = None
+        try:
+            while submissions or self._eval_judge_tasks:
+                if getattr(self.args, "inference_recovery", False) and self._eval_judge_errors:
+                    break
+                done, _ = await asyncio.wait(
+                    submissions | self._eval_judge_tasks,
+                    timeout=0 if generation_failed and not recovering else None,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    if task not in submissions:
+                        task.result()
+                        continue
+                    submissions.remove(task)
+                    error = task.exception()
+                    if isinstance(error, EvalJudgeError):
+                        raise error
+                    if generation_error is None:
+                        generation_error = error
+                # Inspect all ready scores before returning a known generation failure.
+                if not recovering and (generation_failed or generation_error is not None):
+                    break
+            if self._eval_judge_errors:
+                raise EvalJudgeError("Eval judge failures: " + "; ".join(self._eval_judge_errors))
+            if not recovering and generation_error is not None:
+                raise generation_error
+        finally:
+            # Release this drain's local ObjectRef waiters. The accepted Ray calls keep running.
+            for task in submissions:
+                task.cancel()
+            if submissions:
+                await asyncio.gather(*submissions, return_exceptions=True)
 
     async def run_predict(self, train_step: int) -> None:
         """Periodic SFT predict pass entry point.
@@ -1627,21 +1781,12 @@ class RolloutManager(ReloadableMixin):
         carrying images/videos/audio for each prompt; encoded inline and
         merged into the payload, mirroring the RL ``generate()`` path.
         """
-        import sglang_router
-        from packaging.version import parse
-
         from relax.engine.rollout.sglang_rollout import _encode_multimodal_inputs
 
         self.health_monitoring_resume()
 
         router_base = f"http://{self.args.sglang_router_ip}:{self.args.sglang_router_port}"
-        if parse(sglang_router.__version__) <= parse("0.2.1") or getattr(self.args, "use_slime_router", False):
-            response = await get(f"{router_base}/list_workers")
-            worker_urls = response["urls"]
-        else:
-            response = await get(f"{router_base}/workers")
-            worker_urls = [w["url"] for w in response["workers"]]
-        worker_urls = router_worker_base_urls(worker_urls)
+        worker_urls = await get_router_worker_urls(router_base)
         if not worker_urls:
             worker_urls = [router_base]
 
@@ -1664,7 +1809,7 @@ class RolloutManager(ReloadableMixin):
         async def _one(idx: int, prompt: str, mm: dict | None) -> str:
             url = f"{worker_urls[idx % len(worker_urls)]}/generate"
             payload: dict[str, Any] = {"text": prompt, "sampling_params": sampling_params}
-            if getattr(self.args, "lora_rank", 0) > 0 and getattr(self.args, "lora_adapter_mode", False):
+            if self.args.lora_rank > 0 and self.args.lora_adapter_mode:
                 from relax.utils.megatron_peft_utils import LORA_ADAPTER_NAME
 
                 payload["lora_path"] = LORA_ADAPTER_NAME
@@ -1751,7 +1896,22 @@ class RolloutManager(ReloadableMixin):
         await self.onload(tags=[GPU_MEMORY_TYPE_WEIGHTS])
 
     async def onload_kv(self):
-        await self.onload(tags=[GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_CUDA_GRAPH])
+        if getattr(self.args, "inference_recovery", False):
+            from relax.distributed.settlement import wait_all
+
+            handles = [
+                handle
+                for server in self.servers.values()
+                for group in server.engine_groups
+                for handle in group.onload(tags=[GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_CUDA_GRAPH])
+            ]
+            wait_all(handles, timeout=self.args.rollout_http_timeout)
+            wait_all(
+                [engine.continue_generation.remote() for engine in self.rollout_engines if engine is not None],
+                timeout=self.args.rollout_http_timeout,
+            )
+        else:
+            await self.onload(tags=[GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_CUDA_GRAPH])
         self.status = "onload"
 
     def get_status(self):
@@ -1762,6 +1922,9 @@ class RolloutManager(ReloadableMixin):
         """Restart any dead rollout engines and update num_new_engines for
         update_weights detection."""
         self._require_unmanaged_engine_pool()
+        if getattr(self.args, "inference_recovery", False):
+            # The Controller owns whole-service rebuilding in this mode.
+            return self.get_rollout_engines_and_lock(model_name)
         self.health_monitoring_pause()
         srv = self._get_server(model_name)
         if self.rollout_id == -1 or srv is None:
@@ -1886,8 +2049,7 @@ class RolloutManager(ReloadableMixin):
     def set_train_parallel_config(self, config: dict):
         self.train_parallel_config = config
 
-    # ===================== Elastic Rollout Scale-Out Methods =====================
-
+    # ===================== Elastic Rollout Scale-Out Methods ==============
     def _gc_terminal_requests(self) -> None:
         """Garbage-collect terminal scale-out/in requests to prevent unbounded
         memory growth.
@@ -2075,6 +2237,13 @@ class RolloutManager(ReloadableMixin):
             scale_mode = ScaleOutMode.EXTERNAL
         else:
             raise ValueError("Either num_replicas > 0 or engine_urls must be provided")
+
+        if getattr(self.args, "inference_recovery", False):
+            return {
+                "request_id": str(uuid.uuid4()),
+                "status": "CONFLICT",
+                "message": "Component recovery uses the engine pool allocated at startup; scale-out is unavailable.",
+            }
 
         # Mutual exclusion: reject if any scale operation is in progress
         active = self._find_active_scale_request()
@@ -2569,6 +2738,7 @@ class RolloutManager(ReloadableMixin):
                 rank_offset=engine_offset,
                 gpu_offset=0,
                 sglang_overrides=dict(template_group.sglang_overrides),
+                is_policy_engine=template_group.is_policy_engine,
                 router_ip=srv.router_ip,
                 router_port=srv.router_port,
                 is_scaled_out=True,
@@ -2670,8 +2840,10 @@ class RolloutManager(ReloadableMixin):
                 # NCCL weight sync is orchestrated via HTTP to the remote SGLang process.
                 RolloutRayActor = ray.remote(_resolve_rollout_engine_class(self.args))
                 accelerator_kwargs = get_ray_accelerator_kwargs(0.2)
+                engine_args = copy.copy(self.args)
+                engine_args._fsdp_turbo_policy_engine = srv is self.server
                 engine = RolloutRayActor.options(num_cpus=0.2, **accelerator_kwargs).remote(
-                    self.args,
+                    engine_args,
                     rank=total_engines + i,
                     worker_type="regular",
                     base_gpu_id=0,
@@ -2787,8 +2959,7 @@ class RolloutManager(ReloadableMixin):
             if all_actors:
                 await self._rollback_engines(all_actors)
 
-    # ===================== Scale-Out Helper Methods =====================
-
+    # ===================== Scale-Out Helper Methods ==============
     async def _finalize_engine_group_registration(
         self,
         request: ScaleOutRequest,
@@ -2851,7 +3022,7 @@ class RolloutManager(ReloadableMixin):
             engines,
             timeout=sync_timeout,
             model_name=request.model_name,
-            run_precheck=(engine_group is not None and getattr(self.args, "scale_weight_sync_precheck", True)),
+            run_precheck=(engine_group is not None and self.args.scale_weight_sync_precheck),
             reason_sink=sync_reasons,
         )
         if not sync_ok:
@@ -2899,6 +3070,7 @@ class RolloutManager(ReloadableMixin):
             engine_group = EngineGroup(
                 args=self.args,
                 pg=None,  # External mode doesn't need placement group
+                is_policy_engine=srv is self.server,
                 all_engines=engines,
                 engine_init_records={i: _EngineInitRecord(ref) for i, (_, ref) in enumerate(engine_init_pairs or [])},
                 num_gpus_per_engine=self.args.rollout_num_gpus_per_engine,
@@ -2922,7 +3094,7 @@ class RolloutManager(ReloadableMixin):
         engine_group.num_new_engines = 0
 
         # Step 7: Register health monitor
-        if self.args.use_fault_tolerance:
+        if self.args.use_fault_tolerance and not getattr(self.args, "inference_recovery", False):
             on_actor_dead = (
                 engine_group.cleanup_confirmed_dead_engine if engine_group.uses_elastic_registry_cleanup() else None
             )
@@ -4227,7 +4399,7 @@ class RolloutManager(ReloadableMixin):
             model_name=model_name,
             num_replicas=num_replicas,
             engine_urls=engine_urls or [],
-            timeout_secs=timeout_secs or getattr(self.args, "scale_in_drain_timeout", 30.0) + 60.0,
+            timeout_secs=timeout_secs or self.args.scale_in_drain_timeout + 60.0,
             force=force,
             dry_run=dry_run,
         )
@@ -4330,8 +4502,8 @@ class RolloutManager(ReloadableMixin):
                     return
                 await asyncio.sleep(min(1.0, request.timeout_secs - elapsed))
 
-            drain_timeout = getattr(self.args, "scale_in_drain_timeout", 30.0)
-            shutdown_timeout = getattr(self.args, "scale_in_shutdown_timeout", 20.0)
+            drain_timeout = self.args.scale_in_drain_timeout
+            shutdown_timeout = self.args.scale_in_shutdown_timeout
 
             request.update_status(ScaleInStatus.DRAINING)
             removed, failed = await self._remove_live_engines(
@@ -4776,8 +4948,7 @@ class RolloutManager(ReloadableMixin):
 
         return [r.to_dict() for r in requests]
 
-    # ===================== Eviction Monitoring =====================
-
+    # ===================== Eviction Monitoring ==============
     def _start_eviction_monitor(self):
         """Start a background thread that periodically polls engines for
         SIGTERM eviction."""
@@ -4924,7 +5095,7 @@ class RolloutManager(ReloadableMixin):
         engine_ids = [f"group_{group.rank_offset}_engine_{idx}" for _, _, group, idx in claimed]
         logger.info("[Eviction] Gracefully removing engines %s", engine_ids)
         try:
-            wait_timeout = getattr(self.args, "scale_in_drain_timeout", 30.0) + 60.0
+            wait_timeout = self.args.scale_in_drain_timeout + 60.0
             deadline = time.monotonic() + wait_timeout
             while self._is_weight_updating:
                 remaining = deadline - time.monotonic()
@@ -4946,8 +5117,8 @@ class RolloutManager(ReloadableMixin):
                         self._remove_live_engines(
                             srv,
                             infos,
-                            drain_timeout=getattr(self.args, "scale_in_drain_timeout", 30.0),
-                            shutdown_timeout=getattr(self.args, "scale_in_shutdown_timeout", 20.0),
+                            drain_timeout=self.args.scale_in_drain_timeout,
+                            shutdown_timeout=self.args.scale_in_shutdown_timeout,
                             force=False,
                         )
                         for _, (srv, infos) in batch_items
@@ -5017,10 +5188,8 @@ def _allocate_rollout_engine_addr_and_ports_normal(
 
     genrm_instances = getattr(args, "_genrm_instances_resolved", None)
     if genrm_instances is None:
-        genrm_instances = getattr(args, "genrm_instances", None)
-    genrm_count = (
-        len(genrm_instances) if genrm_instances is not None else int(bool(getattr(args, "genrm_model_path", None)))
-    )
+        genrm_instances = args.genrm_instances
+    genrm_count = len(genrm_instances) if genrm_instances is not None else int(bool(args.genrm_model_path))
     genrm_ports = None
     if genrm_count:
         from .genrm import _GENRM_PORT_BASE, _GENRM_PORT_WINDOW_SIZE
@@ -5067,7 +5236,7 @@ def _start_router(
     force_new: bool = False,
     initial_pd_workers: list[dict] | None = None,
 ) -> tuple[str | None, int | None]:
-    """Start sgl router or slime router and return (router_ip, router_port).
+    """Start the SGLang router and return (router_ip, router_port).
 
     If ``args.sglang_router_ip`` is already set (e.g. by the user) and
     ``force_new`` is False, skip launching and return the existing values. When
@@ -5084,10 +5253,19 @@ def _start_router(
         raise RuntimeError("A managed PD router is already running; reconcile it before another startup")
 
     if (
+        getattr(args, "use_rollout_routing_replay", False)
+        and not args.debug_train_only
+        and not args.load_debug_rollout_data
+    ):
+        # The Ray worker can have a different installation from the driver.
+        from relax.backends.sglang.arguments import validate_router_replay_support
+
+        validate_router_replay_support()
+
+    if (
         initial_pd_workers is None
         and not force_new
         and has_pd_disaggregation
-        and not args.use_slime_router
         and not args.debug_train_only
         and getattr(args, "router_decode_policy", None) == "power_of_two"
     ):
@@ -5119,47 +5297,34 @@ def _start_router(
         if router_port is None:
             router_port = find_available_port(random.randint(3000, 4000))
 
-    if args.use_slime_router:
-        assert not has_pd_disaggregation, "slime router does not support PD disaggregation."
-        import copy
+    from sglang_router.launch_router import RouterArgs
 
-        from relax.engine.router.router import run_router
+    from relax.utils.http_utils import run_router
 
-        router_args = copy.copy(args)
-        router_args.sglang_router_ip = bind_ip
-        router_args.sglang_router_port = router_port
+    router_args = RouterArgs.from_cli_args(args, use_router_prefix=True)
+    router_args.host = bind_ip
+    router_args.port = router_port
+    router_args.prometheus_port = find_available_port(random.randint(4000, 5000))
+    router_args.log_level = "warn"
+    router_args.request_timeout_secs = args.sglang_router_request_timeout_secs
 
-    else:
-        from sglang_router.launch_router import RouterArgs
+    if hasattr(args, "sglang_router_policy") and args.sglang_router_policy:
+        router_args.policy = args.sglang_router_policy
 
-        from relax.utils.http_utils import run_router
+    if has_pd_disaggregation:
+        router_args.pd_disaggregation = True
+    if initial_pd_workers is not None:
+        if not has_pd_disaggregation:
+            raise ValueError("Initial PD workers require PD disaggregation")
+        _validate_initial_pd_workers(initial_pd_workers)
+        router_args.prefill_urls = [
+            (worker["url"], worker["bootstrap_port"])
+            for worker in initial_pd_workers
+            if worker["worker_type"] == "prefill"
+        ]
+        router_args.decode_urls = [worker["url"] for worker in initial_pd_workers if worker["worker_type"] == "decode"]
 
-        router_args = RouterArgs.from_cli_args(args, use_router_prefix=True)
-        router_args.host = bind_ip
-        router_args.port = router_port
-        router_args.prometheus_port = find_available_port(random.randint(4000, 5000))
-        router_args.log_level = "warn"
-        router_args.request_timeout_secs = args.sglang_router_request_timeout_secs
-
-        if hasattr(args, "sglang_router_policy") and args.sglang_router_policy:
-            router_args.policy = args.sglang_router_policy
-
-        if has_pd_disaggregation:
-            router_args.pd_disaggregation = True
-        if initial_pd_workers is not None:
-            if not has_pd_disaggregation:
-                raise ValueError("Initial PD workers require PD disaggregation")
-            _validate_initial_pd_workers(initial_pd_workers)
-            router_args.prefill_urls = [
-                (worker["url"], worker["bootstrap_port"])
-                for worker in initial_pd_workers
-                if worker["worker_type"] == "prefill"
-            ]
-            router_args.decode_urls = [
-                worker["url"] for worker in initial_pd_workers if worker["worker_type"] == "decode"
-            ]
-
-        logger.info(f"Launch router with args: {router_args}")
+    logger.info(f"Launch router with args: {router_args}")
 
     process = multiprocessing.Process(
         target=run_router,
@@ -5285,6 +5450,11 @@ def _start_managed_pd_router(args, engine_groups: list[EngineGroup], *, force_ne
 _LAUNCHED_ROUTER_PROCESSES: list[multiprocessing.Process] = []
 
 
+def _get_launched_router_processes() -> list[multiprocessing.Process]:
+    """Read the native module list even when Ray reconstructs class globals."""
+    return _LAUNCHED_ROUTER_PROCESSES
+
+
 def stop_launched_routers() -> int:
     """Terminate router processes owned by this process.
 
@@ -5394,7 +5564,7 @@ def start_rollout_servers(args, pg) -> dict[str, RolloutServer]:
     routers_before = tuple(_LAUNCHED_ROUTER_PROCESSES)
     try:
         servers = _start_rollout_servers_impl(args, pg, groups)
-        if getattr(args, "use_agentic_rollout", False):
+        if args.use_agentic_rollout:
             from relax.agentic.rollout import bind_agentic_router
 
             bind_agentic_router(args.sglang_router_ip, args.sglang_router_port)
@@ -5426,6 +5596,18 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
     for model_idx, model_cfg in enumerate(config.models):
         model_cfg.resolve(args)
 
+        if model_idx == 0 and args.train_backend == "fsdp_turbo":
+            for group in model_cfg.engine_groups:
+                if group.worker_type == "placeholder":
+                    continue
+                for field in ("dp_size", "pp_size", "attn_dp_size"):
+                    value = group.overrides.get(field, getattr(args, f"sglang_{field}", 1))
+                    if int(value or 1) != 1:
+                        raise ValueError(f"fsdp_turbo weight synchronization requires final SGLang {field}=1")
+                tp_size = int(group.overrides.get("tp_size", group.num_gpus_per_engine))
+                if tp_size != group.num_gpus_per_engine:
+                    raise ValueError("fsdp_turbo SGLang tp_size must match the allocated GPUs per engine")
+
         has_pd = model_cfg.has_pd_disaggregation
         endpoint = (args.sglang_router_ip, args.sglang_router_port)
         managed = (
@@ -5436,7 +5618,6 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
         defer_router = (
             has_pd
             and managed
-            and not args.use_slime_router
             and getattr(args, "router_decode_policy", None) == "power_of_two"
             and not args.debug_train_only
         )
@@ -5453,7 +5634,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             if decode_count < 2 or any(group.worker_type == "regular" for group in model_cfg.engine_groups):
                 raise ValueError("Managed power-of-two startup requires at least two D engines and only PD groups")
             if any(
-                group.overrides.get("dp_size", getattr(args, "sglang_dp_size", 1)) != 1
+                group.overrides.get("dp_size", args.sglang_dp_size) != 1
                 for group in model_cfg.engine_groups
                 if group.worker_type != "placeholder"
             ):
@@ -5486,6 +5667,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
                 rank_offset=engine_offset,
                 gpu_offset=gpu_offset,
                 sglang_overrides=group_cfg.overrides,
+                is_policy_engine=model_idx == 0,
                 router_ip=router_ip,
                 router_port=router_port,
                 skip_router_registration=defer_router,
@@ -5503,7 +5685,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             _wait_engine_init_with_progress(
                 all_init_handles,
                 model_name=model_cfg.name,
-                timeout=getattr(args, "rollout_engine_init_timeout", 3600.0),
+                timeout=args.rollout_engine_init_timeout,
                 log_interval=60.0,
             )
 
@@ -5524,26 +5706,28 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
 
 def _resolve_sglang_config(args) -> SglangConfig:
     """Build a SglangConfig from args, choosing the right source."""
-    if getattr(args, "sglang_config", None) is not None:
+    if args.sglang_config is not None:
         config = SglangConfig.from_yaml(args.sglang_config)
         # Validate total GPUs match.
         expected = args.rollout_num_gpus
         actual = config.total_num_gpus
         assert actual == expected, f"sglang_config total GPUs ({actual}) != rollout_num_gpus ({expected})"
-        return config
-
-    if getattr(args, "prefill_num_servers", None) is not None:
-        return SglangConfig.from_prefill_num_servers(args)
-
-    # Default: single regular group.
-    return SglangConfig(
-        models=[
-            ModelConfig(
-                name="default",
-                engine_groups=[EngineGroupConfig(worker_type="regular", num_gpus=args.rollout_num_gpus)],
-            )
-        ]
-    )
+    elif args.prefill_num_servers is not None:
+        config = SglangConfig.from_prefill_num_servers(args)
+    else:
+        # Default: single regular group.
+        config = SglangConfig(
+            models=[
+                ModelConfig(
+                    name="default",
+                    engine_groups=[EngineGroupConfig(worker_type="regular", num_gpus=args.rollout_num_gpus)],
+                )
+            ]
+        )
+    # Both rollout and Agentic requests use the first model's endpoint. Carry
+    # its resolved topology with args so request construction need not read YAML.
+    args._sglang_router_pd_disaggregation = config.models[0].has_pd_disaggregation
+    return config
 
 
 def _log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] | None = None):
@@ -5629,6 +5813,15 @@ def _log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_
     perf_log_dict = {key: value for key, value in log_dict.items() if key.startswith(("perf/", "perf_detail/"))}
     logger.info(f"rollout {rollout_id}: {rollout_log_dict}")
     logger.info(f"perf {rollout_id}: {perf_log_dict}")
+    # Keep tuning timings visible when the full metrics line exceeds log-forwarding limits.
+    timing = {
+        key: round(value, 2)
+        for key, value in perf_log_dict.items()
+        if isinstance(value, (int, float))
+        and (key == "perf/rollout_time" or key.startswith(("perf/reward_time", "perf/genrm")))
+    }
+    if timing:
+        logger.info(f"rollout timing {rollout_id}: {timing}")
     step = compute_rollout_step(args, rollout_id)
     log_dict["rollout/step"] = step
     tracking_utils.log(args, log_dict, step_key="rollout/step")

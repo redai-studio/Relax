@@ -69,9 +69,7 @@ def track_custom_replay_outputs(generate: Callable) -> Callable:
 
         from .. import replay_data_manager as manager
 
-        custom = getattr(sample, "generate_function_path", None) or getattr(
-            args, "custom_generate_function_path", None
-        )
+        custom = getattr(sample, "generate_function_path", None) or args.custom_generate_function_path
         parent = _custom_routes.get()
         if evaluation or not custom or not manager.uses_references:
             return await generate(args, sample, sampling_params, evaluation=evaluation)
@@ -334,9 +332,7 @@ class SGLangProducer(Producer):
 
     async def adopt_native_response(self, sample: Any, args: Any, meta: dict) -> None:
         # Custom generators may fan one response out to independently queued samples.
-        custom = getattr(sample, "generate_function_path", None) or getattr(
-            args, "custom_generate_function_path", None
-        )
+        custom = getattr(sample, "generate_function_path", None) or args.custom_generate_function_path
         refs = self.response_refs(meta)
         owner = uuid4().hex
         await self.adopt_response(refs, owner)
@@ -441,7 +437,7 @@ async def post_generation_request(
     rid = payload.get("rid", "")
     agentic_routes = rid.startswith(AGENTIC_R3_REQUEST_PREFIX) and payload.get("return_routed_experts")
     if not agentic_routes and not rid.startswith((ATTEMPT_PREFIX, ROUTE_ATTEMPT_PREFIX)):
-        return await post(url, payload, headers=headers, fail_fast_no_workers=fail_fast_no_workers)
+        return await post(url, payload, headers=headers, fail_fast_no_workers=fail_fast_no_workers, max_retries=1)
 
     if retry_after_no_workers:
         # The previous registry close may still be in flight after the router's 503.

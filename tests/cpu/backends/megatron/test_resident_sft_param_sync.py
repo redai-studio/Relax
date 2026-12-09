@@ -23,6 +23,7 @@ from relax.engine.sft.runtime import (
     should_skip_sft_weight_management,
 )
 from relax.utils.env import Envs
+from relax.utils.timer import Timer
 
 
 _ROOT = Path(__file__).resolve().parents[4]
@@ -44,6 +45,7 @@ def _functions(path, names, namespace, *, class_method=False):
 def _args():
     return Namespace(
         loss_type="sft",
+        offload_train=False,
         use_distributed_optimizer=True,
         overlap_grad_reduce=True,
         overlap_param_gather=True,
@@ -55,6 +57,9 @@ def _args():
         global_batch_size=1536,
         num_rollout=3,
         _relax_resident_sft_actor_verified=True,
+        keep_old_actor=False,
+        use_rollout_indexer_replay=False,
+        sft_predict_interval=None,
     )
 
 
@@ -115,6 +120,7 @@ def test_resident_sft_preserves_hooks_across_single_step_calls(monkeypatch, enab
 
     namespace = dict(
         Envs=Envs,
+        Timer=Timer,
         get_args=lambda: args,
         get_model_config=lambda _: config,
         DDP=DDP,

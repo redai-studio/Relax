@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import argparse
 from argparse import Namespace
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -19,6 +20,13 @@ from relax.backends.megatron.model_provider import (
     validate_mtp_only_trainable_params,
 )
 from relax.engine.sft.runtime import should_bypass_main_output_layer, should_skip_sft_weight_management
+from tests.cpu.utils.test_arguments_mtp_only import _install_megatron_mtp_backend
+from tests.cpu.utils.test_arguments_opd_teacher_colocate import (
+    arguments_module as _arguments_module_fixture,
+)
+
+
+arguments_module = _arguments_module_fixture
 
 
 class _MtpOnlyModel(torch.nn.Module):
@@ -55,22 +63,46 @@ def test_configure_mtp_detach_paths_updates_all_module_configs(detach_paths, exp
         assert (config.mtp_detach_embedding, config.mtp_detach_backbone, config.mtp_detach_lm_head) == expected
 
 
-def test_configure_mtp_detach_paths_defaults_to_all_detached():
+def test_configure_mtp_detach_paths_defaults_to_all_detached(arguments_module, monkeypatch):
+    monkeypatch.setattr(arguments_module, "RouterArgs", SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser))
+    # Drive the real registrar so a change to the --mtp-detach-paths default fails here.
+    parser = argparse.ArgumentParser()
+    arguments_module.get_slime_extra_args_provider()(parser)
+    args = parser.parse_args([])
     model = _ConfiguredModule(Namespace())
 
-    configure_mtp_detach_paths(Namespace(), model)
+    configure_mtp_detach_paths(args, model)
 
     assert model.config.mtp_detach_embedding is True
     assert model.config.mtp_detach_backbone is True
     assert model.config.mtp_detach_lm_head is True
 
 
-def test_mtp_only_freeze_exposes_only_mtp_parameters():
+@pytest.mark.parametrize("depths", [1, 2, 3])
+def test_mtp_only_freeze_exposes_only_mtp_parameters(arguments_module, monkeypatch, depths):
+    _install_megatron_mtp_backend(monkeypatch, supports_repeated_layer=True)
     model = _MtpOnlyModel()
     args = Namespace(
-        only_train_params_name_list=[r"(^|\.)mtp(\.|$)"],
+        train_backend="megatron",
+        use_rollout_indexer_replay=False,
+        mtp_only_training=True,
+        megatron_to_hf_mode="raw",
+        task_type="causal_lm",
+        loss_type="sft",
+        only_train_params_name_list=None,
         freeze_params_name_list=None,
+        lora_rank=0,
+        sft_chunked_logits=False,
+        overlap_moe_expert_parallel_comm=False,
+        fully_async=False,
+        hybrid=False,
+        mtp_num_layers=depths,
+        mtp_use_repeated_layer=depths > 1,
+        mtp_loss_scaling_factor=0.2,
+        enable_mtp_training=False,
+        mtp_detach_paths=arguments_module._MTP_DETACH_PATHS,
     )
+    arguments_module._normalize_mtp_only_training_args(args)
 
     freeze_model_params(model, args)
 
@@ -82,7 +114,9 @@ def test_mtp_only_trainable_validation_accepts_frozen_backbone():
     model = _MtpOnlyModel()
     freeze_model_params(
         model,
-        Namespace(only_train_params_name_list=[r"(^|\.)mtp(\.|$)"], freeze_params_name_list=None),
+        Namespace(
+            task_type="causal_lm", only_train_params_name_list=[r"(^|\.)mtp(\.|$)"], freeze_params_name_list=None
+        ),
     )
 
     validate_mtp_only_trainable_params(Namespace(mtp_only_training=True), [model])
@@ -132,7 +166,9 @@ def test_mtp_only_trainable_validation_allows_pp_rank_without_local_mtp(monkeypa
 )
 def test_mtp_only_or_chunked_sft_bypasses_main_output_layer(mtp_only, loss_type, sft_chunked, expected):
     args = Namespace(
+        use_rollout_indexer_replay=False,
         mtp_only_training=mtp_only,
+        megatron_to_hf_mode="raw",
         loss_type=loss_type,
         task_type="causal_lm",
         sft_chunked_logits=sft_chunked,
@@ -175,6 +211,14 @@ def _actor_args(**overrides) -> Namespace:
         "sft_predict_interval": None,
         "offload_train": False,
         "keep_old_actor": False,
+        "megatron_to_hf_mode": "raw",
+        "enable_mtp_training": False,
+        "use_dynamic_batch_size": False,
+        "use_rollout_indexer_replay": False,
+        "use_rollout_mm_embedding_replay": False,
+        "recompute_loss_function": False,
+        "recompute_loss_function_use_reentrant": True,
+        "entropy_coef": 0.0,
     }
     defaults.update(overrides)
     return Namespace(**defaults)
@@ -201,7 +245,7 @@ def test_mtp_only_sft_reaches_train_without_weight_backuper(monkeypatch, prepack
     assert should_skip_sft_weight_management(actor.args)
     assert not hasattr(actor, "weights_backuper")
 
-    iterator = SimpleNamespace(close=Mock())
+    iterator = SimpleNamespace(close=Mock(), sft_predict_interval=None)
     data_iterator, num_microbatches = [iterator], [1]
     make_iterator = Mock(return_value=(data_iterator, num_microbatches))
     train = Mock(side_effect=ReachedTrain)

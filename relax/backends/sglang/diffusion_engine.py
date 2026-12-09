@@ -386,7 +386,7 @@ class SGLangNativeGenerationEngine(RayActor):
         if total_gpus <= 0:
             raise RuntimeError(
                 f"diffusion engine[{self.rank}] cannot pin CUDA_VISIBLE_DEVICES: args.num_gpus_per_node is "
-                f"{getattr(self.args, 'num_gpus_per_node', None)!r}. Set --num-gpus-per-node to this node's GPU count."
+                f"{self.args.num_gpus_per_node!r}. Set --num-gpus-per-node to this node's GPU count."
             )
         cuda_visible_devices: Optional[str] = self._cuda_visible_devices(self.base_gpu_id, num_gpus, total_gpus)
 

@@ -18,6 +18,7 @@ from megatron.training.checkpointing import save_checkpoint as _save_checkpoint_
 from megatron.training.global_vars import get_args
 
 from relax.engine.sft.runtime import is_rm_mode
+from relax.models import CHECKPOINT_BASE_REQUIREMENTS
 from relax.utils import megatron_bridge_utils
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.hf_page_cache import warm_hf_checkpoint_page_cache
@@ -326,7 +327,7 @@ def _lora_checkpoint_metadata(args, trainable_names: tuple[str, ...]) -> dict:
         "lora_target_modules": tuple(args.lora_target_modules or ()),
         "lora_scope": args.lora_scope,
         "lora_merge_mode": args.lora_merge_mode,
-        "lora_adapter_mode": getattr(args, "lora_adapter_mode", False),
+        "lora_adapter_mode": args.lora_adapter_mode,
         "tensor_model_parallel_size": args.tensor_model_parallel_size,
         "pipeline_model_parallel_size": args.pipeline_model_parallel_size,
         "context_parallel_size": args.context_parallel_size,
@@ -601,13 +602,30 @@ def _validate_lora_checkpoint_metadata(args, model, metadata: dict) -> None:
         raise RuntimeError(f"Lightweight LoRA checkpoint is incompatible with the current run: {details}")
 
 
+def _checkpoint_base_check(model):
+    config = getattr(model[0], "config", None) if model else None
+    return getattr(config, "relax_checkpoint_base_check", None)
+
+
 def save_checkpoint(*args, lora_only: bool = False, **kwargs):
     """Save either the regular full DCP or a resumable LoRA-only DCP."""
+    model = args[1] if len(args) > 1 else kwargs["model"]
+    check_base = _checkpoint_base_check(model)
+    if check_base is not None:
+        from megatron.training.checkpointing import get_checkpoint_name
+
+        iteration = args[0] if args else kwargs["iteration"]
+        directory = Path(get_checkpoint_name(get_args().save, iteration, return_base_dir=True))
+
+        def record_base() -> None:
+            if not dist.is_initialized() or dist.get_rank(get_gloo_group()) == 0:
+                check_base(directory, record=True)
+
+        _collective_checkpoint_probe(record_base)
     if not lora_only:
         return _save_checkpoint_megatron(*args, **kwargs)
 
     runtime_args = get_args()
-    model = args[1] if len(args) > 1 else kwargs["model"]
     optimizer = args[2] if len(args) > 2 else kwargs.get("optimizer")
     _sync_hybrid_optimizer_checkpoint_steps(optimizer)
     trainable_names = _global_trainable_lora_parameter_names(model)
@@ -670,6 +688,9 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
     exist = state["exists"]
 
     if state["megatron"]:
+        from relax.backends.megatron.fsdp_pp_patch import check_fsdp_pp_checkpoint_support
+
+        check_fsdp_pp_checkpoint_support(args)
         current_is_rm = is_rm_mode(args) and getattr(ddp_model[0], "role", "actor") == "actor"
         iter_dir = state["iteration_dir"]
         # A Megatron release checkpoint is explicitly a weights-only source.
@@ -706,6 +727,13 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
             logger.info("Applied compatibility fix for native-FP32 CPU-offloaded optimizer checkpoint load")
 
         def probe_metadata():
+            check_base = _checkpoint_base_check(ddp_model)
+            if check_base is not None:
+                check_base(Path(iter_dir))
+            else:
+                for marker, requirement in CHECKPOINT_BASE_REQUIREMENTS.items():
+                    if (Path(iter_dir) / marker).is_file():
+                        raise ValueError(f"This DCP requires {requirement}.")
             common = _load_checkpoint_metadata(args, ddp_model, Path(iter_dir))
             if (Path(iter_dir) / ".metadata").is_file():
                 common = validate_native_checkpoint(
@@ -797,9 +825,9 @@ def _format_opt_param_scheduler_error(args, original: AssertionError) -> str:
         f"by changing one of the args that feed into `lr_decay_steps` / `wd_incr_steps`:\n"
         f"    lr_decay_steps = num_rollout * rollout_batch_size * n_samples_per_prompt\n"
         f"Current values:\n"
-        f"    --num-rollout            {getattr(args, 'num_rollout', None)}\n"
-        f"    --rollout-batch-size     {getattr(args, 'rollout_batch_size', None)}\n"
-        f"    --n-samples-per-prompt   {getattr(args, 'n_samples_per_prompt', None)}\n"
+        f"    --num-rollout            {args.num_rollout}\n"
+        f"    --rollout-batch-size     {args.rollout_batch_size}\n"
+        f"    --n-samples-per-prompt   {args.n_samples_per_prompt}\n"
         f"    --global-batch-size      {getattr(args, 'global_batch_size', None)}\n"
         f"    --lr-decay-iters         {getattr(args, 'lr_decay_iters', None)}\n"
         f"    --lr-warmup-iters        {getattr(args, 'lr_warmup_iters', None)}\n"
@@ -888,7 +916,7 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
         f"Load checkpoint from HuggingFace model into Megatron (requested_path={load_path}, source_path={source_path})"
     )
 
-    if getattr(args, "warm_hf_checkpoint_page_cache", False):
+    if args.warm_hf_checkpoint_page_cache:
         warm_hf_checkpoint_page_cache(source_path)
 
     with use_critic_lm_head_for_hf_load(ddp_model):
@@ -1024,7 +1052,7 @@ def _save_lora_to_checkpoint(model, checkpoint_dir: str, args, bridge=None) -> N
                 "lora_target_modules": list(args.lora_target_modules),
                 "lora_dropout": args.lora_dropout,
                 "lora_merge_mode": args.lora_merge_mode,
-                "lora_adapter_mode": getattr(args, "lora_adapter_mode", False),
+                "lora_adapter_mode": args.lora_adapter_mode,
             }
             with open(adapter_dir / "relax_lora_meta.json", "w") as f:
                 json.dump(metadata, f)

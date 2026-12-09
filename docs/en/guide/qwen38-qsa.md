@@ -4,7 +4,7 @@
 
 The `cute` long-document backend uses the QSA kernels adapted from [Megatron-LM PR #7553](https://github.com/NVIDIA/Megatron-LM/pull/7553), pinned to `b375677531eb8374769260b18458231d26763a34`. Use the CUDA 13 Blackwell image built from this revision: it supplies CuTe DSL 4.6.2 and the Megatron dispatch, MTP metadata and PLE hooks. Pointing `MEGATRON` at an older checkout bypasses those image patches. This backend does not require the optional cuDNN PR1765 package or MoK.
 
-CuTe is a CUDA kernel programming DSL; selecting it changes QSA attention, not the optimizer or MoE backend. The mixed adapter requires CUDA BF16, D256, a frozen Stage-1 indexer, zero indexer loss and R4 selected IDs. Local Q heads must be divisible by local KV heads, with a GQA group of 5–128. For the 24Q/2KV model this admits TP1/2/4 kernel geometry, but not TP8. The 32-GPU HybridEP recipe supports TP2/PP4/EP8/ETP1; geometry alone does not authorize other training topologies.
+CuTe is a CUDA kernel programming DSL; selecting it changes QSA attention, not the optimizer or MoE backend. The mixed adapter requires CUDA BF16, D256, a frozen Stage-1 indexer, zero indexer loss and R4 selected IDs. Local Q heads must be divisible by local KV heads, with a GQA group of 1–128; GQA 1–4 uses an 8-query tile. For the 24Q/2KV model this admits TP1/2/4/8 kernel geometry, including the local 3Q/1KV layout at TP8. The 32-GPU HybridEP recipe supports TP2/PP4/EP8/ETP1; geometry alone does not authorize other training topologies.
 
 Start with CP1 when the workload fits. In CP1, documents of at most `4*K+3` tokens use Flash by default (`K=512` gives 2051); longer documents use CuTe. There is no intermediate Flex branch for `cute`. Invalid shapes or missing dependencies raise an error instead of silently switching to Grouped.
 
@@ -164,9 +164,10 @@ Grouped/cuDNN mixed QSA requires CUDA BF16, D256, CP1, and a frozen Stage-1 inde
 | Long backend | Accepted local geometry |
 | --- | --- |
 | `grouped` | Positive Q and KV head counts with Q divisible by KV, including 12Q/1KV, 24Q/2KV, 6Q/1KV, and 3Q/1KV; these examples are not a whitelist |
+| `cute` | Integral GQA 1–128 and D256, including TP1/2/4/8; GQA 1–4 uses an 8-query tile |
 | `cudnn_pr1765` | 24Q/2KV/D256 (TP1) and 12Q/1KV/D256 (TP2), including batches routed entirely to Flash |
 
-The framework defaults to `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped`. The NV recipes select `cudnn_pr1765`. Use `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped` for local 6Q/1KV (TP4) or 3Q/1KV (TP8).
+The framework defaults to `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped`. The NV recipes select `cudnn_pr1765`. For local 6Q/1KV (TP4) or 3Q/1KV (TP8), select `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped` or `cute`.
 
 Passing the local geometry check does not establish GPU output/gradient correctness or validate a complete TP/CP/EP training topology. Megatron and HybridEP topology constraints still apply. Packed inputs require the producer's CPU document boundaries; token positions and the incomplete causal tail remain local to each document.
 

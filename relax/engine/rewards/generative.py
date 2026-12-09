@@ -91,15 +91,15 @@ class BaseGenerativeScorer:
     ``score_batch()``. ``reward_runtime=cpu`` forces ``allow_cuda=False`` so
     the scorer never initializes CUDA and never competes with the colocated
     diffusion pipeline for GPU memory (design doc 7.3 / 11.2). ``cpu`` is also
-    the default when the attribute is missing: silently grabbing the rollout
-    GPU is the worse failure.
+    the default when ``args`` is None: silently grabbing the rollout GPU is the
+    worse failure.
     """
 
     required_tracks: Tuple[str, ...] = ()
 
     def __init__(self, args, *, allow_cuda: bool = True) -> None:
         self.args = args
-        runtime = getattr(args, "reward_runtime", "cpu") if args is not None else "cpu"
+        runtime = args.reward_runtime if args is not None else "cpu"
         self._allow_cuda = allow_cuda and runtime != "cpu"
         self._model = None
 
@@ -272,8 +272,8 @@ def post_process(args, samples) -> List[float]:
         if sum(valid_mask[index] for index in group) < 2:
             for index in group:
                 valid_mask[index] = False
-    component_weights = getattr(args, "reward_component_weights", None) or {}
-    configured_required = getattr(args, "reward_required_components", None)
+    component_weights = args.reward_component_weights or {}
+    configured_required = args.reward_required_components
     required = list(component_weights.keys()) if configured_required is None else list(configured_required)
 
     if (args.sampling_config or {}).get("algorithm") == "art":
@@ -471,7 +471,7 @@ def _get_manager(args):
 
     key = _manager_cache_key(args)
     if key not in _MANAGER_CACHE:
-        runtime = getattr(args, "reward_runtime", "cpu")
+        runtime = args.reward_runtime
         if runtime == "remote":
             _MANAGER_CACHE[key] = GenerativeRewardManager(args)
         else:
@@ -499,8 +499,8 @@ def _post_process_grpo(args, samples) -> List[float]:
     _validate_reward_lengths(component_rewards, len(flat))
 
     group_indices = _group_index_lists(flat)
-    component_weights = getattr(args, "reward_component_weights", None) or {}
-    configured_required = getattr(args, "reward_required_components", None)
+    component_weights = args.reward_component_weights or {}
+    configured_required = args.reward_required_components
     required = list(component_weights.keys()) if configured_required is None else list(configured_required)
     std_mode = _advantage_std_mode(args)
 

@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""CPU-only fault injection: no Ray cluster, torch, Megatron or GPU
-required."""
+"""CPU-only fault injection: no Ray cluster, Megatron or GPU required."""
 
 from __future__ import annotations
 
@@ -24,7 +23,7 @@ from relax.agentic.observability import SessionObservation, ShardTrajectoryRecor
 from relax.agentic.stage_recorder import StageRecorder
 from relax.utils.agentic_obs import AsyncJsonlAppender, merge_train_updates, writers
 from relax.utils.agentic_obs import train_hooks as hooks
-from relax.utils.agentic_obs.records import UNASSIGNED_SAMPLE_EXPORT_ID, ExportStageRecord, encode_group_ids
+from relax.utils.agentic_obs.records import ExportStageRecord
 
 
 @pytest.fixture(autouse=True)
@@ -186,6 +185,7 @@ def args(tmp_path):
     return Namespace(
         dump_agentic_obs=str(tmp_path),
         agentic_obs_run_id="run",
+        dump_agentic_obs_media=False,
         agentic_obs_train_generation_id="generation",
         reward_key=None,
         rollout_temperature=1.0,
@@ -541,7 +541,7 @@ def test_merge_idempotent_success_skip_and_legacy():
 
 
 def test_dropping_protected_group_progress_and_release_wake_cleanup():
-    from relax.agentic.pipeline.runtime import RuntimeDomain
+    from relax.agentic.pipeline.runtime import RuntimeDomain, RuntimeGroupStream, _SessionShardBinding
 
     async def scenario():
         runtime = object.__new__(RuntimeDomain)
@@ -549,9 +549,14 @@ def test_dropping_protected_group_progress_and_release_wake_cleanup():
         runtime._state_changed = asyncio.Event()
         runtime._resident_group_permits = asyncio.Semaphore(0)
         runtime._start_shard_observers = lambda: None
+        runtime._reserved_group_shards = {}
+        runtime._session_capacity = None
+        runtime._require_resource_release = False
+        runtime._group_cleanup_tasks = {}
+        runtime._pending_capacity_cleanup = {}
         observer = asyncio.create_task(asyncio.sleep(10))
-        shard = NS(group_streams={}, revision_changed=asyncio.Event(), observer_task=observer)
-        stream = NS(
+        shard = _SessionShardBinding("shard", None, observer_task=observer)
+        stream = RuntimeGroupStream(
             group_id="g",
             shard=shard,
             protected=True,
@@ -673,27 +678,22 @@ def test_six_streams_keep_prompt_session_export_and_update_links(args, mpu):
 
 
 @pytest.mark.parametrize("ids", [None, [7], [2**70, 7], [7.0, 7], [99, 7], [8, 7]])
-def test_custom_converter_identity_failure_keeps_business_rows(ids):
-    # Run the real converter branch without importing its unrelated GPU stack.
-    path = Path(__file__).resolve().parents[3] / "relax/utils/utils.py"
-    tree = ast.parse(path.read_text())
-    function = next(
-        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "convert_samples_to_train_data"
-    )
+def test_custom_converter_identity_failure_keeps_business_rows(ids, monkeypatch):
+    from relax.utils import utils
+
     converted = {"total_lengths": [2, 3], "sample_indices": [5, 6], "sample_export_ids": ids}
-    scope = {
-        "torch": NS(Tensor=type("Tensor", (), {})),
-        "TensorDict": type("TensorDict", (), {}),
-        "UNASSIGNED_SAMPLE_EXPORT_ID": UNASSIGNED_SAMPLE_EXPORT_ID,
-        "encode_group_ids": encode_group_ids,
-        "agentic_obs_enabled": lambda args: True,
-        "load_function": lambda path: lambda args, samples: converted,
-        "logger": writers.logger,
-    }
-    exec("from __future__ import annotations\n" + ast.unparse(function), scope)
+    monkeypatch.setattr(utils, "load_function", lambda path: lambda args, samples: converted)
     samples = [NS(sample_export_id=7, agentic_group_id="a"), NS(sample_export_id=8, agentic_group_id="b")]
-    result = scope["convert_samples_to_train_data"](
-        Namespace(custom_convert_samples_to_train_data_path="custom"), samples
+    result = utils.convert_samples_to_train_data(
+        Namespace(
+            custom_convert_samples_to_train_data_path="custom",
+            dump_agentic_obs="observations",
+            dump_agentic_obs_media=False,
+            advantage_estimator="grpo",
+            debug_train_only=False,
+            train_backend="megatron",
+        ),
+        samples,
     )
     assert result is converted and result["total_lengths"] == [2, 3] and result["sample_indices"] == [5, 6]
     assert result["sample_export_ids"] == ([8, 7] if ids == [8, 7] else [-1, -1])
@@ -770,7 +770,12 @@ def test_actor_group_distributes_one_generation_without_changing_training_args()
         return len(seen)
 
     group = NS(_actor_handlers=[NS(init=NS(remote=initialize)) for _ in range(2)])
-    args = Namespace(dump_agentic_obs="output", learning_rate=0.01, resource={"actor": [1, 2]})
+    args = Namespace(
+        dump_agentic_obs="output",
+        dump_agentic_obs_media=False,
+        learning_rate=0.01,
+        resource={"actor": [1, 2]},
+    )
     original = copy.deepcopy(vars(args))
     assert scope["async_init"](group, args, "actor", with_ref=True) == [1, 2]
     assert seen[0] is seen[1] and seen[0] is not args

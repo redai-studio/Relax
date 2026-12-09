@@ -240,13 +240,13 @@ def test_reference_expects_vision(tmp_path):
     assert reference_expects_vision(str(tmp_path / "does-not-exist")) is False
 
 
-@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_exp_text"])
+@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"])
 def test_bf16_config_matches_ple_storage(tmp_path, model_type):
     from relax.utils.hf_export import write_bf16_export_config
     from relax.utils.quant_cast import read_quantization_config
 
     config = {"model_type": model_type, "quantization_config": {"quant_method": "fp8"}}
-    text_config = config.setdefault("text_config", {}) if model_type == "qwen4_exp" else config
+    text_config = config.setdefault("text_config", {}) if not model_type.endswith("_text") else config
     text_config.update(
         quantization_config={"quant_method": "fp8"}, ple_embedding_dtype="float8_e4m3fn", hidden_size=128
     )

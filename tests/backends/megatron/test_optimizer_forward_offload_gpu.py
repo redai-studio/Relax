@@ -108,6 +108,11 @@ def test_forward_offload_preserves_adam_updates_and_releases_master_memory(
         decoder_seq_length=None,
         reuse_grad_buf_for_mxfp8_param_ag=False,
         overlap_param_gather=False,
+        enable_mtp_training=False,
+        recompute_loss_function=False,
+        use_dynamic_batch_size=False,
+        use_rollout_indexer_replay=False,
+        mtp_only_training=False,
     )
     monkeypatch.setattr(module, "get_args", lambda: args)
     monkeypatch.setattr(module.capture_hooks, "begin_step_for", Mock())
@@ -162,12 +167,15 @@ def test_forward_offload_preserves_adam_updates_and_releases_master_memory(
         inner.param_groups[0]["lr"] *= 0.9
 
     wrapped = SimpleNamespace(
-        config=SimpleNamespace(chunked_optimizer_state_offload=True, optimizer_state_offload_fraction=1.0),
+        config=SimpleNamespace(
+            chunked_optimizer_state_offload=True, optimizer_state_offload_fraction=1.0, mtp_only_training=False
+        ),
         _optimizer_state_offloader=offloader,
         offload_optimizer_state_for_forward=offload,
         optimizer_state_offload_requires_pre_forward_param_sync=lambda: False,
         zero_grad=inner.zero_grad,
         step=optimizer_step,
+        mtp_only_training=False,
     )
     scheduler = SimpleNamespace(step=advance_lr)
     model = SimpleNamespace(zero_grad_buffer=Mock())

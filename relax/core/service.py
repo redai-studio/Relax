@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
 import os
 import threading
 import time
@@ -164,7 +165,7 @@ class Service:
                     self.healthy.update_heartbeat.remote(self.role, 0)
                 except Exception as e:
                     logger.debug(f"Heartbeat error for {self.role}: {e}")
-                time.sleep(10)
+                self._stop_heartbeat.wait(10)
 
         self._heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
         self._heartbeat_thread.start()
@@ -174,7 +175,7 @@ class Service:
         """Stop the heartbeat thread."""
         if self._heartbeat_thread is not None:
             self._stop_heartbeat.set()
-            self._heartbeat_thread.join(timeout=2)
+            self._heartbeat_thread.join()
             self._heartbeat_thread = None
             logger.info(f"[{self.role}] Heartbeat thread stopped")
 
@@ -268,6 +269,34 @@ class Service:
         service."""
         return await self.handle.recv_weight_fully_async.remote(recovery_token=recovery_token)
 
+    def rebuild_for_recovery(self, check_current: Callable[[], None]) -> None:
+        """Replace only an idle inference role, preserving its placement
+        group."""
+        from ray.util.state import get_actor
+
+        from relax.utils.async_utils import run
+
+        check_current()
+        self._stop_heartbeat_thread()
+        children = run(asyncio.wait_for(self.handle.stop_for_recovery.remote(), timeout=90))
+        identities = [child._actor_id.hex() for child in children]
+        for child in children:
+            ray.kill(child, no_restart=True)
+        deadline = time.monotonic() + 30
+        while identities:
+            identities = [
+                identity for identity in identities if (actor := get_actor(identity)) is None or actor.state != "DEAD"
+            ]
+            if identities and time.monotonic() >= deadline:
+                raise RuntimeError(f"Old inference actors have not exited: {identities}")
+            if identities:
+                time.sleep(0.1)
+        check_current()
+        serve.delete(self.role)
+        check_current()
+        self._deploy(self.pgs)
+        self._task_ref = None
+
     def restart(self, fault_observer: Callable[..., None] | None = None) -> None:
         """Restart this service in-place: reuse placement groups and dynamic
         state.
@@ -286,6 +315,8 @@ class Service:
         logger.info(f"[{self.role}] Starting in-place restart...")
 
         self._stop_heartbeat_thread()
+        # Mark the task stopped during redeploy/wiring so stale heartbeats cannot trigger another restart.
+        self.healthy.set_task_status.remote(self.role, False)
 
         try:
             self._http_call(self.role, "/stop_service", method="POST")

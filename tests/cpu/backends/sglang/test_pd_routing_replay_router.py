@@ -66,19 +66,24 @@ class Handler(BaseHTTPRequestHandler):
             {
                 "model_path": self.server.model_path,
                 "is_generation": True,
-                "dp_size": 1,
+                "dp_size": getattr(self.server, "dp_size", 1),
                 "tp_size": 1,
-                "enable_dp_attention": False,
+                "enable_dp_attention": getattr(self.server, "dp_size", 1) > 1,
                 "disaggregation_mode": self.server.role,
                 "max_total_num_tokens": 65536,
-                "internal_states": [{}],
+                "internal_states": [{}] * getattr(self.server, "dp_size", 1),
                 "version": "0.5.21",
             }
         )
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        fault = getattr(self.server, "fault", None)
+        if fault is not None and self.path in ("/generate", "/abort_request"):
+            fault.handle(self, request)
+            return
         if self.path != "/generate":
+            self.server.controls.append((self.path, request))
             self.reply({"success": True})
             return
         self.server.wire_attempts.append((self.client_address, request))
@@ -96,8 +101,9 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.close()
             return
         self.server.received.append(request)
-        if self.server.response_gate is not None:
-            self.server.response_gate.wait(timeout=8)
+        gate = getattr(self.server, "response_gates", {}).get(request.get("routed_dp_rank"), self.server.response_gate)
+        if gate is not None:
+            gate.wait(timeout=8)
         if self.server.disconnect:
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
@@ -119,11 +125,15 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(body)
         self.last_generate_finished = time.monotonic()
+        self.server.response_finished.set()
 
 
 @pytest.fixture
 def router(tmp_path, request):
     regular = getattr(request, "param", None) == "regular"
+    session_policy = getattr(request, "param", None) == "session"
+    empty_prefill = getattr(request, "param", None) == "pd-empty-prefill"
+    pd_retry = getattr(request, "param", None) in ("pd-retry", "session", "pd-empty-prefill")
     tokenizer = tmp_path / "tokenizer"
     tokenizer.mkdir()
     (tokenizer / "tokenizer.json").write_text(
@@ -146,19 +156,25 @@ def router(tmp_path, request):
     for role in ("null", "null") if regular else ("prefill", "decode"):
         worker = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         worker.daemon_threads = True
+        worker.dp_size = 2 if pd_retry else 1
+        worker.session_policy = session_policy
+        worker.response_finished = threading.Event()
         worker.close_connections = regular
         worker.role, worker.model_path, worker.received = role, str(tokenizer), []
         worker.response_status, worker.response_gate, worker.disconnect = 200, None, False
         worker.stale_after_s, worker.wire_attempts, worker.stale_resets = None, [], []
+        worker.controls = []
         worker.result = response(3, 1, [1] * 12)
         worker.url = f"http://127.0.0.1:{worker.server_port}"
         thread = threading.Thread(target=worker.serve_forever, daemon=True)
         thread.start()
         workers.append(worker)
         threads.append(thread)
-    with socket.socket() as reservation:
+    with socket.socket() as reservation, socket.socket() as metrics_reservation:
         reservation.bind(("127.0.0.1", 0))
+        metrics_reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
+        metrics_port = metrics_reservation.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
     log_path = tmp_path / "router.log"
     for worker in workers:
@@ -174,6 +190,15 @@ def router(tmp_path, request):
     ]
     if regular:
         worker_args = ["--worker-urls", workers[0].url, workers[1].url, "--cb-failure-threshold", "1"]
+    elif pd_retry:
+        worker_args.remove("--disable-retries")
+        worker_args.extend(["--dp-aware", "--retry-max-retries", "5"])
+    if empty_prefill:
+        position = worker_args.index("--prefill")
+        del worker_args[position : position + 2]
+        worker_args.append("--disable-retries")
+    if session_policy:
+        worker_args.extend(["--decode-policy", "session_least_load"])
     command = [
         sys.executable,
         "-m",
@@ -184,7 +209,7 @@ def router(tmp_path, request):
         str(port),
         *worker_args,
         "--policy",
-        "round_robin",
+        "consistent_hashing" if pd_retry else "round_robin",
         "--worker-startup-timeout-secs",
         "8",
         "--worker-startup-check-interval",
@@ -192,6 +217,12 @@ def router(tmp_path, request):
         "--request-timeout-secs",
         "10",
         "--disable-health-check",
+        "--log-level",
+        "debug",
+        "--prometheus-host",
+        "127.0.0.1",
+        "--prometheus-port",
+        str(metrics_port),
     ]
     with log_path.open("wb") as log:
         process = subprocess.Popen(
@@ -207,7 +238,9 @@ def router(tmp_path, request):
                 try:
                     with urlopen(url + "/workers", timeout=0.2) as request:
                         state = json.load(request)
-                    if len(state.get("workers", [])) == 2 and all(w["is_healthy"] for w in state["workers"]):
+                    if len(state.get("workers", [])) == (2 if empty_prefill else 4 if pd_retry else 2) and all(
+                        w["is_healthy"] for w in state["workers"]
+                    ):
                         break
                 except (URLError, TimeoutError):
                     pass
@@ -230,7 +263,7 @@ def router(tmp_path, request):
                 thread.join(timeout=2)
 
 
-def generate(router, *, start=0, stream=False, batch=False, rid=None):
+def generate(router, *, start=0, stream=False, batch=False, rid=None, session=None):
     url, _ = router
     payload = {
         "input_ids": [[1, 2, 3], [1, 2, 3, 4, 5]] if batch else [1, 2, 3],
@@ -241,10 +274,28 @@ def generate(router, *, start=0, stream=False, batch=False, rid=None):
     }
     if rid is not None:
         payload["rid"] = rid
+    headers = {"Content-Type": "application/json"}
+    if session is None and getattr(router[1][0], "session_policy", False):
+        session = "fault-session"
+    if session:
+        headers["X-SMG-Routing-Key"] = session
+        payload["session_id"] = session
     return urlopen(
-        Request(url + "/generate", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}),
+        Request(url + "/generate", data=json.dumps(payload).encode(), headers=headers),
         timeout=12,
     )
+
+
+@pytest.mark.parametrize("router", ["regular"], indirect=True)
+def test_regular_router_preserves_replay_request_fields(router):
+    _, workers = router
+    with generate(router, start=1, rid="r3-passthrough") as result:
+        assert result.status == 200
+    received = [request for worker in workers for request in worker.received]
+    assert len(received) == 1
+    assert received[0]["rid"] == "r3-passthrough"
+    assert received[0]["return_routed_experts"] is True
+    assert received[0]["routed_experts_start_len"] == 1
 
 
 @pytest.mark.parametrize("router", ["regular"], indirect=True)
@@ -384,3 +435,70 @@ def test_pd_prefill_failure_is_not_hidden_by_decode_error(router, stream, prefil
     body = outcome["body"].lower()
     assert "prefill" in body
     assert len(prefill.received) == len(worker.received) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router", ["pd-empty-prefill"], indirect=True)
+async def test_pd_worker_recovery_uses_the_native_predispatch_receipt(router, monkeypatch):
+    import asyncio
+    from argparse import Namespace
+    from types import SimpleNamespace
+
+    import httpx
+
+    from relax.engine.rollout.sglang_rollout import _post_generation
+    from relax.utils import http_utils
+
+    url, (p, d) = router
+    first_failure = asyncio.Event()
+    errors = []
+
+    async def observe(response):
+        if response.status_code == 503:
+            await response.aread()
+            errors.append(response.json())
+            first_failure.set()
+
+    def register_prefill():
+        with urlopen(
+            Request(
+                url + "/workers",
+                data=json.dumps({"url": p.url, "worker_type": "prefill", "bootstrap_port": 1}).encode(),
+                headers={"Content-Type": "application/json"},
+            ),
+            timeout=5,
+        ) as response:
+            assert response.status == 202
+        deadline = time.monotonic() + 6
+        while True:
+            with urlopen(url + "/workers", timeout=2) as response:
+                workers = json.load(response)["workers"]
+            if len(workers) == 4 and all(worker["is_healthy"] for worker in workers):
+                return
+            assert time.monotonic() < deadline, workers
+            time.sleep(0.01)
+
+    async with httpx.AsyncClient(event_hooks={"response": [observe]}) as client:
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+        task = asyncio.create_task(
+            _post_generation(
+                Namespace(fully_async=True, router_cb_timeout_duration_secs=0),
+                SimpleNamespace(abort_event=asyncio.Event()),
+                url + "/generate",
+                {"input_ids": [1, 2, 3], "sampling_params": {"max_new_tokens": 1}},
+                None,
+                False,
+            )
+        )
+        try:
+            await asyncio.wait_for(first_failure.wait(), timeout=5)
+            assert errors[0]["error"]["code"] == "no_available_workers"
+            assert not p.received and not d.received
+            await asyncio.to_thread(register_prefill)
+            result = await asyncio.wait_for(task, timeout=10)
+            assert result["text"] == "中文"
+            assert len(p.received) == len(d.received) == 1
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

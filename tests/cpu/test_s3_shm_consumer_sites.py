@@ -161,7 +161,7 @@ def test_sft_init_data_pipeline_resolves_s3_path(monkeypatch, sft_module):
         obj.hf_checkpoint = "/dev/shm/resolved_sft"
 
     monkeypatch.setattr(sft_module, "prepare_model_maybe_update_args", fake_update)
-    monkeypatch.setattr(sft_module, "AutoTokenizer", MagicMock())
+    monkeypatch.setattr(sft_module, "load_tokenizer", MagicMock())
     monkeypatch.setattr(sft_module, "ProcessorPool", MagicMock())
     monkeypatch.setattr(sft_module, "_resolve_pad_token_ids_from_config", MagicMock(return_value=frozenset()))
     monkeypatch.setattr(sft_module, "build_named_prompt_data_configs", MagicMock(return_value=[]))
@@ -184,6 +184,7 @@ def test_sft_init_data_pipeline_resolves_s3_path(monkeypatch, sft_module):
         eval_prompt_data=None,
         eval_size=None,
         global_batch_size=1,
+        custom_rm_path=None,
     )
     obj = _make_sft_instance(config, sft_module)
 
@@ -192,7 +193,7 @@ def test_sft_init_data_pipeline_resolves_s3_path(monkeypatch, sft_module):
     resolved = "/dev/shm/resolved_sft"
     assert captured["resolve_args"] is config
     assert captured["resolve_kwargs"] == {"completeness": "metadata"}
-    sft_module.AutoTokenizer.from_pretrained.assert_called_once_with(resolved, trust_remote_code=True)
+    sft_module.load_tokenizer.assert_called_once_with(resolved, trust_remote_code=True)
     sft_module.ProcessorPool.assert_called_once_with(
         resolved,
         pool_size=sft_module._PRODUCER_POOL_SIZE,
@@ -211,7 +212,7 @@ def test_sft_init_data_pipeline_noop_when_S3_disabled(monkeypatch, sft_module):
         captured["resolve_kwargs"] = kwargs
 
     monkeypatch.setattr(sft_module, "prepare_model_maybe_update_args", fake_update)
-    monkeypatch.setattr(sft_module, "AutoTokenizer", MagicMock())
+    monkeypatch.setattr(sft_module, "load_tokenizer", MagicMock())
     monkeypatch.setattr(sft_module, "ProcessorPool", MagicMock())
     monkeypatch.setattr(sft_module, "_resolve_pad_token_ids_from_config", MagicMock(return_value=frozenset()))
     monkeypatch.setattr(sft_module, "build_named_prompt_data_configs", MagicMock(return_value=[]))
@@ -241,7 +242,7 @@ def test_sft_init_data_pipeline_noop_when_S3_disabled(monkeypatch, sft_module):
 
     assert captured["resolve_args"] is config
     assert captured["resolve_kwargs"] == {"completeness": "metadata"}
-    sft_module.AutoTokenizer.from_pretrained.assert_called_once_with("s3://bkt/sftmodel/", trust_remote_code=True)
+    sft_module.load_tokenizer.assert_called_once_with("s3://bkt/sftmodel/", trust_remote_code=True)
 
 
 class _EmptyEvalDataset:

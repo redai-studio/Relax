@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import copy
 import dataclasses
 import functools
 import ipaddress
@@ -12,7 +13,8 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Optional
+from collections.abc import Callable
+from typing import Any, Optional
 from urllib.parse import quote, urlsplit
 
 import ray
@@ -31,6 +33,8 @@ except ImportError:
     # imports working, but fail closed if S3 streaming is requested.
     _SGLANG_LOAD_FORMAT_CHOICES = None
 
+from relax.backends.sglang import model_launch_adapters
+from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
 from relax.utils import device as device_utils
@@ -334,6 +338,35 @@ def _patched_run_scheduler_process(*args, **kwargs):
     return run_scheduler_process(*args, **kwargs)
 
 
+def _run_scheduler_with_model_loading_timeout(
+    *args: Any, scheduler_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
+) -> Any:
+    """Apply the post-load barrier budget inside the scheduler subprocess."""
+    from sglang.srt.model_executor import model_runner
+
+    # SGLang 0.5.21 moved the barrier out of ModelRunner. Update the module
+    # that consumes the constant, rather than creating an unused attribute.
+    if hasattr(model_runner, "UNBALANCED_MODEL_LOADING_TIMEOUT_S"):
+        loading_module = model_runner
+    else:
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        loading_module = load_model_utils
+    previous = loading_module.UNBALANCED_MODEL_LOADING_TIMEOUT_S
+    loading_module.UNBALANCED_MODEL_LOADING_TIMEOUT_S = Envs.RELAX_MODEL_LOADING_TIMEOUT_S
+    logger.info(
+        "Model loading barrier timeout: %s -> %ss",
+        previous,
+        loading_module.UNBALANCED_MODEL_LOADING_TIMEOUT_S,
+    )
+
+    if scheduler_entrypoint is None:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        scheduler_entrypoint = run_scheduler_process
+    return scheduler_entrypoint(*args, **kwargs)
+
+
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
     """Launch the server with the capture hooks configured by its engine."""
     from sglang.srt.entrypoints.http_server import launch_server
@@ -345,18 +378,22 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
     if os.getppid() != parent_pid:
         return
 
+    launch_kwargs = {}
     if reference_publication:
         from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer, run_reference_scheduler
 
-        launch_server(
-            server_args,
-            run_scheduler_process_func=run_reference_scheduler,
-            run_detokenizer_process_func=run_reference_detokenizer,
-        )
+        launch_kwargs = {
+            "run_scheduler_process_func": run_reference_scheduler,
+            "run_detokenizer_process_func": run_reference_detokenizer,
+        }
     elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
-        launch_server(server_args, run_scheduler_process_func=_patched_run_scheduler_process)
-    else:
-        launch_server(server_args)
+        launch_kwargs["run_scheduler_process_func"] = _patched_run_scheduler_process
+    if Envs.RELAX_MODEL_LOADING_TIMEOUT_S > 0:
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            _run_scheduler_with_model_loading_timeout,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
+    launch_server(server_args, **launch_kwargs)
 
 
 def _resolve_external_model_arch(package_name):
@@ -413,7 +450,7 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
 
     _wait_server_healthy(
         base_url=server_args.url(),
-        api_key=server_args.api_key,
+        api_key=getattr(server_args, "admin_api_key", None) or server_args.api_key,
         is_process_alive=lambda: p.is_alive(),
     )
 
@@ -491,6 +528,7 @@ class SGLangEngine(RayActor):
         register_sigterm_handler: bool = False,
     ):
         self.args = args
+        self.is_policy_engine = getattr(args, "_fsdp_turbo_policy_engine", True)
         self.rank = rank
         self.worker_type = worker_type
         self.base_gpu_id = base_gpu_id
@@ -565,6 +603,13 @@ class SGLangEngine(RayActor):
         ip_part, port_part = dist_init_addr.rsplit(":", 1)
         dist_init_addr = f"{_format_v6_uri(ip_part)}:{port_part}"
 
+        if not self.is_policy_engine:
+            # Extra models in --sglang-config have their own checkpoint and never receive policy weights.
+            model_path = self.sglang_overrides.get("model_path", self.args.hf_checkpoint)
+            engine_adapters = model_launch_adapters(model_path)
+            self.args = copy.copy(self.args)
+            for adapter in model_launch_adapters(self.args.hf_checkpoint):
+                adapter.clear_policy_settings(self.args, os.environ, keep_model_package=adapter in engine_adapters)
         server_args_dict, external_engine_need_check_fields = _compute_server_args(
             self.args,
             self.rank,
@@ -577,7 +622,55 @@ class SGLangEngine(RayActor):
             base_gpu_id=self.base_gpu_id,
             sglang_overrides=self.sglang_overrides,
             num_gpus_per_engine=self.num_gpus_per_engine,
+            is_policy_engine=self.is_policy_engine,
         )
+        extra_cache_config = server_args_dict.get("hicache_storage_backend_extra_config")
+        extra_cache_file = isinstance(extra_cache_config, str) and extra_cache_config.startswith("@")
+        if isinstance(extra_cache_config, str):
+            if extra_cache_config.startswith("@"):
+                filename = extra_cache_config[1:]
+                suffix = os.path.splitext(filename)[1].lower()
+                with open(filename, "rb" if suffix == ".toml" else "r") as config_file:
+                    if suffix == ".json":
+                        extra_cache_config = json.load(config_file)
+                    elif suffix in (".yaml", ".yml"):
+                        import yaml
+
+                        extra_cache_config = yaml.safe_load(config_file)
+                    elif suffix == ".toml":
+                        import tomllib
+
+                        extra_cache_config = tomllib.load(config_file)
+                    else:
+                        raise ValueError(f"Unsupported HiCache config format: {suffix}")
+                # Inspect the same file as native SGLang without narrowing its
+                # YAML/TOML value types (for example, unquoted date tags).
+            elif extra_cache_config.lstrip().startswith("{"):
+                extra_cache_config = json.loads(extra_cache_config)
+        self._weight_versioned_hicache = (
+            isinstance(extra_cache_config, dict) and extra_cache_config.get("relax_weight_versioned_cache") is True
+        )
+        if self._weight_versioned_hicache and (
+            server_args_dict.get("hicache_storage_backend") != "mooncake"
+            or self.worker_type != "prefill"
+            or not self.args.fully_async
+        ):
+            raise ValueError("Versioned Mooncake HiCache requires a fully-async prefill engine")
+        if self._weight_versioned_hicache and extra_cache_file:
+            normalized_cache_config = dict(extra_cache_config)
+            if "extra_backend_tag" in normalized_cache_config:
+                # Mooncake converts this field with str(), including YAML/TOML dates.
+                normalized_cache_config["extra_backend_tag"] = str(normalized_cache_config["extra_backend_tag"])
+            server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
+        self._admin_request_kwargs = {}
+        if self._weight_versioned_hicache:
+            from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
+
+            admin_key = load_hicache_admin_key()
+            if server_args_dict.get("admin_api_key") not in (None, admin_key):
+                raise ValueError("Versioned HiCache requires a shared admin API key")
+            server_args_dict["admin_api_key"] = admin_key
+            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
@@ -632,29 +725,35 @@ class SGLangEngine(RayActor):
                         "num_gpus_per_engine": effective_num_gpus,
                         "actor_id": ray.get_runtime_context().get_actor_id(),
                         "sync_nextn_draft": self._sync_nextn_draft,
+                        "weight_versioned_hicache": getattr(self, "_weight_versioned_hicache", False),
                     },
                 )
             )
 
     def _init_external(self, expect_server_args, external_engine_need_check_fields, timeout: float = 300):
-        logger.info(f"Use external SGLang engine (rank={self.rank}, expect_server_args={expect_server_args})")
+        logger.info(f"Use external SGLang engine (rank={self.rank})")
+
+        api_key = expect_server_args.get("admin_api_key") or expect_server_args.get("api_key")
+        request_kwargs = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
 
         def _get_actual_server_args():
-            response = requests.get(f"http://{self.server_host}:{self.server_port}/get_server_info", timeout=10)
+            response = requests.get(
+                f"http://{self.server_host}:{self.server_port}/get_server_info", timeout=10, **request_kwargs
+            )
             response.raise_for_status()
             return response.json()
 
         def _sanity_check_server_args(actual_server_args, expect_server_args):
+            for adapter in model_launch_adapters():
+                adapter.check_external_server_args(expect_server_args, actual_server_args)
             for name in external_engine_need_check_fields:
                 expect_value = expect_server_args.get(name)
                 actual_value = actual_server_args.get(name)
-                assert actual_value == expect_value, (
-                    f"{name=} {expect_value=} {actual_value=} {expect_server_args=} {actual_server_args=}"
-                )
+                assert actual_value == expect_value, f"External SGLang engine argument differs: {name}"
 
         _wait_server_healthy(
             base_url=f"http://{self.server_host}:{self.server_port}",
-            api_key=None,
+            api_key=api_key,
             is_process_alive=lambda: True,
             timeout=timeout,
         )
@@ -679,16 +778,25 @@ class SGLangEngine(RayActor):
             if self._is_scaled_out:
                 server_args_dict = _materialize_scaled_out_s3_model(server_args_dict, self.args)
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)
+            if self.args.train_backend == "fsdp_turbo" and not self.args.debug_rollout_only and self.is_policy_engine:
+                from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_sglang_model_override
+
+                config_path = resolve_s3_model_metadata_to_shm(server_args_dict["model_path"], self.args)
+                server_args_dict["json_model_override_args"] = get_turbo_sglang_model_override(
+                    self.args.turbo_config,
+                    config_path,
+                    server_args_dict.get("json_model_override_args"),
+                )
 
         logger.info(f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}")
-        if getattr(self.args, "optimize_routing_replay", False):
+        if self.args.optimize_routing_replay:
             os.environ["RELAX_OPTIMIZE_ROUTING_REPLAY"] = "1"
 
         if Envs.RELAX_OPD_PER_POS_TOKEN_IDS:
             os.environ["RELAX_FORCE_LOGPROBS_BASE64"] = "1"
             logger.info(
                 "Set RELAX_FORCE_LOGPROBS_BASE64=1 (opd_log_prob_top_k=%s; query K is sent per request)",
-                getattr(self.args, "opd_log_prob_top_k", 0),
+                self.args.opd_log_prob_top_k,
             )
 
         # Set SGLang external model/processor package env vars so the spawned
@@ -696,7 +804,7 @@ class SGLangEngine(RayActor):
         # Must be set before launch_server_process() spawns child process
         # (multiprocessing start_method='spawn'), because the child inherits
         # the parent's os.environ at spawn time.
-        external_pkg = getattr(self.args, "sglang_external_model_package", None)
+        external_pkg = self.args.sglang_external_model_package
         if external_pkg:
             os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = external_pkg
             os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = external_pkg
@@ -709,7 +817,7 @@ class SGLangEngine(RayActor):
         # subprocess mmaps the safetensors. Applies uniformly to rollout / genrm /
         # teacher because they all take this path; the shared marker keyed by
         # abs_path collapses repeated calls on the same node to a single read.
-        if getattr(self.args, "warm_hf_checkpoint_page_cache", False):
+        if self.args.warm_hf_checkpoint_page_cache:
             from relax.utils.hf_page_cache import warm_hf_checkpoint_page_cache
 
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
@@ -746,7 +854,9 @@ class SGLangEngine(RayActor):
         if self.node_rank != 0:
             return
         url = f"http://{self.server_host}:{self.server_port}/{endpoint}"
-        response = requests.post(url, json=payload or {}, timeout=timeout)
+        response = requests.post(
+            url, json=payload or {}, timeout=timeout, **getattr(self, "_admin_request_kwargs", {})
+        )
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -776,6 +886,18 @@ class SGLangEngine(RayActor):
         )
         response.raise_for_status()
         return True
+
+    def begin_weight_update(self):
+        """Open the scheduler's tensor weight-update session."""
+        if not _sglang_has_weight_update_session():
+            return
+        return self._make_request("begin_weight_update", {"selector": "all"}, timeout=120)
+
+    def end_weight_update(self):
+        """Finalize weights before resuming generation."""
+        if not _sglang_has_weight_update_session():
+            return
+        return self._make_request("end_weight_update", {}, timeout=120)
 
     def update_weights_from_tensor(
         self,
@@ -866,7 +988,24 @@ class SGLangEngine(RayActor):
             and layout.get("device") == "cuda"
             and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA
         )
-        config = get_hf_config(layout["model_path"])
+        model_overrides = json.loads(layout.get("json_model_override_args") or "{}")
+        revision = info.get("revision")
+        config = None
+        if not (model_overrides or revision):
+            try:
+                config = get_hf_config(layout["model_path"])
+            except ValueError:
+                # SGLang supports native configs that are absent from Transformers' registry.
+                pass
+        if config is None:
+            from sglang.srt.utils.hf_transformers_utils import get_config as get_sglang_config
+
+            config = get_sglang_config(
+                layout["model_path"],
+                trust_remote_code=info.get("trust_remote_code", True),
+                revision=revision,
+                model_override_args=model_overrides,
+            )
         text_config = (
             getattr(config, "text_config", None)
             or getattr(getattr(config, "thinker_config", None), "text_config", None)
@@ -894,50 +1033,39 @@ class SGLangEngine(RayActor):
             or getattr(text_config, "num_shared_experts", None)
             or int(bool(getattr(text_config, "shared_expert_intermediate_size", 0)))
         )
-        for key in ("hidden_size", "moe_intermediate_size", "quantization_config"):
+        for key in ("hidden_size", "moe_intermediate_size"):
             layout[key] = getattr(text_config, key, None)
+        # Match SGLang's checkpoint metadata precedence, including multimodal wrappers.
+        quantization = getattr(config, "quantization_config", None)
+        if quantization is None:
+            quantization = getattr(text_config, "quantization_config", None)
+        if quantization is None:
+            quantization = getattr(config, "compression_config", None)
+        layout["quantization_config"] = (
+            quantization.to_dict() if quantization is not None and not isinstance(quantization, dict) else quantization
+        )
         return layout
 
     def load_lora_adapter_from_tensors(
         self,
         lora_name: str,
-        serialized_tensors: str,
+        serialized_tensors: list[str],
         config_dict: dict,
         load_format: str | None = None,
         pinned: bool = False,
     ) -> dict | None:
-        """Load/refresh a LoRA adapter directly from serialized tensors — no
-        disk IO.
+        """Load one complete CPU adapter payload per TP rank; SGLang slices the
+        weights.
 
-        Wraps SGLang's ``/load_lora_adapter_from_tensors`` (available since 0.5.12), the transport
-        the colocate backend uses. ``config_dict`` is the adapter config (the same content that
-        would go into ``adapter_config.json``); ``serialized_tensors`` carries the full
-        (TP-gathered, PP-merged) adapter tensors serialized with SGLang's ``MultiprocessingSerializer``.
-
-        Unlike ``update_weights_from_tensor`` (which fans out one shard per TP worker), SGLang
-        broadcasts this single blob to every TP worker, which each deserialize it and slice their
-        own shard internally (``slice_lora_a/b_weights``). The caller must therefore serialize
-        **host** tensors (CUDA-IPC handles would not survive the fan-out to GPU-isolated workers).
-
-        Requires the server launched with ``--enable-lora`` and ``dp_size == 1``. Re-registers the
-        adapter when called again with the same ``lora_name``.
-
-        Args:
-            lora_name: Adapter name; rollout requests pass ``lora_path=lora_name``.
-            serialized_tensors: Adapter tensors serialized via ``MultiprocessingSerializer.serialize(..., output_str=True)``.
-            config_dict: HF-PEFT config dict (see ``build_hf_peft_config_dict``).
-            load_format: Optional SGLang load format (e.g. ``"flattened_bucket"``); ``None`` for a plain tensor dict.
-            pinned: Pin the adapter against LRU eviction (kept False; one self-managed adapter).
-
-        Returns:
-            Response dict from the server (``{"success": bool, ...}``), or None on non-lead node.
+        Each payload must be serialized separately so every consumer owns a
+        shared-storage reference. The server must have LoRA enabled and DP=1.
         """
         return self._make_request(
             "load_lora_adapter_from_tensors",
             {
                 "lora_name": lora_name,
                 "config_dict": config_dict,
-                "serialized_tensors": serialized_tensors,
+                "serialized_named_tensors": serialized_tensors,
                 "load_format": load_format,
                 "pinned": pinned,
             },
@@ -1027,6 +1155,7 @@ class SGLangEngine(RayActor):
                 f"http://{self.server_host}:{self.server_port}/abort_request",
                 json={"abort_all": True},
                 timeout=timeout,
+                **getattr(self, "_admin_request_kwargs", {}),
             )
         except Exception as e:  # noqa: BLE001 — best-effort, keep offloading
             logger.info(f"abort_requests failed (continuing to flush): {e}")
@@ -1043,6 +1172,7 @@ class SGLangEngine(RayActor):
                 response = requests.get(
                     f"http://{self.server_host}:{self.server_port}/flush_cache",
                     timeout=_SGLANG_HTTP_ATTEMPT_TIMEOUT_S,
+                    **getattr(self, "_admin_request_kwargs", {}),
                 )
                 if response.status_code == 200:
                     break
@@ -1078,6 +1208,31 @@ class SGLangEngine(RayActor):
             process = getattr(self, "process", None)
             if process is not None:
                 kill_process_tree(process.pid)
+
+    def shutdown_for_recovery(self, timeout: float = 15.0) -> None:
+        """Confirm the still-observable local server tree exits after
+        shutdown."""
+        import psutil
+
+        process = getattr(self, "process", None)
+        if self.args.rollout_external or process is None or not process.is_alive():
+            raise RuntimeError("Local recovery requires a live, owned SGLang server process")
+        root = psutil.Process(process.pid)
+        processes = [root, *root.children(recursive=True)]
+        self.shutdown()
+
+        def still_running(child: psutil.Process) -> bool:
+            try:
+                return child.is_running() and child.status() != psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                return False
+
+        # Orphaned zombies cannot execute or retain GPU resources, but only
+        # their new parent can reap them. Do not wait for that unrelated parent.
+        _, alive = psutil.wait_procs([child for child in processes if still_running(child)], timeout=timeout)
+        alive = [child for child in alive if still_running(child)]
+        if alive:
+            raise RuntimeError(f"SGLang server processes did not exit: {[child.pid for child in alive]}")
 
     def __del__(self):
         """Safety net: kill SGLang child processes when the actor is garbage-
@@ -1204,84 +1359,71 @@ class SGLangEngine(RayActor):
                 return True
             if required and self.worker_type == "prefill" and bootstrap_port is None:
                 bootstrap_port = self._router_bootstrap_port
-            if parse(sglang_router.__version__) <= parse("0.2.1") or self.args.use_slime_router:
-                if self.worker_type != "regular":
-                    msg = "pd disaggregation is not supported in old router or slime router."
-                    if strict:
-                        raise ValueError(msg)
-                    logger.warning(msg)
-                    return False
+            payload = {
+                "url": worker_url,
+                "worker_type": self.worker_type,
+            }
+            if (required or getattr(self, "_is_scaled_out", False)) and parse(sglang_router.__version__) >= parse(
+                "0.3.0"
+            ):
+                payload["labels"] = {"relax_actor_id": ray.get_runtime_context().get_actor_id()}
+            if self.worker_type == "prefill" and bootstrap_port is not None:
+                payload["bootstrap_port"] = bootstrap_port
+            if required:
+                # The router may accept the worker before its HTTP response
+                # is lost. Reconcile that mutation instead of posting twice.
+                self._router_registration_pending = True
+                self._router_worker_id = None
+            try:
                 response = requests.post(
-                    f"http://{self.router_ip}:{self.router_port}/add_worker?url={worker_url}",
+                    f"http://{self.router_ip}:{self.router_port}/workers",
+                    json=payload,
                     timeout=30,
                 )
-            else:
-                payload = {
-                    "url": worker_url,
-                    "worker_type": self.worker_type,
-                }
-                if (required or getattr(self, "_is_scaled_out", False)) and parse(sglang_router.__version__) >= parse(
-                    "0.3.0"
-                ):
-                    payload["labels"] = {"relax_actor_id": ray.get_runtime_context().get_actor_id()}
-                if self.worker_type == "prefill" and bootstrap_port is not None:
-                    payload["bootstrap_port"] = bootstrap_port
+            except ConnectTimeout:
                 if required:
-                    # The router may accept the worker before its HTTP response
-                    # is lost. Reconcile that mutation instead of posting twice.
-                    self._router_registration_pending = True
-                    self._router_worker_id = None
-                try:
-                    response = requests.post(
-                        f"http://{self.router_ip}:{self.router_port}/workers",
-                        json=payload,
-                        timeout=30,
+                    self._router_registration_pending = False
+                raise
+            if required and response.status_code >= 400:
+                # Client rejections and the router's queue errors prove
+                # that no registration was submitted. A gateway timeout
+                # or an unrecognized server error can still hide acceptance.
+                rejected = 400 <= response.status_code < 500 and response.status_code != 408
+                if response.status_code == 500:
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        body = None
+                    rejected = (
+                        isinstance(body, dict)
+                        and body.get("code") == "INTERNAL_SERVER_ERROR"
+                        and isinstance(body.get("error"), str)
                     )
-                except ConnectTimeout:
-                    if required:
-                        self._router_registration_pending = False
-                    raise
-                if required and response.status_code >= 400:
-                    # Client rejections and the router's queue errors prove
-                    # that no registration was submitted. A gateway timeout
-                    # or an unrecognized server error can still hide acceptance.
-                    rejected = 400 <= response.status_code < 500 and response.status_code != 408
-                    if response.status_code == 500:
-                        try:
-                            body = response.json()
-                        except ValueError:
-                            body = None
-                        rejected = (
-                            isinstance(body, dict)
-                            and body.get("code") == "INTERNAL_SERVER_ERROR"
-                            and isinstance(body.get("error"), str)
-                        )
-                    if rejected:
-                        self._router_registration_pending = False
+                if rejected:
+                    self._router_registration_pending = False
             response.raise_for_status()
             self._router_worker_id = None
-            if parse(sglang_router.__version__) > parse("0.2.1") and not self.args.use_slime_router:
+            try:
+                response_payload = response.json()
+            except ValueError:
+                response_payload = {}
+            if isinstance(response_payload, dict):
+                worker_id = response_payload.get("worker_id")
+                if worker_id is not None and str(worker_id):
+                    self._router_worker_id = str(worker_id)
+            if self._router_worker_id is None:
+                location = response.headers.get("Location")
+                if not location and isinstance(response_payload, dict):
+                    location = response_payload.get("location")
                 try:
-                    response_payload = response.json()
-                except ValueError:
-                    response_payload = {}
-                if isinstance(response_payload, dict):
-                    worker_id = response_payload.get("worker_id")
-                    if worker_id is not None and str(worker_id):
-                        self._router_worker_id = str(worker_id)
-                if self._router_worker_id is None:
-                    location = response.headers.get("Location")
-                    if not location and isinstance(response_payload, dict):
-                        location = response_payload.get("location")
-                    try:
-                        location_path = urlsplit(location).path.rstrip("/")
-                    except (TypeError, ValueError):
-                        location_path = ""
-                    parent_path, separator, worker_id = location_path.rpartition("/")
-                    if separator and parent_path.endswith("/workers") and worker_id:
-                        self._router_worker_id = worker_id
-                if self._router_worker_id is None:
-                    logger.warning(f"Router did not return a worker_id while registering engine {worker_url}.")
+                    location_path = urlsplit(location).path.rstrip("/")
+                except (TypeError, ValueError):
+                    location_path = ""
+                parent_path, separator, worker_id = location_path.rpartition("/")
+                if separator and parent_path.endswith("/workers") and worker_id:
+                    self._router_worker_id = worker_id
+            if self._router_worker_id is None:
+                logger.warning(f"Router did not return a worker_id while registering engine {worker_url}.")
             self._router_unregister_submitted = False
             if required:
                 self._router_registration_pending = True
@@ -1333,12 +1475,7 @@ class SGLangEngine(RayActor):
             return removed
 
         try:
-            if router_version <= parse("0.2.1") or self.args.use_slime_router:
-                response = requests.post(
-                    f"http://{self.router_ip}:{self.router_port}/remove_worker?url={worker_url}",
-                    timeout=timeout,
-                )
-            elif router_version < parse("0.3.0"):
+            if router_version < parse("0.3.0"):
                 response = requests.delete(
                     f"http://{self.router_ip}:{self.router_port}/workers/{quote(worker_url, safe='')}",
                     timeout=timeout,
@@ -1749,36 +1886,23 @@ class SGLangEngine(RayActor):
 
     def pause_generation(self, timeout: float | None = None):
         response = requests.post(
-            f"http://{self.server_host}:{self.server_port}/pause_generation", json={}, timeout=timeout
+            f"http://{self.server_host}:{self.server_port}/pause_generation",
+            json={},
+            timeout=timeout,
+            **getattr(self, "_admin_request_kwargs", {}),
         )
         response.raise_for_status()
         return response
 
     def continue_generation(self, timeout: float | None = None):
         response = requests.post(
-            f"http://{self.server_host}:{self.server_port}/continue_generation", json={}, timeout=timeout
+            f"http://{self.server_host}:{self.server_port}/continue_generation",
+            json={},
+            timeout=timeout,
+            **getattr(self, "_admin_request_kwargs", {}),
         )
         response.raise_for_status()
         return response
-
-    def begin_weight_update(self):
-        """Open a weight-update session; newer SGLang rejects weight loads
-        outside one.
-
-        No-op on older SGLang.
-        """
-        if not _sglang_has_weight_update_session():
-            return
-        return self._make_request("begin_weight_update", {})
-
-    def end_weight_update(self):
-        """Close the session opened by ``begin_weight_update``.
-
-        No-op on older SGLang.
-        """
-        if not _sglang_has_weight_update_session():
-            return
-        return self._make_request("end_weight_update", {})
 
     def post_process_weights(
         self,
@@ -1826,6 +1950,7 @@ class GenRMEngine(SGLangEngine):
 
     def init(self, dist_init_addr, port, nccl_port, host=None, disaggregation_bootstrap_port=None):
         """Initialize the genRM engine with genrm-specific arguments."""
+        self._isolate_policy_config()
         self.router_ip = ""
         self.router_port = 0
         self._skip_router_registration = True
@@ -1866,6 +1991,31 @@ class GenRMEngine(SGLangEngine):
             self._init_external(server_args_dict, external_engine_need_check_fields=external_engine_need_check_fields)
         else:
             self._init_normal(server_args_dict, apply_policy_load_plan=False)
+
+    def _isolate_policy_config(self) -> None:
+        """Keep policy launch hooks and model settings out of an independently
+        configured judge."""
+        engine_config = self.args.genrm_engine_config or {}
+        if genrm_inherits_rollout_config(engine_config):
+            return
+        self.args = copy.copy(self.args)
+        self.args.sglang_external_model_package = None
+        self.args.optimize_routing_replay = False
+        self.args.rollout_external = False
+        # The Ray worker already received the judge's explicit env_vars at creation.
+        explicit_env = genrm_engine_env_vars(engine_config)
+        for name in (
+            "SGLANG_EXTERNAL_MODEL_PACKAGE",
+            "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE",
+            "SGLANG_EXTERNAL_MM_MODEL_ARCH",
+            "RELAX_OPTIMIZE_ROUTING_REPLAY",
+            "RELAX_OPD_PER_POS_TOKEN_IDS",
+            "RELAX_FORCE_LOGPROBS_BASE64",
+            "SGLANG_MAMBA_CONV_DTYPE",
+            *(name for adapter in model_launch_adapters() for name in adapter.POLICY_ENV_VARS),
+        ):
+            if name not in explicit_env:
+                os.environ.pop(name, None)
 
     def release_memory_occupation(self):
         # GenRM is colocated on the training GPUs, so it must offload at the
@@ -1960,7 +2110,7 @@ def _uses_target_checkpoint_for_draft(server_args: dict) -> bool:
 
 
 def _enable_draft_weights_cpu_backup(args, sglang_overrides: dict | None = None) -> bool:
-    if getattr(args, "enable_mtp_training", False):
+    if args.enable_mtp_training:
         return False
 
     speculative_algorithm = getattr(args, "sglang_speculative_algorithm", None)
@@ -2016,6 +2166,8 @@ def _compute_genrm_server_args(
     - max_decode_steps from genrm_max_response_len
     - sampling parameters from genrm_temperature, genrm_top_p, genrm_top_k
     """
+    engine_config = args.genrm_engine_config or {}
+    inherit_rollout_config = genrm_inherits_rollout_config(engine_config)
     nnodes = max(1, args.genrm_num_gpus_per_engine // args.num_gpus_per_node)
     node_rank = rank % nnodes
     base = base_gpu_id if base_gpu_id is not None else get_base_gpu_id(args, rank)
@@ -2026,7 +2178,7 @@ def _compute_genrm_server_args(
         "model_path": hf_model_path if is_s3_uri(hf_model_path) else os.path.normpath(hf_model_path),
         "trust_remote_code": True,
         "random_seed": args.seed + rank,
-        # memory
+        # The manager offloads the judge whenever offload_rollout is enabled.
         "enable_memory_saver": args.offload_rollout,
         # distributed
         "host": host,
@@ -2039,30 +2191,32 @@ def _compute_genrm_server_args(
         "base_gpu_id": base,
         # parallel
         "tp_size": args.genrm_num_gpus_per_engine,
-        "dp_size": args.genrm_engine_config.get("dp_size", 1),
-        "pp_size": args.genrm_engine_config.get("pp_size", 1),
-        "ep_size": args.genrm_engine_config.get("ep_size", 1),
+        "dp_size": engine_config.get("dp_size", 1),
+        "pp_size": engine_config.get("pp_size", 1),
+        "ep_size": engine_config.get("ep_size", 1),
         # Pin moe_dense_tp_size for the genRM so it does NOT inherit the global
         # --sglang-moe-dense-tp-size (set to 1 for the MoE actor/rollout). The genRM
         # is a standalone dense model at tp_size>1; inheriting moe_dense_tp_size=1
         # shards its dense layers as TP=1 while it runs tp_size=2 → corrupted weights
         # → garbage judgements (all rewards 0). None = use tp_size (correct default).
-        "moe_dense_tp_size": args.genrm_engine_config.get("moe_dense_tp_size", None),
+        "moe_dense_tp_size": engine_config.get("moe_dense_tp_size", None),
         # # context and response length
         # "max_total_tokens": args.genrm_engine_config['max_total_tokens'],
         # always skip warmup to prevent warmup timeout.
         "skip_server_warmup": False,
-        "enable_draft_weights_cpu_backup": _enable_draft_weights_cpu_backup(args, args.genrm_engine_config),
-        # GenRM Only
-        "enable_weights_cpu_backup": True,
+        "enable_draft_weights_cpu_backup": (
+            inherit_rollout_config and _enable_draft_weights_cpu_backup(args, engine_config)
+        ),
+        # GenRM receives no actor weight updates to restore its weights after offload.
+        "enable_weights_cpu_backup": args.offload_rollout or inherit_rollout_config,
         # The global load format belongs to policy rollout engines. GenRM must
         # load real weights unless its own engine config explicitly overrides it.
         "load_format": "auto",
     }
     # Allow per-genrm SGLang mem_fraction_static via --genrm-engine-config; this overrides
     # the global --sglang-mem-fraction-static below so rollout and genrm can share GPUs.
-    if "mem_fraction_static" in args.genrm_engine_config:
-        kwargs["mem_fraction_static"] = args.genrm_engine_config["mem_fraction_static"]
+    if "mem_fraction_static" in engine_config:
+        kwargs["mem_fraction_static"] = engine_config["mem_fraction_static"]
 
     if worker_type == "prefill":
         kwargs["disaggregation_mode"] = "prefill"
@@ -2075,9 +2229,11 @@ def _compute_genrm_server_args(
         kwargs["disaggregation_mode"] = "decode"
         kwargs["prefill_round_robin_balance"] = True
 
-    if args.use_rollout_routing_replay:
+    if not inherit_rollout_config:
+        kwargs["enable_return_routed_experts"] = False
+    elif args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True
-    if args.fp16:
+    if inherit_rollout_config and args.fp16:
         kwargs["dtype"] = "float16"
     external_engine_need_check_fields = [k for k in kwargs.keys() if k not in _EXTERNAL_ENGINE_SKIP_CHECK_FIELDS]
 
@@ -2085,16 +2241,26 @@ def _compute_genrm_server_args(
     for name in _server_arg_field_names():
         if worker_type == "decode" and name == "enable_hierarchical_cache":
             continue
-        if hasattr(args, f"sglang_{name}") and name not in kwargs:
+        if inherit_rollout_config and hasattr(args, f"sglang_{name}") and name not in kwargs:
             kwargs[name] = getattr(args, f"sglang_{name}")
         unused_keys.discard(name)
+
+    # A judge with a different architecture cannot consume the policy's model-specific options.
+    if inherit_rollout_config:
+        policy_adapters = model_launch_adapters(getattr(args, "hf_checkpoint", None))
+        judge_adapters = model_launch_adapters(hf_model_path)
+        for adapter in set(policy_adapters).difference(judge_adapters):
+            for name in adapter.MODEL_CONFIG_FIELDS:
+                kwargs.pop(name, None)
 
     # Per-genrm overrides from --genrm-engine-config. Applied after base args
     # and sglang_* defaults so user-supplied keys take highest priority. Keys
     # not recognized by the installed SGLang ServerArgs are dropped with a
     # warning rather than causing a TypeError at ServerArgs(**kwargs).
     server_arg_fields = set(_server_arg_field_names())
-    for key, value in (args.genrm_engine_config or {}).items():
+    for key, value in engine_config.items():
+        if key in ("env_vars", "inherit_rollout_config"):
+            continue
         if key not in server_arg_fields:
             logger.info(
                 f"Warning: --genrm-engine-config key {key!r} is not a ServerArgs field in the "
@@ -2111,10 +2277,11 @@ def _compute_genrm_server_args(
     # automatic selection.
     if (
         "mm_feature_transport" in server_arg_fields
-        and "mm_feature_transport" not in (args.genrm_engine_config or {})
+        and "mm_feature_transport" not in engine_config
         and kwargs.get("mm_feature_transport") is None
         and kwargs["nnodes"] == 1
         and not device_utils.is_rocm
+        and (kwargs.get("device") or ("npu" if device_utils.is_npu_available else "cuda")) == "cuda"
     ):
         kwargs["mm_feature_transport"] = "cuda_ipc"
 
@@ -2147,6 +2314,7 @@ def _compute_server_args(
     base_gpu_id: int | None = None,
     sglang_overrides: dict | None = None,
     num_gpus_per_engine: int | None = None,
+    is_policy_engine: bool = True,
 ):
     _gpus_per_engine = num_gpus_per_engine or args.rollout_num_gpus_per_engine
     nnodes = max(1, _gpus_per_engine // args.num_gpus_per_node)
@@ -2186,7 +2354,7 @@ def _compute_server_args(
     # LoRA adapter mode: launch the engine with SGLang's runtime LoRA serving so the
     # trained adapter can be pushed each step via load_lora_adapter (see
     # UpdateWeightFromTensor._push_lora_adapter) and selected at generation via lora_path.
-    if is_lora_enabled(args) and getattr(args, "lora_adapter_mode", False):
+    if is_lora_enabled(args) and args.lora_adapter_mode:
         kwargs["enable_lora"] = True
         kwargs["max_lora_rank"] = args.lora_rank
         # SGLang matches modules by leaf name; CLI holds canonical Megatron names. Fused
@@ -2215,10 +2383,15 @@ def _compute_server_args(
 
     if args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True
-    if getattr(args, "use_rollout_indexer_replay", False):
+    if args.use_rollout_indexer_replay:
         kwargs["enable_return_indexer_topk"] = True
     if args.fp16:
         kwargs["dtype"] = "float16"
+    skip_weight_sync = getattr(args, "qwen_ple_skip_frozen_sync", False)
+    if args.offload_rollout and skip_weight_sync:
+        # Training-only env overrides are not visible here. Preserve weights
+        # whenever skipping is requested so they survive release/resume.
+        kwargs["enable_weights_cpu_backup"] = True
     external_engine_need_check_fields = [k for k in kwargs.keys() if k not in _EXTERNAL_ENGINE_SKIP_CHECK_FIELDS]
 
     server_arg_field_names = _server_arg_field_names()
@@ -2239,6 +2412,17 @@ def _compute_server_args(
             kwargs[key] = value
             unused_keys.discard(key)
 
+    if skip_weight_sync and kwargs.get("enable_memory_saver") and not kwargs.get("enable_weights_cpu_backup"):
+        raise ValueError("Weight-sync parameter skipping with rollout offload requires enable_weights_cpu_backup")
+
+    if is_lora_enabled(args) and args.lora_adapter_mode:
+        # The tensor RPC is indexed by TP rank; each allocated GPU consumes one payload.
+        # Validate the effective topology, including per-engine YAML overrides.
+        if kwargs["pp_size"] != 1 or kwargs["dp_size"] != 1:
+            raise ValueError("LoRA adapter tensor sync requires inference pp_size=1 and dp_size=1.")
+        if kwargs["tp_size"] != _gpus_per_engine:
+            raise ValueError("LoRA adapter tensor sync requires tp_size to equal num_gpus_per_engine.")
+
     # Use CUDA IPC only for engines confined to one node; multi-node engines
     # retain SGLang's auto policy, including CUDA VMM where supported. SGLang
     # rejects CUDA IPC on ROCm, so ROCm engines always keep the auto policy.
@@ -2248,6 +2432,7 @@ def _compute_server_args(
         and kwargs.get("mm_feature_transport") is None
         and kwargs["nnodes"] == 1
         and not device_utils.is_rocm
+        and (kwargs.get("device") or ("npu" if device_utils.is_npu_available else "cuda")) == "cuda"
     ):
         kwargs["mm_feature_transport"] = "cuda_ipc"
 
@@ -2261,15 +2446,16 @@ def _compute_server_args(
         kwargs["disable_shared_experts_fusion"] = True
 
     if "custom_weight_loader" in server_arg_field_names:
-        from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER
+        from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 
         # Register alongside user loaders. The sender negotiates this exact
         # capability from server_info before emitting partial native tensors.
         loaders = list(kwargs.get("custom_weight_loader") or [])
         if EXPERT_SLICE_LOADER not in loaders:
             loaders.append(EXPERT_SLICE_LOADER)
+        if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
+            loaders.append(NATIVE_SYNC_FENCE_LOADER)
         kwargs["custom_weight_loader"] = loaders
-
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names
         and kwargs.get("enable_memory_saver")
@@ -2283,6 +2469,10 @@ def _compute_server_args(
         logger.info(f"Warning: The following arguments is not supported in the current sglang: {unused_keys}.")
         for key in unused_keys:
             kwargs.pop(key)
+
+    if is_policy_engine:
+        for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"]):
+            adapter.configure_policy(args, kwargs)
 
     return kwargs, external_engine_need_check_fields
 

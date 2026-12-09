@@ -4,6 +4,7 @@
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -43,6 +44,7 @@ def runtime(monkeypatch):
     if "fused_mix" not in inspect.getsource(cls._mix):
         pytest.skip("Requires the image-built static HC dispatch")
     monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_MIX", "1")
+    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "0")
 
     def original(model, x):
         with monkeypatch.context() as context:
@@ -120,11 +122,13 @@ def test_hc_fusion_forward_backward_and_outer_checkpoint(runtime, combine, reent
 
 @gpu
 @pytest.mark.parametrize("recompute", [False, True])
-def test_hc_fusion_publishes_params_and_preserves_hooks(runtime, monkeypatch, recompute):
+@pytest.mark.parametrize("triton", [False, True])
+def test_hc_fusion_publishes_params_and_preserves_hooks(runtime, monkeypatch, recompute, triton):
     make, original = runtime
     from megatron.core import utils
 
     monkeypatch.setenv("RELAX_QWEN38_HC_RECOMPUTE", "1" if recompute else "0")
+    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "1" if triton else "0")
     if not hasattr(utils, "ensure_params_ready"):
         pytest.skip("MCore does not expose parameter publication")
     model = make()
@@ -177,28 +181,46 @@ def test_hc_fusion_fp32_fallback_and_output_mixer(runtime):
 
 
 @gpu
-@pytest.mark.parametrize("combine", [False, True])
-def test_hc_fusion_production_width_dynamic_tokens(runtime, combine):
+@pytest.mark.parametrize(("hidden_size", "rank"), [(2560, 320), (2048, 256), (1536, 192), (4096, 384), (4100, 192)])
+@pytest.mark.parametrize(("combine", "triton"), [(False, False), (True, False), (True, True)])
+def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine, triton, hidden_size, rank):
     make, original = runtime
+    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "true" if triton else "0")
+    if triton:
+        from relax.models.qwen3_8.ops import hc_triton_mix
+
+        triton_spy = Mock(wraps=hc_triton_mix.triton_mix)
+        monkeypatch.setattr(hc_triton_mix, "triton_mix", triton_spy)
     torch.manual_seed(42)
-    model = make(combine, hidden_size=2560, rank=320)
-    for rows in (11, 19):
-        if rows == 19:
-            # Reuse the compiled graph after FSDP republishes an existing
-            # Parameter at a one-element offset in a contiguous BF16 buffer.
+    model = make(combine, hidden_size=hidden_size, rank=rank)
+    # With 513 rows, the 256 RMSNorm splits must accumulate across rows.
+    republished_rows = 513 if triton else 19
+    for rows in (11, republished_rows):
+        if rows == republished_rows:
+            # FSDP can republish a Parameter at a one-element offset in a contiguous BF16 buffer.
             norm = model.hc_norm.weight
             flat = norm.new_empty(norm.numel() + 1)
             with torch.no_grad():
                 norm.set_(flat[1:].copy_(norm))
             assert norm.data_ptr() % 16 == norm.element_size()
-        x = torch.randn(rows, 1, 10240, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        x = torch.randn(rows, 1, 4 * hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         expected = tuple(t for t in original(model, x) if t is not None)
-        actual = tuple(t for t in model._mix(x) if t is not None)
+        outputs = (
+            checkpoint(model._mix, x, use_reentrant=False) if triton and rows == republished_rows else model._mix(x)
+        )
+        actual = tuple(t for t in outputs if t is not None)
+        assert tuple(t.dtype for t in actual) == tuple(t.dtype for t in expected)
         upstream = tuple(torch.randn_like(t) * 0.01 for t in expected)
         expected_grads = torch.autograd.grad(expected, [x, *model.parameters()], grad_outputs=upstream)
         actual_grads = torch.autograd.grad(actual, [x, *model.parameters()], grad_outputs=upstream)
         for a, b in zip((*actual, *actual_grads), (*expected, *expected_grads)):
             _close(a, b)
+        if triton:
+            if hidden_size <= 4096:
+                triton_spy.assert_called()
+            else:
+                triton_spy.assert_not_called()
+            triton_spy.reset_mock()
 
 
 @gpu
