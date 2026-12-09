@@ -3522,13 +3522,13 @@ def _validate_sft_epoch_eval_args(args) -> None:
 
     if not is_sft_mode(args) or is_i2i_sft(args) or args.train_backend != "megatron":
         raise ValueError("Epoch intervals require native Megatron SFT.")
-    if getattr(args, "custom_dataset_class_path", None):
+    if args.custom_dataset_class_path:
         raise ValueError("Epoch intervals require the native dataset.")
     if epoch_interval and args.rotate_ckpt:
         raise ValueError("Epoch intervals cannot be combined with --rotate-ckpt.")
     if epoch_interval and getattr(args, "save_retain_interval", None):
         raise ValueError("Epoch intervals cannot be combined with --save-retain-interval.")
-    if epoch_interval and getattr(args, "global_batch_size", None) != args.rollout_batch_size:
+    if epoch_interval and args.global_batch_size != args.rollout_batch_size:
         raise ValueError("Epoch intervals require rollout_batch_size == global_batch_size for SFT.")
     if (
         args.sft_predict_interval
@@ -3546,7 +3546,7 @@ def _validate_sft_mask_reasoning_args(args) -> None:
         not is_sft_mode(args)
         or args.task_type != "causal_lm"
         or args.sft_training_mode != "sft"
-        or getattr(args, "custom_dataset_class_path", None)
+        or args.custom_dataset_class_path
     ):
         raise ValueError("--sft-mask-reasoning requires native causal-LM SFT without --custom-dataset-class")
 
@@ -3561,7 +3561,7 @@ def _validate_cpt_args(args) -> None:
     incompatible = {
         "--label-key": args.label_key,
         "--eval-label-key": args.eval_label_key,
-        "--multimodal-keys": getattr(args, "multimodal_keys", None),
+        "--multimodal-keys": args.multimodal_keys,
         "--conversation-key-map": args.conversation_key_map,
         "--system-prompt": args.system_prompt,
         "--tool-key": args.tool_key,
@@ -3571,7 +3571,7 @@ def _validate_cpt_args(args) -> None:
         "--sft-ignore-empty-think": args.sft_ignore_empty_think,
         "--sft-mask-reasoning": args.sft_mask_reasoning,
         "--sft-predict-interval": args.sft_predict_interval,
-        "--custom-dataset-class": getattr(args, "custom_dataset_class_path", None),
+        "--custom-dataset-class": args.custom_dataset_class_path,
         "--sft-oversize-strategy custom": args.sft_oversize_strategy == "custom",
     }
     if args.sft_cpt_template == "multimodal":
@@ -3910,16 +3910,15 @@ def _validate_score_centering_args(args: argparse.Namespace) -> None:
         return
     if args.loss_type != "policy_loss":
         raise ValueError("score_centering requires --loss-type policy_loss.")
-    keys = getattr(args, "multimodal_keys", None)
+    keys = args.multimodal_keys
     if keys:
         if set(keys) != {"image"}:
             raise ValueError("Image policy capture supports images only")
         if (
-            getattr(args, "use_agentic_rollout", False)
-            or getattr(args, "custom_generate_function_path", None)
-            or getattr(args, "custom_convert_samples_to_train_data_path", None)
-            or getattr(args, "rollout_function_path", None)
-            not in (None, "relax.engine.rollout.sglang_rollout.generate_rollout")
+            args.use_agentic_rollout
+            or args.custom_generate_function_path
+            or args.custom_convert_samples_to_train_data_path
+            or args.rollout_function_path not in (None, "relax.engine.rollout.sglang_rollout.generate_rollout")
         ):
             raise ValueError("Image policy capture requires the standard SGLang rollout and data conversion")
     if args.train_backend == "fsdp":
@@ -4399,7 +4398,7 @@ def relax_validate_args(args):
             unsupported.append(f"offline training ({args.loss_type})")
         if args.train_backend != "megatron":
             unsupported.append(f"train_backend={args.train_backend}")
-        if getattr(args, "multimodal_keys", None) is not None:
+        if args.multimodal_keys is not None:
             unsupported.append("multimodal model")
         if not args.colocate:
             unsupported.append("non-colocated deployment")
@@ -4478,7 +4477,7 @@ def relax_validate_args(args):
                         args.finetune = True
                         args.no_load_optim = True
                         args.no_load_rng = True
-                        if getattr(args, "ref_ckpt_step", None) is not None:
+                        if args.ref_ckpt_step is not None:
                             args.ckpt_step = args.ref_ckpt_step
                 # If is a HF checkpoint, set start_rollout_id to 0 here.
                 args.start_rollout_id = 0
@@ -4504,7 +4503,7 @@ def relax_validate_args(args):
                     f"Under --loss-type {args.loss_type} with --eval-interval set, at most one of "
                     "--eval-prompt-data or --eval-size may be configured."
                 )
-            elif not getattr(args, "custom_dataset_class_path", None):
+            elif not args.custom_dataset_class_path:
                 raise ValueError(
                     f"Under --loss-type {args.loss_type} with --eval-interval set, exactly one of "
                     "--eval-prompt-data or --eval-size must be configured."
@@ -5041,7 +5040,7 @@ def relax_validate_args(args):
     validate_save_lora_only_args(args)
     if (
         not args.debug_rollout_only
-        and getattr(args, "custom_megatron_init_path", None) == "relax.backends.megatron.async_checkpoint.install"
+        and args.custom_megatron_init_path == "relax.backends.megatron.async_checkpoint.install"
     ):
         from relax.backends.megatron.async_checkpoint import validate_args as validate_async_checkpoint_args
 
