@@ -16,42 +16,38 @@ def controller_module():
 
 
 @pytest.mark.parametrize("fails", [False, True])
-def test_controller_bounds_owner_lookup_and_disposal(monkeypatch, controller_module, fails):
+def test_controller_reports_rollout_disposal_result(monkeypatch, controller_module, fails):
     controller = object.__new__(controller_module.Controller)
-    manager = SimpleNamespace(dispose=SimpleNamespace(remote=Mock(return_value="dispose-ref")))
-    service = SimpleNamespace(get_rollout_manager=AsyncMock(return_value=manager))
-    controller.serve_dict = {controller_module.ROLES.rollout: service}
-    get = Mock(side_effect=TimeoutError("owner unavailable") if fails else None)
-    monkeypatch.setattr(controller_module.ray, "get", get)
+    dispose = AsyncMock(side_effect=RuntimeError("owner unavailable") if fails else None)
+    handle = SimpleNamespace(dispose_rollout=SimpleNamespace(remote=dispose))
+    controller.serve_dict = {controller_module.ROLES.rollout: SimpleNamespace(handle=handle)}
     monkeypatch.setattr(controller_module, "run", asyncio.run)
 
     assert controller._dispose_rollout_manager() is (not fails)
-    get.assert_called_once_with("dispose-ref", timeout=35.0)
-    service.get_rollout_manager.assert_awaited_once()
+    dispose.assert_awaited_once_with()
 
 
-def test_controller_owner_lookup_timeout_is_bounded(monkeypatch, controller_module):
+def test_controller_times_out_when_rollout_disposal_stalls(monkeypatch, controller_module):
     controller = object.__new__(controller_module.Controller)
 
     async def unavailable():
         await asyncio.Event().wait()
 
-    controller.serve_dict = {controller_module.ROLES.rollout: SimpleNamespace(get_rollout_manager=unavailable)}
+    handle = SimpleNamespace(dispose_rollout=SimpleNamespace(remote=unavailable))
+    controller.serve_dict = {controller_module.ROLES.rollout: SimpleNamespace(handle=handle)}
     monkeypatch.setattr(controller_module, "run", asyncio.run)
-    assert not controller._dispose_rollout_manager(lookup_timeout=0.001)
+    assert not controller._dispose_rollout_manager(dispose_timeout=0.001)
 
 
 def test_controller_shutdown_disposes_rollout_owner(monkeypatch, controller_module):
     controller = object.__new__(controller_module.Controller)
     events = []
-    manager = SimpleNamespace(dispose=SimpleNamespace(remote=Mock(return_value="dispose-ref")))
-    service = SimpleNamespace(get_rollout_manager=AsyncMock(return_value=manager))
+    dispose = AsyncMock(side_effect=lambda: events.append("dispose"))
+    service = SimpleNamespace(handle=SimpleNamespace(dispose_rollout=SimpleNamespace(remote=dispose)))
     controller.serve_dict = {controller_module.ROLES.rollout: service}
     controller._shutdown_agentic_rollout_services = lambda: events.append("agentic")
     controller._cleanup_s3_model_weights_after_init = Mock()
     monkeypatch.setattr(controller_module, "run", asyncio.run)
-    get = Mock(side_effect=lambda *args, **kwargs: events.append("dispose"))
-    monkeypatch.setattr(controller_module.ray, "get", get)
     monkeypatch.setitem(
         sys.modules,
         "relax.distributed.ray.rollout",
@@ -60,8 +56,7 @@ def test_controller_shutdown_disposes_rollout_owner(monkeypatch, controller_modu
 
     controller.shutdown()
 
-    manager.dispose.remote.assert_called_once()
-    get.assert_called_once_with("dispose-ref", timeout=35.0)
+    dispose.assert_awaited_once_with()
     assert events == ["dispose", "agentic", "routers"]
 
 

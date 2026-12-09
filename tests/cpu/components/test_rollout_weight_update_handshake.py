@@ -100,8 +100,15 @@ def _raise_dead(*_args, **_kwargs):
 
 class _ManagerStub:
     def __init__(self, set_weight_updating_fn=None, health_monitoring_pause_fn=None):
-        self.health_monitoring_pause = _RemoteStub(health_monitoring_pause_fn or (lambda *a, **k: _ok()))
-        self.set_weight_updating = _RemoteStub(set_weight_updating_fn or (lambda *a, **k: _prepared()))
+        methods = {
+            "health_monitoring_pause": health_monitoring_pause_fn or _ok,
+            "set_weight_updating": set_weight_updating_fn or _prepared,
+        }
+
+        async def pool_call(method, *args):
+            return await methods[method](*args)
+
+        self.pool_call = _RemoteStub(pool_call)
 
 
 def _make_rollout(*, can_update: bool, manager: _ManagerStub) -> "RolloutWorkload":

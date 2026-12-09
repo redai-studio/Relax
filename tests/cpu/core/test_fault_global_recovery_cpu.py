@@ -75,7 +75,7 @@ class StartupService:
     def __init__(self, role, trace, *, fail=None):
         self.role, self.trace, self.fail = role, trace, fail
         self._task_ref = None
-        self.handle = object()
+        self.handle = SimpleNamespace(get_rollout_worker=SimpleNamespace(remote=self.get_rollout_worker))
 
     async def set_rollout_manager(self, manager):
         self.trace.append((self.role, "rollout_manager"))
@@ -83,6 +83,9 @@ class StartupService:
             raise RuntimeError("injected manager failure")
 
     async def get_rollout_manager(self):
+        return object()
+
+    async def get_rollout_worker(self):
         drained = Future()
         drained.set_result(None)
         return SimpleNamespace(
@@ -533,7 +536,7 @@ def test_actual_actor_setter_sync_matches_plan_condition(fully_async, hybrid, lo
         config=SimpleNamespace(fully_async=fully_async, hybrid=hybrid, loss_type=loss_type, train_backend="megatron"),
         actor_model=worker,
     )
-    manager = SimpleNamespace(get_lora_training_config=SimpleNamespace(remote=lambda: None))
+    manager = SimpleNamespace(pool_call=SimpleNamespace(remote={"get_lora_training_config": None}.__getitem__))
     namespace[fn.name](owner, manager)
     assert calls == (["manager", "sync"] if (not fully_async or hybrid) and loss_type is None else ["manager"])
 

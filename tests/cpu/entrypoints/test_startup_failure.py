@@ -652,6 +652,7 @@ def test_service_deploy_failure_releases_owned_pg():
     service.healthy = Mock()
     service.gateway_roles = ()
     service.role = "actor"
+    service.gateway_roles = ()
     service.num_gpus = 1
     service.data_source = None
     pg = object()
@@ -769,50 +770,23 @@ def test_tracking_finishes_only_after_confirmed_training_completion(health, outc
 
 @pytest.mark.parametrize("manager_fails", [False, True])
 def test_controller_shutdown_cleans_routers_in_both_processes(monkeypatch, manager_fails):
-    tree = ast.parse((ROOT / "relax/core/controller.py").read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Controller")
-    methods = [
-        node
-        for node in cls.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name
-        in {
-            "shutdown",
-            "_shutdown_services",
-            "_dispose_rollout_manager",
-            "_dispose_shared_inference_task",
-        }
-    ]
+    from relax.core.controller import Controller
+    from relax.core.registry import ROLES
+
     stop_routers = Mock(return_value=1)
-    monkeypatch.setitem(
-        sys.modules, "relax.distributed.ray.rollout", SimpleNamespace(stop_launched_routers=stop_routers)
-    )
-    dispose_ref = object()
-    dispose_remote = Mock(return_value=dispose_ref)
-    manager = SimpleNamespace(dispose=SimpleNamespace(remote=dispose_remote))
-    service = SimpleNamespace(get_rollout_manager=AsyncMock(return_value=manager))
-    ray_get = Mock(side_effect=RuntimeError("Manager unavailable") if manager_fails else None)
-    ns = {
-        "logger": Mock(),
-        "ROLES": SimpleNamespace(rollout="rollout"),
-        "asyncio": asyncio,
-        "run": asyncio.run,
-        "ray": SimpleNamespace(get=ray_get),
-    }
-    exec(compile(ast.Module(body=methods, type_ignores=[]), "controller.py", "exec"), ns)
-    controller = SimpleNamespace(
-        serve_dict={"rollout": service},
-        _shutdown_agentic_rollout_services=Mock(),
-        _close_data_system=Mock(),
-        _cleanup_s3_model_weights_after_init=Mock(),
-    )
-    controller._dispose_shared_inference_task = ns["_dispose_shared_inference_task"].__get__(controller)
-    controller._shutdown_services = ns["_shutdown_services"].__get__(controller)
-    controller._dispose_rollout_manager = ns["_dispose_rollout_manager"].__get__(controller)
+    monkeypatch.setattr("relax.distributed.ray.rollout.stop_launched_routers", stop_routers)
+    dispose_remote = AsyncMock(side_effect=RuntimeError("Manager unavailable") if manager_fails else None)
+    service = SimpleNamespace(handle=SimpleNamespace(dispose_rollout=SimpleNamespace(remote=dispose_remote)))
+    controller = object.__new__(Controller)
+    controller.serve_dict = {ROLES.rollout: service}
+    controller.config = SimpleNamespace()
+    controller._teacher_manager = None
+    controller._shutdown_agentic_rollout_services = Mock()
+    controller._close_data_system = Mock()
+    controller._cleanup_s3_model_weights_after_init = Mock()
 
-    ns["shutdown"](controller)
+    controller.shutdown()
 
-    dispose_remote.assert_called_once_with()
-    ray_get.assert_called_once_with(dispose_ref, timeout=35.0)
+    dispose_remote.assert_awaited_once_with()
     controller._close_data_system.assert_called_once_with()
     stop_routers.assert_called_once_with()

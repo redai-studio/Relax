@@ -666,7 +666,7 @@ async def test_rollout_recovery_settles_old_evaluation_before_clearing(monkeypat
     component = SimpleNamespace(
         _eval_handlers={generation_task: generation_task},
         _eval_error=None,
-        rollout_manager=SimpleNamespace(drain_eval_judges=SimpleNamespace(remote=manager.drain_eval_judges)),
+        rollout_worker=SimpleNamespace(drain_eval_judges=SimpleNamespace(remote=manager.drain_eval_judges)),
     )
     draining = asyncio.Event()
 
@@ -793,8 +793,10 @@ def test_eval_drain_registration_respects_global_takeover(monkeypatch, component
         "rollout": SimpleNamespace(
             role="rollout",
             run=lambda: asyncio.create_task(completed()),
-            get_rollout_manager=get_manager,
-            handle=SimpleNamespace(drain_eval_judges=SimpleNamespace(remote=component_drain)),
+            handle=SimpleNamespace(
+                get_rollout_worker=SimpleNamespace(remote=get_manager),
+                drain_eval_judges=SimpleNamespace(remote=component_drain),
+            ),
         )
     }
     cancel_pending = controller._cancel_pending_tasks
@@ -927,7 +929,9 @@ async def test_activation_publishes_and_registers_only_current_recovery(
     )
     engines = [SimpleNamespace(_actor_id=SimpleNamespace(hex=Mock(return_value=actor_id))) for actor_id in ("A", "B")]
     rollout_manager = SimpleNamespace(
-        get_rollout_engines_and_lock=SimpleNamespace(remote=AsyncMock(return_value=(engines, None, 0, [], [])))
+        pool_call=SimpleNamespace(
+            remote=AsyncMock(side_effect={"get_rollout_engines_and_lock": (engines, None, 0, [], [])}.__getitem__)
+        )
     )
     rollout = SimpleNamespace(
         set_step=AsyncMock(),
@@ -1009,12 +1013,12 @@ async def test_colocate_recovery_owns_inference_memory_lifecycle(monkeypatch, fa
         assert args == (engines, lock, [1], [0])
         await stage("export")
 
-    manager = SimpleNamespace(
-        get_rollout_engines_and_lock=SimpleNamespace(remote=AsyncMock(return_value=topology)),
-        onload_weights=SimpleNamespace(remote=AsyncMock(side_effect=weights)),
-        onload_kv=SimpleNamespace(remote=AsyncMock(side_effect=kv)),
-        clear_num_new_engines=SimpleNamespace(remote=AsyncMock(side_effect=publish)),
-    )
+    async def dispatch(method):
+        if method == "get_rollout_engines_and_lock":
+            return topology
+        await {"onload_weights": weights, "onload_kv": kv, "clear_num_new_engines": publish}[method]()
+
+    manager = SimpleNamespace(pool_call=SimpleNamespace(remote=dispatch))
     actor = SimpleNamespace(
         set_barriers=AsyncMock(),
         handle=SimpleNamespace(

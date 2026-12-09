@@ -445,14 +445,13 @@ def test_rollout_replacement_reselects_router_endpoint(monkeypatch, paused):
     driver_config = SimpleNamespace(sglang_router_ip=None, sglang_router_port=31000, tq_config={})
     config = copy.deepcopy(driver_config)
     state = SimpleNamespace(snapshot=remote(lambda: {"paused": paused}))
-    # Serve copies the ingress class; patch its external boundaries directly.
-    component_type = rollout_module.Rollout.func_or_class.__mro__[1]
+    component_type = rollout_module.RolloutWorkload
     bindings = component_type.__init__.__globals__
     monkeypatch.setitem(bindings, "RecoveryGate", lambda *_args: SimpleNamespace(state=state))
     monkeypatch.setitem(bindings, "ray", SimpleNamespace(get=lambda value, **kwargs: value))
     monkeypatch.setitem(bindings, "attach_tq_client", lambda *_args, **kwargs: None)
     manager = Mock(return_value=(object(), None, 1))
-    monkeypatch.setitem(bindings, "create_rollout_manager", manager)
+    monkeypatch.setitem(bindings, "create_managed_rollout", manager)
     component = component_type(None, None, config)
 
     assert manager.call_args.args[0].sglang_router_port == (None if paused else 31000)
@@ -472,7 +471,7 @@ async def test_rollout_discard_window_waits_for_its_data_source(monkeypatch, dis
         data_source=SimpleNamespace(discard_pending=remote(discard)),
         rollout_worker=SimpleNamespace(reset_data_window=remote(reset)),
     )
-    operation = rollout_module.Rollout.func_or_class.discard_recovery_window
+    operation = rollout_module.RolloutWorkload.discard_recovery_window
     if discard_fails:
         with pytest.raises(RuntimeError, match="unsettled pending data"):
             await operation(component)
