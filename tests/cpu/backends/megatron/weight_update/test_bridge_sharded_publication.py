@@ -44,6 +44,7 @@ def _run(rank, rendezvous):
     from relax.backends.megatron.weight_update.common import named_params_and_buffers
     from relax.backends.megatron.weight_update.delta_export import ShardDeltaExporter
     from relax.backends.megatron.weight_update.expert_gather import Bf16ExpertGather
+    from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
     from relax.distributed.weight_sync.config import DeltaSyncConfig
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=25))
@@ -131,6 +132,7 @@ def _run(rank, rendezvous):
             iterator = bridge.HfWeightIteratorBridge.__new__(bridge.HfWeightIteratorBridge)
             iterator.args = args
             iterator.model = [model]
+            iterator.param_filter = WeightSyncFilter(args, [model])
             iterator._bridge_converter = converter
             experts, ordinary, iterator._vanilla_key_map, _ = bridge._build_param_info_buckets(
                 args, [model], converter.can_convert
