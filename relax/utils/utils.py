@@ -770,7 +770,6 @@ async def put_rollout_batch(
                 client,
                 batch,
                 partition_id=partition,
-                operation_id=operation_id,
                 custom_meta=custom_meta,
                 is_last=is_last,
             )
@@ -796,7 +795,7 @@ async def transfer_batch_to_data_system(
     data_system_client: Any,
     is_last: bool = False,
     operation_id: str | None = None,
-) -> Any:
+) -> None:
     """Helper function to transfer a batch of samples to the data system
     client.
 
@@ -848,7 +847,6 @@ async def transfer_batch_to_data_system(
             await handoff.discard_if_unsent(error, native=True)
             raise
         logger.info(f"Batch {batch_count} transferred successfully for rollout_id: {rollout_id}")
-        return operation_id
     except Exception as e:
         logger.error(f"Error transferring batch {batch_count}: {e}")
         raise

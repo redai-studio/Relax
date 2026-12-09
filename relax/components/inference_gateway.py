@@ -117,7 +117,7 @@ class InferenceGateway:
             from relax.components.rollout import RolloutWorkload
 
             self._workload = RolloutWorkload(healthy, pg, config, data_source, runtime_env)
-            managers = {"default": self._workload.rollout_manager.inference_manager}
+            managers = {"default": self._workload.rollout_manager}
         elif self.role is Role.GENRM:
             from relax.utils.data.processing_utils import load_tokenizer
 
@@ -136,6 +136,10 @@ class InferenceGateway:
         self._default_key = (
             next(iter(managers)) if len(managers) == 1 else ("__default__" if self.role is Role.GENRM else "default")
         )
+        self._delta_teacher = self.role is Role.TEACHER and getattr(config, "_opd_delta_pool_id", None) is not None
+        if self._delta_teacher:
+            self._default_key = config._opd_delta_pool_id
+            self._executors = dict.fromkeys(config.opd_teacher_routes_map, self._executors[self._default_key])
         self._logger = get_logger(__name__)
         self._request_cleanups: set[asyncio.Task] = set()
 
@@ -167,13 +171,10 @@ class InferenceGateway:
         )
 
     async def models(self) -> dict[str, Any]:
-        snapshot = await self.snapshot()
+        names = self._executors if self._delta_teacher else [m.model_id for m in (await self.snapshot()).models]
         return {
             "object": "list",
-            "data": [
-                {"id": model.model_id, "object": "model", "created": 0, "owned_by": "relax"}
-                for model in snapshot.models
-            ],
+            "data": [{"id": name, "object": "model", "created": 0, "owned_by": "relax"} for name in names],
         }
 
     async def proxy(self, request: Request, path: str) -> Response:
@@ -209,7 +210,7 @@ class InferenceGateway:
             executor = self._executors.get(key)
             if executor is None:
                 return _json_error(400, f"Unknown {self.role.value} model or route", code="unknown_model")
-            admitted = await executor.admit(trace_id, model=model, route_key=route_key)
+            admitted = await executor.admit(trace_id, model=key if self._delta_teacher else model, route_key=route_key)
         except RoutingError as exc:
             return _routing_error(exc)
         response: Response | None = None
@@ -221,6 +222,8 @@ class InferenceGateway:
                 )
             if path == "generate":
                 payload.pop("model", None)
+            elif self._delta_teacher:
+                payload["model"] = admitted.model_id
             # Engines run this execution's own IDs, which abort names. A caller's
             # rid is only traced: equal or prefix rids of concurrent requests
             # would collide in SGLang's abort match.
@@ -471,7 +474,7 @@ class InferenceGateway:
         if schema_version == 2 and model_name is None and status_filter is None:
             return await self.engines()
         if schema_version == 1 and self.role is Role.ROLLOUT:
-            return await self._workload.rollout_manager.get_engines_info.remote(model_name)
+            return await self._workload.rollout_manager.pool_call.remote("get_engines_info", model_name)
         if schema_version not in (1, 2):
             raise HTTPException(status_code=400, detail="Unsupported discovery schema_version")
         snapshot = await self.snapshot()
@@ -599,6 +602,12 @@ class InferenceGatewayService:
 
     def set_step(self, step: int, role: str) -> None:
         self.services[role].set_step(step)
+
+    def get_rollout_worker(self) -> Any:
+        return self.services["rollout"]._workload.get_rollout_worker()
+
+    async def dispose_rollout(self) -> None:
+        await self.services["rollout"]._workload.dispose_rollout()
 
     def get_rollout_manager(self) -> Any:
         return self.services["rollout"].get_rollout_manager()

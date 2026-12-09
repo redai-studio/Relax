@@ -30,7 +30,7 @@ async def _transfer_batch_to_data_system(
     is_last: bool = False,
     on_put_started: Optional[Callable[[], None]] = None,
     operation_id: str | None = None,
-) -> str | None:
+) -> None:
     """Convert complete Samples and cross the TQ boundary.
 
     ``partition_id`` is the physical TQ partition, which is not always the
@@ -64,7 +64,6 @@ async def _transfer_batch_to_data_system(
             on_put_started=on_put_started,
             operation_id=operation_id,
         )
-        return operation_id
     finally:
         for sample in samples:
             mark_sample_agentic_event(sample, "transfer_release_end_at")

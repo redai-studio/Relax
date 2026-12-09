@@ -141,7 +141,7 @@ class TrainingLoRAPublisher:
         if rank == 0:
             try:
                 outcome[0] = ray.get(
-                    self.rollout_manager.publish_training_lora.remote(self._pending_artifact),
+                    self.rollout_manager.pool_call.remote("publish_training_lora", self._pending_artifact),
                     timeout=self.rpc_timeout_s,
                 )
             except Exception as error:

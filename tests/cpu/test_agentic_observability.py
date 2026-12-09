@@ -2777,7 +2777,6 @@ def test_deferred_agentic_close_scores_before_publishing(tmp_path, rollout_modul
             assert payload == [group.samples]
             assert [sample.reward for sample in payload[0]] == [0.75, 0.75]
             events.append("publish")
-            return operation_id
 
         context.deferred_session = DeferredInferenceSession(args, 7, None, None, publish=publish)
         pipeline.runtime_domain.pause_generation = AsyncMock(side_effect=lambda: events.append("pause"))

@@ -66,7 +66,7 @@ def test_inference_call_submits_all_ranks_without_observing_results():
 
 def test_recovery_children_include_native_engines_and_locks():
     manager, engine = _manager()
-    children = _method("rollout.py", "EnginePool", "get_recovery_children")(manager)
+    children = _method("rollout.py", "RolloutEnginePool", "get_recovery_children")(manager)
     assert children == [engine, manager.rollout_engine_lock, manager._weight_sync_lock]
     assert manager.pg not in children
 
@@ -180,7 +180,7 @@ def test_kv_onload_completes_before_generation_resumes(monkeypatch):
             events.append("continued")
 
     _install_wait_all(monkeypatch, wait_all)
-    asyncio.run(_method("rollout.py", "EnginePool", "onload_kv")(manager))
+    asyncio.run(_method("rollout.py", "RolloutEnginePool", "onload_kv")(manager))
     assert events == ["kv-loaded", "continued"]
     assert manager.status == "onload"
 
@@ -196,7 +196,7 @@ def test_kv_onload_failure_does_not_resume_generation(monkeypatch):
     )
     _install_wait_all(monkeypatch, Mock(side_effect=RuntimeError("KV failed")))
     with pytest.raises(RuntimeError, match="KV failed"):
-        asyncio.run(_method("rollout.py", "EnginePool", "onload_kv")(manager))
+        asyncio.run(_method("rollout.py", "RolloutEnginePool", "onload_kv")(manager))
     engine.continue_generation.remote.assert_not_called()
     assert manager.status == "offload"
 

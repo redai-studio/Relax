@@ -36,7 +36,7 @@ def _component(eval_rpc, drain_rpc):
     rollout._eval_draining = False
     rollout._eval_handlers = {}
     rollout._eval_error = None
-    rollout.rollout_manager = SimpleNamespace(
+    rollout.rollout_worker = SimpleNamespace(
         eval=SimpleNamespace(remote=submit), drain_eval_judges=SimpleNamespace(remote=drain)
     )
     return rollout

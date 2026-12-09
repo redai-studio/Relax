@@ -4,24 +4,9 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-import ray
 
-from relax.distributed.ray.inference_handle import ManagedRolloutHandle
-from relax.distributed.ray.rollout import EnginePool
+from relax.distributed.ray.rollout import RolloutEnginePool
 from relax.engine.inference.types import LifecycleState, Role
-
-
-def test_handle_survives_serialization_and_routes_by_owner():
-    class Remote:
-        def remote(self, *args, **kwargs):
-            return args, kwargs
-
-    manager_handle = SimpleNamespace(pool_call=Remote(), offload=Remote(), dispose=Remote())
-    worker = SimpleNamespace(generate=Remote())
-    handle = ray.cloudpickle.loads(ray.cloudpickle.dumps(ManagedRolloutHandle(manager_handle, worker)))
-    assert handle.generate.remote(3) == ((3,), {})
-    assert handle.offload.remote() == ((), {})
-    assert handle.set_train_parallel_config.remote({"tp": 2}) == (("set_train_parallel_config", {"tp": 2}), {})
 
 
 def actor(identity):
@@ -44,7 +29,7 @@ def rollout_owner():
         is_scaled_out=False,
         lifecycle_status=EngineGroupLifecycle.ACTIVE,
     )
-    owner = EnginePool()
+    owner = RolloutEnginePool()
     owner.requires_weight_confirmation = True
     owner.synced_actor_ids = set()
     owner.servers = {"default": SimpleNamespace(engine_groups=[group], router_ip="router", router_port=80)}
@@ -287,7 +272,7 @@ async def test_error_stream_drain_waits_for_backend_idle(rollout_owner):
 async def test_failed_scale_out_rollback_wakes_fenced_generation():
     from unittest.mock import AsyncMock
 
-    owner = EnginePool()
+    owner = RolloutEnginePool()
     owner.start = lambda *args: None
     await owner.initialize(SimpleNamespace(debug_train_only=True), None)
     owner._unconfirmed_rollback_engines = []

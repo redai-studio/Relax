@@ -25,9 +25,9 @@ def test_rollout_pool_disposes_router_after_engine_shutdown(monkeypatch, shutdow
         if shutdown_fails:
             raise RuntimeError("engine shutdown failed")
 
-    from relax.distributed.ray.rollout import EnginePool
+    from relax.distributed.ray.rollout import RolloutEnginePool
 
-    pool = object.__new__(EnginePool)
+    pool = object.__new__(RolloutEnginePool)
     pool.__dict__.update(
         _eviction_monitor_thread=None,
         _engine_shutdown_confirmed=False,

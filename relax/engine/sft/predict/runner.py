@@ -135,7 +135,7 @@ async def handle_predict(rollout, train_step: int) -> dict[str, Any]:
     rollout._logger.info(f"Received request to predict train_step {train_step}")
     fatal = False
     try:
-        await rollout.rollout_manager.run_predict.remote(train_step)
+        await rollout.rollout_worker.run_predict.remote(train_step)
         return {"status": "ok", "rollout_id": train_step}
     except Exception as e:
         error_msg = f"Predict failed for train_step {train_step}: {type(e).__name__}: {str(e)}"

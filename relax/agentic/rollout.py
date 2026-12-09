@@ -344,11 +344,11 @@ class AgenticResidentPipeline:
             *,
             is_last: bool,
             operation_id: str,
-        ) -> str | None:
+        ) -> None:
             batch = context.staged_batches.pop(0)
             if batch[0] != partition_id or batch[2] != is_last:
                 raise RuntimeError("Deferred Agentic transfer identity changed")
-            return await self._transfer_and_record(context, partition_id, batch[1], is_last, operation_id=operation_id)
+            await self._transfer_and_record(context, partition_id, batch[1], is_last, operation_id=operation_id)
 
         context.deferred_session = DeferredInferenceSession.maybe_create(
             self.args,
@@ -628,7 +628,7 @@ class AgenticResidentPipeline:
         groups: Tuple[GroupExport, ...],
         is_last: bool,
         operation_id: str | None = None,
-    ) -> str | None:
+    ) -> None:
         """Cross the TQ boundary, then record the samples that made it.
 
         The completed boundary is emitted only after ``async_put`` returns: a
@@ -653,7 +653,7 @@ class AgenticResidentPipeline:
             )
             if self._stage_recorder.enabled:
                 await self._record_rollout(context)
-            receipt = await _transfer_batch_to_data_system(
+            await _transfer_batch_to_data_system(
                 args=self.args,
                 batch_samples=[group.samples for group in groups],
                 partition_id=partition_id,
@@ -685,15 +685,13 @@ class AgenticResidentPipeline:
             await event
             raise
         if not self._stage_recorder.enabled:
-            return receipt
+            return
         await self._stage_recorder.record_queued(
             [sample for group in groups for sample in group.samples],
             rollout_id=context.rollout_id,
             partition_id=partition_id,
             group_ids={sample.sample_export_id: group.group_id for group in groups for sample in group.samples},
         )
-
-        return receipt
 
     async def _await_tq_puts(self, context: _StepContext) -> None:
         """Cross the TQ durability barrier for batches owned by this step."""

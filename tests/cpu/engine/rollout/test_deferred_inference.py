@@ -52,7 +52,6 @@ async def test_genrm_session_scores_before_publish_and_reuses_processed_reward(m
         assert batch["rewards"].tolist() == [0.25]
         assert "metadata" not in batch.keys()
         assert is_last
-        return operation_id
 
     monkeypatch.setattr(misc, "load_function", lambda path: hook)
     session = DeferredInferenceSession.maybe_create(args, 0, None, None, publish=publish)
@@ -196,7 +195,6 @@ async def test_shared_teacher_scores_all_batches_before_returning_to_student(mon
 
     async def publish(*args, is_last, operation_id):
         events.append(("publish", is_last))
-        return operation_id
 
     args = SimpleNamespace(
         _inference_phase_coordinator=SimpleNamespace(switch=SimpleNamespace(remote=switch)),

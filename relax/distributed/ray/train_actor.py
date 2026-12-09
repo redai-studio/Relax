@@ -124,8 +124,10 @@ class TrainRayActor(RayActor):
 
     def set_rollout_manager(self, rollout_manager):
         self.rollout_manager = rollout_manager
+        self.inference_manager = rollout_manager
+        self.rollout_worker = ray.get(rollout_manager.get_rollout_worker.remote())
         if not self.args.debug_rollout_only and self.args.rank == 0:
-            ray.get(self.rollout_manager.set_train_parallel_config.remote(self.train_parallel_config))
+            ray.get(self.rollout_manager.pool_call.remote("set_train_parallel_config", self.train_parallel_config))
         # Retrieve the distributed lock that serialises DCS weight sync with
         # P2P direct sync (_sync_weights_from_seed_engine on RolloutManager).
-        self._weight_sync_lock = ray.get(self.rollout_manager.get_weight_sync_lock.remote())
+        self._weight_sync_lock = ray.get(self.rollout_manager.pool_call.remote("get_weight_sync_lock"))

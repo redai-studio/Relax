@@ -344,7 +344,7 @@ class _Harness:
         self.rollout._stop_event = asyncio.Event()
         self.rollout._peer_barrier = None
         self.rollout.data_system_client = self.sink
-        self.rollout.rollout_manager = SimpleNamespace(generate=SimpleNamespace(remote=self.generate))
+        self.rollout.rollout_worker = SimpleNamespace(generate=SimpleNamespace(remote=self.generate))
         self.rollout.healthy = SimpleNamespace(
             update_heartbeat=SimpleNamespace(remote=lambda *_args: None),
             report_error=SimpleNamespace(remote=lambda *_args: None),

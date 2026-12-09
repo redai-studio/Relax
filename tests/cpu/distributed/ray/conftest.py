@@ -24,7 +24,7 @@ try:
 
     from relax.distributed.ray.rollout import (
         EngineGroup,
-        EnginePool,
+        RolloutEnginePool,
         RolloutServer,
         _get_engine_actor_states,
     )
@@ -32,7 +32,7 @@ try:
     HAS_DEPS = True
 except ImportError:
     HAS_DEPS = False
-    EnginePool = None
+    RolloutEnginePool = None
 
 
 # ---------------------------------------------------------------------------
@@ -235,12 +235,12 @@ def create_test_manager(args=None, servers=None):
     Bypasses ``__init__`` entirely and sets up the minimal state needed by the
     scaling methods.
     """
-    if EnginePool is None:
+    if RolloutEnginePool is None:
         pytest.skip("Cannot create test manager: dependencies missing")
     if args is None:
         args = make_mock_args()
 
-    manager = object.__new__(EnginePool)
+    manager = object.__new__(RolloutEnginePool)
     manager._weight_sync_port_cursor = None
     manager._weight_sync_port_allocation_lock = asyncio.Lock()
     manager._scale_weight_sync_precheck_port_allocation_lock = asyncio.Lock()

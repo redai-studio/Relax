@@ -29,7 +29,7 @@ def setup():
 
     class Workload:
         def __init__(self, *args, **kwargs):
-            self.rollout_manager = SimpleNamespace(inference_manager=args[2]._rollout_engine_manager)
+            self.rollout_manager = args[2]._rollout_engine_manager
             self.step = 0
             self._healthy = True
 
@@ -46,7 +46,7 @@ def setup():
             self.step = 0
 
         async def stop_for_recovery(self):
-            return [self.rollout_manager.inference_manager] if self.recovering else []
+            return [self.rollout_manager] if self.recovering else []
 
         def resume_data_source(self):
             self.step += 1

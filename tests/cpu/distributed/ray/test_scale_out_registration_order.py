@@ -151,7 +151,7 @@ async def test_managed_replica_rejects_teacher_gpu_before_start_and_releases_aft
 
     from relax.distributed.ray.inference_manager import InferenceManager
     from relax.distributed.ray.placement_group import InfoActor, sort_key
-    from relax.distributed.ray.rollout import EngineGroup, EnginePool
+    from relax.distributed.ray.rollout import EngineGroup, RolloutEnginePool
     from relax.engine.inference.placement import ProbedPlacementGroup
     from relax.engine.inference.types import Role
 
@@ -159,7 +159,7 @@ async def test_managed_replica_rejects_teacher_gpu_before_start_and_releases_aft
     manager = InferenceManager.__ray_metadata__.modified_class(binding, 1)
     planner = manager.placement
     monkeypatch.setattr(planner, "plan_rollout", lambda args: None)
-    monkeypatch.setattr(EnginePool, "initialize", AsyncMock())
+    monkeypatch.setattr(RolloutEnginePool, "initialize", AsyncMock())
     await manager.start(
         make_mock_args(), binding, static_placements=((Role.TEACHER, "teacher", 0, 1, 1, "teacher", binding),)
     )

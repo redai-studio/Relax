@@ -1030,8 +1030,7 @@ class Controller:
                 logger.warning(f"[{role}] Failed to stop heartbeat during phase abort: {e}")
             if str(role) == "rollout" and getattr(service, "_deployed", False):
                 try:
-                    rollout_manager = run(service.get_rollout_manager())
-                    ray.get(rollout_manager.dispose.remote(), timeout=30)
+                    run(asyncio.wait_for(service.handle.dispose_rollout.remote(), timeout=30))
                 except Exception as e:
                     logger.warning(f"[{role}] Failed to dispose rollout manager during phase abort: {e}")
             try:
@@ -1594,7 +1593,7 @@ class Controller:
         if self.config.fully_async or getattr(self.config, "hybrid", False):
             sync_options = dict(rollout_only=str(role) == "rollout", actor_fwd_only=str(role) == "actor_fwd")
             if str(role) == "rollout":
-                engines, *_ = await manager.get_rollout_engines_and_lock.remote()
+                engines, *_ = await manager.pool_call.remote("get_rollout_engines_and_lock")
                 if not engines or any(engine is None for engine in engines):
                     raise RuntimeError("Replacement Rollout engines are incomplete; require global restart")
                 sync_options["expected_rollout_actor_ids"] = [engine._actor_id.hex() for engine in engines]
@@ -1605,13 +1604,13 @@ class Controller:
             await asyncio.gather(*sends)
         else:
             # Service lifecycle belongs here, not to the training rank or tensor updater.
-            engines, lock, _, counts, offsets = await manager.get_rollout_engines_and_lock.remote()
+            engines, lock, _, counts, offsets = await manager.pool_call.remote("get_rollout_engines_and_lock")
             if not engines or any(engine is None for engine in engines):
                 raise RuntimeError("Replacement Rollout engines are incomplete; require global restart")
-            await manager.onload_weights.remote()
+            await manager.pool_call.remote("onload_weights")
             await actor.handle.recovery_update_weights_colocate.remote(engines, lock, counts, offsets)
-            await manager.onload_kv.remote()
-            await manager.clear_num_new_engines.remote()
+            await manager.pool_call.remote("onload_kv")
+            await manager.pool_call.remote("clear_num_new_engines")
         ray.get(state.end_sync.remote())
         # Every old writer is terminal and every replacement weight RPC succeeded.
         self._check_inference_recovery(state)
@@ -1787,7 +1786,7 @@ class Controller:
                     ):
                         rollout = self.serve_dict[ROLES.rollout]
                         if recovery_state is None:
-                            rollout_manager = await rollout.get_rollout_manager()
+                            rollout_worker = await rollout.handle.get_rollout_worker.remote()
                         # Register the cancellable RPC or future before a concurrent restart tears Ray down.
                         with self._restart_lock:
                             if self._restarting:
@@ -1795,7 +1794,7 @@ class Controller:
                             if recovery_state is not None:
                                 drain_ref = drain_waiter = rollout.handle.drain_eval_judges.remote()
                             else:
-                                drain_ref = rollout_manager.drain_eval_judges.remote().future()
+                                drain_ref = rollout_worker.drain_eval_judges.remote().future()
                                 drain_waiter = asyncio.wrap_future(drain_ref)
                             with self._pending_task_refs_lock:
                                 self._pending_task_refs.append(drain_ref)
@@ -1878,15 +1877,14 @@ class Controller:
                 self._report_error_to_metrics_service(e)
                 raise
 
-    def _dispose_rollout_manager(self, lookup_timeout: float = 5.0, dispose_timeout: float = 35.0) -> bool:
+    def _dispose_rollout_manager(self, dispose_timeout: float = 35.0) -> bool:
         """Ask the owning actor to release engines and routers before deleting
         its deployment."""
         service = self.serve_dict.get(ROLES.rollout)
         if service is None:
             return True
         try:
-            rollout_manager = run(asyncio.wait_for(service.get_rollout_manager(), timeout=lookup_timeout))
-            ray.get(rollout_manager.dispose.remote(), timeout=dispose_timeout)
+            run(asyncio.wait_for(service.handle.dispose_rollout.remote(), timeout=dispose_timeout))
             logger.info("RolloutManager disposal completed in its owning actor.")
             return True
         except Exception as e:

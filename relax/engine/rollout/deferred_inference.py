@@ -208,7 +208,7 @@ class DeferredInferenceSession:
 
             operation_id = f"{len(self.attempt_id)}:{self.attempt_id}:deferred-opd:{batch_id}"
             try:
-                confirmed_id = await self._publish(
+                await self._publish(
                     self.args,
                     payload,
                     batch_count,
@@ -219,8 +219,6 @@ class DeferredInferenceSession:
                 )
             except Exception as exc:
                 raise RuntimeError(f"Deferred batch {batch_id} publication outcome unknown") from exc
-            if confirmed_id != operation_id:
-                raise RuntimeError(f"Deferred batch {batch_id} publication was not confirmed")
             logger.info(f"Deferred batch {batch_id} published {len(flat)} samples after scoring")
 
     async def _score_round(self, staged: list[tuple]) -> None:

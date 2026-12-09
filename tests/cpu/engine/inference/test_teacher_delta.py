@@ -15,14 +15,14 @@ from aiohttp import ClientConnectionError, ClientResponseError, web
 async def pool(unused_tcp_port_factory):
     from sglang.srt.utils import MultiprocessingSerializer
 
-    from relax.engine.inference.teacher_delta import TeacherDeltaScheduler
+    from relax.distributed.ray.rollout import TeacherEnginePool
 
     package_dir = "/packages/run:1"
     physical = MagicMock()
     identities = {}
     physical.engine_identities = AsyncMock(side_effect=lambda: dict(identities))
     for method in ("offload", "onload"):
-        setattr(physical, method, AsyncMock())
+        setattr(physical, method, MagicMock())
 
     released = defaultdict(asyncio.Event)
     arrived = defaultdict(asyncio.Event)
@@ -96,25 +96,25 @@ async def pool(unused_tcp_port_factory):
 
     await start_engine()
     await start_engine()
-    owner = TeacherDeltaScheduler(
-        SimpleNamespace(opd_teacher_timeout_s=5, opd_teacher_delta_dir=package_dir),
-        list(endpoints),
-        engine_identities=physical.engine_identities,
-        offload=lambda: physical.offload(),
-        onload=physical.onload,
-        initial_teacher="A",
-        teacher_to_adts_id={"A": "a", "B": "b", "B-alias": "b", "C": "c"},
-        tp_size=2,
-    )
+    owner = TeacherEnginePool()
+    owner.start_sleeping, owner.model_id = False, "A"
+    owner._engine_identities = physical.engine_identities
+    owner.start = lambda *_: None
+    owner.static_server = physical
+    physical.genrm_engine_lock = None
     try:
-        await owner.initialize()
+        await owner.initialize(
+            SimpleNamespace(opd_teacher_timeout_s=5, opd_teacher_delta_dir=package_dir),
+            None,
+            {"teacher_to_adts_id": {"A": "a", "B": "b", "B-alias": "b", "C": "c"}, "gpus_per_replica": 2},
+        )
         yield owner, physical, endpoints, identities, released, arrived
     finally:
         for engine in endpoints.values():
             engine.allow_switch.set()
         for gate in released.values():
             gate.set()
-        await owner.shutdown()
+        await owner.dispose()
         for runner in runners:
             await runner.cleanup()
 
@@ -283,13 +283,13 @@ async def test_offload_drains_and_onload_restores_or_reprepares_by_actor_identit
     def submit_offload():
         # Ray submits the RPC when .remote() is called, before its result is awaited.
         assert all(not engine.inflight for engine in engines.values()), "offload submitted with active scores"
-        return asyncio.sleep(0)
+        return None
 
     physical.offload = MagicMock(side_effect=submit_offload)
     a = submit(owner, "A", 10)
     b = submit(owner, "B", 20)
     await asyncio.wait_for(asyncio.gather(arrived[10].wait(), arrived[20].wait()), 3)
-    offload = asyncio.create_task(owner.offload())
+    offload = asyncio.create_task(owner._pool_call("offload"))
     await asyncio.sleep(0)
     with pytest.raises(RuntimeError, match="draining"):
         await owner.score("B", {"input_ids": [21]})
@@ -299,7 +299,7 @@ async def test_offload_drains_and_onload_restores_or_reprepares_by_actor_identit
     physical.offload.assert_called_once_with()
     first_url, second_url = engines
     identities[second_url] = "rebuilt-at-same-url"
-    await owner.onload()
+    await owner._pool_call("onload")
     assert engines[first_url].commands[-1] == ("restore", "a")
     assert engines[second_url].commands[-2:] == [("prepare", "a"), ("switch", "b")]
     released[21].set()
@@ -317,8 +317,8 @@ async def test_unconfirmed_switch_cannot_score_or_offload_uncertain_weights(pool
         await owner.score("B", {"input_ids": [33]})
     assert all(not engine.scores for engine in engines.values())
     with pytest.raises(RuntimeError, match="failed"):
-        await owner.offload()
-    physical.offload.assert_not_awaited()
+        await owner._pool_call("offload")
+    physical.offload.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -334,8 +334,8 @@ async def test_rejected_score_fails_only_its_caller_and_pool_remains_usable(pool
     assert (await b)["teacher"] == "b"
     released[21].set()
     assert (await owner.score("A", {"input_ids": [21]}))["teacher"] == "a"
-    await owner.offload()
-    await owner.onload()
+    await owner._pool_call("offload")
+    await owner._pool_call("onload")
 
 
 @pytest.mark.asyncio
@@ -351,23 +351,21 @@ async def test_uncertain_score_failure_stops_switching_before_reusing_engine(poo
     with pytest.raises(RuntimeError, match="failed"):
         await owner.score("C", {"input_ids": [4]})
     assert all(engine.commands == [("prepare", "a")] for engine in engines.values())
-    physical.offload.assert_not_awaited()
+    physical.offload.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_managed_delta_pool_drains_cancelled_score_before_phase_handoff(pool, monkeypatch):
+@pytest_asyncio.fixture
+async def managed_teacher(pool, monkeypatch):
     from relax.distributed.ray.inference_manager import InferenceManager
     from relax.distributed.ray.rollout import TeacherEnginePool
 
-    _, _, engines, identities, released, arrived = pool
+    _, _, engines, identities, _, _ = pool
+    url = next(iter(engines))
     backend = MagicMock(genrm_engine_lock=None)
-    group = SimpleNamespace(nodes_per_engine=1, all_engines=[MagicMock() for _ in identities])
-    for actor, identity in zip(group.all_engines, identities.values(), strict=True):
-        actor._actor_id.hex.return_value = identity
+    group = SimpleNamespace(nodes_per_engine=1, all_engines=[MagicMock()])
+    group.all_engines[0]._actor_id.hex.return_value = identities[url]
     backend.engine_groups = [group]
-    backend.replica_endpoints.side_effect = lambda: [
-        (idx, url.removesuffix("/generate"), True) for idx, url in enumerate(engines)
-    ]
+    backend.replica_endpoints.return_value = [(0, url.removesuffix("/generate"), True)]
     teacher = TeacherEnginePool()
 
     def start(args, binding, options):
@@ -388,6 +386,15 @@ async def test_managed_delta_pool_drains_cancelled_score_before_phase_handoff(po
     manager.configure_phases({"teacher": [("teacher", "A")], "startup": []}, "startup")
     try:
         await manager.switch("teacher")
+        yield manager, backend, url
+    finally:
+        await teacher.dispose()
+
+
+async def test_managed_delta_pool_drains_cancelled_score_before_phase_handoff(pool, managed_teacher):
+    _, _, engines, _, released, arrived = pool
+    manager, backend, _ = managed_teacher
+    try:
         score = asyncio.create_task(manager.dispatch("teacher", "A", "score", "B", {"input_ids": [77]}))
         await asyncio.wait_for(arrived[77].wait(), 3)
         score.cancel()
@@ -402,4 +409,21 @@ async def test_managed_delta_pool_drains_cancelled_score_before_phase_handoff(po
         assert any(("switch", "b") in engine.commands for engine in engines.values())
     finally:
         released[77].set()
-        await teacher.dispose()
+
+
+async def test_delta_gateway_pins_logical_teacher_until_backend_completion(pool, managed_teacher):
+    _, _, engines, _, released, arrived = pool
+    manager, _, url = managed_teacher
+    target, teacher, via_router, permit = await manager.dispatch("teacher", "A", "admit_request", "B")
+    try:
+        assert (target, teacher, via_router) == (url.removesuffix("/generate"), "B", False)
+        assert engines[url].current == "b"
+        await manager.dispatch("teacher", "A", "retain_unfinished_request", permit, teacher, ("stream-rid",))
+        score = asyncio.create_task(manager.dispatch("teacher", "A", "score", "A", {"input_ids": [81]}))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(arrived[81].wait(), 0.1)
+        assert engines[url].current == "b"
+    finally:
+        await manager.dispatch("teacher", "A", "complete_request", permit)
+        released[81].set()
+    assert await asyncio.wait_for(score, 3) == {"teacher": "a", "token": 81}

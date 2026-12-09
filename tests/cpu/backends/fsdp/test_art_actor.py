@@ -361,7 +361,7 @@ def test_art_save_keeps_previous_recovery_point_until_cursor_and_dcp_are_committ
 
     # Only the Ray RPC boundary is replaced; real cursor IO, DCP, rotation and
     # actor resume execute, including a failed publication after shard writes.
-    actor.rollout_manager = SimpleNamespace(save=SimpleNamespace(remote=save_cursor))
+    actor.rollout_worker = SimpleNamespace(save=SimpleNamespace(remote=save_cursor))
     monkeypatch.setattr(ray, "get", lambda result: result)
     actor.save_model(0)
     cursor = tmp_path / "dataset" / "global_dataset_state_dict_0.pt"

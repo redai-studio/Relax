@@ -11,11 +11,10 @@ async def publish_confirmed(
     data: Any,
     *,
     partition_id: str,
-    operation_id: str,
     custom_meta: Any = None,
     is_last: bool = False,
     timeout_s: float = 120,
-) -> str:
+) -> None:
     """Write once, then verify every returned row and terminal marker.
 
     A lost write reply, query failure or cancellation leaves the outcome
@@ -42,4 +41,3 @@ async def publish_confirmed(
             await asyncio.sleep(0.05)
 
     await asyncio.wait_for(commit(), timeout=timeout_s)
-    return operation_id
