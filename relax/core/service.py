@@ -165,7 +165,7 @@ class Service:
                     self.healthy.update_heartbeat.remote(self.role, 0)
                 except Exception as e:
                     logger.debug(f"Heartbeat error for {self.role}: {e}")
-                time.sleep(10)
+                self._stop_heartbeat.wait(10)
 
         self._heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
         self._heartbeat_thread.start()
@@ -175,7 +175,7 @@ class Service:
         """Stop the heartbeat thread."""
         if self._heartbeat_thread is not None:
             self._stop_heartbeat.set()
-            self._heartbeat_thread.join(timeout=2)
+            self._heartbeat_thread.join()
             self._heartbeat_thread = None
             logger.info(f"[{self.role}] Heartbeat thread stopped")
 

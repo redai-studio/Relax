@@ -118,6 +118,8 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
     # Resolve once, after provider selection and before model/data setup. A VL
     # checkpoint can produce a text-only provider despite its processor files.
     args.is_vl_model = resolve_is_vl_model(provider, getattr(args, "hf_checkpoint", None))
+    args.multimodal_input_packer_path = getattr(provider, "relax_multimodal_input_packer_path", None)
+    args.first_stage_only_mm_fields = getattr(provider, "relax_first_stage_only_mm_fields", ())
     return provider
 
 
@@ -130,8 +132,11 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     if provider is None:
         provider = _initialize_model_provider(args)
     is_kimi_k3 = hasattr(provider, "kimi_kda_layers")
+    architecture_keys = getattr(provider, "relax_architecture_keys", ())
     if is_kimi_k3:
         from relax.models.kimi_k3.configuration import ARCHITECTURE_KEYS, configure_runtime
+
+        architecture_keys = ARCHITECTURE_KEYS
 
     # Override provider attributes with matching args values
     bridge_keys = [
@@ -251,7 +256,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     args_dict = vars(args)
     for attr in vars(provider):
         if attr in args_dict and attr in bridge_keys:
-            if is_kimi_k3 and attr in ARCHITECTURE_KEYS:
+            if attr in architecture_keys:
                 continue
             old_val = getattr(provider, attr)
             new_val = args_dict[attr]

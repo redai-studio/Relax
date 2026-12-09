@@ -35,7 +35,7 @@ from typing import Any
 import ray
 import torch.nn.functional as F
 from ray import serve
-from transformers import AutoConfig, AutoTokenizer, PretrainedConfig
+from transformers import AutoConfig, PretrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from relax.components.base import Base
@@ -58,6 +58,7 @@ from relax.engine.sft.runtime import (
     sft_tq_num_shards,
     should_run_sft_eval,
 )
+from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.data.processor_pool import ProcessorPool
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -178,6 +179,7 @@ def _create_sft_train_dataset(
     task_type: str,
     classification_sentinel_token_id: int | None,
     image_preprocess_on_rank: bool = False,
+    collect_metric_groups: bool = True,
 ) -> Any:
     if is_preference_mode(config):
         return PreferenceStreamingDataset(
@@ -212,6 +214,7 @@ def _create_sft_train_dataset(
             conversation_key_map=getattr(config, "conversation_key_map", None),
             metadata_key=config.metadata_key,
             tool_key=config.tool_key,
+            metric_groups=getattr(config, "sft_metric_groups", None) if collect_metric_groups else None,
             system_prompt=config.system_prompt,
             seed=getattr(config, "seed", 42),
             prefetch_max_cached=prefetch_buffer_size,
@@ -414,7 +417,7 @@ class _SFTBatchProducerActor:
             if self._prefetch_num_workers is not None
             else _sft_prefetch_workers_per_shard(self.config, self._num_shards)
         )
-        self._tokenizer = AutoTokenizer.from_pretrained(self.config.hf_checkpoint, trust_remote_code=True)
+        self._tokenizer = load_tokenizer(self.config.hf_checkpoint, trust_remote_code=True)
         try:
             self._processor_pool = ProcessorPool(
                 self.config.hf_checkpoint,
@@ -678,7 +681,7 @@ class SFT(Base):
             return
 
         prepare_model_maybe_update_args(self.config, completeness="metadata")
-        self._tokenizer = AutoTokenizer.from_pretrained(self.config.hf_checkpoint, trust_remote_code=True)
+        self._tokenizer = load_tokenizer(self.config.hf_checkpoint, trust_remote_code=True)
         try:
             self._processor_pool = ProcessorPool(
                 self.config.hf_checkpoint,
@@ -713,6 +716,7 @@ class SFT(Base):
                 pad_token_ids=pad_token_ids,
                 task_type=task_type,
                 classification_sentinel_token_id=classification_sentinel_token_id,
+                collect_metric_groups=False,
                 image_preprocess_on_rank=getattr(self.config, "sft_image_preprocess_on_rank", False),
                 **dataset_options,
             )
@@ -784,7 +788,7 @@ class SFT(Base):
             self._init_remote_eval_pipeline()
             return
         prepare_model_maybe_update_args(self.config, completeness="metadata")
-        self._tokenizer = AutoTokenizer.from_pretrained(self.config.hf_checkpoint, trust_remote_code=True)
+        self._tokenizer = load_tokenizer(self.config.hf_checkpoint, trust_remote_code=True)
         if not is_preference_mode(self.config):
             try:
                 self._processor_pool = ProcessorPool(
@@ -1121,6 +1125,8 @@ class SFT(Base):
         """
         if self._eval_indices is not None:
             assert self._dataset is not None
+            if type(self._dataset) is streaming_dataset.SFTStreamingDataset:
+                return self._dataset.get_batch_by_indices(self._eval_indices, collect_metric_groups=False)
             return self._dataset.get_batch_by_indices(self._eval_indices)
         if self._eval_dataset is not None:
             return self._eval_dataset.get_batch_in_order(0, len(self._eval_dataset))

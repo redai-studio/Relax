@@ -1,9 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Filesystem routing tests; placeholder weights are not loadable models.
 
-Run the same cases against the full module when available and unmodified AST
-functions on CPU-only hosts, following test_gdn_cp_mode's isolation pattern.
-Heavy loading boundaries are replaced in both modes.
+Exercise the checkpoint module with isolated dependencies and, when available,
+the installed Megatron backend. Both modes use placeholder checkpoint shards.
 """
 
 import ast
@@ -36,18 +35,9 @@ def checkpoint(request, monkeypatch):
         pytest.importorskip("megatron.training.checkpointing", exc_type=ImportError)
         from relax.backends.megatron import checkpoint as module
     else:
-        module = _load_functions(
-            "checkpoint.py",
-            [
-                "load_checkpoint",
-                "is_megatron_checkpoint",
-                "_is_hf_checkpoint",
-                "_is_dir_nonempty",
-                "_checkpoint_load_state",
-                "_resolve_checkpoint_iteration_dir",
-                "_metadata_value",
-            ],
-        )
+        from tests.cpu.backends.megatron.test_qwen38_fp8_hf_import import _load_isolated_checkpoint
+
+        module = _load_isolated_checkpoint(monkeypatch)
     monkeypatch.setattr(module, "_collective_checkpoint_probe", lambda probe: probe(), raising=False)
     # These format-routing fixtures have placeholder metadata, not loadable
     # shards; actual storage validation is covered in test_checkpoint_preflight.

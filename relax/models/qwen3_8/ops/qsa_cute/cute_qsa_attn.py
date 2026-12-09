@@ -343,6 +343,7 @@ def qsa_sparse_attention(
     scale: Optional[float] = None,
     q_positions: Optional[torch.Tensor] = None,
     static_shapes: bool = False,
+    precomputed_ss: Optional[tq.QSASupersets] = None,
 ) -> torch.Tensor:
     """Sparse GQA attention over per-query selected 4-token blocks.
 
@@ -372,8 +373,13 @@ def qsa_sparse_attention(
     HQ, H = q.shape[2], k.shape[2]
     num_blocks = block_bases.shape[0]
     bq = cute_tile_queries(HQ, H)
-    with profile_range("metadata/superset"):
-        ss = _superset_builder(static_shapes, bq)(block_indices, block_counts, block_bases, block_ends, num_blocks, bq)
+    if precomputed_ss is not None:
+        ss = precomputed_ss
+    else:
+        with profile_range("metadata/superset"):
+            ss = _superset_builder(static_shapes, bq)(
+                block_indices, block_counts, block_bases, block_ends, num_blocks, bq
+            )
     needs_grad = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
     kv_csr = None
     if needs_grad:

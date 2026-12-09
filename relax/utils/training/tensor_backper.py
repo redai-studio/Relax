@@ -27,13 +27,41 @@ def _attach_tp_attrs(snapshot: torch.Tensor, param: torch.Tensor, backfill_defau
     backfill_defaults(snapshot)
 
 
+def _allocate_snapshots(
+    tensors: list[tuple[str, torch.Tensor]], *, on_device: bool
+) -> Iterable[tuple[str, torch.Tensor, torch.Tensor]]:
+    """Allocate host snapshots or packed per-device storage without copying."""
+    if not on_device:
+        for name, tensor in tensors:
+            yield name, tensor, torch.empty_like(tensor, device="cpu", pin_memory=_PIN_MEMORY)
+        return
+
+    from torch.distributed.tensor import DTensor
+
+    by_device_dtype = defaultdict(list)
+    for name, tensor in tensors:
+        if isinstance(tensor, DTensor):
+            # Keep the mesh and local shard shape instead of a plain global tensor.
+            yield name, tensor, torch.empty_like(tensor, device=tensor.device)
+        else:
+            by_device_dtype[(tensor.device, tensor.dtype)].append((name, tensor))
+
+    for (device, dtype), entries in by_device_dtype.items():
+        # One allocation per device/dtype avoids per-parameter fragmentation.
+        storage = torch.empty(sum(tensor.numel() for _, tensor in entries), dtype=dtype, device=device)
+        offset = 0
+        for name, tensor in entries:
+            end = offset + tensor.numel()
+            yield name, tensor, storage[offset:end].view(tensor.shape)
+            offset = end
+
+
 class TensorBackuper(ABC):
     @staticmethod
     def create(source_getter, single_tag):
         if single_tag is None:
             return _TensorBackuperNormal(source_getter=source_getter)
-        else:
-            return _TensorBackuperNoop(source_getter=source_getter, single_tag=single_tag)
+        return _TensorBackuperNoop(source_getter=source_getter, single_tag=single_tag)
 
     def __init__(self, source_getter: _SourceGetter):
         self._source_getter = source_getter
@@ -103,36 +131,12 @@ class _TensorBackuperNormal(TensorBackuper):
         """Snapshot to host memory, or to each source device with
         on_device=True."""
         from megatron.core.tensor_parallel import set_defaults_if_not_set_tensor_model_parallel_attributes
-        from torch.distributed.tensor import DTensor
 
         backup_dict = self._backups[tag]
         missing = [(name, param) for name, param in self._source_getter() if name not in backup_dict]
-        if on_device and missing:
-            # Share storage per device/dtype to avoid per-parameter allocation fragmentation.
-            by_device_dtype: dict[tuple[torch.device, torch.dtype], list[tuple[str, torch.Tensor]]] = defaultdict(list)
-            for name, param in missing:
-                if isinstance(param, DTensor):
-                    # Preserve the mesh and local shard shape instead of allocating
-                    # a plain tensor with the global shape.
-                    snapshot = torch.empty_like(param, device=param.device)
-                    _attach_tp_attrs(snapshot, param, set_defaults_if_not_set_tensor_model_parallel_attributes)
-                    backup_dict[name] = snapshot
-                    continue
-                by_device_dtype[(param.device, param.dtype)].append((name, param))
-            for (device, dtype), entries in by_device_dtype.items():
-                flat_buffer = torch.empty(sum(p.numel() for _, p in entries), dtype=dtype, device=device)
-                offset = 0
-                for name, param in entries:
-                    numel = param.numel()
-                    snapshot = flat_buffer[offset : offset + numel].view(param.shape)
-                    offset += numel
-                    _attach_tp_attrs(snapshot, param, set_defaults_if_not_set_tensor_model_parallel_attributes)
-                    backup_dict[name] = snapshot
-        else:
-            for name, param in missing:
-                snapshot = torch.empty_like(param, device=torch.device("cpu"), pin_memory=_PIN_MEMORY)
-                _attach_tp_attrs(snapshot, param, set_defaults_if_not_set_tensor_model_parallel_attributes)
-                backup_dict[name] = snapshot
+        for name, param, snapshot in _allocate_snapshots(missing, on_device=on_device):
+            _attach_tp_attrs(snapshot, param, set_defaults_if_not_set_tensor_model_parallel_attributes)
+            backup_dict[name] = snapshot
 
         for name, param in self._source_getter():
             backup_dict[name].copy_(param.detach(), non_blocking=_NON_BLOCKING)
@@ -143,10 +147,11 @@ class _TensorBackuperNormal(TensorBackuper):
     @torch.no_grad()
     def copy(self, *, src_tag: str, dst_tag: str):
         destination = self._backups[dst_tag]
-        if destination:
-            source = self.get(src_tag)
-            for name, tensor in destination.items():
-                tensor.copy_(source[name])
+        if not destination:
+            return
+        source = self.get(src_tag)
+        for name, tensor in destination.items():
+            tensor.copy_(source[name])
 
     @torch.no_grad()
     def restore(self, tag: str) -> None:
@@ -169,10 +174,9 @@ class _TensorBackuperNoop(TensorBackuper):
         return [self._single_tag]
 
     def get(self, tag: str):
-        ans = dict(self._source_getter())
-        ans = {k: v.detach() for k, v in ans.items()}
-        assert _compute_hash_dict(ans) == self._backup_hash_dict
-        return ans
+        tensors = {name: tensor.detach() for name, tensor in self._source_getter()}
+        assert _compute_hash_dict(tensors) == self._backup_hash_dict
+        return tensors
 
     def backup(self, tag: str, *, on_device: bool = False) -> None:
         assert tag == self._single_tag
