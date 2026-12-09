@@ -15,6 +15,7 @@ import asyncio
 import json
 import sys
 import threading
+import weakref
 from argparse import Namespace
 from collections import deque
 from pathlib import Path
@@ -32,6 +33,7 @@ from relax.agentic.observability import (
 )
 from relax.agentic.pipeline import GroupExport, SampleExport, SessionExport, TrainingFieldArtifact
 from relax.agentic.pipeline.transfer import TransferDomain
+from relax.agentic.runner.ipc import SessionOutput
 from relax.agentic.session.state import SessionForest, check_messages
 from relax.agentic.stage_recorder import (
     STAGE_FILTER,
@@ -137,7 +139,7 @@ def _two_turn_forest() -> tuple[SessionForest, str]:
         parent_state_hash=first_obs.state_hash,
         rollout_id=7,
         abort_count=0,
-        messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "a"}]}],
+        messages_delta=[{"role": "assistant", "content": "a"}],
         token_delta=_chars("a"),
         logprob_delta=[-0.1],
         status="completed",
@@ -155,7 +157,7 @@ def _two_turn_forest() -> tuple[SessionForest, str]:
         parent_state_hash=second_obs.state_hash,
         rollout_id=8,
         abort_count=0,
-        messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "bb"}]}],
+        messages_delta=[{"role": "assistant", "content": "bb"}],
         token_delta=_chars("bb"),
         logprob_delta=[-0.2, -0.3],
         status="completed",
@@ -977,9 +979,8 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     )
 
     async def scenario():
-        transport = shard._build_session_export_transport(
-            session=session, reward=1.0, metadata={}, output_records=(), finalize_events={}
-        )
+        prepared = shard._prepare_session_exports(forest, rollout_mode, SessionOutput(reward=1.0), {})
+        transport = shard._build_session_export_transport(session=session, prepared=prepared)
         if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
         await shard._trajectory_recorder.aclose()
@@ -1398,7 +1399,7 @@ def test_completed_group_rewards_are_observed(tmp_path, rollout_module, monkeypa
     assert all(row["stage"] == "reward" and not row["is_terminal"] for row in rows)
 
 
-@pytest.mark.parametrize("failure_phase", ["validation", "compaction", "routing"])
+@pytest.mark.parametrize("failure_phase", [None, "validation", "compaction", "routing"])
 def test_multiple_exports_publish_only_after_all_payloads_succeed(
     tmp_path, rollout_module, monkeypatch, failure_phase
 ):
@@ -1412,18 +1413,20 @@ def test_multiple_exports_publish_only_after_all_payloads_succeed(
     shard._generation_backend = SimpleNamespace(
         tokenizer=_FakeTokenizer(), compiler=SimpleNamespace(apply_chat_template_kwargs={})
     )
-    session = SimpleNamespace(forest=forest, group=SimpleNamespace(group_id="g", rollout_mode="train"))
-    hashes = iter([leaf_hash, "missing" if failure_phase == "validation" else leaf_hash])
-    monkeypatch.setattr(service, "_messages_tools_template_state_hash", lambda *a: next(hashes))
+    session = SimpleNamespace(
+        forest=forest, group=SimpleNamespace(group_id="g", rollout_mode="train"), observation=None
+    )
     original_payload = shard._export_payload
-    calls = []
+    compacted = []
 
-    def payload(**kwargs):
-        calls.append(kwargs)
-        if failure_phase == "compaction" and len(calls) == 2:
+    def payload(*, name, sample):
+        # A multi-export Session must not buffer a list of full training Samples.
+        assert not any(ref() is not None for ref in compacted)
+        compacted.append(weakref.ref(sample))
+        if failure_phase == "compaction" and len(compacted) == 2:
             raise RuntimeError("compaction failed")
-        export = original_payload(**kwargs)
-        if failure_phase == "routing" and len(calls) == 1:
+        export = original_payload(name=name, sample=sample)
+        if failure_phase == "routing" and len(compacted) == 1:
             sample_payload = export["sample_payload"]
             sample_payload["rollout_routed_experts"] = torch.zeros(
                 (len(sample_payload["tokens"]) - 1, args.num_layers, args.moe_router_topk)
@@ -1431,23 +1434,40 @@ def test_multiple_exports_publish_only_after_all_payloads_succeed(
         return export
 
     monkeypatch.setattr(shard, "_export_payload", payload)
+    names = ["one", "two"]
+    messages = forest.full_messages(leaf_hash)
+    second = [{"role": "user", "content": "not committed"}] if failure_phase == "validation" else messages
+    output = SessionOutput.from_records([{"name": "one", "messages": messages}, {"name": "two", "messages": second}])
+    first_id = shard._trajectory_recorder.next_sample_export_id()
 
     async def scenario():
-        with pytest.raises((RuntimeError, service._NonFinalizableExportError)):
-            shard._build_session_export_transport(
-                session=session,
-                reward=1.0,
-                metadata={},
-                finalize_events={},
-                output_records=tuple({"name": name, "metadata": {}, "messages": []} for name in ("one", "two")),
-            )
-        if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
-            await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
-        await shard._trajectory_recorder.aclose()
+        try:
+            if failure_phase:
+                with pytest.raises((RuntimeError, service._NonFinalizableExportError)):
+                    shard._prepare_session_exports(forest, "train", output, {})
+            else:
+                prepared = shard._prepare_session_exports(forest, "train", output, {})
+                transport = shard._build_session_export_transport(session=session, prepared=prepared)
+                assert [e["name"] for e in transport.exports] == names
+                for e in transport.exports:
+                    sample = TrainingFieldArtifact(e["sample_payload"]).to_sample()
+                    assert sample.tokens == sample.rollout_tokens == _chars("hiamorebb")
+                    assert sample.loss_mask == [1, 0, 0, 0, 0, 1, 1]
+                    assert sample.rollout_log_probs == pytest.approx([-0.1, 0, 0, 0, 0, -0.2, -0.3])
+        finally:
+            await shard._trajectory_recorder.aclose()
 
     asyncio.run(scenario())
-    assert not resolve_agentic_obs_config(args).trajectory_path(3).exists()
-    assert len(calls) == (1 if failure_phase == "validation" else 2)
+    assert not any(ref() is not None for ref in compacted)
+    path = resolve_agentic_obs_config(args).trajectory_path(3)
+    if failure_phase:
+        assert shard._trajectory_recorder.next_sample_export_id() == first_id + 1
+        assert not path.exists()
+        assert len(compacted) == (1 if failure_phase == "validation" else 2)
+    else:
+        rows = _read_jsonl(path)
+        assert [row["sample_export_id"] for row in rows] == [str(first_id + 1), str(first_id + 2)]
+        assert [row["export_name"] for row in rows] == names
 
 
 def test_shard_drop_retires_only_exports_still_owned_by_shard(tmp_path, rollout_module):
@@ -2220,6 +2240,8 @@ def test_shutdown_records_terminal_session_before_closing_writer(tmp_path, rollo
         shard, session = _session_observation_fixture(tmp_path)
         shard.args.agentic_session_lifecycle = True
         shard._permit_cleanup_tasks = set()
+        shard._inflight_exports = set()
+        shard._export_executor = service.ThreadPoolExecutor(max_workers=1)
         shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
         entered, acknowledge = asyncio.Event(), asyncio.Event()
 
@@ -2264,13 +2286,10 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
         forest.session_id = session.session_id
         session.forest = forest
         inventory.record_group("g", [Sample(prompt="hi", group_index=2, index=5)], ["s"])
-        transport = shard._build_session_export_transport(
-            session=session,
-            reward={"score": 0.8, "judge": 0.9},
-            metadata={},
-            output_records=(),
-            finalize_events={},
+        prepared = shard._prepare_session_exports(
+            forest, session.group.rollout_mode, SessionOutput(reward={"score": 0.8, "judge": 0.9}), {}
         )
+        transport = shard._build_session_export_transport(session=session, prepared=prepared)
         await shard._finish_session(session, transport)
         sample = TrainingFieldArtifact(sample_payload=transport.exports[0]["sample_payload"]).to_sample()
         group = GroupExport("g", (SessionExport(exports=(SampleExport(name=None, sample=sample),)),))

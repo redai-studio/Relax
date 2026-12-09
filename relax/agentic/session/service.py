@@ -12,6 +12,7 @@ import json
 import time
 from argparse import Namespace
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -54,6 +55,7 @@ from relax.agentic.runner import (
     ManagedAgentLauncher,
     ManagedAgentProcess,
     SessionInput,
+    SessionOutput,
     load_agent_app_spec_from_args,
 )
 from relax.agentic.session.admission import compute_reservation_tokens
@@ -1372,6 +1374,7 @@ class GroupOwnership(Enum):
 
 
 _SessionResultPayload = SessionExportTransport | RuntimeGroupError | None
+_PreparedSessionExports = list[tuple[str, dict[str, Any]]]
 
 
 @dataclass(eq=False)
@@ -1513,6 +1516,7 @@ class _SessionRecord:
     process_launch_attempted: bool = False
     eager_timeout_active: bool = False
     finish_task: Optional["asyncio.Task[None]"] = None
+    export_task: Optional["asyncio.Task[_PreparedSessionExports]"] = None
     cleanup_task: Optional["asyncio.Task[None]"] = None
     cleanup_retry: Optional[asyncio.TimerHandle] = None
     cleanup_retry_delay_s: float = 0.0
@@ -1588,6 +1592,9 @@ class AgenticSessionShard:
         self._lifecycle_close_count = 0
         self._lifecycle_close_failure_count = 0
         self._generation_backend = SGLangBackendAdapter(args)
+        self._export_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agentic-session-export")
+        self._export_slot = asyncio.Lock()
+        self._inflight_exports: set[asyncio.Task[_PreparedSessionExports]] = set()
         self._agent_launcher = ManagedAgentLauncher(
             load_agent_app_spec_from_args(args),
             resolve_chat_api_base_url(),
@@ -1718,7 +1725,7 @@ class AgenticSessionShard:
             return
         timestamp = time.time()
         for session in group.sessions:
-            if session.forest is not None:
+            if session.phase is SessionPhase.ACTIVE and session.forest is not None:
                 events = agentic_trace_events(session.forest.static_metadata)
                 mark_agentic_event_once(events, event, timestamp)
 
@@ -2383,7 +2390,8 @@ class AgenticSessionShard:
         async with session.lock:
             forest = session.forest
             state_hash = session.resp_state_hash_by_request_id.get(request_id)
-            if forest is None or state_hash is None:
+            # A finalizing Forest is frozen: its export job reads it off-loop.
+            if session.phase is not SessionPhase.ACTIVE or forest is None or state_hash is None:
                 return False
             response_node = forest.nodes_by_hash.get(state_hash)
             if response_node is None:
@@ -2451,6 +2459,7 @@ class AgenticSessionShard:
             "live_process_count": sum(group["live_process_count"] for group in groups),
             "interrupted_group_ids": tuple(group["group_id"] for group in groups if group["interrupted"]),
             "permit_cleanup_task_count": len(self._permit_cleanup_tasks),
+            "pending_export_count": len(self._inflight_exports),
         }
 
     async def agentic_kv_metrics(self, reset: bool = False) -> dict[str, float]:
@@ -2523,7 +2532,7 @@ class AgenticSessionShard:
                 logger.warning("Shard shutdown left %s Group cleanups pending", len(pending_groups))
         for session in tuple(self._pending_backend_cleanups.values()):
             self._schedule_agent_cleanup(session)
-        tasks = self._agent_cleanup_tasks | self._permit_cleanup_tasks
+        tasks = self._agent_cleanup_tasks | self._permit_cleanup_tasks | self._inflight_exports
         if tasks:
             done, pending = await asyncio.wait(tasks, timeout=_SHUTDOWN_CLEANUP_GRACE_S)
             for task in done:
@@ -2541,6 +2550,8 @@ class AgenticSessionShard:
             recorder = getattr(self._generation_backend, "_native_replay", None)
             if recorder is not None:
                 await asyncio.to_thread(recorder.close)
+
+        self._export_executor.shutdown(wait=all(task.done() for task in self._inflight_exports), cancel_futures=True)
 
         async def close_lora_shard() -> None:
             if getattr(self, "_lora_runtime", None) is not None:
@@ -3601,61 +3612,73 @@ class AgenticSessionShard:
         )
 
     async def _finalize_terminal_session(self, session: _SessionRecord) -> None:
-        """Build the compact export and publish before physical cleanup."""
+        """Export off-loop, then publish before physical cleanup."""
 
         finalize_arrive_at = time.time()
         outcome: _SessionResultPayload
         failure = None
         async with session.lock:
-            finalize_lock_acquired_at = time.time()
             if session.phase is not SessionPhase.ACTIVE:
                 return
+            # Once frozen, neither request completion nor group timing may write the Forest.
             session.phase = SessionPhase.FINALIZING
-            try:
-                output = cast(SessionResources, session.resources).process.output
-                finalize_events = {
-                    "finalize_arrive_at": finalize_arrive_at,
-                    "finalize_lock_acquired_at": finalize_lock_acquired_at,
-                    "finalize_start_at": time.time(),
-                }
-                outcome = self._build_session_export_transport(
-                    session=session,
-                    reward=output.reward,
-                    metadata=output.metadata,
-                    output_records=output.records,
-                    finalize_events=finalize_events,
-                )
-            except AgentExecutionError as error:
-                logger.error(
-                    "Dropping non-finalizable agentic session session_id=%s group_id=%s error_type=%s\n%s",
-                    session.session_id,
-                    session.group.group_id,
-                    type(error).__name__,
-                    error,
-                )
-                outcome = None
-                failure = ("export_validation_failed", "execution", str(error))
-            except Exception as error:
-                outcome = RuntimeGroupError(
-                    f"agent export failed for {session.session_id}: {type(error).__name__}: {error}"
-                )
-                failure = ("export_failed", "infra", str(outcome))
+            events = {"finalize_arrive_at": finalize_arrive_at, "finalize_lock_acquired_at": time.time()}
+            export = session.export_task = asyncio.create_task(self._run_session_export(session, events))
+            self._inflight_exports.add(export)
+        try:
+            prepared = await export
+            if session.finish_task is not None:
+                return  # A dropped Session must not publish trajectories or take export IDs.
+            outcome = self._build_session_export_transport(session=session, prepared=prepared)
+        except asyncio.CancelledError:
+            if session.finish_task is not None:
+                return
+            raise
+        except AgentExecutionError as error:
+            logger.error(
+                "Dropping non-finalizable agentic session session_id=%s group_id=%s error_type=%s\n%s",
+                session.session_id,
+                session.group.group_id,
+                type(error).__name__,
+                error,
+            )
+            outcome = None
+            failure = ("export_validation_failed", "execution", str(error))
+        except Exception as error:
+            outcome = RuntimeGroupError(
+                f"agent export failed for {session.session_id}: {type(error).__name__}: {error}"
+            )
+            failure = ("export_failed", "infra", str(outcome))
+        finally:
+            session.export_task = None
+            self._inflight_exports.discard(export)
         await self._finish_session(session, outcome, failure=failure)
 
-    def _build_session_export_transport(
-        self,
-        *,
-        session: _SessionRecord,
-        reward: Any,
-        metadata: dict[str, Any],
-        output_records: tuple[dict[str, Any], ...],
-        finalize_events: dict[str, float],
-    ) -> SessionExportTransport:
-        forest = cast(SessionForest, session.forest)
-        prepared: list[tuple[str, dict[str, Any]]] = []
-        if output_records:
-            for output_record in output_records:
-                unit_metadata = copy.deepcopy(metadata)
+    async def _run_session_export(self, session: _SessionRecord, events: dict[str, float]) -> _PreparedSessionExports:
+        # Queue on the loop: dropping a waiter releases its Forest without waiting for the busy worker.
+        async with self._export_slot:
+            if session.finish_task is not None:
+                raise asyncio.CancelledError
+            work = asyncio.get_running_loop().run_in_executor(
+                self._export_executor,
+                self._prepare_session_exports,
+                cast(SessionForest, session.forest),
+                session.group.rollout_mode,
+                cast(SessionResources, session.resources).process.output,
+                events,
+            )
+            return await finish_before_cancellation(work, f"export-worker:{session.session_id}")
+
+    def _prepare_session_exports(
+        self, forest: SessionForest, rollout_mode: str, output: SessionOutput, finalize_events: dict[str, float]
+    ) -> _PreparedSessionExports:
+        """Build and validate compact exports from the frozen Forest."""
+
+        finalize_events["finalize_start_at"] = time.time()
+        prepared: _PreparedSessionExports = []
+        if output.records:
+            for output_record in output.records:
+                unit_metadata = copy.deepcopy(output.metadata)
                 _merge_export_metadata(unit_metadata, output_record["metadata"])
                 state_hash = _messages_tools_template_state_hash(
                     output_record["messages"],
@@ -3677,33 +3700,28 @@ class AgenticSessionShard:
                     mutate_node=False,
                     finalize_events=finalize_events,
                 )
-                sample.sample_export_id = self._trajectory_recorder.next_sample_export_id()
-                sample.agentic_group_id = session.group.group_id
                 prepared.append((state_hash, self._export_payload(name=output_record["name"], sample=sample)))
         else:
             state_hash = self._implicit_export_state_hash(forest)
             sample = self._build_sample(
                 forest=forest,
                 state_hash=state_hash,
-                reward=reward,
-                metadata=metadata,
+                reward=output.reward,
+                metadata=output.metadata,
                 mutate_node=True,
                 finalize_events=finalize_events,
             )
-            sample.sample_export_id = self._trajectory_recorder.next_sample_export_id()
-            sample.agentic_group_id = session.group.group_id
             prepared.append((state_hash, self._export_payload(name=None, sample=sample)))
         # Retain only compact payloads; full Samples contain long training arrays.
         del sample
-        export_payloads = [payload for _, payload in prepared]
-        if session.group.rollout_mode == "train" and replay_manager.replay_data_manager.uses_references:
+        if rollout_mode == "train" and replay_manager.replay_data_manager.uses_references:
             try:
-                validate_reference_exports(self.args, export_payloads)
+                validate_reference_exports(self.args, [payload for _, payload in prepared])
             except ValueError as error:
                 raise _NonFinalizableExportError(str(error)) from error
-        elif session.group.rollout_mode == "train" and self.args.use_rollout_routing_replay:
+        elif rollout_mode == "train" and self.args.use_rollout_routing_replay:
             # NOTE(wulumeng): An observation leaf has no routed experts (None). Samples should never end there, so this safeguard should never trigger.
-            for export_payload in export_payloads:
+            for _, export_payload in prepared:
                 sample_payload = export_payload["sample_payload"]
                 expected_shape = (len(sample_payload["tokens"]) - 1, self.args.num_layers, self.args.moe_router_topk)
                 routed_experts = sample_payload["rollout_routed_experts"]
@@ -3712,23 +3730,33 @@ class AgenticSessionShard:
                     raise _NonFinalizableExportError(
                         f"R3 export routed-experts shape {actual_shape} does not match expected {expected_shape}"
                     )
-        # Publish trajectories only after every export has passed validation.
-        for state_hash, export_payload in prepared:
+        return prepared
+
+    def _build_session_export_transport(
+        self, *, session: _SessionRecord, prepared: _PreparedSessionExports
+    ) -> SessionExportTransport:
+        """Assign export IDs and record validated trajectories on the Shard
+        loop."""
+
+        forest = cast(SessionForest, session.forest)
+        group = session.group
+        export_ids = [self._trajectory_recorder.next_sample_export_id() for _ in prepared]
+        for (state_hash, export_payload), export_id in zip(prepared, export_ids, strict=True):
             sample_payload = export_payload["sample_payload"]
+            sample_payload["sample_export_id"] = export_id
+            sample_payload["agentic_group_id"] = group.group_id
             self._trajectory_recorder.record(
                 forest=forest,
                 state_hash=state_hash,
-                sample_export_id=sample_payload["sample_export_id"],
+                sample_export_id=export_id,
                 metadata=sample_payload["metadata"],
                 export_name=export_payload["name"],
-                group_id=session.group.group_id,
-                rollout_mode=session.group.rollout_mode,
+                group_id=group.group_id,
+                rollout_mode=group.rollout_mode,
             )
         if session.observation is not None:
-            session.observation.export_ids = [
-                payload["sample_payload"]["sample_export_id"] for payload in export_payloads
-            ]
-        return SessionExportTransport(exports=tuple(export_payloads))
+            session.observation.export_ids = export_ids
+        return SessionExportTransport(exports=tuple(payload for _, payload in prepared))
 
     def _build_sample(
         self,
@@ -3773,7 +3801,7 @@ class AgenticSessionShard:
         mark_sample_agentic_event(sample, "sample_export_ready_at")
         return {
             "name": name,
-            "sample_payload": TrainingFieldArtifact.from_sample(sample).sample_payload,
+            "sample_payload": TrainingFieldArtifact.from_sample(sample, take_ownership=True).sample_payload,
         }
 
     async def _finish_session(
@@ -3847,6 +3875,8 @@ class AgenticSessionShard:
 
     async def _finish_session_once(self, session: _SessionRecord, outcome: _SessionResultPayload) -> None:
         group = session.group
+        if session.export_task is not None:
+            session.export_task.cancel()
         if session.replay and isinstance(outcome, SessionExportTransport):
             session.replay.transfer_exports(group.replay, outcome.exports)
         group.sessions.remove(session)
