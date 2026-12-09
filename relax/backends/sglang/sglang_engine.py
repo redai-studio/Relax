@@ -190,12 +190,9 @@ _MIN_HTTP_TIMEOUT_S = 1.0
 
 
 def _preferred_s3_stream_load_format() -> str:
-    try:
-        from sglang.srt.server_args import LOAD_FORMAT_CHOICES
-    except ImportError:
-        # Older SGLang releases do not expose the supported load formats.
-        raise RuntimeError("The installed SGLang cannot report whether runai_streamer is supported") from None
-    if "runai_streamer" in LOAD_FORMAT_CHOICES:
+    if _SGLANG_LOAD_FORMAT_CHOICES is None:
+        raise RuntimeError("The installed SGLang cannot report whether runai_streamer is supported")
+    if "runai_streamer" in _SGLANG_LOAD_FORMAT_CHOICES:
         return "runai_streamer"
     raise RuntimeError("The installed SGLang does not support runai_streamer")
 
@@ -832,7 +829,6 @@ class SGLangEngine(RayActor):
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
-        from sglang.srt.server_args import ServerArgs
 
         server_args = ServerArgs(**server_args_dict)
         self._router_bootstrap_port = (
@@ -1218,8 +1214,6 @@ class SGLangEngine(RayActor):
         finally:
             process = getattr(self, "process", None)
             if process is not None:
-                from sglang.srt.utils import kill_process_tree
-
                 kill_process_tree(process.pid)
 
     def shutdown_for_recovery(self, timeout: float = 15.0) -> None:
@@ -1258,8 +1252,6 @@ class SGLangEngine(RayActor):
         process = getattr(self, "process", None)
         if process is not None and process.is_alive():
             try:
-                from sglang.srt.utils import kill_process_tree
-
                 kill_process_tree(process.pid)
             except Exception:
                 pass
