@@ -3202,10 +3202,10 @@ class MegatronTrainRayActor(TrainRayActor):
             # Weight-update scratch buffers stay in the training allocator's cache
             # after update_weights(). SGLang's resume_memory_occupation remaps its
             # whole KV pool with aclrtMallocPhysical, so cached blocks can leave it
-            # just short at high --sglang-mem-fraction-static. The TMS path owns its
-            # allocations in a dedicated pool; only the NPU selective path needs
-            # this. CUDA already clears in print_memory(clear_before_print=...).
-            if device_utils.is_npu_available and not self._train_state_offloader.uses_tms:
+            # just short at high --sglang-mem-fraction-static. On NPU the TMS
+            # update pool can leave scratch blocks cached as well. CUDA
+            # already clears in print_memory(clear_before_print=...).
+            if device_utils.is_npu_available:
                 clear_memory()
             # Wait for every trainer to release update buffers before restoring KV/GenRM.
             dist.barrier(group=get_gloo_group())

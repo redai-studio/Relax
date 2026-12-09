@@ -1,7 +1,7 @@
 From 4d70b90e53d04e6870382f5c99188f6795f2d550 Mon Sep 17 00:00:00 2001
 From: Relax <relax@example.com>
 Date: Tue, 24 Nov 2026 16:08:42 +0800
-Subject: [PATCH] fix(npu): forward graph arguments and isolate the standard operator vendor
+Subject: [PATCH] fix(npu): handle paused TMS frees and isolate the standard operator vendor
 
 SGLang's NPU graph backend passes auto_dispatch_capture through
 TorchMemorySaver.cuda_graph. Accept and forward extra kwargs to
@@ -11,11 +11,73 @@ memory with empty_cache() after _npu_releasePool.
 Set SGL_KERNEL_NPU_SKIP_STANDARD_OPP=1 on training workers to prefer the
 CANN Lightning Indexer. Keep specialized vendors and leave the default
 search paths intact for inference workers.
----
- .../python/torch_memory_saver/entrypoint.py        |    9 ++++++++-
- python/sgl_kernel_npu/sgl_kernel_npu/__init__.py   |   12 ++++++++++++
- 2 files changed, 20 insertions(+), 1 deletion(-)
 
+Clear the physical handle after pause so evicting cached blocks while
+training is offloaded does not unmap them twice. Skip redundant state
+transitions and check the result of remapping memory on resume.
+---
+ contrib/torch_memory_saver/csrc/core.cpp           |   22 +++++++++++++++-----
+ .../python/torch_memory_saver/entrypoint.py        |    9 +++++++-
+ python/sgl_kernel_npu/sgl_kernel_npu/__init__.py   |   12 +++++++++++
+ 3 files changed, 37 insertions(+), 6 deletions(-)
+
+diff --git a/contrib/torch_memory_saver/csrc/core.cpp b/contrib/torch_memory_saver/csrc/core.cpp
+index 4551b8d..5db6786 100644
+--- a/contrib/torch_memory_saver/csrc/core.cpp
++++ b/contrib/torch_memory_saver/csrc/core.cpp
+@@ -46,10 +46,14 @@ aclError TorchMemorySaver::free(void *ptr) {
+   static constexpr int32_t kSyncTimeoutMs = 3000;
+   int ret = aclrtSynchronizeDeviceWithTimeout(kSyncTimeoutMs);
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtSynchronizeDeviceWithTimeout failed.");
+-  ret = aclrtUnmapMem(ptr);
+-  SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtUnmapMem failed.");
+-  ret = aclrtFreePhysical(metadata.allocHandle);
+-  SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtFreePhysical failed.");
++  // A cached block may be evicted while paused. Its VA and CPU backup
++  // still belong to us, but pause() already released the physical memory.
++  if (metadata.allocHandle != nullptr) {
++    ret = aclrtUnmapMem(ptr);
++    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtUnmapMem failed.");
++    ret = aclrtFreePhysical(metadata.allocHandle);
++    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtFreePhysical failed.");
++  }
+   ret = aclrtReleaseMemAddress(ptr);
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtReleaseMemAddress failed.");
+
+@@ -78,6 +82,9 @@ void TorchMemorySaver::pause(const std::string &tag) {
+       continue;
+     }
+
++    if (metadata.allocHandle == nullptr) {
++      continue;
++    }
+     if (metadata.enable_cpu_backup) {
+       if (nullptr == metadata.cpu_backup) {
+         aclrtMallocHost(&metadata.cpu_backup, metadata.size);
+@@ -92,6 +99,7 @@ void TorchMemorySaver::pause(const std::string &tag) {
+     SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtUnmapMem failed.");
+     ret = aclrtFreePhysical(metadata.allocHandle);
+     SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtFreePhysical failed.");
++    metadata.allocHandle = nullptr;
+
+ #ifdef TMS_DEBUG_LOG
+     std::cout << "[torch_memory_saver.cpp] TorchMemorySaver.pause"
+@@ -117,10 +125,14 @@ void TorchMemorySaver::resume(const std::string &tag) {
+       continue;
+     }
+
++    if (metadata.allocHandle != nullptr) {
++      continue;
++    }
+     aclrtDrvMemHandle newAllocHandle;
+     CANNUtils::cann_mem_create(&newAllocHandle, metadata.size, metadata.device);
+
+-    aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0);
++    const aclError ret = aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0);
++    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtMapMem failed during resume.");
+
+     if (metadata.enable_cpu_backup) {
+       SIMPLE_CHECK(metadata.cpu_backup != nullptr,
 diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 index b14c561..4116363 100644
 --- a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py

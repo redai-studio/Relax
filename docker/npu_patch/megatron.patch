@@ -260,10 +260,23 @@ index 2e9164824..6cab13c79 100644
  
  # works as a drop-in replacement for amp_C.multi_tensor_scale
 diff --git a/megatron/training/training.py b/megatron/training/training.py
-index 3930cc46a..7f1bbf9d3 100644
+index 3930cc46a2..109dcbbb9a 100644
 --- a/megatron/training/training.py
 +++ b/megatron/training/training.py
-@@ -1622,11 +1622,27 @@ def wrap_model_chunks_with_ddp(
+@@ -228,7 +228,11 @@
+ 
+ try:
+     from torch_memory_saver import torch_memory_saver
+-    torch_memory_saver.hook_mode = "torch"
++    # Keep pause/resume and disable() on the same hook that intercepts allocations.
++    # Using the torch hook alongside the preloaded hook leaves its tracking enabled.
++    torch_memory_saver.hook_mode = (
++        "preload" if "torch_memory_saver_hook_mode_preload." in os.environ.get("LD_PRELOAD", "") else "torch"
++    )
+     HAVE_TORCH_MEMORY_SAVER = True
+ except ImportError:
+     HAVE_TORCH_MEMORY_SAVER = False
+@@ -1622,11 +1626,27 @@
  def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap_with_ddp=True, config=None, pg_collection=None):
      """Build the model."""
      args = get_args()
