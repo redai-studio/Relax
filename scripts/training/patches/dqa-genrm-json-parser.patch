@@ -1,7 +1,7 @@
 diff --git a/examples/dqa_vlm/reward_dqa_vlm_qwen38.py b/examples/dqa_vlm/reward_dqa_vlm_qwen38.py
 --- a/examples/dqa_vlm/reward_dqa_vlm_qwen38.py
 +++ b/examples/dqa_vlm/reward_dqa_vlm_qwen38.py
-@@ -286,44 +286,28 @@ def _clean_judge_text(content: str) -> str:
+@@ -286,44 +286,16 @@ def _clean_judge_text(content: str) -> str:
      return text.replace("```json", "").replace("```", "").strip()
  
  
@@ -44,22 +44,10 @@ diff --git a/examples/dqa_vlm/reward_dqa_vlm_qwen38.py b/examples/dqa_vlm/reward
 -        content = _clean_judge_text(content)
 -        obj = _extract_json(content) if _use_genrm_judge() else json.loads(content)
 +        if _use_genrm_judge():
-+            from relax.utils.genrm_json import extract_genrm_score_json, summarize_genrm_json_failure
++            from relax.utils.genrm_json import extract_genrm_score_json
 +
 +            # Preserve JSON escapes in merged reasoning and answer text.
 +            obj = extract_genrm_score_json(content)
-+            if obj is None:
-+                text = content if isinstance(content, str) else ""
-+                logger.info(
-+                    "GenRM judge response could not be parsed "
-+                    "(chars=%d, has_object=%s, ends_with_object=%s, has_final_marker=%s) "
-+                    "structure=%s",
-+                    len(text),
-+                    "{" in text,
-+                    text.rstrip().endswith("}"),
-+                    "</think>" in text or "<|channel|>final<|message|>" in text,
-+                    summarize_genrm_json_failure(text),
-+                )
 +        else:
 +            content = _clean_judge_text(content)
 +            obj = json.loads(content)

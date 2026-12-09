@@ -4,11 +4,9 @@ import asyncio
 import importlib.util
 import sys
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx
 import pytest
 import ray
 
@@ -27,84 +25,10 @@ def genrm_client_class(monkeypatch):
     return module.GenRMClient
 
 
-@pytest.mark.parametrize(
-    ("use_local", "explicit_url", "expected"),
-    [
-        (None, None, "http://head:8000/genrm"),
-        ("0", None, "http://head:8000/genrm"),
-        ("1", "https://judge.example/genrm/", "https://judge.example/genrm"),
-    ],
-)
-def test_genrm_client_default_and_explicit_urls(monkeypatch, genrm_client_class, use_local, explicit_url, expected):
-    if use_local is None:
-        monkeypatch.delenv("GENRM_USE_NODE_LOCAL_PROXY", raising=False)
-    else:
-        monkeypatch.setenv("GENRM_USE_NODE_LOCAL_PROXY", use_local)
-    if explicit_url is not None:
-        monkeypatch.setenv("GENRM_USE_RAY_HANDLE", "1")
-    monkeypatch.setattr(ray, "is_initialized", lambda: False)
-
-    client = genrm_client_class(service_url=explicit_url)
-
-    assert client.service_url == expected
-
-
-@pytest.mark.parametrize(
-    ("local_status", "local_response", "expected", "probed_hosts"),
-    [
-        ("HEALTHY", "genrm", "http://[2001:db8::2]:8000/genrm", ["2001:db8::2"]),
-        (None, "genrm", "http://192.0.2.3:8000/genrm", ["192.0.2.3"]),
-        ("DRAINING", "genrm", "http://192.0.2.3:8000/genrm", ["192.0.2.3"]),
-        ("HEALTHY", "other", "http://192.0.2.3:8000/genrm", ["2001:db8::2", "192.0.2.3"]),
-        ("HEALTHY", None, "http://192.0.2.3:8000/genrm", ["2001:db8::2", "192.0.2.3"]),
-        (None, None, None, ["192.0.2.3"]),
-    ],
-)
-def test_genrm_client_selects_reachable_worker_proxy(
-    monkeypatch, genrm_client_class, local_status, local_response, expected, probed_hosts
-):
-    monkeypatch.setenv("GENRM_USE_NODE_LOCAL_PROXY", "1")
-    monkeypatch.setattr(ray, "is_initialized", lambda: True)
-    monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "2001:db8::2")
-    monkeypatch.setattr(
-        ray,
-        "nodes",
-        lambda: [
-            {
-                "Alive": True,
-                "NodeID": "head",
-                "NodeManagerAddress": "192.0.2.1",
-                "Resources": {"node:__internal_head__": 1},
-            },
-            {"Alive": True, "NodeID": "local", "NodeManagerAddress": "2001:db8::2", "Resources": {}},
-            {"Alive": True, "NodeID": "peer", "NodeManagerAddress": "192.0.2.3", "Resources": {}},
-        ],
-    )
-    proxies = {"head": "HEALTHY", "peer": "HEALTHY"}
-    if local_status is not None:
-        proxies["local"] = local_status
-    monkeypatch.setitem(ray.__dict__, "serve", SimpleNamespace(status=lambda: SimpleNamespace(proxies=proxies)))
-    requested_hosts = []
-
-    def respond(request):
-        assert request.method == "GET"
-        assert request.url.path == "/genrm/metrics"
-        requested_hosts.append(request.url.host)
-        if request.url.host == "2001:db8::2":
-            if local_response is None:
-                raise httpx.ReadTimeout("no response", request=request)
-            return httpx.Response(200, json={"service": local_response})
-        if request.url.host == "192.0.2.3" and expected is None:
-            return httpx.Response(503)
-        return httpx.Response(200, json={"service": "genrm"})
-
-    monkeypatch.setattr(httpx, "Client", partial(httpx.Client, transport=httpx.MockTransport(respond)))
-    if expected is None:
-        with pytest.raises(RuntimeError, match="No healthy non-head Ray Serve proxy"):
-            genrm_client_class()
-    else:
-        assert genrm_client_class().service_url == expected
-    assert requested_hosts == probed_hosts
+def test_genrm_client_prefers_explicit_url_over_ray_handle(monkeypatch, genrm_client_class):
+    monkeypatch.setenv("GENRM_USE_RAY_HANDLE", "1")
+    client = genrm_client_class(service_url="https://judge.example/genrm/")
+    assert client.service_url == "https://judge.example/genrm"
 
 
 @dataclass
@@ -129,7 +53,6 @@ class _DeploymentResponse:
 @pytest.fixture
 def ray_transport(monkeypatch, genrm_client_class):
     monkeypatch.setenv("GENRM_USE_RAY_HANDLE", "1")
-    monkeypatch.setenv("GENRM_USE_NODE_LOCAL_PROXY", "1")
     monkeypatch.setattr(ray, "is_initialized", lambda: True)
     monkeypatch.setitem(sys.modules, "relax.components.genrm", SimpleNamespace(GenerateRequest=_GenerateRequest))
     calls = []

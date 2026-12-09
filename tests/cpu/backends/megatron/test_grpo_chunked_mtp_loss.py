@@ -1,21 +1,17 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
-
-from relax.utils.env import Envs
-from tests.cpu.backends.megatron.test_mtp_cp_layout_cpu import ROOT, load_functions
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("sp_size", [1, 2])
 @pytest.mark.parametrize("empty_mask", [False, True])
-def test_recomputed_mtp_head_retains_loss_metrics_and_gradients(dtype, sp_size, empty_mask):
+def test_recomputed_mtp_head_retains_loss_metrics_and_gradients(monkeypatch, dtype, sp_size, empty_mask):
+    mtp = pytest.importorskip("relax.models.common.chunked_mtp_loss", exc_type=ImportError)
     group = SimpleNamespace(size=lambda: sp_size)
 
     class Head(torch.nn.Module):
@@ -44,11 +40,7 @@ def test_recomputed_mtp_head_retains_loss_metrics_and_gradients(dtype, sp_size, 
         matches = (logits[:, 0].argmax(-1) == labels[0]) & mask[0]
         return matches.sum(), mask.sum()
 
-    namespace = load_functions(
-        ROOT / "relax/models/common/chunked_mtp_loss.py",
-        ["_recomputed_mtp_head_ce"],
-        {"torch": torch, "checkpoint": checkpoint, "_COMPUTE_MTP_ACCEPTANCE_COUNTS": acceptance},
-    )
+    monkeypatch.setattr(mtp, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", acceptance)
     head = Head()
     rows = 7
     hidden = (((torch.arange(rows * 5).reshape(rows, 1, 5) % 9) - 4).to(dtype) / 4).requires_grad_()
@@ -67,7 +59,7 @@ def test_recomputed_mtp_head_retains_loss_metrics_and_gradients(dtype, sp_size, 
         return tensor
 
     with torch.autograd.graph.saved_tensors_hooks(track_saved, lambda tensor: tensor):
-        actual, correct, total = namespace["_recomputed_mtp_head_ce"](
+        actual, correct, total = mtp._recomputed_mtp_head_ce(
             hidden, labels, head, weight, None, token_ce, None, 4, group, mask
         )
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
@@ -83,7 +75,8 @@ def test_recomputed_mtp_head_retains_loss_metrics_and_gradients(dtype, sp_size, 
 
 
 def test_grpo_chunked_gate_requires_opt_in_and_detached_native_head(monkeypatch):
-    global_vars = ModuleType("megatron.training.global_vars")
+    mtp = pytest.importorskip("relax.models.common.chunked_mtp_loss", exc_type=ImportError)
+    global_vars = pytest.importorskip("megatron.training.global_vars", exc_type=ImportError)
     args = SimpleNamespace(
         enable_mtp_training=True,
         loss_type="policy_loss",
@@ -91,13 +84,8 @@ def test_grpo_chunked_gate_requires_opt_in_and_detached_native_head(monkeypatch)
         task_type="causal_lm",
         mtp_detach_paths=["lm-head"],
     )
-    global_vars.get_args = lambda: args
-    monkeypatch.setitem(sys.modules, global_vars.__name__, global_vars)
-    gate = load_functions(
-        ROOT / "relax/models/common/chunked_mtp_loss.py",
-        ["_grpo_chunked_mtp_enabled"],
-        {"Envs": Envs},
-    )["_grpo_chunked_mtp_enabled"]
+    monkeypatch.setattr(global_vars, "get_args", lambda: args)
+    gate = mtp._grpo_chunked_mtp_enabled
     monkeypatch.delenv("RELAX_GRPO_CHUNKED_MTP_LOSS", raising=False)
     assert not gate()
     monkeypatch.setenv("RELAX_GRPO_CHUNKED_MTP_LOSS", "1")

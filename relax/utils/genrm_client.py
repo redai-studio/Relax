@@ -35,44 +35,6 @@ logger = get_logger(__name__)
 _genrm_client: Optional["GenRMClient"] = None
 
 
-def _get_worker_proxy_url() -> str:
-    """Choose a healthy worker proxy whose GenRM route responds."""
-    import ray
-    from ray import serve
-
-    if not ray.is_initialized():
-        raise RuntimeError("GENRM_USE_NODE_LOCAL_PROXY requires an initialized Ray cluster")
-
-    proxies = serve.status().proxies
-    local_ip = ray.util.get_node_ip_address()
-    worker_ips = []
-    head_found = False
-    for node in ray.nodes():
-        if not node["Alive"]:
-            continue
-        resources = node["Resources"]
-        if "node:__internal_head__" in resources or resources.get("head"):
-            head_found = True
-        elif proxies.get(node["NodeID"]) == "HEALTHY":
-            worker_ips.append(node["NodeManagerAddress"])
-    if not head_found:
-        raise RuntimeError("Cannot identify the Ray head node while selecting a GenRM worker proxy")
-
-    # A proxy can be healthy while its application route stalls.
-    with httpx.Client(timeout=2.0, trust_env=False) as client:
-        for ip in sorted(worker_ips, key=lambda ip: (ip != local_ip, ip)):
-            url = httpx.URL(scheme="http", host=ip, port=8000, path="/genrm")
-            try:
-                response = client.get(f"{url}/metrics")
-                response.raise_for_status()
-                metrics = response.json()
-            except (httpx.HTTPError, ValueError):
-                continue
-            if isinstance(metrics, dict) and metrics.get("service") == "genrm":
-                return str(url)
-    raise RuntimeError("No healthy non-head Ray Serve proxy responded on /genrm/metrics")
-
-
 class GenRMClient:
     """Async client for GenRM service.
 
@@ -85,8 +47,7 @@ class GenRMClient:
 
         Args:
             service_url: URL of the GenRM service. By default, use the head node's Serve proxy.
-                Set GENRM_USE_NODE_LOCAL_PROXY to prefer the caller's node and allow another worker proxy.
-                When no URL is supplied, GENRM_USE_RAY_HANDLE takes precedence over proxy routing.
+                When no URL is supplied, GENRM_USE_RAY_HANDLE selects a Ray Serve handle.
             timeout: Request timeout in seconds
         """
         self._use_ray_handle = service_url is None and Envs.GENRM_USE_RAY_HANDLE
@@ -103,10 +64,7 @@ class GenRMClient:
             return
 
         if service_url is None:
-            if Envs.GENRM_USE_NODE_LOCAL_PROXY:
-                service_url = _get_worker_proxy_url()
-            else:
-                service_url = get_serve_url("genrm")
+            service_url = get_serve_url("genrm")
 
         self.service_url = service_url.rstrip("/")
         # Raise pool limits above httpx's default 100 — a reward step can fire

@@ -201,7 +201,6 @@ export DQA_JUDGE_BACKEND=genrm
 export DQA_GENRM_MAX_RETRIES="${DQA_GENRM_MAX_RETRIES:-3}"
 export GENRM_CUDA_GRAPH_MAX_BS="${GENRM_CUDA_GRAPH_MAX_BS:-128}"
 export GENRM_SERVE_MAX_ONGOING_REQUESTS="${GENRM_SERVE_MAX_ONGOING_REQUESTS:-256}"
-export GENRM_USE_NODE_LOCAL_PROXY="${GENRM_USE_NODE_LOCAL_PROXY:-1}"
 export GENRM_USE_RAY_HANDLE="${GENRM_USE_RAY_HANDLE:-1}"
 export GENRM_RAY_MAX_CONCURRENCY="${GENRM_RAY_MAX_CONCURRENCY:-8}"
 export GENRM_RAY_REQUEST_TIMEOUT_S="${GENRM_RAY_REQUEST_TIMEOUT_S:-600}"
@@ -365,18 +364,11 @@ TRAIN_ENV_ARGS=(
     FLA_CACHE_MODE=disabled
     FLA_CACHE_RESULTS=1
     TRITON_CACHE_AUTOTUNING=1
-    TORCH_SHOW_CPP_STACKTRACES=1
-    "RELAX_AUTOTUNE_LOG_DIR=${SAVE_DIR}/${EXP_NAME}/autotune"
+    "RELAX_COLOCATE_IPC_RECLAIM=${RELAX_COLOCATE_IPC_RECLAIM:-1}"
 )
 if [[ -n "${TRAIN_TRITON_CACHE_SEED_DIR}" ]]; then
     TRAIN_ENV_ARGS+=("RELAX_TRITON_CACHE_SEED_DIR=${TRAIN_TRITON_CACHE_SEED_DIR}")
 fi
-# Keep IPC diagnostics and reclamation opt-in without changing the RL settings.
-for name in RELAX_COLOCATE_IPC_RECLAIM RELAX_DEBUG_IPC_MEMORY RELAX_DEBUG_IPC_MEMORY_HISTORY RELAX_DEBUG_IPC_FENCE_LOADER; do
-    if [[ -n "${!name:-}" ]]; then
-        TRAIN_ENV_ARGS+=("${name}=${!name}")
-    fi
-done
 TRAIN_ENV_JSON=$(python3 -c 'import json, sys; print(json.dumps(dict(item.split("=", 1) for item in sys.argv[1:])))' "${TRAIN_ENV_ARGS[@]}")
 
 TRAIN_ARGS=(
@@ -415,7 +407,6 @@ print(json.dumps({
     "reward_count": len(funcs),
     "rewards": list(zip(funcs, weights)),
     "env_vars": {
-        "GENRM_USE_NODE_LOCAL_PROXY": os.environ["GENRM_USE_NODE_LOCAL_PROXY"],
         "GENRM_USE_RAY_HANDLE": os.environ["GENRM_USE_RAY_HANDLE"],
         "GENRM_RAY_MAX_CONCURRENCY": os.environ["GENRM_RAY_MAX_CONCURRENCY"],
         "GENRM_RAY_REQUEST_TIMEOUT_S": os.environ["GENRM_RAY_REQUEST_TIMEOUT_S"],
@@ -437,8 +428,6 @@ import os
 
 runtime = json.loads(os.environ["RUNTIME_ENV_JSON"])
 env = runtime.setdefault("env_vars", {})
-# Preserve separate weight-version evidence from both rollout engines.
-env["RAY_DEDUP_LOGS"] = "0"
 env.pop("DQA_POSTERIOR_API_KEY", None)
 names = {
     "CLEARML_CONFIG_FILE", "FLA_TILELANG", "MCORE_QSA_SPARSE_BACKEND", "NCCL_NVLS_ENABLE",

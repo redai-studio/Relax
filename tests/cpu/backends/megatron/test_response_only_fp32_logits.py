@@ -1,13 +1,10 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from contextlib import contextmanager
-from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.cpu.backends.megatron.test_mtp_cp_layout_cpu import ROOT, load_functions
 from tests.cpu.backends.megatron.test_score_centering_loss import _args, _backend
 
 
@@ -171,22 +168,8 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
 
 
 def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
-    backend, _ = _backend(monkeypatch)
-    from relax.utils.env import Envs
-
-    namespace = load_functions(
-        ROOT / "relax/backends/megatron/model.py",
-        ["_find_lm_output_layer", "_bypass_output_layer", "_use_grpo_response_head"],
-        {
-            "Envs": Envs,
-            "mpu": backend.mpu,
-            "torch": torch,
-            "unwrap_model": lambda model: model,
-            "supports_selective_head_rows": lambda *_: False,
-            "use_response_only_fp32_logits": backend.use_response_only_fp32_logits,
-        },
-    )
-    use_head = namespace["_use_grpo_response_head"]
+    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
+    use_head = training._use_grpo_response_head
     args = _args(
         advantage_estimator="grpo",
         bf16=True,
@@ -211,9 +194,10 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
             return F.linear(hidden, self.weight if weight is None else weight), None
 
     head = Head(4, 7, bias=False)
-    model = SimpleNamespace(output_layer=head)
+    model = torch.nn.Module()
+    model.output_layer = head
     hidden = torch.randn(5, 1, 4, requires_grad=True)
-    with contextmanager(namespace["_bypass_output_layer"])(model, grpo_response_head=True) as project:
+    with training._bypass_output_layer(model, grpo_response_head=True) as project:
         for start in (0, 1, 3):
             mtp_logits, _ = head(hidden[start:], weight=head.weight.detach())
             assert mtp_logits.shape == (5 - start, 1, 7)
