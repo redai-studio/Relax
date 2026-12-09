@@ -372,6 +372,8 @@ FREEZE_ARGS=(
 PERF_ARGS=(
     --tensor-model-parallel-size 4
     --pipeline-model-parallel-size 8
+    # Decoder layers per PP stage: 4,6,6,6,8,8,6,4.
+    --pipeline-model-parallel-layout 'Et*4|t*6|t*6|t*6|t*8|t*8|t*6|t*4L'
     --context-parallel-size 2
     --expert-model-parallel-size 8
     --expert-tensor-parallel-size 1
