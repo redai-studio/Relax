@@ -666,7 +666,9 @@ class MegatronTrainRayActor(TrainRayActor):
 
         # Hybrid switches live model roles; rollout pushes read the actor snapshot.
         shared_cpu_buffers = ()
-        if args.enable_weights_backuper:
+        # TODO(NPU): Remove this platform guard once the NPU Megatron backend
+        # supports the same PLE snapshot-sharing path.
+        if args.enable_weights_backuper and not device_utils.is_npu_available:
             from megatron.core.transformer.per_layer_embedding import PinnedVocabParallelEmbedding
 
             # This host table is immutable during training, in every training mode.
