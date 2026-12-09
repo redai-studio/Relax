@@ -23,7 +23,7 @@
 Fully Async and Hybrid use dedicated Rollout GPUs. See [Fully Async Training Pipeline](./fully-async-training.md) and [Hybrid Training](./hybrid-training.md) for their training and weight-sync setup.
 :::
 
-Synchronous colocate scale-out requires a training Actor, `ray_native` mode, and a Relax-managed Router. Use one pool of homogeneous regular SGLang engines with PP and DP both set to 1, GPU placement derived from Ray placement groups, and automatically assigned endpoints. Use full model weights and disable fault tolerance, LoRA adapter mode, explicit expert routing, and `--use-direct-gpu-weight-sync` for scale-out.
+Synchronous colocate scale-out requires a training Actor, `ray_native` mode, and a Relax-managed Router. Use one pool of regular SGLang engines serving the same model with PP and DP both set to 1, GPU placement derived from Ray placement groups, and automatically assigned endpoints. Use full model weights and disable fault tolerance, LoRA adapter mode, explicit expert routing, and `--use-direct-gpu-weight-sync` for scale-out.
 
 For a runnable Qwen3-4B setup with Autoscaler-based scaling and external
 graceful-eviction requirements, see the
@@ -244,6 +244,14 @@ curl -X POST http://<rollout-host>/rollout/scale_out_cancel \
 ### Weight Synchronization
 
 In synchronous colocate, baseline engines share the Actor's GPUs and receive weights over CUDA IPC. Each new engine uses its own placement group and receives a FULL update from the Actor over NCCL. The Router admits the engine after the load acknowledgment and registration are confirmed.
+
+For example, the following launch options keep the baseline at TP8. Each added replica requests a separate four-GPU placement group and starts SGLang at TP4. The job applies the same configuration to every added replica. Omitted settings inherit the baseline values. Set TP through `num_gpus_per_engine` and keep the model and weight format common to both pools.
+
+```bash
+--colocate \
+--rollout-num-gpus-per-engine 8 \
+--rollout-elastic-config '{"num_gpus_per_engine":4,"engine_config":{"mem_fraction_static":0.8}}'
+```
 
 The flow below describes **remote instance weight sync** in Fully Async and Hybrid.
 

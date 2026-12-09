@@ -40,7 +40,6 @@ class ScaleOutAPIRequest(BaseModel):
     - If engine_urls is provided: external mode. engine_urls are filtered to exclude engines already active
       in the system or currently being processed by in-flight scale-out requests (status in
       PENDING, CREATING, CONNECTING, HEALTH_CHECKING, WEIGHT_SYNCING, READY, ACTIVE).
-    - num_gpus_per_engine is always taken from args.rollout_num_gpus_per_engine.
     """
 
     model_name: str = Field(default="default", description="Target model name")

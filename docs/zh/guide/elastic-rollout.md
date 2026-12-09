@@ -23,7 +23,7 @@
 全异步和 Hybrid 模式的 Rollout 使用独立 GPU。训练和权重同步配置见 [全异步训练流水线](./fully-async-training.md) 和 [Hybrid 训练](./hybrid-training.md)。
 :::
 
-同步 colocate 扩容需要训练 Actor、`ray_native` 模式和由 Relax 管理的 Router。Rollout 池须由同构 regular SGLang engine 组成，PP 和 DP 均为 1，GPU 放置由 Ray placement group 决定，端点自动分配。扩容使用全量权重，需关闭容错、LoRA adapter 模式、显式 expert routing 和 `--use-direct-gpu-weight-sync`。
+同步 colocate 扩容需要训练 Actor、`ray_native` 模式和由 Relax 管理的 Router。Rollout 池中的 regular SGLang engine 须服务同一个模型，PP 和 DP 均为 1，GPU 放置由 Ray placement group 决定，端点自动分配。扩容使用全量权重，需关闭容错、LoRA adapter 模式、显式 expert routing 和 `--use-direct-gpu-weight-sync`。
 
 如需可直接运行的 Qwen3-4B 配置，以及基于 Autoscaler 的扩缩容和外部优雅抢占
 要求，请参阅[弹性 Rollout recipe](../examples/elastic-rollout.md)。
@@ -243,6 +243,14 @@ curl -X POST http://<rollout-host>/rollout/scale_out_cancel \
 ### 权重同步机制
 
 在同步 colocate 中，基线引擎与 Actor 共享 GPU，经 CUDA IPC 接收权重。每个新增引擎使用独立 placement group，在 Actor 的正常更新中经 NCCL 接收全量权重。加载和注册均确认后，Router 才为该引擎分发请求。
+
+以下启动参数让基线引擎使用 TP8，每个新增副本独立申请 4 卡 placement group，以 TP4 启动 SGLang。整个作业的新增副本共用这份配置，省略的参数沿用基线设置。通过 `num_gpus_per_engine` 指定 TP，两个池使用相同的模型和权重格式。
+
+```bash
+--colocate \
+--rollout-num-gpus-per-engine 8 \
+--rollout-elastic-config '{"num_gpus_per_engine":4,"engine_config":{"mem_fraction_static":0.8}}'
+```
 
 下文介绍全异步和 Hybrid 的 **remote instance weight sync** 流程。
 
