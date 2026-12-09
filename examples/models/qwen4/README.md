@@ -207,9 +207,32 @@ first two updates changed trainable weights; the third update was confirmed
 through the successful native optimizer and weight-publication path.
 
 These are historical results from the tested overlay on Relax `0d6f570`.
-They do not certify this later integration with current main. CPU regressions
-and patch reconstruction check the integration; a new full GPU run and rebuilt
-image validation remain separate acceptance steps.
+They do not certify the later integration with current main.
+
+The current integration was retested on OpenR1MM on 2026-12-09. Two numerical
+differences needed fixes: preserve native image/video IDs at the PLE boundary,
+and use serving's QSA indexer score/TopK programs in the frozen training
+indexer. A real cutoff tie selected different blocks with the previous native
+selector. Pooling, normalization, RoPE, parameter ownership and recompute replay
+remain native; the shared selector qualifies TP1/CP1 with a frozen indexer and
+zero indexer auxiliary loss.
+
+The same-batch regression first passed all 16,384 output scores and completed
+a native update. A fresh run from the original weights then completed three
+real image RL batches with Decode CUDA Graph and radix cache enabled:
+
+| Step | Response tokens | Raw FP32 score mismatches across rollout / old / gradient forward | Gradient norm |
+| ---- | --------------: | ----------------------------------------------------------------: | ------------: |
+| 0    |          16,384 |                                                                 0 |      1.218408 |
+| 1    |          14,816 |                                                                 0 |      0.960250 |
+| 2    |          14,382 |                                                                 0 |      1.032082 |
+
+All 45,582 scores from 48 image trajectories matched bit for bit. All 24 native
+rank/batch replay manifests completed. Owned FP32 master-weight samples and
+nonzero Adam moments independently confirmed the first two updates, including
+vision parameters; the third completed the native optimizer and publication
+path. This run tested source overlays with the branch's dependencies.
+Rebuilt-image validation remains a separate acceptance step.
 
 A naturally occurring full-length 64K trajectory, the five-pair performance
 acceptance (at most 10% throughput loss / runtime increase), and an independent

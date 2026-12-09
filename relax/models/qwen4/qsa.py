@@ -10,8 +10,9 @@ same frozen selection. No new attention kernels are defined here.
 from dataclasses import replace
 
 import torch
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.enums import AttnMaskType
-from megatron.core.transformer.experimental_attention_variant.qsa import QSACoreAttention
+from megatron.core.transformer.experimental_attention_variant.qsa import QSACoreAttention, QSAIndexer
 from megatron.core.utils import get_pg_size
 from torch import Tensor
 
@@ -159,3 +160,153 @@ class Qwen4SharedCoreAttention(QSACoreAttention):
             self.softmax_scale,
         )
         return output.reshape(query.shape[0], -1)
+
+
+@torch.no_grad()
+def serving_indexer_ids(q: Tensor, keys: Tensor, positions: Tensor, ratio: int, topk: int) -> Tensor:
+    """Select document-local blocks with serving's score and tie-break
+    programs."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.qsa.kernel import qsa_fast_topk
+    from sglang.srt.layers.attention.qsa.mqa import qsa_mqa_prefill
+    from sglang.srt.layers.attention.qsa.qsa_indexer import _qsa_prefill_row_chunk_size
+
+    if not envs.SGLANG_QSA_DETERMINISTIC_TOPK.get():
+        raise ValueError("Qwen4 shared indexer requires deterministic SGLang TopK")
+    if not q.is_cuda or keys.device != q.device or positions.device != q.device:
+        raise ValueError("Qwen4 shared indexer requires queries, keys and positions on the same CUDA device")
+    if q.dtype != torch.bfloat16 or keys.dtype != torch.bfloat16:
+        raise ValueError("Qwen4 shared indexer requires BF16 queries and keys")
+    rows, blocks = q.shape[0], keys.shape[0]
+    if rows == 0:
+        return torch.empty((0, topk), dtype=torch.int32, device=q.device)
+    ends = ((positions + 1) // ratio).clamp_max(blocks).to(torch.int32)
+    if blocks <= topk:
+        ids = torch.arange(topk, device=q.device, dtype=torch.int32)
+        return torch.where(ids[None] < ends[:, None], ids[None], -1)
+    starts = torch.zeros_like(ends)
+    selected = torch.empty((rows, topk), dtype=torch.int32, device=q.device)
+    chunk = _qsa_prefill_row_chunk_size(rows, blocks, q.shape[1])
+    for start in range(0, rows, chunk):
+        stop = min(rows, start + chunk)
+        logits = qsa_mqa_prefill(q[start:stop], keys[:, None], starts[start:stop], ends[start:stop])
+        selected[start:stop] = qsa_fast_topk(logits, starts[start:stop], ends[start:stop], topk)
+        del logits
+    return selected
+
+
+class Qwen4SharedIndexer(QSAIndexer):
+    """Keep native parameters, pooling, RoPE and replay; share score
+    selection."""
+
+    def _check_shared_selection(self) -> None:
+        if self.config.tensor_model_parallel_size != 1 or get_pg_size(self.pg_collection.cp) != 1:
+            raise NotImplementedError("Qwen4 shared indexer currently qualifies TP1/CP1")
+        if self.config.qsa_indexer_loss_coeff != 0 or any(p.requires_grad for p in self.parameters()):
+            raise NotImplementedError("Qwen4 shared indexer requires frozen parameters and zero auxiliary loss")
+
+    def _select_mixed_packed_ids(
+        self,
+        q: Tensor,
+        raw_keys: Tensor,
+        doc_ids: Tensor,
+        positions: Tensor,
+        rotary_pos_emb: Tensor,
+        packed_seq_params: PackedSeqParams,
+        max_doc_len: int,
+        is_absolute_mrope: bool,
+        stage2_physical_cu: Tensor | None = None,
+    ) -> tuple[Tensor, bool, Tensor, Tensor, Tensor]:
+        from megatron.core.transformer.experimental_attention_variant.qsa_id_mixed_router import pool_complete_blocks
+
+        self._check_shared_selection()
+        if stage2_physical_cu is not None:
+            raise NotImplementedError("Qwen4 shared indexer does not qualify auxiliary Stage-2 selection")
+        bounds = getattr(packed_seq_params, "qsa_select_offsets_cpu", None)
+        if bounds is None:
+            bounds = getattr(packed_seq_params, "cu_seqlens_q_cpu", None)
+        if bounds is None or bounds[0] != 0 or bounds[-1] != q.shape[0]:
+            raise ValueError("Qwen4 shared indexer requires producer-owned host document boundaries")
+        cu = packed_seq_params.cu_seqlens_q_padded
+        if cu is None:
+            cu = packed_seq_params.cu_seqlens_q
+        if len(bounds) != cu.numel():
+            raise ValueError("Qwen4 indexer host and device document layouts disagree")
+        pooled, prefix, counts, block_doc, block_relative, block_valid = pool_complete_blocks(
+            raw_keys, doc_ids, positions, num_docs=len(bounds) - 1, ratio=self.compress_ratio
+        )
+        starts = cu[:-1].to(device=block_relative.device, dtype=torch.long)
+        block_starts = torch.where(
+            block_valid,
+            starts[block_doc] + block_relative.long() * self.compress_ratio,
+            torch.zeros_like(block_relative, dtype=torch.long),
+        )
+        if pooled.numel():
+            pooled = self.k_layernorm(pooled)
+            rope_positions = block_relative.long() * self.compress_ratio
+            if is_absolute_mrope and rotary_pos_emb.shape[0] == q.shape[0]:
+                rope_positions = rope_positions + starts[block_doc]
+            rope_positions = torch.where(block_valid, rope_positions, torch.zeros_like(rope_positions))
+            pooled = self._rope_at_positions(
+                pooled, rotary_pos_emb, rope_positions.clamp_max(rotary_pos_emb.shape[0] - 1)
+            )
+        host_counts = [(stop - start) // self.compress_ratio for start, stop in zip(bounds, bounds[1:])]
+        torch._assert_async(
+            (counts == torch.tensor(host_counts, device=counts.device, dtype=counts.dtype)).all(),
+            "Qwen4 indexer compact pool disagrees with host document boundaries",
+        )
+        selected = torch.empty((q.shape[0], self.block_topk), dtype=torch.int32, device=q.device)
+        offset = 0
+        for start, stop, count in zip(bounds, bounds[1:], host_counts):
+            selected[start:stop] = serving_indexer_ids(
+                q[start:stop],
+                pooled[offset : offset + count],
+                positions[start:stop],
+                self.compress_ratio,
+                self.block_topk,
+            )
+            offset += count
+        return selected, max_doc_len // self.compress_ratio <= self.block_topk, pooled, prefix, block_starts
+
+    def _select_blocks(
+        self,
+        q: Tensor,
+        pooled_keys: Tensor,
+        block_valid: Tensor,
+        doc_ids: Tensor,
+        positions: Tensor,
+        uniform_doc_len: int | None = None,
+        output_format: str = "bits",
+    ) -> tuple[Tensor, bool]:
+        self._check_shared_selection()
+        docs, blocks, _ = pooled_keys.shape
+        if docs != 1 and uniform_doc_len is None:
+            raise NotImplementedError("Qwen4 packed multi-document selection requires the selected-ID path")
+        length = q.shape[0] if docs == 1 else uniform_doc_len
+        if length * docs != q.shape[0]:
+            raise ValueError("Qwen4 uniform indexer layout does not cover the queries")
+        if output_format not in ("ids", "bits"):
+            raise ValueError(f"Unsupported Qwen4 selection format: {output_format}")
+        selected = torch.empty((q.shape[0], self.block_topk), dtype=torch.int32, device=q.device)
+        for doc in range(docs):
+            start, stop = doc * length, (doc + 1) * length
+            count = min(blocks, length // self.compress_ratio)
+            torch._assert_async(
+                block_valid[doc, :count].all(), "Qwen4 uniform indexer contains invalid complete blocks"
+            )
+            selected[start:stop] = serving_indexer_ids(
+                q[start:stop],
+                pooled_keys[doc, :count],
+                positions[start:stop],
+                self.compress_ratio,
+                self.block_topk,
+            )
+        all_selected = length // self.compress_ratio <= self.block_topk
+        if output_format == "ids":
+            return selected, all_selected
+        nbytes = (blocks + 1 + 7) // 8
+        byte_ids = (selected.clamp_min(0) // 8).clamp_max(nbytes - 1).long()
+        values = torch.where(selected >= 0, 1 << (selected.clamp_min(0) % 8), 0).to(torch.int32)
+        bits = torch.zeros((q.shape[0], nbytes), dtype=torch.int32, device=q.device)
+        bits.scatter_add_(1, byte_ids, values)
+        return bits.to(torch.uint8), all_selected
