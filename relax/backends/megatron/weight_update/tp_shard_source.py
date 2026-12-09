@@ -80,13 +80,15 @@ def _gdn_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
 
 
 def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size: int) -> list[dict] | None:
-    if type(task.mapping).__name__ != "QKVMapping":
+    mapping = task.mapping
+    if not any(base.__name__ == "QKVMapping" for base in type(mapping).__mro__):
         return None
     from megatron.bridge.models.conversion import param_mapping as bridge
 
-    mapping = task.mapping
-    if type(mapping) is not getattr(bridge, "QKVMapping", None):
+    qkv_cls = getattr(bridge, "QKVMapping", None)
+    if qkv_cls is None or not isinstance(mapping, qkv_cls):
         return None
+    is_exact_qkv = type(mapping) is qkv_cls
     config = mapping._get_config(task.megatron_module)
     dimensions = tuple(
         getattr(config, field, None)
@@ -99,6 +101,16 @@ def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
     )
     names = mapping.hf_param
     gate = getattr(config, "attention_output_gate", False)
+    if not is_exact_qkv:
+        raw_v_dim = getattr(config, "v_head_dim", None)
+        if (
+            type(raw_v_dim) is not int
+            or raw_v_dim <= 0
+            or raw_v_dim == dimensions[3]
+            or gate
+            or getattr(config, "head_wise_attn_gate", False)
+        ):
+            return None
     if (
         type(parameter) not in (torch.Tensor, torch.nn.Parameter)
         or bridge._module_uses_fsdp(task.megatron_module)
@@ -117,24 +129,31 @@ def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
         or len(set(names.values())) != 3
     ):
         raise NotImplementedError("QKV requires complete plain head-partitioned storage")
-    hidden, heads, groups, dim = dimensions
-    full_rows = ((1 + gate) * heads + 2 * groups) * dim
+    hidden, heads, groups, qk_dim = dimensions
+    v_dim = qk_dim if is_exact_qkv else raw_v_dim
+    full_rows = ((1 + gate) * heads + groups) * qk_dim + groups * v_dim
     if heads % groups or parameter.shape[1] != hidden or parameter.shape[0] * tp_size != full_rows:
         raise NotImplementedError("QKV storage differs from native continuous TP chunks")
     per_group = heads // groups
-    group_rows = ((1 + gate) * per_group + 2) * dim
+    group_rows = ((1 + gate) * per_group + 1) * qk_dim + v_dim
     lower, upper = tp_rank * parameter.shape[0], (tp_rank + 1) * parameter.shape[0]
     result = []
 
-    def add(key: str, packed: int, canonical: int) -> None:
-        begin, end = max(lower, packed), min(upper, packed + dim)
+    def add(key: str, packed: int, canonical: int, span: int) -> None:
+        begin, end = max(lower, packed), min(upper, packed + span)
         if begin < end:
+            if key == "q":
+                global_rows = (1 + gate) * heads * qk_dim
+            elif key == "k":
+                global_rows = groups * qk_dim
+            else:
+                global_rows = groups * v_dim
             result.append(
                 dict(
                     hf=names[key],
                     source=name,
                     group=sorted(names.values()),
-                    global_shape=[((1 + gate) * heads if key == "q" else groups) * dim, hidden],
+                    global_shape=[global_rows, hidden],
                     offset=[canonical + begin - packed, 0],
                     shape=[end - begin, hidden],
                     storage_offset=(begin - lower) * hidden,
@@ -146,13 +165,15 @@ def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
 
     for group in range(groups):
         start = group * group_rows
-        for head in range(per_group):
-            canonical = (group * per_group + head) * (1 + gate) * dim
-            add("q", start + head * dim, canonical)
-            if gate:
-                add("q", start + (per_group + head) * dim, canonical + dim)
-        add("k", start + (1 + gate) * per_group * dim, group * dim)
-        add("v", start + ((1 + gate) * per_group + 1) * dim, group * dim)
+        if gate:
+            for head in range(per_group):
+                canonical = (group * per_group + head) * 2 * qk_dim
+                add("q", start + head * qk_dim, canonical, qk_dim)
+                add("q", start + (per_group + head) * qk_dim, canonical + qk_dim, qk_dim)
+        else:
+            add("q", start, group * per_group * qk_dim, per_group * qk_dim)
+        add("k", start + (1 + gate) * per_group * qk_dim, group * qk_dim, qk_dim)
+        add("v", start + ((1 + gate) * per_group + 1) * qk_dim, group * v_dim, v_dim)
     return result
 
 

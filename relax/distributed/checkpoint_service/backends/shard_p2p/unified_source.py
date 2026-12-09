@@ -100,6 +100,8 @@ _VOCAB_PARAM_NAMES = frozenset(
         "output_layer.weight",
         "language_model.embedding.word_embeddings.weight",
         "language_model.output_layer.weight",
+        "model.language_model.embedding.word_embeddings.weight",
+        "model.language_model.output_layer.weight",
     }
 )
 
@@ -109,7 +111,7 @@ def clip_vocab_region(info_name: str, item: dict[str, Any], vocab_size: int | No
     `org_vocab_size`."""
     if not vocab_size or vocab_size <= 0:
         return item
-    stripped = strip_param_name_prefix(info_name)
+    stripped = _normalize_global_name(info_name)
     if stripped not in _VOCAB_PARAM_NAMES:
         return item
     global_rows, global_cols = item["global_shape"]
@@ -325,7 +327,8 @@ class UnifiedMegatronSource:
 
                 try:
                     from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
-                except ImportError:
+                except ImportError as exc:
+                    logger.warning("Shard P2P ordinary TP source disabled due to import error: %s", exc)
                     local_tp_regions = None
 
                 for bucket in self.iterator._non_expert_buckets:

@@ -45,20 +45,56 @@ def packed_copy_loader(module, param):
     return original if loader.__code__ is reference.__code__ else None
 
 
+def _has_parameter(model, name: str) -> bool:
+    try:
+        model.get_parameter(name)
+    except AttributeError:
+        return False
+    return True
+
+
 def _native_copy_name(model, name: str) -> str:
-    """Resolve a text-only namespace only when the native parameter exists."""
-    if name.startswith("model.language_model."):
-        candidate = "model." + name[len("model.language_model.") :]
-        try:
-            model.get_parameter(name)
-        except AttributeError:
-            try:
-                model.get_parameter(candidate)
-            except AttributeError:
-                pass
-            else:
-                return candidate
+    """Resolve a text-only namespace or model weight mapper only when the
+    native parameter exists."""
+    if _has_parameter(model, name):
+        return name
+    candidates = [name]
+    mapper = getattr(model, "hf_to_sglang_mapper", None)
+    if mapper is not None:
+        mapped = mapper.apply_list([name])
+        if mapped and mapped[0] not in candidates:
+            if _has_parameter(model, mapped[0]):
+                return mapped[0]
+            candidates.append(mapped[0])
+    for base in candidates:
+        for prefix, replacement in (("model.language_model.", "model."), ("language_model.", "")):
+            if base.startswith(prefix):
+                candidate = replacement + base[len(prefix) :]
+                if _has_parameter(model, candidate):
+                    return candidate
     return name
+
+
+def _supports_packed_qkv(model, resolved_param_name: str) -> bool:
+    """Qualify generic split q/k/v -> QKVParallelLinear stacking when the model
+    declares no K==V weight-tying or output gate on QKV."""
+    if resolved_param_name.startswith(("vision_tower.", "visual.", "vision_model.")):
+        return False
+    config = getattr(model, "config", None)
+    text_config = getattr(config, "text_config", config)
+    if (
+        hasattr(model, "_get_k_eq_v_layers")
+        or hasattr(getattr(model, "language_model", None), "_get_k_eq_v_layers")
+        or getattr(text_config, "attention_k_eq_v", False)
+        or getattr(text_config, "attention_output_gate", False)
+        or getattr(text_config, "head_wise_attn_gate", False)
+    ):
+        return False
+    packed = getattr(model, "packed_modules_mapping", None)
+    if isinstance(packed, dict) and "qkv_proj" in packed:
+        qkv_sources = packed["qkv_proj"]
+        return isinstance(qkv_sources, (list, tuple)) and tuple(qkv_sources) == ("q_proj", "k_proj", "v_proj")
+    return resolved_param_name.endswith(".self_attn.qkv_proj.weight")
 
 
 def target_parameter(model, hf_name: str) -> tuple[str, str | int | tuple[int, ...] | None] | None:
@@ -77,6 +113,9 @@ def target_parameter(model, hf_name: str) -> tuple[str, str | int | tuple[int, .
     if not qwen and not (
         name.rpartition(".")[0].endswith(
             (
+                ".q_proj",
+                ".k_proj",
+                ".v_proj",
                 ".gate_proj",
                 ".up_proj",
                 ".down_proj",
@@ -119,10 +158,10 @@ def target_parameter(model, hf_name: str) -> tuple[str, str | int | tuple[int, .
         (".v_proj.", ".qkv_proj.", "v"),
     ):
         if original in name:
-            # Other Q/K/V fusions have additional gates or packed layouts.
-            if not qwen and shard in ("q", "k", "v"):
+            resolved = _native_copy_name(model, name.replace(original, fused))
+            if not qwen and shard in ("q", "k", "v") and not _supports_packed_qkv(model, resolved):
                 return None
-            return _native_copy_name(model, name.replace(original, fused)), shard
+            return resolved, shard
     return _native_copy_name(model, name), None
 
 

@@ -27,7 +27,8 @@ from relax.utils.megatron_peft_utils import (
     is_lora_enabled,
     is_lora_merge_mode,
 )
-from relax.utils.reloadable_process_group import retain_process_groups
+from relax.utils.memory_utils import clear_memory
+from relax.utils.reloadable_process_group import destroy_process_groups, retain_process_groups
 
 from ..sglang import FlattenedTensorBucket, FlattenedTensorMetadata, MultiprocessingSerializer
 from .expert_layout import DirectExpertLayout, direct_expert_chunk, expert_slice_chunk
@@ -821,57 +822,6 @@ class UpdateWeightFromTensor:
         def _call_shard_p2p_rpc(engine: Any, payload: list[tuple[str, torch.Tensor]]) -> Mapping[str, Any]:
             return ray.get(_launch_shard_p2p_rpc(engine, payload))
 
-        if self._shard_p2p_driver is None or self._shard_p2p_bound_engines != tuple(all_engines):
-            if self._shard_p2p_driver is not None:
-                self._shard_p2p_driver.close()
-            slot_bytes = max(1, int(getattr(self.args, "shard_p2p_staging_buffer_size", 128))) * 1024 * 1024
-            self._shard_p2p_source = UnifiedMegatronSource(self._hf_weight_iterator, self.args)
-            self._shard_p2p_driver = ColocateShardP2PDriver(
-                rank=rank,
-                local_rank=cur_device.index or 0,
-                world_size=world_size,
-                gloo_group=gloo_group,
-                slot_bytes=slot_bytes,
-                device=cur_device,
-            )
-            source_regions, m2l, candidate_specs, source_tensors = self._shard_p2p_source.collect_local_sources(
-                rank, megatron_local_weights
-            )
-            schedule = self._shard_p2p_driver.plan_and_bind(
-                rollout_engines=all_engines,
-                source_regions=source_regions,
-                all_logical_params=sorted(candidate_specs.keys()),
-                rpc_caller=_call_shard_p2p_rpc,
-                candidate_specs=candidate_specs,
-            )
-            direct_megatron, fallback_bytes = self._shard_p2p_source.finalize_fallback_plan(
-                rank=rank,
-                world_size=world_size,
-                gloo_group=gloo_group,
-                local_megatron_to_logical=m2l,
-                direct_logical_params=schedule.direct_logical_params,
-            )
-            self._shard_p2p_bound_engines = tuple(all_engines)
-            if rank == 0:
-                logger.info(
-                    "[Shard P2P] bound fp=%s direct_hf=%d direct_megatron=%d fallback_mib=%.2f "
-                    "local_gib=%.2f remote_gib=%.2f nccl_pgs=0",
-                    schedule.topology_fingerprint[:12],
-                    len(schedule.direct_logical_params),
-                    len(direct_megatron),
-                    fallback_bytes / 1024**2,
-                    schedule.total_local_bytes / 1024**3,
-                    schedule.total_remote_bytes / 1024**3,
-                )
-        else:
-            # Refresh zero-copy views from the latest committed CPU backup dict (~0.1 ms)
-            vanilla_map = self._hf_weight_iterator._vanilla_key_map
-            source_tensors = {
-                m_name: megatron_local_weights[v_key].detach()
-                for m_name, v_key in vanilla_map.items()
-                if v_key in megatron_local_weights
-            }
-
         def _call_shard_p2p_control_all(
             cmd: list[tuple[str, torch.Tensor]], context: str
         ) -> list[list[dict[str, Any]]]:
@@ -901,22 +851,91 @@ class UpdateWeightFromTensor:
             getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
         )
         native_fps: list[list[dict[str, Any]]] = []
+        zero_cmd: list[tuple[str, torch.Tensor]] = []
         t_audit0 = monotonic()
         if run_consistency_audit:
             from relax.backends.sglang.shard_p2p_loader import encode_command
 
-            # 0) Zero SGLang parameters before native baseline so unwritten dummy/shared-KV
-            # params stay symmetrically zeroed between Native and Shard P2P fingerprints.
+            # Run native golden baseline BEFORE plan_and_bind() allocates NIXL/staging/IPC contexts
+            # so native's full-PG + TP all-gather peak never collides with Shard P2P VRAM.
             zero_cmd = encode_command("zero_params")
             _call_shard_p2p_control_all(zero_cmd, "Shard P2P consistency audit pre-native zero_params failed")
-            # 1) Seed golden native Bridge weights once on v=1 (exact ground truth)
             self._send_hf_chunk_stream(self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights))
             dist.barrier(group=gloo_group)
-            # 2) Capture fast pure-GPU bitwise fingerprints (~0.15s across all engines, 0 CPU copy)
             fp_cmd = encode_command("fingerprints")
             native_fps = _call_shard_p2p_control_all(
                 fp_cmd, "Shard P2P consistency audit native fingerprints RPC failed"
             )
+            # Release non-fallback NCCL PGs and allocator cache before NIXL/staging allocation.
+            self._retain_shard_p2p_fallback_groups()
+            if getattr(self.args, "offload_train", False) and not getattr(
+                self.args, "keep_train_process_groups", False
+            ):
+                destroy_process_groups(defer_delay=True)
+            if cur_device.type == "cuda":
+                clear_memory()
+            dist.barrier(group=gloo_group)
+            if rank == 0:
+                logger.info(
+                    "[Shard P2P] consistency_check native baseline captured in %.2fs; released non-fallback NCCL PGs",
+                    monotonic() - t_audit0,
+                )
+
+        if self._shard_p2p_driver is None or self._shard_p2p_bound_engines != tuple(all_engines):
+            if self._shard_p2p_driver is not None:
+                self._shard_p2p_driver.close()
+            slot_bytes = max(1, int(getattr(self.args, "shard_p2p_staging_buffer_size", 128))) * 1024 * 1024
+            self._shard_p2p_source = UnifiedMegatronSource(self._hf_weight_iterator, self.args)
+            self._shard_p2p_driver = ColocateShardP2PDriver(
+                rank=rank,
+                local_rank=cur_device.index or 0,
+                world_size=world_size,
+                gloo_group=gloo_group,
+                slot_bytes=slot_bytes,
+                device=cur_device,
+            )
+            source_regions, m2l, candidate_specs, source_tensors = self._shard_p2p_source.collect_local_sources(
+                rank, megatron_local_weights
+            )
+            schedule = self._shard_p2p_driver.plan_and_bind(
+                rollout_engines=all_engines,
+                source_regions=source_regions,
+                all_logical_params=sorted(candidate_specs.keys()),
+                rpc_caller=_call_shard_p2p_rpc,
+                candidate_specs=candidate_specs,
+                async_rpc_launcher=_launch_shard_p2p_rpc,
+                rpc_waiter=ray.get,
+                engine_gpu_counts=gpu_counts,
+            )
+            direct_megatron, fallback_bytes = self._shard_p2p_source.finalize_fallback_plan(
+                rank=rank,
+                world_size=world_size,
+                gloo_group=gloo_group,
+                local_megatron_to_logical=m2l,
+                direct_logical_params=schedule.direct_logical_params,
+            )
+            self._shard_p2p_bound_engines = tuple(all_engines)
+            if rank == 0:
+                logger.info(
+                    "[Shard P2P] bound fp=%s direct_hf=%d direct_megatron=%d fallback_mib=%.2f "
+                    "local_gib=%.2f remote_gib=%.2f nccl_pgs=0",
+                    schedule.topology_fingerprint[:12],
+                    len(schedule.direct_logical_params),
+                    len(direct_megatron),
+                    fallback_bytes / 1024**2,
+                    schedule.total_local_bytes / 1024**3,
+                    schedule.total_remote_bytes / 1024**3,
+                )
+        else:
+            # Refresh zero-copy views from the latest committed CPU backup dict (~0.1 ms)
+            vanilla_map = self._hf_weight_iterator._vanilla_key_map
+            source_tensors = {
+                m_name: megatron_local_weights[v_key].detach()
+                for m_name, v_key in vanilla_map.items()
+                if v_key in megatron_local_weights
+            }
+
+        if run_consistency_audit:
             # 3) Run Direct P2P in Triton VERIFY=True mode bit-for-bit against live native weights
             self._shard_p2p_sync_seq += 1
             self._shard_p2p_driver.sync_direct_weights(
@@ -1000,8 +1019,6 @@ class UpdateWeightFromTensor:
                 except Exception as exc:
                     audit_err = str(exc) or type(exc).__name__
             raise_if_any_rank_failed(audit_err, gloo_group, "Shard P2P weight consistency check failed")
-            # Audit done on v=1 -> retain ONLY minimal TP/PP fallback groups (0 EP/ETP/DP groups) for v>=2.
-            self._retain_shard_p2p_fallback_groups()
 
         defer_generation = (
             getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid

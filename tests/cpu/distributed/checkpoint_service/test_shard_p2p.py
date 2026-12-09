@@ -1153,3 +1153,1059 @@ def test_connect_rollout_engines_disables_shard_p2p_on_yaml_speculative_receiver
         engine_gpu_offsets=[0],
     )
     assert updater._use_shard_p2p is False
+
+
+def _install_fake_sglang_and_bridge_modules(monkeypatch):
+    """Register lightweight fake SGLang/Bridge layer classes in sys.modules for
+    CPU end-to-end tests without requiring Megatron/SGLang installations."""
+    import sys
+    import types
+
+    class UnquantizedLinearMethod:
+        pass
+
+    class UnquantizedEmbeddingMethod:
+        pass
+
+    class UnquantizedFusedMoEMethod:
+        load_up_proj_weight_first = False
+
+    class QKVParallelLinear(torch.nn.Module):
+        def __init__(
+            self,
+            hidden_size: int,
+            head_size: int,
+            total_num_heads: int,
+            total_num_kv_heads: int,
+            *,
+            tp_rank: int,
+            tp_size: int,
+            v_head_size: int | None = None,
+        ):
+            super().__init__()
+            self.tp_rank = tp_rank
+            self.tp_size = tp_size
+            self.total_num_heads = total_num_heads
+            self.total_num_kv_heads = total_num_kv_heads
+            self.head_size = head_size
+            self.v_head_size = v_head_size if v_head_size is not None else head_size
+            self.num_kv_head_replicas = max(1, tp_size // total_num_kv_heads)
+            self.q_proj_shard_size = (total_num_heads // tp_size) * head_size
+            local_kv_heads = max(1, total_num_kv_heads // tp_size)
+            self.kv_proj_shard_size = local_kv_heads * head_size
+            self.v_proj_shard_size = local_kv_heads * self.v_head_size
+            self.use_presharded_weights = False
+            self.quant_method = UnquantizedLinearMethod()
+            rows = self.q_proj_shard_size + self.kv_proj_shard_size + self.v_proj_shard_size
+            self.weight = torch.nn.Parameter(torch.zeros((rows, hidden_size), dtype=torch.bfloat16))
+            self.weight.output_dim = 0
+            self.weight.weight_loader = self.weight_loader
+
+        def weight_loader(self, param, loaded_weight, shard_id):
+            pass
+
+    class RowParallelLinear(torch.nn.Module):
+        def __init__(self, out_size: int, in_size: int, *, tp_rank: int, tp_size: int):
+            super().__init__()
+            self.tp_rank = tp_rank
+            self.tp_size = tp_size
+            self.use_presharded_weights = False
+            self.quant_method = UnquantizedLinearMethod()
+            self.weight = torch.nn.Parameter(torch.zeros((out_size, in_size // tp_size), dtype=torch.bfloat16))
+            self.weight.input_dim = 1
+            self.weight.weight_loader = self.weight_loader
+
+        def weight_loader(self, param, loaded_weight):
+            pass
+
+    class MergedColumnParallelLinear(torch.nn.Module):
+        def __init__(self, in_size: int, output_sizes: list[int], *, tp_rank: int, tp_size: int):
+            super().__init__()
+            self.tp_rank = tp_rank
+            self.tp_size = tp_size
+            self.output_sizes = list(output_sizes)
+            self.output_partition_sizes = [s // tp_size for s in output_sizes]
+            self.use_presharded_weights = False
+            self.quant_method = UnquantizedLinearMethod()
+            self.weight = torch.nn.Parameter(
+                torch.zeros((sum(self.output_partition_sizes), in_size), dtype=torch.bfloat16)
+            )
+            self.weight.output_dim = 0
+            self.weight.weight_loader = self.weight_loader
+
+        def weight_loader(self, param, loaded_weight, shard_id):
+            pass
+
+    class VocabParallelEmbedding(torch.nn.Module):
+        def __init__(self, org_vocab_size: int, hidden_size: int, *, tp_rank: int, tp_size: int):
+            super().__init__()
+            self.tp_rank = tp_rank
+            self.tp_size = tp_size
+            self.org_vocab_size = org_vocab_size
+            self.num_embeddings = org_vocab_size
+            self.use_presharded_weights = False
+            self.quant_method = UnquantizedEmbeddingMethod()
+            shard = org_vocab_size // tp_size
+            self.shard_indices = SimpleNamespace(
+                org_vocab_start_index=tp_rank * shard,
+                org_vocab_end_index=(tp_rank + 1) * shard,
+            )
+            self.weight = torch.nn.Parameter(torch.zeros((shard, hidden_size), dtype=torch.bfloat16))
+            self.weight.output_dim = 0
+            self.weight.weight_loader = self.weight_loader
+
+        def weight_loader(self, param, loaded_weight):
+            pass
+
+    class ParallelLMHead(VocabParallelEmbedding):
+        pass
+
+    class FusedMoE(torch.nn.Module):
+        def __init__(
+            self,
+            num_experts: int,
+            hidden_size: int,
+            intermediate_size: int,
+            *,
+            ep_rank: int,
+            ep_size: int,
+            layer_id: int = 0,
+        ):
+            super().__init__()
+            self.scheme = None
+            self.use_triton_kernels = False
+            self.use_presharded_weights = False
+            self.num_fused_shared_experts = 0
+            self.moe_runner_config = SimpleNamespace(is_gated=True)
+            self.quant_method = UnquantizedFusedMoEMethod()
+            self._num_global_routed = num_experts
+            self.layer_id = layer_id
+            self.moe_tp_size = 1
+            self.moe_tp_rank = 0
+            self._ep_rank = ep_rank
+            self._per_rank = num_experts // ep_size
+            self.w13_weight = torch.nn.Parameter(
+                torch.zeros((self._per_rank, 2 * intermediate_size, hidden_size), dtype=torch.bfloat16)
+            )
+            self.w2_weight = torch.nn.Parameter(
+                torch.zeros((self._per_rank, hidden_size, intermediate_size), dtype=torch.bfloat16)
+            )
+
+        def _map_global_expert_id_to_local_expert_id(self, expert_id: int) -> int:
+            lo = self._ep_rank * self._per_rank
+            hi = lo + self._per_rank
+            return expert_id - lo if lo <= expert_id < hi else -1
+
+    QKVParallelLinear.__module__ = "sglang.srt.layers.linear"
+    RowParallelLinear.__module__ = "sglang.srt.layers.linear"
+    MergedColumnParallelLinear.__module__ = "sglang.srt.layers.linear"
+    VocabParallelEmbedding.__module__ = "sglang.srt.layers.vocab_parallel_embedding"
+    ParallelLMHead.__module__ = "sglang.srt.layers.vocab_parallel_embedding"
+
+    class QKVMapping:
+        def __init__(self, hf_param: dict[str, str], tp_rank: int, tp_size: int):
+            self.hf_param = hf_param
+            self.tp_rank = tp_rank
+            self.tp_size = tp_size
+            self.is_expert = False
+            self.is_adapter = False
+
+        def _get_config(self, module):
+            return module.config
+
+        def local_hf_params(self, *args, **kwargs):
+            return []
+
+    class ColumnParallelMapping:
+        def __init__(self, hf_param: str, tp_rank: int, tp_size: int, shard_dim: int = 0):
+            self.hf_param = hf_param
+            self.tp_rank = tp_rank
+            self.tp_size = tp_size
+            self.shard_dim = shard_dim
+            self.is_expert = False
+            self.is_adapter = False
+
+        def local_hf_params(self, parameter, **_kwargs):
+            full = list(parameter.shape)
+            full[self.shard_dim] *= self.tp_size
+            return [
+                SimpleNamespace(
+                    name=self.hf_param,
+                    weight=parameter,
+                    shard_dim=self.shard_dim,
+                    global_weight_shape=tuple(full),
+                    shard_group="tp",
+                )
+            ]
+
+    class GatedMLPMapping:
+        def __init__(self, gate: str, up: str, tp_rank: int, tp_size: int):
+            self.hf_param = {"gate": gate, "up": up}
+            self.tp_rank = tp_rank
+            self.tp_size = tp_size
+            self.is_expert = False
+            self.is_adapter = False
+
+        def local_hf_params(self, parameter, **_kwargs):
+            half = parameter.shape[0] // 2
+            cols = parameter.shape[1]
+            return [
+                SimpleNamespace(
+                    name=self.hf_param["gate"],
+                    weight=parameter[:half],
+                    shard_dim=0,
+                    global_weight_shape=(half * self.tp_size, cols),
+                    shard_group="tp",
+                ),
+                SimpleNamespace(
+                    name=self.hf_param["up"],
+                    weight=parameter[half:],
+                    shard_dim=0,
+                    global_weight_shape=(half * self.tp_size, cols),
+                    shard_group="tp",
+                ),
+            ]
+
+    fake_bridge_pm = types.ModuleType("megatron.bridge.models.conversion.param_mapping")
+    fake_bridge_pm.QKVMapping = QKVMapping
+    fake_bridge_pm._module_uses_fsdp = lambda _mod: False
+    for mod_name in (
+        "megatron",
+        "megatron.bridge",
+        "megatron.bridge.models",
+        "megatron.bridge.models.conversion",
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
+    monkeypatch.setitem(sys.modules, "megatron.bridge.models.conversion.param_mapping", fake_bridge_pm)
+
+    return SimpleNamespace(
+        QKVParallelLinear=QKVParallelLinear,
+        RowParallelLinear=RowParallelLinear,
+        MergedColumnParallelLinear=MergedColumnParallelLinear,
+        VocabParallelEmbedding=VocabParallelEmbedding,
+        ParallelLMHead=ParallelLMHead,
+        FusedMoE=FusedMoE,
+        QKVMapping=QKVMapping,
+        ColumnParallelMapping=ColumnParallelMapping,
+        GatedMLPMapping=GatedMLPMapping,
+    )
+
+
+def _pack_megatron_qkv(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, heads: int, groups: int, qk_dim: int, v_dim: int
+) -> torch.Tensor:
+    per_group = heads // groups
+    chunks = []
+    for g in range(groups):
+        chunks.append(q[g * per_group * qk_dim : (g + 1) * per_group * qk_dim])
+        chunks.append(k[g * qk_dim : (g + 1) * qk_dim])
+        chunks.append(v[g * v_dim : (g + 1) * v_dim])
+    return torch.cat(chunks, dim=0).contiguous()
+
+
+def test_vlm_prefix_vocab_padding_replicated_kv_qkv_and_moe_end_to_end(monkeypatch) -> None:
+    """Truncated VLM-MoE end-to-end CPU verification:
+
+    - `language_model.` namespace stripping + `hf_to_sglang_mapper` (`.block_sparse_moe.` -> `.mlp.`)
+    - Megatron vocab padding clip (208 padded rows across Actor TP=4 -> 192 unpadded rows across SGLang TP=8)
+    - Replicated-KV GQA QKV (4 KV groups -> SGLang TP=8 with num_kv_head_replicas=2)
+    - Shared experts + o_proj + BF16 FusedMoE (Actor EP=4 -> SGLang EP=8, 8 experts)
+    - Negative guards for index_q_proj, vision_tower q_proj, and attention_k_eq_v models.
+    """
+    from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
+    from relax.backends.sglang import shard_p2p_loader as loader_mod
+    from relax.backends.sglang.tp_shard_adapters import target_parameter
+
+    env = _install_fake_sglang_and_bridge_modules(monkeypatch)
+    monkeypatch.setattr(loader_mod, "static_expert_layout", lambda: (env.FusedMoE, None))
+
+    hidden = 32
+    heads, groups, qk_dim = 16, 4, 4  # Q=64, K=16, V=16
+    vocab_unpadded, vocab_padded = 192, 208  # Actor TP=4 -> 52 rows/rank; SGLang TP=8 -> 24 rows/rank
+    inter = 16
+    num_experts = 8
+    actor_tp, rollout_tp = 4, 8
+
+    torch.manual_seed(7)
+    gold_embed = torch.randn((vocab_unpadded, hidden), dtype=torch.bfloat16)
+    gold_lm_head = torch.randn((vocab_unpadded, hidden), dtype=torch.bfloat16)
+    gold_q = torch.randn((heads * qk_dim, hidden), dtype=torch.bfloat16)
+    gold_k = torch.randn((groups * qk_dim, hidden), dtype=torch.bfloat16)
+    gold_v = torch.randn((groups * qk_dim, hidden), dtype=torch.bfloat16)
+    gold_o = torch.randn((hidden, heads * qk_dim), dtype=torch.bfloat16)
+    gold_sh_gate = torch.randn((inter, hidden), dtype=torch.bfloat16)
+    gold_sh_up = torch.randn((inter, hidden), dtype=torch.bfloat16)
+    gold_sh_down = torch.randn((hidden, inter), dtype=torch.bfloat16)
+    gold_exp_w1 = [torch.randn((inter, hidden), dtype=torch.bfloat16) for _ in range(num_experts)]
+    gold_exp_w3 = [torch.randn((inter, hidden), dtype=torch.bfloat16) for _ in range(num_experts)]
+    gold_exp_w2 = [torch.randn((hidden, inter), dtype=torch.bfloat16) for _ in range(num_experts)]
+
+    padded_embed = torch.cat(
+        [gold_embed, torch.full((vocab_padded - vocab_unpadded, hidden), 9.0, dtype=torch.bfloat16)]
+    )
+    padded_head = torch.cat(
+        [gold_lm_head, torch.full((vocab_padded - vocab_unpadded, hidden), -9.0, dtype=torch.bfloat16)]
+    )
+    packed_qkv_full = _pack_megatron_qkv(
+        gold_q, gold_k, gold_v, heads=heads, groups=groups, qk_dim=qk_dim, v_dim=qk_dim
+    )
+
+    attn_cfg = SimpleNamespace(
+        hidden_size=hidden,
+        num_attention_heads=heads,
+        num_query_groups=groups,
+        kv_channels=qk_dim,
+        attention_output_gate=False,
+    )
+
+    actor_eps = [EndpointIdentity(rank=r, hostname="n0", boot_id="b0", local_rank=r) for r in range(actor_tp)]
+    source_regions: list[SourceRegionSpec] = []
+    source_tensors_by_rank: dict[int, dict[str, torch.Tensor]] = {r: {} for r in range(actor_tp)}
+    candidate_specs: dict[str, dict[str, object]] = {}
+
+    def _add_items(rank: int, src_name: str, tensor: torch.Tensor, items: list[dict]) -> None:
+        source_tensors_by_rank[rank][src_name] = tensor
+        for raw in items:
+            clipped = clip_vocab_region(src_name, raw, vocab_unpadded)
+            if clipped is None:
+                continue
+            hf = clipped["hf"]
+            candidate_specs.setdefault(hf, {"shape": list(clipped["global_shape"]), "dtype": clipped["dtype"]})
+            source_regions.append(
+                SourceRegionSpec(
+                    source_rank=rank,
+                    source_param=src_name,
+                    logical_param=hf,
+                    region=TensorRegion.from_descriptor(clipped, itemsize=clipped["itemsize"]),
+                    dtype=clipped["dtype"],
+                )
+            )
+
+    for r in range(actor_tp):
+        embed_shard = padded_embed.chunk(actor_tp, dim=0)[r].contiguous()
+        head_shard = padded_head.chunk(actor_tp, dim=0)[r].contiguous()
+        qkv_shard = packed_qkv_full.chunk(actor_tp, dim=0)[r].contiguous()
+        qkv_shard.partition_dim = 0
+        qkv_shard.partition_stride = 1
+        o_shard = gold_o.chunk(actor_tp, dim=1)[r].contiguous()
+        sh_fc1_shard = torch.cat(
+            [gold_sh_gate.chunk(actor_tp, dim=0)[r], gold_sh_up.chunk(actor_tp, dim=0)[r]], dim=0
+        ).contiguous()
+        sh_fc2_shard = gold_sh_down.chunk(actor_tp, dim=1)[r].contiguous()
+
+        for src_name, tensor, mapping in (
+            (
+                "module.language_model.embedding.word_embeddings.weight",
+                embed_shard,
+                env.ColumnParallelMapping("language_model.model.embed_tokens.weight", r, actor_tp, shard_dim=0),
+            ),
+            (
+                "module.language_model.output_layer.weight",
+                head_shard,
+                env.ColumnParallelMapping("language_model.lm_head.weight", r, actor_tp, shard_dim=0),
+            ),
+            (
+                "module.language_model.decoder.layers.0.self_attention.linear_qkv.weight",
+                qkv_shard,
+                env.QKVMapping(
+                    {
+                        "q": "language_model.model.layers.0.self_attn.q_proj.weight",
+                        "k": "language_model.model.layers.0.self_attn.k_proj.weight",
+                        "v": "language_model.model.layers.0.self_attn.v_proj.weight",
+                    },
+                    r,
+                    actor_tp,
+                ),
+            ),
+            (
+                "module.language_model.decoder.layers.0.self_attention.linear_proj.weight",
+                o_shard,
+                env.ColumnParallelMapping(
+                    "language_model.model.layers.0.self_attn.o_proj.weight", r, actor_tp, shard_dim=1
+                ),
+            ),
+            (
+                "module.language_model.decoder.layers.0.mlp.shared_experts.linear_fc1.weight",
+                sh_fc1_shard,
+                env.GatedMLPMapping(
+                    "language_model.model.layers.0.block_sparse_moe.shared_experts.gate_proj.weight",
+                    "language_model.model.layers.0.block_sparse_moe.shared_experts.up_proj.weight",
+                    r,
+                    actor_tp,
+                ),
+            ),
+            (
+                "module.language_model.decoder.layers.0.mlp.shared_experts.linear_fc2.weight",
+                sh_fc2_shard,
+                env.ColumnParallelMapping(
+                    "language_model.model.layers.0.block_sparse_moe.shared_experts.down_proj.weight",
+                    r,
+                    actor_tp,
+                    shard_dim=1,
+                ),
+            ),
+        ):
+            task = SimpleNamespace(
+                mapping=mapping,
+                global_param_name=src_name,
+                megatron_module=SimpleNamespace(config=attn_cfg),
+            )
+            items = local_tp_regions(src_name, tensor, task, r, actor_tp)
+            _add_items(r, src_name, tensor, items)
+
+        # Actor EP=4 -> 2 experts per rank
+        for exp_id in (2 * r, 2 * r + 1):
+            fc1 = torch.cat([gold_exp_w1[exp_id], gold_exp_w3[exp_id]], dim=0).contiguous()
+            fc2 = gold_exp_w2[exp_id].contiguous()
+            m1 = SimpleNamespace(
+                hf_param={
+                    "gate": f"language_model.model.layers.0.block_sparse_moe.experts.{exp_id}.w1.weight",
+                    "up": f"language_model.model.layers.0.block_sparse_moe.experts.{exp_id}.w3.weight",
+                }
+            )
+            m2 = SimpleNamespace(hf_param=f"language_model.model.layers.0.block_sparse_moe.experts.{exp_id}.w2.weight")
+            _add_items(
+                r,
+                f"module.language_model.decoder.layers.0.mlp.experts.linear_fc1.weight{exp_id}",
+                fc1,
+                extract_bf16_expert_regions(
+                    f"module.language_model.decoder.layers.0.mlp.experts.linear_fc1.weight{exp_id}",
+                    fc1,
+                    m1,
+                    etp_rank=0,
+                    etp_size=1,
+                    transposes_down=False,
+                ),
+            )
+            _add_items(
+                r,
+                f"module.language_model.decoder.layers.0.mlp.experts.linear_fc2.weight{exp_id}",
+                fc2,
+                extract_bf16_expert_regions(
+                    f"module.language_model.decoder.layers.0.mlp.experts.linear_fc2.weight{exp_id}",
+                    fc2,
+                    m2,
+                    etp_rank=0,
+                    etp_size=1,
+                    transposes_down=False,
+                ),
+            )
+
+    class _Mapper:
+        def apply_list(self, names):
+            return [n.replace(".block_sparse_moe.", ".mlp.") for n in names]
+
+    class _TruncatedVLMReceiver(torch.nn.Module):
+        hf_to_sglang_mapper = _Mapper()
+        packed_modules_mapping = {
+            "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+            "index_qkv_proj": ["index_q_proj", "index_k_proj"],
+            "gate_up_proj": ["gate_proj", "up_proj"],
+        }
+
+        def __init__(self, tp_rank: int):
+            super().__init__()
+            self.config = SimpleNamespace(
+                text_config=SimpleNamespace(attention_k_eq_v=False, attention_output_gate=False)
+            )
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = env.VocabParallelEmbedding(
+                vocab_unpadded, hidden, tp_rank=tp_rank, tp_size=rollout_tp
+            )
+            layer0 = torch.nn.Module()
+            layer0.self_attn = torch.nn.Module()
+            layer0.self_attn.qkv_proj = env.QKVParallelLinear(
+                hidden, qk_dim, heads, groups, tp_rank=tp_rank, tp_size=rollout_tp
+            )
+            layer0.self_attn.o_proj = env.RowParallelLinear(
+                hidden, heads * qk_dim, tp_rank=tp_rank, tp_size=rollout_tp
+            )
+            layer0.mlp = torch.nn.Module()
+            layer0.mlp.shared_experts = torch.nn.Module()
+            layer0.mlp.shared_experts.gate_up_proj = env.MergedColumnParallelLinear(
+                hidden, [inter, inter], tp_rank=tp_rank, tp_size=rollout_tp
+            )
+            layer0.mlp.shared_experts.down_proj = env.RowParallelLinear(
+                hidden, inter, tp_rank=tp_rank, tp_size=rollout_tp
+            )
+            layer0.mlp.experts = env.FusedMoE(
+                num_experts, hidden, inter, ep_rank=tp_rank, ep_size=rollout_tp, layer_id=0
+            )
+            self.model.layers = torch.nn.ModuleList([layer0])
+            self.lm_head = env.ParallelLMHead(vocab_unpadded, hidden, tp_rank=tp_rank, tp_size=rollout_tp)
+
+    rollout_models = {r: _TruncatedVLMReceiver(r) for r in range(rollout_tp)}
+    rollout_eps = [
+        EndpointIdentity(rank=r, hostname="n1", boot_id="b1", local_rank=r, tp_rank=r) for r in range(rollout_tp)
+    ]
+    rollout_replies = [
+        {
+            "rollout_rank": r,
+            "target_regions": loader_mod.describe_target_regions(rollout_models[r], r, candidate_specs),
+        }
+        for r in range(rollout_tp)
+    ]
+    target_regions = deserialize_target_regions(rollout_replies)
+    schedule = build_slot_schedule(
+        actor_eps,
+        rollout_eps,
+        source_regions,
+        target_regions,
+        slot_bytes=64 * 1024,
+        all_logical_params=sorted(candidate_specs.keys()),
+    )
+    # 100% of candidate logical params (embed, lm_head, q/k/v, o, shared gate/up/down, 8x3 experts = 33) must go direct!
+    assert schedule.fallback_logical_params == frozenset()
+    assert len(schedule.direct_logical_params) == 33
+
+    dst_tensors_by_rank = {r: {k: p.detach() for k, p in m.named_parameters()} for r, m in rollout_models.items()}
+    execute_schedule_cpu_sim(schedule.slots_by_src, source_tensors_by_rank, dst_tensors_by_rank, slot_bytes=64 * 1024)
+
+    # Bit-exact verification on every single Rollout TP/EP rank!
+    for r, m in rollout_models.items():
+        assert torch.equal(m.model.embed_tokens.weight.detach(), gold_embed.chunk(rollout_tp, dim=0)[r])
+        assert torch.equal(m.lm_head.weight.detach(), gold_lm_head.chunk(rollout_tp, dim=0)[r])
+        # Replicated KV: num_kv_head_replicas = 8 // 4 = 2 -> rank r gets KV group r // 2
+        q_exp = gold_q.chunk(rollout_tp, dim=0)[r]
+        k_exp = gold_k.chunk(groups, dim=0)[r // 2]
+        v_exp = gold_v.chunk(groups, dim=0)[r // 2]
+        assert torch.equal(
+            m.model.layers[0].self_attn.qkv_proj.weight.detach(), torch.cat([q_exp, k_exp, v_exp], dim=0)
+        )
+        assert torch.equal(m.model.layers[0].self_attn.o_proj.weight.detach(), gold_o.chunk(rollout_tp, dim=1)[r])
+        sh_exp = torch.cat([gold_sh_gate.chunk(rollout_tp, dim=0)[r], gold_sh_up.chunk(rollout_tp, dim=0)[r]], dim=0)
+        assert torch.equal(m.model.layers[0].mlp.shared_experts.gate_up_proj.weight.detach(), sh_exp)
+        assert torch.equal(
+            m.model.layers[0].mlp.shared_experts.down_proj.weight.detach(), gold_sh_down.chunk(rollout_tp, dim=1)[r]
+        )
+        assert torch.equal(
+            m.model.layers[0].mlp.experts.w13_weight.detach()[0], torch.cat([gold_exp_w1[r], gold_exp_w3[r]], dim=0)
+        )
+        assert torch.equal(m.model.layers[0].mlp.experts.w2_weight.detach()[0], gold_exp_w2[r])
+
+    # Negative guards on target_parameter
+    m0 = rollout_models[0]
+    assert target_parameter(m0, "language_model.model.layers.0.self_attn.index_q_proj.weight") is None
+    assert target_parameter(m0, "vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight") is None
+    m0.config.text_config.attention_k_eq_v = True
+    assert target_parameter(m0, "language_model.model.layers.0.self_attn.q_proj.weight") is None
+    m0.config.text_config.attention_k_eq_v = False
+    m0.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj", "gate_proj"]}
+    assert target_parameter(m0, "language_model.model.layers.0.self_attn.q_proj.weight") is None
+
+
+def test_asymmetric_v_head_dim_qkv_end_to_end(monkeypatch) -> None:
+    """Asymmetric v_head_dim != kv_channels QKVMapping subclass end-to-end bit-
+    exact verification across both TP4 -> TP4 and TP4 -> TP2."""
+    from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
+    from relax.backends.sglang import shard_p2p_loader as loader_mod
+
+    env = _install_fake_sglang_and_bridge_modules(monkeypatch)
+
+    class AsymmetricQKVMapping(env.QKVMapping):
+        pass
+
+    hidden, heads, groups, qk_dim, v_dim = 32, 16, 4, 12, 8  # mirrors 192 / 128 aspect ratio
+    actor_tp = 4
+    torch.manual_seed(13)
+    gold_q = torch.randn((heads * qk_dim, hidden), dtype=torch.bfloat16)
+    gold_k = torch.randn((groups * qk_dim, hidden), dtype=torch.bfloat16)
+    gold_v = torch.randn((groups * v_dim, hidden), dtype=torch.bfloat16)
+    packed_full = _pack_megatron_qkv(gold_q, gold_k, gold_v, heads=heads, groups=groups, qk_dim=qk_dim, v_dim=v_dim)
+
+    cfg = SimpleNamespace(
+        hidden_size=hidden,
+        num_attention_heads=heads,
+        num_query_groups=groups,
+        kv_channels=qk_dim,
+        v_head_dim=v_dim,
+        attention_output_gate=False,
+    )
+    hf_names = {
+        "q": "model.layers.0.self_attn.q_proj.weight",
+        "k": "model.layers.0.self_attn.k_proj.weight",
+        "v": "model.layers.0.self_attn.v_proj.weight",
+    }
+
+    actor_eps = [EndpointIdentity(rank=r, hostname="n0", boot_id="b0", local_rank=r) for r in range(actor_tp)]
+    source_regions: list[SourceRegionSpec] = []
+    source_tensors_by_rank: dict[int, dict[str, torch.Tensor]] = {}
+    candidate_specs: dict[str, dict[str, object]] = {}
+    src_name = "module.decoder.layers.0.self_attention.linear_qkv.weight"
+    for r in range(actor_tp):
+        shard = packed_full.chunk(actor_tp, dim=0)[r].contiguous()
+        shard.partition_dim = 0
+        shard.partition_stride = 1
+        source_tensors_by_rank[r] = {src_name: shard}
+        task = SimpleNamespace(
+            mapping=AsymmetricQKVMapping(hf_names, r, actor_tp),
+            global_param_name=src_name,
+            megatron_module=SimpleNamespace(config=cfg),
+        )
+        items = local_tp_regions(src_name, shard, task, r, actor_tp)
+        # Contiguous Q slice per KV group -> 3 slices (Q, K, V) per rank instead of 6!
+        assert len(items) == 3
+        for item in items:
+            hf = item["hf"]
+            candidate_specs.setdefault(hf, {"shape": list(item["global_shape"]), "dtype": item["dtype"]})
+            source_regions.append(
+                SourceRegionSpec(
+                    source_rank=r,
+                    source_param=src_name,
+                    logical_param=hf,
+                    region=TensorRegion.from_descriptor(item, itemsize=item["itemsize"]),
+                    dtype=item["dtype"],
+                )
+            )
+
+    class _AsymReceiver(torch.nn.Module):
+        def __init__(self, tp_rank: int, tp_size: int):
+            super().__init__()
+            self.config = SimpleNamespace(attention_output_gate=False)
+            self.model = torch.nn.Module()
+            layer0 = torch.nn.Module()
+            layer0.self_attn = torch.nn.Module()
+            layer0.self_attn.qkv_proj = env.QKVParallelLinear(
+                hidden, qk_dim, heads, groups, tp_rank=tp_rank, tp_size=tp_size, v_head_size=v_dim
+            )
+            self.model.layers = torch.nn.ModuleList([layer0])
+
+    for rollout_tp in (4, 2):
+        models = {r: _AsymReceiver(r, rollout_tp) for r in range(rollout_tp)}
+        rollout_eps = [
+            EndpointIdentity(rank=r, hostname="n1", boot_id="b1", local_rank=r, tp_rank=r) for r in range(rollout_tp)
+        ]
+        replies = [
+            {"rollout_rank": r, "target_regions": loader_mod.describe_target_regions(models[r], r, candidate_specs)}
+            for r in range(rollout_tp)
+        ]
+        schedule = build_slot_schedule(
+            actor_eps,
+            rollout_eps,
+            source_regions,
+            deserialize_target_regions(replies),
+            slot_bytes=64 * 1024,
+            all_logical_params=sorted(candidate_specs.keys()),
+        )
+        assert schedule.fallback_logical_params == frozenset()
+        dst_tensors = {r: {k: p.detach() for k, p in m.named_parameters()} for r, m in models.items()}
+        execute_schedule_cpu_sim(schedule.slots_by_src, source_tensors_by_rank, dst_tensors, slot_bytes=64 * 1024)
+        for r, m in models.items():
+            expected = torch.cat(
+                [
+                    gold_q.chunk(rollout_tp, dim=0)[r],
+                    gold_k.chunk(rollout_tp, dim=0)[r],
+                    gold_v.chunk(rollout_tp, dim=0)[r],
+                ],
+                dim=0,
+            )
+            assert torch.equal(m.model.layers[0].self_attn.qkv_proj.weight.detach(), expected)
+
+    # Negative guards: symmetric or gated subclass of QKVMapping must stay fallback (not mis-qualified)
+    bad_cfg_sym = SimpleNamespace(**{**cfg.__dict__, "v_head_dim": qk_dim})
+    bad_task_sym = SimpleNamespace(
+        mapping=AsymmetricQKVMapping(hf_names, 0, actor_tp),
+        global_param_name=src_name,
+        megatron_module=SimpleNamespace(config=bad_cfg_sym),
+    )
+    with pytest.raises(NotImplementedError):
+        local_tp_regions(src_name, source_tensors_by_rank[0][src_name], bad_task_sym, 0, actor_tp)
+
+    bad_cfg_gate = SimpleNamespace(**{**cfg.__dict__, "attention_output_gate": True})
+    bad_task_gate = SimpleNamespace(
+        mapping=AsymmetricQKVMapping(hf_names, 0, actor_tp),
+        global_param_name=src_name,
+        megatron_module=SimpleNamespace(config=bad_cfg_gate),
+    )
+    with pytest.raises(NotImplementedError):
+        local_tp_regions(src_name, source_tensors_by_rank[0][src_name], bad_task_gate, 0, actor_tp)
+    from relax.backends.sglang.tp_shard_adapters import _supports_packed_qkv
+
+    assert (
+        _supports_packed_qkv(SimpleNamespace(config=bad_cfg_gate), "model.layers.0.self_attn.qkv_proj.weight") is False
+    )
+
+
+def test_plan_and_bind_parallel_rpc_and_filtered_remote_peers() -> None:
+    """Verify plan_and_bind launches init_endpoint and bind_schedule
+    concurrently across engines when
+    async_rpc_launcher/rpc_waiter/engine_gpu_counts are provided, and passes
+    per-dst remote_srcs_by_dst so Rollout ranks connect only to their actual
+    remote senders."""
+    from relax.backends.sglang.shard_p2p_loader import _handle_bind_schedule, _ShardP2PReceiverState, decode_command
+    from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import ColocateShardP2PDriver
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import StagingPool
+
+    driver = ColocateShardP2PDriver(rank=0, local_rank=0, world_size=1, gloo_group=None, device=torch.device("cpu"))
+    src_regions = [
+        SourceRegionSpec(
+            source_rank=0,
+            source_param="w",
+            logical_param="w",
+            region=TensorRegion(MatrixShard((0, 0), (4, 4)), 4, 2, 0),
+            dtype="torch.bfloat16",
+        )
+    ]
+    events: list[str] = []
+    bind_cmds: list[dict] = []
+
+    def async_launcher(engine_idx: int, payload: list[tuple[str, torch.Tensor]]) -> tuple[int, dict]:
+        cmd = decode_command(payload)
+        events.append(f"launch:{cmd['op']}:{engine_idx}")
+        if cmd["op"] == "bind_schedule":
+            bind_cmds.append(cmd)
+        return (engine_idx, cmd)
+
+    def waiter(futures: list[tuple[int, dict]]) -> list[dict]:
+        out = []
+        for engine_idx, cmd in futures:
+            events.append(f"wait:{cmd['op']}:{engine_idx}")
+            if cmd["op"] == "init_endpoint":
+                base = cmd["base_rollout_rank"]
+                replies = [
+                    {
+                        "rollout_rank": base,
+                        "replica_id": cmd["replica_id"],
+                        "tp_rank": 0,
+                        "pp_rank": 0,
+                        "identity": {
+                            "hostname": f"remote-host-{engine_idx}",
+                            "boot_id": f"b{engine_idx}",
+                            "device_index": 0,
+                        },
+                        "endpoint": {"agent_metadata": "", "rx_ptrs": [], "device_index": 0},
+                        "target_regions": [
+                            {
+                                "target_rank": base,
+                                "param": "w",
+                                "hf": "w",
+                                "offset": [0, 0],
+                                "shape": [4, 4],
+                                "stride": 4,
+                                "itemsize": 2,
+                                "storage_offset": 0,
+                                "dtype": "torch.bfloat16",
+                                "nbytes": 32,
+                            }
+                        ],
+                    }
+                ]
+                out.append({"success": True, "message": json.dumps({"op": "init_endpoint", "replies": replies})})
+            else:
+                out.append({"success": True, "message": json.dumps({"op": "bind_schedule", "replies": []})})
+        return out
+
+    sched = driver.plan_and_bind(
+        rollout_engines=[0, 1],
+        source_regions=src_regions,
+        all_logical_params=["w"],
+        rpc_caller=lambda *_a: (_ for _ in ()).throw(AssertionError("should use async path")),
+        candidate_specs={"w": {"shape": [4, 4], "dtype": "torch.bfloat16"}},
+        async_rpc_launcher=async_launcher,
+        rpc_waiter=waiter,
+        engine_gpu_counts=[1, 1],
+    )
+    assert sched.direct_logical_params == frozenset({"w"})
+    # Both engines must launch before either is awaited for BOTH init_endpoint and bind_schedule
+    assert events[:4] == [
+        "launch:init_endpoint:0",
+        "launch:init_endpoint:1",
+        "wait:init_endpoint:0",
+        "wait:init_endpoint:1",
+    ]
+    assert events[4:8] == [
+        "launch:bind_schedule:0",
+        "launch:bind_schedule:1",
+        "wait:bind_schedule:0",
+        "wait:bind_schedule:1",
+    ]
+    assert len(bind_cmds) == 2
+    assert bind_cmds[0]["remote_srcs_by_dst"] == {"0": [0]}
+    assert bind_cmds[1]["remote_srcs_by_dst"] == {"1": [0]}
+
+    # Receiver-side filtering: remote_srcs_by_dst limits connect_peer to needed actors only
+    import base64
+
+    class _FakeAgent:
+        def __init__(self) -> None:
+            self.added: list[bytes] = []
+
+        def add_remote_agent(self, raw: bytes) -> str:
+            self.added.append(raw)
+            return raw.decode("utf-8")
+
+        def remove_remote_agent(self, _name: str) -> None:
+            pass
+
+        def release_xfer_handle(self, _hdl) -> None:
+            pass
+
+        def deregister_memory(self, _reg) -> None:
+            pass
+
+    agent = _FakeAgent()
+    pool = StagingPool(torch.device("cpu"), slot_bytes=1024)
+    pool.agent = agent
+    model = torch.nn.Linear(2, 2)
+    model._relax_shard_p2p_state = _ShardP2PReceiverState(
+        pool=pool, rollout_rank=5, tp_rank=0, pp_rank=0, replica_id=0, identity={}, needs_native_refresh=False
+    )
+    _handle_bind_schedule(
+        model,
+        {
+            "actor_endpoints": {
+                "0": {"agent_metadata": base64.b64encode(b"a0").decode(), "rx_ptrs": [], "device_index": 0},
+                "1": {"agent_metadata": base64.b64encode(b"a1").decode(), "rx_ptrs": [], "device_index": 1},
+            },
+            "remote_srcs_by_dst": {"5": [1]},
+            "slots_by_dst": {},
+        },
+        0,
+    )
+    assert agent.added == [b"a1"]
+    pool.close()
+    driver.close()
+
+
+def test_plan_and_bind_drains_launched_futures_on_partial_launch_failure() -> None:
+    """Partial launch failures in parallel init_endpoint / bind_schedule must
+    drain already-launched engine futures before raising."""
+    from relax.backends.sglang.shard_p2p_loader import decode_command
+    from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import ColocateShardP2PDriver
+
+    src_regions = [
+        SourceRegionSpec(
+            source_rank=0,
+            source_param="m.w",
+            logical_param="w",
+            region=TensorRegion(MatrixShard((0, 0), (4, 4)), 4, 2, 0),
+            dtype="torch.bfloat16",
+        )
+    ]
+
+    # Case 1: init_endpoint fails while launching engine 1 -> engine 0 future must be drained.
+    drained_init: list[int] = []
+    driver1 = ColocateShardP2PDriver(
+        rank=0, local_rank=0, world_size=1, gloo_group=None, slot_bytes=4096, device=torch.device("cpu")
+    )
+
+    def fail_second_init(engine_idx: int, _payload):
+        if engine_idx == 1:
+            raise RuntimeError("init launch boom")
+        return engine_idx
+
+    def wait_init(futures: list[int]) -> list[dict]:
+        drained_init.extend(futures)
+        return [{"success": True, "message": json.dumps({"op": "init_endpoint", "replies": []})} for _ in futures]
+
+    with pytest.raises(RuntimeError, match="init launch boom"):
+        driver1.plan_and_bind(
+            rollout_engines=[0, 1],
+            source_regions=src_regions,
+            all_logical_params=["w"],
+            rpc_caller=lambda *_a: (_ for _ in ()).throw(AssertionError("should use async path")),
+            candidate_specs={"w": {"shape": [4, 4], "dtype": "torch.bfloat16"}},
+            async_rpc_launcher=fail_second_init,
+            rpc_waiter=wait_init,
+            engine_gpu_counts=[1, 1],
+        )
+    assert drained_init == [0]
+    driver1.close()
+
+    # Case 2: bind_schedule fails while launching engine 1 -> engine 0 bind future must be drained.
+    drained_bind: list[int] = []
+    driver2 = ColocateShardP2PDriver(
+        rank=0, local_rank=0, world_size=1, gloo_group=None, slot_bytes=4096, device=torch.device("cpu")
+    )
+
+    def fail_second_bind(engine_idx: int, payload):
+        cmd = decode_command(payload)
+        if cmd["op"] == "bind_schedule" and engine_idx == 1:
+            raise RuntimeError("bind launch boom")
+        return (engine_idx, cmd)
+
+    def wait_bind(futures: list[tuple[int, dict]]) -> list[dict]:
+        out = []
+        for engine_idx, cmd in futures:
+            if cmd["op"] == "init_endpoint":
+                base = cmd["base_rollout_rank"]
+                replies = [
+                    {
+                        "rollout_rank": base,
+                        "replica_id": cmd["replica_id"],
+                        "tp_rank": 0,
+                        "pp_rank": 0,
+                        "identity": {"hostname": f"h{engine_idx}", "boot_id": "b", "device_index": 0},
+                        "endpoint": {"agent_metadata": "", "rx_ptrs": [], "device_index": 0},
+                        "target_regions": [],
+                    }
+                ]
+                out.append({"success": True, "message": json.dumps({"op": "init_endpoint", "replies": replies})})
+            else:
+                drained_bind.append(engine_idx)
+                out.append({"success": True, "message": json.dumps({"op": "bind_schedule", "replies": []})})
+        return out
+
+    with pytest.raises(RuntimeError, match="bind launch boom"):
+        driver2.plan_and_bind(
+            rollout_engines=[0, 1],
+            source_regions=src_regions,
+            all_logical_params=["w"],
+            rpc_caller=lambda *_a: (_ for _ in ()).throw(AssertionError("should use async path")),
+            candidate_specs={"w": {"shape": [4, 4], "dtype": "torch.bfloat16"}},
+            async_rpc_launcher=fail_second_bind,
+            rpc_waiter=wait_bind,
+            engine_gpu_counts=[1, 1],
+        )
+    assert drained_bind == [0]
+    driver2.close()
+
+
+@pytest.mark.parametrize("keep_train_pgs", [False, True])
+def test_consistency_audit_releases_non_fallback_pgs_before_plan_and_bind(monkeypatch, keep_train_pgs: bool) -> None:
+    """v=1 consistency audit runs native baseline and releases non-fallback PGs
+    before plan_and_bind() allocates NIXL/staging buffers, while honoring
+    keep_train_process_groups."""
+    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
+    pytest.importorskip(
+        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
+    )
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as uwt
+    from relax.backends.sglang.shard_p2p_loader import decode_command
+    from relax.distributed.checkpoint_service.backends.shard_p2p import colocate_driver as cd
+    from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as us
+
+    events: list[str] = []
+
+    class _FakeRef:
+        def __init__(self, value):
+            self.value = value
+
+    class _FakeEngine:
+        class _Remote:
+            def __init__(self, fn):
+                self._fn = fn
+
+            def remote(self, *args, **kwargs):
+                return _FakeRef(self._fn(*args, **kwargs))
+
+        def __init__(self) -> None:
+            self.pause_generation = self._Remote(lambda: {"success": True})
+            self.flush_cache = self._Remote(lambda: {"success": True})
+            self.begin_weight_update = self._Remote(lambda: {"success": True})
+            self.end_weight_update = self._Remote(lambda: {"success": True})
+            self.update_weight_version = self._Remote(lambda **_kw: {"success": True})
+            self.continue_generation = self._Remote(lambda: {"success": True})
+            self.update_weights_from_tensor = self._Remote(self._rpc)
+
+        def _rpc(self, serialized_named_tensors, load_format=None, flush_cache=False):
+            payload = uwt.MultiprocessingSerializer.deserialize(serialized_named_tensors[0])
+            cmd = decode_command(payload)
+            op = cmd["op"]
+            events.append(f"rpc:{op}")
+            if op == "fingerprints":
+                replies = [{"tp_rank": 0, "fingerprints": {"w": [4, 1, 2, 3, 0]}}]
+            else:
+                replies = [{"tp_rank": 0, "zeroed": 1}]
+            return {"success": True, "message": json.dumps({"op": op, "replies": replies})}
+
+    class _FakeSource:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def collect_local_sources(self, _rank, _weights):
+            return [], {}, {"w": {"shape": [2, 2], "dtype": "torch.bfloat16"}}, {}
+
+        def finalize_fallback_plan(self, **_kw):
+            return set(), 0
+
+        def iter_fallback_hf_chunks(self, *_a, **_kw):
+            events.append("fallback_iter")
+            return iter([])
+
+    class _FakeDriver:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        def plan_and_bind(self, **_kw):
+            events.append("plan_and_bind")
+            return SimpleNamespace(
+                topology_fingerprint="0123456789ab",
+                direct_logical_params=frozenset({"w"}),
+                total_local_bytes=0,
+                total_remote_bytes=0,
+            )
+
+        def sync_direct_weights(self, *, verify: bool = False, **_kw):
+            events.append(f"sync_direct:verify={verify}")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(uwt.ray, "get", lambda ref: [r.value for r in ref] if isinstance(ref, list) else ref.value)
+    monkeypatch.setattr(uwt, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(uwt, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(uwt.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(uwt.dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(uwt.dist, "barrier", lambda group=None: None)
+    monkeypatch.setattr(uwt.dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(
+        uwt,
+        "raise_if_any_rank_failed",
+        lambda err, *_a, **_kw: (_ for _ in ()).throw(RuntimeError(err)) if err else None,
+    )
+    monkeypatch.setattr(
+        uwt,
+        "destroy_process_groups",
+        lambda defer_delay=False: events.append(f"destroy_pgs:defer={defer_delay}"),
+    )
+    monkeypatch.setattr(cd, "ColocateShardP2PDriver", _FakeDriver)
+    monkeypatch.setattr(us, "UnifiedMegatronSource", _FakeSource)
+
+    updater = uwt.UpdateWeightFromTensor.__new__(uwt.UpdateWeightFromTensor)
+    updater.args = SimpleNamespace(
+        colocate=True,
+        hybrid=False,
+        inference_recovery=False,
+        offload_train=True,
+        keep_train_process_groups=keep_train_pgs,
+        rollout_num_gpus_per_engine=1,
+        update_weight_buffer_size=128 * 1024 * 1024,
+        shard_p2p_staging_buffer_size=128,
+        check_shard_p2p_weight_consistency=True,
+    )
+    updater.weight_version = 0
+    updater.rollout_engines = [_FakeEngine()]
+    updater._colocate_gpu_counts = (1,)
+    updater._shard_p2p_driver = None
+    updater._shard_p2p_source = None
+    updater._shard_p2p_bound_engines = None
+    updater._shard_p2p_sync_seq = 0
+    updater._route_experts = False
+    updater.weights_getter = lambda: {}
+    updater._hf_weight_iterator = SimpleNamespace(
+        param_filter=SimpleNamespace(begin=lambda *_a: None, complete=lambda *_a: None),
+        get_hf_weight_chunks=lambda _w: events.append("native_chunks") or iter([]),
+    )
+    updater._send_hf_chunk_stream = lambda it: list(it)
+    updater._retain_shard_p2p_fallback_groups = lambda: events.append("retain_fallback_pgs")
+
+    updater._update_weights_shard_p2p()
+
+    expected_pre = [
+        "rpc:zero_params",
+        "native_chunks",
+        "rpc:fingerprints",
+        "retain_fallback_pgs",
+    ]
+    if not keep_train_pgs:
+        expected_pre.append("destroy_pgs:defer=True")
+    expected_post = [
+        "plan_and_bind",
+        "sync_direct:verify=True",
+        "rpc:zero_params",
+        "sync_direct:verify=False",
+        "fallback_iter",
+        "rpc:fingerprints",
+    ]
+    assert events == expected_pre + expected_post

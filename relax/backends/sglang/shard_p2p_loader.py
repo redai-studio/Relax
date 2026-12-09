@@ -290,6 +290,8 @@ def _bf16_fused_moe_targets(
 ) -> list[dict[str, Any]]:
     """Extract address-free target regions for BF16 `FusedMoE`
     (`UnquantizedFusedMoEMethod`)."""
+    if not any(spec.get("dtype") == str(torch.bfloat16) and ".experts." in hf for hf, spec in candidate_specs.items()):
+        return []
     layout = static_expert_layout()
     if layout is None:
         return []
@@ -314,6 +316,9 @@ def _bf16_fused_moe_targets(
         module = modules.get(module_name)
         if module is None and module_name.startswith("model.language_model."):
             module_name = "model." + module_name[len("model.language_model.") :]
+            module = modules.get(module_name)
+        elif module is None and module_name.startswith("language_model."):
+            module_name = module_name[len("language_model.") :]
             module = modules.get(module_name)
         if (
             not isinstance(module, fused_moe)
@@ -525,6 +530,10 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
     for src_rank_str, shm_name in cmd.get("ipc_signal_names_by_dst", {}).get(my_key, {}).items():
         state.local_channels[int(src_rank_str)] = LocalIpcSignalChannel(str(shm_name), create=False)
     actor_endpoints = cmd.get("actor_endpoints", {})
+    remote_srcs_by_dst = cmd.get("remote_srcs_by_dst")
+    if remote_srcs_by_dst is not None:
+        needed_srcs = {str(s) for s in remote_srcs_by_dst.get(my_key, ())}
+        actor_endpoints = {k: v for k, v in actor_endpoints.items() if k in needed_srcs}
     active_actor_ranks = {int(src_rank_str) for src_rank_str in actor_endpoints}
     for stale_peer in sorted(set(state.pool._peer_names) - active_actor_ranks):
         state.pool.disconnect_peer(stale_peer)
