@@ -690,6 +690,11 @@ def _refill_frozen_ple_tables(model) -> None:
     """
     chunks = model if isinstance(model, (list, tuple)) else [model]
     for chunk in chunks:
+        # Checkpoint routing/preflight tests use lightweight placeholders
+        # (None, strings, Namespaces) to exercise loading decisions without a
+        # real model. They have no PLE modules to refill.
+        if not hasattr(chunk, "modules"):
+            continue
         for module in chunk.modules():
             load_table = getattr(module, "load_table", None)
             if load_table is None or getattr(module, "_table_loaded", True):

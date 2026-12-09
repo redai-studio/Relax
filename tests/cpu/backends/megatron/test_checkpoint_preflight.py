@@ -41,6 +41,7 @@ def _load_checkpoint_module():
         "_is_dir_nonempty",
         "_metadata_value",
         "_load_checkpoint_metadata",
+        "_refill_frozen_ple_tables",
         "_validate_reward_model_tensor_metadata",
         "_alias_renamed_transfer_queue_enum",
         "_format_opt_param_scheduler_error",
