@@ -172,14 +172,14 @@ class _ConsumerReadAhead:
         # backward, so retain all cached layers of the current group.
         protected = {key for key in group if key in self.cache.entries}
         protected_bytes = sum(self.cache.entries[key][1] for key in protected)
-        remaining = self.cache.capacity_bytes - self.cache.pinned_arena_bytes - protected_bytes - reserved
+        remaining = self.cache.capacity_bytes - protected_bytes - reserved
         for candidate in group.values():
             if candidate is source:
                 following = True
                 continue
             if not following or candidate.released or candidate._cache_key in protected:
                 continue
-            size = self.cache._staging_reservation(candidate)
+            size = self.cache._source_bytes[candidate._cache_key] * 2
             if size > remaining:
                 blocked_current = True
                 break
@@ -202,13 +202,13 @@ class _ConsumerReadAhead:
                 reserved = target.reader.read_scratch_bytes
                 protected.update(key for key in group if key in self.cache.entries)
                 protected_bytes = sum(self.cache.entries[key][1] for key in protected)
-                remaining = self.cache.capacity_bytes - self.cache.pinned_arena_bytes - protected_bytes - reserved
+                remaining = self.cache.capacity_bytes - protected_bytes - reserved
                 for candidate in group.values():
                     if candidate.released or candidate._cache_key in self.cache.entries:
                         continue
                     if candidate.kind != "moe":
                         break
-                    size = self.cache._staging_reservation(candidate)
+                    size = 2 * self.cache._source_bytes[candidate._cache_key]
                     if size > remaining:
                         break
                     sources.append(candidate)
@@ -220,7 +220,7 @@ class _ConsumerReadAhead:
         for key in tuple(self.cache.entries):
             if self.cache.bytes + reserved <= self.cache.capacity_bytes:
                 break
-            if key not in protected and self.cache.entries[key][1]:
+            if key not in protected:
                 self.cache.discard(key)
                 self.cache.evictions += 1
         staging = tuple(candidate._allocate_staging() for candidate in sources)

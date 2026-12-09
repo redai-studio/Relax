@@ -74,12 +74,6 @@ class MegatronConsumer(Consumer):
             else:
                 actor.fill_indexer_replay(data_iterator, num_microbatches, batch)
         self.bind_batch_inputs(actor.model, batch, region)
-        if (
-            cache is not None
-            and not getattr(actor.args, "hybrid", False)
-            and not getattr(actor.args, "fully_async", False)
-        ):
-            cache.prepare_pinned_arena()
         return cache
 
     def bind_batch_inputs(self, models: Any, batch: dict[str, Any], region: ReplayRegion | None) -> None:
@@ -185,7 +179,6 @@ def log_reference_replay_metrics(cache: ConsumerTensorCache | None, args: Any, r
         "replay/cache_hits": cache.hits,
         "replay/cache_evictions": cache.evictions,
         "replay/cache_peak_bytes": cache.peak_bytes,
-        "replay/pinned_arena_peak_bytes": cache.pinned_arena_peak_bytes,
         "replay/prefetch_peak_bytes": cache.prefetch_peak_bytes,
     }
     for name, value in getattr(cache, "_ordered_stats", {}).items():
