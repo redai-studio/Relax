@@ -36,7 +36,7 @@ def _qwen38_indexer_pairs(length: int, budget: int, ratio: int) -> int:
 def _estimate_qwen38_flops(
     config: Any, tokens_sum: int, batch_seqlens: list[int], delta_time: float, **kwargs: Any
 ) -> float:
-    """Useful FLOPs for Qwen3.8 with a frozen indexer.
+    """Useful FLOPs for Qwen3.8/Qwen4 with a forward-only QSA indexer.
 
     Includes language fwd/bwd, frozen auxiliary forwards and PLE conv input
     gradients. PLE projections/norms/conv may be all frozen or all trainable.
@@ -45,16 +45,21 @@ def _estimate_qwen38_flops(
     recomputation, padding, communication, duplicated CP work and small
     elementwise/top-k operations. Document boundaries remain independent. MTP
     supports the one-QSA-layer recipe with optional detachment: its MoE/QSA/HC
-    block, stream-wise input projections and full-token LM head are included.
-    Embedding lookups are not dense vocabulary matmuls; their backward scatter-
-    adds are excluded alongside other elementwise operations. Unvalidated
-    training policies return zero rather than a misleading MFU.
+    block, stream-wise input projections and observed output-head rows are
+    included. Head rows default to full sequences when the runtime has no
+    projection counts. Embedding lookups are not dense vocabulary matmuls;
+    their backward scatter-adds are excluded alongside other elementwise
+    operations.
     """
     if kwargs.get("lora_rank", 0) or kwargs.get("only_train_params_name_list"):
         logger.warning("Qwen3.8 MFU does not support LoRA or selective trainable-parameter policies.")
         return 0.0
+    # Without the auxiliary loss, attention consumes discrete block selections.
+    # This cuts the gradient path through both backbone and MTP indexers.
+    if kwargs.get("qsa_indexer_loss_coeff", 0.0) != 0:
+        logger.warning("QSA indexer auxiliary-loss FLOPs are not included in the Qwen3.8/Qwen4 estimate.")
+        return float("nan")
     patterns = kwargs.get("freeze_params_name_list") or []
-    frozen_indexer = any(re.search(pattern, "decoder.layers.0.self_attention.indexer.weight") for pattern in patterns)
     # Match real PLE parameter suffixes rather than a nonexistent module weight.
     # Only layer-independent, uniform policies are audited here; partial freezes
     # must not silently inherit the FLOPs of a fully frozen/trainable PLE branch.
@@ -96,19 +101,14 @@ def _estimate_qwen38_flops(
         valid_detach_paths = isinstance(detach_paths, (tuple, list)) and all(
             path in ("embedding", "backbone", "lm-head") for path in detach_paths
         )
-        frozen_mtp_indexer = any(
-            re.search(pattern, "mtp.layers.0.mtp_model_layer.layers.0.self_attention.indexer.weight")
-            for pattern in patterns
-        )
         if (
             kwargs.get("mtp_num_layers") != 1
             or not valid_detach_paths
             or mtp_types not in (["full_attention"], ["qwen_sparse_attention"], ["indexed_attention"])
-            or not frozen_mtp_indexer
             or kwargs.get("mtp_only_training", False)
         ):
             logger.warning(
-                "Qwen3.8 MFU requires one QSA MTP layer, a frozen indexer, joint backbone training, "
+                "Qwen3.8 MFU requires one QSA MTP layer, joint backbone training, "
                 "and mtp_detach_paths drawn from embedding/backbone/lm-head (or none)."
             )
             return 0.0
@@ -116,13 +116,12 @@ def _estimate_qwen38_flops(
         # Detached output weights still propagate gradients into MTP hidden states.
         mtp_head_factor = 4 if "lm-head" in detach_paths else 6
     if (
-        not frozen_indexer
-        or not (all(frozen_ple) or train_ple_branch)
+        not (all(frozen_ple) or train_ple_branch)
         or not uniform_ple_policy
         or (images and frozen_vision != frozen_vision_projection)
     ):
         logger.warning(
-            "Qwen3.8 MFU requires jointly frozen/trainable vision and projection, a frozen indexer, "
+            "Qwen3.8 MFU requires jointly frozen/trainable vision and projection, "
             "and fully frozen PLE, "
             "fully trainable PLE, or only its lookup table frozen; other partial freezes are not supported."
         )
@@ -154,7 +153,7 @@ def _estimate_qwen38_flops(
     linear += 6 * linear_layers * hidden * (2 * key_width + 3 * value_width + 2 * text.linear_num_value_heads)
     linear += 6 * linear_layers * (2 * key_width + value_width) * text.linear_conv_kernel_dim
     linear += 22 * linear_layers * text.linear_num_value_heads * text.linear_key_head_dim * text.linear_value_head_dim
-    # QSA attention projections/gate and frozen indexer projection.
+    # QSA attention projections/gate and forward-only indexer projection.
     linear += 6 * qsa_layers * hidden * (3 * text.num_attention_heads + 2 * text.num_key_value_heads) * text.head_dim
     linear += 2 * qsa_layers * hidden * (text.indexer_n_heads + text.indexer_kv_heads) * text.indexer_head_dim
     # Hyper-connections include the final output reduction and both sublayers.
@@ -176,11 +175,10 @@ def _estimate_qwen38_flops(
     linear += projection_factor * ple_layers * text.ple_embed_dim * hidden * (channels + 1)
     linear += conv_factor * ple_layers * channels * hidden * text.ple_conv_kernel_size
     head_tokens = kwargs.get("lm_head_tokens", tokens_sum)
-    # MTP shifts with zero fill without shortening packed sequences, and its
-    # output projection runs before loss masking, even with chunked main logits.
-    total = linear * tokens_sum + hidden * text.vocab_size * (
-        6 * head_tokens + mtp_head_factor * mtp_layers * tokens_sum
-    )
+    # Observed MTP projection rows sum all prediction depths. The decoder still
+    # processes complete sequences even when the loss heads select fewer rows.
+    mtp_head_tokens = kwargs.get("mtp_head_tokens", mtp_layers * tokens_sum)
+    total = linear * tokens_sum + hidden * text.vocab_size * (6 * head_tokens + mtp_head_factor * mtp_head_tokens)
     total += (
         12
         * qsa_layers

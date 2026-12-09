@@ -66,11 +66,8 @@ _SGLANG_PASSTHROUGH_SKIP_ARGS = (
 def is_managed_opd_teacher_enabled(args: Any) -> bool:
     return (
         args.use_opd
-        and getattr(args, "opd_type", None) == "sglang"
-        and (
-            getattr(args, "teacher_hf_checkpoint", None) is not None
-            or getattr(args, "opd_teacher_routes", None) is not None
-        )
+        and args.opd_type == "sglang"
+        and (args.teacher_hf_checkpoint is not None or args.opd_teacher_routes is not None)
         and args.resource is not None
         and "teacher" in args.resource
     )
@@ -145,7 +142,7 @@ def build_teacher_overrides(args: Any, colocate_sync: bool = False) -> dict[str,
     overrides["model_path"] = args.teacher_hf_checkpoint
     overrides.setdefault("load_format", "auto")
     overrides.setdefault("enable_memory_saver", colocate_sync)
-    if getattr(args, "opd_teacher_delta_dir", None):
+    if args.opd_teacher_delta_dir:
         from relax.backends.sglang.adts import LOADER
 
         # Match the weight layout of the SGLang TP group used to build the package.
@@ -166,6 +163,8 @@ def build_teacher_overrides(args: Any, colocate_sync: bool = False) -> dict[str,
 
 def build_teacher_engine_args(args: Any, overrides: dict[str, object]) -> Any:
     teacher_args = copy.copy(args)
+    if "model_path" in overrides:
+        teacher_args.hf_checkpoint = overrides["model_path"]
     # Only policy generations contribute replay data to the training batch.
     teacher_args.use_rollout_routing_replay = False
     teacher_args.use_rollout_indexer_replay = False
@@ -216,7 +215,7 @@ def maybe_start_managed_opd_teacher(args: Any, *, runtime_env: dict | None = Non
         return None, None
 
     # ── Multi-teacher (MOPD) path: --opd-teacher-routes ────────────────────
-    routes_json = getattr(args, "opd_teacher_routes", None)
+    routes_json = args.opd_teacher_routes
     if routes_json is not None:
         return _start_managed_multi_teacher(args, routes_json, runtime_env=runtime_env)
 
@@ -241,7 +240,7 @@ def maybe_start_managed_opd_teacher(args: Any, *, runtime_env: dict | None = Non
     # engine). When the per-engine knob is unset, fall back to a single replica
     # that uses all teacher GPUs (backward-compatible with the previous default).
     _, teacher_total_gpus = args.resource["teacher"]
-    gpus_per_replica = getattr(args, "teacher_num_gpus_per_engine", None) or teacher_total_gpus
+    gpus_per_replica = args.teacher_num_gpus_per_engine or teacher_total_gpus
     assert teacher_total_gpus % gpus_per_replica == 0, (
         f"teacher GPUs in --resource ({teacher_total_gpus}) must be divisible by "
         f"--teacher-num-gpus-per-engine ({gpus_per_replica})."
@@ -378,8 +377,8 @@ def _start_managed_multi_teacher(
     import ray
 
     _, total_teacher_gpus = args.resource["teacher"]
-    teacher_tp = getattr(args, "teacher_num_gpus_per_engine", None)
-    delta_dir = getattr(args, "opd_teacher_delta_dir", None)
+    teacher_tp = args.teacher_num_gpus_per_engine
+    delta_dir = args.opd_teacher_delta_dir
     if delta_dir:
         from relax.backends.sglang.adts import package_teacher_ids
 
@@ -477,7 +476,7 @@ def _start_managed_multi_teacher(
 
     # Inject the routes map so per-sample routing works via _pick_teacher_url.
     args.opd_teacher_routes_map = url_routes
-    opd_teacher_key = getattr(args, "opd_teacher_key", None) or "data_source"
+    opd_teacher_key = args.opd_teacher_key or "data_source"
     logger.info(f"[MOPD teacher] all teachers ready. key='{opd_teacher_key}', routes={list(url_routes.keys())}")
 
     # Return the shared PG so the controller reuses it for actor/rollout. Second
@@ -898,8 +897,8 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
             "(choose reverse_kl or low_var_kl)."
         )
 
-    opd_kl_coef = float(getattr(args, "opd_kl_coef", 0.0) or 0.0)
-    opd_loss_coef = float(getattr(args, "opd_loss_coef", 0.0) or 0.0)
+    opd_kl_coef = float(args.opd_kl_coef or 0.0)
+    opd_loss_coef = float(args.opd_loss_coef or 0.0)
 
     is_eopd = bool(args.opd_fkl_entropy_gate)
     is_adv_mode = opd_kl_coef != 0.0 and opd_loss_coef == 0.0
@@ -986,7 +985,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
         # _start_managed_multi_teacher; here we only validate the spec.
         opd_teacher_routes = args.opd_teacher_routes
         if opd_teacher_routes is not None:
-            if getattr(args, "teacher_hf_checkpoint", None) is not None:
+            if args.teacher_hf_checkpoint is not None:
                 raise ValueError(
                     "--opd-teacher-routes is mutually exclusive with --teacher-hf-checkpoint. "
                     "Use routes for multi-teacher, or a single checkpoint for single-teacher."
@@ -1000,7 +999,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
                 routes_map = _parse_teacher_routes(
                     opd_teacher_routes,
                     args.resource["teacher"][1],
-                    getattr(args, "teacher_num_gpus_per_engine", None),
+                    args.teacher_num_gpus_per_engine,
                 )
                 log.info(
                     "MOPD managed multi-teacher enabled: %d teachers, key='%s', sources=%s",
@@ -1010,9 +1009,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
                 )
 
         has_managed_teacher = (
-            getattr(args, "teacher_hf_checkpoint", None) is not None
-            and args.resource is not None
-            and "teacher" in args.resource
+            args.teacher_hf_checkpoint is not None and args.resource is not None and "teacher" in args.resource
         )
         has_managed_multi_teacher = (
             opd_teacher_routes is not None and args.resource is not None and "teacher" in args.resource
@@ -1032,7 +1029,7 @@ def _get_opd_transfer_schema(args: Namespace) -> list[str]:
 
 
 def consume_opd_train_data(data_fields: list[str], args: Namespace) -> None:
-    if not (args.use_opd and getattr(args, "opd_type", None) == "sglang"):
+    if not (args.use_opd and args.opd_type == "sglang"):
         return
     for _f in _get_opd_transfer_schema(args):
         if _f not in data_fields:
@@ -1500,7 +1497,7 @@ def compute_policy_opd_loss(
     old_log_probs: torch.Tensor,
     log_probs_and_entropy: dict[str, list[torch.Tensor]],
 ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
-    opd_loss_coef = float(getattr(args, "opd_loss_coef", 0.0))
+    opd_loss_coef = float(args.opd_loss_coef)
     if opd_loss_coef == 0.0:
         return None, {}
 
@@ -1524,7 +1521,7 @@ def compute_policy_opd_loss(
         device = log_probs.device
         per_token_kl_chunks: list[torch.Tensor] = []
         _eopd = bool(args.opd_fkl_entropy_gate)
-        _eopd_tau = float(getattr(args, "opd_fkl_entropy_threshold", 0.8))
+        _eopd_tau = float(args.opd_fkl_entropy_threshold)
         _eopd_gate_sum = 0.0
         _eopd_tok_cnt = 0.0
         _eopd_ent_sum = 0.0

@@ -95,10 +95,12 @@ def test_sc_tensor_conversion_preserves_wire_values_dtypes_and_multirow_denomina
     assert data["sample_index_mask_sums"].tolist() == [5, 5, 2, 2, 2, 2, 2, 2, 2]
     for i, sample in enumerate(samples):
         ids, probs = data["rollout_topk_token_ids"][i], data["rollout_topk_log_probs"][i]
-        assert ids.dtype == torch.int64
+        assert ids.dtype == torch.int32
         assert probs.dtype == torch.float32
         assert ids.shape == probs.shape == (2 * sample.response_length,)
-        torch.testing.assert_close(ids.reshape(-1, 2), torch.tensor([[1, 2]] * sample.response_length))
+        torch.testing.assert_close(
+            ids.reshape(-1, 2), torch.tensor([[1, 2]] * sample.response_length, dtype=torch.int32)
+        )
         torch.testing.assert_close(
             probs.reshape(-1, 2), torch.log(torch.tensor([[0.6, 0.4]] * sample.response_length))
         )

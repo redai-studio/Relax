@@ -189,6 +189,9 @@ def _load_model_provider(monkeypatch, provider=None):
 def _bridge_args(**overrides):
     values = {
         "megatron_to_hf_mode": "bridge",
+        "sft_chunked_logits": False,
+        "sft_async_prepack": False,
+        "qwen38_sft_mok_packing": False,
         "task_type": "causal_lm",
         "hf_checkpoint": "fake-hf",
         "attention_backend": "flash",

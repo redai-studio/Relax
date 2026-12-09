@@ -86,6 +86,9 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "agentic_obs_train_generation_id": "generation",
         "dump_agentic_obs_media": False,
         "agentic_prelaunch": False,
+        "agentic_runtime_groups": None,
+        "agentic_native_replay_dir": None,
+        "agentic_program_admission": False,
         "num_rollout": 10,
         "reward_key": None,
         "use_rollout_routing_replay": False,
@@ -339,6 +342,7 @@ def test_export_id_column_is_gated_on_the_flag(tmp_path) -> None:
         "reward_key": None,
         "multimodal_keys": None,
         "use_opd": False,
+        "dump_agentic_obs_media": False,
         "debug_train_only": True,
         "n_samples_per_prompt": 1,
         "loss_type": "grpo",
@@ -1596,7 +1600,7 @@ def test_cleanup_failure_preserves_published_export(tmp_path, rollout_module, mo
     from relax.agentic.pipeline import SessionExportTransport
     from relax.agentic.session import service
 
-    args = _obs_args(tmp_path, agentic_session_lifecycle=False)
+    args = _obs_args(tmp_path)
     shard = object.__new__(service.AgenticSessionShard.__ray_metadata__.modified_class)
     shard.args = args
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=3)
@@ -1862,7 +1866,6 @@ def _session_observation_fixture(tmp_path):
     shard = object.__new__(service.AgenticSessionShard.__ray_metadata__.modified_class)
     shard.args = _obs_args(
         tmp_path,
-        agentic_session_lifecycle=False,
         partial_rollout=True,
         partial_rollout_max_aborted_count=3,
         fully_async=False,
@@ -2188,9 +2191,8 @@ def test_session_cleanup_diagnostics_do_not_change_success(tmp_path, rollout_mod
 
     async def scenario():
         shard, session = _session_observation_fixture(tmp_path)
-        shard.args.agentic_session_lifecycle = True
-        shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
-        shard._generation_backend.close_session = AsyncMock(return_value=False)
+        shard.args.router_decode_policy = "session_least_load"
+        shard._generation_backend.release_routing_key = AsyncMock(side_effect=RuntimeError("routing seal unavailable"))
         session.observation.export_ids = [(3 << 56) + 1]
         outcome = SessionExportTransport(exports=({"sample_payload": {"sample_export_id": (3 << 56) + 1}},))
         await shard._finish_session(session, outcome)
@@ -2201,7 +2203,7 @@ def test_session_cleanup_diagnostics_do_not_change_success(tmp_path, rollout_mod
 
     asyncio.run(scenario())
     (terminal,) = _read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
-    assert terminal["diagnostics"][0]["reason_code"] == "session_close_failed"
+    assert terminal["diagnostics"][0]["reason_code"] == "routing_key_release_failed"
     assert terminal["status"] == "completed" and terminal["is_terminal"]
     assert terminal["export_ids"] == [str((3 << 56) + 1)]
 
@@ -2214,9 +2216,7 @@ def test_shutdown_records_terminal_session_before_closing_writer(tmp_path, rollo
 
     async def scenario():
         shard, session = _session_observation_fixture(tmp_path)
-        shard.args.agentic_session_lifecycle = True
         shard._permit_cleanup_tasks = set()
-        shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
         entered, acknowledge = asyncio.Event(), asyncio.Event()
 
         async def close(*_args, **_kwargs):
@@ -2224,7 +2224,8 @@ def test_shutdown_records_terminal_session_before_closing_writer(tmp_path, rollo
             await acknowledge.wait()
             return True
 
-        shard._generation_backend.close_session = close
+        shard.args.router_decode_policy = "session_least_load"
+        shard._generation_backend.release_routing_key = close
         shard._generation_backend.shutdown = AsyncMock()
         outcome = SessionExportTransport(exports=())
         await shard._finish_session(session, outcome)

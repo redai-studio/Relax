@@ -255,7 +255,7 @@ def test_train_one_step_preserves_logical_batch_and_capture(
         param_groups=[],
         mtp_only_training=False,
     )
-    scheduler = SimpleNamespace(step=lambda increment: calls["scheduler"].append(increment), mtp_only_training=False)
+    scheduler = SimpleNamespace(step=lambda increment: calls["scheduler"].append(increment))
     optimizer_observations = []
     monkeypatch.setattr(train_hooks, "record_optimizer_result", optimizer_observations.append)
     monkeypatch.setattr(model_module, "get_args", lambda: args)
@@ -300,7 +300,7 @@ def test_train_one_step_preserves_logical_batch_and_capture(
         rollout_id=0,
         step_id=3,
         data_iterator=[[]],
-        model=[SimpleNamespace(zero_grad_buffer=lambda: None, mtp_only_training=False)],
+        model=[SimpleNamespace(zero_grad_buffer=lambda: None)],
         optimizer=optimizer,
         opt_param_scheduler=scheduler,
         num_microbatches=1,
@@ -360,6 +360,7 @@ def _make_opd_policy_args(clip: str, per_token: bool, use_tis: bool = False) -> 
         opd_log_prob_top_k=0,
         opd_norm_mode="tail",
         opd_log_prob_min_clamp=None,
+        opd_fkl_entropy_threshold=0.8,
         opd_per_token_clip=0.5 if clip == "per_token" else None,
         opd_is_clip=1.0 if clip == "is" else None,
         mtp_only_training=False,

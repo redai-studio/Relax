@@ -100,9 +100,9 @@ class SessionPool:
     node.
 
     Stable flock files hold live slots. A persistent identity-bound debit
-    fences owner death until the existing Harbor cgroup/supervisor receipt
-    proves release. Train and Eval use the same pool; logical Group assembly
-    remains in Relax.
+    fences owner death until the existing Harbor supervisor receipt proves
+    release. Train and Eval use the same pool; logical Group assembly remains
+    in Relax.
     """
 
     def __init__(self, cache_root: Path, scope: str, capacity: int) -> None:

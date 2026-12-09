@@ -94,7 +94,11 @@ def test_micro_batch_list_iterator_observability_excludes_vpp_padding(monkeypatc
         "advantages": [torch.ones(2), torch.ones(2)],
     }
     iterator = stream_module.MicroBatchListIterator([(batch, None), (batch, None)], dummy_after=1)
-    args = Namespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test")
+    args = Namespace(
+        dump_agentic_obs=str(tmp_path),
+        agentic_obs_run_id="run_test",
+        dump_agentic_obs_media=False,
+    )
     with observe_train_step(args, 1, 0):
         actual, _ = next(iterator)
         capture_training_input(actual)
@@ -255,6 +259,35 @@ def test_prefetched_raw_payload_skips_second_tq_rpc(monkeypatch):
 
     assert rollout_data is None
     assert batch_meta is meta
+
+
+@pytest.mark.parametrize(
+    ("rank", "first_stage_fields", "keep_pixels"), [(0, ("pixels",), True), (1, ("pixels",), False), (1, (), True)]
+)
+def test_per_rank_fetch_preserves_model_owned_media_fields(monkeypatch, rank, first_stage_fields, keep_pixels):
+    stream = _load_stream_module(monkeypatch)
+    monkeypatch.setattr(stream.mpu, "is_pipeline_first_stage", lambda: rank == 0, raising=False)
+    monkeypatch.setitem(sys.modules, "tensordict.tensorclass", types.SimpleNamespace(NonTensorData=Namespace))
+    fields = {"pixels": torch.zeros(2), "grid": torch.ones(2)}
+    payload = {"multimodal_train_inputs": [Namespace(data=fields), Namespace(data=None)]}
+    batch, _ = stream.get_data_from_transfer_queue(
+        args=Namespace(first_stage_only_mm_fields=first_stage_fields),
+        tq_client=None,
+        data_fields=["multimodal_train_inputs"],
+        batch_size=2,
+        partition_id="sft_0",
+        task_name="sft_train",
+        sampling_config={},
+        batch_index=0,
+        per_rank_fetch=True,
+        synchronize_per_rank_fetch=False,
+        prefetched_rollout_data=[payload, None],
+        post_process=False,
+    )
+    media, text = batch["multimodal_train_inputs"]
+    assert text is None
+    assert media["grid"] is fields["grid"]
+    assert ("pixels" in media) is keep_pixels
 
 
 def test_streaming_tq_iterator_finishes_on_window_drained_with_underfill(monkeypatch):
@@ -418,6 +451,9 @@ def test_streaming_tq_iterator_per_round_dummy_then_end(monkeypatch):
 
 @pytest.mark.parametrize("dense_ids", [False, True])
 def test_get_data_from_transfer_queue_converts_nested_length_and_reward_fields(monkeypatch, dense_ids):
+    from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, encode_metadata_groups
+
+    labels = [{"domain": "数学", "channel": "think"}, {}]
     stream_module = _load_stream_module(monkeypatch)
     monkeypatch.setattr(stream_module.mpu, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(stream_module.mpu, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
@@ -435,6 +471,9 @@ def test_get_data_from_transfer_queue_converts_nested_length_and_reward_fields(m
 
         def get_data(self, batch_meta):
             return {
+                METADATA_GROUP_FIELD: torch.nested.nested_tensor(
+                    [encode_metadata_groups(row) for row in labels], layout=torch.jagged
+                ),
                 "dataset_ids": torch.tensor([0, 1])
                 if dense_ids
                 else torch.nested.nested_tensor([torch.tensor([0]), torch.tensor([1])], layout=torch.jagged),
@@ -464,7 +503,7 @@ def test_get_data_from_transfer_queue_converts_nested_length_and_reward_fields(m
     rollout_data, batch_meta = stream_module.get_data_from_transfer_queue(
         args=Namespace(use_rollout_indexer_replay=False),
         tq_client=_TQClient(),
-        data_fields=["response_lengths", "total_lengths", "rewards", "dataset_ids"],
+        data_fields=["response_lengths", "total_lengths", "rewards", "dataset_ids", METADATA_GROUP_FIELD],
         batch_size=2,
         partition_id="train_0",
         task_name="ref_log_probs",
@@ -478,6 +517,7 @@ def test_get_data_from_transfer_queue_converts_nested_length_and_reward_fields(m
     assert rollout_data["total_lengths"] == [1309, 842]
     assert rollout_data["rewards"] == [1.5, 2.5]
     assert rollout_data["dataset_ids"] == [0, 1]
+    assert rollout_data[METADATA_GROUP_FIELD] == labels
     assert all(type(value) is int for value in rollout_data["dataset_ids"])
 
 

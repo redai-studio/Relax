@@ -16,6 +16,7 @@ from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 from .config import MultimodalConfig, get_image_max_token_num, get_image_min_token_num, get_image_resize_scale_factor
+from .media_bundle import read_bundle_image_bytes
 
 
 logger = get_logger(__name__)
@@ -163,12 +164,12 @@ def to_rgb(pil_image: Image.Image) -> Image.Image:
 
 
 def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
-    """Load an image from a local path or HTTP(S) URL.
+    """Load an image from a file, URL, or mounted WDM media bundle.
 
     Retry transient local filesystem errors while opening or decoding an image.
 
     Parameters
-    - image: Local filesystem path, `file://` URI, or HTTP(S) URL.
+    - image: Local filesystem path, `file://` URI, HTTP(S) URL, or `wdm-bundle://` URI.
     - **kwargs: Ignored, present for forward compatibility.
 
     Returns
@@ -205,12 +206,15 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
         else:
             raise last_exc
     else:
+        is_bundle = image.startswith("wdm-bundle://")
         if image.startswith("file://"):
             image = image[7:]
         # Open directly so a failing filesystem stat cannot hide its errno.
         for attempt in range(_LOCAL_IMAGE_READ_ATTEMPTS):
             image_obj = None
             try:
+                if is_bundle:
+                    return load_image_from_bytes(read_bundle_image_bytes(image), **kwargs)
                 try:
                     f = open(image, "rb")
                 except (FileNotFoundError, NotADirectoryError) as exc:

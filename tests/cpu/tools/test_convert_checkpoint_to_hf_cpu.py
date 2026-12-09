@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+from argparse import Namespace
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from functools import wraps
@@ -221,6 +222,149 @@ def test_cpu_export_round_trip_without_model_or_cuda(
     assert (output / "config.json").read_bytes() == (model / "config.json").read_bytes()
     assert (output / "tokenizer.json").exists()
     assert not list(tmp_path.glob("export.incomplete-*"))
+
+
+@pytest.mark.parametrize(
+    ("model_type", "reference_layout"),
+    [("qwen4_exp", "bf16"), ("qwen4_exp", "fp8"), ("qwen4_exp", "fp8_with_float_ple"), ("qwen4_moe", "bf16")],
+)
+@_cpu_only
+def test_cpu_export_merges_native_lora_before_hf_mapping(
+    tmp_path: Path, model_type: str, reference_layout: str
+) -> None:
+    import io
+
+    model, checkpoint, output = (tmp_path / name for name in ("hf", "dcp", "output"))
+    model.mkdir()
+    text = {"hidden_size": 2, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 1}
+    fp8_reference = reference_layout != "bf16"
+    if fp8_reference:
+        ple_dtype = "float32" if reference_layout == "fp8_with_float_ple" else "float8_e4m3fn"
+        text.update(quantization_config={"quant_method": "fp8"}, ple_embedding_dtype=ple_dtype)
+    (model / "config.json").write_text(json.dumps({"model_type": model_type, "text_config": text}))
+    src = "language_model.decoder.layers.0."
+    dst = "model.language_model.layers.0."
+    gdn = src + "self_attention.in_proj"
+    mtp = "language_model.mtp.layers.0.mtp_model_layer.layers.0.self_attention.linear_qkv"
+    a = torch.tensor([[0.5, -1.25]], dtype=torch.bfloat16)
+    state = {gdn + ".adapter.linear_in.weight": a, mtp + ".adapter.linear_in.weight": a.clone()}
+    # Construct independent per-projection B factors, then pack the training ranks for the DCP.
+    pieces, merged = [], []
+    for i, (field, rows) in enumerate(zip(("query", "key", "value", "z", "beta", "alpha"), (4, 4, 8, 8, 4, 4))):
+        b = (10 * i + torch.arange(rows, dtype=torch.bfloat16)).reshape(-1, 1)
+        weight = torch.full((rows, 2), 0.3125, dtype=torch.bfloat16)
+        state[gdn + ".weight." + field] = weight
+        pieces.append(b.chunk(4))
+        merged.append((weight.float() + 3 * (b.float() @ a.float())).bfloat16())
+    state[gdn + ".adapter.linear_out.weight"] = torch.cat(
+        [piece for rank in zip(*pieces, strict=True) for piece in rank]
+    )
+    b = torch.arange(6, dtype=torch.bfloat16).reshape(-1, 1)
+    state[mtp + ".weight"] = torch.full((6, 2), -0.75, dtype=torch.bfloat16)
+    state[mtp + ".adapter.linear_out.weight"] = b
+    fused = (state[mtp + ".weight"].float() + 3 * (b.float() @ a.float())).bfloat16()
+    expected = dict(
+        zip(
+            (dst + f"linear_attn.in_proj_{field}.weight" for field in ("qkv", "z", "b", "a")),
+            (torch.cat(merged[:3]), *merged[3:]),
+            strict=True,
+        )
+    )
+    for name, rows in (("q", [0, 2, 1, 3]), ("k", [4]), ("v", [5])):
+        expected[f"mtp.layers.0.self_attn.{name}_proj.weight"] = fused[rows]
+    fc1 = src + "mlp.experts.experts.linear_fc1"
+    state[fc1 + ".weight"] = torch.zeros(2, 4, 2, dtype=torch.bfloat16)
+    state[fc1 + ".adapter.linear_in.weight"] = torch.stack((a, -a))
+    expert_b = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4, 1)
+    state[fc1 + ".adapter.linear_out.weight"] = expert_b
+    expected[dst + "mlp.experts.gate_up_proj"] = 3 * torch.stack((expert_b[0] @ a, -(expert_b[1] @ a)))
+    ple = "ple.ple_embedding.ngram_embedding."
+    state[src + "per_layer_embedding.ple_embedding.ngram_embedding.weight"] = a.clone()
+    expected[dst + ple + "shard_0.weight"] = a
+    reference = {key: torch.zeros_like(value) for key, value in expected.items()}
+    common = {"args": Namespace(lora_rank=1, lora_alpha=3, tensor_model_parallel_size=4)}
+    if fp8_reference:
+        key = "mtp.layers.0.self_attn.q_proj.weight"
+        reference[key] = reference[key].to(torch.float8_e4m3fn)
+        reference["mtp.layers.0.self_attn.q_proj.weight_scale_inv"] = torch.tensor([[9.0]])
+        ple_key = dst + ple + "shard_0.weight"
+        if reference_layout == "fp8_with_float_ple":
+            state[src + "per_layer_embedding.ple_embedding.ngram_embedding.weight"] = a.float()
+            reference[ple_key] = reference[ple_key].float()
+        else:
+            reference[ple_key] = reference[ple_key].to(torch.float8_e4m3fn)
+            reference[dst + ple + "weight_scale"] = torch.tensor([17.0])
+        embedded = io.BytesIO()
+        torch.save([common], embedded)
+        state["common_state/shard_0_1"] = embedded
+    save_file(reference, model / "model.safetensors")
+    dcp.save(state, checkpoint_id=checkpoint, no_dist=True)
+    if not fp8_reference:
+        torch.save(common, checkpoint / "common.pt")
+    report = export_checkpoint(checkpoint, model, output, shard_bytes=512, memory_budget=2**20)
+    assert report["lora_merged"] and not report["cuda_initialized"] and not report["distributed_initialized"]
+    index = json.loads((output / "model.safetensors.index.json").read_text())["weight_map"]
+    assert set(index) == set(expected)
+    for key, value in expected.items():
+        with safe_open(output / index[key], framework="pt") as handle:
+            torch.testing.assert_close(handle.get_tensor(key), value, atol=0, rtol=0)
+    if fp8_reference:
+        config = json.loads((output / "config.json").read_text())["text_config"]
+        assert "quantization_config" not in config and config["ple_embedding_dtype"] == "bfloat16"
+
+
+@pytest.mark.parametrize(
+    "missing,error", [("linear_out", "incomplete LoRA adapter pair"), ("base", "Missing LoRA base")]
+)
+@_cpu_only
+def test_cpu_export_rejects_incomplete_native_lora(tmp_path: Path, missing: str, error: str) -> None:
+    checkpoint, model = tmp_path / "dcp", tmp_path / "model"
+    prefix = "language_model.decoder.layers.0.self_attention.out_proj"
+    state = {prefix + ".adapter.linear_in.weight": torch.ones(1, 2)}
+    if missing == "base":
+        state[prefix + ".adapter.linear_out.weight"] = torch.ones(2, 1)
+    else:
+        state[prefix + ".weight"] = torch.ones(2, 2)
+    dcp.save(state, checkpoint_id=checkpoint, no_dist=True)
+    torch.save({"args": {"lora_rank": 1, "lora_alpha": 1}}, checkpoint / "common.pt")
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
+    save_file({"model.layers.0.linear_attn.out_proj.weight": torch.zeros(2, 2)}, model / "model.safetensors")
+    with pytest.raises(ValueError, match=error):
+        export_checkpoint(checkpoint, model, tmp_path / "output")
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("explicit_expert_axis", [False, True])
+@_cpu_only
+def test_cpu_export_grouped_expert_lora(tmp_path: Path, explicit_expert_axis: bool) -> None:
+    checkpoint, model, output = (tmp_path / name for name in ("dcp", "hf", "output"))
+    prefix = "language_model.decoder.layers.0.mlp.experts.experts.linear_fc2"
+    target = "model.layers.0.mlp.experts.down_proj"
+    weight = torch.arange(12.0).reshape(2, 3, 2)
+    a = torch.tensor([[1.0, 2.0]])
+    b = torch.tensor([[1.0], [2.0], [3.0]])
+    state = {
+        prefix + ".weight": weight,
+        prefix + ".adapter.linear_in.weight": torch.stack((a, -a)) if explicit_expert_axis else a,
+        prefix + ".adapter.linear_out.weight": torch.stack((b, b)) if explicit_expert_axis else b,
+    }
+    dcp.save(state, checkpoint_id=checkpoint, no_dist=True)
+    torch.save({"args": {"lora_rank": 1, "lora_alpha": 1}}, checkpoint / "common.pt")
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "qwen4_exp_text"}))
+    save_file({target: torch.zeros_like(weight)}, model / "model.safetensors")
+    if not explicit_expert_axis:
+        with pytest.raises(ValueError, match="explicit expert axis"):
+            export_checkpoint(checkpoint, model, output)
+        assert not output.exists()
+        return
+
+    export_checkpoint(checkpoint, model, output)
+    index = json.loads((output / "model.safetensors.index.json").read_text())["weight_map"]
+    with safe_open(output / index[target], framework="pt") as handle:
+        delta = b @ a
+        torch.testing.assert_close(handle.get_tensor(target), torch.stack((weight[0] + delta, weight[1] - delta)))
 
 
 @pytest.mark.parametrize("entrypoint", ["shell", "python", "module"])
@@ -656,9 +800,11 @@ def test_cpu_export_batching_respects_memory_budget(tmp_path: Path) -> None:
         shard_bytes=512,
         batch_bytes=1024**2,
         memory_budget=single["planned_buffer_bytes"],
+        prefetch_batches=8,
         dry_run=True,
     )
     assert bounded["planned_buffer_bytes"] <= single["planned_buffer_bytes"]
+    assert bounded["max_prefetched_batches"] < 8
     assert bounded["load_batches"] > combined["load_batches"]
     assert bounded["prefetched_batches"] < bounded["load_batches"] - 1
     serial = export_checkpoint(checkpoint, model, output, shard_bytes=512, read_workers=1, dry_run=True)
@@ -716,42 +862,70 @@ def test_cpu_batch_plan_recomputes_reader_workspace_when_combining_files() -> No
     assert all(sum(4 for _ in batch) + workspace(batch) <= 100 for batch in batches)
 
 
-@pytest.mark.parametrize("failure", [None, "load", "write"])
+def test_cpu_prefetch_budget_accounts_for_later_mapping_buffers() -> None:
+    # The first batch has room to start all three reads, but the next batch's
+    # mapping and shard-writing buffers leave room for just one pending reader.
+    current = [10, 82, 10, 10]
+    loads = [12, 18, 14, 16]
+    ends, peak = exporter._prefetch_plan(current, loads, depth=3, budget=100)
+    assert ends[0] <= 2
+    assert all(cost + sum(loads[i + 1 : max(ends[: i + 1]) + 1]) <= 100 for i, cost in enumerate(current))
+    assert peak <= 100
+
+
+@pytest.mark.parametrize("depth,failure", [(1, None), (4, None), (4, "load"), (4, "write")])
 @_cpu_only
 def test_cpu_export_prefetch_overlaps_and_joins_on_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int, failure: str | None
 ) -> None:
-    checkpoint, model, _ = _fixture(tmp_path)
-    output = tmp_path / "export"
-    second_started, appending = threading.Event(), threading.Event()
+    checkpoint, model, expected = _fixture(tmp_path)
+    reference, output = tmp_path / "serial", tmp_path / "export"
+    loads_started, appending, later_finished = threading.Event(), threading.Event(), threading.Event()
     lock = threading.Lock()
     original_load, original_add = exporter.load_slices, exporter.ShardWriter.add
-    calls = active = peak = 0
+    order: list[tuple[TensorSlice, ...]] = []
+
+    def record(reader: Any, items: tuple[TensorSlice, ...], metadata: Any) -> dict[str, torch.Tensor]:
+        order.append(items)
+        return original_load(reader, items, metadata)
+
+    monkeypatch.setattr(exporter, "load_slices", record)
+    export_checkpoint(checkpoint, model, reference, batch_bytes=1, shard_bytes=128, prefetch=False)
+    blocked = set(order[1 : 1 + min(depth, 2)])
+    active_readers: set[int] = set()
+    started = peak = 0
     first_append = True
 
-    def load(*args: Any, **kwargs: Any) -> dict[str, torch.Tensor]:
-        nonlocal calls, active, peak
+    def load(reader: Any, items: tuple[TensorSlice, ...], metadata: Any) -> dict[str, torch.Tensor]:
+        nonlocal started, peak
         with lock:
-            calls += 1
-            number = calls
-            active += 1
-            peak = max(peak, active)
+            assert id(reader) not in active_readers, "Concurrent loads shared a mutable DCP reader"
+            active_readers.add(id(reader))
+            peak = max(peak, len(active_readers))
+            if items in blocked:
+                started += 1
+                if started == len(blocked):
+                    loads_started.set()
         try:
-            if number == 2:
-                second_started.set()
+            if items in blocked:
                 assert appending.wait(10), "Prefetch did not overlap output processing"
+            if items == order[1]:
+                if depth > 1:
+                    assert later_finished.wait(10), "Later batch could not finish ahead of its predecessor"
                 if failure == "load":
                     raise OSError("prefetch failed")
-            return original_load(*args, **kwargs)
+            return original_load(reader, items, metadata)
         finally:
             with lock:
-                active -= 1
+                active_readers.remove(id(reader))
+            if items == order[2]:
+                later_finished.set()
 
     def add(self: exporter.ShardWriter, name: str, tensor: torch.Tensor) -> None:
         nonlocal first_append
         if first_append:
             first_append = False
-            assert second_started.wait(10), "Second batch was not prefetched"
+            assert loads_started.wait(10), "Requested batch reads did not overlap"
             appending.set()
             if failure == "write":
                 raise OSError("write failed")
@@ -759,15 +933,24 @@ def test_cpu_export_prefetch_overlaps_and_joins_on_failure(
 
     monkeypatch.setattr(exporter, "load_slices", load)
     monkeypatch.setattr(exporter.ShardWriter, "add", add)
+    options = {"batch_bytes": 1, "shard_bytes": 128, "prefetch_batches": depth}
     if failure:
         with pytest.raises(OSError, match="failed"):
-            export_checkpoint(checkpoint, model, output, batch_bytes=1, shard_bytes=512)
+            export_checkpoint(checkpoint, model, output, **options)
         assert not output.exists()
         assert not list(tmp_path.glob("export.incomplete-*/model.safetensors.index.json"))
     else:
-        result = export_checkpoint(checkpoint, model, output, batch_bytes=1, shard_bytes=512)
+        result = export_checkpoint(checkpoint, model, output, **options)
         assert result["prefetched_batches"] == result["load_batches"] - 1
-    assert active == 0 and peak == 1
+        assert result["max_prefetched_batches"] == depth
+        index = "model.safetensors.index.json"
+        assert (reference / index).read_bytes() == (output / index).read_bytes()
+        for name, shard in json.loads((output / index).read_text())["weight_map"].items():
+            with safe_open(output / shard, framework="pt", device="cpu") as handle:
+                actual = handle.get_tensor(name)
+                assert actual.dtype == expected[name].dtype and torch.equal(actual, expected[name]), name
+    assert not active_readers
+    assert min(depth, 2) <= peak <= depth
 
 
 @pytest.mark.parametrize("copy_buffer_bytes", [None, 31], ids=["planned-buffer", "small-buffer"])

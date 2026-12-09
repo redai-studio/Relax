@@ -395,6 +395,12 @@ def test_pp1_native_loss_callback_preserves_head_gradients_and_token_count(monke
     from relax.backends.megatron.loss import loss_function
 
     args = SimpleNamespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
         chunkflow_chunk_size=128,
         chunkflow_keep_last_k=1,
         data_pad_size_multiplier=128,
@@ -450,12 +456,12 @@ def test_pp1_native_loss_callback_preserves_head_gradients_and_token_count(monke
 
         logs = chunkflow_forward_backward_no_pipelining(
             forward_step_func=forward_step,
-            data_iterator=SimpleNamespace(get_next=lambda keys: parent, mtp_only_training=False),
+            data_iterator=SimpleNamespace(get_next=lambda keys: parent),
             model=model,
             num_microbatches=1,
             seq_length=325,
             micro_batch_size=1,
-            pg_collection=SimpleNamespace(mtp_only_training=False),
+            pg_collection=SimpleNamespace(),
         )
         expected_count = parent["full_loss_masks"].sum()
         assert len(finalized) == 1

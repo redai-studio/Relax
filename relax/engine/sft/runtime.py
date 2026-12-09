@@ -111,7 +111,7 @@ def validate_preference_args(args: Namespace) -> None:
     if is_rm_mode(args) and args.save_hf is not None:
         raise ValueError("RM training does not support --save-hf; use native Megatron checkpoints for RM persistence")
 
-    if getattr(args, "sft_async_prepack", False):
+    if args.sft_async_prepack:
         raise ValueError("preference objectives v1 do not support --sft-async-prepack")
     if args.task_type != "causal_lm":
         raise ValueError("preference objectives require --task-type causal_lm")
@@ -233,7 +233,7 @@ def sft_tq_num_shards(args: Namespace, *, runtime_env: Mapping[str, str] | None 
     Kept as an env knob while this path is experimental so launch scripts can
     do A/B tests without adding a public CLI surface.
     """
-    if not is_sft_mode(args) or not getattr(args, "sft_async_prepack", False):
+    if not is_sft_mode(args) or not args.sft_async_prepack:
         return 1
     if runtime_env is not None and "RELAX_SFT_TQ_SHARDS" in runtime_env:
         return max(1, resolve_in("RELAX_SFT_TQ_SHARDS", runtime_env))
@@ -275,7 +275,7 @@ def overlaps_sft_step_tail(args: Namespace) -> bool:
     return (
         is_sft_mode(args)
         and args.train_backend == "megatron"
-        and getattr(args, "sft_async_prepack", False)
+        and args.sft_async_prepack
         and not args.fully_async
         and not args.hybrid
         and not getattr(args, "inference_recovery", False)

@@ -45,8 +45,17 @@ def test_controller_shutdown_disposes_rollout_owner(monkeypatch, controller_modu
     controller = object.__new__(controller_module.Controller)
     events = []
     manager = SimpleNamespace(dispose=SimpleNamespace(remote=Mock(return_value="dispose-ref")))
-    service = SimpleNamespace(get_rollout_manager=AsyncMock(return_value=manager))
-    controller.serve_dict = {controller_module.ROLES.rollout: service}
+    service = SimpleNamespace(
+        get_rollout_manager=AsyncMock(return_value=manager),
+        _stop_heartbeat_thread=lambda: events.append("heartbeat_rollout"),
+    )
+    controller.serve_dict = {
+        controller_module.ROLES.rollout: service,
+        controller_module.ROLES.actor: SimpleNamespace(
+            _stop_heartbeat_thread=lambda: events.append("heartbeat_actor")
+        ),
+    }
+    controller._health_manager = SimpleNamespace(stop=lambda timeout: events.append("health"))
     controller._teacher_manager = None
     controller._shutdown_agentic_rollout_services = lambda: events.append("agentic")
     controller._cleanup_s3_model_weights_after_init = Mock()
@@ -64,7 +73,9 @@ def test_controller_shutdown_disposes_rollout_owner(monkeypatch, controller_modu
 
     manager.dispose.remote.assert_called_once()
     get.assert_called_once_with("dispose-ref", timeout=35.0)
-    assert events == ["dispose", "teacher", "agentic", "routers"]
+    assert events[0] == "health"
+    assert set(events[1:3]) == {"heartbeat_rollout", "heartbeat_actor"}
+    assert events[3:] == ["dispose", "teacher", "agentic", "routers"]
 
 
 def test_global_restart_disposes_owner_before_deleting_deployments(monkeypatch, controller_module):

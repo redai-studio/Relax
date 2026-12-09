@@ -334,6 +334,7 @@ def _valid_args(**over):
         save_debug_train_data=None,
         fsdp_lr_scheduler="constant",
         async_save=False,
+        save=None,
     )
     base.update(over)
     return Namespace(**base)

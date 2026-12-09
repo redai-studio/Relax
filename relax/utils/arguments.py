@@ -1165,6 +1165,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             # update weight
             parser.add_argument(
+                "--qwen-ple-skip-frozen-sync",
+                action="store_true",
+                help="Skip frozen CPU PLE tables in Qwen3.8 and Qwen4 after the first successful full sync. "
+                "Uses the shared QWEN38_PLE_CPU_OFFLOAD environment setting; "
+                "rollout weight offload requires a full-model CPU backup on inference workers.",
+            )
+            parser.add_argument(
                 "--use-direct-gpu-weight-sync",
                 action="store_true",
                 help=(
@@ -1825,15 +1832,6 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Opt-in shared directory for exact native Agentic generation request/response streams. "
                     "Uses bounded asynchronous recording with prefix deltas; incomplete streams are marked explicitly."
-                ),
-            )
-            parser.add_argument(
-                "--agentic-session-lifecycle",
-                action="store_true",
-                default=False,
-                help=(
-                    "Tag every backend attempt with its Agentic session ID and release the session's radix-cache "
-                    "entries when the session terminates. Requires --sglang-enable-session-radix-cache."
                 ),
             )
             parser.add_argument(
@@ -3685,9 +3683,9 @@ def _validate_agentic_rollout_args(args) -> None:
             raise ValueError(f"--agent-env entry must include a non-empty key, got {item!r}.")
         if key.startswith("RELAX_"):
             raise ValueError(f"--agent-env does not allow reserved key {key!r}.")
-    runtime_groups = getattr(args, "agentic_runtime_groups", None)
+    runtime_groups = args.agentic_runtime_groups
     if runtime_groups is not None:
-        prepare_groups = getattr(args, "agentic_prepare_groups", 16)
+        prepare_groups = args.agentic_prepare_groups
         if runtime_groups <= 0 or prepare_groups <= 0:
             raise ValueError("--agentic-runtime-groups and --agentic-prepare-groups must be > 0.")
         if not args.fully_async or args.use_dynamic_global_batch_size:
@@ -3711,11 +3709,6 @@ def _validate_agentic_rollout_args(args) -> None:
             raise ValueError("--agentic-admission-pressure-threshold must be in (0, 1].")
         if args.agentic_admission_max_wait_s < 0:
             raise ValueError("--agentic-admission-max-wait-s must be >= 0.")
-    if args.agentic_session_lifecycle:
-        if not args.sglang_enable_session_radix_cache:
-            raise ValueError("--agentic-session-lifecycle requires --sglang-enable-session-radix-cache.")
-        if args.sglang_radix_eviction_policy != "priority":
-            raise ValueError("--agentic-session-lifecycle requires --sglang-radix-eviction-policy priority.")
 
 
 def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
@@ -3773,7 +3766,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
             "reinforce_plus_plus_baseline freezes inclusive group-mean centering; "
             "--agentic-custom-advantage-path is not supported."
         )
-    if not getattr(args, "rewards_normalization", True):
+    if not args.rewards_normalization:
         raise ValueError(
             "reinforce_plus_plus_baseline requires group-mean centering; "
             "--disable-rewards-normalization is not supported."
@@ -3903,8 +3896,18 @@ def _validate_score_centering_args(args: argparse.Namespace) -> None:
         return
     if args.loss_type != "policy_loss":
         raise ValueError("score_centering requires --loss-type policy_loss.")
-    if getattr(args, "multimodal_keys", None):
-        raise ValueError("score_centering currently accepts text-only training inputs.")
+    keys = getattr(args, "multimodal_keys", None)
+    if keys:
+        if set(keys) != {"image"}:
+            raise ValueError("Image policy capture supports images only")
+        if (
+            getattr(args, "use_agentic_rollout", False)
+            or getattr(args, "custom_generate_function_path", None)
+            or getattr(args, "custom_convert_samples_to_train_data_path", None)
+            or getattr(args, "rollout_function_path", None)
+            not in (None, "relax.engine.rollout.sglang_rollout.generate_rollout")
+        ):
+            raise ValueError("Image policy capture requires the standard SGLang rollout and data conversion")
     if args.train_backend == "fsdp":
         raise ValueError(
             "score_centering requires a text token policy-loss backend; the current FSDP backend trains diffusion."
@@ -4247,7 +4250,7 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
 
 
 def relax_validate_args(args):
-    if getattr(args, "qwen38_sft_mok_packing", False) and (
+    if args.qwen38_sft_mok_packing and (
         args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or args.custom_model_provider_path
     ):
         raise ValueError("--qwen38-sft-mok-packing requires the built-in patched Qwen3.8 Megatron Bridge provider")
@@ -4652,7 +4655,7 @@ def relax_validate_args(args):
             )
 
     if hasattr(args, "rollout_result_dir"):
-        if args.rollout_result_dir is None and getattr(args, "save", None):
+        if args.rollout_result_dir is None and args.save:
             args.rollout_result_dir = f"{args.save}/rollout_result"
         elif args.rollout_result_dir == "":
             args.rollout_result_dir = None
@@ -4691,10 +4694,18 @@ def relax_validate_args(args):
             raise ValueError("--sft-oversize-strategy custom requires --sft-oversize-custom-function-path.")
         # Offline training does not compute advantages.
         args.compute_advantages_and_returns = False
-        # Offline samples have highly variable length; only the dynamic-batch-size
-        # path knows how to (a) cap per-GPU tokens (CP-aware) and (b) build
-        # balanced micro-batches. Static --micro-batch-size cannot do either,
-        # so we require --use-dynamic-batch-size.
+        # BSHD forbids dynamic batching. A single-sample micro-batch is bounded
+        # by the SFT dataset's explicit token cap and oversize=skip policy.
+        # Image SFT uses its own batching; other offline layouts stay dynamic.
+        static_bshd_sft = (
+            is_sft_mode(args)
+            and args.train_backend == "megatron"
+            and args.qkv_format == "bshd"
+            and args.micro_batch_size == 1
+            and args.max_tokens_per_gpu is not None
+            and args.max_tokens_per_gpu > 0
+            and args.sft_oversize_strategy == "skip"
+        )
         # fsdp_turbo micro-batches internally using --max-tokens-per-gpu; Megatron's dynamic-batch flag does not apply.
         if args.train_backend == "fsdp_turbo":
             if args.max_tokens_per_gpu is None:
@@ -4702,11 +4713,27 @@ def relax_validate_args(args):
                     "--loss-type sft on fsdp_turbo requires --max-tokens-per-gpu "
                     "(the actor packs micro-batches under this token budget)."
                 )
+        elif not args.use_dynamic_batch_size and static_bshd_sft:
+            if args.data_pad_size_multiplier <= 0:
+                raise ValueError("--data-pad-size-multiplier must be positive.")
+            cp_size = getattr(args, "context_parallel_size", 1)
+            alignment = getattr(args, "tensor_model_parallel_size", 1) * args.data_pad_size_multiplier
+            # Ingestion pads the full sequence. Zigzag CP then gives each rank two equal chunks.
+            if getattr(args, "allgather_cp", False):
+                alignment *= 2 * cp_size
+            elif cp_size > 1:
+                alignment = math.lcm(alignment, 2 * cp_size)
+            if args.max_tokens_per_gpu * cp_size % alignment:
+                raise ValueError(
+                    f"Static BSHD SFT requires --max-tokens-per-gpu ({args.max_tokens_per_gpu}) "
+                    f"times context parallel size ({cp_size}) to be divisible by {alignment} "
+                    "so padded samples fit the per-GPU token budget."
+                )
         elif not args.use_dynamic_batch_size and not is_i2i_sft(args):
             raise ValueError(
                 f"--loss-type {args.loss_type} requires --use-dynamic-batch-size (with --max-tokens-per-gpu). "
-                "Offline training relies on dynamic batching to bound per-GPU tokens (CP-aware) and to filter "
-                "samples that cannot fit on a single GPU."
+                "Static BSHD SFT instead requires --micro-batch-size 1, a positive --max-tokens-per-gpu "
+                "and --sft-oversize-strategy skip."
             )
         # The controller installs SeqlenBalancedSampler for offline training, so keep the
         # Megatron data path in DP-balanced mode as well.
@@ -4717,7 +4744,7 @@ def relax_validate_args(args):
 
         validate_preference_args(args)
 
-    elif getattr(args, "sft_async_prepack", False):
+    elif args.sft_async_prepack:
         raise ValueError("--sft-async-prepack is only meaningful under --loss-type sft.")
 
     task_type = args.task_type
@@ -4979,13 +5006,20 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    if args.loss_type == "sft" and args.task_type == "causal_lm" and args.custom_dataset_class_path:
+        from relax.utils.training.metadata_metrics import metadata_metrics_enabled
+
+        if metadata_metrics_enabled(args):
+            raise ValueError(
+                "sft_metric_groups requires the built-in dataset. Remove --custom-dataset-class or disable grouping."
+            )
     if args.task_type == "embedding":
         from relax.utils.training.embedding import validate_embedding_args
 
         validate_embedding_args(args)
     _validate_sft_epoch_eval_args(args)
     _normalize_sft_max_in_flight_steps(args, is_offline)
-    if not is_offline and getattr(args, "sft_train_data_prefetch", False):
+    if not is_offline and args.sft_train_data_prefetch:
         raise ValueError("--sft-train-data-prefetch is only meaningful for offline training.")
 
     # Custom YAML is applied late and may override any checkpoint or MTP option, so

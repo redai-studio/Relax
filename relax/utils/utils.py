@@ -22,10 +22,12 @@ from relax.utils.agentic_obs import agentic_obs_enabled
 from relax.utils.agentic_obs.records import UNASSIGNED_SAMPLE_EXPORT_ID, encode_group_ids, group_ids_to_tensor
 from relax.utils.data.image_refs import MULTIMODAL_PAYLOAD_FIELDS
 from relax.utils.device import get_ray_accelerator_name
-from relax.utils.env import KERNEL_CACHE_ENV_NAMES, Envs, validate_env
+from relax.utils.env import Envs, propagated_env_vars, validate_env
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
-from relax.utils.types import Sample
+from relax.utils.multimodal.stats import get_image_metric_inputs
+from relax.utils.timer import Timer
+from relax.utils.types import RolloutBatch, Sample
 
 
 logger = get_logger(__name__)
@@ -40,10 +42,13 @@ def _has_image_inputs(multimodal_train_inputs) -> bool:
     for mm_input in inputs:
         if mm_input is None:
             continue
-        for key in ("pixel_values", "image_position_ids", "image_grid_thw"):
+        for key in ("pixel_values", "image_position_ids"):
             value = mm_input.get(key)
             if value is not None and (value.numel() > 0 if isinstance(value, torch.Tensor) else len(value) > 0):
                 return True
+        grid, _ = get_image_metric_inputs(mm_input)
+        if grid is not None and len(grid) > 0:
+            return True
     return False
 
 
@@ -59,8 +64,8 @@ def _extract_image_grids(multimodal_train_inputs) -> list[tuple[int, int, int]]:
     for mm_input in inputs:
         if mm_input is None:
             continue
-        for key in ("image_grid_thw", "video_grid_thw"):
-            grid = mm_input.get(key)
+        image_grid, _ = get_image_metric_inputs(mm_input)
+        for grid in (image_grid, mm_input.get("video_grid_thw")):
             if grid is None:
                 continue
             if isinstance(grid, torch.Tensor):
@@ -110,6 +115,41 @@ def _extract_audio_seqlens(multimodal_train_inputs) -> list[int]:
     return audio_seqlens
 
 
+def record_batch_perf_metadata(
+    rollout_data: RolloutBatch, dp_group: torch.distributed.ProcessGroup, *, include_response_lens: bool
+) -> None:
+    """Gather original sample lengths and CPU modality metadata once per DP
+    group."""
+    mm_inputs = rollout_data.get("multimodal_train_inputs") or []
+    response_lens = []
+    if include_response_lens:
+        # SFT already counted supervised tokens on CPU before moving its loss masks.
+        if "learn_lengths" in rollout_data:
+            response_lens = rollout_data["learn_lengths"]
+        else:
+            counts = [torch.as_tensor(mask).sum() for mask in rollout_data["loss_masks"]]
+            if counts:
+                response_lens = torch.stack(counts).to(device="cpu", dtype=torch.long).tolist()
+    local_metadata = (
+        rollout_data["total_lengths"],
+        response_lens,
+        _has_image_inputs(mm_inputs),
+        _extract_image_grids(mm_inputs),
+        _extract_audio_seqlens(mm_inputs),
+    )
+    # Text-only ranks also participate when another DP shard contains images.
+    gathered = [None] * torch.distributed.get_world_size(dp_group)
+    torch.distributed.all_gather_object(gathered, local_metadata, group=dp_group)
+    lengths, responses, has_images, grids, audio = zip(*gathered, strict=True)
+    timer = Timer()
+    timer.seq_lens = [length for shard in lengths for length in shard]
+    timer.response_lens = [length for shard in responses for length in shard]
+    timer.has_image_inputs = any(has_images)
+    timer.image_grid_thw = [grid for shard in grids for grid in shard]
+    timer.images_seqlens = [h * w for t, h, w in timer.image_grid_thw for _ in range(t)]
+    timer.audio_seqlens = [length for shard in audio for length in shard]
+
+
 def _has_multimodal_payload(value: Any) -> bool:
     if isinstance(value, torch.Tensor):
         return value.numel() > 0
@@ -129,6 +169,12 @@ def _validate_turbo_rollout_payload(args: Any, train_data: Any) -> None:
     get_field = train_data.get_non_tensor if isinstance(train_data, TensorDictBase) else train_data.get
     if any(_has_multimodal_payload(get_field(key, None)) for key in ("multimodal_inputs", *MULTIMODAL_PAYLOAD_FIELDS)):
         raise ValueError("fsdp_turbo supports text GRPO only; multimodal rollout payloads are unsupported")
+
+
+def _flat_sc_tensor(values: np.ndarray) -> torch.Tensor:
+    row = values.ravel()
+    # from_numpy requires a writable buffer; native rollout arrays already are.
+    return torch.from_numpy(row if row.flags.writeable else row.copy())
 
 
 def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[Sample]]):
@@ -265,16 +311,11 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         sc_vocab_size = resolve_score_centering_vocab_size(args)
         for sample in samples:
             validate_score_centering_sample(sample, args.rollout_top_logprobs_num, vocab_size=sc_vocab_size)
+        # Keep candidate IDs int32 in transit. The training reader converts them to torch.long for indexing.
         for field in SCORE_CENTERING_FIELDS:
-            # Keep candidate arrays on the tensor-list path: materializing
-            # R*K Python scalars per row stalls long agentic rollouts. Preserve
-            # the previous wire dtypes and restore [R, K] at training ingestion.
-            dtype = torch.int64 if field == "rollout_topk_token_ids" else torch.float32
-            train_data[field] = [
-                torch.from_numpy(getattr(sample, field).reshape(-1)).to(dtype=dtype) for sample in samples
-            ]
+            train_data[field] = [_flat_sc_tensor(getattr(sample, field)) for sample in samples]
         train_data["rollout_topk_support_complete"] = [
-            torch.from_numpy(sample.rollout_topk_support_complete)
+            _flat_sc_tensor(sample.rollout_topk_support_complete)
             if sample.rollout_topk_support_complete is not None
             else torch.zeros(sample.response_length, dtype=torch.bool)
             for sample in samples
@@ -579,36 +620,8 @@ def post_process_env(args, env):
 
     env["env_vars"]["PYTHONPATH"] = ":".join(python_paths)
 
-    # Propagate the extension-module hook so every Ray actor that loads
-    # ``relax.backends.megatron`` re-runs the imports listed here (analogue
-    # of ``--custom-generate-function-path``). Downstream packages register
-    # Megatron-Bridge converters / family-token tables this way.
-    extra_modules = Envs.RELAX_EXTRA_MODULES
-    if extra_modules and "RELAX_EXTRA_MODULES" not in env["env_vars"]:
-        env["env_vars"]["RELAX_EXTRA_MODULES"] = extra_modules
-
-    if "RELAX_ELASTIC_NODE_GROUP" in os.environ:
-        env["env_vars"].setdefault("RELAX_ELASTIC_NODE_GROUP", os.environ["RELAX_ELASTIC_NODE_GROUP"])
-
-    # Producer and consumer derive the same TransferQueue partition names from
-    # this value, so it must be identical in every Serve and Megatron actor.
-    if "RELAX_SFT_TQ_SHARDS" not in env["env_vars"]:
-        env["env_vars"]["RELAX_SFT_TQ_SHARDS"] = str(Envs.RELAX_SFT_TQ_SHARDS)
-    for name in ("RELAX_SFT_ROPE_FP32", "RELAX_SFT_ROUTER_FP32"):
-        if name in os.environ:
-            env["env_vars"].setdefault(name, os.environ[name])
-
-    # Use the same file-scanning concurrency in the driver and SFT replicas.
-    env["env_vars"].setdefault("RELAX_JSONL_INDEX_WORKERS", str(Envs.RELAX_JSONL_INDEX_WORKERS))
-
-    # ray-job.sh prepares the node-local cache before launching the inner Ray
-    # job. Carry its resolved session into the runtime env that Controller
-    # explicitly forwards through detached Serve deployments to TrainGroup.
-    # actor_group.py then exposes the compiler-specific paths only to training
-    # actors, so Serve/TQ workers do not write into the cache.
-    for name in KERNEL_CACHE_ENV_NAMES:
-        if name not in env["env_vars"] and (value := os.environ.get(name)) is not None:
-            env["env_vars"][name] = value
+    for name, value in propagated_env_vars().items():
+        env["env_vars"].setdefault(name, value)
 
     # Serve replicas are created before the engine/train worker envs. Carry
     # the replay mode and store identity across this first process boundary.
@@ -625,10 +638,6 @@ def post_process_env(args, env):
     # name is copied from the driver's os.environ; missing names are
     # silently skipped.
     propagate_list = Envs.RELAX_PROPAGATE_ENV_VARS
-    # Training scripts may replace the generic passthrough list. Preserve the
-    # explicitly selected numerical-failure policy across detached Ray actors.
-    if (value := os.environ.get("RELAX_SKIP_NONFINITE_GRAD")) is not None:
-        env["env_vars"].setdefault("RELAX_SKIP_NONFINITE_GRAD", value)
     for var in propagate_list.split(","):
         var = var.strip()
         if not var or var in env["env_vars"]:
@@ -644,11 +653,7 @@ def post_process_env(args, env):
         if val is not None:
             env["env_vars"][var] = val
 
-    # Apply the default after passthrough so preprocessing pools can disable
-    # tokenizer threads without overriding an explicit runtime configuration.
-    env["env_vars"].setdefault("TOKENIZERS_PARALLELISM", "true")
-
-    logger.info(f"Ray runtime env: {env['env_vars']}")
+    logger.info("Ray runtime env variable names: %s", sorted(env["env_vars"]))
 
     # Last point where both env sources are merged and still on the driver:
     # reject unparseable declared variables here, where a single traceback is

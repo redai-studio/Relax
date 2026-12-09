@@ -89,6 +89,7 @@ def _main_args(**overrides):
         advantage_estimator="grpo",
         debug_train_only=False,
         load_debug_rollout_data=None,
+        load_forge_rollout_data=None,
         n_samples_per_prompt=1,
         rollout_batch_size=None,
         fully_async=False,
@@ -98,6 +99,7 @@ def _main_args(**overrides):
         custom_generate_function_path=None,
         custom_convert_samples_to_train_data_path=None,
         dump_agentic_obs=None,
+        dump_agentic_obs_media=False,
         megatron_to_hf_mode="raw",
     )
     vars(args).update(overrides)
@@ -289,7 +291,13 @@ def test_train_records_run_outcome_before_remote_cleanup(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("recorded", [None, "failed", "completed"])
 def test_train_signal_preserves_known_run_outcome(tmp_path, sig, recorded):
     ns = _train_namespace()
-    recorder = RunRecorder(SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"))
+    recorder = RunRecorder(
+        SimpleNamespace(
+            dump_agentic_obs=str(tmp_path),
+            agentic_obs_run_id="run_test",
+            dump_agentic_obs_media=False,
+        )
+    )
     recorder.start()
     recorder.set_phase("training")
     if recorded is not None:
@@ -313,7 +321,13 @@ def test_train_signal_preserves_known_run_outcome(tmp_path, sig, recorded):
 
 def test_train_atexit_does_not_infer_success_from_process_exit(tmp_path):
     ns = _train_namespace()
-    recorder = RunRecorder(SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"))
+    recorder = RunRecorder(
+        SimpleNamespace(
+            dump_agentic_obs=str(tmp_path),
+            agentic_obs_run_id="run_test",
+            dump_agentic_obs_media=False,
+        )
+    )
     recorder.start()
     ns["_run_recorder"] = recorder
     ns["_graceful_shutdown"]()
@@ -377,7 +391,7 @@ import signal
 from types import SimpleNamespace
 from relax.utils.agentic_obs.run_hooks import RunRecorder
 ns = runpy.run_path({str(Path(__file__).resolve())!r})['_train_namespace']()
-recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test'))
+recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test', dump_agentic_obs_media=False))
 recorder.start()
 recorder.set_phase('training')
 ns['_run_recorder'] = recorder
@@ -401,7 +415,7 @@ import threading
 from types import SimpleNamespace
 from relax.utils.agentic_obs.run_hooks import RunRecorder
 ns = runpy.run_path({str(Path(__file__).resolve())!r})["_train_namespace"]()
-recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test'))
+recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test', dump_agentic_obs_media=False))
 recorder.start()
 recorder.record_outcome('completed' if {exit_code} == 0 else 'failed')
 ns['_run_recorder'] = recorder
@@ -721,7 +735,8 @@ def test_controller_partial_startup_cleans_teacher_and_routers(monkeypatch, mode
             loss_type="sft", generation_task="i2i" if mode.startswith("i2i") else "t2i"
         )
         partial_controller.serve_dict["sft"] = SimpleNamespace(
-            handle=SimpleNamespace(stop=SimpleNamespace(remote=stop_image))
+            handle=SimpleNamespace(stop=SimpleNamespace(remote=stop_image)),
+            _stop_heartbeat_thread=Mock(),
         )
     else:
         del partial_controller.config
@@ -772,7 +787,10 @@ def test_controller_shutdown_cleans_routers_in_both_processes(monkeypatch, manag
     dispose_ref = object()
     dispose_remote = Mock(return_value=dispose_ref)
     manager = SimpleNamespace(dispose=SimpleNamespace(remote=dispose_remote))
-    service = SimpleNamespace(get_rollout_manager=AsyncMock(return_value=manager))
+    service = SimpleNamespace(
+        get_rollout_manager=AsyncMock(return_value=manager),
+        _stop_heartbeat_thread=Mock(),
+    )
     ray_get = Mock(side_effect=RuntimeError("Manager unavailable") if manager_fails else None)
     ns = {
         "logger": Mock(),
