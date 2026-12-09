@@ -70,6 +70,7 @@ class Qwen4MoeVLMoEModelProvider(Qwen4ExpVLMoEModelProvider):
         for layer in spec.layer_specs:
             layer.submodules = copy(layer.submodules)
         core_type = Qwen4FP4CoreAttention
+        indexer_type = None
         if is_batch_invariant_mode_enabled():
             if (
                 self.tensor_model_parallel_size != 1
@@ -82,7 +83,7 @@ class Qwen4MoeVLMoEModelProvider(Qwen4ExpVLMoEModelProvider):
             from relax.models.qwen4.moe import bind_moe
             from relax.models.qwen4.ple import bind_ple
             from relax.models.qwen4.policy_scores import policy_scores
-            from relax.models.qwen4.qsa import Qwen4SharedCoreAttention
+            from relax.models.qwen4.qsa import Qwen4SharedCoreAttention, Qwen4SharedIndexer
             from relax.models.qwen4.rotary import rotary_program
 
             self._rotary_program = rotary_program
@@ -94,6 +95,7 @@ class Qwen4MoeVLMoEModelProvider(Qwen4ExpVLMoEModelProvider):
                 partial(policy_scores, save_input_view=getattr(self, "_response_only_policy_scores", False))
             )
             core_type = Qwen4SharedCoreAttention
+            indexer_type = Qwen4SharedIndexer
         else:
             configure_policy_score_backend(None)
 
@@ -107,5 +109,9 @@ class Qwen4MoeVLMoEModelProvider(Qwen4ExpVLMoEModelProvider):
             attention = copy(attention)
             attention.submodules = copy(attention.submodules)
             attention.submodules.core_attention = partial(core_type, *core.args, **core.keywords)
+            if indexer_type is not None:
+                indexer = copy(attention.submodules.indexer)
+                indexer.module = indexer_type
+                attention.submodules.indexer = indexer
             layer.submodules.self_attention = attention
         return spec
