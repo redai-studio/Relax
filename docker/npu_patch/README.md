@@ -31,6 +31,8 @@ before building the image) and `Dockerfile.npu` pins the branch head through
 `MINDSPEED_BRIDGE_COMMIT`. That branch provides MTP forwarding. After checkout,
 `mindspeed-bridge-qwen3-vl-gdn-backend.patch` selects the Qwen3-VL GDN backend from
 `MINDSPEED_BRIDGE_GDN_BACKEND` when set, and otherwise uses the Bridge configuration.
+The same patch updates the checkout's `requirements.txt` to the image's
+`transformers==5.16.1` pin before the editable install.
 
 The `turbo/` subdirectory holds the legacy patch set used by
 `docker/Dockerfile.npu_turbo_cann92` (Megatron Core v0.16.1, Megatron-Bridge

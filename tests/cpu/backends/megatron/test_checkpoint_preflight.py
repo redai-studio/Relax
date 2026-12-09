@@ -73,6 +73,10 @@ def _load_checkpoint_module():
         _load_checkpoint_megatron=None,
     )
     exec(compile(ast.Module(body=definitions, type_ignores=[]), str(source), "exec"), module.__dict__)
+    # These routing/preflight fixtures use None/Namespace as placeholder
+    # models; actual PLE refill has a dedicated regression in
+    # test_checkpoint_ple_refill.py.
+    module._refill_frozen_ple_tables = lambda model: None
     return module
 
 
