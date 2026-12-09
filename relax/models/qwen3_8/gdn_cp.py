@@ -40,14 +40,17 @@ def _cp_to_hp(
     cu_seqlens_q: torch.Tensor | None,
     seq_len: int,
     packed_seq_params: PackedSeqParams | None,
+    *,
+    head_permuted: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     common = mcore_gdn.common
     if cp_size == 1:
         return common.a2a_cp_to_hp(
             qkvzba, in_proj_split_sections, cp_size, cp_group, cu_seqlens_q, seq_len, packed_seq_params
         )
-    perm, inverse = _head_permutations(in_proj_split_sections, cp_size, qkvzba.device)
-    qkvzba = _PermuteAlongDim.apply(qkvzba, perm, inverse, -1)
+    if not head_permuted:
+        perm, inverse = _head_permutations(in_proj_split_sections, cp_size, qkvzba.device)
+        qkvzba = _PermuteAlongDim.apply(qkvzba, perm, inverse, -1)
     packed = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
     qkvzba = common.tensor_a2a_cp2hp(
         qkvzba, seq_dim=0, head_dim=-1, cp_group=cp_group, undo_attention_load_balancing=not packed
