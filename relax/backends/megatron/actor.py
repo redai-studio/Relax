@@ -27,7 +27,7 @@ except ImportError:
     repatch = None
 
 from tensordict import TensorDict
-from transformers import AutoConfig, AutoTokenizer
+from transformers import AutoTokenizer
 
 from relax.algorithms import algorithm_needs_critic
 from relax.distributed.checkpoint_service.client.engine import create_client
@@ -58,6 +58,7 @@ from relax.engine.sft.runtime import (
     should_run_sft_predict,
     should_skip_sft_weight_management,
 )
+from relax.models import load_training_hf_config
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
 from relax.utils.agentic_obs.run_hooks import annotate_failure_stage
@@ -109,12 +110,10 @@ from relax.utils.training.inline_log_probs import can_reuse_colocate_log_probs
 from relax.utils.training.intervals import should_save_checkpoint
 from relax.utils.types import RolloutBatch
 from relax.utils.utils import (
-    _extract_audio_seqlens,
-    _extract_image_grids,
-    _has_image_inputs,
     get_debug_data,
     merge_dict_list,
     process_args,
+    record_batch_perf_metadata,
 )
 
 from ...utils.profile_utils import TrainProfiler
@@ -126,6 +125,7 @@ from .collective_utils import _agree_drained
 from .cp_utils import (
     all_gather_with_cp,
     maybe_padded_total_lengths,
+    needs_unsplit_forward,
     slice_with_cp,
     warmup_pipeline_process_group,
     warmup_static_cp_forward_neighbor_p2p,
@@ -500,7 +500,7 @@ class MegatronTrainRayActor(TrainRayActor):
         # read config and tokenizer serialized to prevent concurrent writing bug.
         for i in range(args.num_gpus_per_node):
             if i == dist.get_rank() % args.num_gpus_per_node:
-                self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
+                self.hf_config = load_training_hf_config(args.hf_checkpoint)
                 self.tokenizer = AutoTokenizer.from_pretrained(self.args.hf_checkpoint, trust_remote_code=True)
             dist.barrier(group=get_gloo_group())
 
@@ -1259,9 +1259,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 padded_total_lengths = maybe_padded_total_lengths(
                     [t.shape[0] for t in tokens],
                     self.args.qkv_format,
-                    getattr(self.args, "is_vl_model", False)
-                    or "multimodal_train_inputs" in rollout_data
-                    or getattr(self.args, "uses_unsplit_forward", False),
+                    needs_unsplit_forward(self.args, "multimodal_train_inputs" in rollout_data),
                     args=self.args,
                 )
                 if padded_total_lengths is not None:
@@ -2301,59 +2299,9 @@ class MegatronTrainRayActor(TrainRayActor):
                     logger.info(f"Updating ref model at rollout_id {rollout_id}")
                 self.weights_backuper.backup("ref")
 
-        if uses_prepared_sft_window and "learn_lengths" in rollout_data and self.args.multimodal_keys is None:
-            rank_stats = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                rank_stats,
-                (rollout_data["total_lengths"], rollout_data["learn_lengths"]),
-                group=mpu.get_data_parallel_group(with_context_parallel=False),
-            )
-            Timer().seq_lens = [length for lengths, _ in rank_stats for length in lengths]
-            Timer().response_lens = [n for _, counts in rank_stats for n in counts]
-            Timer().has_image_inputs = False
-        else:
-            total_lengths = rollout_data["total_lengths"]
-            all_total_lengths = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_total_lengths,
-                (total_lengths, _has_image_inputs(rollout_data.get("multimodal_train_inputs"))),
-                group=mpu.get_data_parallel_group(with_context_parallel=False),
-            )
-            Timer().has_image_inputs = any(has_images for _, has_images in all_total_lengths)
-            all_total_lengths = [length for lengths, _ in all_total_lengths for length in lengths]
-            Timer().seq_lens = all_total_lengths
-            # Count supervised tokens (loss_mask==1) per sample. For SFT this is the
-            # assistant-only tokens; for RL it's the response-only mask sum. Avoids
-            # the SFT `response_length == total_length` convention (see data.py:296).
-            response_token_counts = [
-                int(m.sum().item()) if isinstance(m, torch.Tensor) else int(sum(m)) for m in rollout_data["loss_masks"]
-            ]
-            all_response_token_counts = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_response_token_counts,
-                response_token_counts,
-                group=mpu.get_data_parallel_group(with_context_parallel=False),
-            )
-            all_response_token_counts = sum(all_response_token_counts, [])  # flatten
-            Timer().response_lens = all_response_token_counts
-        Timer().images_seqlens = []
-        Timer().image_grid_thw = []
-        Timer().audio_seqlens = []
-        mm_inputs = rollout_data.get("multimodal_train_inputs")
-        if mm_inputs is not None:
-            image_grids = _extract_image_grids(mm_inputs)
-            all_image_grids = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_image_grids, image_grids, group=mpu.get_data_parallel_group(with_context_parallel=False)
-            )
-            Timer().image_grid_thw = sum(all_image_grids, [])
-            Timer().images_seqlens = [h * w for t, h, w in Timer().image_grid_thw for _ in range(t)]
-            audio_seqlens = _extract_audio_seqlens(mm_inputs)
-            all_audio_seqlens = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_audio_seqlens, audio_seqlens, group=mpu.get_data_parallel_group(with_context_parallel=False)
-            )
-            Timer().audio_seqlens = sum(all_audio_seqlens, [])
+        record_batch_perf_metadata(
+            rollout_data, mpu.get_data_parallel_group(with_context_parallel=False), include_response_lens=True
+        )
         if kinds:
             log_reference_replay_metrics(replay_cache, self.args, rollout_id)
         log_perf_data(rollout_id, self.args, flops_counter=self.flops_counter)
@@ -2801,34 +2749,9 @@ class MegatronTrainRayActor(TrainRayActor):
                     logger.info(f"Updating ref model at rollout_id {rollout_id}")
                 self.weights_backuper.backup("ref")
 
-        total_lengths = rollout_data["total_lengths"]
-        all_total_lengths = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-        dist.all_gather_object(
-            all_total_lengths,
-            (total_lengths, _has_image_inputs(rollout_data.get("multimodal_train_inputs"))),
-            group=mpu.get_data_parallel_group(with_context_parallel=False),
+        record_batch_perf_metadata(
+            rollout_data, mpu.get_data_parallel_group(with_context_parallel=False), include_response_lens=False
         )
-        Timer().has_image_inputs = any(has_images for _, has_images in all_total_lengths)
-        all_total_lengths = [length for lengths, _ in all_total_lengths for length in lengths]
-        Timer().seq_lens = all_total_lengths
-        Timer().images_seqlens = []
-        Timer().image_grid_thw = []
-        Timer().audio_seqlens = []
-        mm_inputs = rollout_data.get("multimodal_train_inputs")
-        if mm_inputs is not None:
-            image_grids = _extract_image_grids(mm_inputs)
-            all_image_grids = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_image_grids, image_grids, group=mpu.get_data_parallel_group(with_context_parallel=False)
-            )
-            Timer().image_grid_thw = sum(all_image_grids, [])
-            Timer().images_seqlens = [h * w for t, h, w in Timer().image_grid_thw for _ in range(t)]
-            audio_seqlens = _extract_audio_seqlens(mm_inputs)
-            all_audio_seqlens = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_audio_seqlens, audio_seqlens, group=mpu.get_data_parallel_group(with_context_parallel=False)
-            )
-            Timer().audio_seqlens = sum(all_audio_seqlens, [])
         log_perf_data(rollout_id, self.args, flops_counter=self.flops_counter)
 
         is_train_done = (rollout_id + 1) == self.args.num_rollout
@@ -2899,45 +2822,9 @@ class MegatronTrainRayActor(TrainRayActor):
         self._pending_training_metrics = rollout_data
 
     def _log_async_training_perf(self, rollout_id: int, rollout_data: dict) -> None:
-        total_lengths = rollout_data["total_lengths"]
-        all_total_lengths = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-        dist.all_gather_object(
-            all_total_lengths,
-            (total_lengths, _has_image_inputs(rollout_data.get("multimodal_train_inputs"))),
-            group=mpu.get_data_parallel_group(with_context_parallel=False),
+        record_batch_perf_metadata(
+            rollout_data, mpu.get_data_parallel_group(with_context_parallel=False), include_response_lens=True
         )
-        Timer().has_image_inputs = any(has_images for _, has_images in all_total_lengths)
-        all_total_lengths = [length for lengths, _ in all_total_lengths for length in lengths]
-        Timer().seq_lens = all_total_lengths
-        response_token_counts = [
-            int(m.sum().item()) if isinstance(m, torch.Tensor) else int(sum(m)) for m in rollout_data["loss_masks"]
-        ]
-        all_response_token_counts = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-        dist.all_gather_object(
-            all_response_token_counts,
-            response_token_counts,
-            group=mpu.get_data_parallel_group(with_context_parallel=False),
-        )
-        all_response_token_counts = sum(all_response_token_counts, [])  # flatten
-        Timer().response_lens = all_response_token_counts
-        Timer().images_seqlens = []
-        Timer().image_grid_thw = []
-        Timer().audio_seqlens = []
-        mm_inputs = rollout_data.get("multimodal_train_inputs")
-        if mm_inputs is not None:
-            image_grids = _extract_image_grids(mm_inputs)
-            all_image_grids = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_image_grids, image_grids, group=mpu.get_data_parallel_group(with_context_parallel=False)
-            )
-            Timer().image_grid_thw = sum(all_image_grids, [])
-            Timer().images_seqlens = [h * w for t, h, w in Timer().image_grid_thw for _ in range(t)]
-            audio_seqlens = _extract_audio_seqlens(mm_inputs)
-            all_audio_seqlens = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_audio_seqlens, audio_seqlens, group=mpu.get_data_parallel_group(with_context_parallel=False)
-            )
-            Timer().audio_seqlens = sum(all_audio_seqlens, [])
         log_perf_data(rollout_id, self.args, flops_counter=self.flops_counter)
 
     def finish_training_after_skipped_sync(self, rollout_id: int) -> None:
@@ -3229,7 +3116,12 @@ class MegatronTrainRayActor(TrainRayActor):
                 # GC/cache cleanup normally performed by print_memory.
                 device_module.synchronize()
             print_memory(
-                "after update_weights", clear_before_print=not light_cleanup and not device_utils.is_npu_available
+                "after update_weights",
+                clear_before_print=(
+                    not light_cleanup
+                    and not device_utils.is_npu_available
+                    and not self._train_state_offloader.uses_tms
+                ),
             )
 
             if self.args.ci_test and len(rollout_engines) > 0:
@@ -3907,9 +3799,7 @@ class MegatronTrainRayActor(TrainRayActor):
         padded_total_lengths = maybe_padded_total_lengths(
             total_lengths,
             self.args.qkv_format,
-            getattr(self.args, "is_vl_model", False)
-            or "multimodal_train_inputs" in rollout_data
-            or getattr(self.args, "uses_unsplit_forward", False),
+            needs_unsplit_forward(self.args, "multimodal_train_inputs" in rollout_data),
             args=self.args,
         )
         if padded_total_lengths is None:

@@ -66,10 +66,12 @@ _NON_BLOCKING = device_utils.use_non_blocking_copy()
 # stripped suffix alone would pair wq_a.weight with wq_a.weight_scale_inv instead
 # of with its wkv counterpart.
 #
-# Longest fragment wins, because ".wkv." is a substring of ".compressor.wkv.".
+# Native checkpoints spell the attention module "attn"; SGLang also accepts
+# its HF spelling "self_attn". Other WKV projections can be standalone.
 _FUSED_PAIR_FRAGMENTS = (
     (".q_a_proj.", ".kv_a_proj_with_mqa."),
-    (".wq_a.", ".wkv."),
+    (".attn.wq_a.", ".attn.wkv."),
+    (".self_attn.wq_a.", ".self_attn.wkv."),
     (".compressor.wkv.", ".compressor.wgate."),
 )
 _PAIR_SENTINEL = "\x00"
@@ -82,24 +84,12 @@ def _is_lm_head(name: str) -> bool:
 
 
 def _fused_pair_key(name: str) -> str | None:
-    """Key that both halves of a fused pair map to, or None if `name` is not
-    one.
-
-    The sentinel carries the pair index, because two different families can
-    leave identical text around their fragment: replacing ".wq_a." in
-    `layers.N.attn.wq_a.weight` and ".compressor.wkv." in
-    `layers.N.attn.compressor.wkv.weight` both yield `layers.N.attn<S>weight`,
-    which would let a q_a half pair with a compressor half.
-    """
-    best = None  # (fragment, pair_index)
+    """Key both halves by their module, projection family and tensor suffix."""
     for index, pair in enumerate(_FUSED_PAIR_FRAGMENTS):
         for fragment in pair:
-            if fragment in name and (best is None or len(fragment) > len(best[0])):
-                best = (fragment, index)
-    if best is None:
-        return None
-    fragment, index = best
-    return name.replace(fragment, f"{_PAIR_SENTINEL}{index}{_PAIR_SENTINEL}", 1)
+            if fragment in name:
+                return name.replace(fragment, f"{_PAIR_SENTINEL}{index}{_PAIR_SENTINEL}", 1)
+    return None
 
 
 class HfWeightIteratorBridge(HfWeightIteratorBase):
@@ -323,6 +313,10 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         buckets = _bucket_experts_by_owner(
             infos, self.args.update_weight_buffer_size, layout, receive_budget=self._routed_ipc_budget
         )
+        if allow_replicas:
+            layout = dataclasses.replace(
+                layout, routed_expert_projection=self._bridge_converter.routed_expert_projection
+            )
         router = ExpertRouter(layout, payload_group=payload_group, metadata_group=metadata_group)
         if getattr(self, "_packed_expert_sync", False):
             self.configure_direct_experts(None)
