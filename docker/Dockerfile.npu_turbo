@@ -289,5 +289,12 @@ RUN --mount=type=bind,from=router_builder,source=/opt/router-wheels,target=/tmp/
 RUN pip cache purge && \
     rm -rf /tmp/*
 
+# fsdp_turbo runs read the SGLang admin key from this file and start engines
+# with it. SGLang answers its weight-update and generation-control routes
+# with 403 unless the engine has an admin key. Create the file once in each
+# container (every node); it must be readable by its owner only:
+#   (umask 077; python3 -c 'import secrets; print(secrets.token_hex(32))' > /root/.sglang_admin_key)
+ENV FSDPTURBO_ADMIN_KEY_FILE=/root/.sglang_admin_key
+
 ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; source \"$(command -v hyper_multicore_set_env.bash)\"; source /opt/fused-ops/env.sh; exec \"$@\"", "--"]
 CMD ["/bin/bash"]

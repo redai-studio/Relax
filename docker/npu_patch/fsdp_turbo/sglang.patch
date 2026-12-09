@@ -14,8 +14,8 @@
 # qwen4_exp's runtime_context import gains get_model alongside get_memory.
 # Ported from sglang-main-385262c-npu.patch: health_generate sampling params,
 # SGLANG_SKIP_FREEZE_GC gate, TMS adapter graph-posarg + auto_dispatch_capture
-# pop, auth_levels downgrade for the Relax control plane (16 admin_force
-# endpoints -> admin_optional).
+# pop. auth_levels.json is left at its base levels: Relax starts the
+# engines with an admin API key for the admin_force control-plane endpoints.
 # qwen4_exp.py: PLE weight-sync deltas ported from the v0.5.22 NPU hot-fix
 # tree, matching relax/backends/fsdp_turbo/weight_update.py's same-batch
 # shard sync: post_load_weights restores the identity PLE weight_scale after
@@ -1601,104 +1601,6 @@ index 2fee407..943904a 100644
                  self._proposer.attach_draft_sampler(self._draft_sampler)
              deferred_draft_kv = self._deferred_draft_kv
              if deferred_draft_kv is not None:
-diff --git a/python/sglang/srt/utils/auth_levels.json b/python/sglang/srt/utils/auth_levels.json
-index 4fabc70f..2b3fcd57 100644
---- a/python/sglang/srt/utils/auth_levels.json
-+++ b/python/sglang/srt/utils/auth_levels.json
-@@ -6,19 +6,19 @@
-   "/api/generate": "normal",
-   "/api/show": "normal",
-   "/api/tags": "normal",
--  "/begin_weight_update": "admin_force",
-+  "/begin_weight_update": "admin_optional",
-   "/classify": "normal",
-   "/close_session": "normal",
-   "/configure_logging": "admin_force",
--  "/continue_generation": "admin_force",
--  "/destroy_weights_update_group": "admin_force",
-+  "/continue_generation": "admin_optional",
-+  "/destroy_weights_update_group": "admin_optional",
-   "/detokenize": "normal",
-   "/docs": "normal",
-   "/docs/oauth2-redirect": "normal",
-   "/dump_expert_distribution_record": "admin_force",
-   "/dumper/{method}": "admin_force",
-   "/encode": "normal",
--  "/end_weight_update": "admin_force",
-+  "/end_weight_update": "admin_optional",
-   "/flush_cache": "admin_optional",
-   "/freeze_gc": "admin_optional",
-   "/generate": "normal",
-@@ -32,15 +32,15 @@
-   "/health_generate": "normal",
-   "/hicache/storage-backend": "admin_force",
-   "/hicache/storage-backend/clear": "admin_optional",
--  "/init_weights_send_group_for_remote_instance": "admin_force",
--  "/init_weights_update_group": "admin_force",
-+  "/init_weights_send_group_for_remote_instance": "admin_optional",
-+  "/init_weights_update_group": "admin_optional",
-   "/internal/peer": "admin_optional",
-   "/invocations": "normal",
-   "/is_scaling_elastic_ep": "admin_optional",
-   "/list_external_corpora": "admin_optional",
-   "/liveness": "normal",
-   "/load_lora_adapter": "admin_force",
--  "/load_lora_adapter_from_tensors": "admin_force",
-+  "/load_lora_adapter_from_tensors": "admin_optional",
-   "/metrics": "normal",
-   "/metrics/": "normal",
-   "/metrics/{path:path}": "normal",
-@@ -50,22 +50,22 @@
-   "/openapi.json": "normal",
-   "/openpi/policy": "normal",
-   "/parse_function_call": "normal",
--  "/pause_generation": "admin_force",
-+  "/pause_generation": "admin_optional",
-   "/pd_role_switch": "admin_force",
-   "/ping": "normal",
-   "/plugin_weight_update": "admin_force",
-   "/ready": "normal",
-   "/redoc": "normal",
--  "/release_memory_occupation": "admin_force",
-+  "/release_memory_occupation": "admin_optional",
-   "/remote_instance_transfer_engine_info": "admin_optional",
-   "/remove_external_corpus": "admin_force",
--  "/resume_memory_occupation": "admin_force",
-+  "/resume_memory_occupation": "admin_optional",
-   "/rollout/generate": "normal",
-   "/scale_elastic_ep": "admin_force",
-   "/scheduler_receive_meta_data": "normal",
-   "/scheduler_receive_url": "normal",
-   "/send": "normal",
--  "/send_weights_to_remote_instance": "admin_force",
-+  "/send_weights_to_remote_instance": "admin_optional",
-   "/separate_reasoning": "normal",
-   "/server_info": "normal",
-   "/set_internal_state": "admin_force",
-@@ -78,12 +78,12 @@
-   "/stop_profile": "admin_force",
-   "/tokenize": "normal",
-   "/unified-cache/external-linker": "admin_force",
--  "/unload_lora_adapter": "admin_force",
--  "/update_weight_version": "admin_force",
-+  "/unload_lora_adapter": "admin_optional",
-+  "/update_weight_version": "admin_optional",
-   "/update_weights_from_disk": "admin_force",
--  "/update_weights_from_distributed": "admin_force",
-+  "/update_weights_from_distributed": "admin_optional",
-   "/update_weights_from_ipc": "admin_force",
--  "/update_weights_from_tensor": "admin_force",
-+  "/update_weights_from_tensor": "admin_optional",
-   "/update_weights_from_tensor_checker": "admin_force",
-   "/v1/actions/generations": "normal",
-   "/v1/actions/metadata": "normal",
-@@ -124,5 +124,5 @@
-   "/v1/videos/{video_id}": "normal",
-   "/v1/videos/{video_id}/content": "normal",
-   "/vertex_generate": "normal",
--  "/weights_checker": "admin_force"
-+  "/weights_checker": "admin_optional"
- }
 diff --git a/python/sglang/srt/utils/sleep_comm.py b/python/sglang/srt/utils/sleep_comm.py
 new file mode 100644
 index 0000000..a0a83b0

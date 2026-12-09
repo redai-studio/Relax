@@ -660,6 +660,10 @@ class SGLangEngine(RayActor):
                 raise ValueError("Versioned HiCache requires a shared admin API key")
             server_args_dict["admin_api_key"] = admin_key
             self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
+        if not self._admin_request_kwargs:
+            from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_auth
+
+            self._admin_request_kwargs = get_turbo_admin_auth(self.args, server_args_dict)
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
