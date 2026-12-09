@@ -460,7 +460,6 @@ async def test_steady_runtime_arguments_require_separate_resident_capacity(tmp_p
         fully_async=True,
         use_dynamic_global_batch_size=False,
         agentic_program_admission=False,
-        agentic_session_lifecycle=False,
     )
     for key, value in overrides.items():
         setattr(args, key, value)

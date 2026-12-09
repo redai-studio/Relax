@@ -163,16 +163,30 @@ def test_routing_replay_does_not_gate_unused_local_router(sglang_arguments_modul
     sglang_arguments_module.validate_args(args)
 
 
-@pytest.mark.parametrize("agentic,lifecycle", [(False, False), (False, True), (True, False), (True, True)])
-def test_session_least_load_requires_owned_agentic_lifecycle(sglang_arguments_module, agentic, lifecycle):
-    args = _args(
-        router_decode_policy="session_least_load",
-        use_agentic_rollout=agentic,
-        agentic_session_lifecycle=lifecycle,
+def test_session_least_load_is_valid_without_kv_lifecycle_settings(sglang_arguments_module):
+    args = _args(router_decode_policy="session_least_load", use_agentic_rollout=True)
+    sglang_arguments_module.validate_args(args)
+    assert args.router_decode_policy == "session_least_load"
+
+
+@pytest.mark.parametrize("capabilities", [[], ["pd_replay_manifest_v1"]])
+def test_pd_reference_requires_manifest_router(sglang_arguments_module, monkeypatch, tmp_path, capabilities):
+    router = ModuleType("sglang_router")
+    router.__file__ = str(tmp_path / "__init__.py")
+    router.__version__ = "0.3.2+slime.dpaware"
+    monkeypatch.setitem(sys.modules, "sglang_router", router)
+    (tmp_path / "_relax_build.json").write_text(
+        json.dumps(
+            {
+                "version": router.__version__,
+                "source_commit": "9daabcd801c861088d93b8ce8a2a831490ce4bee",
+                "capabilities": capabilities,
+            }
+        )
     )
-    if agentic and lifecycle:
-        sglang_arguments_module.validate_args(args)
-        assert args.sglang_tp_size == 1
+    sglang_arguments_module.validate_router_replay_support()
+    if capabilities:
+        sglang_arguments_module.validate_router_replay_support(pd_references=True)
     else:
-        with pytest.raises(ValueError, match="Session lifecycle"):
-            sglang_arguments_module.validate_args(args)
+        with pytest.raises(ValueError, match="pd_replay_manifest_v1"):
+            sglang_arguments_module.validate_router_replay_support(pd_references=True)

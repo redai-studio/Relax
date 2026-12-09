@@ -2570,9 +2570,10 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              // Guards are now attached to response body, so load should be 1
 diff --git a/src/routers/http/pd_routing.rs b/src/routers/http/pd_routing.rs
 new file mode 100644
+index 0000000..a0d8f62
 --- /dev/null
 +++ b/src/routers/http/pd_routing.rs
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,273 @@
 +//! Native /generate routing replay: P owns prompt routes, D owns generated routes.
 +
 +use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -2652,6 +2653,12 @@ new file mode 100644
 +    }
 +    let total_rows = prefix_rows.checked_add(completion)
 +        .ok_or_else(|| "PD routing replay token count overflow".to_string())?.saturating_sub(1);
++    if prefix.get("routed_experts").is_some_and(Value::is_object)
++        || meta.get("routed_experts").is_some_and(Value::is_object)
++    {
++        decode["meta_info"]["routed_experts"] = merge_replay_manifests(prefix, meta, prompt, completion, start)?;
++        return Ok(true);
++    }
 +    let mut p = routes(prefix)?;
 +    let d = match meta.get("routed_experts") {
 +        // A first-token EOS/length stop completes before D executes a forward.
@@ -2733,6 +2740,112 @@ new file mode 100644
 +        .map(|line| format!("{line}\n")).collect::<String>();
 +    output.push_str(&format!("data: {}\n\n", serde_json::to_string(&decoded).map_err(|e| e.to_string())?));
 +    Ok((Bytes::from(output), Some(index), false))
++}
++
++// The HTTP protocol is bounded metadata: at most two P records and one D record.
++// Each engine owns its own immutable TQ body, including independent attention-DP replicas.
++#[derive(Clone, serde::Deserialize, serde::Serialize)]
++#[serde(deny_unknown_fields)]
++struct RouteReference {
++    version: usize,
++    owner: String,
++    run: String,
++    record: String,
++    kind: String,
++    rows: usize,
++    layers: usize,
++    topk: usize,
++    chunk_rows: usize,
++    tokens: String,
++    codec: String,
++}
++
++#[derive(Clone, serde::Deserialize, serde::Serialize)]
++#[serde(deny_unknown_fields)]
++struct RouteSegment {
++    start: usize,
++    stop: usize,
++    #[serde(rename = "ref")]
++    reference: RouteReference,
++}
++
++#[derive(serde::Deserialize, serde::Serialize)]
++#[serde(deny_unknown_fields)]
++struct ReplayManifest {
++    version: usize,
++    phase: String,
++    rid: String,
++    prompt_tokens: usize,
++    completion_tokens: usize,
++    start: usize,
++    segments: Vec<RouteSegment>,
++}
++
++impl ReplayManifest {
++    fn validate(&self, phase: &str, prompt: usize, completion: usize, start: usize) -> Result<(), String> {
++        let invalid = || "Invalid PD replay manifest identity, ownership or row coverage".to_string();
++        if self.version != 1 || self.phase != phase || self.rid.is_empty() || self.rid.len() > 1024
++            || self.prompt_tokens != prompt || self.completion_tokens != completion || self.start != start
++            || prompt == 0 || start > prompt || (phase == "prefill" && completion != 1)
++            || self.segments.len() > match phase { "prefill" => 2, "decode" => 1, "merged" => 3, _ => 0 }
++        {
++            return Err(invalid());
++        }
++        let mut cursor = if phase == "decode" { prompt } else { start };
++        let end = prompt.checked_add(completion).ok_or_else(invalid)?.saturating_sub(1).max(cursor);
++        let mut records = std::collections::HashSet::new();
++        let first = self.segments.first().map(|s| &s.reference);
++        for segment in &self.segments {
++            let r = &segment.reference;
++            let hex = |value: &str| !value.is_empty() && value.len() <= 128
++                && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
++            if segment.start != cursor || segment.stop <= cursor || segment.stop > end
++                || r.version != 2 || r.kind != "moe" || r.rows != segment.stop - cursor
++                || r.layers == 0 || r.topk == 0 || r.chunk_rows == 0
++                || !hex(&r.owner) || !hex(&r.run) || !hex(&r.record) || r.record.len() != 32
++                || !hex(&r.tokens) || r.tokens.len() != 64 || r.codec.is_empty() || r.codec.len() > 64
++                || !records.insert(&r.record)
++                || first.is_some_and(|f| (&f.owner, &f.run, f.layers, f.topk) != (&r.owner, &r.run, r.layers, r.topk))
++                || (phase == "prefill" && segment.stop != if cursor < prompt - 1 { prompt - 1 } else { prompt })
++            {
++                return Err(invalid());
++            }
++            cursor = segment.stop;
++        }
++        if cursor != end { return Err(invalid()); }
++        Ok(())
++    }
++
++    fn read(meta: &Value, phase: &str, prompt: usize, completion: usize, start: usize) -> Result<Self, String> {
++        let envelope = meta.get("routed_experts").and_then(Value::as_object)
++            .filter(|v| v.len() == 1).and_then(|v| v.get("replay_pd"))
++            .ok_or_else(|| "PD replay requires manifests from both engines; inline/reference mixing is invalid".to_string())?;
++        let manifest: Self = serde_json::from_value(envelope.clone())
++            .map_err(|e| format!("Invalid PD replay manifest: {e}"))?;
++        manifest.validate(phase, prompt, completion, start)?;
++        Ok(manifest)
++    }
++}
++
++fn merge_replay_manifests(prefix: &Value, meta: &Value, prompt: usize, completion: usize, start: usize) -> Result<Value, String> {
++    let p = ReplayManifest::read(prefix, "prefill", prompt, 1, start)?;
++    let d = if meta.get("routed_experts").is_none_or(Value::is_null) && completion <= 1 {
++        // An immediate first-token stop may bypass D's collector entirely.
++        ReplayManifest { version: 1, phase: "decode".into(), rid: p.rid.clone(),
++            prompt_tokens: prompt, completion_tokens: completion, start, segments: vec![] }
++    } else {
++        ReplayManifest::read(meta, "decode", prompt, completion, start)?
++    };
++    if p.rid != d.rid {
++        return Err("PD replay manifests belong to different requests".to_string());
++    }
++    let end = prompt.checked_add(completion).ok_or("PD replay token count overflow")?.saturating_sub(1);
++    let mut segments = p.segments.into_iter().filter(|s| s.stop <= end).collect::<Vec<_>>();
++    segments.extend(d.segments);
++    let result = ReplayManifest { version: 1, phase: "merged".into(), rid: p.rid,
++        prompt_tokens: prompt, completion_tokens: completion, start, segments };
++    result.validate("merged", prompt, completion, start)?;
++    Ok(serde_json::json!({"replay_pd": result}))
 +}
 diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
 --- a/src/routers/http/router.rs
