@@ -37,8 +37,8 @@ except ImportError:
 from relax.backends.sglang import model_launch_adapters
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.distributed.checkpoint_service.client.engine import create_client
+from relax.distributed.delta_weight_sync.config import DeltaSyncConfig, supports_delta_layout, supports_multinode_tp
 from relax.distributed.ray.ray_actor import RayActor
-from relax.distributed.weight_sync.config import DeltaSyncConfig, supports_delta_layout, supports_multinode_tp
 from relax.utils import device as device_utils
 from relax.utils import scale_utils
 from relax.utils.async_utils import run
@@ -768,7 +768,7 @@ class SGLangEngine(RayActor):
         try:
             if not os.path.isfile(os.path.join(path, "config.json")) or read_quantization_config(path):
                 return
-            from .weight_sync_proxy import WeightSyncProxy
+            from .delta_weight_sync.weight_sync_proxy import WeightSyncProxy
 
             # This synchronous actor serializes init, prepare and close.
             # Each child waits for prepare before selecting a CUDA device.
@@ -1012,7 +1012,7 @@ class SGLangEngine(RayActor):
                 self._prewarm_weight_sync_receivers(server_args, receiver_startup)
             self.process = launch_server_process(server_args, reference_publication=reference_publication, **options)
             if directory:
-                from .native_delta_layout import read_scheduler_layout
+                from .delta_weight_sync.native_delta_layout import read_scheduler_layout
 
                 width = server_args.tp_size // server_args.nnodes
                 start = server_args.node_rank * width
@@ -2117,18 +2117,18 @@ class SGLangEngine(RayActor):
         return response
 
     def bind_delta_engine_owners(self, owners, *, timeout):
-        from .multinode_weight_sync import bind_owners
+        from .delta_weight_sync.multinode_weight_sync import bind_owners
 
         return bind_owners(self, owners, timeout=timeout)
 
     def delta_local_owner(self, operation, generation, **kwargs):
-        from .multinode_weight_sync import local_operation
+        from .delta_weight_sync.multinode_weight_sync import local_operation
 
         return local_operation(self, operation, generation, **kwargs)
 
     def delta_weight_sync(self, action: str, **kwargs):
         """Operate only this engine's per-GPU data owners; no pause/resume."""
-        from .weight_sync_proxy import WeightSyncProxy
+        from .delta_weight_sync.weight_sync_proxy import WeightSyncProxy
 
         if action not in (
             "prepare",
@@ -2149,7 +2149,7 @@ class SGLangEngine(RayActor):
             if action == "close":
                 return
             if getattr(self, "_delta_mesh_owners", None):
-                from .multinode_weight_sync import MultiNodeWeightSyncProxy
+                from .delta_weight_sync.multinode_weight_sync import MultiNodeWeightSyncProxy
 
                 proxy = MultiNodeWeightSyncProxy(self)
             else:
@@ -2736,8 +2736,8 @@ def _compute_server_args(
         if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
         if getattr(args, "memory_weight_sync_config", None):
-            from relax.backends.sglang.delta_loader import LOADER
-            from relax.backends.sglang.delta_pipeline import PIPELINE_LOADER
+            from relax.backends.sglang.delta_weight_sync.delta_loader import LOADER
+            from relax.backends.sglang.delta_weight_sync.delta_pipeline import PIPELINE_LOADER
 
             for loader in (LOADER, PIPELINE_LOADER):
                 if loader not in loaders:

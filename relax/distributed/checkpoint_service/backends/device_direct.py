@@ -247,13 +247,15 @@ class DeviceDirectBackend(CommBackend):
         device_module.set_device(self.device)
         self.delta_exporter = None
         if model and role_info is not None and role_info.role_name == "actor":
-            from relax.backends.megatron.weight_update.delta_export import create_delta_exporter
+            from relax.backends.megatron.weight_update.delta_weight_sync.delta_export import create_delta_exporter
 
             self.delta_exporter = create_delta_exporter(
-                args, model, model_name=model_name, quantization_config=quantization_config
+                args,
+                model,
+                model_name=model_name,
+                quantization_config=quantization_config,
+                param_filter=self.param_filter,
             )
-            if self.delta_exporter is not None:
-                self.delta_exporter.param_filter = self.param_filter
 
         self._comm_stream: Optional[Any] = None  # CUDA stream
         self._thread_pool = ThreadPoolExecutor(max_workers=4)
@@ -390,7 +392,7 @@ class DeviceDirectBackend(CommBackend):
         Filter before H2D so expert/non-expert pushes only stage their own
         subset.
         """
-        from relax.backends.megatron.weight_update.streamed_row_projection import is_host_ple_table
+        from relax.backends.megatron.weight_update.delta_weight_sync.streamed_row_projection import is_host_ple_table
 
         def include(name: str) -> bool:
             return (name_filter is None or name_filter(name)) and not self.param_filter.should_skip(name)
@@ -1272,7 +1274,7 @@ class DeviceDirectBackend(CommBackend):
                 self._auto_sync_delivery = (str(self.weight_version), auto_phase, "delta")
 
         if auto_active and delta_active:
-            from relax.backends.megatron.weight_update.delta_export import NativeFullRequired
+            from relax.distributed.delta_weight_sync.sync import NativeFullRequired
 
             if not delta_overlap:
                 pause_for_apply()

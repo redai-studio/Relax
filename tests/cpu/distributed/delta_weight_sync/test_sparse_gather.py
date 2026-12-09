@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from relax.backends.megatron.weight_update.sparse_gather import (
+from relax.distributed.delta_weight_sync.sparse_gather import (
     SparseGatherTraffic,
     gather_slot_entries_to_rank0,
     shard_delta_indices,
@@ -142,8 +142,7 @@ def test_sparse_gather_preserves_raw_words_with_empty_slots_and_bounded_subround
 def _gather_overlapping_groups(rank, rendezvous):
     from collections import defaultdict
 
-    from relax.backends.megatron.weight_update.gather_queue import _GatherQueue
-    from relax.backends.megatron.weight_update.sparse_gather import agree_on_sparse_work
+    from relax.distributed.delta_weight_sync.sparse_gather import _GatherQueue, agree_on_sparse_work
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=3, timeout=timedelta(seconds=15))
     try:

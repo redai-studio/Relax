@@ -135,8 +135,9 @@ def test_rank_zero_control_failure_does_not_strand_other_ranks(backends, phase):
 
 @pytest.mark.parametrize(("overlap", "phase"), [(False, "pause"), (False, "flush"), (True, "pause"), (True, "flush")])
 def test_delta_pause_failure_reaches_both_ranks_before_payload(backends, monkeypatch, overlap, phase):
-    from relax.backends.megatron.weight_update.delta_export import ShardDeltaExporter
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
+    from relax.backends.megatron.weight_update.delta_weight_sync.sharded_source import BridgeShardSource
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.sync import ShardDeltaExporter
 
     ranks, workers = backends
     monkeypatch.setattr(device_direct.dist, "get_backend", lambda group: "gloo")
@@ -146,7 +147,7 @@ def test_delta_pause_failure_reaches_both_ranks_before_payload(backends, monkeyp
         worker._lora_adapter_mode = False
         worker.args.offload_rollout = False
         worker.delta_exporter = ShardDeltaExporter(
-            object(),
+            BridgeShardSource(object()),
             snapshot_budget_bytes=64,
             config=DeltaSyncConfig(stream="test", receive_overlap=overlap),
         )

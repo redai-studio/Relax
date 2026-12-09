@@ -5,9 +5,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from relax.backends.sglang.multinode_weight_sync import MultiNodeWeightSyncProxy, bind_owners
-from relax.backends.sglang.weight_sync_proxy import _serialize
-from relax.distributed.weight_sync.codec import encode
+from relax.backends.sglang.delta_weight_sync.multinode_weight_sync import MultiNodeWeightSyncProxy, bind_owners
+from relax.backends.sglang.delta_weight_sync.weight_sync_proxy import _serialize
+from relax.distributed.delta_weight_sync.codec import encode
 
 
 def mesh(monkeypatch):
@@ -144,7 +144,7 @@ def test_follower_probe_binds_global_ranks_to_live_local_processes(tmp_path):
 
     import psutil
 
-    from relax.backends.sglang.native_delta_layout import read_scheduler_layout
+    from relax.backends.sglang.delta_weight_sync.native_delta_layout import read_scheduler_layout
 
     topology = dict(tp_size=8, base_gpu_id=0, gpu_id_step=1)
     with ExitStack() as cleanup:

@@ -8,8 +8,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from relax.distributed.weight_sync.config import supports_multinode_tp
-from relax.distributed.weight_sync.gpu_transport import remaining
+from relax.distributed.delta_weight_sync.config import supports_multinode_tp
+from relax.distributed.delta_weight_sync.gpu_transport import remaining
 
 from .weight_sync_proxy import WeightSyncProxy
 

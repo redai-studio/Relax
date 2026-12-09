@@ -25,7 +25,7 @@ from itertools import chain
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
-from relax.distributed.weight_sync.codec import NAN_CHUNK_BYTES as CHUNK_BYTES
+from relax.distributed.delta_weight_sync.codec import NAN_CHUNK_BYTES as CHUNK_BYTES
 
 
 def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch.Tensor]]) -> None:
@@ -49,11 +49,11 @@ def apply_flush(
 ) -> None:
     """Apply a parsed verl manifest over the proxy's two device-local IPC
     views."""
-    from relax.distributed.weight_sync.sharded_codec import checksum as _checksum
+    from relax.distributed.delta_weight_sync.codec import checksum as _checksum
 
     validation = None
     if spec["encoding"] == "sparse":
-        from relax.distributed.weight_sync.bitmap_codec import checks
+        from relax.distributed.delta_weight_sync.bitmap_codec import checks
 
         validation = checks(spec["params"], positions)
     got = _checksum(positions, values) if validation is None else _checksum(positions, values, checks=validation)
@@ -142,7 +142,7 @@ def _decode_one(
 
     pos_b = positions[p["pos_start"] : p["pos_end"]]
     if encoding == "sparse" and p["pos_width"] == 0:
-        from relax.distributed.weight_sync.bitmap_codec import unpack
+        from relax.distributed.delta_weight_sync.bitmap_codec import unpack
 
         indices = unpack(pos_b, numel, p["val_end"] - p["val_start"])
     elif encoding in ("indices", "sparse"):
@@ -169,7 +169,7 @@ def _masked_copy(model: torch.nn.Module) -> Iterator[None]:
         from torch.utils._triton import has_triton
 
         if has_triton():
-            from relax.backends.sglang.masked_copy_kernel import copy_present
+            from relax.backends.sglang.delta_weight_sync.masked_copy_kernel import copy_present
 
             cuda_copy = copy_present
 
@@ -193,7 +193,7 @@ def _masked_copy(model: torch.nn.Module) -> Iterator[None]:
     def masked_copy_(self: torch.Tensor, src: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         if writes_weight(self, src):
             if host_weight(self, src):
-                from relax.backends.sglang.host_masked_copy import copy_present_to_host
+                from relax.backends.sglang.delta_weight_sync.host_masked_copy import copy_present_to_host
 
                 if args or kwargs:
                     # Let PyTorch validate the native optional non_blocking argument.
@@ -211,7 +211,7 @@ def _masked_copy(model: torch.nn.Module) -> Iterator[None]:
         # the Python copy_ hook even for an ordinary contiguous slice.
         if writes_weight(self, src):
             if host_weight(self, src):
-                from relax.backends.sglang.host_masked_copy import copy_present_to_host
+                from relax.backends.sglang.delta_weight_sync.host_masked_copy import copy_present_to_host
 
                 copy_present_to_host(self, src, index=index)
                 return

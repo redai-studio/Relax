@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from relax.backends.sglang.installed_weight_verify import InstalledWeightVerifier
+from relax.backends.sglang.delta_weight_sync.installed_weight_verify import InstalledWeightVerifier
 
 
 def test_final_raw_state_checks_indexed_writes_tied_views_nan_signed_zero_and_buffers(tmp_path, monkeypatch):

@@ -353,7 +353,7 @@ def test_rollout_quantization_checks_publication_recipients(
 
 
 def test_multi_model_dcs_with_identical_formats_keeps_native_publication(quantization_args, tmp_path):
-    from relax.backends.megatron.weight_update.delta_export import delta_sync_config
+    from relax.backends.megatron.weight_update.delta_weight_sync.delta_export import delta_sync_config
 
     args = quantization_args
     args.fully_async = True

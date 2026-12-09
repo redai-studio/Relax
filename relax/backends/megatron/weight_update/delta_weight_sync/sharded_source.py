@@ -20,18 +20,24 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from relax.distributed.weight_sync.fusion import fusion_groups
+from relax.distributed.delta_weight_sync.codec import DeltaWeight
+from relax.distributed.delta_weight_sync.shard_snapshot import CudaShardInputs
+from relax.distributed.delta_weight_sync.sparse_gather import (
+    SparseGatherTraffic,
+    _GatherQueue,
+    agree_on_sparse_work,
+    shard_delta_indices,
+)
 
-from .gather_queue import _GatherQueue
+from ..fusion import fusion_groups
 from .projection import build_export_index, mcore_hf_delta_entry
-from .shard_snapshot import CudaShardInputs
-from .sparse_gather import SparseGatherTraffic, agree_on_sparse_work, shard_delta_indices
 from .streamed_row_projection import UnsupportedStreamedLayout
 
 
 class BridgeShardSource:
-    def __init__(self, iterator: Any) -> None:
+    def __init__(self, iterator: Any, *, param_filter: Any = None) -> None:
         self.iterator = iterator
+        self.param_filter = param_filter
         self.schema: dict = {}
         self.index: list | None = None
         self.frozen_rows: set[str] = set()
@@ -41,6 +47,65 @@ class BridgeShardSource:
         self.metrics: dict = {}
         self.native_only_reason: str | None = None
         self.group = None
+
+    def frozen_shards(self) -> set[str]:
+        iterator = self.iterator
+        sources = getattr(iterator, "host_ple_sources", {})
+        patterns = self.param_filter.patterns if self.param_filter is not None else ()
+        frozen = {name for name, global_name in sources.items() if any(p.search(global_name) for p in patterns)}
+        self.frozen_rows = {sources[name] for name in frozen}
+        return {iterator._vanilla_key_map[name] for name in frozen if name in iterator._vanilla_key_map}
+
+    def preserved_native_names(self) -> set[str]:
+        from ..bridge_converter import _resolve_hf_name_against_checkpoint
+
+        iterator = self.iterator
+        names = set()
+        for name in getattr(iterator, "host_ple_sources", {}).values():
+            if self.param_filter is not None and self.param_filter.should_skip(name):
+                _, task = iterator._bridge_converter._lookup_task(name)
+                if task is not None:
+                    names.update(
+                        _resolve_hf_name_against_checkpoint(hf, self.schema) for hf in task.mapping.hf_param.values()
+                    )
+        return names
+
+    def native_chunks(self, shards: Mapping) -> Iterator:
+        """Read the native stream without changing the schema or sparse
+        metrics."""
+        return self.iterator.get_hf_weight_chunks(shards)
+
+    def dense_chunks(self, entries: list, *, verify: bool = False) -> Iterator[list[DeltaWeight]]:
+        """Keep native loader dependencies atomic in seeds and FULL
+        verification."""
+        values = dict(entries)
+        groups = fusion_groups(values, getattr(self.iterator, "_hf_weight_fusion_groups", ()))
+        by_name = {name: group for group in groups for name in group}
+        emitted = set()
+        ordinary = []
+
+        def weight(name, *, atomic=False):
+            value = values[name]
+            return DeltaWeight(
+                name, tuple(value.shape), value.dtype, None, value.detach().contiguous().reshape(-1), verify, atomic
+            )
+
+        for name, _ in entries:
+            if name in emitted:
+                continue
+            group = by_name.get(name)
+            if group is None:
+                ordinary.append(weight(name))
+                continue
+            if ordinary:
+                yield ordinary
+                ordinary = []
+            if len({values[member].dtype for member in group}) != 1:
+                raise ValueError(f"Native loader dependency group has mixed dtypes: {group}")
+            yield [weight(member, atomic=True) for member in group]
+            emitted.update(group)
+        if ordinary:
+            yield ordinary
 
     def seed(self, shards: Mapping) -> Iterator:
         schema = {}
@@ -75,7 +140,7 @@ class BridgeShardSource:
 
         from relax.utils.megatron_bridge_utils import patch_megatron_model
 
-        from .common import named_params_and_buffers
+        from ..common import named_params_and_buffers
 
         model, args = self.iterator.model, self.iterator.args
         bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
@@ -264,7 +329,6 @@ class BridgeShardSource:
         traffic,
         group_stats,
     ):
-        from .delta_export import DeltaWeight
 
         buffers, covered, received = {}, {}, defaultdict(int)
         with agree_on_sparse_work(metadata_group, control, "native group admission"):
@@ -401,7 +465,6 @@ class BridgeShardSource:
         gpu_budget_bytes=None,
         atomic_group_limit_bytes=None,
     ):
-        from .delta_export import DeltaWeight
 
         if self.index is None or full_names:
             raise RuntimeError("The verl sparse source needs its acknowledged native FULL seed")

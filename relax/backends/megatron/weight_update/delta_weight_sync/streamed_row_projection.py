@@ -12,8 +12,8 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
-from .shard_snapshot import CudaShardInputs
-from .sparse_gather import changed_words, shard_delta_indices
+from relax.distributed.delta_weight_sync.shard_snapshot import CudaShardInputs
+from relax.distributed.delta_weight_sync.sparse_gather import changed_words, shard_delta_indices
 
 
 PLE_TABLE_SUFFIX = ".per_layer_embedding.ple_embedding.ngram_embedding.weight"
@@ -72,7 +72,7 @@ class StreamedRowTable:
         except ImportError as exc:
             raise UnsupportedStreamedLayout(f"Unrecognized streamed mapping {type(mapping).__qualname__}") from exc
 
-        from .bridge_converter import _resolve_hf_name_against_checkpoint
+        from ..bridge_converter import _resolve_hf_name_against_checkpoint
 
         # Only this native mapping defines the row partition and SUM contract below.
         if type(mapping) is not PLENGramEmbeddingMapping:

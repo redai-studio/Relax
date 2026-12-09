@@ -16,7 +16,7 @@ import torch
 from .delta_loader import load_delta_weights, validate_transport_storage
 
 
-PIPELINE_LOADER = "relax.backends.sglang.delta_pipeline.load_pipeline_weights"
+PIPELINE_LOADER = "relax.backends.sglang.delta_weight_sync.delta_pipeline.load_pipeline_weights"
 
 
 def local_payload(weights: list) -> list:

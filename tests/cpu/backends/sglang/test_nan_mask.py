@@ -10,8 +10,8 @@ from contextlib import nullcontext
 import pytest
 import torch
 
-from relax.backends.sglang import delta_loader, nan_mask
-from relax.distributed.weight_sync import codec
+from relax.backends.sglang.delta_weight_sync import delta_loader, nan_mask
+from relax.distributed.delta_weight_sync import codec
 
 
 @pytest.mark.parametrize("destination_gap", [0, 4])
@@ -27,7 +27,7 @@ def test_masked_row_copy_interpreter(monkeypatch, destination_gap, dtype, word, 
     pytest.importorskip("triton")
     from triton.runtime.interpreter import InterpretedFunction
 
-    from relax.backends.sglang import masked_copy_kernel as kernel
+    from relax.backends.sglang.delta_weight_sync import masked_copy_kernel as kernel
 
     words = torch.tensor(
         [0, sign, 1, sign + 1, infinity, sign + infinity, infinity + 1, sign + infinity + 3], dtype=word
@@ -52,7 +52,7 @@ def test_masked_row_copy_interpreter(monkeypatch, destination_gap, dtype, word, 
 
 def test_masked_row_copy_rejects_general_views_and_overlap(monkeypatch):
     pytest.importorskip("triton")
-    from relax.backends.sglang import masked_copy_kernel as kernel
+    from relax.backends.sglang.delta_weight_sync import masked_copy_kernel as kernel
 
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda tensor: True))
     matrix = torch.zeros(4, 12)
@@ -77,7 +77,7 @@ def test_masked_row_copy_rejects_general_views_and_overlap(monkeypatch):
 
 def test_masked_row_copy_seed_warmup_is_compile_only(monkeypatch):
     pytest.importorskip("triton")
-    from relax.backends.sglang import masked_copy_kernel as kernel
+    from relax.backends.sglang.delta_weight_sync import masked_copy_kernel as kernel
 
     calls = []
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda tensor: True))
@@ -124,7 +124,7 @@ class NativeCopyModel(torch.nn.Module):
 
 @pytest.fixture
 def small_bitmap_slots(monkeypatch):
-    from relax.distributed.weight_sync import bitmap_codec
+    from relax.distributed.delta_weight_sync import bitmap_codec
 
     monkeypatch.setattr(bitmap_codec, "MIN_POSITION_SAVINGS", 8)
 
@@ -558,7 +558,7 @@ def test_native_receiver_acknowledges_only_admitted_decoded_workspace(workspace_
 def test_oversized_slots_share_fenced_workspace_through_native_vocab_loader(monkeypatch, tp_rank):
     from types import SimpleNamespace
 
-    from relax.backends.sglang.weight_sync_proxy import _StagingArena
+    from relax.backends.sglang.delta_weight_sync.weight_sync_proxy import _StagingArena
 
     vocab = pytest.importorskip("sglang.srt.layers.vocab_parallel_embedding", exc_type=ImportError)
     monkeypatch.setattr(nan_mask, "CHUNK_BYTES", 32)
@@ -695,7 +695,7 @@ def test_unleasable_sparse_group_does_not_crowd_out_either_neighbor(monkeypatch)
 
 @pytest.mark.parametrize("operation", ["copy", "strided", "advanced", "mask", "separated"])
 def test_host_resident_sparse_native_writes_match_word_oracle(monkeypatch, operation):
-    from relax.backends.sglang import host_masked_copy as host
+    from relax.backends.sglang.delta_weight_sync import host_masked_copy as host
 
     # Drive the CUDA -> CPU branch with CPU-backed words. Only D2H itself is substituted.
     model = torch.nn.Module()
@@ -737,7 +737,7 @@ def test_host_resident_sparse_native_writes_match_word_oracle(monkeypatch, opera
 
 
 def test_host_resident_empty_invalid_and_ambiguous_writes(monkeypatch):
-    from relax.backends.sglang import host_masked_copy as host
+    from relax.backends.sglang.delta_weight_sync import host_masked_copy as host
 
     monkeypatch.setattr(host, "_download", lambda *_: pytest.fail("unexpected transfer"))
     dst = torch.zeros(4, 3)
@@ -755,7 +755,7 @@ def test_host_resident_empty_invalid_and_ambiguous_writes(monkeypatch):
 
 
 def test_host_sparse_interleaved_storage_and_float8(monkeypatch):
-    from relax.backends.sglang import host_masked_copy as host
+    from relax.backends.sglang.delta_weight_sync import host_masked_copy as host
 
     monkeypatch.setattr(host, "_download", lambda positions, values: (positions, values))
     base = torch.full((8,), 0x7D, dtype=torch.uint8).view(torch.float8_e4m3fn)
@@ -811,7 +811,7 @@ def test_compact_positions_keep_native_groups_words_and_duplicate_order(
 
 
 def test_compact_positions_budget_and_default_keep_original_wire(monkeypatch, small_bitmap_slots):
-    from relax.distributed.weight_sync import bitmap_codec
+    from relax.distributed.delta_weight_sync import bitmap_codec
 
     rows = [row("weight", (64,), torch.arange(16, dtype=torch.bfloat16), list(range(16)))]
     monkeypatch.setattr(bitmap_codec, "prepare", lambda *_: pytest.fail("unadmitted sort"))
@@ -829,7 +829,7 @@ def test_compact_positions_budget_and_default_keep_original_wire(monkeypatch, sm
 
 @pytest.mark.parametrize("tail", [False, True])
 def test_bitmap_payload_rejected_before_native_store(tail, small_bitmap_slots):
-    from relax.distributed.weight_sync.sharded_codec import checksum
+    from relax.distributed.delta_weight_sync.codec import checksum
 
     metadata, raw = codec.encode(
         [row("weight", (33,), torch.ones(4), [0, 1, 31, 32])],
@@ -851,7 +851,7 @@ def test_bitmap_payload_rejected_before_native_store(tail, small_bitmap_slots):
 
 
 def test_compact_checksum_reads_each_complete_blob_once(monkeypatch, small_bitmap_slots):
-    from relax.distributed.weight_sync.sharded_codec import checksum, hash_with_flags
+    from relax.distributed.delta_weight_sync.codec import checksum, hash_with_flags
 
     high = torch.tensor([-1], dtype=torch.int64)
     digest, flags = hash_with_flags(high, torch.tensor([True, False]))

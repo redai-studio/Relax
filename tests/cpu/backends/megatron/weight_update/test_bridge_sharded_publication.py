@@ -42,10 +42,11 @@ def _run(rank, rendezvous):
     from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
     from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
     from relax.backends.megatron.weight_update.common import named_params_and_buffers
-    from relax.backends.megatron.weight_update.delta_export import ShardDeltaExporter
+    from relax.backends.megatron.weight_update.delta_weight_sync.sharded_source import BridgeShardSource
     from relax.backends.megatron.weight_update.expert_gather import Bf16ExpertGather
     from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.sync import ShardDeltaExporter
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=25))
     group = dist.group.WORLD
@@ -155,7 +156,11 @@ def _run(rank, rendezvous):
                 yield from native_chunks(snapshot)
 
             patch.setattr(iterator, "get_hf_weight_chunks", count_native_export)
-            source = ShardDeltaExporter(iterator, snapshot_budget_bytes=4096, config=config)
+            source = ShardDeltaExporter(
+                BridgeShardSource(iterator, param_filter=iterator.param_filter),
+                snapshot_budget_bytes=4096,
+                config=config,
+            )
 
             def publication_rows():
                 source.begin(shards)
@@ -258,8 +263,8 @@ def _run(rank, rendezvous):
             # Ordinary TP and EP can both be one while expert TP spans both
             # ranks. Only rank one changes; losing its contribution leaves the
             # published HF tensor silently stale.
-            from relax.backends.megatron.weight_update.projection import build_export_index
-            from relax.backends.megatron.weight_update.sharded_source import BridgeShardSource
+            from relax.backends.megatron.weight_update.delta_weight_sync.projection import build_export_index
+            from relax.backends.megatron.weight_update.delta_weight_sync.sharded_source import BridgeShardSource
 
             patch.setattr(mpu, "get_tensor_model_parallel_world_size", lambda: 1)
             patch.setattr(mpu, "get_expert_model_parallel_world_size", lambda: 1)

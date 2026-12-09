@@ -12,7 +12,7 @@ from typing import Any
 
 import torch
 
-from relax.distributed.weight_sync.codec import (
+from relax.distributed.delta_weight_sync.codec import (
     WIRE_ALIGNMENT,
     arena_decode_bytes,
     frame_flushes,
@@ -24,7 +24,7 @@ from relax.distributed.weight_sync.codec import (
 from .nan_mask import CHUNK_BYTES, apply_flush
 
 
-LOADER = "relax.backends.sglang.delta_loader.load_delta_weights"
+LOADER = "relax.backends.sglang.delta_weight_sync.delta_loader.load_delta_weights"
 MAX_HTTP_BYTES = 64 << 10
 MAX_DOCUMENT_BYTES = 16 << 20
 VERIFY_ACK_BYTES = 8

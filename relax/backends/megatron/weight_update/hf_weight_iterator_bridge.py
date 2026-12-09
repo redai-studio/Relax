@@ -22,7 +22,8 @@ except ImportError:  # bridge <= 0.5.x
 
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
-from relax.distributed.weight_sync.fusion import _PAIR_SENTINEL, _fused_pair_key
+from relax.backends.megatron.weight_update.fusion import _PAIR_SENTINEL, _fused_pair_key
+from relax.distributed.delta_weight_sync.shard_snapshot import CudaShardInputs
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
 from relax.utils.distributed_utils import get_gloo_group
@@ -45,12 +46,11 @@ from .common import (
     gdn_component_sizes,
     named_params_and_buffers,
 )
+from .delta_weight_sync.streamed_row_projection import PLE_TABLE_SUFFIX, is_host_ple_table
 from .expert_gather import Bf16ExpertGather, PackedExpertGather, bucket_expert_projections, bucket_experts_by_owner
 from .expert_layout import DirectExpertLayout
 from .expert_routing import ExpertLayout, ExpertRouter
 from .hf_weight_iterator_base import HfWeightIteratorBase
-from .shard_snapshot import CudaShardInputs
-from .streamed_row_projection import PLE_TABLE_SUFFIX, is_host_ple_table
 
 
 logger = get_logger(__name__)

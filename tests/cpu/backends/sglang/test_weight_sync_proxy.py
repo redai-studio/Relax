@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from relax.backends.sglang.weight_sync_proxy import WeightSyncProxy
+from relax.backends.sglang.delta_weight_sync.weight_sync_proxy import WeightSyncProxy
 from relax.distributed.checkpoint_service.backends import device_direct
 
 
@@ -20,7 +20,7 @@ pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
 def test_prepare_binds_prewarmed_receivers_to_current_worker_tree(monkeypatch, failure, sglang_engine_module):
     import psutil
 
-    from relax.backends.sglang import weight_sync_proxy
+    from relax.backends.sglang.delta_weight_sync import weight_sync_proxy
 
     root = Mock(pid=42)
     root.children.return_value = [Mock(pid=43), Mock(pid=44)]
@@ -85,7 +85,7 @@ def test_prepare_binds_prewarmed_receivers_to_current_worker_tree(monkeypatch, f
 
 
 def test_prepared_multinode_leader_routes_data_without_owning_local_children(monkeypatch, sglang_engine_module):
-    from relax.backends.sglang import multinode_weight_sync
+    from relax.backends.sglang.delta_weight_sync import multinode_weight_sync
 
     engine = SimpleNamespace(
         _delta_mesh_generation=("head", "follower"),
@@ -355,7 +355,7 @@ def _metadata(entries, *, entropy=0):
     import base64
     import random
 
-    from relax.distributed.weight_sync.codec import encode
+    from relax.distributed.delta_weight_sync.codec import encode
 
     rng = random.Random(709)
     names = [f"model.layers.0.mlp.experts.{index}.down_proj.weight" for index in range(entries)]
@@ -372,7 +372,7 @@ def _metadata(entries, *, entropy=0):
 
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
 def test_inline_candidate_preflights_actual_whole_engine_serializer_on_both_sides_of_limit(tp, native_serializer):
-    from relax.backends.sglang import weight_sync_proxy as wire
+    from relax.backends.sglang.delta_weight_sync import weight_sync_proxy as wire
 
     proxy = WeightSyncProxy(None)
     proxy.children = [None] * tp
@@ -404,7 +404,7 @@ def test_inline_candidate_preflights_actual_whole_engine_serializer_on_both_side
 
 
 def test_large_inline_preview_falls_back_for_whole_engine_before_export(monkeypatch, native_serializer):
-    from relax.backends.sglang import weight_sync_proxy as wire
+    from relax.backends.sglang.delta_weight_sync import weight_sync_proxy as wire
 
     proxy = WeightSyncProxy(None)
     proxy.children = [None] * 4
@@ -443,8 +443,8 @@ def test_large_inline_preview_falls_back_for_whole_engine_before_export(monkeypa
 def test_ipc_manifest_admission_charges_every_flush(monkeypatch):
     import zlib
 
-    from relax.backends.sglang import weight_sync_proxy as wire
-    from relax.distributed.weight_sync.codec import encode
+    from relax.backends.sglang.delta_weight_sync import weight_sync_proxy as wire
+    from relax.distributed.delta_weight_sync.codec import encode
 
     dense = torch.ones(128, dtype=torch.bfloat16)
     positions = torch.arange(8, dtype=torch.int32)
@@ -486,9 +486,9 @@ def test_inline_roundtrip_uses_existing_loader_ipc_status_and_version(monkeypatc
 
     import torch
 
-    from relax.backends.sglang import delta_loader
-    from relax.backends.sglang import weight_sync_proxy as wire
-    from relax.distributed.weight_sync.codec import encode
+    from relax.backends.sglang.delta_weight_sync import delta_loader
+    from relax.backends.sglang.delta_weight_sync import weight_sync_proxy as wire
+    from relax.distributed.delta_weight_sync.codec import encode
 
     class Matrix(torch.nn.Module):
         def __init__(self):
@@ -589,10 +589,10 @@ def test_native_full_adoption_uses_actual_worker_results_without_resending_weigh
 
     import ray
 
-    from relax.backends.sglang import delta_loader
-    from relax.backends.sglang import weight_sync_proxy as wire
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.distributed.weight_sync.transport import DeltaTransfer
+    from relax.backends.sglang.delta_weight_sync import delta_loader
+    from relax.backends.sglang.delta_weight_sync import weight_sync_proxy as wire
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
     class Matrix(torch.nn.Module):
         def __init__(self):
@@ -675,7 +675,7 @@ def test_native_full_adoption_uses_actual_worker_results_without_resending_weigh
         assert torch.equal(model.weight, torch.full((2,), 2, dtype=torch.bfloat16))
         assert torch.equal(model.frozen, torch.ones(2, dtype=torch.bfloat16))
     if failure is None:
-        from relax.distributed.weight_sync.codec import encode
+        from relax.distributed.delta_weight_sync.codec import encode
 
         metadata, raw = encode(
             [
@@ -757,7 +757,7 @@ def test_missing_final_ack_keeps_human_version_unpublished(monkeypatch):
 def test_pipeline_ipc_opens_exactly_the_local_stage_payload(monkeypatch, native_serializer):
     from sglang.srt.distributed import parallel_state
 
-    from relax.backends.sglang.delta_pipeline import local_payload
+    from relax.backends.sglang.delta_weight_sync.delta_pipeline import local_payload
 
     tp = SimpleNamespace(world_size=3, rank_in_group=0)
     pp = SimpleNamespace(world_size=2, rank_in_group=0)
@@ -782,7 +782,7 @@ def test_pipeline_completion_observes_flush_and_rejects_aliases():
 
     import torch
 
-    from relax.backends.sglang.delta_pipeline import _install
+    from relax.backends.sglang.delta_weight_sync.delta_pipeline import _install
 
     model = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
     before = model.weight.detach().view(torch.uint8).clone()
@@ -802,7 +802,7 @@ def test_pipeline_completion_observes_flush_and_rejects_aliases():
 
 
 def test_missing_ordinary_ack_keeps_ipc_storage_and_old_version(monkeypatch):
-    from relax.backends.sglang.weight_sync_proxy import _status_buffer
+    from relax.backends.sglang.delta_weight_sync.weight_sync_proxy import _status_buffer
 
     assert _status_buffer(2, bytes([17, 0]), "cpu").tolist() == [255, 255, 17, 0]
     proxy = WeightSyncProxy(None)
@@ -916,7 +916,7 @@ def test_proxy_retirement_fences_workers_and_reaps_each_child(local_shutdown):
     import sys
     from multiprocessing import Pipe
 
-    from relax.backends.sglang.weight_sync_proxy import _process_identity
+    from relax.backends.sglang.delta_weight_sync.weight_sync_proxy import _process_identity
 
     # Drive the production child protocol. Only CUDA discovery and the PG are
     # replaced. Hold graceful teardown after its ACK and group abort before its ACK.
@@ -925,7 +925,7 @@ from multiprocessing.connection import Connection
 from types import SimpleNamespace
 import sys
 import torch
-from relax.backends.sglang import weight_sync_proxy
+from relax.backends.sglang.delta_weight_sync import weight_sync_proxy
 
 torch.cuda.set_device = lambda _: None
 torch.cuda.get_device_properties = lambda _: SimpleNamespace(uuid="test")
@@ -1038,7 +1038,7 @@ def test_stopped_engine_keeps_children_until_every_process_is_reaped(monkeypatch
     import sys
     from multiprocessing import Pipe
 
-    from relax.backends.sglang.weight_sync_proxy import _process_identity
+    from relax.backends.sglang.delta_weight_sync.weight_sync_proxy import _process_identity
 
     # A real model process provides a birth identity that can be proven dead.
     with subprocess.Popen([sys.executable, "-c", "import sys;sys.stdin.read()"], stdin=subprocess.PIPE) as model:
@@ -1104,7 +1104,7 @@ def test_stopped_engine_keeps_children_until_every_process_is_reaped(monkeypatch
 
 
 def test_decode_lease_cannot_overwrite_prefetched_frames_or_outlive_original_reservation():
-    from relax.backends.sglang.weight_sync_proxy import _StagingArena
+    from relax.backends.sglang.delta_weight_sync.weight_sync_proxy import _StagingArena
 
     arena = _StagingArena(128, "cpu")
     payload = arena.reserve(0, 13).fill_(0x55)
@@ -1129,7 +1129,7 @@ def test_cuda_frame_uses_native_rebuild_with_receiver_device_uuid(monkeypatch, t
     import subprocess
     import sys
 
-    from relax.backends.sglang.weight_sync_proxy import _serialize_cuda_frame
+    from relax.backends.sglang.delta_weight_sync.weight_sync_proxy import _serialize_cuda_frame
 
     # Replace only the driver's storage export. Torch still builds the real
     # tensor recipe, views, weak refs, offsets, strides and pickle globals.
@@ -1146,7 +1146,7 @@ def test_cuda_frame_uses_native_rebuild_with_receiver_device_uuid(monkeypatch, t
             return 4, b"ipc-handle", 16, 0, b"ref", len(exported), b"event", True
 
         m.setattr(torch.storage.TypedStorage, "_share_cuda_", share)
-        from relax.backends.sglang import weight_sync_proxy as wire
+        from relax.backends.sglang.delta_weight_sync import weight_sync_proxy as wire
 
         def unexpected_fallback(*args):
             pytest.fail("The stock CUDA export must not import SGLang or retry the same handle")
@@ -1210,7 +1210,7 @@ def test_cuda_frame_partial_export_does_not_retry_or_change_process_reducers(mon
 
     from torch.multiprocessing import reductions
 
-    from relax.backends.sglang import weight_sync_proxy as wire
+    from relax.backends.sglang.delta_weight_sync import weight_sync_proxy as wire
 
     original = ForkingPickler(io.BytesIO()).dispatch_table[torch.Tensor]
     assert original is reductions.reduce_tensor
@@ -1242,7 +1242,7 @@ def test_cuda_frame_partial_export_does_not_retry_or_change_process_reducers(mon
 def test_cuda_frame_custom_rebuilder_delegates_before_sharing_storage(monkeypatch):
     from torch.multiprocessing import reductions
 
-    from relax.backends.sglang import weight_sync_proxy as wire
+    from relax.backends.sglang.delta_weight_sync import weight_sync_proxy as wire
 
     slab, ack = torch.zeros(3, dtype=torch.uint8), torch.zeros(1, dtype=torch.uint8)
     monkeypatch.setattr(torch.Tensor, "device", property(lambda _: torch.device("cuda", 2)))

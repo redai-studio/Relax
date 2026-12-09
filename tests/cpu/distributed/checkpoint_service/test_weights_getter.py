@@ -128,7 +128,7 @@ def test_background_backend_binds_model_device_before_delta_exporter(monkeypatch
     Execute the real background loop and constructor with a thread-local device
     boundary. Real CUDA/NCCL placement remains a hardware gate.
     """
-    from relax.backends.megatron.weight_update import delta_export
+    from relax.backends.megatron.weight_update.delta_weight_sync import delta_export
     from relax.distributed.checkpoint_service.backends import device_direct
     from relax.distributed.checkpoint_service.config import BackendType
     from relax.utils.async_utils import run

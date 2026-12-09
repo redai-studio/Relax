@@ -58,9 +58,9 @@ from typing import Any, Callable, Optional
 
 import torch
 
+from relax.distributed.delta_weight_sync.sparse_gather import shard_delta_indices
 from relax.utils.logging_utils import get_logger
 
-from .sparse_gather import shard_delta_indices
 from .streamed_row_projection import StreamedRowTable, UnsupportedStreamedLayout
 
 
@@ -340,7 +340,7 @@ def build_export_index(
         param = task.param_weight
         name = task.global_param_name
         if selected_sources is not None:
-            from .bridge_converter import _normalize_global_name
+            from ..bridge_converter import _normalize_global_name
 
             if _normalize_global_name(name).replace(".to_wrap.", ".") not in selected_sources:
                 continue

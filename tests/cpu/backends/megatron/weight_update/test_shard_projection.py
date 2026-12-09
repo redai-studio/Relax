@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from relax.backends.megatron.weight_update.projection import (
+from relax.backends.megatron.weight_update.delta_weight_sync.projection import (
     McoreParamExport,
     ShardSpec,
     _local_hf_ranges,
@@ -13,7 +13,7 @@ from relax.backends.megatron.weight_update.projection import (
     build_export_index,
     mcore_hf_delta_entry,
 )
-from relax.backends.megatron.weight_update.sparse_gather import shard_delta_indices
+from relax.distributed.delta_weight_sync.sparse_gather import shard_delta_indices
 
 
 mappings = pytest.importorskip("megatron.bridge.models.conversion.param_mapping", exc_type=ImportError)
@@ -110,7 +110,9 @@ def test_nan_probe_drops_a_real_nan_after_raw_bit_diff(native_view, monkeypatch)
         def no_dense_probe(*args):
             pytest.fail("canonical sparse projection must not allocate a dense NaN probe")
 
-        monkeypatch.setattr("relax.backends.megatron.weight_update.projection._probe_outputs", no_dense_probe)
+        monkeypatch.setattr(
+            "relax.backends.megatron.weight_update.delta_weight_sync.projection._probe_outputs", no_dense_probe
+        )
     slots, dtype, counts, positions, values = mcore_hf_delta_entry(rec, 0, local_idx, local_vals, {})
     assert slots == [(name, (4,))] and dtype == "bfloat16"
     assert counts.tolist() == [1] and positions.tolist() == [2]
@@ -142,7 +144,9 @@ def test_native_gate_up_sparse_projection_matches_probe_with_ep_union_slots(monk
     def no_dense_probe(*args):
         pytest.fail("canonical sparse projection must not allocate a dense NaN probe")
 
-    monkeypatch.setattr("relax.backends.megatron.weight_update.projection._probe_outputs", no_dense_probe)
+    monkeypatch.setattr(
+        "relax.backends.megatron.weight_update.delta_weight_sync.projection._probe_outputs", no_dense_probe
+    )
     actual = mcore_hf_delta_entry(rec, 0, indices, changed, {}, previous_shard=before)
     assert actual[:2] == (rec.slots, "bfloat16")
     for result, expected in zip(actual[2:], reference[2:], strict=True):

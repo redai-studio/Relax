@@ -5,12 +5,12 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 import torch
 
-from relax.distributed.weight_sync.codec import encode, frame_flushes, validate_directory
-from relax.distributed.weight_sync.tcp_transport import TcpFrameSource, receive
+from relax.distributed.delta_weight_sync.codec import encode, frame_flushes, validate_directory
+from relax.distributed.delta_weight_sync.tcp_transport import TcpFrameSource, receive
 
 
 def test_config_rejects_staging_larger_than_receiver_budget(tmp_path):
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
 
     path = tmp_path / "delta.json"
     path.write_text('{"stream":"test","receiver_gpu_budget_bytes":16,"staging_budget_bytes":17}')
@@ -24,9 +24,9 @@ def test_staged_frames_admit_unaligned_arena_tail(monkeypatch, capacity, frames)
 
     import ray
 
-    from relax.backends.sglang.weight_sync_proxy import _StagingArena
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.distributed.weight_sync.transport import DeltaTransfer
+    from relax.backends.sglang.delta_weight_sync.weight_sync_proxy import _StagingArena
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
     arena = _StagingArena(capacity, "cpu")
     received = []
@@ -57,7 +57,7 @@ def test_staged_frames_admit_unaligned_arena_tail(monkeypatch, capacity, frames)
 
 
 def test_wire_bucket_zero_workspace_rejects_nonempty_frame():
-    from relax.distributed.weight_sync.codec import WireBucket
+    from relax.distributed.delta_weight_sync.codec import WireBucket
 
     frame = encode([("w", (1,), torch.bfloat16, None, torch.ones(1, dtype=torch.bfloat16))], max_bytes=16)
     with pytest.raises(ValueError, match="receiver workspace budget"):
@@ -74,8 +74,8 @@ def test_compact_transport_requires_all_final_acks_and_forgets_after_close(monke
 
     import ray
 
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.distributed.weight_sync.transport import DeltaTransfer
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
     transfer = DeltaTransfer(DeltaSyncConfig(stream="test", compact_positions=True), torch.device("cpu"))
     transfer.engines = tuple(SimpleNamespace(delta_weight_sync=SimpleNamespace(remote=Mock())) for _ in range(2))
@@ -151,8 +151,8 @@ def test_staged_tcp_prefix_is_immutable_bounded_and_never_applies_before_owner_b
 
     import ray
 
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.distributed.weight_sync.transport import DeltaTransfer
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
     actions, buffers, consumed = [], {}, []
 
@@ -212,8 +212,8 @@ def test_tcp_pipeline_keeps_one_frame_and_drains_actual_receiver_ack(monkeypatch
 
     import ray
 
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.distributed.weight_sync.transport import DeltaTransfer
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
     receiving, release = Event(), Event()
     delivered, actions = [], []
@@ -283,8 +283,8 @@ def test_collective_install_ack_is_drained_before_next_publication(monkeypatch, 
 
     import ray
 
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.distributed.weight_sync.transport import DeltaTransfer
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
     entered, release = Event(), Event()
     producer = get_ident()
@@ -350,8 +350,8 @@ def test_collective_install_ack_is_drained_before_next_publication(monkeypatch, 
 
 
 def test_empty_staged_groups_still_consume_directory_admission():
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.distributed.weight_sync.transport import DeltaTransfer
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
     transfer = DeltaTransfer(DeltaSyncConfig(stream="test"), "cpu")
     transfer._directory_bytes = (16 << 20) - 2
@@ -361,8 +361,8 @@ def test_empty_staged_groups_still_consume_directory_admission():
 def test_empty_directory_heap_is_charged_even_when_json_is_small():
     import json
 
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.distributed.weight_sync.transport import DeltaTransfer
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
     metadata, raw = encode(
         [("weight", (1,), torch.float32, torch.empty(0, dtype=torch.int32), torch.empty(0))], max_bytes=8
@@ -376,7 +376,7 @@ def test_empty_directory_heap_is_charged_even_when_json_is_small():
 
 @pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
 def test_adjacent_staged_frames_preserve_eight_byte_decode_alignment(dtype):
-    from relax.backends.sglang.weight_sync_proxy import _StagingArena
+    from relax.backends.sglang.delta_weight_sync.weight_sync_proxy import _StagingArena
 
     arena = _StagingArena(64, "cpu")
     first = torch.arange(5, dtype=torch.bfloat16)
@@ -412,9 +412,9 @@ def test_collective_selects_network_only_for_unique_gpu_members(
 
     import ray
 
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.distributed.weight_sync.gpu_transport import GpuSyncGroup
-    from relax.distributed.weight_sync.transport import DeltaTransfer
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.gpu_transport import GpuSyncGroup
+    from relax.distributed.delta_weight_sync.transport import DeltaTransfer
     from relax.utils import distributed_utils
 
     config_path = tmp_path / "config.json"
@@ -481,7 +481,7 @@ def _broadcast_frames(rank, rendezvous):
 
     import torch.distributed as dist
 
-    from relax.distributed.weight_sync.gpu_transport import GpuSyncGroup
+    from relax.distributed.delta_weight_sync.gpu_transport import GpuSyncGroup
 
     # Exercise the production broadcast and zero-byte behavior over actual Gloo.
     dist.init_process_group("gloo", rank=rank, world_size=3, init_method=rendezvous, timeout=timedelta(seconds=20))
@@ -512,8 +512,8 @@ def test_missing_consume_ack_does_not_replay_or_advance(monkeypatch):
 
     import ray
 
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.distributed.weight_sync.transport import DeltaTransfer
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
     monkeypatch.setattr(ray, "get", lambda refs, **kwargs: refs)
     source = DeltaTransfer(DeltaSyncConfig(stream="s"), "cpu")
@@ -549,8 +549,8 @@ def test_source_rejects_incomplete_final_mask_from_one_engine(monkeypatch, bad):
 
     import ray
 
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.distributed.weight_sync.transport import DeltaTransfer
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
     transfer = DeltaTransfer(DeltaSyncConfig(stream="mask"), "cpu")
     transfer.connection = {}
@@ -585,8 +585,8 @@ def test_membership_change_requires_retirement_of_every_surviving_receiver(monke
 
     import ray
 
-    from relax.distributed.weight_sync import transport
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync import transport
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
 
     prepared = []
     errors = {}
@@ -672,7 +672,7 @@ def test_abort_unregisters_only_the_owned_group_and_preserves_world(monkeypatch,
     import torch.distributed as dist
     import torch.distributed.distributed_c10d as c10d
 
-    from relax.distributed.weight_sync.gpu_transport import GpuSyncGroup
+    from relax.distributed.delta_weight_sync.gpu_transport import GpuSyncGroup
     from relax.utils.distributed_utils import init_process_group
 
     dist.init_process_group("gloo", init_method=(tmp_path / "world").as_uri(), world_size=1, rank=0)

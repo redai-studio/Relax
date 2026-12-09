@@ -4,7 +4,6 @@
 boundaries."""
 
 import ast
-import builtins
 import re
 from functools import partial
 from pathlib import Path
@@ -34,21 +33,13 @@ def _load_functions(path, names, namespace, class_name=None):
 
 
 @pytest.fixture()
-def weight_sync_functions(monkeypatch):
+def weight_sync_functions():
     namespace = {"re": re, "partial": partial}
-    from relax.distributed.weight_sync.fusion import _fused_pair_key
+    from relax.backends.megatron.weight_update.fusion import _fused_pair_key
 
     namespace["_fused_pair_key"] = _fused_pair_key
     _load_functions(WEIGHT_SYNC, {"split_fused_weight_pairs", "get_dcs_bucket_splitter"}, namespace)
     _load_functions(DEVICE_DIRECT, {"_update_weight_from_distributed"}, namespace, "DeviceDirectBackend")
-    original_import = builtins.__import__
-
-    def import_pair_key(name, globals=None, locals=None, fromlist=(), level=0):
-        if name == "relax.backends.megatron.weight_update.hf_weight_iterator_bridge":
-            return SimpleNamespace(_fused_pair_key=namespace["_fused_pair_key"])
-        return original_import(name, globals, locals, fromlist, level)
-
-    monkeypatch.setattr(builtins, "__import__", import_pair_key)
     return namespace
 
 

@@ -3,13 +3,13 @@
 import pytest
 import torch
 
-from relax.backends.sglang import nan_mask
+from relax.backends.sglang.delta_weight_sync import nan_mask
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="requires CUDA")
 @pytest.mark.parametrize("destination_gap", [0, 4])
 def test_native_cuda_mask_copies_tp_column_slices(destination_gap):
-    from relax.backends.sglang.masked_copy_kernel import copy_present, warmup_copy_present
+    from relax.backends.sglang.delta_weight_sync.masked_copy_kernel import copy_present, warmup_copy_present
 
     words = torch.tensor([0, -32768, 1, -32767, 0x7F80, -128, 0x7F81, -125], dtype=torch.int16)
     source = words.repeat(155)[: 65 * 19].reshape(65, 19).cuda().view(torch.bfloat16)[:, 1:10]
@@ -40,7 +40,7 @@ def test_native_cuda_mask_copies_tp_column_slices(destination_gap):
     ],
 )
 def test_native_cuda_mask_writes_only_present_words(dtype, word, infinity, sign, source_offset):
-    from relax.backends.sglang.masked_copy_kernel import copy_present, warmup_copy_present
+    from relax.backends.sglang.delta_weight_sync.masked_copy_kernel import copy_present, warmup_copy_present
 
     # Include both signs of zero, subnormals, infinities and NaNs with different payloads.
     words = torch.tensor(
@@ -93,7 +93,7 @@ def test_cuda_virtual_zero_and_forward_ad_use_native_copy():
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="requires CUDA")
 def test_sparse_cuda_to_pinned_native_weight_transfers_only_present_words(monkeypatch):
-    from relax.backends.sglang import host_masked_copy as host
+    from relax.backends.sglang.delta_weight_sync import host_masked_copy as host
 
     model = torch.nn.Module()
     old = torch.full((10, 8), 0x7FC5, dtype=torch.int16)

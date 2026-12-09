@@ -20,9 +20,9 @@ from multiprocessing.connection import Connection
 from multiprocessing.reduction import ForkingPickler
 from typing import Any
 
-from relax.distributed.weight_sync.codec import WIRE_ALIGNMENT, arena_decode_bytes
-from relax.distributed.weight_sync.config import supports_delta_layout, supports_multinode_tp
-from relax.distributed.weight_sync.gpu_transport import GpuSyncGroup, remaining
+from relax.distributed.delta_weight_sync.codec import WIRE_ALIGNMENT, arena_decode_bytes
+from relax.distributed.delta_weight_sync.config import supports_delta_layout, supports_multinode_tp
+from relax.distributed.delta_weight_sync.gpu_transport import GpuSyncGroup, remaining
 
 from .delta_loader import LOADER as PROXY_MEMORY_LOADER
 from .delta_loader import MAX_DOCUMENT_BYTES, MAX_HTTP_BYTES, VERIFY_ACK_BYTES, workspace_bytes
@@ -305,7 +305,7 @@ def _child(connection: Connection) -> None:
                     if group is not None:
                         slab, works = group.receive(batch, slab)
                     else:
-                        from relax.distributed.weight_sync.tcp_transport import receive
+                        from relax.distributed.delta_weight_sync.tcp_transport import receive
 
                         host = (
                             receive(

@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from relax.backends.megatron.weight_update.sharded_source import BridgeShardSource
+from relax.backends.megatron.weight_update.delta_weight_sync.sharded_source import BridgeShardSource
 
 
 def test_native_full_seed_refreshes_the_sparse_directory_when_geometry_changes():
@@ -34,9 +34,9 @@ def test_native_full_seed_rejects_duplicate_slots(shape):
 
 
 def _streamed_rows(rank, rendezvous):
-    from relax.backends.megatron.weight_update.projection import McoreParamExport, ShardSpec
-    from relax.backends.megatron.weight_update.shard_snapshot import CudaShardInputs
-    from relax.backends.megatron.weight_update.streamed_row_projection import StreamedRowTable
+    from relax.backends.megatron.weight_update.delta_weight_sync.projection import McoreParamExport, ShardSpec
+    from relax.backends.megatron.weight_update.delta_weight_sync.streamed_row_projection import StreamedRowTable
+    from relax.distributed.delta_weight_sync.shard_snapshot import CudaShardInputs
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=20))
     try:
@@ -129,7 +129,7 @@ def test_streamed_row_projection_matches_native_tp_sum_across_uneven_hf_and_owne
 
 
 def _projection_failures(rank, rendezvous):
-    from relax.backends.megatron.weight_update.projection import McoreParamExport, ShardSpec
+    from relax.backends.megatron.weight_update.delta_weight_sync.projection import McoreParamExport, ShardSpec
 
     timeout = timedelta(seconds=10)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timeout)
@@ -223,7 +223,7 @@ def test_one_bad_rank_votes_before_any_sparse_gather_and_peers_can_publish_again
 
 
 def _atomic_native_groups(rank, rendezvous):
-    from relax.backends.megatron.weight_update.projection import McoreParamExport, ShardSpec
+    from relax.backends.megatron.weight_update.delta_weight_sync.projection import McoreParamExport, ShardSpec
 
     timeout = timedelta(seconds=15)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timeout)
@@ -342,7 +342,11 @@ def test_dependency_groups_replay_only_current_members_across_batches_and_source
 
 
 def _hidden_source_dependencies(rank, rendezvous):
-    from relax.backends.megatron.weight_update.projection import McoreParamExport, ShardSpec, _exchange_slot_tables
+    from relax.backends.megatron.weight_update.delta_weight_sync.projection import (
+        McoreParamExport,
+        ShardSpec,
+        _exchange_slot_tables,
+    )
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=20))
     try:
@@ -414,8 +418,8 @@ def test_native_full_replays_hidden_source_dependencies_even_when_primary_is_unc
 def test_sparse_ack_prefetch_borrows_bounded_views_and_fences_reuse(monkeypatch, tmp_path):
     from contextlib import nullcontext
 
-    from relax.backends.megatron.weight_update import shard_snapshot
-    from relax.backends.megatron.weight_update.projection import McoreParamExport, ShardSpec
+    from relax.backends.megatron.weight_update.delta_weight_sync.projection import McoreParamExport, ShardSpec
+    from relax.distributed.delta_weight_sync import shard_snapshot
 
     events = []
 

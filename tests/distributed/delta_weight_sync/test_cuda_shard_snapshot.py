@@ -6,7 +6,7 @@ memory."""
 import pytest
 import torch
 
-from relax.backends.megatron.weight_update.shard_snapshot import CudaShardBackup, shard_bank_layout
+from relax.distributed.delta_weight_sync.shard_snapshot import CudaShardBackup, shard_bank_layout
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires physical CUDA streams and pinned host memory")

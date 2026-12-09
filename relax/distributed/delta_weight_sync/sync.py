@@ -1,32 +1,21 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Acknowledged training-shard snapshots and verl sparse HF export.
-
-The native FULL export defines the SGLang loader directory. In steady state
-Bridge projects each contributor's local raw-bit changes to those slots.
-Transport receives only final HF coordinates and does not interpret Megatron
-layouts.
-"""
+"""Acknowledged shard snapshots and transactional delta publication."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from copy import copy
-from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
-from relax.distributed.weight_sync.config import (
-    RETAINED_DIRECTORY_BYTES,
-    DeltaSyncConfig,
-)
-from relax.distributed.weight_sync.fusion import fusion_groups
 from relax.utils.logging_utils import get_logger
 
+from .codec import DeltaWeight
+from .config import DeltaSyncConfig
 from .shard_snapshot import (
     CudaShardBackup,
     CudaShardInputs,
@@ -40,99 +29,6 @@ from .shard_snapshot import (
 logger = get_logger(__name__)
 
 
-def delta_sync_config(args: Any, quantization_config: Any) -> DeltaSyncConfig | None:
-    path = getattr(args, "memory_weight_sync_config", None)
-    if (
-        not path
-        or not getattr(args, "fully_async", False)
-        or getattr(args, "hybrid", False)
-        or getattr(args, "use_megatron_fsdp", False)
-        or not getattr(args, "bf16", False)
-        or getattr(args, "sglang_dtype", None) not in (None, "auto", "bfloat16", "bf16")
-    ):
-        return None
-    config = DeltaSyncConfig.load(path)
-    if getattr(args, "megatron_to_hf_mode", "bridge") != "bridge":
-        logger.info("The selected converter uses its native FULL publication")
-        return None
-    if quantization_config:
-        logger.info(
-            "Native FULL fallback: unsupported checkpoint/receiver quantization method=%s format=%s",
-            quantization_config.get("quant_method"),
-            quantization_config.get("format"),
-        )
-        return None
-    engine_size = getattr(args, "rollout_num_gpus_per_engine", 1)
-    local_size = getattr(args, "num_gpus_per_node", 8)
-    cross_node_broadcast = (
-        not getattr(args, "offload_rollout", False)
-        and getattr(args, "sglang_pp_size", 1) == 1
-        and getattr(args, "sglang_dp_size", 1) == 1
-        and config.transport == "nccl_socket"
-        and local_size > 0
-        and engine_size % local_size == 0
-    )
-    incompatible = bool(
-        getattr(args, "use_lora", False)
-        or getattr(args, "lora_rank", 0)
-        or getattr(args, "sglang_speculative_algorithm", None)
-        or getattr(args, "mtp_num_layers", 0)
-        or getattr(args, "rollout_external", False)
-        or getattr(args, "sglang_dp_size", 1) != 1
-        or (engine_size > local_size and not cross_node_broadcast)
-    )
-    if incompatible:
-        logger.info("Delta export retains original FULL for adapter, draft or external/multinode/inference-DP state")
-        return None
-    if getattr(args, "sglang_config", None):
-        from relax.distributed.ray.rollout import _resolve_sglang_config
-
-        # DCS publishes to all registered models. The delta handle lookup
-        # addresses the first model, so keep native DCS for multi-model YAML.
-        if len(_resolve_sglang_config(args).models) > 1:
-            logger.info("Multi-model DCS publication retains original FULL transport")
-            return None
-    return config
-
-
-def create_delta_exporter(args: Any, model: Any, *, model_name: str, quantization_config: Any) -> Any:
-    config = delta_sync_config(args, quantization_config)
-    if config is None:
-        return None
-    # Rank zero may hold two pipelined host slots or a CPU tensor and its
-    # immutable bytes on the mixed NCCL/TCP fallback.
-    # Leave bounded control metadata room as well; do not spend this same host
-    # budget in full independently in snapshots and delivery.
-    snapshots = config.host_budget_bytes - 2 * config.staging_budget_bytes - (16 << 20)
-    if config.receive_overlap:
-        snapshots -= RETAINED_DIRECTORY_BYTES
-    if snapshots <= 0:
-        raise ValueError("Delta host budget must cover snapshots, TCP staging copies and bounded control metadata")
-    return ShardDeltaExporter.create(
-        args,
-        model,
-        model_name=model_name,
-        quantization_config=quantization_config,
-        snapshot_budget_bytes=snapshots,
-        config=config,
-    )
-
-
-@dataclass(frozen=True)
-class DeltaWeight:
-    name: str
-    shape: tuple[int, ...]
-    dtype: torch.dtype
-    positions: torch.Tensor | None
-    values: torch.Tensor
-    verify: bool = False
-    atomic: bool = False
-
-    @property
-    def full(self) -> bool:
-        return self.positions is None
-
-
 class NativeFullRequired(RuntimeError):
     """Auto must return to the original DCS FULL before sending weight data."""
 
@@ -143,22 +39,20 @@ class ShardDeltaExporter:
 
     def __init__(
         self,
-        current_iterator: Any,
+        source: Any,
         *,
         snapshot_budget_bytes: int,
         config: DeltaSyncConfig | None = None,
+        supports_live_shards: bool = False,
     ) -> None:
         if type(snapshot_budget_bytes) is not int or snapshot_budget_bytes <= 0:
             raise ValueError("The local shard snapshot budget must be a positive integer")
-        from .sharded_source import BridgeShardSource
-
-        self.sharded = BridgeShardSource(current_iterator)
+        self.sharded = source
         self._in_publication = False
         self.recipients_confirmed = True
         self.snapshot_budget_bytes = snapshot_budget_bytes
         self._acknowledged: dict[str, torch.Tensor] = {}
         self._pending: dict[str, torch.Tensor] | None = None
-        self.param_filter = getattr(current_iterator, "param_filter", None)
         self._ack_frozen: set[str] = set()
         self._pending_frozen: set[str] = set()
         self._live_inputs: CudaShardInputs | None = None
@@ -166,7 +60,7 @@ class ShardDeltaExporter:
         self._live_read_done: torch.cuda.Event | None = None
         self._ack_bank: PinnedShardBank | None = None
         self._spare_bank: PinnedShardBank | None = None
-        self._supports_live_shards = False
+        self._supports_live_shards = supports_live_shards
         self._exported = False
         self._force_full = True
         self._attempt: object | None = None
@@ -181,25 +75,6 @@ class ShardDeltaExporter:
         self._pending_version: str | None = None
         self._seed_after_commit = False
         self.failed = False
-
-    @classmethod
-    def create(cls, args: Any, model: Any, *, model_name: str, quantization_config: Any, **kwargs: Any) -> Any:
-        from .hf_weight_iterator_base import HfWeightIteratorBase
-
-        config = kwargs.get("config")
-        if config is not None:
-            args = copy(args)
-            args.update_weight_buffer_size = min(args.update_weight_buffer_size, config.bucket_bytes)
-        current = HfWeightIteratorBase.create(
-            args, model, model_name=model_name, quantization_config=quantization_config
-        )
-        exporter = cls(current, **kwargs)
-        exporter._supports_live_shards = (
-            getattr(args, "fully_async", False)
-            and not getattr(args, "hybrid", False)
-            and args.megatron_to_hf_mode == "bridge"
-        )
-        return exporter
 
     @property
     def sender_pipeline_active(self) -> bool:
@@ -217,29 +92,6 @@ class ShardDeltaExporter:
                 for value in shards.values()
             )
         )
-
-    def _frozen_shards(self) -> set[str]:
-        iterator = self.sharded.iterator
-        sources = getattr(iterator, "host_ple_sources", {})
-        patterns = self.param_filter.patterns if self.param_filter is not None else ()
-        frozen = {name for name, global_name in sources.items() if any(p.search(global_name) for p in patterns)}
-        self.sharded.frozen_rows = {sources[name] for name in frozen}
-        return {iterator._vanilla_key_map[name] for name in frozen if name in iterator._vanilla_key_map}
-
-    def _preserved_native_names(self) -> set[str]:
-        from .bridge_converter import _resolve_hf_name_against_checkpoint
-
-        iterator = self.sharded.iterator
-        names = set()
-        for name in getattr(iterator, "host_ple_sources", {}).values():
-            if self.param_filter is not None and self.param_filter.should_skip(name):
-                _, task = iterator._bridge_converter._lookup_task(name)
-                if task is not None:
-                    names.update(
-                        _resolve_hf_name_against_checkpoint(hf, self.sharded.schema)
-                        for hf in task.mapping.hf_param.values()
-                    )
-        return names
 
     def synchronize(
         self,
@@ -261,8 +113,8 @@ class ShardDeltaExporter:
         succeed. An optional owner barrier defers its pause until bounded
         immutable reception finishes; only that owner knows how to pause.
         """
-        from relax.distributed.weight_sync.codec import WireBucket, encode, receiver_workspace_bytes
-        from relax.distributed.weight_sync.transport import DeltaTransfer
+        from relax.distributed.delta_weight_sync.codec import WireBucket, encode, receiver_workspace_bytes
+        from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
         if self.config is None or self.failed:
             raise RuntimeError("Delta synchronization requires an active configured backend exporter")
@@ -300,7 +152,7 @@ class ShardDeltaExporter:
 
         warm_pool = warm_spare = None
         try:
-            frozen = self._frozen_shards()
+            frozen = self.sharded.frozen_shards()
             shards = None
             anchor_due = self.config.anchor_interval > 0 and self._sequence % self.config.anchor_interval == 0
             if before_first_apply is not None:
@@ -492,8 +344,7 @@ class ShardDeltaExporter:
                                 and not chunk[0].verify
                             )
                             if compact_positions:
-                                from relax.backends.sglang.delta_loader import workspace_bytes
-                                from relax.distributed.weight_sync.bitmap_codec import candidate
+                                from relax.distributed.delta_weight_sync.bitmap_codec import candidate
 
                                 # Admit every potentially compact slot before sorting. A duplicate
                                 # may later fall back, so this only overestimates receiver scratch.
@@ -512,7 +363,7 @@ class ShardDeltaExporter:
                                         entry["pos_width"] = 0
                                 compact_positions = (
                                     any(e["pos_width"] == 0 for e in projected)
-                                    and workspace_bytes(dict(tensors=projected))
+                                    and receiver_workspace_bytes(projected)
                                     <= self.config.receiver_gpu_budget_bytes - self.config.staging_budget_bytes
                                 )
                             encoding_options = {}
@@ -698,13 +549,13 @@ class ShardDeltaExporter:
     ) -> bool:
         """Capture raw shards and begin receiver coverage before native DCS
         sends."""
-        from relax.distributed.weight_sync.transport import DeltaTransfer
+        from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
         if self.failed:
             raise RuntimeError("A failed delta transport requires recipient retirement before reuse")
         with self._native_phase(group):
             shards = weights_getter()
-            frozen = self._frozen_shards()
+            frozen = self.sharded.frozen_shards()
         states = [None] * dist.get_world_size(group)
         live = self.config.sender_pipeline and self._can_read_live(
             {name: value for name, value in shards.items() if name not in frozen}
@@ -751,7 +602,7 @@ class ShardDeltaExporter:
             self._exported = True
             return {}
         directories = [None] * dist.get_world_size(group)
-        dist.all_gather_object(directories, (local_schema, self._preserved_native_names()), group=group)
+        dist.all_gather_object(directories, (local_schema, self.sharded.preserved_native_names()), group=group)
         with self._native_phase(group):
             sent = {}
             preserved = set()
@@ -879,7 +730,7 @@ class ShardDeltaExporter:
         chunks, error = [], None
         if emit or not dist.is_initialized():
             try:
-                chunks = list(self._dense_chunks(entries, verify=verify))
+                chunks = list(self.sharded.dense_chunks(entries, verify=verify))
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
         status = [(len(chunks), error)]
@@ -892,38 +743,6 @@ class ShardDeltaExporter:
             raise RuntimeError(f"Native loader group preparation failed: {error}")
         for i in range(count):
             yield chunks[i] if emit else []
-
-    def _dense_chunks(self, entries: list, *, verify: bool = False) -> Iterator[list[DeltaWeight]]:
-        """Keep native loader dependencies atomic in seeds and FULL
-        verification."""
-        values = dict(entries)
-        groups = fusion_groups(values, getattr(self.sharded.iterator, "_hf_weight_fusion_groups", ()))
-        by_name = {name: group for group in groups for name in group}
-        emitted = set()
-        ordinary = []
-
-        def weight(name, *, atomic=False):
-            value = values[name]
-            return DeltaWeight(
-                name, tuple(value.shape), value.dtype, None, value.detach().contiguous().reshape(-1), verify, atomic
-            )
-
-        for name, _ in entries:
-            if name in emitted:
-                continue
-            group = by_name.get(name)
-            if group is None:
-                ordinary.append(weight(name))
-                continue
-            if ordinary:
-                yield ordinary
-                ordinary = []
-            if len({values[member].dtype for member in group}) != 1:
-                raise ValueError(f"Native loader dependency group has mixed dtypes: {group}")
-            yield [weight(member, atomic=True) for member in group]
-            emitted.update(group)
-        if ordinary:
-            yield ordinary
 
     @torch.no_grad()
     def _export_pending(
@@ -978,7 +797,7 @@ class ShardDeltaExporter:
             elif verify:
                 # The native converter reads the same locked version as the
                 # delta. Preserve the sparse byte counters and the FULL schema.
-                for entries in self.sharded.iterator.get_hf_weight_chunks(current):
+                for entries in self.sharded.native_chunks(current):
                     yield from self._native_chunks(entries, emit=emit, metadata_group=metadata_group, verify=True)
         finally:
             stream.close()

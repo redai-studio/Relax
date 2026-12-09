@@ -15,12 +15,13 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from relax.backends.megatron.weight_update.delta_export import ShardDeltaExporter
-from relax.backends.megatron.weight_update.projection import McoreParamExport, ShardSpec
-from relax.backends.sglang.delta_loader import DeltaReceiver
+from relax.backends.megatron.weight_update.delta_weight_sync.projection import McoreParamExport, ShardSpec
+from relax.backends.megatron.weight_update.delta_weight_sync.sharded_source import BridgeShardSource
+from relax.backends.sglang.delta_weight_sync.delta_loader import DeltaReceiver
 from relax.distributed.checkpoint_service.backends import device_direct
-from relax.distributed.weight_sync.codec import frame_flushes, schema_digest
-from relax.distributed.weight_sync.config import DeltaSyncConfig
+from relax.distributed.delta_weight_sync.codec import frame_flushes, schema_digest
+from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+from relax.distributed.delta_weight_sync.sync import ShardDeltaExporter
 from tests.cpu.distributed.checkpoint_service.test_weights_getter import _import_actor_module
 
 
@@ -103,7 +104,7 @@ def auto_case(monkeypatch, group, native_group):
     model = Matrix()
     wire = ReceiverWire(model)
     config = DeltaSyncConfig(stream="auto", auto_select=True, transport="nccl_socket", staging_budget_bytes=1024)
-    source = ShardDeltaExporter(SimpleNamespace(), snapshot_budget_bytes=4096, config=config)
+    source = ShardDeltaExporter(BridgeShardSource(SimpleNamespace()), snapshot_budget_bytes=4096, config=config)
     source.transfer = wire
     # A native identity mapping keeps the actual raw-word diff, projection and codec.
     source.sharded.schema = {"weight": ((2,), torch.bfloat16)}
@@ -127,7 +128,7 @@ def auto_case(monkeypatch, group, native_group):
         rollout_http_timeout=10,
     )
     backend.param_filter = device_direct.WeightSyncFilter(backend.args, [])
-    source.param_filter = backend.param_filter
+    source.sharded.param_filter = backend.param_filter
     backend.weight_version = 0
     backend._skip_empty_actor_fwd_ref_sync = True
     backend._use_bridge = True
@@ -340,7 +341,7 @@ def test_auto_main_frozen_filter_preserves_slots_and_reseeds_new_receivers(case,
     backend, source = case.backend, case.source
     backend.args.qwen_ple_skip_frozen_sync = True
     backend.param_filter = device_direct.WeightSyncFilter(backend.args, [training])
-    source.param_filter = backend.param_filter
+    source.sharded.param_filter = backend.param_filter
     live = backend._weights_getter()["weight"]
     backend._weights_getter = lambda: {"weight": live, name: table}
     backend._megatron.mpu = SimpleNamespace(get_tensor_and_data_parallel_group=lambda **kwargs: dist.group.WORLD)

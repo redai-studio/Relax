@@ -12485,7 +12485,7 @@ index 9cf16997..f6627c99 100644
          self.init_weight_exporter()
  
 +        if not self.is_draft_worker and os.environ.get("RELAX_NATIVE_DELTA_PROBE_DIR"):
-+            from relax.backends.sglang.native_delta_layout import (
++            from relax.backends.sglang.delta_weight_sync.native_delta_layout import (
 +                record_scheduler_layout,
 +            )
 +

@@ -6,7 +6,8 @@ dependencies."""
 import pytest
 import torch
 
-from relax.backends.megatron.weight_update.delta_export import ShardDeltaExporter
+from relax.backends.megatron.weight_update.delta_weight_sync.sharded_source import BridgeShardSource
+from relax.distributed.delta_weight_sync.sync import ShardDeltaExporter
 
 
 class LayoutIterator:
@@ -19,7 +20,7 @@ class LayoutIterator:
 
 
 def exporter(budget=1 << 20):
-    source = ShardDeltaExporter(LayoutIterator(), snapshot_budget_bytes=budget)
+    source = ShardDeltaExporter(BridgeShardSource(LayoutIterator()), snapshot_budget_bytes=budget)
     # These isolated tests exercise snapshot lifetimes. The conversion index
     # and sparse gather run against actual Gloo in test_bridge_sharded_publication.
     source.sharded.prepare = lambda _: None
@@ -70,7 +71,7 @@ def test_retired_export_cannot_acknowledge_a_new_pending_snapshot():
 
 
 def test_aligned_shard_bank_reuses_bytes_without_changing_payload_bits():
-    from relax.backends.megatron.weight_update.shard_snapshot import _view, shard_layout
+    from relax.distributed.delta_weight_sync.shard_snapshot import _view, shard_layout
 
     shards = {
         "byte": torch.tensor(231, dtype=torch.uint8),
@@ -91,8 +92,8 @@ def test_aligned_shard_bank_reuses_bytes_without_changing_payload_bits():
 def test_packed_bank_copies_adjacent_mixed_types_and_skips_nonowners(monkeypatch):
     from torch.utils._python_dispatch import TorchDispatchMode
 
-    from relax.backends.megatron.weight_update import shard_snapshot
-    from relax.backends.megatron.weight_update.shard_snapshot import (
+    from relax.distributed.delta_weight_sync import shard_snapshot
+    from relax.distributed.delta_weight_sync.shard_snapshot import (
         PinnedShardBank,
         _copy_bank_slices,
         _view,
@@ -138,8 +139,8 @@ def test_packed_bank_copies_adjacent_mixed_types_and_skips_nonowners(monkeypatch
 
 
 def test_shard_prefetch_splits_matching_offsets_in_distinct_host_slabs(monkeypatch):
-    from relax.backends.megatron.weight_update import shard_snapshot
-    from relax.backends.megatron.weight_update.shard_snapshot import PinnedShardBank, _copy_bank_slices, shard_layout
+    from relax.distributed.delta_weight_sync import shard_snapshot
+    from relax.distributed.delta_weight_sync.shard_snapshot import PinnedShardBank, _copy_bank_slices, shard_layout
 
     monkeypatch.setattr(shard_snapshot, "_allocate_bank", lambda size, **_: torch.arange(size, dtype=torch.uint8))
     bank = PinnedShardBank((8, 8))
@@ -154,7 +155,7 @@ def test_shard_prefetch_splits_matching_offsets_in_distinct_host_slabs(monkeypat
 
 
 def test_pipeline_inputs_isolate_inplace_converter_and_preserve_unlocked_snapshot():
-    from relax.backends.megatron.weight_update.shard_snapshot import CudaShardInputs
+    from relax.distributed.delta_weight_sync.shard_snapshot import CudaShardInputs
 
     original = torch.tensor([1, 5, 13])
     mapping = CudaShardInputs({"w": original}, original.device)
@@ -169,8 +170,9 @@ def test_pipeline_inputs_isolate_inplace_converter_and_preserve_unlocked_snapsho
 def test_live_publication_reads_source_until_ack_and_preserves_last_bank_on_abort(monkeypatch):
     from types import SimpleNamespace
 
-    from relax.backends.megatron.weight_update import delta_export, shard_snapshot
-    from relax.backends.megatron.weight_update.shard_snapshot import PinnedShardBank, _view
+    from relax.distributed.delta_weight_sync import shard_snapshot
+    from relax.distributed.delta_weight_sync import sync as delta_export
+    from relax.distributed.delta_weight_sync.shard_snapshot import PinnedShardBank, _view
 
     monkeypatch.setattr(shard_snapshot, "_allocate_bank", lambda size, **_: torch.zeros(size, dtype=torch.uint8))
 
@@ -258,9 +260,10 @@ def test_first_live_seed_prepares_one_spare_under_its_existing_budget(case, monk
     from threading import Event, current_thread
     from types import SimpleNamespace
 
-    from relax.backends.megatron.weight_update import delta_export, shard_snapshot
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.distributed.weight_sync.transport import DeltaTransfer
+    from relax.distributed.delta_weight_sync import shard_snapshot
+    from relax.distributed.delta_weight_sync import sync as delta_export
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.transport import DeltaTransfer
 
     model = {"byte": torch.ones(1, dtype=torch.uint8), "weight": torch.ones(1, 1), "derived": torch.ones(1)}
     # The 9 model bytes require a 12-byte aligned bank.
@@ -408,7 +411,7 @@ def test_first_live_seed_prepares_one_spare_under_its_existing_budget(case, monk
 def test_distributed_tp_admission_preserves_original_fallbacks(tmp_path):
     from types import SimpleNamespace
 
-    from relax.backends.megatron.weight_update.delta_export import delta_sync_config
+    from relax.backends.megatron.weight_update.delta_weight_sync.delta_export import delta_sync_config
 
     settings = tmp_path / "delta.json"
     settings.write_text('{"stream":"test","transport":"nccl_socket"}')
@@ -438,8 +441,8 @@ def test_distributed_tp_admission_preserves_original_fallbacks(tmp_path):
 def test_requested_delta_admits_single_node_tp_pp_mesh(tmp_path):
     from types import SimpleNamespace
 
-    from relax.backends.megatron.weight_update.delta_export import delta_sync_config
-    from relax.distributed.weight_sync.config import supports_delta_layout
+    from relax.backends.megatron.weight_update.delta_weight_sync.delta_export import delta_sync_config
+    from relax.distributed.delta_weight_sync.config import supports_delta_layout
 
     settings = tmp_path / "delta.json"
     settings.write_text('{"stream":"test"}')
@@ -487,9 +490,9 @@ def test_steady_intervals_and_recovery_run_through_the_receiver(options, expecte
 
     import torch.distributed as dist
 
-    from relax.backends.megatron.weight_update.delta_export import DeltaWeight
-    from relax.backends.sglang.delta_loader import VERIFY_ACK_BYTES, DeltaReceiver
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
+    from relax.backends.sglang.delta_weight_sync.delta_loader import VERIFY_ACK_BYTES, DeltaReceiver
+    from relax.distributed.delta_weight_sync.codec import DeltaWeight
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
 
     settings = tmp_path / "config.json"
     settings.write_text(json.dumps(dict(stream="test", transport="nccl_socket", **options)))
@@ -602,8 +605,8 @@ def test_steady_intervals_and_recovery_run_through_the_receiver(options, expecte
 
             from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 
-            source.param_filter = WeightSyncFilter(Namespace(), [])
-            source.param_filter.patterns.append(re.compile("^derived$"))
+            source.sharded.param_filter = WeightSyncFilter(Namespace(), [])
+            source.sharded.param_filter.patterns.append(re.compile("^derived$"))
             source.sharded.iterator.host_ple_sources = {"derived": "derived"}
             source.sharded.iterator._vanilla_key_map = {"derived": "derived"}
             source.snapshot_budget_bytes = 2 * live["weight"].nbytes + live["derived"].nbytes
@@ -649,9 +652,9 @@ def test_seed_and_verification_preserve_complete_native_loader_groups():
         def get_hf_weight_chunks(self, shards):
             yield list(shards.items())
 
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
 
-    source = ShardDeltaExporter(Iterator(), snapshot_budget_bytes=4096)
+    source = ShardDeltaExporter(BridgeShardSource(Iterator()), snapshot_budget_bytes=4096)
     source.config = DeltaSyncConfig(stream="native-groups-regression")
     source.sharded.prepare = lambda _: None
     source.begin(weights)
@@ -680,7 +683,7 @@ def _native_group_yields(rank, rendezvous):
 
     import torch.distributed as dist
 
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
     try:
@@ -694,7 +697,7 @@ def _native_group_yields(rank, rendezvous):
             def get_hf_weight_chunks(self, weights):
                 yield list(weights.items()) if rank == 0 else []
 
-        source = ShardDeltaExporter(Iterator(), snapshot_budget_bytes=4096)
+        source = ShardDeltaExporter(BridgeShardSource(Iterator()), snapshot_budget_bytes=4096)
         source.config = DeltaSyncConfig(stream="native-group-ranks")
         source.sharded.prepare = lambda _: None
         source.begin(shards)
