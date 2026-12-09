@@ -177,7 +177,9 @@ RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org
     cd /root/TransformerEngineNPU && git checkout ${TRANSFORMER_ENGINE_NPU_COMMIT} && pip install -e . --no-build-isolation && \
     cd /root/MindSpeed && git checkout ${MINDSPEED_COMMIT} && \
     cd /root/MindSpeed-Ops && git checkout ${MINDSPEED_OPS_COMMIT} && pip_install regex && pip_install -e . --no-build-isolation --no-deps && \
-    cd /root/MindSpeed-Bridge && git checkout ${MINDSPEED_BRIDGE_COMMIT} && pip install -r requirements.txt && pip install -e . --no-deps
+    cd /root/MindSpeed-Bridge && git checkout ${MINDSPEED_BRIDGE_COMMIT} && \
+    sed -i 's/transformers==5.3.0/transformers==5.16.1/' requirements.txt && \
+    pip install -r requirements.txt && pip install -e . --no-deps
 
 # Keep Relax code changes out of the dependency cache.
 COPY docker/npu_patch /root/Relax/docker/npu_patch
@@ -316,8 +318,14 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router
     rm -rf /tmp/router-wheels
 
 COPY requirements.txt /tmp/requirements.txt
+# Keep the final resolver consistent with the pinned NPU stack. grpcio's
+# reflection/health packages require protobuf >=7.35.1; s3fs pins fsspec and
+# aiobotocore; triton-ascend pins psutil; pyvers caps packaging; profiler/FLA
+# imports need their runtime dependencies present at image build time.
 RUN pip install -r /tmp/requirements.txt --no-cache-dir --constraint /tmp/constraint.txt && \
-    pip install ray==2.55.1 protobuf==6.33.6 fastokens==0.3.1 transformers==5.16.1 tokenizers==0.23.3 && \
+    pip install ray==2.55.1 protobuf==7.35.1 fastokens==0.3.1 transformers==5.16.1 tokenizers==0.23.3 \
+        fsspec==2026.9.0 s3fs==2026.9.0 boto3==1.43.117 botocore==1.43.117 \
+        packaging==25.0 psutil==6.0.0 plotly matplotlib expecttest msguard && \
     python -m pip check
 
 # Clean caches.
