@@ -103,3 +103,44 @@ def test_qwen4_native_megatron_tokenizer_builder_preserves_token_ids(native_conf
     args.trust_remote_code = False
     with pytest.raises(ValueError, match="trust_remote_code"):
         build_tokenizer(args)
+
+
+def test_qwen4_native_media_ids_reach_ple(native_config_module, monkeypatch):
+    """PLE consumes model IDs, never SGLang's transport hashes or vocab
+    padding."""
+    import torch
+    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.text_model import Qwen3VLGPTModel
+    from megatron.core.transformer.custom_layers import batch_invariant_kernels
+
+    from relax.models.qwen4.provider import Qwen4MoeVLMoEModelProvider
+
+    monkeypatch.setattr(batch_invariant_kernels, "is_batch_invariant_mode_enabled", lambda: True)
+    provider = object.__new__(Qwen4MoeVLMoEModelProvider)
+    provider.vocab_size = 32
+    provider.ple_layer_ids = [2]
+    provider.configure_runtime(Namespace(advantage_estimator="grpo", loss_type="policy_loss"))
+
+    model = object.__new__(Qwen3VLGPTModel)
+    torch.nn.Module.__init__(model)
+    model.config = provider
+    # Isolate embeddings/attention; execute the real text forward's PLE input boundary.
+    model._preprocess = lambda **kwargs: (None, None, None, None, None)
+    captured = []
+    model._prepare_per_layer_embeddings = lambda ids, packed, inference: captured.append(ids.clone())
+
+    class StopBeforeDecoder(Exception):
+        pass
+
+    def stop_decoder(**kwargs):
+        raise StopBeforeDecoder
+
+    model.decoder = stop_decoder
+    # Distinct image/video IDs, repeated image slots, and an unconsumed literal ID.
+    tokens = torch.tensor([[3, 11, 11, 4, 12, 5, 11]], dtype=torch.long)
+    original = tokens.clone()
+    media = torch.tensor([[False, True, True, False, True, False, False]])
+    with pytest.raises(StopBeforeDecoder):
+        model(input_ids=tokens, position_ids=None, attention_mask=None, visual_pos_masks=media)
+    assert len(captured) == 1
+    assert torch.equal(captured[0], original)
+    assert torch.equal(tokens, original)

@@ -33,8 +33,6 @@ class Qwen4MoeVLMoEModelProvider(Qwen4ExpVLMoEModelProvider):
             mapping = dict(getattr(args, "multimodal_input_key_map", None) or {})
             mapping["image_grid_thw"] = "grid_thws"
             args.multimodal_input_key_map = mapping
-            # SGLang clamps actual media slots before its PLE n-gram lookup.
-            self._ple_media_token_id = self.vocab_size - 1
 
     def build_vision_encoder_spec(self):
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import is_batch_invariant_mode_enabled
