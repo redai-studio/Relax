@@ -616,7 +616,7 @@ class UnifiedMegatronSource:
         `all_gather_params_async` using ONLY intra-node `tp_group` (+
         `pp_group` when `PP > 1`), with ZERO `ep_group`/`etp_group`/`dp_group`.
 
-        Any rare unmapped expert fallback param (0 on 35B/122B/MiMo) falls back
+        Any rare unmapped expert fallback param falls back
         to the zero-pickle CPU Gloo path so EP/ETP groups are never woken.
         """
         if not self._fallback_plan:

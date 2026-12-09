@@ -35,6 +35,20 @@ from .topology import EndpointIdentity
 logger = get_logger(__name__)
 
 
+def _raise_if_any_rank_failed(error: str | None, group: Any, context: str) -> None:
+    """Propagate a local failure across all Actor ranks so no peer hangs at a
+    collective barrier."""
+    if group is None or not dist.is_initialized():
+        if error is not None:
+            raise RuntimeError(f"{context}: {error}")
+        return
+    gathered: list[str | None] = [None] * dist.get_world_size(group=group)
+    dist.all_gather_object(gathered, error, group=group)
+    failures = [f"rank {rank}: {msg}" for rank, msg in enumerate(gathered) if msg is not None]
+    if failures:
+        raise RuntimeError(f"{context}: {'; '.join(failures)}")
+
+
 def _parse_control_reply(response: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     if not response or response.get("success") is not True:
         raise RuntimeError(f"SGLang Shard P2P control call failed: {response}")
@@ -92,13 +106,13 @@ class ColocateShardP2PDriver:
         groups."""
         return ()
 
-    def ensure_pool(self, *, need_tx: bool) -> StagingPool:
+    def ensure_pool(self, *, need_h2d: bool = True, need_tx: bool = False) -> StagingPool:
         if self.pool is not None:
             return self.pool
         self.pool = StagingPool(
             self.device,
             slot_bytes=self.slot_bytes,
-            allocate_h2d=True,
+            allocate_h2d=need_h2d,
             allocate_tx=need_tx,
             allocate_rx=False,
             agent_prefix=f"actor-sp2p-r{self.rank}",
@@ -146,21 +160,27 @@ class ColocateShardP2PDriver:
 
         # 2. Rank 0 queries all Rollout engines for fixed endpoint metadata & target regions
         rollout_replies: list[dict[str, Any]] = []
+        init_error: str | None = None
         if self.rank == 0:
-            base_rank = 0
-            for replica_id, engine in enumerate(rollout_engines):
-                payload = encode_command(
-                    "init_endpoint",
-                    {
-                        "slot_bytes": self.slot_bytes,
-                        "base_rollout_rank": base_rank,
-                        "replica_id": replica_id,
-                        "candidate_specs": merged_specs,
-                    },
-                )
-                replies = _parse_control_reply(rpc_caller(engine, payload))
-                rollout_replies.extend(replies)
-                base_rank += len(replies)
+            try:
+                base_rank = 0
+                for replica_id, engine in enumerate(rollout_engines):
+                    payload = encode_command(
+                        "init_endpoint",
+                        {
+                            "slot_bytes": self.slot_bytes,
+                            "base_rollout_rank": base_rank,
+                            "replica_id": replica_id,
+                            "candidate_specs": merged_specs,
+                        },
+                    )
+                    replies = _parse_control_reply(rpc_caller(engine, payload))
+                    rollout_replies.extend(replies)
+                    base_rank += len(replies)
+            except Exception as exc:
+                init_error = str(exc) or type(exc).__name__
+
+        _raise_if_any_rank_failed(init_error, self.gloo_group, "Shard P2P init_endpoint failed")
 
         broadcast_box = [rollout_replies]
         if self.gloo_group is not None and dist.is_initialized():
@@ -194,10 +214,11 @@ class ColocateShardP2PDriver:
             enable_replica_allgather=enable_replica_allgather,
         )
 
-        # 3. Allocate Actor StagingPool (tx_buf only if this rank has cross-host writes)
+        # 3. Allocate Actor StagingPool only on ranks that actually emit direct slots
         my_slots = schedule.slots_by_src.get(self.rank, ())
+        need_h2d = bool(my_slots)
         need_tx = any(bool(slot.remote_writes) for slot in my_slots)
-        pool = self.ensure_pool(need_tx=need_tx)
+        pool = self.ensure_pool(need_h2d=need_h2d, need_tx=need_tx)
 
         # Connect remote Rollout peers on Actor's NIXL agent
         reply_by_rank = {int(r["rollout_rank"]): r for r in rollout_replies}
@@ -229,53 +250,56 @@ class ColocateShardP2PDriver:
             all_contribs = [my_bind_contrib]
 
         # 4. Rank 0 pushes static SlotSchedule + IPC handles + Actor NIXL metadata ONCE to each Rollout engine
+        bind_error: str | None = None
         if self.rank == 0:
-            actor_endpoints_meta = {str(r): meta for r, meta, _, _ in all_contribs if meta.get("agent_metadata")}
-            ipc_handles_by_dst: dict[str, dict[str, Any]] = {}
-            ipc_signal_names_by_dst: dict[str, dict[str, str]] = {}
-            for src_r, _, exports, sig_names in all_contribs:
-                for dst_key, handle in exports.items():
-                    ipc_handles_by_dst.setdefault(dst_key, {})[str(src_r)] = handle
-                for dst_key, shm_name in sig_names.items():
-                    ipc_signal_names_by_dst.setdefault(dst_key, {})[str(src_r)] = shm_name
+            try:
+                actor_endpoints_meta = {str(r): meta for r, meta, _, _ in all_contribs if meta.get("agent_metadata")}
+                ipc_handles_by_dst: dict[str, dict[str, Any]] = {}
+                ipc_signal_names_by_dst: dict[str, dict[str, str]] = {}
+                for src_r, _, exports, sig_names in all_contribs:
+                    for dst_key, handle in exports.items():
+                        ipc_handles_by_dst.setdefault(dst_key, {})[str(src_r)] = handle
+                    for dst_key, shm_name in sig_names.items():
+                        ipc_signal_names_by_dst.setdefault(dst_key, {})[str(src_r)] = shm_name
 
-            # Group rollout ranks by replica_id so each engine only receives & parses its own slots
-            ranks_by_replica: dict[int, list[int]] = {}
-            for ep in rollout_eps:
-                ranks_by_replica.setdefault(ep.replica_id, []).append(ep.rank)
+                # Group rollout ranks by replica_id so each engine only receives & parses its own slots
+                ranks_by_replica: dict[int, list[int]] = {}
+                for ep in rollout_eps:
+                    ranks_by_replica.setdefault(ep.replica_id, []).append(ep.rank)
 
-            for replica_id, engine in enumerate(rollout_engines):
-                eng_ranks = [str(r) for r in ranks_by_replica.get(replica_id, ())]
-                param_index: dict[str, int] = {}
-                param_table: list[str] = []
-                eng_slots = {
-                    rk: [
-                        serialize_slot_for_dst(s, int(rk), param_index, param_table)
-                        for s in schedule.slots_by_dst.get(int(rk), ())
-                    ]
-                    for rk in eng_ranks
-                }
-                eng_ipc = {rk: ipc_handles_by_dst[rk] for rk in eng_ranks if rk in ipc_handles_by_dst}
-                eng_sig = {rk: ipc_signal_names_by_dst[rk] for rk in eng_ranks if rk in ipc_signal_names_by_dst}
-                eng_leaders = {
-                    rk: schedule.rank_to_leader[int(rk)] for rk in eng_ranks if int(rk) in schedule.rank_to_leader
-                }
-                bind_cmd = encode_command(
-                    "bind_schedule",
-                    {
-                        "topology_fingerprint": schedule.topology_fingerprint,
-                        "actor_endpoints": actor_endpoints_meta,
-                        "ipc_handles_by_dst": eng_ipc,
-                        "ipc_signal_names_by_dst": eng_sig,
-                        "param_table": param_table,
-                        "slots_by_dst": eng_slots,
-                        "rank_to_leader": eng_leaders,
-                    },
-                )
-                _parse_control_reply(rpc_caller(engine, bind_cmd))
+                for replica_id, engine in enumerate(rollout_engines):
+                    eng_ranks = [str(r) for r in ranks_by_replica.get(replica_id, ())]
+                    param_index: dict[str, int] = {}
+                    param_table: list[str] = []
+                    eng_slots = {
+                        rk: [
+                            serialize_slot_for_dst(s, int(rk), param_index, param_table)
+                            for s in schedule.slots_by_dst.get(int(rk), ())
+                        ]
+                        for rk in eng_ranks
+                    }
+                    eng_ipc = {rk: ipc_handles_by_dst[rk] for rk in eng_ranks if rk in ipc_handles_by_dst}
+                    eng_sig = {rk: ipc_signal_names_by_dst[rk] for rk in eng_ranks if rk in ipc_signal_names_by_dst}
+                    eng_leaders = {
+                        rk: schedule.rank_to_leader[int(rk)] for rk in eng_ranks if int(rk) in schedule.rank_to_leader
+                    }
+                    bind_cmd = encode_command(
+                        "bind_schedule",
+                        {
+                            "topology_fingerprint": schedule.topology_fingerprint,
+                            "actor_endpoints": actor_endpoints_meta,
+                            "ipc_handles_by_dst": eng_ipc,
+                            "ipc_signal_names_by_dst": eng_sig,
+                            "param_table": param_table,
+                            "slots_by_dst": eng_slots,
+                            "rank_to_leader": eng_leaders,
+                        },
+                    )
+                    _parse_control_reply(rpc_caller(engine, bind_cmd))
+            except Exception as exc:
+                bind_error = str(exc) or type(exc).__name__
 
-        if self.gloo_group is not None and dist.is_initialized():
-            dist.barrier(group=self.gloo_group)
+        _raise_if_any_rank_failed(bind_error, self.gloo_group, "Shard P2P bind_schedule failed")
 
         self.schedule = schedule
         logger.info(
@@ -305,15 +329,21 @@ class ColocateShardP2PDriver:
             raise RuntimeError("ColocateShardP2PDriver must call plan_and_bind() before sync_direct_weights()")
 
         # 1. Rank 0 fires non-blocking `execute_sync` RPC to all Rollout engines concurrently
-        futures = []
+        futures: list[Any] = []
+        launch_error: str | None = None
         if self.rank == 0:
-            exec_cmd = encode_command("execute_sync", {"version": version, "timeout_s": timeout_s, "verify": verify})
-            futures = [async_rpc_launcher(engine, exec_cmd) for engine in rollout_engines]
+            try:
+                exec_cmd = encode_command(
+                    "execute_sync", {"version": version, "timeout_s": timeout_s, "verify": verify}
+                )
+                futures = [async_rpc_launcher(engine, exec_cmd) for engine in rollout_engines]
+            except Exception as exc:
+                launch_error = str(exc) or type(exc).__name__
 
-        if self.gloo_group is not None and dist.is_initialized():
-            dist.barrier(group=self.gloo_group)
+        _raise_if_any_rank_failed(launch_error, self.gloo_group, "Shard P2P execute_sync launch failed")
 
         # 2. All Actor ranks run their non-blocking Ping-Pong sender loop concurrently
+        sync_error: str | None = None
         my_slots = self.schedule.slots_by_src.get(self.rank, ())
         if my_slots and self.device.type == "cuda":
             local_channels = self._local_channels
@@ -329,23 +359,29 @@ class ColocateShardP2PDriver:
                         acks.append((dst_r, ver, slot_id))
                 return acks
 
-            run_sender_slots_gpu(
-                self.pool,
-                my_slots,
-                source_tensors,
-                version=version,
-                local_signal_send=send_local_signal if local_channels else None,
-                local_ack_poll=poll_local_acks if local_channels else None,
-                timeout_s=timeout_s,
-            )
+            try:
+                run_sender_slots_gpu(
+                    self.pool,
+                    my_slots,
+                    source_tensors,
+                    version=version,
+                    local_signal_send=send_local_signal if local_channels else None,
+                    local_ack_poll=poll_local_acks if local_channels else None,
+                    timeout_s=timeout_s,
+                )
+            except Exception as exc:
+                sync_error = str(exc) or type(exc).__name__
 
         # 3. Wait for all Rollout engine execute_sync RPCs to complete
         if self.rank == 0 and futures:
-            for resp in rpc_waiter(futures):
-                _parse_control_reply(resp)
+            try:
+                for resp in rpc_waiter(futures):
+                    _parse_control_reply(resp)
+            except Exception as exc:
+                wait_err = str(exc) or type(exc).__name__
+                sync_error = f"{sync_error}; {wait_err}" if sync_error else wait_err
 
-        if self.gloo_group is not None and dist.is_initialized():
-            dist.barrier(group=self.gloo_group)
+        _raise_if_any_rank_failed(sync_error, self.gloo_group, "Shard P2P direct weight sync failed")
 
     def gather_fallback_params_cpu(
         self,

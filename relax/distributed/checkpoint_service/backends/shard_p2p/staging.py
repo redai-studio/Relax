@@ -3,7 +3,7 @@
 """Bounded double-buffered GPU StagingPool, NIXL link, and 5-stage Ping-Pong
 engine.
 
-Hard invariants verified in Phase 0 (16xH20 Trial 2546791):
+Hard invariants:
 1. All staging buffers (`h2d_buf[2]`, `tx_buf[2]`, `rx_buf[2]`) AND the Triton 2D
    descriptor buffer (`static_meta`) are allocated ONCE inside `TMS.disable()`.
 2. ZERO dynamic GPU tensor allocations inside `TMS.disable()` on steady-state steps
@@ -328,7 +328,7 @@ class StagingPool:
         self.imported_ipc_bufs: dict[int, torch.Tensor] = {}  # same-host src_rank -> mapped (2, slot_bytes)
 
         with _tms_disable_ctx():
-            if device.type == "cuda":
+            if device.type == "cuda" and (allocate_h2d or allocate_tx or allocate_rx):
                 torch.cuda.set_device(device)
                 self.static_meta = torch.empty((2, max_static_rects, 7), dtype=torch.int64, device=device)
             if allocate_h2d:

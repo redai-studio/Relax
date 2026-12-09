@@ -9,6 +9,7 @@ import json
 import uuid
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from relax.backends.sglang.shard_p2p_loader import (
@@ -821,3 +822,89 @@ def test_reloadable_process_group_deferred_cooldown(monkeypatch) -> None:
     rpg.ReloadableProcessGroup.reload_process_groups()
     assert sleeps == []
     assert created == [[0, 1, 2, 3]]
+
+
+def test_ensure_pool_skips_allocation_for_idle_rank() -> None:
+    """In partial-colocate / MOPD layouts, Actor ranks with 0 direct slots
+    (e.g. teacher-colocated GPUs) must allocate zero staging buffers."""
+    from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
+        ColocateShardP2PDriver,
+    )
+
+    driver = ColocateShardP2PDriver(
+        rank=4,
+        local_rank=4,
+        world_size=8,
+        gloo_group=None,
+        slot_bytes=4096,
+        device=torch.device("cpu"),
+    )
+    pool = driver.ensure_pool(need_h2d=False, need_tx=False)
+    assert pool.h2d_buf is None
+    assert pool.tx_bufs == []
+    assert pool.rx_bufs == []
+    assert pool.static_meta is None
+    driver.close()
+
+
+def test_shard_p2p_send_hf_chunk_stream_partial_colocate_mopd(monkeypatch) -> None:
+    """Regression for MOPD (actor_gpus > rollout_gpus): _send_hf_chunk_stream
+    must scope pack_error_group to _ipc_gather_group (not world gloo_group),
+    keep empty chunks in lockstep, and propagate pack failures via _wait_for_ipc."""
+    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
+    pytest.importorskip(
+        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
+    )
+    from relax.backends.megatron.weight_update.update_weight_from_tensor import (
+        UpdateWeightFromTensor,
+    )
+
+    gather_group = object()
+    seen_pack_groups: list[object] = []
+    waited_calls: list[tuple[list[object], str | None, bool]] = []
+
+    updater = object.__new__(UpdateWeightFromTensor)
+    updater._ipc_gather_group = gather_group
+    updater._ipc_engine = object()
+    updater.use_distribute = False
+
+    def _fake_send(tensors, *, dispatch_errors=None, pack_error_group=None):
+        seen_pack_groups.append(pack_error_group)
+        if tensors and tensors[0][0] == "boom":
+            raise RuntimeError("pack failed on rollout rank")
+        return ([f"ref:{len(tensors)}"], None)
+
+    def _fake_wait(refs, *, error=None, all_ranks=False):
+        waited_calls.append((list(refs), error, all_ranks))
+        if error:
+            raise RuntimeError(error)
+
+    monkeypatch.setattr(updater, "_send_hf_params", _fake_send)
+    monkeypatch.setattr(updater, "_wait_for_ipc", _fake_wait)
+
+    # 1. Normal stream including an empty chunk: never skips collective wait, scopes pack_error_group
+    chunks = [[("w0", torch.zeros(2))], [], [("w1", torch.ones(2))]]
+    updater._send_hf_chunk_stream(iter(chunks))
+    assert seen_pack_groups == [gather_group, gather_group, gather_group]
+    assert len(waited_calls) == 4  # 3 chunks + final drain
+    assert all(all_ranks for _, _, all_ranks in waited_calls)
+
+    # 2. Non-rollout Teacher rank (_ipc_engine=None, _ipc_gather_group=None): still executes exact
+    #    same number of all_ranks waits with pack_error_group=None
+    seen_pack_groups.clear()
+    waited_calls.clear()
+    updater._ipc_engine = None
+    updater._ipc_gather_group = None
+    updater._send_hf_chunk_stream(iter(chunks))
+    assert seen_pack_groups == [None, None, None]
+    assert len(waited_calls) == 4
+
+    # 3. Pack failure on rollout rank is caught and routed to _wait_for_ipc(all_ranks=True)
+    waited_calls.clear()
+    updater._ipc_engine = object()
+    updater._ipc_gather_group = gather_group
+    with pytest.raises(RuntimeError, match="pack failed on rollout rank"):
+        updater._send_hf_chunk_stream(iter([[("boom", torch.zeros(1))]]))
+    assert len(waited_calls) == 1
+    assert waited_calls[0][1] == "pack failed on rollout rank"
+    assert waited_calls[0][2] is True

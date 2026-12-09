@@ -130,9 +130,9 @@ def build_replica_ring_relays(
     """Build cross-host ring relay hops when rollout leaders exceed actor
     replicas.
 
-    Example: MiMo 224xH800 has 1 EP32 expert copy across Actor ranks feeding 5
-    cross-host Rollout leaders. Instead of 5-way incast from Actor -> all 5 leaders,
-    Actor writes once to ``leaders[0]`` and leaders relay along ``0->1->2->3->4``.
+    Example: a large MoE deployment may have 1 EP32 expert copy across Actor ranks
+    feeding multiple cross-host Rollout leaders. Instead of N-way incast from Actor ->
+    all leaders, Actor writes once to ``leaders[0]`` and leaders relay along ``0->1->...``.
     """
     ordered = sorted(set(cross_host_leaders))
     if len(ordered) <= max(1, num_source_replicas):

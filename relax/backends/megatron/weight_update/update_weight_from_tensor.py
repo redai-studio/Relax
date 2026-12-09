@@ -296,7 +296,9 @@ class UpdateWeightFromTensor:
         colocate_gpu_offsets = engine_gpu_offsets[:colocate_engine_nums]
         colocate_gpu_counts = engine_gpu_counts[:colocate_engine_nums]
         self._colocate_gpu_counts = tuple(colocate_gpu_counts)
-        if self._use_shard_p2p and tuple(self.rollout_engines) != self._shard_p2p_bound_engines:
+        if getattr(self, "_use_shard_p2p", False) and tuple(self.rollout_engines) != getattr(
+            self, "_shard_p2p_bound_engines", ()
+        ):
             self._shard_p2p_bound_engines = ()
         placement = (tuple(colocate_gpu_offsets), tuple(colocate_gpu_counts))
         if self._ipc_placement not in (None, placement):
@@ -334,7 +336,7 @@ class UpdateWeightFromTensor:
             )
             self._expert_routing_placement = placement
 
-        if not self._use_shard_p2p:
+        if not getattr(self, "_use_shard_p2p", False):
             self._configure_direct_experts(
                 colocate_gpu_counts, receiver_layouts=receiver_layouts if self.actor_weight_retention_enabled else None
             )
@@ -839,29 +841,6 @@ class UpdateWeightFromTensor:
                 if v_key in megatron_local_weights
             }
 
-        def _send_hf_chunk_stream(chunk_iter: Any) -> None:
-            prev_refs: list[ObjectRef] = []
-            current_refs: list[ObjectRef] = []
-            prev_long_lived = None
-            long_lived = None
-            try:
-                for hf_named_tensors in chunk_iter:
-                    if not hf_named_tensors:
-                        continue
-                    dispatch_errors: list[str] = []
-                    current_refs, long_lived = self._send_hf_params(
-                        hf_named_tensors, dispatch_errors=dispatch_errors, pack_error_group=gloo_group
-                    )
-                    self._wait_for_ipc(prev_refs, error="; ".join(dispatch_errors) or None, all_ranks=True)
-                    prev_refs, current_refs = current_refs, []
-                    prev_long_lived, long_lived = long_lived, None
-                    del hf_named_tensors
-                self._wait_for_ipc(prev_refs, all_ranks=True)
-                prev_refs = []
-            finally:
-                drain_ipc_refs(prev_refs + current_refs)
-                del prev_long_lived, long_lived
-
         run_consistency_audit = bool(
             getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
         )
@@ -879,7 +858,7 @@ class UpdateWeightFromTensor:
                     _parse_control_reply(res)
             dist.barrier(group=gloo_group)
             # 1) Seed golden native Bridge weights once on v=1 (exact ground truth)
-            _send_hf_chunk_stream(self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights))
+            self._send_hf_chunk_stream(self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights))
             dist.barrier(group=gloo_group)
             # 2) Capture fast pure-GPU bitwise fingerprints (~0.15s across all engines, 0 CPU copy)
             if rank == 0:
@@ -936,7 +915,7 @@ class UpdateWeightFromTensor:
                 chunk_bytes=fallback_chunk_bytes,
                 device=cur_device,
             )
-        _send_hf_chunk_stream(fb_iter)
+        self._send_hf_chunk_stream(fb_iter)
         t_fb = monotonic() - t_fb0
 
         dist.barrier(group=gloo_group)
@@ -994,6 +973,43 @@ class UpdateWeightFromTensor:
                 t_fb,
                 monotonic() - t_start,
             )
+
+    def _send_hf_chunk_stream(self, chunk_iter: Any) -> None:
+        """Stream HF weight chunks to colocated engines with all-rank error
+        propagation.
+
+        ``pack_error_group`` is scoped to ``self._ipc_gather_group`` (not the
+        world Gloo group) because partial-colocate / MOPD layouts
+        (``actor_gpus > rollout_gpus``) have non-rollout Actor ranks with
+        ``_ipc_engine is None`` that skip ``_send_to_colocated_engine``.
+        Local pack/dispatch exceptions are caught and propagated across all
+        world ranks via ``_wait_for_ipc(..., all_ranks=True)``.
+        """
+        prev_refs: list[ObjectRef] = []
+        current_refs: list[ObjectRef] = []
+        prev_long_lived = None
+        long_lived = None
+        try:
+            for hf_named_tensors in chunk_iter:
+                dispatch_errors: list[str] = []
+                try:
+                    current_refs, long_lived = self._send_hf_params(
+                        hf_named_tensors,
+                        dispatch_errors=dispatch_errors,
+                        pack_error_group=self._ipc_gather_group,
+                    )
+                except Exception as exc:
+                    dispatch_errors.append(str(exc) or type(exc).__name__)
+                    current_refs, long_lived = [], None
+                self._wait_for_ipc(prev_refs, error="; ".join(dispatch_errors) or None, all_ranks=True)
+                prev_refs, current_refs = current_refs, []
+                prev_long_lived, long_lived = long_lived, None
+                del hf_named_tensors
+            self._wait_for_ipc(prev_refs, all_ranks=True)
+            prev_refs = []
+        finally:
+            drain_ipc_refs(prev_refs + current_refs)
+            del prev_long_lived, long_lived
 
     def resume_generation_after_sync(self) -> None:
         """Resume SGLang after Actor weight release and rollout KV-cache

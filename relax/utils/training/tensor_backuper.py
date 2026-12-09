@@ -35,10 +35,11 @@ def _allocate_snapshots(
     from torch.distributed.tensor import DTensor
 
     if not on_device:
+        use_pin = _PIN_MEMORY and device_module.is_available()
         by_dtype: dict[torch.dtype, list[tuple[str, torch.Tensor]]] = defaultdict(list)
         for name, tensor in tensors:
             if isinstance(tensor, DTensor) or tensor.numel() == 0:
-                yield name, tensor, torch.empty_like(tensor, device="cpu", pin_memory=_PIN_MEMORY)
+                yield name, tensor, torch.empty_like(tensor, device="cpu", pin_memory=use_pin)
             else:
                 by_dtype[tensor.dtype].append((name, tensor))
         for dtype, entries in by_dtype.items():
@@ -48,7 +49,7 @@ def _allocate_snapshots(
                 sum(tensor.numel() for _, tensor in entries),
                 dtype=dtype,
                 device="cpu",
-                pin_memory=_PIN_MEMORY,
+                pin_memory=use_pin,
             )
             offset = 0
             for name, tensor in entries:
