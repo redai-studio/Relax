@@ -230,6 +230,7 @@ def test_negotiation_preserves_full_engine_placement_for_expert_parallelism(monk
 
 @pytest.mark.parametrize("rank", [0, 3])
 def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, rank):
+    monkeypatch.setattr(sync.torch.cuda, "is_available", lambda: False)
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
     updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = False
     updater.args = SimpleNamespace(
@@ -239,7 +240,7 @@ def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, 
         megatron_to_hf_mode="bridge",
         rollout_external=False,
     )
-    updater._route_experts = False
+    updater._route_experts = updater.lora_enabled = False
     updater._ipc_placement = updater._ipc_gather_group = updater._ipc_gather_src = updater._ipc_engine = None
     updater._configure_direct_experts = Mock()
     updater._hf_weight_iterator = SimpleNamespace(param_filter=WeightSyncFilter(SimpleNamespace(), []))
@@ -254,6 +255,7 @@ def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, 
     )
     create = Mock(return_value="ipc")
     monkeypatch.setattr(sync.dist, "new_group", create)
+    monkeypatch.setattr(sync.dist, "all_reduce", lambda *args, **kwargs: None)
     updater.connect_rollout_engines([first], None, [2], [0])
     updater.connect_rollout_engines([replacement], None, [2], [0])
     create.assert_called_once_with(ranks=[0, 1], backend="gloo")
@@ -339,6 +341,7 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
 
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
     updater._route_experts = updater.lora_enabled = updater.lora_merge_mode = False
+    updater._colocate_ipc_reclaim = False
     updater.quantization_config = None
     updater.weight_version = 0
     updater.rollout_engines = updater.distributed_rollout_engines = []
