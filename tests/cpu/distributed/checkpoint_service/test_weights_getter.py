@@ -159,7 +159,7 @@ def test_background_backend_binds_model_device_before_delta_exporter(monkeypatch
         if device_direct.device_module.current_device() != device:
             raise RuntimeError("Delta exporter entered before binding the background thread to its model device")
         observed.append((threading.get_ident(), device))
-        return object()
+        return SimpleNamespace(param_filter=None)
 
     monkeypatch.setattr(delta_export, "create_delta_exporter", create_exporter)
 
