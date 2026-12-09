@@ -15,15 +15,11 @@ from relax.utils.types import Sample
 def validate_sampling_replay_args(args: Namespace) -> None:
     if not getattr(args, "use_rollout_sampling_replay", False):
         return
-    if (
-        getattr(args, "train_backend", "megatron") != "megatron"
-        or getattr(args, "loss_type", "policy_loss") != "policy_loss"
-    ):
+    if args.train_backend != "megatron" or args.loss_type != "policy_loss":
         raise ValueError("sampling replay requires Megatron policy_loss")
-    if getattr(args, "advantage_estimator", None) == "score_centering" or getattr(args, "use_opd", False):
+    if args.advantage_estimator == "score_centering" or args.use_opd:
         raise ValueError("sampling replay requires standard policy scoring without Score Centering or OPD")
-    keys = getattr(args, "multimodal_keys", None)
-    if keys and set(keys) != {"image"}:
+    if args.multimodal_keys and set(args.multimodal_keys) != {"image"}:
         raise ValueError("sampling replay supports text and standard image inputs only")
     for field in (
         "custom_convert_samples_to_train_data_path",
@@ -35,7 +31,7 @@ def validate_sampling_replay_args(args: Namespace) -> None:
     ):
         if getattr(args, field, None):
             raise ValueError(f"sampling replay does not support {field}")
-    if getattr(args, "rollout_function_path", None) not in (
+    if args.rollout_function_path not in (
         None,
         "relax.engine.rollout.sglang_rollout.generate_rollout",
     ):
@@ -101,8 +97,8 @@ def parse_sampling_replay_response(
     meta = output["meta_info"]
     pairs = meta.get("output_token_logprobs")
     rows = meta.get("output_token_sampling_mask")
-    probabilities = meta.get("output_token_sampling_logprobs")
-    if not all(isinstance(values, list) for values in (pairs, rows, probabilities)):
+    support_log_probs = meta.get("output_token_sampling_logprobs")
+    if not all(isinstance(values, list) for values in (pairs, rows, support_log_probs)):
         raise ValueError(
             f"sampling replay requires native support/logprobs for every token: {meta.get('finish_reason')}"
         )
@@ -112,10 +108,10 @@ def parse_sampling_replay_response(
     n = len(tokens)
     if output.get("output_ids", tokens) != tokens or meta.get("completion_tokens", n) != n:
         raise ValueError("sampling replay output tokens and completion count disagree")
-    if len(rows) != n or len(probabilities) != n or meta.get("output_token_sampling_mask_length", n) != n:
+    if len(rows) != n or len(support_log_probs) != n or meta.get("output_token_sampling_mask_length", n) != n:
         raise ValueError("sampling replay support rows must match generated tokens")
     sampled_logprobs = []
-    for token, row, values in zip(tokens, rows, probabilities, strict=True):
+    for token, row, values in zip(tokens, rows, support_log_probs, strict=True):
         ids, logprobs = np.asarray(row), np.asarray(values, dtype=np.float64)
         if ids.ndim != 1 or not 0 < len(ids) <= top_k or not np.issubdtype(ids.dtype, np.integer):
             raise ValueError("sampling replay requires nonempty integer support bounded by top_k")

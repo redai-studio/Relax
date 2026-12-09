@@ -1434,13 +1434,9 @@ def train_one_step(
     from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
     from relax.distributed.replay_manager.backend.megatron import RoutingReplay
 
+    role = getattr(model[0], "role", None)
     bind_routing_replay = None
-    if (
-        (kinds := rollout_kinds(args) - {"sampling"})
-        and args.fully_async
-        and not args.hybrid
-        and getattr(model[0], "role", None) == "actor"
-    ):
+    if (kinds := rollout_kinds(args) - {"sampling"}) and args.fully_async and not args.hybrid and role == "actor":
         consumer = replay_data_manager.register_consumer(kinds)
         bind_routing_replay = consumer.streaming_binding(args, model, f"train_{rollout_id}")
 
@@ -1530,7 +1526,7 @@ def train_one_step(
                     "advantages",
                     "returns",
                     "rollout_log_probs",
-                    *(SAMPLING_MASK_FIELDS if getattr(model, "role", "actor") == "actor" else ()),
+                    *(SAMPLING_MASK_FIELDS if role == "actor" else ()),
                     "rollout_topk_token_ids",
                     "rollout_topk_log_probs",
                     "rollout_topk_support_complete",
@@ -1768,7 +1764,7 @@ def train_one_step(
         check_mtp_only_grad(model, step_id, require_non_mtp_zero=not main_loss_has_tokens)
 
     critic_value_head_snapshot = None
-    if args.ci_test and rollout_id == 0 and step_id == 0 and getattr(model[0], "role", "actor") == "critic":
+    if args.ci_test and rollout_id == 0 and step_id == 0 and role == "critic":
         from relax.backends.megatron.ci_utils import capture_critic_value_head_update
 
         critic_value_head_snapshot = capture_critic_value_head_update(model)
