@@ -26,6 +26,7 @@ from packaging.version import parse
 from requests.exceptions import ConnectTimeout
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
+from transformers import PretrainedConfig
 
 
 try:
@@ -2367,7 +2368,11 @@ def _compute_server_args(
         # SGLang matches modules by leaf name; CLI holds canonical Megatron names. Fused
         # projections that SGLang groups differently from HF (GDN in_proj -> in_proj_qkvz)
         # must use the engine flavor, otherwise the module is never wrapped.
-        kwargs["lora_target_modules"] = convert_megatron_to_sglang_target_modules(args.lora_target_modules)
+        config_path = resolve_s3_model_metadata_to_shm(args.hf_checkpoint, args)
+        kwargs["lora_target_modules"] = convert_megatron_to_sglang_target_modules(
+            args.lora_target_modules,
+            model_type=PretrainedConfig.get_config_dict(config_path)[0]["model_type"],
+        )
         # We serve exactly one policy adapter. max_loaded_loras >= max_loras_per_batch is a
         # SGLang startup requirement; 2 leaves room for the unload->reload overlap.
         kwargs["max_loras_per_batch"] = 1

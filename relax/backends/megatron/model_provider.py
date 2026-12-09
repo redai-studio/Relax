@@ -27,6 +27,7 @@ from megatron.core.transformer.spec_utils import import_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import core_transformer_config_from_args
 from megatron.training.global_vars import set_args
+from transformers import PretrainedConfig
 
 from relax.models.common.lora import resolve_lora_targets
 from relax.utils.device import is_npu_available, make_current_torch_device
@@ -929,7 +930,11 @@ def wrap_model_provider_with_lora(original_provider, args):
             model = peft(model, training=True)
             inherit_lora_tp_grad_sync(model)
             ensure_sequence_classification_head_trainable(model, args, "actor", post_process)
-            gdn_gate_masked = install_gdn_gate_mask_hooks(model) if is_lora_adapter_mode(args) else 0
+            mask_gdn_gates = (
+                is_lora_adapter_mode(args)
+                and PretrainedConfig.get_config_dict(args.hf_checkpoint)[0]["model_type"] != "qwen4_moe"
+            )
+            gdn_gate_masked = install_gdn_gate_mask_hooks(model) if mask_gdn_gates else 0
             adapter_names = [n for n, _ in model.named_parameters() if is_lora_adapter_param(n)]
             by_role = summarize_lora_modules(adapter_names)
             vision_wrapped = _global_vision_lora_count(by_role.get("vision", 0), args)
