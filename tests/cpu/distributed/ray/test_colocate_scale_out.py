@@ -16,7 +16,7 @@ from conftest import (
 )
 from ray.exceptions import RaySystemError
 
-from relax.distributed.ray.rollout_scale_types import ScaleOutRequest, ScaleOutStatus
+from relax.distributed.ray.rollout_scale_types import ScaleInRequest, ScaleInStatus, ScaleOutRequest, ScaleOutStatus
 
 
 @pytest.fixture
@@ -626,46 +626,32 @@ async def test_failed_full_still_releases_unready_pg_in_same_request(pool, monke
 
 
 @pytest.mark.parametrize(
-    "overrides", [{"pp_size": 2}, {"base_gpu_id": 0}, {"host": "127.0.0.1"}, {"port": 32000}, {"nccl_port": 32001}]
+    "engine_options,training_options,managed_router,message",
+    [
+        ({"pp_size": 2}, {}, True, "SGLang PP=DP=1"),
+        ({"base_gpu_id": 0}, {}, True, "PG-derived placement"),
+        ({"host": "127.0.0.1"}, {}, True, "automatically assigned endpoints"),
+        ({"port": 32000}, {}, True, "automatically assigned endpoints"),
+        ({"nccl_port": 32001}, {}, True, "automatically assigned endpoints"),
+        ({}, {"use_fault_tolerance": True}, True, "--use-fault-tolerance"),
+        ({}, {"use_direct_gpu_weight_sync": True}, True, "--use-direct-gpu-weight-sync"),
+        ({}, {"debug_rollout_only": True}, True, "requires a training Actor"),
+        ({}, {}, False, "Relax-managed Router"),
+    ],
 )
-def test_incompatible_engine_override_is_rejected_before_scale_request(pool, overrides):
+def test_incompatible_colocate_scale_out_is_rejected_before_creating_request(
+    pool, engine_options, training_options, managed_router, message
+):
     manager, _, baseline = pool
-    baseline.sglang_overrides.update(overrides)
+    baseline.sglang_overrides.update(engine_options)
+    vars(manager.args).update(training_options)
+    if not managed_router:
+        manager._recovery_router_processes = []
 
-    with pytest.raises(ValueError, match="SGLang PP=DP=1"):
-        manager.create_scale_out_request(num_replicas=2)
+    result = manager.create_scale_out_request(num_replicas=2)
 
-    assert manager.list_all_scale_out_requests() == []
-
-
-@pytest.mark.parametrize("option", ["use_fault_tolerance", "use_direct_gpu_weight_sync"])
-def test_incompatible_training_option_rejects_scale_out_before_creating_request(pool, option):
-    manager, _, _ = pool
-    setattr(manager.args, option, True)
-
-    with pytest.raises(ValueError, match="--" + option.replace("_", "-")):
-        manager.create_scale_out_request(num_replicas=2)
-
-    assert manager.list_all_scale_out_requests() == []
-
-
-def test_external_router_rejects_colocate_scale_out_before_creating_request(pool):
-    manager, _, _ = pool
-    manager._recovery_router_processes = []
-
-    with pytest.raises(ValueError, match="Relax-managed Router"):
-        manager.create_scale_out_request(num_replicas=2)
-
-    assert manager.list_all_scale_out_requests() == []
-
-
-def test_rollout_only_colocate_rejects_scale_out_before_creating_request(pool):
-    manager, _, _ = pool
-    manager.args.debug_rollout_only = True
-
-    with pytest.raises(ValueError, match="requires a training Actor"):
-        manager.create_scale_out_request(num_replicas=2)
-
+    assert result["status"] == "CONFLICT"
+    assert message in result["message"]
     assert manager.list_all_scale_out_requests() == []
 
 
@@ -731,3 +717,40 @@ async def test_noncontiguous_pg_cannot_start_an_engine(pool, monkeypatch):
 
     assert not result.success
     create_group.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("train_duration", [250, 650])
+async def test_scale_in_waits_for_actor_admission_within_request_budget(pool, monkeypatch, train_duration):
+    from relax.distributed.ray import colocate_scale_out, rollout
+
+    manager, server, baseline = pool
+    dynamic = make_engine_group(args=manager.args, is_scaled_out=True, rank_offset=2)
+    server.engine_groups.append(dynamic)
+    manager._colocate.remote_group = ("old-group", (dynamic.engines[0]._actor_id.hex(),))
+    manager._colocate.source = Mock()
+    manager._training_weight_updating = True
+    request = ScaleInRequest("scale-in", ScaleInStatus.PENDING, num_replicas=1, timeout_secs=600)
+    now = 0.0
+
+    async def advance(seconds):
+        nonlocal now
+        now += seconds
+        if now >= 120:
+            manager._training_weight_updating = False
+        if now >= train_duration:
+            manager.acknowledge_colocate_group_removed("old-group")
+
+    monkeypatch.setattr(rollout, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(colocate_scale_out, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(colocate_scale_out.asyncio, "sleep", advance)
+    monkeypatch.setattr(colocate_scale_out.ray, "wait", lambda *a, **kw: ([], []))
+
+    await manager._scale_in(request)
+
+    assert request.status is (ScaleInStatus.COMPLETED if train_duration < 600 else ScaleInStatus.FAILED)
+    assert server.engine_groups == ([baseline] if train_duration < 600 else [baseline, dynamic])
+    assert now < 601
+    if train_duration > 600:
+        assert manager._colocate.retiring == "old-group"
+        assert "Timed out disconnecting" in request.error_message
