@@ -273,11 +273,7 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
 
     actor.prof = SimpleNamespace(step=Mock(side_effect=ReachedAfterTrain))
     namespace = dict(
-        self=actor,
-        with_ref=False,
-        with_opd_teacher=False,
         logger=Mock(),
-        TensorBackuper=Mock(),
         should_skip_sft_weight_management=should_skip_sft_weight_management,
         resident_sft_param_overlap_enabled=resident_sft_param_overlap_enabled,
         reference_execution=reference_execution,
@@ -294,26 +290,15 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
         log_rollout_data=Mock(),
         train=train,
     )
-    source = _ROOT / "relax/backends/megatron/actor.py"
-    tree = ast.parse(source.read_text())
-    init = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_init")
-    # Execute the actual weight-management initialization branch, including the
-    # real skip predicate; Ray/CUDA bootstrap is outside this CPU regression.
-    setup = [
-        node
-        for node in init.body
-        if (
-            isinstance(node, ast.Assign)
-            and any(
-                isinstance(target, ast.Name) and target.id in {"skip_weight_management", "use_tensor_backuper"}
-                for target in node.targets
-            )
-        )
-        or (isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "use_tensor_backuper")
-    ]
-    assert len(setup) == 3
-    exec(compile(ast.Module(body=setup, type_ignores=[]), str(source), "exec"), namespace)
-    namespace["TensorBackuper"].create.assert_not_called()
+    from relax.backends.megatron.actor import MegatronTrainRayActor
+
+    MegatronTrainRayActor._init_weight_management(
+        actor,
+        with_ref=False,
+        with_opd_teacher=False,
+        resumed_from_megatron=False,
+        loaded_rollout_id=-1,
+    )
     for name in ("weights_backuper", "_active_model_tag", "weight_updater", "checkpoint_engine_client"):
         assert not hasattr(actor, name)
 
