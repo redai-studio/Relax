@@ -82,6 +82,7 @@ async def harness(*, mode="train", **overrides):
     shard._admission_client = None
     shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=0)
+    shard._export_worker = service_module.SessionExportWorker()
     processes, generated, held_permits = {}, [], set()
     generation_gate = asyncio.Event()
     generation_gate.set()
@@ -188,6 +189,7 @@ async def harness(*, mode="train", **overrides):
             process.cleanup.set()
         generation_gate.set()
         await runtime.shutdown()
+        await shard._export_worker.shutdown()
         while shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
         await shard._trajectory_recorder.aclose()
