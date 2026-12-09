@@ -211,6 +211,7 @@ def test_packed_attention_matches_independent_samples_and_gradients(tmp_path: Pa
     import torch.distributed as dist
     from megatron.core import parallel_state
     from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     from torch.utils.checkpoint import checkpoint
 
     from relax.models.deepseekv41.attention import DeepSeekV41Attention
@@ -232,6 +233,7 @@ def test_packed_attention_matches_independent_samples_and_gradients(tmp_path: Pa
         # The second sample crosses the CP boundary; the physical tail carries no loss.
         lengths, total = (37, 158), 256
         torch.manual_seed(331)
+        model_parallel_cuda_manual_seed(331)
         ratios = [0, 2, 1, 1, 1]
         configs = [_config(ratios, cp) for cp in (1, world)]
         for config in configs:
