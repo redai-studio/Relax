@@ -13,6 +13,7 @@ import torch
 from relax.engine.sft.dataset.streaming import ProcessedSample, apply_oversize_strategy
 from relax.engine.sft.runtime import resolve_sft_split_indices
 from relax.utils.data.image_refs import SFT_IMAGE_REFS_FIELD
+from tests.cpu.engine.sft.dataset.test_streaming import _FakeTokenizer
 
 
 @pytest.fixture(autouse=True)
@@ -107,7 +108,6 @@ def test_sft_eval_skips_training_group_extraction(tmp_path, monkeypatch, eval_mo
     from relax.engine.sft.dataset.streaming import pack_samples_for_tq
     from relax.utils import misc
     from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, decode_metadata_groups
-    from tests.cpu.engine.sft.dataset.test_streaming import _FakeTokenizer
 
     args = _make_args(global_batch_size=2)
     args.sft_metric_groups = {"extractor": f"{__name__}._extract_metric_labels"}
@@ -132,7 +132,7 @@ def test_sft_eval_skips_training_group_extraction(tmp_path, monkeypatch, eval_mo
     eval_path.write_text("".join(json.dumps(row) + "\n" for row in eval_rows))
     args.prompt_data = str(train_path)
     monkeypatch.setattr(sft_module, "prepare_model_maybe_update_args", lambda *a, **kw: None)
-    monkeypatch.setattr(sft_module.AutoTokenizer, "from_pretrained", lambda *a, **kw: _FakeTokenizer())
+    monkeypatch.setattr(sft_module, "load_tokenizer", lambda *a, **kw: _FakeTokenizer())
     monkeypatch.setattr(sft_module, "ProcessorPool", lambda *a, **kw: None)
     monkeypatch.setattr(sft_module, "_resolve_pad_token_ids_from_config", lambda *a, **kw: frozenset())
     monkeypatch.setattr(sft_module, "print_first_sample", lambda **kw: None)
@@ -189,7 +189,7 @@ def _patch_pipeline_dependencies(monkeypatch, n_samples: int = 8):
     fake_tok.chat_template = "{% generation %}assistant{% endgeneration %}"
 
     monkeypatch.setattr("relax.components.sft.SFTStreamingDataset", lambda **kw: fake_ds)
-    monkeypatch.setattr("relax.components.sft.AutoTokenizer.from_pretrained", lambda *a, **kw: fake_tok)
+    monkeypatch.setattr("relax.components.sft.load_tokenizer", lambda *a, **kw: fake_tok)
     monkeypatch.setattr("relax.components.sft.ProcessorPool", MagicMock())
     monkeypatch.setattr("relax.components.sft._resolve_pad_token_ids_from_config", lambda *a, **kw: frozenset())
     monkeypatch.setattr("relax.components.sft.print_first_sample", lambda **kw: None)
@@ -507,7 +507,7 @@ def test_sft_remote_batch_producer_resolves_model_on_its_node(monkeypatch):
 
     monkeypatch.setattr(sft_module, "attach_tq_client", MagicMock(return_value=fake_client))
     monkeypatch.setattr(sft_module, "prepare_model_maybe_update_args", _prepare_model)
-    monkeypatch.setattr(sft_module.AutoTokenizer, "from_pretrained", _load_tokenizer)
+    monkeypatch.setattr(sft_module, "load_tokenizer", _load_tokenizer)
     processor_pool = MagicMock()
     monkeypatch.setattr(sft_module, "ProcessorPool", processor_pool)
     monkeypatch.setattr(sft_module, "_resolve_pad_token_ids_from_config", MagicMock(return_value=frozenset()))
@@ -558,7 +558,7 @@ def test_sft_remote_batch_producer_restricts_train_pool_for_eval_size(monkeypatc
 
     monkeypatch.setattr(sft_module, "attach_tq_client", MagicMock())
     monkeypatch.setattr(sft_module, "prepare_model_maybe_update_args", MagicMock())
-    monkeypatch.setattr(sft_module.AutoTokenizer, "from_pretrained", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr(sft_module, "load_tokenizer", MagicMock(return_value=MagicMock()))
     monkeypatch.setattr(sft_module, "ProcessorPool", MagicMock())
     monkeypatch.setattr(sft_module, "_resolve_pad_token_ids_from_config", MagicMock(return_value=frozenset()))
     monkeypatch.setattr(sft_module, "_create_sft_train_dataset", MagicMock(return_value=fake_dataset))

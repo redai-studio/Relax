@@ -374,6 +374,7 @@ def _check_bf16_replicas(rank: int, layout: ExpertLayout) -> None:
             init_tasks=lambda: None,
             broadcast_and_apply_configs=lambda: None,
             supports_routed_expert=lambda name: name.startswith("decoder."),
+            routed_expert_projection=_ROUTING.bf16_expert_projection,
             convert=convert,
         )
         with (

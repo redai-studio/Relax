@@ -403,3 +403,43 @@ def test_failed_postprocess_does_not_mark_session_complete(manager):
     assert not _post(manager).success
     assert not manager._session.post_processed
     assert not any(event == "pack" for _, event in manager.events)
+
+
+@pytest.mark.parametrize("load_format", [None, "flattened_bucket"])
+def test_tensor_update_finishes_copy_before_sender_reuses_storage(monkeypatch, load_format):
+    updater_module = pytest.importorskip("sglang.srt.model_executor.model_runner_components.weight_updater")
+    source = torch.arange(4)
+    pending, received = [], []
+    model = torch.nn.Module()
+    model.load_weights = lambda tensors: pending.extend(tensor for _, tensor in tensors)
+
+    def finish_copies():
+        received.extend(tensor.clone() for tensor in pending)
+        pending.clear()
+
+    # The CPU device boundary models a deferred copy. The actual updater must finish it before replying.
+    monkeypatch.setattr(torch.cpu, "synchronize", finish_copies)
+    monkeypatch.setattr(updater_module, "get_model", lambda: SimpleNamespace(weight_cache_mode="off"))
+    monkeypatch.setattr(updater_module, "monkey_patch_torch_reductions", lambda: None)
+    updater = updater_module.WeightUpdater(
+        tp_rank=0,
+        device="cpu",
+        gpu_id=0,
+        model_config=None,
+        custom_weight_loaders={},
+        get_model=lambda: model,
+        update_model_fields=None,
+        recapture_cuda_graph=None,
+        get_model_runner=None,
+    )
+    payload = [("weight", source)]
+    if load_format == "flattened_bucket":
+        bucket = updater_module.FlattenedTensorBucket(named_tensors=payload)
+        source = bucket.get_flattened_tensor()
+        payload = {"flattened_tensor": source, "metadata": bucket.get_metadata()}
+    success, _ = updater.update_weights_from_tensor(payload, load_format=load_format)
+    assert success
+    source.fill_(-1)
+    finish_copies()
+    (copied,) = received
+    torch.testing.assert_close(copied, torch.arange(4))

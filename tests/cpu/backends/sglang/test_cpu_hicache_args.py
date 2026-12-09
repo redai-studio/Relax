@@ -14,6 +14,7 @@ from tests.cpu.backends.sglang.test_router_registration import sglang_engine_mod
 def test_cpu_cache_is_independent_of_pd_topology(request, monkeypatch, worker_type, override):
     module = request.getfixturevalue("sglang_engine_module")
     fields = [
+        ("model_path", str),
         ("enable_hierarchical_cache", bool, dataclasses.field(default=False)),
         ("hicache_storage_backend", str, dataclasses.field(default=None)),
         ("disaggregation_mode", str, dataclasses.field(default="null")),

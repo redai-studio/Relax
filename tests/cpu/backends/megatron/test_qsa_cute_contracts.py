@@ -346,3 +346,97 @@ def test_qsa_profile_range_uses_registered_boolean(monkeypatch, value, expected)
         with profile_range("boolean-regression"):
             torch.zeros(1)
     assert ("QSA/boolean-regression" in {event.key for event in profile.key_averages()}) == expected
+
+
+def test_qsa_cp_core_forward_caches_cute_metadata_and_superset_per_checkpoint(operator_imports, monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+
+    qsa_cp = importlib.import_module("relax.models.qwen3_8.qsa_cp")
+    cp = importlib.import_module("relax.models.qwen3_8.ops.qsa_cute.cp")
+    adapter = importlib.import_module("relax.models.qwen3_8.ops.qsa_cute.adapter")
+    cute_op = importlib.import_module("relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn")
+
+    class _CudaFacade(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    real_block_metadata = adapter.block_metadata
+    real_superset_builder = cute_op._superset_builder
+    meta_calls = 0
+    superset_calls = 0
+    captured = []
+
+    def spy_block_metadata(ids_arg, *args, **kwargs):
+        nonlocal meta_calls
+        meta_calls += 1
+        return real_block_metadata(ids_arg.as_subclass(torch.Tensor), *args, **kwargs)
+
+    def spy_superset_builder(static_shapes: bool, tile_queries: int):
+        builder = real_superset_builder(static_shapes, tile_queries)
+
+        def _wrapped(*args, **kwargs):
+            nonlocal superset_calls
+            superset_calls += 1
+            return builder(*args, **kwargs)
+
+        return _wrapped
+
+    def fake_apply(q, k, v, q_pos, ss, kv_csr, block_bases, block_ends, scale, bq):
+        captured.append((ss, q_pos, block_bases, block_ends))
+        return q
+
+    def run_native_checkpoint(ctx, fn, distribute_saved_activations, *args):
+        out = fn(*args)
+        recomputed = fn(*args)
+        return out, recomputed
+
+    cp_group = object()
+    monkeypatch.setattr(
+        qsa_cp.tp_random.CheckpointFunction, "_relax_native_forward", run_native_checkpoint, raising=False
+    )
+    monkeypatch.setattr(cp.dist, "get_world_size", lambda group: 2 if group is cp_group else 1)
+    monkeypatch.setattr(cp, "gather_sequence", lambda kv, group, reorder: torch.cat((kv, kv), dim=0))
+    monkeypatch.setattr(adapter, "block_metadata", spy_block_metadata)
+    monkeypatch.setattr(cute_op, "_superset_builder", spy_superset_builder)
+    monkeypatch.setattr(cute_op.QSASparseAttnFunction, "apply", staticmethod(fake_apply))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (10, 0))
+
+    query = torch.zeros((4, 4, 256), dtype=torch.bfloat16).as_subclass(_CudaFacade)
+    key = torch.zeros((4, 2, 256), dtype=torch.bfloat16).as_subclass(_CudaFacade)
+    value = torch.zeros((4, 2, 256), dtype=torch.bfloat16).as_subclass(_CudaFacade)
+    selection = SimpleNamespace(
+        selected_ids=torch.tensor([[0, -1], [0, -1], [0, -1], [0, 1]], dtype=torch.int32).as_subclass(_CudaFacade),
+        _relax_qsa_mixed_bounds=(0, 8),
+        _relax_qsa_query_positions=torch.arange(4, dtype=torch.int64),
+        _relax_qsa_key_reorder=torch.arange(8, dtype=torch.int64),
+    )
+    packed = SimpleNamespace(qkv_format="thd")
+    owner = SimpleNamespace(pg_collection=SimpleNamespace(cp=cp_group), softmax_scale=0.125)
+
+    def forward(q_in, k_in, v_in):
+        return cp.core_forward(owner, q_in, k_in, v_in, selection, packed)
+
+    out1, recomputed1 = qsa_cp._checkpoint_forward(SimpleNamespace(), forward, False, query, key, value)
+    assert out1.shape == (4, 1024) and recomputed1.shape == (4, 1024)
+    assert meta_calls == 1 and superset_calls == 1
+    for field in ("tile_offsets", "entry_base", "entry_end", "membership"):
+        first_tensor = getattr(captured[0][0], field)
+        replay_tensor = getattr(captured[1][0], field)
+        assert first_tensor.untyped_storage().data_ptr() == replay_tensor.untyped_storage().data_ptr()
+        torch.testing.assert_close(first_tensor, replay_tensor)
+    for idx in (1, 2, 3):
+        torch.testing.assert_close(captured[0][idx], captured[1][idx])
+
+    qsa_cp._checkpoint_forward(SimpleNamespace(), forward, False, query, key, value)
+    assert meta_calls == 2 and superset_calls == 2
+    for field in ("tile_offsets", "entry_base", "entry_end", "membership"):
+        first_tensor = getattr(captured[2][0], field)
+        replay_tensor = getattr(captured[3][0], field)
+        assert first_tensor.untyped_storage().data_ptr() == replay_tensor.untyped_storage().data_ptr()
+    assert qsa_cp._active_tape.get() is None
+
+    forward(query, key, value)
+    forward(query, key, value)
+    assert meta_calls == 4 and superset_calls == 4

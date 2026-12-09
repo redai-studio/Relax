@@ -317,16 +317,37 @@ def test_bypass_restores_sequence_parallel_flag_after_chunked_call():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("fused_linear_ce", "expected"), [(False, True), (True, False)])
-def test_bypass_sp_gather_matches_tp_grad_owner(monkeypatch, fused_linear_ce, expected):
+@pytest.mark.parametrize(
+    ("fused_linear_ce", "adapter_head", "expected"),
+    [(False, False, True), (True, False, False), (False, True, False)],
+)
+def test_bypass_sp_gather_matches_tp_grad_owner(monkeypatch, fused_linear_ce, adapter_head, expected):
     """With SP-on, the gather must follow the configured TP-grad owner.
 
     The plain chunked head lets the gather's backward perform the single
     reduce-scatter; fused linear CE performs its own TP all-reduce, so the
-    gather must only split the gradient in that case.
+    gather must only split the gradient in that case. A LoRA/adapter output
+    head also replays its original head with TP dgrad reduction enabled, so it
+    must only split the gradient as well.
     """
-    head = _FakeLmHead(in_features=4, out_features=8)
-    head.sequence_parallel = True  # flip SP on so the gather branch fires
+    base_head = _FakeLmHead(in_features=4, out_features=8)
+    base_head.sequence_parallel = True  # flip SP on so the gather branch fires
+
+    if adapter_head:
+
+        class _AdapterHead(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.to_wrap = base_head
+
+            def forward(self, input_, weight=None, runtime_gather_output=None):
+                return base_head(input_, weight=weight, runtime_gather_output=runtime_gather_output)
+
+        head = _AdapterHead()
+        head.sequence_parallel = base_head.sequence_parallel
+        head.tp_group = base_head.tp_group
+    else:
+        head = base_head
 
     class M(torch.nn.Module):
         def __init__(self):

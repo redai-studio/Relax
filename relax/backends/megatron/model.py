@@ -83,6 +83,7 @@ from .checkpoint import (
     save_checkpoint,
 )
 from .conditional_branch_sync import disable_frozen_conditional_branch_sync
+from .cp_utils import needs_unsplit_forward
 from .data import ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY, DataIterator, get_batch
 from .loss import get_log_probs_and_entropy, loss_function, normalize_reduced_loss_metrics
 from .model_provider import (
@@ -195,8 +196,11 @@ def _bypass_output_layer(
     # entirely. Fused linear CE is the exception: `_fused_ce()` bypasses
     # `_chunked_call()` and its backward already all-reduces dx over TP, so the
     # gather must only split the gradient and the per-chunk reduction must stay
-    # enabled for any fallback chunk.
-    gather_input_grad = not fused_linear_ce
+    # enabled for any fallback chunk. A LoRA/adapter output head replays the
+    # original head on sequence-local chunks, so its own TP dgrad reduction
+    # remains active; the outer gather must then only split the gradient or the
+    # adapter branch's input gradient is reduced twice.
+    gather_input_grad = not fused_linear_ce and base_head is output_layer
     chunk_dgrad_via_gather = sp_enabled and gather_passthrough and gather_input_grad
 
     if sp_enabled and gather_passthrough:
@@ -1177,7 +1181,7 @@ def forward_only(
         # takes the image_grid_thw=None branch.
         mm_kwargs = batch.get("multimodal_train_inputs") or {}
         has_mm_inputs = batch.get("multimodal_train_inputs", None) is not None
-        needs_unsplit = is_vl_model or has_mm_inputs or getattr(args, "uses_unsplit_forward", False)
+        needs_unsplit = needs_unsplit_forward(args, has_mm_inputs)
 
         # Bridge Qwen3VLModel.forward (VL or text-only Qwen3.6) does CP+SP
         # splitting internally, so pass unsplit tokens.
@@ -1660,7 +1664,7 @@ def train_one_step(
                 )
         else:
             has_mm_inputs = batch.get("multimodal_train_inputs", None) is not None
-            needs_unsplit = is_vl_model or has_mm_inputs or getattr(args, "uses_unsplit_forward", False)
+            needs_unsplit = needs_unsplit_forward(args, has_mm_inputs)
             use_unsplit = needs_unsplit and "unsplit_tokens" in batch
 
             forward_kwargs = {
