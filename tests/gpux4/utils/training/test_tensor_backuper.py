@@ -25,7 +25,7 @@ import torch
 pytest.importorskip("megatron.core")
 
 from relax.utils import device as device_utils
-from relax.utils.training.tensor_backper import TensorBackuper, _TensorBackuperNoop
+from relax.utils.training.tensor_backuper import TensorBackuper, _TensorBackuperNoop
 
 
 # Host snapshots allocate pinned memory and backup synchronizes the accelerator.
@@ -178,9 +178,9 @@ def test_noop_backuper_signature_compatible():
 def test_backup_on_device_preserves_each_source_device(monkeypatch, devices):
     from torch._subclasses.fake_tensor import FakeTensorMode
 
-    from relax.utils.training import tensor_backper
+    from relax.utils.training import tensor_backuper
 
-    monkeypatch.setattr(tensor_backper.device_module, "synchronize", lambda: None)
+    monkeypatch.setattr(tensor_backuper.device_module, "synchronize", lambda: None)
     with FakeTensorMode():
         params = {name: torch.empty(3, device=device) for name, device in zip(("a", "b"), devices, strict=True)}
         backuper = TensorBackuper.create(_source_of(params), single_tag=None)
@@ -218,10 +218,13 @@ def test_backup_reuses_only_explicit_immutable_cpu_buffers(on_device):
     assert backuper.get("actor")["table"].data_ptr() == table.data_ptr()
     torch.testing.assert_close(backuper.get("actor")["weight"].cpu(), torch.tensor([5.0, 6.0]))
 
+    backuper.backup("old_actor")
+
     backuper.materialize_shared_cpu_buffers()
     materialized = backuper.get("actor")["table"]
     assert materialized.data_ptr() != table.data_ptr()
-    assert materialized.is_pinned()
+    assert materialized.is_pinned() == (device_utils.use_pinned_host_memory() and not on_device)
+    assert backuper.get("old_actor")["table"].is_pinned() == device_utils.use_pinned_host_memory()
     assert materialized.parallel_mode == "column"
     assert materialized.tensor_model_parallel
     assert materialized.partition_dim == 0

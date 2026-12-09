@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from relax.utils.training import tensor_backper
+from relax.utils.training import tensor_backuper
 
 
 pytest.importorskip("megatron.core")
@@ -17,9 +17,9 @@ pytest.importorskip("megatron.core")
 @pytest.fixture
 def snapshots(monkeypatch):
     # Exercise real CPU storage/copies without allocating CUDA or pinned memory.
-    monkeypatch.setattr(tensor_backper, "_PIN_MEMORY", False)
-    monkeypatch.setattr(tensor_backper, "_NON_BLOCKING", False)
-    monkeypatch.setattr(tensor_backper, "device_module", torch.cpu)
+    monkeypatch.setattr(tensor_backuper, "_PIN_MEMORY", False)
+    monkeypatch.setattr(tensor_backuper, "_NON_BLOCKING", False)
+    monkeypatch.setattr(tensor_backuper, "device_module", torch.cpu)
     model = torch.nn.Module()
     model.register_buffer("table", torch.tensor([10.0, 20.0]))
     model.register_buffer("counter", torch.tensor([0.0]))
@@ -30,7 +30,7 @@ def snapshots(monkeypatch):
         yield from model.named_parameters()
         yield from model.named_buffers()
 
-    backuper = tensor_backper.TensorBackuper.create(source, single_tag=None, shared_cpu_buffers=(model.table,))
+    backuper = tensor_backuper.TensorBackuper.create(source, single_tag=None, shared_cpu_buffers=(model.table,))
     for tag in ("actor", "old_actor", "rollout_actor"):
         backuper.backup(tag)
     return model, backuper
@@ -138,3 +138,74 @@ def test_checkpoint_load_preserves_shared_actor_snapshot(monkeypatch, tmp_path, 
     assert actor.args.load == "actor-checkpoint"
     if not fail:
         torch.testing.assert_close(backuper.get("ref")["table"], torch.tensor([90.0, 91.0]))
+
+
+@pytest.mark.parametrize("external_role", ["ref", "teacher"])
+def test_initial_publication_uses_actor_after_loading_external_role(monkeypatch, snapshots, external_role):
+    from relax.backends.megatron import actor as actor_module
+    from relax.backends.megatron.weight_update import update_weight_from_distributed as publication
+
+    model, _ = snapshots
+    actor = actor_module.MegatronTrainRayActor.__new__(actor_module.MegatronTrainRayActor)
+    actor.args = SimpleNamespace(
+        fully_async=False,
+        hybrid=False,
+        colocate=False,
+        offload_train=False,
+        enable_weights_backuper=True,
+        megatron_to_hf_mode="bridge",
+        keep_old_actor=True,
+        update_weights_interval=1,
+        model_name="test-model",
+        load="actor-checkpoint",
+        ref_load="ref-checkpoint",
+        opd_teacher_load="teacher-checkpoint",
+        no_load_optim=False,
+        no_load_rng=False,
+        finetune=False,
+        ref_ckpt_step=None,
+        opd_teacher_ckpt_step=None,
+    )
+    actor.model, actor.role = [model], "actor"
+    monkeypatch.setattr(actor, "_resolve_push_quantization_config", lambda: None)
+
+    def load_checkpoint(*args, **kwargs):
+        # Only checkpoint I/O is replaced; loading, restoring and publishing use real tensors.
+        model.load_state_dict(
+            {"table": torch.tensor([90.0, 91.0]), "counter": torch.tensor([9.0]), "weight": torch.tensor([9.0])}
+        )
+        return 0, 0
+
+    monkeypatch.setattr(actor_module, "load_checkpoint", load_checkpoint)
+    actor._init_weight_management(
+        with_ref=external_role == "ref",
+        with_opd_teacher=external_role == "teacher",
+        resumed_from_megatron=False,
+        loaded_rollout_id=-1,
+    )
+
+    # Run the distributed publisher, replacing only communication with a receiver capture.
+    received = {}
+
+    def receive(name, param, converted, buffer_size, *, pbar):
+        received[name] = param.detach().clone()
+        return buffer_size
+
+    monkeypatch.setattr(publication.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(publication.dist, "barrier", lambda **kwargs: None)
+    monkeypatch.setattr(publication, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(
+        publication,
+        "named_params_and_buffers",
+        lambda args, model: actor_module.named_params_and_buffers(args, model, convert_to_global_name=False),
+    )
+    monkeypatch.setattr(actor.weight_updater, "_update_weight_from_distributed", receive)
+    actor.weight_updater._is_pp_src_rank = False
+    actor.weight_updater.update_weights()
+    actor._advance_keep_old_actor_queue()
+
+    torch.testing.assert_close(received["vp_stages.0.weight"], torch.tensor([1.0]))
+    assert actor._active_model_tag == "actor"
+    for tag in ("actor", "old_actor", "rollout_actor"):
+        torch.testing.assert_close(actor.weights_backuper.get(tag)["vp_stages.0.weight"], torch.tensor([1.0]))
+    torch.testing.assert_close(actor.weights_backuper.get(external_role)["vp_stages.0.weight"], torch.tensor([9.0]))

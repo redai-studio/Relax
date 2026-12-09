@@ -118,7 +118,7 @@ from relax.utils.utils import (
 
 from ...utils.profile_utils import TrainProfiler
 from ...utils.straggler import install_straggler_profiler
-from ...utils.training.tensor_backper import TensorBackuper
+from ...utils.training.tensor_backuper import TensorBackuper
 from .async_checkpoint import is_installed as checkpoint_snapshot_installed
 from .checkpoint import _checkpoint_iteration_dir, is_megatron_checkpoint, load_checkpoint
 from .collective_utils import _agree_drained
@@ -715,6 +715,9 @@ class MegatronTrainRayActor(TrainRayActor):
         # Load teacher model for Megatron-based on-policy distillation
         if with_opd_teacher:
             self.load_other_checkpoint("teacher", args.opd_teacher_load)
+
+        # External checkpoints overwrite the live model read by the first publication.
+        self._switch_model("actor")
 
         if self._use_dcs_hybrid_weight_sync:
             self.checkpoint_engine_client = self._create_checkpoint_engine_client(

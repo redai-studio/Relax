@@ -97,6 +97,7 @@ class _TensorBackuperNormal(TensorBackuper):
         # These host buffers are immutable until materialize_shared_cpu_buffers().
         self._shared_cpu_buffer_ids = {id(tensor) for tensor in shared_cpu_buffers}
         self._backups: dict[str, dict[str, torch.Tensor]] = defaultdict(dict)
+        self._backup_on_device: dict[str, bool] = {}
         self._actor_backup_pending = False
 
     @property
@@ -139,6 +140,7 @@ class _TensorBackuperNormal(TensorBackuper):
         from megatron.core.tensor_parallel import set_defaults_if_not_set_tensor_model_parallel_attributes
 
         backup_dict = self._backups[tag]
+        self._backup_on_device.setdefault(tag, on_device)
         missing = []
         for name, param in self._source_getter():
             if name in backup_dict:
@@ -162,16 +164,15 @@ class _TensorBackuperNormal(TensorBackuper):
 
     @torch.no_grad()
     def materialize_shared_cpu_buffers(self) -> None:
+        if not self._shared_cpu_buffer_ids:
+            return
+
         from megatron.core.tensor_parallel import set_defaults_if_not_set_tensor_model_parallel_attributes
 
-        for name, param in self._source_getter():
-            if id(param) not in self._shared_cpu_buffer_ids:
-                continue
-            for backup in self._backups.values():
-                if name not in backup:
-                    continue
-                shared = backup[name]
-                snapshot = torch.empty_like(shared, pin_memory=shared.is_pinned())
+        shared_names = [name for name, param in self._source_getter() if id(param) in self._shared_cpu_buffer_ids]
+        for tag, backup in self._backups.items():
+            shared_buffers = [(name, backup[name]) for name in shared_names if name in backup]
+            for name, shared, snapshot in _allocate_snapshots(shared_buffers, on_device=self._backup_on_device[tag]):
                 snapshot.copy_(shared)
                 _attach_tp_attrs(snapshot, shared, set_defaults_if_not_set_tensor_model_parallel_attributes)
                 backup[name] = snapshot
