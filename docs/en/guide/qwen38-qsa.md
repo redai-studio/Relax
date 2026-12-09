@@ -369,7 +369,7 @@ Each convolution exchanges its boundary activations. The projections, normalizat
 
 ### Qwen4 multimodal SFT on 64 GPUs
 
-Use [`run-qwen4-35B-A3B-64xh800.sh`](../../../scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh) from the head of an existing eight-node, eight-GPU-per-node Ray cluster. All workers need the same code, HF model, data/media paths and persistent output storage. Use the CUDA 13 Hopper runtime with compatible TE/DeepEP packages and this revision's patched Megatron, including `PerLayerEmbedding.prepare_sharded`. The warmup uses the TE 2.18.0 / Triton 3.7.1 fused permutation and autotune-cache interfaces; updating Relax alone does not patch an older image.
+Use [`run-qwen4-35B-A3B-64xh800.sh`](../../../scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh) from the head of an existing eight-node, eight-GPU-per-node Ray cluster. All workers need the same code, HF model, data/media paths and persistent output storage. Use the CUDA 13 Hopper runtime with compatible TE/DeepEP packages and this revision's patched Megatron, including `PerLayerEmbedding.prepare_sharded`. Updating Relax alone does not patch an older image.
 
 From the repository root, replace the example paths and Jobs HTTP URL:
 
@@ -387,7 +387,7 @@ MODEL_DIR=/path/to/Qwen4-35B-A3B DATA_DIR=/path/to/train.jsonl SAVE_DIR=/path/to
 | MTP and optimizer | One MTP layer, scale 0.1, no detach; GPU Adam with 512 MiB CPU state-offload chunks; cosine LR 1e-5 to 1e-6, warmup fraction 0.05 |
 | Save and evaluation | Native save every 50 updates, retain two and save at completion; 512 held-out samples, evaluation every 100 updates |
 
-The hook warms MoE permutations once per host/cache under an RNG-preserving scope. During each forward/backward schedule and gradient finalization, it enables strict ATen mode and disables uninitialized-memory fill, restoring both settings before Adam even on failure. This does not guarantee deterministic custom kernels. Profiling and record-function tags are off; experiment-specific audits and trace exports are not part of this recipe.
+This recipe performs no explicit MoE warmup; first steps can include compilation and autotuning. It sets `RELAX_MEGATRON_SCOPED_ATEN_NO_FILL=1` to enable strict ATen mode and disable uninitialized-memory fill only during the Megatron training forward/backward schedule and gradient finalization. The backend restores both settings before Adam, including on failure; evaluation is outside the scope. The flag defaults to `0`, preserving other recipes' settings. This does not guarantee deterministic custom kernels. No custom training hook is required. Profiling and record-function tags are off.
 
 `--num-epoch 3` sets the data budget. `NUM_STEPS` is the total target, not additional updates on restart; 557 is appropriate only for 95,068 training rows at GBS 512 with the partial last batch dropped. `SCHEDULER_STEPS` fixes the LR horizon, and `NUM_STEPS` defaults to it. For a short probe, set a smaller `NUM_STEPS` and keep the intended full-run horizon. Resume with the same dataset, model, `SAVE_DIR`, `EXP_NAME`, total target and horizon. Load/save use `${SAVE_DIR}/${EXP_NAME}/native`; a new experiment without a valid native checkpoint initializes from HF. Use a distinct experiment for another dataset, verify checkpoint/cursor pairing, and do not pass `--finetune`, `--no-load-optim`, or another dataset's `--load`.
 

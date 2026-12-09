@@ -307,7 +307,7 @@ CP16 将 GDN 的 48 个 V heads 分到 16 张卡，每卡只有 3 个 heads。Fl
 
 ### Qwen4 多模态 SFT 的 64 卡入口
 
-在已有的 8 节点、每节点 8 卡 Ray 集群 head 上使用 [`run-qwen4-35B-A3B-64xh800.sh`](../../../scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh)。所有 worker 需以相同路径访问代码、HF 模型、数据、媒体和持久化输出目录。使用 CUDA 13 Hopper 运行环境、兼容的 TE/DeepEP 和本版本配套 Megatron 补丁，包含 `PerLayerEmbedding.prepare_sharded`。预热使用 TE 2.18.0 / Triton 3.7.1 的 fused permutation 和 autotune cache 接口；只更新 Relax 不会修补旧镜像。
+在已有的 8 节点、每节点 8 卡 Ray 集群 head 上使用 [`run-qwen4-35B-A3B-64xh800.sh`](../../../scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh)。所有 worker 需以相同路径访问代码、HF 模型、数据、媒体和持久化输出目录。使用 CUDA 13 Hopper 运行环境、兼容的 TE/DeepEP 和本版本配套 Megatron 补丁，包含 `PerLayerEmbedding.prepare_sharded`。只更新 Relax 不会修补旧镜像。
 
 在仓库根目录执行，替换示例路径和 Jobs HTTP 地址：
 
@@ -325,7 +325,7 @@ MODEL_DIR=/path/to/Qwen4-35B-A3B DATA_DIR=/path/to/train.jsonl SAVE_DIR=/path/to
 | MTP 与优化器 | 1 层 MTP，scale 0.1，不 detach；GPU Adam，CPU 状态卸载分块 512 MiB；LR 从 1e-5 余弦降至 1e-6，warmup 比例 0.05 |
 | 保存与评估 | 每 50 次更新保存 native，保留 2 份，结束时保存；留出 512 条样本，每 100 次更新评估 |
 
-Hook 在保留 RNG 的作用域中，按 host/cache 执行一次 MoE permutation 预热。每次 forward/backward schedule 和梯度汇总期间开启严格 ATen 模式、关闭未初始化内存填充，在 Adam 前恢复两项设置，异常时同样恢复。这不保证所有自定义 kernel 确定性。Profiler 和 record-function 标签关闭；本入口不包含实验专用审计和 trace 导出。
+本入口不执行显式 MoE 预热，前几步可能包含编译和 autotune。脚本设置 `RELAX_MEGATRON_SCOPED_ATEN_NO_FILL=1`，仅在 Megatron 训练的 forward/backward schedule 和梯度汇总期间开启严格 ATen 模式、关闭未初始化内存填充。后端在 Adam 前恢复两项设置，异常时同样恢复；评估不进入该作用域。开关默认 `0`，其他配方的设置保持原样。这不保证所有自定义 kernel 确定性。无需自定义训练 hook，Profiler 和 record-function 标签关闭。
 
 `--num-epoch 3` 定义数据预算。`NUM_STEPS` 是总目标步数，续训不会额外追加；557 只适用于训练 split 为 95,068 行、GBS 512 且丢弃尾部不足一批的情况。`SCHEDULER_STEPS` 固定 LR horizon，`NUM_STEPS` 默认等于它。短跑时可减小 `NUM_STEPS`，保留完整训练的 horizon。续训保持数据、模型、`SAVE_DIR`、`EXP_NAME`、总目标和 horizon 不变。Load/save 为 `${SAVE_DIR}/${EXP_NAME}/native`，新实验没有有效 native checkpoint 时才从 HF 初始化。更换数据集必须更换实验，重启前确认 checkpoint 与游标配对，不传 `--finetune`、`--no-load-optim` 或其他数据集的 `--load`。
 

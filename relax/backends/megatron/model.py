@@ -39,6 +39,7 @@ from relax.backends.megatron.async_checkpoint import (
     validate_checkpoint_model,
     wait_for_checkpoint_copy,
 )
+from relax.backends.megatron.aten_scope import scoped_aten_no_fill
 from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
 from relax.models.common.lora import finalize_lora_models
@@ -1757,7 +1758,8 @@ def train_one_step(
         get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
-    with packing_metrics.collect_head_rows():
+    # Restore the optional ATen settings before optimizer work, including on schedule failure.
+    with packing_metrics.collect_head_rows(), scoped_aten_no_fill():
         losses_reduced = forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=data_iterator,

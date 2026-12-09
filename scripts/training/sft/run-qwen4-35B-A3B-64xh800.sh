@@ -177,7 +177,8 @@ TRAINING_ENV=(
     RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT=1
     RELAX_LOGPROB_CE_IMPL=te
     RELAX_MTP_CE_IMPL=te
-    # Preserve the accepted math/cache settings; the hook scopes ATen changes to F/B.
+    # The backend scopes strict ATen and disabled memory fill to F/B; no explicit MoE warmup.
+    RELAX_MEGATRON_SCOPED_ATEN_NO_FILL=1
     NCCL_ALGO=Ring
     CUBLAS_WORKSPACE_CONFIG=:4096:8
     NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
@@ -226,7 +227,6 @@ TRAIN_ARGS=(
     --accumulate-allreduce-grads-in-fp32
     --attention-softmax-in-fp32
     --train-env-vars "${TRAIN_ENV_JSON}"
-    --custom-megatron-before-train-step-hook-path scripts.training.sft.qwen4_sft_hooks.before_train_step
 )
 if [[ "${USE_CLEARML:-1}" == 1 ]]; then
     TRAIN_ARGS+=(--use-clearml)
