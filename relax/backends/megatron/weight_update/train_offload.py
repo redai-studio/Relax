@@ -41,7 +41,7 @@ logger = get_logger(__name__)
 
 
 # Host-side backup tensors may use pinned memory / async copies only where the backend
-# supports it — on Kunlunxin both segfault. Mirrors relax/utils/training/tensor_backper.py.
+# supports it — on Kunlunxin both segfault. Mirrors relax/utils/training/tensor_backuper.py.
 _PIN_MEMORY = device_utils.use_pinned_host_memory()
 _NON_BLOCKING = device_utils.use_non_blocking_copy()
 

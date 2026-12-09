@@ -48,7 +48,7 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
     pytest.importorskip("megatron.core", exc_type=ImportError)
     from relax.backends.megatron import actor as module
     from relax.backends.megatron.weight_update.common import named_params_and_buffers
-    from relax.utils.training.tensor_backper import _TensorBackuperNormal
+    from relax.utils.training.tensor_backuper import _TensorBackuperNormal
 
     actor = object.__new__(module.MegatronTrainRayActor)
     actor.args = SimpleNamespace(
