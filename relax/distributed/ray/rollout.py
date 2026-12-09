@@ -407,6 +407,14 @@ class EngineGroup:
         """Node-0 engines only (for multi-node serving)."""
         return self.all_engines[:: self.nodes_per_engine]
 
+    def has_single_router_url(self) -> bool:
+        # Single-URL registration and cleanup cannot match @rank identities, even @0.
+        return (
+            not self.router_dp_aware
+            and self.sglang_overrides.get("dp_size", self.args.sglang_dp_size) == 1
+            and self.sglang_overrides.get("attn_dp_size", getattr(self.args, "sglang_attn_dp_size", 1)) == 1
+        )
+
     def supports_elastic_router_cleanup(self) -> bool:
         return bool(
             self.args.fully_async
@@ -415,10 +423,7 @@ class EngineGroup:
             and self.skip_router_registration
             and self.router_ip
             and self.router_port
-            # Single-URL cleanup cannot own the Router's @rank identities, even @0.
-            and not self.router_dp_aware
-            and self.sglang_overrides.get("dp_size", self.args.sglang_dp_size) == 1
-            and self.sglang_overrides.get("attn_dp_size", getattr(self.args, "sglang_attn_dp_size", 1)) == 1
+            and self.has_single_router_url()
             and parse(sglang_router.__version__) >= parse("0.3.0")
         )
 
@@ -1613,10 +1618,10 @@ class RolloutManager(ReloadableMixin):
             return False
         from relax.engine.sft.runtime import is_offline_mode
 
-        placement_overrides = {"base_gpu_id", "gpu_id_step", "nnodes", "node_rank", "tp_size"}
-        endpoint_overrides = {"host", "port", "nccl_port", "dist_init_addr"}
+        elastic_config = getattr(self.args, "rollout_elastic_config", None) or {}
         return (
-            getattr(self.args, "train_backend", "megatron") == "megatron"
+            elastic_config.get("engine_config", {}).get("attn_dp_size", 1) == 1
+            and getattr(self.args, "train_backend", "megatron") == "megatron"
             and not is_offline_mode(self.args)
             and not getattr(self.args, "debug_rollout_only", False)
             and not getattr(self.args, "rollout_external", False)
@@ -1628,11 +1633,10 @@ class RolloutManager(ReloadableMixin):
             and bool(self.server.engine_groups)
             and all(
                 group.worker_type == "regular"
-                and group.num_gpus_per_engine == self.args.rollout_num_gpus_per_engine
+                and (group.is_scaled_out or group.num_gpus_per_engine == self.args.rollout_num_gpus_per_engine)
                 and group.sglang_overrides.get("pp_size", getattr(self.args, "sglang_pp_size", 1)) == 1
-                and group.sglang_overrides.get("dp_size", getattr(self.args, "sglang_dp_size", 1)) == 1
-                and not placement_overrides.intersection(group.sglang_overrides)
-                and not endpoint_overrides.intersection(group.sglang_overrides)
+                and group.has_single_router_url()
+                and not scale_utils.ROLLOUT_PG_FIELDS.intersection(group.sglang_overrides)
                 for group in self.server.engine_groups
             )
         )
@@ -2315,7 +2319,6 @@ class RolloutManager(ReloadableMixin):
           active in the system (by URL) and URLs present in non-terminal in-flight
           scale-out requests.  Only genuinely new URLs proceed.  If all URLs
           are already covered, a NOOP response is returned.
-        - ``num_gpus_per_engine`` is always taken from ``self.args.rollout_num_gpus_per_engine``.
 
         Args:
             model_name: Target model name (default: "default")
@@ -2358,8 +2361,8 @@ class RolloutManager(ReloadableMixin):
                 "status": "CONFLICT",
                 "message": (
                     "Colocate scale-out requires a training Actor and Ray-native Megatron/SGLang with "
-                    "homogeneous regular engines using SGLang PP=DP=1, PG-derived placement, and automatically assigned "
-                    "endpoints, a Relax-managed Router, and FULL weights "
+                    "regular engines serving one model with SGLang PP=DP=1 and attention DP=1, PG-derived placement, "
+                    "automatically assigned endpoints, a Relax-managed Router without DP-aware routing, and FULL weights "
                     "(without adapter mode, explicit expert routing, --use-fault-tolerance, or --use-direct-gpu-weight-sync)"
                 ),
             }
@@ -2562,10 +2565,12 @@ class RolloutManager(ReloadableMixin):
         8. Register to router (AFTER weight sync to ensure correct weights from first request)
         9. Register to server and health monitor
         """
+        elastic_config = getattr(self.args, "rollout_elastic_config", None) or {}
+        gpus_per_engine = elastic_config.get("num_gpus_per_engine", self.args.rollout_num_gpus_per_engine)
         logger.info(
             f"[ScaleOut] Starting ray_native scale-out: request_id={request.request_id}, "
             f"model_name={request.model_name}, num_replicas={request.num_replicas}, "
-            f"num_gpus_per_engine={self.args.rollout_num_gpus_per_engine}, timeout={request.timeout_secs}s"
+            f"num_gpus_per_engine={gpus_per_engine}, timeout={request.timeout_secs}s"
         )
 
         srv = self._get_server(request.model_name)
@@ -2595,7 +2600,7 @@ class RolloutManager(ReloadableMixin):
                 request.update_status(ScaleOutStatus.CREATING)
             logger.info(
                 f"[ScaleOut] Status: PENDING → CREATING for request {request.request_id}, "
-                f"target: {request.num_replicas} replicas ({self.args.rollout_num_gpus_per_engine} GPUs each)"
+                f"target: {request.num_replicas} replicas ({gpus_per_engine} GPUs each)"
             )
 
             if not srv.engine_groups:
@@ -2603,7 +2608,6 @@ class RolloutManager(ReloadableMixin):
                 logger.error(f"[ScaleOut] No existing engine groups for model '{request.model_name}'")
                 return
 
-            gpus_per_engine = self.args.rollout_num_gpus_per_engine
             actors_per_replica = max(1, gpus_per_engine // self.args.num_gpus_per_node)
 
             # Step 2: Create one PG per replica so that replicas with available
@@ -2716,6 +2720,7 @@ class RolloutManager(ReloadableMixin):
                             engine_offset=replica_offsets[idx],
                             sort_key=sort_key,
                             InfoActor=InfoActor,
+                            engine_config=elastic_config.get("engine_config", {}),
                         )
                         return (idx, r.success, r.reason, replica_offsets[idx])
 
@@ -2792,6 +2797,7 @@ class RolloutManager(ReloadableMixin):
         engine_offset: int,
         sort_key: Any,
         InfoActor: Any,
+        engine_config: dict | None = None,
     ) -> ScaleResult:
         """Bring up a single replica: probe topology, create engine, then
         finalize registration.
@@ -2889,7 +2895,7 @@ class RolloutManager(ReloadableMixin):
                 worker_type="regular",
                 rank_offset=engine_offset,
                 gpu_offset=0,
-                sglang_overrides=dict(template_group.sglang_overrides),
+                sglang_overrides=template_group.sglang_overrides | (engine_config or {}),
                 is_policy_engine=template_group.is_policy_engine,
                 router_dp_aware=template_group.router_dp_aware,
                 router_ip=srv.router_ip,

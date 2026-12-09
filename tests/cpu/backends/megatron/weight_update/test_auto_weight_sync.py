@@ -296,6 +296,8 @@ def test_independent_engines_reuse_group_and_destroy_only_matching_generation(mo
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
     updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = False
     updater.args = SimpleNamespace(
+        train_backend="megatron",
+        qwen_ple_skip_frozen_sync=False,
         offload_train=True,
         colocate=True,
         megatron_to_hf_mode="bridge",
@@ -565,7 +567,7 @@ def test_failed_nccl_dispatch_drains_ipc_reader_and_propagates_error(monkeypatch
     updater.weights_getter = lambda: {}
     updater._hf_weight_iterator = SimpleNamespace(
         get_hf_weight_chunks=lambda weights: [[("p", torch.zeros(1))]],
-        param_filter=WeightSyncFilter(SimpleNamespace(), []),
+        param_filter=WeightSyncFilter(SimpleNamespace(train_backend="megatron", qwen_ple_skip_frozen_sync=False), []),
     )
     ipc, receiver = Mock(), Mock()
     updater._ipc_engine = ipc
