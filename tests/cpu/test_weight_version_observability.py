@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Weight version span serialization into the trajectory observation stream.
+"""Weight-version observations across the Session export boundary.
 
-Self-contained copy of the six-stream join scenario from
-``tests/cpu/test_agentic_observability.py`` (helpers, fixtures, and the
-scenario itself), extended to assert that the ``weight_version_spans`` captured
-on SessionForest resp nodes survive the trajectory JSONL boundary.
+The span serialization into the trajectory stream is covered by
+``tests/cpu/test_agentic_observability.py::test_all_six_streams_join_from_prompt_to_committed_update``;
+this file keeps the completion-stamp case that scenario cannot replace: the
+real Session export path stamps ``generation_complete_weight_version`` and the
+offline audit CLI reads it back as ``post_generation_lag``.
 """
 
 from __future__ import annotations
@@ -13,49 +14,16 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections import deque
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-import torch
 
 from relax.agentic.observability import ShardTrajectoryRecorder
-from relax.agentic.pipeline import GroupExport, SampleExport, SessionExport, TrainingFieldArtifact
-from relax.agentic.stage_recorder import STATUS_QUEUED, StageRecorder
-from relax.utils.agentic_obs import merge_train_updates, resolve_agentic_obs_config
-from relax.utils.agentic_obs.writers import close_observation_writers
-from relax.utils.types import Sample, WeightVersionSpan
+from relax.utils.agentic_obs import resolve_agentic_obs_config
+from relax.utils.types import WeightVersionSpan
 from tests.utils.agentic_obs import helpers
 from tests.utils.agentic_obs.helpers import read_jsonl
-
-
-@pytest.fixture
-def fake_mpu(monkeypatch):
-    """Install the shared fake ``megatron.core`` so the emit path runs off-
-    GPU."""
-
-    def install(**kwargs):
-        from tests.utils.agentic_obs.helpers import install_fake_mpu
-
-        return install_fake_mpu(monkeypatch, **kwargs)
-
-    from relax.utils.agentic_obs import train_hooks
-
-    train_hooks.close_train_appenders()
-    close_observation_writers()
-    monkeypatch.setattr(train_hooks, "_UPDATE_SEQUENCES", {})
-    yield install
-    train_hooks.close_train_appenders()
-    close_observation_writers()
-
-
-def _emit_update(args, rollout_id, data, step_id=0, successful=True):
-    from relax.utils.agentic_obs import train_hooks
-
-    with train_hooks.observe_train_step(args, rollout_id, step_id):
-        train_hooks.capture_training_input(data)
-        train_hooks.record_optimizer_result(successful)
 
 
 @pytest.fixture
@@ -73,45 +41,6 @@ def rollout_module(monkeypatch):
     module = importlib.import_module("relax.agentic.rollout")
     yield module
     sys.modules.pop("relax.agentic.rollout", None)
-
-
-def _obs_pipeline(module, args):
-    pipeline = object.__new__(module.AgenticResidentPipeline)
-    pipeline.args = args
-    pipeline._data_system_client = None
-    pipeline._active_step = module._StepContext(rollout_id=7, final_backfill=False)
-    pipeline._active_group_tasks = []
-    pipeline._group_observations = {}
-    pipeline._finalized_groups = deque()
-    pipeline._stage_recorder = StageRecorder(args)
-    pipeline._record_rollout = AsyncMock()  # These fixtures exercise trajectory ownership, not rollout membership.
-    pipeline.prepare_domain = SimpleNamespace(close_step=lambda: None, shutdown=AsyncMock())
-    pipeline.runtime_domain = SimpleNamespace(
-        pause_generation=AsyncMock(), trim_memory=AsyncMock(), shutdown=AsyncMock()
-    )
-    pipeline.transfer_domain = SimpleNamespace(
-        flush_batches=lambda: (),
-        release_finished_partitions=lambda: None,
-        pending_groups=lambda: (),
-        clear=lambda: None,
-    )
-    return pipeline
-
-
-async def _lease_observed_group(pipeline, module, stream, reward_domain, collect_group):
-    pipeline._changed = asyncio.Event()
-    pipeline._opd_manager = None
-    pipeline.reward_domain = reward_domain
-    # Upstream take_ready yields (stream, teacher_id, response_keys) triples; this
-    # scenario has no MOPD teacher, so both side fields are empty.
-    pipeline.prepare_domain.take_ready = lambda count: [(stream, None, ())]
-    pipeline.runtime_domain.lease_group = AsyncMock()
-    pipeline.runtime_domain.drop_group = AsyncMock()
-    pipeline.runtime_domain.collect_group = collect_group
-    pipeline._runtime_group_gap = lambda context: 1
-    await pipeline._lease_prepared_groups(pipeline._active_step)
-    assert len(pipeline._group_observations) == 1
-    return pipeline._active_group_tasks[0]
 
 
 def _session_observation_fixture(tmp_path):
@@ -252,138 +181,3 @@ def _capture_stdout(fn, *args):
     with contextlib.redirect_stdout(buffer):
         fn(*args)
     return buffer.getvalue()
-
-
-def test_trajectory_stream_carries_weight_version_spans(tmp_path, rollout_module, fake_mpu):
-    from relax.agentic.inventory import InventoryRecorder
-    from relax.agentic.pipeline.reward import RewardDomain
-    from relax.utils.agentic_obs import train_hooks
-
-    fake_mpu()
-    args = helpers.train_args(tmp_path, group_rm=False, reward_key="score")
-
-    async def scenario():
-        inventory = InventoryRecorder(args, "train")
-        shard, session = _session_observation_fixture(tmp_path)
-        shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=15)
-        shard._trajectory_recorder.next_sample_export_id()  # Exercise a nonzero low bit across the artifact boundary.
-        forest, leaf_hash = helpers.two_turn_forest()
-        forest.lineage(leaf_hash)[2].weight_version_delta.append("v1")
-        # forest.lineage includes the synthetic root at index 0, so the two resp
-        # nodes sit at forest-side indices 2 and 4.
-        forest.lineage(leaf_hash)[2].weight_version_spans.append(
-            WeightVersionSpan(version="v1", token_start=0, token_end=1, attempt_seq=0)
-        )
-        # The second span exercises the unknown-version (None) path through the JSONL boundary.
-        forest.lineage(leaf_hash)[4].weight_version_spans.append(
-            WeightVersionSpan(version=None, token_start=0, token_end=2, attempt_seq=0)
-        )
-        forest.session_id = session.session_id
-        session.forest = forest
-        inventory.record_group("g", [Sample(prompt="hi", group_index=2, index=5)], ["s"])
-        transport = shard._build_session_export_transport(
-            session=session,
-            reward={"score": 0.8, "judge": 0.9},
-            metadata={},
-            output_records=(),
-            finalize_events={},
-        )
-        await shard._finish_session(session, transport)
-        sample = TrainingFieldArtifact(sample_payload=transport.exports[0]["sample_payload"]).to_sample()
-        group = GroupExport("g", (SessionExport(exports=(SampleExport(name=None, sample=sample),)),))
-        completion = asyncio.get_running_loop().create_future()
-        completion.set_result(group.sessions[0])
-        stream = SimpleNamespace(
-            group_id="g", session_results=(SimpleNamespace(session_id="s", completion=completion),)
-        )
-        pipeline = _obs_pipeline(rollout_module, args)
-        task = await _lease_observed_group(
-            pipeline, rollout_module, stream, RewardDomain(args, "train", None), AsyncMock(return_value=group)
-        )
-        await task
-        pipeline._collect_finalized_groups()
-        assert not pipeline._active_group_tasks and not pipeline._group_observations
-        assert list(pipeline._finalized_groups) == [group]
-        collected = pipeline._finalized_groups.popleft()
-        await pipeline._stage_recorder.record_queued(
-            collected.samples, rollout_id=7, partition_id=6, group_ids={sample.sample_export_id: "g"}
-        )
-        pipeline._stage_recorder.close()
-        await inventory.aclose()
-        if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
-            await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
-        await shard._trajectory_recorder.aclose()
-        return sample, forest
-
-    sample, forest = asyncio.run(scenario())
-    response_length = sample.response_length
-    _emit_update(
-        args,
-        7,
-        helpers.rollout_data(
-            [sample.sample_export_id],
-            agentic_group_ids=["g"],
-            response_lengths=[response_length],
-            total_lengths=[len(sample.tokens)],
-            loss_masks=[torch.tensor(sample.loss_mask)],
-            advantages=[torch.full((response_length,), 0.5)],
-            returns=[torch.full((response_length,), 0.8)],
-        ),
-    )
-    train_hooks.close_train_appenders()
-    close_observation_writers()
-    config = resolve_agentic_obs_config(args)
-    root = config.root
-    assert not config.stage_path(6).exists()
-    assert json.loads(config.manifest_path.read_text())["cp_size"] == 1
-    rows = {
-        stream: [row for path in (root / stream).glob("*.jsonl") for row in read_jsonl(path)]
-        for stream in ("prompts", "groups", "sessions", "trajectories", "stages", "train")
-    }
-    assert all(rows.values())
-    assert rows["prompts"][0]["prompt_id"] == rows["groups"][0]["prompt_id"] == rows["sessions"][0]["prompt_id"]
-    assert (
-        rows["groups"][0]["group_id"] == rows["sessions"][0]["group_id"] == rows["trajectories"][0]["group_id"] == "g"
-    )
-    assert rows["sessions"][0]["session_id"] == rows["trajectories"][0]["session_id"] == "s"
-    trajectory = rows["trajectories"][0]
-    export_id = trajectory["sample_export_id"]
-    assert export_id == str(sample.sample_export_id)
-    assert int(export_id) >> 56 == 15 and int(export_id) & 1
-    assert trajectory["schema_version"] == "3.2.0" and trajectory["run_id"] == "run_test"
-    assert trajectory["sample_index"] == 5 and "index" not in trajectory
-    assert trajectory["group_index"] == 2 and trajectory["label"] == "gold"
-    assert trajectory["export_name"] is None and trajectory["exported_at"].endswith("Z")
-    lineage = trajectory["lineage"]
-    assert [node["kind"] for node in lineage] == ["obs", "resp", "obs", "resp"]
-    assert [node["token_count"] for node in lineage] == [2, 1, 4, 2]
-    assert len(forest.lineage(trajectory["leaf_state_hash"])) == len(lineage) + 1
-    assert forest.root_state_hash not in {node["state_hash"] for node in lineage}
-    assert lineage[1]["weight_versions"] == ["v1"]
-    assert trajectory["agentic_trace"]["turn_count"] == 2
-    assert [turn["resp_state_hash"] for turn in trajectory["agentic_trace"]["turns"]] == [
-        lineage[1]["state_hash"],
-        lineage[3]["state_hash"],
-    ]
-    assert rows["train"][0]["samples"][0]["sample_export_id"] == export_id
-    transferred = [event for event in rows["stages"] if event["stage"] == "transfer" and event["status"] != "start"]
-    assert [(event["status"], event["partition_id"]) for event in transferred] == [(STATUS_QUEUED, 6)]
-    for event in rows["stages"]:
-        if event["stage"] in ("reward", "transfer") and event["status"] != "start":
-            assert event["reward_value"] == 0.8 and event["reward_detail"] == {"score": 0.8, "judge": 0.9}
-    committed = [
-        event for event in merge_train_updates(rows["stages"], rows["train"]) if event["status"] == "committed"
-    ]
-    assert committed[0]["update_id"] == rows["train"][0]["update_id"]
-    assert committed[0]["status"] == "committed" and committed[0]["group_ids"] == ["g"]
-    session_terminal = [event for event in rows["stages"] if event["scope"] == "session" and event["is_terminal"]]
-    assert len(session_terminal) == 1 and session_terminal[0]["export_ids"] == [export_id]
-
-    # The resp nodes carry their captured spans (the None version round-trips as
-    # JSON null); obs nodes carry the empty default.
-    assert [node["weight_version_spans"] for node in lineage if node["kind"] == "resp"] == [
-        [{"version": "v1", "token_start": 0, "token_end": 1, "attempt_seq": 0}],
-        [{"version": None, "token_start": 0, "token_end": 2, "attempt_seq": 0}],
-    ]
-    obs_nodes = [node for node in lineage if node["kind"] == "obs"]
-    assert all(node["weight_version_spans"] == [] for node in obs_nodes)

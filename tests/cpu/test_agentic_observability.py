@@ -43,7 +43,7 @@ from relax.agentic.stage_recorder import (
 from relax.utils.agentic_obs import agentic_obs_enabled, merge_train_updates, resolve_agentic_obs_config
 from relax.utils.agentic_obs.writers import close_observation_writers
 from relax.utils.training.data_fields import build_data_fields
-from relax.utils.types import Sample
+from relax.utils.types import Sample, WeightVersionSpan
 from tests.utils.agentic_obs import helpers
 from tests.utils.agentic_obs.helpers import read_jsonl
 
@@ -2245,6 +2245,15 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
         shard._trajectory_recorder.next_sample_export_id()  # Exercise a nonzero low bit across the artifact boundary.
         forest, leaf_hash = _two_turn_forest()
         forest.lineage(leaf_hash)[2].weight_version_delta.append("v1")
+        # forest.lineage includes the synthetic root at index 0, so the two resp
+        # nodes sit at forest-side indices 2 and 4. The second span exercises
+        # the unknown-version (None) path through the JSONL boundary.
+        forest.lineage(leaf_hash)[2].weight_version_spans.append(
+            WeightVersionSpan(version="v1", token_start=0, token_end=1, attempt_seq=0)
+        )
+        forest.lineage(leaf_hash)[4].weight_version_spans.append(
+            WeightVersionSpan(version=None, token_start=0, token_end=2, attempt_seq=0)
+        )
         forest.session_id = session.session_id
         session.forest = forest
         inventory.record_group("g", [Sample(prompt="hi", group_index=2, index=5)], ["s"])
@@ -2345,6 +2354,15 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
     assert committed[0]["status"] == "committed" and committed[0]["group_ids"] == ["g"]
     session_terminal = [event for event in rows["stages"] if event["scope"] == "session" and event["is_terminal"]]
     assert len(session_terminal) == 1 and session_terminal[0]["export_ids"] == [export_id]
+
+    # The resp nodes carry their captured spans (the None version round-trips as
+    # JSON null); obs nodes carry the empty default.
+    assert [node["weight_version_spans"] for node in lineage if node["kind"] == "resp"] == [
+        [{"version": "v1", "token_start": 0, "token_end": 1, "attempt_seq": 0}],
+        [{"version": None, "token_start": 0, "token_end": 2, "attempt_seq": 0}],
+    ]
+    obs_nodes = [node for node in lineage if node["kind"] == "obs"]
+    assert all(node["weight_version_spans"] == [] for node in obs_nodes)
 
 
 def test_inventory_drains_even_when_runtime_cleanup_fails(tmp_path):
