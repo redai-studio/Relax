@@ -25,7 +25,9 @@ IDENTITY_KEYS = (
 )
 
 
-def build_profile_identity(train_env: dict[str, str], argv: list[str]) -> dict[str, Any]:
+def build_profile_identity(
+    train_env: dict[str, str], argv: list[str], backend_profile: str = "mok-fsdp-bf16"
+) -> dict[str, Any]:
     """Keep training semantics while allowing output/logging changes on
     resume."""
     skip_values = {
@@ -53,7 +55,7 @@ def build_profile_identity(train_env: dict[str, str], argv: list[str]) -> dict[s
         if key.startswith(("RELAX_QWEN38_", "RELAX_SFT_", "QWEN38_PLE_", "QWEN38_DOSA_"))
         or key in {"RELAX_QSA_EXACT_FRESH_MODE", "MCORE_QSA_SPARSE_BACKEND"}
     }
-    return {"backend_profile": "mok-fsdp-bf16", "argv": semantic, "features": features}
+    return {"backend_profile": backend_profile, "argv": semantic, "features": features}
 
 
 def _without_save_interval(argv: list[str]) -> list[str]:
@@ -114,7 +116,10 @@ def validate_recipe_identity(
 def main() -> None:
     action, *args = sys.argv[1:]
     if action == "profile":
-        print(json.dumps(build_profile_identity(json.loads(args[0]), args[1:])))
+        backend_profile = os.environ.get("QWEN38_BACKEND_PROFILE", "mok-fsdp-bf16")
+        print(json.dumps(build_profile_identity(json.loads(args[0]), args[1:], backend_profile)))
+    elif action == "backend-profile":
+        print(json.loads(Path(args[0]).read_text())["profile"]["backend_profile"])
     elif action == "check":
         root, resume, dry_run = Path(args[0]), args[1] == "1", args[2] == "1"
         settings = dict(zip(IDENTITY_KEYS, args[3:15], strict=True))

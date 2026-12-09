@@ -1,8 +1,8 @@
-# Qwen3.8 and Qwen4 128K–1M training
+# Qwen3.8 and Qwen4 long-context SFT
 
-The existing long-context SFT entrypoints now default to MoK BF16/FSDP for 128K–1M training on 32 Blackwell GPUs. The 512K/1M script names remain unchanged; no additional profile selection is needed. The runtime must include MoK/FSDP, HC/head recomputation, PLE chunking and checkpoint-input offload support.
+On 32 Blackwell GPUs, the shared SFT entrypoint defaults to MoK BF16/FSDP for Qwen3.8 at 128K–1M and to MoK BF16/DDP for Qwen4 at 32K–1M. The runtime must provide MoK, HC and head recomputation, PLE chunking, and checkpoint-input offload support.
 
-The MoK/FSDP recipe supports **SM103 only**, matching the supplied MoK wheel. Before submission the recipe checks the GPU capability on every live GPU node; `DRY_RUN=1` skips hardware checks. Installing a different MoK wheel does not relax this restriction. Qwen3.8 also provides the native profile; Qwen4 requires MoK/FSDP and currently has no recipe for other GPU architectures. `RELAX_SKIP_NONFINITE_GRAD=1` is not supported with MoK/FSDP.
+The MoK profiles support **SM103 only**, matching the supplied MoK wheel. Before submission the recipe checks the GPU capability on every live GPU node. `DRY_RUN=1` skips hardware checks. Qwen3.8 also provides a native profile. `RELAX_SKIP_NONFINITE_GRAD=1` is unsupported with MoK/FSDP.
 
 The preflight preserves an explicit GCS or `ray://` address in `RAY_ADDRESS` and checks that it belongs to the Jobs endpoint resolved by Ray. With an HTTP(S) `RAY_ADDRESS`, it discovers an existing local Core connection and verifies that same membership; remote Jobs access alone does not discover a remote Core address. Set an explicit Core/Client address for remote clusters. The full preflight has a 90-second timeout.
 
@@ -43,25 +43,36 @@ CONTEXT_LENGTH=128k bash scripts/training/sft/run-qwen38-long-context.sh
 CONTEXT_LENGTH=256k bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-The shared entrypoint accepts `CONTEXT_LENGTH=128k|256k|512k|1m` and defaults to 512K. Submission follows logs and waits for completion; set `RAY_NO_WAIT=1` for asynchronous submission. Logs and effective arguments are saved under `$SAVE_DIR/$EXP_NAME/logs/`. Common overrides include `NUM_STEPS`, `EXP_NAME`, `SAVE_INTERVAL` and `MAX_TOKENS_PER_GPU`; additional training arguments can be appended.
+For Qwen3.8, the shared entrypoint accepts `CONTEXT_LENGTH=128k|256k|512k|1m` and defaults to 512K. Submission follows logs and waits for completion. Set `RAY_NO_WAIT=1` for asynchronous submission. Logs and effective arguments are saved under `$SAVE_DIR/$EXP_NAME/logs/`. Common overrides include `NUM_STEPS`, `EXP_NAME`, `SAVE_INTERVAL` and `MAX_TOKENS_PER_GPU`. Additional training arguments can be appended.
 
 Explicit CUDA cache clearing and checkpoint saving are disabled by default. `NUM_STEPS` controls optimizer updates; the native iterator reads across data epochs as needed.
 
 ## Qwen4
 
-Set `QWEN_LONG_CONTEXT_MODEL=qwen4` and use a Qwen4-35B-A3B model directory. Qwen4 requires the MoK BF16/FSDP profile and uses 40 layers, TP1/PP1/EP8, DoSA boundary mode and CP1/2/4/8 for 128K/256K/512K/1M respectively. Its default context is 128K; the packing budget is 128K per GPU at each length. The default GBS remains 32 and can be overridden independently of context length. PLE chunking and checkpoint-input offload follow the length-dependent settings above.
+Set `QWEN_LONG_CONTEXT_MODEL=qwen4` and select a preset with `CONTEXT_LENGTH`. The default is `128k` for both text and multimodal data. The presets use TP1/PP1/EP8/ETP1, DoSA boundary mode, BF16 DDP with the distributed optimizer, and MoK with 64 forward communication SMs, 56 backward communication SMs, and a 131,072-token macrobatch.
+
+| `CONTEXT_LENGTH` | CP | DP | Packing budget per GPU | GBS |
+| --- | ---: | ---: | ---: | ---: |
+| `32k` | 1 | 32 | 32,768 | 128 |
+| `128k` | 1 | 32 | 131,072 | 512 |
+| `256k` | 4 | 8 | 65,536 | 32 |
+| `512k` | 4 | 8 | 131,072 | 32 |
+| `1m` | 8 | 4 | 131,072 | 32 |
+
+The 512K preset enables checkpoint-input offload and prefetch. The 512K and 1M presets use 32,768-row PLE chunks. `GBS` and `MAX_TOKENS_PER_GPU` can override the preset values.
 
 ```bash
 export QWEN_LONG_CONTEXT_MODEL=qwen4
+export CONTEXT_LENGTH=128k
 export MODEL_DIR=/shared/models/Qwen4-35B-A3B
+export DATA_DIR=/shared/data/train.jsonl
 export SAVE_DIR=/shared/output/qwen4
+export MEGATRON=/root/Megatron-LM
 
-# Choose one workload; DATA_DIR must contain enough valid samples for its GBS.
-CONTEXT_LENGTH=128k GBS=512 EXP_NAME=qwen4-128k \
-  bash scripts/training/sft/run-qwen38-long-context.sh
-CONTEXT_LENGTH=1m GBS=32 EXP_NAME=qwen4-1m \
-  bash scripts/training/sft/run-qwen38-long-context.sh
+bash scripts/training/sft/run-qwen38-long-context.sh
 ```
+
+Set `RELAX_SFT_DATA_NODE_IP` to a Ray worker's IP to place the job driver on that worker. Set `QWEN38_BACKEND_PROFILE=mok-fsdp-bf16` to use the original Qwen4 FSDP profile. When resuming, the saved recipe selects its backend profile unless you specify one explicitly.
 
 Both model routes leave ClearML disabled by default. To enable it explicitly, configure ClearML in the runtime and set `USE_CLEARML=1`. The default project is `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`; `PROJECT_NAME` overrides it and `EXP_NAME` names the run. Save and resume use the same contract below, including matching the selected model and training horizon.
 
