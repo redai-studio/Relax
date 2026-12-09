@@ -96,7 +96,7 @@ class UpdateWeightFromTensor:
             and not quantization_config
             and not getattr(args, "use_megatron_fsdp", False)
             and not getattr(args, "sglang_speculative_algorithm", None)
-            and not getattr(args, "enable_mtp_training", False)
+            and not args.enable_mtp_training
         )
         self._shard_p2p_driver: Any = None
         self._shard_p2p_source: Any = None
@@ -319,7 +319,7 @@ class UpdateWeightFromTensor:
             )
             if sp2p_err is not None or spec_algos:
                 self._use_shard_p2p = False
-                if getattr(self, "_shard_p2p_driver", None) is not None:
+                if self._shard_p2p_driver is not None:
                     self._shard_p2p_driver.close()
                     self._shard_p2p_driver = None
                 self._shard_p2p_bound_engines = ()
@@ -330,7 +330,7 @@ class UpdateWeightFromTensor:
                         else f"receiver layout query failed ({sp2p_err})"
                     )
                     logger.warning("Shard P2P disabled: %s; falling back to native weight sync", reason)
-            elif tuple(self.rollout_engines) != getattr(self, "_shard_p2p_bound_engines", ()):
+            elif tuple(self.rollout_engines) != self._shard_p2p_bound_engines:
                 self._shard_p2p_bound_engines = ()
         placement = (tuple(colocate_gpu_offsets), tuple(colocate_gpu_counts))
         if self._ipc_placement not in (None, placement):

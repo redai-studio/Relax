@@ -128,7 +128,7 @@ class ColocateShardP2PDriver:
         groups."""
         return ()
 
-    def ensure_pool(self, *, need_h2d: bool = True, need_tx: bool = False) -> StagingPool:
+    def ensure_pool(self, *, need_h2d: bool, need_tx: bool) -> StagingPool:
         if self.pool is not None:
             return self.pool
         self.pool = StagingPool(
