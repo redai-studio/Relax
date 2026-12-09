@@ -18301,6 +18301,14 @@ diff --git a/python/sglang/srt/lora/utils.py b/python/sglang/srt/lora/utils.py
      }
  )
  
+@@ -402,6 +404,7 @@
+         "out_proj",
+         "in_proj",
+         "in_proj_qkvz",
++        "in_proj_ba",
+         "up_proj",
+         "gate_up_proj",
+         "down_proj",
 diff --git a/python/sglang/srt/lora/lora.py b/python/sglang/srt/lora/lora.py
 --- a/python/sglang/srt/lora/lora.py
 +++ b/python/sglang/srt/lora/lora.py

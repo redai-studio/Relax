@@ -31,6 +31,7 @@ from relax.utils.megatron_peft_utils import (
     is_lora_adapter_param,
     repack_gdn_adapter_for_sglang,
 )
+from relax.utils.s3_model_loader import resolve_s3_model_metadata_to_shm
 
 
 logger = get_logger(__name__)
@@ -52,7 +53,8 @@ class LoraAdapterSync:
     def __init__(self, args, model) -> None:
         self.args = args
         self.model = model
-        self.model_type = PretrainedConfig.get_config_dict(args.hf_checkpoint)[0]["model_type"]
+        config_path = resolve_s3_model_metadata_to_shm(args.hf_checkpoint, args)
+        self.model_type = PretrainedConfig.get_config_dict(config_path)[0]["model_type"]
         self.bridge = None
         self.prev_state: dict[str, torch.Tensor] | None = None
         self.base_sync_done = False

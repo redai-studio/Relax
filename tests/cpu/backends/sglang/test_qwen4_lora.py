@@ -9,7 +9,7 @@ import torch
 def test_qwen4_lora_uses_gated_attention_gdn_and_moe_dimensions():
     pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
     from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
-    from sglang.srt.lora.utils import get_hidden_dim
+    from sglang.srt.lora.utils import auto_detect_lora_target_modules, get_hidden_dim
     from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration, Qwen4ExpModel
 
     config = Qwen4ExpTextConfig(
@@ -46,3 +46,4 @@ def test_qwen4_lora_uses_gated_attention_gdn_and_moe_dimensions():
         "down_proj_moe": (16, 32),
     }
     assert {name: get_hidden_dim(name, config, model, 0) for name in expected} == expected
+    assert {"in_proj_qkvz", "in_proj_ba"}.issubset(auto_detect_lora_target_modules(model))

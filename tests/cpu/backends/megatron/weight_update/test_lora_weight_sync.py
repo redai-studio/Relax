@@ -486,6 +486,38 @@ def adapter_server_args(tmp_path):
     )
 
 
+@pytest.mark.parametrize("consumer", ["engine", "sync"])
+def test_adapter_s3_metadata_preserves_model_source(monkeypatch, tmp_path, adapter_server_args, consumer):
+    from relax.backends.megatron.weight_update.lora_adapter_sync import LoraAdapterSync
+    from relax.backends.sglang.sglang_engine import _compute_server_args
+    from relax.utils import s3_model_loader
+    from relax.utils.model_source import ModelSource
+
+    def download_metadata(uri, dest, **kwargs):
+        Path(dest).mkdir(parents=True)
+        (Path(dest) / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+
+    monkeypatch.setattr(s3_model_loader, "_download_model_metadata_to_shm_once", download_metadata)
+    args = adapter_server_args
+    args.hf_checkpoint = "s3://bucket/qwen4/"
+    args.model_source = ModelSource(args.hf_checkpoint)
+    args.s3_model_shm_root = str(tmp_path)
+    args.s3_model_download_workers = 1
+    args.lora_target_modules = ["in_proj"]
+    args.lora_alpha = 8
+    args.lora_dropout = 0.0
+
+    if consumer == "engine":
+        server_args, _ = _compute_server_args(args, 0, "localhost:8000", 8001, "localhost", 8002, base_gpu_id=0)
+        targets = server_args["lora_target_modules"]
+        assert server_args["model_path"] == args.model_source.uri
+    else:
+        targets = LoraAdapterSync(args, model=None).config_dict()["target_modules"]
+
+    assert targets == ["in_proj_qkvz", "in_proj_ba"]
+    assert args.hf_checkpoint == args.model_source.uri
+
+
 @pytest.mark.parametrize("tp_size,global_pp_size", [(1, 1), (4, 1), (4, 2)])
 def test_colocate_adapter_tensor_rpc_roundtrip(monkeypatch, tmp_path, adapter_server_args, tp_size, global_pp_size):
     """Exercise the producer, HTTP body, installed schema, and independent TP
