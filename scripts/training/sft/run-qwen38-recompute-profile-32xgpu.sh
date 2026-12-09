@@ -239,6 +239,8 @@ TRAIN_ARGS=(
     --no-rope-fusion
     --sft-chunked-logits
     --sft-logits-chunk-size 2048
+    # MFSDP needs this hook for fused CE to avoid retaining each chunk's full-vocabulary softmax.
+    --custom-megatron-init-path relax.backends.megatron.fused_linear_ce.enable_mfsdp_persistent_head
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 1
