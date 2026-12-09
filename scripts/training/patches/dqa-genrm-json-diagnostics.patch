@@ -1,0 +1,14 @@
+diff --git a/examples/dqa_vlm/reward_dqa_vlm_qwen38.py b/examples/dqa_vlm/reward_dqa_vlm_qwen38.py
+--- a/examples/dqa_vlm/reward_dqa_vlm_qwen38.py
++++ b/examples/dqa_vlm/reward_dqa_vlm_qwen38.py
+@@ -327,5 +327,10 @@ def parse_r1_rm_pointwise(content: str, reasoning: str) -> dict | None:
+         if not isinstance(obj, dict):
++            if _use_genrm_judge():
++                from relax.utils.genrm_json_diagnostics import summarize_genrm_json_failure
++
++                logger.info("GenRM judge response could not be parsed (structure=%s)", summarize_genrm_json_failure(content))
++
+             return None
+         return {
+             "score": obj.get("score", {}),
+             "reason": reasoning.strip() if reasoning else "",
