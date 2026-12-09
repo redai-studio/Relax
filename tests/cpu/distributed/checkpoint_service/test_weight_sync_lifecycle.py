@@ -1,12 +1,14 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.client import engine as engine_module
 
@@ -61,6 +63,8 @@ def rollout_backend(monkeypatch):
     backend._group_name = "pp0"
     backend._is_pp_src_rank = True
     backend.args = SimpleNamespace(num_experts=4)
+    backend.param_filter = WeightSyncFilter(backend.args, [])
+    backend._raw_sync_world_size = backend._raw_target_world_size = 1
     backend.quantization_config = None
     backend.rollout_engines = {0: Mock()}
     backend.rollout_topology = {0: {"metadata": {"weight_versioned_hicache": True}}}
@@ -163,6 +167,14 @@ def test_full_streams_offloaded_ple_and_only_omits_after_confirmed_resume(rollou
         projection = torch.nn.Parameter(torch.ones(2))
         backend.device = torch.device("cpu")
         backend.args.update_weight_buffer_size = 1024
+        model = torch.nn.Module()
+        owner = model
+        for part in name.split(".")[:-1]:
+            owner.add_module(part, torch.nn.Module())
+            owner = getattr(owner, part)
+        owner.register_buffer("weight", table)
+        backend.args.qwen_ple_skip_frozen_sync = True
+        backend.param_filter = WeightSyncFilter(backend.args, [model])
         backend._weights_getter = lambda: {name: table, "proj": projection}
         backend._bridge_converter.convert = lambda key, value: [(key, value)]
         backend._megatron.all_gather_param = lambda args, key, value: value
@@ -209,14 +221,23 @@ def test_full_streams_offloaded_ple_and_only_omits_after_confirmed_resume(rollou
         backend.update_weights_for_rollout(rollout_only=True)
         assert [key for key, _ in sent] == ["proj"]
         sent.clear()
+        # A first raw consumer joins while the same rollout loses its resident table.
         state.invalidate()
-        backend.update_weights_for_rollout(rollout_only=True)
-        assert [key for key, _ in sent] == all_names
+        raw = []
+        backend._weights_getter = lambda: {"proj": projection, name: table}
+        backend._raw_target_world_size = 2
+        backend._update_bucket_weights_from_distributed_for_actor_fwd_ref = raw.extend
+        backend._finish_actor_fwd_ref_sync = lambda: None
+        backend.update_weights_for_rollout()
+        assert [key for key, _ in raw] == ["proj", name]
+        assert [key for key, _ in sent] == ["proj", "shard0", "shard1"]
         backend.init_process_group_for_rollout.assert_not_called()
         identity["pid"] += 1
         sent.clear()
-        backend.update_weights_for_rollout(rollout_only=True)
-        assert [key for key, _ in sent] == all_names
+        raw.clear()
+        backend.update_weights_for_rollout()
+        assert [key for key, _ in raw] == ["proj"]
+        assert [key for key, _ in sent] == ["proj", "shard0", "shard1"]
         backend.init_process_group_for_rollout.assert_called_once_with(
             {"nodes": {"rollout": {0: {"metadata": {"weight_versioned_hicache": True}}}}}, require_retirement=True
         )
@@ -233,6 +254,8 @@ def test_delta_publication_gathers_raw_weights_only_for_consumers(rollout_backen
     backend._weights_getter = Mock()
     backend.args.offload_rollout = False
     backend.args.update_weight_buffer_size = 1024
+    backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
+    backend.param_filter.complete(("rollout", "raw"))
     backend._delta_rollout_recipients = lambda: (True, [backend.rollout_engines[0]], [1])
     backend.delta_exporter = SimpleNamespace(
         config=SimpleNamespace(receive_overlap=False, auto_select=False),

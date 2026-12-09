@@ -8,13 +8,16 @@ import torch
 
 
 @pytest.fixture
-def ple_converter(monkeypatch, request):
+def qwen_ple_converter(monkeypatch, request):
     pytest.importorskip("megatron.bridge.models.qwen.qwen4_exp_bridge")
     from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
     from megatron.bridge.models.conversion.param_mapping import mpu
     from megatron.bridge.models.qwen.qwen4_exp_bridge import PLENGramEmbeddingMapping
 
+    from relax.backends.megatron.weight_update import bridge_converter
     from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+
+    monkeypatch.setattr(bridge_converter.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
 
     owner, tp_rank = request.param
     tp_group = SimpleNamespace(size=lambda: 4, rank=lambda: tp_rank)
@@ -37,10 +40,10 @@ def ple_converter(monkeypatch, request):
 
 
 @pytest.mark.parametrize(
-    "ple_converter", [(owner, rank) for owner in (False, True) for rank in range(4)], indirect=True
+    "qwen_ple_converter", [(owner, rank) for owner in (False, True) for rank in range(4)], indirect=True
 )
-def test_bridge_ple_shards_exports_on_owner_and_non_owner_pp_ranks(ple_converter, monkeypatch):
-    converter, name, mapping, tp_group, pp_group = ple_converter
+def test_bridge_ple_shards_exports_on_owner_and_non_owner_pp_ranks(qwen_ple_converter, monkeypatch):
+    converter, name, mapping, tp_group, pp_group = qwen_ple_converter
     full_table = torch.arange(24, dtype=torch.float32).reshape(12, 2)
     rank_start = tp_group.rank() * 3
     local_rows = full_table[rank_start : rank_start + 3]
@@ -72,9 +75,9 @@ def test_bridge_ple_shards_exports_on_owner_and_non_owner_pp_ranks(ple_converter
     assert mapping.tp_group is tp_group
 
 
-@pytest.mark.parametrize("ple_converter", [(False, 0), (True, 0)], indirect=True)
-def test_bridge_ple_shards_restores_pp_group_on_early_close(ple_converter, monkeypatch):
-    converter, name, mapping, tp_group, pp_group = ple_converter
+@pytest.mark.parametrize("qwen_ple_converter", [(False, 0), (True, 0)], indirect=True)
+def test_bridge_ple_shards_restores_pp_group_on_early_close(qwen_ple_converter, monkeypatch):
+    converter, name, mapping, tp_group, pp_group = qwen_ple_converter
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, *, group: None)
     shards = converter.iter_ple_shards(name, torch.ones(3, 2))
     next(shards)
@@ -84,14 +87,12 @@ def test_bridge_ple_shards_restores_pp_group_on_early_close(ple_converter, monke
     assert mapping.tp_group is tp_group
 
 
-@pytest.mark.parametrize("ple_converter", [(False, 1), (True, 1)], indirect=True)
-def test_host_ple_passes_only_owner_rows_to_native_pp_mapping(ple_converter, monkeypatch):
-    from relax.backends.megatron.weight_update import bridge_converter
+@pytest.mark.parametrize("qwen_ple_converter", [(False, 1), (True, 1)], indirect=True)
+def test_host_ple_passes_only_owner_rows_to_native_pp_mapping(qwen_ple_converter, monkeypatch):
     from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
 
-    converter, name, mapping, tp, pp = ple_converter
+    converter, name, mapping, tp, pp = qwen_ple_converter
     monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
-    monkeypatch.setattr(bridge_converter, "make_current_torch_device", lambda: torch.device("cpu"))
     global_name = "module.module." + name
     owner = name in converter._bridge_task_map
     local_rows = torch.arange(6).view(3, 2)
@@ -113,12 +114,12 @@ def test_host_ple_passes_only_owner_rows_to_native_pp_mapping(ple_converter, mon
     assert result[0] == "hf.table" and result[1].tolist() == [17]
 
 
-@pytest.mark.parametrize("ple_converter", [(True, 0)], indirect=True)
-def test_frozen_ple_identity_uses_actual_mapped_buffer_and_checkpoint(ple_converter, monkeypatch):
+@pytest.mark.parametrize("qwen_ple_converter", [(True, 0)], indirect=True)
+def test_frozen_ple_identity_uses_actual_mapped_buffer_and_checkpoint(qwen_ple_converter, monkeypatch):
     host_module = pytest.importorskip("megatron.core.transformer.per_layer_embedding")
     from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import HfWeightIteratorBridge
 
-    converter, name, _, _, _ = ple_converter
+    converter, name, _, _, _ = qwen_ple_converter
     monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
     # Use pageable host memory for the CPU identity check. No table contents are read.
     lookup = host_module.PinnedVocabParallelEmbedding.__new__(host_module.PinnedVocabParallelEmbedding)

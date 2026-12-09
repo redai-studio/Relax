@@ -255,6 +255,28 @@ traces/my-profiling-run/
 
 ---
 
+## Optimizer offload 调优
+
+优化器内存卸载到 CPU 有两条不同路径。`--optimizer-cpu-offload` 使用 Hybrid Device Optimizer，把部分更新放到 CPU 执行，比例由 `--optimizer-offload-fraction` 控制。`--chunked-optimizer-state-offload` 则在更新间隙将选中的优化器状态和 master weights 常驻 CPU，Adam 更新仍在 GPU 上执行。两种模式互斥。
+
+需要使用 CPU 常驻状态、GPU Adam 时，可在完整启动配置中追加以下参数。这里的比例和 chunk 大小仅作为测量起点，不是默认值或通用最优值：
+
+```bash
+--chunked-optimizer-state-offload \
+--optimizer-state-offload-fraction 0.5 \
+--optimizer-state-offload-chunk-size-mb 256
+```
+
+offload fraction 按 parameter bundle 选择卸载对象，包括 tensor states 和独立 master weights；解析器默认值为 `1.0`，设为 `0` 则关闭卸载。chunk size 是每个 tensor-state staging buffer 的 MiB 软目标；每个活跃 manager 可同时使用两个 buffer，单个原子 parameter state 也可能超出目标。选中的 master weights 始终完整恢复，因此 chunk size 不代表总显存上限。默认 chunk size `0` 会整体恢复选中的 tensor states。
+
+先用 profile 确定瓶颈。若 CPU Adam 占主导，检查 CPU 线程竞争和 NUMA 绑定，显存允许时再对比 GPU Adam；若传输占主导，分别调整 offload 比例与 chunk 大小，更大的 chunk 可能增加显存或减少重叠。复用 CPU canonical state buffers，避免每步重建。冷启动与稳态分开计时，在相同输入和精度下记录 optimizer 时间、传输时间、峰值内存、actor MFU 和整步耗时。数据预取可能减少 actor 计时范围外的输入等待，因此整步更快时 actor MFU 仍可能不变。
+
+offload 比例大于零时，优化器 checkpoint 读写需要 `--ckpt-format torch_dist`，保存优化器状态必须同步执行；不支持 Megatron-FSDP 和 full-iteration CUDA graphs。checkpoint 限制详见[异步 Checkpoint 保存](./async-checkpoint.md)。
+
+需要在梯度非有限时跳过整次更新，可在训练 worker 环境中设置 `RELAX_SKIP_NONFINITE_GRAD=1`。对于 chunked Adam，要求 BF16 precision-aware GPU Adam，并使用完整 FP32 master weights、gradients 和 moments。该 guard 不支持 remainder storage、CPU optimizer 计算或 overlap parameter gather；FP8/FP4、Megatron-FSDP 等其他限制仍然适用。跳过时参数、优化器状态和 scheduler 进度应保持不变，清空梯度后，下一次有限更新应能正常执行。
+
+---
+
 ## 激活重计算
 
 重计算以计算换内存。对大多数 RL 训练场景，建议启用重计算：

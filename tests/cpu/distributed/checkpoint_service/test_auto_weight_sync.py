@@ -6,8 +6,10 @@ paths."""
 import asyncio
 import hashlib
 import json
+import re
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -124,6 +126,7 @@ def auto_case(monkeypatch, group, native_group):
         update_weight_buffer_size=1024,
         rollout_http_timeout=10,
     )
+    backend.param_filter = device_direct.WeightSyncFilter(backend.args, [])
     backend.weight_version = 0
     backend._skip_empty_actor_fwd_ref_sync = True
     backend._use_bridge = True
@@ -219,6 +222,8 @@ def case(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("full_seconds,delta_seconds,choice", [(2, 5, "full"), (5, 2, "delta"), (3, 3, "full")])
 def test_auto_native_full_probe_commits_the_base_used_by_delta(case, full_seconds, delta_seconds, choice):
+    case.backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
+    case.backend._batch_request = Mock(wraps=case.backend._batch_request)
     case.publish([1, 1], 100)
     assert len(case.native) == 1 and not case.wire.payloads
     case.publish([2, 1], full_seconds - 1, router_seconds=1)
@@ -238,6 +243,12 @@ def test_auto_native_full_probe_commits_the_base_used_by_delta(case, full_second
     case.publish([4, 5], 1000)
     assert len(case.native) == (4 if choice == "full" else 2)
     assert case.backend._auto_sync_state["choice"] == choice
+    explicit_versions = [
+        call.args[1]["new_version"]
+        for call in case.backend._batch_request.call_args_list
+        if call.args[0] == "/update_weight_version"
+    ]
+    assert explicit_versions == (["4", "5"] if choice == "full" else [])
     assert torch.equal(case.model.weight, torch.tensor([4, 5], dtype=torch.bfloat16))
 
 

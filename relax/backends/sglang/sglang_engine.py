@@ -1176,7 +1176,14 @@ class SGLangEngine(RayActor):
         )
         model_overrides = json.loads(layout.get("json_model_override_args") or "{}")
         revision = info.get("revision")
-        if model_overrides or revision:
+        config = None
+        if not (model_overrides or revision):
+            try:
+                config = get_hf_config(layout["model_path"])
+            except ValueError:
+                # SGLang supports native configs that are absent from Transformers' registry.
+                pass
+        if config is None:
             from sglang.srt.utils.hf_transformers_utils import get_config as get_sglang_config
 
             config = get_sglang_config(
@@ -1185,8 +1192,6 @@ class SGLangEngine(RayActor):
                 revision=revision,
                 model_override_args=model_overrides,
             )
-        else:
-            config = get_hf_config(layout["model_path"])
         text_config = (
             getattr(config, "text_config", None)
             or getattr(getattr(config, "thinker_config", None), "text_config", None)
@@ -1230,43 +1235,23 @@ class SGLangEngine(RayActor):
     def load_lora_adapter_from_tensors(
         self,
         lora_name: str,
-        serialized_tensors: str,
+        serialized_tensors: list[str],
         config_dict: dict,
         load_format: str | None = None,
         pinned: bool = False,
     ) -> dict | None:
-        """Load/refresh a LoRA adapter directly from serialized tensors — no
-        disk IO.
+        """Load one complete CPU adapter payload per TP rank; SGLang slices the
+        weights.
 
-        Wraps SGLang's ``/load_lora_adapter_from_tensors`` (available since 0.5.12), the transport
-        the colocate backend uses. ``config_dict`` is the adapter config (the same content that
-        would go into ``adapter_config.json``); ``serialized_tensors`` carries the full
-        (TP-gathered, PP-merged) adapter tensors serialized with SGLang's ``MultiprocessingSerializer``.
-
-        Unlike ``update_weights_from_tensor`` (which fans out one shard per TP worker), SGLang
-        broadcasts this single blob to every TP worker, which each deserialize it and slice their
-        own shard internally (``slice_lora_a/b_weights``). The caller must therefore serialize
-        **host** tensors (CUDA-IPC handles would not survive the fan-out to GPU-isolated workers).
-
-        Requires the server launched with ``--enable-lora`` and ``dp_size == 1``. Re-registers the
-        adapter when called again with the same ``lora_name``.
-
-        Args:
-            lora_name: Adapter name; rollout requests pass ``lora_path=lora_name``.
-            serialized_tensors: Adapter tensors serialized via ``MultiprocessingSerializer.serialize(..., output_str=True)``.
-            config_dict: HF-PEFT config dict (see ``build_hf_peft_config_dict``).
-            load_format: Optional SGLang load format (e.g. ``"flattened_bucket"``); ``None`` for a plain tensor dict.
-            pinned: Pin the adapter against LRU eviction (kept False; one self-managed adapter).
-
-        Returns:
-            Response dict from the server (``{"success": bool, ...}``), or None on non-lead node.
+        Each payload must be serialized separately so every consumer owns a
+        shared-storage reference. The server must have LoRA enabled and DP=1.
         """
         return self._make_request(
             "load_lora_adapter_from_tensors",
             {
                 "lora_name": lora_name,
                 "config_dict": config_dict,
-                "serialized_tensors": serialized_tensors,
+                "serialized_named_tensors": serialized_tensors,
                 "load_format": load_format,
                 "pinned": pinned,
             },
@@ -1431,7 +1416,17 @@ class SGLangEngine(RayActor):
         root = psutil.Process(process.pid)
         processes = [root, *root.children(recursive=True)]
         self.shutdown()
-        _, alive = psutil.wait_procs(processes, timeout=timeout)
+
+        def still_running(child: psutil.Process) -> bool:
+            try:
+                return child.is_running() and child.status() != psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                return False
+
+        # Orphaned zombies cannot execute or retain GPU resources, but only
+        # their new parent can reap them. Do not wait for that unrelated parent.
+        _, alive = psutil.wait_procs([child for child in processes if still_running(child)], timeout=timeout)
+        alive = [child for child in alive if still_running(child)]
         if alive:
             raise RuntimeError(f"SGLang server processes did not exit: {[child.pid for child in alive]}")
 
@@ -2618,6 +2613,11 @@ def _compute_server_args(
         kwargs["enable_return_indexer_topk"] = True
     if args.fp16:
         kwargs["dtype"] = "float16"
+    skip_weight_sync = getattr(args, "qwen_ple_skip_frozen_sync", False)
+    if args.offload_rollout and skip_weight_sync:
+        # Training-only env overrides are not visible here. Preserve weights
+        # whenever skipping is requested so they survive release/resume.
+        kwargs["enable_weights_cpu_backup"] = True
     external_engine_need_check_fields = [k for k in kwargs.keys() if k not in _EXTERNAL_ENGINE_SKIP_CHECK_FIELDS]
 
     server_arg_field_names = _server_arg_field_names()
@@ -2637,6 +2637,17 @@ def _compute_server_args(
                 logger.info(f"sglang_overrides: overriding {key}={kwargs[key]} -> {value} (rank={rank})")
             kwargs[key] = value
             unused_keys.discard(key)
+
+    if skip_weight_sync and kwargs.get("enable_memory_saver") and not kwargs.get("enable_weights_cpu_backup"):
+        raise ValueError("Weight-sync parameter skipping with rollout offload requires enable_weights_cpu_backup")
+
+    if is_lora_enabled(args) and args.lora_adapter_mode:
+        # The tensor RPC is indexed by TP rank; each allocated GPU consumes one payload.
+        # Validate the effective topology, including per-engine YAML overrides.
+        if kwargs["pp_size"] != 1 or kwargs["dp_size"] != 1:
+            raise ValueError("LoRA adapter tensor sync requires inference pp_size=1 and dp_size=1.")
+        if kwargs["tp_size"] != _gpus_per_engine:
+            raise ValueError("LoRA adapter tensor sync requires tp_size to equal num_gpus_per_engine.")
 
     # Use CUDA IPC only for engines confined to one node; multi-node engines
     # retain SGLang's auto policy, including CUDA VMM where supported. SGLang

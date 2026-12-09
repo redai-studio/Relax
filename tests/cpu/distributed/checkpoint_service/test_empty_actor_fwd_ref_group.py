@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
+
 
 SOURCE = Path(__file__).resolve().parents[4] / "relax/distributed/checkpoint_service/backends/device_direct.py"
 
@@ -60,6 +62,8 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
                 )
             ),
             _model_update_groups_for_actor_fwd_ref=None,
+            param_filter=WeightSyncFilter(SimpleNamespace(), []),
+            _raw_sync_world_size=1,
             _skip_empty_actor_fwd_ref_sync=False,
             coordinator_url="http://coordinator",
             http_client=SimpleNamespace(post=Mock(return_value=SimpleNamespace(raise_for_status=Mock()))),

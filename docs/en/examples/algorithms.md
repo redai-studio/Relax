@@ -55,7 +55,7 @@ Relax records generation-time top-K candidate IDs and probabilities, scores the 
 
 ### Configuration
 
-For an existing text-only Megatron recipe, replace its algorithm arguments with the following block and pass `"${SC_ARGS[@]}"` to the training command:
+For an existing Megatron recipe (text-only, or image input with standard SGLang rollout), replace its algorithm arguments with the following block and pass `"${SC_ARGS[@]}"` to the training command:
 
 ```bash
 SC_ARGS=(
@@ -84,7 +84,7 @@ Keep reward normalization enabled and remove `--disable-rewards-normalization`, 
 
 To combine SC with TIS, use `--score-centering-is tis --score-centering-tis-clip 2.0`. Do not also enable `--use-tis` or `--custom-tis-function-path`. SC also rejects `--use-opsm`, `--use-unbiased-kl`, and a custom policy-loss reducer.
 
-Custom rollout functions must preserve the sampled behavior log-probabilities and aligned `rollout_topk_token_ids` / `rollout_topk_log_probs`, including loss masks for tool observations. Returned probabilities must reflect the actual sampling temperature and filters. Top-p/min-p filtering requires a finite sampling top-k; `top_p < 1` additionally requires `--sglang-sampling-backend pytorch`. Non-unit temperature requires `SGLANG_RETURN_ORIGINAL_LOGPROB=0`. Speculative decoding, `sglang_rl_on_policy_target`, and filtered sampling on the Ascend backend are not supported by this capture path. SC uses the Megatron text-token policy loss, not the FSDP diffusion training path.
+Custom rollout functions (text-only) must preserve the sampled behavior log-probabilities and aligned `rollout_topk_token_ids` / `rollout_topk_log_probs`, including loss masks for tool observations. Returned probabilities must reflect the actual sampling temperature and filters. Top-p/min-p filtering requires a finite sampling top-k; `top_p < 1` additionally requires `--sglang-sampling-backend pytorch`. Non-unit temperature requires `SGLANG_RETURN_ORIGINAL_LOGPROB=0`. Speculative decoding, `sglang_rl_on_policy_target`, and filtered sampling on the Ascend backend are not supported by this capture path. SC uses the Megatron text-token policy loss, not the FSDP diffusion training path.
 
 ### Diagnostics
 

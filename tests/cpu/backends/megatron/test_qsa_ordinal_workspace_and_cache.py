@@ -22,7 +22,12 @@ def test_long_document_batches_bound_score_and_overflow_workspace(blocks):
     rows -= rows % 2
     batches = _batches(rows, blocks, cp_rank=0, cp_size=cp)
     assert batches[-1].end == rows
-    assert all(b.rows > 0 and b.rows * b.padded_blocks * 20 <= 5 * (1 << 29) for b in batches)
+    assert all(
+        b.rows > 0 and b.rows * b.padded_blocks * 20 <= 5 * (1 << 30) and 4 * b.rows * b.padded_blocks < (1 << 31)
+        for b in batches
+    )
+    if blocks == 1 << 18:
+        assert all(b.rows == 1024 for b in batches)
 
 
 def test_ordinal_shared_library_respects_build_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -36,6 +36,7 @@ import torch.distributed as dist
 from tqdm import tqdm
 from urllib3.exceptions import NewConnectionError
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.checkpoint_service.backends.base import CommBackend, TensorFusion
 from relax.distributed.checkpoint_service.config import BackendType, RoleInfo
@@ -232,6 +233,8 @@ class DeviceDirectBackend(CommBackend):
         self.model_name = model_name
         self.quantization_config = quantization_config
         self.weight_version = 0
+        self.param_filter = WeightSyncFilter(args, model)
+        self._raw_sync_world_size = 1
         self.http_client = httpx.Client(timeout=30.0)
         self.coordinator_url = coordinator_url
         self.lock = lock
@@ -375,7 +378,12 @@ class DeviceDirectBackend(CommBackend):
         return result
 
     def _named_params_and_buffers(
-        self, name_filter: Callable[[str], bool] | None = None, *, rollout_only: bool = False, selected=None
+        self,
+        name_filter: Callable[[str], bool] | None = None,
+        *,
+        rollout_only: bool = False,
+        selected=None,
+        preserve_lookups: bool = False,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Yield live weights or snapshots, translating names and preserving TP
         metadata.
@@ -383,21 +391,30 @@ class DeviceDirectBackend(CommBackend):
         Filter before H2D so expert/non-expert pushes only stage their own
         subset.
         """
+        from relax.backends.megatron.weight_update.streamed_row_projection import is_host_ple_table
+
+        def include(name: str) -> bool:
+            # Tracked rollout tables need receiver residency proof before omission.
+            return (name_filter is None or name_filter(name)) and (
+                not self.param_filter.should_skip(name) or (preserve_lookups and is_host_ple_table(name))
+            )
+
         if self._weights_getter is not None:
             from megatron.core.tensor_parallel import copy_tensor_model_parallel_attributes
-
-            from relax.backends.megatron.weight_update.streamed_row_projection import is_host_ple_table
 
             weights = self._weights_getter() if selected is None else selected
             for name, tensor in weights.items():
                 vanilla_to_global = getattr(self, "_vanilla_to_global_name", None)
                 if vanilla_to_global is not None:
                     name = vanilla_to_global.get(name, name)
-                if name_filter is not None and not name_filter(name):
+                if not include(name):
                     continue
                 # The host PLE mapping stages one window at a time for rollout.
                 stream_host_rows = (
-                    rollout_only and self._use_bridge and tensor.device.type == "cpu" and is_host_ple_table(name)
+                    self._use_bridge
+                    and tensor.device.type == "cpu"
+                    and is_host_ple_table(name)
+                    and (rollout_only or self.param_filter.should_skip(name))
                 )
                 if tensor.device != self.device and not stream_host_rows:
                     moved = tensor.to(self.device)
@@ -410,7 +427,7 @@ class DeviceDirectBackend(CommBackend):
         for name, tensor in self._megatron.named_params_and_buffers(
             self.args, self.model, include_persistent_buffers=self._use_bridge
         ):
-            if name_filter is not None and not name_filter(name):
+            if not include(name):
                 continue
             yield name, tensor
 
@@ -427,6 +444,7 @@ class DeviceDirectBackend(CommBackend):
         if self.role_info is None or self.role_info.role_name != "actor":
             raise RuntimeError("Only the Actor sender can reset an inference transport")
 
+        self.param_filter.reset("raw" if role == "actor_fwd" else "rollout")
         if role == "actor_fwd":
             group = self._model_update_groups_for_actor_fwd_ref
             if group is not None:
@@ -831,6 +849,7 @@ class DeviceDirectBackend(CommBackend):
             return
 
         self._native_lookup_mesh = None
+        self.param_filter.reset()
         # SGLang schedulers see each PP's destroy/init in the same order. The
         # completion/error broadcast also keeps non-source training ranks aligned.
         for source in sources:
@@ -963,6 +982,10 @@ class DeviceDirectBackend(CommBackend):
         if self.role_info.role_name == "actor":
             # A source-only topology has no actor_fwd/reference recipients.
             self._skip_empty_actor_fwd_ref_sync = topology_data.get("world_size") == 1
+            self._raw_target_world_size = world_size
+            # Reference ranks may join later according to ref_update_interval.
+            if world_size > self._raw_sync_world_size:
+                self.param_filter.reset("raw")
             if self._skip_empty_actor_fwd_ref_sync:
                 return
             # Actor side: PP source rank (rank 0) manages connection for this PP stage
@@ -1078,7 +1101,7 @@ class DeviceDirectBackend(CommBackend):
             if self._weights_getter is not None:
                 selected = self._weights_getter()
             for name, tensor in self._named_params_and_buffers(
-                is_host_ple_table, rollout_only=True, selected=selected
+                is_host_ple_table, rollout_only=True, selected=selected, preserve_lookups=True
             ):
                 stamp = self._bridge_converter.frozen_ple_input(name, tensor, self.args)
                 if stamp is None:
@@ -1232,6 +1255,10 @@ class DeviceDirectBackend(CommBackend):
             if actor_fwd_only:
                 return
             rollout_only = True
+        consumers = tuple(
+            role for role, selected in (("rollout", not actor_fwd_only), ("raw", not rollout_only)) if selected
+        )
+        self.param_filter.begin(consumers, get_gloo_group())
         self.weight_version += 1
         self._auto_sync_delivery = None
         self._native_delta_schema = None
@@ -1468,8 +1495,8 @@ class DeviceDirectBackend(CommBackend):
         elif pause_rollout:
             pause_for_apply()
 
+        receiver_baseline = auto_native and not (auto_phase == "selected" and route == "full")
         if auto_native:
-            receiver_baseline = not (auto_phase == "selected" and route == "full")
             self._native_delta_schema = {} if receiver_baseline else None
             native_reseed = self.delta_exporter.prepare_native(
                 weights_getter,
@@ -1491,6 +1518,7 @@ class DeviceDirectBackend(CommBackend):
             for name, param in self._named_params_and_buffers(
                 name_filter=lambda n: ".experts." not in n,
                 rollout_only=rollout_only,
+                preserve_lookups=tracking,
                 **({"selected": selected} if selected is not None else {}),
             ):
                 if not self._should_sync_tensor(name, param):
@@ -1607,6 +1635,11 @@ class DeviceDirectBackend(CommBackend):
 
                 if _sglang_has_weight_update_session():
                     self._rollout_control_request("/end_weight_update")
+            # Delta delivery and native FULL adoption already publish the version in finalize().
+            if self.param_filter.active and not delta and not receiver_baseline:
+                self._rollout_control_request(
+                    "/update_weight_version", {"new_version": str(self.weight_version), "abort_all_requests": False}
+                )
             if self._lookup_publication is None:
                 self._rollout_control_request("/continue_generation")
             else:
@@ -1631,6 +1664,9 @@ class DeviceDirectBackend(CommBackend):
             self.delta_exporter.finish_delivery()
         if lookup is not None and lookup["publication"] is not None:
             self._previous_lookup = lookup
+        self.param_filter.complete(consumers)
+        if not rollout_only:
+            self._raw_sync_world_size = max(self._raw_sync_world_size, self._raw_target_world_size)
 
     def _finish_actor_fwd_ref_sync(self) -> None:
         """Keep stop metadata until every participating role has consumed
@@ -1836,7 +1872,7 @@ class DeviceDirectBackend(CommBackend):
             # Bridge streams TP-local rows. Undo only DP sharding, once for both consumers.
             local_rows = self._megatron.fsdp_gather_local_param(local_rows, name)
 
-        if not rollout_only:
+        if not rollout_only and not self.param_filter.should_skip(name):
             # actor_fwd/ref still consume full Megatron weights. Do not retain
             # that separate payload while streaming the HF shards to rollout.
             gathered = self._megatron.all_gather_param(self.args, name, local_rows)

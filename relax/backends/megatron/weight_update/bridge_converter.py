@@ -19,7 +19,7 @@ from relax.backends.megatron.weight_conversion.processors import quantize_params
 from relax.backends.megatron.weight_update.common import match_expert_index, named_params_and_buffers
 from relax.backends.megatron.weight_update.expert_routing import bf16_expert_projection
 from relax.backends.megatron.weight_update.streamed_row_projection import is_host_ple_table
-from relax.utils.device import make_current_torch_device
+from relax.utils import device as device_utils
 from relax.utils.logging_utils import get_logger
 
 
@@ -744,12 +744,9 @@ class BridgeConverter:
         try:
             shards = mapping.megatron_to_hf(local_rows, task.megatron_module if task is not None else None)
             for hf_name, shard in shards.items():
-                if host:
-                    # Native host export assembles one HF slot on CPU. DCS and the
-                    # socket encoder consume device tensors, including mixed buckets.
-                    shard = shard.to(make_current_torch_device())
                 if self._hf_alias_checkpoint_keys is not None:
                     hf_name = _resolve_hf_name_against_checkpoint(hf_name, self._hf_alias_checkpoint_keys)
+                shard = shard.to(device_utils.make_current_torch_device())
                 yield from quantize_params(self._args, name, [(hf_name, shard)], self._quantization_config)
         finally:
             mapping.pp_group = pp_group

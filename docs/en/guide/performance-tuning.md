@@ -255,6 +255,28 @@ For long-context training, split the sequence across GPUs:
 
 ---
 
+## Optimizer Offload Tuning
+
+There are two different ways to move optimizer memory to the CPU. `--optimizer-cpu-offload` uses a Hybrid Device Optimizer to run part of the update on the CPU, controlled by `--optimizer-offload-fraction`. `--chunked-optimizer-state-offload` keeps selected optimizer states and master weights in CPU memory between updates and runs Adam on the GPU. These modes are mutually exclusive.
+
+For GPU Adam with CPU-resident state, add the following to an otherwise complete launch configuration. The fraction and chunk size below are starting points for measurement, not defaults or guaranteed optimum settings:
+
+```bash
+--chunked-optimizer-state-offload \
+--optimizer-state-offload-fraction 0.5 \
+--optimizer-state-offload-chunk-size-mb 256
+```
+
+The fraction selects parameter bundles, including their tensor states and separate master weights; its parser default is `1.0`, and `0` disables offloading. Chunk size is a soft target in MiB for each tensor-state staging buffer. Two buffers can be live per active manager, and an atomic parameter state can exceed the target. Selected master weights are always restored in full, so chunk size does not bound total GPU memory. The default chunk size `0` restores all selected tensor states together.
+
+Profile before choosing a mode. If CPU Adam dominates, inspect CPU thread contention and NUMA placement, then compare GPU Adam if memory permits. If transfers dominate, vary offload fraction and chunk size separately; a larger chunk can increase memory use or reduce overlap. Reuse CPU canonical state buffers rather than rebuilding them each update. Separate cold initialization from steady-state timing, and record optimizer time, transfer time, peak memory, actor MFU and complete-step wall time with the same input and precision. Data prefetch can reduce input waiting outside the actor timer without changing actor MFU.
+
+With positive offload fraction, optimizer checkpoint I/O requires `--ckpt-format torch_dist`; optimizer-state saves must be synchronous. Megatron-FSDP and full-iteration CUDA graphs are unsupported. See [Asynchronous Checkpoint Saving](./async-checkpoint.md) for checkpoint constraints.
+
+To skip an entire update on nonfinite gradients, set `RELAX_SKIP_NONFINITE_GRAD=1` in the training worker environment. For chunked Adam, this requires BF16 precision-aware GPU Adam with full FP32 master weights, gradients and moments. Remainder storage, CPU optimizer computation and overlapped parameter gathering are unsupported by this guard; its other restrictions, including FP8/FP4 and Megatron-FSDP, still apply. A skipped update must preserve parameters, optimizer state and scheduler progress, clear gradients and allow the next finite update to proceed normally.
+
+---
+
 ## Activation Recomputation
 
 Recomputation trades compute for memory. For most RL training workloads, enabling recomputation is recommended:
