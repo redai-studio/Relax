@@ -203,6 +203,37 @@ RUN git init /root/hyper-multicore && cd /root/hyper-multicore && \
     bash build.sh --soc-list ascend910_93 --jobs "${NATIVE_BUILD_JOBS}" && \
     pip install --force-reinstall --no-deps dist/*.whl
 
+# Build the patched router required by --use-rollout-routing-replay against the
+# same Python/libc as the final image. Rust and build-only dependencies stay here.
+FROM base AS router_builder
+
+ARG ROUTER_RUST_VERSION=1.97.1
+# Override these build args when CI requires an approved Rust mirror.
+ARG RUSTUP_DIST_SERVER=https://static.rust-lang.org
+ARG RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
+ARG ROUTER_RUSTUP_INIT_URL=https://sh.rustup.rs
+ARG ROUTER_BUILD_JOBS=16
+ENV PATH=/root/.cargo/bin:${PATH} \
+    CARGO_BUILD_JOBS=${ROUTER_BUILD_JOBS} \
+    CARGO_PROFILE_RELEASE_LTO=false \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl git libssl-dev pkg-config protobuf-compiler && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl --proto '=https' --tlsv1.2 --fail --location --retry 3 --retry-all-errors \
+        --connect-timeout 30 --max-time 300 "$ROUTER_RUSTUP_INIT_URL" -o /tmp/rustup-init.sh && \
+    (for attempt in 1 2 3; do \
+        if sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "${ROUTER_RUST_VERSION}"; then \
+            exit 0; \
+        fi; \
+        if [ "$attempt" -eq 3 ]; then exit 1; fi; \
+        sleep 5; \
+    done) && \
+    python3 -m pip install --no-cache-dir "maturin==1.9.6"
+COPY docker/patch/sglang-router /tmp/router-patch
+COPY docker/scripts/build_sglang_router.sh /tmp/build_sglang_router.sh
+RUN bash /tmp/build_sglang_router.sh /tmp/router-patch /opt/router-wheels
+
 FROM train AS relax
 
 WORKDIR /root
@@ -245,6 +276,15 @@ COPY docker/npu_patch/fsdp_turbo/fused_ops/ /root/Relax/docker/npu_patch/fsdp_tu
 RUN bash /root/Relax/docker/npu_patch/fsdp_turbo/fused_ops/install.sh
 
 RUN python3 -m pip install --no-cache-dir --no-deps --force-reinstall numpy==1.26.4
+
+# Replace the stock router pulled in by requirements.txt so Relax-managed
+# --use-rollout-routing-replay passes the driver and worker build checks.
+RUN --mount=type=bind,from=router_builder,source=/opt/router-wheels,target=/tmp/router-wheels \
+    python3 -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router-wheels/*.whl && \
+    python3 -c "import json, importlib.resources as r, sglang_router; from sglang_router import sglang_router_rs; \
+        b = json.loads(r.files('sglang_router').joinpath('_relax_build.json').read_text()); \
+        assert sglang_router.__version__ == b['version'] == '0.3.2+slime.dpaware'; \
+        assert b['source_commit'] == '9daabcd801c861088d93b8ce8a2a831490ce4bee'; print(b)"
 
 RUN pip cache purge && \
     rm -rf /tmp/*
