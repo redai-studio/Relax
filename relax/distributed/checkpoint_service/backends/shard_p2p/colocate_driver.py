@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-
 """Colocate Shard P2P driver: preserves native TMS, wakes ZERO Megatron NCCL
 groups."""
 

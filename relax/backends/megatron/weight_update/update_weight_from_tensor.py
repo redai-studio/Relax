@@ -578,7 +578,7 @@ class UpdateWeightFromTensor:
     def update_weights(
         self, *, live_weights: dict[str, torch.Tensor] | None = None, backup_done: torch.cuda.Event | None = None
     ) -> None:
-        """version++, flush caches, process buckets with pipelining.
+        """Version++, flush caches, process buckets with pipelining.
 
         Pipelining: overlap chunk N's IPC transfer with chunk N+1's HF
         conversion + serialization + Gloo gather.  At most two chunks'
@@ -979,11 +979,11 @@ class UpdateWeightFromTensor:
         propagation.
 
         ``pack_error_group`` is scoped to ``self._ipc_gather_group`` (not the
-        world Gloo group) because partial-colocate / MOPD layouts
-        (``actor_gpus > rollout_gpus``) have non-rollout Actor ranks with
-        ``_ipc_engine is None`` that skip ``_send_to_colocated_engine``.
-        Local pack/dispatch exceptions are caught and propagated across all
-        world ranks via ``_wait_for_ipc(..., all_ranks=True)``.
+        world Gloo group) because partial-colocate / MOPD layouts (``actor_gpus
+        > rollout_gpus``) have non-rollout Actor ranks with ``_ipc_engine is
+        None`` that skip ``_send_to_colocated_engine``. Local pack/dispatch
+        exceptions are caught and propagated across all world ranks via
+        ``_wait_for_ipc(..., all_ranks=True)``.
         """
         prev_refs: list[ObjectRef] = []
         current_refs: list[ObjectRef] = []

@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-
 """Topology-aware source routing, per-host AllGather grouping, and cross-host
 relay planning."""
 

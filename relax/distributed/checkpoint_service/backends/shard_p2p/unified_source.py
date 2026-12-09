@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-
 """Unified Megatron source descriptor and zero-NCCL CPU-Gloo fallback for Shard
 P2P.
 
@@ -616,8 +615,8 @@ class UnifiedMegatronSource:
         `all_gather_params_async` using ONLY intra-node `tp_group` (+
         `pp_group` when `PP > 1`), with ZERO `ep_group`/`etp_group`/`dp_group`.
 
-        Any rare unmapped expert fallback param falls back
-        to the zero-pickle CPU Gloo path so EP/ETP groups are never woken.
+        Any rare unmapped expert fallback param falls back to the zero-pickle
+        CPU Gloo path so EP/ETP groups are never woken.
         """
         if not self._fallback_plan:
             return

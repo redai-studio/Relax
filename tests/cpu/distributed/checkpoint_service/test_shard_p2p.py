@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-
 """CPU unit tests for Shard P2P (topology, SlotSchedule, staging, loader,
 Colocate driver, flat backuper)."""
 
@@ -850,7 +849,8 @@ def test_ensure_pool_skips_allocation_for_idle_rank() -> None:
 def test_shard_p2p_send_hf_chunk_stream_partial_colocate_mopd(monkeypatch) -> None:
     """Regression for MOPD (actor_gpus > rollout_gpus): _send_hf_chunk_stream
     must scope pack_error_group to _ipc_gather_group (not world gloo_group),
-    keep empty chunks in lockstep, and propagate pack failures via _wait_for_ipc."""
+    keep empty chunks in lockstep, and propagate pack failures via
+    _wait_for_ipc."""
     pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
     pytest.importorskip(
         "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
