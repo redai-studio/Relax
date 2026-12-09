@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import argparse
+import json
 from argparse import Namespace
 from unittest.mock import Mock
 
@@ -16,6 +17,49 @@ def test_hybrid_parser_needs_no_backend_flag():
     assert args.hybrid
     assert args.autoscaler_config == "elastic.yaml"
     assert not hasattr(args, "hybrid_weight_sync_backend")
+
+
+def _validate_rollout_args(*flags):
+    from relax.utils.arguments import relax_validate_args
+    from tests.cpu.utils.test_arguments_opd_teacher_colocate import _opd_args
+
+    parser = argparse.ArgumentParser()
+    get_slime_extra_args_provider()(parser)
+    args = parser.parse_args(flags, namespace=Namespace(**vars(_opd_args())))
+    relax_validate_args(args)
+    return args
+
+
+@pytest.mark.parametrize(
+    ("mode", "config", "message"),
+    [
+        ("--fully-async", {"num_gpus_per_engine": 4}, "synchronous colocate RL"),
+        ("--colocate", {"num_gpus_per_engine": 10}, "whole nodes"),
+        ("--colocate", {"num_gpus_per_engine": 0}, "positive integer"),
+        ("--colocate", {"engine_config": {"tp_size": 4}}, "tp_size"),
+        ("--colocate", {"engine_config": {"pp_size": 2}}, "PP=DP=1"),
+        ("--colocate", {"engine_config": {"model_path": "/other-policy"}}, "model_path"),
+        ("--colocate", {"engine_config": {"quantization": "fp8"}}, "quantization"),
+        ("--colocate", {"engine_config": {"torchao_config": "int8wo"}}, "torchao_config"),
+    ],
+)
+def test_rollout_elastic_config_rejects_incompatible_launch(mode, config, message):
+    with pytest.raises(ValueError, match=message):
+        _validate_rollout_args(mode, "--num-gpus-per-node", "8", "--rollout-elastic-config", json.dumps(config))
+
+
+def test_rollout_elastic_config_validates_final_yaml_overrides(tmp_path):
+    path = tmp_path / "rollout.yaml"
+    flags = ["--colocate", "--rollout-elastic-config", '{"num_gpus_per_engine":8}', "--custom-config-path", str(path)]
+    path.write_text("rollout_elastic_config:\n  num_gpus_per_engine: 4\n")
+    assert _validate_rollout_args(*flags).rollout_elastic_config == {"num_gpus_per_engine": 4}
+
+    path.write_text("rollout_elastic_config:\n  engine_config: {tp_size: 8}\n")
+    with pytest.raises(ValueError, match="tp_size"):
+        _validate_rollout_args(*flags)
+    path.write_text("fully_async: true\n")
+    with pytest.raises(ValueError, match="synchronous colocate RL"):
+        _validate_rollout_args(*flags)
 
 
 @pytest.mark.parametrize("offload_flag", ["--offload-rollout", "--offload"])

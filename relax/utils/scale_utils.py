@@ -22,6 +22,20 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 
+# Ray assigns the devices and endpoints of an independent colocate rollout replica.
+ROLLOUT_PG_FIELDS = {
+    "base_gpu_id",
+    "gpu_id_step",
+    "nnodes",
+    "node_rank",
+    "tp_size",
+    "host",
+    "port",
+    "nccl_port",
+    "dist_init_addr",
+}
+
+
 def is_sync_colocate(args: Any) -> bool:
     return (
         getattr(args, "colocate", False)
