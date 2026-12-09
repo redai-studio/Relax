@@ -6,6 +6,30 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize(
+    "model_name, supports_ba",
+    [
+        ("Qwen3_5ForConditionalGeneration", False),
+        ("Qwen3_5MoeForConditionalGeneration", False),
+        ("Qwen4ExpForConditionalGeneration", True),
+    ],
+)
+def test_gdn_lora_auto_detection_requires_model_support(model_name, supports_ba):
+    qwen4 = pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
+    from sglang.srt.layers.linear import ReplicatedLinear
+    from sglang.srt.lora.utils import auto_detect_lora_target_modules
+    from sglang.srt.models import qwen3_5
+
+    model_class = getattr(qwen4 if supports_ba else qwen3_5, model_name)
+    model = model_class.__new__(model_class)
+    torch.nn.Module.__init__(model)
+    # Exercise graph discovery with a real CPU linear layer, without loading weights.
+    model.in_proj_ba = ReplicatedLinear(8, 8, bias=False, params_dtype=torch.float32)
+
+    targets = auto_detect_lora_target_modules(model)
+    assert ("in_proj_ba" in targets) is supports_ba
+
+
 def test_qwen4_lora_uses_gated_attention_gdn_and_moe_dimensions():
     pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
     from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig

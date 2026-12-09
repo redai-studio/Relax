@@ -192,6 +192,9 @@ bash scripts/training/text/run-qwen3-4B-lora-adapter-8xgpu-async.sh
 
   ```bash
   RELAX_ENTRYPOINT_MODE=direct LORA_MODE=adapter \
+    MODEL_DIR=/path/to/Qwen4-35B-A3B \
+    PROMPT_SET=/path/to/multimodal-open-r1-8k/train.parquet \
+    SAVE_DIR=/path/to/checkpoints \
     bash examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-lora-grpo-8xh800.sh
   ```
 

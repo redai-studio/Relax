@@ -18701,6 +18701,17 @@ diff --git a/python/sglang/srt/lora/utils.py b/python/sglang/srt/lora/utils.py
          "up_proj",
          "gate_up_proj",
          "down_proj",
+@@ -467,6 +470,10 @@
+     if hasattr(model, "supported_lora_modules"):
+         result.update(set(model.supported_lora_modules) & _KNOWN_LORA_TARGET_MODULES)
+ 
++    # GDN b/a gates require model-specific LoRA dimensions.
++    if "in_proj_ba" not in getattr(model, "supported_lora_modules", ()):
++        result.discard("in_proj_ba")
++
+     return result
+ 
+ 
 diff --git a/python/sglang/srt/lora/lora.py b/python/sglang/srt/lora/lora.py
 --- a/python/sglang/srt/lora/lora.py
 +++ b/python/sglang/srt/lora/lora.py
