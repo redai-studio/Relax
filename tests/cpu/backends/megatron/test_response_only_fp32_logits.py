@@ -13,7 +13,6 @@ from tests.cpu.backends.megatron.test_score_centering_loss import _args, _backen
 @pytest.mark.parametrize("temperature", [1.0, 0.7])
 def test_response_only_cast_matches_full_cast_loss_and_gradients(monkeypatch, dtype, cp_size, cp_rank, temperature):
     backend, _ = _backend(monkeypatch, rank=cp_rank, cp_size=cp_size)
-    monkeypatch.setenv("RELAX_RESPONSE_ONLY_FP32_LOGITS", "1")
     calculate = backend.calculate_log_probs_and_entropy
 
     def token_metrics(logits, tokens, *args, **kwargs):
@@ -78,9 +77,6 @@ def test_response_only_cast_matches_full_cast_loss_and_gradients(monkeypatch, dt
 def test_response_only_cast_scope(monkeypatch, overrides):
     backend, _ = _backend(monkeypatch)
     opts = {"advantage_estimator": "grpo", "bf16": True}
-    monkeypatch.delenv("RELAX_RESPONSE_ONLY_FP32_LOGITS", raising=False)
-    assert not backend.use_response_only_fp32_logits(_args(**opts))
-    monkeypatch.setenv("RELAX_RESPONSE_ONLY_FP32_LOGITS", "1")
     assert backend.use_response_only_fp32_logits(_args(**opts))
     assert not backend.use_response_only_fp32_logits(_args(**(opts | overrides)))
 
@@ -90,7 +86,6 @@ def test_response_only_cast_scope(monkeypatch, overrides):
 @pytest.mark.parametrize("entropy_coef", [0.0, 0.1])
 def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank, empty_shard, entropy_coef):
     backend, _ = _backend(monkeypatch, rank=cp_rank, cp_size=cp_size)
-    monkeypatch.setenv("RELAX_RESPONSE_ONLY_FP32_LOGITS", "1")
     args = _args(
         advantage_estimator="grpo",
         bf16=True,
@@ -178,7 +173,6 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
         mtp_detach_paths=("lm-head",),
         untie_embeddings_and_output_weights=True,
     )
-    monkeypatch.setenv("RELAX_RESPONSE_ONLY_FP32_LOGITS", "1")
     monkeypatch.delenv("RELAX_GRPO_CHUNKED_LM_HEAD", raising=False)
     assert not use_head(args)
     monkeypatch.setenv("RELAX_GRPO_CHUNKED_LM_HEAD", "1")

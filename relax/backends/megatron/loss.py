@@ -69,11 +69,10 @@ logger = get_logger(__name__)
 
 
 def use_response_only_fp32_logits(args: Namespace) -> bool:
-    """Keep full-sequence GRPO logits in model precision until response
+    """Use model-precision GRPO logits and upcast response slices for
     scoring."""
     return (
-        Envs.RELAX_RESPONSE_ONLY_FP32_LOGITS
-        and getattr(args, "loss_type", None) == "policy_loss"
+        getattr(args, "loss_type", None) == "policy_loss"
         and getattr(args, "advantage_estimator", None) == "grpo"
         and getattr(args, "task_type", None) == "causal_lm"
         and not getattr(args, "use_opd", False)
