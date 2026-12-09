@@ -705,3 +705,49 @@ def test_recovery_initial_sync_observes_results_before_cleanup_and_training(monk
         instance.training_loop()
         assert events.index("end") < events.index("cleanup")
         assert all(events.index("cleanup") < events.index(("run", role)) for role in roles)
+
+
+def test_local_hybrid_reserves_actor_before_rollout_then_deploys_concurrently(monkeypatch):
+    instance = controller_shell()
+    instance.config = SimpleNamespace(model_source=SimpleNamespace(uri="/models/qwen"), fully_async=True, hybrid=True)
+    instance.runtime_env = None
+    instance._health_manager = SimpleNamespace(status=object())
+    instance.serve_dict = {}
+    allocated = []
+    deployed = []
+    deployment_barrier = threading.Barrier(2)
+    executor_type = controller.concurrent.futures.ThreadPoolExecutor
+
+    class PreparedService:
+        def __init__(self, _cls, *, role, defer_deploy, **_kwargs):
+            assert defer_deploy
+            self.role = role
+            self.pgs = (f"pg-{role}", [0], [0])
+            allocated.append(role)
+
+        def deploy(self):
+            assert allocated == ["actor", "rollout"]
+            deployment_barrier.wait(timeout=5)
+            deployed.append(self.role)
+
+    def deploy_executor(*args, **kwargs):
+        # No concurrent PG requests before the larger actor group is reserved.
+        assert allocated == ["actor", "rollout"]
+        return executor_type(*args, **kwargs)
+
+    monkeypatch.setattr(controller, "Service", PreparedService)
+    monkeypatch.setattr(controller.concurrent.futures, "ThreadPoolExecutor", deploy_executor)
+    monkeypatch.setattr(
+        instance,
+        "_start_model_prefetch",
+        lambda _pgs: pytest.fail("local hybrid must not use S3 prefetch"),
+    )
+    service_args = [
+        ("actor", object(), 8, None, None),
+        ("rollout", object(), 1, None, None),
+    ]
+
+    assert instance._start_services(service_args) == []
+    assert allocated == ["actor", "rollout"]
+    assert sorted(deployed) == ["actor", "rollout"]
+    assert set(instance.serve_dict) == {"actor", "rollout"}

@@ -229,6 +229,10 @@ def _gather_tp_weights(named_params, *, split_sizes, async_op):
         if size == 1 and plain_layout:
             tasks.append((name, param.detach().contiguous(), None, None))
             continue
+        if size == 1:
+            # No shards to gather. Keep nonplain exports independent of model storage.
+            tasks.append((name, param.detach().clone(memory_format=torch.contiguous_format), None, None))
+            continue
         if partition_dim == 0 and stride == 1 and plain_layout:
             # A row-concatenated result is also the native all-gather layout.
             # Avoid keeping a second, full-sized list of partitions for torch.cat.

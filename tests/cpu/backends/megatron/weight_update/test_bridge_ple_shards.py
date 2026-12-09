@@ -85,3 +85,20 @@ def test_bridge_ple_shards_restores_pp_group_on_early_close(qwen_ple_converter, 
     shards.close()
     assert mapping.pp_group is pp_group
     assert mapping.tp_group is tp_group
+
+
+def test_replicated_host_ple_exports_cpu_views(monkeypatch):
+    bridge = pytest.importorskip("megatron.bridge.models.qwen.qwen4_exp_bridge")
+    from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
+    name = "language_model.decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    mapping = bridge.PLENGramEmbeddingMapping(name, "ple.shard_{}.weight", 3)
+    converter = BridgeConverter(Namespace(), [], None)
+    converter._bridge_task_map = {name: SimpleNamespace(mapping=mapping, megatron_module=None)}
+    rows = torch.arange(22, dtype=torch.bfloat16).reshape(11, 2)
+    parts = list(converter.iter_ple_shards(name, rows))
+    assert [key for key, _ in parts] == [f"ple.shard_{i}.weight" for i in range(3)]
+    for (_, part), expected in zip(parts, rows.split(4), strict=True):
+        assert torch.equal(part, expected)
+        assert part.data_ptr() == expected.data_ptr()

@@ -654,8 +654,18 @@ class BridgeConverter:
         pp_group = mapping.pp_group
         mapping.pp_group = None
         try:
-            shards = mapping.megatron_to_hf(local_rows, task.megatron_module if task is not None else None)
-            for hf_name, shard in shards.items():
+            if (
+                local_rows.device.type == "cpu"
+                and mapping.tp_size == mapping.pp_size == 1
+                and not self._quantization_config
+            ):
+                shards = (
+                    (mapping.hf_param[f"shard_{i}"], mapping.gather_shard(local_rows, i))
+                    for i in range(mapping.num_shards)
+                )
+            else:
+                shards = mapping.megatron_to_hf(local_rows, task.megatron_module if task is not None else None).items()
+            for hf_name, shard in shards:
                 if self._hf_alias_checkpoint_keys is not None:
                     hf_name = _resolve_hf_name_against_checkpoint(hf_name, self._hf_alias_checkpoint_keys)
                 shard = shard.to(device_utils.make_current_torch_device())

@@ -30,19 +30,41 @@ from relax.models.deepseek_v4.weight_sync import split_fused_weight_pairs
 QWEN_PLE_NAME = "module.module.decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
 
 
-def _backend(converter, gather, send_hf, send_raw, *, source=True, skip_base=False, control_group=None):
+def _backend(
+    converter,
+    gather,
+    send_hf,
+    send_raw,
+    *,
+    source=True,
+    skip_base=False,
+    control_group=None,
+    tp_size=2,
+    use_gloo=True,
+):
     backend = DeviceDirectBackend.__new__(DeviceDirectBackend)
     backend.device = torch.device("cpu")
-    backend.args = Namespace(update_weight_buffer_size=8)
+    backend.args = Namespace(update_weight_buffer_size=8, use_gloo_process_groups=use_gloo)
     backend.param_filter = WeightSyncFilter(backend.args, [])
     backend._raw_sync_world_size = 1
+
+    def tensor_data_group(**kwargs):
+        assert tp_size > 1 or not use_gloo, "TP1 status must use the existing CPU group"
+        return control_group or dist.group.WORLD
+
+    def data_group_gloo(**kwargs):
+        assert tp_size == 1 and use_gloo and kwargs["with_context_parallel"]
+        return control_group or dist.group.WORLD
+
     backend._is_pp_src_rank = source
     backend._use_bridge = True
     backend._bridge_converter = converter
     backend._megatron = SimpleNamespace(
         all_gather_param=gather,
         mpu=SimpleNamespace(
-            get_tensor_and_data_parallel_group=lambda **kw: control_group or dist.group.WORLD,
+            get_tensor_model_parallel_world_size=lambda: tp_size,
+            get_tensor_and_data_parallel_group=tensor_data_group,
+            get_data_parallel_group_gloo=data_group_gloo,
         ),
     )
     backend._lora_enabled = False
@@ -248,34 +270,41 @@ def _failure_worker(rank: int, rendezvous: str) -> None:
         # Four ranks are necessary to test DP peers outside the source TP group
         # and a PP-local source whose global rank is not zero. Other PP stages
         # need not own a PLE table or enter the same per-shard control sequence.
-        for layout in ["tp2_dp2", "pp2_tp2"]:
-            source = 0 if layout == "tp2_dp2" else 2
-            control = dist.group.WORLD if layout == "tp2_dp2" else groups[1]
+        for layout in ["tp2_dp2", "pp2_tp2", "tp1_dp4", "pp2_tp1_dp2"]:
+            tp_size = 1 if "tp1" in layout else 2
+            has_pp = layout.startswith("pp2")
+            source = 2 if has_pp else 0
+            control = groups[1] if has_pp else dist.group.WORLD
             for phase in ["preflush", "raw", "shard"]:
-                if layout == "pp2_tp2" and rank < 2:
+                if has_pp and rank < 2:
                     dist.barrier(group=dist.group.WORLD)
                     continue
                 assert (rank == source) == (dist.get_rank(control) == 0)
                 table = torch.arange(24, dtype=torch.float32).reshape(12, 2)
-                local_rows = table[(rank % 2) * 6 : (rank % 2 + 1) * 6].clone()
+                local_rows = table.clone() if tp_size == 1 else table[(rank % 2) * 6 : (rank % 2 + 1) * 6].clone()
                 state = SimpleNamespace(exported=[], closed=False)
 
                 def shards(name, param):
                     try:
                         for index in range(3):
                             state.exported.append(index)
-                            shard = torch.zeros(4, 2)
                             start = index * 4
-                            lo, hi = max(start, rank % 2 * 6), min(start + 4, (rank % 2 + 1) * 6)
-                            if hi > lo:
-                                shard[lo - start : hi - start] = param[lo - rank % 2 * 6 : hi - rank % 2 * 6]
-                            dist.all_reduce(shard, group=tp_group)
+                            if tp_size == 1:
+                                shard = param[start : start + 4].clone()
+                            else:
+                                shard = torch.zeros(4, 2)
+                                lo, hi = max(start, rank % 2 * 6), min(start + 4, (rank % 2 + 1) * 6)
+                                if hi > lo:
+                                    shard[lo - start : hi - start] = param[lo - rank % 2 * 6 : hi - rank % 2 * 6]
+                                dist.all_reduce(shard, group=tp_group)
                             yield f"hf.ple.shard_{index}.weight", shard
                     finally:
                         state.closed = True
 
                 def gather(args, name, param):
                     assert phase == "raw"
+                    if tp_size == 1:
+                        return param.clone()
                     parts = [torch.empty_like(param) for _ in range(2)]
                     dist.all_gather(parts, param, group=tp_group)
                     return torch.cat(parts)
@@ -291,6 +320,7 @@ def _failure_worker(rank: int, rendezvous: str) -> None:
                     fail_send,
                     source=rank == source,
                     control_group=control,
+                    tp_size=tp_size,
                 )
                 converted = [("before", torch.ones(2))] if phase == "preflush" else []
                 # The peer must receive the source's error before requesting a
@@ -573,3 +603,134 @@ def test_dcs_ple_update_entrypoint_respects_raw_consumer_topology(tmp_path):
     # four cases only exercise the per-parameter helper, so they cannot catch
     # the default fully-async call with a source-only raw topology (world_size=1).
     _run_workers(_consumer_topology_worker, tmp_path, 2)
+
+
+def _snapshot_backend_for_cpu_transfer_test(monkeypatch):
+    """Isolate only H2D: execute the production snapshot iterator on real CPU
+    tensors."""
+    backend = DeviceDirectBackend.__new__(DeviceDirectBackend)
+    backend.args = Namespace(tensor_model_parallel_size=1, pipeline_model_parallel_size=1, use_megatron_fsdp=False)
+    backend.device = torch.device("cuda", 0)
+    backend.param_filter = WeightSyncFilter(backend.args, [])
+    backend._use_bridge = True
+    backend._skip_empty_actor_fwd_ref_sync = True
+    backend.quantization_config = None
+    rows = torch.arange(24, dtype=torch.bfloat16).reshape(12, 2)
+    ordinary = torch.arange(8, dtype=torch.bfloat16).reshape(4, 2)
+    ordinary.tensor_model_parallel = True
+    ordinary.partition_dim = 0
+    ordinary.partition_stride = 1
+    ordinary.parallel_mode = "column"
+    backend._weights_getter = lambda: {QWEN_PLE_NAME: rows, "embedding.word_embeddings.weight": ordinary}
+    moved = []
+    original_to = torch.Tensor.to
+
+    def emulate_h2d(tensor, *args, **kwargs):
+        target = args[0] if args else kwargs.get("device")
+        if target == backend.device:
+            moved.append(tensor)
+            return tensor.clone()
+        return original_to(tensor, *args, **kwargs)
+
+    # No model math, sharding or transport is reimplemented. This CPU unit
+    # test observes the external transfer boundary; NCCL is tested separately.
+    monkeypatch.setattr(torch.Tensor, "to", emulate_h2d)
+    return backend, rows, ordinary, moved
+
+
+def test_dcs_snapshot_preserves_rollout_only_host_ple_until_shard_export(monkeypatch):
+    backend, rows, ordinary, moved = _snapshot_backend_for_cpu_transfer_test(monkeypatch)
+    result = dict(backend._named_params_and_buffers(rollout_only=True))
+    assert result[QWEN_PLE_NAME] is rows
+    assert result[QWEN_PLE_NAME].data_ptr() == rows.data_ptr()
+    assert len(moved) == 1 and moved[0] is ordinary
+    normal = result["embedding.word_embeddings.weight"]
+    assert normal is not ordinary and torch.equal(normal, ordinary)
+    assert normal.tensor_model_parallel is True
+    assert normal.partition_dim == 0 and normal.partition_stride == 1
+    assert normal.parallel_mode == "column"
+
+
+@pytest.mark.parametrize("unsupported", ["raw_consumer", "tp2", "pp2", "non_bridge", "quantized"])
+def test_dcs_snapshot_retains_original_h2d_for_other_paths(monkeypatch, unsupported):
+    backend, rows, ordinary, moved = _snapshot_backend_for_cpu_transfer_test(monkeypatch)
+    if unsupported == "raw_consumer":
+        backend._skip_empty_actor_fwd_ref_sync = False
+    elif unsupported == "tp2":
+        backend.args.tensor_model_parallel_size = 2
+    elif unsupported == "pp2":
+        backend.args.pipeline_model_parallel_size = 2
+    elif unsupported == "non_bridge":
+        backend._use_bridge = False
+    else:
+        backend.quantization_config = {"quant_method": "test-boundary"}
+    result = dict(backend._named_params_and_buffers(rollout_only=unsupported != "raw_consumer"))
+    assert result[QWEN_PLE_NAME] is not rows
+    assert torch.equal(result[QWEN_PLE_NAME], rows)
+    assert len(moved) == 2 and moved[0] is rows and moved[1] is ordinary
+
+
+def test_dcs_initial_rollout_only_snapshot_does_not_require_raw_topology(monkeypatch, single_rank_control):
+    # Execute the public sync entry through the actual snapshot iterator.
+    # Stop at the shard-export boundary: this checks routing/H2D, not transport.
+    backend, rows, _, moved = _snapshot_backend_for_cpu_transfer_test(monkeypatch)
+    backend._skip_empty_actor_fwd_ref_sync = False
+    backend.weight_version = 0
+    backend._lora_enabled = False
+    backend._lora_merge_mode = False
+    backend._lora_adapter_mode = False
+    backend._is_pp_src_rank = False
+    backend.rollout_engines = {}
+    backend._bridge_converter = SimpleNamespace(
+        init_tasks=lambda: None,
+        broadcast_and_apply_configs=lambda: None,
+        can_convert=lambda name: True,
+    )
+    backend._batch_request = lambda *args, **kwargs: []
+    observed = []
+
+    class ReachedShardExport(Exception):
+        pass
+
+    def inspect_payload(name, param, converted, original, size, rollout_only, actor_fwd_only, pbar):
+        observed.append((name, param, rollout_only, actor_fwd_only))
+        raise ReachedShardExport
+
+    backend._update_weight_from_distributed = inspect_payload
+    monkeypatch.setattr(device_direct.ray, "get", lambda value: value)
+    monkeypatch.setattr(device_direct.dist, "get_rank", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(device_direct.dist, "barrier", lambda **kwargs: None)
+    monkeypatch.setattr(device_direct, "get_gloo_group", lambda: None)
+
+    for rollout_only in (True, False):
+        observed.clear()
+        moved.clear()
+        with pytest.raises(ReachedShardExport):
+            backend.update_weights_for_rollout(rollout_only=rollout_only)
+        name, payload, actual_rollout_only, actor_fwd_only = observed[0]
+        assert name == QWEN_PLE_NAME and actual_rollout_only is rollout_only and not actor_fwd_only
+        assert torch.equal(payload, rows)
+        if rollout_only:
+            assert payload is rows and moved == []
+        else:
+            assert payload is not rows
+            assert len(moved) == 1 and moved[0] is rows
+
+
+def test_dcs_ple_tp1_keeps_original_group_when_gloo_is_disabled(single_rank_control):
+    received = []
+
+    def shards(name, rows):
+        yield "hf.ple.shard_0.weight", rows
+
+    backend = _backend(
+        SimpleNamespace(iter_ple_shards=shards),
+        lambda *args: pytest.fail("HF-only update must not gather the full table"),
+        lambda weights, **kwargs: received.extend(weights),
+        lambda weights: pytest.fail("HF-only update must not send raw weights"),
+        tp_size=1,
+        use_gloo=False,
+    )
+    rows = torch.arange(4)
+    backend._update_weight_from_distributed(QWEN_PLE_NAME, rows, [], [], 0, True)
+    assert len(received) == 1 and torch.equal(received[0][1], rows)

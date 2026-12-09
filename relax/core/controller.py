@@ -917,12 +917,17 @@ class Controller:
         self._startup_abort_event.clear()
         executor = None
         try:
-            if self.config.fully_async:
+            # Reserve hybrid training GPUs before the smaller rollout placement group.
+            # Deployment stays parallel after both groups have secured their resources.
+            parallel = self.config.fully_async and not (
+                phase == ServiceStartupPhase.ALLOCATE_RESOURCES and getattr(self.config, "hybrid", False)
+            )
+            if parallel:
                 logger.info(f"Using parallel service {phase.value} mode with {len(task_args)} services")
                 executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(task_args))
                 futures = {executor.submit(task, *args): args[0] for args in task_args}
             else:
-                logger.info(f"Using serial service {phase.value} mode (fully_async=False)")
+                logger.info(f"Using serial service {phase.value} mode")
                 futures = {}
 
             services: dict[Any, Service] = {}
@@ -1040,9 +1045,10 @@ class Controller:
             logger.warning(f"[{role}] Failed to release placement group during phase abort: {e}")
 
     def _start_services(self, service_args: list[tuple]) -> list[Any]:
-        """Start services, staging deployment only when S3 prefetch needs
-        placement groups."""
-        if not _uses_s3_model_prefetch(self.config):
+        """Reserve hybrid GPUs in role order before concurrently deploying
+        workers."""
+        prefetch_model = _uses_s3_model_prefetch(self.config)
+        if not prefetch_model and not getattr(self.config, "hybrid", False):
             services = self._run_service_phase(
                 ServiceStartupPhase.DEPLOY,
                 self._create_service_task,
@@ -1057,7 +1063,7 @@ class Controller:
             service_args,
         )
         service_pgs = {role: service.pgs for role, service in prepared_services.items()}
-        model_prefetch_refs = self._start_model_prefetch(service_pgs)
+        model_prefetch_refs = self._start_model_prefetch(service_pgs) if prefetch_model else []
         services = self._run_service_phase(
             ServiceStartupPhase.DEPLOY,
             self._deploy_service_task,

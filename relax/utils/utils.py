@@ -722,15 +722,19 @@ def get_debug_data(args, rollout_id: int, batch_size, dp_rank: int) -> Dict[str,
         logger.info(
             f"Subsample loaded debug rollout data using {ratio=} and change num rows {original_num_rows} -> {len(data)}"
         )
-    rows_by_sample_index: dict[int, list[Sample]] = {}
-    for sample in data:
-        rows_by_sample_index.setdefault(sample.index, []).append(sample)
-    sample_indices = list(rows_by_sample_index)
+    positions_by_sample_index: dict[int, list[int]] = {}
+    for position, sample in enumerate(data):
+        positions_by_sample_index.setdefault(sample.index, []).append(position)
+    sample_indices = list(positions_by_sample_index)
     selected_sample_indices = sample_indices[dp_rank * batch_size : (dp_rank + 1) * batch_size]
-    selected_rows = [
-        sample for sample_index in selected_sample_indices for sample in rows_by_sample_index[sample_index]
+    selected_positions = [
+        position for sample_index in selected_sample_indices for position in positions_by_sample_index[sample_index]
     ]
-    return convert_samples_to_train_data(args, selected_rows)
+    if args.custom_convert_samples_to_train_data_path is not None:
+        return convert_samples_to_train_data(args, [data[position] for position in selected_positions])
+    # Group reward normalization needs all samples before a DP rank selects rows.
+    train_data = convert_samples_to_train_data(args, data)
+    return {key: [values[position] for position in selected_positions] for key, values in train_data.items()}
 
 
 async def put_rollout_batch(

@@ -83,12 +83,14 @@ def test_gather_preserves_gdn_glu_and_replicated_layouts(tp, wrapped, async_mode
         result = [
             common.all_gather_param(SimpleNamespace(hf_checkpoint="test"), info.name, param) for info, param in inputs
         ]
-    assert len(waited) == 3
+    assert len(waited) == (3 if tp > 1 else 0)
     assert len(result) == len(expected)
     assert all(
         torch.equal(actual.view(torch.uint8), target.view(torch.uint8))
         for actual, target in zip(result, expected, strict=True)
     )
+    if tp == 1:
+        assert all(actual.data_ptr() != param.data_ptr() for actual, (_, param) in zip(result[:-1], inputs[:-1]))
     assert result[-1].data_ptr() == replicated.data_ptr()
 
 
@@ -143,3 +145,44 @@ def test_non_sharded_gdn_named_tensor_needs_no_gdn_config(monkeypatch, kind):
     monkeypatch.setattr(common, "get_hf_config", lambda *a: pytest.fail("unneeded config lookup"))
     actual = common.all_gather_param(SimpleNamespace(), "decoder.layers.0.self_attention.in_proj.weight", tensor)
     assert actual.data_ptr() == tensor.data_ptr()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "decoder.layers.0.mlp.linear_fc1.weight",
+        "decoder.layers.0.mlp.linear_fc2.weight",
+        "decoder.layers.0.mlp.experts.linear_fc1.weight0",
+        "decoder.layers.0.mlp.experts.linear_fc2.weight0",
+        "vision_model.decoder.layers.0.mlp.linear_fc1.weight",
+        "vision_model.decoder.layers.0.mlp.linear_fc2.weight",
+    ],
+)
+@pytest.mark.parametrize("strided", [False, True])
+def test_tp1_nonplain_export_needs_no_collective_and_keeps_independent_storage(monkeypatch, name, strided):
+    from relax.backends.megatron.weight_update import common
+
+    source = torch.arange(24, dtype=torch.bfloat16).reshape(6, 4).requires_grad_()
+    if strided:
+        source = source.T
+    source.tensor_model_parallel = True
+    source.partition_dim = 0
+    source.partition_stride = 2 if "linear_fc1" in name else 1
+    expected = source.detach().contiguous().clone()
+    monkeypatch.setattr(common.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(common.mpu, "get_tensor_model_parallel_group", lambda: "tp")
+    monkeypatch.setattr(common.mpu, "get_expert_tensor_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(common.mpu, "get_expert_tensor_parallel_group", lambda: "etp")
+    monkeypatch.setattr(common.dist, "all_gather", lambda *a, **kw: pytest.fail("TP1/ETP1 must not communicate"))
+    monkeypatch.setattr(
+        common.dist, "all_gather_into_tensor", lambda *a, **kw: pytest.fail("TP1 must not communicate")
+    )
+
+    single = common.all_gather_param(None, name, source)
+    (batched,) = common.all_gather_params_async([(SimpleNamespace(name=name), source)])
+    for output in (single, batched):
+        assert output.is_contiguous() and not output.requires_grad
+        assert output.data_ptr() != source.data_ptr()
+        assert torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
+        output.add_(1)
+        assert torch.equal(source, expected), "Export consumers must not mutate the source weight"

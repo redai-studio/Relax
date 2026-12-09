@@ -103,3 +103,33 @@ def test_agentic_converter_does_not_transfer_raw_reward(reward_utils):
 
     assert train_data["rewards"] == [0.5]
     assert "raw_reward" not in train_data
+
+
+def test_debug_grpo_normalizes_complete_groups_before_dp_slice(reward_utils, monkeypatch):
+    from relax.utils.training import train_dump_utils
+    from relax.utils.types import Sample
+
+    # Balanced DP rows split both reward groups. Normalizing either rank alone
+    # must fail; the complete groups have hand-computed means 1 and 6.
+    samples = [
+        Sample(tokens=[10, index], response_length=1, index=index, group_index=group, reward=reward)
+        for index, (group, reward) in enumerate([(0, 0.0), (1, 4.0), (0, 2.0), (1, 8.0)])
+    ]
+    monkeypatch.setattr(train_dump_utils, "load_debug_rollout_samples", lambda _path, _args: samples)
+    args = _args(
+        advantage_estimator="grpo",
+        grpo_std_normalization=False,
+        debug_train_only=True,
+        multimodal_keys=None,
+        use_opd=False,
+        reward_key=None,
+        load_debug_rollout_data="rollout-{rollout_id}.pt",
+        load_debug_rollout_data_subsample=None,
+    )
+    first = reward_utils.get_debug_data(args, rollout_id=0, batch_size=2, dp_rank=0)
+    second = reward_utils.get_debug_data(args, rollout_id=0, batch_size=2, dp_rank=1)
+    assert first["sample_indices"] == [0, 1]
+    assert second["sample_indices"] == [2, 3]
+    assert first["rewards"] == [-1.0, -2.0]
+    assert second["rewards"] == [1.0, 2.0]
+    assert first["tokens"] + second["tokens"] == [sample.tokens for sample in samples]

@@ -146,6 +146,8 @@ def test_receiver_control_failure_reaches_every_training_rank(rollout_backend, m
 
 def test_dcs_weight_bucket_selects_only_registered_nextn_drafts(monkeypatch):
     backend = object.__new__(device_direct.DeviceDirectBackend)
+    # This CPU protocol test bypasses the constructor and mocks transport.
+    backend.device = torch.device("cpu")
     backend._group_name = "pp0"
     backend._model_update_groups = object()
     backend.weight_version = 1
