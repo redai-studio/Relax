@@ -13,8 +13,11 @@ trading GPU memory for overlap through TE's native scheduler.
 
 In the default qsa policy, GDN layers use whole-layer MCore checkpoints, except
 layers containing PLE, which retain selective GDN/MoE checkpoints. QSA layers checkpoint MoE; MTP
-and heads remain resident. There is no second transfer scheduler. Only
-sequential PP=1 training is supported, with each microbatch's backward
+and heads remain resident. QSA layers split their pre-MoE saves from layer-tail
+saves: TE's manual controller starts the prefix at MoE entry, while the native
+layer scheduler handles the tail. MoE checkpoint inputs stay resident. Both
+controllers share one transfer stream and the configured resident-layer window.
+Only sequential PP=1 training is supported, with each microbatch's backward
 completed before the next forward.
 """
 
@@ -194,6 +197,7 @@ class _DecoderOffload:
         offload_layers: set[int] | None = None,
         checkpoint_layers: set[int] | None = None,
         metadata_dispatchers: list[tuple[int, Any]] | None = None,
+        early_offload_modules: dict[int, torch.nn.Module] | None = None,
     ) -> None:
         resident_layers = Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD_RESIDENT_LAYERS
         if not 2 <= resident_layers < len(layers):
@@ -221,14 +225,67 @@ class _DecoderOffload:
         self.metadata_gate = (
             _MetadataFirstOffload(self.synchronizer, metadata_dispatchers) if metadata_dispatchers else None
         )
+        self.resident_layers = resident_layers
+        self.prefix = cpu_offload.ManualOffloadSynchronizer(
+            len(layers), offload_stream=self.synchronizer.offload_stream
+        )
+        self.prefix_layers = {
+            index
+            for index in (early_offload_modules or {})
+            if index in self.offload_layers
+            and index < len(layers) - resident_layers
+            and index not in self.checkpoint_layers
+        }
+        self.collect_prefix = False
+        if Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD_TRACE:
+            for index in self.prefix_layers:
+                state = self.prefix.layer_states[index]
+                for method in ("start_offload", "release_activation_forward_gpu_memory", "start_reload", "pop_tensor"):
+                    setattr(state, method, _trace_transfer(getattr(state, method), index, f"prefix/{method}"))
+        self.prefix_metadata_gate = (
+            _MetadataFirstOffload(self.prefix, metadata_dispatchers)
+            if self.prefix_layers and metadata_dispatchers
+            else None
+        )
+        for index in self.prefix_layers:
+            self._wrap_moe(early_offload_modules[index], index)
         self.next_layer = 0
         self.pending_backward = False
         for index, layer in enumerate(layers):
             layer.forward = self._wrap(layer, index, len(layers))
 
     def _finish_backward(self) -> None:
+        for index in self.prefix_layers:
+            self.prefix.layer_states[index].release_all_memory()
         self.pending_backward = False
         self.next_layer = 0
+
+    def _wrap_moe(self, moe: torch.nn.Module, index: int) -> None:
+        native = moe.forward
+
+        @wraps(native)
+        def forward(*args: Any, **kwargs: Any) -> Any:
+            if self.pending_backward or not moe.training or not self.collect_prefix:
+                return native(*args, **kwargs)
+            self.collect_prefix = False
+            # Seal the pre-MoE saves before starting transfers; subsequent saves
+            # go into the existing layer-tail group, never an in-flight group.
+            self.prefix.layer_states[index].start_offload()
+            # Native MoE checkpoint inputs must stay resident so replay itself
+            # can overlap attention H2D. Its inner activations remain recomputed.
+            with torch.autograd.graph.saved_tensors_hooks(lambda tensor: tensor, lambda tensor: tensor):
+                return native(*args, **kwargs)
+
+        moe.forward = forward
+
+    def _prefix_backward(self, index: int) -> None:
+        # As in TE's default scheduler, the previous sequential layer has
+        # completed its backward before the next layer's prehook executes.
+        if index + 1 in self.prefix_layers:
+            self.prefix.layer_states[index + 1].release_all_memory()
+        target = index - self.resident_layers + 1
+        if target in self.prefix_layers:
+            self.prefix.layer_states[target].start_reload()
 
     def _wrap(self, layer: torch.nn.Module, index: int, count: int) -> Callable[..., Any]:
         native_forward = layer.forward
@@ -237,8 +294,18 @@ class _DecoderOffload:
             if index not in self.offload_layers or _is_parameter_storage(tensor, layer):
                 # Parameter storage remains under the distributed wrapper's
                 # ownership; the transfer engine must not copy these views.
-                return tensor
-            return self.synchronizer.push_tensor(tensor)
+                return ("resident", tensor)
+            if self.collect_prefix and index in self.prefix_layers:
+                return ("prefix", self.prefix.layer_states[index].push_tensor(tensor))
+            return ("tail", self.synchronizer.push_tensor(tensor))
+
+        def unpack(saved: Any) -> torch.Tensor:
+            group, value = saved
+            if group == "resident":
+                return value
+            if group == "prefix":
+                return self.prefix.layer_states[index].pop_tensor(value)
+            return self.synchronizer.pop_tensor(value)
 
         @wraps(native_forward)
         def forward(*args: Any, **kwargs: Any) -> Any:
@@ -248,6 +315,10 @@ class _DecoderOffload:
                 raise RuntimeError(
                     "Activation offload requires ordered layers and a completed backward per microbatch"
                 )
+            release = index - self.resident_layers
+            if release in self.prefix_layers:
+                self.prefix.layer_states[release].release_activation_forward_gpu_memory()
+            self.collect_prefix = index in self.prefix_layers
             if index in self.checkpoint_layers:
                 # Advance an empty TE group, then save the layer input on GPU.
                 # The original FSDP output hook gathers weights before replay;
@@ -256,10 +327,17 @@ class _DecoderOffload:
                     pass
                 result = _checkpoint_layer(native_forward, args, kwargs)
             else:
-                with self.context, torch.autograd.graph.saved_tensors_hooks(pack, self.synchronizer.pop_tensor):
+                with self.context, torch.autograd.graph.saved_tensors_hooks(pack, unpack):
                     result = native_forward(*args, **kwargs)
+            if self.collect_prefix:
+                # Conditional layers may skip MoE entirely. Still finish their
+                # saves and honor the same release/reload lifecycle.
+                self.collect_prefix = False
+                self.prefix.layer_states[index].start_offload()
             hidden = result[0] if isinstance(result, tuple) else result
             self.commit(hidden)
+            if self.prefix_layers:
+                hidden.grad_fn.register_prehook(lambda *unused: self._prefix_backward(index))
             self.next_layer += 1
             if index == count - 1:
                 self.pending_backward = True
@@ -321,10 +399,13 @@ def install(chunks: list[torch.nn.Module]) -> None:
         ):
             raise ValueError("Activation offload requires native GDN recomputation in non-QSA layers")
     metadata_dispatchers = []
+    early_offload_modules = {}
     for layer_index, layer in enumerate(layers):
         moes = [module for module in layer.modules() if isinstance(module, MoELayer)]
         if not moes or any(not module.moe_layer_recompute for module in moes):
             raise ValueError("Activation offload requires native MoE recomputation in every decoder layer")
+        if isinstance(layer.self_attention, QwenSparseSelfAttention) and len(moes) == 1:
+            early_offload_modules[layer_index] = moes[0]
         for moe in moes:
             dispatcher = getattr(moe, "token_dispatcher", None)
             if (
@@ -364,7 +445,13 @@ def install(chunks: list[torch.nn.Module]) -> None:
     if {index for index, _ in metadata_dispatchers} != set(range(len(layers))):
         metadata_dispatchers = []
         logger.warning("MoE metadata-first offload unavailable for this dispatcher; retaining native TE scheduling")
-    stack._relax_activation_offload = _DecoderOffload(layers, offload_layers, checkpoint_layers, metadata_dispatchers)
+    stack._relax_activation_offload = _DecoderOffload(
+        layers, offload_layers, checkpoint_layers, metadata_dispatchers, early_offload_modules
+    )
+    logger.info(
+        "QSA pre-MoE activation groups enabled for layers %s",
+        sorted(index + 1 for index in stack._relax_activation_offload.prefix_layers),
+    )
     if metadata_dispatchers:
         logger.info("Activation D2H deferred until the following MoE metadata completion event")
     if scope == "all_non_moe":

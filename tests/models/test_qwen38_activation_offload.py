@@ -139,3 +139,82 @@ def test_activation_offload_transfers_and_preserves_gradients_across_microbatche
         for layer in actual:
             hidden = layer(hidden)[0]
     assert adapter.next_layer == 0
+
+
+class _StagedMoE(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.branch = _CheckpointedBranch()
+        self.metadata_dispatcher = None
+
+    def forward(self, hidden):
+        if self.metadata_dispatcher is not None:
+            self.metadata_dispatcher._maybe_dtoh_and_synchronize("before_permutation_1")
+        return checkpoint(self.branch, hidden, use_reentrant=True)
+
+
+class _StagedLayer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.attention = _CheckpointedBranch()
+        self.moe = _StagedMoE()
+
+    def forward(self, hidden):
+        attention = self.attention(hidden)
+        return attention + self.moe(attention), None
+
+
+@pytest.mark.parametrize("metadata_first", [False, True])
+def test_activation_offload_prefix_transfers_before_moe_and_preserves_gradients(monkeypatch, metadata_first):
+    te = pytest.importorskip("transformer_engine.pytorch.cpu_offload")
+    if version("transformer-engine").split(".")[:2] != ["2", "18"] or te.NVTE_CPU_OFFLOAD_V1:
+        pytest.skip("Adapter requires the TE 2.18 v2 offload engine")
+    monkeypatch.setenv("RELAX_QWEN38_ACTIVATION_OFFLOAD_RESIDENT_LAYERS", "2")
+    torch.manual_seed(812)
+    reference = torch.nn.ModuleList([_StagedLayer() for _ in range(4)])
+    actual = deepcopy(reference)
+    dispatchers = []
+    if metadata_first:
+        for index, layer in enumerate(actual):
+            layer.moe.metadata_dispatcher = _MetadataDispatcher()
+            dispatchers.append((index, layer.moe.metadata_dispatcher))
+    adapter = _DecoderOffload(
+        list(actual),
+        metadata_dispatchers=dispatchers,
+        early_offload_modules={index: layer.moe for index, layer in enumerate(actual)},
+    )
+    starts = []
+    # Observe the actual TE enqueue; it must occur inside the current layer,
+    # before its MoE expert computation, not at the next layer boundary.
+    for index in adapter.prefix_layers:
+        actual[index].moe.branch.register_forward_pre_hook(
+            lambda module, args, index=index: starts.append(
+                (index, adapter.prefix.layer_states[index].state, adapter.pending_backward)
+            )
+        )
+    for rows in (1280, 1024):
+        starts.clear()
+        x = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        y = x.detach().clone().requires_grad_()
+        expected, result = x, y
+        for layer in reference:
+            expected = layer(expected)[0]
+        for layer in actual:
+            result = layer(result)[0]
+        assert starts == [(0, "offload_started", False), (1, "offload_started", False)]
+        assert adapter.prefix.get_offloaded_total_size_mb() > 0
+        # This layer's tail is only an add; its sole potential large save is
+        # the MoE checkpoint input, which must not enter the tail transfer group.
+        assert adapter.synchronizer.get_offloaded_total_size_mb() == 0
+        if metadata_first:
+            assert not adapter.prefix_metadata_gate.pending
+        torch.testing.assert_close(result, expected)
+        expected.square().mean().backward()
+        result.square().mean().backward()
+        torch.testing.assert_close(y.grad, x.grad)
+        for parameter, original in zip(actual.parameters(), reference.parameters()):
+            torch.testing.assert_close(parameter.grad, original.grad)
+            parameter.grad = original.grad = None
+        assert adapter.prefix.get_offloaded_total_size_mb() == 0
+        assert not adapter.pending_backward
+        assert adapter.next_layer == 0
