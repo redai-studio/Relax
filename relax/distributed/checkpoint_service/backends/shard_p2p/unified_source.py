@@ -486,7 +486,7 @@ class UnifiedMegatronSource:
         weights: Mapping[str, torch.Tensor],
         *,
         gloo_group: Any,
-        chunk_bytes: int = 64 * 1024 * 1024,
+        chunk_bytes: int,
         device: torch.device | None = None,
     ) -> Iterator[list[tuple[str, torch.Tensor]]]:
         """Yield converted HF fallback chunks purely via CPU Gloo (ZERO
@@ -608,7 +608,7 @@ class UnifiedMegatronSource:
         weights: Mapping[str, torch.Tensor],
         *,
         gloo_group: Any,
-        chunk_bytes: int = 256 * 1024 * 1024,
+        chunk_bytes: int,
         device: torch.device,
     ) -> Iterator[list[tuple[str, torch.Tensor]]]:
         """Export `<0.3%` non-expert fallback params via Base's fast GPU

@@ -524,7 +524,11 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
     state.local_channels.clear()
     for src_rank_str, shm_name in cmd.get("ipc_signal_names_by_dst", {}).get(my_key, {}).items():
         state.local_channels[int(src_rank_str)] = LocalIpcSignalChannel(str(shm_name), create=False)
-    for src_rank_str, peer_meta in cmd.get("actor_endpoints", {}).items():
+    actor_endpoints = cmd.get("actor_endpoints", {})
+    active_actor_ranks = {int(src_rank_str) for src_rank_str in actor_endpoints}
+    for stale_peer in sorted(set(state.pool._peer_names) - active_actor_ranks):
+        state.pool.disconnect_peer(stale_peer)
+    for src_rank_str, peer_meta in actor_endpoints.items():
         state.pool.connect_peer(int(src_rank_str), peer_meta)
     raw_slots = cmd.get("slots_by_dst", {}).get(my_key, [])
     param_table = cmd.get("param_table")

@@ -35,7 +35,8 @@ def _allocate_snapshots(
     from torch.distributed.tensor import DTensor
 
     if not on_device:
-        use_pin = _PIN_MEMORY and device_module.is_available()
+        torch_dev = device_utils.get_torch_device_module()
+        use_pin = bool(_PIN_MEMORY and torch_dev is not None and torch_dev.is_available())
         by_dtype: dict[torch.dtype, list[tuple[str, torch.Tensor]]] = defaultdict(list)
         for name, tensor in tensors:
             if isinstance(tensor, DTensor) or tensor.numel() == 0:

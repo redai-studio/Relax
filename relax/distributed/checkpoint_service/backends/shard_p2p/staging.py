@@ -321,6 +321,7 @@ class StagingPool:
         self.agent: Any = None
         self._registrations: list[Any] = []
         self._peer_names: dict[int, str] = {}
+        self._peer_meta_b64: dict[int, str] = {}
         self._peer_rx_ptrs: dict[int, tuple[int, int, int]] = {}  # dst_rank -> (ptr0, ptr1, dev_idx)
         self._reusable_handles: dict[tuple[int, int, int, int, int], Any] = {}
         self._handle_reuse_ok: bool | None = None
@@ -383,18 +384,26 @@ class StagingPool:
         return lookup
 
     def connect_peer(self, peer_rank: int, meta: Mapping[str, Any]) -> None:
-        if self.agent is None or not meta.get("agent_metadata"):
+        meta_b64 = meta.get("agent_metadata") or ""
+        if self.agent is None or not meta_b64:
             return
-        peer_name = self.agent.add_remote_agent(base64.b64decode(meta["agent_metadata"]))
-        self._peer_names[peer_rank] = peer_name
         rx_ptrs = meta.get("rx_ptrs") or []
-        if len(rx_ptrs) == 2:
-            self._peer_rx_ptrs[peer_rank] = (int(rx_ptrs[0]), int(rx_ptrs[1]), int(meta["device_index"]))
+        new_rx = (int(rx_ptrs[0]), int(rx_ptrs[1]), int(meta["device_index"])) if len(rx_ptrs) == 2 else None
+        if peer_rank in self._peer_names:
+            if self._peer_meta_b64.get(peer_rank) == meta_b64 and self._peer_rx_ptrs.get(peer_rank) == new_rx:
+                return
+            self.disconnect_peer(peer_rank)
+        peer_name = self.agent.add_remote_agent(base64.b64decode(meta_b64))
+        self._peer_names[peer_rank] = peer_name
+        self._peer_meta_b64[peer_rank] = meta_b64
+        if new_rx is not None:
+            self._peer_rx_ptrs[peer_rank] = new_rx
 
     def disconnect_peer(self, peer_rank: int) -> None:
         """Isolate and remove a single unhealthy/removed engine without
         affecting others."""
         peer_name = self._peer_names.pop(peer_rank, None)
+        self._peer_meta_b64.pop(peer_rank, None)
         self._peer_rx_ptrs.pop(peer_rank, None)
         stale_keys = [k for k in self._reusable_handles if k[0] == peer_rank]
         for key in stale_keys:
@@ -450,6 +459,8 @@ class StagingPool:
         return hdl, True
 
     def close(self) -> None:
+        for peer_rank in list(self._peer_names):
+            self.disconnect_peer(peer_rank)
         for hdl in self._reusable_handles.values():
             if self.agent is not None:
                 self.agent.release_xfer_handle(hdl)

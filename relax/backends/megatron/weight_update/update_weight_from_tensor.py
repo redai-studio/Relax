@@ -93,6 +93,9 @@ class UpdateWeightFromTensor:
             and not args.rollout_external
             and args.megatron_to_hf_mode == "bridge"
             and not quantization_config
+            and not getattr(args, "use_megatron_fsdp", False)
+            and not getattr(args, "sglang_speculative_algorithm", None)
+            and not getattr(args, "enable_mtp_training", False)
         )
         self._shard_p2p_driver: Any = None
         self._shard_p2p_source: Any = None

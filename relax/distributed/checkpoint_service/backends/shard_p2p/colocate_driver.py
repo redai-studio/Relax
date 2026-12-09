@@ -214,33 +214,42 @@ class ColocateShardP2PDriver:
         )
 
         # 3. Allocate Actor StagingPool only on ranks that actually emit direct slots
-        my_slots = schedule.slots_by_src.get(self.rank, ())
-        need_h2d = bool(my_slots)
-        need_tx = any(bool(slot.remote_writes) for slot in my_slots)
-        pool = self.ensure_pool(need_h2d=need_h2d, need_tx=need_tx)
+        setup_error: str | None = None
+        my_bind_contrib: tuple[int, dict[str, Any], dict[str, Any], dict[str, str]] = (self.rank, {}, {}, {})
+        try:
+            my_slots = schedule.slots_by_src.get(self.rank, ())
+            need_h2d = bool(my_slots)
+            need_tx = any(bool(slot.remote_writes) for slot in my_slots)
+            pool = self.ensure_pool(need_h2d=need_h2d, need_tx=need_tx)
 
-        # Connect remote Rollout peers on Actor's NIXL agent
-        reply_by_rank = {int(r["rollout_rank"]): r for r in rollout_replies}
-        my_remote_dsts = {pw.dst_rank for slot in my_slots for pw in slot.remote_writes}
-        for dst_rank in sorted(my_remote_dsts):
-            pool.connect_peer(dst_rank, reply_by_rank[dst_rank]["endpoint"])
+            # Connect remote Rollout peers on Actor's NIXL agent
+            reply_by_rank = {int(r["rollout_rank"]): r for r in rollout_replies}
+            my_remote_dsts = {pw.dst_rank for slot in my_slots for pw in slot.remote_writes}
+            for stale_peer in sorted(set(pool._peer_names) - my_remote_dsts):
+                pool.disconnect_peer(stale_peer)
+            for dst_rank in sorted(my_remote_dsts):
+                pool.connect_peer(dst_rank, reply_by_rank[dst_rank]["endpoint"])
 
-        # Export 1 fresh CUDA IPC handle + 16B POSIX shm signal ring per same-host Rollout consumer
-        for ch in self._local_channels.values():
-            ch.close()
-        self._local_channels.clear()
-        my_local_dsts = sorted({dst_rank for slot in my_slots for dst_rank in slot.local_ipc_scatters})
-        my_ipc_exports = (
-            {str(dst_rank): pool.export_h2d_ipc() for dst_rank in my_local_dsts}
-            if self.device.type == "cuda" and my_local_dsts
-            else {}
-        )
-        my_signal_names: dict[str, str] = {}
-        for dst_rank in my_local_dsts:
-            shm_name = f"rlxsp2p_{self._session_tag}_{self.rank}_{dst_rank}"
-            self._local_channels[dst_rank] = LocalIpcSignalChannel(shm_name, create=True)
-            my_signal_names[str(dst_rank)] = shm_name
-        my_bind_contrib = (self.rank, pool.endpoint_metadata(), my_ipc_exports, my_signal_names)
+            # Export 1 fresh CUDA IPC handle + 16B POSIX shm signal ring per same-host Rollout consumer
+            for ch in self._local_channels.values():
+                ch.close()
+            self._local_channels.clear()
+            my_local_dsts = sorted({dst_rank for slot in my_slots for dst_rank in slot.local_ipc_scatters})
+            my_ipc_exports = (
+                {str(dst_rank): pool.export_h2d_ipc() for dst_rank in my_local_dsts}
+                if self.device.type == "cuda" and my_local_dsts
+                else {}
+            )
+            my_signal_names: dict[str, str] = {}
+            for dst_rank in my_local_dsts:
+                shm_name = f"rlxsp2p_{self._session_tag}_{self.rank}_{dst_rank}"
+                self._local_channels[dst_rank] = LocalIpcSignalChannel(shm_name, create=True)
+                my_signal_names[str(dst_rank)] = shm_name
+            my_bind_contrib = (self.rank, pool.endpoint_metadata(), my_ipc_exports, my_signal_names)
+        except Exception as exc:
+            setup_error = str(exc) or type(exc).__name__
+
+        _raise_if_any_rank_failed(setup_error, self.gloo_group, "Shard P2P local endpoint setup failed")
 
         if self.gloo_group is not None and dist.is_initialized():
             all_contribs = [None] * self.world_size
@@ -335,9 +344,16 @@ class ColocateShardP2PDriver:
                 exec_cmd = encode_command(
                     "execute_sync", {"version": version, "timeout_s": timeout_s, "verify": verify}
                 )
-                futures = [async_rpc_launcher(engine, exec_cmd) for engine in rollout_engines]
+                for engine in rollout_engines:
+                    futures.append(async_rpc_launcher(engine, exec_cmd))
             except Exception as exc:
                 launch_error = str(exc) or type(exc).__name__
+                if futures:
+                    try:
+                        rpc_waiter(futures)
+                    except Exception:
+                        pass
+                    futures = []
 
         _raise_if_any_rank_failed(launch_error, self.gloo_group, "Shard P2P execute_sync launch failed")
 

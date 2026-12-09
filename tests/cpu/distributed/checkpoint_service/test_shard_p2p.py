@@ -667,8 +667,13 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch) -> 
         size=16 * 4,
         attrs={"tensor_model_parallel": True, "partition_dim": 0},
     )
+
+    class _IdentityConverter:
+        def convert(self, name: str, tensor: torch.Tensor):
+            return [(name.replace("module.module.language_model.decoder.", "model."), tensor)]
+
     fake_iter = SimpleNamespace(
-        _bridge_converter=None,
+        _bridge_converter=_IdentityConverter(),
         _non_expert_buckets=[[info_a_log]],
         _expert_buckets=[],
         _vanilla_key_map={info_a_log.name: "v_alog"},
@@ -692,11 +697,39 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch) -> 
         direct_logical_params=frozenset(),
         parallel_coords=(0, 0, 0, 0, 2, 0, 1, 0),
     )
-    assert len(src._fallback_plan) == 1
-    item = src._fallback_plan[0]
-    assert item.owner_ranks == (0, 1)
-    assert item.is_tp_sharded is True
     assert fb_bytes == info_a_log.size * 2
+
+    # Execute the real fallback iterator with distinct TP0/TP1 shards and verify
+    # the restored HF tensor matches the independent concatenation of (rank 0, rank 1).
+    import sys
+    from types import ModuleType
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as us
+
+    if "relax.backends.megatron.weight_update.common" not in sys.modules:
+        try:
+            __import__("relax.backends.megatron.weight_update.common")
+        except ImportError:
+            stub_common = ModuleType("relax.backends.megatron.weight_update.common")
+            stub_common._restore_tp_weight = lambda _name, parts, pdim, _splits: torch.cat(parts, dim=pdim)
+            monkeypatch.setitem(sys.modules, "relax.backends.megatron.weight_update.common", stub_common)
+
+    tp0_shard = torch.arange(16, dtype=torch.float32)
+    tp1_shard = torch.arange(100, 116, dtype=torch.float32)
+    expected_full = torch.cat([tp0_shard, tp1_shard], dim=0)
+
+    def _fake_gloo_gather(local_pairs, *, rank, world_size, gloo_group):
+        if any(k.startswith("0\x00") for k, _ in local_pairs):
+            return list(local_pairs) + [(f"1\x00{info_a_log.name}", tp1_shard)]
+        return list(local_pairs)
+
+    monkeypatch.setattr(us, "_gloo_gather_named_tensors", _fake_gloo_gather)
+    chunks = list(src.iter_fallback_hf_chunks({"v_alog": tp0_shard}, gloo_group=object(), chunk_bytes=4096))
+    assert len(chunks) == 1
+    assert len(chunks[0]) == 1
+    hf_name, restored = chunks[0][0]
+    assert hf_name == "model.layers.0.self_attention.A_log"
+    assert torch.equal(restored, expected_full)
 
     # Missing tp=1 shard must raise RuntimeError (never silently concatenate partial/wrong shards)
     broken_entries = [(0, (0, 0, 0, 0, 2, 0, 1, 0), [info_a_log.name], {})]
@@ -908,3 +941,106 @@ def test_shard_p2p_send_hf_chunk_stream_partial_colocate_mopd(monkeypatch) -> No
     assert len(waited_calls) == 1
     assert waited_calls[0][1] == "pack failed on rollout rank"
     assert waited_calls[0][2] is True
+
+
+def test_staging_pool_reconnect_disconnects_replaced_and_stale_peers() -> None:
+    """Re-binding after rollout recovery must unregister replaced NIXL remote
+    agents and disconnect removed peers instead of leaking stale metadata."""
+    import base64
+
+    from relax.backends.sglang.shard_p2p_loader import _handle_bind_schedule, _ShardP2PReceiverState
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import StagingPool
+
+    class _FakeAgent:
+        def __init__(self) -> None:
+            self.added: list[bytes] = []
+            self.removed: list[str] = []
+
+        def add_remote_agent(self, raw: bytes) -> str:
+            self.added.append(raw)
+            return raw.decode("utf-8")
+
+        def remove_remote_agent(self, name: str) -> None:
+            self.removed.append(name)
+
+        def release_xfer_handle(self, _hdl) -> None:
+            pass
+
+        def deregister_memory(self, _reg) -> None:
+            pass
+
+    agent = _FakeAgent()
+    pool = StagingPool(torch.device("cpu"), slot_bytes=1024)
+    pool.agent = agent
+
+    meta_a_v1 = {"agent_metadata": base64.b64encode(b"actor-r0-v1").decode(), "rx_ptrs": [], "device_index": 0}
+    meta_b_v1 = {"agent_metadata": base64.b64encode(b"actor-r1-v1").decode(), "rx_ptrs": [], "device_index": 1}
+    meta_a_v2 = {"agent_metadata": base64.b64encode(b"actor-r0-v2").decode(), "rx_ptrs": [], "device_index": 0}
+
+    model = torch.nn.Linear(2, 2)
+    model._relax_shard_p2p_state = _ShardP2PReceiverState(
+        pool=pool,
+        rollout_rank=0,
+        tp_rank=0,
+        pp_rank=0,
+        replica_id=0,
+        identity={},
+        needs_native_refresh=False,
+    )
+
+    # First bind: connects peers 0 and 1
+    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v1, "1": meta_b_v1}, "slots_by_dst": {}}, 0)
+    assert agent.added == [b"actor-r0-v1", b"actor-r1-v1"]
+    assert agent.removed == []
+
+    # Same metadata re-bind: reuses unchanged peers with zero add/remove churn
+    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v1, "1": meta_b_v1}, "slots_by_dst": {}}, 0)
+    assert agent.added == [b"actor-r0-v1", b"actor-r1-v1"]
+    assert agent.removed == []
+
+    # Recovery re-bind: peer 0 replaced by v2 UUID, peer 1 removed -> both old agents unregistered
+    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v2}, "slots_by_dst": {}}, 0)
+    assert agent.removed == ["actor-r1-v1", "actor-r0-v1"]
+    assert agent.added == [b"actor-r0-v1", b"actor-r1-v1", b"actor-r0-v2"]
+    assert set(pool._peer_names.keys()) == {0}
+    pool.close()
+    assert agent.removed == ["actor-r1-v1", "actor-r0-v1", "actor-r0-v2"]
+
+
+def test_colocate_driver_error_coordination_across_ranks(monkeypatch) -> None:
+    """Verify sync_direct_weights propagates rank-0 RPC failures across all
+    Actor ranks instead of letting peers hang on a bare barrier."""
+    import torch.distributed as dist
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import ColocateShardP2PDriver
+
+    # Simulate 2-rank Gloo collective: rank 0 fails in rpc_waiter, rank 1 has None error -> both raise!
+    collected: list[str | None] = []
+
+    def _fake_all_gather(out_list, local_err, group=None):
+        # First barrier (launch) succeeds; second barrier (sync) carries rank 0's failure to all ranks.
+        collected.append(local_err)
+        out_list[:] = [local_err, None] if len(out_list) == 2 else [local_err]
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "all_gather_object", _fake_all_gather)
+
+    driver = ColocateShardP2PDriver(
+        rank=0, local_rank=0, world_size=2, gloo_group=object(), slot_bytes=1024, device=torch.device("cpu")
+    )
+    driver.ensure_pool(need_h2d=False, need_tx=False)
+    driver.schedule = SimpleNamespace(slots_by_src={})
+
+    with pytest.raises(RuntimeError, match="receiver exploded"):
+        driver.sync_direct_weights(
+            version=1,
+            source_tensors={},
+            rollout_engines=[object()],
+            async_rpc_launcher=lambda _e, _cmd: "fut",
+            rpc_waiter=lambda _futs: [{"success": False, "message": "receiver exploded"}],
+        )
+    # Launch stage saw None, sync stage saw the captured error -> both ranks exit cleanly together.
+    assert collected[0] is None
+    assert collected[1] is not None and "receiver exploded" in collected[1]
+    driver.close()
