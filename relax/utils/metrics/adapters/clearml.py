@@ -59,7 +59,10 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
         if config_json is not None:
             self._task.connect_configuration(json.loads(config_json), name="Hyperparameters")
             self._task.connect_configuration(
-                {"repo_root": str(repo_root), "config json": config_json},
+                {
+                    "repo_root": str(repo_root),
+                    "config json": config_json,
+                },
                 name="config",
             )
         self._task.connect_configuration(
