@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Reduced-layer full-recompute profile: 32 GPUs, TP1/PP1/CP8/EP8, native BF16 MoE.
+# Reduced-layer full-recompute profile: 32 GPUs, TP1/PP1/CP8/EP8, MoK BF16 MoE.
 # Run from the existing training cluster with MODEL_DIR (HF model directory),
 # DATA_DIR (JSONL directory), SAVE_DIR (shared output root), and MEGATRON set.
+# Requires the baseline MoK runtime supporting fsdp_bf16_study; expose its
+# Python overlay through the existing QWEN38_EXTRA_PYTHONPATH when needed.
 # Example (all paths must be shared across the four GPU nodes):
 # MODEL_DIR=/shared/models/Qwen3.8-Flash-Next DATA_DIR=/shared/datasets \
 # SAVE_DIR=/shared/profile-runs MEGATRON=/shared/Megatron-LM \
@@ -243,6 +245,8 @@ TRAIN_ARGS=(
     --no-offload-train
     --empty-unused-memory-level 0
     --moe-token-dispatcher-type alltoall
+    --moe-megakernel-backend mok
+    --moe-megakernel-backend-config '{"shared_expert_mode":"native","fixed_num_local_tokens":131072,"macrobatch_size":262144,"fwd_num_comm_sms":48,"bwd_num_comm_sms":56,"fsdp_bf16_study":true}'
     --optimizer adam
     --lr 2e-5
     --lr-decay-style cosine
