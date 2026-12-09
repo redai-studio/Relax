@@ -146,23 +146,7 @@ diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/en
      # uuid keeps rids unique across tokenizer workers (a bare time.time() can
      # collide, and colliding rids overwrite each other's detokenize state).
      rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
-@@ -952,6 +952,15 @@
- )
- async def generate_request(obj: GenerateReqInput, request: Request):
-     """Handle a generate request."""
-+    # Relax routing replay: sglang_router 0.3.2 drops the per-request
-+    # return_routed_experts field before the engine sees it. Re-apply it for
-+    # training rollouts (return_logprob=True) while capture is enabled.
-+    if getattr(obj, "return_logprob", False):
-+        _tm = getattr(_global_state, "tokenizer_manager", None)
-+        if _tm is not None and getattr(
-+            _tm.server_args, "enable_return_routed_experts", False
-+        ):
-+            obj.return_routed_experts = True
-     # Starlette caches the parsed body, so this is the schema check, not a
-     # second decode.
-     contract_error = generate_contract_error(await request.json())
-@@ -2619,8 +2628,12 @@ def _multi_tokenizer_warmup_kwargs(server_args: ServerArgs, worker_id: int):
+@@ -2619,8 +2619,12 @@ def _multi_tokenizer_warmup_kwargs(server_args: ServerArgs, worker_id: int):
  
  
  def _freeze_gc_after_server_warmup(server_args: ServerArgs):
