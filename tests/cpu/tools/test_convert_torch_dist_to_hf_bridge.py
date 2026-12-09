@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import importlib.util
+import io
 import json
 import sys
 import weakref
@@ -95,6 +96,59 @@ def test_build_lora_checkpoint_spec_rejects_half_pair():
     metadata = _metadata({"decoder.layers.0.in_proj.adapter.linear_in.weight": (32, 4096)})
     with pytest.raises(ValueError, match="incomplete LoRA adapter pair"):
         converter._build_lora_checkpoint_spec(metadata)
+
+
+def test_optimizer_moments_are_excluded_from_adapter_reconstruction(tmp_path):
+    import torch.distributed.checkpoint as dcp
+
+    prefix = "decoder.layers.0.linear.adapter."
+    adapters = {prefix + "linear_in.weight": torch.ones(2, 4), prefix + "linear_out.weight": torch.ones(4, 2)}
+    moments = {"chained_0.optimizer.state.exp_avg." + key: torch.zeros_like(value) for key, value in adapters.items()}
+    dcp.save({**adapters, **moments}, checkpoint_id=tmp_path, no_dist=True)
+    spec = converter._build_lora_checkpoint_spec(converter._read_checkpoint_metadata(tmp_path))
+    assert spec["adapter_keys"] == set(adapters)
+    assert spec["target_modules"] == ["decoder.layers.0.linear"]
+
+
+def test_lightweight_dcp_restores_adapters_and_preserves_frozen_weights(tmp_path):
+    pytest.importorskip("megatron.bridge.training.checkpointing")
+    import torch.distributed as dist
+    import torch.distributed.checkpoint as dcp
+    from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
+    from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
+
+    class Layer(torch.nn.Module):
+        def sharded_state_dict(self):
+            return {key: ShardedTensor.from_rank_offsets(key, value) for key, value in self.state_dict().items()}
+
+    layer = Layer()
+    layer.proj = torch.nn.Linear(2, 2, bias=False)
+    layer.proj.adapter = torch.nn.Module()
+    layer.proj.adapter.linear_in = torch.nn.Linear(2, 1, bias=False)
+    layer.proj.adapter.linear_out = torch.nn.Linear(1, 2, bias=False)
+    frozen = layer.proj.weight.detach().clone()
+    a, b = torch.tensor([[2.0, 3.0]]), torch.tensor([[5.0], [7.0]])
+    common = io.BytesIO()
+    torch.save([{}], common)
+    common.seek(0)
+    common_key = ShardedObject("common_state", None, (1,), (0,)).unique_key
+    path = tmp_path / "checkpoint"
+    owned_group = not dist.is_initialized()
+    if owned_group:
+        dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=0, world_size=1)
+    try:
+        dcp.save(
+            {"proj.adapter.linear_in.weight": a, "proj.adapter.linear_out.weight": b, common_key: common},
+            checkpoint_id=path,
+        )
+        save_config(CheckpointingConfig("torch_dist", 1), str(path))
+        converter._restore_lora_weights([layer], str(path))
+    finally:
+        if owned_group:
+            dist.destroy_process_group()
+    torch.testing.assert_close(layer.proj.weight, frozen)
+    torch.testing.assert_close(layer.proj.adapter.linear_in.weight, a)
+    torch.testing.assert_close(layer.proj.adapter.linear_out.weight, b)
 
 
 def test_assert_adapter_coverage_rejects_silent_adapter_drop():
