@@ -3266,8 +3266,6 @@ class MegatronTrainRayActor(TrainRayActor):
                     # Publication is unconfirmed; retry after the next successful
                     # sync without stranding other ranks at their barrier.
                     backend = getattr(self.checkpoint_engine_client, "backend", None)
-                    if getattr(backend, "_previous_lookup", None) is not None:
-                        backend._previous_lookup = None
                     delta = getattr(backend, "delta_exporter", None)
                     if delta is not None:
                         delta.recipients_confirmed = False

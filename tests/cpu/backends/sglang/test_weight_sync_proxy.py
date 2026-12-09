@@ -1274,14 +1274,13 @@ def test_borrowed_dcs_flush_prepares_namespace_after_authenticated_flush(
     response = SimpleNamespace(
         status_code=200,
         headers={"Content-Type": "application/json"},
-        json=lambda: {"lookup_members": ["resident"]},
     )
     get = Mock(return_value=response)
     monkeypatch.setattr(device_direct.requests, "get", get)
 
     def prepare(version):
         get.assert_called_once_with(
-            "http://host:1234/flush_cache?lookup_attempt=attempt",
+            "http://host:1234/flush_cache",
             headers={"Authorization": "Bearer unit-test-admin"},
             timeout=5.0,
         )
@@ -1293,11 +1292,9 @@ def test_borrowed_dcs_flush_prepares_namespace_after_authenticated_flush(
     identity = (3, "host", 1234, 2, "replacement-actor")
     if namespace_failure:
         with pytest.raises(RuntimeError, match="namespace unconfirmed"):
-            engine._dcs_control(identity, "flush_cache", weight_version="2", lookup_attempt="attempt")
+            engine._dcs_control(identity, "flush_cache", weight_version="2")
     else:
-        assert engine._dcs_control(identity, "flush_cache", weight_version="2", lookup_attempt="attempt") == [
-            "resident"
-        ]
+        assert engine._dcs_control(identity, "flush_cache", weight_version="2") is None
     namespace.prepare.assert_called_once_with("2")
 
 

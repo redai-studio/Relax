@@ -597,28 +597,26 @@ def test_steady_intervals_and_recovery_run_through_the_receiver(options, expecte
         assert publish(7, force=True) == "requested_reseed"
         assert source._committed_deltas == sum(label.startswith("delta") for label in expected)
         if not options:
-            # Exercise the same ACK/receiver lifecycle with one immutable selected
-            # input. Only its owner can observe a checkpoint copy into the buffer.
+            import re
+            from argparse import Namespace
+
+            from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
+
+            source.param_filter = WeightSyncFilter(Namespace(), [])
+            source.param_filter.patterns.append(re.compile("^derived$"))
             source.sharded.iterator.host_ple_sources = {"derived": "derived"}
-            source.sharded.iterator.frozen_ple_inputs = lambda shards: {
-                "derived": (id(shards["derived"]), shards["derived"]._version)
-            }
+            source.sharded.iterator._vanilla_key_map = {"derived": "derived"}
             source.snapshot_budget_bytes = 2 * live["weight"].nbytes + live["derived"].nbytes
-            assert publish(8) == "frozen_ple_source_changed"
+            source.invalidate()
+            assert publish(8) == "snapshot_invalidated"
             source.snapshot_budget_bytes = 2 * live["weight"].nbytes
             assert source._acknowledged["derived"].is_set_to(live["derived"])
             live["weight"][0] += 1
             assert publish(9) == "delta"
             assert torch.equal(model.weight, live["weight"].T)
-            live["derived"].fill_(2)
-            assert publish(10) == "frozen_ple_source_changed"
-            assert torch.equal(model.derived, live["derived"].exp())
-            live["derived"] = torch.zeros_like(live["derived"])
-            assert publish(11) == "frozen_ple_source_changed"
-            assert torch.equal(model.derived, live["derived"].exp())
             source.sharded.native_only_reason = "Streamed HF rows require one complete native TP owner group"
             live["weight"].fill_(5)
-            assert publish(12) == "unsupported_streamed_layout"
+            assert publish(10) == "unsupported_streamed_layout"
             assert torch.equal(model.weight, live["weight"].T)
         if options == {"verify_every": 2}:
             assert publish(8) == "delta"
@@ -628,104 +626,6 @@ def test_steady_intervals_and_recovery_run_through_the_receiver(options, expecte
                 publish(9)
             assert source.failed and source._pending is None and source._acknowledged is confirmed
             assert source._version == receiver.version == "8" and source._committed_deltas == 5
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.parametrize("restart", [False, True])
-def test_frozen_lookup_flush_after_prestage_replays_only_a_lost_base(monkeypatch, tmp_path, restart):
-    from unittest.mock import Mock
-
-    import torch.distributed as dist
-
-    from relax.backends.megatron.weight_update.delta_export import DeltaWeight
-    from relax.distributed.weight_sync import transport
-    from relax.distributed.weight_sync.config import DeltaSyncConfig
-
-    source = exporter()
-    source.config = DeltaSyncConfig(stream="lookup", transport="nccl_socket", receive_overlap=True)
-    weights = {"weight": torch.zeros(2, 2), "derived": torch.zeros(2)}
-    dist.init_process_group("gloo", init_method=(tmp_path / "gloo").as_uri(), rank=0, world_size=1)
-    try:
-        source.begin(weights)
-        list(source.export(_owner_group=dist.group.WORLD))
-        source.commit()
-        source._version = "0"
-        weights["weight"][0, 0] = 9
-
-        def changed(*args, **kwargs):
-            yield [
-                DeltaWeight(
-                    "hf.weight", (2, 2), torch.float32, torch.tensor([0], dtype=torch.int32), torch.tensor([9.0])
-                )
-            ]
-
-        source.sharded.chunks = changed
-        original, replacement = Mock(), Mock()
-        for channel in (original, replacement):
-            channel.can_reuse.return_value = True
-            channel.connect.return_value = False
-            channel.can_stage.return_value = True
-            channel.route_frame.side_effect = lambda metadata, raw: (metadata, raw)
-            channel.apply.return_value = channel.send.return_value = set()
-            channel.finalize.return_value = {"final_full_names": [], "receivers": [{"force_full_seed": False}]}
-        source.transfer = original
-
-        def reconnect(*args):
-            assert source._version == "0" and not source._acknowledged["weight"].any()
-            assert source._pending is None
-            return replacement
-
-        monkeypatch.setattr(transport, "DeltaTransfer", reconnect)
-        lookup = {"attempt": "new", "same": True, "skip": False, "names": ["hf.lookup"], "publication": {}}
-
-        def flush():
-            # The actual exporter has finished prestaging a real encoded frame; no receiver may install it yet.
-            assert original.stage.called and not original.activate.called
-            lookup["skip"] = not restart
-
-        pause = Mock(side_effect=flush)
-        with source.publication(dist.group.WORLD):
-            result = source.synchronize_lookups(
-                lambda: weights,
-                lookup=lookup,
-                before_first_apply=pause,
-                engines=[],
-                gpu_counts=[],
-                version="1",
-                group=dist.group.WORLD,
-            )
-        pause.assert_called_once()
-        assert result["full"] is restart and source._version == "1"
-        if restart:
-            original.close.assert_called_once()
-            original.activate.assert_not_called()
-            original.finalize.assert_not_called()
-            assert replacement.begin.call_args.kwargs["seed"] is True
-            assert replacement.begin.call_args.kwargs["lookup_attempt"] == "new.seed"
-            replacement.finalize.assert_called_once()
-        else:
-            original.activate.assert_called_once()
-            original.close.assert_not_called()
-            replacement.begin.assert_not_called()
-
-        # A completed non-overlap flush distinguishes a lost lookup epoch from a new scheduler.
-        source.config = DeltaSyncConfig(stream="lookup", transport="nccl_socket", receive_overlap=False)
-        lookup.update(attempt="paused", same=True, skip=False, restarted={"same-actor"} if restart else set())
-        active = source.transfer
-        active.finalize.return_value = {"final_full_names": [], "receivers": [{"force_full_seed": False}]}
-        with source.publication(dist.group.WORLD):
-            result = source.synchronize_lookups(
-                lambda: weights,
-                lookup=lookup,
-                before_first_apply=None,
-                engines=[],
-                gpu_counts=[],
-                version="2",
-                group=dist.group.WORLD,
-            )
-        assert result["full"] and active.begin.call_args.kwargs["seed"]
-        assert active.connect.call_args.kwargs.get("restarted") == ({"same-actor"} if restart else None)
     finally:
         dist.destroy_process_group()
 

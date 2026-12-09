@@ -10,7 +10,7 @@ layouts.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy
@@ -133,11 +133,6 @@ class DeltaWeight:
         return self.positions is None
 
 
-class FrozenLookupReseed(RuntimeError):
-    """The original pause found a different resident model before any staged
-    frame was installed."""
-
-
 class NativeFullRequired(RuntimeError):
     """Auto must return to the original DCS FULL before sending weight data."""
 
@@ -163,8 +158,9 @@ class ShardDeltaExporter:
         self.snapshot_budget_bytes = snapshot_budget_bytes
         self._acknowledged: dict[str, torch.Tensor] = {}
         self._pending: dict[str, torch.Tensor] | None = None
-        self._ack_frozen: dict[str, tuple] = {}
-        self._pending_frozen: dict[str, tuple] = {}
+        self.param_filter = getattr(current_iterator, "param_filter", None)
+        self._ack_frozen: set[str] = set()
+        self._pending_frozen: set[str] = set()
         self._live_inputs: CudaShardInputs | None = None
         self._backup: CudaShardBackup | None = None
         self._live_read_done: torch.cuda.Event | None = None
@@ -222,22 +218,28 @@ class ShardDeltaExporter:
             )
         )
 
-    def synchronize_lookups(self, weights_getter, *, lookup: dict, before_first_apply, **options) -> dict:
-        """Replay once inside the caller's existing pause if a pre-received
-        prefix lost its base."""
-        try:
-            return self.synchronize(weights_getter, lookup=lookup, before_first_apply=before_first_apply, **options)
-        except FrozenLookupReseed:
-            # The old transfer and its uncommitted bank have been retired on every rank.
-            if self.config.auto_select:
-                raise NativeFullRequired("Frozen lookup residency requires native FULL") from None
-            lookup["attempt"] += ".seed"
-            if lookup["publication"] is not None:
-                lookup["publication"].update(
-                    attempt=lookup["attempt"], seed=lookup["attempt"], base=None, lookups=lookup["names"]
-                )
-            options["force_full"] = True
-            return self.synchronize(weights_getter, lookup=lookup, **options)
+    def _frozen_shards(self) -> set[str]:
+        iterator = self.sharded.iterator
+        sources = getattr(iterator, "host_ple_sources", {})
+        patterns = self.param_filter.patterns if self.param_filter is not None else ()
+        frozen = {name for name, global_name in sources.items() if any(p.search(global_name) for p in patterns)}
+        self.sharded.frozen_rows = {sources[name] for name in frozen}
+        return {iterator._vanilla_key_map[name] for name in frozen if name in iterator._vanilla_key_map}
+
+    def _preserved_native_names(self) -> set[str]:
+        from .bridge_converter import _resolve_hf_name_against_checkpoint
+
+        iterator = self.sharded.iterator
+        names = set()
+        for name in getattr(iterator, "host_ple_sources", {}).values():
+            if self.param_filter is not None and self.param_filter.should_skip(name):
+                _, task = iterator._bridge_converter._lookup_task(name)
+                if task is not None:
+                    names.update(
+                        _resolve_hf_name_against_checkpoint(hf, self.sharded.schema)
+                        for hf in task.mapping.hf_param.values()
+                    )
+        return names
 
     def synchronize(
         self,
@@ -249,7 +251,6 @@ class ShardDeltaExporter:
         group: dist.ProcessGroup,
         force_full: bool = False,
         before_first_apply: Callable[[], None] | None = None,
-        lookup: dict | None = None,
     ) -> dict:
         """Export/deliver under the original caller's update lock.
 
@@ -299,31 +300,8 @@ class ShardDeltaExporter:
 
         warm_pool = warm_spare = None
         try:
-            frozen = {}
-            frozen_changed = False
+            frozen = self._frozen_shards()
             shards = None
-            host_sources = getattr(self.sharded.iterator, "host_ple_sources", {})
-            if host_sources:
-                error = None
-                try:
-                    shards = weights_getter()
-                    frozen = self.sharded.iterator.frozen_ple_inputs(shards)
-                except Exception as exc:
-                    error = exc
-                agree(error)
-                # A PP non-owner has no local entry. If *any* owner cannot prove its
-                # selected input is the frozen buffer, keep the normal snapshot/scan.
-                states = [None] * world
-                dist.all_gather_object(
-                    states, (frozen is not None, bool(self._ack_frozen), frozen != self._ack_frozen), group=group
-                )
-                eligible = all(ok for ok, _, _ in states)
-                frozen_changed = any((changed if eligible else had_frozen) for _, had_frozen, changed in states)
-                if not eligible:
-                    frozen = {}
-                self.sharded.frozen_rows = set(host_sources.values()) if eligible else set()
-                if frozen_changed:
-                    self.sharded.index = self.sharded.native_only_reason = None
             anchor_due = self.config.anchor_interval > 0 and self._sequence % self.config.anchor_interval == 0
             if before_first_apply is not None:
                 # Seed/reconnect may allocate a communicator or a fresh arena.
@@ -335,8 +313,6 @@ class ShardDeltaExporter:
                         early_pause[0] = bool(
                             not self.config.receive_overlap
                             or force_full
-                            or frozen_changed
-                            or (lookup is not None and not lookup["same"])
                             or self._force_full
                             or self.config.full_only
                             or self.sharded.native_only_reason
@@ -359,18 +335,13 @@ class ShardDeltaExporter:
                         from relax.utils.device import make_current_torch_device
 
                         self.transfer = DeltaTransfer(self.config, make_current_torch_device())
-                    restart = {"restarted": lookup["restarted"]} if lookup and lookup.get("restarted") else {}
-                    changed = self.transfer.connect(engines, gpu_counts, reconnect=force_full, **restart)
+                    changed = self.transfer.connect(engines, gpu_counts, reconnect=force_full)
                     if self._version is None:
                         reason = "initial_seed"
                     elif force_full:
                         reason = "requested_reseed"
-                    elif lookup is not None and before_first_apply is None and not lookup["skip"]:
-                        reason = "unconfirmed_frozen_lookup"
                     elif changed:
                         reason = "recipient_reconnected"
-                    elif frozen_changed:
-                        reason = "frozen_ple_source_changed"
                     elif self._force_full:
                         reason = "snapshot_invalidated"
                     elif self.config.full_only:
@@ -405,8 +376,6 @@ class ShardDeltaExporter:
                 # flush and session barrier exactly once. No converter is
                 # suspended across the separate DCS raw-weight iteration.
                 before_first_apply()
-                if lookup is not None and not seed and not lookup["skip"]:
-                    raise FrozenLookupReseed("Receiver lookup residency changed before activation")
                 error = None
                 if rank == 0:
                     try:
@@ -448,8 +417,6 @@ class ShardDeltaExporter:
             if rank == 0:
                 try:
                     options = {"verify": True} if verify else {}
-                    if lookup is not None:
-                        options["lookup_attempt"] = lookup["attempt"]
                     self.transfer.begin(
                         version=version, base=self._version, seed=seed, defer_apply=not applying, **options
                     )
@@ -634,7 +601,7 @@ class ShardDeltaExporter:
                 except Exception as exc:
                     error = exc
                 agree(error)
-            if host_sources:
+            if frozen:
                 self.sharded.metrics["frozen_ple_local_bytes"] = sum(shards[name].nbytes for name in frozen)
             source_peaks = [None] * world
             dist.all_gather_object(source_peaks, (workspace_peak(), self.sharded.metrics), group=group)
@@ -676,29 +643,6 @@ class ShardDeltaExporter:
             return status[0]
         except NativeFullRequired:
             self.abort()
-            raise
-        except FrozenLookupReseed:
-            # No scheduler begin or install has happened. Retire only fenced, unexported proxy slabs.
-            error = None
-            if rank == 0:
-                try:
-                    self.transfer.drain_frame()
-                    self.transfer.discard_prepared()
-                    self.transfer.close(**({"restarted": lookup["restarted"]} if lookup.get("restarted") else {}))
-                    self.transfer = None
-                except Exception as exc:
-                    error = exc
-            try:
-                agree(error)
-                error = None
-                try:
-                    self.abort()
-                except Exception as exc:
-                    error = exc
-                agree(error)
-            except BaseException:
-                self.failed = True
-                raise
             raise
         except BaseException:
             self.failed = True
@@ -750,7 +694,6 @@ class ShardDeltaExporter:
         gpu_counts: list[int] | None,
         version: str,
         group: dist.ProcessGroup,
-        lookup: dict | None = None,
         receiver_baseline: bool = True,
     ) -> bool:
         """Capture raw shards and begin receiver coverage before native DCS
@@ -761,13 +704,8 @@ class ShardDeltaExporter:
             raise RuntimeError("A failed delta transport requires recipient retirement before reuse")
         with self._native_phase(group):
             shards = weights_getter()
-            host_sources = getattr(self.sharded.iterator, "host_ple_sources", {})
-            frozen = self.sharded.iterator.frozen_ple_inputs(shards) if host_sources else {}
+            frozen = self._frozen_shards()
         states = [None] * dist.get_world_size(group)
-        dist.all_gather_object(states, frozen is not None, group=group)
-        if not all(states):
-            frozen = {}
-        self.sharded.frozen_rows = set(host_sources.values()) if all(states) else set()
         live = self.config.sender_pipeline and self._can_read_live(
             {name: value for name, value in shards.items() if name not in frozen}
         )
@@ -780,17 +718,15 @@ class ShardDeltaExporter:
                     from relax.utils.device import make_current_torch_device
 
                     self.transfer = DeltaTransfer(self.config, make_current_torch_device())
-                restart = {"restarted": lookup["restarted"]} if lookup and lookup.get("restarted") else {}
-                reconnected[0] = self.transfer.connect(engines, gpu_counts, **restart)
+                reconnected[0] = self.transfer.connect(engines, gpu_counts)
                 self.transfer.begin(
                     version=version,
                     base=None,
                     seed=True,
                     native_full=True,
-                    **({"lookup_attempt": lookup["attempt"]} if lookup and lookup["publication"] else {}),
                 )
         dist.broadcast_object_list(reconnected, src=dist.get_process_group_ranks(group)[0], group=group)
-        dist.all_gather_object(states, self._force_full or self._pending_frozen != self._ack_frozen, group=group)
+        dist.all_gather_object(states, self._force_full, group=group)
         return reconnected[0] or any(states)
 
     def complete_native(
@@ -799,7 +735,6 @@ class ShardDeltaExporter:
         *,
         version: str,
         group: dist.ProcessGroup,
-        preserve_names: Sequence[str] = (),
         receiver_baseline: bool = True,
     ) -> dict:
         """Adopt actual native bucket metadata without another conversion or
@@ -816,14 +751,15 @@ class ShardDeltaExporter:
             self._exported = True
             return {}
         directories = [None] * dist.get_world_size(group)
-        dist.all_gather_object(directories, local_schema, group=group)
+        dist.all_gather_object(directories, (local_schema, self._preserved_native_names()), group=group)
         with self._native_phase(group):
             sent = {}
-            for directory in directories:
+            preserved = set()
+            for directory, omitted in directories:
+                preserved.update(omitted)
                 if sent.keys() & directory.keys():
                     raise ValueError("Native FULL has duplicate PP source slots")
                 sent.update(directory)
-            preserved = set(preserve_names)
             if preserved - self.sharded.schema.keys() or preserved & sent.keys():
                 raise ValueError("Native FULL may preserve only omitted acknowledged frozen slots")
             schema = dict(sorted({**{n: self.sharded.schema[n] for n in preserved}, **sent}.items()))
@@ -875,11 +811,11 @@ class ShardDeltaExporter:
         local_shards: Mapping[str, torch.Tensor],
         *,
         live_locked: bool = False,
-        frozen: dict[str, tuple] | None = None,
+        frozen: set[str] | None = None,
     ) -> None:
         if self._pending is not None:
             raise RuntimeError("A delta snapshot is already pending acknowledgement")
-        self._pending_frozen = frozen or {}
+        self._pending_frozen = frozen or set()
         mutable = (
             {key: tensor for key, tensor in local_shards.items() if key not in self._pending_frozen}
             if self._pending_frozen
@@ -1113,7 +1049,7 @@ class ShardDeltaExporter:
             self._ack_bank = None
         self._backup = self._live_inputs = None
         self._acknowledged = self._pending
-        self._ack_frozen, self._pending_frozen = self._pending_frozen, {}
+        self._ack_frozen, self._pending_frozen = self._pending_frozen, set()
         self._pending = None
         self._exported = False
         self._force_full = self._seed_after_commit
@@ -1150,7 +1086,7 @@ class ShardDeltaExporter:
             self._backup = self._live_inputs = self._live_read_done = None
             self._stream = None
             self._pending = None
-            self._pending_frozen = {}
+            self._pending_frozen = set()
             self._exported = False
             self._force_full = True
             self._pending_version = None

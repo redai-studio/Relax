@@ -181,7 +181,6 @@ class DeltaTransfer:
         seed: bool,
         defer_apply: bool = False,
         verify: bool = False,
-        lookup_attempt: str | None = None,
         native_full: bool = False,
     ) -> None:
         self._require_drained()
@@ -214,8 +213,6 @@ class DeltaTransfer:
             receiver_gpu_budget_bytes=self.config.receiver_gpu_budget_bytes,
             staging_budget_bytes=self.config.staging_budget_bytes,
         )
-        if lookup_attempt is not None:
-            self._control["lookup_attempt"] = lookup_attempt
         if native_full:
             self._control["native_full"] = True
         self._final_schema = {} if seed else None

@@ -167,17 +167,15 @@ def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> N
 
     Scalars are handled by filling the parameter. On mismatch, raises.
     """
-    # Preserve the version counter used to recognize a previously published lookup.
-    target = param if getattr(param, "_relax_frozen_lookup", False) else param.data
     try:
         if param.numel() == 1 and loaded_weight.numel() == 1:
             # Scalar parameters: use fill to avoid shape issues
-            target.fill_(loaded_weight.item())
+            param.data.fill_(loaded_weight.item())
         else:
             assert param.size() == loaded_weight.size(), (
                 f"Attempted to load weight ({loaded_weight.size()}) into parameter ({param.size()})"
             )
-            target.copy_(loaded_weight)
+            param.data.copy_(loaded_weight)
     except Exception:
         # Keep exception to allow debugging at the callsite
         raise

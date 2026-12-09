@@ -128,8 +128,7 @@ def test_quantized_adapter_delta_does_not_restore_or_repack_frozen_base(rollout_
 
 
 @pytest.mark.parametrize("fully_async", [False, True])
-def test_full_streams_offloaded_ple_and_only_omits_after_confirmed_resume(rollout_backend, monkeypatch, fully_async):
-    from relax.backends.sglang.native_delta_layout import FrozenLookupResidency
+def test_full_streams_offloaded_ple_and_uses_main_filter_bootstrap(rollout_backend, monkeypatch, fully_async):
     from relax.utils import distributed_utils
 
     backend, _, _ = rollout_backend
@@ -180,38 +179,6 @@ def test_full_streams_offloaded_ple_and_only_omits_after_confirmed_resume(rollou
         backend._megatron.all_gather_param = lambda args, key, value: value
         backend._megatron.mpu.get_pipeline_model_parallel_rank.return_value = 0
         backend._rollout_topology_signature = {(0, "host", 80, 1, "engine")}
-        backend._bridge_converter.frozen_ple_input.return_value = (
-            0,
-            0,
-            0,
-            (),
-            table.dtype,
-            ((0, "shard0"), (1, "shard1")),
-        )
-        state = FrozenLookupResidency()
-        identity = dict(uuid="gpu", pid=42, created=100.0, tp_rank=0, pp_rank=0)
-
-        def flush(lookup_attempt, weight_version):
-            assert weight_version == str(backend.weight_version)
-            return [state.flush(lookup_attempt, identity)]
-
-        backend.rollout_engines[0].flush_cache.remote.side_effect = flush
-
-        def install(tensors, **kwargs):
-            sent.extend(tensors)
-            state.installed_weights(backend._lookup_publication["attempt"], (key for key, _ in tensors))
-
-        backend._update_bucket_weights_from_distributed = install
-
-        def control(endpoint, payload=None):
-            if endpoint == "/continue_generation":
-                publication = payload["lookup_publication"]
-                assert state.can_resume(publication)
-                state.resumed_publication(publication)
-            return [endpoint]
-
-        backend._batch_request = control
-        backend.init_process_group_for_rollout = Mock()
     backend.update_weights_for_rollout(rollout_only=True)
     all_names = ["shard0", "shard1"] + (["proj"] if fully_async else [])
     assert [key for key, _ in sent] == all_names
@@ -221,8 +188,7 @@ def test_full_streams_offloaded_ple_and_only_omits_after_confirmed_resume(rollou
         backend.update_weights_for_rollout(rollout_only=True)
         assert [key for key, _ in sent] == ["proj"]
         sent.clear()
-        # A first raw consumer joins while the same rollout loses its resident table.
-        state.invalidate()
+        # A new raw consumer must receive the table along with the rollout.
         raw = []
         backend._weights_getter = lambda: {"proj": projection, name: table}
         backend._raw_target_world_size = 2
@@ -231,16 +197,12 @@ def test_full_streams_offloaded_ple_and_only_omits_after_confirmed_resume(rollou
         backend.update_weights_for_rollout()
         assert [key for key, _ in raw] == ["proj", name]
         assert [key for key, _ in sent] == ["proj", "shard0", "shard1"]
-        backend.init_process_group_for_rollout.assert_not_called()
-        identity["pid"] += 1
+        backend.param_filter.reset("rollout")
         sent.clear()
         raw.clear()
         backend.update_weights_for_rollout()
-        assert [key for key, _ in raw] == ["proj"]
+        assert [key for key, _ in raw] == ["proj", name]
         assert [key for key, _ in sent] == ["proj", "shard0", "shard1"]
-        backend.init_process_group_for_rollout.assert_called_once_with(
-            {"nodes": {"rollout": {0: {"metadata": {"weight_versioned_hicache": True}}}}}, require_retirement=True
-        )
 
 
 @pytest.mark.parametrize("has_raw_recipient", [False, True])

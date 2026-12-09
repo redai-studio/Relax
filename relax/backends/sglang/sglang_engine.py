@@ -856,12 +856,10 @@ class SGLangEngine(RayActor):
             namespace = getattr(self, "_hicache_weight_namespace", None)
             if namespace is not None:
                 request_kwargs["timeout"] = 5.0
-            members = _flush_dcs_cache(
-                self.get_url(), lookup_attempt=kwargs.get("lookup_attempt"), request_kwargs=request_kwargs
-            )
+            _flush_dcs_cache(self.get_url(), request_kwargs=request_kwargs)
             if namespace is not None:
                 namespace.prepare(kwargs.get("weight_version"))
-            return members
+            return None
         if method == "make_request":
             endpoint, payload = args
             if endpoint in (

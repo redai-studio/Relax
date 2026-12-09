@@ -25,7 +25,6 @@ def _backend() -> DeviceDirectBackend:
     backend.rollout_engines = {0: object(), 1: object()}
     backend.rollout_topology = {"0": {"ip": "old"}}
     backend._rollout_topology_signature = frozenset({"old"})
-    backend._native_lookup_mesh = ["old-scheduler"]
     backend._lora_adapter_mode = False
     backend.model = object()
     backend.weight_version = 12
@@ -79,7 +78,6 @@ def test_reset_destroys_only_the_requested_transport(monkeypatch, role):
         assert all(call.kwargs == {"no_restart": True} for call in kill.call_args_list)
         assert backend.rollout_engines == backend.rollout_topology == {}
         assert backend._rollout_topology_signature is None
-        assert backend._native_lookup_mesh is None
     else:
         destroy.assert_called_once_with(before["_model_update_groups_for_actor_fwd_ref"])
         assert backend._model_update_groups_for_actor_fwd_ref is None
@@ -87,7 +85,6 @@ def test_reset_destroys_only_the_requested_transport(monkeypatch, role):
         assert backend.rollout_engines is before["rollout_engines"]
         assert backend.rollout_topology is before["rollout_topology"]
         assert backend._rollout_topology_signature is before["_rollout_topology_signature"]
-        assert backend._native_lookup_mesh is before["_native_lookup_mesh"]
         kill.assert_not_called()
 
 

@@ -14,20 +14,19 @@ from fastapi import FastAPI
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "lookup,fail,multi_worker,followup",
+    "fail,multi_worker,followup",
     [
-        (True, False, False, None),
-        (True, True, False, None),
-        (False, True, False, None),
-        (True, False, True, None),
-        (True, True, True, None),
-        (True, False, True, "pause"),
-        (True, False, True, "duplicate_pending"),
-        (True, False, True, "duplicate_after_success"),
-        (True, False, False, "duplicate_after_success"),
+        (False, False, None),
+        (True, False, None),
+        (False, True, None),
+        (True, True, None),
+        (False, True, "pause"),
+        (False, True, "duplicate_pending"),
+        (False, True, "duplicate_after_success"),
+        (False, False, "duplicate_after_success"),
     ],
 )
-async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, fail, multi_worker, followup):
+async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, fail, multi_worker, followup):
     with monkeypatch.context() as imports:
         imports.setattr(asyncio, "set_event_loop_policy", lambda _: None)
         http_server = pytest.importorskip("sglang.srt.entrypoints.http_server")
@@ -36,24 +35,17 @@ async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, 
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.utils import TypeBasedDispatcher
 
-    from relax.backends.sglang.native_delta_layout import FrozenLookupResidency
-
-    model = torch.nn.Linear(1, 1)
-    state = model._relax_lookup_residency = FrozenLookupResidency()
-    state.flush("seed", {})
-    state.installed_weights("seed", ["lookup"])
     prepared = []
 
     def finalize():
         prepared.append(True)
-        if fail:
+        if fail or (followup in ("duplicate_pending", "duplicate_after_success") and len(prepared) == 2):
             raise RuntimeError("injected scheduler prepare failure")
 
     scheduler = SimpleNamespace(
-        tp_worker=SimpleNamespace(model_runner=SimpleNamespace(model=model)),
         tp_group=SimpleNamespace(world_size=1),
         _pp_resumes=None,
-        weight_updater=SimpleNamespace(finalize_pending_bf16_weights=finalize, _relax_lookup_residency=state),
+        weight_updater=SimpleNamespace(finalize_pending_bf16_weights=finalize),
         disaggregation_mode=None,
         _engine_paused=True,
     )
@@ -120,8 +112,6 @@ async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, 
     app = FastAPI()
     app.post("/continue_generation")(http_server.continue_generation)
     body = dict(torch_empty_cache=False)
-    if lookup:
-        body["lookup_publication"] = dict(attempt="seed", seed="seed", base=None, lookups=["lookup"])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         task = asyncio.create_task(client.post("/continue_generation", json=body))
         try:
@@ -155,7 +145,7 @@ async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, 
                 request_ready.clear()
                 retry = asyncio.create_task(receiver.continue_generation(ContinueGenerationReqInput(**body)))
                 await asyncio.wait_for(request_ready.wait(), 5)
-                # Real lookup state consumed this seed on the first resume.
+                # The second resume fails during preparation; its failure must keep admission closed.
                 duplicate = Scheduler.continue_generation(scheduler, requests[-1])
                 assert not duplicate.success and scheduler._engine_paused
                 receiver._result_dispatcher(duplicate)
@@ -169,8 +159,7 @@ async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, 
             assert manager.is_pause == (fail or followup is not None)
             if peer is not None:
                 assert peer.is_pause == manager.is_pause
-            assert prepared == [True]
-            assert state.resumed == ("seed" if lookup and not fail and followup in (None, "pause") else None)
+            assert prepared == [True] * (2 if followup in ("duplicate_pending", "duplicate_after_success") else 1)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -232,7 +221,7 @@ def test_resume_retry_after_preparation_failure(monkeypatch, failure):
     scheduler.disagg_decode_prealloc_queue = SimpleNamespace(enqueue_held_rebootstrap=rebootstrap)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
     monkeypatch.setattr(torch.cuda, "empty_cache", failing if failure == "empty_cache" else Mock())
-    req = SimpleNamespace(lookup_publication=None, torch_empty_cache=True)
+    req = SimpleNamespace(torch_empty_cache=True)
 
     assert not scheduler.continue_generation(req).success
     assert scheduler._engine_paused
@@ -367,7 +356,7 @@ def test_pipeline_resume_completion_timeout_keeps_scheduler_paused(monkeypatch):
         )
     )
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: next(work))
-    pending = scheduler._resume_pipeline(SimpleNamespace(lookup_publication=None), scheduler._pp_pause_epoch)
+    pending = scheduler._resume_pipeline(SimpleNamespace(), scheduler._pp_pause_epoch)
     with pytest.raises(TimeoutError, match="injected completion timeout"):
         next(pending)
     assert scheduler._engine_paused and not replies

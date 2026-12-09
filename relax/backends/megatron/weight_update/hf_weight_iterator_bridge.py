@@ -485,20 +485,6 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 params.append(None)
         return params
 
-    def frozen_ple_inputs(self, weights: Mapping[str, torch.Tensor]) -> dict[str, tuple] | None:
-        """Identify the immutable lookup buffer actually selected for this
-        publication."""
-        stamps = {}
-        for name, global_name in self.host_ple_sources.items():
-            key = self._vanilla_key_map.get(name)
-            if key is None:
-                continue  # PP non-owner
-            stamp = self._bridge_converter.frozen_ple_input(global_name, weights[key], self.args)
-            if stamp is None:
-                return None
-            stamps[key] = stamp
-        return stamps
-
     def _iter_hf_params(
         self,
         megatron_local_weights,

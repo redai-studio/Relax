@@ -127,6 +127,7 @@ def auto_case(monkeypatch, group, native_group):
         rollout_http_timeout=10,
     )
     backend.param_filter = device_direct.WeightSyncFilter(backend.args, [])
+    source.param_filter = backend.param_filter
     backend.weight_version = 0
     backend._skip_empty_actor_fwd_ref_sync = True
     backend._use_bridge = True
@@ -154,9 +155,11 @@ def auto_case(monkeypatch, group, native_group):
     delays = dict(data=0.0, router=0.0)
     failure = dict(router=False, resume=False)
 
+    native_tensors = {"weight": live}
+
     def install(payload):
         names = payload[0]["names"]
-        entries = [(name, live.detach().clone()) for name in names]
+        entries = [(name, native_tensors[name].detach().clone()) for name in names]
         native.append(entries)
         model.load_weights(entries)
         wire.receiver.record_native_full(
@@ -207,7 +210,14 @@ def auto_case(monkeypatch, group, native_group):
         actor_module.MegatronTrainRayActor.update_weights_fully_async.__wrapped__(actor, 0, rollout_only=True)
 
     return SimpleNamespace(
-        backend=backend, source=source, model=model, wire=wire, native=native, failure=failure, publish=publish
+        backend=backend,
+        source=source,
+        model=model,
+        wire=wire,
+        native=native,
+        failure=failure,
+        publish=publish,
+        native_tensors=native_tensors,
     )
 
 
@@ -317,40 +327,67 @@ def test_auto_reconnected_native_full_does_not_count_as_the_full_probe(case):
     assert torch.equal(case.model.weight, torch.tensor([4, 3], dtype=torch.bfloat16))
 
 
-def test_auto_native_full_retires_a_confirmed_restarted_lookup_owner(case, monkeypatch):
+def test_auto_main_frozen_filter_preserves_slots_and_reseeds_new_receivers(case, monkeypatch):
     monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
-    backend = case.backend
-    identity = dict(uuid="gpu", pid=10, created=1, epoch=0, pp_rank=0, tp_rank=0, seed=None, resumed=None)
-    backend.rollout_engines[0].flush_cache.remote = lambda **kwargs: [dict(identity)]
-    backend._frozen_lookups = lambda previous: (
-        dict(
-            attempt=str(backend.weight_version),
-            targets=[(0, "host", 80, 1, "engine")],
-            eligible=True,
-            same=False,
-            names=[],
-            stamps={},
-            publication=None,
-        ),
-        None,
+    name = "module.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    table = torch.arange(8, dtype=torch.bfloat16).reshape(4, 2)
+    training = torch.nn.Module()
+    owner = training
+    for part in name.split(".")[:-1]:
+        owner.add_module(part, torch.nn.Module())
+        owner = getattr(owner, part)
+    owner.register_buffer("weight", table)
+    backend, source = case.backend, case.source
+    backend.args.qwen_ple_skip_frozen_sync = True
+    backend.param_filter = device_direct.WeightSyncFilter(backend.args, [training])
+    source.param_filter = backend.param_filter
+    live = backend._weights_getter()["weight"]
+    backend._weights_getter = lambda: {"weight": live, name: table}
+    backend._megatron.mpu = SimpleNamespace(get_tensor_and_data_parallel_group=lambda **kwargs: dist.group.WORLD)
+    backend._bridge_converter.can_convert = lambda key: key == name
+
+    def export_ple(key, rows):
+        yield "lookup", rows
+
+    backend._bridge_converter.iter_ple_shards = export_ple
+    source.sharded.iterator.host_ple_sources = {name: name}
+    source.sharded.iterator._vanilla_key_map = {name: name}
+    source.sharded.iterator._bridge_converter = SimpleNamespace(
+        _lookup_task=lambda key: (key, SimpleNamespace(mapping=SimpleNamespace(hf_param={"shard_0": "lookup"})))
     )
-    retirements = []
-    backend.init_process_group_for_rollout = lambda *a, **kw: retirements.append(kw)
-    connect = case.wire.connect
-    connections = []
+    source.sharded.schema["lookup"] = ((4, 2), torch.bfloat16)
+    source.sharded.index.append(
+        McoreParamExport(
+            name, table, ShardSpec((4, 2)), mappings.DirectMapping(name, "lookup"), None, [("lookup", (4, 2))]
+        )
+    )
+    source.sharded.keys.append(name)
+    source.sharded.dtypes.append(torch.bfloat16)
+    source.snapshot_budget_bytes = 2 * live.nbytes
+    case.model.register_buffer("lookup", torch.zeros_like(table))
+    case.native_tensors["lookup"] = table
 
-    def reconnect(*args, **kwargs):
-        connections.append(kwargs.get("restarted", set()))
-        return connect(*args, **kwargs) or bool(connections[-1])
-
-    case.wire.connect = reconnect
     case.publish([1, 1])
-    identity.update(pid=20, created=2)
-    case.publish([2, 1])
-    assert connections == [set(), {"engine"}]
-    assert retirements == [{"require_retirement": True}]
-    assert len(case.native) == 2 and case.source.acknowledged_version == "2"
-    assert case.backend._auto_sync_state["full_seconds"] is None
+    assert torch.equal(case.model.lookup, table)
+    assert source._acknowledged[name].is_set_to(table)
+    case.native.clear()
+    case.publish([2, 1], 5)
+    assert [key for chunk in case.native for key, _ in chunk] == ["weight"]
+    assert "lookup" in case.wire.receiver.schema
+    case.publish([3, 1], 1)
+    assert backend._auto_sync_state["choice"] == "delta"
+    assert torch.equal(case.model.weight, torch.tensor([3, 1], dtype=torch.bfloat16))
+
+    # A new receiver during an auto native probe must receive every frozen slot.
+    backend._auto_sync_state.update(phase="probe_full", choice=None)
+    case.wire.reconnected = True
+    case.wire.receiver = DeltaReceiver(case.model)
+    case.model.lookup.zero_()
+    case.native.clear()
+    case.publish([4, 1])
+    assert [key for chunk in case.native for key, _ in chunk] == ["weight", "lookup"]
+    assert torch.equal(case.model.lookup, table)
+    assert backend._auto_sync_state["phase"] == "probe_full"
 
 
 def test_auto_native_prepare_stops_before_data_on_an_empty_message_exception(case):

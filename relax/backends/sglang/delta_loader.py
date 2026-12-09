@@ -109,9 +109,6 @@ class DeltaReceiver:
             "gpu-"
         ) != str(control.get("uuid")).lower().removeprefix("gpu-"):
             raise ValueError("SGLang and its CUDA IPC proxy must share a physical GPU")
-        lookup = getattr(self.model, "_relax_lookup_residency", None)
-        if lookup is not None and not lookup.accepts(control.get("lookup_attempt")):
-            lookup.invalidate()
         self.active = dict(control=control, next_frame=0, schema={}, verified_schema={})
         if native_full:
             self.active.update(native_schema={}, native_failed=False)
@@ -359,11 +356,6 @@ class DeltaReceiver:
             status[1 + count : 1 + count + len(payload)].copy_(torch.frombuffer(bytearray(payload), dtype=torch.uint8))
         if status.is_cuda:
             torch.cuda.synchronize(status.device)
-        lookup = getattr(self.model, "_relax_lookup_residency", None)
-        if lookup is not None:
-            lookup.installed_weights(
-                active["control"].get("lookup_attempt"), schema if active["control"]["seed"] else ()
-            )
         self.schema, self.version = schema, control["version"]
         self.active = None
         self.document = None
@@ -411,8 +403,6 @@ def load_delta_weights(model: Any, weights: Iterable[tuple[str, torch.Tensor]]) 
             raise ValueError("Unknown or incomplete receiver command")
     except BaseException as exc:
         receiver.failed = True
-        if lookup := getattr(model, "_relax_lookup_residency", None):
-            lookup.invalidate()
         try:
             receiver.close_verifier()
         except Exception as close_error:
