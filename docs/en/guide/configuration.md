@@ -411,6 +411,7 @@ PPO currently supports synchronous colocate mode and requires `critic` and `adva
 |-----------|------|---------|-------------|
 | `--use-routing-replay` | flag | False | Enable Routing Replay ([paper](https://arxiv.org/abs/2507.18071)) |
 | `--use-rollout-routing-replay` | flag | False | Enable Rollout Routing Replay ([paper](https://arxiv.org/abs/2510.11370)). Automatically enables `--use-routing-replay` |
+| `--use-rollout-sampling-replay` | flag | False | Enable Sampling Replay to compute Actor logprobs over the sampling mask recorded at rollout. Requires Megatron `policy_loss`, a positive `--rollout-top-k`, and `--sglang-sampling-backend pytorch`. See [Sampling Replay](../examples/algorithms.md#sampling-replay) and [Replay Manager](./replay-manager.md). |
 | `--use-opsm` | flag | False | Enable Off-Policy Sequence Masking (OPSM) |
 | `--opsm-delta` | float | 1e-4 | OPSM threshold |
 
