@@ -386,9 +386,7 @@ def test_s3_policy_auto_streams_when_shm_not_ready(monkeypatch, tmp_path):
         model_source=m.ModelSource("s3://bucket/student/", "http://s3.example", addressing_style="path"),
         s3_model_shm_root=str(tmp_path / "missing"),
     )
-    monkeypatch.setattr(
-        sys.modules["sglang.srt.server_args"], "LOAD_FORMAT_CHOICES", ["auto", "runai_streamer", "remote"]
-    )
+    monkeypatch.setattr(sglang_engine, "_SGLANG_LOAD_FORMAT_CHOICES", ["auto", "runai_streamer", "remote"])
     monkeypatch.setattr(
         sglang_engine,
         "resolve_s3_model_metadata_to_shm",
@@ -415,9 +413,7 @@ def test_s3_policy_auto_streams_uniformly_for_multi_node(monkeypatch):
 
     args = _make_s3_args(model_source=m.ModelSource("s3://bucket/student/"))
     monkeypatch.setattr(sglang_engine, "get_s3_model_cached_path", lambda uri, obj: "/dev/shm/student")
-    monkeypatch.setattr(
-        sys.modules["sglang.srt.server_args"], "LOAD_FORMAT_CHOICES", ["auto", "runai_streamer"]
-    )
+    monkeypatch.setattr(sglang_engine, "_SGLANG_LOAD_FORMAT_CHOICES", ["auto", "runai_streamer"])
     monkeypatch.setattr(
         sglang_engine,
         "resolve_s3_model_metadata_to_shm",
