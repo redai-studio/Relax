@@ -2,23 +2,15 @@
 
 """Experimental decoder activation offload using Transformer Engine 2.18.
 
-Scope ``all_non_moe`` transfers eligible saves from QSA, GDN and PLE layers,
-keeping only native MoE checkpoints. The default ``qsa`` policy is unchanged.
-Neither policy transfers the resident tail layers, MTP or heads. Small and
-noncontiguous saves may remain resident under TE's eligibility rules.
+Scope ``qsa`` offloads QSA saves and checkpoints GDN/MoE. Scope
+``all_non_moe`` also offloads eligible GDN/PLE saves, retaining MoE checkpoints.
+QSA pre-MoE saves use TE's manual controller; layer-tail saves use its native
+scheduler. Both share a transfer stream and the resident-layer window. MoE
+checkpoint inputs in split QSA layers stay resident. Parameters, MTP, heads
+and the resident decoder tail are not transferred.
 
-By default the last two decoder layers stay resident to give TE a copy/compute
-overlap window. More resident layers delay forward release and prefetch earlier,
-trading GPU memory for overlap through TE's native scheduler.
-
-In the default qsa policy, GDN layers use whole-layer MCore checkpoints, except
-layers containing PLE, which retain selective GDN/MoE checkpoints. QSA layers checkpoint MoE; MTP
-and heads remain resident. QSA layers split their pre-MoE saves from layer-tail
-saves: TE's manual controller starts the prefix at MoE entry, while the native
-layer scheduler handles the tail. MoE checkpoint inputs stay resident. Both
-controllers share one transfer stream and the configured resident-layer window.
-Only sequential PP=1 training is supported, with each microbatch's backward
-completed before the next forward.
+Only BF16, sequential PP=1 training with one completed backward per microbatch
+is supported. Small/noncontiguous saves follow TE's eligibility rules.
 """
 
 from functools import wraps
@@ -113,16 +105,21 @@ def _checkpoint_layer(native_forward: Callable[..., Any], args: tuple[Any, ...],
     return checkpoint(replay, False, *inputs)
 
 
-def _trace_transfer(method: Callable[..., Any], index: int, operation: str) -> Callable[..., Any]:
-    """Label CPU enqueue/wait calls; CUDA correlation identifies actual
-    copies."""
+def _trace_state(state: Any, index: int, prefix: str = "") -> None:
+    """Label CPU enqueue/wait calls; CUDA correlation identifies copies."""
+    if not Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD_TRACE:
+        return
 
-    @wraps(method)
-    def traced(*args: Any, **kwargs: Any) -> Any:
-        with torch.profiler.record_function(f"[Offload]L{index + 1}/{operation}"):
-            return method(*args, **kwargs)
+    def trace(method: Callable[..., Any], operation: str) -> Callable[..., Any]:
+        @wraps(method)
+        def traced(*args: Any, **kwargs: Any) -> Any:
+            with torch.profiler.record_function(f"[Offload]L{index + 1}/{prefix}{operation}"):
+                return method(*args, **kwargs)
 
-    return traced
+        return traced
+
+    for operation in ("start_offload", "release_activation_forward_gpu_memory", "start_reload", "pop_tensor"):
+        setattr(state, operation, trace(getattr(state, operation), operation))
 
 
 class _MetadataFirstOffload:
@@ -133,15 +130,20 @@ class _MetadataFirstOffload:
     copy already in flight cannot be preempted by this gate.
     """
 
-    def __init__(self, synchronizer: Any, dispatchers: list[tuple[int, Any]]) -> None:
-        self.pending: dict[int, Callable[[], None]] = {}
+    def __init__(
+        self, synchronizer: Any, dispatchers: list[tuple[int, Any]], prefix_states: dict[int, Any] | None = None
+    ) -> None:
+        self.pending: dict[tuple[str, int], Callable[[], None]] = {}
         self.stream = synchronizer.offload_stream
         for index, state in synchronizer.layer_states.items():
             self._wrap_state(index, state)
+        for index, state in (prefix_states or {}).items():
+            self._wrap_state(index, state, "prefix/")
         for index, dispatcher in dispatchers:
             self._wrap_dispatcher(index, dispatcher)
 
-    def _wrap_state(self, index: int, state: Any) -> None:
+    def _wrap_state(self, index: int, state: Any, prefix: str = "") -> None:
+        key = (prefix, index)
         start = state.start_offload
         release = state.release_activation_forward_gpu_memory
 
@@ -149,17 +151,17 @@ class _MetadataFirstOffload:
             if not state.fwd_gpu_tensor_group.tensor_list:
                 start()
                 return
-            if index in self.pending:
+            if key in self.pending:
                 raise RuntimeError("Activation offload was queued twice before metadata completion")
             # Keep TE's original GPU tensor group alive until start() runs.
-            self.pending[index] = start
+            self.pending[key] = start
 
         def release_after_start() -> None:
             # Some paths may skip metadata (e.g. no transfer on this layer).
             # Never let TE release an unstarted copy or postpone its deadline.
-            pending = self.pending.pop(index, None)
+            pending = self.pending.pop(key, None)
             if pending is not None:
-                with torch.profiler.record_function(f"[Offload]L{index + 1}/metadata_gate_fallback"):
+                with torch.profiler.record_function(f"[Offload]L{index + 1}/{prefix}metadata_gate_fallback"):
                     pending()
             release()
 
@@ -180,9 +182,11 @@ class _MetadataFirstOffload:
                     if event is None:
                         raise RuntimeError("MoE dispatcher did not record its metadata completion event")
                     self.stream.wait_event(event)
-                    for layer in list(self.pending):
-                        with torch.profiler.record_function(f"[Offload]L{layer + 1}/after_moe_metadata"):
-                            self.pending.pop(layer)()
+                    # Preserve tail-before-prefix submission order without
+                    # wrapping each dispatcher twice or repeating its event wait.
+                    for prefix, layer in sorted(self.pending):
+                        with torch.profiler.record_function(f"[Offload]L{layer + 1}/{prefix}after_moe_metadata"):
+                            self.pending.pop((prefix, layer))()
                 return result
 
         dispatcher._maybe_dtoh_and_synchronize = metadata_ready
@@ -218,13 +222,8 @@ class _DecoderOffload:
         self.checkpoint_layers = frozenset(checkpoint_layers or ())
         if self.checkpoint_layers & self.offload_layers:
             raise ValueError("Whole-layer checkpoints and offload must select disjoint layers")
-        if Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD_TRACE:
-            for index, state in self.synchronizer.layer_states.items():
-                for method in ("start_offload", "release_activation_forward_gpu_memory", "start_reload", "pop_tensor"):
-                    setattr(state, method, _trace_transfer(getattr(state, method), index, method))
-        self.metadata_gate = (
-            _MetadataFirstOffload(self.synchronizer, metadata_dispatchers) if metadata_dispatchers else None
-        )
+        for index, state in self.synchronizer.layer_states.items():
+            _trace_state(state, index)
         self.resident_layers = resident_layers
         self.prefix = cpu_offload.ManualOffloadSynchronizer(
             len(layers), offload_stream=self.synchronizer.offload_stream
@@ -237,14 +236,12 @@ class _DecoderOffload:
             and index not in self.checkpoint_layers
         }
         self.collect_prefix = False
-        if Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD_TRACE:
-            for index in self.prefix_layers:
-                state = self.prefix.layer_states[index]
-                for method in ("start_offload", "release_activation_forward_gpu_memory", "start_reload", "pop_tensor"):
-                    setattr(state, method, _trace_transfer(getattr(state, method), index, f"prefix/{method}"))
-        self.prefix_metadata_gate = (
-            _MetadataFirstOffload(self.prefix, metadata_dispatchers)
-            if self.prefix_layers and metadata_dispatchers
+        prefix_states = {index: self.prefix.layer_states[index] for index in self.prefix_layers}
+        for index, state in prefix_states.items():
+            _trace_state(state, index, "prefix/")
+        self.metadata_gate = (
+            _MetadataFirstOffload(self.synchronizer, metadata_dispatchers, prefix_states)
+            if metadata_dispatchers
             else None
         )
         for index in self.prefix_layers:

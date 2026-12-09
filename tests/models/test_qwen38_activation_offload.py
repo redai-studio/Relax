@@ -207,7 +207,7 @@ def test_activation_offload_prefix_transfers_before_moe_and_preserves_gradients(
         # the MoE checkpoint input, which must not enter the tail transfer group.
         assert adapter.synchronizer.get_offloaded_total_size_mb() == 0
         if metadata_first:
-            assert not adapter.prefix_metadata_gate.pending
+            assert not adapter.metadata_gate.pending
         torch.testing.assert_close(result, expected)
         expected.square().mean().backward()
         result.square().mean().backward()

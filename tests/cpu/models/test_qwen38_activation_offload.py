@@ -82,7 +82,8 @@ def test_activation_offload_preserves_parameter_gradients_with_frozen_inputs():
     torch.testing.assert_close(weight.grad, torch.tensor([5.0, 7.0]))
 
 
-def test_metadata_gate_orders_bulk_copy_after_metadata_without_changing_result():
+@pytest.mark.parametrize("with_prefix", [False, True])
+def test_metadata_gate_orders_bulk_copy_after_metadata_without_changing_result(with_prefix):
     # CUDA/TE are boundaries here: verify enqueue order and ownership callbacks,
     # not GPU completion or performance. Real transfer/gradient checks need CUDA.
     from relax.models.qwen3_8.activation_offload import _MetadataFirstOffload
@@ -94,6 +95,11 @@ def test_metadata_gate_orders_bulk_copy_after_metadata_without_changing_result()
         fwd_gpu_tensor_group=SimpleNamespace(tensor_list=[object()]),
         start_offload=lambda: calls.append("bulk"),
         release_activation_forward_gpu_memory=lambda: calls.append("release"),
+    )
+    prefix_state = SimpleNamespace(
+        fwd_gpu_tensor_group=SimpleNamespace(tensor_list=[object()]),
+        start_offload=lambda: calls.append("prefix_bulk"),
+        release_activation_forward_gpu_memory=lambda: calls.append("prefix_release"),
     )
     dispatcher = SimpleNamespace(cuda_dtoh_point="before_permutation_1")
 
@@ -109,15 +115,23 @@ def test_metadata_gate_orders_bulk_copy_after_metadata_without_changing_result()
 
     dispatcher._maybe_dtoh_and_synchronize = metadata
     gate = _MetadataFirstOffload(
-        SimpleNamespace(layer_states={0: state}, offload_stream=SimpleNamespace(wait_event=wait)), [(1, dispatcher)]
+        SimpleNamespace(layer_states={0: state}, offload_stream=SimpleNamespace(wait_event=wait)),
+        [(1, dispatcher)],
+        {0: prefix_state} if with_prefix else None,
     )
     for _ in range(2):
         calls.clear()
         state.start_offload()
+        if with_prefix:
+            prefix_state.start_offload()
         assert calls == []
         assert dispatcher._maybe_dtoh_and_synchronize("before_permutation_1", result) is result
         state.release_activation_forward_gpu_memory()
-        assert calls == ["metadata", "wait_metadata", "bulk", "release"]
+        if with_prefix:
+            prefix_state.release_activation_forward_gpu_memory()
+            assert calls == ["metadata", "wait_metadata", "bulk", "prefix_bulk", "release", "prefix_release"]
+        else:
+            assert calls == ["metadata", "wait_metadata", "bulk", "release"]
         assert not gate.pending
 
 
