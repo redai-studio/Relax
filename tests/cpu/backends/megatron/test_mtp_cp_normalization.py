@@ -115,9 +115,7 @@ def _exercise(cp_group, *, chunked, mode, mask, teacher_mask, drop_native_normal
         delattr(native, "get_mtp_normalization_counts")
     call_kwargs = {"cp_group": cp_group}
     if "mtp_input_mask" in inspect.signature(function).parameters:
-        call_kwargs["mtp_input_mask"] = (
-            None if teacher_mask is None else teacher_mask[:, local].contiguous()
-        )
+        call_kwargs["mtp_input_mask"] = None if teacher_mask is None else teacher_mask[:, local].contiguous()
     else:
         assert teacher_mask is None, "Installed MCore does not support mtp_input_mask"
     try:
@@ -178,9 +176,7 @@ def _worker(rank, store):
         ]
         teaches_mtp_input_mask = "mtp_input_mask" in inspect.signature(native.process_mtp_loss).parameters
         teacher_masks = (
-            [None, torch.tensor([[1, 0, 1, 1, 1, 1, 0, 1]], dtype=torch.bool)]
-            if teaches_mtp_input_mask
-            else [None]
+            [None, torch.tensor([[1, 0, 1, 1, 1, 1, 0, 1]], dtype=torch.bool)] if teaches_mtp_input_mask else [None]
         )
         for chunked in (False, True):
             modes = ("microbatch", "per_token", "main_update_tokens") if chunked else ("microbatch", "per_token")

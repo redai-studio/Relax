@@ -374,8 +374,7 @@ def test_bypass_sp_gather_matches_tp_grad_owner(monkeypatch, fused_linear_ce, ad
         m.output_layer(x)  # routes to patched _passthrough → spy_gather
 
     assert captured_kwargs.get("tensor_parallel_output_grad") is expected, (
-        f"_passthrough must pass tensor_parallel_output_grad={expected} — got "
-        f"kwargs={captured_kwargs}."
+        f"_passthrough must pass tensor_parallel_output_grad={expected} — got kwargs={captured_kwargs}."
     )
 
 

@@ -36,8 +36,8 @@ def _normalization_counts(num_tokens, original_num_tokens, cp_group):
     """Return counts normalized over the context-parallel group.
 
     core_v0.18 has no ``get_mtp_normalization_counts`` helper.  Keep the CP
-    contract locally: every rank must contribute its local pre-roll and
-    post-roll counts, including ranks with no local targets.
+    contract locally: every rank must contribute its local pre-roll and post-
+    roll counts, including ranks with no local targets.
     """
     helper = getattr(_mtp_mod, "get_mtp_normalization_counts", None)
     if helper is not None:

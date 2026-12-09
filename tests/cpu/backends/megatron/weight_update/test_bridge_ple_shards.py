@@ -48,12 +48,7 @@ def ple_converter(monkeypatch, request):
 
 @pytest.mark.parametrize(
     "ple_converter",
-    [
-        (provider, owner, rank)
-        for provider in _PLE_PROVIDER_MODULES
-        for owner in (False, True)
-        for rank in range(4)
-    ],
+    [(provider, owner, rank) for provider in _PLE_PROVIDER_MODULES for owner in (False, True) for rank in range(4)],
     indirect=True,
 )
 def test_bridge_ple_shards_exports_on_owner_and_non_owner_pp_ranks(ple_converter, monkeypatch):

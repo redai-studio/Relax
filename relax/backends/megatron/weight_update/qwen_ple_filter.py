@@ -10,9 +10,7 @@ import torch
 import torch.distributed as dist
 
 
-QWEN_PLE_TABLE_PATTERN = (
-    r"(?:^|\.)(?:per_layer_embedding\.ple_embedding\.ngram_embedding|ple\.ple_embedding)\.weight$"
-)
+QWEN_PLE_TABLE_PATTERN = r"(?:^|\.)(?:per_layer_embedding\.ple_embedding\.ngram_embedding|ple\.ple_embedding)\.weight$"
 
 
 def frozen_qwen_ple_skip_pattern(

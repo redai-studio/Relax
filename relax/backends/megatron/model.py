@@ -1754,9 +1754,7 @@ def train_one_step(
                     gather_passthrough=not mtp_only,
                     unfused_head_wgrad=(not mtp_enabled and getattr(args, "recompute_loss_function", False)),
                     recompute_chunks=not mtp_only and getattr(args, "recompute_loss_function", False),
-                    fused_linear_ce=bool(
-                        args.sft_chunked_logits and (Envs.RELAX_SFT_FUSED_LINEAR_CE or fused_linear)
-                    ),
+                    fused_linear_ce=bool(args.sft_chunked_logits and (Envs.RELAX_SFT_FUSED_LINEAR_CE or fused_linear)),
                 ) as lm_head_forward:
                     if use_indexer_replay:
                         with IndexerReplay.forward_stage():

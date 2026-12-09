@@ -62,6 +62,7 @@ def require_chunked_mtp_dispatch() -> None:
         raise RuntimeError(message) from CHUNKED_MTP_INSTALL_ERROR
     raise RuntimeError(message)
 
+
 # Extension hook (analogue of ``--custom-generate-function-path``): every
 # Megatron actor / driver loads this module, so any module names listed in
 # ``RELAX_EXTRA_MODULES`` (comma-separated) are imported here for their
