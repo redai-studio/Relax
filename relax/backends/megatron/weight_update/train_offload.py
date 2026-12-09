@@ -450,8 +450,15 @@ class _SelectiveOffloadStrategy:
             tensor.untyped_storage().data_ptr() for tensor in weights.values()
         ):
             raise RuntimeError("Source weight sync cannot release gradients that alias retained parameters or buffers")
-        if any(t.device.type != "cuda" for t in weights.values()):
-            raise RuntimeError("Source weight sync requires all exported parameters/buffers on CUDA")
+        host_qwen_ple_names = {
+            name
+            for name, tensor in weights.items()
+            if name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight")
+            and tensor.device.type == "cpu"
+            and not tensor.requires_grad
+        }
+        if any(t.device.type != "cuda" and name not in host_qwen_ple_names for name, t in weights.items()):
+            raise RuntimeError("Source weight sync requires CUDA weights except frozen host PLE tables")
         reason = self.validate_optimizer_storage_aliases()
         if reason is not None:
             raise RuntimeError(f"Optimizer state can no longer be offloaded safely: {reason}")
@@ -469,6 +476,10 @@ class _SelectiveOffloadStrategy:
             for buffer in buffers:
                 self._copy_parameter_buffer_to_cpu(buffer, non_blocking=True)
             for name, tensor in weights.items():
+                if name in host_qwen_ple_names:
+                    # The immutable host table already is its own CPU backup.
+                    snapshot[name] = tensor.detach()
+                    continue
                 flat = by_storage.get(tensor.untyped_storage().data_ptr())
                 if flat is not None:
                     if tensor.dtype != flat.dtype:
@@ -637,6 +648,13 @@ class MegatronTrainStateOffloader:
         )
 
         if self.enabled:
+            # Offload can run after every rollout; discover model-owned activation caches only once.
+            self._release_hooks = []
+            for chunk in model or ():
+                for module in chunk.modules():
+                    release = getattr(module, "_release_transient_state", None)
+                    if callable(release):
+                        self._release_hooks.append(release)
             logger.info("Train-state offload enabled (strategy=%s)", "tms" if self.uses_tms else "selective")
 
     @staticmethod
@@ -664,6 +682,8 @@ class MegatronTrainStateOffloader:
         No-op when disabled.
         """
         if self.enabled:
+            for release in self._release_hooks:
+                release()
             self._strategy.offload()
 
     def reload(self) -> None:
@@ -679,6 +699,8 @@ class MegatronTrainStateOffloader:
         sender."""
         if not self.enabled or self.uses_tms:
             raise RuntimeError("Source weight sync requires selective train-state offload")
+        for release in self._release_hooks:
+            release()
         return self._strategy.begin_weight_sync(weights, overlap=overlap)
 
     def validate_actor_weight_retention(self) -> str | None:

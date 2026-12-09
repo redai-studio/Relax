@@ -58,6 +58,27 @@ def install_task(monkeypatch, task_id="task-1"):
     return task
 
 
+def test_clearml_metadata_accepts_typed_megatron_options(tmp_path, monkeypatch):
+    import torch
+
+    from relax.utils.metrics.adapters.clearml import _ClearMLAdapter
+
+    adapter = object.__new__(_ClearMLAdapter)
+    adapter._task = Mock()
+    monkeypatch.setattr(adapter, "_run_git_command", lambda *_: "")
+    args = Namespace(params_dtype=torch.bfloat16, save=tmp_path, overrides={"moe.layers": 40})
+    adapter._connect_git_metadata(args)
+
+    sections = {call.kwargs["name"]: call.args[0] for call in adapter._task.connect_configuration.call_args_list}
+    assert sections["Hyperparameters"] == {
+        "params_dtype": "torch.bfloat16",
+        "save": str(tmp_path),
+        "overrides": {"moe.layers": 40},
+    }
+    assert json.loads(sections["config"]["config json"]) == sections["Hyperparameters"]
+    assert args.params_dtype is torch.bfloat16
+
+
 def test_clearml_binding_uses_existing_startup_stream(args, tmp_path, monkeypatch, adapter_class):
     install_task(monkeypatch)
     adapter_class(args)
@@ -79,16 +100,6 @@ def test_disabled_observation_does_not_access_sdk_link(args, monkeypatch, adapte
     task = install_task(monkeypatch)
     adapter_class(args)
     task.get_output_log_web_page.assert_not_called()
-
-
-def test_clearml_serializes_nested_runtime_values_without_mutating_args(args, monkeypatch, adapter_class):
-    task = install_task(monkeypatch)
-    args.sources = {"model.py": {"path": Path("model.py"), "count": 4}}
-    adapter_class(args)
-    configs = {call.kwargs["name"]: call.args[0] for call in task.connect_configuration.call_args_list}
-    assert configs["Hyperparameters"]["sources"] == {"model.py": {"path": "model.py", "count": 4}}
-    assert json.loads(configs["config"]["config json"]) == configs["Hyperparameters"]
-    assert args.sources["model.py"]["path"] == Path("model.py")
 
 
 @pytest.mark.parametrize("failure", ["url", "enqueue", "queue_full", "serialization", "string_conversion"])

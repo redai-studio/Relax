@@ -119,6 +119,36 @@ Mixture weights allocate sample quotas over a complete logical epoch, rather tha
 
 With `--use-clearml --use-metrics-service`, ClearML uses the single SDK title `train`: the aggregate loss has series `loss`, and each dataset has series `loss/<name>` and `tokens/<name>`. The token series shows the current step's effective supervised-token count, including zero for a source with no supervised tokens. In the task-list Scalars comparison view, expand `train` to see a separate plot named after each series, alongside the existing training plots. Per-source sample counts and fractions remain in the canonical training metrics without additional ClearML plots. CPT uses the same mapping. Historical tasks retain previously reported titles; start a new task to use this layout.
 
+### Group a mixed file by row metadata
+
+Megatron generative SFT/CPT can group rows by metadata without splitting domains into YAML sources:
+
+```json
+{"messages": [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}], "metadata": {"domain": "math", "channel": "think"}}
+```
+
+Keep `--metadata-key metadata` and pass a YAML file with `--custom-config-path metrics.yaml`. Add this entry to that file so the producer and every training rank share the same task configuration:
+
+```yaml
+sft_metric_groups:
+  fields: [domain, channel]
+```
+
+Metadata grouping requires the built-in streaming dataset. Omitting `sft_metric_groups` disables grouping. Listed metadata fields are independent grouping dimensions, without an automatic domain × channel cross product. Use `fields: [domain]` to group only by domain. Values must be nonempty strings. Missing or null labels omit that group contribution without filtering the training sample. Labels apply to the whole sample: `channel=think` does not select reasoning tokens within a sample.
+
+For top-level or nested fields, numeric ID mapping, or derived labels, use an optional extractor instead of rewriting the data:
+
+```yaml
+sft_metric_groups:
+  extractor: my_project.metrics.extract_groups
+```
+
+The function receives the raw row and returns `dict[str, str]`; `{}` means no labels for that sample. It is loaded once in the training producer and is never called for eval rows. If `fields` is also provided, it selects keys from the extractor's result. Without an extractor, `fields` selects keys from the configured metadata object. There is no environment-variable switch.
+
+Canonical metrics use `train/group/domain/math/loss`, `tokens` and `samples`. ClearML keeps title `train`, with series `loss/domain/math` and `tokens/domain/math`; channel uses the same layout. Loss is supervised-token NLL sum divided by effective token count; tokens are global counts for the current optimizer step, not cumulative. Groups already seen in this process report zero tokens when absent from later steps and omit undefined loss. A resumed process rebuilds this set as labels reappear.
+
+Metadata and YAML-source diagnostics can coexist. Both reuse detached main-language-model token losses, without changing sampling, aggregate loss, gradients, MTP or evaluation metrics. Once per step, the static DP+CP group exchanges only new metric keys before reducing statistics, so disjoint labels across microbatches and ranks are aligned. Runs without this configuration retain the existing reduction path. Both independent eval data and held-out eval rows skip group extraction and validation.
+
 ## Data Preparation
 
 The SFT scripts default to `DATA_DIR=${SCRIPT_DIR}/data` unless you override `DATA_DIR`. For reusable jobs, put datasets on persistent storage and export `DATA_DIR` explicitly.

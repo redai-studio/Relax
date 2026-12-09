@@ -27,7 +27,10 @@ def test_sft_reasoning_mask_is_opt_in(arguments_module):
 
 def test_sft_legacy_prepack_allows_single_in_flight_step(arguments_module):
     args = SimpleNamespace(
-        sft_max_in_flight_steps=1, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+        sft_max_in_flight_steps=1,
+        sft_async_prepack=True,
+        max_staleness=0,
+        data_pad_size_multiplier=128,
     )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
@@ -36,7 +39,10 @@ def test_sft_legacy_prepack_allows_single_in_flight_step(arguments_module):
 
 def test_sft_legacy_prepack_allows_zero_max_staleness_without_alias(arguments_module):
     args = SimpleNamespace(
-        sft_max_in_flight_steps=None, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+        sft_max_in_flight_steps=None,
+        sft_async_prepack=True,
+        max_staleness=0,
+        data_pad_size_multiplier=128,
     )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
@@ -45,7 +51,10 @@ def test_sft_legacy_prepack_allows_zero_max_staleness_without_alias(arguments_mo
 
 def test_sft_async_prepack_maps_two_in_flight_steps_to_one_stale_step(arguments_module):
     args = SimpleNamespace(
-        sft_max_in_flight_steps=2, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+        sft_max_in_flight_steps=2,
+        sft_async_prepack=True,
+        max_staleness=0,
+        data_pad_size_multiplier=128,
     )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
@@ -55,7 +64,10 @@ def test_sft_async_prepack_maps_two_in_flight_steps_to_one_stale_step(arguments_
 
 def test_sft_without_async_prepack_allows_one_in_flight_step(arguments_module):
     args = SimpleNamespace(
-        sft_max_in_flight_steps=1, sft_async_prepack=False, max_staleness=0, data_pad_size_multiplier=128
+        sft_max_in_flight_steps=1,
+        sft_async_prepack=False,
+        max_staleness=0,
+        data_pad_size_multiplier=128,
     )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
@@ -113,6 +125,24 @@ def test_offline_loss_selects_dataset_training(arguments_module, loss_type):
     assert args.sft_tq_timeout_minutes == args.distributed_timeout_minutes
 
 
+@pytest.mark.parametrize("settings", ["fields: [domain]", "extractor: my_project.extract"])
+def test_sft_rejects_metadata_groups_with_custom_dataset(arguments_module, tmp_path, settings):
+    config = tmp_path / "groups.yaml"
+    config.write_text(f"sft_metric_groups:\n  {settings}\n")
+    args = _opd_args()
+    vars(args).update(
+        loss_type="sft",
+        prompt_data=["/train.jsonl"],
+        custom_dataset_class_path="examples.retool.sft_dataset.AuthorMaskedSFTDataset",
+        custom_config_path=str(config),
+        sft_oversize_strategy="keep",
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=4096,
+    )
+    with pytest.raises(ValueError, match="sft_metric_groups.*--custom-dataset-class"):
+        arguments_module.relax_validate_args(args)
+
+
 @pytest.mark.parametrize("argv", [["--sft-objective", "dpo"], ["--sft-objective=dpo"]])
 def test_removed_sft_objective_is_rejected_before_backend_parsing(arguments_module, monkeypatch, argv):
     monkeypatch.setattr(arguments_module.sys, "argv", ["train", "--loss-type", "sft", *argv])
@@ -166,6 +196,55 @@ def test_dpo_initial_reference_and_resume_keep_separate_checkpoint_roles(
     assert args.no_load_rng is (load_mode != "resume")
     assert args.dpo_reference_free is False
     assert args.ckpt_step == (7 if source == "megatron" and load_mode == "new" else 100)
+
+
+@pytest.fixture
+def static_bshd_sft_args():
+    args = _opd_args()
+    vars(args).update(
+        loss_type="sft",
+        prompt_data=["/train.parquet"],
+        use_dynamic_batch_size=False,
+        qkv_format="bshd",
+        micro_batch_size=1,
+        max_tokens_per_gpu=4096,
+        sft_oversize_strategy="skip",
+        sft_oversize_custom_function_path=None,
+        n_samples_per_prompt=1,
+    )
+    return args
+
+
+def test_static_bshd_sft_requires_bounded_samples(arguments_module, static_bshd_sft_args):
+    arguments_module.relax_validate_args(static_bshd_sft_args)
+    static_bshd_sft_args.sft_oversize_strategy = "keep"
+    with pytest.raises(ValueError, match="requires --use-dynamic-batch-size"):
+        arguments_module.relax_validate_args(static_bshd_sft_args)
+
+
+@pytest.mark.parametrize(
+    ("tp", "cp", "pad", "allgather", "unsafe_budget", "safe_budget"),
+    [
+        pytest.param(2, 2, 128, True, 256, 512, id="allgather-pad"),
+        pytest.param(2, 2, 128, False, 126, 128, id="global-tp-pad"),
+        pytest.param(2, 2, 1, False, 127, 128, id="zigzag-pair"),
+        pytest.param(1, 1, 3, False, 128, 129, id="no-cp"),
+    ],
+)
+def test_static_bshd_sft_budget_covers_padding(
+    arguments_module, static_bshd_sft_args, tp, cp, pad, allgather, unsafe_budget, safe_budget
+):
+    args = static_bshd_sft_args
+    args.tensor_model_parallel_size = tp
+    args.context_parallel_size = cp
+    args.data_pad_size_multiplier = pad
+    args.allgather_cp = allgather
+    args.max_tokens_per_gpu = unsafe_budget
+    with pytest.raises(ValueError, match="--max-tokens-per-gpu"):
+        arguments_module.relax_validate_args(args)
+
+    args.max_tokens_per_gpu = safe_budget
+    arguments_module.relax_validate_args(args)
 
 
 @pytest.mark.parametrize("mode", ["bridge", "raw"])

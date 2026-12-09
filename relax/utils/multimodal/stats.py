@@ -5,6 +5,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from relax.utils.model_assets import iter_model_assets
+
 
 _DEFAULT_SPATIAL_MERGE_SIZE = 2
 
@@ -36,6 +38,19 @@ def _grid_token_counts(grid_thw: Any, spatial_merge_size: int = _DEFAULT_SPATIAL
     return [int(t) * int(h) * int(w) // merge_area for t, h, w in grid_thw]
 
 
+def get_image_metric_inputs(mm_input: dict[str, Any]) -> tuple[Any, list[int] | None]:
+    """Return CPU (T,H,W) patch grids and optional exact image token counts."""
+    grid = mm_input.get("image_grid_thw")
+    if grid is None:
+        for assets in iter_model_assets():
+            adapter = getattr(assets, "image_metric_inputs", None)
+            if adapter is not None:
+                metrics = adapter(mm_input)
+                if metrics is not None:
+                    return metrics
+    return grid, None
+
+
 def _audio_token_counts(mm_input: dict[str, Any]) -> list[int]:
     audio_seqlens = mm_input.get("audio_seqlens")
     if audio_seqlens is not None:
@@ -52,7 +67,8 @@ def _audio_token_counts(mm_input: dict[str, Any]) -> list[int]:
 def get_multimodal_token_counts(multimodal_train_inputs: Any) -> dict[str, int]:
     counts = {"image": 0, "video": 0, "audio": 0}
     for mm_input in _iter_train_inputs(multimodal_train_inputs) or ():
-        counts["image"] += sum(_grid_token_counts(mm_input.get("image_grid_thw")))
+        grid, image_tokens = get_image_metric_inputs(mm_input)
+        counts["image"] += sum(image_tokens if image_tokens is not None else _grid_token_counts(grid))
         counts["video"] += sum(_grid_token_counts(mm_input.get("video_grid_thw")))
         counts["audio"] += sum(_audio_token_counts(mm_input))
     counts["total"] = counts["image"] + counts["video"] + counts["audio"]
@@ -68,9 +84,9 @@ def count_images(multimodal_inputs: dict[str, Any] | None, multimodal_train_inpu
 
     image_count = 0
     for mm_input in _iter_train_inputs(multimodal_train_inputs) or ():
-        grid_thw = _to_list(mm_input.get("image_grid_thw"))
-        if grid_thw is not None:
-            image_count += len(grid_thw)
+        grid, _ = get_image_metric_inputs(mm_input)
+        if grid is not None:
+            image_count += len(grid)
     return image_count
 
 

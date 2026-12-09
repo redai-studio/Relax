@@ -54,7 +54,7 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
         self._task.set_repo(str(repo_root))
         self._task.set_user_properties(relax_repo_root=str(repo_root))
 
-        # ClearML falls back to JSON for keys containing characters such as "." or "#".
+        # ClearML may serialize the entire configuration as JSON, including Megatron dtypes.
         config_json = self._safe_json(vars(args))
         if config_json is not None:
             self._task.connect_configuration(json.loads(config_json), name="Hyperparameters")
@@ -130,6 +130,12 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
             title, series = k.split("/", 1)
 
             if isinstance(v, int | float | np.floating | np.integer):
+                if title == "train" and series.startswith("group/"):
+                    parts = series.split("/")
+                    if len(parts) == 4 and parts[-1] in {"loss", "tokens", "samples"}:
+                        if parts[-1] == "samples":
+                            continue
+                        series = f"{parts[-1]}/{parts[1]}/{parts[2]}"
                 if title == "train" and series.startswith("dataset/"):
                     source, separator, metric = series[len("dataset/") :].rpartition("/")
                     if (

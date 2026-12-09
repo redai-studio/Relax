@@ -181,7 +181,9 @@ def test_kimi_k3_cp_layout_consumes_real_prepacked_batch_and_loss_coordinates(mo
         ("get_tensor_model_parallel_world_size", 2),
     ):
         monkeypatch.setattr(mpu, name, lambda value=value: value)
-    monkeypatch.setattr(data, "get_args", lambda: SimpleNamespace(dynamic_context_parallel=False))
+    monkeypatch.setattr(
+        data, "get_args", lambda: SimpleNamespace(dynamic_context_parallel=False, qwen38_sft_mok_packing=False)
+    )
     lengths = [9, 5]
     tokens = [torch.arange(1, length + 1) for length in lengths]
     batch = data.get_batch(

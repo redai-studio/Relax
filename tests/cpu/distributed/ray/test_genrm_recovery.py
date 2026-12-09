@@ -108,6 +108,21 @@ def test_oserror_does_not_over_match():
     assert _is_engine_dead(ConnectionResetError("peer reset"))  # is a ConnectionError
 
 
+def test_genrm_worker_env_is_per_instance():
+    manager_cls = GenRMManager.__ray_metadata__.modified_class
+    manager = object.__new__(manager_cls)
+    manager.args = SimpleNamespace(fp16=True, genrm_engine_config={})
+    legacy_env = manager._build_engine_env_vars()
+    assert legacy_env["SGLANG_MAMBA_CONV_DTYPE"] == "float16"
+
+    explicit = {"SGLANG_EXTERNAL_MODEL_PACKAGE": "judge.package", "SGLANG_DSV4_FP4_EXPERTS": "1"}
+    manager.args.genrm_engine_config = {"inherit_rollout_config": False, "env_vars": explicit}
+    judge_env = manager._build_engine_env_vars()
+    assert {name: judge_env[name] for name in explicit} == explicit
+    assert "SGLANG_MAMBA_CONV_DTYPE" not in judge_env
+    assert "SGLANG_EXTERNAL_MODEL_PACKAGE" not in legacy_env
+
+
 @pytest.mark.parametrize("bundle_offset", [0, 4], ids=["first-instance", "second-instance"])
 @pytest.mark.parametrize(
     ("colocate", "fully_async", "shared_with_rollout", "region_start"),
