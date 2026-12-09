@@ -86,6 +86,7 @@ def test_response_only_cast_scope(monkeypatch, overrides):
 @pytest.mark.parametrize("entropy_coef", [0.0, 0.1])
 def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank, empty_shard, entropy_coef):
     backend, _ = _backend(monkeypatch, rank=cp_rank, cp_size=cp_size)
+    monkeypatch.setenv("RELAX_SFT_FUSED_LINEAR_CE", "1")
     args = _args(
         advantage_estimator="grpo",
         bf16=True,
@@ -125,12 +126,21 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
 
     head._relax_grpo_response_head = True
     head._relax_chunked_grad_overlap_safe = True
+
+    def unexpected_fused_ce(*_):
+        raise AssertionError("GRPO must retain its existing scoring backend")
+
+    head._relax_fused_linear_ce = unexpected_fused_ce
     with torch.no_grad():
-        _, expected = backend.get_log_probs_and_entropy(reference, **kwargs, with_entropy=True)
-        _, actual = backend.get_log_probs_and_entropy(hidden, **kwargs, with_entropy=True, lm_head_forward=head)
-        for key in expected:
-            for got, want in zip(actual[key], expected[key], strict=True):
-                torch.testing.assert_close(got, want, rtol=0, atol=0)
+        for with_entropy in (False, True):
+            call_sizes.clear()
+            _, expected = backend.get_log_probs_and_entropy(reference, **kwargs, with_entropy=with_entropy)
+            _, actual = backend.get_log_probs_and_entropy(
+                hidden, **kwargs, with_entropy=with_entropy, lm_head_forward=head
+            )
+            for key in expected:
+                for got, want in zip(actual[key], expected[key], strict=True):
+                    torch.testing.assert_close(got, want, rtol=0, atol=0)
     assert sum(call_sizes) == sum(lp.numel() for lp in expected["log_probs"])
     call_sizes.clear()
     token_count = sum(lp.numel() for lp in expected["log_probs"])

@@ -11,18 +11,15 @@ import __future__
 
 import ast
 import os
-import sys
 from argparse import Namespace
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
-
-from relax.utils.training.packing_metrics import record_head_rows
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -67,15 +64,19 @@ def production_namespace(cp_size, rank, tp_size=2):
         ),
         "pad_sequence": pad_sequence,
         "move_tensors_to_device": lambda batch, device: batch,
-        "ce_implementation": lambda _: "native",
-        "record_head_rows": record_head_rows,
-        "_COMPUTE_MTP_ACCEPTANCE_COUNTS": None,
     }
     load_functions(ROOT / "relax/backends/megatron/cp_utils.py", ["slice_with_cp"], namespace)
     load_functions(ROOT / "relax/backends/megatron/data.py", ["get_batch"], namespace)
     load_functions(ROOT / "relax/backends/megatron/model.py", ["_attach_mtp_forward_kwargs"], namespace)
-    load_functions(ROOT / "relax/models/common/chunked_mtp_loss.py", ["_chunked_head_ce"], namespace)
     return namespace
+
+
+@pytest.fixture
+def mtp_loss_module(monkeypatch):
+    module = pytest.importorskip("relax.models.common.chunked_mtp_loss", exc_type=ImportError)
+    monkeypatch.setattr(module, "ce_implementation", lambda _: "native")
+    monkeypatch.setattr(module, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", None)
+    return module
 
 
 def make_batch(namespace, lengths):
@@ -135,7 +136,7 @@ def token_ce(labels, logits):
 
 @pytest.mark.parametrize("cp_size", [1, 2, 4])
 @pytest.mark.parametrize("lengths", [[4425], [17, 25], [261981]])
-def test_legacy_packing_mask_tokens_ce_and_gradients(cp_size, lengths):
+def test_legacy_packing_mask_tokens_ce_and_gradients(cp_size, lengths, mtp_loss_module):
     previous = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
@@ -180,7 +181,7 @@ def test_legacy_packing_mask_tokens_ce_and_gradients(cp_size, lengths):
             hidden.requires_grad_()
             reference = token_ce(labels, head(hidden)[0]) * mask
             expected_grad = torch.autograd.grad(reference.sum(), (hidden, head.weight), retain_graph=True)
-            chunked, _, _ = namespace["_chunked_head_ce"](
+            chunked, _, _ = mtp_loss_module._chunked_head_ce(
                 hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask
             )
             actual = chunked * mask
@@ -230,28 +231,26 @@ def test_disabled_mtp_preserves_forward_and_existing_mask():
 
 
 @pytest.mark.parametrize("bad_tensor", ["labels", "mask"])
-def test_chunked_head_rejects_global_cp_supervision_before_head_calls(bad_tensor):
-    namespace = production_namespace(4, 0)
+def test_chunked_head_rejects_global_cp_supervision_before_head_calls(bad_tensor, mtp_loss_module):
     head = CPUHead()
     hidden = torch.zeros(1108, 1, 3, dtype=torch.float64)
     labels = torch.zeros(1, 4432 if bad_tensor == "labels" else 1108, dtype=torch.long)
     mask = torch.ones(1, 4432 if bad_tensor == "mask" else 1108)
     with pytest.raises(ValueError, match="CP-local head layout"):
-        namespace["_chunked_head_ce"](hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask)
+        mtp_loss_module._chunked_head_ce(hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask)
 
 
 @pytest.mark.parametrize("mismatch", [False, True])
-def test_tp2_sequence_parallel_gather_and_flag_restore(monkeypatch, mismatch):
-    namespace = production_namespace(4, 0)
-    mappings = ModuleType("megatron.core.tensor_parallel.mappings")
+def test_tp2_sequence_parallel_gather_and_flag_restore(monkeypatch, mismatch, mtp_loss_module):
+    from megatron.core.tensor_parallel import mappings
+
     gathered = []
 
     def gather(hidden, tensor_parallel_output_grad, group):
         gathered.append(group)
         return torch.cat([hidden, hidden])
 
-    mappings.gather_from_sequence_parallel_region = gather
-    monkeypatch.setitem(sys.modules, mappings.__name__, mappings)
+    monkeypatch.setattr(mappings, "gather_from_sequence_parallel_region", gather)
     head = CPUHead()
     head.sequence_parallel = True
     head.tp_group = object()
@@ -260,9 +259,9 @@ def test_tp2_sequence_parallel_gather_and_flag_restore(monkeypatch, mismatch):
     mask = torch.ones_like(labels)
     if mismatch:
         with pytest.raises(ValueError, match="CP-local head layout"):
-            namespace["_chunked_head_ce"](hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask)
+            mtp_loss_module._chunked_head_ce(hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask)
     else:
-        loss, _, _ = namespace["_chunked_head_ce"](
+        loss, _, _ = mtp_loss_module._chunked_head_ce(
             hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask
         )
         assert loss.shape == labels.shape
@@ -272,22 +271,14 @@ def test_tp2_sequence_parallel_gather_and_flag_restore(monkeypatch, mismatch):
     assert head.sequence_parallel is True
 
 
-def test_mtp_process_rejects_mismatch_before_distributed_roll():
-    namespace = production_namespace(4, 0)
-    load_functions(
-        ROOT / "relax/models/common/chunked_mtp_loss.py",
-        ["_main_update_token_normalization_enabled", "process_mtp_loss"],
-        namespace,
-    )
-    namespace["_chunked_mtp_enabled"] = lambda: True
-
+def test_mtp_process_rejects_mismatch_before_distributed_roll(monkeypatch, mtp_loss_module):
     def forbidden_roll(*args, **kwargs):
         pytest.fail("Invalid mask reached a distributed roll")
 
-    namespace["_roll_mtp_labels_and_mask"] = forbidden_roll
+    monkeypatch.setattr(mtp_loss_module, "_roll_mtp_labels_and_mask", forbidden_roll)
     config = Namespace(cross_entropy_loss_fusion=False, mtp_num_layers=1, megatron_to_hf_mode="raw")
     with pytest.raises(ValueError, match="same CP-local layout before rolling"):
-        namespace["process_mtp_loss"](
+        mtp_loss_module.process_mtp_loss(
             torch.zeros(2216, 1, 3),
             torch.zeros(1, 1108, dtype=torch.long),
             torch.ones(1, 4432),
@@ -301,7 +292,7 @@ def test_mtp_process_rejects_mismatch_before_distributed_roll():
 
 
 @pytest.mark.parametrize("rank", range(4))
-def test_zero_supervision_singleton_keeps_local_mask_and_zero_gradient(rank):
+def test_zero_supervision_singleton_keeps_local_mask_and_zero_gradient(rank, mtp_loss_module):
     namespace = production_namespace(4, rank)
     raw = {
         "tokens": [torch.arange(4425) % 7],
@@ -320,7 +311,9 @@ def test_zero_supervision_singleton_keeps_local_mask_and_zero_gradient(rank):
     assert labels.shape == mask.shape == (1, 1108)
     head = CPUHead()
     hidden = torch.zeros(1108, 1, 3, dtype=torch.float64, requires_grad=True)
-    loss, _, _ = namespace["_chunked_head_ce"](hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask)
+    loss, _, _ = mtp_loss_module._chunked_head_ce(
+        hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask
+    )
     (loss * mask).sum().backward()
     assert not hidden.grad.any()
     assert not head.weight.grad.any()

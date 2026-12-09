@@ -4,6 +4,8 @@ MCore entry point."""
 
 import inspect
 from collections.abc import Callable
+from contextlib import nullcontext
+from functools import partial
 
 import torch
 from megatron.core import parallel_state
@@ -71,45 +73,40 @@ def _roll_mtp_labels_and_mask(
 
 @torch._dynamo.disable
 def _chunked_head_ce(
-    mtp_hidden,
-    mtp_labels,
-    output_layer,
-    output_weight,
-    runtime_gather_output,
-    compute_language_model_loss,
-    scale_logits_fn,
-    chunk_size,
-    tp_group=None,
-    loss_mask=None,
-    selected_rows=None,
-):
-    """Per-depth head+CE in sequence chunks -> per-token loss [b, s].
+    mtp_hidden: torch.Tensor,
+    mtp_labels: torch.Tensor,
+    output_layer: torch.nn.Module,
+    output_weight: torch.Tensor | None,
+    runtime_gather_output: bool | None,
+    compute_language_model_loss: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    scale_logits_fn: Callable[[torch.Tensor], torch.Tensor] | None,
+    chunk_size: int,
+    tp_group: torch.distributed.ProcessGroup | None = None,
+    loss_mask: torch.Tensor | None = None,
+    selected_rows: torch.Tensor | None = None,
+    *,
+    recompute: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Project and score bounded sequence chunks, returning per-token CE.
 
-    SP alignment (load-bearing): with ``--sequence-parallel`` the hidden
-    arrives SP-scattered ``[S/TP, b, H]`` while labels are full-sequence.
-    Chunking the scattered input and letting the head all-gather each chunk
-    misaligns with the label slice (the ``[2048] vs [1024]`` IndexError), so
-    we gather the hidden to full sequence ONCE (cheap — only the logits are
-    large and stay chunked), then run the head with ``sequence_parallel=False``
-    per chunk, mapping ``[chunk, b, H] -> [chunk, b, V/TP]`` 1:1 with the
-    label slice.
-
-    Runs inside ``torch._dynamo.config.patch(disable=True)``, not just the
-    decorator: the MTP loss runs nested inside a live torch.compile region
-    (the router's ``@torch.compile`` on every MoE layer), and dynamo still
-    fake-traces the call boundary and chokes on the logits getitem unless the
-    outer trace is globally disabled. Pure memory orchestration; no numeric
-    effect.
+    The eager path gathers hidden states once and supports selective rows and
+    fused CE. The checkpointed path keeps native SP in each head call, so a
+    chunk contains the same local row interval from every SP stripe.
     """
-    head_forward = type(output_layer).forward  # bypass _passthrough (instance-level)
-    apply_logit_scaling = scale_logits_fn is not None
-    collect_acceptance = _COMPUTE_MTP_ACCEPTANCE_COUNTS is not None and loss_mask is not None
-
     sp_enabled = bool(getattr(output_layer, "sequence_parallel", False))
-    with torch._dynamo.config.patch(disable=True):
-        # Gather SP-scattered hidden to full sequence once; head runs with SP
-        # disabled per chunk. When SP is off it is already full-sequence.
-        if sp_enabled:
+    gather_hidden = sp_enabled and not recompute
+    sp_size = 1
+    if recompute and sp_enabled:
+        if tp_group is None:
+            tp_group = getattr(output_layer, "tp_group", None)
+        if tp_group is None:
+            raise ValueError("Checkpointed MTP requires the tensor parallel group for sequence parallelism")
+        sp_size = tp_group.size()
+
+    # The eager path can be entered from a compiled MoE router. Disable
+    # Dynamo at this boundary, including for the CE indexing operations.
+    with nullcontext() if recompute else torch._dynamo.config.patch(disable=True):
+        if gather_hidden:
             from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 
             tp_group = (
@@ -117,15 +114,12 @@ def _chunked_head_ce(
             )
             mtp_hidden = gather_from_sequence_parallel_region(
                 mtp_hidden, tensor_parallel_output_grad=False, group=tp_group
-            )  # [S/TP, b, H] -> [S, b, H]
+            )
             output_layer.sequence_parallel = False
 
-        seq_len = mtp_hidden.shape[0]
-        per_chunk_losses = []
-        correct = None
-        total = None
         try:
-            expected_shape = (mtp_hidden.shape[1], seq_len)
+            local_rows, batch_size = mtp_hidden.shape[:2]
+            expected_shape = (batch_size, sp_size * local_rows)
             if tuple(mtp_labels.shape) != expected_shape:
                 raise ValueError(
                     f"MTP labels {tuple(mtp_labels.shape)} do not match CP-local head layout {expected_shape}"
@@ -134,56 +128,66 @@ def _chunked_head_ce(
                 raise ValueError(
                     f"MTP loss mask {tuple(loss_mask.shape)} does not match CP-local head layout {expected_shape}"
                 )
-            # CPU prepacking supplies identical ordered rows on all TP ranks.
-            # Compact only after the existing full-sequence SP gather; its
-            # backward must still scatter gradients over the original rows.
-            full_seq_len = seq_len
-            if selected_rows is not None and mtp_hidden.shape[1] == 1 and 0 < selected_rows.numel() < seq_len:
+            full_seq_len = local_rows
+            # Compact only after the full hidden-state gather. Keep complete
+            # head participation for empty masks.
+            if (
+                not recompute
+                and selected_rows is not None
+                and batch_size == 1
+                and 0 < selected_rows.numel() < local_rows
+            ):
                 mtp_hidden = mtp_hidden.index_select(0, selected_rows)
                 mtp_labels = mtp_labels.index_select(1, selected_rows)
                 if loss_mask is not None:
                     loss_mask = loss_mask.index_select(1, selected_rows)
-                seq_len = mtp_hidden.shape[0]
+                local_rows = mtp_hidden.size(0)
             else:
-                # Keep the original head/collective path for all-zero masks.
                 selected_rows = None
-
-            record_head_rows("mtp", seq_len * mtp_hidden.shape[1])
-
-            def loss_for_chunk(rows: slice):
+            if not recompute:
                 from relax.backends.megatron.fused_linear_ce import linear_cross_entropy, supported
 
-                hidden = mtp_hidden[rows]
-                labels = mtp_labels[:, rows]
+                record_head_rows("mtp", local_rows * batch_size)
 
+            # Eager callers bypass the main-head passthrough at the instance
+            # level. Checkpointed callers pass detached weights through the
+            # module's native forward, including its SP collectives.
+            head_forward = output_layer if recompute else partial(type(output_layer).forward, output_layer)
+            use_te = not recompute and ce_implementation("MTP") == "te"
+            collect_acceptance = _COMPUTE_MTP_ACCEPTANCE_COUNTS is not None and loss_mask is not None
+
+            def score_chunk(
+                hidden: torch.Tensor, labels: torch.Tensor, mask: torch.Tensor | None
+            ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
                 def acceptance(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
-                    if not collect_acceptance:
+                    if mask is None:
                         return None
                     return _COMPUTE_MTP_ACCEPTANCE_COUNTS(
-                        logits, labels, loss_mask[:, rows], output_layer, runtime_gather_output, tp_group
+                        logits, labels, mask, output_layer, runtime_gather_output, tp_group
                     )
 
                 weight = output_weight if output_weight is not None else output_layer.weight
-                if not apply_logit_scaling and supported(output_layer, hidden, weight, runtime_gather_output):
+                if (
+                    not recompute
+                    and scale_logits_fn is None
+                    and supported(output_layer, hidden, weight, runtime_gather_output)
+                ):
                     loss, logits = linear_cross_entropy(
                         hidden,
                         weight,
                         labels.T.contiguous(),
                         tp_group or output_layer.tp_group,
                         accumulate=output_layer.gradient_accumulation_fusion,
-                        return_logits=collect_acceptance,
+                        return_logits=mask is not None,
                     )
-                    loss = loss.T.contiguous()
-                    counts = acceptance(logits.view(*hidden.shape[:2], -1)) if collect_acceptance else None
-                    return loss, counts
+                    counts = acceptance(logits.view(*hidden.shape[:2], -1)) if mask is not None else None
+                    return loss.T.contiguous(), counts
 
-                logits, _ = head_forward(
-                    output_layer, hidden, weight=output_weight, runtime_gather_output=runtime_gather_output
-                )
-                if apply_logit_scaling:
+                logits, _ = head_forward(hidden, weight=output_weight, runtime_gather_output=runtime_gather_output)
+                if scale_logits_fn is not None:
                     logits = scale_logits_fn(logits)
-                if ce_implementation("MTP") == "te":
-                    # TE overwrites logits, so read the predictions before computing the loss.
+                if use_te:
+                    # TE overwrites logits, so count predictions before CE.
                     counts = acceptance(logits)
                     group = tp_group if tp_group is not None else parallel_state.get_tensor_model_parallel_group()
                     return te_cross_entropy(logits, labels.T, group).T.contiguous(), counts
@@ -191,17 +195,30 @@ def _chunked_head_ce(
                 loss = compute_language_model_loss(labels, logits)
                 return loss, acceptance(logits)
 
-            for start in range(0, seq_len, chunk_size):
-                loss, counts = loss_for_chunk(slice(start, start + chunk_size))
-                per_chunk_losses.append(loss)
-                if collect_acceptance:
+            labels_by_rank = mtp_labels.reshape(batch_size, sp_size, local_rows)
+            mask_by_rank = loss_mask.reshape_as(labels_by_rank) if collect_acceptance else None
+            local_chunk_size = max(1, chunk_size // sp_size)
+            chunk_losses = []
+            correct = total = None
+            for start in range(0, local_rows, local_chunk_size):
+                rows = slice(start, start + local_chunk_size)
+                labels = labels_by_rank[:, :, rows].reshape(batch_size, -1)
+                mask = None if mask_by_rank is None else mask_by_rank[:, :, rows].reshape(batch_size, -1)
+                hidden = mtp_hidden[rows]
+                if recompute:
+                    loss, counts = checkpoint(score_chunk, hidden, labels, mask, use_reentrant=False)
+                else:
+                    loss, counts = score_chunk(hidden, labels, mask)
+                chunk_losses.append(loss.reshape(batch_size, sp_size, -1))
+                if counts is not None:
                     chunk_correct, chunk_total = counts
                     correct = chunk_correct if correct is None else correct + chunk_correct
                     total = chunk_total if total is None else total + chunk_total
         finally:
-            if sp_enabled:
+            if gather_hidden:
                 output_layer.sequence_parallel = True
-    losses = torch.cat(per_chunk_losses, dim=1)
+
+    losses = torch.cat(chunk_losses, dim=-1).reshape_as(mtp_labels)
     if selected_rows is not None:
         losses = losses.new_zeros((1, full_seq_len)).index_copy(1, selected_rows, losses)
     return losses, correct, total
@@ -251,68 +268,6 @@ def _save_mtp_loss_to_tracker(
         config.mtp_num_layers,
         avg_group=avg_group,
     )
-
-
-def _recomputed_mtp_head_ce(
-    mtp_hidden: torch.Tensor,
-    mtp_labels: torch.Tensor,
-    output_layer: torch.nn.Module,
-    output_weight: torch.Tensor | None,
-    runtime_gather_output: bool | None,
-    compute_language_model_loss: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-    scale_logits_fn: Callable[[torch.Tensor], torch.Tensor] | None,
-    chunk_size: int,
-    tp_group: torch.distributed.ProcessGroup | None,
-    loss_mask: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Checkpoint bounded head+CE calls, preserving the head's native SP
-    collectives."""
-    sp_size = 1
-    if getattr(output_layer, "sequence_parallel", False):
-        if tp_group is None:
-            tp_group = getattr(output_layer, "tp_group", None)
-        if tp_group is None:
-            raise ValueError("Chunked GRPO MTP requires the tensor parallel group for sequence parallelism")
-        sp_size = tp_group.size()
-
-    local_rows, batch_size = mtp_hidden.shape[:2]
-    expected_shape = (batch_size, sp_size * local_rows)
-    if mtp_labels.shape != expected_shape or (loss_mask is not None and loss_mask.shape != expected_shape):
-        raise ValueError(f"Chunked GRPO MTP labels and mask must match the head layout {expected_shape}")
-
-    # Each SP rank owns one contiguous stripe of the full sequence. Slice each
-    # stripe at the same offsets so the head's all-gather sees matching labels.
-    labels_by_rank = mtp_labels.reshape(batch_size, sp_size, local_rows)
-    mask_by_rank = None if loss_mask is None else loss_mask.reshape_as(labels_by_rank)
-    local_chunk_size = max(1, chunk_size // sp_size)
-
-    def head_and_ce(
-        hidden: torch.Tensor, labels: torch.Tensor, mask: torch.Tensor | None
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
-        logits, _ = output_layer(hidden, weight=output_weight, runtime_gather_output=runtime_gather_output)
-        if scale_logits_fn is not None:
-            logits = scale_logits_fn(logits)
-        loss = compute_language_model_loss(labels, logits)
-        counts = (
-            _COMPUTE_MTP_ACCEPTANCE_COUNTS(logits, labels, mask, output_layer, runtime_gather_output, tp_group)
-            if mask is not None
-            else None
-        )
-        return loss, counts
-
-    chunk_losses = []
-    correct = total = None
-    for start in range(0, local_rows, local_chunk_size):
-        rows = slice(start, start + local_chunk_size)
-        labels = labels_by_rank[:, :, rows].reshape(batch_size, -1)
-        mask = None if mask_by_rank is None else mask_by_rank[:, :, rows].reshape(batch_size, -1)
-        loss, counts = checkpoint(head_and_ce, mtp_hidden[rows], labels, mask, use_reentrant=False)
-        chunk_losses.append(loss.reshape(batch_size, sp_size, -1))
-        if counts is not None:
-            chunk_correct, chunk_total = counts
-            correct = chunk_correct if correct is None else correct + chunk_correct
-            total = chunk_total if total is None else total + chunk_total
-    return torch.cat(chunk_losses, dim=-1).reshape_as(mtp_labels), correct, total
 
 
 def _grpo_chunked_mtp_enabled() -> bool:
@@ -554,9 +509,7 @@ def process_mtp_loss(
             kept = torch.zeros_like(layer_loss_mask, dtype=torch.bool).index_fill_(1, selected_rows, True)
             torch._assert_async(((layer_loss_mask == 0) | kept).all(), "Selective MTP logits omit supervised rows")
 
-        head_ce = _recomputed_mtp_head_ce if recompute_grpo_head else _chunked_head_ce
-        extra = {} if recompute_grpo_head else {"selected_rows": selected_rows}
-        mtp_loss, correct, total = head_ce(
+        mtp_loss, correct, total = _chunked_head_ce(
             hidden_states_list[mtp_layer_number + 1],
             mtp_labels,
             output_layer,
@@ -567,7 +520,8 @@ def process_mtp_loss(
             chunk_size,
             tp_group=tp_group,
             loss_mask=layer_loss_mask if collect_acceptance else None,
-            **extra,
+            selected_rows=selected_rows,
+            recompute=recompute_grpo_head,
         )
 
         # ---- identical to upstream from here (operates on [b, s], no vocab dim) ----
