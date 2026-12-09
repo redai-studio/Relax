@@ -646,10 +646,15 @@ class BridgeConverter:
             mapping = task.mapping
         # Qwen4Exp lives in MindSpeed-Bridge on the NPU stack; do not import the
         # GPU-side Megatron-Bridge class.  The PLE mapping protocol is small:
-        # ``assemble_shard`` for lazy per-shard assembly and ``num_shards``/``pp_group``
-        # for the geometry and pipeline broadcast.
+        # ``megatron_to_hf`` performs the lazy per-shard assembly; ``num_shards``
+        # and ``pp_group`` provide the geometry and pipeline broadcast.  The
+        # fixed CUDA image's PLENGramEmbeddingMapping exposes ``gather_shard``
+        # rather than ``assemble_shard``, so validate the export entrypoint we
+        # actually call.
         if not (
-            hasattr(mapping, "assemble_shard") and hasattr(mapping, "num_shards") and hasattr(mapping, "pp_group")
+            callable(getattr(mapping, "megatron_to_hf", None))
+            and hasattr(mapping, "num_shards")
+            and hasattr(mapping, "pp_group")
         ):
             raise ValueError(f"No Qwen4Exp PLE shard mapping for {global_name} (mapping={type(mapping).__name__})")
 
