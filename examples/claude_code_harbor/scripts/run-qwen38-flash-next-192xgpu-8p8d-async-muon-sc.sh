@@ -119,7 +119,7 @@ fi
 set +x
 
 PROJECT_NAME="Relax/agentic/claude-code-harbor"
-EXP_NAME="qwen38-flash-next-cc-harness-harbor-${TOTAL_NUM_GPUS}xgpu-${PREFILL_ENGINE_COUNT}p${DECODE_ENGINE_COUNT}d-async-muon-sc"
+EXP_NAME="${EXP_NAME:-qwen38-flash-next-cc-harness-harbor-${TOTAL_NUM_GPUS}xgpu-${PREFILL_ENGINE_COUNT}p${DECODE_ENGINE_COUNT}d-async-muon-sc}"
 # Logical Groups may queue above this node-local physical execution limit.
 [[ "${HARBOR_SESSION_CAPACITY_PER_NODE}" =~ ^(0|[1-9][0-9]*)$ ]] || {
     echo "HARBOR_SESSION_CAPACITY_PER_NODE must be a nonnegative integer" >&2; exit 1;

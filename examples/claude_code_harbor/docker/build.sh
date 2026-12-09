@@ -12,10 +12,9 @@ ASSETS="$(cd -- "$1" && pwd)"
 OUTPUT_IMAGE="$2"
 DOCKER="${DOCKER:-docker}"
 PYTHON="${BUILD_PYTHON:-python3}"
-: "${TRAIN_IMAGE:?Set TRAIN_IMAGE to the pinned CUDA 13 Hopper Relax image}"
-BASE_DIGEST="sha256:d7ba61410c5206b438b0939c7243b3f6b15e3d1b9606e0e122b47116474a68a1"
-if [[ "$TRAIN_IMAGE" != *"@${BASE_DIGEST}" ]]; then
-    echo "TRAIN_IMAGE must use the pinned digest ${BASE_DIGEST}" >&2
+: "${TRAIN_IMAGE:?Set TRAIN_IMAGE to a current CUDA 13 Hopper Relax image pinned by digest}"
+if [[ ! "$TRAIN_IMAGE" =~ ^.+@sha256:[0-9a-f]{64}$ ]]; then
+    echo "TRAIN_IMAGE must use an immutable image@sha256:<64 lowercase hex digits> reference" >&2
     exit 1
 fi
 command -v "$DOCKER" >/dev/null

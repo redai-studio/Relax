@@ -5,6 +5,7 @@ set -euo pipefail
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
     echo "Usage: bash $0 [--prepare | -- <recipe arguments>]"
     echo "Run on the existing Ray head. --prepare initializes only this node."
+    echo "TRIAL_CONFIG selects the required recipe YAML; default: scripts/trial_104.yaml."
     exit 0
 fi
 
@@ -54,6 +55,11 @@ if [[ "${1:-}" == --prepare ]]; then
         ln -s "$HARBOR_RUNTIME_ROOT" "$link"
     fi
     exit 0
+fi
+
+export TRIAL_CONFIG="${TRIAL_CONFIG:-${HERE}/trial_104.yaml}"
+if [[ ! -f "$TRIAL_CONFIG" ]]; then
+    echo "Missing required trial YAML: $TRIAL_CONFIG" >&2; exit 1
 fi
 
 if [[ -z "${TRAIN_PYTHON:-}" ]]; then
