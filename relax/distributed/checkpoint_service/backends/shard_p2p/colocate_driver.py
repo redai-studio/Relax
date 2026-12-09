@@ -48,6 +48,28 @@ def _raise_if_any_rank_failed(error: str | None, group: Any, context: str) -> No
         raise RuntimeError(f"{context}: {'; '.join(failures)}")
 
 
+def _wait_all_futures(
+    futures: Sequence[Any],
+    rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]],
+    *,
+    parse_replies: bool = True,
+) -> tuple[list[list[dict[str, Any]]], str | None]:
+    """Await every submitted future individually so one failure never leaves
+    sibling receivers un-awaited, preserving the first error."""
+    replies: list[list[dict[str, Any]]] = []
+    first_error: str | None = None
+    for fut in futures:
+        try:
+            res = rpc_waiter([fut])
+            if parse_replies:
+                for item in res:
+                    replies.append(_parse_control_reply(item))
+        except Exception as exc:
+            if first_error is None:
+                first_error = str(exc) or type(exc).__name__
+    return replies, first_error
+
+
 def _parse_control_reply(response: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     if not response or response.get("success") is not True:
         raise RuntimeError(f"SGLang Shard P2P control call failed: {response}")
@@ -349,10 +371,7 @@ class ColocateShardP2PDriver:
             except Exception as exc:
                 launch_error = str(exc) or type(exc).__name__
                 if futures:
-                    try:
-                        rpc_waiter(futures)
-                    except Exception:
-                        pass
+                    _wait_all_futures(futures, rpc_waiter, parse_replies=False)
                     futures = []
 
         _raise_if_any_rank_failed(launch_error, self.gloo_group, "Shard P2P execute_sync launch failed")
@@ -387,13 +406,10 @@ class ColocateShardP2PDriver:
             except Exception as exc:
                 sync_error = str(exc) or type(exc).__name__
 
-        # 3. Wait for all Rollout engine execute_sync RPCs to complete
+        # 3. Wait for every Rollout engine execute_sync RPC individually so sibling refs always drain
         if self.rank == 0 and futures:
-            try:
-                for resp in rpc_waiter(futures):
-                    _parse_control_reply(resp)
-            except Exception as exc:
-                wait_err = str(exc) or type(exc).__name__
+            _, wait_err = _wait_all_futures(futures, rpc_waiter, parse_replies=True)
+            if wait_err is not None:
                 sync_error = f"{sync_error}; {wait_err}" if sync_error else wait_err
 
         _raise_if_any_rank_failed(sync_error, self.gloo_group, "Shard P2P direct weight sync failed")

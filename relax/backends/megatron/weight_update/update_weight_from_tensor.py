@@ -299,10 +299,38 @@ class UpdateWeightFromTensor:
         colocate_gpu_offsets = engine_gpu_offsets[:colocate_engine_nums]
         colocate_gpu_counts = engine_gpu_counts[:colocate_engine_nums]
         self._colocate_gpu_counts = tuple(colocate_gpu_counts)
-        if getattr(self, "_use_shard_p2p", False) and tuple(self.rollout_engines) != getattr(
-            self, "_shard_p2p_bound_engines", ()
-        ):
-            self._shard_p2p_bound_engines = ()
+        if getattr(self, "_use_shard_p2p", False) and not self.use_distribute and self.rollout_engines:
+            # Query live receiver layouts so YAML --sglang-config overrides enabling
+            # speculative decoding / draft runners (which do not write back to Actor args)
+            # cleanly disable Shard P2P and fall back to native sync.
+            sp2p_layouts, sp2p_err = _query_receiver_layouts(self.rollout_engines, group)
+            spec_algos = (
+                sorted(
+                    {
+                        str(cfg.get("speculative_algorithm") or cfg.get("speculative_draft_model_path"))
+                        for cfg in sp2p_layouts
+                        if cfg.get("speculative_algorithm") is not None
+                        or cfg.get("speculative_draft_model_path") is not None
+                    }
+                )
+                if sp2p_err is None
+                else []
+            )
+            if sp2p_err is not None or spec_algos:
+                self._use_shard_p2p = False
+                if getattr(self, "_shard_p2p_driver", None) is not None:
+                    self._shard_p2p_driver.close()
+                    self._shard_p2p_driver = None
+                self._shard_p2p_bound_engines = ()
+                if dist.get_rank(group=group) == 0:
+                    reason = (
+                        f"speculative decoding active on receiver ({', '.join(spec_algos)})"
+                        if spec_algos
+                        else f"receiver layout query failed ({sp2p_err})"
+                    )
+                    logger.warning("Shard P2P disabled: %s; falling back to native weight sync", reason)
+            elif tuple(self.rollout_engines) != getattr(self, "_shard_p2p_bound_engines", ()):
+                self._shard_p2p_bound_engines = ()
         placement = (tuple(colocate_gpu_offsets), tuple(colocate_gpu_counts))
         if self._ipc_placement not in (None, placement):
             raise ValueError("Weight sync cannot reconnect with changed IPC GPU placement")
@@ -844,6 +872,31 @@ class UpdateWeightFromTensor:
                 if v_key in megatron_local_weights
             }
 
+        def _call_shard_p2p_control_all(
+            cmd: list[tuple[str, torch.Tensor]], context: str
+        ) -> list[list[dict[str, Any]]]:
+            from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import _parse_control_reply
+
+            replies: list[list[dict[str, Any]]] = []
+            ctrl_err: str | None = None
+            if rank == 0:
+                refs: list[ObjectRef] = []
+                try:
+                    for eng in all_engines:
+                        refs.append(_launch_shard_p2p_rpc(eng, cmd))
+                except Exception as exc:
+                    ctrl_err = str(exc) or type(exc).__name__
+                    drain_ipc_refs(refs)
+                    refs = []
+                for ref in refs:
+                    try:
+                        replies.append(_parse_control_reply(ray.get(ref)))
+                    except Exception as exc:
+                        if ctrl_err is None:
+                            ctrl_err = str(exc) or type(exc).__name__
+            raise_if_any_rank_failed(ctrl_err, gloo_group, context)
+            return replies
+
         run_consistency_audit = bool(
             getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
         )
@@ -851,26 +904,19 @@ class UpdateWeightFromTensor:
         t_audit0 = monotonic()
         if run_consistency_audit:
             from relax.backends.sglang.shard_p2p_loader import encode_command
-            from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import _parse_control_reply
 
             # 0) Zero SGLang parameters before native baseline so unwritten dummy/shared-KV
             # params stay symmetrically zeroed between Native and Shard P2P fingerprints.
             zero_cmd = encode_command("zero_params")
-            if rank == 0:
-                for res in ray.get([_launch_shard_p2p_rpc(eng, zero_cmd) for eng in all_engines]):
-                    _parse_control_reply(res)
-            dist.barrier(group=gloo_group)
+            _call_shard_p2p_control_all(zero_cmd, "Shard P2P consistency audit pre-native zero_params failed")
             # 1) Seed golden native Bridge weights once on v=1 (exact ground truth)
             self._send_hf_chunk_stream(self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights))
             dist.barrier(group=gloo_group)
             # 2) Capture fast pure-GPU bitwise fingerprints (~0.15s across all engines, 0 CPU copy)
-            if rank == 0:
-                fp_cmd = encode_command("fingerprints")
-                native_fps = [
-                    _parse_control_reply(r)
-                    for r in ray.get([_launch_shard_p2p_rpc(eng, fp_cmd) for eng in all_engines])
-                ]
-            dist.barrier(group=gloo_group)
+            fp_cmd = encode_command("fingerprints")
+            native_fps = _call_shard_p2p_control_all(
+                fp_cmd, "Shard P2P consistency audit native fingerprints RPC failed"
+            )
             # 3) Run Direct P2P in Triton VERIFY=True mode bit-for-bit against live native weights
             self._shard_p2p_sync_seq += 1
             self._shard_p2p_driver.sync_direct_weights(
@@ -882,10 +928,7 @@ class UpdateWeightFromTensor:
                 verify=True,
             )
             # 4) Zero all SGLang parameters on GPU (~0.02s) so any unwritten param is caught loudly
-            if rank == 0:
-                for res in ray.get([_launch_shard_p2p_rpc(eng, zero_cmd) for eng in all_engines]):
-                    _parse_control_reply(res)
-            dist.barrier(group=gloo_group)
+            _call_shard_p2p_control_all(zero_cmd, "Shard P2P consistency audit pre-p2p zero_params failed")
 
         t_direct0 = monotonic()
         self._shard_p2p_sync_seq += 1
@@ -924,37 +967,38 @@ class UpdateWeightFromTensor:
         dist.barrier(group=gloo_group)
         if run_consistency_audit:
             from relax.backends.sglang.shard_p2p_loader import encode_command
-            from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import _parse_control_reply
 
+            fp_cmd = encode_command("fingerprints")
+            p2p_fps = _call_shard_p2p_control_all(fp_cmd, "Shard P2P consistency audit final fingerprints RPC failed")
             audit_err: str | None = None
             if rank == 0:
-                fp_cmd = encode_command("fingerprints")
-                p2p_fps = [
-                    _parse_control_reply(r)
-                    for r in ray.get([_launch_shard_p2p_rpc(eng, fp_cmd) for eng in all_engines])
-                ]
-                checked = 0
-                mismatches: list[str] = []
-                for eng_idx, (nat_eng, p2p_eng) in enumerate(zip(native_fps, p2p_fps, strict=True)):
-                    for nat_tp, p2p_tp in zip(nat_eng, p2p_eng, strict=True):
-                        tp_r = nat_tp["tp_rank"]
-                        for pname, nat_fp in sorted(nat_tp["fingerprints"].items()):
-                            checked += 1
-                            cur_fp = p2p_tp["fingerprints"].get(pname)
-                            if cur_fp != nat_fp:
-                                is_zero = cur_fp is not None and cur_fp[1] == 0 and cur_fp[3] == 0 and cur_fp[4] == 0
-                                tag = "ZERO" if is_zero else "DIFF"
-                                mismatches.append(f"{tag}:eng{eng_idx}.tp{tp_r}.{pname}(bytes={nat_fp[0]})")
-                if mismatches:
-                    audit_err = f"checked={checked} mismatches={len(mismatches)} sample={mismatches[:25]}"
-                    logger.error("[Shard P2P] consistency_check FAILED: %s", audit_err)
-                else:
-                    logger.info(
-                        "[Shard P2P] consistency_check PASSED: checked=%d mismatches=0 "
-                        "direct_triton_verify=PASS audit_s=%.2f",
-                        checked,
-                        monotonic() - t_audit0,
-                    )
+                try:
+                    checked = 0
+                    mismatches: list[str] = []
+                    for eng_idx, (nat_eng, p2p_eng) in enumerate(zip(native_fps, p2p_fps, strict=True)):
+                        for nat_tp, p2p_tp in zip(nat_eng, p2p_eng, strict=True):
+                            tp_r = nat_tp["tp_rank"]
+                            for pname, nat_fp in sorted(nat_tp["fingerprints"].items()):
+                                checked += 1
+                                cur_fp = p2p_tp["fingerprints"].get(pname)
+                                if cur_fp != nat_fp:
+                                    is_zero = (
+                                        cur_fp is not None and cur_fp[1] == 0 and cur_fp[3] == 0 and cur_fp[4] == 0
+                                    )
+                                    tag = "ZERO" if is_zero else "DIFF"
+                                    mismatches.append(f"{tag}:eng{eng_idx}.tp{tp_r}.{pname}(bytes={nat_fp[0]})")
+                    if mismatches:
+                        audit_err = f"checked={checked} mismatches={len(mismatches)} sample={mismatches[:25]}"
+                        logger.error("[Shard P2P] consistency_check FAILED: %s", audit_err)
+                    else:
+                        logger.info(
+                            "[Shard P2P] consistency_check PASSED: checked=%d mismatches=0 "
+                            "direct_triton_verify=PASS audit_s=%.2f",
+                            checked,
+                            monotonic() - t_audit0,
+                        )
+                except Exception as exc:
+                    audit_err = str(exc) or type(exc).__name__
             raise_if_any_rank_failed(audit_err, gloo_group, "Shard P2P weight consistency check failed")
             # Audit done on v=1 -> retain ONLY minimal TP/PP fallback groups (0 EP/ETP/DP groups) for v>=2.
             self._retain_shard_p2p_fallback_groups()

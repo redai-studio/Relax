@@ -705,20 +705,35 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch) -> 
     )
     assert fb_bytes == info_a_log.size * 2
 
-    # Execute the real fallback iterator with distinct TP0/TP1 shards and verify
-    # the restored HF tensor matches the independent concatenation of (rank 0, rank 1).
-    import sys
-    from types import ModuleType
+    # Missing tp=1 shard must raise RuntimeError (never silently concatenate partial/wrong shards)
+    broken_entries = [(0, (0, 0, 0, 0, 2, 0, 1, 0), [info_a_log.name], {})]
+    monkeypatch.setattr(
+        dist, "all_gather_object", lambda out, _o, group=None: out.__setitem__(slice(None), broken_entries)
+    )
+    with pytest.raises(RuntimeError, match="complete TP group"):
+        src.finalize_fallback_plan(
+            rank=0,
+            world_size=1,
+            gloo_group=object(),
+            local_megatron_to_logical={},
+            direct_logical_params=frozenset(),
+            parallel_coords=(0, 0, 0, 0, 2, 0, 1, 0),
+        )
+
+    # Restore full 8-rank plan and execute the real fallback iterator + production
+    # _restore_tp_weight helper (never stubbing the restoration logic).
+    pytest.importorskip("megatron.core", reason="TP fallback restoration requires Megatron Core", exc_type=ImportError)
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather)
+    src.finalize_fallback_plan(
+        rank=0,
+        world_size=8,
+        gloo_group=object(),
+        local_megatron_to_logical={},
+        direct_logical_params=frozenset(),
+        parallel_coords=(0, 0, 0, 0, 2, 0, 1, 0),
+    )
 
     from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as us
-
-    if "relax.backends.megatron.weight_update.common" not in sys.modules:
-        try:
-            __import__("relax.backends.megatron.weight_update.common")
-        except ImportError:
-            stub_common = ModuleType("relax.backends.megatron.weight_update.common")
-            stub_common._restore_tp_weight = lambda _name, parts, pdim, _splits: torch.cat(parts, dim=pdim)
-            monkeypatch.setitem(sys.modules, "relax.backends.megatron.weight_update.common", stub_common)
 
     tp0_shard = torch.arange(16, dtype=torch.float32)
     tp1_shard = torch.arange(100, 116, dtype=torch.float32)
@@ -736,21 +751,6 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch) -> 
     hf_name, restored = chunks[0][0]
     assert hf_name == "model.layers.0.self_attention.A_log"
     assert torch.equal(restored, expected_full)
-
-    # Missing tp=1 shard must raise RuntimeError (never silently concatenate partial/wrong shards)
-    broken_entries = [(0, (0, 0, 0, 0, 2, 0, 1, 0), [info_a_log.name], {})]
-    monkeypatch.setattr(
-        dist, "all_gather_object", lambda out, _o, group=None: out.__setitem__(slice(None), broken_entries)
-    )
-    with pytest.raises(RuntimeError, match="complete TP group"):
-        src.finalize_fallback_plan(
-            rank=0,
-            world_size=1,
-            gloo_group=object(),
-            local_megatron_to_logical={},
-            direct_logical_params=frozenset(),
-            parallel_coords=(0, 0, 0, 0, 2, 0, 1, 0),
-        )
 
 
 def test_tensor_bitwise_fingerprint_detects_bitflip_swap_and_zero() -> None:
@@ -1038,15 +1038,118 @@ def test_colocate_driver_error_coordination_across_ranks(monkeypatch) -> None:
     driver.ensure_pool(need_h2d=False, need_tx=False)
     driver.schedule = SimpleNamespace(slots_by_src={})
 
+    # 1. Receiver failure on future 0 still drains sibling future 1 before raising across all ranks
+    awaited_futs: list[str] = []
+
+    def _wait_one(futs):
+        assert len(futs) == 1
+        fut = futs[0]
+        awaited_futs.append(fut)
+        if fut == "fut-0":
+            return [{"success": False, "message": "receiver exploded"}]
+        return [{"success": True, "message": '{"replies": []}'}]
+
     with pytest.raises(RuntimeError, match="receiver exploded"):
         driver.sync_direct_weights(
             version=1,
             source_tensors={},
-            rollout_engines=[object()],
-            async_rpc_launcher=lambda _e, _cmd: "fut",
-            rpc_waiter=lambda _futs: [{"success": False, "message": "receiver exploded"}],
+            rollout_engines=["eng0", "eng1"],
+            async_rpc_launcher=lambda eng, _cmd: f"fut-{0 if eng == 'eng0' else 1}",
+            rpc_waiter=_wait_one,
         )
-    # Launch stage saw None, sync stage saw the captured error -> both ranks exit cleanly together.
+    # Launch stage saw None, sync stage saw the captured error, and BOTH futures were drained individually.
+    assert awaited_futs == ["fut-0", "fut-1"]
     assert collected[0] is None
     assert collected[1] is not None and "receiver exploded" in collected[1]
+
+    # 2. Launch failure on engine 1 drains already-submitted fut-0 individually before propagating launch error
+    collected.clear()
+    awaited_futs.clear()
+
+    def _flaky_launch(eng, _cmd):
+        if eng == "eng1":
+            raise RuntimeError("eng1 unreachable")
+        return "fut-0"
+
+    with pytest.raises(RuntimeError, match="eng1 unreachable"):
+        driver.sync_direct_weights(
+            version=2,
+            source_tensors={},
+            rollout_engines=["eng0", "eng1"],
+            async_rpc_launcher=_flaky_launch,
+            rpc_waiter=_wait_one,
+        )
+    assert awaited_futs == ["fut-0"]
+    assert collected == ["eng1 unreachable"]
     driver.close()
+
+
+def test_connect_rollout_engines_disables_shard_p2p_on_yaml_speculative_receiver(monkeypatch) -> None:
+    """When --sglang-config YAML overrides enable speculative decoding on a
+    receiver without setting Actor args, connect_rollout_engines must query
+    live receiver layouts and fall back to native sync."""
+    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
+    pytest.importorskip(
+        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
+    )
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as mod
+
+    class _FakeRemote:
+        def __init__(self, value):
+            self._value = value
+
+        def remote(self, *args, **kwargs):
+            return self._value
+
+    class _FakeEngine:
+        def __init__(self, spec_algo):
+            self.get_pid_and_node_id = _FakeRemote({"node_id": "node0", "pid": 1})
+            self.get_expert_weight_sync_layout = _FakeRemote({"speculative_algorithm": spec_algo})
+
+    updater = object.__new__(mod.UpdateWeightFromTensor)
+    updater.args = SimpleNamespace(
+        colocate=True,
+        rollout_num_gpus_per_engine=1,
+        use_direct_gpu_weight_sync=False,
+        sglang_speculative_algorithm=None,
+        enable_mtp_training=False,
+    )
+    updater.lora_enabled = False
+    updater.lora_adapter_mode = False
+    updater._hf_weight_iterator = SimpleNamespace(param_filter=SimpleNamespace(reset=lambda: None))
+    updater._use_shard_p2p = True
+    updater._shard_p2p_driver = None
+    updater._shard_p2p_bound_engines = ()
+    updater.actor_weight_retention_requested = False
+    updater.actor_weight_retention_enabled = False
+    updater.actor_weight_retention_fallback_reason = ""
+    updater.quantization_config = None
+    updater._route_experts = False
+    updater._auto_route_candidate = False
+    updater._ipc_placement = None
+    updater._ipc_engine = None
+    updater._ipc_gather_group = None
+    updater._ipc_gather_src = None
+    updater.use_distribute = False
+    updater.distributed_rollout_engines = []
+    updater.rollout_engines = []
+    updater._configure_sync_process_groups = lambda: None
+    updater._configure_direct_experts = lambda *a, **kw: None
+
+    monkeypatch.setattr(mod.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "node0"))
+    monkeypatch.setattr(mod.ray, "get", lambda refs: list(refs) if isinstance(refs, list) else refs)
+    monkeypatch.setattr(mod, "get_gloo_group", lambda: object())
+    monkeypatch.setattr(mod.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(mod.dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(mod.dist, "all_gather_object", lambda out, obj, group=None: out.__setitem__(0, obj))
+    monkeypatch.setattr(mod.dist, "broadcast_object_list", lambda obj, src=0, group=None: None)
+    monkeypatch.setattr(mod.dist, "new_group", lambda ranks, backend=None: object())
+    monkeypatch.setattr(mod, "agree_actor_weight_retention", lambda *a, **kw: False)
+
+    updater.connect_rollout_engines(
+        [_FakeEngine("EAGLE")],
+        None,
+        engine_gpu_counts=[1],
+        engine_gpu_offsets=[0],
+    )
+    assert updater._use_shard_p2p is False
