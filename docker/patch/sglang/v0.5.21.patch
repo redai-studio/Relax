@@ -206,6 +206,34 @@ index 85ba16c8..fb0916e2 100644
          num_warps=4,
      )
      return out
+diff --git a/python/sglang/kernels/ops/layernorm/mhc.py b/python/sglang/kernels/ops/layernorm/mhc.py
+index 78c163f0c373a8dba5e0f6ba26f1e93d160d688f..0c237e8a1d75eb9736cbc0e6b2d177282e6a5992 100644
+--- a/python/sglang/kernels/ops/layernorm/mhc.py
++++ b/python/sglang/kernels/ops/layernorm/mhc.py
+@@ -1178,14 +1178,17 @@
+     else:
+         if num_tokens <= 2048:
+             assert n_splits == 1
+-            if hc_hidden_size == 16384:
+-                hidden_block = 256
+-            elif hc_hidden_size == 28672:
+-                hidden_block = 128
++            split_size = hc_hidden_size // n_splits_pre
++            for hidden_block in (256, 128):
++                if (
++                    hc_hidden_size % hidden_block == 0
++                    and split_size % hidden_block == 0
++                ):
++                    break
+             else:
+                 raise NotImplementedError(
+-                    f"mhc_pre splitk kernel only supports hc_hidden_size in {{16384, 28672}}, "
+-                    f"got {hc_hidden_size}"
++                    f"mhc_pre splitk kernel needs a hidden_block in {{256, 128}} that divides "
++                    f"hc_hidden_size // split_k = {split_size}, got hc_hidden_size={hc_hidden_size}"
+                 )
+             kernel_0, _ = mhc_pre_gemm_sqrsum_splitk_kernel(
+                 hc_mult3,
 diff --git a/python/sglang/multimodal_gen/configs/pipeline_configs/qwen_image.py b/python/sglang/multimodal_gen/configs/pipeline_configs/qwen_image.py
 index c99622e3..72cd96a1 100644
 --- a/python/sglang/multimodal_gen/configs/pipeline_configs/qwen_image.py
@@ -2886,6 +2914,56 @@ index 5895f2c7..506c1226 100644
  
      return StandardCombineInput(hidden_states=final_hidden_states)
  
+diff --git a/python/sglang/srt/layers/moe/topk.py b/python/sglang/srt/layers/moe/topk.py
+index a4b6541f64415b72246c0da664ea0142a2d56c0d..60767eb65bbbf613b1d06f41fcf4e7c597503b84 100644
+--- a/python/sglang/srt/layers/moe/topk.py
++++ b/python/sglang/srt/layers/moe/topk.py
+@@ -2208,19 +2208,29 @@
+     topk_config: TopKConfig,
+     layer_id: Optional[int],
+     topk_ids: torch.Tensor,
++    num_token_non_padded: Optional[torch.Tensor] = None,
+ ) -> None:
+     """Single capture site for every backend, gated by the per-config opt-out.
+ 
+     Routing all backends through here keeps the draft-side opt-out from being
+     bypassed by an inlined capturer call.
++
++    Capture runs ahead of every padded-region mask in ``_post_process_topk_ids``
++    (and ROCm's masks to 0, a valid expert id), so mask a copy here: replay skips
++    -1 rows but reads a padded one as a real selection.
+     """
+     if not topk_config.allow_routed_experts_capture:
+         return
+-    if (cap := get_global_experts_capturer()) is not None:
+-        cap.capture(
+-            layer_id=layer_id,
+-            topk_indices=topk_ids,
+-        )
++    cap = get_global_experts_capturer()
++    if cap is None:
++        return
++    if num_token_non_padded is not None:
++        topk_ids = topk_ids.clone()
++        _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
++    cap.capture(
++        layer_id=layer_id,
++        topk_indices=topk_ids,
++    )
+ 
+ 
+ def _post_process_topk_ids(
+@@ -2240,7 +2250,9 @@
+     fused_shared_experts_scaling_factor = (
+         topk_config.fused_shared_experts_scaling_factor
+     )
+-    capture_routed_experts_if_allowed(topk_config, layer_id, topk_ids)
++    capture_routed_experts_if_allowed(
++        topk_config, layer_id, topk_ids, num_token_non_padded
++    )
+     recorder_topk_ids = None
+     _fold_pad_into_append = False
+     recorder_was_fused = False
 diff --git a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py b/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
 index e1214b46..2ce48da3 100644
 --- a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
@@ -3978,7 +4056,7 @@ index 2791c3a4..3bb77b04 100644
                      if self.profile_in_progress:
                          # force trace flush (a prefill capture must not absorb decode steps)
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index d9a11737..fd5e2eb6 100644
+index d9a11737..20a87c1c 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -31,6 +31,8 @@ from sglang.srt.managers.io_struct import (
@@ -4169,9 +4247,11 @@ index d9a11737..fd5e2eb6 100644
          for tag in tags:
              self.offload_tags.add(tag)
  
-@@ -344,7 +417,6 @@ class SchedulerWeightUpdaterManager:
+@@ -344,7 +417,8 @@ class SchedulerWeightUpdaterManager:
                      if queue is not None:
                          queue.release_memory_occupation()
++            # Cache-clearing kernels must finish before KV memory is unmapped.
++            torch.get_device_module().synchronize()
              self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
 -            self.flush_cache()
  
@@ -5649,6 +5729,32 @@ index 604a72f4..9cf16997 100644
      def _report_elastic_scale_failure(self, error: str, effective_size: int) -> None:
          if self.tp_rank != 0 or get_exec().moe.is_ep_scale_joiner:
              return
+diff --git a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+index 5d852a613675ac6f71e6cf919843efa9bd9cd312..6998f68738f9c57a1952893d9c6ef452232c58ef 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
++++ b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+@@ -349,9 +349,12 @@
+         self._assert_weight_cache_inactive("update_weights_from_tensor")
+         if load_format == "flattened_bucket":
+             # Handle flattened bucket format
+-            return self._update_weights_from_flattened_bucket(
++            result = self._update_weights_from_flattened_bucket(
+                 flattened_tensor_bucket_dict=named_tensors
+             )
++            # The sender may reuse IPC storage as soon as this RPC returns.
++            torch.get_device_module(self.device).synchronize()
++            return result
+ 
+         # We need to get device after patch otherwise the device would be wrong
+         device_module = torch.get_device_module(self.device)
+@@ -370,6 +373,7 @@
+             self.get_model().load_weights(named_tensors)
+         else:
+             raise NotImplementedError(f"Unknown load_format={load_format}")
++        device_module.synchronize()
+         return True, "Success"
+ 
+     def _update_weights_from_flattened_bucket(
 diff --git a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
 index 1b506b82..715ca9f7 100644
 --- a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
@@ -6340,7 +6446,7 @@ index f451f7e6..bb922151 100644
              # Clone before the next overlapping forward reuses these buffers.
              return TopkCaptureOutput(
 diff --git a/python/sglang/srt/state_capturer/routed_experts.py b/python/sglang/srt/state_capturer/routed_experts.py
-index fab5c4d9..98a7f65a 100644
+index fab5c4d9..faa7e43e 100644
 --- a/python/sglang/srt/state_capturer/routed_experts.py
 +++ b/python/sglang/srt/state_capturer/routed_experts.py
 @@ -1,3 +1,5 @@
@@ -6349,6 +6455,39 @@ index fab5c4d9..98a7f65a 100644
  from typing import Any, Optional
  
  import numpy as np
+@@ -11,6 +13,7 @@
+     is_dp_attention_enabled,
+ )
+ from sglang.srt.layers.moe import get_moe_a2a_backend
++from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+ from sglang.srt.runtime_context import (
+     get_exec,
+@@ -30,10 +33,9 @@
+ class RoutedExpertsCapturer(BaseTopkCapturer):
+     """Capturer for routed experts with host buffer.
+ 
+-    Routed experts share a global device buffer across DP ranks (indexed by
+-    dp_rank), so `_get_local_slice` overrides the default to apply DP-rank-aware
+-    slicing. The device cache also holds extra columns for any fused shared
+-    experts; the host cache and user-facing return drop them via the
++    DP-concatenated routing needs a DP-rank offset at readback; DP-local routing
++    already starts at buffer offset zero. The device cache holds extra columns
++    for fused shared experts; the host cache and user-facing return drop them via the
+     [:topk_size] truncation.
+     """
+ 
+@@ -120,8 +122,8 @@
+         can_run_graph: bool,
+         cuda_graph_batch: Optional[int],
+     ) -> torch.Tensor:
+-        # Gathered rows start at buffer offset zero on every DP rank.
+-        if is_dp_attention_enabled() and not _is_scattered_a2a_backend():
++        # DP-local routing and attention-TP gathered rows both start at zero.
++        if is_dp_attention_enabled() and not is_moe_input_scattered_across_dp_ranks():
+             # GPU->CPU sync would break overlap; operate on CPU directly.
+             local_start_pos, local_num_tokens = get_dp_local_slice_cpu(
+                 forward_batch, can_run_graph, cuda_graph_batch
 @@ -139,6 +141,32 @@ def get_global_experts_capturer() -> Optional[RoutedExpertsCapturer]:
      return get_resources().experts_capturer
  
@@ -18282,3 +18421,256 @@ diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sgla
          if result.success and self.mm_processor is not None:
              self.mm_processor.clear_preprocess_cache()
          return result
+diff --git a/python/sglang/srt/layers/attention/deepseek_v4_backend.py b/python/sglang/srt/layers/attention/deepseek_v4_backend.py
+--- a/python/sglang/srt/layers/attention/deepseek_v4_backend.py
++++ b/python/sglang/srt/layers/attention/deepseek_v4_backend.py
+@@ -2716,6 +2716,21 @@
+                 run_indexer=run_indexer,
+             )
+             return
++        in_prefill_graph = (
++            forward_batch.forward_mode.is_extend() and self._low_ratio_in_prefill_graph()
++        )
++        if (
++            not in_prefill_graph
++            and forward_batch.forward_mode.is_extend_without_speculative()
++            and get_parallel().attn_dp_size > 1
++        ):
++            # DP attention pads the activations to attention-TP alignment.
++            # Eager compressor/indexer metadata describes only real tokens.
++            num_tokens = sum(forward_batch.extend_seq_lens_cpu)
++            if num_tokens < positions.shape[0]:
++                x = x[:num_tokens]
++                q_lora = q_lora[:num_tokens] if q_lora is not None else None
++                positions = positions[:num_tokens]
+         meta = self.forward_metadata
+         hoisted_req = getattr(meta, "low_ratio_req_indices", None)
+         hoisted_pos = getattr(meta, "low_ratio_pos_i64", None)
+@@ -2730,10 +2745,7 @@
+         else:
+             req = token_req_indices(forward_batch, num_tokens=positions.shape[0])
+             pos = positions
+-        if (
+-            forward_batch.forward_mode.is_extend()
+-            and self._low_ratio_in_prefill_graph()
+-        ):
++        if in_prefill_graph:
+             bufs = self._source_projection_buffers(x.shape[0], layer.compress_ratio)
+             _bcg_low_ratio_source_projections(layer, x, q_lora, pos, bufs)
+             if run_compressor and layer.compressor is not None:
+diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -276,14 +276,15 @@
+         self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+     ) -> torch.Tensor:
+         assert self.history is not None, "EngramHasher.init_history was not called"
+-        n = self.max_ngram_size
+         num_tokens = input_ids.shape[0]
+-        if num_tokens == 0:
+-            return torch.empty(
+-                (0, self.primes.shape[0], self.offsets.shape[1]),
++        if num_tokens == 0 or forward_batch.forward_mode.is_idle():
++            # Idle DP ranks still participate in the sharded embedding lookup
++            # with padded rows, but have no requests whose history can advance.
++            return input_ids.new_zeros(
++                (num_tokens, self.primes.shape[0], self.offsets.shape[1]),
+                 dtype=torch.int64,
+-                device=input_ids.device,
+             )
++        n = self.max_ngram_size
+         mode = forward_batch.forward_mode
+         req_slots = forward_batch.req_pool_indices
+         bs = req_slots.shape[0]
+diff --git a/python/sglang/srt/multimodal/dsv41/vl_routing.py b/python/sglang/srt/multimodal/dsv41/vl_routing.py
+--- a/python/sglang/srt/multimodal/dsv41/vl_routing.py
++++ b/python/sglang/srt/multimodal/dsv41/vl_routing.py
+@@ -7,6 +7,7 @@
+     StandardTopKOutputPacked,
+     _mask_topk_ids_padded_region,
+     _zero_topk_weights_padded_region,
++    capture_routed_experts_if_allowed,
+ )
+ from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
+ from sglang.srt.utils import is_cuda
+@@ -65,6 +66,9 @@
+             num_fused_shared_experts,
+             config.fused_shared_experts_scaling_factor,
+         )
++        capture_routed_experts_if_allowed(
++            config, moe.layer_id, indices, num_token_non_padded
++        )
+         if packed_topk is not None:
+             return StandardTopKOutputPacked(weights, indices, logits, packed_topk)
+         return StandardTopKOutput(weights, indices, logits)
+@@ -100,6 +104,9 @@
+         weights, num_fused_shared_experts, config.fused_shared_experts_scaling_factor
+     )
+     weights, indices = weights.float(), indices.int()
++    capture_routed_experts_if_allowed(
++        config, moe.layer_id, indices, num_token_non_padded
++    )
+     if num_token_non_padded is not None:
+         _mask_topk_ids_padded_region(indices, num_token_non_padded)
+         _zero_topk_weights_padded_region(weights, num_token_non_padded)
+diff --git a/python/sglang/srt/arg_groups/engram_config.py b/python/sglang/srt/arg_groups/engram_config.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/srt/arg_groups/engram_config.py
+@@ -0,0 +1,33 @@
++"""Backport sgl-project/sglang#46893 to the Engram table layouts available in 0.5.21."""
++
++import json
++
++from sglang.srt.environ import envs
++
++
++def engram_host_table_layout(config: dict | str | None, nnodes: int) -> str | None:
++    """Return the host layout, or None for device-resident TP shards."""
++    if config is None:
++        if envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get():
++            return envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get()
++        return None
++
++    if isinstance(config, str):
++        config = json.loads(config)
++    if not isinstance(config, dict) or config.keys() - {"placement", "replication", "lookup"}:
++        raise ValueError("--engram-config expects an object with placement, replication or lookup")
++    placement = config.get("placement", "gpu")
++    if placement not in ("gpu", "cpu"):
++        raise ValueError("--engram-config: placement must be 'gpu' or 'cpu'")
++    if config.get("lookup", "auto") not in ("auto", "collective"):
++        raise ValueError("--engram-config: SGLang 0.5.21 only supports collective lookup")
++    # Preserve the 0.5.21 placement-only CLI behavior. Shared host mappings use
++    # a local memfd and cannot span nodes.
++    replication = config.get("replication", "per_node" if placement == "cpu" and nnodes == 1 else "none")
++    if replication == "per_node":
++        if placement != "cpu" or nnodes != 1:
++            raise ValueError("--engram-config: per_node requires CPU placement on one node")
++        return "shared"
++    if replication != "none":
++        raise ValueError("--engram-config: replication must be 'none' or 'per_node'")
++    return "per_rank" if placement == "cpu" else None
+diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
+--- a/python/sglang/srt/arg_groups/fields/exec_.py
++++ b/python/sglang/srt/arg_groups/fields/exec_.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+
+ import argparse
++import json
+ from typing import (
+     List,
+     Literal,
+@@ -959,6 +960,16 @@
+         "Steps to prefetch in offloading.",
+     ] = 1
+     offload_mode: A[str, "Mode of offloading."] = "cpu"
++    engram_config: A[
++        Optional[dict[str, str]],
++        Arg(
++            help="DeepSeek-V4.1 Engram tables, as JSON. 'placement': gpu (default) "
++            "or cpu. 'replication': none (TP-sharded) or per_node (single-node "
++            "CPU shared table). CPU placement alone shares the table on one "
++            "node and shards it across ranks on multiple nodes. 'lookup': auto or collective.",
++            type_parser=json.loads,
++        ),
++    ] = None
+     ple_offload_embedding: A[
+         Optional[bool],
+         Arg(
+diff --git a/python/sglang/srt/arg_groups/model_hook.py b/python/sglang/srt/arg_groups/model_hook.py
+--- a/python/sglang/srt/arg_groups/model_hook.py
++++ b/python/sglang/srt/arg_groups/model_hook.py
+@@ -163,6 +163,13 @@
+     model_config = model_config_of(server_args)
+     hf_config = model_config.hf_config
+     model_arch = hf_config.architectures[0]
++
++    if cfg.engram_config is not None:
++        from sglang.srt.arg_groups.engram_config import engram_host_table_layout
++
++        if hf_config.model_type != "deepseek_v41":
++            raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
++        engram_host_table_layout(cfg.engram_config, cfg.nnodes)
+
+     if model_arch == "InternS2MobiusForConditionalGeneration":
+         unsupported = []
+diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -32,8 +32,8 @@
+     engram_hash_ids,
+     engram_hash_ids_and_commit,
+ )
++from sglang.srt.arg_groups.engram_config import engram_host_table_layout
+ from sglang.srt.distributed import tensor_model_parallel_all_reduce
+-from sglang.srt.environ import envs
+ from sglang.srt.layers.dp_attention import (
+     attn_cp_all_gather_into_tensor,
+     dp_gather_replicate,
+@@ -46,7 +46,7 @@
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+ from sglang.srt.managers.schedule_batch import MM_PAD_SHIFT_VALUE
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+-from sglang.srt.runtime_context import get_model, get_parallel, get_serving
++from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_serving
+ from sglang.srt.utils import add_prefix, is_cuda
+ from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
+
+@@ -669,7 +669,7 @@
+     """One layer's fp8 hash table with e8m0 block scales, dequantized on lookup.
+
+     Rows are sharded over the TP group in device memory; with
+-    SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE they live in host memory instead, as
++    CPU placement in --engram-config they live in host memory instead, as
+     one shared copy or one shard per rank (see _HostTable). Loading is sharded
+     in every layout: a rank writes only its own row range.
+     """
+@@ -683,8 +683,9 @@
+         row_end = num_embeddings * (tp_rank + 1) // self.tp_size
+         self.rows = row_end - self.row_start
+         self.host_table: Optional[_HostTable] = None
+-        if envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get():
+-            self._init_host_table(num_embeddings, dim, layer_id)
++        layout = engram_host_table_layout(get_exec().offload.engram_config, get_parallel().nnodes)
++        if layout is not None:
++            self._init_host_table(num_embeddings, dim, layer_id, layout)
+         else:
+             self.weight = nn.Parameter(
+                 torch.empty(self.rows, dim, dtype=torch.float8_e4m3fn),
+@@ -699,8 +700,7 @@
+         self.weight.weight_loader = self._load_rows
+         self.scale.weight_loader = self._load_rows
+
+-    def _init_host_table(self, num_embeddings: int, dim: int, layer_id: int):
+-        layout = envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get()
++    def _init_host_table(self, num_embeddings: int, dim: int, layer_id: int, layout: str):
+         n = num_embeddings if layout == "shared" else self.rows
+         w_bytes = n * dim
+         s_bytes = n * (dim // FP8_BLOCK_SIZE)
+diff --git a/python/sglang/srt/configs/deepseek_v4.py b/python/sglang/srt/configs/deepseek_v4.py
+--- a/python/sglang/srt/configs/deepseek_v4.py
++++ b/python/sglang/srt/configs/deepseek_v4.py
+@@ -11,7 +11,8 @@
+
+
+ def try_detect_fp4_experts(model_path: str) -> Optional[bool]:
+-    """True = mxfp4-packed (U8/I8/F4), False = converted FP8 (F8_E4M3),
++    """True = mxfp4-packed (U8/I8/F4), False = converted FP8 (F8_E4M3) or
++    unquantized (BF16/F16/F32),
+     None when the header isn't readable (HF slug not cached yet, etc.).
+     Caller falls back to user default. Pure read; never mutates env.
+     """
+@@ -37,6 +38,11 @@
+     if dtype in ("U8", "I8", "F4"):
+         return True
+     if dtype == "F8_E4M3":
++        return False
++    # Unquantized checkpoints (e.g. training-exported BF16/F16/F32) carry no
++    # MXFP4 experts; route them to the unquantized path instead of falling
++    # back to the FP4-experts env default.
++    if dtype in ("BF16", "F16", "F32"):
+         return False
+     logger.warning(
+         "Unexpected routed-expert safetensors dtype=%s for DeepSeek V4", dtype

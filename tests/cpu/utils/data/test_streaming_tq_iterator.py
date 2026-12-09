@@ -261,6 +261,35 @@ def test_prefetched_raw_payload_skips_second_tq_rpc(monkeypatch):
     assert batch_meta is meta
 
 
+@pytest.mark.parametrize(
+    ("rank", "first_stage_fields", "keep_pixels"), [(0, ("pixels",), True), (1, ("pixels",), False), (1, (), True)]
+)
+def test_per_rank_fetch_preserves_model_owned_media_fields(monkeypatch, rank, first_stage_fields, keep_pixels):
+    stream = _load_stream_module(monkeypatch)
+    monkeypatch.setattr(stream.mpu, "is_pipeline_first_stage", lambda: rank == 0, raising=False)
+    monkeypatch.setitem(sys.modules, "tensordict.tensorclass", types.SimpleNamespace(NonTensorData=Namespace))
+    fields = {"pixels": torch.zeros(2), "grid": torch.ones(2)}
+    payload = {"multimodal_train_inputs": [Namespace(data=fields), Namespace(data=None)]}
+    batch, _ = stream.get_data_from_transfer_queue(
+        args=Namespace(first_stage_only_mm_fields=first_stage_fields),
+        tq_client=None,
+        data_fields=["multimodal_train_inputs"],
+        batch_size=2,
+        partition_id="sft_0",
+        task_name="sft_train",
+        sampling_config={},
+        batch_index=0,
+        per_rank_fetch=True,
+        synchronize_per_rank_fetch=False,
+        prefetched_rollout_data=[payload, None],
+        post_process=False,
+    )
+    media, text = batch["multimodal_train_inputs"]
+    assert text is None
+    assert media["grid"] is fields["grid"]
+    assert ("pixels" in media) is keep_pixels
+
+
 def test_streaming_tq_iterator_finishes_on_window_drained_with_underfill(monkeypatch):
     """Regression for the fully-async DP-imbalance deadlock.
 

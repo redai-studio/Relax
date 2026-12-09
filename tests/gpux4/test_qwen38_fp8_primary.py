@@ -337,7 +337,7 @@ def _worker(rank: int, root: str, compact_muon: bool) -> None:
             [ddp],
         )
         assert len(optimizer.chained_optimizers) == 2
-        return [ddp], optimizer, SimpleNamespace(step=lambda **_: None, mtp_only_training=False)
+        return [ddp], optimizer, SimpleNamespace(step=lambda **_: None)
 
     def tiny_mapping_registry(bridge):
         return MegatronMappingRegistry(
