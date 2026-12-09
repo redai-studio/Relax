@@ -1,5 +1,7 @@
 # Qwen4 DAPO Math RL
 
+本分支另提供[逐 bit 图文 RL 对齐配方](#qwen4-bitwise-traininference-alignment)。下文 DAPO 的实机数字来自原配方的历史验收；新增的共享算子和发布版 QSA FP4 往返处理接入后，不能直接沿用这些数字作为本分支的验收结果。BF16 KV 池存储与 QSA 内部 FP4 往返是两个不同概念。
+
 基于 GitHub `redai-studio/Relax` 的文本 RL recipe，先在 16 卡上验收，再做效果对照。参考 [Miles #5141](https://github.com/radixark/miles/pull/5141)，固定参考 head `f17b4cfec4f9a33e3dd4f8a362a8cefb71e815c9`。本目录不包含 SFT 或多模态效果验收。
 
 当前脚本直接加载官方 `qwen4_moe` checkpoint，训练与 rollout 均使用 **BF16 KV**。它不等价于 Miles 默认的 FP4 KV 训练，不能把 smoke 成功报告为已经复现其 95 步效果。原生接入沿用 [Relax #894](https://github.com/redai-studio/Relax/pull/894) 的模型注册和 tokenizer 适配思路，保留本实验的 BF16 数值路径。
@@ -104,3 +106,115 @@ QWEN4_TEST_MODEL_DIR=/path/to/Qwen4-35B-A3B pytest -q \
 ```
 
 这需要包含本 PR 补丁的 Megatron / SGLang 环境。未指定本地模型目录时，依赖真实 tokenizer / processor 文件的用例会明确跳过。
+
+## Qwen4 bitwise train–inference alignment
+
+This recipe aligns the real Qwen4 rollout scores with Megatron's old-policy
+forward and gradient-enabled forward. It uses the original model parameters,
+real multimodal examples and the native GRPO update. It does not substitute
+rollout scores for training scores.
+
+### Supported configuration
+
+- Full 40-layer Qwen4-35B-A3B, including vision, PLE, embeddings and LM head.
+- Eight training GPUs: TP1 / CP1 / PP1 / EP4 / ETP1. One rollout GPU: TP1 / EP1.
+  Each four-rank expert group must fit within one NVLink domain.
+- BF16 parameters; frozen PLE n-gram table and QSA indexer. PLE projections,
+  vision and other model parameters remain trainable.
+- 65,536-token context capacity, two prompts × eight samples, global batch 16,
+  three fresh RL batches. The response limit is 1,024 tokens.
+- Decode CUDA Graph and radix cache stay enabled. The KV pool stores BF16;
+  release Qwen4's internal QSA FP4 K/V round trip is a separate model operation.
+- Adam with CPU optimizer offload. No checkpoint writes in this short recipe.
+
+The shared model path currently rejects unsupported parallel layouts and
+speculative decoding. This is a validated numerical configuration, not a claim
+that arbitrary Qwen4 layouts are bitwise aligned.
+
+### Environment and launch
+
+Use the CUDA 13 Hopper image built from this branch. The existing Docker
+build applies both dependency patches; do not use an older image with only a
+new Relax checkout:
+
+- SGLang 0.5.21: `docker/patch/sglang/v0.5.21.patch`.
+- Megatron-Bridge `6862ee170a2569607e8ebc5dde91f119779093ca` and the pinned
+  MCore source selected by the Dockerfile:
+  `docker/patch/megatron/20260915-4a4de8657.patch`.
+- Existing CUDA 13, Transformer Engine, FLA and DeepEP runtime dependencies.
+  Qwen4's expanded transport requires the installed `deep_ep.ElasticBuffer`
+  API and matching `NCCL_CUMEM_ENABLE=1` on training and rollout workers.
+- New shared operator programs are Python/Triton source carried by the patches.
+  No experimental shared libraries need to be copied into the image.
+
+See [the Docker guide](../../../docker/README.md) for image build options.
+For a prepared Ray cluster with nine GPUs:
+
+```bash
+export MODEL_PATH=/path/to/Qwen4-35B-A3B
+export TRAIN_DATA=/path/to/multimodal/train.parquet
+export RUN_DIR=/path/to/output/qwen4-bitwise
+export RAY_ADDRESS=your-ray-head:6379
+
+bash scripts/training/multimodal/run-qwen4-bitwise-rl.sh
+```
+
+The dataset must provide the native `prompt`, `label` and `image` fields
+consumed by the OpenR1 multimodal reward function. Use original examples;
+the 64K setting is a capacity limit and does not pad tasks to that length.
+The image preprocessing minimum is 64 image tokens on both paths.
+
+The recipe enables rollout/train dumps and native replay capture for batches
+0–2 under `RUN_DIR`, plus mismatch metrics. Preserve the original weights and
+corresponding rollout versions when comparing scores after an update.
+
+### What changes the arithmetic
+
+The Qwen4 provider binds the shared programs only after explicit batch-invariant
+mode is enabled. Model-local ModuleSpecs preserve checkpoint names, parameter
+identity and native gradient ownership.
+
+| Component                 | Alignment                                                                               |
+| ------------------------- | --------------------------------------------------------------------------------------- |
+| GEMM and normalization    | Shared batch-invariant GEMM, RMSNorm and log-softmax programs                           |
+| Vision and RoPE           | Matching projection, interpolation, rotation and conversion boundaries                  |
+| PLE and hyper-connections | Matching forward arithmetic; trainable projection and gate gradients retained           |
+| GDN                       | Shared chunk-64 prefill/decode and FP32 recurrent/radix state                           |
+| QSA                       | Matching selection, FP4 K/V round trip, sparse reduction and saved backward auxiliaries |
+| MoE                       | Matching Top-8 gate, expert arithmetic and canonical slot reduction across EP4          |
+| Policy scores             | Response-only LM head and bounded FP32 score workspace, used by both training forwards  |
+
+Weight export streams the CPU PLE table by shard. Communication buffer reuse
+avoids redundant singleton collectives and duplicate EP communicators. Hybrid
+startup reserves the training placement group before rollout, then deploys both
+services concurrently. Debug replay normalizes complete reward groups before
+selecting a DP rank's rows.
+
+### Validation boundary
+
+The pre-integration experiment on 2026-12-09 used the original full model and
+completed three fresh RL batches with 48 real multimodal trajectories:
+
+| Step | Response tokens | Raw FP32 score mismatches across rollout / old / gradient forward | Gradient norm |
+| ---- | --------------: | ----------------------------------------------------------------: | ------------: |
+| 0    |          16,229 |                                                                 0 |      6.075413 |
+| 1    |          15,520 |                                                                 0 |      0.983338 |
+| 2    |          15,157 |                                                                 0 |      0.912793 |
+
+All 46,906 sampled-token scores matched bit for bit. Native optimizer steps and
+weight publication succeeded. Parameter snapshots independently confirmed the
+first two updates changed trainable weights; the third update was confirmed
+through the successful native optimizer and weight-publication path.
+
+These are historical results from the tested overlay on Relax `0d6f570`.
+They do not certify this later integration with current main. CPU regressions
+and patch reconstruction check the integration; a new full GPU run and rebuilt
+image validation remain separate acceptance steps.
+
+A naturally occurring full-length 64K trajectory, the five-pair performance
+acceptance (at most 10% throughput loss / runtime increase), and an independent
+quality evaluation have not yet passed final acceptance. Forward bitwise
+agreement also does not assert bitwise identity with every former native
+backward implementation.
+
+See [NOTICE](../../../relax/models/qwen4/NOTICE) for upstream operator provenance.
