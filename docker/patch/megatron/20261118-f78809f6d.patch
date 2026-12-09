@@ -3670,7 +3670,7 @@ index ec35367..da3c32c 100644
                  "mlp.0.weight": "mlp.linear_fc1.layer_norm_weight",
                  "mlp.0.bias": "mlp.linear_fc1.layer_norm_bias",
 diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gpt_model.py
-index 6680aab..16066d2 100644
+index 6680aab..48e65e5 100644
 --- a/megatron/core/models/gpt/gpt_model.py
 +++ b/megatron/core/models/gpt/gpt_model.py
 @@ -3,7 +3,7 @@
@@ -3719,6 +3719,15 @@ index 6680aab..16066d2 100644
      ) -> None:
          log_single_rank(
              logger,
+@@ -280,7 +289,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+         self.rotary_pos_emb_cache = {}
+ 
+         # Transformer.
+-        self.decoder = TransformerBlock(
++        self.decoder = self._get_transformer_block_class()(
+             config=self.config,
+             spec=transformer_layer_spec,
+             pre_process=self.pre_process,
 @@ -299,6 +308,8 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                  vp_stage=vp_stage,
                  pg_collection=self.pg_collection,
@@ -3728,7 +3737,18 @@ index 6680aab..16066d2 100644
              )
  
              self._setup_mtp_cuda_graphs()
-@@ -663,6 +674,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -359,6 +370,10 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+                 quant_config = get_quant_config_or_none(name, self.config.quant_recipe)
+                 module.finish_init(quant_config)
+ 
++    def _get_transformer_block_class(self) -> type[TransformerBlock]:
++        """Allow model-specific decoder blocks without replacing global core classes."""
++        return TransformerBlock
++
+     def set_input_tensor(self, input_tensor: Tensor) -> None:
+         """Sets input tensor to the model.
+ 
+@@ -663,6 +678,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
          padding_mask: Optional[Tensor] = None,
          output_processor: Optional[Callable[..., Any]] = None,
          output_processor_context: Optional[Any] = None,
@@ -3736,7 +3756,7 @@ index 6680aab..16066d2 100644
      ) -> Any:
          """Forward function of the GPT Model This function passes the input tensors
          through the embedding layer, and then the decoder and finally into the post
-@@ -713,6 +725,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -713,6 +729,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
  
          rotary_pos_cos_sin = preproc_output[6] if len(preproc_output) == 7 else None
  
@@ -3748,7 +3768,7 @@ index 6680aab..16066d2 100644
          # Pass input_ids to decoder for hash-based MoE routing
          decoder_extra_block_kwargs = dict(extra_block_kwargs or {})
          if self.config.moe_n_hash_layers > 0 and input_ids is not None:
-@@ -770,8 +787,56 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -770,8 +791,56 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
              mhc_multistream=mhc_multistream,
              output_processor=output_processor,
              output_processor_context=output_processor_context,
@@ -3805,7 +3825,7 @@ index 6680aab..16066d2 100644
      def _postprocess(
          self,
          hidden_states,
-@@ -796,6 +861,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -796,6 +865,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
          mhc_multistream=None,
          output_processor=None,
          output_processor_context=None,
@@ -3813,7 +3833,7 @@ index 6680aab..16066d2 100644
      ):
          """Postprocesses decoder hidden states to generate logits or compute loss.
  
-@@ -815,11 +881,33 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -815,11 +885,33 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
              and inference_context.is_dynamic_batching()
              and inference_context.num_speculative_tokens > 0
          )
@@ -3847,7 +3867,7 @@ index 6680aab..16066d2 100644
              and not (in_inference_mode or is_spec_decode)
          ):
              mtp_cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
-@@ -849,13 +937,9 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -849,13 +941,9 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                      ).transpose(0, 1)
                  sequence_roll_context = sequence_roll_context.prefetch_halos(
                      width=self.config.mtp_num_layers + 1,
@@ -3863,7 +3883,7 @@ index 6680aab..16066d2 100644
                      loss_mask=loss_mask if self.post_process else None,
                      padding_mask=roll_padding_mask,
                      mtp_input_mask=mtp_input_mask if mtp_in_postprocess else None,
-@@ -866,7 +950,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -866,7 +954,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
          if self.share_embeddings_and_output_weights:
              output_weight = self.shared_embedding_or_output_weight()
  
@@ -3872,7 +3892,7 @@ index 6680aab..16066d2 100644
              hidden_states = self.mtp(
                  input_ids=input_ids,
                  position_ids=position_ids,
-@@ -902,11 +986,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -902,11 +990,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                      )
                  else:
                      inference_context.mtp_decoder_hidden_states = hidden_states
@@ -4703,7 +4723,7 @@ index 38531a0..66dee14 100644
              cu_seqlens_q = None
 
 diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
-index 6c66153..00f433f 100644
+index 6c66153..0a1bc4e 100644
 --- a/megatron/core/ssm/gated_delta_net/gdn.py
 +++ b/megatron/core/ssm/gated_delta_net/gdn.py
 @@ -32,6 +32,7 @@ from megatron.core.ssm.gated_delta_net.common import (
@@ -4715,7 +4735,7 @@ index 6c66153..00f433f 100644
  from megatron.core.ssm.ops.common.causal_conv1d_varlen import (
      causal_conv1d_varlen_carry_states,
 @@ -79,6 +80,9 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
-
+ 
      def _setup_variant_attrs(self):
          """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
 +        from relax.utils.env import Envs
@@ -4740,7 +4760,7 @@ index 6c66153..00f433f 100644
 +            beta = beta.float()
 +        beta = beta.sigmoid()
          return g, {"beta": beta.contiguous()}
-
+ 
      def _apply_gated_norm(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
 @@ -201,7 +212,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
          # Output gate. In the fused pre-GDR path, gate is a strided view of
@@ -4750,8 +4770,8 @@ index 6c66153..00f433f 100644
 +        y = y * self.gate_act_fn(gate.float())
          y = y.to(x_dtype)
          return y
-
-@@ -766,7 +777,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+ 
+@@ -766,18 +777,49 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
          """Core GDN computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
          # Input projection
          nvtx_range_push(suffix="in_proj")
@@ -4762,9 +4782,55 @@ index 6c66153..00f433f 100644
 +        else:
 +            qkvzba, _ = self.in_proj(hidden_states)
          nvtx_range_pop(suffix="in_proj")
-
-         qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
-@@ -827,21 +842,29 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+ 
+-        qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
+-            qkvzba,
+-            self.in_proj_split_sections,
+-            cp_size_headwise,
+-            cp_group_headwise,
+-            cu_seqlens_q,
+-            seq_len_post_headwise,
+-            packed_seq_params,
++        fuse_split_sections = (
++            tuple(self._get_feat_dim_split(cp_size_headwise))
++            if (
++                not self.gdn_pre_gated_delta_rule_fusion
++                and not self.config.deterministic_mode
++                and not getattr(self.config, "_relax_qwen35_optimized", False)
++                and cp_size_headwise > 1
++                and batch == 1
++                and packed_seq_params is not None
++                and packed_seq_params.qkv_format == "thd"
++                and qkvzba.is_cuda
++                and getattr(a2a_cp_to_hp, "_relax_supports_fused_split4", False)
++            )
++            else None
+         )
++        if fuse_split_sections is not None:
++            qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
++                qkvzba,
++                self.in_proj_split_sections,
++                cp_size_headwise,
++                cp_group_headwise,
++                cu_seqlens_q,
++                seq_len_post_headwise,
++                packed_seq_params,
++                split_sections=fuse_split_sections,
++            )
++        else:
++            qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
++                qkvzba,
++                self.in_proj_split_sections,
++                cp_size_headwise,
++                cp_group_headwise,
++                cu_seqlens_q,
++                seq_len_post_headwise,
++                packed_seq_params,
++            )
+ 
+         if self.gdn_pre_gated_delta_rule_fusion:
+             if cp_size_chunkwise > 1 and batch > 1:
+@@ -827,21 +869,29 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                      "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. Padding "
                      "chunk-local causal-conv inputs can change later chunk numerics."
                  )
@@ -4795,7 +4861,7 @@ index 6c66153..00f433f 100644
 +                )
              kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
              nvtx_range_pop(suffix="pre_gated_delta_rule")
-
+ 
          nvtx_range_push(suffix="gated_delta_rule")
 -        core_attn_out, _ = self.gated_delta_rule(
 +        rule = self.gated_delta_rule
@@ -4805,8 +4871,8 @@ index 6c66153..00f433f 100644
              **kernel_inputs,
              initial_state=None,
              output_final_state=False,
-@@ -883,7 +906,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
-
+@@ -883,7 +933,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+ 
          # Output projection
          nvtx_range_push(suffix="out_proj")
 -        out, out_bias = self.out_proj(norm_out)
@@ -4816,19 +4882,30 @@ index 6c66153..00f433f 100644
 +        else:
 +            out, out_bias = self.out_proj(norm_out)
          nvtx_range_pop(suffix="out_proj")
-
+ 
          if self.recompute_norm_out and self.training:
-@@ -929,6 +956,10 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -929,10 +983,17 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
      ):
          """Prepare QKV, gate, beta, and decay tensors before the gated delta rule."""
-
+ 
+-        qkvzba = qkvzba.transpose(0, 1)
+-        qkv, gate, beta, alpha = torch.split(
+-            qkvzba, self._get_feat_dim_split(cp_size_headwise), dim=-1
+-        )
 +        if getattr(self.config, "_relax_qwen35_optimized", False):
 +            from relax.models.qwen3_5.gdn_preprocessing import pre
 +            return pre(self, qkvzba, batch, seq_len, cp_size_headwise,
 +                       cp_group_headwise, cu_seqlens_q, chunkwise_cp_context, packed_seq_params)
-         qkvzba = qkvzba.transpose(0, 1)
-         qkv, gate, beta, alpha = torch.split(
-             qkvzba, self._get_feat_dim_split(cp_size_headwise), dim=-1
++        if isinstance(qkvzba, tuple):
++            qkv, gate, beta, alpha = qkvzba
++        else:
++            qkvzba = qkvzba.transpose(0, 1)
++            qkv, gate, beta, alpha = torch.split(
++                qkvzba, self._get_feat_dim_split(cp_size_headwise), dim=-1
++            )
+         gate = gate.reshape(batch, seq_len, -1, self.value_head_dim)
+ 
+         nvtx_range_push(suffix="conv1d")
 diff --git a/megatron/core/ssm/mamba_context_parallel.py b/megatron/core/ssm/mamba_context_parallel.py
 index 3e97263..ff7f398 100644
 --- a/megatron/core/ssm/mamba_context_parallel.py
@@ -8375,7 +8452,7 @@ index eae1da2..6d61de8 100644
                  weight.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NN", grad=True
              )
 diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
-index 929c5e7..4278909 100644
+index 929c5e7..a69656b 100644
 --- a/megatron/core/transformer/moe/router.py
 +++ b/megatron/core/transformer/moe/router.py
 @@ -349,6 +349,10 @@ class TopKRouter(Router):
@@ -8389,6 +8466,154 @@ index 929c5e7..4278909 100644
      def set_layer_number(self, layer_number: int):
          """Set the layer number and initialize hash routing for eligible layers."""
          super().set_layer_number(layer_number)
+@@ -616,6 +620,8 @@ class TopKRouter(Router):
+         routing_map: torch.Tensor,
+         with_padding_mask: bool = False,
+         packed_seq_params: Optional[PackedSeqParams] = None,
++        *,
++        allow_fusion: bool = True,
+     ):
+         """Apply the auxiliary loss for the given scores and routing map."""
+         aux_loss_coeff = self.get_aux_loss_coeff("aux_loss")
+@@ -639,7 +645,7 @@ class TopKRouter(Router):
+             topk=self.topk,
+             num_experts=self.config.num_moe_experts,
+             moe_aux_loss_coeff=aux_loss_coeff,
+-            fused=self.config.moe_router_aux_loss_fusion,
++            fused=self.config.moe_router_aux_loss_fusion and allow_fusion,
+         )
+ 
+         probs = self.attach_and_log_load_balancing_loss(
+@@ -666,6 +672,8 @@ class TopKRouter(Router):
+         bsz: int,
+         with_padding_mask: bool = False,
+         packed_seq_params: Optional[PackedSeqParams] = None,
++        *,
++        allow_fusion: bool = True,
+     ):
+         """Apply the sequence-level auxiliary loss for the given scores and routing map.
+ 
+@@ -703,7 +711,7 @@ class TopKRouter(Router):
+                 topk=self.topk,
+                 num_experts=self.config.num_moe_experts,
+                 moe_aux_loss_coeff=seq_aux_loss_coeff,
+-                fused=self.config.moe_router_aux_loss_fusion,
++                fused=self.config.moe_router_aux_loss_fusion and allow_fusion,
+             )
+             / bsz
+         )
+@@ -728,6 +736,8 @@ class TopKRouter(Router):
+         scores_for_aux_loss: torch.Tensor,
+         routing_map: torch.Tensor,
+         with_padding_mask: bool = False,
++        *,
++        allow_fusion: bool = True,
+     ):
+         """Apply the global auxiliary loss for the given scores and routing map."""
+         global_aux_loss_coeff = self.get_aux_loss_coeff("global_aux_loss")
+@@ -755,7 +765,7 @@ class TopKRouter(Router):
+             topk=self.topk,
+             num_experts=self.config.num_moe_experts,
+             moe_aux_loss_coeff=global_aux_loss_coeff,
+-            fused=self.config.moe_router_aux_loss_fusion,
++            fused=self.config.moe_router_aux_loss_fusion and allow_fusion,
+         )
+ 
+         probs = self.attach_and_log_load_balancing_loss(
+@@ -1092,6 +1102,12 @@ class TopKRouter(Router):
+         routing_map = torch.zeros_like(logits, dtype=torch.bool).scatter(1, top_indices, True)
+         return routing_probs, routing_map
+ 
++    def _routing_expert_bias(
++        self, logits: torch.Tensor, input_ids: Optional[torch.Tensor]
++    ) -> Optional[torch.Tensor]:
++        """Return a shared [experts] or per-token [tokens, experts] selection bias."""
++        return self.expert_bias
++
+     def routing(
+         self,
+         logits: torch.Tensor,
+@@ -1115,6 +1131,9 @@ class TopKRouter(Router):
+                 with shape [num_tokens, num_experts], or dense top-k indices with shape
+                 [num_tokens, topk] for supported Flex backends.
+         """
++        expert_bias = self._routing_expert_bias(logits, input_ids)
++        # The fused selector accepts one expert-bias vector shared by all tokens.
++        allow_fusion = expert_bias is None or expert_bias.ndim == 1
+         seq_length, bsz = logits.shape[:2]
+         observe_router_diagnostics = is_observing_tensor("router_diagnostics")
+         if self.training and observe_router_diagnostics:
+@@ -1178,8 +1197,10 @@ class TopKRouter(Router):
+                     "histogram APIs do not accept a valid-token mask."
+                 )
+             # TE capability controls the implementation, not the requested output format.
+-            fused = self.config.moe_router_fusion and (
+-                not dense_output or fused_topk_with_score_function_supports_topk_indices
++            fused = (
++                self.config.moe_router_fusion
++                and allow_fusion
++                and (not dense_output or fused_topk_with_score_function_supports_topk_indices)
+             )
+             topk_indices = (
+                 torch.empty(
+@@ -1196,7 +1217,7 @@ class TopKRouter(Router):
+                 group_topk=self.config.moe_router_group_topk,
+                 scaling_factor=self.config.moe_router_topk_scaling_factor,
+                 score_function=self.score_function,
+-                expert_bias=self.expert_bias,
++                expert_bias=expert_bias,
+                 fused=fused,
+                 router_replay=self.router_replay,
+                 qb_histogram=self.qb_histogram if accumulate_qb_histogram else None,
+@@ -1231,14 +1252,14 @@ class TopKRouter(Router):
+                     logits,
+                     self.topk,
+                     self.score_function,
+-                    fused=self.config.moe_router_aux_loss_fusion,
++                    fused=self.config.moe_router_aux_loss_fusion and allow_fusion,
+                     padding_mask=padding_mask,
+                 )
+             if observe_router_diagnostics:
+                 # Histogram QB uses additive score bias; exact microbatch QB subtracts
+                 # qb_beta from logits. Report the correction actually used for selection.
+                 selection_bias = (
+-                    -self.qb_beta if self.use_micro_batch_quantile_balancing else self.expert_bias
++                    -self.qb_beta if self.use_micro_batch_quantile_balancing else expert_bias
+                 )
+                 actual_routing_map = routing_map
+                 if actual_routing_map.dtype != torch.bool:
+@@ -1274,12 +1295,16 @@ class TopKRouter(Router):
+                     batch_dim=0,
+                 )
+             if apply_aux_loss:
++                fusion_override = (
++                    {"allow_fusion": False} if self.config.moe_router_aux_loss_fusion and not allow_fusion else {}
++                )
+                 probs = self._apply_aux_loss(
+                     probs,
+                     scores_for_aux_loss,
+                     routing_map_for_aux_loss,
+                     with_padding_mask=padding_mask is not None,
+                     packed_seq_params=packed_seq_params,
++                    **fusion_override,
+                 )
+                 probs = self._apply_seq_aux_loss(
+                     probs,
+@@ -1289,12 +1314,14 @@ class TopKRouter(Router):
+                     bsz,
+                     with_padding_mask=padding_mask is not None,
+                     packed_seq_params=packed_seq_params,
++                    **fusion_override,
+                 )
+                 probs = self._apply_global_aux_loss(
+                     probs,
+                     scores_for_aux_loss,
+                     routing_map_for_aux_loss,
+                     with_padding_mask=padding_mask is not None,
++                    **fusion_override,
+                 )
+ 
+         # Optionally apply expert bias
 diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/transformer/moe/shared_experts.py
 index cc4f833..773e0dd 100644
 --- a/megatron/core/transformer/moe/shared_experts.py
@@ -9740,22 +9965,65 @@ index 0000000..f70f7f9
 +    normalized = norm(gated, conv_weight, n, eps)
 +    return gated, normalized
 diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/transformer/transformer_block.py
-index 7b53fae..9d8e9d5 100755
+index 7b53fae..de21feb 100755
 --- a/megatron/core/transformer/transformer_block.py
 +++ b/megatron/core/transformer/transformer_block.py
-@@ -424,7 +424,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+@@ -424,23 +424,38 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                  hidden_size=self.config.hidden_size,
                  eps=self.config.layernorm_epsilon,
              )
 -            if self.config.enable_hyper_connections:
+-                hc_mult = self.config.num_residual_streams
+-                hc_dim = self.config.hidden_size * hc_mult
+-                self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
+-                self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
+-                self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
+-                nn.init.xavier_uniform_(self.hc_head_fn)
+-                if self.config.sequence_parallel:
+-                    setattr(self.hc_head_fn, 'sequence_parallel', True)
+-                    setattr(self.hc_head_base, 'sequence_parallel', True)
+-                    setattr(self.hc_head_scale, 'sequence_parallel', True)
 +            if self.config.enable_hyper_connections and not getattr(self.final_layernorm, "contracts_mhc_streams", False):
-                 hc_mult = self.config.num_residual_streams
-                 hc_dim = self.config.hidden_size * hc_mult
-                 self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
-@@ -553,14 +553,15 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
++                self._build_hyper_connection_output_head()
+         else:
+             self.final_layernorm = None  # Either this or nn.Identity
+ 
+         if self.config.inference_fuse_tp_communication:
+             self._setup_fused_tp_communication()
+ 
++    def _build_hyper_connection_output_head(self) -> None:
++        """Build the default learned contraction head; model-specific blocks may override."""
++        hc_mult = self.config.num_residual_streams
++        hc_dim = self.config.hidden_size * hc_mult
++        self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
++        self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
++        self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
++        nn.init.xavier_uniform_(self.hc_head_fn)
++        if self.config.sequence_parallel:
++            setattr(self.hc_head_fn, 'sequence_parallel', True)
++            setattr(self.hc_head_base, 'sequence_parallel', True)
++            setattr(self.hc_head_scale, 'sequence_parallel', True)
++
++    def _contract_hyper_connection_output(self, hidden_states: Tensor) -> Tensor:
++        """Contract the residual streams with this block's learned output head."""
++        return learned_output_contract(
++            hidden_states,
++            self.hc_head_fn,
++            self.hc_head_base,
++            self.hc_head_scale,
++            self.config.num_residual_streams,
++            self.config.layernorm_epsilon,
++        )
++
+     def has_final_layernorm_in_this_stage(self):
+         """
+         Check if this vpp stage contains the final layernorm.
+@@ -551,16 +566,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+                         len(extract_layer_indices) == 0
+                     ), "Feature extraction is not supported with mHC + MTP."
                  mhc_multistream = hidden_states
-             # DSv4 introduced the new output contraction for mHC.
-             # [s, b, n*C] -> [s, b, C]
+-            # DSv4 introduced the new output contraction for mHC.
+-            # [s, b, n*C] -> [s, b, C]
 -            hidden_states = learned_output_contract(
 -                hidden_states,
 -                self.hc_head_fn,
@@ -9765,18 +10033,11 @@ index 7b53fae..9d8e9d5 100755
 -                self.config.layernorm_epsilon,
 -            )
 +            if not getattr(self.final_layernorm, "contracts_mhc_streams", False):
-+                hidden_states = learned_output_contract(
-+                    hidden_states,
-+                    self.hc_head_fn,
-+                    self.hc_head_base,
-+                    self.hc_head_scale,
-+                    self.config.num_residual_streams,
-+                    self.config.layernorm_epsilon,
-+                )
++                hidden_states = self._contract_hyper_connection_output(hidden_states)
  
          # Final layer norm.
          if self.final_layernorm is not None:
-@@ -641,6 +642,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+@@ -641,6 +648,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
              input_ids=input_ids,
          )
  
@@ -9785,13 +10046,13 @@ index 7b53fae..9d8e9d5 100755
          """Set input tensor to be used instead of forward()'s input.
  
 diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
-index 6f16f80..7c7b8f3 100644
+index 6f16f80..3e5ff2f 100644
 --- a/megatron/core/transformer/transformer_config.py
 +++ b/megatron/core/transformer/transformer_config.py
 @@ -75,6 +75,8 @@ class TransformerConfig(ModelParallelConfig):
      including those in ModelParallelConfig.
      """
-
+ 
 +    _relax_qwen35_optimized: bool = False
 +
      ####################
@@ -9800,7 +10061,7 @@ index 6f16f80..7c7b8f3 100644
 @@ -294,6 +296,10 @@ class TransformerConfig(ModelParallelConfig):
      """Soft clamp scale for the linear (up) half of a gated activation, decoupled from the gate
      scale in activation_func_tanh_clamp_scale. Requires activation_func_tanh_clamp_scale."""
-
+ 
 +    activation_func_clamp_shared_expert: bool = True
 +    """If False, skip activation_func_clamp_value inside SharedExpertMLP so only routed MoE
 +    experts get the clamp."""
@@ -9811,13 +10072,13 @@ index 6f16f80..7c7b8f3 100644
 @@ -363,6 +369,9 @@ class TransformerConfig(ModelParallelConfig):
      num_query_groups >= tp, and under fp8/fp4 a per-partition
      linear_qkv_out_dim aligned to 16/32."""
-
+ 
 +    post_self_attn_layernorm: bool = False
 +    post_mlp_layernorm: bool = False
 +
      test_mode: bool = False
      """Whether to run real-time tests."""
-
+ 
 @@ -657,6 +666,78 @@ class TransformerConfig(ModelParallelConfig):
      gdn_gated_output_norm_fusion: bool = False
      """Fuse GatedDeltaNet output RMSNorm and SiLU gating. Unsupported configurations and
@@ -9894,16 +10155,16 @@ index 6f16f80..7c7b8f3 100644
 +    ple_unigram_vocab_size: Optional[int] = None
 +    """Token vocabulary size the n-gram hash multipliers are derived from (the HF
 +    ``vocab_size``, 248320 for Qwen3.8-Flash-Next). Required with PLE."""
-
+ 
      ####################
      # initialization
 @@ -1067,9 +1148,13 @@ class TransformerConfig(ModelParallelConfig):
      """
-
+ 
      moe_megakernel_backend_config: Optional[dict] = None
 -    """Backend options for moe_megakernel_backend.
 +    """MCore-managed common options and backend-specific options for moe_megakernel_backend.
-
+ 
 -    For example, ``fwd_num_comm_sms`` is a valid MOK backend option.
 +    MCore consumes ``shared_expert_mode``: ``auto`` (default) fuses compatible shared
 +    MLPs, ``fused`` requires compatibility, and ``native`` runs shared experts in
@@ -9911,12 +10172,12 @@ index 6f16f80..7c7b8f3 100644
 +    model's precision policy; MOK-fused shared experts use BF16.
 +    Remaining options, such as MOK's ``fwd_num_comm_sms``, are passed to the backend.
      """
-
+ 
      moe_layer_freq: Union[int, List[int]] = 1
 @@ -1469,7 +1554,7 @@ class TransformerConfig(ModelParallelConfig):
      and P2P communications in high-level CP groups (e.g., via IBLink).
      """
-
+ 
 -    linear_cp_mode: Optional[Literal["headwise", "chunkwise"]] = None
 +    linear_cp_mode: Optional[Literal["headwise", "chunkwise", "all_gather"]] = None
      """Linear-attention CP algorithm. Unset uses chunkwise for dev GDN/KDA and
@@ -9925,7 +10186,7 @@ index 6f16f80..7c7b8f3 100644
 @@ -1615,6 +1700,18 @@ class TransformerConfig(ModelParallelConfig):
      num_residual_streams: int = 4
      """Number of residual streams (n in paper)."""
-
+ 
 +    mhc_variant: Literal["mhc", "gated_residual"] = "mhc"
 +    """Hyper-connection formulation used by the layer specs when ``enable_hyper_connections`` is
 +    set. ``mhc`` is the Manifold-Constrained Hyper-Connection of DeepSeek-V4
@@ -9940,8 +10201,44 @@ index 6f16f80..7c7b8f3 100644
 +
      mhc_sinkhorn_iterations: int = 20
      """Number of Sinkhorn-Knopp iterations for doubly stochastic projection."""
-
-@@ -2655,11 +2752,15 @@ class TransformerConfig(ModelParallelConfig):
+ 
+@@ -2154,6 +2251,10 @@ class TransformerConfig(ModelParallelConfig):
+                 f"got {self.dsa_indexer_precision!r}"
+             )
+ 
++    def _uses_external_contiguous_cp(self) -> bool:
++        """Whether a custom model supplies its own contiguous packed inputs and CP attention."""
++        return False
++
+     def _validate_cp_layouts(self) -> None:
+         """Validate context-parallel layout settings."""
+         if (
+@@ -2441,10 +2542,11 @@ class TransformerConfig(ModelParallelConfig):
+         if self.cp_partition_mode not in ("zigzag", "contiguous"):
+             raise ValueError(f"Unsupported cp_partition_mode: {self.cp_partition_mode}")
+ 
+-        if self.cp_partition_mode == "contiguous" and (
+-            self.context_parallel_size > 1 or self.dynamic_context_parallel
+-        ):
+-            if self.sequence_packing_scheduler is None and not (
++        native_contiguous_cp = (
++            self.cp_partition_mode == "contiguous" and not self._uses_external_contiguous_cp()
++        )
++        if self.cp_partition_mode == "contiguous" and has_context_parallelism:
++            if native_contiguous_cp and self.sequence_packing_scheduler is None and not (
+                 self.experimental_attention_variant == "dsv4_hybrid"
+                 and not self.dynamic_context_parallel
+             ):
+@@ -2468,7 +2570,7 @@ class TransformerConfig(ModelParallelConfig):
+                 )
+ 
+         if has_context_parallelism:
+-            if self.cp_partition_mode == "contiguous":
++            if native_contiguous_cp:
+                 if (
+                     self.multi_latent_attention
+                     and self.experimental_attention_variant != "dsv4_hybrid"
+@@ -2655,11 +2757,15 @@ class TransformerConfig(ModelParallelConfig):
                  f"linear_num_value_heads ({self.linear_num_value_heads}) must be a multiple of "
                  f"linear_num_key_heads ({self.linear_num_key_heads})."
              )
@@ -9959,7 +10256,7 @@ index 6f16f80..7c7b8f3 100644
                      f"got {self.linear_cp_mode!r}."
                  )
              if self.gdn_conv_pad_alignment is not None:
-@@ -3497,8 +3598,12 @@ class TransformerConfig(ModelParallelConfig):
+@@ -3497,8 +3603,12 @@ class TransformerConfig(ModelParallelConfig):
                  raise ValueError("MOK does not support moe_router_dtype='fp64'; use 'fp32' instead")
              if self.use_transformer_engine_op_fuser:
                  raise ValueError("MOK requires use_transformer_engine_op_fuser=False")
@@ -9974,7 +10271,7 @@ index 6f16f80..7c7b8f3 100644
                  raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
              if not self.moe_grouped_gemm:
                  raise ValueError("MOK currently requires moe_grouped_gemm=True")
-@@ -3518,6 +3623,12 @@ class TransformerConfig(ModelParallelConfig):
+@@ -3518,6 +3628,12 @@ class TransformerConfig(ModelParallelConfig):
                  and self.fp4 is None
                  and not self.fp4_param
              )
@@ -9987,7 +10284,7 @@ index 6f16f80..7c7b8f3 100644
              mok_mxfp8 = (
                  self.fp8 is not None and self.fp8_recipe == Fp8Recipe.mxfp8 and self.fp8_param
              )
-@@ -3542,8 +3653,10 @@ class TransformerConfig(ModelParallelConfig):
+@@ -3542,8 +3658,10 @@ class TransformerConfig(ModelParallelConfig):
                      "MOK does not support overlap_dispatch_backward_with_experts_wgrad; "
                      "the megakernel never runs the native dispatch path"
                  )
@@ -10000,7 +10297,7 @@ index 6f16f80..7c7b8f3 100644
              if self.gtp_weight_remat_size != 1 or self.expert_gtp_weight_remat_size != 1:
                  raise ValueError(
                      "MOK does not support GTP weight rematerialization; the megakernel "
-@@ -3551,15 +3664,9 @@ class TransformerConfig(ModelParallelConfig):
+@@ -3551,15 +3669,9 @@ class TransformerConfig(ModelParallelConfig):
                  )
              if self.expert_model_parallel_size not in (1, 4, 8, 16, 32, 64):
                  raise ValueError("MOK requires EP in {1, 4, 8, 16, 32, 64}")
@@ -10018,7 +10315,7 @@ index 6f16f80..7c7b8f3 100644
                  raise ValueError(
                      "MOK does not support recompute_modules=['shared_experts']; shared-expert "
                      "computation is fused into the megakernel. Use whole-MoE recompute "
-@@ -3570,8 +3677,8 @@ class TransformerConfig(ModelParallelConfig):
+@@ -3570,8 +3682,8 @@ class TransformerConfig(ModelParallelConfig):
                      "MOK does not support log_moe_overload_factor because it bypasses the "
                      "native token-dispatcher accounting path"
                  )
@@ -10026,13 +10323,13 @@ index 6f16f80..7c7b8f3 100644
 -                raise ValueError("MOK currently requires SwiGLU")
 +            if not self.gated_linear_unit or self.activation_func not in (F.silu, situlu):
 +                raise ValueError("MOK requires SwiGLU or SiTU-GLU")
-
+ 
          if isinstance(self.moe_router_load_balancing_type, list):
              assert isinstance(self.moe_aux_loss_coeff, list) and len(
-@@ -3983,7 +4090,80 @@ class TransformerConfig(ModelParallelConfig):
+@@ -3983,7 +4095,80 @@ class TransformerConfig(ModelParallelConfig):
          # itself requires is checked further down, under
          # mhc_recompute_attn_cuda_graph_split.
-
+ 
 -        if self.enable_hyper_connections and not use_mhc_recompute:
 +        if self.mhc_variant == "gated_residual":
 +            if not self.enable_hyper_connections:
@@ -10111,10 +10408,10 @@ index 6f16f80..7c7b8f3 100644
              warnings.warn(
                  "HyperConnections are enabled but 'mhc' is not in "
                  "recompute_modules with selective recompute. Consider adding 'mhc' to "
-@@ -4249,6 +4429,17 @@ class TransformerConfig(ModelParallelConfig):
+@@ -4249,6 +4434,17 @@ class TransformerConfig(ModelParallelConfig):
              elif detected_vpp_size > 1:
                  self.virtual_pipeline_model_parallel_size = detected_vpp_size
-
+ 
 +            if (
 +                self.enable_hyper_connections
 +                and self.mhc_variant == "gated_residual"
@@ -11466,6 +11763,112 @@ index 4c02fc3..9cb61ea 100644
      )
 
      group = parser.add_argument_group(title='network size')
+diff --git a/megatron/core/tensor_parallel/mappings.py b/megatron/core/tensor_parallel/mappings.py
+index eaed823..2bc18cb 100644
+--- a/megatron/core/tensor_parallel/mappings.py
++++ b/megatron/core/tensor_parallel/mappings.py
+@@ -23,7 +23,7 @@ except:
+     dist_reduce_scatter_func = torch.distributed._reduce_scatter_base
+ 
+ 
+-def _reduce(input_, group):
++def _reduce(input_, group, fp32=False):
+     """All-reduce the input tensor across model parallel group."""
+     assert group is not None, "group should not be None"
+ 
+@@ -32,6 +32,11 @@ def _reduce(input_, group):
+         return input_
+ 
+     # All-reduce.
++    if fp32:
++        input_fp32 = input_.float().contiguous()
++        torch.distributed.all_reduce(input_fp32, group=group)
++        return input_fp32.to(input_.dtype)
++
+     # Note: If input_ is contiguous, it is mutated in-place.
+     # If not, a new contiguous tensor is created and returned;
+     # callers must use the returned value to ensure the reduced result is captured.
+@@ -206,20 +211,21 @@ class _CopyToModelParallelRegion(torch.autograd.Function):
+     """Pass the input to the model parallel region."""
+ 
+     @staticmethod
+-    def symbolic(graph, input_, group):
++    def symbolic(graph, input_, group, all_reduce_grad_fp32=False):
+         """Symbolic function for tracing."""
+         return input_
+ 
+     @staticmethod
+-    def forward(ctx, input_, group):
++    def forward(ctx, input_, group, all_reduce_grad_fp32=False):
+         """Forward function."""
+         ctx.group = group
++        ctx.all_reduce_grad_fp32 = all_reduce_grad_fp32
+         return input_
+ 
+     @staticmethod
+     def backward(ctx, grad_output):
+         """Backward function."""
+-        return _reduce(grad_output, ctx.group), None
++        return _reduce(grad_output, ctx.group, fp32=ctx.all_reduce_grad_fp32), None, None
+ 
+ 
+ class _ReduceFromModelParallelRegion(torch.autograd.Function):
+@@ -538,10 +544,10 @@ class _AllToAll(torch.autograd.Function):
+ # -----------------
+ 
+ 
+-def copy_to_tensor_model_parallel_region(input_, group=None):
+-    """Wrapper for autograd function: forward: copy, backward allreduce"""
++def copy_to_tensor_model_parallel_region(input_, group=None, all_reduce_grad_fp32=False):
++    """Forward: copy; backward: allreduce, optionally accumulating gradients in FP32."""
+     group = get_tensor_model_parallel_group_if_none(group)
+-    return _CopyToModelParallelRegion.apply(input_, group)
++    return _CopyToModelParallelRegion.apply(input_, group, all_reduce_grad_fp32)
+ 
+ 
+ def reduce_from_tensor_model_parallel_region(input_, group=None):
+diff --git a/megatron/core/transformer/moe/router_diagnostics.py b/megatron/core/transformer/moe/router_diagnostics.py
+index 24d2db1..72263ab 100644
+--- a/megatron/core/transformer/moe/router_diagnostics.py
++++ b/megatron/core/transformer/moe/router_diagnostics.py
+@@ -42,9 +42,9 @@ def build_router_diagnostics(
+         scores_for_aux_loss: Normalized all-expert scores with shape `[tokens, num_experts]`.
+         routing_map_for_aux_loss: Unbiased top-k assignments with the same shape.
+         actual_routing_map: Assignments used for token dispatch with the same shape.
+-        expert_bias: Additive expert-selection correction, or `None` when disabled. Positive
+-            values favor an expert. Ordinary bias routing uses score units; quantile balancing
+-            uses `-qb_beta` in logit units.
++        expert_bias: Shared [num_experts] or per-token [tokens, num_experts] additive
++            correction, or `None` when disabled. Positive values favor an expert. Ordinary
++            bias routing uses score units; quantile balancing uses `-qb_beta` in logit units.
+         seq_length: Local sequence length before the token dimension was flattened.
+         batch_size: Local micro-batch size.
+         padding_mask: Flattened mask where `True` marks padding.
+@@ -69,8 +69,8 @@ def build_router_diagnostics(
+     ):
+         if value.shape != scores_for_aux_loss.shape:
+             raise ValueError(f"{name} must have the same shape as scores_for_aux_loss.")
+-    if expert_bias is not None and expert_bias.shape != (num_experts,):
+-        raise ValueError("expert_bias must have shape [num_experts].")
++    if expert_bias is not None and expert_bias.shape not in ((num_experts,), scores_for_aux_loss.shape):
++        raise ValueError("expert_bias must have shape [num_experts] or [tokens, num_experts].")
+ 
+     scores = scores_for_aux_loss.float().reshape(seq_length, batch_size, num_experts)
+     aux_map = routing_map_for_aux_loss.bool().reshape(seq_length, batch_size, num_experts)
+@@ -121,7 +121,12 @@ def build_router_diagnostics(
+     diagnostics[:, RouterDiagnosticChannel.AUX_LOAD] = aux_load
+     diagnostics[:, RouterDiagnosticChannel.ACTUAL_LOAD] = actual_load
+     if expert_bias is not None:
+-        diagnostics[:, RouterDiagnosticChannel.EXPERT_BIAS] = expert_bias.float()
++        bias = expert_bias.float()
++        if bias.ndim == 2:
++            bias = bias.reshape(seq_length, batch_size, num_experts)
++            bias = bias.masked_fill(~valid_mask.unsqueeze(-1), 0.0)
++            bias = bias.sum(dim=0) / valid_token_count.clamp_min(1).unsqueeze(-1)
++        diagnostics[:, RouterDiagnosticChannel.EXPERT_BIAS] = bias
+     diagnostics[:, RouterDiagnosticChannel.AUX_ACTUAL_OVERLAP, 0] = overlap
+     diagnostics[:, RouterDiagnosticChannel.VALID_TOKEN_COUNT, 0] = valid_token_count
+     diagnostics[:, RouterDiagnosticChannel.TOPK_BOUNDARY_RELATIVE_MARGIN, 0] = (
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
