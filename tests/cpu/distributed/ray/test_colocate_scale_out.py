@@ -698,6 +698,94 @@ async def test_cancelled_colocate_scale_out_keeps_conflict_until_pg_removal_is_c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "width", "fraction"),
+    [(None, 8, 0.6), ({"num_gpus_per_engine": 4, "engine_config": {"mem_fraction_static": 0.8}}, 4, 0.8)],
+    ids=["inherit-baseline", "tp4-worker"],
+)
+async def test_colocate_scale_out_launches_configured_replica(
+    pool, patch_ray_get, monkeypatch, config, width, fraction
+):
+    from relax.backends.sglang.sglang_engine import _compute_server_args
+    from relax.distributed.ray import placement_group, rollout
+
+    manager, server, baseline = pool
+    args = manager.args
+    args.rollout_num_gpus_per_engine = baseline.num_gpus_per_engine = 8
+    args.rollout_elastic_config = config
+    baseline.sglang_overrides = {
+        "model_path": "/models/policy",
+        "mem_fraction_static": 0.6,
+        "max_running_requests": 32,
+    }
+    vars(args).update(
+        seed=1,
+        sglang_ep_size=1,
+        enable_mtp_training=False,
+        fp16=False,
+        use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+    )
+
+    pg = SimpleNamespace(id="elastic-pg", ready=lambda: AwaitableValue(None))
+    allocate = Mock(return_value=pg)
+    monkeypatch.setattr(rollout.ray.util, "placement_group", allocate)
+    probe = Mock()
+    probe.get_gpu_placement.remote.side_effect = [AwaitableValue(("10.0.0.1", i, "node-1")) for i in range(width)]
+    info_actor = Mock()
+    info_actor.options.return_value.remote.return_value = probe
+    monkeypatch.setattr(placement_group, "InfoActor", info_actor)
+    monkeypatch.setattr(rollout.ray, "kill", Mock())
+
+    engine = make_mock_engine(weight_version="4")
+    engine.init.remote.return_value = AwaitableValue(None)
+    actor = Mock()
+    actor.options.return_value.remote.return_value = engine
+    monkeypatch.setattr(rollout.ray, "remote", lambda **kwargs: lambda cls: actor)
+    waiting = asyncio.Event()
+    wait_for_full = manager._colocate.wait_for_full
+
+    async def notify_waiting(*params):
+        waiting.set()
+        return await wait_for_full(*params)
+
+    monkeypatch.setattr(manager._colocate, "wait_for_full", notify_waiting)
+    request_id = manager.create_scale_out_request(num_replicas=2)["request_id"]
+    scale_out = asyncio.create_task(manager.execute_scale_out(request_id))
+    try:
+        await asyncio.wait_for(waiting.wait(), 3)
+        snapshot, _ = manager.acquire_colocate_full(object())
+        assert [(e, width) for e, width, _ in snapshot["receivers"]] == [(baseline.engines[0], 8), (engine, width)]
+        assert snapshot["shared_count"] == 1
+        assert await manager.publish_colocate_full(4, [engine._actor_id.hex()]) is None
+        manager.release_colocate_full()
+        await asyncio.wait_for(scale_out, 3)
+    finally:
+        scale_out.cancel()
+        await asyncio.gather(scale_out, return_exceptions=True)
+
+    bundles = allocate.call_args.args[0]
+    assert len(bundles) == width and all(bundle["GPU"] == 1 for bundle in bundles)
+    ctor = actor.options.return_value.remote.call_args
+    server_args, _ = _compute_server_args(
+        ctor.args[0],
+        ctor.kwargs["rank"],
+        "127.0.0.1:9000",
+        9001,
+        "127.0.0.1",
+        9002,
+        base_gpu_id=ctor.kwargs["base_gpu_id"],
+        num_gpus_per_engine=ctor.kwargs["num_gpus_per_engine"],
+        sglang_overrides=ctor.kwargs["sglang_overrides"],
+    )
+    assert (server_args["tp_size"], server_args["nnodes"], server_args["mem_fraction_static"]) == (width, 1, fraction)
+    assert server_args["model_path"] == "/models/policy" and server_args["max_running_requests"] == 32
+    assert baseline.sglang_overrides["mem_fraction_static"] == 0.6
+    assert server.engine_groups[1].engines == [engine]
+    assert manager.create_scale_out_request(num_replicas=3)["status"] == "PENDING"
+
+
+@pytest.mark.asyncio
 async def test_noncontiguous_pg_cannot_start_an_engine(pool, monkeypatch):
     from relax.distributed.ray import placement_group, rollout
 
@@ -727,7 +815,8 @@ async def test_scale_in_waits_for_actor_admission_within_request_budget(pool, mo
     from relax.distributed.ray import colocate_scale_out, rollout
 
     manager, server, baseline = pool
-    dynamic = make_engine_group(args=manager.args, is_scaled_out=True, rank_offset=2)
+    manager.args.rollout_num_gpus_per_engine = baseline.num_gpus_per_engine = 8
+    dynamic = make_engine_group(args=manager.args, num_gpus_per_engine=4, is_scaled_out=True, rank_offset=2)
     server.engine_groups.append(dynamic)
     manager._colocate.remote_group = ("old-group", (dynamic.engines[0]._actor_id.hex(),))
     manager._colocate.source = Mock()
@@ -752,6 +841,10 @@ async def test_scale_in_waits_for_actor_admission_within_request_budget(pool, mo
 
     assert request.status is (ScaleInStatus.COMPLETED if train_duration < 600 else ScaleInStatus.FAILED)
     assert server.engine_groups == ([baseline] if train_duration < 600 else [baseline, dynamic])
+    if train_duration < 600:
+        snapshot, _ = manager.acquire_colocate_full(object())
+        assert snapshot["receivers"] == [(baseline.engines[0], 8, 0)]
+        assert snapshot["group_name"] is None
     assert now < 601
     if train_duration > 600:
         assert manager._colocate.retiring == "old-group"

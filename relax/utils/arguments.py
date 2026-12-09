@@ -30,6 +30,7 @@ from relax.utils.opd.opd_utils import (
     validate_managed_opd_teacher_colocate_args,
     validate_opd_args,
 )
+from relax.utils.scale_utils import ROLLOUT_PG_FIELDS, is_sync_colocate
 from relax.utils.training.eval_config import (
     EvalDatasetConfig,
     build_eval_dataset_configs,
@@ -1314,6 +1315,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "downstream NCCL collectives. Progress is logged every 60s while waiting.",
             )
             # Elastic rollout scale-out arguments
+            parser.add_argument(
+                "--rollout-elastic-config",
+                type=json.loads,
+                help="JSON overrides for independent synchronous colocate replicas: num_gpus_per_engine and "
+                "engine_config (SGLang ServerArgs). Omitted fields inherit the baseline.",
+            )
             parser.add_argument(
                 "--scale-out-timeout",
                 type=float,
@@ -3328,6 +3335,48 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     return args
 
 
+def _validate_rollout_elastic_config(args: argparse.Namespace) -> None:
+    name = "--rollout-elastic-config"
+    config = getattr(args, "rollout_elastic_config", None)
+    if config is None:
+        return
+    if not is_sync_colocate(args) or is_offline_mode(args) or args.debug_train_only or args.debug_rollout_only:
+        raise ValueError(f"{name} requires synchronous colocate RL training")
+    if not isinstance(config, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    unknown = config.keys() - {"num_gpus_per_engine", "engine_config"}
+    if unknown:
+        raise ValueError(f"Unknown fields in {name}: {', '.join(sorted(unknown))}")
+    width = config.get("num_gpus_per_engine", args.rollout_num_gpus_per_engine)
+    if type(width) is not int or width <= 0:
+        raise ValueError(f"{name}.num_gpus_per_engine must be a positive integer")
+    if args.num_gpus_per_node <= 0 or (width > args.num_gpus_per_node and width % args.num_gpus_per_node):
+        raise ValueError(f"{name} requires whole nodes for a multi-node replica")
+    overrides = config.get("engine_config", {})
+    if not isinstance(overrides, dict):
+        raise ValueError(f"{name}.engine_config must be a JSON object")
+    # All recipients use the same Actor weight stream and serve the same model.
+    protected = ROLLOUT_PG_FIELDS | {
+        "model_path",
+        "tokenizer_path",
+        "revision",
+        "tokenizer_revision",
+        "served_model_name",
+        "dtype",
+        "load_format",
+        "quantization",
+        "torchao_config",
+        "json_model_override_args",
+        "custom_weight_loader",
+        "disaggregation_mode",
+        "enable_lora",
+    }
+    if reserved := overrides.keys() & protected:
+        raise ValueError(f"{name}.engine_config cannot override {', '.join(sorted(reserved))}")
+    if overrides.get("pp_size", 1) != 1 or overrides.get("dp_size", 1) != 1:
+        raise ValueError(f"{name} requires SGLang PP=DP=1")
+
+
 def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
     """Build evaluation dataset configurations from either --eval-config or.
 
@@ -5114,6 +5163,7 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    _validate_rollout_elastic_config(args)
     if args.loss_type == "sft" and args.task_type == "causal_lm" and args.custom_dataset_class_path:
         from relax.utils.training.metadata_metrics import metadata_metrics_enabled
 
