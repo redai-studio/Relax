@@ -2,6 +2,7 @@
 
 """Exercise routed IPC error handling without connecting to Ray."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -202,8 +203,11 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
             engine.update_weight_version.remote.assert_called_once_with(weight_version="1")
 
 
-@pytest.mark.parametrize("failure", [None, "fence", "repack"])
-def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch, failure):
+@pytest.mark.parametrize(
+    "failure,diagnose",
+    [(None, False), ("fence", False), ("repack", False), (None, True), ("fence", True)],
+)
+def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch, failure, diagnose):
 
     import torch
 
@@ -233,7 +237,7 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater._route_experts = updater.lora_enabled = updater.use_distribute = False
     updater.quantization_config = {"quant_method": "compressed-tensors"}
-    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, update_weight_buffer_size=16)
+    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, update_weight_buffer_size=16, colocate=True)
     updater.rollout_engines, updater.distributed_rollout_engines = [engine], []
     updater.weight_version = 0
     updater.weights_getter = Mock(side_effect=AssertionError("retained sync read CPU backup"))
@@ -256,6 +260,16 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
     monkeypatch.setattr(module.dist, "barrier", lambda **kw: None)
     monkeypatch.setattr(module.dist, "all_gather_object", lambda out, value, **kw: out.__setitem__(0, value))
     monkeypatch.setattr(module.device_utils, "maybe_backend_barrier_on_weight_chunk", lambda *a, **kw: None)
+
+    def snapshot(stage, version, rank):
+        events.append(stage)
+        # Optional telemetry failure must not turn a successful transport into a failed sync.
+        raise RuntimeError("allocator stats unavailable")
+
+    monkeypatch.setenv("RELAX_DEBUG_IPC_MEMORY", str(int(diagnose)))
+    monkeypatch.delenv("RELAX_DEBUG_IPC_MEMORY_HISTORY", raising=False)
+    monkeypatch.setattr(module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(module, "_log_cuda_ipc_memory", snapshot)
     if failure is None:
         updater.update_weights(live_weights={}, backup_done=object())
     else:
@@ -266,12 +280,16 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
         "flush_cache",
         "restore",
         "begin_weight_update",
+        *(["before_send"] if diagnose else []),
         "send",
         "send",
         *data_acks,
+        *(["after_drain"] if diagnose else []),
         "fence",
     ]
     if failure != "fence":
+        if diagnose:
+            expected.append("after_fence")
         expected.append("repack")
     if failure is None:
         expected.append("end_weight_update")
@@ -281,6 +299,46 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
         serialized_named_tensors=["empty"], load_format=module.NATIVE_SYNC_FENCE_LOADER, flush_cache=False
     )
     engine.continue_generation.remote.assert_not_called()
+
+
+def test_ipc_memory_groups_segments_by_pool_without_addresses(module, monkeypatch):
+    def segment(device, pool_id, blocks):
+        return {
+            "device": device,
+            "segment_pool_id": pool_id,
+            "address": 987654321,
+            "total_size": sum(size for _, size in blocks),
+            "active_size": sum(size for state, size in blocks if state != "inactive"),
+            "blocks": [{"state": state, "size": size, "address": 987654322} for state, size in blocks],
+        }
+
+    snapshot = [
+        segment(3, (0, 0), [("active_allocated", 10), ("inactive", 10)]),
+        segment(3, (0, 7), [("inactive", 40)]),
+        segment(3, (0, 7), [("active_awaiting_free", 3), ("inactive", 27)]),
+        segment(3, None, [("inactive", 5)]),
+        segment(4, (0, 0), [("inactive", 99)]),
+    ]
+    monkeypatch.setattr(module.torch.cuda, "current_device", lambda: 3)
+    monkeypatch.setattr(module.torch.cuda, "memory_stats", lambda _device: {})
+    monkeypatch.setattr(module.torch.cuda, "mem_get_info", lambda _device: (100, 200))
+    monkeypatch.setattr(module.torch.cuda, "memory_snapshot", lambda: snapshot)
+    monkeypatch.setattr(module.torch.cuda.memory, "get_allocator_backend", lambda: "native")
+    log = Mock()
+    monkeypatch.setattr(module, "logger", log)
+
+    module._log_cuda_ipc_memory("after_disable_scope", 2, 3)
+
+    logged_json = log.info.call_args.args[-1]
+    assert "98765432" not in logged_json
+    record = json.loads(logged_json)
+    assert record["stage"] == "after_disable_scope"
+    assert record["mixed_inactive_bytes"] == 37
+    assert record["segment_pool_bytes"] == {
+        "0:0": {"total_bytes": 20, "active_bytes": 10, "fully_inactive_bytes": 0},
+        "0:7": {"total_bytes": 70, "active_bytes": 3, "fully_inactive_bytes": 40},
+        "unknown": {"total_bytes": 5, "active_bytes": 0, "fully_inactive_bytes": 5},
+    }
 
 
 @pytest.mark.parametrize("shareable,source", [(True, "scratch"), (True, "live")])
