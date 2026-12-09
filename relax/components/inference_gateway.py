@@ -136,10 +136,6 @@ class InferenceGateway:
         self._default_key = (
             next(iter(managers)) if len(managers) == 1 else ("__default__" if self.role is Role.GENRM else "default")
         )
-        self._delta_teacher = self.role is Role.TEACHER and getattr(config, "_opd_delta_pool_id", None) is not None
-        if self._delta_teacher:
-            self._default_key = config._opd_delta_pool_id
-            self._executors = dict.fromkeys(config.opd_teacher_routes_map, self._executors[self._default_key])
         self._logger = get_logger(__name__)
         self._request_cleanups: set[asyncio.Task] = set()
 
@@ -171,7 +167,7 @@ class InferenceGateway:
         )
 
     async def models(self) -> dict[str, Any]:
-        names = self._executors if self._delta_teacher else [m.model_id for m in (await self.snapshot()).models]
+        names = [m.model_id for m in (await self.snapshot()).models]
         return {
             "object": "list",
             "data": [{"id": name, "object": "model", "created": 0, "owned_by": "relax"} for name in names],
@@ -210,7 +206,7 @@ class InferenceGateway:
             executor = self._executors.get(key)
             if executor is None:
                 return _json_error(400, f"Unknown {self.role.value} model or route", code="unknown_model")
-            admitted = await executor.admit(trace_id, model=key if self._delta_teacher else model, route_key=route_key)
+            admitted = await executor.admit(trace_id, model=model, route_key=route_key)
         except RoutingError as exc:
             return _routing_error(exc)
         response: Response | None = None
@@ -222,8 +218,6 @@ class InferenceGateway:
                 )
             if path == "generate":
                 payload.pop("model", None)
-            elif self._delta_teacher:
-                payload["model"] = admitted.model_id
             # Engines run this execution's own IDs, which abort names. A caller's
             # rid is only traced: equal or prefix rids of concurrent requests
             # would collide in SGLang's abort match.
@@ -597,6 +591,8 @@ class InferenceGatewayService:
         root = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
         limits = gateway_limits()
         for role, service in self.services.items():
+            if role == "teacher" and getattr(service.config, "_opd_delta_pool_id", None) is not None:
+                continue
             root.mount(f"/{role}", _limit_role_requests(gateway_app(role, service), limits[role]))
         return root
 

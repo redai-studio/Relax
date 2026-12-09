@@ -5793,7 +5793,6 @@ class TeacherEnginePool(EnginePool):
     async def initialize(self, args: Any, binding: Any, options: dict[str, Any]) -> None:
         await self._initialize_auxiliary(args, binding, options)
         if "teacher_to_adts_id" in options:
-            self._delta_leases: dict[str, asyncio.Future] = {}
             self._delta_urls = list(await self._engine_identities())
             self._package_dir = args.opd_teacher_delta_dir
             self._teacher_ids = options["teacher_to_adts_id"]
@@ -5807,7 +5806,7 @@ class TeacherEnginePool(EnginePool):
             self._wakeup = asyncio.Event()
             self._token_budget = 131072  # per endpoint; a single longer request can still run alone
             self._max_wait_s = 2.0
-            self._queues: dict[str, dict[asyncio.Future, tuple[float, dict | asyncio.Future, int]]] = {}
+            self._queues: dict[str, dict[asyncio.Future, tuple[float, dict, int]]] = {}
 
             self._session = aiohttp.ClientSession(
                 # Retire idle connections before the SGLang HTTP server closes them (5s by default).
@@ -5831,46 +5830,8 @@ class TeacherEnginePool(EnginePool):
             if ready
         }
 
-    async def admit_request(
-        self,
-        model: str | None = None,
-        route_key: str | None = None,
-        replica_cursor: int | None = None,
-        target: str | None = None,
-    ) -> tuple[str, str, bool, str]:
-        if self._session is None:
-            return await super().admit_request(model, route_key, replica_cursor, target)
-        teacher = model or route_key or self.model_id
-        if self._closing or not self.memory_ready or self.ledger.fences:
-            raise RoutingError("unavailable", "Teacher is not accepting requests", status_code=503, model_id=teacher)
-        released = asyncio.get_running_loop().create_future()
-        try:
-            url = await self.reserve(teacher, released)
-            if self._closing or self.ledger.fences or (target is not None and target != url):
-                raise RoutingError(
-                    "unavailable", "Teacher is not accepting requests", status_code=503, model_id=teacher
-                )
-            permit = self.ledger.admit()
-            self._delta_leases[permit] = released
-            return url, teacher, False, permit
-        except BaseException:
-            released.set_result(None)
-            raise
-
-    async def complete_request(self, permit: str) -> None:
-        await super().complete_request(permit)
-        if self._session is not None and (released := self._delta_leases.pop(permit, None)) is not None:
-            released.set_result(None)
-
     async def score(self, teacher: str, payload: dict, *, token_count: int | None = None) -> dict:
         length = len(payload["input_ids"]) if token_count is None else token_count
-        return await self._enqueue(teacher, payload, length)
-
-    async def reserve(self, teacher: str, released: asyncio.Future) -> str:
-        # Gateway requests own a replica until their external HTTP exchange settles.
-        return await self._enqueue(teacher, released, 1)
-
-    async def _enqueue(self, teacher, payload, length):
         if self.state is LifecycleState.DEAD:
             raise RuntimeError("Shared Teacher failed")
         if self._closing or not self.memory_ready or self.ledger.fences:
@@ -6077,12 +6038,7 @@ class TeacherEnginePool(EnginePool):
         for reply, (payload, length) in batch.items():
             if reply.done():
                 continue
-            if isinstance(payload, asyncio.Future):
-                reply.set_result(url.removesuffix("/generate"))
-                task = payload
-                task.add_done_callback(lambda _: self._wakeup.set())
-            else:
-                task = self._start_engine_task(self._generate(url, payload))
+            task = self._start_engine_task(self._generate(url, payload))
             scoring[task] = (url, reply, length)
 
     def _start_engine_task(self, coro: Coroutine) -> asyncio.Task:
@@ -6104,9 +6060,6 @@ class TeacherEnginePool(EnginePool):
 
     async def _drain_delta(self) -> None:
         self.ledger.fences.add("memory")
-        await self.ledger.drain("memory", timeout=120)
-        for permit in self._delta_leases.keys() - self.ledger.permits:
-            self._delta_leases.pop(permit).set_result(None)
         if self._worker is not None:
             await asyncio.shield(self._worker)
         if self.state is LifecycleState.DEAD:
@@ -6125,9 +6078,6 @@ class TeacherEnginePool(EnginePool):
     async def _dispose(self) -> None:
         try:
             if self._session is not None:
-                for released in self._delta_leases.values():
-                    released.set_exception(RuntimeError("Shared Teacher shutting down with an active request"))
-                self._delta_leases.clear()
                 if self._worker is not None:
                     await self._worker
                 await self._session.close()
