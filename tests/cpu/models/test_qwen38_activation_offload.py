@@ -8,7 +8,36 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from relax.models.qwen3_8.activation_offload import _checkpoint_layer, _is_parameter_storage, configure_provider
+from relax.models.qwen3_8.activation_offload import (
+    _ActivationPool,
+    _checkpoint_layer,
+    _is_parameter_storage,
+    configure_provider,
+)
+
+
+def test_activation_pool_reuses_storage_without_overwriting_live_mixed_dtype_saves():
+    pool = _ActivationPool(pin_memory=False)
+    # An odd byte count forces alignment before the next typed view.
+    source = torch.arange(257, dtype=torch.int32).to(torch.uint8)
+    first = pool.allocate_like(source)
+    first.copy_(source)
+    second = pool.allocate_like(torch.empty(1024, 512, dtype=torch.bfloat16))
+    second.fill_(3)
+    large = pool.allocate_like(torch.empty(8 << 20, dtype=torch.uint8))
+    large.fill_(9)
+    torch.testing.assert_close(first, source)
+    torch.testing.assert_close(second, torch.full((1024, 512), 3, dtype=torch.bfloat16))
+    assert pool.used_bytes == 257 + 1024 * 512 * 2 + (8 << 20)
+    capacity = pool.reserved_bytes
+
+    pool.reset()
+    assert pool.used_bytes == 0
+    smaller = pool.allocate_like(torch.empty(257, 512, dtype=torch.float32))
+    assert smaller.data_ptr() == first.data_ptr()
+    assert smaller.shape == (257, 512) and smaller.dtype == torch.float32
+    assert pool.allocate_like(large).data_ptr() == large.data_ptr()
+    assert pool.reserved_bytes == capacity
 
 
 def _provider():

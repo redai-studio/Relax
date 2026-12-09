@@ -10,6 +10,7 @@
 # SAVE_DIR=/shared/profile-runs MEGATRON=/shared/Megatron-LM \
 #   bash scripts/training/sft/run-qwen38-recompute-profile-32xgpu.sh
 # NUM_LAYERS=12 by default; 10 steps, rank 0 profiles step 8 (zero-based).
+# Pass 1m (default) or 256k for a smaller host-memory check with the same replay policy.
 # This is a fresh diagnostic baseline, not the private v7/48-layer reproduction.
 # Frozen PLE weights remain on CPU. Default: full recompute, activation offload disabled.
 # BENCHMARK_MODE=qsa or all_non_moe enables the paired offload diagnosis.
@@ -34,10 +35,16 @@ if [[ ! "${NUM_LAYERS}" =~ ^[1-9][0-9]*$ ]] || (( NUM_LAYERS > 48 || NUM_LAYERS 
     echo 'NUM_LAYERS must be a multiple of 4 in [4, 48], preserving complete GDN/QSA groups' >&2
     exit 2
 fi
-if (( $# )); then
-    echo 'This controlled baseline takes environment settings only, not extra training arguments' >&2
+context=${1:-1m}
+if (( $# > 1 )) || [[ "$context" != 1m && "$context" != 256k ]]; then
+    echo "Usage: bash ${0##*/} [1m|256k]" >&2
     exit 2
 fi
+seq_length=1048576
+if [[ "$context" == 256k ]]; then
+    seq_length=262144
+fi
+local_tokens=$((seq_length / 8))
 export BENCHMARK_MODE="${BENCHMARK_MODE:-recompute}"
 export RESIDENT_LAYERS="${RESIDENT_LAYERS:-2}"
 export PROFILE="${PROFILE:-1}"
@@ -55,13 +62,13 @@ case "${PROFILE}" in
     0|1) ;;
     *) echo 'PROFILE must be 0 or 1' >&2; exit 2 ;;
 esac
-export EXP_NAME="${EXP_NAME:-qwen38-${NUM_LAYERS}l-${BENCHMARK_MODE}-r${RESIDENT_LAYERS}-profile${PROFILE}}"
+export EXP_NAME="${EXP_NAME:-qwen38-${NUM_LAYERS}l-${context}-${BENCHMARK_MODE}-r${RESIDENT_LAYERS}-profile${PROFILE}}"
 export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen38-offload}"
 now=$(date +%Y%m%d-%H%M%S)
 export SUBMISSION_ID="${SUBMISSION_ID:-${EXP_NAME}-${now}}"
 # Existing 32-GPU Ray cluster; use the repository entrypoint for its runtime setup.
 if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
-    exec bash "${RELAX}/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}"
+    exec bash "${RELAX}/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
 fi
 source "${RELAX}/scripts/models/qwen38-flash-next.sh"
 export PYTHONPATH="${RELAX}:${MEGATRON}${QWEN38_EXTRA_PYTHONPATH:+:${QWEN38_EXTRA_PYTHONPATH}}"
@@ -99,6 +106,7 @@ ENV_ARGS=(
     RELAX_QWEN38_QSA_CP=1
     RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=cute
     RELAX_QWEN38_QSA_SELECTOR_BACKEND=dosa
+    RELAX_QSA_EXACT_FRESH_MODE=ordinal-full
     RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE=0
     RELAX_QWEN38_PLE_CP_FUSED_CONV=0
     RELAX_QWEN38_QSA_CP_TP_SELECTOR=0
@@ -213,9 +221,9 @@ TRAIN_ARGS=(
     --rollout-batch-size 32
     --n-samples-per-prompt 1
     --micro-batch-size 1
-    --seq-length 1048576
+    --seq-length "${seq_length}"
     --use-dynamic-batch-size
-    --max-tokens-per-gpu 65536
+    --max-tokens-per-gpu "${local_tokens}"
     --data-pad-size-multiplier 4096
     --per-rank-fetch
     --sft-prefetch-num-workers 16
@@ -243,12 +251,12 @@ TRAIN_ARGS=(
     --custom-megatron-init-path relax.backends.megatron.fused_linear_ce.enable_mfsdp_persistent_head
     --recompute-granularity full
     --recompute-method uniform
-    --recompute-num-layers 1
+    --recompute-num-layers 2
     --no-offload-train
     --empty-unused-memory-level 0
     --moe-token-dispatcher-type alltoall
     --moe-megakernel-backend mok
-    --moe-megakernel-backend-config '{"shared_expert_mode":"native","fixed_num_local_tokens":131072,"macrobatch_size":262144,"fwd_num_comm_sms":48,"bwd_num_comm_sms":56,"fsdp_bf16_study":true}'
+    --moe-megakernel-backend-config "{\"shared_expert_mode\":\"native\",\"fixed_num_local_tokens\":${local_tokens},\"macrobatch_size\":131072,\"fwd_num_comm_sms\":48,\"bwd_num_comm_sms\":56,\"fsdp_bf16_study\":true}"
     --optimizer adam
     --lr 2e-5
     --lr-decay-style cosine

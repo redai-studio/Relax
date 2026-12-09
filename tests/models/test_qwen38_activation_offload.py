@@ -192,6 +192,7 @@ def test_activation_offload_prefix_transfers_before_moe_and_preserves_gradients(
                 (index, adapter.prefix.layer_states[index].state, adapter.pending_backward)
             )
         )
+    first_buffer = None
     for rows in (1280, 1024):
         starts.clear()
         x = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -203,6 +204,13 @@ def test_activation_offload_prefix_transfers_before_moe_and_preserves_gradients(
             result = layer(result)[0]
         assert starts == [(0, "offload_started", False), (1, "offload_started", False)]
         assert adapter.prefix.get_offloaded_total_size_mb() > 0
+        saved = adapter.prefix.layer_states[0].cpu_tensor_group.tensor_list[0]
+        assert saved.is_pinned() and not saved.requires_grad
+        if first_buffer is None:
+            first_buffer = saved.data_ptr()
+        else:
+            assert saved.data_ptr() == first_buffer
+        del saved
         # This layer's tail is only an add; its sole potential large save is
         # the MoE checkpoint input, which must not enter the tail transfer group.
         assert adapter.synchronizer.get_offloaded_total_size_mb() == 0

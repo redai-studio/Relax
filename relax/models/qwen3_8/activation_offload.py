@@ -122,6 +122,71 @@ def _trace_state(state: Any, index: int, prefix: str = "") -> None:
         setattr(state, operation, trace(getattr(state, operation), operation))
 
 
+class _ActivationPool:
+    """Share pinned storage across TE groups with changing shapes on one copy
+    stream."""
+
+    def __init__(self, *, pin_memory: bool = True) -> None:
+        self.pin_memory = pin_memory
+        self.blocks: list[torch.Tensor] = []
+        self.offsets: list[int] = []
+        self.reserved_bytes = 0
+        self.used_bytes = 0
+
+    def allocate_like(self, tensor: torch.Tensor) -> torch.Tensor:
+        size = tensor.nbytes
+        for index, block in enumerate(self.blocks):
+            if block.numel() - self.offsets[index] >= size:
+                break
+        else:
+            # Grow gradually for small models. Pack many saves into each large
+            # block instead of rounding every variable-size save independently.
+            block_size = min(2 << 30, max(8 << 20, self.reserved_bytes))
+            capacity = max(block_size, 1 << (size - 1).bit_length())
+            block = torch.empty(capacity, dtype=torch.uint8, device="cpu", pin_memory=self.pin_memory)
+            index = len(self.blocks)
+            self.blocks.append(block)
+            self.offsets.append(0)
+            self.reserved_bytes += capacity
+        offset = self.offsets[index]
+        self.offsets[index] += (size + 255) // 256 * 256
+        self.used_bytes += size
+        return block.narrow(0, offset, size).view(tensor.dtype).view(tensor.shape)
+
+    def bind(self, state: Any) -> None:
+        """Supply shape-matched buffers to TE 2.18 without replacing its copy
+        or event logic."""
+        from transformer_engine.pytorch.cpu_offload import TensorGroup, TensorGroupProcessor
+
+        start = state.start_offload
+
+        @torch.no_grad()
+        def start_with_pool() -> None:
+            group = state.fwd_gpu_tensor_group
+            if not group.tensor_list:
+                start()
+                return
+            # TE selects base tensors and deduplicates by identity in-place.
+            # Preview on shallow lists so TE can still record its own view metadata.
+            preview = TensorGroup(tensor_list=group.tensor_list.copy(), events=group.events.copy())
+            unique, _ = TensorGroupProcessor.tensor_group_process_before_offload(preview)
+            state.cpu_tensor_group.tensor_list = [self.allocate_like(t) for t in unique.tensor_list]
+            state.retain_pinned_cpu_buffers = True
+            try:
+                start()
+            finally:
+                # Keep only the backing blocks. TE must drop these views after backward.
+                state.retain_pinned_cpu_buffers = False
+
+        state.start_offload = start_with_pool
+
+    def reset(self) -> None:
+        # All H2D reads have been enqueued. Next microbatch's D2H writes use
+        # the same stream, so no CPU wait or device synchronization is needed.
+        self.offsets = [0] * len(self.blocks)
+        self.used_bytes = 0
+
+
 class _MetadataFirstOffload:
     """Defer TE bulk copies until the next MoE metadata event is recorded.
 
@@ -222,7 +287,9 @@ class _DecoderOffload:
         self.checkpoint_layers = frozenset(checkpoint_layers or ())
         if self.checkpoint_layers & self.offload_layers:
             raise ValueError("Whole-layer checkpoints and offload must select disjoint layers")
+        self.pool = _ActivationPool()
         for index, state in self.synchronizer.layer_states.items():
+            self.pool.bind(state)
             _trace_state(state, index)
         self.resident_layers = resident_layers
         self.prefix = cpu_offload.ManualOffloadSynchronizer(
@@ -238,6 +305,7 @@ class _DecoderOffload:
         self.collect_prefix = False
         prefix_states = {index: self.prefix.layer_states[index] for index in self.prefix_layers}
         for index, state in prefix_states.items():
+            self.pool.bind(state)
             _trace_state(state, index, "prefix/")
         self.metadata_gate = (
             _MetadataFirstOffload(self.synchronizer, metadata_dispatchers, prefix_states)
@@ -254,6 +322,19 @@ class _DecoderOffload:
     def _finish_backward(self) -> None:
         for index in self.prefix_layers:
             self.prefix.layer_states[index].release_all_memory()
+        if Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD_TRACE:
+            stats = torch.cuda.memory.host_memory_stats()
+            live_mb = self.synchronizer.get_offloaded_total_size_mb() + self.prefix.get_offloaded_total_size_mb()
+            logger.info(
+                "Qwen3.8 offload after backward (GiB) payload=%.2f pool=%.2f te_live=%.3f "
+                "pinned_active=%.2f pinned_reserved=%.2f",
+                self.pool.used_bytes / 2**30,
+                self.pool.reserved_bytes / 2**30,
+                live_mb / 1024,
+                stats.get("active_bytes.current", 0) / 2**30,
+                stats.get("allocated_bytes.current", 0) / 2**30,
+            )
+        self.pool.reset()
         self.pending_backward = False
         self.next_layer = 0
 
