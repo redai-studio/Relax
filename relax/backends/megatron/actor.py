@@ -118,7 +118,7 @@ from relax.utils.utils import (
 
 from ...utils.profile_utils import TrainProfiler
 from ...utils.straggler import install_straggler_profiler
-from ...utils.training.tensor_backper import TensorBackuper
+from ...utils.training.tensor_backuper import TensorBackuper
 from .async_checkpoint import is_installed as checkpoint_snapshot_installed
 from .checkpoint import _checkpoint_iteration_dir, is_megatron_checkpoint, load_checkpoint
 from .collective_utils import _agree_drained
@@ -665,6 +665,19 @@ class MegatronTrainRayActor(TrainRayActor):
             return
 
         # Hybrid switches live model roles; rollout pushes read the actor snapshot.
+        shared_cpu_buffers = ()
+        # TODO(NPU): Remove this platform guard once the NPU Megatron backend
+        # supports the same PLE snapshot-sharing path.
+        if args.enable_weights_backuper and not device_utils.is_npu_available:
+            from megatron.core.transformer.per_layer_embedding import PinnedVocabParallelEmbedding
+
+            # This host table is immutable during training, in every training mode.
+            shared_cpu_buffers = tuple(
+                module.weight
+                for chunk in self.model
+                for module in chunk.modules()
+                if isinstance(module, PinnedVocabParallelEmbedding)
+            )
         self.weights_backuper = TensorBackuper.create(
             source_getter=lambda: named_params_and_buffers(
                 self.args,
@@ -677,12 +690,18 @@ class MegatronTrainRayActor(TrainRayActor):
                 include_persistent_buffers=args.megatron_to_hf_mode == "bridge",
             ),
             single_tag=None if args.enable_weights_backuper else "actor",
+            shared_cpu_buffers=shared_cpu_buffers,
         )
         self._active_model_tag: str | None = "actor"
         # Only the DCS actor snapshot may stay on device; other roles stay on host.
         self._use_dcs_hybrid_weight_sync = self.args.hybrid
         self._weights_backup_on_device = self._use_dcs_hybrid_weight_sync and self.args.hybrid_weights_backuper_on_gpu
         self.weights_backuper.backup("actor", on_device=self._weights_backup_on_device)
+        if self.args.keep_old_actor:
+            # Seed history from the loaded actor before loading another checkpoint.
+            self.weights_backuper.backup("old_actor")
+            if args.update_weights_interval == 1:
+                self.weights_backuper.backup("rollout_actor")
 
         if with_ref:
             if is_dpo_mode(args):
@@ -697,12 +716,8 @@ class MegatronTrainRayActor(TrainRayActor):
         if with_opd_teacher:
             self.load_other_checkpoint("teacher", args.opd_teacher_load)
 
-        if self.args.keep_old_actor:
-            # Load old_actor checkpoint
-            self.load_other_checkpoint("old_actor", args.load)
-            # Create rollout_actor as a copy of current actor
-            if args.update_weights_interval == 1:
-                self.weights_backuper.backup("rollout_actor")
+        # External checkpoints overwrite the live model read by the first publication.
+        self._switch_model("actor")
 
         if self._use_dcs_hybrid_weight_sync:
             self.checkpoint_engine_client = self._create_checkpoint_engine_client(
@@ -1043,6 +1058,7 @@ class MegatronTrainRayActor(TrainRayActor):
             self.args.no_load_optim = True
             self.args.no_load_rng = True
             self.args.finetune = True
+            self.weights_backuper.materialize_shared_cpu_buffers()
             self._active_model_tag = None
             load_checkpoint(
                 self.model,
@@ -3261,6 +3277,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 old_ckpt_step = self.args.ckpt_step
                 self.args.ckpt_step = self.args.opd_teacher_ckpt_step
 
+            self.weights_backuper.materialize_shared_cpu_buffers()
             _, _ = load_checkpoint(
                 self.model,
                 None,
