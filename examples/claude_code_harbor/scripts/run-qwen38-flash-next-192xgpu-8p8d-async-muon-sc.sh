@@ -14,6 +14,7 @@
 # and MOONCAKE_L3_CONFIG=/path/to/mooncake-store.json.
 # Context length comes from the existing Harbor config.yaml (131072 tokens).
 # Runs 200 updates by default; checkpoints use a stable EXP_NAME.
+# TRIAL_CONFIG selects a required trial YAML (default trial_104.yaml).
 
 set -euo pipefail
 
@@ -22,6 +23,82 @@ EXAMPLE_DIR="$(cd -- "${SCRIPT_DIR}/.." &>/dev/null && pwd)"
 RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." &>/dev/null && pwd)"
 export RELAX="${RELAX_ROOT}"
 export RELAX_SKIP_CLUSTER_CLEANUP=1
+# Read every run's recipe values from the required trial YAML.
+TRIAL_CONFIG="${TRIAL_CONFIG:-${SCRIPT_DIR}/trial_104.yaml}"
+RECIPE_ENV="$(python3 - "${TRIAL_CONFIG}" <<'PY'
+import math
+from pathlib import Path
+import re
+import shlex
+import sys
+
+import yaml
+
+path = Path(sys.argv[1]).expanduser().resolve()
+config = yaml.safe_load(path.read_text())
+if not isinstance(config, dict) or set(config) != {"env"} or not isinstance(config["env"], dict):
+    raise SystemExit("Trial YAML must contain only an env mapping")
+required = set("""
+SGLANG_CONFIG NUM_DATA_STORAGE_UNITS N_SAMPLES ROLLOUT_BATCH_SIZE
+AGENTIC_RUNTIME_GROUPS AGENTIC_PREPARE_GROUPS HARBOR_SESSION_CAPACITY_PER_NODE
+NUM_ROLLOUT SAVE_INTERVAL MAX_ACTOR_CKPT_TO_KEEP MAX_OUTPUT_TOKENS
+ENABLE_MOONCAKE_L3
+""".split())
+raw = config["env"]
+missing, unknown = required - raw.keys(), raw.keys() - required - {"MOONCAKE_L3_CONFIG"}
+if missing or unknown:
+    raise SystemExit(f"Trial YAML keys: missing={sorted(missing)}, unsupported={sorted(unknown)}")
+values = {}
+for key, value in raw.items():
+    if isinstance(value, bool):
+        value = str(int(value))
+    elif isinstance(value, (str, int, float)) and not (
+        isinstance(value, float) and not math.isfinite(value)
+    ):
+        value = str(value)
+    else:
+        raise SystemExit(f"Trial YAML env.{key} must be a finite scalar")
+    values[key] = value
+for key in required - {"SGLANG_CONFIG"}:
+    value = values[key]
+    if re.fullmatch(r"[0-9]+", value) is None or int(value) > 2147483647:
+        raise SystemExit(f"{key} must be a nonnegative integer <= 2147483647")
+    number = int(value)
+    if key == "ENABLE_MOONCAKE_L3" and number not in (0, 1):
+        raise SystemExit("ENABLE_MOONCAKE_L3 must be 0 or 1")
+    if number == 0 and key not in {"HARBOR_SESSION_CAPACITY_PER_NODE", "SAVE_INTERVAL", "ENABLE_MOONCAKE_L3"}:
+        raise SystemExit(f"{key} must be positive")
+    values[key] = str(number)
+if values["ENABLE_MOONCAKE_L3"] == "1" and not values.get("MOONCAKE_L3_CONFIG"):
+    raise SystemExit("Set MOONCAKE_L3_CONFIG in the trial YAML when enabling L3")
+for key in ("SGLANG_CONFIG", "MOONCAKE_L3_CONFIG"):
+    if key in values:
+        if not values[key]:
+            raise SystemExit(f"{key} must not be empty")
+        values[key] = str((path.parent / values[key]).expanduser().resolve())
+models = yaml.safe_load(Path(values["SGLANG_CONFIG"]).read_text())["sglang"]
+if len(models) != 1 or models[0]["num_gpus_per_engine"] != 8:
+    raise SystemExit("SGLANG_CONFIG requires one TP8 model")
+groups = models[0]["engine_groups"]
+by_role = {group["worker_type"]: group for group in groups}
+if len(groups) != 2 or set(by_role) != {"prefill", "decode"}:
+    raise SystemExit("SGLANG_CONFIG requires exactly one Prefill and one Decode group")
+counts = [by_role[role]["num_gpus"] for role in ("prefill", "decode")]
+if any(type(n) is not int or n <= 0 or n % 8 for n in counts):
+    raise SystemExit("Static P/D GPU counts must be positive multiples of 8")
+prefill, decode = (n // 8 for n in counts)
+rollout = sum(counts)
+values.update(
+    PREFILL_ENGINE_COUNT=str(prefill), DECODE_ENGINE_COUNT=str(decode),
+    ROLLOUT_NUM_GPUS=str(rollout), TOTAL_NUM_GPUS=str(64 + rollout),
+    AGENTIC_CONCURRENCY=str(int(values["AGENTIC_RUNTIME_GROUPS"]) + int(values["AGENTIC_PREPARE_GROUPS"])),
+)
+for key, value in values.items():
+    print(f"export {key}={shlex.quote(value)}")
+PY
+)"
+eval "${RECIPE_ENV}"
+
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
 : "${MODEL_DIR:?Set MODEL_DIR to the directory containing Qwen3.8-Flash-Next}"
@@ -41,23 +118,12 @@ if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
 fi
 set +x
 
-PROJECT_NAME="${PROJECT_NAME:-Relax/agentic/claude-code-harbor}"
-EXP_NAME="${EXP_NAME:-qwen38-flash-next-cc-harness-harbor-192xgpu-8p8d-async-muon-sc}"
-NUM_ROLLOUT="${NUM_ROLLOUT:-200}"
-SAVE_INTERVAL="${SAVE_INTERVAL:-20}"
-MAX_ACTOR_CKPT_TO_KEEP="${MAX_ACTOR_CKPT_TO_KEEP:-2}"
-N_SAMPLES="${N_SAMPLES:-8}"
-ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-64}"
-OVER_SAMPLING_BATCH_SIZE="${OVER_SAMPLING_BATCH_SIZE:-$((ROLLOUT_BATCH_SIZE + (ROLLOUT_BATCH_SIZE + 3) / 4))}"
-AGENTIC_RUNTIME_GROUPS="${AGENTIC_RUNTIME_GROUPS:-128}"
-AGENTIC_PREPARE_GROUPS="${AGENTIC_PREPARE_GROUPS:-8}"
-AGENTIC_CONCURRENCY="${AGENTIC_CONCURRENCY:-$((AGENTIC_RUNTIME_GROUPS + AGENTIC_PREPARE_GROUPS))}"
+PROJECT_NAME="Relax/agentic/claude-code-harbor"
+EXP_NAME="qwen38-flash-next-cc-harness-harbor-${TOTAL_NUM_GPUS}xgpu-${PREFILL_ENGINE_COUNT}p${DECODE_ENGINE_COUNT}d-async-muon-sc"
 # Logical Groups may queue above this node-local physical execution limit.
-HARBOR_SESSION_CAPACITY_PER_NODE="${HARBOR_SESSION_CAPACITY_PER_NODE:-56}"
 [[ "${HARBOR_SESSION_CAPACITY_PER_NODE}" =~ ^(0|[1-9][0-9]*)$ ]] || {
     echo "HARBOR_SESSION_CAPACITY_PER_NODE must be a nonnegative integer" >&2; exit 1;
 }
-MAX_OUTPUT_TOKENS="${MAX_OUTPUT_TOKENS:-32768}"
 MAX_CONTEXT_TOKENS="$(python3 - "${EXAMPLE_DIR}/config.yaml" <<'PY'
 import sys
 from pathlib import Path
@@ -68,21 +134,20 @@ print(int(yaml.safe_load(Path(sys.argv[1]).read_text())["claude_code"]["max_cont
 PY
 )"
 (( NUM_ROLLOUT > 0 && N_SAMPLES >= 2 && ROLLOUT_BATCH_SIZE > 0 ))
-(( OVER_SAMPLING_BATCH_SIZE >= ROLLOUT_BATCH_SIZE && AGENTIC_CONCURRENCY > 0 ))
+(( AGENTIC_CONCURRENCY > 0 ))
 (( AGENTIC_RUNTIME_GROUPS > 0 && AGENTIC_PREPARE_GROUPS > 0 ))
 (( AGENTIC_CONCURRENCY >= AGENTIC_RUNTIME_GROUPS + AGENTIC_PREPARE_GROUPS ))
 (( MAX_CONTEXT_TOKENS > MAX_OUTPUT_TOKENS && MAX_OUTPUT_TOKENS > 0 ))
 now="$(date +%Y%m%d-%H%M%S)"
 SUBMISSION_ID="${RELAX_SUBMISSION_ID:-${EXP_NAME}-${now}-${BASHPID}}"
-ENABLE_MOONCAKE_L3="${ENABLE_MOONCAKE_L3:-0}"
-SGLANG_CONFIG="${SCRIPT_DIR}/pd-hicache-cpu-8p8d-tp8.yaml"
+BASE_SGLANG_CONFIG="${SGLANG_CONFIG}"
 if [[ "${ENABLE_MOONCAKE_L3}" == "1" ]]; then
     : "${MOONCAKE_L3_CONFIG:?Set MOONCAKE_L3_CONFIG when enabling L3}"
     L3_RUN_DIR="${EXAMPLE_DIR}/tmp/mooncake-l3/${SUBMISSION_ID}"
     export RELAX_HICACHE_ADMIN_KEY_FILE="${L3_RUN_DIR}/admin.key"
     SGLANG_CONFIG="${L3_RUN_DIR}/pd.yaml"
     PYTHONPATH="${RELAX_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m examples.claude_code_harbor.scripts.mooncake_l3 \
-        --base-config "${SCRIPT_DIR}/pd-hicache-cpu-8p8d-tp8.yaml" \
+        --base-config "${BASE_SGLANG_CONFIG}" \
         --storage-config "${MOONCAKE_L3_CONFIG}" \
         --namespace "${SUBMISSION_ID}" \
         --output "${SGLANG_CONFIG}" \
@@ -141,7 +206,7 @@ export RELAX_HC_MATCH_TRAINING=0
 export RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT=0
 export RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT=0
 # R3 encoded route bodies share one global budget for the run.
-export RELAX_REPLAY_CAPACITY_MB="${RELAX_REPLAY_CAPACITY_MB:-524288}"
+export RELAX_REPLAY_CAPACITY_MB=524288
 unset MC_FORCE_TCP
 RUNTIME_ENV_JSON="$(python3 - <<'PY'
 import json
@@ -194,12 +259,12 @@ PY
 )"
 
 RESOURCE_ARGS=(
-    --resource '{"actor":[1,64],"rollout":[1,128],"advantages":[1,0]}'
+    --resource "{\"actor\":[1,64],\"rollout\":[1,${ROLLOUT_NUM_GPUS}],\"advantages\":[1,0]}"
     --actor-num-nodes 8
     --actor-num-gpus-per-node 8
     --fully-async
     --max-staleness 2
-    --num-data-storage-units 24
+    --num-data-storage-units "${NUM_DATA_STORAGE_UNITS}"
     --num-iters-per-train-update 1
     --update-weights-interval 1
     --update-weight-buffer-size 268435456
@@ -223,7 +288,6 @@ ROLLOUT_ARGS=(
     --rollout-shuffle
     --num-rollout "${NUM_ROLLOUT}"
     --rollout-batch-size "${ROLLOUT_BATCH_SIZE}"
-    --over-sampling-batch-size "${OVER_SAMPLING_BATCH_SIZE}"
     --dynamic-sampling-filter-path examples.claude_code_harbor.filters.check_outcome_reward_nonzero_std
     --n-samples-per-prompt "${N_SAMPLES}"
     --global-batch-size "$((ROLLOUT_BATCH_SIZE * N_SAMPLES))"
