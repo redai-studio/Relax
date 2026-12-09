@@ -19,7 +19,7 @@ def test_cpu_cache_is_independent_of_pd_topology(request, monkeypatch, worker_ty
         ("hicache_storage_backend", str, dataclasses.field(default=None)),
         ("disaggregation_mode", str, dataclasses.field(default="null")),
     ]
-    monkeypatch.setattr(sys.modules["sglang.srt.server_args"], "ServerArgs", dataclasses.make_dataclass("ServerArgs", fields))
+    monkeypatch.setattr(module, "ServerArgs", dataclasses.make_dataclass("ServerArgs", fields))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu: gpu)
     args = SimpleNamespace(
         enable_mtp_training=False,

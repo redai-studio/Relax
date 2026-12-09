@@ -551,7 +551,7 @@ def test_pd_init_requires_successful_router_registration(monkeypatch, sglang_eng
     process = SimpleNamespace(pid=123, is_alive=lambda: False)
     launch = Mock(return_value=process)
     monkeypatch.setattr(sglang_engine_module, "launch_server_process", launch)
-    monkeypatch.setattr(sys.modules["sglang.srt.server_args"], "ServerArgs", SimpleNamespace)
+    monkeypatch.setattr(sglang_engine_module, "ServerArgs", SimpleNamespace)
     monkeypatch.setattr(sglang_engine_module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     server_args = {"host": "worker", "disaggregation_bootstrap_port": 9000, "dp_size": 1}
 
@@ -680,7 +680,7 @@ def test_pd_shutdown_kills_owned_server_even_if_unregister_raises(monkeypatch, s
     unregister = Mock(side_effect=RuntimeError("router is unavailable"))
     killed = Mock()
     monkeypatch.setattr(engine, "unregister_from_router", unregister)
-    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_process_tree", killed)
+    monkeypatch.setattr(sglang_engine_module, "kill_process_tree", killed)
     with pytest.raises(RuntimeError, match="router is unavailable"):
         engine.shutdown()
     unregister.assert_called_once_with(timeout=5.0)
