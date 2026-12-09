@@ -200,7 +200,7 @@ def _bypass_output_layer(
     # original head on sequence-local chunks, so its own TP dgrad reduction
     # remains active; the outer gather must then only split the gradient or the
     # adapter branch's input gradient is reduced twice.
-    gather_input_grad = not fused_linear_ce and base_head is output_layer
+    gather_input_grad = (base_head is output_layer) and not fused_linear_ce
     chunk_dgrad_via_gather = sp_enabled and gather_passthrough and gather_input_grad
 
     if sp_enabled and gather_passthrough:
