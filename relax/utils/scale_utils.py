@@ -13,12 +13,21 @@ import enum
 import os
 import signal
 import subprocess
+from typing import Any
 
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+
+
+def is_sync_colocate(args: Any) -> bool:
+    return (
+        getattr(args, "colocate", False)
+        and not getattr(args, "hybrid", False)
+        and not getattr(args, "fully_async", False)
+    )
 
 
 # Scale-out failure classification: producers emit a structured ``ScaleOutFailure``

@@ -51,7 +51,7 @@ from relax.utils.s3_model_loader import (
     maybe_resolve_s3_model_to_shm,
     resolve_s3_model_metadata_to_shm,
 )
-from relax.utils.scale_utils import PrecheckProbeCategory
+from relax.utils.scale_utils import PrecheckProbeCategory, is_sync_colocate
 
 
 logger = get_logger(__name__)
@@ -828,12 +828,7 @@ class SGLangEngine(RayActor):
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        if (
-            getattr(self, "_is_scaled_out", False)
-            and getattr(self.args, "colocate", False)
-            and not getattr(self.args, "hybrid", False)
-            and not getattr(self.args, "fully_async", False)
-        ):
+        if getattr(self, "_is_scaled_out", False) and is_sync_colocate(self.args):
             # SGLang sets this inside the server process. The colocate probe
             # runs from this wrapper and must use the same cuMem mode.
             cumem = os.getenv("NCCL_CUMEM_ENABLE")
@@ -1226,9 +1221,7 @@ class SGLangEngine(RayActor):
                 deferred_colocate = (
                     getattr(self, "_skip_router_registration", False)
                     and getattr(self, "_is_scaled_out", False)
-                    and getattr(self.args, "colocate", False)
-                    and not getattr(self.args, "hybrid", False)
-                    and not getattr(self.args, "fully_async", False)
+                    and is_sync_colocate(self.args)
                 )
                 if not deferred_colocate:
                     self.unregister_from_router(timeout=5.0)

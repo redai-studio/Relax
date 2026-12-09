@@ -101,6 +101,7 @@ from relax.utils.reloadable_process_group import destroy_process_groups, monkey_
 from relax.utils.replay import capture_hooks
 from relax.utils.rotate_ckpt import rotate_ckpt
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
+from relax.utils.scale_utils import is_sync_colocate
 from relax.utils.score_centering import SCORE_CENTERING_TRAIN_FIELDS
 from relax.utils.timer import Timer, inverse_timer, timer, with_defer
 from relax.utils.tq.lifecycle import attach_tq_client, detach_tq_client
@@ -374,9 +375,7 @@ class MegatronTrainRayActor(TrainRayActor):
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         super().set_rollout_manager(rollout_manager)
         self._colocate_elastic = (
-            self.args.colocate
-            and not self.args.fully_async
-            and not self.args.hybrid
+            is_sync_colocate(self.args)
             and self._per_step_rollout
             and isinstance(getattr(self, "weight_updater", None), UpdateWeightFromTensor)
             and ray.get(rollout_manager.supports_colocate_scale_out.remote())

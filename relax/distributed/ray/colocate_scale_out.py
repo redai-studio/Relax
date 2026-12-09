@@ -33,7 +33,6 @@ class _ColocateCandidate:
     deadline: float
     claimed: bool = False
     prechecking: bool = False
-    prechecked: bool = False
     pending_probe_refs: tuple[ray.ObjectRef, ...] | None = None  # None until the sender returns
     probe_cleanup: asyncio.Task | None = None
     failure: ScaleOutFailure | None = None
@@ -194,7 +193,6 @@ class ColocateScaleOut:
                 candidate = self.candidates[rank_offset]
                 candidate.pending_probe_refs = pending
                 candidate.prechecking = bool(pending)
-                candidate.prechecked = success
                 if not success and candidate.failure is None:
                     candidate.failure = ScaleOutFailure(ScaleOutFailureCategory.NCCL_PRECHECK_FAIL)
                 if not sender_stopped:
@@ -218,7 +216,7 @@ class ColocateScaleOut:
 
             if getattr(self.args, "scale_weight_sync_precheck", True):
                 for candidate in candidates:
-                    if not candidate.prechecking and not candidate.prechecked:
+                    if not candidate.prechecking and candidate.pending_probe_refs is None:
                         group = candidate.group
                         candidate.prechecking = True
                         gpu_count = min(group.num_gpus_per_engine, self.args.num_gpus_per_node)
@@ -231,7 +229,7 @@ class ColocateScaleOut:
                                 time.time() + remaining,
                             )
                         }, None
-                candidates = [candidate for candidate in candidates if candidate.prechecked]
+                candidates = [candidate for candidate in candidates if candidate.pending_probe_refs == ()]
 
             receivers = []
             for group in [*shared, *dynamic, *(candidate.group for candidate in candidates)]:
@@ -247,28 +245,25 @@ class ColocateScaleOut:
             if not remote_ids:
                 # Keep the baseline snapshot and shutdown behavior before the first scale-out
                 # and after the last independent receiver leaves.
-                engines, lock, num_new, counts, offsets = get_baseline()
-                return {
-                    "receivers": list(zip(engines, counts, offsets, strict=True)),
-                    "shared_count": len(engines),
-                    "lock": lock,
-                    "num_new_engines": num_new,
-                    "group_name": None,
-                }, None
-            if old is None:
-                self.remote_group = (f"colocate-full-{uuid.uuid4().hex}", remote_ids)
-                logger.info("[Colocate FULL] New group %s: %s", self.remote_group[0], remote_ids)
-            self.source = source
-            self.set_weight_updating(True)
-            for candidate in candidates:
-                candidate.claimed = True
-                candidate.request.update_status(ScaleOutStatus.WEIGHT_SYNCING)
+                engines, engine_lock, num_new, counts, offsets = get_baseline()
+                receivers = list(zip(engines, counts, offsets, strict=True))
+                shared_count = len(engines)
+            else:
+                if old is None:
+                    self.remote_group = (f"colocate-full-{uuid.uuid4().hex}", remote_ids)
+                    logger.info("[Colocate FULL] New group %s: %s", self.remote_group[0], remote_ids)
+                self.source = source
+                self.set_weight_updating(True)
+                for candidate in candidates:
+                    candidate.claimed = True
+                    candidate.request.update_status(ScaleOutStatus.WEIGHT_SYNCING)
+                num_new = sum(group.num_new_engines for group in shared)
             return {
                 "receivers": receivers,
                 "shared_count": shared_count,
                 "lock": engine_lock,
-                "num_new_engines": sum(group.num_new_engines for group in shared),
-                "group_name": self.remote_group[0],
+                "num_new_engines": num_new,
+                "group_name": self.remote_group[0] if remote_ids else None,
             }, None
 
     def acknowledge_group_removed(self, group_name: str) -> None:

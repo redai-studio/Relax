@@ -887,6 +887,7 @@ def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch,
         else:
             assert delete.call_args.args[0].endswith("/workers/elastic-worker")
     post.assert_called_once()
+    assert post.call_args.kwargs["json"]["labels"] == {"relax_actor_id": "elastic-actor"}
 
 
 @pytest.mark.parametrize("scaled_out", [False, True])

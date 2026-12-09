@@ -615,12 +615,12 @@ class UpdateWeightFromTensor:
         # Pause/flush must cover both IPC and distributed-broadcast engines,
         # otherwise NCCL-path engines see torn reads and stale radix-KV cache.
         all_engines = list(self.rollout_engines) + list(self.distributed_rollout_engines)
-        colocate_remote_full = getattr(self, "_colocate_remote_full", False)
+        collective_errors = retained or getattr(self, "_colocate_remote_full", False)
 
         rank = dist.get_rank()
 
         def call_engines(method: str, **kwargs) -> None:
-            if self._route_experts or retained or colocate_remote_full:
+            if self._route_experts or collective_errors:
                 self._call_engines_and_wait(all_engines, method, **kwargs)
             elif rank == 0:
                 ray.get([getattr(engine, method).remote(**kwargs) for engine in all_engines])
@@ -691,11 +691,11 @@ class UpdateWeightFromTensor:
                     else:
                         self._wait_for_ipc(
                             prev_refs,
-                            error=("; ".join(dispatch_errors) or None) if (retained or colocate_remote_full) else None,
+                            error=("; ".join(dispatch_errors) or None) if collective_errors else None,
                             all_ranks=retained,
                         )
                         prev_refs = []
-                        if dispatch_errors and not (retained or colocate_remote_full):
+                        if dispatch_errors and not collective_errors:
                             self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors))
                     prev_long_lived_tensors = long_lived_tensors
                     prev_refs, current_refs = current_refs, []
