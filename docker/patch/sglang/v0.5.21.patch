@@ -18674,3 +18674,78 @@ diff --git a/python/sglang/srt/configs/deepseek_v4.py b/python/sglang/srt/config
          return False
      logger.warning(
          "Unexpected routed-expert safetensors dtype=%s for DeepSeek V4", dtype
+diff --git a/python/sglang/srt/lora/utils.py b/python/sglang/srt/lora/utils.py
+--- a/python/sglang/srt/lora/utils.py
++++ b/python/sglang/srt/lora/utils.py
+@@ -323,6 +323,7 @@
+     stacked_rank = {
+         "qkv_proj": 3,
+         "in_proj_qkvz": 4,  # GDN packed input projection
++        "in_proj_ba": 2,  # GDN b/a gates
+         "gate_up_proj": 2,
+         "gate_up_proj_moe": 2,
+         "gate_up_proj_shared_moe": 2,
+@@ -388,6 +389,7 @@
+         "wo_ud",
+         "in_proj",
+         "in_proj_qkvz",
++        "in_proj_ba",
+     }
+ )
+ 
+@@ -402,6 +404,7 @@
+         "out_proj",
+         "in_proj",
+         "in_proj_qkvz",
++        "in_proj_ba",
+         "up_proj",
+         "gate_up_proj",
+         "down_proj",
+@@ -467,6 +470,10 @@
+     if hasattr(model, "supported_lora_modules"):
+         result.update(set(model.supported_lora_modules) & _KNOWN_LORA_TARGET_MODULES)
+ 
++    # GDN b/a gates require model-specific LoRA dimensions.
++    if "in_proj_ba" not in getattr(model, "supported_lora_modules", ()):
++        result.discard("in_proj_ba")
++
+     return result
+ 
+ 
+diff --git a/python/sglang/srt/lora/lora.py b/python/sglang/srt/lora/lora.py
+--- a/python/sglang/srt/lora/lora.py
++++ b/python/sglang/srt/lora/lora.py
+@@ -457,7 +457,10 @@
+                 repeat_dims = [1] * ndim
+                 repeat_dims[ndim - 2] = 4
+                 weights[weight_name] = weights[weight_name].repeat(*repeat_dims)
+-            # else (in_proj_qkvz lora_B, or unrelated): no-op.
++            elif ".in_proj_ba." in weight_name and "lora_A" in weight_name:
++                # b and a share the trained input adapter; the buffer has two slots.
++                weights[weight_name] = weights[weight_name].repeat(2, 1)
++            # else (in_proj_qkvz/in_proj_ba lora_B, or unrelated): no-op.
+ 
+     def normalize_gate_up_proj(
+         self, weight_names: List[str], weights: Dict[str, torch.Tensor]
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -1933,6 +1933,17 @@
+ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
+     hf_to_sglang_mapper = None
+-
++
++    supported_lora_modules = [
++        *Qwen3_5ForCausalLM.supported_lora_modules,
++        "in_proj_ba",
++    ]
++
++    def get_hidden_dim(self, module_name: str, layer_idx: int):
++        if module_name == "in_proj_ba":
++            config = self.model.config
++            return config.hidden_size, 2 * config.linear_num_value_heads
++        return self.model.get_hidden_dim(module_name, layer_idx)
++
+     @staticmethod
+     def shared_experts_fusion_disable_reason(hf_config, quant_config):

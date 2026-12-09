@@ -182,11 +182,23 @@ bash scripts/training/text/run-qwen3-4B-lora-adapter-8xgpu-async.sh
 - 在 colocate 模式下**不支持分布式（非同置的 NCCL）rollout 引擎**——适配器只会推送给同置的 IPC 引擎。请使用 colocate 或 fully-async；如需分布式 rollout，请改用 Merge 模式。
 - 在 **VL / omni** 模型上必须使用 `--lora-scope language`（参数校验时强制）：SGLang 只在语言模型层上承载 LoRA。若确实要训练视觉塔，请改用 Merge 模式。
 - MoE（grouped-expert）LoRA 在两种部署下**均已支持**。当存在 `actor_fwd` / reference 角色时，需要 `--expert-tensor-parallel-size 1`（见上方警告）。
-- 在 **GDN** 层上，`in_proj` 适配器的 `b`/`a`（beta/alpha 门控）行会被一个 forward hook 钉在零（`install_gdn_gate_mask_hooks`）：SGLang 只在融合后的 `in_proj_qkvz` 上承载适配器，门控切片没有对应的适配器，在那里学到的 delta 永远无法在 rollout 时复现。屏蔽的是适配器的*输出*，因此这些行拿到的梯度恒为零，训练与 rollout 在数值上保持一致。Merge 模式不需要这层处理——门控切片可以无损折叠进基座。
+- 除原生 Qwen4（`qwen4_moe`）外，在 **GDN** 层上，`in_proj` 适配器的 `b`/`a`（beta/alpha 门控）行会被一个 forward hook 钉在零（`install_gdn_gate_mask_hooks`）：SGLang 只在融合后的 `in_proj_qkvz` 上承载适配器，门控切片没有对应的适配器，在那里学到的 delta 永远无法在 rollout 时复现。屏蔽的是适配器的*输出*，因此这些行拿到的梯度恒为零，训练与 rollout 在数值上保持一致。Merge 模式不需要这层处理——门控切片可以无损折叠进基座。
 - Adapter 模式在 colocate 下会关闭下一步 rollout 预取（每步适配器更新约 1s，预取只会被重做）。
 :::
 
 ## MoE 与 VL 配方
+
+- **Qwen4-35B-A3B、OpenR1MM、colocate**——现有 8 卡配方默认使用 Merge；设置 `LORA_MODE=adapter` 后，每步通过既有的 adapter 同步路径更新语言主干：
+
+  ```bash
+  RELAX_ENTRYPOINT_MODE=direct LORA_MODE=adapter \
+    MODEL_DIR=/path/to/Qwen4-35B-A3B \
+    PROMPT_SET=/path/to/multimodal-open-r1-8k/train.parquet \
+    SAVE_DIR=/path/to/checkpoints \
+    bash examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-lora-grpo-8xh800.sh
+  ```
+
+  Qwen4 的 SGLang 模型实现复用 Qwen3.5 的 LoRA 模块和维度接口，支持带输出门控的 QSA 投影、GDN 的 `in_proj_qkvz` / `in_proj_ba` / `out_proj` 和 MoE 投影。原生 `qwen4_moe` 会保留并发布训练得到的 b/a 门控增量，不再屏蔽这些行；其他 GDN 模型沿用原有约束。需要包含本次 `docker/patch/sglang/v0.5.21.patch` 的 SGLang 环境，使 b/a 的共享 LoRA A 与双分支缓冲区及 attention-TP 切分一致。沿用 `--lora-scope language`，视觉塔、QSA indexer 和 PLE 继续冻结。同步体积取决于目标模块，包含所有 MoE 专家时可能达到数 GB，不能按普通稠密 attention adapter 的大小估算。
 
 - **MoE、Adapter 模式、2 节点**——`scripts/training/text/run-qwen36-35B-A3B-lora-adapter-16xgpu-async.sh`（Qwen3.6-35B-A3B，16 卡 fully-async）。适配 attention、GDN 和两个 MLP 投影，并限定在语言主干：
 
