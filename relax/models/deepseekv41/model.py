@@ -148,12 +148,8 @@ class V41TransformerLayer(HyperConnectionTransformerLayer):
                     hidden_states, self.v41_runtime.input_ids, thd_layout=self.v41_runtime.thd_layout
                 )
         if getattr(packed_seq_params, "v41_has_images", False):
-            ids = self.v41_runtime.input_ids
-            if self.config.sequence_parallel:
-                local = hidden_states.shape[0]
-                ids = ids.narrow(1, self.pg_collection.tp.rank() * local, local)
-            # Explicit arguments are retained by Core's MoE recomputation closure.
-            kwargs["input_ids"] = ids.transpose(0, 1).contiguous()
+            # Core slices batch-first token metadata alongside the router activations.
+            kwargs["input_ids"] = self.v41_runtime.input_ids
         output, context = super().forward(hidden_states, *args, **kwargs)
         if self.v41_is_last:
             output = v41_aggregate(output, self.v41_runtime.pre, self.config.num_residual_streams)
