@@ -456,7 +456,9 @@ def test_oversized_chunk_keeps_storage_until_ack_then_releases_before_conversion
                 raise RuntimeError("ack failed")
         return []
 
-    updater._hf_weight_iterator = SimpleNamespace(get_hf_weight_chunks=chunks)
+    updater._hf_weight_iterator = SimpleNamespace(
+        get_hf_weight_chunks=chunks, param_filter=WeightSyncFilter(updater.args, [])
+    )
     updater._send_hf_params = send
     monkeypatch.setattr(sync.ray, "get", get)
     monkeypatch.setattr(sync.dist, "get_rank", lambda: 0)
