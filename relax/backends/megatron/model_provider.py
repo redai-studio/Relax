@@ -140,6 +140,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     # Override provider attributes with matching args values
     bridge_keys = [
         "attention_backend",
+        "batch_invariant_mode",
         "tensor_model_parallel_size",
         "sequence_parallel",
         "pipeline_model_parallel_size",

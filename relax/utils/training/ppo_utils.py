@@ -7,6 +7,7 @@ import contextlib
 import math
 import os
 from argparse import Namespace
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -19,6 +20,19 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+
+_policy_score_backend: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None = None
+
+
+def configure_policy_score_backend(
+    backend: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None,
+) -> None:
+    """Bind a model's scoring arithmetic before forward; None preserves the
+    native path."""
+    global _policy_score_backend
+    if backend is not None and not callable(backend):
+        raise TypeError("Policy score backend must be callable or None")
+    _policy_score_backend = backend
 
 
 def validate_ppo_config(config: Namespace) -> None:
@@ -690,6 +704,15 @@ def _calculate_log_probs_and_entropy_chunk(
     with_entropy_grad: bool = True,
     log_prob_keep_mask: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if _policy_score_backend is not None:
+        return _policy_score_backend(
+            logits,
+            tokens,
+            tp_group,
+            with_entropy=with_entropy,
+            with_entropy_grad=with_entropy_grad,
+            log_prob_keep_mask=log_prob_keep_mask,
+        )
     log_prob, entropy = _VocabParallelLogProbEntropy.apply(
         logits,
         tokens,

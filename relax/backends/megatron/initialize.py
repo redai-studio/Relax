@@ -79,6 +79,13 @@ def _initialize_distributed(args, get_embedding_ranks=None, get_position_embeddi
 def init(args):
     set_args(args)
 
+    # Relax owns initialization, so it must honor Megatron's BI switch here.
+    if args.batch_invariant_mode:
+        from megatron.core.transformer.custom_layers.batch_invariant_kernels import enable_batch_invariant_mode
+
+        enable_batch_invariant_mode()
+        logger.info("Enabled batch-invariant mode before model construction.")
+
     if getattr(args, "disable_jit_fuser", False):
         from megatron.core.jit import disable_jit_fuser
 

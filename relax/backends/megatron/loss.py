@@ -111,6 +111,7 @@ def get_responses(
     apply_temperature: bool = True,
     dynamic_cp_size: int | None = None,
     dynamic_cp_rank: int | None = None,
+    response_only_logits: bool = False,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """Yield response-aligned `(logits_chunk, tokens_chunk)` pairs per sample.
 
@@ -135,12 +136,16 @@ def get_responses(
     """
     qkv_format = args.qkv_format
 
-    # Score Centering and chunked SFT upcast only their scoring workspace.
+    # These paths upcast only their scoring workspace.
     algorithm = ALGORITHM_SPECS.get(args.advantage_estimator)
     raw_score_centering = (
         not apply_temperature and algorithm is not None and algorithm.policy_loss_fn == "score_centering"
     )
-    if raw_score_centering or (is_sft_mode(args) and args.sft_chunked_logits):
+    if (
+        raw_score_centering
+        or (is_sft_mode(args) and args.sft_chunked_logits)
+        or getattr(args, "_qwen4_shared_policy_scores", False)
+    ):
         assert logits.dtype in (torch.float32, torch.bfloat16, torch.float16), f"{logits.dtype}"
     else:
         assert logits.dtype == torch.float32, f"{logits.dtype}"
@@ -155,6 +160,14 @@ def get_responses(
         logits = logits.view(-1, logits.size(-1))
 
     cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
+    if response_only_logits:
+        if not getattr(args, "_qwen4_shared_policy_scores", False) or cp_size != 1 or qkv_format != "thd":
+            raise ValueError("Compact response logits require Qwen4 THD CP1")
+        if pre_shifted_labels is not None or logits.size(0) != sum(response_lengths):
+            raise ValueError("Compact response logits do not match response lengths")
+        # One split shares a single backward concat. Independent slices each
+        # allocate and accumulate a full [sum(response_lengths), V] gradient.
+        response_chunks = torch.split(logits, response_lengths, dim=0)
     end = 0
     seq_start = 0
     if pre_shifted_labels is not None and cp_size != 1:
@@ -167,7 +180,10 @@ def get_responses(
         max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
         padded_total_length = padded_total_lengths[i] if padded_total_lengths is not None else None
 
-        if cp_size == 1:
+        if response_only_logits:
+            logits_chunk = response_chunks[i]
+            tokens_chunk = tokens[total_length - response_length : total_length]
+        elif cp_size == 1:
             if qkv_format == "bshd":
                 end = max_seq_len * i + total_length
                 start = end - response_length
@@ -263,7 +279,11 @@ def get_responses(
             and args.rollout_temperature != 1.0
             and not (is_sft_mode(args) and args.sft_chunked_logits)
         ):
-            logits_chunk = logits_chunk / args.rollout_temperature
+            logits_chunk = logits_chunk.float() / args.rollout_temperature
+
+        if getattr(args, "_qwen4_shared_policy_scores", False) and logits_chunk.size(0) == 0:
+            # The empty-response path bypasses the FP32 shared scorer.
+            logits_chunk = logits_chunk.float()
 
         yield logits_chunk, tokens_chunk
 
@@ -446,6 +466,7 @@ def get_log_probs_and_entropy(
     dynamic_cp_rank: int | None = None,
     lm_head_forward: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None = None,
     selective_logit_rows: list[tuple[int, torch.Tensor]] | None = None,
+    response_only_logits: bool = False,
     **_,
 ) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
     """Compute per-token log-probabilities (and optionally entropy) on
@@ -558,6 +579,7 @@ def get_log_probs_and_entropy(
         apply_temperature=not is_score_centering,
         dynamic_cp_size=dynamic_cp_size,
         dynamic_cp_rank=dynamic_cp_rank,
+        response_only_logits=response_only_logits,
     )
     if is_score_centering:
         if lm_head_forward is None:
@@ -1116,6 +1138,7 @@ def policy_loss_function(
         dynamic_cp_size=batch.get("dynamic_cp_size", None),
         dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
         lm_head_forward=lm_head_forward,
+        response_only_logits=batch.get("_qwen4_response_only_logits", False),
     )
 
     log_probs = log_probs_and_entropy["log_probs"]

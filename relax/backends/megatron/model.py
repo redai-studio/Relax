@@ -1186,6 +1186,13 @@ def forward_only(
         }
         if batch.get("padding_mask") is not None:
             forward_kwargs["padding_mask"] = batch["padding_mask"]
+        # The Qwen4 shared scorer upcasts only its response scoring blocks.
+        if getattr(args, "_qwen4_shared_policy_scores", False) and (args.bf16 or args.fp16):
+            forward_kwargs["fp32_output"] = False
+        if getattr(args, "_qwen4_shared_policy_scores", False):
+            from relax.models.qwen4.policy_scores import attach_response_only_head
+
+            attach_response_only_head(args, batch, forward_kwargs)
         response_head = f is get_log_probs_and_entropy and _use_score_centering_response_head(args)
         score = f
         if response_head:
@@ -1216,6 +1223,7 @@ def forward_only(
             dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
             classification_labels=batch.get("classification_labels", None),
             sample_weights=batch.get("sample_weights", None),
+            response_only_logits=batch.get("_qwen4_response_only_logits", False),
         )
 
         if getattr(args, "dynamic_context_parallel", False) and per_sample_output:
@@ -1265,7 +1273,9 @@ def forward_only(
             forward_only=True,
         )
         if getattr(args, "empty_unused_memory_level", 0) >= 1:
+            memory_before = available_memory()
             device_module.empty_cache()
+            logger.info("Log-prob cache release: before=%s after=%s", memory_before, available_memory())
 
     # Move model back to the train mode.
     for model_module in model:
@@ -1610,14 +1620,17 @@ def train_one_step(
             if is_vl_model and mm_inputs:
                 forward_kwargs.update(mm_inputs)
 
-            # Score Centering upcasts response blocks internally.
+            # These scorers upcast response blocks internally.
             if (
-                args.loss_type == "policy_loss"
-                and args.advantage_estimator == "score_centering"
-                and (args.bf16 or args.fp16)
-            ):
+                getattr(args, "_qwen4_shared_policy_scores", False)
+                or (args.loss_type == "policy_loss" and args.advantage_estimator == "score_centering")
+            ) and (args.bf16 or args.fp16):
                 forward_kwargs["fp32_output"] = False
 
+            if getattr(args, "_qwen4_shared_policy_scores", False):
+                from relax.models.qwen4.policy_scores import attach_response_only_head
+
+                attach_response_only_head(args, batch, forward_kwargs)
             _attach_mtp_forward_kwargs(args, batch, forward_kwargs)
 
             # Dynamic CP: point pg_collection.cp at this mb's dynamic CP sub-group for

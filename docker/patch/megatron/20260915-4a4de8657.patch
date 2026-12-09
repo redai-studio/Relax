@@ -2,10 +2,48 @@
 # Drop the HCAlphaMapping backport once the pinned Bridge includes NVIDIA-NeMo/Megatron-Bridge#6044.
 # BEGIN common
 diff --git a/megatron/bridge/models/conversion/model_bridge.py b/megatron/bridge/models/conversion/model_bridge.py
-index a7e4a70..cf094fb 100644
 --- a/megatron/bridge/models/conversion/model_bridge.py
 +++ b/megatron/bridge/models/conversion/model_bridge.py
-@@ -1430,7 +1430,7 @@ class MegatronModelBridge(
+@@ -1004,8 +1004,11 @@
+                     continue
+                 global_param_names.append(global_param_name)
+ 
+-        gathered_global_param_names = [None] * pp_group.size()
+-        torch.distributed.all_gather_object(gathered_global_param_names, global_param_names, group=pp_group)
++        if pp_group.size() == 1:
++            gathered_global_param_names = [global_param_names]
++        else:
++            gathered_global_param_names = [None] * pp_group.size()
++            torch.distributed.all_gather_object(gathered_global_param_names, global_param_names, group=pp_group)
+ 
+         # flatten the list, sort it and remove duplicates
+         # the order matters here, casually re-order will cause a hang.
+@@ -1251,16 +1254,14 @@
+         return result
+ 
+     @staticmethod
+-    def _cast_export_weight_dtype(
+-        weights: Dict[str, torch.Tensor], weight_dtype: Optional[torch.dtype]
+-    ) -> Dict[str, torch.Tensor]:
+-        """Cast float export weights to ``weight_dtype`` (no-op if None; ints untouched)."""
+-        if weight_dtype is None:
+-            return weights
+-        return {
+-            name: (weight.to(weight_dtype) if weight.is_floating_point() else weight)
+-            for name, weight in weights.items()
+-        }
++    def _iter_export_weights(
++        weights: Mapping[str, torch.Tensor], weight_dtype: Optional[torch.dtype]
++    ) -> Iterable[Tuple[str, torch.Tensor]]:
++        """Cast each floating tensor as it is emitted. Lazy mappings may gather a shard per lookup."""
++        for name, weight in weights.items():
++            if weight_dtype is not None and weight.is_floating_point():
++                weight = weight.to(weight_dtype)
++            yield name, weight
+ 
+     def _accumulate_grouped_export(
+         self,
+@@ -1430,7 +1431,7 @@
          _hf_import_cache: Dict[str, torch.Tensor] = {}
          for task in self._with_progress_tracking(hf_to_megatron_tasks, description):
              # None means megatron module not on current rank, skip if this task is not going to happen
@@ -14,7 +52,16 @@ index a7e4a70..cf094fb 100644
                  continue
              # 1) Fetch source tensor(s) from HF state dict, with caching for grouped mappings
              hf_param_key = str(task.mapping.hf_param)
-@@ -1602,7 +1602,7 @@ class MegatronModelBridge(
+@@ -1482,7 +1483,7 @@
+                 if capture_unquantized_state_dict:
+                     vp_stage = task.vp_stage if task.vp_stage is not None else 0
+                     chunk_key = f"model{vp_stage}"
+-                    captured_state_dicts[chunk_key][task.param_name] = converted_weights.detach()
++                    captured_state_dicts[chunk_key][task.param_name] = converted_weights.detach().cpu()
+                 # NOTE:
+                 # For fp8_param (blockwise), `task.param_weight` can be a TransformerEngine
+                 # Float8BlockwiseQTensor) that is a leaf with requires_grad=True.
+@@ -1602,7 +1603,7 @@
  
          for task in conversion_tasks:
              # None means megatron module not on current rank, skip if this task is not going to happen
@@ -23,7 +70,7 @@ index a7e4a70..cf094fb 100644
                  continue
              hf_weights = self.maybe_modify_loaded_hf_weight(task.mapping.hf_param, hf_state_dict)
              converted_weights = self._convert_loaded_hf_weight(task, hf_weights)
-@@ -1709,6 +1709,8 @@ class MegatronModelBridge(
+@@ -1709,12 +1710,15 @@
          _grouped_buffers: Dict[str, Dict[int, torch.Tensor]] = {}
  
          for task in self._with_progress_tracking(megatron_to_hf_tasks, "Converting to HuggingFace", show_progress):
@@ -32,7 +79,40 @@ index a7e4a70..cf094fb 100644
              if isinstance(task.param_weight, DTensor):
                  from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
                      uneven_dtensor_to_full_tensor,
-@@ -1987,7 +1989,10 @@ class MegatronModelBridge(
+                 )
+ 
+-                megatron_weights = uneven_dtensor_to_full_tensor(task.param_weight)
++                # PP broadcasts one TP-local shard. The mapping owns TP reconstruction.
++                megatron_weights = uneven_dtensor_to_full_tensor(task.param_weight, keep_tp_sharded=True)
+             else:
+                 megatron_weights = task.param_weight
+             megatron_module = task.megatron_module
+@@ -1746,8 +1750,7 @@
+                     task, converted_weights_dict, model_config, _grouped_buffers, hf_state_dict
+                 )
+                 if merged_result is not None:
+-                    merged_result = self._cast_export_weight_dtype(merged_result, task.weight_dtype)
+-                    for hf_name, tensor in merged_result.items():
++                    for hf_name, tensor in self._iter_export_weights(merged_result, task.weight_dtype):
+                         yield from HFWeightTuple(hf_name, tensor).iter_finalized(
+                             export_hook=task.export_hook,
+                             cpu=cpu,
+@@ -1782,13 +1785,12 @@
+             )  # dict will be none except for one expert;
+             # All ranks get the full tensor
+             converted_weights_dict = self._truncate_vocab_padding(task, converted_weights_dict)
+-            converted_weights_dict = self._cast_export_weight_dtype(converted_weights_dict, task.weight_dtype)
+ 
+             tied_output_hf_name = None
+             if tied_mapping_registry is not None:
+                 tied_output_hf_name = self._get_tied_output_hf_name(task, tied_mapping_registry)
+ 
+-            for hf_name, tensor in converted_weights_dict.items():
++            for hf_name, tensor in self._iter_export_weights(converted_weights_dict, task.weight_dtype):
+                 if not merge_adapter_weights and "to_wrap.weight" in task.global_param_name:
+                     suffix_pos = hf_name.rfind(".")
+                     if suffix_pos == -1:
+@@ -1987,7 +1989,10 @@
                  else:
                      assert hasattr(unwrapped_model, "output_layer"), "Output layer not found"
                      embd_weights = torch.empty_like(unwrapped_model.output_layer.weight.data)
@@ -345,10 +425,54 @@ index a6476f4..cab29da 100644
          # Return MegatronMappingRegistry containing parameter mappings from Megatron to HF format
          # First create simple 1:1 parameter mappings using a dictionary for readability
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
-index 8fc570c..22ffb28 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
-@@ -162,6 +162,7 @@ class Qwen3VLGPTModel(GPTModel):
+@@ -18,7 +18,7 @@
+ 3e5a40f2ee42a2c74/mbridge/models/qwen3_vl/gpt_model.py
+ """
+ 
+-from dataclasses import replace
++from copy import copy
+ from typing import Any, Callable, Literal, Optional
+ 
+ import torch
+@@ -48,11 +48,12 @@
+     cu_seqlens_kv = packed_seq_params.cu_seqlens_kv_padded
+     if cu_seqlens_kv is None:
+         cu_seqlens_kv = cu_seqlens_q
+-    return replace(
+-        packed_seq_params,
+-        cu_seqlens_q=cu_seqlens_q,
+-        cu_seqlens_kv=cu_seqlens_kv,
+-    )
++    # Preserve producer-added QSA boundaries and CP route metadata. A dataclass
++    # replacement drops attributes that are not declared dataclass fields.
++    mtp_packed = copy(packed_seq_params)
++    mtp_packed.cu_seqlens_q = cu_seqlens_q
++    mtp_packed.cu_seqlens_kv = cu_seqlens_kv
++    return mtp_packed
+ 
+ 
+ class Qwen3VLGPTModel(GPTModel):
+@@ -78,6 +79,8 @@
+         scatter_embedding_sequence_parallel: bool = True,
+         seq_len_interpolation_factor: Optional[float] = None,
+         mtp_block_spec: Optional[ModuleSpec] = None,
++        mtp_layer_pattern: Optional[str] = None,
++        mtp_hybrid_submodules: Optional[object] = None,
+         vp_stage: Optional[int] = None,
+         pg_collection: ProcessGroupCollection = None,
+     ) -> None:
+@@ -100,6 +103,8 @@
+             scatter_embedding_sequence_parallel=scatter_embedding_sequence_parallel,
+             seq_len_interpolation_factor=seq_len_interpolation_factor,
+             mtp_block_spec=mtp_block_spec,
++            mtp_layer_pattern=mtp_layer_pattern,
++            mtp_hybrid_submodules=mtp_hybrid_submodules,
+             vp_stage=vp_stage,
+             pg_collection=pg_collection,
+         )
+@@ -162,6 +167,7 @@
          inference_params: Optional[BaseInferenceContext] = None,
          loss_mask: Optional[Tensor] = None,
          padding_mask: Optional[Tensor] = None,
@@ -356,10 +480,52 @@ index 8fc570c..22ffb28 100644
          # args for deepstack
          visual_pos_masks: Optional[torch.Tensor] = None,
          deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
-@@ -271,6 +272,7 @@ class Qwen3VLGPTModel(GPTModel):
+@@ -189,7 +195,6 @@
+         """
+ 
+         inference_context = deprecate_inference_params(inference_context, inference_params)
+-
+         # `_preprocess` can optionally return an extra fused cos/sin buffer (for
+         # flash decode). Match the upstream GPTModel handling to avoid unpack
+         # errors when six values are returned.
+@@ -211,6 +216,22 @@
+         ) = preproc_output[:5]
+         if len(preproc_output) > 5:
+             padding_mask = preproc_output[5]
++
++        # Preserve the original token stream for labels, vision and mRoPE. Qwen4
++        # shared PLE alone follows serving's canonical IDs at consumed media slots.
++        if self.config.ple_layer_ids:
++            ple_input_ids = input_ids
++            media_id = getattr(self.config, "_ple_media_token_id", None)
++            if media_id is not None and visual_pos_masks is not None:
++                if (
++                    input_ids is None
++                    or visual_pos_masks.dtype != torch.bool
++                    or visual_pos_masks.shape != input_ids.shape
++                    or visual_pos_masks.device != input_ids.device
++                ):
++                    raise ValueError("PLE media mask must be boolean and match the token shape/device")
++                ple_input_ids = input_ids.masked_fill(visual_pos_masks, media_id)
++            self._prepare_per_layer_embeddings(ple_input_ids, packed_seq_params, inference_context)
+ 
+         # Run decoder.
+         hidden_states = self.decoder(
+@@ -250,6 +271,9 @@
+         postprocess_packed_seq_params = (
+             _get_mtp_packed_seq_params(packed_seq_params) if self.mtp_process else packed_seq_params
+         )
++        mhc_multistream = getattr(self.decoder, "_mtp_multistream", None)
++        if mhc_multistream is not None:
++            del self.decoder._mtp_multistream
+         result = self._postprocess(
+             hidden_states=hidden_states,
+             input_ids=input_ids,
+@@ -271,6 +295,8 @@
              inference_context=inference_context,
              output_processor=output_processor,
              output_processor_context=output_processor_context,
++            **({"mhc_multistream": mhc_multistream} if mhc_multistream is not None else {}),
 +            mtp_kwargs=mtp_kwargs,
          )
  
@@ -1068,10 +1234,9 @@ index b3b829b..8e21e01 100644
  
  
 diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
-index 4bb6d95..e127aac 100644
 --- a/megatron/core/ssm/gated_delta_net/gdn.py
 +++ b/megatron/core/ssm/gated_delta_net/gdn.py
-@@ -27,6 +27,7 @@ from megatron.core.ssm.gated_delta_net.common import (
+@@ -27,6 +27,7 @@
      get_parameter_local_cp,
      l2norm,
  )
@@ -1079,17 +1244,17 @@ index 4bb6d95..e127aac 100644
  from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx_range_push
  
  
-@@ -35,6 +36,9 @@ class GatedDeltaNet(_GDNBase):
+@@ -35,6 +36,9 @@
  
      def _setup_variant_attrs(self):
          """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
 +        from relax.utils.env import Envs
 +
-+        self._gdn_bf16_exp_enabled = Envs.RELAX_QWEN38_GDN_BF16_EXP
++        self._gdn_bf16_exp_enabled = getattr(Envs, "RELAX_QWEN38_GDN_BF16_EXP", False)
          self.gdn_pre_gated_delta_rule_fusion = self.config.gdn_pre_gated_delta_rule_fusion
          if self.config.deterministic_mode and self.gdn_pre_gated_delta_rule_fusion:
              raise ValueError(
-@@ -86,8 +90,15 @@ class GatedDeltaNet(_GDNBase):
+@@ -86,8 +90,15 @@
          """Compute the per-head log-decay g and the write strength beta."""
          # ``gate_feats`` arrives in ``in_proj_split_names`` order: beta, then alpha.
          beta, alpha = gate_feats
@@ -1107,7 +1272,7 @@ index 4bb6d95..e127aac 100644
          return g, {"beta": beta.contiguous()}
  
      @jit_fuser
-@@ -100,7 +111,7 @@ class GatedDeltaNet(_GDNBase):
+@@ -100,7 +111,7 @@
          # Output gate. In the fused pre-GDR path, gate is a strided view of
          # qkvzba's Z channels. Keep it 4-D so this pointwise operation reads Z
          # through its strides instead of reshape() materializing a copy.
@@ -1116,7 +1281,7 @@ index 4bb6d95..e127aac 100644
          y = y.to(x_dtype)
          return y
  
-@@ -307,18 +318,49 @@ class GatedDeltaNet(_GDNBase):
+@@ -307,18 +318,49 @@
          """Core GDN computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
          # Input projection
          nvtx_range_push(suffix="in_proj")
@@ -1136,6 +1301,7 @@ index 4bb6d95..e127aac 100644
 -            cu_seqlens_q,
 -            seq_len_post_headwise,
 -            packed_seq_params,
+-        )
 +        fuse_split_sections = (
 +            tuple(self._get_feat_dim_split(cp_size_headwise))
 +            if (
@@ -1150,7 +1316,7 @@ index 4bb6d95..e127aac 100644
 +                and getattr(a2a_cp_to_hp, "_relax_supports_fused_split4", False)
 +            )
 +            else None
-         )
++        )
 +        if fuse_split_sections is not None:
 +            qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
 +                qkvzba,
@@ -1175,7 +1341,7 @@ index 4bb6d95..e127aac 100644
  
          if self.gdn_pre_gated_delta_rule_fusion:
              if cp_size_chunkwise > 1 and batch > 1:
-@@ -368,21 +410,29 @@ class GatedDeltaNet(_GDNBase):
+@@ -368,21 +410,29 @@
                      "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. Padding "
                      "chunk-local causal-conv inputs can change later chunk numerics."
                  )
@@ -1216,7 +1382,7 @@ index 4bb6d95..e127aac 100644
              **kernel_inputs,
              initial_state=None,
              output_final_state=False,
-@@ -424,7 +474,11 @@ class GatedDeltaNet(_GDNBase):
+@@ -424,7 +474,11 @@
  
          # Output projection
          nvtx_range_push(suffix="out_proj")
@@ -1229,7 +1395,7 @@ index 4bb6d95..e127aac 100644
          nvtx_range_pop(suffix="out_proj")
  
          if self.recompute_norm_out and self.training:
-@@ -470,10 +524,17 @@ class GatedDeltaNet(_GDNBase):
+@@ -470,10 +524,17 @@
      ):
          """Prepare QKV, gate, beta, and decay tensors before the gated delta rule."""
  
@@ -1426,20 +1592,39 @@ index 1be7733..ab01220 100644
              if q_padding_mask is not None:
                  indexer_topk_idxs_for_loss = indexer_topk_idxs.masked_fill(
 diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
-index 4ce5ebf..d39ca64 100644
 --- a/megatron/core/transformer/moe/moe_utils.py
 +++ b/megatron/core/transformer/moe/moe_utils.py
-@@ -864,6 +864,9 @@ def topk_routing_with_score_function(
+@@ -851,8 +851,17 @@
+                 group_topk=group_topk,
+             )
+         else:
+-            # Sorting top-k turned off during inference
+-            return torch.topk(scores, k=topk, dim=1, sorted=torch.is_grad_enabled())
++            # BI old-logprob and grad forwards must reduce the same top-k order.
++            from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
++                is_batch_invariant_mode_enabled,
++            )
++            from relax.utils.env import Envs
++
++            sort_topk = torch.is_grad_enabled() or is_batch_invariant_mode_enabled()
++            if Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY:
++                from relax.models.qwen3_8.ops.router_sorted_replay import use_sorted_topk
++                sort_topk = sort_topk or use_sorted_topk(logits, topk, use_pre_softmax, num_groups, group_topk, scaling_factor, score_function, expert_bias, fused, router_replay, dense_output, qb_histogram, qb_bin_bounds, topk_indices)
++            return torch.topk(scores, k=topk, dim=1, sorted=sort_topk)
+ 
+     def compute_topk(scores, topk, num_groups=None, group_topk=None):
+         # Default behavior if no replay is active
+@@ -863,6 +872,9 @@
+             return router_replay.get_replay_topk(
                  scores, topk, num_groups, group_topk, _compute_topk
              )
- 
++
 +    from relax.distributed.replay_manager.backend.megatron import get_routing_replay_compute_topk
 +    compute_topk = get_routing_replay_compute_topk(compute_topk)
-+
+ 
      # Precision notes:
      # - Logits are converted to fp32 for score functions.
-     # - All the intermediate calculations are in fp32.
-@@ -1495,7 +1498,16 @@
+@@ -1495,7 +1507,16 @@
          inp_shape = inp.shape
          inp = inp.view(-1, inp_shape[-1])
  
@@ -1457,7 +1642,7 @@ index 4ce5ebf..d39ca64 100644
              # cuBLASLt's non-FP8 bias epilogue expects bias and output to have the same
              # dtype. Router parameters may be BF16 while router logits are FP32, so cast the
              # small bias vector before passing it to TE.
-@@ -1534,7 +1544,16 @@
+@@ -1534,7 +1555,16 @@
          inp = inp.view(-1, inp_shape[-1])
          grad_output = grad_output.view(-1, grad_shape[-1])
  
@@ -4542,10 +4727,22 @@ index 000000000..9bfaec43f
 +    "Qwen4ExpVLMoEModelProvider",
 +]
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/attention.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/attention.py
-index fb268a0ba..fbe597018 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/attention.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/attention.py
-@@ -188,3 +188,7 @@ class Qwen3VLSelfAttention(SelfAttention):
+@@ -61,6 +61,10 @@
+     Overrides the SelfAttention class, the difference is that qwen3vl uses apply_rotary_pos_emb_absolute
+     instead of apply_rotary_pos_emb
+     """
++
++    @staticmethod
++    def _apply_rotary_pos_emb_absolute(t, freqs, *, config, cu_seqlens=None):
++        return apply_rotary_pos_emb_absolute(t, freqs, config=config, cu_seqlens=cu_seqlens)
+ 
+     @staticmethod
+     def _local_causal_attention(query: Tensor, key: Tensor, value: Tensor, scale: float) -> Tensor:
+@@ -186,7 +190,11 @@
+             context_layer = out.view(out.size(0), out.size(1), -1)
+             if gate is not None:
                  context_layer = self._apply_output_gate(context_layer, gate)
 -            output, bias = self.linear_proj(context_layer)
 +            if getattr(self.config, "_relax_qwen35_optimized", False):
@@ -4554,12 +4751,38 @@ index fb268a0ba..fbe597018 100644
 +            else:
 +                output, bias = self.linear_proj(context_layer)
              return output, bias
-@@ -292,3 +296,3 @@ class Qwen3VLSelfAttention(SelfAttention):
+ 
+         if in_decode_mode and self.config.enable_cuda_graph and inference_context.is_static_batching():
+@@ -231,7 +239,7 @@
+             if q_pos_emb is not None:
+                 # TODO VIJAY: simplify
+                 if inference_context is None or inference_context.is_static_batching():
+-                    query = apply_rotary_pos_emb_absolute(
++                    query = self._apply_rotary_pos_emb_absolute(
+                         query,
+                         q_pos_emb,
+                         config=self.config,
+@@ -246,7 +254,7 @@
+                         self.model_comm_pgs.cp,
+                     )
+             if k_pos_emb is not None:
+-                key = apply_rotary_pos_emb_absolute(
++                key = self._apply_rotary_pos_emb_absolute(
+                     key,
+                     k_pos_emb,
+                     config=self.config,
+@@ -290,7 +298,7 @@
+         else:
+             if inference_context is None or inference_context.is_static_batching():
                  # Static batching attention kernel.
 -                core_attn_out = self.core_attention(
 +                core_attn_out = self._run_core_attention(
                      query,
-@@ -339,3 +343,7 @@ class Qwen3VLSelfAttention(SelfAttention):
+                     key,
+                     value,
+@@ -337,7 +345,11 @@
+         # =================
+ 
          nvtx_range_push(suffix="linear_proj")
 -        output, bias = self.linear_proj(core_attn_out)
 +        if getattr(self.config, "_relax_qwen35_optimized", False):
@@ -4568,11 +4791,23 @@ index fb268a0ba..fbe597018 100644
 +        else:
 +            output, bias = self.linear_proj(core_attn_out)
          nvtx_range_pop(suffix="linear_proj")
+ 
+         return output, bias
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-index f0d360baf..cfbaefe2a 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-@@ -77,2 +77,20 @@ def _select_sequence(
+@@ -26,7 +26,7 @@
+ from megatron.core.pipeline_parallel.utils import is_pp_last_stage
+ from megatron.core.process_groups_config import ProcessGroupCollection
+ from megatron.core.transformer import MegatronModule
+-from megatron.core.transformer.spec_utils import ModuleSpec
++from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+ from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig as Qwen3VLConfigHF
+ 
+ from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.attention import Qwen3VLSelfAttention
+@@ -75,6 +75,24 @@
+     return val.index_select(seq_dim, index).contiguous()
+ 
  
 +def _select_packed_cp_if_full_sequence(
 +    val: torch.Tensor | None,
@@ -4593,17 +4828,187 @@ index f0d360baf..cfbaefe2a 100644
 +
 +
  def _get_packed_seq_padding_mask(
-@@ -287,2 +305,4 @@ class Qwen3VLModel(MegatronModule):
+     packed_seq_params: PackedSeqParams | None,
+     *,
+@@ -131,6 +149,17 @@
+     if val is None or full_sequence_length is None or val.shape[seq_dim] != full_sequence_length:
+         return val, False
+     return split_data_cp_rank(val, cp_size, seq_dim, cp_rank), True
++
++
++def _pack_bshd_ids(input_ids, keep, pg_collection, alignment, padding_mask):
++    if alignment is not None and padding_mask is None:
++        # Keep bits travel with IDs through document padding and CP zigzag.
++        # Token ID zero is valid and cannot itself identify padding.
++        values = torch.stack((input_ids, keep.bool()), dim=-1)
++        packed, _ = preprocess_packed_seqs(values, keep, pg_collection=pg_collection, alignment=alignment)
++        return packed[..., 0].contiguous(), ~packed[..., 1].bool()
++    ids, _ = preprocess_packed_seqs(input_ids, keep, pg_collection=pg_collection, alignment=alignment)
++    return ids, padding_mask
+ 
+ 
+ def _is_packed_input_pre_sharded(
+@@ -273,6 +302,8 @@
+             will live on only a subset of the pipeline stages (specifically, every stage after the first one).
+     """
+ 
++    supports_qwen38_sft_mok_packing = True
++
+     def __init__(
+         self,
+         language_transformer_config: Qwen3VLTransformerConfig,
+@@ -285,7 +316,10 @@
+         add_decoder: bool = True,
+         pg_collection: ProcessGroupCollection = None,
          mtp_block_spec: Optional[ModuleSpec] = None,
 +        mtp_layer_pattern: Optional[str] = None,
 +        mtp_hybrid_submodules: Optional[object] = None,
          vp_stage: Optional[int] = None,
-@@ -399,2 +419,4 @@ class Qwen3VLModel(MegatronModule):
++        vision_model_spec: Optional[ModuleSpec] = None,
+     ) -> None:
+         super().__init__(config=language_transformer_config)
+ 
+@@ -346,28 +380,31 @@
+         if self.pre_process and self.add_encoder:
+             if language_transformer_config.use_hf_vision_model:
+                 raise ValueError("use_hf_vision_model is not supported for Qwen3VLModel for now")
+-            vision_transformer_layer_spec = get_vit_layer_with_transformer_engine_spec()
+-            vision_patch_merger_spec = PatchMergerSubmodules(
+-                patch_norm=TENorm,
+-                linear_fc1=TEColumnParallelLinear,
+-                linear_fc2=TERowParallelLinear,
+-            )
+-
+-            vision_transformer_layer_spec.submodules.self_attention.module = Qwen3VLSelfAttention
+-            megatron_vision_transformer_config = get_vision_model_config(
+-                vision_transformer_config, megatron_config=language_transformer_config
+-            )
+-            megatron_vision_transformer_config.pipeline_model_parallel_size = 1
+-            megatron_vision_transformer_config.first_pipeline_num_layers = None
+-
+-            self.vision_model = Qwen3VLVisionModel(
+-                megatron_vision_transformer_config,
+-                vision_transformer_layer_spec,
+-                vision_patch_merger_spec,
+-                pre_process=True,
+-                post_process=True,
+-                pg_collection=pg_collection,
+-            )
++            if vision_model_spec is not None:
++                self.vision_model = build_module(vision_model_spec, pg_collection=pg_collection)
++            else:
++                vision_transformer_layer_spec = get_vit_layer_with_transformer_engine_spec()
++                vision_patch_merger_spec = PatchMergerSubmodules(
++                    patch_norm=TENorm,
++                    linear_fc1=TEColumnParallelLinear,
++                    linear_fc2=TERowParallelLinear,
++                )
++
++                vision_transformer_layer_spec.submodules.self_attention.module = Qwen3VLSelfAttention
++                megatron_vision_transformer_config = get_vision_model_config(
++                    vision_transformer_config, megatron_config=language_transformer_config
++                )
++                megatron_vision_transformer_config.pipeline_model_parallel_size = 1
++                megatron_vision_transformer_config.first_pipeline_num_layers = None
++
++                self.vision_model = Qwen3VLVisionModel(
++                    megatron_vision_transformer_config,
++                    vision_transformer_layer_spec,
++                    vision_patch_merger_spec,
++                    pre_process=True,
++                    post_process=True,
++                    pg_collection=pg_collection,
++                )
+         if self.add_decoder:
+             assert language_transformer_config.vocab_size is not None, (
+                 "vocab_size must be configured before constructing the Qwen3-VL language model"
+@@ -397,6 +434,8 @@
+                 share_embeddings_and_output_weights=language_transformer_config.share_embeddings_and_output_weights,
+                 scatter_embedding_sequence_parallel=False,
                  mtp_block_spec=mtp_block_spec,
 +                mtp_layer_pattern=mtp_layer_pattern,
 +                mtp_hybrid_submodules=mtp_hybrid_submodules,
                  vp_stage=vp_stage,
-@@ -982,6 +1004,9 @@ class Qwen3VLModel(MegatronModule):
+                 pg_collection=pg_collection,
+             )
+@@ -599,6 +638,7 @@
+         """
+         del inference_context, mm_token_type_ids  # Unused, kept for API compatibility
+         assert inference_params is None, "not support inference"
++        image_grid_thw = kwargs.pop("grid_thws", image_grid_thw)
+ 
+         vision_grid_thw = None
+         vision_data = None
+@@ -622,7 +662,9 @@
+             and input_ids.dim() == 2
+             and (input_ids.size(0) > 1 or (attention_mask is not None and position_ids is None))
+         )
+-        packed_input_pre_sharded = _is_packed_input_pre_sharded(
++        alignment = getattr(packed_seq_params, "qwen38_sft_document_alignment", None)
++        # The marked producer sends complete BSHD documents, including singletons.
++        packed_input_pre_sharded = (alignment is None or not legacy_packed_bshd) and _is_packed_input_pre_sharded(
+             input_ids,
+             packed_seq_params,
+             cp_size=cp_size,
+@@ -803,12 +845,9 @@
+                 if legacy_packed_bshd:
+                     if attention_mask is None:
+                         attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
+-                    lm_input_ids = preprocess_packed_seqs(
+-                        input_ids,
+-                        attention_mask,
+-                        pre_process=True,
+-                        pg_collection=self.pg_collection,
+-                    )[0]
++                    lm_input_ids, padding_mask = _pack_bshd_ids(
++                        input_ids, attention_mask, self.pg_collection, alignment, padding_mask
++                    )
+                     _, _, vision_mask_thd = reorganize_inputs(
+                         input_ids=lm_input_ids,
+                         pixel_values=pixel_values,
+@@ -832,6 +871,7 @@
+                                 attention_mask,
+                                 pre_process=True,
+                                 pg_collection=self.pg_collection,
++                                alignment=alignment,
+                             )[0]
+                             new_deepstack_feature_lists.append(tmp_embeddings_thd[vision_mask_thd].contiguous())
+                         deepstack_feature_lists = new_deepstack_feature_lists
+@@ -843,6 +883,7 @@
+                             attention_mask,
+                             pre_process=True,
+                             pg_collection=self.pg_collection,
++                            alignment=alignment,
+                         )[0]
+                         .transpose(0, 1)
+                         .contiguous()
+@@ -886,12 +927,9 @@
+             if legacy_packed_bshd:
+                 if attention_mask is None:
+                     attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
+-                lm_input_ids = preprocess_packed_seqs(
+-                    input_ids,
+-                    attention_mask,
+-                    pre_process=True,
+-                    pg_collection=self.pg_collection,
+-                )[0]
++                lm_input_ids, padding_mask = _pack_bshd_ids(
++                    input_ids, attention_mask, self.pg_collection, alignment, padding_mask
++                )
+             elif packed_cp_index is not None:
+                 lm_input_ids = _select_sequence(input_ids, packed_cp_index, seq_dim=1)
+ 
+@@ -947,6 +985,7 @@
+                         attention_mask,
+                         pre_process=True,
+                         pg_collection=self.pg_collection,
++                        alignment=alignment,
+                     )[0]
+                     .permute(2, 0, 1)
+                     .contiguous()
+@@ -980,10 +1019,13 @@
+         return_sliced_loss_mask = False
+         if packed_seq_params is not None:
              if packed_cp_index is not None:
 -                labels = _select_sequence(labels, packed_cp_index, seq_dim=1)
 +                labels, _ = _select_packed_cp_if_full_sequence(
@@ -4616,8 +5021,13 @@ index f0d360baf..cfbaefe2a 100644
 +                        loss_mask, packed_cp_index, full_sequence_length=full_sequence_length
 +                    )
          elif cp_size > 1:
-@@ -1003,2 +1028,23 @@ class Qwen3VLModel(MegatronModule):
- 
+             labels, _ = _split_if_full_sequence(
+                 labels,
+@@ -1000,6 +1042,27 @@
+                     cp_rank=cp_rank,
+                     full_sequence_length=full_sequence_length,
+                 )
++
 +        if kwargs.get("mtp_kwargs") is not None:
 +            mtp_kwargs = dict(kwargs["mtp_kwargs"])
 +            if packed_cp_index is not None:
@@ -4638,8 +5048,9 @@ index f0d360baf..cfbaefe2a 100644
 +                lm_input_ids != self.video_token_id
 +            )
 +            kwargs["mtp_kwargs"] = mtp_kwargs
-+
+ 
          output = self.language_model(
+             input_ids=lm_input_ids,
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/rope.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/rope.py
 index a323cb408..f57e2f029 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/rope.py
@@ -4675,61 +5086,6 @@ index a323cb408..f57e2f029 100644
 +        positions = torch.arange(sample_input_ids.numel()).view(1, -1).expand(3, -1)
 +        return positions, image_index, video_index
      vision_start_indices = torch.argwhere(sample_input_ids == vision_start_token_id).squeeze(1)
-diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
-index 22ffb284e..b213b74a7 100644
---- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
-+++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
-@@ -20,3 +20,3 @@ Copied from https://github.com/Thaurun/mbridge/blob/4462d1e284626d2ed9d3e3e
- 
--from dataclasses import replace
-+from copy import copy
- from typing import Any, Callable, Literal, Optional
-@@ -50,7 +50,8 @@ def _get_mtp_packed_seq_params(packed_seq_params: PackedSeqParams | None) -> Pac
-         cu_seqlens_kv = cu_seqlens_q
--    return replace(
--        packed_seq_params,
--        cu_seqlens_q=cu_seqlens_q,
--        cu_seqlens_kv=cu_seqlens_kv,
--    )
-+    # Preserve producer-added QSA boundaries and CP route metadata. A dataclass
-+    # replacement drops attributes that are not declared dataclass fields.
-+    mtp_packed = copy(packed_seq_params)
-+    mtp_packed.cu_seqlens_q = cu_seqlens_q
-+    mtp_packed.cu_seqlens_kv = cu_seqlens_kv
-+    return mtp_packed
- 
-@@ -80,2 +81,4 @@ class Qwen3VLGPTModel(GPTModel):
-         mtp_block_spec: Optional[ModuleSpec] = None,
-+        mtp_layer_pattern: Optional[str] = None,
-+        mtp_hybrid_submodules: Optional[object] = None,
-         vp_stage: Optional[int] = None,
-@@ -102,2 +105,4 @@ class Qwen3VLGPTModel(GPTModel):
-             mtp_block_spec=mtp_block_spec,
-+            mtp_layer_pattern=mtp_layer_pattern,
-+            mtp_hybrid_submodules=mtp_hybrid_submodules,
-             vp_stage=vp_stage,
-@@ -192,3 +197,2 @@ class Qwen3VLGPTModel(GPTModel):
-         inference_context = deprecate_inference_params(inference_context, inference_params)
--
-         # `_preprocess` can optionally return an extra fused cos/sin buffer (for
-@@ -215,2 +219,7 @@ class Qwen3VLGPTModel(GPTModel):
- 
-+        # Per-layer (hashed n-gram) embeddings (Qwen4-Exp PLE) need the raw token ids
-+        # prepared before the decoder runs — mirror the base GPTModel.forward.
-+        if self.config.ple_layer_ids:
-+            self._prepare_per_layer_embeddings(input_ids, packed_seq_params, inference_context)
-+
-         # Run decoder.
-@@ -253,2 +262,5 @@ class Qwen3VLGPTModel(GPTModel):
-         )
-+        mhc_multistream = getattr(self.decoder, "_mtp_multistream", None)
-+        if mhc_multistream is not None:
-+            del self.decoder._mtp_multistream
-         result = self._postprocess(
-@@ -274,2 +286,3 @@ class Qwen3VLGPTModel(GPTModel):
-             output_processor_context=output_processor_context,
-+            **({"mhc_multistream": mhc_multistream} if mhc_multistream is not None else {}),
-             mtp_kwargs=mtp_kwargs,
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 index 79390a293..5cb310632 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
@@ -5374,10 +5730,30 @@ index 93f5b9523..880df36dd 100644
 +                tTMEM_load_rAcc = cute.make_rmem_tensor(tTMEM_load_cAcc_shape, self.acc_dtype)
  
 diff --git a/megatron/core/models/common/embeddings/rope_utils.py b/megatron/core/models/common/embeddings/rope_utils.py
-index 498d5034b..26332d784 100644
 --- a/megatron/core/models/common/embeddings/rope_utils.py
 +++ b/megatron/core/models/common/embeddings/rope_utils.py
-@@ -814,2 +814,15 @@ def apply_rotary_pos_emb(
+@@ -683,6 +683,18 @@
+         cp_group = parallel_state.get_context_parallel_group()
+     if mla_rotary_interleaved is None:
+         mla_rotary_interleaved = config.multi_latent_attention
++
++    # A model may supply its qualified visible program without changing defaults.
++    program = getattr(config, "_rotary_program", None)
++    if program is not None:
++        result = program(
++            t, freqs, config, cu_seqlens, mscale, cp_group, mla_rotary_interleaved,
++            inverse, mla_output_remove_interleaving, max_seqlen,
++        )
++        if result is not None:
++            if result.shape != t.shape or result.dtype != t.dtype or result.device != t.device:
++                raise ValueError("Model rotary program must preserve input shape, dtype and device")
++            return result
+ 
+     is_raw_mrope_freqs = (
+         _is_raw_mrope_freqs(t, freqs, config)
+@@ -812,6 +824,19 @@
+     if is_raw_mrope_freqs:
+         freqs = _raw_mrope_freqs_to_emb(freqs, config)
  
 +    if cu_seqlens is not None and config.mrope_section is not None and freqs.shape[0] == t.shape[0]:
 +        # VL mRoPE supplies one absolute frequency per local packed token. The
@@ -5393,6 +5769,8 @@ index 498d5034b..26332d784 100644
 +            mla_output_remove_interleaving=mla_output_remove_interleaving,
 +        ).squeeze(1)
      if cu_seqlens is None:
+         return _apply_rotary_pos_emb_bshd(
+             t,
 diff --git a/megatron/core/models/gpt/experimental_attention_variant_module_specs.py b/megatron/core/models/gpt/experimental_attention_variant_module_specs.py
 index 289c11286..743d73a69 100644
 --- a/megatron/core/models/gpt/experimental_attention_variant_module_specs.py
@@ -8770,20 +9148,6 @@ index 0336cce5a..5a8882e63 100644
 +# The pinned HybridEP dispatch/combine APIs both default to 128-token chunks.
 +HYBRIDEP_TOKEN_ALIGNMENT = 128
  
-diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
-index 4ac35922d..4e7ad29d8 100644
---- a/megatron/core/transformer/moe/moe_utils.py
-+++ b/megatron/core/transformer/moe/moe_utils.py
-@@ -854,3 +854,8 @@ def topk_routing_with_score_function(
-             # Sorting top-k turned off during inference
--            return torch.topk(scores, k=topk, dim=1, sorted=torch.is_grad_enabled())
-+            from relax.utils.env import Envs
-+            sort_topk = torch.is_grad_enabled()
-+            if Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY:
-+                from relax.models.qwen3_8.ops.router_sorted_replay import use_sorted_topk
-+                sort_topk = sort_topk or use_sorted_topk(logits, topk, use_pre_softmax, num_groups, group_topk, scaling_factor, score_function, expert_bias, fused, router_replay, dense_output, qb_histogram, qb_bin_bounds, topk_indices)
-+            return torch.topk(scores, k=topk, dim=1, sorted=sort_topk)
- 
 diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/transformer/moe/shared_experts.py
 index 89c52296e..1ddf63ff8 100644
 --- a/megatron/core/transformer/moe/shared_experts.py
@@ -9801,68 +10165,6 @@ index 82f5640ec..c8eac8ade 100644
 +            assert not getattr(args, "use_torch_fsdp2", False)
 +            ddp_config.delay_wgrad_compute = True
          if not getattr(args, "use_torch_fsdp2", False):
-diff --git a/megatron/bridge/models/conversion/model_bridge.py b/megatron/bridge/models/conversion/model_bridge.py
---- a/megatron/bridge/models/conversion/model_bridge.py
-+++ b/megatron/bridge/models/conversion/model_bridge.py
-@@ -1251,16 +1251,14 @@
-         return result
-
-     @staticmethod
--    def _cast_export_weight_dtype(
--        weights: Dict[str, torch.Tensor], weight_dtype: Optional[torch.dtype]
--    ) -> Dict[str, torch.Tensor]:
--        """Cast float export weights to ``weight_dtype`` (no-op if None; ints untouched)."""
--        if weight_dtype is None:
--            return weights
--        return {
--            name: (weight.to(weight_dtype) if weight.is_floating_point() else weight)
--            for name, weight in weights.items()
--        }
-+    def _iter_export_weights(
-+        weights: Mapping[str, torch.Tensor], weight_dtype: Optional[torch.dtype]
-+    ) -> Iterable[Tuple[str, torch.Tensor]]:
-+        """Cast each floating tensor as it is emitted. Lazy mappings may gather a shard per lookup."""
-+        for name, weight in weights.items():
-+            if weight_dtype is not None and weight.is_floating_point():
-+                weight = weight.to(weight_dtype)
-+            yield name, weight
-
-     def _accumulate_grouped_export(
-         self,
-@@ -1482,7 +1480,7 @@
-                 if capture_unquantized_state_dict:
-                     vp_stage = task.vp_stage if task.vp_stage is not None else 0
-                     chunk_key = f"model{vp_stage}"
--                    captured_state_dicts[chunk_key][task.param_name] = converted_weights.detach()
-+                    captured_state_dicts[chunk_key][task.param_name] = converted_weights.detach().cpu()
-                 # NOTE:
-                 # For fp8_param (blockwise), `task.param_weight` can be a TransformerEngine
-                 # Float8BlockwiseQTensor) that is a leaf with requires_grad=True.
-@@ -1748,8 +1746,7 @@
-                     task, converted_weights_dict, model_config, _grouped_buffers, hf_state_dict
-                 )
-                 if merged_result is not None:
--                    merged_result = self._cast_export_weight_dtype(merged_result, task.weight_dtype)
--                    for hf_name, tensor in merged_result.items():
-+                    for hf_name, tensor in self._iter_export_weights(merged_result, task.weight_dtype):
-                         yield from HFWeightTuple(hf_name, tensor).iter_finalized(
-                             export_hook=task.export_hook,
-                             cpu=cpu,
-@@ -1784,13 +1781,12 @@
-             )  # dict will be none except for one expert;
-             # All ranks get the full tensor
-             converted_weights_dict = self._truncate_vocab_padding(task, converted_weights_dict)
--            converted_weights_dict = self._cast_export_weight_dtype(converted_weights_dict, task.weight_dtype)
-
-             tied_output_hf_name = None
-             if tied_mapping_registry is not None:
-                 tied_output_hf_name = self._get_tied_output_hf_name(task, tied_mapping_registry)
-
--            for hf_name, tensor in converted_weights_dict.items():
-+            for hf_name, tensor in self._iter_export_weights(converted_weights_dict, task.weight_dtype):
-                 if not merge_adapter_weights and "to_wrap.weight" in task.global_param_name:
-                     suffix_pos = hf_name.rfind(".")
-                     if suffix_pos == -1:
 diff --git a/megatron/bridge/models/conversion/param_mapping.py b/megatron/bridge/models/conversion/param_mapping.py
 --- a/megatron/bridge/models/conversion/param_mapping.py
 +++ b/megatron/bridge/models/conversion/param_mapping.py
@@ -10513,104 +10815,6 @@ index ecfe188..d599d9e 100644
      return state_dict
  
  
-diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-index cfbaefe..6ff4b9c 100644
---- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-+++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-@@ -151,6 +151,17 @@ def _split_if_full_sequence(
-     return split_data_cp_rank(val, cp_size, seq_dim, cp_rank), True
-
-
-+def _pack_bshd_ids(input_ids, keep, pg_collection, alignment, padding_mask):
-+    if alignment is not None and padding_mask is None:
-+        # Keep bits travel with IDs through document padding and CP zigzag.
-+        # Token ID zero is valid and cannot itself identify padding.
-+        values = torch.stack((input_ids, keep.bool()), dim=-1)
-+        packed, _ = preprocess_packed_seqs(values, keep, pg_collection=pg_collection, alignment=alignment)
-+        return packed[..., 0].contiguous(), ~packed[..., 1].bool()
-+    ids, _ = preprocess_packed_seqs(input_ids, keep, pg_collection=pg_collection, alignment=alignment)
-+    return ids, padding_mask
-+
-+
- def _is_packed_input_pre_sharded(
-     input_ids: torch.Tensor | None,
-     packed_seq_params: PackedSeqParams | None,
-@@ -291,6 +302,8 @@ class Qwen3VLModel(MegatronModule):
-             will live on only a subset of the pipeline stages (specifically, every stage after the first one).
-     """
-
-+    supports_qwen38_sft_mok_packing = True
-+
-     def __init__(
-         self,
-         language_transformer_config: Qwen3VLTransformerConfig,
-@@ -644,7 +657,9 @@ class Qwen3VLModel(MegatronModule):
-             and input_ids.dim() == 2
-             and (input_ids.size(0) > 1 or (attention_mask is not None and position_ids is None))
-         )
--        packed_input_pre_sharded = _is_packed_input_pre_sharded(
-+        alignment = getattr(packed_seq_params, "qwen38_sft_document_alignment", None)
-+        # The marked producer sends complete BSHD documents, including singletons.
-+        packed_input_pre_sharded = (alignment is None or not legacy_packed_bshd) and _is_packed_input_pre_sharded(
-             input_ids,
-             packed_seq_params,
-             cp_size=cp_size,
-@@ -825,12 +840,9 @@ class Qwen3VLModel(MegatronModule):
-                 if legacy_packed_bshd:
-                     if attention_mask is None:
-                         attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
--                    lm_input_ids = preprocess_packed_seqs(
--                        input_ids,
--                        attention_mask,
--                        pre_process=True,
--                        pg_collection=self.pg_collection,
--                    )[0]
-+                    lm_input_ids, padding_mask = _pack_bshd_ids(
-+                        input_ids, attention_mask, self.pg_collection, alignment, padding_mask
-+                    )
-                     _, _, vision_mask_thd = reorganize_inputs(
-                         input_ids=lm_input_ids,
-                         pixel_values=pixel_values,
-@@ -854,6 +866,7 @@ class Qwen3VLModel(MegatronModule):
-                                 attention_mask,
-                                 pre_process=True,
-                                 pg_collection=self.pg_collection,
-+                                alignment=alignment,
-                             )[0]
-                             new_deepstack_feature_lists.append(tmp_embeddings_thd[vision_mask_thd].contiguous())
-                         deepstack_feature_lists = new_deepstack_feature_lists
-@@ -865,6 +878,7 @@ class Qwen3VLModel(MegatronModule):
-                             attention_mask,
-                             pre_process=True,
-                             pg_collection=self.pg_collection,
-+                            alignment=alignment,
-                         )[0]
-                         .transpose(0, 1)
-                         .contiguous()
-@@ -908,12 +922,9 @@ class Qwen3VLModel(MegatronModule):
-             if legacy_packed_bshd:
-                 if attention_mask is None:
-                     attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
--                lm_input_ids = preprocess_packed_seqs(
--                    input_ids,
--                    attention_mask,
--                    pre_process=True,
--                    pg_collection=self.pg_collection,
--                )[0]
-+                lm_input_ids, padding_mask = _pack_bshd_ids(
-+                    input_ids, attention_mask, self.pg_collection, alignment, padding_mask
-+                )
-             elif packed_cp_index is not None:
-                 lm_input_ids = _select_sequence(input_ids, packed_cp_index, seq_dim=1)
-
-@@ -969,6 +980,7 @@ class Qwen3VLModel(MegatronModule):
-                         attention_mask,
-                         pre_process=True,
-                         pg_collection=self.pg_collection,
-+                        alignment=alignment,
-                     )[0]
-                     .permute(2, 0, 1)
-                     .contiguous()
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py
 index 9f7c579..7e190da 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py
@@ -10674,17 +10878,6 @@ diff --git a/megatron/core/distributed/distributed_data_parallel.py b/megatron/c
              bucket_group.reset()
 
      def broadcast_params(self):
-diff --git a/megatron/bridge/models/conversion/model_bridge.py b/megatron/bridge/models/conversion/model_bridge.py
---- a/megatron/bridge/models/conversion/model_bridge.py
-+++ b/megatron/bridge/models/conversion/model_bridge.py
-@@ -1715,5 +1715,6 @@
-                 )
-
--                megatron_weights = uneven_dtensor_to_full_tensor(task.param_weight)
-+                # PP broadcasts one TP-local shard. The mapping owns TP reconstruction.
-+                megatron_weights = uneven_dtensor_to_full_tensor(task.param_weight, keep_tp_sharded=True)
-             else:
-                 megatron_weights = task.param_weight
 diff --git a/megatron/bridge/models/conversion/param_mapping.py b/megatron/bridge/models/conversion/param_mapping.py
 --- a/megatron/bridge/models/conversion/param_mapping.py
 +++ b/megatron/bridge/models/conversion/param_mapping.py
@@ -11726,6 +11919,517 @@ diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/tran
 
          # Final layer norm.
          if self.final_layernorm is not None:
+diff --git a/megatron/bridge/models/qwen_vl/qwen35_vl_provider.py b/megatron/bridge/models/qwen_vl/qwen35_vl_provider.py
+--- a/megatron/bridge/models/qwen_vl/qwen35_vl_provider.py
++++ b/megatron/bridge/models/qwen_vl/qwen35_vl_provider.py
+@@ -513,6 +513,7 @@
+             language_transformer_config=language_transformer_config,
+             language_transformer_layer_spec=block_spec,
+             vision_transformer_config=hf_vision_config,
++            vision_model_spec=self.build_vision_encoder_spec(),
+             pre_process=pre_process,
+             post_process=post_process,
+             pg_collection=self._pg_collection,
+diff --git a/megatron/core/transformer/custom_layers/batch_invariant_kernels.py b/megatron/core/transformer/custom_layers/batch_invariant_kernels.py
+--- a/megatron/core/transformer/custom_layers/batch_invariant_kernels.py
++++ b/megatron/core/transformer/custom_layers/batch_invariant_kernels.py
+@@ -175,8 +175,72 @@
+     return NUM_SMS
+ 
+ 
++_batch_invariant_bmm_backend = None
++_batch_invariant_matmul_backend = None
++_batch_invariant_log_softmax_backend = None
++_batch_invariant_rmsnorm_backend = None
++
++
++def configure_batch_invariant_rmsnorm(backend):
++    """Optionally bind RMSNorm's visible forward before enabling BI overrides.
++
++    backend(x, weight, eps, zero_centered_gamma) may return None for unsupported
++    inputs, selecting the native forward. Otherwise it must return the same
++    shape, dtype and device as x. The custom autograd function retains the
++    analytic backward and original parameter objects.
++    """
++    global _batch_invariant_rmsnorm_backend
++    if backend is not None and not callable(backend):
++        raise TypeError("batch-invariant RMSNorm backend must be callable or None")
++    if is_batch_invariant_mode_enabled() and backend is not _batch_invariant_rmsnorm_backend:
++        raise RuntimeError("configure BI RMSNorm before enabling batch-invariant mode")
++    _batch_invariant_rmsnorm_backend = backend
++
++
++def configure_batch_invariant_log_softmax(backend):
++    """Bind a shared normalization program before enabling the ATen override."""
++    global _batch_invariant_log_softmax_backend
++    if not callable(backend):
++        raise TypeError("batch-invariant log-softmax backend must be callable")
++    if is_batch_invariant_mode_enabled() and backend is not _batch_invariant_log_softmax_backend:
++        raise RuntimeError("configure BI log-softmax before enabling batch-invariant mode")
++    _batch_invariant_log_softmax_backend = backend
++
++
++def configure_batch_invariant_matmul(backend):
++    """Bind the forward GEMM that the ATen/TE batch-invariant overrides call, before enabling them.
++
++    The override also covers ATen GEMMs reached in backward.
++    """
++    global _batch_invariant_matmul_backend
++    if not callable(backend):
++        raise TypeError("batch-invariant matmul backend must be callable")
++    if is_batch_invariant_mode_enabled() and backend is not _batch_invariant_matmul_backend:
++        raise RuntimeError("configure BI matmul before enabling batch-invariant mode")
++    _batch_invariant_matmul_backend = backend
++
++
++def configure_batch_invariant_bmm(backend):
++    """Optionally bind serving-owned batched GEMM before enabling BI overrides."""
++    global _batch_invariant_bmm_backend
++    if not callable(backend):
++        raise TypeError("batch-invariant bmm backend must be callable")
++    if is_batch_invariant_mode_enabled() and backend is not _batch_invariant_bmm_backend:
++        raise RuntimeError("configure BI bmm before enabling batch-invariant mode")
++    _batch_invariant_bmm_backend = backend
++
++
++def bmm_batch_invariant(a, b, *, out=None):
++    """Batched GEMM through the caller-provided batch-invariant backend."""
++    if _batch_invariant_bmm_backend is None:
++        raise RuntimeError("No batch-invariant bmm backend configured")
++    return _batch_invariant_bmm_backend(a, b, out=out)
++
++
+ def matmul_persistent(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None):
+     """Persistent matmul kernel used by batch-invariant GEMM."""
++    if _batch_invariant_matmul_backend is not None:
++        return _batch_invariant_matmul_backend(a, b, bias=bias)
+     # Check constraints.
+     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
+     assert a.dtype == b.dtype, "Incompatible dtypes"
+@@ -316,6 +380,8 @@
+     Returns:
+         Tensor with log_softmax applied along the specified dimension
+     """
++    if _batch_invariant_log_softmax_backend is not None:
++        return _batch_invariant_log_softmax_backend(input, dim=dim)
+     if dim != -1 and dim != input.ndim - 1:
+         raise ValueError("This implementation only supports log_softmax along the last dimension")
+     # Flatten all dimensions except the last one
+@@ -479,12 +545,12 @@
+ 
+ 
+ def mm_batch_invariant(a, b):
+-    """Batch-invariant replacement for `aten::mm` using a persistent matmul kernel."""
++    """Batch-invariant replacement for `aten::mm`."""
+     return matmul_persistent(a, b)
+ 
+ 
+ def addmm_batch_invariant(bias, a, b):
+-    """Batch-invariant replacement for `aten::addmm` using a persistent matmul kernel."""
++    """Batch-invariant replacement for `aten::addmm`."""
+     return matmul_persistent(a, b, bias=bias)
+ 
+ 
+@@ -525,6 +591,7 @@
+ _MEG_TE_GENERAL_GEMM_ORIG = None
+ _TE_RMSNORM_FUNC_ORIGS: Dict[str, Any] = {}
+ _TE_GEMM_FUNC_ORIGS: Dict[str, Any] = {}
++_TE_APPLY_NORMALIZATION_ORIG = None
+ 
+ 
+ def _import_module_if_available(name: str):
+@@ -542,6 +609,7 @@
+     Safe no-op if TE is unavailable.
+     """
+     global _TE_GENERAL_GEMM_ORIG, _TE_RMSNORM_ORIG_FWD, _MEG_TE_GENERAL_GEMM_ORIG
++    global _TE_APPLY_NORMALIZATION_ORIG
+     import transformer_engine.pytorch as te
+     import transformer_engine.pytorch.cpp_extensions as te_cpp
+ 
+@@ -568,6 +636,10 @@
+                 te_layernorm_linear_mod.general_gemm
+             )
+             te_layernorm_linear_mod.general_gemm = _te_general_gemm_patched
++
++    if _TE_APPLY_NORMALIZATION_ORIG is None:
++        _TE_APPLY_NORMALIZATION_ORIG = te_layernorm_linear_mod.apply_normalization
++        te_layernorm_linear_mod.apply_normalization = _te_apply_normalization_patched
+ 
+     # Also patch the symbol imported into Megatron's TE wrapper module
+     import megatron.core.extensions.transformer_engine as meg_te
+@@ -621,6 +693,7 @@
+ def _te_unpatch_for_batch_invariant():
+     """Restore original Transformer Engine functions if they were patched."""
+     global _TE_GENERAL_GEMM_ORIG, _TE_RMSNORM_ORIG_FWD, _MEG_TE_GENERAL_GEMM_ORIG
++    global _TE_APPLY_NORMALIZATION_ORIG
+     te_cpp = _import_module_if_available("transformer_engine.pytorch.cpp_extensions")
+     te = _import_module_if_available("transformer_engine.pytorch")
+     if te_cpp is None or te is None:
+@@ -679,6 +752,9 @@
+     te_layernorm_linear_mod = _import_module_if_available(
+         "transformer_engine.pytorch.module.layernorm_linear"
+     )
++    if te_layernorm_linear_mod is not None and _TE_APPLY_NORMALIZATION_ORIG is not None:
++        te_layernorm_linear_mod.apply_normalization = _TE_APPLY_NORMALIZATION_ORIG
++        _TE_APPLY_NORMALIZATION_ORIG = None
+     key = "module.layernorm_linear.general_gemm"
+     if (
+         te_layernorm_linear_mod is not None
+@@ -691,6 +767,30 @@
+         _TE_GEMM_FUNC_ORIGS.pop(key, None)
+ 
+ 
++def _te_apply_normalization_patched(
++    inputmat, ln_out, ln_weight, ln_bias, eps, output_quantizer, output_dtype,
++    normalization, fwd_ln_sm_margin, zero_centered_gamma,
++):
++    """Match PyTorch vision LayerNorm while retaining TE's backward and parameters."""
++    if (
++        normalization != "LayerNorm"
++        or ln_out is not None
++        or output_quantizer is not None
++        or zero_centered_gamma
++        or inputmat.dtype not in (torch.bfloat16, torch.float32)
++        or output_dtype != inputmat.dtype
++    ):
++        return _TE_APPLY_NORMALIZATION_ORIG(
++            inputmat, ln_out, ln_weight, ln_bias, eps, output_quantizer, output_dtype,
++            normalization, fwd_ln_sm_margin, zero_centered_gamma,
++        )
++    output, mean, rsigma = torch.native_layer_norm(
++        inputmat, (inputmat.shape[-1],), ln_weight, ln_bias, eps
++    )
++    # TE's fused LayerNormLinear saves one FP32 statistic per flattened row.
++    return output, mean.reshape(-1), rsigma.reshape(-1)
++
++
+ def _extract_te_gemm_args(args: tuple, kwargs: Dict[str, Any]):
+     """Utility to parse TE general_gemm flexible signature.
+ 
+@@ -731,7 +831,10 @@
+         transa = layout[0].upper() == "T"
+         transb = layout[1].upper() == "T"
+ 
+-        opA = A.transpose(0, 1).contiguous() if transa else A.contiguous()  # [K, O] or [I, O]
++        if _batch_invariant_matmul_backend is not None:
++            opA = A.transpose(0, 1) if transa else A
++        else:
++            opA = A.transpose(0, 1).contiguous() if transa else A.contiguous()  # [K, O] or [I, O]
+         opB = B.transpose(0, 1).contiguous() if transb else B.contiguous()  # [..., K]
+ 
+         # Flatten opA to 2D if needed (weight tensors should be 2D, but validate)
+@@ -751,7 +854,7 @@
+             opB_2d = opB
+ 
+         # Perform GEMM: (N_total, K) @ (K, O) -> (N_total, O)
+-        base_2d = matmul_persistent(opB_2d, opA, bias=None)
++        base_2d = mm_batch_invariant(opB_2d, opA)
+ 
+         # Reshape back to original leading dims with output features at the end
+         out = base_2d.reshape(*leading_shape, base_2d.shape[-1])
+@@ -838,6 +941,9 @@
+         raise RuntimeError("TE general_gemm original not captured; patching order issue")
+ 
+     A, B, out_dtype, layout, out, bias, grad = _extract_te_gemm_args(args, kwargs)
++    # Backward owns FP32 main_grad precision and cross-microbatch accumulation.
++    if grad:
++        return _TE_GENERAL_GEMM_ORIG(*args, **kwargs)
+     extra_output = kwargs.get("extra_output", None)
+     ub = kwargs.get("ub", None)
+     ub_type = kwargs.get("ub_type", None)
+@@ -888,17 +994,21 @@
+             raise RuntimeError("Batch-invariant RMSNorm requires CUDA tensors.")
+         if not _is_supported_dtype_for_bik(x.dtype):
+             raise RuntimeError(f"Unsupported dtype for batch-invariant RMSNorm: {x.dtype}")
+-        weight_eff = weight + 1.0 if zero_centered_gamma else weight
+-
+-        # We do everything in rmsnorm_batch_invariant manually here so that we can
+-        # save rsigma in full precision for backward to match the TE behavior.
++        weight_eff = weight.float() + 1.0 if zero_centered_gamma else weight.float()
++
++        # Retain the FP32 statistic for the analytic backward even when a
++        # serving backend owns the visible forward.
+         x_dtype = x.dtype
+         x_fp32 = x.float()
+-        w_fp32 = weight.to(device=x.device, dtype=torch.float32)
++        w_fp32 = weight_eff.to(device=x.device, dtype=torch.float32)
+         ms = mean_dim(x_fp32 * x_fp32, dim=-1, keepdim=True)
+         rsigma = torch.rsqrt(ms + eps)
+-        out_fp32 = (x_fp32 * rsigma) * w_fp32
+-        out = out_fp32.to(x_dtype)
++        out = None
++        if _batch_invariant_rmsnorm_backend is not None:
++            out = _batch_invariant_rmsnorm_backend(x, weight, eps, zero_centered_gamma)
++        if out is None:
++            out_fp32 = (x_fp32 * rsigma) * w_fp32
++            out = out_fp32.to(x_dtype)
+ 
+         # Save for backward
+         ctx.eps = eps
+@@ -916,7 +1026,7 @@
+         accumulation and reduction behavior for numerical stability.
+         """
+         x, weight, rsigma = ctx.saved_tensors
+-        w_eff = (weight + 1.0) if ctx.zero_centered_gamma else weight
++        w_eff = (weight.float() + 1.0) if ctx.zero_centered_gamma else weight.float()
+ 
+         go_fp32 = grad_output.float()
+         x_fp32 = x.float()
+@@ -929,7 +1039,7 @@
+         g_w = (go_fp32 * x_fp32 * r).sum(dim=red_dims).to(weight.dtype)
+ 
+         s = (go_fp32 * x_fp32 * w_fp32).sum(dim=-1, keepdim=True)
+-        dx = go_fp32 * (w_fp32 * r) - (w_fp32 * r3) * (s * x_fp32) / D
++        dx = go_fp32 * (w_fp32 * r) - r3 * (s * x_fp32) / D
+         dx = dx.to(x.dtype)
+ 
+         return dx, g_w, None, None
+@@ -972,6 +1082,8 @@
+     _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
+     _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
+     _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, dispatch_key)
++    if _batch_invariant_bmm_backend is not None:
++        _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, dispatch_key)
+     _batch_invariant_LIB.impl("aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key)
+     _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, dispatch_key)
+     # Also patch Transformer Engine kernels when available
+diff --git a/megatron/core/fusions/grouped_rmsnorm.py b/megatron/core/fusions/grouped_rmsnorm.py
+new file mode 100644
+--- /dev/null
++++ b/megatron/core/fusions/grouped_rmsnorm.py
+@@ -0,0 +1,83 @@
++# SPDX-License-Identifier: Apache-2.0
++# Adapted from radixark/miles@452391f56cc71ac102212f80bb780a596c440313
++# miles/kernels/norm/grouped_rmsnorm.py
++# Modified for Relax: package imports and private scratch lifetime.
++
++"""Grouped RMSNorm over n groups of C channels per token (Triton). grouped_rmsnorm_fwd launches the
++forward; the backward kernel is launched inside the callers' autograd functions, fused with their grids."""
++
++import torch
++import triton
++import triton.language as tl
++
++
++def block_c(C: int) -> int:
++    return triton.next_power_of_2(C)
++
++
++@triton.jit(do_not_specialize=["T"])
++def grouped_rmsnorm_fwd_kernel(
++    x_ptr,
++    w_ptr,
++    normed_ptr,  # fp32 out [T, n*C]
++    rstd_ptr,  # fp32 out [T, n]
++    T,
++    N: tl.constexpr,  # streams
++    C: tl.constexpr,  # per-stream hidden
++    EPS: tl.constexpr,
++    BLOCK_C: tl.constexpr,
++):
++    pid = tl.program_id(0).to(tl.int64)
++    t = pid // N
++    c = pid % N
++    if t >= T:
++        return
++    offs = tl.arange(0, BLOCK_C)
++    mask = offs < C
++    base = t * (N * C) + c * C
++    x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
++    var = tl.sum(x * x, axis=0) / C
++    rstd = 1.0 / tl.sqrt(var + EPS)
++    w = tl.load(w_ptr + c * C + offs, mask=mask, other=0.0).to(tl.float32)
++    tl.store(normed_ptr + base + offs, x * rstd * (1.0 + w), mask=mask)
++    tl.store(rstd_ptr + t * N + c, rstd)
++
++
++@triton.jit(do_not_specialize=["T"])
++def grouped_rmsnorm_bwd_kernel(
++    x_ptr,
++    w_ptr,
++    rstd_ptr,
++    dnormed_ptr,  # fp32 in [T, n*C]
++    dx_ptr,  # out, x dtype
++    T,
++    N: tl.constexpr,
++    C: tl.constexpr,
++    BLOCK_C: tl.constexpr,
++):
++    pid = tl.program_id(0).to(tl.int64)
++    t = pid // N
++    c = pid % N
++    if t >= T:
++        return
++    offs = tl.arange(0, BLOCK_C)
++    mask = offs < C
++    base = t * (N * C) + c * C
++    x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
++    w = tl.load(w_ptr + c * C + offs, mask=mask, other=0.0).to(tl.float32)
++    dy = tl.load(dnormed_ptr + base + offs, mask=mask, other=0.0)
++    rstd = tl.load(rstd_ptr + t * N + c)
++    g = dy * (1.0 + w)
++    dot = tl.sum(g * x, axis=0)
++    dx = rstd * g - x * (rstd * rstd * rstd) * (dot / C)
++    tl.store(dx_ptr + base + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
++
++
++def grouped_rmsnorm_fwd(x2d: torch.Tensor, weight: torch.Tensor, n: int, eps: float):
++    T, W = x2d.shape
++    C = W // n
++    normed = torch.empty(T, W, dtype=torch.float32, device=x2d.device)
++    rstd = torch.empty(T, n, dtype=torch.float32, device=x2d.device)
++    if T > 0:
++        grouped_rmsnorm_fwd_kernel[(T * n,)](x2d, weight, normed, rstd, T, N=n, C=C, EPS=eps, BLOCK_C=block_c(C))
++    return normed, rstd
+diff --git a/megatron/core/fusions/hyper_connection_backward.py b/megatron/core/fusions/hyper_connection_backward.py
+new file mode 100644
+--- /dev/null
++++ b/megatron/core/fusions/hyper_connection_backward.py
+@@ -0,0 +1,144 @@
++# SPDX-License-Identifier: Apache-2.0
++# Adapted from radixark/miles@452391f56cc71ac102212f80bb780a596c440313
++# miles/kernels/hyper_connection/hc.py and miles_plugins/top/qwen38_hc.py
++# Modified for Relax: package imports and private scratch lifetime.
++
++"""Existing FP32-chain hyper-connection VJPs from radixark/miles@452391f.
++
++Forward arithmetic is supplied by the caller; FP32 operations and reductions are preserved.
++"""
++import torch
++import torch.nn.functional as F
++import triton
++import triton.language as tl
++from megatron.core.fusions.grouped_rmsnorm import block_c, grouped_rmsnorm_bwd_kernel, grouped_rmsnorm_fwd
++
++@triton.jit(do_not_specialize=["T"])
++def _gate_mul_mean_bwd_kernel(
++    dmixed_ptr,  # fp32 [T, C]
++    gate_ptr,
++    normed_ptr,
++    dgate_ptr,  # fp32 out [T, n*C]
++    dnormed_ptr,  # fp32 out [T, n*C] (mix contribution only)
++    T,
++    N: tl.constexpr,
++    C: tl.constexpr,
++    BLOCK_C: tl.constexpr,
++):
++    t = tl.program_id(0).to(tl.int64)
++    if t >= T:
++        return
++    offs = tl.arange(0, BLOCK_C)
++    mask = offs < C
++    dm = tl.load(dmixed_ptr + t * C + offs, mask=mask, other=0.0) / N
++    for c in tl.static_range(N):
++        base = t * (N * C) + c * C
++        g = tl.load(gate_ptr + base + offs, mask=mask, other=0.0)
++        nrm = tl.load(normed_ptr + base + offs, mask=mask, other=0.0)
++        tl.store(dgate_ptr + base + offs, dm * nrm, mask=mask)
++        tl.store(dnormed_ptr + base + offs, dm * g, mask=mask)
++
++
++@triton.jit(do_not_specialize=["T"])
++def _combine_bwd_kernel(
++    dout_ptr,  # bf16 [T, n*C] (incoming grad, cast on load)
++    y_ptr,  # bf16 [T, C]
++    hpost_ptr,  # fp32 [T, n]
++    dy_ptr,  # out y dtype [T, C]
++    dhpost_ptr,  # fp32 out [T, n]
++    T,
++    N: tl.constexpr,
++    C: tl.constexpr,
++    BLOCK_C: tl.constexpr,
++):
++    t = tl.program_id(0).to(tl.int64)
++    if t >= T:
++        return
++    offs = tl.arange(0, BLOCK_C)
++    mask = offs < C
++    y = tl.load(y_ptr + t * C + offs, mask=mask, other=0.0).to(tl.float32)
++    dy = tl.zeros([BLOCK_C], dtype=tl.float32)
++    for c in tl.static_range(N):
++        base = t * (N * C) + c * C
++        do = tl.load(dout_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
++        a = tl.load(hpost_ptr + t * N + c)
++        dy += a * do
++        tl.store(dhpost_ptr + t * N + c, tl.sum(do * y, axis=0))
++    tl.store(dy_ptr + t * C + offs, dy.to(dy_ptr.dtype.element_ty), mask=mask)
++
++
++def _mm32(a, b):
++    """FP32 a @ b through aten::mm.out; the TOP batch-invariant override replaces only
++    the functional aten::mm/addmm and is BF16-only."""
++    out = torch.empty(a.shape[0], b.shape[1], dtype=torch.float32, device=a.device)
++    return torch.mm(a.float(), b.float(), out=out)
++
++
++def mix_inject_backward(*, x2d, weight, w_down, w_up, w_inject, rstd, n, eps, dmixed, dh_post):
++    """Gradients of the FP32 mix/inject chain, recomputed from the saved inputs."""
++    T, W = x2d.shape
++    C = W // n
++    normed, _ = grouped_rmsnorm_fwd(x2d, weight, n, eps)
++    z1 = _mm32(normed, w_down.t()) / n
++    gate = torch.sigmoid(_mm32(F.silu(z1), w_up.t()))
++    s1 = F.silu(z1)
++
++    dmixed = dmixed.float()
++    dgate = torch.empty(T, W, dtype=torch.float32, device=x2d.device)
++    dnormed = torch.empty(T, W, dtype=torch.float32, device=x2d.device)
++    if T > 0:
++        _gate_mul_mean_bwd_kernel[(T,)](dmixed, gate, normed, dgate, dnormed, T, N=n, C=C, BLOCK_C=block_c(C))
++
++    # Both buffers are private scratch; preserve each FP32 rounding boundary.
++    dgate.mul_(gate)
++    torch.sub(1.0, gate, out=gate)
++    dz2 = dgate.mul_(gate)
++    del dgate, gate, dmixed
++    dw_up = _mm32(dz2.t(), s1)
++    ds1 = _mm32(dz2, w_up)
++    del dz2, s1
++    sig_z1 = torch.sigmoid(z1)
++    dz1 = ds1 * sig_z1 * (1.0 + z1 * (1.0 - sig_z1))
++    dz1 = dz1 / n  # z1 = (N @ w_down^T) / n
++    del ds1, sig_z1, z1
++    dw_down = _mm32(dz1.t(), normed)
++    dnormed += _mm32(dz1, w_down)
++    del dz1
++
++    dw_inject = None
++    if w_inject is not None and dh_post is not None and dh_post.numel() > 0:
++        u = _mm32(normed, w_inject.t()) / n
++        sig_u = torch.sigmoid(u)
++        du = dh_post.float() * 2.0 * sig_u * (1.0 - sig_u)
++        du = du / n
++        dw_inject = _mm32(du.t(), normed).to(w_inject.dtype)
++        dnormed += _mm32(du, w_inject)
++
++    del normed
++    x_hat = (x2d.float().view(T, n, C) * rstd.unsqueeze(-1)).view(T, W)
++    dweight = (dnormed * x_hat).sum(dim=0).to(weight.dtype)
++
++    dx = torch.empty_like(x2d)
++    if T > 0:
++        grouped_rmsnorm_bwd_kernel[(T * n,)](x2d, weight, rstd, dnormed, dx, T, N=n, C=C, BLOCK_C=block_c(C))
++    return (
++        dx,
++        dweight,
++        dw_down.to(w_down.dtype),
++        dw_up.to(w_up.dtype),
++        dw_inject,
++        None,
++        None,
++    )
++
++
++def combine_backward(*, y2d, h_post, n, dout):
++    """(dy, FP32 dh_post) for out = residual + h_post[:, c, None] * y."""
++    T, W = dout.shape
++    C = W // n
++    dout = dout.contiguous()
++    dy = torch.empty_like(y2d)
++    dh_post = torch.empty(T, n, dtype=torch.float32, device=dout.device)
++    if T > 0:
++        _combine_bwd_kernel[(T,)](dout, y2d, h_post, dy, dh_post, T, N=n, C=C, BLOCK_C=block_c(C))
++    return dy, dh_post
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py
