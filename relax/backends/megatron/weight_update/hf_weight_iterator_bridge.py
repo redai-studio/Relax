@@ -499,7 +499,21 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         # (on the owning rank), so the rest of the pipeline sees a single merged model.
         merge_fn = self._merge_base_with_adapter if self.lora_merge_mode else None
 
-        def load_bucket(infos: Sequence[ParamInfo]) -> list[torch.nn.Parameter]:
+        def load_bucket(infos: Sequence[ParamInfo]) -> list[torch.Tensor]:
+            # A complete host PLE table can feed IPC one HF shard at a time.
+            if (
+                backup_done is None
+                and len(infos) == 1
+                and infos[0].name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX)
+                and infos[0].name in self._vanilla_key_map
+                and not getattr(self.args, "use_megatron_fsdp", False)
+                and not self.quantization_config
+                and mpu.get_tensor_model_parallel_world_size() == 1
+                and mpu.get_pipeline_model_parallel_world_size() == 1
+            ):
+                rows = megatron_local_weights[self._vanilla_key_map[infos[0].name]]
+                if rows.device.type == "cpu":
+                    return [rows]
             params = _load_to_gpu(
                 infos, megatron_local_weights, self._vanilla_key_map, device, rank, merge_fn=merge_fn
             )

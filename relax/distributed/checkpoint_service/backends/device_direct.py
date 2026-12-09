@@ -376,7 +376,7 @@ class DeviceDirectBackend(CommBackend):
         return result
 
     def _named_params_and_buffers(
-        self, name_filter: Callable[[str], bool] | None = None
+        self, name_filter: Callable[[str], bool] | None = None, *, rollout_only: bool = False
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Yield live weights or snapshots, translating names and preserving TP
         metadata.
@@ -395,7 +395,20 @@ class DeviceDirectBackend(CommBackend):
                     continue
                 if name_filter is not None and not name_filter(name):
                     continue
-                if tensor.device != self.device:
+                # The rollout-only Bridge path already exports host PLE as
+                # bounded HF shards. Preserve that source until the bucket stages
+                # each shard; moving the snapshot here materializes the whole table.
+                host_ple_shards = (
+                    self._use_bridge
+                    and rollout_only
+                    and tensor.device.type == "cpu"
+                    and name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight")
+                    and getattr(self.args, "tensor_model_parallel_size", None) == 1
+                    and getattr(self.args, "pipeline_model_parallel_size", None) == 1
+                    and not getattr(self.args, "use_megatron_fsdp", False)
+                    and not self.quantization_config
+                )
+                if tensor.device != self.device and not host_ple_shards:
                     moved = tensor.to(self.device)
                     copy_tensor_model_parallel_attributes(moved, tensor)
                     if hasattr(tensor, "parallel_mode"):
@@ -1384,7 +1397,11 @@ class DeviceDirectBackend(CommBackend):
             )
         ):
             return action() if self._is_pp_src_rank else None
-        control_group = mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
+        if getattr(self.args, "use_gloo_process_groups", False) and mpu.get_tensor_model_parallel_world_size() == 1:
+            # At TP1, DP×CP covers the entire PP stage without GPU staging for status messages.
+            control_group = mpu.get_data_parallel_group_gloo(with_context_parallel=True)
+        else:
+            control_group = mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
         if control_group is None or dist.get_world_size(control_group) <= 1:
             return action() if self._is_pp_src_rank else None
         source_rank = dist.get_global_rank(control_group, 0)
@@ -1446,7 +1463,7 @@ class DeviceDirectBackend(CommBackend):
                     if (rollout_only and skip_rollout_names)
                     else (lambda n: ".experts." not in n)
                 )
-                for name, param in self._named_params_and_buffers(name_filter=non_exp_filter):
+                for name, param in self._named_params_and_buffers(name_filter=non_exp_filter, rollout_only=rollout_only):
                     if not self._should_sync_tensor(name, param):
                         continue
                     skip_rollout = name in skip_rollout_names
@@ -2084,7 +2101,15 @@ class DeviceDirectBackend(CommBackend):
             time.sleep(0.1)
         completed = False
         try:
-            # Prepare payload for weight update
+            # CPU-offloaded PLE exports one HF shard per bucket. NCCL needs
+            # CUDA storage; keep staging alive until send and receiver updates finish.
+            send_tensors = [
+                param.data
+                if param.is_cuda
+                else param.data.to(device=self.device, memory_format=torch.contiguous_format)
+                for _, param in converted_named_tensors
+            ]
+            # Prepare payload only after staging succeeds, before receivers wait.
             weight_payload = {
                 "names": [name for name, _ in converted_named_tensors],
                 "dtypes": [str(param.dtype).replace("torch.", "") for _, param in converted_named_tensors],
@@ -2101,10 +2126,9 @@ class DeviceDirectBackend(CommBackend):
             }
             futures = self._batch_request("/update_weights_from_distributed", weight_payloads, get_rank=True)
 
-            # Broadcast weights via PyTorch distributed
             handles = []
-            for _, param in converted_named_tensors:
-                handles.append(dist.broadcast(param.data, 0, group=self._model_update_groups, async_op=True))
+            for tensor in send_tensors:
+                handles.append(dist.broadcast(tensor, 0, group=self._model_update_groups, async_op=True))
             for handle in handles:
                 handle.wait()
             ray.get(futures)  # Ensure remote update completes
