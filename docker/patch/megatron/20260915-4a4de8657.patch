@@ -2418,8 +2418,33 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
 +            or getattr(packed_seq_params, "local_cp_size", None) is not None
 +        ):
 +            raise ValueError("Input-halo PLE does not support dynamic context parallelism")
++        from relax.utils.env import Envs
++
++        sharded_bounds = None
++        route = None
++        if Envs.RELAX_QWEN38_PLE_SHARDED:
++            from relax.backends.megatron.qsa_layout_metadata import valid_physical_layout
++
++            if (
++                use_input_halo
++                or Envs.RELAX_QWEN38_PLE_STREAMED
++                or getattr(packed_seq_params, "cp_group", None) is not None
++                or getattr(packed_seq_params, "local_cp_size", None) is not None
++                or getattr(packed_seq_params, "cp_partition_mode", "zigzag") != "zigzag"
++                or cu_seqlens is None
++                or parallel_state.get_context_parallel_world_size() != 2
++                or parallel_state.get_tensor_model_parallel_world_size() != 4
++                or not self.config.sequence_parallel
++            ):
++                raise ValueError("Sharded PLE requires static zigzag THD, TP4 with SP and CP2")
++            layout = valid_physical_layout(packed_seq_params)
++            if layout is None:
++                raise ValueError("Sharded PLE requires producer-bound physical THD boundaries")
++            sharded_bounds = layout[2]
 +        for module in ple_modules:
 +            module.prepare(input_ids, cu_seqlens=cu_seqlens)
++            if sharded_bounds is not None:
++                route = module.prepare_sharded(sharded_bounds, route)
 +            if use_input_halo and parallel_state.get_context_parallel_world_size() > 1:
 +                from megatron.core.transformer.ple_input_halo_cp import prepare_input_halo_cp
 +                prepare_input_halo_cp(module, packed_seq_params)
@@ -2538,7 +2563,7 @@ diff --git a/megatron/core/transformer/per_layer_embedding.py b/megatron/core/tr
 new file mode 100644
 --- /dev/null
 +++ b/megatron/core/transformer/per_layer_embedding.py
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,632 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Per-Layer (hashed n-gram) Embedding of Qwen4-Exp / Qwen3.8-Flash-Next.
@@ -2965,6 +2990,14 @@ new file mode 100644
 +        # of the sbhd SP-sharded path. None means sbhd / CP=1.
 +        self._cp_packed_seq_params: Optional["PackedSeqParams"] = None
 +
++    def prepare_sharded(self, physical_bounds: tuple[int, ...], route):
++        """Attach this layer's IDs and the shared route to its checkpointed microbatch state."""
++        from relax.models.qwen3_8.ops.ple_sharded import prepare_sharded_ple
++
++        state = prepare_sharded_ple(self, physical_bounds, route)
++        self._cp_packed_seq_params.sharded_ple = state
++        return state.route
++
 +    def capture_checkpoint_state(self) -> Tuple[Optional[Tensor], Optional[Tensor], Optional["PackedSeqParams"]]:
 +        """Keep this microbatch's input references for activation recomputation."""
 +        return self._ngram_ids, self._position_in_sequence, self._cp_packed_seq_params
@@ -3068,10 +3101,18 @@ new file mode 100644
 +    # ------------------------------------------------------------------ forward
 +    def forward(self, hidden_states: Tensor) -> Tensor:
 +        """[s_local, b, n*C] streams -> [s_local, b, n*C] PLE update (to be added by the layer)."""
++        from relax.utils.env import Envs
++
++        if Envs.RELAX_QWEN38_PLE_SHARDED:
++            from relax.models.qwen3_8.ops.ple_sharded import sharded_forward
++
++            state = getattr(self._cp_packed_seq_params, "sharded_ple", None)
++            if state is None:
++                raise RuntimeError("Sharded PLE requires the matching GPTModel to prepare each microbatch.")
++            return sharded_forward(self, hidden_states, state)
 +        if os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1" and parallel_state.get_context_parallel_world_size() > 1:
 +            from megatron.core.transformer.ple_input_halo_cp import forward_input_halo
 +            return forward_input_halo(self, hidden_states)
-+        from relax.utils.env import Envs
 +        if Envs.RELAX_QWEN38_PLE_STREAMED:
 +            from relax.models.qwen3_8.ops.ple_stream import _streamed_forward
 +            return _streamed_forward(self, hidden_states)
