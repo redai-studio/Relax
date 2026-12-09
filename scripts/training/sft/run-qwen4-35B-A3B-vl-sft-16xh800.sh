@@ -17,15 +17,31 @@ env = {
     "RELAX_QWEN38_HC_FUSED_COMBINE": "1",
     "RELAX_QWEN38_QSA_FUSED_SELECTOR": "1",
 }
-for name in ("NCCL_IB_DISABLE", "NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME",
-             "RELAX_LORA_SHARE_EXPERT_ADAPTERS", "RELAX_LORA_EXCLUDE_FROZEN_MODULES"):
+for name in (
+    "NCCL_IB_DISABLE",
+    "NCCL_SOCKET_IFNAME",
+    "GLOO_SOCKET_IFNAME",
+    "RELAX_LORA_SHARE_EXPERT_ADAPTERS",
+    "RELAX_LORA_EXCLUDE_FROZEN_MODULES",
+):
     if name in os.environ:
         env[name] = os.environ[name]
 print(json.dumps(env))
 PYENV
 )
+
 export GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-256}"
 export NUM_STEPS="${NUM_STEPS:-25}"
-exec bash "$(dirname "${BASH_SOURCE[0]}")/run-qwen4-35B-A3B-vl-sft-16xgpu.sh" \
-    --tensor-model-parallel-size 2 --pipeline-model-parallel-size 4 --expert-model-parallel-size 4 \
-    --overlap-grad-reduce --overlap-param-gather --overlap-cpu-optimizer-d2h-h2d --train-env-vars "$train_env" "$@"
+
+train_args=(
+    --tensor-model-parallel-size 2
+    --pipeline-model-parallel-size 4
+    --expert-model-parallel-size 4
+
+    --overlap-grad-reduce
+    --overlap-param-gather
+    --overlap-cpu-optimizer-d2h-h2d
+    --train-env-vars "$train_env"
+)
+
+exec bash "$(dirname "${BASH_SOURCE[0]}")/run-qwen4-35B-A3B-vl-sft-16xgpu.sh" "${train_args[@]}" "$@"
