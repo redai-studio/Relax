@@ -196,7 +196,7 @@ def _bypass_output_layer(
     # `_chunked_call()` and its backward already all-reduces dx over TP, so the
     # gather must only split the gradient and the per-chunk reduction must stay
     # enabled for any fallback chunk.
-    gather_input_grad = not fused_linear_ce
+    gather_input_grad = (base_head is output_layer) and not fused_linear_ce
     chunk_dgrad_via_gather = sp_enabled and gather_passthrough and gather_input_grad
 
     if sp_enabled and gather_passthrough:
