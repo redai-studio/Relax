@@ -26,7 +26,9 @@ def sampling_replay_response_indices(
         return indices
     if allgather_cp and not cp_output_is_zigzag:
         # Contiguous CP shards are in predictor coordinates (target minus one).
-        response_start = sum(total_lengths[:sample_index]) + total_length - response_length - 1
+        # THD packs samples into one sequence; BSHD shards each batch row independently.
+        sample_start = sum(total_lengths[:sample_index]) if qkv_format == "thd" else 0
+        response_start = sample_start + total_length - response_length - 1
         start = max(response_start, cp_rank * local_seq_length)
         end = min(response_start + response_length, (cp_rank + 1) * local_seq_length)
         return indices[max(0, start - response_start) : max(0, end - response_start)]
