@@ -1249,6 +1249,16 @@ def get_data_from_transfer_queue(
     # per micro-batch by get_batch).
     if has_multimodal and mm_inputs is not None:
         rollout_data["multimodal_train_inputs"] = mm_inputs
+    first_stage_only = getattr(args, "first_stage_only_mm_fields", ())
+    if (
+        first_stage_only
+        and rollout_data.get("multimodal_train_inputs") is not None
+        and not mpu.is_pipeline_first_stage()
+    ):
+        rollout_data["multimodal_train_inputs"] = [
+            {key: value for key, value in sample.items() if key not in first_stage_only} if sample else None
+            for sample in rollout_data["multimodal_train_inputs"]
+        ]
 
     if post_process:
         post_process_rollout_data(args, rollout_data)
@@ -1295,7 +1305,11 @@ def post_process_rollout_data(args, rollout_data):
         rollout_data.clear()
         rollout_data.update(expanded)
 
-    from relax.backends.megatron.cp_utils import maybe_padded_total_lengths, slice_log_prob_with_cp
+    from relax.backends.megatron.cp_utils import (
+        maybe_padded_total_lengths,
+        needs_unsplit_forward,
+        slice_log_prob_with_cp,
+    )
 
     replay_consumer = replay_data_manager.register_consumer(rollout_kinds(args))
     replay_consumer.receive_references(rollout_data)
@@ -1327,26 +1341,26 @@ def post_process_rollout_data(args, rollout_data):
         ]
     # NOTE: multimodal_train_inputs are intentionally left on CPU here. Moving
     # the whole batch's pixel tensors to GPU up front would spike memory
+    uses_megatron_cp = args.train_backend == "megatron"
     if args.qkv_format == "bshd":
         # TODO: micro-batch wise dynamic, possibly move to @data.py:get_data_iterator
         max_seq_len = max(rollout_data["total_lengths"])
 
         # pad to reduce memory fragmentation and maybe make the computation faster
-        pad_size = (
-            mpu.get_tensor_model_parallel_world_size() if args.train_backend == "megatron" else 1
-        ) * args.data_pad_size_multiplier
+        tp_size = mpu.get_tensor_model_parallel_world_size() if uses_megatron_cp else 1
+        pad_size = tp_size * args.data_pad_size_multiplier
+        if uses_megatron_cp and getattr(args, "allgather_cp", False):
+            # Finalize BSHD physical length before response fields are CP-sliced.
+            pad_size *= 2 * mpu.get_context_parallel_world_size()
         max_seq_len = (max_seq_len + pad_size - 1) // pad_size * pad_size
 
         rollout_data["max_seq_lens"] = [max_seq_len] * len(rollout_data["tokens"])
 
-    uses_megatron_cp = args.train_backend == "megatron"
     padded_total_lengths = (
         maybe_padded_total_lengths(
             rollout_data["total_lengths"],
             args.qkv_format,
-            getattr(args, "is_vl_model", False)
-            or "multimodal_train_inputs" in rollout_data
-            or getattr(args, "uses_unsplit_forward", False),
+            needs_unsplit_forward(args, "multimodal_train_inputs" in rollout_data),
             args=args,
         )
         if uses_megatron_cp

@@ -640,6 +640,7 @@ class SFTStreamingDataset:
                 raise ValueError("CPT capacity must be >= 2")
         self.path = path
         self.tokenizer = tokenizer
+        self._sft_adapter = getattr(tokenizer, "__dict__", {}).get("relax_sft_adapter")
         self.processor_pool = processor_pool
         self.capacity = capacity
         self.prompt_key = prompt_key
@@ -721,6 +722,7 @@ class SFTStreamingDataset:
             batch_text = (
                 training_mode == "sft"
                 and task_type == "causal_lm"
+                and self._sft_adapter is None
                 and not multimodal_keys
                 and not (loss_last_turn_only or loss_ignore_empty_think or loss_mask_reasoning)
                 and supports_text_chat_batching(tokenizer, apply_chat_template_kwargs)
@@ -1154,6 +1156,7 @@ class SFTStreamingDataset:
         collect_metric_groups: bool = True,
     ) -> "_RenderedSample | None":
         cpt_rendered_text = None
+        sft_processor_text = None
         if encoding is not None:
             short_ids, short_mask = encoding
         elif self.training_mode == "cpt" and self.cpt_template == "multimodal":
@@ -1173,6 +1176,16 @@ class SFTStreamingDataset:
             short_mask = mask_cpt_media_tokens(short_ids, self.tokenizer, self._pad_token_ids)
         elif self.training_mode == "cpt":
             short_ids, short_mask = render_cpt(sample, tokenizer=self.tokenizer, template=self.cpt_template)
+        elif self._sft_adapter is not None:
+            short_ids, short_mask, sft_processor_text = self._sft_adapter.render(
+                sample,
+                tokenizer=self.tokenizer,
+                idx=idx,
+                apply_chat_template_kwargs=self.apply_chat_template_kwargs,
+                last_turn_only=self.loss_last_turn_only,
+                ignore_empty_think=self.loss_ignore_empty_think,
+                mask_reasoning=self.loss_mask_reasoning,
+            )
         else:
             short_ids, short_mask = render_with_loss_mask(
                 sample,
@@ -1193,8 +1206,9 @@ class SFTStreamingDataset:
         rendered_text = None
         processor_kwargs = None
         if has_multimodal_content(sample):
-            encoder_cls = qwen4_chat_encoder(self.tokenizer)
-            if self.training_mode != "cpt" and encoder_cls is not None:
+            if sft_processor_text is not None:
+                rendered_text = sft_processor_text
+            elif self.training_mode != "cpt" and (encoder_cls := qwen4_chat_encoder(self.tokenizer)) is not None:
                 if any(m.role == "tool" and m.tool_call_id is not None for m in sample.messages):
                     # Native encoding reorders correlated tool results into call order.
                     messages = encoder_cls(self.tokenizer).normalize_messages(qwen4_chat_messages(sample))
@@ -1298,6 +1312,8 @@ class SFTStreamingDataset:
             loss_mask = mask_cpt_media_tokens(tokens, self.tokenizer, self._pad_token_ids)
         elif prompt_ids is None:
             loss_mask = rendered.short_mask
+        elif self._sft_adapter is not None and self._sft_adapter.has_image_offsets(mm_inputs):
+            loss_mask = self._sft_adapter.expand_loss_mask(rendered.short_ids, rendered.short_mask, tokens, mm_inputs)
         elif precomputed_mask is not None:
             loss_mask = _to_long_tensor(precomputed_mask)
             if loss_mask.shape != tokens.shape:
@@ -1311,6 +1327,7 @@ class SFTStreamingDataset:
                 media_token_wrappers=_gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids),
             )
         untruncated_tokens = tokens
+        prompt_capacity = self.capacity
         if self.task_type == "seq_cls":
             if tokens.numel() == 0:
                 raise ValueError(
@@ -1322,16 +1339,19 @@ class SFTStreamingDataset:
                     f"Sequence classification capacity must leave room for one prompt token and one sentinel; "
                     f"got capacity={self.capacity}"
                 )
-            result = self._apply_oversize_strategy(
-                tokens=tokens,
-                loss_mask=torch.zeros_like(tokens),
-                idx=rendered.idx,
-                has_multimodal=mm_inputs is not None,
-                capacity_override=prompt_capacity,
-            )
-            if result is None:
-                return None
-            tokens, _ = result
+        result = self._apply_oversize_strategy(
+            tokens=tokens,
+            loss_mask=loss_mask,
+            idx=rendered.idx,
+            has_multimodal=mm_inputs is not None,
+            capacity_override=prompt_capacity,
+        )
+        if result is None:
+            return None
+        tokens, loss_mask = result
+        if self._sft_adapter is not None and tokens is not untruncated_tokens:
+            self._sft_adapter.validate_truncation(untruncated_tokens, tokens, mm_inputs)
+        if self.task_type == "seq_cls":
             sentinel = torch.tensor(
                 [self.classification_sentinel_token_id],
                 dtype=tokens.dtype,
@@ -1339,16 +1359,6 @@ class SFTStreamingDataset:
             )
             tokens = torch.cat([tokens, sentinel])
             loss_mask = torch.ones(1, dtype=torch.long, device=tokens.device)
-        else:
-            result = self._apply_oversize_strategy(
-                tokens=tokens,
-                loss_mask=loss_mask,
-                idx=rendered.idx,
-                has_multimodal=mm_inputs is not None,
-            )
-            if result is None:
-                return None
-            tokens, loss_mask = result
         if tokens is not untruncated_tokens and mm_inputs is not None and is_kimi_k3_tokenizer(self.tokenizer):
             image_token_id = self.tokenizer.convert_tokens_to_ids("<|media_pad|>")
             before = int(torch.count_nonzero(untruncated_tokens == image_token_id))

@@ -286,6 +286,10 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         buckets = _bucket_experts_by_owner(
             infos, self.args.update_weight_buffer_size, layout, receive_budget=self._routed_ipc_budget
         )
+        if allow_replicas:
+            layout = dataclasses.replace(
+                layout, routed_expert_projection=self._bridge_converter.routed_expert_projection
+            )
         router = ExpertRouter(layout, payload_group=payload_group, metadata_group=metadata_group)
         if getattr(self, "_packed_expert_sync", False):
             self.configure_direct_experts(None)
