@@ -4,7 +4,7 @@
 
 ## 概述
 
-Relax 框架集成了多种策略梯度算法，均通过 `--advantage-estimator` 参数选择。GRPO、Score Centering、RLOO、CISPO、GSPO 与 SAPO 共享 Actor/Rollout 服务拓扑；RLOO 仅支持同步固定批量，PPO 还需要 Critic 与 Advantages 服务，应分别遵守专用配置。
+Relax 框架集成了多种策略梯度算法，通过 `--advantage-estimator` 参数选择；Sampling Replay 则通过独立开关 `--use-rollout-sampling-replay` 启用，沿用原配置的 advantage estimator。GRPO、Score Centering、RLOO、CISPO、GSPO 与 SAPO 共享 Actor/Rollout 服务拓扑；RLOO 仅支持同步固定批量，PPO 还需要 Critic 与 Advantages 服务，应分别遵守专用配置。
 
 ## 支持的算法
 
@@ -13,6 +13,7 @@ Relax 框架集成了多种策略梯度算法，均通过 `--advantage-estimator
 | **PPO**                   | `--advantage-estimator ppo`                          | Actor-Critic、token 级 GAE                                                   |
 | **GRPO**                  | `--advantage-estimator grpo`                         | 默认、大多数场景                                                             |
 | **Score Centering（SC）** | `--advantage-estimator score_centering`              | 校正 rollout 与训练分布不一致时的平均 score 漂移（支持纯文本与标准图像输入） |
+| **Sampling Replay**       | `--use-rollout-sampling-replay`                      | 截断采样下在实际支持集上计算 Actor logprob，沿用 GRPO 或 PPO                 |
 | **REINFORCE++**           | `--advantage-estimator reinforce_plus_plus`          | token KL-to-go 与全局归一化                                                  |
 | **REINFORCE++-baseline**  | `--advantage-estimator reinforce_plus_plus_baseline` | group baseline 与独立 k2 KL                                                  |
 | **RLOO**                  | `--advantage-estimator rloo`                         | 无偏基线、非裁剪 REINFORCE                                                   |
@@ -43,6 +44,10 @@ SC 从 sampled-token 的 score 中减去生成分布下的平均 score，修正 
 **默认 SC 使用组内减均值、不除标准差的 advantage 模式。** 这与[原作者实现的默认 `group_centered` 配置](https://github.com/martin-marek/score-centering/blob/7c56e9ee2972aa57f446cf564de1a1658d14b321/train_rl.py#L53-L58)一致：[原实现](https://github.com/martin-marek/score-centering/blob/7c56e9ee2972aa57f446cf564de1a1658d14b321/losses.py#L107-L124)保持对齐。Relax 的 `score_centering` 预设据此采用 `group_mean`。
 
 可从现有 text-only Megatron GRPO recipe 切换，包含原生单轮、文本 Agentic/自定义多轮与 partial rollout；文本工具调用及工具返回仍属于 text-only 范围。沿用 recipe 的 Colocate、Hybrid、Fully Async 和 TP/DP/PP/CP 配置，工具观测 token 沿用现有 loss mask。自定义生成或数据转换函数须保留 sampled log-q 以及对齐的 `rollout_topk_token_ids`、`rollout_topk_log_probs`；当前 FSDP diffusion 训练入口不属于该文本 token loss 路径。也支持基于标准 SGLang rollout 的图像多模态 recipe（暂不支持音视频、图像 Agentic 及自定义 rollout / 数据转换）。
+
+### Sampling Replay 与 R3
+
+R3 重放每个 token 的 MoE 专家路由。Sampling Replay 重放同一 token 在词表上实际保留的候选，两者可以同时启用。使用 top-k/top-p 截断、希望沿用 GRPO 或 PPO 目标时，选 Sampling Replay。全词表采样（`--rollout-top-p 1.0 --rollout-top-k -1`）需要修正 score 漂移时，选 Score Centering，也可以搭配 R3。Sampling Replay 与 Score Centering 不能同时启用。
 
 ### REINFORCE++ 两个变体
 
@@ -109,6 +114,17 @@ python3 -m relax.entrypoints.train \
     "${OPTIMIZER_ARGS[@]}" \
     ...
 ```
+
+### 示例：在现有 GRPO 或 R3 recipe 中启用 Sampling Replay
+
+[八卡 OpenR1MM 训练脚本](../../scripts/training/multimodal/run-qwen35-35B-A3B-8xgpu-openr1mm-r3.sh) 已开启 GRPO 和 R3，在 `ray job submit` 前加入两行即可：
+
+```bash
+ROLLOUT_ARGS+=(--use-rollout-sampling-replay --rollout-top-k 64)
+SGLANG_ARGS+=(--sglang-sampling-backend pytorch)
+```
+
+标准文本 GRPO 脚本也使用这组参数，无需开启 R3。示例只按 top-k 截断；如需叠加 top-p，在 `ROLLOUT_ARGS` 中加入 `--rollout-top-p 0.95`。
 
 ### 示例：在现有文本 GRPO recipe 中启用 SC
 
@@ -218,6 +234,16 @@ bash scripts/training/text/run-qwen3-4B-8xgpu.sh
 | `--eps-clip-high`       | 与 `--eps-clip` 相同 | 上方裁剪边距（ratio 上界 = `1 + eps_clip_high`）                                                                                       |
 | `--clip-grad`           | —                    | 梯度裁剪范数，CISPO 下推荐设为 `1.0`                                                                                                   |
 | `--kl-coef`             | `0.0`                | KL 惩罚系数；当前同步 PPO 会将非零值重置为 `0.0`，REINFORCE++ 等算法可使用                                                             |
+
+### Sampling Replay 参数
+
+| 参数                                  | 用法                                                                                                           |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `--use-rollout-sampling-replay`       | 默认关闭。要求 Megatron `policy_loss` 与标准 SGLang 文本或图像 rollout；沿用原配置的 `--advantage-estimator`。 |
+| `--rollout-top-k` / `--rollout-top-p` | top-k 必须是正整数；top-p 大于 0 且不超过 1。各请求须使用一致的采样参数。                                      |
+| `--sglang-sampling-backend`           | 设为 `pytorch`，由 SGLang 返回实际保留的 ID 和对应的行为策略 logprob。                                         |
+
+符合条件的在线训练默认经 [Replay Manager](../../docs/zh/guide/replay-manager.md) 传引用。设 `RELAX_REPLAY_REFERENCES=0` 可直传 CSR；两种交付方式使用相同的支持集。完整约束与诊断指标见[算法参考](../../docs/zh/examples/algorithms.md#sampling-replay)。
 
 ### Score Centering 新增参数
 
@@ -385,6 +411,7 @@ examples/algorithms/
 - [Relax 算法文档](../../docs/en/examples/algorithms.md)
 - [GRPO - DeepSeekMath](https://arxiv.org/abs/2402.03300)
 - [SC - Score Centering Stabilizes Off-policy Reinforcement Learning](https://arxiv.org/abs/2609.20807)
+- [Sampling Replay：DeepSeek-V3.2 的 Keep Sampling Mask](https://arxiv.org/abs/2512.02556)
 - [CISPO - MiniMax-M1](https://arxiv.org/abs/2506.13585)
 - [PPO - Proximal Policy Optimization](https://arxiv.org/abs/1707.06347)
 - [REINFORCE++ - Simple Efficient Alignment](https://arxiv.org/abs/2501.03262)

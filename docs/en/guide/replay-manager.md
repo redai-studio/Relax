@@ -1,15 +1,16 @@
 # Replay Manager
 
-Replay Manager lets Megatron reuse the MoE expert routes and frozen visual embeddings that SGLang produced during rollout. The two built-in replay kinds are `moe` (R3) and `mm_embedding`. The diagram follows online **reference delivery** from one generation request to the training microbatch that consumes it. For offline reproduction of a training step, see [Trajectory Replay](./trajectory-replay.md).
+Replay Manager delivers three kinds of rollout data to Megatron: MoE expert routes (`moe`, R3), frozen visual embeddings (`mm_embedding`) and vocabulary sampling support (`sampling`, Sampling Replay). The diagram follows online **reference delivery** from one generation request to the training microbatch that consumes it. For offline reproduction of a training step, see [Trajectory Replay](./trajectory-replay.md).
 
 ## Architecture and ownership
 
 ```mermaid
 flowchart TB
-    S["SGLang capture<br/>MoE routes · post-merger visual embeddings"]
+    S["SGLang capture<br/>MoE routes · visual embeddings · sampling support"]
     P["SGLangProducer<br/>publish immutable bodies, then return references"]
     S --> P
     P -->|references| N["Native rollout<br/>one request may return several rows"]
+    S -->|kept vocabulary IDs per token| N
     P -->|references| A["Agentic Session<br/>accepted token spans and selected branches"]
     N --> W["Shared sample write<br/>put_rollout_batch / ReplayRegion.put"]
     A -->|selected exports and image leases| W
@@ -22,11 +23,13 @@ flowchart TB
         Q["Training partition<br/>sample fields and rollout_replay_refs"]
     end
     P -->|body blocks| B
+    W -->|sampling CSR chunks| B
     W -->|attach to partition, then enqueue| Q
     Q -->|sample references| C["MegatronConsumer"]
     B -->|leased reads| C
     C --> R["Local MoE layers<br/>route rows in microbatch token order"]
     C --> M["Input pipeline stage<br/>frozen visual outputs"]
+    C --> V["Actor output stage<br/>score tokens on recorded support"]
     K["ReplayKind registration<br/>QSA / DSA indexer · unimplemented"]
     K -. future capture adapter .-> P
     K -. future model binding .-> C
@@ -45,6 +48,14 @@ SGLang captures expert IDs by token and layer, and captures visual embeddings af
 | Colocated | Prepare the routes and visual inputs before training from the collected batch. |
 | Hybrid | Prepare R3 for the scheduled microbatches. After merging sub-batches, rebind the visual inputs to the merged batch. |
 | Fully async | When the schedule fetches the actual microbatch, bind the routes for the current model chunk and the visual inputs where needed. MM has the PP restrictions below. |
+
+### Sampling support delivery
+
+With `--use-rollout-sampling-replay`, native rollout records one CSR row per response token: `offsets` (`int64`, response length + 1) index the flattened vocabulary `ids` (`int32`). Before queueing a completed sample, the producer writes the offsets followed by the IDs to `ReplayRegion` in chunks of up to 1 MiB (262,144 int32 words). The queue row carries `rollout_replay_refs["sampling"]`; it can carry a `moe` reference in the same manifest.
+
+The Actor resolves the references after dynamic batching determines the microbatch order. It batch-reads whole chunks for the distinct references and rebuilds the CPU CSR tensors in sample order, including on the CPU prepack path. The Critic does not request sampling references. The training partition and reader leases govern when the bodies can be reclaimed.
+
+Sampling Replay and R3 share the default delivery policy. With `RELAX_REPLAY_REFERENCES` unset, supported online Megatron recipes use references (colocated, hybrid or fully async, with packed THD, static CP and no combined 1F1B MoE overlap). For standard internal SGLang rollout with Sampling Replay, automatic reference selection also requires SGLang PP=1. Set `RELAX_REPLAY_REFERENCES=0` to fall back to inline delivery. The queue then carries `rollout_sampling_mask_ids` and `rollout_sampling_mask_offsets`. See [Sampling Replay](../examples/algorithms.md#sampling-replay) for the sampling settings.
 
 ### How reference R3 differs from the original path
 

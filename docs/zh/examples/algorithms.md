@@ -1,6 +1,6 @@
 # 算法参考
 
-Relax 支持多种策略梯度算法，均通过 `--advantage-estimator` 参数选择。本文档覆盖 PPO 与主要 GRPO-family 算法（OPD 在线策略蒸馏请参阅[单独文档](./on-policy-distillation.md)）。
+通过 `--advantage-estimator` 选择策略梯度算法。要让 Actor 在采样时记录的支持集上计算 logprob，可在 GRPO 或 PPO 配置中启用 `--use-rollout-sampling-replay`。本文档覆盖 PPO 与主要 GRPO-family 算法（OPD 在线策略蒸馏请参阅[单独文档](./on-policy-distillation.md)）。
 
 GRPO、Score Centering、RLOO、CISPO、GSPO、SAPO 与 M2PO 使用相同的 Actor/Rollout 服务拓扑；其中 RLOO 仅支持同步模式，并要求固定批量不变量。PPO 还需要 Critic 模型与 Advantages 服务，因此应从 [PPO 训练配置](../guide/ppo-training.md)开始，而不是只替换 `GRPO_ARGS`。
 
@@ -111,6 +111,46 @@ bash scripts/entrypoint/ray-job.sh \
 `RAY_ADDRESS` 是 Ray Jobs HTTP 地址。`USE_SC=1 USE_TIS=0` 运行 SC；将 `USE_TIS` 改为 `1` 运行 SC 内部 TIS。`USE_SC=0` 使用原生 RLOO，同样通过 `USE_TIS` 控制是否开启原生 TIS。脚本默认 `USE_SC=0 USE_TIS=0`，选择实验时应显式设置两个开关。
 
 该配方使用 BF16 trainer、FP8 sampler、学习率 0.01 的 SGD，训练 400 步。这些是实验设置，SC 本身不要求 SGD。在线验证使用 FP8 sampler。每次独立运行应更换 `EXP_NAME`；当前 SGD 完整优化器恢复的限制见准备说明。
+
+---
+
+## Sampling Replay
+
+Sampling Replay 沿用 [DeepSeek-V3.2](https://arxiv.org/abs/2512.02556) 的 *Keep Sampling Mask* 做法。SGLang 为每个生成 token 记录经过 top-k/top-p 筛选后保留的词表 ID。Megatron 计算采样 token 的 logprob 时，只在这些 ID 上对 Actor logits 做归一化。若只剩一个候选，该 token 的条件 logprob 为 `0`。GRPO 和 PPO 沿用各自的 advantage 估计与裁剪目标。
+
+### 配置
+
+在 Megatron 的 `policy_loss` 配置中启用 `--use-rollout-sampling-replay`，使用标准 SGLang rollout，输入可以是纯文本或图像。图像输入会核对 rollout 与训练 processor 展开后的 prompt，确保第一行支持集对应第一个回答 token。
+
+| 参数 | 要求 |
+|------|------|
+| `--sglang-sampling-backend` | 设为 `pytorch`；SGLang 须返回保留的 ID 和每个候选的行为策略 logprob |
+| `--rollout-top-k` | 正整数；默认值 `-1` 关闭 top-k，不能用于重放 |
+| `--rollout-top-p` | 大于 0 且不超过 1，默认 `1.0` |
+| `--rollout-temperature` | 有限且不小于 `1e-6`，默认 `1.0` |
+
+各请求须沿用同一组采样参数。Sampling Replay 不能与 Score Centering 或 OPD 同时启用。当前不支持 Agentic rollout、自定义生成或数据转换、外部 rollout 引擎及推测解码。
+
+### 诊断指标
+
+`train/train_rollout_logprob_abs_diff` 比较 Actor 与 rollout 对采样 token 给出的 logprob。OpenR1MM 的 R3 脚本已开启 `--use-tis`，其内置实现还会记录 `train/mismatch_k3_kl`。若为 Sampling Replay 显式开启 `--get-mismatch-metrics`，须同时指定 `--custom-tis-function-path`。Sampling Replay 两侧都按记录的支持集归一化；Score Centering 的 Actor logprob 按全词表归一化，两者的 mismatch 分母不同。
+
+### 快速开始
+
+[OpenR1MM 训练脚本](../../../scripts/training/multimodal/run-qwen35-35B-A3B-8xgpu-openr1mm-r3.sh) 使用八张 GPU，已开启 GRPO 和 R3。在脚本的 `ray job submit` 前加入两行：
+
+```bash
+ROLLOUT_ARGS+=(--use-rollout-sampling-replay --rollout-top-k 64)
+SGLANG_ARGS+=(--sglang-sampling-backend pytorch)
+```
+
+从仓库根目录运行：
+
+```bash
+bash scripts/training/multimodal/run-qwen35-35B-A3B-8xgpu-openr1mm-r3.sh
+```
+
+此配置只按 top-k 截断。若还要使用 top-p，在 `ROLLOUT_ARGS` 中加入 `--rollout-top-p 0.95`。引用与直传的区别见 [Replay Manager](../guide/replay-manager.md)。
 
 ---
 
@@ -417,7 +457,8 @@ M2PO_ARGS=(
 |------|---------------|---------|-----------|
 | **PPO** | Critic value + GAE | PPO-Clip（硬裁剪） | 当前同步拓扑中禁用 |
 | **GRPO** | 组相对奖励 | PPO-Clip（硬裁剪） | 可选 KL loss |
-| **Score Centering** | 组内减均值，不除组标准差 | 中心化 score，可选内部 TIS/MIS | reward-side KL 禁用；可选直接 KL loss |
+| **Score Centering**（含无截断全词表采样） | 组内减均值，不除组标准差 | 中心化 score，可选内部 TIS/MIS | reward-side KL 禁用；可选直接 KL loss |
+| **Sampling Replay**（截断采样） | 沿用 GRPO 或 PPO | 用支持集上的 Actor logprob 计算 PPO-Clip | 沿用原配置 |
 | **REINFORCE++** | Token KL-to-go return + 全局 token 归一化 | PPO-Clip（硬裁剪） | shaped reward 中的 k1 KL |
 | **REINFORCE++-baseline** | Inclusive group mean + 全局 token 归一化 | PPO-Clip（硬裁剪） | 独立 k2 KL loss |
 | **CISPO** | 组相对奖励 | Stop-gradient 系数 | 推荐 KL loss |
@@ -425,6 +466,8 @@ M2PO_ARGS=(
 | **SAPO** | 组相对奖励 | Sigmoid 门控 | 温度控制 |
 | **M2PO** | 原始样本奖励广播到 token | 二阶矩自适应裁剪 | 可选 KL loss（大 staleness / off-policy 场景优先） |
 | **RLOO** | Leave-one-out 基线 | 非裁剪 REINFORCE | 可选 KL loss（同 GRPO） |
+
+截断采样下，GRPO/PPO 可用 Sampling Replay 在实际支持集上计算采样 token 的 logprob。无截断全词表采样（`--rollout-top-p 1.0 --rollout-top-k -1`）需要校正 score 时，可用 Score Centering。两种方案都可以与 R3 搭配，重放 MoE 专家路由。
 
 ## 下一步
 
