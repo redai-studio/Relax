@@ -51,11 +51,16 @@ class V41HyperConnection(HyperConnectionModule):
         self.sinkhorn_eps = config.v41_hc_eps
 
     def forward(
-        self, hidden_states: torch.Tensor, mhc_recompute_manager: Any = None, output_slot: Any = None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        self,
+        hidden_states: torch.Tensor,
+        mhc_recompute_manager: Any = None,
+        output_slot: Any = None,
+        return_residual: bool = True,
+    ) -> tuple[torch.Tensor, ...]:
         if mhc_recompute_manager is not None or output_slot is not None:
             raise NotImplementedError("DeepSeek V4.1 does not support selective mHC recompute.")
-        return self._forward_normal(hidden_states)
+        result = self._forward_normal(hidden_states)
+        return result if return_residual else result[:3]
 
     def _forward_normal(
         self, hidden_states: torch.Tensor
