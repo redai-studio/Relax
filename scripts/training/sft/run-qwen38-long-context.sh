@@ -30,8 +30,8 @@ if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]]; then
           -n "${SAVE_DIR:-}" && -n "${EXP_NAME:-}" ]]; then
         resume_manifest="${LOAD_DIR:-${SAVE_DIR}/${EXP_NAME}}/recipe-config.json"
         if [[ -f "${resume_manifest}" ]]; then
-            default_backend_profile=$(python3 "${RELAX_ROOT}/scripts/tools/qwen38_recipe_identity.py" \
-                backend-profile "${resume_manifest}")
+            default_backend_profile=$(python3 -c \
+                'import json, sys; print(json.load(sys.stdin)["profile"]["backend_profile"])' < "${resume_manifest}")
         fi
     fi
 fi
@@ -482,8 +482,18 @@ TRAIN_ARGS=(
 # Output locations and the requested checkpoint step may differ on resume.
 export QWEN38_PROFILE_IDENTITY_JSON='{}'
 if [[ "${QWEN38_BACKEND_PROFILE}" != native ]]; then
-    QWEN38_PROFILE_IDENTITY_JSON=$(python3 "${RELAX_ROOT}/scripts/tools/qwen38_recipe_identity.py" \
-        profile "${TRAIN_ENV_JSON}" "${TRAIN_ARGS[@]}")
+    QWEN38_PROFILE_IDENTITY_JSON=$(python3 - "${TRAIN_ENV_JSON}" "${TRAIN_ARGS[@]}" <<'PYPROFILE'
+import json
+import os
+import sys
+
+from scripts.tools.qwen38_recipe_identity import build_profile_identity
+
+profile = build_profile_identity(json.loads(sys.argv[1]), sys.argv[2:])
+profile["backend_profile"] = os.environ["QWEN38_BACKEND_PROFILE"]
+print(json.dumps(profile))
+PYPROFILE
+    )
     export QWEN38_PROFILE_IDENTITY_JSON
 fi
 

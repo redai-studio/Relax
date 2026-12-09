@@ -147,11 +147,7 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address)
     assert json.loads(probe_capture.read_text())["address"] == core_address
 
 
-@pytest.mark.parametrize(
-    ("model", "saved_backend"),
-    [("qwen38", "mok-fsdp-bf16"), ("qwen4", "mok-fsdp-bf16"), ("qwen4", "mok-bf16-ddp")],
-)
-def test_recipe_resume_rejects_changed_horizon_before_submission(tmp_path, model, saved_backend):
+def test_recipe_resume_rejects_changed_horizon_before_submission(tmp_path):
     executable = tmp_path / "bin/ray"
     executable.parent.mkdir()
     executable.write_text(
@@ -162,13 +158,12 @@ def test_recipe_resume_rejects_changed_horizon_before_submission(tmp_path, model
     capture = tmp_path / "submitted.txt"
     settings = dict(
         DRY_RUN="0",
-        QWEN_LONG_CONTEXT_MODEL=model,
         NUM_STEPS="200",
         SAVE_INTERVAL="100",
         CAPTURE_RAY=str(capture),
         PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
     )
-    created = run_recipe(tmp_path, EXP_NAME="source", QWEN38_BACKEND_PROFILE=saved_backend, **settings)
+    created = run_recipe(tmp_path, EXP_NAME="source", **settings)
     assert created.returncode == 0, created.stderr
     source = tmp_path / "save/source"
     # Only a recipe identity fixture: no model checkpoint is created or loaded.

@@ -1,8 +1,8 @@
-# Qwen3.8 与 Qwen4 长上下文 SFT
+# Qwen3.8 与 Qwen4 128K–1M 训练
 
-在 32 张 Blackwell GPU 上，共享 SFT 入口为 Qwen3.8 的 128K–1M 预设默认使用 MoK BF16/FSDP，为 Qwen4 的 32K–1M 预设默认使用 MoK BF16/DDP。运行环境需支持 MoK、HC 和输出头重计算、PLE 分块及 checkpoint 输入卸载。
+现有长上下文 SFT 入口默认使用 MoK BF16/FSDP，在 32 张 Blackwell 上支持 128K–1M。512K/1M 继续使用原脚本名，无需设置额外 profile。运行环境需包含 MoK/FSDP、HC/head 重计算、PLE 分块和 checkpoint 输入卸载实现。
 
-MoK 预设使用镜像提供的 wheel，要求 **SM103**。入口在提交前检查所有存活 GPU 节点的计算能力，`DRY_RUN=1` 跳过硬件检查。Qwen3.8 另有 native 配置。MoK/FSDP 不支持 `RELAX_SKIP_NONFINITE_GRAD=1`。
+当前 MoK/FSDP recipe **仅支持 SM103**，与镜像提供的 MoK wheel 一致。入口在提交前检查所有存活 GPU 节点的计算能力；`DRY_RUN=1` 不做硬件检查。更换 MoK wheel 不会解除此限制。Qwen3.8 另有 native 配置；Qwen4 必须使用 MoK/FSDP，目前没有面向其他 GPU 架构的 recipe。MoK/FSDP 不支持 `RELAX_SKIP_NONFINITE_GRAD=1`。
 
 预检查保留 `RAY_ADDRESS` 中显式指定的 GCS 或 `ray://` 地址，并确认它属于 Ray 解析出的 Jobs 目标集群。若 `RAY_ADDRESS` 是 HTTP(S) 地址，则仅发现本地已有 Core 连接，再验证其集群归属；仅有远程 Jobs 地址不会自动发现远程 Core 地址，远程集群请显式设置 Core/Client 地址。整个预检查有 90 秒超时。
 
@@ -43,36 +43,25 @@ CONTEXT_LENGTH=128k bash scripts/training/sft/run-qwen38-long-context.sh
 CONTEXT_LENGTH=256k bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-Qwen3.8 的共享入口支持 `CONTEXT_LENGTH=128k|256k|512k|1m`，默认 512K。默认跟随任务日志并等待结束，`RAY_NO_WAIT=1` 可异步提交。日志和实际参数保存在 `$SAVE_DIR/$EXP_NAME/logs/`。常用变量包括 `NUM_STEPS`、`EXP_NAME`、`SAVE_INTERVAL` 和 `MAX_TOKENS_PER_GPU`。其他训练参数可追加到命令末尾。
+共享入口支持 `CONTEXT_LENGTH=128k|256k|512k|1m`，默认 512K。默认跟随任务日志并等待结束；`RAY_NO_WAIT=1` 可异步提交。日志和实际参数保存在 `$SAVE_DIR/$EXP_NAME/logs/`。常用变量包括 `NUM_STEPS`、`EXP_NAME`、`SAVE_INTERVAL`、`MAX_TOKENS_PER_GPU`；其他训练参数可追加到命令末尾。
 
 默认不主动清理 CUDA 缓存、不保存 checkpoint。`NUM_STEPS` 控制更新步数，原生数据迭代器按需跨轮读取。
 
 ## Qwen4
 
-设置 `QWEN_LONG_CONTEXT_MODEL=qwen4`，通过 `CONTEXT_LENGTH` 选择预设。纯文本和图文的默认长度均为 `128k`。各档使用 TP1/PP1/EP8/ETP1、DoSA boundary 和 BF16 DDP 分布式优化器。MoK 前向通信使用 64 个 SM，反向使用 56 个 SM，macrobatch 为 131,072 token。
-
-| `CONTEXT_LENGTH` | CP | DP | 每卡 packing 预算 | GBS |
-| --- | ---: | ---: | ---: | ---: |
-| `32k` | 1 | 32 | 32,768 | 128 |
-| `128k` | 1 | 32 | 131,072 | 512 |
-| `256k` | 4 | 8 | 65,536 | 32 |
-| `512k` | 4 | 8 | 131,072 | 32 |
-| `1m` | 8 | 4 | 131,072 | 32 |
-
-512K 预设启用 checkpoint 输入卸载和预取。512K 和 1M 的 PLE 分块大小为 32,768 行。可用 `GBS` 和 `MAX_TOKENS_PER_GPU` 覆盖预设值。
+设置 `QWEN_LONG_CONTEXT_MODEL=qwen4`，并使用 Qwen4-35B-A3B 模型目录。Qwen4 仅支持 MoK BF16/FSDP，使用 40 层、TP1/PP1/EP8、DoSA boundary；128K/256K/512K/1M 分别使用 CP1/2/4/8。默认上下文为 128K，各长度的每卡 packing 预算均为 128K。默认 GBS 仍为 32，可独立于上下文长度覆盖。PLE 分块和 checkpoint 输入卸载沿用上表随长度变化的设置。
 
 ```bash
 export QWEN_LONG_CONTEXT_MODEL=qwen4
-export CONTEXT_LENGTH=128k
 export MODEL_DIR=/shared/models/Qwen4-35B-A3B
-export DATA_DIR=/shared/data/train.jsonl
 export SAVE_DIR=/shared/output/qwen4
-export MEGATRON=/root/Megatron-LM
 
-bash scripts/training/sft/run-qwen38-long-context.sh
+# 选择一种负载；DATA_DIR 中的有效样本数需满足对应 GBS。
+CONTEXT_LENGTH=128k GBS=512 EXP_NAME=qwen4-128k \
+  bash scripts/training/sft/run-qwen38-long-context.sh
+CONTEXT_LENGTH=1m GBS=32 EXP_NAME=qwen4-1m \
+  bash scripts/training/sft/run-qwen38-long-context.sh
 ```
-
-将 `RELAX_SFT_DATA_NODE_IP` 设为 Ray 工作节点的 IP，可将训练 driver 放到该节点。设置 `QWEN38_BACKEND_PROFILE=mok-fsdp-bf16` 可使用原 Qwen4 FSDP 配方。续训时默认读取已保存的配方 profile，也可显式指定。
 
 两个模型入口默认均不启用 ClearML。如需使用，请配置运行环境的 ClearML，并显式设置 `USE_CLEARML=1`。默认项目为 `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`，可用 `PROJECT_NAME` 覆盖，`EXP_NAME` 作为运行名称。保存与续训遵循下文同一契约，包括模型选择和训练总步数保持一致。
 
