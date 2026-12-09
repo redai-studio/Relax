@@ -120,10 +120,12 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
                 assert isinstance(child.optimizer, FusedAdam)
                 assert child.optimizer.master_weights
                 assert (child._optimizer_state_offloader is not None) == offloaded
-            if overlap:
+            # Keep the overlap comparison unguarded for both variants. The
+            # guard rejects overlap only when chunked offload is also enabled.
+            if overlap and offloaded:
                 with pytest.raises(ValueError, match="overlap_param_gather"):
                     install_nonfinite_guard(optimizer, [ddp], process_group=dist.group.WORLD)
-            else:
+            elif not overlap:
                 install_nonfinite_guard(optimizer, [ddp], process_group=dist.group.WORLD)
             models.append(ddp)
             optimizers.append(optimizer)
