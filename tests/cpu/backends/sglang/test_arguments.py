@@ -89,6 +89,16 @@ def test_router_dp_aware_is_unchanged_without_dp_attention(sglang_arguments_modu
     logger.warning.assert_not_called()
 
 
+@pytest.mark.parametrize("attn_dp_size, expected", [(1, False), (2, True)])
+def test_router_uses_sglang_v1_attention_dp_size(sglang_arguments_module, attn_dp_size, expected):
+    args = _args(sglang_attn_dp_size=attn_dp_size, rollout_num_gpus_per_engine=2)
+    del args.sglang_enable_dp_attention
+
+    sglang_arguments_module.validate_args(args)
+
+    assert args.router_dp_aware is expected
+
+
 @pytest.mark.parametrize("prefix", ["router", "sglang-router"])
 def test_router_arguments_preserve_explicit_manual_options(sglang_arguments_module, monkeypatch, prefix):
     from sglang_router.router_args import RouterArgs

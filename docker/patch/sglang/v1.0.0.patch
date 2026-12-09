@@ -7859,10 +7859,10 @@ index 4611474..0638478 100644
 +            )
  
 diff --git a/python/sglang/srt/layers/quantization/mxfp4.py b/python/sglang/srt/layers/quantization/mxfp4.py
-index 1d32d50..36157d7 100644
+index 1d32d50..a7b2533 100644
 --- a/python/sglang/srt/layers/quantization/mxfp4.py
 +++ b/python/sglang/srt/layers/quantization/mxfp4.py
-@@ -629,3 +629,138 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+@@ -629,3 +629,108 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
  
 +    @torch.no_grad()
 +    def restore_weights_before_loading(self, layer):
@@ -7903,12 +7903,6 @@ index 1d32d50..36157d7 100644
 +        # full expert copy (especially costly for DeepGEMM/MegaMoE).
 +        for name, param in layer._mxfp4_pristine_params.items():
 +            target = layer._mxfp4_runtime_params.get(name)
-+            if (
-+                target is None
-+                and self.use_triton_kernels
-+                and name in ("w13_weight", "w2_weight")
-+            ):
-+                target = getattr(self, f"{name}_triton_tensor").storage.data
 +            if target is None or not param.is_contiguous():
 +                continue
 +            if (
@@ -7955,14 +7949,6 @@ index 1d32d50..36157d7 100644
 +        if runtime is None:
 +            layer._mxfp4_runtime_params = params
 +            layer._mxfp4_runtime_workspace = getattr(layer, "workspace", None)
-+            if self.use_triton_kernels:
-+                self._mxfp4_runtime_triton = tuple(
-+                    (
-+                        getattr(self, f"{prefix}_weight_triton_tensor"),
-+                        getattr(self, f"{prefix}_precision_config"),
-+                    )
-+                    for prefix in ("w13", "w2")
-+                )
 +            self._reuse_mxfp4_loading_storage(layer)
 +        else:
 +            if params.keys() != runtime.keys():
@@ -7976,22 +7962,6 @@ index 1d32d50..36157d7 100644
 +            if workspace is not None:
 +                self._copy_mxfp4_runtime_tensor(workspace, layer.workspace)
 +                layer.workspace = workspace
-+            if self.use_triton_kernels:
-+                for prefix, (weight, precision) in zip(
-+                    ("w13", "w2"), self._mxfp4_runtime_triton
-+                ):
-+                    self._copy_mxfp4_runtime_tensor(
-+                        weight.storage.data,
-+                        getattr(self, f"{prefix}_weight_triton_tensor").storage.data,
-+                    )
-+                    self._copy_mxfp4_runtime_tensor(
-+                        precision.weight_scale.storage.data,
-+                        getattr(
-+                            self, f"{prefix}_precision_config"
-+                        ).weight_scale.storage.data,
-+                    )
-+                    setattr(self, f"{prefix}_weight_triton_tensor", weight)
-+                    setattr(self, f"{prefix}_precision_config", precision)
 +
 +        # MegaMoE also reads these aliases outside named_parameters().
 +        if self.use_mega_moe:

@@ -122,10 +122,14 @@ OPTIMIZER_ARGS=(
     --adam-beta2 0.98
     --clip-grad 1.0
 )
+if [[ "${KIMI_MODEL_CONFIG:-kimi-k3}" == kimi-k3.1-pro ]]; then
+    SGLANG_DP_ARGS=(--sglang-attn-dp-size 2)
+else
+    SGLANG_DP_ARGS=(--sglang-enable-dp-attention --sglang-dp-size 2)
+fi
 SGLANG_ARGS=(
     --rollout-num-gpus-per-engine 16
-    --sglang-enable-dp-attention
-    --sglang-dp-size 2
+    "${SGLANG_DP_ARGS[@]}"
     --sglang-ep-size 16
     --sglang-moe-runner-backend flashinfer_mxfp4
     --sglang-moe-a2a-backend none

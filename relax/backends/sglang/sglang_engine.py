@@ -6,6 +6,7 @@ import ipaddress
 import json
 import multiprocessing
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from urllib.parse import quote, urlsplit
 
 import ray
 import requests
+import sglang
 import sglang_router
 from packaging.version import parse
 from requests.exceptions import ConnectTimeout
@@ -651,13 +653,24 @@ class SGLangEngine(RayActor):
                 # Mooncake converts this field with str(), including YAML/TOML dates.
                 normalized_cache_config["extra_backend_tag"] = str(normalized_cache_config["extra_backend_tag"])
             server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
-        self._admin_request_kwargs = {}
+        admin_key = server_args_dict.get("admin_api_key")
         if self._weight_versioned_hicache:
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
             admin_key = load_hicache_admin_key()
             if server_args_dict.get("admin_api_key") not in (None, admin_key):
                 raise ValueError("Versioned HiCache requires a shared admin API key")
+        elif not admin_key and parse(getattr(sglang, "__version__", "0")).major >= 1:
+            admin_key = os.environ.get("SGLANG_ADMIN_API_KEY")
+            if (
+                not admin_key
+                and getattr(self.args, "colocate", False)
+                and not (self.args.rollout_external or init_external_kwargs)
+            ):
+                # SGLang 1.0 requires an admin key for colocated sleep and weight updates.
+                admin_key = secrets.token_urlsafe(32)
+        self._admin_request_kwargs = {}
+        if admin_key:
             server_args_dict["admin_api_key"] = admin_key
             self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
         reference_publication = False
