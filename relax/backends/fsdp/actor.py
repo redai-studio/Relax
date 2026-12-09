@@ -1648,7 +1648,7 @@ class FSDPTrainRayActor(TrainRayActor):
             onload_error = None
             try:
                 if self._rank == 0:
-                    ray.get(self.rollout_manager.onload.remote(tags=[GPU_MEMORY_TYPE_WEIGHTS]))
+                    ray.get(self.rollout_manager.pool_call.remote("onload", tags=[GPU_MEMORY_TYPE_WEIGHTS]))
             except Exception as exc:
                 onload_error = f"{type(exc).__name__}: {exc}"
             _raise_weight_sync_errors(
@@ -1690,7 +1690,7 @@ class FSDPTrainRayActor(TrainRayActor):
                         def _recover() -> None:
                             import ray
 
-                            ray.get(self.rollout_manager.recover_rollout_engines.remote())
+                            ray.get(self.rollout_manager.pool_call.remote("recover_rollout_engines"))
 
                         self._rank0_then_agree(_recover, what="rollout-engine recovery")
                 finally:
@@ -1758,7 +1758,7 @@ class FSDPTrainRayActor(TrainRayActor):
             onload_error = None
             try:
                 if self._rank == 0:
-                    ray.get(self.rollout_manager.onload.remote())
+                    ray.get(self.rollout_manager.pool_call.remote("onload"))
             except Exception as exc:
                 onload_error = f"{type(exc).__name__}: {exc}"
             _raise_weight_sync_errors(
@@ -1782,7 +1782,7 @@ class FSDPTrainRayActor(TrainRayActor):
             # returns. Persist its same-acquisition cursor before DCP commits
             # or rotation can remove the previous recovery point.
             self._rank0_then_agree(
-                lambda: ray.get(self.rollout_manager.save.remote(rollout_id)),
+                lambda: ray.get(self.rollout_worker.save.remote(rollout_id)),
                 what=f"ART dataset cursor save at rollout {rollout_id}",
             )
 
@@ -2108,7 +2108,7 @@ class FSDPTrainRayActor(TrainRayActor):
         engine_state = None
         local_error = None
         try:
-            engine_state = ray.get(self.rollout_manager.get_rollout_engines_and_lock.remote())
+            engine_state = ray.get(self.rollout_manager.pool_call.remote("get_rollout_engines_and_lock"))
         except Exception as exc:
             local_error = f"{type(exc).__name__}: {exc}"
         _raise_weight_sync_errors(

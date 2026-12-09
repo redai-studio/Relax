@@ -1,10 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Serializable compatibility surface for the Rollout manager's consumers."""
+"""Start and stop the managed rollout actors."""
 
 import time
 from copy import deepcopy
-from dataclasses import dataclass
 from typing import Any
 
 import ray
@@ -13,52 +12,6 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-
-
-WORKLOAD_METHODS = frozenset(
-    {
-        "generate",
-        "eval",
-        "drain_eval_judges",
-        "reset_data_window",
-        "save",
-        "load",
-        "get_num_rollout_per_epoch",
-        "get_dynamic_global_batch_size",
-        "reload_function_by_name",
-        "reload_all_functions",
-        "reload_module",
-        "get_loaded_modules",
-        "get_loaded_functions_info",
-    }
-)
-
-
-@dataclass(frozen=True)
-class ManagedRolloutHandle:
-    """Keep Actor/Controller interfaces while separating workload and GPU
-    ownership."""
-
-    inference_manager: Any
-    worker: Any
-
-    def __getattr__(self, method: str) -> Any:
-        if method.startswith("_"):
-            raise AttributeError(method)
-        if method in WORKLOAD_METHODS:
-            return getattr(self.worker, method)
-        return _PoolCall(self, method)
-
-
-@dataclass(frozen=True)
-class _PoolCall:
-    handle: ManagedRolloutHandle
-    method: str
-
-    def remote(self, *args: Any, **kwargs: Any) -> Any:
-        if self.method == "dispose":
-            return dispose_managed_rollout.remote(self.handle.inference_manager, self.handle.worker)
-        return self.handle.inference_manager.pool_call.remote(self.method, *args, **kwargs)
 
 
 def use_managed_rollout(args: Any) -> bool:
@@ -92,14 +45,7 @@ def use_managed_rollout(args: Any) -> bool:
     )
 
 
-@ray.remote(num_cpus=0)
-def dispose_managed_rollout(manager: Any, worker: Any) -> None:
-    """Release the CPU owner after cleanup, including on global restarts."""
-    ray.get(manager.close_managed.remote(worker))
-    ray.kill(manager)
-
-
-def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: Any) -> tuple[Any, Any]:
+def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: Any) -> tuple[Any, Any, int]:
     """Create a complete managed task, rolling back every partial startup."""
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
@@ -129,8 +75,8 @@ def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: An
         worker_args.sglang_router_port = address["router_port"]
         worker_args._inference_manager_handle = manager
         worker = RolloutWorker.options(**options).remote(worker_args, data_source, manager)
-        handle = ManagedRolloutHandle(manager, worker)
-        count = ray.get(handle.get_num_rollout_per_epoch.remote())
+        ray.get(manager.attach_worker.remote(worker))
+        count = ray.get(worker.get_num_rollout_per_epoch.remote())
         args.num_rollout_per_epoch = count
         if args.num_epoch is not None:
             epoch_count = count * args.num_epoch
@@ -146,11 +92,11 @@ def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: An
         ray.get(worker.configure.remote(args.num_rollout, count))
         record_run_startup(args)
         if args.check_weight_update_equal:
-            ray.get(handle.check_weights.remote(action="snapshot"))
-            ray.get(handle.check_weights.remote(action="reset_tensors"))
+            ray.get(manager.pool_call.remote("check_weights", action="snapshot"))
+            ray.get(manager.pool_call.remote("check_weights", action="reset_tensors"))
         if args.offload_rollout:
-            ray.get(handle.offload.remote())
-        return handle, count
+            ray.get(manager.pool_call.remote("offload"))
+        return manager, worker, count
     except BaseException:
         while True:
             try:

@@ -30,83 +30,7 @@ from relax.utils.training.train_dump_utils import save_debug_rollout_data
 logger = get_logger(__name__)
 
 
-class EvalJudgeMixin:
-    async def submit_eval_result(self, rollout_id: int, result: Any, pending: list[DeferredReward]) -> None:
-        """Record inline scores or enqueue captured judges from RL or SFT."""
-        if pending:
-            async with self._eval_judge_init_lock:
-                if self._eval_judge is None:
-                    self._eval_judge = await asyncio.to_thread(
-                        lambda: EvalJudgeWorker.options(**with_control_plane_affinity(self.args)).remote(self.args)
-                    )
-            # Ray serializes the snapshot before returning the ObjectRef. Keep
-            # result + pending together to preserve their shared Sample refs.
-            ref = await asyncio.to_thread(self._eval_judge.score.remote, self.args, (result, pending))
-            task = asyncio.create_task(self._finish_eval_judge(rollout_id, ref))
-            self._eval_judge_tasks.add(task)
-            task.add_done_callback(self._eval_judge_tasks.discard)
-            logger.info(
-                "Queued eval judge for rollout %s (%d pending evaluations)", rollout_id, len(self._eval_judge_tasks)
-            )
-            return
-        self._record_eval_result(rollout_id, result)
-
-    async def _finish_eval_judge(self, rollout_id: int, ref: Any) -> None:
-        start = time.monotonic()
-        try:
-            result = await ref
-            result.metrics = dict(result.metrics or {})
-            result.metrics.update({"eval/async_judge": 1, "eval/async_judge_seconds": time.monotonic() - start})
-            await asyncio.to_thread(self._record_eval_result, rollout_id, result)
-        except Exception as exc:
-            self._eval_judge_errors.append(f"rollout {rollout_id}: {exc}")
-            logger.exception("Background eval judge failed for rollout %s", rollout_id)
-
-    async def drain_eval_judges(
-        self,
-        eval_refs: list[ray.ObjectRef] | None = None,
-        *,
-        recovering: bool = False,
-        generation_failed: bool = False,
-    ) -> None:
-        """Drain accepted evaluations and their judges."""
-        submissions = {asyncio.ensure_future(ref) for ref in eval_refs or ()}
-        generation_error = None
-        try:
-            while submissions or self._eval_judge_tasks:
-                if getattr(self.args, "inference_recovery", False) and self._eval_judge_errors:
-                    break
-                done, _ = await asyncio.wait(
-                    submissions | self._eval_judge_tasks,
-                    timeout=0 if generation_failed and not recovering else None,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in done:
-                    if task not in submissions:
-                        task.result()
-                        continue
-                    submissions.remove(task)
-                    error = task.exception()
-                    if isinstance(error, EvalJudgeError):
-                        raise error
-                    if generation_error is None:
-                        generation_error = error
-                # Inspect all ready scores before returning a known generation failure.
-                if not recovering and (generation_failed or generation_error is not None):
-                    break
-            if self._eval_judge_errors:
-                raise EvalJudgeError("Eval judge failures: " + "; ".join(self._eval_judge_errors))
-            if not recovering and generation_error is not None:
-                raise generation_error
-        finally:
-            # Release this drain's local ObjectRef waiters. The accepted Ray calls keep running.
-            for task in submissions:
-                task.cancel()
-            if submissions:
-                await asyncio.gather(*submissions, return_exceptions=True)
-
-
-class RolloutWorkload(EvalJudgeMixin, ReloadableMixin):
+class RolloutWorkload(ReloadableMixin):
     """Generation, evaluation and data plumbing for one rollout role.
 
     ``ReloadableMixin`` resolves ``ReloadScope.ROLLOUT_MANAGER`` attributes on
@@ -197,6 +121,26 @@ class RolloutWorkload(EvalJudgeMixin, ReloadableMixin):
             self._eval_judge_errors.append(f"rollout {rollout_id}: {exc}")
             raise
 
+    async def submit_eval_result(self, rollout_id: int, result: Any, pending: list[DeferredReward]) -> None:
+        """Record inline scores or enqueue captured judges from RL or SFT."""
+        if pending:
+            async with self._eval_judge_init_lock:
+                if self._eval_judge is None:
+                    self._eval_judge = await asyncio.to_thread(
+                        lambda: EvalJudgeWorker.options(**with_control_plane_affinity(self.args)).remote(self.args)
+                    )
+            # Ray serializes the snapshot before returning the ObjectRef. Keep
+            # result + pending together to preserve their shared Sample refs.
+            ref = await asyncio.to_thread(self._eval_judge.score.remote, self.args, (result, pending))
+            task = asyncio.create_task(self._finish_eval_judge(rollout_id, ref))
+            self._eval_judge_tasks.add(task)
+            task.add_done_callback(self._eval_judge_tasks.discard)
+            logger.info(
+                "Queued eval judge for rollout %s (%d pending evaluations)", rollout_id, len(self._eval_judge_tasks)
+            )
+            return
+        self._record_eval_result(rollout_id, result)
+
     def _record_eval_result(self, rollout_id: int, result: Any) -> None:
         from relax.distributed.ray.rollout import _log_eval_rollout_data
 
@@ -211,6 +155,60 @@ class RolloutWorkload(EvalJudgeMixin, ReloadableMixin):
             args.reward_key = args.eval_reward_key or args.reward_key
             args.n_samples_per_prompt = 1
         _log_eval_rollout_data(rollout_id, args, data, result.metrics)
+
+    async def _finish_eval_judge(self, rollout_id: int, ref: Any) -> None:
+        start = time.monotonic()
+        try:
+            result = await ref
+            result.metrics = dict(result.metrics or {})
+            result.metrics.update({"eval/async_judge": 1, "eval/async_judge_seconds": time.monotonic() - start})
+            await asyncio.to_thread(self._record_eval_result, rollout_id, result)
+        except Exception as exc:
+            self._eval_judge_errors.append(f"rollout {rollout_id}: {exc}")
+            logger.exception("Background eval judge failed for rollout %s", rollout_id)
+
+    async def drain_eval_judges(
+        self,
+        eval_refs: list[ray.ObjectRef] | None = None,
+        *,
+        recovering: bool = False,
+        generation_failed: bool = False,
+    ) -> None:
+        """Drain accepted evaluations and their judges."""
+        submissions = {asyncio.ensure_future(ref) for ref in eval_refs or ()}
+        generation_error = None
+        try:
+            while submissions or self._eval_judge_tasks:
+                if getattr(self.args, "inference_recovery", False) and self._eval_judge_errors:
+                    break
+                done, _ = await asyncio.wait(
+                    submissions | self._eval_judge_tasks,
+                    timeout=0 if generation_failed and not recovering else None,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    if task not in submissions:
+                        task.result()
+                        continue
+                    submissions.remove(task)
+                    error = task.exception()
+                    if isinstance(error, EvalJudgeError):
+                        raise error
+                    if generation_error is None:
+                        generation_error = error
+                # Inspect all ready scores before returning a known generation failure.
+                if not recovering and (generation_failed or generation_error is not None):
+                    break
+            if self._eval_judge_errors:
+                raise EvalJudgeError("Eval judge failures: " + "; ".join(self._eval_judge_errors))
+            if not recovering and generation_error is not None:
+                raise generation_error
+        finally:
+            # Release this drain's local ObjectRef waiters. The accepted Ray calls keep running.
+            for task in submissions:
+                task.cancel()
+            if submissions:
+                await asyncio.gather(*submissions, return_exceptions=True)
 
     def _on_custom_reward_reloaded(self, module_path: str) -> None:
         if self._eval_judge is not None:

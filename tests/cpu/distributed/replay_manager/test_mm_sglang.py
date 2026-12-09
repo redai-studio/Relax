@@ -246,7 +246,7 @@ async def test_builtin_mm_generation_transfers_only_delivered_response_leases(ca
 
 
 @pytest.mark.parametrize("r3", [False, True], ids=["mm-only", "r3-mm"])
-@pytest.mark.parametrize("delivery", ["success", "managed-success", "response-lost", "late-publication"])
+@pytest.mark.parametrize("delivery", ["success", "response-lost", "late-publication"])
 async def test_agentic_mm_response_lease_follows_wire_request(capture, monkeypatch, r3, delivery):
     from relax.agentic.pipeline import runtime as agentic
     from relax.distributed.replay_manager.backend import sglang

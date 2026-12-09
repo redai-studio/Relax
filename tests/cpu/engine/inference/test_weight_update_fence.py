@@ -10,7 +10,6 @@ import ray
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from relax.distributed.ray.inference_handle import ManagedRolloutHandle
 from relax.engine.inference.lifecycle import managed_weight_update
 
 
@@ -30,12 +29,9 @@ def _rank(rank: int, rendezvous: str, directory: str, fail: bool) -> None:
 
     class Backend:
         args = SimpleNamespace(rank=rank)
-        rollout_manager = ManagedRolloutHandle(
-            SimpleNamespace(
-                begin_weight_update=SimpleNamespace(remote=begin),
-                end_weight_update=SimpleNamespace(remote=lambda token: None),
-            ),
-            None,
+        inference_manager = SimpleNamespace(
+            begin_weight_update=SimpleNamespace(remote=begin),
+            end_weight_update=SimpleNamespace(remote=lambda token: None),
         )
 
         @managed_weight_update
