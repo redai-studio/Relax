@@ -7,12 +7,14 @@ generative reward model evaluations.
 """
 
 import asyncio
-from typing import Dict, List, Optional
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Dict, List, Optional
+from uuid import uuid4
 
 import httpx
 
 from relax.utils.logging_utils import get_logger
-from relax.utils.utils import get_serve_url
 
 
 # Retry policy for transient network failures against the GenRM service.
@@ -27,6 +29,77 @@ logger = get_logger(__name__)
 
 # Module-level singleton to avoid creating a new client per request
 _genrm_client: Optional["GenRMClient"] = None
+
+
+class GenRMUnavailable(RuntimeError):
+    """The model is temporarily unable to complete a request."""
+
+
+class GenRMInterrupted(GenRMUnavailable):
+    """Forced replica retirement interrupted an admitted request."""
+
+
+@dataclass
+class GenRMLease:
+    host: str
+    port: int
+    request_id: str
+    dispatched: bool = False
+    terminal: bool = False
+    interrupted: bool = False
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def observe_response(self, output: dict) -> str | None:
+        reason = ((output.get("meta_info") or {}).get("finish_reason") or {}).get("type")
+        self.terminal = reason in {"stop", "length", "abort"}
+        return reason
+
+    def observe_error(self, error: httpx.HTTPStatusError) -> bool:
+        from relax.utils.http_utils import is_expected_sglang_499
+
+        aborted = is_expected_sglang_499(error)
+        self.terminal = aborted or error.response.status_code in {400, 404, 422}
+        return aborted
+
+
+@asynccontextmanager
+async def genrm_request_lease(manager: Any) -> AsyncIterator[GenRMLease]:
+    """Hold the selected replica until this request's HTTP operation ends."""
+    request_id = uuid4().hex
+    admission = asyncio.ensure_future(manager.admit_genrm_request.remote(request_id))
+    lease = None
+
+    async def release() -> None:
+        if await admission is not None:
+            uncertain = lease is not None and lease.dispatched and not lease.terminal
+            interrupted = await manager.finish_genrm_request.remote(request_id, uncertain)
+            if lease is not None:
+                lease.interrupted = bool(interrupted)
+
+    try:
+        try:
+            endpoint = await asyncio.shield(admission)
+            if endpoint is None:
+                raise GenRMUnavailable("GenRM has no ready replica")
+            lease = GenRMLease(*endpoint, request_id)
+            try:
+                yield lease
+            except (httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError):
+                # HTTPX failed before it could send the POST. No drain is needed.
+                lease.dispatched = False
+                raise
+        finally:
+            # Even cancellation before the actor's response must undo a late admission.
+            await asyncio.shield(release())
+    except httpx.HTTPError as error:
+        if lease is not None and lease.interrupted and not lease.terminal:
+            raise GenRMInterrupted("GenRM replica was forcibly removed") from error
+        raise
+    if lease.interrupted and not lease.terminal:
+        raise GenRMInterrupted("GenRM replica was forcibly removed")
 
 
 class GenRMClient:
@@ -45,6 +118,8 @@ class GenRMClient:
             timeout: Request timeout in seconds
         """
         if service_url is None:
+            from relax.utils.utils import get_serve_url
+
             service_url = get_serve_url("genrm")
 
         self.service_url = service_url.rstrip("/")

@@ -20,9 +20,13 @@ deployment and instantiated without ``__init__`` so no cluster is needed.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
+from fastapi import HTTPException
 
 
 try:
@@ -237,3 +241,94 @@ class TestManagerLookup:
         replica.genrm_managers["safety"] = object()
         with pytest.raises(RuntimeError, match="route_key"):
             replica.get_genrm_manager()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 499, "forced disconnect"])
+async def test_interrupted_elastic_generation_returns_retryable_response(status):
+    cls = genrm_module.GenRM.func_or_class
+    replica = object.__new__(cls)
+    admitted = []
+    released = []
+
+    async def admit(request_id):
+        admitted.append(request_id)
+        return "localhost", 16001
+
+    async def finish(request_id, uncertain):
+        released.append((request_id, uncertain))
+        return status == "forced disconnect"
+
+    def respond(request):
+        request_id = json.loads(request.content)["rid"]
+        assert request_id == admitted[-1]
+        if status == "forced disconnect":
+            raise httpx.ReadError("Replica closed the connection", request=request)
+        if status == 499:
+            body = {"error": {"message": f"Request {request_id} was aborted"}}
+        else:
+            body = {"text": "partial verdict", "meta_info": {"finish_reason": {"type": "abort"}}}
+        return httpx.Response(status, json=body)
+
+    replica._elastic = True
+    replica._logger_instance = Mock()
+    replica.genrm_managers = {
+        "__default__": SimpleNamespace(
+            admit_genrm_request=SimpleNamespace(remote=admit),
+            finish_genrm_request=SimpleNamespace(remote=finish),
+        )
+    }
+    replica.instance_specs = {"__default__": {"sampling_config": {}}}
+    replica.tokenizers = {"__default__": SimpleNamespace(apply_chat_template=Mock(return_value=[1]))}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        replica._http_client = http
+        request = genrm_module.GenerateRequest(messages=[{"role": "user", "content": "Score the reply."}])
+        with pytest.raises(HTTPException) as caught:
+            await replica.generate(request)
+
+    assert caught.value.status_code == 503
+    assert caught.value.headers == {"Retry-After": "1"}
+    assert len(admitted) == 1
+    assert released == [(admitted[0], status == "forced disconnect")]
+    replica._logger.error.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elastic", [False, True])
+async def test_invalid_generation_response_is_not_retried(monkeypatch, elastic):
+    monkeypatch.setenv("GENRM_ENGINE_RETRY_ATTEMPTS", "2")
+    cls = genrm_module.GenRM.func_or_class
+    replica = object.__new__(cls)
+    replica._elastic = elastic
+    replica._logger_instance = Mock()
+    replica._pick_engine = Mock(return_value=("__default__", 0, "localhost", 16001))
+    cache = Mock()
+    replica._engine_caches = {"__default__": cache}
+    finish = AsyncMock(return_value=False)
+    replica.genrm_managers = {
+        "__default__": SimpleNamespace(
+            admit_genrm_request=SimpleNamespace(remote=AsyncMock(return_value=("localhost", 16001))),
+            finish_genrm_request=SimpleNamespace(remote=finish),
+        )
+    }
+    replica.instance_specs = {"__default__": {"sampling_config": {}}}
+    replica.tokenizers = {"__default__": SimpleNamespace(apply_chat_template=Mock(return_value=[1]))}
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(200, content=b"{")
+        return httpx.Response(200, json={"text": "1", "meta_info": {"finish_reason": {"type": "stop"}}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        replica._http_client = http
+        request = genrm_module.GenerateRequest(messages=[{"role": "user", "content": "Score the reply."}])
+        with pytest.raises(json.JSONDecodeError):
+            await replica.generate(request)
+
+    assert len(requests) == 1
+    cache.invalidate.assert_not_called()
+    if elastic:
+        finish.assert_awaited_once_with(json.loads(requests[0].content)["rid"], True)

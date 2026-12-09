@@ -699,21 +699,23 @@ async def test_cancelled_colocate_scale_out_keeps_conflict_until_pg_removal_is_c
 
 @pytest.mark.asyncio
 async def test_noncontiguous_pg_cannot_start_an_engine(pool, monkeypatch):
-    from relax.distributed.ray import rollout
+    from relax.distributed.ray import placement_group, rollout
 
     manager, server, _ = pool
     request = ScaleOutRequest("scale", ScaleOutStatus.CREATING, num_replicas=1)
     probe = Mock()
-    probe.get_ip_and_gpu_id.remote.side_effect = [AwaitableValue(("10.0.0.1", 4)), AwaitableValue(("10.0.0.1", 6))]
+    probe.get_gpu_placement.remote.side_effect = [
+        AwaitableValue(("10.0.0.1", 4, "node-1")),
+        AwaitableValue(("10.0.0.1", 6, "node-1")),
+    ]
     probe_class = Mock()
     probe_class.options.return_value.remote.return_value = probe
+    monkeypatch.setattr(placement_group, "InfoActor", probe_class)
     create_group = Mock()
     monkeypatch.setattr(rollout, "EngineGroup", create_group)
     monkeypatch.setattr(rollout.ray, "kill", Mock())
 
-    result = await manager._bring_up_single_replica(
-        request, server, object(), 0, 2, 2, 4, lambda bundle: bundle[2], probe_class
-    )
+    result = await manager._bring_up_single_replica(request, server, object(), 0, 2, 4)
 
     assert not result.success
     create_group.assert_not_called()

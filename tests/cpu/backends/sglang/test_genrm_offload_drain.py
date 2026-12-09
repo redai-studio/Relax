@@ -18,7 +18,13 @@ control flow is observable.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import psutil
 import pytest
+
+from relax.utils import process_utils
 
 
 pytest.importorskip("sglang.srt.server_args")
@@ -100,6 +106,35 @@ def _make_engine():
     engine.server_host = "127.0.0.1"
     engine.server_port = 30000
     return engine
+
+
+@pytest.mark.parametrize("timeout", [5, 60])
+def test_elastic_shutdown_uses_the_scale_deadline(monkeypatch, timeout):
+    engine = _make_engine()
+    engine.process = SimpleNamespace(pid=100, exitcode=None, join=Mock(), is_alive=Mock(return_value=False))
+    process = Mock()
+    process.children.return_value = []
+    clock = _FakeClock()
+    started = clock.monotonic()
+    monkeypatch.setattr(m, "time", clock)
+    monkeypatch.setattr(psutil, "Process", Mock(return_value=process))
+    monkeypatch.setattr(process_utils, "process_is_live", lambda _: clock.monotonic() - started < 35)
+    confirm = Mock(return_value=True)
+    monkeypatch.setattr(process_utils, "server_session_exited", confirm)
+
+    if timeout < 35:
+        with pytest.raises(TimeoutError, match="scale deadline"):
+            engine.shutdown_elastic(timeout=timeout)
+        confirm.assert_not_called()
+        assert not getattr(engine, "_elastic_exit_confirmed", False)
+    else:
+        engine.shutdown_elastic(timeout=timeout)
+        assert engine._elastic_exit_confirmed
+        assert confirm.call_args.args == (engine.process.pid,)
+        assert 0 < confirm.call_args.kwargs["timeout"] <= timeout - 35
+
+    process.kill.assert_called_once_with()
+    engine.process.join.assert_called_with(timeout=0)
 
 
 @pytest.fixture

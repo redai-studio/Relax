@@ -207,6 +207,18 @@ curl http://localhost:8000/genrm/health
 | `--genrm-engine-config`       | `JSON` | `None` | 引擎初始化 JSON 配置（如 `max_context_len`、`dp_size`、`pp_size`）  |
 | `--genrm-sampling-config`     | `JSON` | `None` | 采样参数 JSON 配置                                                  |
 
+### 外挂副本配置
+
+启用 `--genrm-elastic` 后，可用 `--genrm-elastic-config` 只覆盖外挂副本需要调整的字段。
+
+```bash
+--genrm-elastic-config '{"num_gpus_per_engine":4,"engine_config":{"mem_fraction_static":0.8}}'
+```
+
+此例为每个外挂副本分配 4 张 GPU，并用 TP4 启动。省略卡数时继承固定副本的规格。`engine_config` 按键覆盖固定副本的引擎配置，模型和采样参数沿用固定副本。外挂卡数决定 TP 大小。合并后的配置要求 `pp_size=1`，`dp_size` 大于 1 时须启用 DP Attention。
+
+使用 `--genrm-instances` 时，可以为每个实例填写同结构的 `elastic_config`，按字段覆盖全局的外挂配置。
+
 ### 引擎配置键
 
 | 键                    | 类型    | 默认值          | 描述                                                                  |

@@ -15,20 +15,20 @@ logger = get_logger(__name__)
 
 _CONTROL_PLANE_NODE_GROUP_ATTR = "_relax_control_plane_node_group"
 _ELASTIC_ROLLOUT_ENABLED_ATTR = "_relax_elastic_rollout_enabled"
+_ELASTIC_GENRM_ENABLED_ATTR = "_relax_elastic_genrm_enabled"
 
 
-def _autoscaler_enabled(config_path: str) -> bool:
-    """Return whether the autoscaler config is enabled."""
+def _configured_autoscalers(config_path: str) -> dict:
     try:
         from relax.utils.autoscaler.config import AutoscalerConfig
 
-        return bool(AutoscalerConfig.from_yaml(config_path).enabled)
+        return AutoscalerConfig.deployments_from_yaml(config_path)
     except Exception as e:
         logger.warning(
             f"Could not read autoscaler config '{config_path}' to decide baseline pinning "
             f"({e}); treating as not enabled and leaving RELAX_INITIAL_NODE_GROUP unset."
         )
-        return False
+        return {}
 
 
 def elastic_rollout_enabled(args: Any) -> bool:
@@ -38,19 +38,31 @@ def elastic_rollout_enabled(args: Any) -> bool:
         return enabled
 
     config_path = getattr(args, "autoscaler_config", None)
-    return bool(config_path and _autoscaler_enabled(config_path))
+    return bool(
+        config_path and any(p.enabled and p.genrm_model is None for p in _configured_autoscalers(config_path).values())
+    )
+
+
+def genrm_elastic_enabled(args: Any) -> bool:
+    return getattr(args, _ELASTIC_GENRM_ENABLED_ATTR, getattr(args, "genrm_elastic", False))
 
 
 def maybe_pin_baseline_to_stable(args) -> None:
     """Pin an elastic job's baseline roles to the stable worker group."""
-    autoscaler_enabled = elastic_rollout_enabled(args)
+    config_path = args.autoscaler_config
+    policies = _configured_autoscalers(config_path).values() if config_path else ()
+    autoscaler_enabled = any(policy.enabled and policy.genrm_model is None for policy in policies)
+    genrm_enabled = genrm_elastic_enabled(args) or any(policy.enabled and policy.genrm_model for policy in policies)
     # Resolve the job's setting before passing args to remote actors.
     setattr(args, _ELASTIC_ROLLOUT_ENABLED_ATTR, autoscaler_enabled)
-    if autoscaler_enabled and not os.environ.get("RELAX_INITIAL_NODE_GROUP", "").strip():
+    setattr(args, _ELASTIC_GENRM_ENABLED_ATTR, genrm_enabled)
+    args._relax_genrm_scale_out_node_group = _scale_out_node_group(args) if genrm_enabled else None
+    elastic = autoscaler_enabled or genrm_enabled
+    if elastic and not os.environ.get("RELAX_INITIAL_NODE_GROUP", "").strip():
         os.environ["RELAX_INITIAL_NODE_GROUP"] = "stable"
 
     node_group = None
-    if autoscaler_enabled and getattr(args, "enable_affinity", True):
+    if elastic and getattr(args, "enable_affinity", True):
         node_group = os.environ.get("RELAX_INITIAL_NODE_GROUP", "").strip() or "stable"
     setattr(args, _CONTROL_PLANE_NODE_GROUP_ATTR, node_group)
 
@@ -63,7 +75,7 @@ def _get_elastic_node_group(args: Any) -> Optional[str]:
     if hasattr(args, _CONTROL_PLANE_NODE_GROUP_ATTR):
         return getattr(args, _CONTROL_PLANE_NODE_GROUP_ATTR) or None
 
-    if not elastic_rollout_enabled(args):
+    if not (elastic_rollout_enabled(args) or genrm_elastic_enabled(args)):
         return None
 
     return os.environ.get("RELAX_INITIAL_NODE_GROUP", "").strip() or "stable"
@@ -73,6 +85,16 @@ def get_scale_out_node_group(args: Any) -> Optional[str]:
     """Resolve the worker group for new scale-out PGs in an elastic job."""
     if not elastic_rollout_enabled(args):
         return None
+    return _scale_out_node_group(args)
+
+
+def get_genrm_scale_out_node_group(args: Any) -> Optional[str]:
+    if hasattr(args, "_relax_genrm_scale_out_node_group"):
+        return args._relax_genrm_scale_out_node_group
+    return _scale_out_node_group(args) if genrm_elastic_enabled(args) else None
+
+
+def _scale_out_node_group(args: Any) -> Optional[str]:
     prefix = os.environ.get("RELAX_ELASTIC_NODE_GROUP")
     if prefix is not None:
         # An explicitly empty prefix keeps scale-out on generic resources.

@@ -75,6 +75,61 @@ def _patch_restart_entry(monkeypatch, controller):
     controller._health_manager = SimpleNamespace(increment_restart_count=Mock(return_value=1))
 
 
+@pytest.mark.parametrize("cleanup_fails", [False, True], ids=["isolated", "unverified"])
+def test_global_restart_finishes_teardown_after_genrm_dispose(monkeypatch, cleanup_fails):
+    controller = _controller_shell()
+    _patch_restart_entry(monkeypatch, controller)
+    controller.config._relax_elastic_genrm_enabled = True
+    controller._autoscaler_apps = []
+    controller._metrics_service_enabled = False
+    controller._health_manager._checker = None
+    controller._health_manager.stop = Mock()
+    controller._shutdown_agentic_rollout_services = Mock()
+    events = []
+    cleanup_error = TimeoutError("GenRM disposal timed out")
+
+    async def dispose(*, force=False):
+        events.append(("dispose_genrm", force))
+        if cleanup_fails:
+            raise cleanup_error
+
+    actor = SimpleNamespace(_stop_heartbeat_thread=Mock())
+    genrm = SimpleNamespace(
+        _stop_heartbeat_thread=Mock(), handle=SimpleNamespace(dispose_genrm=SimpleNamespace(remote=dispose))
+    )
+    controller.serve_dict = {controller_module.ROLES.actor: actor, controller_module.GENRM_ROLE: genrm}
+    controller._close_data_system = lambda *, restarting: events.append(("close_data", restarting))
+    monkeypatch.setattr("relax.distributed.ray.rollout.stop_launched_routers", lambda: 0)
+    monkeypatch.setattr(controller_module.serve, "delete", lambda role: events.append(("delete", role)))
+    monkeypatch.setattr(controller_module.serve, "shutdown", lambda: events.append(("shutdown", "serve")))
+    monkeypatch.setattr(controller_module.serve, "start", Mock())
+    monkeypatch.setattr(controller_module.ray, "shutdown", lambda: events.append(("shutdown", "ray")))
+    monkeypatch.setattr(controller_module.ray, "init", Mock())
+    monkeypatch.setattr(controller_module.time, "sleep", Mock())
+    monkeypatch.setattr(controller_module, "recovery_load_path", Mock())
+    monkeypatch.setattr(Controller, "__init__", lambda *args, **kwargs: events.append(("rebuild", "controller")))
+
+    controller.restart_serve(controller_module.ROLES.actor)
+    mode, error = controller._consume_restart_cycle()
+
+    assert mode == "global"
+    ray_shutdown = events.index(("shutdown", "ray"))
+    assert events[0] == ("dispose_genrm", True)
+    assert ("delete", controller_module.ROLES.actor) in events[:ray_shutdown]
+    assert ("delete", controller_module.GENRM_ROLE) in events[:ray_shutdown]
+    assert ("close_data", True) in events[:ray_shutdown]
+    assert ("shutdown", "serve") in events[:ray_shutdown]
+    if cleanup_fails:
+        assert isinstance(error, RuntimeError)
+        assert isinstance(error.__cause__, TimeoutError)
+        assert str(error.__cause__) == str(cleanup_error)
+        assert ("rebuild", "controller") not in events
+        controller_module.ray.init.assert_not_called()
+    else:
+        assert error is None
+        assert events[-1] == ("rebuild", "controller")
+
+
 @pytest.mark.parametrize("role", ["rollout", "actor_fwd"])
 def test_unhealthy_inference_without_local_owner_keeps_original_restart(role):
     controller = _controller_shell()

@@ -71,7 +71,7 @@ async def test_ray_native_scale_out_requests_elastic_marker(
     request = ScaleOutRequest(request_id="test", num_replicas=2, timeout_secs=0, status=ScaleOutStatus.PENDING)
 
     with (
-        patch("relax.distributed.ray.rollout.device_utils.get_ray_accelerator_name", return_value="GPU"),
+        patch("relax.distributed.ray.placement_group.device_utils.get_ray_accelerator_name", return_value="GPU"),
         patch("relax.distributed.ray.rollout.ray.util.placement_group") as create_pg,
         patch("relax.distributed.ray.rollout.ray.util.remove_placement_group") as remove_pg,
     ):
@@ -107,6 +107,44 @@ async def test_weight_sync_failure_never_registers_engine_to_dcs():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("version_accepted", [True, False])
+async def test_native_scale_out_publishes_the_copied_seed_version(patch_async_helpers, version_accepted):
+    args = make_mock_args(scale_weight_sync_precheck=False)
+    seed = make_mock_engine(weight_version="17")
+    server = make_rollout_server(engine_groups=[make_engine_group(args=args, engines=[seed])])
+    manager = create_test_manager(args=args, servers={"default": server})
+    engine = make_mock_engine(weight_version="default")
+    group = make_engine_group(args=args, engines=[engine], is_scaled_out=True)
+    request = ScaleOutRequest(request_id="test", status=ScaleOutStatus.CREATING)
+
+    def publish_version(version):
+        assert version == "17"
+        engine.pause_generation.remote.assert_called_once()
+        engine.send_weights_to_remote_instance.remote.assert_called_once()
+        engine.continue_generation.remote.assert_not_called()
+        engine.register_to_router.remote.assert_not_called()
+        return AwaitableValue({"success": version_accepted})
+
+    engine.update_weight_version.remote.side_effect = publish_version
+
+    result = await manager._finalize_engine_group_registration(
+        request, server, engines=group.engines, engine_group=group
+    )
+
+    engine.update_weight_version.remote.assert_called_once_with("17")
+    assert result.success is version_accepted
+    if version_accepted:
+        engine.continue_generation.remote.assert_called_once()
+        engine.register_to_router.remote.assert_called_once()
+        assert group in server.engine_groups
+    else:
+        engine.continue_generation.remote.assert_not_called()
+        engine.register_dcs.remote.assert_not_called()
+        engine.register_to_router.remote.assert_not_called()
+        assert group not in server.engine_groups
+
+
+@pytest.mark.asyncio
 async def test_ray_native_finalizer_failure_rolls_back_precreated_group():
     manager = create_test_manager()
     server = make_rollout_server()
@@ -120,12 +158,13 @@ async def test_ray_native_finalizer_failure_rolls_back_precreated_group():
     manager._rollback_engines = AsyncMock()
 
     info_actor = MagicMock()
-    info_actor.get_ip_and_gpu_id.remote.return_value = AwaitableValue(("10.0.0.1", 0))
+    info_actor.get_gpu_placement.remote.return_value = AwaitableValue(("10.0.0.1", 0, "node-1"))
     info_actor_class = MagicMock()
     info_actor_class.options.return_value.remote.return_value = info_actor
 
     with (
         patch("relax.distributed.ray.rollout.EngineGroup", return_value=group),
+        patch("relax.distributed.ray.placement_group.InfoActor", info_actor_class),
         patch("relax.distributed.ray.rollout.ray.kill"),
     ):
         result = await manager._bring_up_single_replica(
@@ -133,11 +172,8 @@ async def test_ray_native_finalizer_failure_rolls_back_precreated_group():
             srv=server,
             pg=object(),
             replica_idx=0,
-            num_gpus=1,
             gpus_per_engine=1,
             engine_offset=1,
-            sort_key=lambda item: item,
-            InfoActor=info_actor_class,
         )
 
     assert result.success is False
@@ -165,12 +201,13 @@ async def test_ray_native_multinode_replica_allocates_one_slot_per_actor():
     manager._finalize_engine_group_registration = AsyncMock(return_value=EngineFinalizeResult(True, group=group))
 
     info_actor = MagicMock()
-    info_actor.get_ip_and_gpu_id.remote.return_value = AwaitableValue(("10.0.0.1", 0))
+    info_actor.get_gpu_placement.remote.return_value = AwaitableValue(("10.0.0.1", 0, "node-1"))
     info_actor_class = MagicMock()
     info_actor_class.options.return_value.remote.return_value = info_actor
 
     with (
         patch("relax.distributed.ray.rollout.EngineGroup", side_effect=capture_group),
+        patch("relax.distributed.ray.placement_group.InfoActor", info_actor_class),
         patch("relax.distributed.ray.rollout.ray.kill"),
     ):
         result = await manager._bring_up_single_replica(
@@ -178,11 +215,8 @@ async def test_ray_native_multinode_replica_allocates_one_slot_per_actor():
             srv=server,
             pg=object(),
             replica_idx=0,
-            num_gpus=16,
             gpus_per_engine=16,
             engine_offset=2,
-            sort_key=lambda item: item,
-            InfoActor=info_actor_class,
         )
 
     assert result.success is True
@@ -217,12 +251,13 @@ async def test_ray_native_scale_out_inherits_canonical_model_override():
     manager._rollback_engines = AsyncMock()
 
     info_actor = MagicMock()
-    info_actor.get_ip_and_gpu_id.remote.return_value = AwaitableValue(("192.0.2.2", 0))
+    info_actor.get_gpu_placement.remote.return_value = AwaitableValue(("192.0.2.2", 0, "node-1"))
     info_actor_class = MagicMock()
     info_actor_class.options.return_value.remote.return_value = info_actor
 
     with (
         patch("relax.distributed.ray.rollout.EngineGroup", return_value=group) as engine_group_cls,
+        patch("relax.distributed.ray.placement_group.InfoActor", info_actor_class),
         patch("relax.distributed.ray.rollout.ray.kill"),
     ):
         await manager._bring_up_single_replica(
@@ -230,11 +265,8 @@ async def test_ray_native_scale_out_inherits_canonical_model_override():
             srv=server,
             pg=object(),
             replica_idx=0,
-            num_gpus=1,
             gpus_per_engine=1,
             engine_offset=4,
-            sort_key=lambda item: item,
-            InfoActor=info_actor_class,
         )
 
     inherited = engine_group_cls.call_args.kwargs["sglang_overrides"]
@@ -345,7 +377,7 @@ async def test_engine_init_timeout_propagates_as_provision_timeout():
     manager._rollback_engines = AsyncMock()
 
     info_actor = MagicMock()
-    info_actor.get_ip_and_gpu_id.remote.return_value = AwaitableValue(("10.0.0.1", 0))
+    info_actor.get_gpu_placement.remote.return_value = AwaitableValue(("10.0.0.1", 0, "node-1"))
     info_actor_class = MagicMock()
     info_actor_class.options.return_value.remote.return_value = info_actor
 
@@ -354,6 +386,7 @@ async def test_engine_init_timeout_propagates_as_provision_timeout():
 
     with (
         patch("relax.distributed.ray.rollout.EngineGroup", return_value=group),
+        patch("relax.distributed.ray.placement_group.InfoActor", info_actor_class),
         patch("relax.distributed.ray.rollout.ray.kill"),
         patch("relax.distributed.ray.rollout.asyncio.wait_for", side_effect=_raise_timeout),
     ):
@@ -362,11 +395,8 @@ async def test_engine_init_timeout_propagates_as_provision_timeout():
             srv=server,
             pg=object(),
             replica_idx=0,
-            num_gpus=1,
             gpus_per_engine=1,
             engine_offset=1,
-            sort_key=lambda item: item,
-            InfoActor=info_actor_class,
         )
 
     assert result.success is False
