@@ -88,8 +88,8 @@ description: 为 Relax 起草或更新中英文对照的 GitHub Release Notes（
   - **RL algorithms** — 列出算法名和实现 PR，有对应原论文时附已核实的链接。每个算法与自己的出处相邻，例如 DPO（[#257](https://github.com/redai-studio/Relax/pull/257)，[arXiv](https://arxiv.org/abs/2305.18290)）。压缩正文时也要保留本版新增的偏好优化等训练算法。
   - **图像生成与编辑训练** — 用一句概括文生图或图像编辑支持的 SFT、RL 路径，按需要注明全参、LoRA 或只更新生成分支。英文标题按实际内容选择，如 `DiT Training`；不机械复制参考稿中的用词或语法问题。详细配置留在对应 recipe。
 - `Core dependency upgrades`（中文「核心依赖升级」）使用三列表格，表头为 `Dependency | <上一版 tag> | <本版 tag>`，中文版首列为「依赖项」。每行列出同一依赖在两个版本中的版本号或 revision。仅部分环境变化时，在依赖名旁标明 CUDA 版本和 GPU 架构。
-- 沿用 v0.2.0 的 `Breaking Changes`（中文「破坏性变更」），放在 `Container images` 之后、致谢或完整变更记录之前。只收录会让已有用法失效或必须迁移的变化，写明受影响的用户、升级动作和不调整的后果。新 recipe 的运行条件写在对应特性下。没有破坏性变更时省略本节。
-- 贡献者信息交给 GitHub 在发布时自动生成，草稿默认不手写名单或统计人数。可在完整变更链接前用一两句致谢。保留已有的 GitHub 自动生成区块，注意 `New Contributors` 只列首次贡献者。
+- 沿用 v0.2.0 的 `Breaking Changes`（中文「破坏性变更」），放在 `Container images` 之后、完整变更记录之前。只收录会让已有用法失效或必须迁移的变化，写明受影响的用户、升级动作和不调整的后果。新 recipe 的运行条件写在对应特性下。没有破坏性变更时省略本节。
+- 沿用 v0.2.0 的结尾，默认不单列致谢、不手写贡献者名单或统计人数。发布时由 GitHub 自动生成 `What's Changed` 和 `New Contributors`，后者只列首次贡献者。保留已有的自动生成区块。
 - `Container images` 表的第一列写「适用环境」（`Runtime environment`），按实际情况标明运行时版本和 GPU 架构，例如 `CUDA 13 Hopper`。第二列给出对应的拉取命令或链接。有影响使用方式的镜像变化时，在表前用一句话说明。例如 v0.2.0 的镜像内置源码，进入 `/root/Relax` 即可使用仓库脚本。此类内容按本版事实核实，不把路径或环境列表当作永久模板。结尾附官方 `https://github.com/redai-studio/Relax/compare/<previous>...<current>` 完整变更链接。首版链接目标版本的提交历史。
 
 首选参考 [Relax v0.2.0 正式发布说明](https://github.com/redai-studio/Relax/releases/tag/v0.2.0) 的主题分组、能力条目和表格；需要早期发布风格时再看 [Relax v0.1.0 发布说明](https://github.com/redai-studio/Relax/releases/tag/v0.1.0)。参考结构和信息密度，具体能力仍以本次版本区间的证据为准。
