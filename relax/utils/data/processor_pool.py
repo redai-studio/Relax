@@ -304,7 +304,7 @@ def process_sample_in_worker(
             processor_output = process_kimi_k3_sft_images(_worker_processor, restored, kimi_request)
         else:
             adapted = adapt_processor_kwargs(_worker_processor, restored, processor_kwargs)
-            processor_output = _worker_processor(text=text, **adapted)
+            processor_output = _worker_processor(text=None if "input_ids" in adapted else text, **adapted)
 
         prompt_ids = processor_output["input_ids"][0]
         # K2.x adapt_processor_kwargs forces return_tensors="pt", so
