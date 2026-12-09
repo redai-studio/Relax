@@ -20,6 +20,7 @@ argument-hint: <launch-script-or-trace-path>
 
 - **启动前配置审核**：按下方执行步骤读取脚本、规则和 baseline。
 - **开启 Train Actor profile / 分析已有 trace**：先读 [Train Actor profiling 与性能分析](references/train-actor-profiling.md)，核对当前调用点、采样范围和脚本用法。默认使用 `train_overall`；不能只因 argparse 接受 `train_actor` 就认定它已接入训练循环。
+- **CPU Adam / optimizer offload 耗时或显存问题**：读 [Optimizer offload 调优](references/optimizer-offload.md)，区分 CPU 计算与 CPU 常驻状态、GPU 分块更新；按实际瓶颈选择 offload 比例、chunk 大小和验证方法。
 - 允许在本地执行标准库 trace 处理和统计；没有 GPU 的机器不运行训练或 CUDA 代码。仅有截图时先给可观察现象，定量结论需要原 trace。
 - 配置审核仍使用 Performance / Memory 模板；trace 分析在 Performance 中给出来源、窗口、rank/stream、过滤口径、测量结果和待验证假设。没有显存证据时明确写未测量，不从时间线猜显存。
 

@@ -43,8 +43,9 @@ def _batches(rows: int, blocks: int, cp_rank: int, cp_size: int) -> list[_Batch]
         raise ValueError("CP zigzag requires two equal segments and a valid CP rank")
     batch_rows = 8192
     padded_width = triton.cdiv(blocks, 128) * 128
-    # One FP32 score and four int32 overflow entries share a 2.5 GiB budget.
-    max_entries = 1 << 27
+    # One FP32 score and four int32 overflow entries share a 5 GiB transient
+    # budget (batch_rows=1024 at 1M, strictly < 2^31 int32 overflow elements).
+    max_entries = 1 << 28
     if batch_rows * padded_width > max_entries:
         limit = max_entries // padded_width
         batch_rows = 1 << (limit.bit_length() - 1)

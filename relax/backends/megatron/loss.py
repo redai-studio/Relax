@@ -30,6 +30,11 @@ from relax.utils.opd.opd_utils import (
 from relax.utils.replay import capture_hooks
 from relax.utils.training.dataset_metrics import dataset_loss_sums, finalize_dataset_loss_metrics
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
+from relax.utils.training.metadata_metrics import (
+    METADATA_GROUP_FIELD,
+    finalize_metadata_loss_metrics,
+    metadata_loss_sums,
+)
 from relax.utils.training.packing_metrics import record_head_rows
 from relax.utils.training.ppo_utils import (
     calculate_log_probs_and_entropy,
@@ -55,6 +60,7 @@ from .cp_utils import (
     get_logits_and_tokens_offset_with_cp,
     get_sum_of_sample_mean,
     maybe_padded_total_lengths,
+    needs_unsplit_forward,
     slice_log_prob_with_cp,
 )
 from .score_centering import (
@@ -79,6 +85,7 @@ def normalize_reduced_loss_metrics(keys: list[str], values: list[float]) -> dict
     denominator = values[0]
     metrics = dict(zip(keys, values[1:], strict=True))
     dataset_metrics = finalize_dataset_loss_metrics(metrics)
+    dataset_metrics.update(finalize_metadata_loss_metrics(metrics))
     keys = list(metrics)
     numerators = list(metrics.values())
     if denominator == 0:
@@ -138,6 +145,7 @@ def get_responses(
     else:
         assert logits.dtype == torch.float32, f"{logits.dtype}"
     assert len(logits.shape) == 3, f"{logits.shape}"
+    bshd_local_length = logits.size(1) if qkv_format == "bshd" else None
 
     if qkv_format == "thd":
         assert logits.size(0) == 1, f"{logits.shape}"
@@ -182,9 +190,12 @@ def get_responses(
                 logits_chunk = logits[start - 1 : end - 1]
                 tokens_chunk = tokens[total_length - response_length : total_length]
         elif args.allgather_cp and not cp_output_is_zigzag:
-            # DSA: global concat then contiguous CP split. Each rank owns logits for
-            # global positions [chunk_start, chunk_end).
-            logits_local_len = logits.size(0)
+            # THD owns one global concatenation; BSHD owns the same contiguous
+            # position range independently in every batch row.
+            logits_local_len = bshd_local_length if qkv_format == "bshd" else logits.size(0)
+            sample_logits = (
+                logits[i * logits_local_len : (i + 1) * logits_local_len] if qkv_format == "bshd" else logits
+            )
             cp_rank = dynamic_cp_rank if dynamic_cp_rank is not None else mpu.get_context_parallel_rank()
             chunk_start = cp_rank * logits_local_len
             chunk_end = chunk_start + logits_local_len
@@ -198,10 +209,10 @@ def get_responses(
             s = max(logit_global_start, chunk_start)
             e = min(logit_global_end, chunk_end)
             if e <= s:
-                logits_chunk = logits[0:0]
+                logits_chunk = sample_logits[0:0]
                 tokens_chunk = tokens[0:0]
             else:
-                logits_chunk = logits[s - chunk_start : e - chunk_start]
+                logits_chunk = sample_logits[s - chunk_start : e - chunk_start]
                 tokens_chunk = tokens[(s + 1) - seq_start : (e + 1) - seq_start]
             assert logits_chunk.size(0) == tokens_chunk.size(0), f"{logits_chunk.size(0)} vs {tokens_chunk.size(0)}"
         else:
@@ -238,7 +249,8 @@ def get_responses(
                 logits_chunk = logits_0 if logits_0.size(0) else logits_1
             tokens_chunk = torch.cat([tokens_0, tokens_1], dim=0)
 
-        seq_start += total_length
+        if qkv_format == "thd":
+            seq_start += total_length
 
         # Apply temperature per-chunk instead of on the full [T, V] logits to avoid
         # a single ~16GiB allocation that OOMs under fragmentation.
@@ -287,6 +299,9 @@ def _allgather_cp_redistribute(
         response_lengths: Response segment lengths per sample.
         max_seq_lens: Optional padded max sequence lengths per sample.
     """
+    cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
+    if args.qkv_format == "bshd" and cp_size == 1:
+        return
     cp_group = (
         mpu.get_dynamic_data_context_parallel_groups(group_size=dynamic_cp_size)
         if dynamic_cp_size is not None
@@ -324,7 +339,8 @@ def _allgather_cp_redistribute(
 
             assert full_resp.size(0) == response_length, f"Expected {response_length}, got {full_resp.size(0)}"
             full_resps.append(full_resp)
-            seq_start += total_length
+            if args.qkv_format == "thd":
+                seq_start += total_length
 
         # Single differentiable all-reduce to gather full response from all CP ranks
         all_cat = torch.cat(full_resps, dim=0)
@@ -571,7 +587,22 @@ def get_log_probs_and_entropy(
                 expected_rows, indices = selective_logit_rows[sample_idx]
                 if expected_rows != full_rows:
                     raise ValueError("Selective logits metadata does not match response length")
-                # Keep the original head/collective path for all-zero masks.
+                if indices.numel() == 0 and full_rows > 0 and gather_topk_token_ids is None:
+                    # Run a 1-row zero-weighted dummy projection so TP collectives
+                    # and FSDP/DDP weight-grad hooks still fire without scoring
+                    # every masked-out token.
+                    record_head_rows("lm", 1)
+                    dummy_lp = _chunked_sft_log_probs(
+                        hidden[:1],
+                        tokens.new_zeros(1),
+                        args=args,
+                        lm_head_forward=lm_head_forward,
+                        tp_group=tp_group,
+                        chunk_size=sft_chunk_size,
+                        unfused_wgrad=unfused_wgrad,
+                    )
+                    res["log_probs"].append(dummy_lp.new_zeros(full_rows) + dummy_lp.sum() * 0)
+                    continue
                 if 0 < indices.numel() < full_rows:
                     selected_rows = indices
                     hidden = hidden.index_select(0, indices)
@@ -751,9 +782,7 @@ def compute_advantages_and_returns(
     padded_total_lengths: list[int] | None = maybe_padded_total_lengths(
         total_lengths,
         args.qkv_format,
-        getattr(args, "is_vl_model", False)
-        or rollout_data.get("multimodal_train_inputs") is not None
-        or getattr(args, "uses_unsplit_forward", False),
+        needs_unsplit_forward(args, rollout_data.get("multimodal_train_inputs") is not None),
         args=args,
     )
 
@@ -1430,13 +1459,11 @@ def _sft_loss_metrics(
     loss."""
     metrics = {"loss": loss.clone().detach()}
     names = getattr(args, "_sft_dataset_names", ())
-    if not names:
+    groups = batch.get(METADATA_GROUP_FIELD)
+    if not names and groups is None:
         return metrics
     if negate:
         token_losses = -token_losses.detach()
-    dataset_ids = batch.get("dataset_ids")
-    if dataset_ids is None:
-        raise ValueError("YAML mixture training requires dataset_ids in every microbatch")
     masks = get_cp_local_loss_masks(
         batch["total_lengths"],
         batch["response_lengths"],
@@ -1450,7 +1477,13 @@ def _sft_loss_metrics(
     cp_rank = batch.get("dynamic_cp_rank")
     if cp_rank is None:
         cp_rank = mpu.get_context_parallel_rank()
-    metrics.update(dataset_loss_sums(names, dataset_ids, token_losses, masks, count_samples=cp_rank == 0))
+    if names:
+        dataset_ids = batch.get("dataset_ids")
+        if dataset_ids is None:
+            raise ValueError("YAML mixture training requires dataset_ids in every microbatch")
+        metrics.update(dataset_loss_sums(names, dataset_ids, token_losses, masks, count_samples=cp_rank == 0))
+    if groups is not None:
+        metrics.update(metadata_loss_sums(groups, token_losses, masks, count_samples=cp_rank == 0))
     return metrics
 
 

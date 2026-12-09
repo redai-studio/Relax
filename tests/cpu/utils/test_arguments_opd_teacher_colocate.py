@@ -86,8 +86,6 @@ def _opd_args() -> SimpleNamespace:
         generation_task=None,
         mtp_only_training=False,
         custom_rm_path=None,
-        preference_max_length=1024,
-        preference_max_completion_length=512,
         ref_update_interval=None,
         loss_type="grpo",
         lora_rank=0,

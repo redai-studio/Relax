@@ -2,6 +2,7 @@
 
 """Unit tests for multimodal preprocessing wrapper."""
 
+import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType, SimpleNamespace
@@ -64,6 +65,28 @@ def test_has_multimodal_content_text_only():
 
 def test_has_multimodal_content_image():
     assert has_multimodal_content(_image_sample()) is True
+
+
+def test_deepseek_v41_adjacent_images_preserve_assistant_supervision(tmp_path):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+
+    from relax.utils.data.processing_utils import load_tokenizer
+
+    vocab = {"<unk>": 0, "<image>": 1, "answer": 2}
+    PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="<unk>"))).save_pretrained(tmp_path)
+    config = {"model_type": "deepseek_v41", "vision_config": {"patch_size": 2}, "image_token_id": vocab["<image>"]}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    tokenizer = load_tokenizer(str(tmp_path), trust_remote_code=True)
+    compact = torch.tensor(tokenizer.convert_tokens_to_ids(["<image>", "<image>", "answer"]))
+    expanded = torch.repeat_interleave(compact, torch.tensor([2, 3, 1]))
+    mm_inputs = {"image_spans": torch.tensor([[0, 2], [2, 3]])}
+    expand = tokenizer.relax_sft_adapter.expand_loss_mask
+    mask = expand(compact, torch.tensor([0, 0, 1]), expanded, mm_inputs)
+    assert expanded[mask.bool()].tolist() == [vocab["answer"]]
+    with pytest.raises(ValueError, match="assistant supervision"):
+        expand(compact, torch.tensor([0, 1, 1]), expanded, mm_inputs)
 
 
 def test_preprocess_text_only_returns_none():

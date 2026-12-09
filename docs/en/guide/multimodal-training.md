@@ -78,6 +78,7 @@ File references must resolve to the same readable images on every training node.
 | Input form | SFT image transport behavior |
 |---|---|
 | File-path string or a path-only `{"path": "..."}` object | Sends references when reconstruction conditions are met |
+| `wdm-bundle://` URI | Sends references when reconstruction conditions are met |
 | `data:image/...;base64,...`, `{"base64": "..."}`, raw bytes, or an object containing bytes | Automatically retains the sample's pixel payload |
 | Bare base64 string without a data URI prefix | Interpreted as a file path, not detected as base64; use an inline format above |
 | Processor output without a reconstructable image structure | Retains the original payload |
@@ -86,6 +87,16 @@ File references must resolve to the same readable images on every training node.
 Fallback applies **per sample**: if any image cannot be represented as a file reference, that sample keeps its image pixels. Other samples in the same batch can still use references. No unsupported-input policy or manual pixel-fallback switch is required.
 
 File errors depend on the stage. Producer read or processing failures follow `--sft-invalid-multimodal-strategy` (`error` by default, with `skip` available). After the producer succeeds, a training-rank read failure or a rebuilt grid / pixel-shape mismatch aborts training rather than silently falling back.
+
+### WDM Media Bundles
+
+Use `wdm-bundle://` URIs in message images or the configured image column to train from a `wdm-media-bundle-tar-v1` dataset. Set `WDM_MEDIA_BUNDLE_ROOTS` before training or in Ray's runtime `env_vars`. The value accepts a single directory or a colon-separated list of directories containing the bundle IDs.
+
+Relax looks for `<root>/<bundle_id>/shards/<shard>.tar` in order and moves to the next root only when the shard is missing. To prefer local NVMe, stage the shards on each participating node before starting training and list the local root before the shared root. Keep all copies identical, uncompressed, and immutable during training. Each process caches the selected shard's open descriptor and size. It repeats the root lookup after eviction or a stale handle error.
+
+Each process caches up to 128 shard entries by default. Set `WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE` to a positive integer before training or in Ray's runtime `env_vars` to adjust that limit.
+
+The producer and vision ranks check the requested byte range and decode the image. The URI's `sha256` field carries metadata for offline integrity checks.
 
 ### Performance Observation and Troubleshooting
 

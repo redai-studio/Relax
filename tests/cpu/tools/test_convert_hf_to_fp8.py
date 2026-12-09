@@ -136,9 +136,11 @@ class TestFp8Options:
 
 
 class TestStreamingFp8Writer:
-    @pytest.mark.parametrize("packed_mtp", [False, True])
+    @pytest.mark.parametrize(
+        "packed_mtp,model_type", [(False, "qwen4_exp"), (True, "qwen4_exp"), (False, "qwen4_moe")]
+    )
     def test_qwen38_export_requantizes_experts_and_preserves_other_modules(
-        self, tmp_path: pathlib.Path, packed_mtp: bool
+        self, tmp_path: pathlib.Path, packed_mtp: bool, model_type: str
     ) -> None:
         """Use real FP8 arithmetic and safetensors; the generic mocked tests do
         not cover an FP8 source schema or Qwen's mixed precision boundary."""
@@ -175,7 +177,7 @@ class TestStreamingFp8Writer:
             block_size=[128, 128],
             device="cpu",
             max_shard_size=32768,
-            source_config={"model_type": "qwen4_exp", "quantization_config": {"quant_method": "fp8"}},
+            source_config={"model_type": model_type, "quantization_config": {"quant_method": "fp8"}},
         )
         writer.save_generator(
             iter(state.items()),

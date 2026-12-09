@@ -11,7 +11,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
 from typing import Any
+
+from relax.utils.model_assets import checkpoint_base_requirements, get_model_assets, load_model_assets
 
 
 @dataclass(frozen=True)
@@ -71,10 +75,25 @@ def model_key(key: str) -> bool:
     return normalize_key(key).startswith(("embedding.", "output_layer.", "decoder.", "mtp.", "vision_model."))
 
 
+def get_checkpoint_exporter(config: dict[str, Any], checkpoint: Path | None = None) -> ModuleType | None:
+    """Resolve the model's exporter, honoring any base requirement recorded in
+    the DCP."""
+    selected = get_model_assets(config.get("model_type"))
+    if checkpoint is not None:
+        for marker, requirement in checkpoint_base_requirements(exclude=selected).items():
+            if (checkpoint / marker).is_file():
+                raise ValueError(f"This DCP requires {requirement}.")
+    exporter = getattr(selected, "CHECKPOINT_EXPORTER", None)
+    return load_model_assets(*exporter) if exporter else None
+
+
 def build_conversions(
     tensors: dict[str, Any], config: dict[str, Any], reference: dict[str, dict[str, Any]]
 ) -> list[Conversion]:
     """Build a metadata-only plan; every supported model tensor is consumed."""
+    exporter = get_checkpoint_exporter(config)
+    if exporter is not None:
+        return exporter.build_conversions(tensors, config, reference)
     standard_norm = config.get("model_type") in ("qwen3_5_moe", "qwen3_5_moe_text")
     if not standard_norm and config.get("model_type") not in ("qwen4_exp", "qwen4_exp_text"):
         raise ValueError(f"No CPU checkpoint mapping for model_type={config.get('model_type')!r}")

@@ -78,6 +78,7 @@ SFT producer                         Vision training rank
 | 输入形态 | SFT 图片传输行为 |
 |---|---|
 | 文件路径字符串，或仅含路径的 `{"path": "..."}` 对象 | 满足重建条件时传文件引用 |
+| `wdm-bundle://` URI | 满足重建条件时传文件引用 |
 | `data:image/...;base64,...`、`{"base64": "..."}`、原始 bytes 或含 bytes 的对象 | 自动保留该样本的像素 payload |
 | 裸 base64 字符串，无 data URI 前缀 | 按文件路径解释，不会自动识别为 base64；应改用上面的内联格式 |
 | processor 输出不具备可重建的图片结构 | 保留原 payload |
@@ -86,6 +87,16 @@ SFT producer                         Vision training rank
 回退按**样本**生效：一条样本只要有图片不能表示为文件引用，就保留该样本的图片像素；同一 batch 的其他样本仍可使用引用。无需配置 unsupported 策略或手动开启像素回退。
 
 文件错误要区分发生阶段：producer 读取或处理失败遵循 `--sft-invalid-multimodal-strategy`（默认 `error`，可选择 `skip`）；producer 成功后，训练 rank 读取失败，或重建出的 grid / 像素形状与描述符不一致，会报错终止训练，不会静默回退。
+
+### WDM 图片包
+
+训练使用 `wdm-media-bundle-tar-v1` 数据集时，可以在消息图片或配置的图片列中使用 `wdm-bundle://` URI。启动前导出 `WDM_MEDIA_BUNDLE_ROOTS`，或写入 Ray 运行时环境的 `env_vars`。该变量接受一个目录或用冒号分隔的多个目录，每个目录下按图包 ID 存放分片。
+
+Relax 按顺序查找 `<root>/<bundle_id>/shards/<shard>.tar`，仅在分片缺失时查找下一个目录。要优先读本地 NVMe，在启动训练前在各参与节点准备分片，并将本地目录放在共享目录之前。各副本须一致、未压缩，且训练期间不可修改。每个进程缓存选中分片的文件描述符和大小。在缓存淘汰或句柄失效后重新查找目录。
+
+每个进程默认缓存 128 个分片条目。启动前导出 `WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE`，或将它写入 Ray 运行时环境的 `env_vars`，即可用正整数调整上限。
+
+Producer 和 vision rank 检查读图的字节范围并解码图片。URI 中的 `sha256` 字段作为离线完整性校验的元数据。
 
 ### 性能观察与排查
 

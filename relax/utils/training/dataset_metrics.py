@@ -30,6 +30,23 @@ def dataset_loss_sums(
         raise ValueError("dataset ids and loss masks must have the same sample count")
     if any(not isinstance(idx, int) or isinstance(idx, bool) or not 0 <= idx < len(names) for idx in dataset_ids):
         raise ValueError("dataset ids must be integers in the configured source vocabulary")
+    losses, row_nll, row_tokens = _row_loss_sums(token_losses, local_masks)
+    ids = torch.tensor(dataset_ids, dtype=torch.long, device=losses.device)
+    sums = losses.new_zeros((3, len(names)))
+    sums[0].scatter_add_(0, ids, row_nll)
+    sums[1].scatter_add_(0, ids, row_tokens)
+    if count_samples:
+        sums[2].scatter_add_(0, ids, torch.ones_like(row_tokens))
+    return {
+        f"{DATASET_METRIC_PREFIX}{quote(name, safe='')}/{stat}": sums[row, idx]
+        for idx, name in enumerate(names)
+        for row, stat in enumerate(("nll_sum", "tokens", "samples"))
+    }
+
+
+def _row_loss_sums(
+    token_losses: torch.Tensor, local_masks: Sequence[torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     lengths = [mask.numel() for mask in local_masks]
     losses = token_losses.detach().reshape(-1).float()
     if sum(lengths) != losses.numel():
@@ -48,17 +65,7 @@ def dataset_loss_sums(
         else losses.new_empty(0)
     )
     row_tokens = torch.stack([mask.sum() for mask in masks]) if masks else losses.new_empty(0)
-    ids = torch.tensor(dataset_ids, dtype=torch.long, device=losses.device)
-    sums = losses.new_zeros((3, len(names)))
-    sums[0].scatter_add_(0, ids, row_nll)
-    sums[1].scatter_add_(0, ids, row_tokens)
-    if count_samples:
-        sums[2].scatter_add_(0, ids, torch.ones_like(row_tokens))
-    return {
-        f"{DATASET_METRIC_PREFIX}{quote(name, safe='')}/{stat}": sums[row, idx]
-        for idx, name in enumerate(names)
-        for row, stat in enumerate(("nll_sum", "tokens", "samples"))
-    }
+    return losses, row_nll, row_tokens
 
 
 def finalize_dataset_loss_metrics(metrics: dict[str, float]) -> dict[str, float]:

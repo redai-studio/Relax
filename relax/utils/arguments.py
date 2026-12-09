@@ -4708,10 +4708,18 @@ def relax_validate_args(args):
             raise ValueError("--sft-oversize-strategy custom requires --sft-oversize-custom-function-path.")
         # Offline training does not compute advantages.
         args.compute_advantages_and_returns = False
-        # Offline samples have highly variable length; only the dynamic-batch-size
-        # path knows how to (a) cap per-GPU tokens (CP-aware) and (b) build
-        # balanced micro-batches. Static --micro-batch-size cannot do either,
-        # so we require --use-dynamic-batch-size.
+        # BSHD forbids dynamic batching. A single-sample micro-batch is bounded
+        # by the SFT dataset's explicit token cap and oversize=skip policy.
+        # Image SFT uses its own batching; other offline layouts stay dynamic.
+        static_bshd_sft = (
+            is_sft_mode(args)
+            and args.train_backend == "megatron"
+            and args.qkv_format == "bshd"
+            and args.micro_batch_size == 1
+            and args.max_tokens_per_gpu is not None
+            and args.max_tokens_per_gpu > 0
+            and args.sft_oversize_strategy == "skip"
+        )
         # fsdp_turbo micro-batches internally using --max-tokens-per-gpu; Megatron's dynamic-batch flag does not apply.
         if args.train_backend == "fsdp_turbo":
             if args.max_tokens_per_gpu is None:
@@ -4719,11 +4727,27 @@ def relax_validate_args(args):
                     "--loss-type sft on fsdp_turbo requires --max-tokens-per-gpu "
                     "(the actor packs micro-batches under this token budget)."
                 )
+        elif not args.use_dynamic_batch_size and static_bshd_sft:
+            if args.data_pad_size_multiplier <= 0:
+                raise ValueError("--data-pad-size-multiplier must be positive.")
+            cp_size = getattr(args, "context_parallel_size", 1)
+            alignment = getattr(args, "tensor_model_parallel_size", 1) * args.data_pad_size_multiplier
+            # Ingestion pads the full sequence. Zigzag CP then gives each rank two equal chunks.
+            if getattr(args, "allgather_cp", False):
+                alignment *= 2 * cp_size
+            elif cp_size > 1:
+                alignment = math.lcm(alignment, 2 * cp_size)
+            if args.max_tokens_per_gpu * cp_size % alignment:
+                raise ValueError(
+                    f"Static BSHD SFT requires --max-tokens-per-gpu ({args.max_tokens_per_gpu}) "
+                    f"times context parallel size ({cp_size}) to be divisible by {alignment} "
+                    "so padded samples fit the per-GPU token budget."
+                )
         elif not args.use_dynamic_batch_size and not is_i2i_sft(args):
             raise ValueError(
                 f"--loss-type {args.loss_type} requires --use-dynamic-batch-size (with --max-tokens-per-gpu). "
-                "Offline training relies on dynamic batching to bound per-GPU tokens (CP-aware) and to filter "
-                "samples that cannot fit on a single GPU."
+                "Static BSHD SFT instead requires --micro-batch-size 1, a positive --max-tokens-per-gpu "
+                "and --sft-oversize-strategy skip."
             )
         # The controller installs SeqlenBalancedSampler for offline training, so keep the
         # Megatron data path in DP-balanced mode as well.
@@ -4996,6 +5020,13 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    if args.loss_type == "sft" and args.task_type == "causal_lm" and args.custom_dataset_class_path:
+        from relax.utils.training.metadata_metrics import metadata_metrics_enabled
+
+        if metadata_metrics_enabled(args):
+            raise ValueError(
+                "sft_metric_groups requires the built-in dataset. Remove --custom-dataset-class or disable grouping."
+            )
     if args.task_type == "embedding":
         from relax.utils.training.embedding import validate_embedding_args
 

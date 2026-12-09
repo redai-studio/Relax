@@ -923,17 +923,18 @@ class UpdateWeightFromTensor:
 
         config_dict = self._lora_sync.config_dict()
 
-        # SGLang broadcasts this single blob to every TP worker (each slices its own shard), so the
-        # tensors must be host-shared, not CUDA-IPC handles. The default file_descriptor sharing
-        # strategy sends an fd that cannot cross the Ray -> HTTP hops to the server process; switch
-        # to file_system (self-describing /dev/shm filenames in the pickle) around the serialize.
+        # Each TP worker loads the full CPU adapter and slices its own shard.
+        # file_system storage handles survive the Ray -> HTTP hops; file descriptors do not.
         from torch.multiprocessing import get_sharing_strategy, set_sharing_strategy
 
         tensors = {name: t.contiguous() for name, t in full_adapter.items()}
         prev_strategy = get_sharing_strategy()
         set_sharing_strategy("file_system")
         try:
-            serialized = MultiprocessingSerializer.serialize(tensors, output_str=True)
+            # Serialize separately for each consumer to acquire its shared-storage reference.
+            # Adapter engines enforce PP1/DP1 after YAML overrides, so this engine's GPU group is TP.
+            tp_size = dist.get_world_size(self._ipc_gather_group)
+            serialized = [MultiprocessingSerializer.serialize(tensors, output_str=True) for _ in range(tp_size)]
             t3 = monotonic()
             if not first_sync:
                 # Tolerate "already gone". SGLang's unload raises when the name is not in its

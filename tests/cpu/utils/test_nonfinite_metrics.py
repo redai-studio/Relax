@@ -59,6 +59,11 @@ def test_nonfinite_norm_does_not_drop_skip_counters(monkeypatch, bad_norm, queue
             "train/dataset/general/samples": 2,
             "train/dataset/general/token_fraction": 0.3,
             "train/dataset/general/sample_fraction": 0.5,
+            "train/group/domain/math/loss": 0.4,
+            "train/group/domain/math/tokens": 12,
+            "train/group/channel/think/loss": 0.6,
+            "train/group/channel/think/tokens": 5,
+            "train/group/channel/think/samples": 2,
         }
         steps = [(271, metrics), (272, {"train/dataset/general/tokens": 5, "train/dataset/code%2Fpython/tokens": 0})]
         if queued:
@@ -88,6 +93,10 @@ def test_nonfinite_norm_does_not_drop_skip_counters(monkeypatch, bad_norm, queue
         call(title="train", series="loss/code%2Fpython", value=0.6, iteration=271),
         call(title="train", series="tokens/general", value=12, iteration=271),
         call(title="train", series="tokens/code%2Fpython", value=0, iteration=271),
+        call(title="train", series="loss/domain/math", value=0.4, iteration=271),
+        call(title="train", series="tokens/domain/math", value=12, iteration=271),
+        call(title="train", series="loss/channel/think", value=0.6, iteration=271),
+        call(title="train", series="tokens/channel/think", value=5, iteration=271),
         call(title="train", series="tokens/general", value=5, iteration=272),
         call(title="train", series="tokens/code%2Fpython", value=0, iteration=272),
     ]
