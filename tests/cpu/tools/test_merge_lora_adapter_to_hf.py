@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""CPU coverage of PEFT (including FP8 bases) and native DeepSeek V4.1 LoRA merges."""
+"""Verify PEFT and DeepSeek V4.1 DCP LoRA merges on CPU."""
 
 from __future__ import annotations
 

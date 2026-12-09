@@ -50,7 +50,6 @@ Use the identical training base for each format. Base shards stay on CPU, while
 materializes adapters and merge buffers for the current shard. GLM DCP keeps
 up to four adapter pairs in addition to one base shard and per-matrix buffers.
 --dry-run validates metadata and mappings without writing output files.
-
 """
 
 from __future__ import annotations

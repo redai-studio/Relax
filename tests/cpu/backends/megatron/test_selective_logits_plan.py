@@ -160,7 +160,7 @@ def test_global_thd_zigzag_uses_only_cpu_mask_sidecar(sidecar_device):
     # predicted by row 3 on rank 1, so rank 0 has no response rows there.
     assert [(size, indices.tolist()) for size, indices in batch["selective_logit_rows"]] == [
         (2, [1]),
-        (2, [0]),
+        (2, []),
         (0, []),
     ]
     assert batch["selective_logit_rows_cp_size"] == 2
