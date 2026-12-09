@@ -30,13 +30,32 @@ def _attach_tp_attrs(snapshot: torch.Tensor, param: torch.Tensor, backfill_defau
 def _allocate_snapshots(
     tensors: list[tuple[str, torch.Tensor]], *, on_device: bool
 ) -> Iterable[tuple[str, torch.Tensor, torch.Tensor]]:
-    """Allocate host snapshots or packed per-device storage without copying."""
-    if not on_device:
-        for name, tensor in tensors:
-            yield name, tensor, torch.empty_like(tensor, device="cpu", pin_memory=_PIN_MEMORY)
-        return
-
+    """Allocate contiguous packed host pinned buffers or per-device storage
+    without copying."""
     from torch.distributed.tensor import DTensor
+
+    if not on_device:
+        by_dtype: dict[torch.dtype, list[tuple[str, torch.Tensor]]] = defaultdict(list)
+        for name, tensor in tensors:
+            if isinstance(tensor, DTensor) or tensor.numel() == 0:
+                yield name, tensor, torch.empty_like(tensor, device="cpu", pin_memory=_PIN_MEMORY)
+            else:
+                by_dtype[tensor.dtype].append((name, tensor))
+        for dtype, entries in by_dtype.items():
+            # One contiguous pinned CPU buffer per dtype avoids per-parameter PCIe fragmentation
+            # and maximizes D2H backup + Shard P2P streaming H2D throughput.
+            storage = torch.empty(
+                sum(tensor.numel() for _, tensor in entries),
+                dtype=dtype,
+                device="cpu",
+                pin_memory=_PIN_MEMORY,
+            )
+            offset = 0
+            for name, tensor in entries:
+                end = offset + tensor.numel()
+                yield name, tensor, storage[offset:end].view(tensor.shape)
+                offset = end
+        return
 
     by_device_dtype = defaultdict(list)
     for name, tensor in tensors:

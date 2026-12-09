@@ -940,7 +940,10 @@ class MegatronTrainRayActor(TrainRayActor):
                     if isinstance(module, MoKMegakernel):
                         module.invalidate_storage_cache()
         if not keep_process_groups:
-            destroy_process_groups()
+            if getattr(self.args, "use_shard_p2p_weight_sync", False) and self.args.colocate:
+                destroy_process_groups(defer_delay=True)
+            else:
+                destroy_process_groups()
 
         self._train_state_offloader.offload()
 
@@ -3128,7 +3131,10 @@ class MegatronTrainRayActor(TrainRayActor):
         if reconnect_rollout_engines:
             self.sleep()
         elif self.args.offload_train and not self._keep_train_process_groups:
-            destroy_process_groups()
+            if getattr(self.args, "use_shard_p2p_weight_sync", False) and self.args.colocate:
+                destroy_process_groups(defer_delay=True)
+            else:
+                destroy_process_groups()
         if retain_actor_weights:
             # Retention replaces sleep(): the committed CPU snapshot is now
             # safe for local rollout recovery without waking the Actor.

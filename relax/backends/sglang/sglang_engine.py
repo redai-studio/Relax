@@ -368,6 +368,21 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
+def _run_scheduler_with_shard_p2p(
+    *args: Any, scheduler_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
+) -> Any:
+    """Install the lightweight Shard P2P reply forwarder inside the scheduler
+    subprocess."""
+    from relax.backends.sglang.shard_p2p_loader import install_reply_forwarder
+
+    install_reply_forwarder()
+    if scheduler_entrypoint is None:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        scheduler_entrypoint = run_scheduler_process
+    return scheduler_entrypoint(*args, **kwargs)
+
+
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
     """Launch the server with the capture hooks configured by its engine."""
     from sglang.srt.entrypoints.http_server import launch_server
@@ -392,6 +407,14 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
     if Envs.RELAX_MODEL_LOADING_TIMEOUT_S > 0:
         launch_kwargs["run_scheduler_process_func"] = functools.partial(
             _run_scheduler_with_model_loading_timeout,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
+    from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+
+    custom_loaders = getattr(server_args, "custom_weight_loader", None) or ()
+    if SHARD_P2P_LOADER in custom_loaders:
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            _run_scheduler_with_shard_p2p,
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
         )
     launch_server(server_args, **launch_kwargs)
@@ -2451,6 +2474,7 @@ def _compute_server_args(
         kwargs["disable_shared_experts_fusion"] = True
 
     if "custom_weight_loader" in server_arg_field_names:
+        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
         from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 
         # Register alongside user loaders. The sender negotiates this exact
@@ -2460,6 +2484,8 @@ def _compute_server_args(
             loaders.append(EXPERT_SLICE_LOADER)
         if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
+        if getattr(args, "use_shard_p2p_weight_sync", False) and SHARD_P2P_LOADER not in loaders:
+            loaders.append(SHARD_P2P_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names
