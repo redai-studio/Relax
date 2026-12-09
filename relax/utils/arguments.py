@@ -1199,9 +1199,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--shard-p2p-staging-buffer-size",
                 type=int,
-                default=128 * 1024**2,
+                default=128,
                 help=(
-                    "Per-slot staging buffer size for Shard P2P weight sync, in bytes "
+                    "Per-slot staging buffer size for Shard P2P weight sync, in MiB "
                     "(default: 128 MiB per slot for the double-buffered GPU staging ring)."
                 ),
             )

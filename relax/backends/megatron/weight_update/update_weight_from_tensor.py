@@ -791,7 +791,7 @@ class UpdateWeightFromTensor:
         if self._shard_p2p_driver is None or self._shard_p2p_bound_engines != tuple(all_engines):
             if self._shard_p2p_driver is not None:
                 self._shard_p2p_driver.close()
-            slot_bytes = max(1, int(getattr(self.args, "shard_p2p_staging_buffer_size", 128 * 1024**2)))
+            slot_bytes = max(1, int(getattr(self.args, "shard_p2p_staging_buffer_size", 128))) * 1024 * 1024
             self._shard_p2p_source = UnifiedMegatronSource(self._hf_weight_iterator, self.args)
             self._shard_p2p_driver = ColocateShardP2PDriver(
                 rank=rank,
