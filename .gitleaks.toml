@@ -20,6 +20,13 @@ description = "Detects references to internal mount path /mnt/"
 regex = '''(?i)/mnt/[^\s'"]+'''
 tags = ["internal", "path"]
 
+# Match explicit image tags and dated tags used on their own or in filenames.
+[[rules]]
+id = "internal-qs-image"
+description = "Detects internal QS image tags"
+regex = '''(?i)(?::(?:ascend-)?qs-[a-z0-9_]|\bqs-[0-9]{8})[a-z0-9_.-]*'''
+tags = ["internal", "image"]
+
 # Custom rule: Platform injected environment variables - QS_ prefix
 [[rules]]
 id = "platform-env-qs"
