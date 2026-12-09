@@ -271,7 +271,6 @@ if [[ "${QWEN38_BACKEND_PROFILE}" == mok-bf16-ddp ]]; then
         "RELAX_CP4_FLASH_QLA=${RELAX_CP4_FLASH_QLA:-1}"
         RELAX_FLA_CONV_NB_MODE=none
         "RELAX_QWEN38_RECORD_FUNCTION_TAGS=${RELAX_QWEN38_RECORD_FUNCTION_TAGS:-0}"
-        "RELAX_SFT_FUSED_LCE_CHUNK_SIZE=${RELAX_SFT_FUSED_LCE_CHUNK_SIZE:-32768}"
         "LCE_BWD_VOCAB_SPLIT_SIZE=${LCE_BWD_VOCAB_SPLIT_SIZE:-16384}"
     )
 fi
@@ -302,6 +301,8 @@ import sys
 runtime = json.loads(sys.argv[1])
 runtime.setdefault("env_vars", {}).pop("NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN", None)
 runtime["env_vars"].update(json.loads(sys.argv[2]))
+if "RELAX_SFT_DATA_NODE_IP" in os.environ:
+    runtime["env_vars"]["RELAX_SFT_DATA_NODE_IP"] = os.environ["RELAX_SFT_DATA_NODE_IP"]
 if os.environ["QWEN38_BACKEND_PROFILE"] == "mok-bf16-ddp":
     # Training actors receive their connection count through --train-env-vars.
     runtime["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
