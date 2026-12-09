@@ -88,6 +88,7 @@ from .model_provider import (
     wrap_model_provider_with_freeze,
 )
 from .selective_logits import supports_selective_head_rows
+from .train_trace_ranges import microbatch_trace_ranges, train_range
 
 
 logger = get_logger(__name__)
@@ -1732,7 +1733,7 @@ def train_one_step(
         get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
-    with packing_metrics.collect_head_rows():
+    with packing_metrics.collect_head_rows(), microbatch_trace_ranges(args, model, forward_backward_func):
         losses_reduced = forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=data_iterator,
@@ -1796,7 +1797,8 @@ def train_one_step(
         record_optimizer_result(False)
     else:
         try:
-            update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+            with train_range(args, "relax/optimizer/step"):
+                update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         except NonFiniteGradientNormError as exc:
             # Only the synchronized pre-update norm guard can take this path: it runs before
             # clipping or *any* child optimizer update. Do not swallow unrelated
@@ -2099,6 +2101,7 @@ def train(
         # Cover all micro-batches, the optimizer, and post-step parameter gather.
         with log_step_peak_memory(rollout_id, rollout_id * num_steps_per_rollout + step_id, memory_ranks, memory_role):
             with (
+                train_range(args, "relax/update/rollout={}/step={}", rollout_id, step_id),
                 timer(f"train_micro_batch_{step_id}", keep=False),
                 observe_train_step(args, rollout_id, step_id, role=getattr(model[0], "role", "actor")),
             ):

@@ -10,10 +10,15 @@ import pytest
 from relax.utils import profile_utils
 
 
-@pytest.mark.parametrize("rank,selected", [(0, True), (48, True), (1, False)])
-def test_train_profiler_honors_rank_selection(monkeypatch, rank, selected):
+@pytest.mark.parametrize(
+    "cli_ranks,env_ranks,rank,selected",
+    [([0, 48], "", 48, True), ([0, 48], "", 1, False), ([], "0,48", 0, True), ([0, 48], "48", 0, False)],
+)
+def test_train_profiler_honors_rank_selection(monkeypatch, cli_ranks, env_ranks, rank, selected):
+    monkeypatch.setenv("RELAX_PROFILE_RANKS", env_ranks)
+    monkeypatch.setattr(profile_utils.torch.distributed, "is_initialized", lambda: True)
     args = Namespace(
-        profile_ranks=[0, 48],
+        profile_ranks=cli_ranks,
         use_pytorch_profiler=True,
         record_memory_history=True,
         profile_target=["train_overall", "train_actor", "train_log_probs"],
@@ -41,10 +46,11 @@ def test_train_profiler_honors_rank_selection(monkeypatch, rank, selected):
         create_memory.return_value.stop.assert_called_once()
 
 
-def test_train_profiler_without_rank_filter_preserves_legacy_behavior(monkeypatch):
+@pytest.mark.parametrize("args", [Namespace(), Namespace(profile_ranks=[])])
+def test_train_profiler_without_rank_filter_preserves_legacy_behavior(monkeypatch, args):
     get_rank = Mock(side_effect=AssertionError("No distributed state is needed without a rank filter"))
     monkeypatch.setattr(profile_utils.torch.distributed, "get_rank", get_rank)
-    assert profile_utils._should_profile_train_rank(Namespace())
+    assert profile_utils._should_profile_train_rank(args)
     get_rank.assert_not_called()
 
 
@@ -68,7 +74,7 @@ def test_train_profiler_exports_python_operator_call_stacks(monkeypatch, tmp_pat
         return original_profile(activities=[torch.profiler.ProfilerActivity.CPU], **kwargs)
 
     monkeypatch.setattr(torch.profiler, "profile", cpu_profile)
-    monkeypatch.setattr(profile_utils, "_get_rank_tag", lambda: "rank0_dp0_tp0_pp0")
+    monkeypatch.setattr(profile_utils, "_get_trace_ranks", lambda: {"global": 3, "dp": 1, "tp": 0, "pp": 1})
     monkeypatch.setattr(profile_utils, "_get_train_trace_dir", lambda args: str(tmp_path))
     args = Namespace(
         profile_step_start=0,
@@ -89,7 +95,14 @@ def test_train_profiler_exports_python_operator_call_stacks(monkeypatch, tmp_pat
     files = list(tmp_path.glob("*.pt.trace.json.gz"))
     assert len(files) == 1
     with gzip.open(files[0], "rt") as stream:
-        events = json.load(stream)["traceEvents"]
+        trace = json.load(stream)
+    metadata = trace["relax"]
+    assert metadata["schema_version"] == 1
+    assert metadata["target"] == "stack-test"
+    assert metadata["ranks"] == {"global": 3, "dp": 1, "tp": 0, "pp": 1}
+    assert metadata["window"] == {"start": 0, "end": 0}
+    assert metadata["options"]["with_stack"] is True
+    events = trace["traceEvents"]
     assert any(
         event.get("cat") == "python_function" and "_python_stack_probe_leaf" in event["name"] for event in events
     )
