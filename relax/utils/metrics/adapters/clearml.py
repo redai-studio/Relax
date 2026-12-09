@@ -2,7 +2,6 @@
 
 import json
 import subprocess
-from collections.abc import Callable
 from pathlib import Path
 
 from relax.utils.env import Envs, is_env_set
@@ -50,34 +49,24 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
         except Exception as exc:  # pragma: no cover - defensive logging path
             return f"error: unexpected failure: {exc}"
 
-    @staticmethod
-    def _upload_metadata(write: Callable[..., object], *args: object, **kwargs: object) -> None:
-        try:
-            write(*args, **kwargs)
-        except Exception as error:
-            # SDK errors can include the entire training configuration.
-            logger.warning(
-                "Skipping ClearML metadata %s (%s).", kwargs.get("name", "repository"), type(error).__name__
-            )
-
     def _connect_git_metadata(self, args) -> None:
         repo_root = self._repo_root()
-        self._upload_metadata(self._task.set_repo, str(repo_root))
-        self._upload_metadata(self._task.set_user_properties, relax_repo_root=str(repo_root))
+        self._task.set_repo(str(repo_root))
+        self._task.set_user_properties(relax_repo_root=str(repo_root))
 
         # ClearML falls back to JSON for keys containing characters such as "." or "#".
-        connect = self._task.connect_configuration
         config_json = self._safe_json(vars(args))
         if config_json is not None:
-            self._upload_metadata(connect, json.loads(config_json), name="Hyperparameters")
-            self._upload_metadata(connect, {"repo_root": str(repo_root), "config json": config_json}, name="config")
-        self._upload_metadata(
-            connect,
+            self._task.connect_configuration(json.loads(config_json), name="Hyperparameters")
+            self._task.connect_configuration(
+                {"repo_root": str(repo_root), "config json": config_json},
+                name="config",
+            )
+        self._task.connect_configuration(
             {"git log": self._run_git_command(["git", "--no-pager", "log", "-8"], repo_root)},
             name="git log",
         )
-        self._upload_metadata(
-            connect,
+        self._task.connect_configuration(
             {"git status": self._run_git_command(["git", "status"], repo_root)},
             name="git status",
         )
