@@ -5,7 +5,7 @@ import socket
 import time
 
 import ray
-from ray.util.placement_group import PlacementGroup, placement_group
+from ray.util.placement_group import PlacementGroup, placement_group, remove_placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
 
 from relax.core.node_group_affinity import (
@@ -25,6 +25,7 @@ from .actor_group import RayTrainGroup
 
 
 logger = get_logger(__name__)
+ELASTIC_PLACEMENT_TIMEOUT_S = 1800
 
 
 def _get_head_node_id():
@@ -38,6 +39,7 @@ def _get_head_node_id():
     head_ip = Envs.SLIME_HOST_IP
     if not head_ip:
         _, head_ip = get_host_info()
+    head_ip = head_ip.strip("[]")
 
     # Find the node ID that matches the head IP
     nodes = ray.nodes()
@@ -49,7 +51,10 @@ def _get_head_node_id():
                 logger.info(f"Found head node: IP={head_ip}, NodeID={node_id}")
                 return node_id
 
-    # Fallback to current node if no match found
+    if Envs.SLIME_HOST_IP and head_ip not in ("127.0.0.1", "::1", "[::1]", "localhost", "0.0.0.0", "::", "[::]"):
+        raise RuntimeError(f"Configured SLIME_HOST_IP={head_ip} does not belong to an alive Ray node")
+
+    # Local loopback/wildcard addresses refer to the current node.
     logger.warning(f"Could not find node with IP {head_ip} in ray.nodes(), falling back to current node")
     return ray.get_runtime_context().get_node_id()
 
@@ -110,7 +115,7 @@ def _require_node_group_markers(node_group: str, retries: int = 3, retry_delay: 
 
 
 def create_placement_group(
-    num_gpus: int, node_group_affinity: bool = True
+    num_gpus: int, node_group_affinity: bool = True, *, timeout: float | None = None
 ) -> tuple[PlacementGroup, list[int], list[int]]:
     """Create a packed GPU placement group with optional node-group
     affinity."""
@@ -123,23 +128,28 @@ def create_placement_group(
     bundles = [dict(base_bundle) for _ in range(num_gpus)]
     pg = placement_group(bundles, strategy="PACK")
     num_bundles = len(bundles)
-    ray.get(pg.ready())
-    # use info actor to get the GPU id
     info_actors = []
-    accelerator_kwargs = get_ray_accelerator_kwargs(1)
-    for i in range(num_bundles):
-        info_actors.append(
-            InfoActor.options(
-                scheduling_strategy=PlacementGroupSchedulingStrategy(
-                    placement_group=pg,
-                    placement_group_bundle_index=i,
-                ),
-                **accelerator_kwargs,
-            ).remote()
-        )
-    gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors])
-    for actor in info_actors:
-        ray.kill(actor)
+    try:
+        # Submit the real resource demand before waiting for elastic workers.
+        ray.get(pg.ready(), timeout=timeout)
+        accelerator_kwargs = get_ray_accelerator_kwargs(1)
+        for i in range(num_bundles):
+            info_actors.append(
+                InfoActor.options(
+                    scheduling_strategy=PlacementGroupSchedulingStrategy(
+                        placement_group=pg,
+                        placement_group_bundle_index=i,
+                    ),
+                    **accelerator_kwargs,
+                ).remote()
+            )
+        gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors], timeout=timeout)
+    except Exception:
+        remove_placement_group(pg)
+        raise
+    finally:
+        for actor in info_actors:
+            ray.kill(actor)
 
     bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
     sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
@@ -177,12 +187,17 @@ def create_rollout_manager(args, pg, data_source=None, runtime_env=None):
     head_node_id = _get_head_node_id()
     logger.info(f"Scheduling RolloutManager on head node: {head_node_id}")
     require_control_plane_resource_on_node(args, head_node_id)
+    # KubeRay heads can advertise zero schedulable CPUs while hosting the control plane.
+    zero_cpu_control_plane = any(
+        node["NodeID"] == head_node_id and node.get("Alive", False) and node.get("Resources", {}).get("CPU", 0) == 0
+        for node in ray.nodes()
+    )
 
     rollout_manager = RolloutManager.options(
         **with_control_plane_affinity(
             args,
             {
-                "num_cpus": 1,
+                "num_cpus": 0 if zero_cpu_control_plane else 1,
                 "num_gpus": 0,
                 "runtime_env": runtime_env,
                 "scheduling_strategy": NodeAffinitySchedulingStrategy(

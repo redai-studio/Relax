@@ -3,12 +3,15 @@
 import argparse
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 from typing import Any, List, Optional
 
 import ray
 from loguru import logger
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 
 # Dangerous command patterns (whitelist approach would be safer but harder to maintain)
@@ -75,10 +78,11 @@ def is_command_safe(cmd: str) -> tuple[bool, Optional[str]]:
 
 
 @ray.remote
-def run_command(cmd: str, expose_gpus: bool = False) -> dict[str, Any]:
+def run_command(cmd: str, expose_gpus: bool = False, timeout: Optional[int] = None) -> dict[str, Any]:
     """Run command on remote Ray node with timeout."""
     # Get timeout from environment variable
-    timeout = int(os.environ.get("RAY_CMD_TIMEOUT", str(DEFAULT_TIMEOUT)))
+    if timeout is None:
+        timeout = int(os.environ.get("RAY_CMD_TIMEOUT", str(DEFAULT_TIMEOUT)))
 
     # Safety check on remote node
     is_safe, reason = is_command_safe(cmd)
@@ -111,13 +115,14 @@ def run_command(cmd: str, expose_gpus: bool = False) -> dict[str, Any]:
             text=True,
             bufsize=1,  # Line buffered
             env=env,
+            start_new_session=True,
         )
 
         try:
             stdout, stderr = process.communicate(timeout=timeout)
             returncode = process.returncode
         except subprocess.TimeoutExpired:
-            process.kill()
+            os.killpg(process.pid, signal.SIGKILL)
             stdout, stderr = process.communicate()
             returncode = -1
             return {
@@ -303,7 +308,7 @@ Examples:
         "--timeout",
         type=int,
         default=DEFAULT_TIMEOUT,
-        help=f"Command timeout in seconds (default: {DEFAULT_TIMEOUT})",
+        help=f"Scheduling and command timeout in seconds (default: {DEFAULT_TIMEOUT})",
     )
 
     parser.add_argument(
@@ -325,6 +330,8 @@ Examples:
 
 def main():
     args = parse_args()
+    if args.timeout <= 0:
+        raise ValueError("--timeout must be positive")
 
     # Initialize Ray if not already done
     if not ray.is_initialized():
@@ -400,6 +407,7 @@ def main():
     # Create tasks for each target node
     tasks = []
     node_addresses = []
+    deadline = time.monotonic() + timeout
 
     for node in target_nodes:
         # Use NodeManagerAddress for resource binding
@@ -407,7 +415,10 @@ def main():
         node_id_full = node["NodeID"]
         gpu_count = int(node.get("Resources", {}).get("GPU", 0))
 
-        task = run_command.options(resources={f"node:{node_address}": 1}).remote(cmd, args.with_gpu)
+        task = run_command.options(
+            scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id_full, soft=False),
+            max_retries=0,
+        ).remote(cmd, args.with_gpu, timeout)
         tasks.append(task)
         node_addresses.append(node_address)
 
@@ -415,8 +426,26 @@ def main():
 
     logger.info(f"✨ 已向 {len(tasks)} 个节点发送命令 (timeout={timeout}s)")
 
-    # Collect all results
-    results = ray.get(tasks)
+    # A node may disappear after enumeration. Bound scheduling as well as execution.
+    results = [None] * len(tasks)
+    pending = {task: i for i, task in enumerate(tasks)}
+    while pending:
+        ready, _ = ray.wait(list(pending), num_returns=1, timeout=max(0, deadline - time.monotonic()))
+        if not ready:
+            break
+        for task in ready:
+            i = pending.pop(task)
+            try:
+                results[i] = ray.get(task)
+            except ray.exceptions.RayError as exc:
+                results[i] = {"node": node_addresses[i], "success": False, "error": str(exc)}
+    for task, i in pending.items():
+        ray.cancel(task, force=True)
+        results[i] = {
+            "node": node_addresses[i],
+            "success": False,
+            "error": f"Scheduling/command timed out after {timeout} seconds",
+        }
 
     # Print formatted results
     print("\n" + "=" * 60)

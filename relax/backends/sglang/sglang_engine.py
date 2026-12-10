@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, urlsplit
 
@@ -368,6 +369,32 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
+def _server_failure_context(server_args) -> str:
+    """Collect device/library information in the process that failed."""
+    import torch
+
+    details = {
+        "node": os.uname().nodename,
+        "host": getattr(server_args, "host", None),
+        "node_rank": getattr(server_args, "node_rank", None),
+        "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "hip": getattr(torch.version, "hip", None),
+    }
+    for filename, field in [("/proc/driver/nvidia/version", "driver"), ("/proc/self/maps", "libcuda")]:
+        try:
+            content = Path(filename).read_text()
+            details[field] = (
+                sorted({line.split()[-1] for line in content.splitlines() if "libcuda.so" in line})
+                if field == "libcuda"
+                else content.strip()
+            )
+        except OSError:
+            details[field] = "unavailable"
+    return str(details)
+
+
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
     """Launch the server with the capture hooks configured by its engine."""
     from sglang.srt.entrypoints.http_server import launch_server
@@ -394,7 +421,10 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
             _run_scheduler_with_model_loading_timeout,
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
         )
-    launch_server(server_args, **launch_kwargs)
+    try:
+        launch_server(server_args, **launch_kwargs)
+    except Exception as exc:
+        raise RuntimeError(f"SGLang server startup failed: {_server_failure_context(server_args)}") from exc
 
 
 def _resolve_external_model_arch(package_name):
@@ -449,11 +479,20 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
     if server_args.node_rank != 0:
         return p
 
-    _wait_server_healthy(
-        base_url=server_args.url(),
-        api_key=getattr(server_args, "admin_api_key", None) or server_args.api_key,
-        is_process_alive=lambda: p.is_alive(),
-    )
+    try:
+        _wait_server_healthy(
+            base_url=server_args.url(),
+            api_key=getattr(server_args, "admin_api_key", None) or server_args.api_key,
+            is_process_alive=lambda: p.is_alive(),
+        )
+    except Exception as exc:
+        if p.is_alive():
+            kill_process_tree(p.pid)
+        p.join(timeout=5)
+        raise RuntimeError(
+            f"SGLang server failed at {server_args.url()}: pid={p.pid}, exitcode={p.exitcode}, "
+            f"{_server_failure_context(server_args)}"
+        ) from exc
 
     return p
 

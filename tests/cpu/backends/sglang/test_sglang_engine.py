@@ -1249,3 +1249,47 @@ def test_file_hicache_config_enables_versioned_weight_control(
     assert module.requests.get.call_args.kwargs.get("headers") == (
         {"Authorization": "Bearer shared-test-admin"} if enabled else None
     )
+
+
+def test_failed_server_wait_releases_unreturned_process(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    process = Mock(pid=123, exitcode=-9)
+    process.is_alive.return_value = True
+    monkeypatch.setattr(module.multiprocessing, "set_start_method", Mock())
+    monkeypatch.setattr(module.multiprocessing, "Process", Mock(return_value=process))
+    failure = RuntimeError("device initialization failed")
+    monkeypatch.setattr(module, "_wait_server_healthy", Mock(side_effect=failure))
+    kill = Mock()
+    monkeypatch.setattr(module, "kill_process_tree", kill)
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    args = SimpleNamespace(node_rank=0, host="worker", url=lambda: "http://worker:8000", api_key=None)
+
+    with pytest.raises(RuntimeError, match=r"worker:8000.*pid=123, exitcode=-9") as error:
+        module.launch_server_process(args)
+
+    assert error.value.__cause__ is failure
+    kill.assert_called_once_with(123)
+    process.join.assert_called_once_with(timeout=5)
+
+
+def test_child_launch_failure_reports_loaded_cuda_library(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    http_server = ModuleType("sglang.srt.entrypoints.http_server")
+    failure = RuntimeError("No accelerator")
+    http_server.launch_server = Mock(side_effect=failure)
+    monkeypatch.setitem(sys.modules, http_server.__name__, http_server)
+    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", Mock(), raising=False)
+    monkeypatch.setattr(module.os, "getppid", lambda: 123)
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(
+        module.Path,
+        "read_text",
+        lambda path: "driver branch" if path.name == "version" else "1 2 3 /actual/compat/libcuda.so.1\n",
+    )
+    args = SimpleNamespace(node_rank=0, host="worker")
+
+    with pytest.raises(RuntimeError, match="/actual/compat/libcuda.so.1") as error:
+        module._launch_server_with_patches(args, 123)
+
+    assert error.value.__cause__ is failure

@@ -48,7 +48,7 @@ def _run_create_placement_group(num_gpus=2, node_group_affinity=True, cluster_re
         captured["strategy"] = strategy
         return MagicMock(name="pg")
 
-    def _fake_ray_get(arg):
+    def _fake_ray_get(arg, **_kwargs):
         # Second call passes a list of get_ip_and_gpu_id futures -> return one
         # (ip, gpu_id) tuple per bundle. First call is pg.ready() (unused).
         if isinstance(arg, list):
@@ -160,13 +160,13 @@ def test_service_forwards_enable_affinity_false():
     """config.enable_affinity=False -> create_placement_group is called with
     node_group_affinity=False (the escape valve, independent of env)."""
     mock_cpg = _build_service(Namespace(enable_affinity=False))
-    mock_cpg.assert_called_once_with(num_gpus=2, node_group_affinity=False)
+    mock_cpg.assert_called_once_with(num_gpus=2, node_group_affinity=False, timeout=None)
 
 
 def test_service_forwards_enable_affinity_true():
     """config.enable_affinity=True -> node_group_affinity=True."""
     mock_cpg = _build_service(Namespace(enable_affinity=True))
-    mock_cpg.assert_called_once_with(num_gpus=2, node_group_affinity=True)
+    mock_cpg.assert_called_once_with(num_gpus=2, node_group_affinity=True, timeout=None)
 
 
 @pytest.mark.parametrize("has_data_source", [False, True])
@@ -229,7 +229,7 @@ def test_service_deferred_deploy_keeps_placement_group_ownership():
         service.deploy()
 
     assert service.pgs is pgs
-    mock_cpg.assert_called_once_with(num_gpus=1, node_group_affinity=True)
+    mock_cpg.assert_called_once_with(num_gpus=1, node_group_affinity=True, timeout=None)
     mock_deploy.assert_called_once_with(pgs)
 
     with pytest.raises(RuntimeError, match="already been deployed"):
@@ -344,3 +344,31 @@ def test_sft_data_node_rejects_unschedulable_affinity(monkeypatch, state):
         with pytest.raises((ValueError, RuntimeError), match="not available|conflicts"):
             service._deploy(None)
     service.cls.options.assert_not_called()
+
+
+@pytest.mark.parametrize("failure_stage", ["ready", "probe"])
+def test_create_pg_releases_owned_resources_on_failure(monkeypatch, failure_stage):
+    from relax.distributed.ray import placement_group as module
+
+    pg, actor = MagicMock(), MagicMock()
+    monkeypatch.setattr(module, "placement_group", lambda *a, **k: pg)
+    monkeypatch.setattr(module.device_utils, "get_ray_accelerator_name", lambda: "GPU")
+    monkeypatch.setattr(module, "get_ray_accelerator_kwargs", lambda _: {"num_gpus": 1})
+    monkeypatch.setattr(module, "InfoActor", MagicMock())
+    module.InfoActor.options.return_value.remote.return_value = actor
+    failure = module.ray.exceptions.GetTimeoutError("resource wait expired")
+    get = MagicMock(side_effect=[failure] if failure_stage == "ready" else [None, failure])
+    monkeypatch.setattr(module.ray, "get", get)
+    remove, kill = MagicMock(), MagicMock()
+    monkeypatch.setattr(module, "remove_placement_group", remove)
+    monkeypatch.setattr(module.ray, "kill", kill)
+
+    with pytest.raises(module.ray.exceptions.GetTimeoutError, match="resource wait expired"):
+        module.create_placement_group(1, node_group_affinity=False, timeout=3)
+
+    remove.assert_called_once_with(pg)
+    assert get.call_args_list[0].kwargs["timeout"] == 3
+    if failure_stage == "probe":
+        kill.assert_called_once_with(actor)
+    else:
+        kill.assert_not_called()

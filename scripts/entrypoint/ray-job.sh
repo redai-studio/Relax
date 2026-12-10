@@ -191,17 +191,18 @@ fi
 set -x
 
 # ── environment setup ───────────────────────────────────────────────────────
-# Use the first GPU node as MASTER_ADDR (prefer head node).
+# Keep the rendezvous/router address on a stable node or the Ray head.
 # NOTE: assignment is split from `export` on purpose — `export VAR=$(...)`
 # always returns 0 (export's own exit code), which would mask failures of
 # the command substitution and defeat `set -eo pipefail` set above.
-MASTER_ADDR=$(ray list nodes --format json | jq -r '
-  map(select(.state == "ALIVE" and (.resources_total.GPU // 0) > 0)) |
-  sort_by(.is_head_node | not) |
+MASTER_ADDR=$(ray list nodes --format json | jq -r --arg stable "${RELAX_INITIAL_NODE_GROUP:-stable}_cpu" '
+  map(select(.state == "ALIVE")) |
+  (map(select((.resources_total[$stable] // 0) > 0)) | sort_by(.is_head_node | not)) as $stable_nodes |
+  (if ($stable_nodes | length) > 0 then $stable_nodes else map(select(.is_head_node)) end) |
   .[0].node_ip
 ')
 if [ -z "$MASTER_ADDR" ] || [ "$MASTER_ADDR" = "null" ]; then
-    echo "ERROR: failed to resolve MASTER_ADDR (no ALIVE GPU node returned by 'ray list nodes')." >&2
+    echo "ERROR: failed to resolve MASTER_ADDR (no ALIVE stable node or Ray head)." >&2
     exit 1
 fi
 export MASTER_ADDR
