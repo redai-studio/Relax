@@ -39,7 +39,7 @@ from relax.agentic.pipeline.session_capacity import SessionCapacity, SessionRese
 from relax.agentic.profile import mark_sample_agentic_event
 from relax.agentic.session.state import check_messages
 from relax.agentic.startup_metrics import aggregate_first_request_metrics
-from relax.backends.sglang.admin_auth import get_engine_admin_headers
+from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_headers
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import post_generation_request
 from relax.engine.rollout import on_policy_distillation as opd
@@ -839,8 +839,8 @@ class SGLangBackendAdapter:
     async def _abort_control_headers(self, targets: set[str]) -> dict[str, dict[str, str]]:
         if not os.environ.get("RELAX_HICACHE_ADMIN_KEY_FILE"):
             # Turbo engines reject /abort_request unless it carries the admin key.
-            admin_headers = get_engine_admin_headers(self._args)
-            return {url: admin_headers for url in targets} if admin_headers else {}
+            turbo_headers = get_turbo_admin_headers(self._args)
+            return {url: turbo_headers for url in targets} if turbo_headers else {}
 
         # The admin credential is only for confirmed P control endpoints. The
         # legacy URL-only discovery cannot establish a worker's role.

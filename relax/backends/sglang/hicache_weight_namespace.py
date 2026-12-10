@@ -7,20 +7,25 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import time
 from copy import deepcopy
 from typing import Any
 
 import requests
 
-from relax.backends.sglang.admin_auth import admin_bearer_headers, load_private_admin_key
-
 
 def load_hicache_admin_key() -> str:
     filename = os.environ.get("RELAX_HICACHE_ADMIN_KEY_FILE")
     if not filename:
         raise ValueError("Set RELAX_HICACHE_ADMIN_KEY_FILE for versioned HiCache")
-    return load_private_admin_key(filename, owner="HiCache")
+    with open(filename) as stream:
+        if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) & 0o077:
+            raise ValueError("HiCache admin key file must be private to its owner")
+        key = stream.read().strip()
+    if not key:
+        raise ValueError("HiCache admin key file is empty")
+    return key
 
 
 class HiCacheWeightNamespace:
@@ -29,7 +34,7 @@ class HiCacheWeightNamespace:
             raise ValueError("Versioned HiCache requires an admin API key")
         self.base_url = base_url
         self.timeout = timeout
-        self._headers = admin_bearer_headers(admin_api_key)
+        self._headers = {"Authorization": f"Bearer {admin_api_key}"}
         self._base_config: dict[str, Any] | None = None
         self._dp_size: int | None = None
         self._current_version: str | None = None

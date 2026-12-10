@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from typing import TYPE_CHECKING, Any
 
 from relax.utils.logging_utils import get_logger
@@ -111,6 +112,48 @@ def get_turbo_dp_size(args) -> int:
     ):
         raise ValueError("Turbo actor world size must be divisible by FSDP*TP and CP*TP")
     return world_size // (context * tensor)
+
+
+_ADMIN_KEY_FILE_ENV = "FSDPTURBO_ADMIN_KEY_FILE"
+
+
+def get_turbo_admin_auth(args, server_args: dict[str, Any]) -> dict[str, Any]:
+    """Return admin-request kwargs for an fsdp_turbo engine, else ``{}``.
+
+    The Turbo image keeps SGLang's weight-update and generation-control
+    endpoints at ``admin_force``, which rejects requests unless the engine was
+    started with an admin key. Relax reads the key from the private file named
+    by ``FSDPTURBO_ADMIN_KEY_FILE``, starts the engine with it and sends it on
+    management requests.
+    """
+    admin_key = _load_turbo_admin_key(args)
+    if admin_key is None:
+        return {}
+    server_args["admin_api_key"] = admin_key
+    return {"headers": {"Authorization": f"Bearer {admin_key}"}}
+
+
+def get_turbo_admin_headers(args) -> dict[str, str] | None:
+    """Return the admin header for Relax code that calls engine admin routes
+    directly (e.g. ``/abort_request``), or ``None`` when no key is
+    configured."""
+    admin_key = _load_turbo_admin_key(args)
+    return {"Authorization": f"Bearer {admin_key}"} if admin_key else None
+
+
+def _load_turbo_admin_key(args) -> str | None:
+    """Return the Turbo admin key, or ``None`` outside fsdp_turbo / without a
+    key file."""
+    key_file = os.environ.get(_ADMIN_KEY_FILE_ENV)
+    if args.train_backend != "fsdp_turbo" or not key_file:
+        return None
+    with open(key_file) as stream:
+        if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) & 0o077:
+            raise ValueError("Turbo admin key file must be private to its owner")
+        admin_key = stream.read().strip()
+    if not admin_key:
+        raise ValueError("Turbo admin key file is empty")
+    return admin_key
 
 
 def get_turbo_sglang_model_override(source: str, model_path: str, existing: str | None = None) -> str:
