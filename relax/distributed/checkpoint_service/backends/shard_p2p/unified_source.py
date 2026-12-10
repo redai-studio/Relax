@@ -250,7 +250,7 @@ def _group_rank_and_size(
     """Read `(rank, size)` from a Megatron process group even when its inner
     NCCL communicator has been released by `ReloadableProcessGroup`."""
     if group is not None and getattr(group, "group", _MISSING) is None:
-        info = getattr(group, "group_info", None)
+        info = group.group_info
         ranks = info.get("ranks") if isinstance(info, Mapping) else None
         if ranks:
             g_rank = int(global_rank) if global_rank is not None else int(dist.get_rank())
