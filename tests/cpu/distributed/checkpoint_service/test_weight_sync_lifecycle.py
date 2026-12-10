@@ -1,9 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 import torch
 
@@ -253,3 +255,59 @@ def test_dcs_namespace_failure_is_shared_before_weights_or_resume(rollout_backen
         backend.update_weights_for_rollout(rollout_only=True)
     assert "push" not in events
     assert ("/continue_generation", None) not in events
+
+
+def test_rollout_registration_does_not_allocate_a_second_weight_receiver(monkeypatch):
+    """The SGLang scheduler receives weights; its HTTP wrapper needs no GPU
+    backend."""
+    requests = []
+
+    def coordinator(request):
+        requests.append(request)
+        return httpx.Response(200, json={"rank": 3})
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        engine_module.httpx,
+        "AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(coordinator), **kwargs),
+    )
+
+    def unused_receiver(**kwargs):
+        pytest.fail("Rollout registration must not create a DeviceDirect GPU backend")
+
+    monkeypatch.setattr(engine_module, "DeviceDirectBackend", unused_receiver)
+
+    async def lifecycle():
+        client = engine_module.CheckpointEngineClient(
+            args=SimpleNamespace(),
+            coordinator_url="http://dcs",
+            role="rollout",
+            rank=3,
+            ip="127.0.0.1",
+            port=30000,
+            metadata={"actor_id": "rollout-3"},
+        )
+        try:
+            await client.start()
+            assert client.is_registered
+            assert client.rank == 3
+            await client.unregister()
+        finally:
+            await client.stop()
+        assert client._http_client.is_closed
+
+    asyncio.run(lifecycle())
+    register, unregister = requests
+    assert register.url.path == "/register"
+    assert json.loads(register.content) == {
+        "role_name": "rollout",
+        "rank": 3,
+        "ip": "127.0.0.1",
+        "port": 30000,
+        "device_id": 0,
+        "metadata": {"actor_id": "rollout-3"},
+    }
+    assert unregister.method == "DELETE"
+    assert unregister.url.path == "/unregister"
+    assert dict(unregister.url.params) == {"role": "rollout", "rank": "3"}
