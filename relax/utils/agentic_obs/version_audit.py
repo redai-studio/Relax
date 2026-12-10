@@ -229,7 +229,6 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     denominators (``lag_token_sum`` / ``lag_token_count``) rather than averaging
     the per-sample ratios, so it is a token-level mean over the whole run: a
     1-token sample cannot weigh as much as a 99-token one.
-
     """
 
     def values(key: str) -> list[Any]:
