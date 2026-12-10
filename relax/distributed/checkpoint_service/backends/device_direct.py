@@ -865,7 +865,12 @@ class DeviceDirectBackend(CommBackend):
         ordinal, and counting the call would label the next generation one
         version newer than the weights it used and inflate every later
         consumption age by one. The flag is rank-uniform (it comes from the
-        service-health check), so the counter stays in step on every rank.
+        service-health check), so the counter stays in step on every rank. In
+        adapter mode after the base sync the adapter push is the only rollout
+        transport (a call that also serves actor_fwd skips the rollout base
+        broadcast), so the adapter-mode publish advances the counter after its
+        own confirmed push — once per publish, whether the call reaches the
+        dual receivers or rollout only.
 
         Managed LoRA publication labels generation from its own version
         sequence (``session.lora_binding.version_id``), so this counter is only
@@ -881,11 +886,13 @@ class DeviceDirectBackend(CommBackend):
             role for role, selected in (("rollout", not actor_fwd_only), ("raw", not rollout_only)) if selected
         )
         self.param_filter.begin(consumers, get_gloo_group())
-        # The ordinal advances with the base-weight push below; the adapter-mode
-        # publish advances after its own confirmed push instead (a collective
-        # delta-skip publishes nothing), and the managed path uses the
-        # publisher's own confirmed sequence.
-        if not actor_fwd_only and not (self._lora_adapter_mode and rollout_only and self._lora_sync.base_sync_done):
+        # The ordinal advances with the base-weight push below. In adapter mode
+        # after the base sync the adapter push is the only rollout transport
+        # (the base is no longer broadcast to rollout, even when this call also
+        # serves actor_fwd), so the publish site below advances after its own
+        # confirmed push instead. The managed path uses the publisher's own
+        # confirmed sequence.
+        if not actor_fwd_only and not (self._lora_adapter_mode and self._lora_sync.base_sync_done):
             self.weight_version += 1
         managed = self.managed_lora_publication_enabled
         if managed:
@@ -1681,9 +1688,11 @@ class DeviceDirectBackend(CommBackend):
         """Export the HF adapter and broadcast it to every rollout SGLang
         engine over the existing NCCL weight-update group — no disk IO.
 
-        Returns whether this call actually published (``False`` on the
-        collective delta-skip: nothing reached the engines, so the caller must
-        not advance ``weight_version`` or stamp them).
+        Returns whether this call published a NEW ordinal (``True`` only after
+        the first base sync: the caller advances ``weight_version`` to it). The
+        first-sync adapter push rides the base publication the entry site
+        already counted, and the collective delta-skip publishes nothing — in
+        both cases ``False``, so the caller must not advance again.
 
         Mirrors the base-weight NCCL path (``_update_bucket_weights_from_distributed``):
         rank 0 fans out metadata via ``_batch_request("/update_lora_from_distributed")``
@@ -1692,10 +1701,11 @@ class DeviceDirectBackend(CommBackend):
         network-FS write (rank 0) + per-engine read (``/load_lora_adapter``) round-trip
         of the previous disk path. Same-name replacement is handled server-side.
 
-        After the engines confirm the load, rank 0 stamps the published ordinal on them
-        via ``/update_weight_version``: unlike the base-weight payload, the adapter
-        payload carries no version, so this call is what lets generation labels follow
-        each adapter publish instead of staying at the first base sync forever.
+        After the engines confirm the load, rank 0 stamps the ordinal generation will
+        serve on them via ``/update_weight_version``: unlike the base-weight payload,
+        the adapter payload carries no version, so on a post-first-sync publish this
+        call is what lets generation labels follow each adapter publish instead of
+        staying at the first base sync forever.
 
         The broadcast is bucketed by ``--update-weight-buffer-size`` so peak device memory
         is one bucket rather than the whole (multi-GB, per-expert) adapter, on this rank and
@@ -1718,12 +1728,33 @@ class DeviceDirectBackend(CommBackend):
             # the adapter it actually sampled from and read every consumption
             # age one too high.
             return False
+        # A first-sync push rides the base publication: the entry site already
+        # advanced ``weight_version`` for it and the base payload carried that
+        # ordinal, so this returns False too — the caller advances only for a
+        # post-first-sync adapter publication below.
+        if first_sync:
+            self._broadcast_adapter(all_params, new_state, stamp_ordinal=self.weight_version)
+            return False
 
         # Export full HF-format adapter tensors (bridge TP-gathers internally), then gather across
         # PP to rank 0 (== PP-rank 0, the group src) for a single broadcast; other ranks get None.
         local_adapter = self._lora_sync.export_local_adapter(all_params)
         merged = self._lora_sync.gather_full_adapter(local_adapter, all_gather=False)
+        self._broadcast_adapter(merged, new_state, stamp_ordinal=self.weight_version + 1)
+        return True
 
+    def _broadcast_adapter(
+        self, merged: dict[str, torch.Tensor], new_state: dict[str, torch.Tensor], *, stamp_ordinal: int
+    ) -> None:
+        """Broadcast one gathered adapter to every rollout engine and stamp the
+        served ordinal.
+
+        Shared by the first-sync push (rides the base publication's already-
+        advanced ordinal) and the post-first-sync publication (stamps the
+        caller's next advance). ``new_state`` is stored as ``prev_state`` only
+        after the engines confirm the load, so a failed push leaves the delta
+        comparison intact.
+        """
         # Only rank 0 holds the full adapter and is src (rank 0) of self._model_update_groups
         # (== "slime-pp_0"); it drives the NCCL broadcast. Other ranks do not participate.
         if dist.get_rank() == 0:
@@ -1774,16 +1805,19 @@ class DeviceDirectBackend(CommBackend):
                 ray.get(futures)
                 # The adapter payload carries no version, so without this the engines keep
                 # labeling generation with the first base ordinal — every consumption age
-                # would read one too high. Stamp the ordinal this push publishes (the caller
-                # advances ``weight_version`` to it only after this returns True) before
-                # generation resumes; failure flows into the caller's push_error path (fail
-                # on every rank, stay paused). ``abort_all_requests=False`` mirrors the
-                # ``sglang_engine`` wrapper: generation is already paused here, so no
-                # in-flight request needs aborting.
+                # would read one too high. The stamp is the ordinal generation will serve
+                # after this push: on a first-sync push the entry site already advanced
+                # ``weight_version`` and the base payload carried it, so the stamp restates
+                # the current value; a later publication stamps the caller's next advance
+                # (the caller moves ``weight_version`` to it only after this returns True).
+                # The stamp lands before generation resumes; failure flows into the
+                # caller's push_error path (fail on every rank, stay paused).
+                # ``abort_all_requests=False`` mirrors the ``sglang_engine`` wrapper:
+                # generation is already paused here, so no in-flight request needs aborting.
                 ray.get(
                     self._batch_request(
                         "/update_weight_version",
-                        {"new_version": str(self.weight_version + 1), "abort_all_requests": False},
+                        {"new_version": str(stamp_ordinal), "abort_all_requests": False},
                     )
                 )
                 logger.info(
@@ -1795,7 +1829,6 @@ class DeviceDirectBackend(CommBackend):
             finally:
                 ray.get(self.lock.release.remote())
         self._lora_sync.prev_state = new_state
-        return True
 
 
 @ray.remote

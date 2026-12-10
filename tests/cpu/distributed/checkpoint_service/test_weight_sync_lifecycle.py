@@ -170,6 +170,42 @@ def test_adapter_delta_skip_does_not_publish_a_new_weight_version(rollout_backen
     assert backend.weight_version == 0  # delta-skipped: no new published ordinal
 
 
+def test_adapter_delta_skip_with_actor_fwd_does_not_advance_either(rollout_backend):
+    """A dual-recipient call (rollout + actor_fwd) delta-skips the same way.
+
+    The steady fully-async service check passes ``rollout_only=False`` when
+    actor_fwd is healthy, but in adapter mode after the base sync that call
+    still skips the rollout base broadcast — the adapter push is the only
+    rollout transport. The entry advance must be suppressed on that path too,
+    or a skipped push would move ``published_weight_version`` past what the
+    engines serve and fresh samples would report lag=1.
+    """
+    backend, events, _ = rollout_backend
+    backend._lora_adapter_mode = True
+    backend.args.update_weight_buffer_size = 1024
+    backend._megatron = SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: iter(()))
+    backend._lora_sync = SimpleNamespace(
+        base_sync_done=True,
+        adapter_loaded=True,
+        prev_state=None,
+        should_skip=lambda all_params: (True, {"unchanged": True}),
+    )
+    backend.model = []
+    backend._lora_moe_etp_checked = True
+    broadcast_calls = []
+    backend._batch_request = lambda endpoint, payload=None: broadcast_calls.append(endpoint) or []
+    backend.coordinator_url = "http://dcs"
+    backend.http_client = SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(raise_for_status=lambda: None))
+    with patch.object(
+        device_direct.dist, "broadcast", side_effect=AssertionError("a skipped push must not broadcast")
+    ):
+        backend.update_weights_for_rollout(rollout_only=False)
+
+    assert "/update_lora_from_distributed" not in broadcast_calls
+    assert "/update_weight_version" not in broadcast_calls
+    assert backend.weight_version == 0  # delta-skipped dual-recipient call publishes nothing
+
+
 def _wire_adapter_publish(backend, monkeypatch, *, adapter_loaded, fail_receipt=None):
     """Drive the adapter-publish path with receipts that must actually be
     awaited.
@@ -274,6 +310,32 @@ def test_adapter_publish_stamps_the_engine_version(rollout_backend, monkeypatch)
     assert backend._lora_sync.prev_state == {}  # success path stores the fresh snapshot
     assert backend.weight_version == 4
     assert backend.lock.release.remote.called
+
+
+def test_adapter_publish_with_actor_fwd_advances_once(rollout_backend, monkeypatch):
+    """A dual-recipient adapter publish moves the counter by one, not two.
+
+    With actor_fwd healthy the service check passes ``rollout_only=False``, but
+    in adapter mode after the base sync that call skips the rollout base
+    broadcast and the adapter push is the only rollout transport. The entry
+    advance is suppressed on that path, so the publish moves the counter
+    exactly one step past what the engines served before: buffered samples at
+    the old ordinal must read lag=1, not lag=2.
+    """
+    backend, _, _ = rollout_backend
+    backend.weight_version = 3
+    backend._lora_moe_etp_checked = True
+    # The dual-recipient call finishes the actor_fwd push with the end-of-sync
+    # marker to the coordinator before the adapter publish runs.
+    backend.coordinator_url = "http://dcs"
+    backend.http_client = SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(raise_for_status=lambda: None))
+    timeline, requests = _wire_adapter_publish(backend, monkeypatch, adapter_loaded=True)
+    with patch.object(device_direct.dist, "broadcast"):
+        with patch.object(device_direct.dist, "all_reduce", lambda *a, **kw: None):
+            backend.update_weights_for_rollout(rollout_only=False)
+
+    assert requests["/update_weight_version"] == {"new_version": "4", "abort_all_requests": False}
+    assert backend.weight_version == 4  # one publish: 3 -> 4, not 3 -> 5
 
 
 def test_adapter_stamp_receipt_failure_keeps_generation_paused(rollout_backend, monkeypatch):
