@@ -13,6 +13,8 @@ import triton.language as tl
 from torch import Tensor
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from relax.utils.env import Envs
+
 from .ordinal_rank import TOPK, OrdinalOrder, encode_score, order_short_rows
 from .selector import select_ids
 from .triton_qsa_select import _qsa_select_score_kernel
@@ -73,7 +75,10 @@ def _head_scores(
     score = tl.full((BM, BN), 0, tl.float32)
     for head in tl.static_range(4):
         queries = query.load([head * total + offset + block_row * BM, 0])
-        dot = tl.dot(queries, tl.trans(keys), input_precision="tf32")
+        if queries.dtype == tl.float32:
+            dot = tl.dot(queries, tl.trans(keys), input_precision="tf32")
+        else:
+            dot = tl.dot(queries, tl.trans(keys), out_dtype=tl.float32)
         score += tl.maximum(dot, 0.0)
     valid = (row[:, None] < rows) & (col[None, :] < visible[:, None])
     value = score * (128.0**-0.5)
@@ -85,14 +90,16 @@ def _head_scores(
 class _HeadMajorScores:
     def __init__(self, query: Tensor, keys: Tensor) -> None:
         self.rows = len(query)
+        self.bm = 64 if Envs.RELAX_QSA_INDEXER_BF16 and Envs.RELAX_QSA_INDEXER_BM64 else 128
         # BF16 inputs are exactly representable in TF32. Keep the dense kernel's
         # FP32 accumulation, ReLU per head, head order and final scale.
-        q = query.permute(1, 0, 2).to(dtype=torch.float32, memory_format=torch.contiguous_format)
-        self.q = TensorDescriptor.from_tensor(q.view(-1, 128), [128, 128])
-        self.k = TensorDescriptor.from_tensor(keys.float(), [64, 128])
+        dtype = torch.bfloat16 if Envs.RELAX_QSA_INDEXER_BF16 else torch.float32
+        q = query.permute(1, 0, 2).to(dtype=dtype, memory_format=torch.contiguous_format, copy=query.dtype == dtype)
+        self.q = TensorDescriptor.from_tensor(q.view(-1, 128), [self.bm, 128])
+        self.k = TensorDescriptor.from_tensor(keys.to(dtype), [64, 128])
 
     def score(self, output: Tensor, lengths: Tensor, batch: _Batch, *, ordinal: bool) -> None:
-        _head_scores[(triton.cdiv(batch.blocks, 64), triton.cdiv(batch.rows, 128))](
+        _head_scores[(triton.cdiv(batch.blocks, 64), triton.cdiv(batch.rows, self.bm))](
             self.q,
             self.k,
             output,
@@ -101,7 +108,7 @@ class _HeadMajorScores:
             self.rows,
             batch.rows,
             output.shape[1],
-            128,
+            self.bm,
             64,
             ordinal,
             num_warps=4,
