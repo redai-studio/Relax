@@ -56,50 +56,122 @@ source "$RELAX_ROOT/scripts/models/qwen35-397B-A17B.sh"
 # Set RELAX_SKIP_NONFINITE_GRAD=0 for fail-fast diagnostics.
 export RELAX_SKIP_NONFINITE_GRAD="${RELAX_SKIP_NONFINITE_GRAD:-1}"
 CKPT_ARGS=(
-  --resource "{\"sft\":[1,0],\"actor\":[1,64]}" --max-staleness 0 --num-data-storage-units 8
-  --hf-checkpoint "$MODEL_CHECKPOINT" --ref-load "$MODEL_CHECKPOINT" --load "$SAVE_DIR/$EXP_NAME"
-  --megatron-to-hf-mode bridge --warm-hf-checkpoint-page-cache --max-actor-ckpt-to-keep 5
+    --hf-checkpoint "$MODEL_CHECKPOINT"
+    --ref-load "$MODEL_CHECKPOINT"
+    --load "$SAVE_DIR/$EXP_NAME"
+    --megatron-to-hf-mode bridge
+    --warm-hf-checkpoint-page-cache
+    --max-actor-ckpt-to-keep 5
+    --save "$SAVE_DIR/$EXP_NAME"
+    --save-interval "${SAVE_INTERVAL:-50}"
 )
+
+RESOURCE_ARGS=(
+    --resource "{\"sft\":[1,0],\"actor\":[1,64]}"
+    --max-staleness 0
+    --num-data-storage-units 8
+    --sft-max-in-flight-steps "${SFT_MAX_IN_FLIGHT_STEPS:-3}"
+)
+
 SFT_ARGS=(
-  --num-rollout "$TRAIN_STEPS" --loss-type sft --prompt-data "$PROMPT_DATA"
-  --seq-length "${SEQ_LENGTH:-262144}" --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-65536}" --global-batch-size "$GLOBAL_BATCH_SIZE"
-  --use-dynamic-batch-size --balance-data
-  --sft-oversize-strategy "${SFT_OVERSIZE_STRATEGY:-skip}" --data-pad-size-multiplier "${DATA_PAD_SIZE_MULTIPLIER:-1024}"
-  --sft-max-in-flight-steps "${SFT_MAX_IN_FLIGHT_STEPS:-3}"
-  --sft-prefetch-buffer-size "${SFT_PREFETCH_BUFFER_SIZE:-2048}" --sft-prefetch-chunk-size 128
-  --sft-prefetch-num-workers "${SFT_PREFETCH_NUM_WORKERS:-16}" --sft-tq-timeout-minutes 60
-  --sft-chunked-logits --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-1024}"
-  --eval-size "${EVAL_SIZE:-0.01}" --eval-interval "${EVAL_INTERVAL:-0}"
+    --num-rollout "$TRAIN_STEPS"
+    --loss-type sft
+    --prompt-data "$PROMPT_DATA"
+    --seq-length "${SEQ_LENGTH:-262144}"
+    --global-batch-size "$GLOBAL_BATCH_SIZE"
+    --sft-oversize-strategy "${SFT_OVERSIZE_STRATEGY:-skip}"
+    --sft-prefetch-buffer-size "${SFT_PREFETCH_BUFFER_SIZE:-2048}"
+    --sft-prefetch-chunk-size 128
+    --sft-prefetch-num-workers "${SFT_PREFETCH_NUM_WORKERS:-16}"
+    --calculate-per-token-loss
+    --per-rank-fetch
+    --sft-train-data-prefetch
+    --input-key messages
+    --sft-ignore-empty-think
+    --apply-chat-template-kwargs '{"enable_thinking":false,"preserve_thinking":true,"add_non_thinking_prefix":true}'
 )
+
+EVAL_ARGS=(
+    --eval-size "${EVAL_SIZE:-0.01}"
+    --eval-interval "${EVAL_INTERVAL:-0}"
+)
+
+MTP_ARGS=(
+    --mtp-num-layers 1
+    --enable-mtp-training
+    --mtp-loss-scaling-factor 0.1
+    --mtp-detach-paths none
+)
+
 PERF_ARGS=(
-  --tensor-model-parallel-size "2" --pipeline-model-parallel-size "4"
-  --context-parallel-size "4" --expert-model-parallel-size "8" --expert-tensor-parallel-size "1"
-  --linear-cp-mode headwise --log-probs-chunk-size 2048 --recompute-loss-function
-  --recompute-granularity full --recompute-method "uniform" --recompute-num-layers "1"
-  --calculate-per-token-loss --moe-token-dispatcher-type flex --moe-flex-dispatcher-backend "deepep"
-  --cross-entropy-loss-fusion --moe-shared-expert-overlap --overlap-grad-reduce --overlap-param-gather
-  --per-rank-fetch --sft-train-data-prefetch
+    --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-65536}"
+    --use-dynamic-batch-size
+    --balance-data
+    --data-pad-size-multiplier "${DATA_PAD_SIZE_MULTIPLIER:-1024}"
+    --sft-chunked-logits
+    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-1024}"
+    --tensor-model-parallel-size "2"
+    --pipeline-model-parallel-size "4"
+    --context-parallel-size "4"
+    --expert-model-parallel-size "8"
+    --expert-tensor-parallel-size "1"
+    --linear-cp-mode headwise
+    --log-probs-chunk-size 2048
+    --recompute-loss-function
+    --recompute-granularity full
+    --recompute-method "uniform"
+    --recompute-num-layers "1"
+    --moe-token-dispatcher-type flex
+    --moe-flex-dispatcher-backend "deepep"
+    --cross-entropy-loss-fusion
+    --moe-shared-expert-overlap
+    --overlap-grad-reduce
+    --overlap-param-gather
+    --no-rope-fusion
+    --moe-router-load-balancing-type aux_loss
+    --moe-aux-loss-coeff 1e-4
+    --moe-router-dtype fp32
+    --attention-dropout 0.0
+    --hidden-dropout 0.0
+    --accumulate-allreduce-grads-in-fp32
+    --attention-softmax-in-fp32
+    --attention-backend auto
+    --sequence-parallel
+    --decoder-first-pipeline-num-layers 12
+    --decoder-last-pipeline-num-layers 12
 )
+
 OPTIMIZER_ARGS=(
-  --optimizer adam --lr "${LR:-1e-5}" --min-lr "${MIN_LR:-1e-6}" --lr-decay-style cosine
-  --lr-decay-iters "$TRAIN_STEPS" --lr-warmup-iters "${WARMUP_STEPS:-$((TRAIN_STEPS / 20))}"
-  --weight-decay 0.1 --adam-beta1 0.9 --adam-beta2 0.98 --adam-eps 1e-8 --clip-grad 1.0
-  --optimizer-cpu-offload --optimizer-offload-fraction "${OPTIMIZER_OFFLOAD_FRACTION:-0.8}"
-  --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer --no-rope-fusion
-  --moe-router-load-balancing-type aux_loss --moe-aux-loss-coeff 1e-4 --moe-router-dtype fp32
-  --seed 42 --attention-dropout 0.0 --hidden-dropout 0.0 --accumulate-allreduce-grads-in-fp32
-  --attention-softmax-in-fp32 --attention-backend auto --use-health-check
-  --train-env-vars "{\"CUDA_DEVICE_MAX_CONNECTIONS\":\"32\",\"RELAX_SKIP_NONFINITE_GRAD\":\"$RELAX_SKIP_NONFINITE_GRAD\"}"
+    --optimizer adam
+    --lr "${LR:-1e-5}"
+    --min-lr "${MIN_LR:-1e-6}"
+    --lr-decay-style cosine
+    --lr-decay-iters "$TRAIN_STEPS"
+    --lr-warmup-iters "${WARMUP_STEPS:-$((TRAIN_STEPS / 20))}"
+    --weight-decay 0.1
+    --adam-beta1 0.9
+    --adam-beta2 0.98
+    --adam-eps 1e-8
+    --clip-grad 1.0
+    --optimizer-cpu-offload
+    --optimizer-offload-fraction "${OPTIMIZER_OFFLOAD_FRACTION:-0.8}"
+    --overlap-cpu-optimizer-d2h-h2d
+    --use-precision-aware-optimizer
 )
+
 TRACKING_ARGS=(
-  --use-clearml --use-metrics-service --tb-project-name "$PROJECT_NAME"
-  --tb-experiment-name "$EXP_NAME-${now}"
+    --use-clearml
+    --use-metrics-service
+    --tb-project-name "$PROJECT_NAME"
+    --tb-experiment-name "$EXP_NAME-${now}"
 )
-CKPT_ARGS+=(--save "$SAVE_DIR/$EXP_NAME" --save-interval "${SAVE_INTERVAL:-50}")
-PERF_ARGS+=(--sequence-parallel --decoder-first-pipeline-num-layers 12 --decoder-last-pipeline-num-layers 12)
-SFT_ARGS+=(--input-key messages --mtp-num-layers 1 --enable-mtp-training --mtp-loss-scaling-factor 0.1
-  --mtp-detach-paths none --sft-ignore-empty-think
-  --apply-chat-template-kwargs '{"enable_thinking":false,"preserve_thinking":true,"add_non_thinking_prefix":true}')
+
+MISC_ARGS=(
+    --sft-tq-timeout-minutes 60
+    --seed 42
+    --use-health-check
+    --train-env-vars "{\"CUDA_DEVICE_MAX_CONNECTIONS\":\"32\",\"RELAX_SKIP_NONFINITE_GRAD\":\"$RELAX_SKIP_NONFINITE_GRAD\"}"
+)
 if [[ "$MULTIMODAL" == 1 ]]; then
   MULTIMODAL_KEYS="${MULTIMODAL_KEYS:-}"
   [[ -n "$MULTIMODAL_KEYS" ]] || MULTIMODAL_KEYS='{"image":"images"}'
@@ -117,7 +189,19 @@ PYJSON
   fi
   if [[ -n "${CONVERSATION_KEY_MAP:-}" ]]; then SFT_ARGS+=(--conversation-key-map "$CONVERSATION_KEY_MAP"); fi
 fi
-ARGS=("${MODEL_ARGS[@]}" "${CKPT_ARGS[@]}" "${SFT_ARGS[@]}" "${PERF_ARGS[@]}" "${OPTIMIZER_ARGS[@]}" "${TRACKING_ARGS[@]}" "${EXTRA_ARGS[@]}")
+ARGS=(
+    "${MODEL_ARGS[@]}"
+    "${CKPT_ARGS[@]}"
+    "${RESOURCE_ARGS[@]}"
+    "${SFT_ARGS[@]}"
+    "${EVAL_ARGS[@]}"
+    "${MTP_ARGS[@]}"
+    "${PERF_ARGS[@]}"
+    "${OPTIMIZER_ARGS[@]}"
+    "${TRACKING_ARGS[@]}"
+    "${MISC_ARGS[@]}"
+    "${EXTRA_ARGS[@]}"
+)
 export TRITON_PTXAS_PATH="${TRITON_PTXAS_PATH:-/usr/local/cuda/bin/ptxas}"
 export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 if [[ -n "${NCCL_SOCKET_IFNAME:-}" ]]; then
