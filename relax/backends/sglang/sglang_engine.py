@@ -25,6 +25,7 @@ from packaging.version import parse
 from requests.exceptions import ConnectTimeout
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
+from transformers import PretrainedConfig
 
 
 try:
@@ -369,6 +370,21 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
+def _run_scheduler_with_shard_p2p(
+    *args: Any, scheduler_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
+) -> Any:
+    """Install the lightweight Shard P2P reply forwarder inside the scheduler
+    subprocess."""
+    from relax.backends.sglang.shard_p2p_loader import install_reply_forwarder
+
+    install_reply_forwarder()
+    if scheduler_entrypoint is None:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        scheduler_entrypoint = run_scheduler_process
+    return scheduler_entrypoint(*args, **kwargs)
+
+
 def _launch_server_with_patches(
     server_args: ServerArgs, parent_pid: int, reference_publication: bool = False, probe_dir=None
 ):
@@ -401,6 +417,15 @@ def _launch_server_with_patches(
             _run_scheduler_with_model_loading_timeout,
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
         )
+    custom_loaders = getattr(server_args, "custom_weight_loader", None) or ()
+    if any(isinstance(loader, str) and loader.endswith("shard_p2p_loader.control") for loader in custom_loaders):
+        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+
+        if SHARD_P2P_LOADER in custom_loaders:
+            launch_kwargs["run_scheduler_process_func"] = functools.partial(
+                _run_scheduler_with_shard_p2p,
+                scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+            )
     launch_server(server_args, **launch_kwargs)
 
 
@@ -1167,6 +1192,7 @@ class SGLangEngine(RayActor):
             "dtype",
             "quantization",
             "enable_lora",
+            "enable_dp_attention",
             "disable_shared_experts_fusion",
             "enforce_shared_experts_fusion",
             "kt_weight_path",
@@ -2643,7 +2669,11 @@ def _compute_server_args(
         # SGLang matches modules by leaf name; CLI holds canonical Megatron names. Fused
         # projections that SGLang groups differently from HF (GDN in_proj -> in_proj_qkvz)
         # must use the engine flavor, otherwise the module is never wrapped.
-        kwargs["lora_target_modules"] = convert_megatron_to_sglang_target_modules(args.lora_target_modules)
+        config_path = resolve_s3_model_metadata_to_shm(args.hf_checkpoint, args)
+        kwargs["lora_target_modules"] = convert_megatron_to_sglang_target_modules(
+            args.lora_target_modules,
+            model_type=PretrainedConfig.get_config_dict(config_path)[0]["model_type"],
+        )
         # We serve exactly one policy adapter. max_loaded_loras >= max_loras_per_batch is a
         # SGLang startup requirement; 2 leaves room for the unload->reload overlap.
         kwargs["max_loras_per_batch"] = 1
@@ -2745,6 +2775,11 @@ def _compute_server_args(
             for loader in (LOADER, PIPELINE_LOADER):
                 if loader not in loaders:
                     loaders.append(loader)
+        if getattr(args, "use_shard_p2p_weight_sync", False):
+            from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+
+            if SHARD_P2P_LOADER not in loaders:
+                loaders.append(SHARD_P2P_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names

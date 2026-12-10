@@ -357,7 +357,7 @@ class AgenticResidentPipeline:
             metrics["rollout/groups_delivered"] = len(output.samples)
             if self.runtime_domain.teacher_routing_enabled:
                 metrics.update(self._opd_manager.response_stats.metrics())
-            if self.args.agentic_program_admission or getattr(self.args, "agentic_session_lifecycle", False):
+            if self.args.agentic_program_admission:
                 metrics.update(await self.runtime_domain.collect_agentic_kv_metrics())
             for key, value in _collect_agentic_metadata_metrics(samples).items():
                 metrics.setdefault(key, value)
@@ -1333,6 +1333,7 @@ def _aggregate_agentic_timing(samples: list[Sample]) -> dict[str, float]:
 
 def _collect_agentic_metadata_metrics(samples: list[Sample]) -> dict[str, float]:
     metric_values: dict[str, list[float]] = {}
+    outcome_sessions: set[str] = set()
     for sample in samples:
         for key, value in sample.metadata.items():
             if (
@@ -1342,6 +1343,12 @@ def _collect_agentic_metadata_metrics(samples: list[Sample]) -> dict[str, float]
                 and key not in _METADATA_METRIC_SKIP
                 and isinstance(value, (int, float))
             ):
+                # Session outcomes are shared by all of its exported contexts.
+                # Other metadata keeps its existing per-export aggregation.
+                if key == "outcome_reward" and sample.session_id is not None:
+                    if sample.session_id in outcome_sessions:
+                        continue
+                    outcome_sessions.add(sample.session_id)
                 metric_values.setdefault(key, []).append(float(value))
     return finalize_rollout_explicit_metric_values(metric_values)
 

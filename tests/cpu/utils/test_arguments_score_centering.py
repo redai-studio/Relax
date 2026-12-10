@@ -30,6 +30,8 @@ def _sc_args(**overrides) -> SimpleNamespace:
         score_centering_tis_clip=2.0,
         score_centering_mis_low=0.5,
         score_centering_mis_high=5.0,
+        custom_generate_function_path=None,
+        custom_convert_samples_to_train_data_path=None,
     )
     values.update(overrides)
     return _rloo_args(**values)

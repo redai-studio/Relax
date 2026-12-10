@@ -49,19 +49,32 @@ sampling = {
 print(json.dumps(sampling))
 PY
 )
-TRAIN_ARGS=(
+MODEL_ARGS=(
+    --train-backend fsdp
+    --model-path "$MODEL_PATH"
+    --model-adapter-path relax.models.sensenova.adapter.SenseNovaU1ImageEditAdapter
+)
+
+CKPT_ARGS=(
+    --save "$SAVE_DIR"
+    --save-interval "${SAVE_INTERVAL:-50}"
+    --max-actor-ckpt-to-keep 1
+    --disable-s3-model-download
+)
+if [[ -n "${LOAD_DIR:-}" ]]; then CKPT_ARGS+=(--load "$LOAD_DIR"); fi
+
+RESOURCE_ARGS=(
     --resource '{"actor":[1,8],"rollout":[1,8]}'
     --actor-num-nodes 1
     --actor-num-gpus-per-node 8
     --colocate
-    --train-backend fsdp
+)
+
+ROLLOUT_ARGS=(
     --generation-task i2i
-    --model-path "$MODEL_PATH"
-    --model-adapter-path relax.models.sensenova.adapter.SenseNovaU1ImageEditAdapter
     --rollout-engine-class-path relax.backends.sglang.diffusion_engine.SGLangNativeGenerationEngine
     --rollout-function-path relax.engine.rollout.native_generation.generate_rollout
     --custom-convert-samples-to-train-data-path relax.engine.rollout.native_generation.convert_samples_to_train_data
-    --custom-reward-post-process-path relax.engine.rewards.generative.post_process
     --prompt-data "$PROMPT_SET"
     --input-key prompt
     --artifact-root "$ARTIFACT_ROOT"
@@ -70,17 +83,27 @@ TRAIN_ARGS=(
     --rollout-batch-size "$N_PROMPTS"
     --n-samples-per-prompt "$N_SAMPLES"
     --global-batch-size "$((N_PROMPTS * N_SAMPLES))"
-    --micro-batch-size 1
     --sampling-config "$SAMPLING_CONFIG"
-    --seed "${SEED:-42}"
     --generation-seed "${SEED:-42}"
     --rollout-seed "${ROLLOUT_SEED:-42}"
+)
+
+GRPO_ARGS=(
     --advantage-estimator grpo
     --num-updates-per-batch 2
-    --lr "${LR:-1e-5}"
-    --lr-warmup-iters "${LR_WARMUP_ITERS:-0}"
-    --adam-eps "${ADAM_EPS:-1e-8}"
-    --weight-decay "${WEIGHT_DECAY:-1e-4}"
+)
+
+REWARD_ARGS=(
+    --custom-reward-post-process-path relax.engine.rewards.generative.post_process
+    --reward-runtime cpu
+    --reward-scorer-path relax.engine.rewards.textpecker_reward.TextPeckerRewardScorer
+    --reward-endpoint "$REWARD_ENDPOINT"
+    --reward-model-path "${REWARD_MODEL_NAME:-TextPecker}"
+    --reward-required-components '["textpecker_lpips"]'
+    --reward-component-weights '{"textpecker_lpips":1.0}'
+)
+
+FSDP_ARGS=(
     --fsdp-trainable-mode full
     --fsdp-trainable-attr model
     --fsdp-param-dtype bf16
@@ -88,24 +111,49 @@ TRAIN_ARGS=(
     --fsdp-reduce-dtype fp32
     --fsdp-activation-checkpointing
     --fsdp-load-wave-size 2
+)
+
+PERF_ARGS=(
+    --micro-batch-size 1
     --offload-train
     --offload-rollout
-    --reward-runtime cpu
-    --reward-scorer-path relax.engine.rewards.textpecker_reward.TextPeckerRewardScorer
-    --reward-endpoint "$REWARD_ENDPOINT"
-    --reward-model-path "${REWARD_MODEL_NAME:-TextPecker}"
-    --reward-required-components '["textpecker_lpips"]'
-    --reward-component-weights '{"textpecker_lpips":1.0}'
+)
+
+OPTIMIZER_ARGS=(
+    --lr "${LR:-1e-5}"
+    --lr-warmup-iters "${LR_WARMUP_ITERS:-0}"
+    --adam-eps "${ADAM_EPS:-1e-8}"
+    --weight-decay "${WEIGHT_DECAY:-1e-4}"
+)
+
+WEIGHT_SYNC_ARGS=(
     --weight-sync-wire-dtype bf16
     --weight-sync-bucket-size-mb "${WEIGHT_SYNC_BUCKET_MB:-512}"
+)
+
+SGLANG_ARGS=(
     --rollout-num-gpus-per-engine 1
     --sglang-config "${SGLANG_CONFIG_PATH:-scripts/training/diffusion/configs/sglang-sensenova-art-8xgpu.yaml}"
-    --save "$SAVE_DIR"
-    --save-interval "${SAVE_INTERVAL:-50}"
-    --max-actor-ckpt-to-keep 1
-    --disable-s3-model-download
 )
-if [[ -n "${LOAD_DIR:-}" ]]; then TRAIN_ARGS+=(--load "$LOAD_DIR"); fi
+
+MISC_ARGS=(
+    --seed "${SEED:-42}"
+)
+
+TRAIN_ARGS=(
+    "${MODEL_ARGS[@]}"
+    "${CKPT_ARGS[@]}"
+    "${RESOURCE_ARGS[@]}"
+    "${ROLLOUT_ARGS[@]}"
+    "${GRPO_ARGS[@]}"
+    "${REWARD_ARGS[@]}"
+    "${FSDP_ARGS[@]}"
+    "${PERF_ARGS[@]}"
+    "${OPTIMIZER_ARGS[@]}"
+    "${WEIGHT_SYNC_ARGS[@]}"
+    "${SGLANG_ARGS[@]}"
+    "${MISC_ARGS[@]}"
+)
 SUBMIT_ARGS=(
     --address "${RAY_DASHBOARD_ADDRESS:-http://127.0.0.1:8265}"
     --runtime-env-json "${RUNTIME_ENV_JSON:-"{}"}"

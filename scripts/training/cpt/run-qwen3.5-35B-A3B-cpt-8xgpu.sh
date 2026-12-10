@@ -40,43 +40,110 @@ for arg in "${MODEL_ARGS[@]}"; do
     [[ "${arg}" == --use-gated-attention ]] || CPT_MODEL_ARGS+=("${arg}")
 done
 
+RESOURCE_ARGS=(
+    --resource '{"sft": [1, 0], "actor": [1, 8]}'
+    --sft-max-in-flight-steps 2
+    --num-data-storage-units 1
+)
+
+CKPT_ARGS=(
+    --hf-checkpoint "${HF_CHECKPOINT}"
+    --megatron-to-hf-mode bridge
+)
+
+CPT_ARGS=(
+    --loss-type sft
+    --sft-training-mode cpt
+    --sft-cpt-template qwen3_5
+    --tool-key ""
+    --metadata-key ""
+    --prompt-data "${PROMPT_DATA}"
+    --input-key auto
+    --sft-oversize-strategy truncate_right
+    --num-rollout "${TRAIN_STEPS}"
+    --rollout-batch-size "${GLOBAL_BATCH_SIZE}"
+    --global-batch-size "${GLOBAL_BATCH_SIZE}"
+    --n-samples-per-prompt 1
+    --num-steps-per-rollout 1
+    --seq-length "${SEQ_LENGTH}"
+    --sft-async-prepack
+    --per-rank-fetch
+    --calculate-per-token-loss
+    --rollout-temperature 1
+    --freeze-vision-model
+    --freeze-vision-projection
+)
+
+MTP_ARGS=(
+    --mtp-num-layers 0
+    --mtp-loss-scaling-factor 0
+)
+
+PERF_ARGS=(
+    --micro-batch-size 1
+    --use-dynamic-batch-size
+    --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}"
+    --balance-data
+    --qkv-format thd
+    --data-pad-size-multiplier 1
+    --bf16
+    --tensor-model-parallel-size 4
+    --pipeline-model-parallel-size 1
+    --context-parallel-size 1
+    --expert-model-parallel-size 8
+    --expert-tensor-parallel-size 1
+    --sequence-parallel
+    --moe-aux-loss-coeff 0
+    --moe-router-dtype fp32
+    --moe-token-dispatcher-type alltoall
+    --moe-shared-expert-overlap
+    --recompute-granularity full
+    --recompute-method uniform
+    --recompute-num-layers 1
+    --attention-backend flash
+    --no-rope-fusion
+    --cross-entropy-loss-fusion
+    --attention-dropout 0
+    --hidden-dropout 0
+    --accumulate-allreduce-grads-in-fp32
+    --attention-softmax-in-fp32
+)
+
+OPTIMIZER_ARGS=(
+    --optimizer adam
+    --use-distributed-optimizer
+    --lr 1e-5
+    --min-lr 1e-6
+    --lr-decay-style cosine
+    --lr-decay-iters "${LR_DECAY_STEPS}"
+    --lr-warmup-iters "${WARMUP_STEPS}"
+    --weight-decay 0.1
+    --adam-beta1 0.9
+    --adam-beta2 0.98
+    --adam-eps 1e-8
+    --clip-grad 1
+)
+
+MISC_ARGS=(
+    --seed 42
+)
+
 CMD=(
     python3 -m relax.entrypoints.train
-    --resource '{"sft": [1, 0], "actor": [1, 8]}'
+    "${RESOURCE_ARGS[@]}"
     "${CPT_MODEL_ARGS[@]}"
-    --hf-checkpoint "${HF_CHECKPOINT}" --megatron-to-hf-mode bridge
-    --loss-type sft --sft-training-mode cpt --sft-cpt-template qwen3_5
-    --tool-key "" --metadata-key ""
-    --prompt-data "${PROMPT_DATA}" --input-key auto --sft-oversize-strategy truncate_right
-    --num-rollout "${TRAIN_STEPS}" --seed 42
-    --rollout-batch-size "${GLOBAL_BATCH_SIZE}" --global-batch-size "${GLOBAL_BATCH_SIZE}"
-    --n-samples-per-prompt 1 --num-steps-per-rollout 1 --micro-batch-size 1
-    --use-dynamic-batch-size --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}" --balance-data
-    --seq-length "${SEQ_LENGTH}" --qkv-format thd --data-pad-size-multiplier 1
-    --sft-max-in-flight-steps 2 --sft-async-prepack --per-rank-fetch
-    --num-data-storage-units 1
-    --bf16 --tensor-model-parallel-size 4 --pipeline-model-parallel-size 1
-    --context-parallel-size 1 --expert-model-parallel-size 8 --expert-tensor-parallel-size 1
-    --sequence-parallel --calculate-per-token-loss
-    --mtp-num-layers 0 --mtp-loss-scaling-factor 0 --moe-aux-loss-coeff 0
-    --moe-router-dtype fp32 --moe-token-dispatcher-type alltoall --moe-shared-expert-overlap
-    --recompute-granularity full --recompute-method uniform --recompute-num-layers 1
-    --attention-backend flash --no-rope-fusion --cross-entropy-loss-fusion
-    --attention-dropout 0 --hidden-dropout 0 --rollout-temperature 1
-    --optimizer adam --use-distributed-optimizer --accumulate-allreduce-grads-in-fp32
-    --lr 1e-5 --min-lr 1e-6 --lr-decay-style cosine
-    --lr-decay-iters "${LR_DECAY_STEPS}" --lr-warmup-iters "${WARMUP_STEPS}"
-    --weight-decay 0.1 --adam-beta1 0.9 --adam-beta2 0.98 --adam-eps 1e-8 --clip-grad 1
-    --attention-softmax-in-fp32 --freeze-vision-model --freeze-vision-projection
+    "${CKPT_ARGS[@]}"
+    "${CPT_ARGS[@]}"
+    "${MTP_ARGS[@]}"
+    "${PERF_ARGS[@]}"
+    "${OPTIMIZER_ARGS[@]}"
+    "${MISC_ARGS[@]}"
 )
 
 mkdir -p "${LOG_DIR}"
 printf 'Log: %s\n' "${LOG_FILE}"
 printf '%q ' "${CMD[@]}"; printf '\n'
 [[ "${DRY_RUN:-0}" == 1 ]] && exit 0
-
-LD_LIBRARY_PATH=$(python3 "${REPO_ROOT}/scripts/entrypoint/cuda_compat.py")
-export LD_LIBRARY_PATH
 
 [[ "$(python3 -c 'import torch; print(torch.cuda.device_count())')" == 8 ]] || {
     echo "Exactly 8 visible GPUs are required." >&2; exit 1;

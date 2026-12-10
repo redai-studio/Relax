@@ -1039,7 +1039,7 @@ async def test_transfer_preserves_original_sample_refs_and_training_fields() -> 
     assert transferred.custom_advantage == [[0.3], [0.7, 0.9]]
 
 
-def _backend_adapter(*, lifecycle_enabled: bool) -> SGLangBackendAdapter:
+def _backend_adapter() -> SGLangBackendAdapter:
     adapter = object.__new__(SGLangBackendAdapter)
     adapter._args = SimpleNamespace(
         advantage_estimator="grpo",
@@ -1051,33 +1051,29 @@ def _backend_adapter(*, lifecycle_enabled: bool) -> SGLangBackendAdapter:
         rollout_external=False,
         sglang_config=None,
     )
-    adapter._session_lifecycle = lifecycle_enabled
     adapter._managed_http = MagicMock(spec=httpx.AsyncClient)
     adapter._requests = {}
-    adapter._session_endpoints = {}
-    adapter._session_route_seals = set()
     adapter.tokenizer = _FakeTokenizer()
     adapter.compiler = SimpleNamespace(processor=None)
     return adapter
 
 
 @pytest.mark.parametrize(
-    "routing_policy,native_policy,lifecycle_enabled,pd_policies,expected_headers",
+    "routing_policy,native_policy,pd_policies,expected_headers",
     [
-        ("consistent_hashing", None, False, None, {"X-SMG-Routing-Key": "s"}),
-        ("consistent_hashing", None, True, None, {"X-SMG-Routing-Key": "s"}),
-        ("manual", None, False, None, {"X-SMG-Routing-Key": "s"}),
-        (None, "manual", False, None, {"X-SMG-Routing-Key": "s"}),
-        ("round_robin", "manual", False, None, None),
-        ("cache_aware", None, False, ("manual", "power_of_two"), {"X-SMG-Routing-Key": "s"}),
-        ("cache_aware", None, False, (None, "consistent_hashing"), {"X-SMG-Routing-Key": "s"}),
-        ("cache_aware", None, True, (None, "session_least_load"), {"X-SMG-Routing-Key": "s"}),
-        ("manual", None, False, ("cache_aware", "power_of_two"), None),
-        ("manual", None, False, ("cache_aware", None), {"X-SMG-Routing-Key": "s"}),
+        ("consistent_hashing", None, None, {"X-SMG-Routing-Key": "s"}),
+        ("manual", None, None, {"X-SMG-Routing-Key": "s"}),
+        (None, "manual", None, {"X-SMG-Routing-Key": "s"}),
+        ("round_robin", "manual", None, None),
+        ("cache_aware", None, ("manual", "power_of_two"), {"X-SMG-Routing-Key": "s"}),
+        ("cache_aware", None, (None, "consistent_hashing"), {"X-SMG-Routing-Key": "s"}),
+        ("cache_aware", None, (None, "session_least_load"), {"X-SMG-Routing-Key": "s"}),
+        ("manual", None, ("cache_aware", "power_of_two"), None),
+        ("manual", None, ("cache_aware", None), {"X-SMG-Routing-Key": "s"}),
     ],
 )
-async def test_generate_preserves_history_routing_and_session_lifecycle(
-    monkeypatch, routing_policy, native_policy, lifecycle_enabled, pd_policies, expected_headers
+async def test_generate_preserves_history_and_routing(
+    monkeypatch, routing_policy, native_policy, pd_policies, expected_headers
 ) -> None:
     calls = []
 
@@ -1089,7 +1085,7 @@ async def test_generate_preserves_history_routing_and_session_lifecycle(
         }
 
     monkeypatch.setattr(runtime_mod, "post", fake_post)
-    adapter = _backend_adapter(lifecycle_enabled=lifecycle_enabled)
+    adapter = _backend_adapter()
     adapter._args.sglang_router_ip = None
     shard = object.__new__(AgenticSessionShard.__ray_metadata__.modified_class)
     shard.args = adapter._args
@@ -1116,10 +1112,7 @@ async def test_generate_preserves_history_routing_and_session_lifecycle(
     assert url == "http://10.0.0.1:8000/generate"
     assert payload["input_ids"] == [1, 2, 3] and payload["rid"] == "r"
     assert "session_params" not in payload
-    if lifecycle_enabled:
-        assert payload["session_id"] == "s"
-    else:
-        assert "session_id" not in payload
+    assert "session_id" not in payload
     assert headers == expected_headers and fail_fast is True
     assert result.meta_info["weight_version"] == "7"
     adapter._worker_urls.assert_not_awaited()
@@ -1136,7 +1129,7 @@ async def test_generate_maps_sglang_499_to_empty_abort(monkeypatch) -> None:
         raise httpx.HTTPStatusError("aborted", request=request, response=response)
 
     monkeypatch.setattr(runtime_mod, "post", fake_post)
-    result = await _backend_adapter(lifecycle_enabled=True).generate(
+    result = await _backend_adapter().generate(
         input_ids=[1, 2, 3],
         sampling_params={"max_new_tokens": 4},
         session_id="session-9",
@@ -1149,14 +1142,11 @@ async def test_generate_maps_sglang_499_to_empty_abort(monkeypatch) -> None:
     assert result.meta_info == {}
 
 
-@pytest.mark.parametrize("lifecycle_enabled", [False, True])
-async def test_generate_context_limit_rejections_release_wire_ids_on_session_close(monkeypatch, lifecycle_enabled):
-    adapter = _backend_adapter(lifecycle_enabled=lifecycle_enabled)
+async def test_generate_context_limit_rejections_release_wire_ids(monkeypatch):
+    adapter = _backend_adapter()
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
 
     async def rejected(url, payload, **_kwargs):
-        if url.endswith("/close_session"):
-            return {}
         request = httpx.Request("POST", url)
         response = httpx.Response(400, request=request, text="Requested token count exceeds maximum context length")
         raise httpx.HTTPStatusError("context full", request=request, response=response)
@@ -1167,7 +1157,6 @@ async def test_generate_context_limit_rejections_release_wire_ids_on_session_clo
             await adapter.generate(
                 input_ids=[1, 2, 3], sampling_params={}, session_id="session-limit", request_id=f"limit-{index}"
             )
-    assert await adapter.close_session("session-limit", timeout_s=1)
     assert not adapter._requests
 
 
@@ -1187,7 +1176,7 @@ async def test_generate_score_centering_candidates_are_training_only(monkeypatch
         }
 
     monkeypatch.setattr(runtime_mod, "post", fake_post)
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.advantage_estimator = "score_centering"
     adapter._args.rollout_top_logprobs_num = 2
     adapter._args.rollout_temperature = 0.7
@@ -1224,7 +1213,7 @@ def _reserved_token_backend(monkeypatch) -> SGLangBackendAdapter:
         }
 
     monkeypatch.setattr(runtime_mod, "post", fake_post)
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.advantage_estimator = "score_centering"
     adapter._args.rollout_top_logprobs_num = 2
     adapter._args.rollout_temperature = 1.0
@@ -1338,7 +1327,7 @@ async def test_agentic_r3_handoff_by_wire_id(monkeypatch, agentic_replay_store, 
     from relax.distributed.replay_manager.backend import sglang
 
     store, inventory, body = agentic_replay_store
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.use_rollout_routing_replay = True
     calls = []
 
@@ -1390,7 +1379,7 @@ async def test_agentic_r3_handoff_by_wire_id(monkeypatch, agentic_replay_store, 
 
 async def test_agentic_r3_retries_after_no_workers_and_registry_close_failure(monkeypatch, agentic_replay_store):
     store, _, _ = agentic_replay_store
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.use_rollout_routing_replay = True
     adapter._args.use_rollout_mm_embedding_replay = True
     rids = []
@@ -1421,7 +1410,7 @@ async def test_agentic_r3_retries_after_no_workers_and_registry_close_failure(mo
 async def test_agentic_r3_pause_during_rejected_request_cleanup(monkeypatch, agentic_replay_store):
     store, _, _ = agentic_replay_store
     shard, _, session, ir = _router_recovery_shard()
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.use_rollout_routing_replay = True
     shard._generation_backend = adapter
     adapter._worker_urls = AsyncMock(return_value=[])
@@ -1463,7 +1452,7 @@ async def test_generate_releases_reference_only_if_parsing_fails(
     from relax.distributed.replay_manager.backend.sglang import _wire_ref
 
     store, _, body = agentic_replay_store
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.use_rollout_routing_replay = True
     adapter._args.advantage_estimator = "score_centering"
     adapter._args.rollout_top_logprobs_num = 2
@@ -1501,31 +1490,6 @@ async def test_generate_releases_reference_only_if_parsing_fails(
         publication.abort()
 
 
-async def test_close_session_fans_out_and_is_fail_open(monkeypatch) -> None:
-    adapter = _backend_adapter(lifecycle_enabled=True)
-    adapter._worker_urls = AsyncMock(return_value=["http://engine-0", "http://engine-1"])
-    posts: list[tuple[str, dict[str, Any]]] = []
-
-    async def fake_post(url, payload, **_kwargs):
-        posts.append((url, payload))
-        if url.startswith("http://engine-1"):
-            raise RuntimeError("engine unavailable")
-
-    monkeypatch.setattr(runtime_mod, "post", fake_post)
-    assert not await adapter.close_session("session-1", timeout_s=1.0)
-    assert sorted(posts) == [
-        ("http://engine-0/close_session", {"session_id": "session-1"}),
-        ("http://engine-1/close_session", {"session_id": "session-1"}),
-        ("http://engine-1/close_session", {"session_id": "session-1"}),
-        ("http://engine-1/close_session", {"session_id": "session-1"}),
-    ]
-
-    adapter._session_lifecycle = False
-    posts.clear()
-    assert await adapter.close_session("session-1", timeout_s=1.0)
-    assert posts == []
-
-
 def test_session_shard_actor_class_serialization(monkeypatch) -> None:
     from ray import cloudpickle
 
@@ -1536,44 +1500,6 @@ def test_session_shard_actor_class_serialization(monkeypatch) -> None:
     store = TQReplayStorage(ReplayConfig(delivery="reference", run_id="a"))
     monkeypatch.setattr(replay_data_manager, "_store_instance", store)
     assert cloudpickle.dumps(AgenticSessionShard.__ray_metadata__.modified_class)
-
-
-async def test_terminal_session_closes_lifecycle_once() -> None:
-    shard_cls = AgenticSessionShard.__ray_metadata__.modified_class
-    shard = object.__new__(shard_cls)
-    shard.args = SimpleNamespace(agentic_session_lifecycle=True, agentic_native_replay_dir=None)
-    shard._pending_backend_cleanups = {}
-    shard._generation_backend = SimpleNamespace(
-        abort_request=AsyncMock(),
-        close_session=AsyncMock(return_value=True),
-    )
-    shard._agent_cleanup_tasks = set()
-    shard._lifecycle_close_count = 0
-    shard._lifecycle_close_failure_count = 0
-    shard._notify_state_change = lambda group=None: None
-
-    result_cell = _SessionResultCell()
-    group = ResidentGroup(
-        rollout_mode="train",
-        group_id="group-1",
-        result_cells={"session-1": result_cell},
-        sessions=[],
-    )
-    session = _SessionRecord(
-        group=group,
-        session_id="session-1",
-        session_sampling_params={},
-        result_cell=result_cell,
-    )
-    group.sessions.append(session)
-    shard._session_records = {session.session_id: session}
-
-    assert await shard_cls._finish_session(shard, session, None) is None
-    assert await shard_cls._finish_session(shard, session, None) is None
-    await asyncio.gather(*tuple(shard._agent_cleanup_tasks))
-    shard._generation_backend.close_session.assert_awaited_once()
-    assert shard._lifecycle_close_count == 1
-    assert shard._lifecycle_close_failure_count == 0
 
 
 def _lease_group_fixture():
@@ -2320,7 +2246,6 @@ async def test_agentic_replay_cleanup_allows_backend_abort_while_storage_is_busy
     monkeypatch.setattr(service_mod.replay_manager, "replay_data_manager", SimpleNamespace(store=lambda: store))
 
     shard, _group, session, ir = _router_recovery_shard()
-    shard.args.agentic_session_lifecycle = False
     shard._agent_cleanup_tasks = set()
     abort_called = asyncio.Event()
 
@@ -2397,7 +2322,6 @@ async def test_score_centering_reserved_tokens_survive_partial_resume_and_export
     monkeypatch.setattr(runtime_mod, "post", fake_post)
     shard, _group, session, ir = _router_recovery_shard()
     shard.args.agentic_reasoning_parser = shard.args.agentic_tool_call_parser = None
-    shard.args.agentic_session_lifecycle = False
     shard._agent_cleanup_tasks = set()
     shard._generation_backend = adapter
     forest, observation = _forest_with_initial_obs(
@@ -2605,16 +2529,13 @@ async def test_agentic_eval_abort_fails_instead_of_requeueing():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lifecycle_enabled", [False, True])
-async def test_agentic_persistent_router_503_fails_after_one_wait(monkeypatch, lifecycle_enabled):
+async def test_agentic_persistent_router_503_fails_after_one_wait(monkeypatch):
     shard, _group, session, ir = _router_recovery_shard()
     calls, failures = [], []
-    adapter = _backend_adapter(lifecycle_enabled=lifecycle_enabled)
+    adapter = _backend_adapter()
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
 
     async def rejected(url, payload, **_kwargs):
-        if url.endswith("/close_session"):
-            return {}
         calls.append(payload["rid"])
         raise _router_503()
 
@@ -2635,13 +2556,12 @@ async def test_agentic_persistent_router_503_fails_after_one_wait(monkeypatch, l
     assert len(calls) == 2
     assert len(failures) == 1 and isinstance(failures[0], RuntimeGroupError)
     assert not ir.backend_started
-    assert await adapter.close_session(session.session_id, timeout_s=1)
     assert not adapter._requests
 
 
 @pytest.mark.parametrize("failure", ["unclassified-503", "transport", "no-workers"])
 async def test_generation_failure_aborts_only_potentially_dispatched_requests(monkeypatch, failure):
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.use_rollout_mm_embedding_replay = True
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
     aborted = []
@@ -2672,7 +2592,7 @@ async def test_generation_failure_aborts_only_potentially_dispatched_requests(mo
 async def test_routed_generation_does_not_resend_after_ambiguous_failure(monkeypatch, fail_fast):
     from relax.utils import http_utils
 
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.use_rollout_mm_embedding_replay = True
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
     sends, aborted = [], []
@@ -2711,10 +2631,9 @@ async def test_shard_response_loss_aborts_original_wire_id_and_retains_failed_cl
 ):
     shard, group, session, ir = _router_recovery_shard()
     group.rollout_mode = rollout_mode
-    shard.args.agentic_session_lifecycle = False
     shard._agent_cleanup_tasks = set()
     shard._trajectory_recorder = service_mod.ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.use_rollout_mm_embedding_replay = True
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
     shard._generation_backend = adapter
@@ -2742,7 +2661,6 @@ async def test_shard_response_loss_aborts_original_wire_id_and_retains_failed_cl
     assert aborted
     assert isinstance(session.result_cell.payload, RuntimeGroupError)
     assert session.live_irs == ({ir} if abort_failures else set())
-    assert await adapter.close_session(session.session_id, timeout_s=1)
     if abort_failures:
         assert ir.backend_started
         assert list(shard._pending_backend_cleanups.values()) == [session]
@@ -2760,10 +2678,9 @@ async def test_shard_response_loss_aborts_original_wire_id_and_retains_failed_cl
 @pytest.mark.parametrize("finish_mode", ["concurrent-finish", "cancel-at-ack"])
 async def test_shard_failed_request_cleanup_survives_finish_and_cancellation(monkeypatch, finish_mode):
     shard, _group, session, ir = _router_recovery_shard()
-    shard.args.agentic_session_lifecycle = False
     shard._agent_cleanup_tasks = set()
     shard._trajectory_recorder = service_mod.ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
     shard._generation_backend = adapter
     entered, acknowledge = asyncio.Event(), asyncio.Event()
@@ -2808,10 +2725,9 @@ async def test_shard_failed_request_cleanup_survives_finish_and_cancellation(mon
 
 async def test_unresponsive_abort_does_not_block_group_after_agent_timeout(monkeypatch):
     shard, group, session, ir = _router_recovery_shard()
-    shard.args.agentic_session_lifecycle = False
     shard._agent_cleanup_tasks = set()
     shard._trajectory_recorder = service_mod.ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
     shard._generation_backend = adapter
     abort_entered = asyncio.Event()
@@ -2825,7 +2741,7 @@ async def test_unresponsive_abort_does_not_block_group_after_agent_timeout(monke
         return {}
 
     monkeypatch.setattr(runtime_mod, "post", post)
-    monkeypatch.setattr(service_mod, "_SESSION_CLOSE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(service_mod, "_BACKEND_CONTROL_TIMEOUT_S", 0.05)
     runner = asyncio.create_task(shard._run_ir(session, ir))
     ir.runner_task = runner
     await asyncio.wait_for(runner, 1)
@@ -2850,10 +2766,9 @@ async def test_unresponsive_abort_does_not_block_group_after_agent_timeout(monke
 @pytest.mark.parametrize("timeout_before_registration", [False, True])
 async def test_terminal_cleanup_aborts_generation_registered_after_first_ack(monkeypatch, timeout_before_registration):
     shard, _, session, ir = _router_recovery_shard()
-    shard.args.agentic_session_lifecycle = False
     shard._agent_cleanup_tasks = set()
     shard._trajectory_recorder = service_mod.ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
-    backend = _backend_adapter(lifecycle_enabled=False)
+    backend = _backend_adapter()
     backend._worker_urls = AsyncMock(return_value=["http://worker"])
     shard._generation_backend = backend
     sent, first_abort, register, stopped = (asyncio.Event() for _ in range(4))
@@ -2876,7 +2791,7 @@ async def test_terminal_cleanup_aborts_generation_registered_after_first_ack(mon
 
     monkeypatch.setattr(runtime_mod, "post", post)
     if timeout_before_registration:
-        monkeypatch.setattr(service_mod, "_SESSION_CLOSE_TIMEOUT_S", 0.05)
+        monkeypatch.setattr(service_mod, "_BACKEND_CONTROL_TIMEOUT_S", 0.05)
     ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
     await asyncio.wait_for(sent.wait(), 2)
     await shard._finish_session(session, None)
@@ -2895,10 +2810,9 @@ async def test_terminal_cleanup_aborts_generation_registered_after_first_ack(mon
 
 async def test_pause_abort_keeps_wire_id_until_ambiguous_generation_is_cleaned_up(monkeypatch):
     shard, _, session, ir = _router_recovery_shard()
-    shard.args.agentic_session_lifecycle = False
     shard._agent_cleanup_tasks = set()
     shard._trajectory_recorder = service_mod.ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.use_rollout_mm_embedding_replay = True
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
     shard._generation_backend = adapter
@@ -2934,7 +2848,7 @@ async def test_parameter_rejection_fails_only_current_ir(monkeypatch, managed, c
     shard, group, session, ir, _host, _manager = _managed_shard_session()
     if not managed:
         session.lora_key = None
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
     shard._generation_backend = adapter
     request = httpx.Request("POST", "http://worker/generate")
@@ -3099,7 +3013,6 @@ def _managed_shard_session():
     shard._agent_cleanup_tasks = set()
     shard._permit_cleanup_tasks = set()
     shard._session_records = {session.session_id: session}
-    shard.args.agentic_session_lifecycle = False
     session.lora_key = SessionKey("s", "boot", 0)
     return shard, group, session, ir, host, manager
 
@@ -3133,7 +3046,7 @@ async def test_managed_session_finish_publishes_before_pending_bind_cleanup():
         return binding
 
     shard._lora_runtime.bind = remote(delayed_bind)
-    backend = SimpleNamespace(generate=AsyncMock(), abort_request=AsyncMock(), close_session=AsyncMock())
+    backend = SimpleNamespace(generate=AsyncMock(), abort_request=AsyncMock(), release_routing_key=AsyncMock())
     shard._generation_backend = backend
     task = asyncio.create_task(shard._run_ir(session, ir))
     ir.runner_task = task
@@ -3151,30 +3064,27 @@ async def test_managed_session_finish_publishes_before_pending_bind_cleanup():
     assert not shard._lora_live_sequences
 
 
-@pytest.mark.parametrize("failure_stage", ["close", "release"])
-async def test_managed_cleanup_failure_keeps_result_and_retries_release(failure_stage):
+async def test_managed_cleanup_failure_keeps_result_and_retries_release():
     shard, group, session, _ir, host, manager = _managed_shard_session()
     await shard._bind_lora_session(session)
     shard._generation_backend = SimpleNamespace(
-        close_session=AsyncMock(side_effect=TimeoutError("close unavailable") if failure_stage == "close" else None),
+        release_routing_key=AsyncMock(),
         abort_request=AsyncMock(),
     )
-    if failure_stage == "release":
-        shard._lora_runtime.release = remote(AsyncMock(side_effect=TimeoutError("release unavailable")))
+    shard._lora_runtime.release = remote(AsyncMock(side_effect=TimeoutError("release unavailable")))
     await shard._finish_session(session, None)
     while shard._agent_cleanup_tasks:
         await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True), 2)
     assert session.result_cell.dropped and not group.sessions
-    assert shard._lora_pending_releases == ({session.lora_key} if failure_stage == "release" else set())
+    assert shard._lora_pending_releases == {session.lora_key}
     shard._lora_runtime.release = remote(host.release)
     await shard.lora_heartbeat()
     assert not shard._lora_pending_releases and not shard._lora_live_sequences
     assert manager.publication(0).session_count == 0
-    if failure_stage == "release":
-        assert shard._pending_backend_cleanups == {session.session_id: session}
-        shard._schedule_agent_cleanup(session, session.result_cell.payload)
-        while shard._agent_cleanup_tasks:
-            await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks)), 2)
+    assert shard._pending_backend_cleanups == {session.session_id: session}
+    shard._schedule_agent_cleanup(session, session.result_cell.payload)
+    while shard._agent_cleanup_tasks:
+        await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks)), 2)
     assert not shard._pending_backend_cleanups
 
 
@@ -3257,7 +3167,7 @@ async def test_managed_generation_transport_error_aborts_and_ends_session():
     backend = SimpleNamespace(
         generate=AsyncMock(side_effect=httpx.ReadError("accepted then disconnected")),
         abort_request=AsyncMock(),
-        close_session=AsyncMock(),
+        release_routing_key=AsyncMock(),
         tokenizer=_FakeTokenizer(),
     )
     shard._generation_backend = backend
@@ -3284,7 +3194,7 @@ async def test_managed_abort_failure_keeps_version_until_session_cleanup_retries
     backend = SimpleNamespace(
         generate=AsyncMock(side_effect=httpx.ReadError("accepted then disconnected")),
         abort_request=AsyncMock(side_effect=[TimeoutError("abort unavailable"), None]),
-        close_session=AsyncMock(return_value=True),
+        release_routing_key=AsyncMock(return_value=True),
         tokenizer=_FakeTokenizer(),
     )
     shard._generation_backend = backend
@@ -3296,7 +3206,6 @@ async def test_managed_abort_failure_keeps_version_until_session_cleanup_retries
     assert session.result_cell.terminal
     assert list(shard._pending_backend_cleanups.values()) == [session]
     assert manager.publication(0).session_count == 1
-    backend.close_session.assert_not_awaited()
     shard._schedule_agent_cleanup(session, session.result_cell.payload)
     while shard._agent_cleanup_tasks:
         await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True), 1)
@@ -3305,8 +3214,8 @@ async def test_managed_abort_failure_keeps_version_until_session_cleanup_retries
     assert not shard._pending_backend_cleanups
 
 
-async def test_managed_backend_direct_transport_never_resends_and_cleans_endpoint_maps(monkeypatch):
-    adapter = _backend_adapter(lifecycle_enabled=True)
+async def test_managed_backend_direct_transport_never_resends_and_retains_abort_target(monkeypatch):
+    adapter = _backend_adapter()
     requests = []
 
     async def transport(request):
@@ -3333,9 +3242,7 @@ async def test_managed_backend_direct_transport_never_resends_and_cleans_endpoin
         with pytest.raises(TimeoutError):
             await adapter.abort_request("r")
         assert cleanup.call_args.args[0] == "http://managed/abort_request"
-        assert not await adapter.close_session("s", timeout_s=1)
         assert adapter._requests["r"].targets == {"http://managed"}
-        assert adapter._session_endpoints == {"s": {"http://managed"}}
     finally:
         await adapter._managed_http.aclose()
 
@@ -3351,7 +3258,7 @@ async def test_managed_transport_failure_and_concurrent_finish_do_not_wait_on_ea
     shard._generation_backend = SimpleNamespace(
         generate=AsyncMock(side_effect=httpx.ReadError("accepted then disconnected")),
         abort_request=abort,
-        close_session=AsyncMock(),
+        release_routing_key=AsyncMock(),
         tokenizer=_FakeTokenizer(),
     )
     runner = asyncio.create_task(shard._run_ir(session, ir))
@@ -3372,7 +3279,7 @@ async def test_managed_shard_shutdown_is_idempotent_after_host_exits():
     shard._permit_cleanup_tasks = set()
     shard._generation_backend = SimpleNamespace(
         abort_request=AsyncMock(),
-        close_session=AsyncMock(),
+        release_routing_key=AsyncMock(),
         shutdown=AsyncMock(),
     )
     await shard._bind_lora_session(session)
@@ -3777,7 +3684,7 @@ async def test_agentic_combined_media_routing_capture_keeps_eval_and_abort_ids(
 ):
     from relax.distributed.replay_manager.backend.mm_sglang import captures_request
 
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.use_rollout_routing_replay = True
     adapter._args.use_rollout_mm_embedding_replay = True
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
@@ -3844,7 +3751,7 @@ async def _generate_output_ids_contract(monkeypatch, response, mode):
         return response
 
     monkeypatch.setattr(runtime_mod, "post", fake_post)
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.advantage_estimator = "score_centering" if mode != "none" else "grpo"
     adapter._args.rollout_top_logprobs_num = 2
     adapter._args.rollout_temperature = 1.0

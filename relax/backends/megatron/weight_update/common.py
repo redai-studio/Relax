@@ -161,6 +161,13 @@ def gdn_component_sizes(config, tp_size: int, name: str) -> tuple[int, ...] | No
     if not any(key in name for key in ("self_attention.conv1d.weight", "self_attention.in_proj.weight")):
         return None
     config = getattr(config, "text_config", None) or config
+    if getattr(config, "model_type", None) == "glm5_next_text":
+        # Flash KDA shards Q, K and V independently, then concatenates them locally.
+        kda = config.linear_attn_config
+        if kda["num_heads"] % tp_size:
+            raise ValueError("GLM Flash KDA head count must be divisible by TP size")
+        local_width = kda["head_dim"] * (kda["num_heads"] // tp_size)
+        return (local_width,) * 3
     if not all(
         hasattr(config, key)
         for key in ("linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim")
@@ -429,6 +436,15 @@ def _named_params_and_buffers_global(
             layer_offset = get_transformer_layer_offset(model_module.config, vp_stage)
         else:
             layer_offset = get_transformer_layer_offset(model_module.config)
+        hybrid_layer_indices = {}
+        if getattr(model_module.config, "hybrid_layer_pattern", None):
+            # Hybrid stacks may choose unequal pipeline splits. Bridge uses the
+            # constructed layer_number, which also determines checkpoint names.
+            for module_name, layer in model_module.named_modules():
+                match = re.fullmatch(r"(?:(.*)\.)?decoder\.layers\.(\d+)", strip_param_name_prefix(module_name))
+                if match and hasattr(layer, "layer_number"):
+                    prefix, local_index = match.groups()
+                    hybrid_layer_indices[(prefix, local_index)] = layer.layer_number - 1
         for name, tensor in chain(
             model_module.named_parameters(), _named_buffers_for_weight_update(model_module, include_persistent_buffers)
         ):
@@ -436,9 +452,10 @@ def _named_params_and_buffers_global(
                 name = "module." + name
 
             # MTP layers have their own layer numbering, but share the decoder's EP layout.
-            layer = re.match(r"module\.module\.(?:.*\.)?decoder\.layers\.(\d+)\.", name)
-            if layer and layer_offset:
-                name = name[: layer.start(1)] + str(int(layer[1]) + layer_offset) + name[layer.end(1) :]
+            layer = re.match(r"module\.module\.(?:(.*)\.)?decoder\.layers\.(\d+)\.", name)
+            if layer:
+                global_layer_idx = hybrid_layer_indices.get((layer[1], layer[2]), int(layer[2]) + layer_offset)
+                name = name[: layer.start(2)] + str(global_layer_idx) + name[layer.end(2) :]
             if expert_offset and (expert := match_expert_index(name)):
                 name = name[: expert.start(1)] + str(int(expert[1]) + expert_offset) + name[expert.end(1) :]
             yield name, tensor

@@ -183,6 +183,64 @@ def test_qwen_fp8_reference_exports_strict_bf16_shards(monkeypatch, tmp_path, mt
     assert "quantization_config" not in saved_config
 
 
+def test_glm_fp8_reference_exports_bf16_weights_and_preserves_fp32_router_bias(monkeypatch, tmp_path):
+    from megatron.bridge import AutoBridge
+    from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+    from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
+    from safetensors.torch import load_file, save_file
+    from transformers import GlmMoeDsaConfig
+
+    if not hasattr(MegatronModelBridge, "_iter_export_weights"):
+        pytest.skip("Requires the pinned Bridge with per-tensor export dtype handling")
+    pytest.importorskip("relax.models.glm_moe_dsa.glm5_bridge", exc_type=ImportError)
+    source = tmp_path / "source"
+    source.mkdir()
+    config = GlmMoeDsaConfig(
+        architectures=["GlmMoeDsaForCausalLM"],
+        quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+    )
+    config.save_pretrained(source)
+    base = "model.layers.0.mlp.experts.0.down_proj.weight"
+    bias = "model.layers.0.mlp.gate.e_score_correction_bias"
+    router_bias = torch.tensor([1.0001, -1.003], dtype=torch.float32)
+    tensors = {
+        base: torch.full((1, 1), 2, dtype=torch.float8_e4m3fn),
+        base + "_scale_inv": torch.tensor([[3.0]]),
+        bias: router_bias,
+    }
+    filename = "weights.safetensors"
+    save_file(tensors, source / filename)
+    (source / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(tensors, filename)}))
+    wrapper = PreTrainedCausalLM(source, device="cpu")
+    wrapper.config = config
+    bridge = AutoBridge(wrapper)
+    monkeypatch.setattr(AutoBridge, "from_hf_pretrained", lambda *a, **kw: bridge)
+    monkeypatch.setattr(wrapper, "save_artifacts", lambda path, **kw: config.save_pretrained(path))
+
+    # Replace distributed weight gathering while exercising Bridge's export
+    # casting and the real safetensors writer.
+    def stream(self, model, hf_pretrained, *, weight_dtype=None, **kwargs):
+        yield from self._iter_export_weights(
+            {name: self.maybe_modify_loaded_hf_weight(name, hf_pretrained.state) for name in (base, bias)},
+            weight_dtype,
+        )
+
+    monkeypatch.setattr(type(bridge._model_bridge), "stream_weights_megatron_to_hf", stream)
+    module = torch.nn.Module()
+    module.config = SimpleNamespace(mtp_num_layers=0, share_embeddings_and_output_weights=False)
+    args = _args(tmp_path)
+    args.hf_checkpoint = str(source)
+    model_mod.save_hf_model(args, 1, [module])
+
+    output = tmp_path / "hf_out/iter_1"
+    index = json.loads((output / "model.safetensors.index.json").read_text())["weight_map"]
+    assert set(index) == {base, bias}
+    exported = load_file(output / index[bias])
+    torch.testing.assert_close(exported[bias], router_bias, rtol=0, atol=0)
+    torch.testing.assert_close(exported[base], torch.full((1, 1), 6, dtype=torch.bfloat16), rtol=0, atol=0)
+    assert "quantization_config" not in json.loads((output / "config.json").read_text())
+
+
 def test_vision_reference_with_text_only_model_keeps_strict(monkeypatch, tmp_path):
     """The tower is copied in from the reference, so nothing ends up absent."""
     recorded = {}

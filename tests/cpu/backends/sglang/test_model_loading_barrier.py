@@ -8,6 +8,7 @@ SGLang barrier with two real ranks. A deliberately short upstream default keeps
 the straggler regression bounded without loading model weights.
 """
 
+import json
 import multiprocessing
 import os
 import sys
@@ -28,6 +29,19 @@ def _scheduler_barrier_child(entrypoint, rank, rendezvous, entered, release, res
 
         from relax.distributed.replay_manager.backend import sglang as replay_backend
 
+        # Metadata I/O is mocked below; supply the lazy client's registration
+        # without opening a socket so this test still reaches the real barrier.
+        registration = json.dumps(
+            {
+                "kinds": [],
+                "metadata_endpoint": {
+                    "run": replay_backend.replay_data_manager.config.run_id,
+                    "host": "127.0.0.1",
+                    "port": 0,
+                    "key": "00" * 32,
+                },
+            }
+        )
         replay_initialized = []
         barrier_timeouts = []
         monitored_barrier = dist.monitored_barrier
@@ -71,7 +85,7 @@ def _scheduler_barrier_child(entrypoint, rank, rendezvous, entered, release, res
                 "initialize_worker",
                 lambda *_args, **_kwargs: replay_initialized.append(True),
             ),
-            patch.dict(os.environ, {"RELAX_REPLAY_REGISTRATION": "{}", "RELAX_REPLAY_ENGINE_PUBLISHER": "[]"}),
+            patch.dict(os.environ, {"RELAX_REPLAY_REGISTRATION": registration, "RELAX_REPLAY_ENGINE_PUBLISHER": "[]"}),
         ):
             (entrypoint or scheduler.run_scheduler_process)()
         results.put({"rank": rank, "phase": phase, "ok": True, "timeouts": barrier_timeouts})
