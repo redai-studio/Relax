@@ -18,9 +18,9 @@ Qwen3.8 五档均使用四节点各八卡、48 层、EP8、ETP1、MBS1。32K 使
 | 512K | 1/1/8/4 | 32 | FSDP, MoK BF16 | 64K | 64K |
 | 1M | 1/1/8/4 | 32 | FSDP, MoK BF16 | 64K | 128K |
 
-K=1024，M=1024²。512K 使用 32768 行 PLE checkpoint 和 checkpoint 输入异步卸载、预取。256K 和 1M 按历史设置关闭 checkpoint 输入卸载，1M 使用 adaptive halo。128K–1M 使用编译版 HC residual mix。历史实现中的 HC 局部 AOT 重计算预算、128K 的 ragged wgrad 和 1M 的 bounded superset 仍缺少主线开关。可通过 `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`、`RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`、`RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` 和 `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH` 覆盖对应开关。
+K=1024，M=1024²。512K 使用 32768 行 PLE checkpoint 和 checkpoint 输入异步卸载、预取。256K 和 1M 按历史设置关闭 checkpoint 输入卸载，1M 使用 adaptive halo。128K–1M 使用编译版 HC residual mix。历史 128K 的 ragged wgrad 和 1M 构造 superset 时限制临时工作区的优化仍需单独移植。可通过 `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`、`RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`、`RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` 和 `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH` 覆盖对应开关。
 
-在 12 月 5 日的 Blackwell 镜像上，使用历史定长输入时，256K 和 1M 默认配方均在首步反向发生显存不足。两次都发生在重新执行 decoder 层 checkpoint 的 HC mix 中。
+256K、512K 和 1M 在编译 decoder HC 时使用最小激活预算，CuTe 稀疏注意力在 checkpoint 回放时从已保存的选择重建 superset。单独对照时，可设置 `RELAX_QWEN38_HC_RECOMPUTE_ACTIVATIONS=0` 恢复编译器默认预算，或设置 `RELAX_QWEN38_QSA_CACHE_CUTE_METADATA=1` 跨回放保留 superset。
 
 使用 `messages` 格式的纯文本数据。原生 SFT 负责渲染、监督 mask 和数据恢复，不重复或填满样本。渲染后超过序列上限的样本被过滤，其余完整保留；扣除验证集后至少需要 GBS 条有效样本。实际吞吐取决于样本长度及 packing。
 
