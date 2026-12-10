@@ -169,13 +169,14 @@ def serving_conv(x: Tensor, weight: Tensor, cu: Tensor, lengths: tuple[int, ...]
 
 class _ServingGatedNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, gate, weight, eps):
+    def forward(ctx, x, gate, weight, eps, activation):
         from sglang.kernels.ops.attention.fla.layernorm_gated import rms_norm_gated
 
         if Envs.RELAX_GDN_NORM_BF16_ROUND:
             raise NotImplementedError("Qwen4 shared GDN does not qualify RELAX_GDN_NORM_BF16_ROUND=1")
         ctx.save_for_backward(x, gate, weight)
         ctx.eps = eps
+        ctx.activation = activation
         # Use the actual serving wrapper; it preserves x for our backward.
         return rms_norm_gated(
             x=x,
@@ -186,7 +187,7 @@ class _ServingGatedNorm(torch.autograd.Function):
             group_size=None,
             norm_before_gate=True,
             is_rms_norm=True,
-            activation="sigmoid",
+            activation=activation,
         )
 
     @staticmethod
@@ -204,7 +205,8 @@ class _ServingGatedNorm(torch.autograd.Function):
             with torch.enable_grad(), set_batch_invariant_mode(False):
                 xf, gf, wf = leaves
                 ref = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + ctx.eps)
-                ref = ref * wf * gf.sigmoid()
+                activated_gate = gf.sigmoid() if ctx.activation == "sigmoid" else torch.nn.functional.silu(gf)
+                ref = ref * wf * activated_gate
                 gradients = iter(
                     torch.autograd.grad(
                         ref,
@@ -218,18 +220,20 @@ class _ServingGatedNorm(torch.autograd.Function):
                 dg[lo:hi] = next(gradients)
             if dw is not None:
                 dw += next(gradients)
-        return dx, dg, None if dw is None else dw.to(weight.dtype), None
+        return dx, dg, None if dw is None else dw.to(weight.dtype), None, None
 
 
-def serving_gated_norm(x: Tensor, gate: Tensor, weight: Tensor, eps: float) -> Tensor:
-    """Serving's sigmoid-gated RMSNorm, preserving inputs needed by
-    backward."""
+def serving_gated_norm(x: Tensor, gate: Tensor, weight: Tensor, eps: float, activation: str = "sigmoid") -> Tensor:
+    """Serving's gated RMSNorm: Qwen4 uses sigmoid, Qwen3.5 uses swish/SiLU."""
+    if activation not in ("sigmoid", "swish"):
+        raise ValueError(f"Unsupported shared GDN output gate: {activation}")
     shape = x.shape
     return _ServingGatedNorm.apply(
         x.reshape(-1, shape[-1]).contiguous(),
         gate.reshape(-1, shape[-1]).contiguous(),
         weight,
         eps,
+        activation,
     ).reshape(shape)
 
 
@@ -295,6 +299,11 @@ class Qwen4SharedGDN(GatedDeltaNet):
             z.reshape_as(core),
             gain,
             self.config.layernorm_epsilon,
+            activation=(
+                "swish"
+                if (self.config.linear_attention_output_gate_activation or self.activation) in ("silu", "swish")
+                else self.config.linear_attention_output_gate_activation
+            ),
         )
         return self.out_proj(normed.reshape(seq_len_post_headwise, 1, self.v_dim))
 

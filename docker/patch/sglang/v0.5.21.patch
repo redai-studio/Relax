@@ -3844,10 +3844,9 @@ diff --git a/python/sglang/srt/managers/mm_utils.py b/python/sglang/srt/managers
 
      with torch.profiler.record_function("sglang.vlm.language_model_prefill"):
 diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
-index 52c72a0e..b9f676c8 100755
 --- a/python/sglang/srt/managers/schedule_batch.py
 +++ b/python/sglang/srt/managers/schedule_batch.py
-@@ -1175,6 +1175,7 @@ class Req(ReqDllmMixin):
+@@ -1175,6 +1175,7 @@
          self.prefix_indices: torch.Tensor = torch.empty((0,), dtype=torch.int64)
          # TODO(ispobock): rename to last_device_node
          self.last_node: Any = None
@@ -3855,7 +3854,7 @@ index 52c72a0e..b9f676c8 100755
          self.last_host_node: Any = None
          self.best_match_node: Any = None
          # Per-component host hit lengths split off from host_hit_length:
-@@ -1342,6 +1343,7 @@ class Req(ReqDllmMixin):
+@@ -1342,6 +1343,7 @@
          self.metrics_collector = metrics_collector
          if time_stats is not None:
              self.time_stats = SchedulerReqTimeStats.new_from_obj(time_stats)
@@ -3863,7 +3862,7 @@ index 52c72a0e..b9f676c8 100755
          else:
              self.time_stats = SchedulerReqTimeStats(disagg_mode=disagg_mode)
          self.time_stats.set_metrics_collector(metrics_collector)
-@@ -1967,6 +1969,7 @@ class Req(ReqDllmMixin):
+@@ -1967,6 +1969,7 @@
          self.routed_experts = None
          self.indexer_topk = None
          self.last_node = None
@@ -3871,8 +3870,36 @@ index 52c72a0e..b9f676c8 100755
          self.kv.cache_protected_len = 0
          self.kv_rotation_base = None
          self.num_matched_prefix_tokens = 0
-@@ -2971,7 +2974,24 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
- 
+@@ -2742,7 +2745,14 @@
+         extend_lens = [r.extend_range.length for r in reqs]
+         extend_logprob_start_lens = [
+             compute_extend_logprob_start_len(
+-                logprob_start_len=r.logprob_start_len,
++                # Completed input scores survive retraction. Re-prefill only
++                # rebuilds KV; recomputing these rows is discarded by the
++                # result processor and can allocate a full history of logits.
++                logprob_start_len=(
++                    -1
++                    if r.logprob.input_token_logprobs_val is not None
++                    else r.logprob_start_len
++                ),
+                 prefix_len=prefix_lens[i],
+                 extend_len=extend_lens[i],
+                 full_untruncated_fill_len=len(r.full_untruncated_fill_ids),
+@@ -2877,7 +2887,10 @@
+                 mamba_track_indices_cpu.append(track_entry.track_index)
+                 mamba_track_seqlens_cpu.append(track_entry.track_seqlen)
+
+-            if self.return_logprob:
++            if (
++                self.return_logprob
++                and extend_logprob_start_lens[i] < req.extend_range.length
++            ):
+                 # Find input logprob token ids.
+                 # First, find a global index within origin_input_ids and slide it by 1
+                 # to compute input logprobs. It is because you need the next token
+@@ -2971,7 +2984,24 @@
+
          if self.return_logprob:
              self.top_logprobs_nums = [r.logprob.top_logprobs_num for r in reqs]
 -            self.token_ids_logprobs = [r.logprob.token_ids_logprob for r in reqs]
@@ -3894,10 +3921,23 @@ index 52c72a0e..b9f676c8 100755
 +                self.token_ids_logprobs.append(
 +                    [ids[j * opd_k : (j + 1) * opd_k] for j in range(first, first + rows)]
 +                )
- 
+
          self.extend_logprob_start_lens = extend_logprob_start_lens
          self.extend_input_logprob_token_ids = extend_input_logprob_token_ids
-@@ -3302,11 +3322,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -3056,6 +3086,12 @@
+                 prefix_len
+                 + (req.extend_range.length // checkpoint_grid) * checkpoint_grid
+             )
++        # An open chunk is continued from the per-request row cache. Keep the
++        # last valid radix snapshot when this backend cannot donate the native
++        # prefix-relative checkpoint on its absolute chunk grid.
++        global_grid = getattr(self.req_to_token_pool, "mamba_checkpoint_global_grid", None)
++        if global_grid is not None and prefix_len % global_grid:
++            mask = False
+         track_index = req.kv.mamba_ping_pong_track_buffer[
+             req.kv.mamba_next_track_idx
+         ].item()
+@@ -3302,11 +3338,14 @@
          retracted_reqs = []
          reqs_to_abort: List[Req] = []
          first_iter = True
@@ -3912,12 +3952,12 @@ index 52c72a0e..b9f676c8 100755
 +            if len(sorted_indices) <= num_minimum_reqs:
 +                # Unified mode keeps one request; decode disaggregation may retract all.
                  break
- 
+
              first_iter = False
-@@ -3351,7 +3374,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -3351,7 +3390,7 @@
                      "retract_decode: aborted request %s: %s", req.rid, message
                  )
- 
+
 -        if len(sorted_indices) <= 1 and not self.check_decode_mem(
 +        if len(sorted_indices) <= num_minimum_reqs and not self.check_decode_mem(
              selected_indices=sorted_indices
@@ -18897,7 +18937,7 @@ diff --git a/python/sglang/kernels/ops/attention/fla/gdn_chunked/chunk.py b/pyth
 new file mode 100644
 --- /dev/null
 +++ b/python/sglang/kernels/ops/attention/fla/gdn_chunked/chunk.py
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,307 @@
 +# Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/gated_delta_rule/chunk.py
 +# -*- coding: utf-8 -*-
 +# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
@@ -18948,6 +18988,7 @@ new file mode 100644
 +    fixed_output_tile: bool = False,
 +    track_state: Optional[torch.Tensor] = None,
 +    track_chunk_idx: Optional[torch.Tensor] = None,
++    retain_intermediates: bool = True,
 +):
 +    g = chunk_local_cumsum(
 +        g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -18963,6 +19004,10 @@ new file mode 100644
 +        chunk_indices=chunk_indices,
 +    )
 +
++    if not retain_intermediates:
++        # A was consumed when building w/u; inference returns only output/state.
++        A = None
++    state_kwargs = {} if is_intel else {"reuse_u": not retain_intermediates}
 +    h, v_new = chunk_gated_delta_rule_fwd_h(
 +        k=k,
 +        w=w,
@@ -18975,6 +19020,7 @@ new file mode 100644
 +        inplace_update=inplace_update,
 +        track_state=track_state,
 +        track_chunk_idx=track_chunk_idx,
++        **state_kwargs,
 +    )
 +    # The state kernel has consumed these independent scratch buffers.
 +    # Release them on the same stream before allocating the output.
@@ -19045,6 +19091,7 @@ new file mode 100644
 +            fixed_output_tile=fixed_output_tile,
 +            track_state=track_state,
 +            track_chunk_idx=track_chunk_idx,
++            retain_intermediates=False,
 +        )
 +        return o.to(q.dtype), h
 +
@@ -19202,7 +19249,7 @@ diff --git a/python/sglang/kernels/ops/attention/fla/gdn_chunked/chunk_delta_h.p
 new file mode 100644
 --- /dev/null
 +++ b/python/sglang/kernels/ops/attention/fla/gdn_chunked/chunk_delta_h.py
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,469 @@
 +# Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/common/chunk_delta_h.py
 +# -*- coding: utf-8 -*-
 +# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
@@ -19596,6 +19643,7 @@ new file mode 100644
 +    track_state: Optional[torch.Tensor] = None,
 +    track_chunk_idx: Optional[torch.Tensor] = None,
 +    chunk_offsets: Optional[torch.Tensor] = None,
++    reuse_u: bool = False,
 +) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
 +    assert not (use_exp2 and g is not None), (
 +        "use_exp2 covers only the per-channel gk path; scalar g stays natural-exp"
@@ -19628,7 +19676,9 @@ new file mode 100644
 +
 +    h = k.new_empty(B, NT, H, V, K)
 +
-+    v_new = torch.empty_like(u) if save_new_value else None
++    # Each program reads one disjoint u tile before overwriting that same tile.
++    # Only callers that own and no longer need u may request this reuse.
++    v_new = (u if reuse_u else torch.empty_like(u)) if save_new_value else None
 +
 +    def grid(meta):
 +        return (triton.cdiv(V, meta["BV"]), N * H)
@@ -21779,7 +21829,7 @@ diff --git a/python/sglang/kernels/ops/attention/fla/gdn_chunked/engine.py b/pyt
 new file mode 100644
 --- /dev/null
 +++ b/python/sglang/kernels/ops/attention/fla/gdn_chunked/engine.py
-@@ -0,0 +1,518 @@
+@@ -0,0 +1,523 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# Adapted from adrenaline21/sglang@32b5e1fef4d8dc0d0e18cb1657852947ecb8779a.
 +# Modified for Relax Qwen4 shared arithmetic and runtime integration.
@@ -22194,9 +22244,9 @@ new file mode 100644
 +        from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 +
 +        T = q.shape[1]
-+        out = v.new_empty(1, T, self.H, self.V)
 +        if plan is None or T == 0:
-+            return out
++            return v.new_empty(1, T, self.H, self.V)
++        out = None
 +        cache = self.layer(layer)
 +        if plan.fla_batch is not None:
 +            prenorm = plan.open_ring is not None
@@ -22252,11 +22302,16 @@ new file mode 100644
 +            if plan.fla_identity:
 +                out = o
 +            else:
++                # Allocate after the chunk kernel releases its state workspace.
++                out = v.new_empty(1, T, self.H, self.V)
 +                out[0, plan.new_src] = o[0, plan.new_dst]
 +            if track_state is not None:
 +                for row, batch_row in plan.final_track:
 +                    fla_track[row] = state[cache_indices[batch_row]]
 +                track_state[plan.fla_batch] = fla_track
++            del fq, fk, fv, fg, fb, o
++        if out is None:
++            out = v.new_empty(1, T, self.H, self.V)
 +        if plan.tails:
 +            # The row engine normalizes q and k itself: it takes the raw rows.
 +            mixed = torch.cat(
@@ -23097,11 +23152,11 @@ diff --git a/python/sglang/srt/layers/attention/attention_registry.py b/python/s
              logger.info(f"Using hybrid linear attention backend for hybrid GDN models.")
 -            linear_attn_backend = GDNAttnBackend(runner)
 +            text_config = runner.model_config.hf_text_config
-+            use_qwen4_bitwise = runner.server_args.enable_deterministic_inference and any(
-+                str(getattr(text_config, key, "")).startswith("qwen4")
++            use_shared_bitwise = runner.server_args.enable_deterministic_inference and any(
++                str(getattr(text_config, key, "")).startswith(("qwen4", "qwen3_5_moe"))
 +                for key in ("model_type", "source_model_type")
 +            )
-+            if use_qwen4_bitwise:
++            if use_shared_bitwise:
 +                from sglang.srt.layers.attention.qwen4_bitwise_backend import (
 +                    Qwen4BitwiseGDNAttnBackend,
 +                )
@@ -23117,7 +23172,7 @@ diff --git a/python/sglang/srt/layers/attention/attention_registry.py b/python/s
  
                  logger.info("Using QSA for sparse full-attention layers.")
 -                full_attn_backend = QwenSparseAttnBackend(runner)
-+                if use_qwen4_bitwise:
++                if use_shared_bitwise:
 +                    from sglang.srt.layers.attention.qwen4_bitwise_backend import (
 +                        Qwen4BitwiseQSAAttnBackend,
 +                    )
@@ -23237,7 +23292,7 @@ diff --git a/python/sglang/srt/layers/attention/qwen4_bitwise_backend.py b/pytho
 new file mode 100644
 --- /dev/null
 +++ b/python/sglang/srt/layers/attention/qwen4_bitwise_backend.py
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,191 @@
 +"""Qwen4 batch-invariant GDN/QSA adapters for the qualified TP1 attention layout.
 +
 +The GDN engine and QSA program reuse adrenaline21/sglang@32b5e1f
@@ -23316,6 +23371,8 @@ new file mode 100644
 +            Hg=hg, H=h, K=k, V=v, device=self.device,
 +            spec=False, nmax=1, max_bs=num_slots,
 +        )
++        # Radix snapshots contain boundary states, not the open-chunk row cache.
++        self.req_to_token_pool.mamba_checkpoint_global_grid = 64
 +        self.step = self.plan = self.layer = self.gates = None
 +        kernel = _Qwen4ChunkedGDNKernel(self)
 +        dispatcher.extend_kernel = dispatcher.decode_kernel = dispatcher.verify_kernel = kernel
@@ -23427,3 +23484,18 @@ new file mode 100644
 +                       save_kv_cache=True, topk_indices=None, **kwargs):
 +        return self._forward_canonical(q, k, v, layer, forward_batch,
 +                                       save_kv_cache, topk_indices, **kwargs)
+diff --git a/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py b/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
+--- a/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
++++ b/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
+@@ -139,6 +139,11 @@
+             self._shared_output_buffer = self._alloc_full_buffer(
+                 warmup_out, capacity_rows
+             )
++        # Warmup uses the eager allocator; release its scratch before the
++        # graph-private pool starts allocating from the same device budget.
++        del warmup_out
++        self._device_module.synchronize()
++        self._device_module.empty_cache()
+         with (
+             graph_pool_capture_scope(),
+             BreakableCUDAGraphCapture(

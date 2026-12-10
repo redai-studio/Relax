@@ -39,22 +39,9 @@ class Qwen4MoeVLMoEModelProvider(Qwen4ExpVLMoEModelProvider):
 
         spec = super().build_vision_encoder_spec()
         if is_batch_invariant_mode_enabled():
-            from megatron.core.transformer.torch_norm import WrappedTorchNorm
+            from relax.models.qwen4.vision import bind_vision
 
-            from relax.models.qwen4.vision import Qwen4SharedVisionAttention, Qwen4SharedVisionModel
-
-            spec = copy(spec)
-            spec.module = Qwen4SharedVisionModel
-            spec.params = dict(spec.params)
-            layer = copy(spec.params["transformer_layer_spec"])
-            layer.submodules = copy(layer.submodules)
-            attention = copy(layer.submodules.self_attention)
-            attention.module = Qwen4SharedVisionAttention
-            layer.submodules.self_attention = attention
-            spec.params["transformer_layer_spec"] = layer
-            merger = copy(spec.params["patch_merger_spec"])
-            merger.patch_norm = WrappedTorchNorm
-            spec.params["patch_merger_spec"] = merger
+            spec = bind_vision(spec)
         return spec
 
     def build_language_spec(self, vp_stage=None, pp_rank=None):

@@ -472,7 +472,20 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/m
              vp_stage=vp_stage,
              pg_collection=pg_collection,
          )
-@@ -162,6 +167,7 @@
+@@ -121,7 +126,11 @@
+         # rebuild the transformer block
+-        self.decoder = Qwen3VLTransformerBlock(
++        decoder_type = Qwen3VLTransformerBlock
++        if getattr(self.config, "_relax_qwen35_shared_residual", False):
++            from relax.models.qwen3_5.residual import Qwen35ResidualBlock
++            decoder_type = Qwen35ResidualBlock
++        self.decoder = decoder_type(
+             config=self.config,
+             spec=transformer_layer_spec,
+             pre_process=self.pre_process,
+             post_process=self.post_process,
+             vp_stage=vp_stage,
+@@ -162,6 +171,7 @@
          inference_params: Optional[BaseInferenceContext] = None,
          loss_mask: Optional[Tensor] = None,
          padding_mask: Optional[Tensor] = None,
@@ -480,7 +493,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/m
          # args for deepstack
          visual_pos_masks: Optional[torch.Tensor] = None,
          deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
-@@ -189,7 +195,6 @@
+@@ -189,7 +199,6 @@
          """
  
          inference_context = deprecate_inference_params(inference_context, inference_params)
@@ -488,7 +501,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/m
          # `_preprocess` can optionally return an extra fused cos/sin buffer (for
          # flash decode). Match the upstream GPTModel handling to avoid unpack
          # errors when six values are returned.
-@@ -211,6 +216,22 @@
+@@ -211,6 +220,22 @@
          ) = preproc_output[:5]
          if len(preproc_output) > 5:
              padding_mask = preproc_output[5]
@@ -511,7 +524,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/m
  
          # Run decoder.
          hidden_states = self.decoder(
-@@ -250,6 +271,9 @@
+@@ -250,6 +275,9 @@
          postprocess_packed_seq_params = (
              _get_mtp_packed_seq_params(packed_seq_params) if self.mtp_process else packed_seq_params
          )
@@ -521,7 +534,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/m
          result = self._postprocess(
              hidden_states=hidden_states,
              input_ids=input_ids,
-@@ -271,6 +295,8 @@
+@@ -271,6 +299,8 @@
              inference_context=inference_context,
              output_processor=output_processor,
              output_processor_context=output_processor_context,
@@ -530,6 +543,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/m
          )
  
          if _shadow_embedding:
+
 diff --git a/megatron/core/dist_checkpointing/strategies/torch.py b/megatron/core/dist_checkpointing/strategies/torch.py
 index 2055912..e829d7d 100644
 --- a/megatron/core/dist_checkpointing/strategies/torch.py
