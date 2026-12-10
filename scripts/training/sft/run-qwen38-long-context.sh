@@ -236,6 +236,11 @@ if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
     fi
 fi
 unset NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN
+for key in RELAX_QSA_DKV_FP8 RELAX_QSA_DKV_TILE_BLOCKS RELAX_QSA_PACKED_KV_META RELAX_QSA_DKV_DOUBLE_BUFFER RELAX_QSA_DKV_TILE_GROUP; do
+    if [[ -n "${!key:-}" ]]; then
+        ENV_ARGS+=("$key=${!key}")
+    fi
+done
 export "${ENV_ARGS[@]}"
 BASE_RUNTIME_ENV_JSON="${RUNTIME_ENV_JSON:-"{}"}"
 TRAIN_ENV_JSON=$(python3 - "${BASE_RUNTIME_ENV_JSON}" "${ENV_ARGS[@]}" <<'PYENV'

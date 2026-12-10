@@ -50,8 +50,8 @@ def build_profile_identity(train_env: dict[str, str], argv: list[str]) -> dict[s
     features = {
         key: value
         for key, value in train_env.items()
-        if key.startswith(("RELAX_QWEN38_", "RELAX_SFT_", "QWEN38_PLE_", "QWEN38_DOSA_"))
-        or key in {"RELAX_QSA_EXACT_FRESH_MODE", "MCORE_QSA_SPARSE_BACKEND"}
+        if key.startswith(("RELAX_QWEN38_", "RELAX_SFT_", "QWEN38_PLE_", "QWEN38_DOSA_", "RELAX_QSA_DKV_"))
+        or key in {"RELAX_QSA_EXACT_FRESH_MODE", "MCORE_QSA_SPARSE_BACKEND", "RELAX_QSA_PACKED_KV_META"}
     }
     return {"backend_profile": "mok-fsdp-bf16", "argv": semantic, "features": features}
 

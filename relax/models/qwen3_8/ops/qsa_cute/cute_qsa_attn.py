@@ -26,6 +26,7 @@ import triton.language as tl
 
 from relax.models.qwen3_8.ops.qsa_cute import triton_qsa as tq
 from relax.models.qwen3_8.ops.qsa_cute.profiling import profile_range
+from relax.utils.env import Envs
 
 
 # Gathered KV rows per forward step (16 union entries of 4-token blocks).
@@ -39,7 +40,11 @@ _COMPILED = {}
 def _cutlass_dtype(dtype):
     import cutlass
 
-    return {torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16}[dtype]
+    return {
+        torch.bfloat16: cutlass.BFloat16,
+        torch.float16: cutlass.Float16,
+        torch.float8_e4m3fn: cutlass.Float8E4M3FN,
+    }[dtype]
 
 
 def cute_tile_queries(num_q_heads: int, num_kv_heads: int) -> int:
@@ -185,7 +190,11 @@ def qsa_cute_dq(q, k, v, o, do, lse, q_pos, ss: tq.QSASupersets, scale: float, t
 
 
 def _compiled_dkv(dtype: torch.dtype, D: int, G: int):
-    key = ("dkv", dtype, D, G)
+    tile_group = Envs.RELAX_QSA_DKV_TILE_GROUP
+    double_buffer = Envs.RELAX_QSA_DKV_DOUBLE_BUFFER
+    fp8 = dtype == torch.float8_e4m3fn
+    tile_blocks = Envs.RELAX_QSA_DKV_TILE_BLOCKS
+    key = ("dkv", dtype, D, G, tile_group, double_buffer, tile_blocks)
     fn = _COMPILED.get(key)
     if fn is None:
         import cutlass
@@ -196,7 +205,7 @@ def _compiled_dkv(dtype: torch.dtype, D: int, G: int):
         )
 
         cdt = _cutlass_dtype(dtype)
-        kernel = QSADkvSm100(D, G, DKV_TILE_BLOCKS)
+        kernel = QSADkvSm100(D, G, tile_blocks, tile_group=tile_group, double_buffer=double_buffer, fp8=fp8)
         bf = lambda: _fake(cdt, 4, D, 8, 16)  # noqa: E731
         args = [
             bf(),  # q
@@ -217,6 +226,8 @@ def _compiled_dkv(dtype: torch.dtype, D: int, G: int):
             cutlass.Int32(1),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         ]
+        if fp8:
+            args.append(_fake(cutlass.Float32, 1))
         fn = cute.compile(kernel, *args, options="--enable-tvm-ffi")
         _COMPILED[key] = fn
     return fn
@@ -253,10 +264,35 @@ def _split_sum_cast(part: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return out
 
 
+@triton.jit
+def _dkv_pack_fp8_kernel(source, target, scale, n, block: tl.constexpr):
+    off = tl.program_id(0) * block + tl.arange(0, block)
+    data = tl.load(source + off, off < n, 0).to(tl.float32)
+    tl.store(target + off, data / tl.load(scale), off < n)
+
+
+def _dkv_pack_fp8(q, k, v, do):
+    packed, scales, maxima = [], [], []
+    for x in (q, k, v, do):
+        x = x.contiguous()
+        lo, hi = torch.aminmax(x)
+        maximum = torch.maximum(lo.float().abs(), hi.float().abs())
+        scale = torch.where(maximum > 0, maximum / 256, 1.0)
+        out = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        _dkv_pack_fp8_kernel[(triton.cdiv(x.numel(), 4096),)](x, out, scale, x.numel(), 4096)
+        packed.append(out)
+        scales.append(scale)
+        maxima.append(maximum)
+    sq, sk, sv, sdo = scales
+    ds_scale = (maxima[2] * maxima[3] / 64).clamp_min(1e-35)
+    factors = torch.stack((sq * sk, sv * sdo, ds_scale.reciprocal(), ds_scale * sq, sdo / 256))
+    return *packed, factors
+
+
 def qsa_cute_dkv(q, k, v, lse, delta, do, q_pos, csr: tq.QSAKVTileCSR, block_bases, block_ends, scale):
     """Deterministic dk, dv (fp32 split partials summed in a fixed order, no
     atomics)."""
-    assert csr.tile_blocks == DKV_TILE_BLOCKS
+    assert csr.tile_blocks == Envs.RELAX_QSA_DKV_TILE_BLOCKS
     B, TQ, HQ, D = q.shape
     TK, H = k.shape[1], k.shape[2]
     G = HQ // H
@@ -264,6 +300,12 @@ def qsa_cute_dkv(q, k, v, lse, delta, do, q_pos, csr: tq.QSAKVTileCSR, block_bas
     nsplit = _dkv_nsplit(B * NT * H, q.device)
     dk_p = torch.zeros(nsplit, B, TK, H, D, dtype=torch.float32, device=q.device)
     dv_p = torch.zeros(nsplit, B, TK, H, D, dtype=torch.float32, device=q.device)
+    fp8 = Envs.RELAX_QSA_DKV_FP8 and q.dtype == torch.bfloat16 and D == 256
+    source_dtype = q.dtype
+    quant = ()
+    if fp8:
+        q, k, v, do, scales = _dkv_pack_fp8(q, k, v, do)
+        quant = (scales,)
     fn = _compiled_dkv(q.dtype, D, G)
     fn(
         q,
@@ -282,8 +324,9 @@ def qsa_cute_dkv(q, k, v, lse, delta, do, q_pos, csr: tq.QSAKVTileCSR, block_bas
         block_ends,
         float(scale),
         NT,
+        *quant,
     )
-    return _split_sum_cast(dk_p, k.dtype), _split_sum_cast(dv_p, v.dtype)
+    return _split_sum_cast(dk_p, source_dtype), _split_sum_cast(dv_p, source_dtype)
 
 
 class QSASparseAttnFunction(torch.autograd.Function):
@@ -384,7 +427,7 @@ def qsa_sparse_attention(
     kv_csr = None
     if needs_grad:
         with profile_range("metadata/inverse_csr"):
-            kv_csr = tq.build_qsa_kv_tile_csr(block_indices, block_counts, num_blocks, DKV_TILE_BLOCKS)
+            kv_csr = tq.build_qsa_kv_tile_csr(block_indices, block_counts, num_blocks, Envs.RELAX_QSA_DKV_TILE_BLOCKS)
     return QSASparseAttnFunction.apply(
         q.contiguous(),
         k.contiguous(),
