@@ -59,7 +59,12 @@ from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.timer import Timer
 from relax.utils.training.data_fields import build_data_fields
 from relax.utils.training.intervals import should_save_checkpoint
-from relax.utils.utils import get_debug_data
+from relax.utils.utils import (
+    _extract_audio_seqlens,
+    _extract_image_grids,
+    _has_image_inputs,
+    get_debug_data,
+)
 
 
 logger = get_logger(__name__)
@@ -549,6 +554,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         evaluation_step = evaluation_step_for_rollout(self.args, rollout_id)
         if is_sft_mode(self.args) and should_run_sft_eval(self.args, evaluation_step):
             self._run_sft_eval(rollout_id, evaluation_step)
+        if not is_sft_mode(self.args):
+            self._run_step_evaluation(rollout_id)
 
         # Close full-step train before the perf logger resets timers, then reopen train_wait.
         Timer().end("train")
@@ -750,12 +757,35 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
         total_lengths = [int(length) for length in rollout_data.get("total_lengths") or []]
         # Count unique samples once across TP/CP partners, then expose global
-        # lengths to the existing throughput/FLOPs logger on every rank.
-        lengths_by_rank = [None] * dist.get_world_size()
-        unique_lengths = total_lengths if dist.get_rank() == self._same_data_ranks[0] else []
-        dist.all_gather_object(lengths_by_rank, unique_lengths, group=get_gloo_group())
-        Timer().seq_lens = [length for lengths in lengths_by_rank for length in lengths]
+        # lengths and multimodal/response stats to the throughput/FLOPs logger
+        # on every rank (Megatron parity: ViT/audio FLOPs and
+        # perf/step_resp_token_per_s consume them).
+        mm_inputs = rollout_data.get("multimodal_train_inputs")
+        response_token_counts = [
+            int(m.sum().item()) if isinstance(m, torch.Tensor) else int(sum(m))
+            for m in rollout_data.get("loss_masks") or []
+        ]
+        unique_stats = (
+            total_lengths,
+            response_token_counts,
+            _has_image_inputs(mm_inputs),
+            _extract_image_grids(mm_inputs) if mm_inputs is not None else [],
+            _extract_audio_seqlens(mm_inputs) if mm_inputs is not None else [],
+        )
+        if dist.get_rank() != self._same_data_ranks[0]:
+            unique_stats = ((), (), False, [], [])
+        gathered_stats = [None] * dist.get_world_size()
+        dist.all_gather_object(gathered_stats, unique_stats, group=get_gloo_group())
+        Timer().seq_lens = [length for lengths, _, _, _, _ in gathered_stats for length in lengths]
         total_lengths = Timer().seq_lens
+        # Supervised tokens (response-only for RL, assistant-only for SFT),
+        # distinct from total_lengths which include image token expansion.
+        Timer().response_lens = [count for _, counts, _, _, _ in gathered_stats for count in counts]
+        Timer().has_image_inputs = any(has_images for _, _, has_images, _, _ in gathered_stats)
+        image_grids = [grid for _, _, _, grids, _ in gathered_stats for grid in grids]
+        Timer().image_grid_thw = image_grids
+        Timer().images_seqlens = [h * w for t, h, w in image_grids for _ in range(t)]
+        Timer().audio_seqlens = [length for _, _, _, _, lengths in gathered_stats for length in lengths]
         if total_lengths and is_primary:
             rollout_log = {
                 "total_lengths/max": float(max(total_lengths)),
@@ -886,6 +916,65 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         stats /= len(self._same_data_ranks)
         metrics = compute_ppl_metrics(float(stats[0].item()), int(stats[1].item()))
         logger.info(f"[fsdp_turbo] SFT eval @ step={evaluation_step}: {metrics}")
+
+    # ------------------------------------------------------------------
+    # RL generative eval (triggered on the Rollout side via /evaluate)
+    # ------------------------------------------------------------------
+
+    def _run_step_evaluation(self, rollout_id: int) -> None:
+        """Trigger the RolloutManager's held-out eval pass (rank 0, best-
+        effort).
+
+        Mirrors ``backends/fsdp/actor.py::_run_step_evaluation`` for the RL
+        path: the actor only pokes ``GET /evaluate``; the rollout side decides
+        whether this step is an eval step (``--eval-interval`` /
+        ``--eval-prompt-data``). Deliberately no HTTP timeout — an eval pass
+        runs real generation and can legitimately take minutes. Failures are
+        logged, never fatal.
+        """
+        if (not dist.is_initialized()) or dist.get_rank() != 0:
+            return
+        if getattr(self, "rollout_manager", None) is None:
+            return
+        if getattr(self.args, "eval_interval", None) is None:
+            return
+        try:
+            import requests
+
+            from relax.utils.utils import get_serve_url
+
+            rollout_serve_url = get_serve_url("rollout")
+            response = requests.get(f"{rollout_serve_url}/evaluate", params={"train_step": rollout_id})
+            response.raise_for_status()
+            if rollout_id + 1 >= int(getattr(self.args, "num_rollout", 0) or 0):
+                self._wait_for_final_evaluation(rollout_serve_url)
+        except Exception as e:
+            logger.warning(f"[train {rollout_id}] post-train evaluation failed: {e}")
+
+    def _wait_for_final_evaluation(self, rollout_serve_url: str) -> None:
+        """Keep the final eval alive before Ray tears down Serve.
+
+        Periodic evals run asynchronously while the next rollout is produced.
+        On the final step there is no next rollout, so the job can otherwise
+        exit immediately after scheduling ``/evaluate`` and lose the final
+        metric.
+        """
+        import requests
+
+        timeout_s = float(getattr(self.args, "final_eval_wait_timeout", None) or 1800.0)
+        poll_s = float(getattr(self.args, "final_eval_poll_interval", None) or 10.0)
+        start = time.monotonic()
+        while True:
+            response = requests.get(f"{rollout_serve_url}/is_eval_done", timeout=10)
+            response.raise_for_status()
+            if response.json().get("done", True):
+                return
+            elapsed = time.monotonic() - start
+            if elapsed >= timeout_s:
+                logger.warning(f"Timed out waiting for final evaluation after {elapsed:.1f}s; proceeding.")
+                return
+            logger.info("Waiting for final evaluation to finish before completing training...")
+            time.sleep(poll_s)
 
     # ------------------------------------------------------------------
     # Weight sync / checkpointing / lifecycle

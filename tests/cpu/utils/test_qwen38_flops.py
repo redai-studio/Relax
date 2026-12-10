@@ -202,3 +202,43 @@ def test_qwen38_selective_heads_change_only_projection_flops(qwen38_config):
     assert full - selected == pytest.approx(expected_saved)
     zero, _ = counter.estimate([512, 1024], delta_time=1.0, lm_head_tokens=0, mtp_head_tokens=0, **policy)
     assert full - zero == pytest.approx(6 * 2560 * 248320 * 1536 * 2 / 1e12)
+
+
+_HF_QWEN38_POLICY = {
+    "freeze_params_name_list": [r"model\.language_model\.layers\.\d+\.ple\."],
+    "freeze_vision_model": True,
+    "freeze_vision_projection": True,
+}
+
+
+@pytest.mark.parametrize("mtp_on,expected", [(False, 233.897266774016), (True, 261.24036079616)])
+def test_qwen38_flops_hf_turbo_freeze_spellings_match_megatron_golden(qwen38_config, mtp_on, expected):
+    # fsdp_turbo freezes PLE by HF names (model.language_model.layers.*.ple.*);
+    # both spellings must certify the same audited policy.
+    policy = {**_HF_QWEN38_POLICY, **(_QWEN38_MTP if mtp_on else {})}
+    result, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **policy)
+    assert result == pytest.approx(expected / 2)
+
+
+def test_qwen38_flops_hf_visual_tree_pattern_freezes_vision(qwen38_config):
+    # HF/turbo freezes ``visual.*`` as one subtree instead of using Megatron's split
+    # --freeze-vision-model/--freeze-vision-projection flags.
+    tree_policy = {
+        "freeze_params_name_list": [
+            *_HF_QWEN38_POLICY["freeze_params_name_list"],
+            r"^model\.visual\.",
+        ],
+    }
+    with_image, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256], **tree_policy)
+    with_flags, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256], **_HF_QWEN38_POLICY)
+    assert with_image == pytest.approx(with_flags)
+
+
+def test_qwen38_flops_mtp_full_attention_fallback_without_nested_config(qwen38_config):
+    # fsdp_turbo builds its single MTP depth as full attention even when the HF
+    # config omits the nested mtp dict; the estimator scores that recipe.
+    policy = {**_HF_QWEN38_POLICY, **_QWEN38_MTP}
+    baseline, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **policy)
+    del qwen38_config.text_config.mtp
+    fallback, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **policy)
+    assert fallback == pytest.approx(baseline)

@@ -33,6 +33,28 @@ def _qwen38_indexer_pairs(length: int, budget: int, ratio: int) -> int:
     return 0 if length <= cutoff else floor_sum(length) - floor_sum(cutoff)
 
 
+def _qwen38_ple_probes(layer: int, name: str) -> tuple[str, ...]:
+    """Megatron/bridge and HF/fsdp_turbo spellings of one PLE parameter.
+
+    Freeze policies are audited against parameter names from both backends so
+    either spelling certifies the same policy: Megatron uses
+    ``decoder.layers.*.per_layer_embedding.*`` (self_attention-style names),
+    while HF/fsdp_turbo use ``model.language_model.layers.*.ple.*`` with a
+    nested ``ple_embedding`` for the n-gram lookup table.
+    """
+    if name == "ple_embedding.ngram_embedding.weight":
+        return (
+            f"decoder.layers.{layer}.per_layer_embedding.ple_embedding.ngram_embedding.weight",
+            f"language_model.decoder.layers.{layer}.per_layer_embedding.ple_embedding.ngram_embedding.weight",
+            f"model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.weight",
+        )
+    return (
+        f"decoder.layers.{layer}.per_layer_embedding.{name}",
+        f"language_model.decoder.layers.{layer}.per_layer_embedding.{name}",
+        f"model.language_model.layers.{layer}.ple.{name}",
+    )
+
+
 def _estimate_qwen38_flops(
     config: Any, tokens_sum: int, batch_seqlens: list[int], delta_time: float, **kwargs: Any
 ) -> float:
@@ -73,19 +95,26 @@ def _estimate_qwen38_flops(
         "conv1d.weight",
     )
     frozen_ple = [
-        any(re.search(pattern, f"per_layer_embedding.{name}") for pattern in patterns) for name in ple_parameters
+        any(re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(0, name))
+        for name in ple_parameters
     ]
     train_ple_branch = not any(frozen_ple[1:])
     images = kwargs.get("images_seqlens") or []
-    frozen_vision = bool(kwargs.get("freeze_vision_model", False))
-    frozen_vision_projection = bool(kwargs.get("freeze_vision_projection", False))
+    # A visual-subtree freeze pattern certifies both tower and projection
+    # (HF/turbo freeze ``visual.*`` as one tree); Megatron keeps its split
+    # --freeze-vision-model/--freeze-vision-projection flags.
+    vision_pattern_frozen = any(
+        re.search(pattern, probe)
+        for pattern in patterns
+        for probe in ("model.visual.blocks.0.attn.qkv.weight", "model.visual.blocks.0.mlp.gate_proj.weight")
+    )
+    frozen_vision = bool(kwargs.get("freeze_vision_model", False)) or vision_pattern_frozen
+    frozen_vision_projection = bool(kwargs.get("freeze_vision_projection", False)) or vision_pattern_frozen
     text = getattr(config, "text_config", config)
     # Layer indices can be PP-local. Reject prefix/layer-specific exceptions to
-    # the suffix policy for either the text or VL model's parameter names.
+    # the suffix policy across both backends' parameter spellings.
     uniform_ple_policy = all(
-        any(re.search(pattern, f"{prefix}decoder.layers.{layer}.per_layer_embedding.{name}") for pattern in patterns)
-        == frozen
-        for prefix in ("", "language_model.")
+        any(re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(layer, name)) == frozen
         for layer in range(text.num_hidden_layers)
         for name, frozen in zip(ple_parameters, frozen_ple)
     )
@@ -95,6 +124,11 @@ def _estimate_qwen38_flops(
         mtp = getattr(text, "mtp", None)
         mtp_types = mtp.get("layer_types") if isinstance(mtp, dict) else getattr(mtp, "layer_types", None)
         mtp_types = getattr(text, "mtp_layer_types", None) or mtp_types
+        if mtp_types is None:
+            # fsdp_turbo builds its single MTP depth as full attention
+            # (modeling_qwen4_exp) even when the HF config omits the nested
+            # mtp dict; score the one-layer recipe instead of refusing.
+            mtp_types = ["full_attention"]
         detach_paths = kwargs.get("mtp_detach_paths", ("embedding", "backbone", "lm-head"))
         if detach_paths in ("none", ("none",), ["none"]):
             detach_paths = ()
