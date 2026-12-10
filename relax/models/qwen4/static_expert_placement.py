@@ -2,10 +2,10 @@
 
 """Apply an opt-in static expert permutation during Qwen4 HF import.
 
-Use this module's install function as --custom-megatron-init-path. Set
-RELAX_MOK_EXPERT_ORDER in the worker environment to a JSON file containing
-physical_to_logical arrays keyed by HF layer name. The distributed checkpoint
-stores experts and router rows in physical order.
+Use this module's install function as --custom-megatron-init-path with PP=1 and
+one MTP layer. Set RELAX_MOK_EXPERT_ORDER in the worker environment to a JSON
+file containing physical_to_logical arrays keyed by HF layer name. The
+distributed checkpoint stores experts and router rows in physical order.
 """
 
 import json
@@ -28,6 +28,9 @@ def place_weight(
 
 
 def install(args: Any) -> None:
+    if args.pipeline_model_parallel_size != 1 or args.mtp_num_layers != 1:
+        raise ValueError("Static expert placement requires PP=1 and exactly one MTP layer")
+
     from megatron.bridge.models.conversion.param_mapping import FusedExpertMapping, FusedGatedExpertMapping
     from megatron.bridge.utils.common_utils import extract_expert_number_from_param
     from megatron.core import parallel_state

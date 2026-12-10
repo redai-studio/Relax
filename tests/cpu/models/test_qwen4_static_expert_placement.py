@@ -1,8 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from types import SimpleNamespace
+
+import pytest
 import torch
 
-from relax.models.qwen4.static_expert_placement import place_weight
+from relax.models.qwen4.static_expert_placement import install, place_weight
 
 
 def test_static_placement_preserves_router_to_expert_pairing():
@@ -15,3 +18,10 @@ def test_static_placement_preserves_router_to_expert_pairing():
     expected = (router @ hidden).softmax(0) @ (experts @ hidden)
     actual = (physical_router @ hidden).softmax(0) @ (physical_experts @ hidden)
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(("pp_size", "mtp_layers"), [(2, 1), (1, None)])
+def test_static_placement_rejects_incomplete_layer_ownership_before_import(pp_size, mtp_layers):
+    args = SimpleNamespace(pipeline_model_parallel_size=pp_size, mtp_num_layers=mtp_layers)
+    with pytest.raises(ValueError, match="PP=1 and exactly one MTP layer"):
+        install(args)
