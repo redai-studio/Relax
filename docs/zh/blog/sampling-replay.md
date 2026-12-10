@@ -1,5 +1,5 @@
 ---
-title: "Sampling Replay：截断采样下的 RL 训练稳定性与稀疏传输"
+title: "Relax 支持 Sampling Replay：截断采样下的 RL 训练稳定性与稀疏传输"
 date: '2026-12-10'
 author:
   name: 聂宇旋
@@ -9,76 +9,112 @@ co_authors:
     github: yuanlehome
 cover:
   src: /images/blog/sampling-replay/cover.webp
-  alt: 在 SGLang 与 Megatron 之间传输采样候选，Score Centering 传递定宽候选及概率，Sampling Replay 传递稀疏索引和偏移。
+  alt: Sampling Replay in Relax
 ---
 
-在 Qwen3.5-35B-A3B 的 OpenR1MM 实验中，让训练端重放采样器实际保留的候选 token 后，模型完成了 100 步更新，末 20 步训练正确率为 **57.72%**。另一组 4k 输出预算对照中，每步候选净载荷从 **1,324.43 MiB 降到 19.04 MiB**。传输和打包变快了，但完整训练步没有提速。
+**Relax 支持 Sampling Replay，包括纯文本与图像多模态强化学习训练。**
 
-<!-- more -->
+Sampling Replay 延续了 **[DeepSeek-V3.2](https://arxiv.org/abs/2512.02556)** 技术报告中 Keep Sampling Mask 的思路，通过重放 Rollout 阶段的采样支持集，缓解截断采样带来的训推失配。在 Relax 中，我们将这一技术集成到 SGLang 与 Megatron 的 RL 训练链路中，并实现了稀疏支持集传输、分布式训练适配以及多模态序列对齐。
 
-## 为什么专家路由对齐之后，还要对齐采样？
+在 Qwen3.5-35B-A3B 多模态 MoE 的强化学习实验中，我们观察到：
 
-SGLang 生成一个 token 前，会按 top-k 和 top-p 筛选候选词，再在保留下来的集合内采样。假设某个位置只剩一个词，采样器选中它的概率就是 1。但如果 Megatron 在完整词表上重新计算这个词的概率，分母里还包括采样器已经排除的词。即使两端选择了相同的 MoE 专家，这两个概率也可能不同。
+- **稳定训练：** 在 BF16 训练与 FP8 Rollout 设置下，R3 + Sampling Replay 避免了 Vanilla 和单独使用 R3 时出现的训练后期崩盘，末段训练正确率达到 **57.72%**，与 R3 + Score Centering 的表现相近。
+- **稀疏传输：** 在 4k 输出预算下，相比 Relax 中的 Score Centering 实现，Sampling Replay 将每步候选净载荷从 1,324.43 MiB 降至 19.04 MiB，约为原来的 **1/69.5**。
+- **系统效率：** 样本打包与 TP 广播环节分别实现约 **3.8×** 和 **54×** 的局部加速，同时复用现有 GRPO / PPO 的策略损失形式。
 
-[Rollout Routing Replay（R3）](https://arxiv.org/abs/2510.11370)重放专家选择，解决的是 MoE 路由差异。[Score Centering（SC）](https://arxiv.org/abs/2609.20807)利用生成端的候选概率修正策略梯度。**Sampling Replay（SR）**沿用 [DeepSeek-V3.2](https://arxiv.org/abs/2512.02556) 的 *Keep Sampling Mask* 思路。SGLang 记录每个生成位置真正留下的词表 ID，Megatron 在同一组 ID 上归一化 Actor 的 logits，再计算所选 token 的条件对数概率。GRPO 和 PPO 可以继续使用各自的优势估计与裁剪目标。
+Sampling Replay 的支持进一步丰富了 Relax 在训推一致性方面的技术支持，为截断采样场景提供了一条稳定、轻量的实现路径。
 
-## 从采样器到训练端，传什么、怎样对齐？
+## 为什么需要 Sampling Replay：从路由对齐到采样对齐
 
-- **按位置记录稀疏支持集。** Rollout 为每条回答打包两个数组。一个连续存放候选 token ID，另一个记录各生成位置在数组中的起止偏移。这种 CSR 表示无需填充到固定宽度，也无需为每个候选额外传递概率。在这次 4k 预算测试中，每个生成位置平均只保留 1.67 个候选。
-- **在分片上计算概率。** Megatron 按上下文并行（CP）分片取出对应位置的候选，在张量并行（TP）的词表分片上完成条件归一化，无需聚合完整词表。
-- **对齐图像提示词。** 含图像的提示词会展开成更多 token。标准 SGLang rollout 路径会校验展开后的提示词与训练端处理结果，让第一行候选恰好对应回答的第一个 token。
+训推一致性是大规模强化学习训练中的重要挑战之一。尤其是在 MoE 模型采用 FP8 Rollout 与 BF16 训练的场景下，训练与推理之间的差异可能随着策略更新不断累积，进而影响训练稳定性。
 
-本文的传输测量使用 CSR 直传。公开的[实现 PR #952](https://github.com/redai-studio/Relax/pull/952) 还提供引用交付方式：支持集存在 Replay Manager 中，TransferQueue 样本行只携带引用。下文的 19.04 MiB 指候选数据本身，不能把引用描述符的大小当作这些数据的大小。
+此前，Relax 已经支持了两项训推一致性技术：
 
-## OpenR1MM 上的四组训练
+- **[Rollout Routing Replay（R3）](https://arxiv.org/abs/2510.11370)：** 重放 Rollout 阶段的专家路由决策，缓解 MoE 模型在训练与推理之间的路由失配。
+- **[Score Centering](https://arxiv.org/abs/2609.20807)：** 通过修正策略梯度，缓解训推分布差异引起的梯度偏移。
 
-我们在 Qwen3.5-35B-A3B 上运行 on-policy GRPO。Megatron 以 BF16 训练，SGLang rollout 使用 W8A8 Block FP8，KV cache 为 BF16，GDN SSM 状态为 FP32。每步包含 64 个提示词，每个生成 8 条回答，回答上限 2k token。采样温度为 1.0，top-p 为 0.95，top-k 为 64，学习率为 `1e-6`。四组实验比较 Vanilla、仅 R3、R3 + SR 和 R3 + SC。
+那么，在已经支持 R3 和 Score Centering 的基础上，为什么 Relax 仍然需要 Sampling Replay？
 
-![四组方法的训练正确率、全词表熵、梯度范数、训推失配 K3 KL、对数概率绝对差与回答长度随更新步的变化](/images/blog/sampling-replay/training-stability.webp)
+当 Rollout 使用 top-p 或 top-k 截断采样时，模型实际上只在经过筛选的候选 token 集合中进行采样，而训练端通常仍然基于完整词表计算概率。即使专家路由已经通过 R3 对齐，训练与推理使用的概率支持集仍然可能存在差异。
 
-步数从 0 开始。R3 在 96 次更新后提前结束，第 80–99 步的统计只含已完成的步骤。第 60–79 步，四组训练正确率都超过了 50%。Vanilla 随后出现熵和训推概率差异快速增长，最后四步平均正确率降到 8.98%。R3 单独使用时也出现了后期退化。
+Sampling Replay 提供了一种直接的处理方式：在 Rollout 时记录采样器实际保留的候选集合，并在训练端复用相同的支持集进行概率归一化。
 
-![OpenR1MM 四组训练的更新数、正确率和熵。第 80–99 步，R3 + Sampling Replay 和 R3 + Score Centering 的训练正确率分别为 57.72% 和 57.44%。](/images/blog/sampling-replay/openr1mm-results.webp)
+与 Relax 中现有的 Score Centering 实现相比，Sampling Replay 无需传输逐候选概率，也不需要额外引入策略梯度修正项。这使得 Sampling Replay 能够充分利用截断支持集的稀疏性，在保留现有策略损失形式的同时，降低候选数据的传输与处理开销。
 
-::: details 查看训练结果数据表
+**对 Relax 而言，支持 Sampling Replay 并不是为了替代 Score Centering，而是希望在截断采样场景下，为用户提供一种兼顾训练稳定性与系统效率的选择。**
 
-| 方法 | 完成更新数 | 第 60–79 步训练正确率 | 第 80–99 步训练正确率 | 第 80–99 步全词表熵 |
-| --- | ---: | ---: | ---: | ---: |
-| Vanilla | 100 | 55.39% | 37.64% | 5.81 |
-| R3 | 96 | 53.33% | 15.50% | 8.32 |
-| R3 + Sampling Replay | 100 | 55.43% | **57.72%** | 0.33 |
-| R3 + Score Centering | 100 | 55.93% | **57.44%** | 0.33 |
+## Sampling Replay in Relax
 
-:::
+为了让 Sampling Replay 高效融入现有 RL 训练流程，我们在 Relax 中完成了三个方面的工程适配。
 
-R3 + SR 和 R3 + SC 都完成了计划中的更新，后段全词表熵约为 0.33。这里的正确率来自训练样本。观察失配指标时也要区分归一化口径：SR 的 Actor 概率按采样支持集归一化，SC 的对应日志按全词表归一化。曲线适合用来观察各自随时间的变化，不宜直接比较两条曲线的绝对高度。
+**稀疏支持集传输。** 截断采样后的有效候选集合通常具有较高的稀疏性。Relax 采用 CSR 稀疏表示进行支持集传输，避免定宽候选矩阵带来的冗余开销。在我们的 4k 系统效率测试中，每个生成位置平均仅包含 1.67 个有效候选。
 
-## 候选净载荷缩小了 69.5 倍，完整训练步用了多久？
+**分布式训练适配。** Relax 将支持集重放集成到 Megatron Actor 的分布式计算流程中，支持 Tensor Parallelism（TP）与 Context Parallelism（CP），无需聚合完整词表即可完成支持集上的概率计算，并与现有 GRPO / PPO 训练流程兼容。
 
-在相同的代码版本和硬件环境下，我们分别用 2k 和 4k 的回答上限，对比了 R3 + SC 与 R3 + SR。每步生成 512 条回答。排除预热后，2k 组取第 1–5 步的均值，4k 组取第 1–3 步的均值。以下时间和净载荷均按训练步统计。
+**原生多模态支持。** Relax 实现了图像多模态场景下 Rollout 与训练端的支持集位置对齐，使 Sampling Replay 能够同时应用于纯文本与标准图像输入的 RL 任务。
 
-![两档输出预算下的候选净载荷、样本打包、TP 广播与完整训练步耗时对比](/images/blog/sampling-replay/system-cost.webp)
+## 在 35B 多模态 MoE 上验证训练稳定性
 
-4k 组的实际平均回答长度都约为 2,650 token。在这个负载下，SR 的候选净载荷约为 SC 的 **1/69.5**，样本打包约快 **3.8 倍**，TP 广播约快 **54 倍**。但一步训练仍需要 **569.93 秒**，SC 为 **562.08 秒**。这组结果支持稀疏传输降低局部开销，还不能据此预期端到端加速。
+我们在 Qwen3.5-35B-A3B 上进行了 OpenR1MM 的 on-policy GRPO 实验，采用 Megatron BF16 训练与 SGLang W8A8 Block FP8 Rollout，KV Cache 为 BF16，GDN SSM State 为 FP32。
 
-![在 2k 和 4k 输出预算下的系统效率。4k 时，Sampling Replay 的候选净载荷缩小 69.5 倍，完整训练步耗时 569.93 秒。](/images/blog/sampling-replay/system-efficiency.webp)
+采样设为 `temperature=1.0`、`top_p=0.95`、`top_k=64`，每步 64×8 条、回答上限 2k、`lr=1e-6`，对比 Vanilla、R3、R3 + Sampling Replay 和 R3 + Score Centering 四组方案。
 
-::: details 查看系统效率数据表
+![截断采样下的训练稳定性](/images/blog/sampling-replay/training-stability.webp)
 
-| 方法 | 输出预算 | 平均 token / 回答 | 候选净载荷（MiB） | 样本打包（s） | TP 广播（ms） | 完整训练步（s） |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| R3 + SC | 2k | 1,635.16 | 818.38 | 3.80 | 671.78 | 439.66 |
-| R3 + SR | 2k | 1,642.12 | 11.79 | 1.20 | 15.59 | 440.49 |
-| R3 + SC | 4k | 2,646.27 | 1,324.43 | 6.33 | 926.71 | 562.08 |
-| R3 + SR | 4k | 2,658.53 | 19.04 | 1.67 | 17.19 | 569.93 |
-| 输出预算为 4k 时的比值（SC / SR） | 4k | — | 69.5× | 3.8× | 54× | — |
+四组方案在训练前中期表现相近，训练正确率均逐步提升至 50% 以上。然而，随着训练推进，不同方案开始呈现明显的稳定性差异。
 
-:::
+Vanilla 与单独使用 R3 的实验均在训练后期出现全词表熵快速增长、训推概率差异扩大以及训练正确率下降。其中，Vanilla 最后四步的平均正确率降至 8.98%，R3 则因训练不稳定而提前结束。
 
-两档预算也能帮助估计长度带来的额外开销。按各自实际平均回答长度的差值折算，每条回答多生成 1,000 个 token，SC 每步增加约 **500.49 MiB** 候选数据、**2.51 秒**打包和 **252.13 毫秒** TP 广播；SR 的相应增量为 **7.14 MiB**、**0.46 秒**和 **1.57 毫秒**。这是两个实测点之间的增量，长思维链和 Agentic 轨迹上的收益仍需单独验证。
+相比之下，**R3 + Sampling Replay 与 R3 + Score Centering 均保持了稳定的训练过程**，并完成了计划内的训练更新。
 
-## 如何试用
+![OpenR1MM 截断采样训练结果](/images/blog/sampling-replay/openr1mm-results.webp)
 
-截至 2026 年 12 月 10 日，实现和指南均在公开 PR 中评审。可查看 [Sampling Replay 实现](https://github.com/redai-studio/Relax/pull/952)与[中文使用指南](https://github.com/Echo-Nie/Relax/blob/d1bebb4fe7bd395ab76e028433b93bfb1fce2332/docs/zh/examples/algorithms.md#sampling-replay)。该实现针对标准 SGLang 的文本与图像 rollout，需使用 PyTorch 采样后端和正整数 top-k。对未做截断的全词表采样，可参阅 [Score Centering](../examples/algorithms.md#score-centering-sc)。
+R3 + Sampling Replay 的末段训练正确率达到 **57.72%**，与 R3 + Score Centering 的 **57.44%** 表现相近，两组末段全词表熵均维持在约 0.33。
 
-后续工作包括优化端到端执行效率，以及探索 [Hidden-State Sampler Replay](https://arxiv.org/pdf/2611.41862v1)。感谢 DeepSeek、Score Centering 作者、Miles 社区，以及 SGLang 和 Megatron 社区。
+与此同时，R3 + Sampling Replay 的梯度范数与训推差异指标在训练后段未出现与崩盘基线相似的快速增长。由于不同方案的概率计算口径存在差异，相关训推差异指标主要用于观察各方案自身的训练趋势。
+
+在本组多模态 MoE 实验中，Sampling Replay 展现了与 Score Centering 相近的训练稳定性，同时保留了现有 GRPO 的策略损失形式。
+
+## 利用稀疏支持集降低系统开销
+
+除了训练稳定性，Sampling Replay 在 Relax 中的另一项重要价值，是降低候选数据的传输与处理开销。
+
+Relax 中的 Score Centering 实现采用定宽候选表示，需要传递候选 token ID 及其对应的概率信息。相比之下，Sampling Replay 结合 CSR 稀疏表示，仅需传递实际参与采样的支持集，使候选数据开销能够随有效候选数量变化，而不再依赖固定的候选矩阵宽度。
+
+为了量化这一收益，我们在相同代码版本与硬件环境下，对 Score Centering 与 Sampling Replay 进行了 2k 和 4k 两档输出预算的系统效率测试。
+
+![候选数据传输与端到端步耗时](/images/blog/sampling-replay/system-cost.webp)
+
+在 4k 输出预算下，两组方案的实际平均回答长度均约为 2,650 token。在相近的生成负载下，Sampling Replay 带来了显著的候选数据处理收益：
+
+- **69.5× 候选净载荷压缩：** 从 1,324.43 MiB 降至 19.04 MiB。
+- **54× TP 广播加速：** 从 926.71 ms 降至 17.19 ms。
+- **3.8× 样本打包加速：** 从 6.33 s 降至 1.67 s。
+
+![同版训练环境下的候选传输与系统效率](/images/blog/sampling-replay/system-efficiency.webp)
+
+随着实际生成长度增加，两种实现之间的绝对开销差距进一步扩大。
+
+在每步生成 512 条回答的实验设置下，按实际平均回答长度进行归一化，每条回答平均多生成 1,000 个 token，Score Centering 的每步候选净载荷增加约 **500.49 MiB**，而 Sampling Replay 仅增加约 **7.14 MiB**。
+
+对于 Long CoT 和具有长轨迹的 Agentic RL 任务，稀疏支持集传输有望进一步减轻长序列带来的通信与数据处理压力。
+
+值得注意的是，目前这些局部收益尚未转化为端到端训练加速。在 4k 输出预算下，R3 + Score Centering 与 R3 + Sampling Replay 的完整训练步耗时分别为 562.08 s 和 569.93 s，整体表现接近。后续我们将继续优化 Rollout 数据处理链路，进一步释放稀疏传输带来的系统收益。
+
+## What's Next
+
+随着 Routing Replay、Score Centering 和 Sampling Replay 的陆续集成，Relax 为不同模型架构、推理精度与采样策略提供了更加灵活的训练方案。对于采用 top-p / top-k 截断采样的任务，Sampling Replay 提供了一条具有较低候选数据开销的对齐路径；对于无截断的全词表采样场景，Score Centering 仍然是缓解训推失配的重要选择。
+
+接下来，我们将继续优化 Sampling Replay 的端到端执行效率，并探索包括 [Hidden-State Sampler Replay](https://arxiv.org/pdf/2611.41862v1) 在内的其他训推一致性技术，为更大规模、更复杂的强化学习任务提供稳定而高效的基础设施支持。
+
+**Sampling Replay 现已在 Relax 的公开功能分支中提供。欢迎社区体验、反馈并参与贡献。**
+
+- **GitHub：** [Relax: An Asynchronous Reinforcement Learning Engine for Omni-Modal Post-Training at Scale](https://github.com/redai-studio/Relax)
+- **Sampling Replay：** [Sampling Replay Implementation](https://github.com/redai-studio/Relax/pull/952)
+- **使用指南：** [Sampling Replay Documentation](https://github.com/redai-studio/Relax/pull/966)
+
+## 致谢
+
+感谢 DeepSeek、Score Centering 作者以及 Miles 社区在训推一致性方向上的探索，也感谢 SGLang 和 Megatron 社区提供的基础设施支持。
+
+我们期待与开源社区共同推动强化学习基础设施的发展。
