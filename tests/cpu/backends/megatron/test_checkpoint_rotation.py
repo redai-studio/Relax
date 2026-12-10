@@ -371,23 +371,3 @@ def test_hf_export_cadence_preserves_native_saves(save_method, monkeypatch, fina
         method(actor, step, force_sync=True)
     assert native == [0, 1, 2]
     assert hf == expected_hf
-
-
-@pytest.mark.parametrize("rotate", [False, True])
-def test_rotation_preserves_explicit_native_iterations(tmp_path, rotate):
-    config = SimpleNamespace(
-        save=tmp_path,
-        rotate_ckpt=rotate,
-        save_interval=100,
-        max_actor_ckpt_to_keep=2,
-        keep_actor_ckpt_iterations=(499, 999),
-    )
-    iterations = (499, 999, 1599, 1699, 1730)
-    for step in iterations:
-        (tmp_path / f"iter_{step:07d}").mkdir()
-    rotate_ckpt(config, iterations[-1])
-    remaining = {p.name for p in tmp_path.iterdir()}
-    assert {"iter_0000499", "iter_0000999", "iter_0001730"} <= remaining
-    assert "iter_0001599" not in remaining
-    if not rotate:
-        assert "iter_0001699" in remaining

@@ -77,7 +77,7 @@ def _rotate_ckpt_cleanup(config: Namespace, global_step: int, ckpt_dirs: list):
     ckpt_num = 1
     for step, ckpt_dir in ckpt_dirs:
         if step % config.save_interval != 0 or ckpt_num >= max_ckpt:
-            _remove_ckpt(ckpt_dir, config)
+            _remove_ckpt(ckpt_dir)
         else:
             ckpt_num += 1
             logger.info(f"keep checkpoint dir {ckpt_dir}, current ckpt num: {ckpt_num}")
@@ -94,14 +94,12 @@ def _max_keep_cleanup(config: Namespace, ckpt_dirs: list, *, keep_latest: bool =
         if i < max_keep:
             logger.info(f"keep checkpoint dir {ckpt_dir}")
         else:
-            _remove_ckpt(ckpt_dir, config)
+            _remove_ckpt(ckpt_dir)
 
 
-def _remove_ckpt(ckpt_dir: Path, config: Namespace):
+def _remove_ckpt(ckpt_dir: Path):
     if not _ITER_DIR_PATTERN.match(ckpt_dir.name):
         logger.error(f"Refusing to remove {ckpt_dir}: directory name does not match iter_NNNNNNN pattern")
-        return
-    if int(ckpt_dir.name.removeprefix("iter_")) in getattr(config, "keep_actor_ckpt_iterations", ()):
         return
     try:
         shutil.rmtree(ckpt_dir, ignore_errors=True)
