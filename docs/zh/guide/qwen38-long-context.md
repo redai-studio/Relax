@@ -91,6 +91,10 @@ RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_S
 
 省略 `LOAD_DIR` 时从 `$SAVE_DIR/$EXP_NAME` 恢复。入口校验 checkpoint tracker 和 `recipe-config.json`，保持模型、数据、优化器、并行、训练总步数及功能开关一致；允许修改保存间隔、输出位置和恢复步数。新训练遇到已有 checkpoint 会拒绝隐式恢复；独立恢复输出目录也不能已有 checkpoint。路径通过 `SAVE_DIR`、`LOAD_DIR` 和 `EXP_NAME` 设置，不接受附加 `--load` / `--save`。
 
+长上下文配方在新训练中开启选择性 logits，可追加 `--no-sft-selective-logits` 关闭。续训会继承 checkpoint 目录中保存的设置。如果旧 checkpoint 的记录无法确定该设置，追加 `--sft-selective-logits` 或 `--no-sft-selective-logits`，以匹配原训练。
+
+如果原命令通过 `--train-env-vars` 设置了 `RELAX_SFT_SELECTIVE_LOGITS`、`RELAX_SFT_FUSED_LINEAR_CE`、`RELAX_LOGPROB_CE_IMPL` 或 `RELAX_MTP_CE_IMPL`，从 JSON 中移除这些键并保留其他条目。如果 JSON 已空，保留 `--train-env-vars '{}'`，以延续对 worker 环境变量的显式覆盖。只要旧设置能映射到一个 CE 后端，配方就会继承记录中的设置。如果主头和 MTP 的 CE 设置无法统一，请使用原 Relax 版本续训。
+
 恢复自动启用 `--use-checkpoint-opt_param-scheduler`，模型、优化器、LR/WD 计划和数据位置使用原生 checkpoint 恢复。
 
 ## 旧 checkpoint

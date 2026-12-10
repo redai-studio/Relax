@@ -443,9 +443,10 @@ def test_chunked_mtp_acceptance_obeys_logging_gate(monkeypatch, is_training, col
                 assert torch.equal(correct, total)
 
 
+@pytest.mark.parametrize("chunk_size", [None, 3])
 @pytest.mark.parametrize("implementation", ["native", "te"])
 @pytest.mark.parametrize("collect_acceptance", [False, True])
-def test_chunked_mtp_acceptance_survives_inplace_ce(monkeypatch, implementation, collect_acceptance):
+def test_mtp_acceptance_survives_inplace_ce(monkeypatch, implementation, collect_acceptance, chunk_size):
     """Acceptance reads predictions before TE CE replaces logits with
     gradients."""
 
@@ -476,11 +477,12 @@ def test_chunked_mtp_acceptance_survives_inplace_ce(monkeypatch, implementation,
     labels[0, 0] = (labels[0, 0] + 1) % V
     mask = torch.ones_like(labels, dtype=torch.float32)
     mask[1, 1::2] = 0
+    dense_head_calls = []
+    head.register_forward_pre_hook(lambda _module, inputs: dense_head_calls.append(inputs[0].shape[0]))
     expected_loss = _stub_clml(labels, expected_logits)
     expected_counts = counts(expected_logits, labels, mask)
     expected_gradients = torch.autograd.grad((expected_loss * mask).sum(), (hidden, head.weight))
 
-    monkeypatch.setenv("RELAX_MTP_CE_IMPL", implementation)
     monkeypatch.setattr(_patch, "te_cross_entropy", lambda logits, labels, group: InplaceCE.apply(logits, labels))
     monkeypatch.setattr(_patch, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", counts)
     loss, correct, total = _patch._chunked_head_ce(
@@ -491,18 +493,57 @@ def test_chunked_mtp_acceptance_survives_inplace_ce(monkeypatch, implementation,
         None,
         _stub_clml,
         lambda logits: logits * 0.7,
-        3,
+        chunk_size,
         tp_group=object(),
         loss_mask=mask if collect_acceptance else None,
+        ce_backend=implementation,
     )
     gradients = torch.autograd.grad((loss * mask).sum(), (hidden, head.weight))
 
     torch.testing.assert_close(loss, expected_loss)
     torch.testing.assert_close(gradients, expected_gradients)
+    assert dense_head_calls == ([hidden.shape[0]] if chunk_size is None else [])
     if collect_acceptance:
         torch.testing.assert_close((correct, total), expected_counts)
     else:
         assert correct is None and total is None
+
+
+@pytest.mark.parametrize(("chunk_size", "runtime_gather_output"), [(None, None), (2, True)])
+def test_native_mtp_ce_over_full_vocabulary(monkeypatch, chunk_size, runtime_gather_output):
+    """A full vocabulary must use one local normalization even with TP."""
+    from megatron.core import tensor_parallel
+
+    def unexpected_backend(*_args, **_kwargs):
+        raise AssertionError("gathered native CE must not call sharded CE or the TE callback")
+
+    monkeypatch.setattr(tensor_parallel, "vocab_parallel_cross_entropy", unexpected_backend)
+    torch.manual_seed(42)
+    head = _FakeHead(H, V)
+    head.config = types.SimpleNamespace(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl="te")
+    head.gather_output = runtime_gather_output is None
+    hidden = torch.randn(3, 1, H, requires_grad=True)
+    labels = torch.tensor([[0, 5, V - 1]])
+    reference_logits = F.linear(hidden, head.weight)
+    target_logits = reference_logits.gather(-1, labels.T.unsqueeze(-1)).squeeze(-1)
+    expected = (reference_logits.logsumexp(dim=-1) - target_logits).T
+
+    loss, _, _ = _patch._chunked_head_ce(
+        hidden,
+        labels,
+        head,
+        None,
+        runtime_gather_output,
+        unexpected_backend,
+        None,
+        chunk_size,
+        tp_group=object(),
+        ce_backend="native",
+    )
+    gradients = torch.autograd.grad(loss.sum(), (hidden, head.weight))
+    expected_gradients = torch.autograd.grad(expected.sum(), (hidden, head.weight))
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(gradients, expected_gradients)
 
 
 def test_sequence_parallel_gathers_hidden_once(monkeypatch):

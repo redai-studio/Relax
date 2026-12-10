@@ -2,6 +2,7 @@
 """Check fused MFSDP gradients against explicit sums before the optimizer
 runs."""
 
+from argparse import Namespace
 from datetime import timedelta
 from pathlib import Path
 
@@ -163,6 +164,7 @@ def _cold_mtp_worker(rank: int, rendezvous: str) -> None:
     from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import BucketStatus
     from megatron.core.tensor_parallel.layers import ColumnParallelLinear
     from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.training.global_vars import set_args
 
     from relax.models.common.chunked_mtp_loss import process_mtp_loss
 
@@ -170,6 +172,7 @@ def _cold_mtp_worker(rank: int, rendezvous: str) -> None:
     dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(minutes=2))
     parallel_state.initialize_model_parallel()
     try:
+        set_args(Namespace(cross_entropy_backend="native", sft_chunked_logits=True, sft_logits_chunk_size=1024))
         tensor_parallel.model_parallel_cuda_manual_seed(123)
         config = TransformerConfig(
             num_layers=1,
@@ -240,5 +243,4 @@ def _cold_mtp_worker(rank: int, rendezvous: str) -> None:
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two GPUs for a sharded output head")
 def test_native_chunked_mtp_gathers_cold_untied_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
-    monkeypatch.setenv("RELAX_MTP_CE_IMPL", "native")
     mp.spawn(_cold_mtp_worker, args=(f"file://{tmp_path / 'cold-mtp'}",), nprocs=2, join=True)

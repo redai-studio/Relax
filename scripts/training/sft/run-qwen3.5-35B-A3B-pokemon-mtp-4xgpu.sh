@@ -103,14 +103,15 @@ PERF_ARGS=(
    --train-env-vars '{
       "NVTE_USE_CUTLASS_GROUPED_GEMM": "1",
       "NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK": "0",
-      "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-      "RELAX_SFT_SELECTIVE_LOGITS": "1",
-      "RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS": "1"
+      "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"
    }'
 
    --no-rope-fusion
 
    --cross-entropy-loss-fusion
+   --cross-entropy-backend native
+   --sft-selective-logits
+   --sft-selective-multimodal-logits
    --sft-chunked-logits
    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-1024}"
    --recompute-loss-function

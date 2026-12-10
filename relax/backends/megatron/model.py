@@ -149,6 +149,7 @@ def _bypass_output_layer(
     gather_passthrough: bool = True,
     unfused_head_wgrad: bool = False,
     recompute_chunks: bool = False,
+    selective_only: bool = False,
 ) -> Iterator[Callable | None]:
     """Defer the main output_layer so model() returns hidden_states.
 
@@ -174,7 +175,20 @@ def _bypass_output_layer(
         return
 
     base_head = getattr(output_layer, "to_wrap", output_layer)
-    if recompute_chunks and getattr(getattr(base_head, "config", None), "defer_embedding_wgrad_compute", False):
+    deferred_embedding_wgrad = getattr(getattr(base_head, "config", None), "defer_embedding_wgrad_compute", False)
+    supports_selective_rows = supports_selective_head_rows(base_head)
+    if selective_only:
+        config = get_model_config(model)
+        # The wgrad drain pairs original forward activations with buffered dY.
+        # It expects local rows when sequence parallelism is enabled.
+        # GPT applies MuP scaling to projected logits. The deferred head would
+        # move that scaling before projection, changing the reduced-precision result.
+        scales_mup_logits = getattr(config, "use_mup", False) and getattr(config, "mup_output_mult", 1.0) != 1.0
+        if scales_mup_logits or deferred_embedding_wgrad or not supports_selective_rows:
+            yield None
+            return
+
+    if recompute_chunks and deferred_embedding_wgrad:
         raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off in the model config")
 
     original_forward = output_layer.forward
@@ -296,7 +310,7 @@ def _bypass_output_layer(
         _chunked_call._relax_fused_linear_ce = _fused_ce
     _chunked_call._relax_unfused_head_wgrad = unfused_head_wgrad
     _chunked_call._relax_chunked_grad_overlap_safe = getattr(output_layer, "_relax_chunked_grad_overlap_safe", False)
-    _chunked_call._relax_supports_selective_rows = supports_selective_head_rows(base_head)
+    _chunked_call._relax_supports_selective_rows = supports_selective_rows
     output_layer.forward = _passthrough
     try:
         yield _chunked_call
@@ -617,7 +631,7 @@ def setup_model_and_optimizer(
             from .fused_linear_ce import configure_mfsdp_persistent_head
 
             for chunk in model:
-                configure_mfsdp_persistent_head(_find_lm_output_layer(chunk))
+                configure_mfsdp_persistent_head(_find_lm_output_layer(chunk), backend=args.cross_entropy_backend)
     else:
         model = get_model(
             wrap_model_provider_with_freeze(get_model_provider_func(args, role), args),
@@ -1634,6 +1648,10 @@ def train_one_step(
             # SFT chunking defers the main lm_head into the loss. MTP-only
             # bypasses that main head entirely while preserving the preceding
             # MTP head calls that build the auxiliary-loss autograd graph.
+            # With chunking off, retain the ordinary head for fully supervised batches.
+            plans = batch.get("selective_logit_rows")
+            selective_head = plans is not None and any(0 < rows.numel() < full for full, rows in plans)
+            bypass_main_head = should_bypass_main_output_layer(args)
             if response_head:
                 with _bypass_output_layer(model, recompute_chunks=True) as lm_head_forward:
                     if use_indexer_replay:
@@ -1641,7 +1659,7 @@ def train_one_step(
                             output_tensor = model(**forward_kwargs)
                     else:
                         output_tensor = model(**forward_kwargs)
-            elif should_bypass_main_output_layer(args):
+            elif bypass_main_head or selective_head:
                 # The chunked-MTP patch runs the MTP heads via the class-level
                 # forward, bypassing _passthrough, so MTP consumes ZERO intercepted
                 # calls. This gate MUST match _chunked_mtp_enabled() in that patch.
@@ -1657,17 +1675,20 @@ def train_one_step(
                 mtp_output_layer_calls = (
                     0 if chunked_mtp_on else (int(getattr(args, "mtp_num_layers", 0) or 0) if mtp_enabled else 0)
                 )
-                # Chunked SFT returns hidden states. Keep the full sequence in
-                # model precision; the loss upcasts each bounded logits chunk.
-                if args.sft_chunked_logits and (args.fp16 or args.bf16):
-                    forward_kwargs["fp32_output"] = False
                 with _bypass_output_layer(
                     model,
                     mtp_output_layer_calls=mtp_output_layer_calls,
                     gather_passthrough=not mtp_only,
                     unfused_head_wgrad=(not mtp_enabled and args.recompute_loss_function),
                     recompute_chunks=not mtp_only and args.recompute_loss_function,
+                    selective_only=not bypass_main_head,
                 ) as lm_head_forward:
+                    # The deferred head returns hidden states in model precision.
+                    # The loss upcasts each bounded logits chunk.
+                    if (args.sft_chunked_logits or (selective_head and lm_head_forward is not None)) and (
+                        args.fp16 or args.bf16
+                    ):
+                        forward_kwargs["fp32_output"] = False
                     if use_indexer_replay:
                         with IndexerReplay.forward_stage():
                             output_tensor = model(**forward_kwargs)

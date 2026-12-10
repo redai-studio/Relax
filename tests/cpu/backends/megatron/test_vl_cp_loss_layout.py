@@ -151,7 +151,7 @@ def test_cp_chunked_sft_projects_only_supported_row_shapes(monkeypatch, mxfp8):
     class Head(base):
         def __init__(self):
             torch.nn.Module.__init__(self)
-            self.weight = torch.nn.Parameter(torch.randn(19, 5))
+            torch.nn.Module.register_parameter(self, "weight", torch.nn.Parameter(torch.randn(19, 5)))
             self.sequence_parallel = False
             self.tp_group = object()
             self.rows = []
@@ -162,7 +162,6 @@ def test_cp_chunked_sft_projects_only_supported_row_shapes(monkeypatch, mxfp8):
                 assert hidden.size(0) % 8 == 0
             return F.linear(hidden, self.weight), None
 
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
     monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 2)
     monkeypatch.setattr(loss_module.mpu, "get_tensor_model_parallel_group", lambda: None)
     monkeypatch.setattr(loss_module, "validate_opd_topk_gather", lambda *_: None)
@@ -194,6 +193,7 @@ def test_cp_chunked_sft_projects_only_supported_row_shapes(monkeypatch, mxfp8):
         allgather_cp=False,
         rollout_temperature=1.0,
         sft_chunked_logits=True,
+        sft_selective_logits=True,
         recompute_loss_function=False,
         sft_logits_chunk_size=64,
         enable_mtp_training=False,

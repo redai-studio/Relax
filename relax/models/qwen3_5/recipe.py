@@ -106,7 +106,6 @@ def before_step(args: Any, rollout_id: int, step_id: int, model: list, optimizer
     from relax.models.qwen3_5.loss_config import VOCAB_PER_SPLIT
     from relax.models.qwen3_5.mtp_loss import install_ce_launches
     from relax.models.qwen3_5.ops.shared_gate import fused_gate
-    from relax.utils.env import Envs
 
     _check_args(args)
     _TEXT_ONLY_CPT = args.sft_training_mode == "cpt"
@@ -118,7 +117,7 @@ def before_step(args: Any, rollout_id: int, step_id: int, model: list, optimizer
     assert args.qkv_format == "thd" and not getattr(args, "dynamic_context_parallel", False)
     assert not getattr(args, "overlap_moe_expert_parallel_comm", False)
     assert args.mtp_num_layers == 1 and args.cross_entropy_fusion_impl == "linear"
-    assert Envs.RELAX_SFT_SELECTIVE_LOGITS
+    assert args.sft_selective_logits
     assert not any(chunk.ddp_config.check_for_nan_in_grad for chunk in model)
     args._selective_loss_head = args._qwen_fused_head = True
     prime_expert_communicators(args, model)

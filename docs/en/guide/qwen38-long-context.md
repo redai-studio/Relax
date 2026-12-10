@@ -91,6 +91,10 @@ RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_S
 
 Without `LOAD_DIR`, resume reads `$SAVE_DIR/$EXP_NAME`. The entrypoint checks the checkpoint tracker and `recipe-config.json`, requiring matching model, data, optimizer, parallelism, training horizon and feature settings. Save interval, output locations and checkpoint step may change. Fresh runs reject existing checkpoints; a separate resume destination must also have no checkpoints. Set paths through `SAVE_DIR`, `LOAD_DIR` and `EXP_NAME`; extra `--load` / `--save` arguments are rejected.
 
+The long-context recipes enable selective logits for new runs. Append `--no-sft-selective-logits` to disable it. A resumed run inherits the setting recorded in its checkpoint directory. If an older checkpoint's records do not establish the setting, append `--sft-selective-logits` or `--no-sft-selective-logits` to match the original run.
+
+If your old command passed `RELAX_SFT_SELECTIVE_LOGITS`, `RELAX_SFT_FUSED_LINEAR_CE`, `RELAX_LOGPROB_CE_IMPL` or `RELAX_MTP_CE_IMPL` through `--train-env-vars`, remove those keys from the JSON and keep the other entries. Keep `--train-env-vars '{}'` if nothing remains, to preserve the explicit worker environment override. The recipe inherits the recorded CE backend when one backend can represent the old settings. If main and MTP used incompatible CE settings, resume with the original Relax revision.
+
 Resume enables `--use-checkpoint-opt_param-scheduler` and uses native checkpoint recovery for model, optimizer, LR/WD schedule and data position.
 
 ## Legacy checkpoints

@@ -217,7 +217,6 @@ ENV_ARGS=(
     # Recompute HC intermediates for long inputs and output heads.
     "RELAX_QWEN38_HC_RECOMPUTE=${RELAX_QWEN38_HC_RECOMPUTE:-1}"
     "RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS=${RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS:-65536}"
-    "RELAX_SFT_SELECTIVE_LOGITS=${RELAX_SFT_SELECTIVE_LOGITS:-1}"
     RELAX_QWEN38_QSA_TP_SELECTOR=1
     RELAX_QWEN38_QSA_FUSED_SELECTOR=0
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS=4
@@ -226,7 +225,6 @@ ENV_ARGS=(
     USE_MNNVL=0
     RELAX_QWEN38_HC_FUSED_COMBINE=1
     RELAX_QWEN38_PLE_FUSED_CONV=1
-    RELAX_SFT_FUSED_LINEAR_CE=1
     "QWEN38_RUN_DIR=${SAVE_DIR}"
     RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN=0
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES=3
@@ -500,11 +498,14 @@ fi
 
 # Keep data semantics and parallel/optimizer settings consistent on resume.
 # This is a recipe check; checkpoint loading and data-position recovery remain native.
-python3 "${RELAX_ROOT}/scripts/tools/qwen38_recipe_identity.py" check "${SAVE_DIR}/${EXP_NAME}" "${RESUME:-0}" "${DRY_RUN:-0}" \
+RECIPE_CLI_DEFAULTS=$(RUNTIME_ENV_JSON="${RUNTIME_ENV_JSON}" python3 "${RELAX_ROOT}/scripts/tools/qwen38_recipe_identity.py" \
+    check "${SAVE_DIR}/${EXP_NAME}" "${RESUME:-0}" "${DRY_RUN:-0}" \
     "${CONTEXT_LENGTH}" "${MODEL_DIR}" "${DATA_DIR}" "${SEQ_LENGTH}" "${CP_SIZE}" \
     "${MAX_TOKENS_PER_GPU}" "${GBS}" "${SEED:-9714}" \
     "${QWEN38_PLE_INPUT_HALO_TRANSPORT}" "${LR:-2e-5}" "${MIN_LR:-2e-6}" \
-    "${PIPELINE_LAYOUT:-${DEFAULT_LAYOUT}}" "$@"
+    "${PIPELINE_LAYOUT:-${DEFAULT_LAYOUT}}" "$@")
+read -r -a RECIPE_DEFAULT_ARGS <<< "${RECIPE_CLI_DEFAULTS}"
+TRAIN_ARGS+=("${RECIPE_DEFAULT_ARGS[@]}")
 
 # Record the effective argv and worker environment for reproducibility.
 if [[ "${DRY_RUN:-0}" != 1 ]]; then

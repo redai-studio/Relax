@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""CPU-owned selection plans for chunked SFT heads (not vocabulary pruning)."""
+"""CPU-owned row selection plans for SFT heads."""
 
 from argparse import Namespace
 
@@ -34,7 +34,7 @@ def prepare_selective_logits(batch: dict, args: Namespace) -> None:
     batch["selective_logit_rows"] = [
         (mask.numel(), torch.nonzero(mask.reshape(-1) != 0, as_tuple=True)[0]) for mask in masks
     ]
-    if not args.enable_mtp_training:
+    if not args.enable_mtp_training or not args.sft_chunked_logits:
         return
 
     # Use exactly MCore's packed roll, on CPU with no process group. The model
@@ -82,7 +82,7 @@ def prepare_selective_logits_from_cpu_masks(batch: dict, args: Namespace) -> Non
     cpu_batch = {"loss_masks": masks, "full_loss_masks": full_mask, "packed_seq_params": cpu_packed}
     prepare_selective_logits(cpu_batch, args)
     batch["selective_logit_rows"] = cpu_batch["selective_logit_rows"]
-    if args.enable_mtp_training:
+    if args.enable_mtp_training and args.sft_chunked_logits:
         packed.relax_sft_selective_mtp_rows = cpu_packed.relax_sft_selective_mtp_rows
         packed.relax_sft_selective_full_rows = cpu_packed.relax_sft_selective_full_rows
 

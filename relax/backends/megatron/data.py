@@ -465,7 +465,7 @@ def get_batch(
             if replay_mm and "rollout_replay_refs" not in keys:
                 keys = (*keys, "rollout_replay_refs")
         extra_keys = []
-        if Envs.RELAX_SFT_SELECTIVE_LOGITS:
+        if "selective_loss_masks_cpu" in data_iterator.rollout_data:
             extra_keys.append("selective_loss_masks_cpu")
         if "embedding_positions" in data_iterator.rollout_data:
             extra_keys.append("embedding_positions")
@@ -957,11 +957,16 @@ def get_batch(
                     )
                 ]
 
+    args = get_args()
     if (
-        Envs.RELAX_SFT_SELECTIVE_LOGITS
+        getattr(args, "sft_selective_logits", False)
         and qkv_format == "thd"
-        and getattr(get_args(), "loss_type", None) == "sft"
-        and get_args().sft_chunked_logits
+        and is_sft_mode(args)
+        and getattr(args, "task_type", "causal_lm") == "causal_lm"
+        and not getattr(args, "mtp_only_training", False)
+        and not getattr(args, "overlap_moe_expert_parallel_comm", False)
+        # CP selection requires chunking. The standalone head cannot defer DDP bucket completion.
+        and (args.sft_chunked_logits or (cp_size == 1 and not getattr(args, "overlap_grad_reduce", False)))
     ):
         from .selective_logits import (
             prepare_selective_logits,
@@ -973,14 +978,14 @@ def get_batch(
         cpu_masks = batch.get("selective_loss_masks_cpu") is not None
         if cp_size == 1:
             if (
-                (not any(multimodal_train_inputs or ()) or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
+                (not any(multimodal_train_inputs or ()) or getattr(args, "sft_selective_multimodal_logits", False))
                 and "unsplit_tokens" not in batch
                 and "vlm_packed_seq_params" not in batch
             ):
                 if cpu_batch:
-                    prepare_selective_logits(batch, get_args())
+                    prepare_selective_logits(batch, args)
                 elif cpu_masks:
-                    prepare_selective_logits_from_cpu_masks(batch, get_args())
+                    prepare_selective_logits_from_cpu_masks(batch, args)
         elif (
             (cpu_batch or cpu_masks)
             # Text-only SFT samples can carry empty multimodal slots.
@@ -989,7 +994,7 @@ def get_batch(
             and not allgather_cp
             and getattr(packed_seq_params, "cp_partition_mode", None) != "contiguous"
         ):
-            prepare_selective_logits_zigzag(batch, get_args(), cp_size, cp_rank, masks_aligned=cpu_batch)
+            prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, masks_aligned=cpu_batch)
 
     if (
         batch.get("selective_logit_rows") is not None

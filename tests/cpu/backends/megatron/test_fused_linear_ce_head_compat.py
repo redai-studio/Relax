@@ -44,7 +44,6 @@ def heads(monkeypatch):
     spec = importlib.util.spec_from_file_location("fused_linear_ce", path)
     fused_linear_ce = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fused_linear_ce)
-    monkeypatch.setenv("RELAX_SFT_FUSED_LINEAR_CE", "1")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 0))
     device = torch.device("cuda:0")
     hidden = SimpleNamespace(is_cuda=True, device=device, shape=(8, 1, 64))
@@ -87,8 +86,10 @@ def test_old_runtime_without_native_head_remains_supported(heads, monkeypatch):
     assert not heads.supported(heads.Adapter())
 
 
-@pytest.mark.parametrize("runtime_available", [False, True])
-def test_hopper_requires_quack_epilogue_runtime(heads, monkeypatch, runtime_available):
+@pytest.mark.parametrize(
+    "runtime_available,backend", [(False, "fused_linear_ce"), (True, "fused_linear_ce"), (True, "te")]
+)
+def test_hopper_requires_quack_epilogue_runtime(heads, monkeypatch, runtime_available, backend):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (9, 0))
     monkeypatch.setattr(heads.module, "_hopper_runtime_available", lambda: runtime_available)
     layer = heads.Native()
@@ -97,8 +98,8 @@ def test_hopper_requires_quack_epilogue_runtime(heads, monkeypatch, runtime_avai
     layer.gradient_accumulation_fusion = True
     heads.module.enable_mfsdp_persistent_head()
     monkeypatch.setattr(heads.module, "_mfsdp_nonunit_bucket", lambda *args, **kwargs: (object(), 0))
-    heads.module.configure_mfsdp_persistent_head(layer)
-    assert layer.gradient_accumulation_fusion is (not runtime_available)
+    heads.module.configure_mfsdp_persistent_head(layer, backend=backend)
+    assert layer.gradient_accumulation_fusion is (not runtime_available or backend != "fused_linear_ce")
 
 
 def test_other_architectures_retain_native_head_fallback(heads, monkeypatch):
