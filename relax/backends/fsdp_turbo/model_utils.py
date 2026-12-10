@@ -237,8 +237,7 @@ def _forward_token_log_probs(
     **model_kwargs,
 ) -> torch.Tensor:
     """Per-position log-probs of the NEXT token: ``[B, T-1]`` (fp32)."""
-    inner = getattr(model, "model", model)
-    targets = input_ids[:, 1:] if getattr(inner, "sft_chunk_rows", 0) else None
+    targets = input_ids[:, 1:] if getattr(model.model, "sft_chunk_rows", 0) else None
     return -_forward_token_nll(model, input_ids, attention_mask, sft_targets=targets, **model_kwargs)
 
 
