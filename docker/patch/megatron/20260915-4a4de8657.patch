@@ -11946,10 +11946,10 @@ index 22c6ccf..6f0e8f1 100644
                  if intermediate_tensors is not None:
                      return output, mlp_bias
 diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
-index 4c31297..a5b57ca 100644
+index 4c312976c..edc8fe431 100644
 --- a/megatron/core/transformer/moe/token_dispatcher.py
 +++ b/megatron/core/transformer/moe/token_dispatcher.py
-@@ -413,6 +413,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
+@@ -413,6 +413,7 @@
          local_expert_indices: List[int],
          config: TransformerConfig,
          pg_collection: Optional[ProcessGroupCollection] = None,
@@ -11957,7 +11957,7 @@ index 4c31297..a5b57ca 100644
      ) -> None:
          """
          Initialize the AlltoAll token dispatcher.
-@@ -426,7 +427,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
+@@ -426,7 +427,7 @@
          super().__init__(config=config, pg_collection=pg_collection)
          self.num_local_experts = num_local_experts
          assert config.num_moe_experts is not None
@@ -11966,7 +11966,7 @@ index 4c31297..a5b57ca 100644
          assert self.num_local_experts > 0, "Expected at least one expert"
          self.local_expert_indices = local_expert_indices
          assert (
-@@ -1950,6 +1951,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+@@ -1950,6 +1951,7 @@
          local_expert_indices: List[int],
          config: TransformerConfig,
          pg_collection: Optional[ProcessGroupCollection] = None,
@@ -11974,7 +11974,7 @@ index 4c31297..a5b57ca 100644
      ):
          """
          Initialize the Flex token dispatcher.
-@@ -1965,13 +1967,14 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+@@ -1965,13 +1967,14 @@
          self.num_local_experts = num_local_experts
          self.local_expert_indices = local_expert_indices
          self._comm_manager: _DispatchManager
@@ -11990,7 +11990,7 @@ index 4c31297..a5b57ca 100644
                  config=self.config,
              )
              self.cudagraph_attrs = ['_comm_manager.token_probs', '_comm_manager.token_indices']
-@@ -1986,7 +1989,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+@@ -1986,7 +1989,7 @@
                  group=self.tp_ep_group,
                  num_local_experts=self.num_local_experts,
                  router_topk=self.tp_size * self.config.moe_router_topk,
@@ -11999,7 +11999,7 @@ index 4c31297..a5b57ca 100644
                  config=self.config,
              )
              self.cudagraph_attrs = ['_comm_manager.token_probs', '_comm_manager.token_indices']
-@@ -1994,7 +1997,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+@@ -1994,7 +1997,7 @@
              self._comm_manager = _HybridEPManager(
                  group=self.tp_ep_group,
                  num_local_experts=self.num_local_experts,
@@ -12008,7 +12008,7 @@ index 4c31297..a5b57ca 100644
                  config=self.config,
                  router_topk=self.tp_size * self.config.moe_router_topk,
              )
-@@ -2009,7 +2012,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+@@ -2009,7 +2012,7 @@
                  group=self.tp_ep_group,
                  num_local_experts=self.num_local_experts,
                  router_topk=self.tp_size * self.config.moe_router_topk,
@@ -12017,26 +12017,103 @@ index 4c31297..a5b57ca 100644
                  config=self.config,
              )
              self.cudagraph_attrs = ['_comm_manager.token_probs', '_comm_manager.token_indices']
+@@ -2195,7 +2198,12 @@
+         if self.shared_experts is not None:
+             self.shared_experts.linear_fc2_forward(hidden_states)
+             self.shared_experts.post_forward_comm()
+-            hidden_states += self.shared_experts.get_output()
++            shared_output = self.shared_experts.get_output()
++            if self.config.moe_enable_ultraep:
++                # The replica-restore autograd node returns a view.
++                hidden_states = hidden_states + shared_output
++            else:
++                hidden_states += shared_output
+         return hidden_states.view(self.hidden_shape)
+
+     def check_over_budget(self):
 diff --git a/megatron/core/transformer/moe/ultra_ep.py b/megatron/core/transformer/moe/ultra_ep.py
 new file mode 100644
-index 0000000..4ef601a
+index 000000000..c13d322df
 --- /dev/null
 +++ b/megatron/core/transformer/moe/ultra_ep.py
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,223 @@
 +"""Megatron adapter for community UltraEP's dynamic expert replication."""
 +
++from contextvars import ContextVar
++from dataclasses import dataclass
++from functools import wraps
++from itertools import chain
 +from weakref import WeakValueDictionary
 +
 +import torch
 +
++from megatron.core.utils import ensure_params_ready
++
 +_managers = WeakValueDictionary()
++_checkpoint_placement = ContextVar("ultra_ep_checkpoint_placement", default=None)
++
++
++@dataclass
++class _CheckpointPlacement:
++    slots: list[tuple["ExpertBalance", int, object]]
++    replay: bool
++    cursor: int = 0
++
++    def get_slot(self, balance: "ExpertBalance") -> int:
++        if self.replay:
++            if self.cursor >= len(self.slots):
++                raise RuntimeError("UltraEP checkpoint replay ran an unexpected MoE layer")
++            recorded_layer, slot, owner = self.slots[self.cursor]
++            if balance is not recorded_layer:
++                raise RuntimeError("UltraEP checkpoint replay changed the MoE layer order")
++            if balance.checkpoint_slot_owners.get(slot) is not owner:
++                raise RuntimeError("UltraEP placement slot was reused before checkpoint replay")
++        else:
++            slot = balance.allocate_slot()
++            owner = object()
++            balance.checkpoint_slot_owners[slot] = owner
++            self.slots.append((balance, slot, owner))
++        self.cursor += 1
++        return slot
++
++
++def with_checkpoint_placements(forward):
++    """Reuse each MoE call's forward placement during a native reentrant checkpoint."""
++    slots: list[tuple[ExpertBalance, int, object]] = []
++    recorded = False
++
++    @wraps(forward)
++    def run(*args, **kwargs):
++        nonlocal recorded
++        replay = torch.is_grad_enabled()
++        if replay and not recorded:
++            # A checkpoint wrapper can retain this group's eager activations.
++            return forward(*args, **kwargs)
++
++        placement = _CheckpointPlacement(slots, replay)
++        token = _checkpoint_placement.set(placement)
++        try:
++            result = forward(*args, **kwargs)
++            if replay and placement.cursor != len(slots):
++                raise RuntimeError("UltraEP checkpoint replay skipped a MoE layer")
++            recorded = True
++            return result
++        finally:
++            _checkpoint_placement.reset(token)
++
++    return run
 +
 +
 +def get_manager(config, group):
 +    key = id(config), id(group)
 +    manager = _managers.get(key)
 +    if manager is None:
-+        from ultra_ep import Manager
++        try:
++            from ultra_ep import Manager
++        except ModuleNotFoundError as error:
++            if error.name != "ultra_ep":
++                raise
++            raise RuntimeError("UltraEP requires the CUDA 13 Hopper Relax image") from error
 +
 +        expert_numel = config.hidden_size * config.moe_ffn_hidden_size
 +        manager = Manager(
@@ -12076,6 +12153,7 @@ index 0000000..4ef601a
 +        self.master_ptrs_registered = False
 +        self.weights_event = None
 +        self.grad_event = None
++        self.checkpoint_slot_owners: dict[int, object] = {}
 +        master_count = manager.num_local_master_experts
 +        for linear, weights, grads in (
 +            (experts.linear_fc1, manager.local_replica_fc1_weight_buffer,
@@ -12098,6 +12176,11 @@ index 0000000..4ef601a
 +            linear.register_load_state_dict_pre_hook(_restore_replica_placeholders)
 +        experts.ultra_ep_master_count = master_count
 +
++    def allocate_slot(self) -> int:
++        slot = self.manager.allocate_microbatch_slot(self.layer_number)
++        self.checkpoint_slot_owners.pop(slot, None)
++        return slot
++
 +    def begin(self, inputs):
 +        training = torch.is_grad_enabled()
 +        if not self.master_ptrs_registered:
@@ -12108,7 +12191,8 @@ index 0000000..4ef601a
 +            self.manager.construct_local_master_ptr_pool(self.layer_number, *weights, *grads)
 +            self.master_ptrs_registered = True
 +
-+        slot = self.manager.allocate_microbatch_slot(self.layer_number)
++        placement = _checkpoint_placement.get()
++        slot = self.allocate_slot() if placement is None else placement.get_slot(self)
 +        if training:
 +            if not inputs.requires_grad:
 +                inputs = inputs.detach().requires_grad_()
@@ -12116,7 +12200,11 @@ index 0000000..4ef601a
 +        return inputs, slot
 +
 +    def reroute(self, slot, probs, routing_map):
-+        self.manager.update_placement(slot, routing_map)
++        placement = _checkpoint_placement.get()
++        if placement is None or not placement.replay:
++            self.manager.update_placement(slot, routing_map)
++        # Weight sync reads masters before the expert linears' DDP pre-hooks.
++        ensure_params_ready(chain.from_iterable(self.masters))
 +        self.weights_event = self.manager.weight_sync(slot, async_finish=True)
 +        return self.manager.reroute(slot, probs, routing_map)
 +
@@ -12126,6 +12214,8 @@ index 0000000..4ef601a
 +        return _StartGradReduce.apply(inputs, probs, self, slot)
 +
 +    def finish(self, slot, output):
++        # A later layer in the same recomputed block can replace the replica
++        # weights before autograd reaches this layer.
 +        return _RestoreWeights.apply(output, self, slot)
 +
 +
@@ -12171,26 +12261,27 @@ index 0000000..4ef601a
 +                    callback(param)
 +        return grad, None
 diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
-index e5fece1..6b8a53f 100644
+index e5fece14e..5c1b01a2f 100644
 --- a/megatron/core/transformer/transformer_config.py
 +++ b/megatron/core/transformer/transformer_config.py
-@@ -1059,6 +1059,12 @@ class TransformerConfig(ModelParallelConfig):
+@@ -1058,6 +1058,12 @@
+     This path uses padded expert segments and CUDA split metadata so it can be captured in CUDA
      graphs. Enabling the Transformer Engine operation fuser also enables this option.
      """
-
++
 +    moe_enable_ultraep: bool = False
 +    """Replicate hot routed experts from the current microbatch's routing."""
 +
 +    moe_num_redundant_experts_per_rank: int = 0
 +    """Number of shared replica slots per EP rank when UltraEP is enabled."""
-+
+
      moe_single_grouped_weight: bool = False
      """When using TE GroupedLinear for MoE experts, store expert weights as a single grouped
-     parameter via Transformer Engine's `GroupedTensor`. Requires ``moe_grouped_gemm=True`` and
-@@ -2319,6 +2325,39 @@ class TransformerConfig(ModelParallelConfig):
+@@ -2318,6 +2324,45 @@
+                     "moe_ffn_hidden_size is set but num_moe_experts is None. "
                      "Please set num_moe_experts or remove moe_ffn_hidden_size."
                  )
-
++
 +        if self.moe_enable_ultraep:
 +            if not self.num_moe_experts or self.moe_num_redundant_experts_per_rank <= 0:
 +                raise ValueError("UltraEP requires routed experts and a positive replica count")
@@ -12217,16 +12308,21 @@ index e5fece1..6b8a53f 100644
 +                or self.overlap_dispatch_backward_with_experts_wgrad
 +                or self.delay_wgrad_compute
 +                or self.cuda_graph_impl != "none"
-+                or self.recompute_granularity == "full"
 +                or "moe" in (self.recompute_modules or ())
 +                or self.virtual_pipeline_model_parallel_size
 +                or self.mtp_num_layers
 +            ):
-+                raise ValueError("UltraEP requires eager native alltoall/flex training without EP overlap, MoE recomputation, VPP or MTP")
-+
++                raise ValueError(
++                    "UltraEP requires eager native alltoall/flex training without EP overlap, "
++                    "selective MoE recomputation, VPP or MTP"
++                )
++            if self.recompute_granularity == "full" and (
++                self.recompute_method != "uniform" or self.recompute_num_layers not in (1, 2)
++            ):
++                raise ValueError("UltraEP full recomputation requires uniform groups of one or two layers")
+
          if self.moe_single_grouped_weight or self.moe_single_grouped_bias:
              if not self.moe_grouped_gemm:
-                 raise ValueError(
 diff --git a/megatron/bridge/models/conversion/model_bridge.py b/megatron/bridge/models/conversion/model_bridge.py
 index b097fe6..90a645b 100644
 --- a/megatron/bridge/models/conversion/model_bridge.py
@@ -12274,6 +12370,35 @@ index b097fe6..90a645b 100644
 +                    continue
                  if "_extra_state" in local_name or self._is_adapter_param_name(local_name):
                      continue
+
+diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
+index 14870e4b9..7058b2e5f 100644
+--- a/megatron/core/transformer/moe/router.py
++++ b/megatron/core/transformer/moe/router.py
+@@ -383,7 +383,8 @@
+
+     def _dense_route_indices_dtype(self) -> Optional[torch.dtype]:
+         """Return the route-index dtype for Flex backends that consume dense top-k indices."""
+-        if not self.config.moe_router_fusion:
++        # UltraEP uses a logical expert mask before the dispatcher sees the route.
++        if not self.config.moe_router_fusion or self.config.moe_enable_ultraep:
+             return None
+         if self.config.moe_token_dispatcher_type != "flex":
+             return None
+diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/transformer/transformer_block.py
+index 7e8985c39..263acdf27 100755
+--- a/megatron/core/transformer/transformer_block.py
++++ b/megatron/core/transformer/transformer_block.py
+@@ -656,6 +656,10 @@
+         prefetch_state = CheckpointPrefetchState()
+
+         def checkpoint_handler(forward_func):
++            if self.config.moe_enable_ultraep:
++                from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
++
++                forward_func = with_checkpoint_placements(forward_func)
+             with checkpoint_offload_context(self, hidden_states, prefetch_state):
+                 return native_checkpoint_handler(forward_func)
 
 # END common
 # BEGIN cu13

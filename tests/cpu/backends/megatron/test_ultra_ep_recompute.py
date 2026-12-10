@@ -1,0 +1,201 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+from collections import Counter
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+class _Completion:
+    def __init__(self, complete):
+        self.complete = complete
+
+    def current_stream_wait(self):
+        self.complete()
+
+
+class _ReplicaBuffer:
+    """CPU stand-in for the UltraEP extension's shared replica storage."""
+
+    num_local_master_experts = 2
+
+    def __init__(self):
+        self.local_replica_fc1_weight_buffer = torch.zeros(1, 1)
+        self.local_replica_fc2_weight_buffer = torch.zeros(1, 1)
+        self.local_replica_fc1_grad_buffer = torch.zeros(1, 1)
+        self.local_replica_fc2_grad_buffer = torch.zeros(1, 1)
+        self.masters = {}
+        self.next_slot = Counter()
+        self.placements = {}
+        self.plan_calls = 0
+        self.pending_reduce = False
+
+    def construct_local_master_ptr_pool(self, layer, weights1, weights2, grads1, grads2):
+        self.masters[layer] = ((weights1, weights2), (grads1, grads2))
+
+    def allocate_microbatch_slot(self, layer):
+        slot = 2 * layer + self.next_slot[layer] % 2
+        self.next_slot[layer] += 1
+        return slot
+
+    def update_placement(self, slot, routing_map):
+        self.placements[slot] = routing_map[0].int().argmax().item()
+        self.plan_calls += 1
+
+    def weight_sync(self, slot, *, async_finish):
+        weights, _ = self.masters[slot // 2]
+        expert = self.placements[slot]
+
+        def copy_weights():
+            self.local_replica_fc1_weight_buffer.copy_(weights[0][expert])
+            self.local_replica_fc2_weight_buffer.copy_(weights[1][expert])
+
+        if async_finish:
+            return _Completion(copy_weights)
+        copy_weights()
+
+    def reroute(self, slot, probs, routing_map):
+        assert routing_map[0, self.placements[slot]]
+        return probs, routing_map
+
+    def grad_reduce(self, slot, *, async_finish):
+        assert async_finish and not self.pending_reduce
+        self.pending_reduce = True
+        _, grads = self.masters[slot // 2]
+        expert = self.placements[slot]
+
+        def reduce_grads():
+            for master, replica in zip(
+                grads, (self.local_replica_fc1_grad_buffer, self.local_replica_fc2_grad_buffer), strict=True
+            ):
+                master[expert].add_(replica[0])
+                replica.zero_()
+            self.pending_reduce = False
+
+        return _Completion(reduce_grads)
+
+    def mark_master_grad_ready(self, param):
+        assert not self.pending_reduce
+
+
+class _ReplicaLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, value, fc1, fc2):
+        ctx.save_for_backward(value)
+        ctx.weights = fc1, fc2
+        return value * fc1 * fc2
+
+    @staticmethod
+    def backward(ctx, grad):
+        (value,) = ctx.saved_tensors
+        fc1, fc2 = ctx.weights
+        fc1.main_grad.add_(grad * value * fc2)
+        fc2.main_grad.add_(grad * value * fc1)
+        return grad * fc1 * fc2, None, None
+
+
+def _layer(expert_balance, manager, layer_number, weights):
+    linears = [torch.nn.Module(), torch.nn.Module()]
+    for linear, projection_weights in zip(linears, zip(*weights, strict=True), strict=True):
+        linear.num_gemms = 3
+        for index in range(linear.num_gemms):
+            param = torch.nn.Parameter(torch.zeros(1))
+            param.main_grad = torch.zeros_like(param)
+            linear.register_parameter(f"weight{index}", param)
+            if index < manager.num_local_master_experts:
+                # Model the DDP bucket's deferred publication before direct reads.
+                param._ensure_param_ready_callback = lambda param=param, weight=projection_weights[index]: (
+                    param.data.fill_(weight)
+                )
+                param._ultra_ep_grad_ready = manager.mark_master_grad_ready
+    experts = SimpleNamespace(linear_fc1=linears[0], linear_fc2=linears[1])
+    balance = expert_balance(manager, experts, layer_number)
+
+    def forward(*, hidden_states, context, **kwargs):
+        hidden, slot = balance.begin(hidden_states)
+        route = torch.stack((hidden[0] >= 0, hidden[0] < 0)).unsqueeze(0)
+        probs, _ = balance.reroute(slot, route.float(), route)
+        hidden, _ = balance.before_dispatch(slot, hidden, probs)
+        output = _ReplicaLinear.apply(hidden, linears[0].weight2, linears[1].weight2)
+        return balance.finish(slot, output), context
+
+    return forward, linears
+
+
+def test_flex_shared_expert_overlap_preserves_ultra_ep_restore_backward():
+    ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
+    from megatron.core.transformer.moe.token_dispatcher import MoEFlexTokenDispatcher
+
+    restores = []
+    manager = SimpleNamespace(weight_sync=lambda slot, *, async_finish: restores.append((slot, async_finish)))
+    balance = SimpleNamespace(manager=manager)
+    routed = torch.tensor([[2.0]], requires_grad=True)
+    shared = torch.tensor([[3.0]], requires_grad=True)
+    dispatcher = SimpleNamespace(
+        config=SimpleNamespace(moe_enable_ultraep=True),
+        shared_experts=SimpleNamespace(
+            linear_fc2_forward=lambda _: None,
+            post_forward_comm=lambda: None,
+            get_output=lambda: shared,
+        ),
+        hidden_shape=routed.shape,
+    )
+    restore_view = ultra_ep.ExpertBalance.finish(balance, 7, routed)
+    output = MoEFlexTokenDispatcher.combine_postprocess(dispatcher, restore_view)
+    output.sum().backward()
+
+    torch.testing.assert_close(output, torch.tensor([[5.0]]))
+    torch.testing.assert_close(routed.grad, torch.ones_like(routed))
+    torch.testing.assert_close(shared.grad, torch.ones_like(shared))
+    assert restores == [(7, False)]
+
+
+def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monkeypatch):
+    ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
+    from megatron.core.tensor_parallel import random as tp_random
+    from megatron.core.transformer.transformer_block import TransformerBlock
+
+    # Exercise MCore's reentrant checkpoint with only CUDA RNG state replaced.
+    monkeypatch.setattr(tp_random, "_get_all_rng_states", lambda: (torch.get_rng_state(),))
+    monkeypatch.setattr(tp_random, "_set_all_rng_states", torch.set_rng_state)
+
+    manager = _ReplicaBuffer()
+    weights = (((2, 3), (5, 7)), ((11, 13), (17, 19)))
+    first, first_linears = _layer(ultra_ep.ExpertBalance, manager, 1, weights[0])
+    second, second_linears = _layer(ultra_ep.ExpertBalance, manager, 2, weights[1])
+    block = SimpleNamespace(
+        config=SimpleNamespace(
+            moe_enable_ultraep=True,
+            fp8=None,
+            fp4=None,
+            distribute_saved_activations=False,
+            recompute_granularity="full",
+            recompute_method="uniform",
+            recompute_num_layers=2,
+        ),
+        _get_layer=(first, second).__getitem__,
+        num_layers_per_pipeline_rank=2,
+    )
+
+    def run(value):
+        return TransformerBlock._checkpointed_forward(block, value, None, None, None, None, None, None, False)
+
+    inputs = [torch.tensor([value], requires_grad=True) for value in (2.0, -3.0, 4.0)]
+    first_output, second_output = (run(value) for value in inputs[:2])
+    first_output.backward()
+    # Reuse the first microbatch's ring slot while the second is still live.
+    third_output = run(inputs[2])
+    second_output.backward()
+    third_output.backward()
+
+    torch.testing.assert_close(
+        torch.cat((first_output, second_output, third_output)), torch.tensor([1716.0, -33915.0, 3432.0])
+    )
+    torch.testing.assert_close(torch.cat([value.grad for value in inputs]), torch.tensor([858.0, 11305.0, 858.0]))
+    assert manager.plan_calls == 6
+    expected_grads = (((2574, -6783), (1716, -4845)), ((468, -1995), (396, -1785)))
+    for linears, expected_layer in zip((first_linears, second_linears), expected_grads, strict=True):
+        for linear, expected in zip(linears, expected_layer, strict=True):
+            grads = torch.cat((linear.weight0.main_grad, linear.weight1.main_grad))
+            torch.testing.assert_close(grads, torch.tensor(expected, dtype=torch.float32))
