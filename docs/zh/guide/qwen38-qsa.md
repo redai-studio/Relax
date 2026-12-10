@@ -307,7 +307,7 @@ CP16 将 GDN 的 48 个 V heads 分到 16 张卡，每卡只有 3 个 heads。Fl
 
 ### Qwen4 多模态 SFT 的 64 卡入口
 
-在已有的 8 节点、每节点 8 卡 Ray 集群 head 上使用 [`run-qwen4-35B-A3B-64xh800.sh`](../../../scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh)。所有 worker 需以相同路径访问代码、HF 模型、数据、媒体和持久化输出目录。使用 CUDA 13 Hopper 运行环境、兼容的 TE/DeepEP 和本版本配套 Megatron 补丁，包含 `PerLayerEmbedding.prepare_sharded`。只更新 Relax 不会修补旧镜像。
+在已有的 8 节点、每节点 8 卡 Ray 集群 head 上使用 [`run-qwen4-35B-A3B-64xh800.sh`](../../../scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh)。所有 worker 需以相同路径访问代码、HF 模型、数据、媒体和持久化输出目录。使用 CUDA 13 Hopper 运行环境、兼容的 TE/DeepEP 和本版本配套 Megatron 补丁（Bridge `137121984`、Core `f78809f6d`），包含 `PerLayerEmbedding.prepare_sharded`。只更新 Relax 不会修补旧镜像。
 
 在仓库根目录执行，替换示例路径和 Jobs HTTP 地址：
 
