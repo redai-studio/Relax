@@ -74,6 +74,7 @@ def qwen38_config():
 
 
 _QWEN38_POLICY = {
+    "train_backend": "megatron",
     "freeze_params_name_list": [r"(^|\.)per_layer_embedding\.|self_attention\.indexer\."],
     "freeze_vision_model": True,
     "freeze_vision_projection": True,
@@ -158,6 +159,7 @@ def test_qwen4_mtp_mfu_without_indexer_freeze(qwen38_config, monkeypatch, indexe
     text.mtp_layer_types = ["indexed_attention"]
     args = Namespace(
         **_QWEN38_MTP,
+        train_backend="megatron",
         freeze_params_name_list=[r"per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$"],
         freeze_language_model=False,
         freeze_vision_model=False,
@@ -205,6 +207,7 @@ def test_qwen38_selective_heads_change_only_projection_flops(qwen38_config):
 
 
 _HF_QWEN38_POLICY = {
+    "train_backend": "fsdp_turbo",
     "freeze_params_name_list": [r"model\.language_model\.layers\.\d+\.ple\."],
     "freeze_vision_model": True,
     "freeze_vision_projection": True,
@@ -224,6 +227,7 @@ def test_qwen38_flops_hf_visual_tree_pattern_freezes_vision(qwen38_config):
     # HF/turbo freezes ``visual.*`` as one subtree instead of using Megatron's split
     # --freeze-vision-model/--freeze-vision-projection flags.
     tree_policy = {
+        "train_backend": "fsdp_turbo",
         "freeze_params_name_list": [
             *_HF_QWEN38_POLICY["freeze_params_name_list"],
             r"^model\.visual\.",
@@ -242,3 +246,44 @@ def test_qwen38_flops_mtp_full_attention_fallback_without_nested_config(qwen38_c
     del qwen38_config.text_config.mtp
     fallback, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **policy)
     assert fallback == pytest.approx(baseline)
+
+
+def test_qwen38_flops_hf_ple_regex_does_not_freeze_ple_under_megatron(qwen38_config):
+    # Megatron applies freeze regexes to its own parameter names; an HF-side
+    # regex matches nothing there, so PLE must stay trainable in the estimate
+    # instead of being certified frozen by the foreign spelling.
+    policy = {
+        "train_backend": "megatron",
+        "freeze_params_name_list": _HF_QWEN38_POLICY["freeze_params_name_list"],
+        "freeze_vision_model": True,
+        "freeze_vision_projection": True,
+    }
+    result, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **policy)
+    trainable, _ = FlopsCounter(qwen38_config).estimate(
+        [512, 1024, 4096], delta_time=2.0, freeze_vision_model=True, freeze_vision_projection=True
+    )
+    assert result == pytest.approx(trainable)
+
+
+def test_qwen38_flops_blocks_only_vision_freeze_refuses_estimate(qwen38_config):
+    # Freezing only the ViT blocks leaves the patch embedding and merger
+    # trainable; the estimator cannot score that partial policy and must
+    # refuse instead of scoring the whole branch as forward-only.
+    policy = {
+        "train_backend": "fsdp_turbo",
+        "freeze_params_name_list": [r"^model\.visual\.blocks\."],
+    }
+    result, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256], **policy)
+    assert result == 0.0
+
+
+def test_qwen38_flops_single_weight_vision_freeze_scores_trainable(qwen38_config):
+    # A pattern freezing one weight cannot certify the tower, so the vision
+    # branch keeps its full backward accounting (conservative overestimate).
+    policy = {
+        "train_backend": "fsdp_turbo",
+        "freeze_params_name_list": [r"^model\.visual\.blocks\.0\.attn\.qkv\.weight$"],
+    }
+    with_one, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256], **policy)
+    trainable, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256])
+    assert with_one == pytest.approx(trainable)

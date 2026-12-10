@@ -33,26 +33,27 @@ def _qwen38_indexer_pairs(length: int, budget: int, ratio: int) -> int:
     return 0 if length <= cutoff else floor_sum(length) - floor_sum(cutoff)
 
 
-def _qwen38_ple_probes(layer: int, name: str) -> tuple[str, ...]:
-    """Megatron/bridge and HF/fsdp_turbo spellings of one PLE parameter.
+def _qwen38_ple_probes(layer: int, name: str, backend: str | None) -> tuple[str, ...]:
+    """One backend's spellings of a PLE parameter for freeze auditing.
 
-    Freeze policies are audited against parameter names from both backends so
-    either spelling certifies the same policy: Megatron uses
-    ``decoder.layers.*.per_layer_embedding.*`` (self_attention-style names),
-    while HF/fsdp_turbo use ``model.language_model.layers.*.ple.*`` with a
-    nested ``ple_embedding`` for the n-gram lookup table.
+    Freeze regexes are written against the parameter names of the backend that
+    applies them: Megatron/bridge matches
+    ``decoder.layers.*.per_layer_embedding.*`` (raw and
+    ``language_model``-prefixed), HF/fsdp_turbo matches
+    ``model.language_model.layers.*.ple.*`` with a nested ``ple_embedding`` for
+    the n-gram lookup table. A regex from one backend never matches the other's
+    names, so auditing both spellings at once would certify freezes that never
+    take effect; an unknown backend cannot certify anything and keeps PLE
+    trainable in the estimate.
     """
-    if name == "ple_embedding.ngram_embedding.weight":
+    if backend in ("fsdp", "fsdp_turbo"):
+        return (f"model.language_model.layers.{layer}.ple.{name}",)
+    if backend == "megatron":
         return (
-            f"decoder.layers.{layer}.per_layer_embedding.ple_embedding.ngram_embedding.weight",
-            f"language_model.decoder.layers.{layer}.per_layer_embedding.ple_embedding.ngram_embedding.weight",
-            f"model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.weight",
+            f"decoder.layers.{layer}.per_layer_embedding.{name}",
+            f"language_model.decoder.layers.{layer}.per_layer_embedding.{name}",
         )
-    return (
-        f"decoder.layers.{layer}.per_layer_embedding.{name}",
-        f"language_model.decoder.layers.{layer}.per_layer_embedding.{name}",
-        f"model.language_model.layers.{layer}.ple.{name}",
-    )
+    return ()
 
 
 def _estimate_qwen38_flops(
@@ -94,27 +95,43 @@ def _estimate_qwen38_flops(
         "norm_conv.weight",
         "conv1d.weight",
     )
+    backend = kwargs.get("train_backend")
     frozen_ple = [
-        any(re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(0, name))
+        any(re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(0, name, backend))
         for name in ple_parameters
     ]
     train_ple_branch = not any(frozen_ple[1:])
     images = kwargs.get("images_seqlens") or []
-    # A visual-subtree freeze pattern certifies both tower and projection
-    # (HF/turbo freeze ``visual.*`` as one tree); Megatron keeps its split
-    # --freeze-vision-model/--freeze-vision-projection flags.
-    vision_pattern_frozen = any(
-        re.search(pattern, probe)
-        for pattern in patterns
-        for probe in ("model.visual.blocks.0.attn.qkv.weight", "model.visual.blocks.0.mlp.gate_proj.weight")
+    # Certify vision freeze scopes from the regexes against the real HF/turbo
+    # visual parameter names, separately for the ViT tower (probe several
+    # blocks so single-weight or layer-subset freezes cannot certify) and for
+    # the projection (patch embedding + merger). Megatron patterns use
+    # different names and never certify here; its split
+    # --freeze-vision-model/--freeze-vision-projection flags still apply below.
+    vision = getattr(config, "vision_config", None)
+    depth = getattr(vision, "depth", 0)
+    tower_probes = tuple(
+        f"model.visual.blocks.{block}.{leaf}"
+        for block in sorted({0, depth // 2, max(depth - 1, 0)})
+        for leaf in ("attn.qkv.weight", "mlp.linear_fc1.weight")
     )
-    frozen_vision = bool(kwargs.get("freeze_vision_model", False)) or vision_pattern_frozen
-    frozen_vision_projection = bool(kwargs.get("freeze_vision_projection", False)) or vision_pattern_frozen
+    projection_probes = (
+        "model.visual.patch_embed.proj.weight",
+        "model.visual.merger.linear_fc1.weight",
+        "model.visual.merger.linear_fc2.weight",
+    )
+    tower_pattern_frozen = all(any(re.search(pattern, probe) for pattern in patterns) for probe in tower_probes)
+    projection_pattern_frozen = all(
+        any(re.search(pattern, probe) for pattern in patterns) for probe in projection_probes
+    )
+    frozen_vision = bool(kwargs.get("freeze_vision_model", False)) or tower_pattern_frozen
+    frozen_vision_projection = bool(kwargs.get("freeze_vision_projection", False)) or projection_pattern_frozen
     text = getattr(config, "text_config", config)
     # Layer indices can be PP-local. Reject prefix/layer-specific exceptions to
-    # the suffix policy across both backends' parameter spellings.
+    # the suffix policy across the backend's parameter spellings.
     uniform_ple_policy = all(
-        any(re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(layer, name)) == frozen
+        any(re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(layer, name, backend))
+        == frozen
         for layer in range(text.num_hidden_layers)
         for name, frozen in zip(ple_parameters, frozen_ple)
     )

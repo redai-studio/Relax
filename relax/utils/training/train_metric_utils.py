@@ -65,6 +65,9 @@ def log_perf_data_raw(
                 has_image_inputs=getattr(timer_instance, "has_image_inputs", False),
                 audio_seqlens=audio_seqlens,
                 image_grid_thw=getattr(timer_instance, "image_grid_thw", None),
+                # Freeze regexes match one backend's parameter names; the
+                # estimator audits them against that backend's spellings only.
+                train_backend=getattr(args, "train_backend", None),
                 freeze_vision_model=args.freeze_vision_model,
                 freeze_vision_projection=args.freeze_vision_projection,
                 freeze_language_model=args.freeze_language_model,

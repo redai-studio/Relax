@@ -59,12 +59,7 @@ from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.timer import Timer
 from relax.utils.training.data_fields import build_data_fields
 from relax.utils.training.intervals import should_save_checkpoint
-from relax.utils.utils import (
-    _extract_audio_seqlens,
-    _extract_image_grids,
-    _has_image_inputs,
-    get_debug_data,
-)
+from relax.utils.utils import get_debug_data, record_batch_perf_metadata
 
 
 logger = get_logger(__name__)
@@ -755,37 +750,18 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from relax.utils.metrics.metric_utils import compute_rollout_step
         from relax.utils.training.train_metric_utils import log_perf_data_raw
 
-        total_lengths = [int(length) for length in rollout_data.get("total_lengths") or []]
-        # Count unique samples once across TP/CP partners, then expose global
-        # lengths and multimodal/response stats to the throughput/FLOPs logger
-        # on every rank (Megatron parity: ViT/audio FLOPs and
-        # perf/step_resp_token_per_s consume them).
-        mm_inputs = rollout_data.get("multimodal_train_inputs")
-        response_token_counts = [
-            int(m.sum().item()) if isinstance(m, torch.Tensor) else int(sum(m))
-            for m in rollout_data.get("loss_masks") or []
-        ]
-        unique_stats = (
-            total_lengths,
-            response_token_counts,
-            _has_image_inputs(mm_inputs),
-            _extract_image_grids(mm_inputs) if mm_inputs is not None else [],
-            _extract_audio_seqlens(mm_inputs) if mm_inputs is not None else [],
+        # Shared per-batch metadata gather (Megatron parity): supervised-token
+        # counts stack and move to the host in one transfer, and the modality
+        # stats land on the same Timer fields. Only TP/CP partners replay
+        # identical shards, so each same-data group's leader contributes
+        # while every rank joins the single Gloo gather.
+        record_batch_perf_metadata(
+            rollout_data,
+            get_gloo_group(),
+            include_response_lens=True,
+            unique_data=dist.get_rank() == self._same_data_ranks[0],
         )
-        if dist.get_rank() != self._same_data_ranks[0]:
-            unique_stats = ((), (), False, [], [])
-        gathered_stats = [None] * dist.get_world_size()
-        dist.all_gather_object(gathered_stats, unique_stats, group=get_gloo_group())
-        Timer().seq_lens = [length for lengths, _, _, _, _ in gathered_stats for length in lengths]
         total_lengths = Timer().seq_lens
-        # Supervised tokens (response-only for RL, assistant-only for SFT),
-        # distinct from total_lengths which include image token expansion.
-        Timer().response_lens = [count for _, counts, _, _, _ in gathered_stats for count in counts]
-        Timer().has_image_inputs = any(has_images for _, _, has_images, _, _ in gathered_stats)
-        image_grids = [grid for _, _, _, grids, _ in gathered_stats for grid in grids]
-        Timer().image_grid_thw = image_grids
-        Timer().images_seqlens = [h * w for t, h, w in image_grids for _ in range(t)]
-        Timer().audio_seqlens = [length for _, _, _, _, lengths in gathered_stats for length in lengths]
         if total_lengths and is_primary:
             rollout_log = {
                 "total_lengths/max": float(max(total_lengths)),
@@ -934,9 +910,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         """
         if (not dist.is_initialized()) or dist.get_rank() != 0:
             return
-        if getattr(self, "rollout_manager", None) is None:
+        if self.rollout_manager is None:
             return
-        if getattr(self.args, "eval_interval", None) is None:
+        if self.args.eval_interval is None:
             return
         try:
             import requests
@@ -946,7 +922,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             rollout_serve_url = get_serve_url("rollout")
             response = requests.get(f"{rollout_serve_url}/evaluate", params={"train_step": rollout_id})
             response.raise_for_status()
-            if rollout_id + 1 >= int(getattr(self.args, "num_rollout", 0) or 0):
+            if rollout_id + 1 >= self.args.num_rollout:
                 self._wait_for_final_evaluation(rollout_serve_url)
         except Exception as e:
             logger.warning(f"[train {rollout_id}] post-train evaluation failed: {e}")
@@ -967,7 +943,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         while True:
             response = requests.get(f"{rollout_serve_url}/is_eval_done", timeout=10)
             response.raise_for_status()
-            if response.json().get("done", True):
+            if response.json()["done"]:
                 return
             elapsed = time.monotonic() - start
             if elapsed >= timeout_s:
