@@ -2113,10 +2113,17 @@ def test_consistency_audit_releases_non_fallback_pgs_before_plan_and_bind(monkey
         def __init__(self, *_a, **_kw) -> None:
             pass
 
-        def collect_local_sources(self, _rank, _weights):
+        @staticmethod
+        def _parallel_coords(global_rank: int | None = None):
+            events.append(f"capture_coords:r={global_rank}")
+            return (0, 0, 0, 0, 1, 0, 1, 0)
+
+        def collect_local_sources(self, _rank, _weights, *, parallel_coords=None):
+            events.append(f"collect_sources:coords={parallel_coords is not None}")
             return [], {}, {"w": {"shape": [2, 2], "dtype": "torch.bfloat16"}}, {}
 
-        def finalize_fallback_plan(self, **_kw):
+        def finalize_fallback_plan(self, **kw):
+            events.append(f"finalize_fallback:coords={kw.get('parallel_coords') is not None}")
             return set(), 0
 
         def iter_fallback_hf_chunks(self, *_a, **_kw):
@@ -2159,6 +2166,7 @@ def test_consistency_audit_releases_non_fallback_pgs_before_plan_and_bind(monkey
         "destroy_process_groups",
         lambda defer_delay=False: events.append(f"destroy_pgs:defer={defer_delay}"),
     )
+    monkeypatch.setattr(uwt.mpu, "model_parallel_is_initialized", lambda: True)
     monkeypatch.setattr(cd, "ColocateShardP2PDriver", _FakeDriver)
     monkeypatch.setattr(us, "UnifiedMegatronSource", _FakeSource)
 
@@ -2181,6 +2189,7 @@ def test_consistency_audit_releases_non_fallback_pgs_before_plan_and_bind(monkey
     updater._shard_p2p_source = None
     updater._shard_p2p_bound_engines = None
     updater._shard_p2p_sync_seq = 0
+    updater._shard_p2p_parallel_coords = None
     updater._route_experts = False
     updater.weights_getter = lambda: {}
     updater._hf_weight_iterator = SimpleNamespace(
@@ -2193,6 +2202,7 @@ def test_consistency_audit_releases_non_fallback_pgs_before_plan_and_bind(monkey
     updater._update_weights_shard_p2p()
 
     expected_pre = [
+        "capture_coords:r=0",
         "rpc:zero_params",
         "native_chunks",
         "rpc:fingerprints",
@@ -2201,7 +2211,9 @@ def test_consistency_audit_releases_non_fallback_pgs_before_plan_and_bind(monkey
     if not keep_train_pgs:
         expected_pre.append("destroy_pgs:defer=True")
     expected_post = [
+        "collect_sources:coords=True",
         "plan_and_bind",
+        "finalize_fallback:coords=True",
         "sync_direct:verify=True",
         "rpc:zero_params",
         "sync_direct:verify=False",
@@ -2272,3 +2284,59 @@ def test_create_nixl_agent_uses_scoped_ucx_engine_config(monkeypatch: pytest.Mon
     with pytest.raises(RuntimeError, match="NIXL UCX backend is required"):
         create_nixl_agent("actor-sp2p-r1")
     assert created[1]["agent"].backends == []
+
+
+def test_parallel_coords_survives_destroyed_reloadable_process_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_parallel_coords resolves topology coordinates from group_info['ranks']
+    when ReloadableProcessGroup instances have already released their inner
+    NCCL communicators (group is None)."""
+    import sys
+    import types
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import UnifiedMegatronSource
+
+    class _DestroyedReloadablePG:
+        def __init__(self, ranks: list[int]) -> None:
+            self.group = None
+            self.group_info = {"ranks": ranks}
+
+        def rank(self) -> int:
+            raise AttributeError("'NoneType' object has no attribute 'rank'")
+
+        def size(self) -> int:
+            raise AttributeError("'NoneType' object has no attribute 'size'")
+
+    # Rank 39 in (PP=7, TP=8, CP=4, EP=32, ETP=1, EDP=1): pp=1, ep=7, dp_cp=0, tp=7, etp=0, edp=0
+    pp_pg = _DestroyedReloadablePG([7, 39, 71, 103, 135, 167, 199])
+    ep_pg = _DestroyedReloadablePG(list(range(32, 64)))
+    dp_cp_pg = _DestroyedReloadablePG([39, 47, 55, 63])
+    tp_pg = _DestroyedReloadablePG(list(range(32, 40)))
+    etp_pg = _DestroyedReloadablePG([39])
+    edp_pg = _DestroyedReloadablePG([39])
+
+    fake_mpu = types.ModuleType("megatron.core.mpu")
+    fake_mpu.get_pipeline_model_parallel_group = lambda: pp_pg
+    fake_mpu.get_pipeline_model_parallel_rank = pp_pg.rank
+    fake_mpu.get_expert_model_parallel_group = lambda: ep_pg
+    fake_mpu.get_expert_model_parallel_rank = ep_pg.rank
+    fake_mpu.get_data_parallel_group = lambda with_context_parallel=False: dp_cp_pg
+    fake_mpu.get_data_parallel_rank = lambda with_context_parallel=False: dp_cp_pg.rank()
+    fake_mpu.get_tensor_model_parallel_group = lambda: tp_pg
+    fake_mpu.get_tensor_model_parallel_rank = tp_pg.rank
+    fake_mpu.get_tensor_model_parallel_world_size = tp_pg.size
+    fake_mpu.get_expert_tensor_parallel_group = lambda: etp_pg
+    fake_mpu.get_expert_tensor_parallel_rank = etp_pg.rank
+    fake_mpu.get_expert_tensor_parallel_world_size = etp_pg.size
+    fake_mpu.get_expert_data_parallel_group = lambda: edp_pg
+    fake_mpu.get_expert_data_parallel_rank = edp_pg.rank
+
+    fake_megatron = types.ModuleType("megatron")
+    fake_mcore = types.ModuleType("megatron.core")
+    fake_mcore.mpu = fake_mpu
+    fake_megatron.core = fake_mcore
+    monkeypatch.setitem(sys.modules, "megatron", fake_megatron)
+    monkeypatch.setitem(sys.modules, "megatron.core", fake_mcore)
+    monkeypatch.setitem(sys.modules, "megatron.core.mpu", fake_mpu)
+
+    coords = UnifiedMegatronSource._parallel_coords(global_rank=39)
+    assert coords == (1, 7, 0, 7, 8, 0, 1, 0)

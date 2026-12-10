@@ -16,7 +16,7 @@ backup (`weights_backuper.get("actor")`) across ALL DP/CP/EDP replicas:
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -237,6 +237,29 @@ def extract_bf16_expert_regions(
     ]
 
 
+_MISSING = object()
+
+
+def _group_rank_and_size(
+    group: Any,
+    *,
+    rank_fn: Callable[[], int],
+    size_fn: Callable[[], int] | None = None,
+    global_rank: int | None = None,
+) -> tuple[int, int]:
+    """Read `(rank, size)` from a Megatron process group even when its inner
+    NCCL communicator has been released by `ReloadableProcessGroup`."""
+    if group is not None and getattr(group, "group", _MISSING) is None:
+        info = getattr(group, "group_info", None)
+        ranks = info.get("ranks") if isinstance(info, Mapping) else None
+        if ranks:
+            g_rank = int(global_rank) if global_rank is not None else int(dist.get_rank())
+            return list(ranks).index(g_rank), len(ranks)
+    r = int(rank_fn())
+    s = int(size_fn()) if size_fn is not None else 1
+    return r, s
+
+
 @dataclass(frozen=True)
 class _FallbackPlanItem:
     info: Any
@@ -257,22 +280,50 @@ class UnifiedMegatronSource:
         self._world_size = 1
 
     @staticmethod
-    def _parallel_coords() -> tuple[int, int, int, int, int, int, int, int]:
+    def _parallel_coords(global_rank: int | None = None) -> tuple[int, int, int, int, int, int, int, int]:
         from megatron.core import mpu
 
-        edp_fn = getattr(mpu, "get_expert_data_parallel_rank", None)
-        dp_r = int(mpu.get_data_parallel_rank(with_context_parallel=True))
-        edp_r = int(edp_fn()) if callable(edp_fn) else dp_r
-        return (
-            int(mpu.get_pipeline_model_parallel_rank()),
-            int(mpu.get_expert_model_parallel_rank()),
-            dp_r,
-            int(mpu.get_tensor_model_parallel_rank()),
-            int(mpu.get_tensor_model_parallel_world_size()),
-            int(mpu.get_expert_tensor_parallel_rank()),
-            int(mpu.get_expert_tensor_parallel_world_size()),
-            edp_r,
+        def _get_group(fn_name: str, **kwargs: Any) -> Any:
+            fn = getattr(mpu, fn_name, None)
+            return fn(**kwargs) if callable(fn) else None
+
+        pp_r, _ = _group_rank_and_size(
+            _get_group("get_pipeline_model_parallel_group"),
+            rank_fn=mpu.get_pipeline_model_parallel_rank,
+            global_rank=global_rank,
         )
+        ep_r, _ = _group_rank_and_size(
+            _get_group("get_expert_model_parallel_group"),
+            rank_fn=mpu.get_expert_model_parallel_rank,
+            global_rank=global_rank,
+        )
+        dp_r, _ = _group_rank_and_size(
+            _get_group("get_data_parallel_group", with_context_parallel=True),
+            rank_fn=lambda: mpu.get_data_parallel_rank(with_context_parallel=True),
+            global_rank=global_rank,
+        )
+        tp_r, tp_sz = _group_rank_and_size(
+            _get_group("get_tensor_model_parallel_group"),
+            rank_fn=mpu.get_tensor_model_parallel_rank,
+            size_fn=mpu.get_tensor_model_parallel_world_size,
+            global_rank=global_rank,
+        )
+        etp_r, etp_sz = _group_rank_and_size(
+            _get_group("get_expert_tensor_parallel_group"),
+            rank_fn=mpu.get_expert_tensor_parallel_rank,
+            size_fn=mpu.get_expert_tensor_parallel_world_size,
+            global_rank=global_rank,
+        )
+        edp_fn = getattr(mpu, "get_expert_data_parallel_rank", None)
+        if callable(edp_fn):
+            edp_r, _ = _group_rank_and_size(
+                _get_group("get_expert_data_parallel_group"),
+                rank_fn=edp_fn,
+                global_rank=global_rank,
+            )
+        else:
+            edp_r = dp_r
+        return (pp_r, ep_r, dp_r, tp_r, tp_sz, etp_r, etp_sz, edp_r)
 
     def collect_local_sources(
         self,
@@ -283,7 +334,7 @@ class UnifiedMegatronSource:
     ) -> tuple[list[SourceRegionSpec], dict[str, set[str]], dict[str, dict[str, Any]], dict[str, torch.Tensor]]:
         """Collect all direct-capable `SourceRegionSpec`s owned locally by this
         Actor rank."""
-        coords = parallel_coords if parallel_coords is not None else self._parallel_coords()
+        coords = parallel_coords if parallel_coords is not None else self._parallel_coords(global_rank=rank)
         _pp_r, _ep_r, _dp_r, tp_rank, tp_size, etp_rank, etp_size = coords[:7]
         converter = self.iterator._bridge_converter
         converter.init_tasks()
@@ -400,7 +451,7 @@ class UnifiedMegatronSource:
         Megatron param."""
         self._rank = rank
         self._world_size = world_size
-        coords = parallel_coords if parallel_coords is not None else self._parallel_coords()
+        coords = parallel_coords if parallel_coords is not None else self._parallel_coords(global_rank=rank)
         local_owned = sorted(self.iterator._vanilla_key_map.keys())
         local_m2l = {k: sorted(v) for k, v in local_megatron_to_logical.items()}
         my_entry = (rank, coords, local_owned, local_m2l)

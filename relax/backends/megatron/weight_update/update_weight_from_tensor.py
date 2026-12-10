@@ -102,6 +102,11 @@ class UpdateWeightFromTensor:
         self._shard_p2p_source: Any = None
         self._shard_p2p_bound_engines: tuple[Any, ...] = ()
         self._shard_p2p_sync_seq: int = 0
+        self._shard_p2p_parallel_coords: tuple[int, ...] | None = None
+        if self._use_shard_p2p and mpu.model_parallel_is_initialized():
+            from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import UnifiedMegatronSource
+
+            self._shard_p2p_parallel_coords = UnifiedMegatronSource._parallel_coords()
         self._colocate_gpu_counts: tuple[int, ...] = ()
 
         # requested: a consumer needs GPU weights kept until sync completes.
@@ -847,6 +852,9 @@ class UpdateWeightFromTensor:
             raise_if_any_rank_failed(ctrl_err, gloo_group, context)
             return replies
 
+        if self._shard_p2p_parallel_coords is None and mpu.model_parallel_is_initialized():
+            self._shard_p2p_parallel_coords = UnifiedMegatronSource._parallel_coords(global_rank=rank)
+
         run_consistency_audit = bool(
             getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
         )
@@ -895,7 +903,7 @@ class UpdateWeightFromTensor:
                 device=cur_device,
             )
             source_regions, m2l, candidate_specs, source_tensors = self._shard_p2p_source.collect_local_sources(
-                rank, megatron_local_weights
+                rank, megatron_local_weights, parallel_coords=self._shard_p2p_parallel_coords
             )
             schedule = self._shard_p2p_driver.plan_and_bind(
                 rollout_engines=all_engines,
@@ -913,6 +921,7 @@ class UpdateWeightFromTensor:
                 gloo_group=gloo_group,
                 local_megatron_to_logical=m2l,
                 direct_logical_params=schedule.direct_logical_params,
+                parallel_coords=self._shard_p2p_parallel_coords,
             )
             self._shard_p2p_bound_engines = tuple(all_engines)
             if rank == 0:
