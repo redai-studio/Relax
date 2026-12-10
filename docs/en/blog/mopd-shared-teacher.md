@@ -1,6 +1,6 @@
 ---
 title: "Relax Shared Teacher: Hot-swapping weights and scheduling replicas for MOPD"
-date: '2026-12-04'
+date: '2026-11-18'
 cover:
   src: /images/blog/mopd-shared-teacher/cover.webp
   alt: Shared Teacher switches weights and schedules replicas independently

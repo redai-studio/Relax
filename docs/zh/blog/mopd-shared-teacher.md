@@ -1,6 +1,6 @@
 ---
 title: "Relax Shared Teacher：面向 MOPD 的权重热切换与共享调度"
-date: '2026-12-04'
+date: '2026-11-18'
 cover:
   src: /images/blog/mopd-shared-teacher/cover.webp
   alt: Relax Shared Teacher 的权重热切换与共享调度
