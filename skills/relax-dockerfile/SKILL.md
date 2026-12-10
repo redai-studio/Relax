@@ -7,12 +7,10 @@ description: 修改或审查 Relax 的 Dockerfile、镜像构建脚本及依赖�
 
 先从 `Makefile` 和 CI 镜像入口确认受影响的 Dockerfile、target、平台与 `TRAIN_IMAGE` 来源。区分 BuildKit 的步骤缓存和按内容哈希复用的整镜像。新增或移动 `COPY`、bind mount、编译参数时，核对相关输入是否也进入调用方的镜像哈希。
 
-## 按节点选择 CUDA 驱动库
+## CUDA 驱动库
 
-- 不要把 CUDA compat 目录加入镜像默认的 `LD_LIBRARY_PATH` 或系统动态库搜索路径。基础镜像已注入该目录时，在最终镜像中移除该搜索路径。镜像可以保留 `cuda-compat` 包，供旧宿主机按需使用。
-- 通过 [CUDA compat 启动脚本](../../scripts/entrypoint/cuda_compat.py) 在相应节点的 CUDA 进程启动前选择驱动库。宿主驱动分支低于镜像内 compat 库的分支时，按需加入 compat 目录。同分支或更高分支使用宿主驱动，避免镜像中的兼容库抢先加载导致初始化失败。
-- SPMD 启动在每台机器启动 Ray 前选库。已有 Ray 集群要在启动 head 和 worker 前各自选库并补齐 NVSHMEM、Torch 库路径。默认 `ray-job.sh` 会把提交端的库路径连同 NVSHMEM、Torch 路径传给作业。集群已按节点配好时，用 `RELAX_RAY_LD_LIBRARY_PATH='${LD_LIBRARY_PATH}' bash scripts/entrypoint/ray-job.sh <recipe>` 提交，由 Ray 在目标节点展开路径。也可把同一个环境变量设在会委托给 `ray-job.sh` 的 recipe 前面。
-- CPU 测试需要导入 CUDA 扩展时，可以只在对应测试进程中加入 `${CUDA_HOME}/compat`。
+- 公开镜像保留基础镜像自带的 CUDA forward compatibility 包，默认使用宿主机提供的驱动库。构建时移除基础镜像预设的 compat 搜索路径，启动脚本沿用运行环境提供的库路径。
+- 无 GPU 的 CPU 测试导入 CUDA 扩展时，可以仅在测试进程中加入 `${CUDA_HOME}/compat`。
 
 ## 把高频变更放在后面
 
