@@ -292,8 +292,6 @@ class BoundedApptainerEnvironment(SingularityEnvironment):
         system_prompt = self._staging_dir / "system_prompt.txt"
         system_prompt_target = "/run/claude-code-system-prompt.txt"
         shutil.copy(recipe / "bootstrap.sh", self._staging_dir / "bootstrap.sh")
-        if self._resource_guard.required:
-            shutil.copy(recipe / "resource_release.py", self._staging_dir / "resource_release.py")
         shutil.copy(recipe / "git_prepare.py", self._staging_dir / "git_prepare.py")
         node_cpu_helper = self._staging_dir / "node_cpu_limit.cjs"
         shutil.copy(recipe / "node_cpu_limit.cjs", node_cpu_helper)
@@ -349,19 +347,6 @@ class BoundedApptainerEnvironment(SingularityEnvironment):
                 "--workdir",
                 self._workdir,
             ]
-            if self._resource_guard.required:
-                self._resource_nonce = secrets.token_hex(24)
-                self._resource_identity_file = self._staging_dir / f"task-cgroup-{port_attempt}.json"
-                self._resource_accepted_file = self._staging_dir / f"task-cgroup-{port_attempt}.accepted"
-                bootstrap_cmd = [
-                    "/opt/python/bin/python3.12",
-                    "-I",
-                    "/staging/resource_release.py",
-                    f"/staging/{self._resource_identity_file.name}",
-                    f"/staging/{self._resource_accepted_file.name}",
-                    self._resource_nonce,
-                    *bootstrap_cmd,
-                ]
             command = [
                 "apptainer",
                 "exec",
@@ -426,24 +411,6 @@ class BoundedApptainerEnvironment(SingularityEnvironment):
 
         raise last_error or RuntimeError("Bounded Apptainer server failed to start after retries")
 
-    def _capture_task_resource(self) -> None:
-        guard = self._resource_guard
-        if not guard.required or guard.identity is not None:
-            return
-        try:
-            identity = json.loads(self._resource_identity_file.read_text())
-        except FileNotFoundError:
-            return
-        if identity.get("nonce") != self._resource_nonce:
-            raise RuntimeError("Task cgroup startup identity differs")
-        guard.capture(
-            identity["cgroup"],
-            cpus=self._effective_cpus,
-            memory_bytes=self._effective_memory_mb * 2**20,
-            pids=self._pids_limit,
-        )
-        self._resource_accepted_file.write_text(self._resource_nonce)
-
     def _server_diagnostic(self) -> str:
         if self._server_log_path is None or not self._server_log_path.exists():
             return ""
@@ -456,7 +423,6 @@ class BoundedApptainerEnvironment(SingularityEnvironment):
         # Harbor owns the total environment-start budget, including SIF acquisition
         # and Git preparation. A live container may legitimately need over 60s.
         while self._server_process.returncode is None:
-            self._capture_task_resource()
             if self._server_port == 0:
                 try:
                     port = int(self._server_port_file.read_text())
@@ -562,11 +528,6 @@ class BoundedApptainerEnvironment(SingularityEnvironment):
                 else:
                     cleanup["group_signal_attempts_truncated"] = True
 
-        if process and self._resource_guard.required and self._resource_guard.identity is None:
-            try:
-                self._capture_task_resource()
-            except Exception as error:
-                self.logger.warning(f"Task identity capture failed before cleanup: {error}")
         if self._server_process:
             try:
                 signal_group(self._server_process.pid, signal.SIGTERM)
@@ -630,7 +591,6 @@ class BoundedApptainerEnvironment(SingularityEnvironment):
                     tail = self._server_diagnostic()
                     for secret in (
                         getattr(self, "_exec_token", None),
-                        getattr(self, "_resource_nonce", None),
                         self._resource_guard.attempt_nonce,
                         os.environ.get("RELAX_RESOURCE_RELEASE_NONCE"),
                     ):
@@ -660,7 +620,7 @@ class BoundedApptainerEnvironment(SingularityEnvironment):
             await self._stop_server()
         finally:
             try:
-                # Task release is settled by the original supervisor/cgroup
+                # Task release is settled by the original supervisor
                 # proof above. Publish it before potentially slow host file GC;
                 # Relax still requires the managed process group to be closed.
                 self._resource_guard.finish()

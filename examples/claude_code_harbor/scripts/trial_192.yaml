@@ -1,0 +1,30 @@
+# Qwen3.8-Flash-Next: 64 actor + 128 rollout GPUs (192 total).
+# Required recipe configuration; these values override inherited recipe environment variables.
+# Usage:
+#   TRIAL_CONFIG=examples/claude_code_harbor/scripts/trial_192.yaml \
+#     bash examples/claude_code_harbor/scripts/start.sh
+# MODEL_DIR, DATA_DIR, SAVE_DIR and prepared Harbor/Ray paths remain environment inputs.
+# TRIAL_CONFIG may select another required YAML file; recipe values come only from that file.
+env:
+  # Paths here are relative to this file. TP8: 8 Prefill + 8 Decode engines.
+  SGLANG_CONFIG: ./pd-hicache-cpu-8p8d-tp8.yaml
+
+  # One update = 64 prompt groups x group_size 8 = GBS 512.
+  N_SAMPLES: 8
+  ROLLOUT_BATCH_SIZE: 64
+
+  # 128 Runtime + 8 Prepare = 136 resident groups = 1088 logical Sessions.
+  # AGENTIC_CONCURRENCY defaults to their sum; do not duplicate it here.
+  AGENTIC_RUNTIME_GROUPS: 128
+  AGENTIC_PREPARE_GROUPS: 8
+  HARBOR_SESSION_CAPACITY_PER_NODE: 56
+
+  # TQ shard count. R3 replay budget is fixed in the run script.
+  NUM_DATA_STORAGE_UNITS: 24
+
+  NUM_ROLLOUT: 200
+  SAVE_INTERVAL: 20
+  MAX_ACTOR_CKPT_TO_KEEP: 2
+  MAX_OUTPUT_TOKENS: 32768
+  # Context length remains claude_code.max_context_tokens in ../config.yaml (131072).
+  ENABLE_MOONCAKE_L3: 0
