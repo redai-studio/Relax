@@ -380,7 +380,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     # ------------------------------------------------------------------
 
     def train(self, rollout_id: int) -> None:
-        self.wake_up()
         if self.args.debug_train_only:
             logger.info(f"[fsdp_turbo] debug train only: rollout_id={rollout_id}")
             rollout_data = get_debug_data(
@@ -454,6 +453,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             raise ValueError("fsdp_turbo requires matching visual forward participation across ranks per microbatch")
 
     def _train_actor(self, rollout_id: int, rollout_data: dict) -> None:
+        self.wake_up()
         # Close stale half-open intervals before starting full-step train so a prior exception cannot
         # leave timer state that masks the next error.
         if "train" in Timer().start_time:
