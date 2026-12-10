@@ -657,6 +657,7 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch: pyt
 
     # Simulate 8 ranks: TP=2, PP=1, DP=4, EP=8, ETP=1 -> rank r has (pp=0, ep=r, dp=r//2, tp=r%2, tp_sz=2, etp=0, etp_sz=1, edp=0)
     simulated_entries = [(r, (0, r, r // 2, r % 2, 2, 0, 1, 0), [info_a_log.name], {}) for r in range(8)]
+    coords_by_rank = {r: coords for r, coords, _, _ in simulated_entries}
 
     def fake_all_gather(out_list, _obj, group=None):
         out_list[:] = simulated_entries
@@ -670,9 +671,15 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch: pyt
         gloo_group=object(),
         local_megatron_to_logical={},
         direct_logical_params=frozenset(),
-        parallel_coords=(0, 0, 0, 0, 2, 0, 1, 0),
+        parallel_coords=coords_by_rank[0],
     )
     assert fb_bytes == info_a_log.size * 2
+    assert len(src._fallback_plan) == 1
+    owners = src._fallback_plan[0].owner_ranks
+    assert len(owners) == 2 and len(set(owners)) == 2
+    # Elected owners must belong to one complete TP group (same (pp, dp), exact TP ranks [0, 1])
+    assert len({(coords_by_rank[r][0], coords_by_rank[r][2]) for r in owners}) == 1
+    assert [coords_by_rank[r][3] for r in owners] == [0, 1]
 
     # Missing tp=1 shard must raise RuntimeError (never silently concatenate partial/wrong shards)
     broken_entries = [(0, (0, 0, 0, 0, 2, 0, 1, 0), [info_a_log.name], {})]
@@ -686,35 +693,44 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch: pyt
             gloo_group=object(),
             local_megatron_to_logical={},
             direct_logical_params=frozenset(),
-            parallel_coords=(0, 0, 0, 0, 2, 0, 1, 0),
+            parallel_coords=coords_by_rank[0],
         )
 
-    # Restore full 8-rank plan and execute the real fallback iterator + production
-    # _restore_tp_weight helper (never stubbing the restoration logic).
+    # Restore full 8-rank plan on the elected converter rank and execute the real
+    # fallback iterator + production _restore_tp_weight with fixed global-rank -> shard data.
     pytest.importorskip("megatron.core", reason="TP fallback restoration requires Megatron Core", exc_type=ImportError)
     monkeypatch.setattr(dist, "all_gather_object", fake_all_gather)
+    exec_rank = owners[0]
     src.finalize_fallback_plan(
-        rank=0,
+        rank=exec_rank,
         world_size=8,
         gloo_group=object(),
         local_megatron_to_logical={},
         direct_logical_params=frozenset(),
-        parallel_coords=(0, 0, 0, 0, 2, 0, 1, 0),
+        parallel_coords=coords_by_rank[exec_rank],
     )
+    assert src._fallback_plan[0].owner_ranks == owners
 
     from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as us
 
     tp0_shard = torch.arange(16, dtype=torch.float32)
     tp1_shard = torch.arange(100, 116, dtype=torch.float32)
+    shard_by_global_rank = {r: (tp0_shard if coords_by_rank[r][3] == 0 else tp1_shard) for r in range(8)}
     expected_full = torch.cat([tp0_shard, tp1_shard], dim=0)
 
     def _fake_gloo_gather(local_pairs, *, rank, world_size, gloo_group):
-        if any(k.startswith("0\x00") for k, _ in local_pairs):
-            return list(local_pairs) + [(f"1\x00{info_a_log.name}", tp1_shard)]
+        if any("\x00" in k for k, _ in local_pairs):
+            out = list(local_pairs)
+            for peer in owners:
+                if peer != rank:
+                    out.append((f"{owners.index(peer)}\x00{info_a_log.name}", shard_by_global_rank[peer]))
+            return out
         return list(local_pairs)
 
     monkeypatch.setattr(us, "_gloo_gather_named_tensors", _fake_gloo_gather)
-    chunks = list(src.iter_fallback_hf_chunks({"v_alog": tp0_shard}, gloo_group=object(), chunk_bytes=4096))
+    chunks = list(
+        src.iter_fallback_hf_chunks({"v_alog": shard_by_global_rank[exec_rank]}, gloo_group=object(), chunk_bytes=4096)
+    )
     assert len(chunks) == 1
     assert len(chunks[0]) == 1
     hf_name, restored = chunks[0][0]
@@ -888,12 +904,14 @@ def test_colocate_driver_error_coordination_across_ranks(monkeypatch) -> None:
 
 
 def test_asymmetric_qkv_source_and_vlm_target_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Core adapter checks: asymmetric v_head_dim QKVMapping source regions,
-    VLM namespace/mapper resolution, and safety guards on packed QKV."""
+    """End-to-end bit-exact QKV check: asymmetric v_head_dim != kv_channels
+    source slices + VLM namespace target adapter + rollout TP > kv_groups KV
+    replication, plus negative safety guards."""
     import sys
     import types
 
     from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
+    from relax.backends.sglang.shard_p2p_loader import describe_target_regions
     from relax.backends.sglang.tp_shard_adapters import target_parameter
 
     class QKVMapping:
@@ -920,15 +938,32 @@ def test_asymmetric_qkv_source_and_vlm_target_adapters(monkeypatch: pytest.Monke
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "megatron.bridge.models.conversion.param_mapping", fake_pm)
 
-    hidden, heads, groups, qk_dim, v_dim, tp = 32, 16, 4, 12, 8, 4
-    shard_rows = (heads * qk_dim + groups * qk_dim + groups * v_dim) // tp
-    shard = torch.zeros((shard_rows, hidden), dtype=torch.bfloat16)
-    shard.partition_dim = 0
-    shard.partition_stride = 1
+    hidden, heads, groups, qk_dim, v_dim = 16, 16, 4, 12, 8
+    actor_tp, rollout_tp = 4, 8  # rollout_tp > groups exercises KV replication (replicas = 2)
+    torch.manual_seed(13)
+    gold_q = torch.randn((heads * qk_dim, hidden), dtype=torch.bfloat16)
+    gold_k = torch.randn((groups * qk_dim, hidden), dtype=torch.bfloat16)
+    gold_v = torch.randn((groups * v_dim, hidden), dtype=torch.bfloat16)
+    q_per_group = heads // groups
+    packed_full = torch.cat(
+        [
+            torch.cat(
+                [
+                    gold_q[g * q_per_group * qk_dim : (g + 1) * q_per_group * qk_dim],
+                    gold_k[g * qk_dim : (g + 1) * qk_dim],
+                    gold_v[g * v_dim : (g + 1) * v_dim],
+                ],
+                dim=0,
+            )
+            for g in range(groups)
+        ],
+        dim=0,
+    ).contiguous()
+
     hf_names = {
-        "q": "model.layers.0.self_attn.q_proj.weight",
-        "k": "model.layers.0.self_attn.k_proj.weight",
-        "v": "model.layers.0.self_attn.v_proj.weight",
+        "q": "language_model.model.layers.0.self_attn.q_proj.weight",
+        "k": "language_model.model.layers.0.self_attn.k_proj.weight",
+        "v": "language_model.model.layers.0.self_attn.v_proj.weight",
     }
     cfg = SimpleNamespace(
         hidden_size=hidden,
@@ -939,62 +974,140 @@ def test_asymmetric_qkv_source_and_vlm_target_adapters(monkeypatch: pytest.Monke
         attention_output_gate=False,
     )
     src_name = "module.decoder.layers.0.self_attention.linear_qkv.weight"
-    task = SimpleNamespace(
-        mapping=_AsymQKVMapping(hf_names, 1, tp),
-        global_param_name=src_name,
-        megatron_module=SimpleNamespace(config=cfg),
-    )
-    regions = {item["hf"]: item for item in local_tp_regions(src_name, shard, task, 1, tp)}
-    assert regions[hf_names["q"]]["global_shape"] == [heads * qk_dim, hidden]
-    assert regions[hf_names["k"]]["global_shape"] == [groups * qk_dim, hidden]
-    assert regions[hf_names["v"]]["global_shape"] == [groups * v_dim, hidden]
-    assert regions[hf_names["v"]]["offset"] == [v_dim, 0]
 
-    # Symmetric or gated QKVMapping subclass stays fallback
-    for bad_fields in ({"v_head_dim": qk_dim}, {"attention_output_gate": True}):
-        bad_cfg = SimpleNamespace(**{**cfg.__dict__, **bad_fields})
-        bad_task = SimpleNamespace(
-            mapping=_AsymQKVMapping(hf_names, 0, tp),
+    actor_eps = [EndpointIdentity(rank=r, hostname="n0", boot_id="b0", local_rank=r) for r in range(actor_tp)]
+    source_regions: list[SourceRegionSpec] = []
+    source_tensors_by_rank: dict[int, dict[str, torch.Tensor]] = {}
+    candidate_specs: dict[str, dict[str, object]] = {}
+    for r in range(actor_tp):
+        shard = packed_full.chunk(actor_tp, dim=0)[r].contiguous()
+        shard.partition_dim = 0
+        shard.partition_stride = 1
+        source_tensors_by_rank[r] = {src_name: shard}
+        task = SimpleNamespace(
+            mapping=_AsymQKVMapping(hf_names, r, actor_tp),
             global_param_name=src_name,
-            megatron_module=SimpleNamespace(config=bad_cfg),
+            megatron_module=SimpleNamespace(config=cfg),
         )
-        with pytest.raises(NotImplementedError):
-            local_tp_regions(src_name, shard, bad_task, 0, tp)
+        items = local_tp_regions(src_name, shard, task, r, actor_tp)
+        assert len(items) == 3
+        for item in items:
+            hf = item["hf"]
+            candidate_specs.setdefault(hf, {"shape": list(item["global_shape"]), "dtype": item["dtype"]})
+            source_regions.append(
+                SourceRegionSpec(
+                    source_rank=r,
+                    source_param=src_name,
+                    logical_param=hf,
+                    region=TensorRegion.from_descriptor(item, itemsize=item["itemsize"]),
+                    dtype=item["dtype"],
+                )
+            )
 
-    # Target adapter: VLM namespace stripping + mapper + packed QKV negative guards
+    class UnquantizedLinearMethod:
+        pass
+
+    class QKVParallelLinear(torch.nn.Module):
+        def __init__(self, tp_rank: int, tp_size: int) -> None:
+            super().__init__()
+            self.tp_rank = tp_rank
+            self.tp_size = tp_size
+            self.use_presharded_weights = False
+            self.quant_method = UnquantizedLinearMethod()
+            self.total_num_heads = heads
+            self.total_num_kv_heads = groups
+            self.head_size = qk_dim
+            self.v_head_size = v_dim
+            self.num_kv_head_replicas = max(1, tp_size // groups)
+            kv_heads_local = max(1, groups // tp_size)
+            self.q_proj_shard_size = (heads // tp_size) * qk_dim
+            self.kv_proj_shard_size = kv_heads_local * qk_dim
+            self.v_proj_shard_size = kv_heads_local * v_dim
+            total_rows = self.q_proj_shard_size + self.kv_proj_shard_size + self.v_proj_shard_size
+            self.weight = torch.nn.Parameter(torch.zeros((total_rows, hidden), dtype=torch.bfloat16))
+            self.weight.output_dim = 0
+            self.weight.weight_loader = self.weight_loader
+
+        def weight_loader(self, *_args, **_kwargs) -> None:
+            pass
+
+    QKVParallelLinear.__module__ = "sglang.srt.layers.linear"
+
     class _VLMModel(torch.nn.Module):
         hf_to_sglang_mapper = SimpleNamespace(
             apply_list=lambda names: [n.replace(".block_sparse_moe.", ".mlp.") for n in names]
         )
         packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"], "gate_up_proj": ["gate_proj", "up_proj"]}
 
-        def __init__(self) -> None:
+        def __init__(self, tp_rank: int, tp_size: int) -> None:
             super().__init__()
             self.config = SimpleNamespace(text_config=SimpleNamespace(attention_k_eq_v=False))
             self.model = torch.nn.Module()
             self.model.embed_tokens = torch.nn.Linear(4, 4, bias=False)
             layer = torch.nn.Module()
             layer.self_attn = torch.nn.Module()
-            layer.self_attn.qkv_proj = torch.nn.Linear(4, 4, bias=False)
+            layer.self_attn.qkv_proj = QKVParallelLinear(tp_rank, tp_size)
             layer.mlp = torch.nn.Module()
             layer.mlp.shared_experts = torch.nn.Module()
             layer.mlp.shared_experts.gate_up_proj = torch.nn.Linear(4, 4, bias=False)
             self.model.layers = torch.nn.ModuleList([layer])
 
-    m = _VLMModel()
-    assert target_parameter(m, "language_model.model.embed_tokens.weight") == ("model.embed_tokens.weight", None)
-    assert target_parameter(m, "language_model.model.layers.0.self_attn.q_proj.weight") == (
-        "model.layers.0.self_attn.qkv_proj.weight",
-        "q",
+    rollout_models = {r: _VLMModel(r, rollout_tp) for r in range(rollout_tp)}
+    rollout_eps = [
+        EndpointIdentity(rank=r, hostname="n1", boot_id="b1", local_rank=r, tp_rank=r) for r in range(rollout_tp)
+    ]
+    replies = [
+        {"rollout_rank": r, "target_regions": describe_target_regions(rollout_models[r], r, candidate_specs)}
+        for r in range(rollout_tp)
+    ]
+    schedule = build_slot_schedule(
+        actor_eps,
+        rollout_eps,
+        source_regions,
+        deserialize_target_regions(replies),
+        slot_bytes=64 * 1024,
+        all_logical_params=sorted(candidate_specs.keys()),
     )
-    assert target_parameter(m, "language_model.model.layers.0.block_sparse_moe.shared_experts.gate_proj.weight") == (
+    assert schedule.fallback_logical_params == frozenset()
+    dst_tensors = {r: {k: p.detach() for k, p in m.named_parameters()} for r, m in rollout_models.items()}
+    execute_schedule_cpu_sim(schedule.slots_by_src, source_tensors_by_rank, dst_tensors, slot_bytes=64 * 1024)
+    for r, m in rollout_models.items():
+        # Replicated KV: num_kv_head_replicas = 8 // 4 = 2 -> rank r receives KV group r // 2
+        expected = torch.cat(
+            [
+                gold_q.chunk(rollout_tp, dim=0)[r],
+                gold_k.chunk(groups, dim=0)[r // 2],
+                gold_v.chunk(groups, dim=0)[r // 2],
+            ],
+            dim=0,
+        )
+        assert torch.equal(m.model.layers[0].self_attn.qkv_proj.weight.detach(), expected)
+
+    # Negative guards: symmetric/gated QKVMapping subclass stays fallback; VLM mapper & safety checks
+    shard0 = source_tensors_by_rank[0][src_name]
+    for bad_fields in ({"v_head_dim": qk_dim}, {"attention_output_gate": True}):
+        bad_cfg = SimpleNamespace(**{**cfg.__dict__, **bad_fields})
+        bad_task = SimpleNamespace(
+            mapping=_AsymQKVMapping(hf_names, 0, actor_tp),
+            global_param_name=src_name,
+            megatron_module=SimpleNamespace(config=bad_cfg),
+        )
+        with pytest.raises(NotImplementedError):
+            local_tp_regions(src_name, shard0, bad_task, 0, actor_tp)
+
+    m0 = rollout_models[0]
+    assert target_parameter(m0, "language_model.model.embed_tokens.weight") == ("model.embed_tokens.weight", None)
+    assert target_parameter(m0, "language_model.model.layers.0.block_sparse_moe.shared_experts.gate_proj.weight") == (
         "model.layers.0.mlp.shared_experts.gate_up_proj.weight",
         0,
     )
-    assert target_parameter(m, "language_model.model.layers.0.self_attn.index_q_proj.weight") is None
-    assert target_parameter(m, "vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight") is None
-    m.config.text_config.attention_k_eq_v = True
-    assert target_parameter(m, "language_model.model.layers.0.self_attn.q_proj.weight") is None
+    assert target_parameter(m0, "language_model.model.layers.0.self_attn.index_q_proj.weight") is None
+    assert target_parameter(m0, "vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight") is None
+    m0.config.text_config.attention_k_eq_v = True
+    assert target_parameter(m0, "language_model.model.layers.0.self_attn.q_proj.weight") is None
+    m0.config.text_config.attention_k_eq_v = False
+    m0.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj", "gate_proj"]}
+    assert target_parameter(m0, "language_model.model.layers.0.self_attn.q_proj.weight") is None
 
 
 def test_create_nixl_agent_uses_scoped_ucx_engine_config(monkeypatch: pytest.MonkeyPatch) -> None:
