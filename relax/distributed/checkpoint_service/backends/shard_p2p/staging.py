@@ -8,7 +8,8 @@ Hard invariants:
 2. ZERO dynamic GPU tensor allocations inside `TMS.disable()` on steady-state steps
    (eliminates the +64 MiB/cycle PyTorch CachingAllocator x TMS drift).
 3. ZERO per-tensor `ibv_reg_mr` on SGLang parameters; only `tx_buf[2]` and `rx_buf[2]`
-   are registered once at startup with `UCX_RCACHE_ENABLE=n`.
+   are registered once at startup using scoped UCX backend config
+   (`RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda`).
 4. Single-thread non-blocking Ping-Pong state machine driven by CUDA Event `.query()`
    and 8-byte NIXL `notif` messages (`struct.pack("<II", version, slot_id)`).
 """
@@ -185,19 +186,28 @@ def import_ipc_buffer(payload: Mapping[str, Any], device_index: int) -> torch.Te
     )
 
 
+_UCX_ENGINE_CONFIG = "RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda"
+
+
 def create_nixl_agent(name_prefix: str) -> Any:
-    """Instantiate a NIXL UCX agent with strict thread safety and rcache
-    disabled."""
-    os.environ.setdefault("UCX_RCACHE_ENABLE", "n")
-    os.environ.setdefault("UCX_CUDA_IPC_CACHE", "n")
+    """Instantiate a NIXL UCX agent with scoped backend config (no `os.environ`
+    mutation).
+
+    Passes ``RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda`` via NIXL's backend
+    ``engine_config`` so other modules in Actor/Rollout are untouched, explicit
+    ``UCX_*`` environment overrides are still respected by NIXL, and UCX's
+    GDAKI (``rc_gda``) transport does not retain primary CUDA contexts on
+    sibling NUMA-local GPUs in multi-GPU colocate processes.
+    """
     from nixl._api import nixl_agent, nixl_agent_config, nixl_thread_sync_t
 
     agent = nixl_agent(
         f"{name_prefix}-{uuid.uuid4().hex[:10]}",
-        nixl_agent_config(backends=["UCX"], sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_STRICT),
+        nixl_agent_config(backends=[], sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_STRICT),
     )
     if "UCX" not in agent.get_plugin_list():
         raise RuntimeError("NIXL UCX backend is required for Shard P2P")
+    agent.create_backend("UCX", {"engine_config": _UCX_ENGINE_CONFIG})
     return agent
 
 

@@ -2209,3 +2209,62 @@ def test_consistency_audit_releases_non_fallback_pgs_before_plan_and_bind(monkey
         "rpc:fingerprints",
     ]
     assert events == expected_pre + expected_post
+
+
+def test_create_nixl_agent_uses_scoped_ucx_engine_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """create_nixl_agent configures UCX locally via engine_config (excluding
+    rc_gda) without mutating process-wide UCX_* environment variables."""
+    import os
+    import sys
+    import types
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
+        _UCX_ENGINE_CONFIG,
+        create_nixl_agent,
+    )
+
+    for key in ("UCX_RCACHE_ENABLE", "UCX_CUDA_IPC_CACHE", "UCX_TLS"):
+        monkeypatch.delenv(key, raising=False)
+
+    created: list[dict[str, object]] = []
+    available_plugins = ["UCX", "POSIX"]
+
+    class _FakeSyncMode:
+        NIXL_THREAD_SYNC_STRICT = "STRICT"
+
+    class _FakeAgent:
+        def __init__(self, name: str, cfg: dict[str, object]) -> None:
+            self.name = name
+            self.cfg = cfg
+            self.backends: list[tuple[str, dict[str, str]]] = []
+            created.append({"name": name, "cfg": cfg, "agent": self})
+
+        def get_plugin_list(self) -> list[str]:
+            return list(available_plugins)
+
+        def create_backend(self, name: str, params: dict[str, str]) -> None:
+            self.backends.append((name, dict(params)))
+
+    fake_api = types.ModuleType("nixl._api")
+    fake_api.nixl_agent = _FakeAgent
+    fake_api.nixl_agent_config = lambda **kw: kw
+    fake_api.nixl_thread_sync_t = _FakeSyncMode
+    fake_pkg = types.ModuleType("nixl")
+    fake_pkg._api = fake_api
+    monkeypatch.setitem(sys.modules, "nixl", fake_pkg)
+    monkeypatch.setitem(sys.modules, "nixl._api", fake_api)
+
+    agent = create_nixl_agent("actor-sp2p-r0")
+    assert len(created) == 1
+    assert created[0]["name"].startswith("actor-sp2p-r0-")
+    assert created[0]["cfg"] == {"backends": [], "sync_mode": "STRICT"}
+    assert agent.backends == [("UCX", {"engine_config": _UCX_ENGINE_CONFIG})]
+    assert _UCX_ENGINE_CONFIG == "RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda"
+    for key in ("UCX_RCACHE_ENABLE", "UCX_CUDA_IPC_CACHE", "UCX_TLS"):
+        assert key not in os.environ
+
+    # Missing UCX plugin raises before create_backend is called
+    available_plugins[:] = ["POSIX"]
+    with pytest.raises(RuntimeError, match="NIXL UCX backend is required"):
+        create_nixl_agent("actor-sp2p-r1")
+    assert created[1]["agent"].backends == []
