@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# MoK BF16/FSDP 128K–1M SFT on 32 GPUs; native supports legacy checkpoints.
+# Qwen3.8 and Qwen4 SFT on 32 GPUs with length-specific MoK recipes.
 # Use the image built with the long-context prerequisites and PLE optimization.
 # Required paths must be accessible on every node. DRY_RUN=1 never submits a job.
 set -eo pipefail
@@ -22,37 +22,66 @@ for arg in "$@"; do
             exit 2 ;;
     esac
 done
-export QWEN38_BACKEND_PROFILE="${QWEN38_BACKEND_PROFILE:-mok-fsdp-bf16}"
+default_backend_profile=mok-fsdp-bf16
+if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]]; then
+    CONTEXT_LENGTH="${CONTEXT_LENGTH:-128k}"
+    default_backend_profile=mok-bf16-ddp
+    if [[ -z "${QWEN38_BACKEND_PROFILE:-}" && "${RESUME:-0}" == 1 &&
+          -n "${SAVE_DIR:-}" && -n "${EXP_NAME:-}" ]]; then
+        resume_manifest="${LOAD_DIR:-${SAVE_DIR}/${EXP_NAME}}/recipe-config.json"
+        if [[ -f "${resume_manifest}" ]]; then
+            default_backend_profile=$(python3 -c \
+                'import json, sys; print(json.load(sys.stdin)["profile"]["backend_profile"])' < "${resume_manifest}")
+        fi
+    fi
+fi
+export QWEN38_BACKEND_PROFILE="${QWEN38_BACKEND_PROFILE:-${default_backend_profile}}"
 case "${QWEN38_BACKEND_PROFILE}" in
-    native|mok-fsdp-bf16) ;;
-    *) echo 'QWEN38_BACKEND_PROFILE must be native or mok-fsdp-bf16' >&2; exit 2 ;;
+    native)
+        [[ "${QWEN_LONG_CONTEXT_MODEL}" != qwen4 ]] || { echo 'Qwen4 requires a MoK BF16 profile' >&2; exit 2; }
+        ;;
+    mok-fsdp-bf16) ;;
+    mok-bf16-ddp)
+        [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]] || { echo 'mok-bf16-ddp is a Qwen4 profile' >&2; exit 2; }
+        ;;
+    *) echo 'QWEN38_BACKEND_PROFILE must be native, mok-fsdp-bf16 or mok-bf16-ddp' >&2; exit 2 ;;
 esac
 if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 && "${RELAX_SKIP_NONFINITE_GRAD:-0}" == 1 ]]; then
     echo 'RELAX_SKIP_NONFINITE_GRAD=1 is incompatible with MoK/FSDP' >&2; exit 2
 fi
-if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]]; then
-    [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]] || { echo 'Qwen4 requires MoK BF16/FSDP' >&2; exit 2; }
-    CONTEXT_LENGTH="${CONTEXT_LENGTH:-128k}"
-fi
 export CONTEXT_LENGTH="${CONTEXT_LENGTH:-512k}"
 case "${CONTEXT_LENGTH}" in
+    32k)
+        [[ "${QWEN38_BACKEND_PROFILE}" == mok-bf16-ddp ]] || { echo '32k requires the Qwen4 MoK BF16/DDP profile' >&2; exit 2; }
+        SEQ_LENGTH=32768; CP_SIZE=1; budget=32768; transport=halo
+        ;;
     128k) SEQ_LENGTH=131072; CP_SIZE=8; budget=16384; transport=halo ;;
     256k) SEQ_LENGTH=262144; CP_SIZE=8; budget=32768; transport=halo ;;
     512k) SEQ_LENGTH=524288; CP_SIZE=8; budget=65536; transport=full ;;
     1m) SEQ_LENGTH=1048576; CP_SIZE=16; budget=32768; transport=adaptive ;;
-    *) echo 'CONTEXT_LENGTH must be 128k, 256k, 512k or 1m' >&2; exit 2 ;;
+    *) echo 'CONTEXT_LENGTH must be 32k, 128k, 256k, 512k or 1m' >&2; exit 2 ;;
 esac
 PP_SIZE=2
 DEFAULT_LAYOUT='Et*24|t*24mL'
 TOKEN_DISPATCHER=flex
 CKPT_FORMAT=torch_dist
-if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
+default_gbs=32; default_omp_threads=24; logits_chunk_size=2048
+if [[ "${QWEN38_BACKEND_PROFILE}" != native ]]; then
     PP_SIZE=1; CP_SIZE=8; budget=$((SEQ_LENGTH / CP_SIZE)); transport=halo
-    DEFAULT_LAYOUT='Et*48mL'; TOKEN_DISPATCHER=alltoall; CKPT_FORMAT=fsdp_dtensor
+    DEFAULT_LAYOUT='Et*48mL'; TOKEN_DISPATCHER=alltoall
+    if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then CKPT_FORMAT=fsdp_dtensor; fi
     if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]]; then
         case "${CONTEXT_LENGTH}" in
             128k) CP_SIZE=1 ;; 256k) CP_SIZE=2 ;; 512k) CP_SIZE=4 ;; 1m) CP_SIZE=8 ;;
         esac
+        if [[ "${QWEN38_BACKEND_PROFILE}" == mok-bf16-ddp ]]; then
+            case "${CONTEXT_LENGTH}" in
+                32k) CP_SIZE=1; default_gbs=128 ;;
+                128k) default_gbs=512 ;;
+                256k) CP_SIZE=4 ;;
+            esac
+            default_omp_threads=1; logits_chunk_size=32768
+        fi
         budget=$((SEQ_LENGTH / CP_SIZE)); DEFAULT_LAYOUT='Et*40mL'
         export QWEN38_DOSA_VARIANT="${QWEN38_DOSA_VARIANT:-boundary}"
         dosa_interval_default='{"coarse_rows":128,"coarse_keys":128,"chunk_rows":1024,"compact_tile":1024,"refine_tile":64,"capacity":256,"half_scores":true,"boundary_reuse_topk":true}'
@@ -61,11 +90,13 @@ if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
     export QWEN38_CUDA_DEVICE_MAX_CONNECTIONS="${QWEN38_CUDA_DEVICE_MAX_CONNECTIONS:-32}"
     default_pointwise=0; default_offload=0
     if (( SEQ_LENGTH >= 524288 )); then default_pointwise=32768; default_offload=1; fi
+    if [[ "${QWEN38_BACKEND_PROFILE}" == mok-bf16-ddp && "${CONTEXT_LENGTH}" == 1m ]]; then default_offload=0; fi
 elif [[ "${CONTEXT_LENGTH}" != 512k && "${CONTEXT_LENGTH}" != 1m ]]; then
     echo '128k/256k require QWEN38_BACKEND_PROFILE=mok-fsdp-bf16' >&2; exit 2
 fi
 export SEQ_LENGTH CP_SIZE
 MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-${budget}}"
+GBS="${GBS:-${default_gbs}}"
 export QWEN38_PLE_INPUT_HALO_TRANSPORT="${QWEN38_PLE_INPUT_HALO_TRANSPORT:-${transport}}"
 case "${RESUME:-0}" in
     0|1) ;;
@@ -203,7 +234,7 @@ ENV_ARGS=(
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K=32
     RELAX_QWEN38_QSA_SELECTOR_COMPILE=1
 )
-if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
+if [[ "${QWEN38_BACKEND_PROFILE}" != native ]]; then
     filtered_env=()
     for entry in "${ENV_ARGS[@]}"; do
         case "${entry%%=*}" in
@@ -214,7 +245,7 @@ if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
     done
     ENV_ARGS=("${filtered_env[@]}"
         PYTHONUNBUFFERED=1
-        "OMP_NUM_THREADS=${OMP_NUM_THREADS:-24}"
+        "OMP_NUM_THREADS=${OMP_NUM_THREADS:-${default_omp_threads}}"
         "MKL_NUM_THREADS=${MKL_NUM_THREADS:-24}"
         "OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-24}"
         "CLEARML_OFFLINE_MODE=${CLEARML_OFFLINE_MODE:-0}"
@@ -234,6 +265,14 @@ if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
     if [[ -n "${NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME:-}" ]]; then
         ENV_ARGS+=("NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=${NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME}")
     fi
+fi
+if [[ "${QWEN38_BACKEND_PROFILE}" == mok-bf16-ddp ]]; then
+    ENV_ARGS+=(
+        "RELAX_CP4_FLASH_QLA=${RELAX_CP4_FLASH_QLA:-1}"
+        RELAX_FLA_CONV_NB_MODE=none
+        "RELAX_QWEN38_RECORD_FUNCTION_TAGS=${RELAX_QWEN38_RECORD_FUNCTION_TAGS:-0}"
+        "LCE_BWD_VOCAB_SPLIT_SIZE=${LCE_BWD_VOCAB_SPLIT_SIZE:-16384}"
+    )
 fi
 unset NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN
 export "${ENV_ARGS[@]}"
@@ -257,15 +296,21 @@ PYENV
 )
 RUNTIME_ENV_JSON=$(python3 - "${BASE_RUNTIME_ENV_JSON}" "${TRAIN_ENV_JSON}" <<'PYRUNTIME'
 import json
+import os
 import sys
 runtime = json.loads(sys.argv[1])
 runtime.setdefault("env_vars", {}).pop("NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN", None)
 runtime["env_vars"].update(json.loads(sys.argv[2]))
+if "RELAX_SFT_DATA_NODE_IP" in os.environ:
+    runtime["env_vars"]["RELAX_SFT_DATA_NODE_IP"] = os.environ["RELAX_SFT_DATA_NODE_IP"]
+if os.environ["QWEN38_BACKEND_PROFILE"] == "mok-bf16-ddp":
+    # Training actors receive their connection count through --train-env-vars.
+    runtime["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
 print(json.dumps(runtime))
 PYRUNTIME
 )
 
-# Native splits 48 decoder layers across PP2; MoK/FSDP keeps them on PP1.
+# Native splits 48 decoder layers across PP2. MoK uses PP1.
 PARALLEL_ARGS=(
     --tensor-model-parallel-size 1
     --pipeline-model-parallel-size "${PP_SIZE}"
@@ -279,7 +324,7 @@ PARALLEL_ARGS=(
     --colocate
     --no-rope-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size 2048
+    --sft-logits-chunk-size "${logits_chunk_size}"
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 2
@@ -289,7 +334,7 @@ PARALLEL_ARGS=(
 
 if [[ "${QWEN38_BACKEND_PROFILE}" == native ]]; then
     PARALLEL_ARGS+=(--moe-flex-dispatcher-backend hybridep)
-else
+elif [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
     MOK_CONFIG="{\"fsdp_bf16\":true,\"shared_expert_mode\":\"native\",\"fixed_num_local_tokens\":$((SEQ_LENGTH / CP_SIZE)),\"macrobatch_size\":131072,\"fwd_num_comm_sms\":48,\"bwd_num_comm_sms\":56}"
     PARALLEL_ARGS+=(
         --use-megatron-fsdp --data-parallel-sharding-strategy optim_grads_params
@@ -298,6 +343,9 @@ else
         --moe-megakernel-backend mok --moe-megakernel-backend-config "${MOK_CONFIG}"
         --custom-megatron-init-path relax.backends.megatron.fused_linear_ce.enable_mfsdp_persistent_head
     )
+else
+    MOK_CONFIG="{\"shared_expert_mode\":\"native\",\"fixed_num_local_tokens\":$((SEQ_LENGTH / CP_SIZE)),\"macrobatch_size\":131072,\"fwd_num_comm_sms\":64,\"bwd_num_comm_sms\":56}"
+    PARALLEL_ARGS+=(--moe-router-fusion --moe-megakernel-backend mok --moe-megakernel-backend-config "${MOK_CONFIG}")
 fi
 
 # Relax takes an integer interval and always saves on the final step.
@@ -341,8 +389,8 @@ SFT_ARGS=(
     --calculate-per-token-loss
     # The hook reads --seq-length after multimodal expansion. Do not set
     # rollout-max-context-len: this recipe deliberately permits long singletons.
-    --global-batch-size "${GBS:-32}"
-    --rollout-batch-size "${GBS:-32}"
+    --global-batch-size "${GBS}"
+    --rollout-batch-size "${GBS}"
     --n-samples-per-prompt 1
     --micro-batch-size 1
     --seq-length "${SEQ_LENGTH}"
@@ -431,12 +479,22 @@ TRAIN_ARGS=(
     "$@"
 )
 
-# The MoK/FSDP profile records its semantic argv and selected feature flags.
+# MoK profiles record their semantic argv and selected feature flags.
 # Output locations and the requested checkpoint step may differ on resume.
 export QWEN38_PROFILE_IDENTITY_JSON='{}'
-if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
-    QWEN38_PROFILE_IDENTITY_JSON=$(python3 "${RELAX_ROOT}/scripts/tools/qwen38_recipe_identity.py" \
-        profile "${TRAIN_ENV_JSON}" "${TRAIN_ARGS[@]}")
+if [[ "${QWEN38_BACKEND_PROFILE}" != native ]]; then
+    QWEN38_PROFILE_IDENTITY_JSON=$(python3 - "${TRAIN_ENV_JSON}" "${TRAIN_ARGS[@]}" <<'PYPROFILE'
+import json
+import os
+import sys
+
+from scripts.tools.qwen38_recipe_identity import build_profile_identity
+
+profile = build_profile_identity(json.loads(sys.argv[1]), sys.argv[2:])
+profile["backend_profile"] = os.environ["QWEN38_BACKEND_PROFILE"]
+print(json.dumps(profile))
+PYPROFILE
+    )
     export QWEN38_PROFILE_IDENTITY_JSON
 fi
 
@@ -444,7 +502,7 @@ fi
 # This is a recipe check; checkpoint loading and data-position recovery remain native.
 python3 "${RELAX_ROOT}/scripts/tools/qwen38_recipe_identity.py" check "${SAVE_DIR}/${EXP_NAME}" "${RESUME:-0}" "${DRY_RUN:-0}" \
     "${CONTEXT_LENGTH}" "${MODEL_DIR}" "${DATA_DIR}" "${SEQ_LENGTH}" "${CP_SIZE}" \
-    "${MAX_TOKENS_PER_GPU}" "${GBS:-32}" "${SEED:-9714}" \
+    "${MAX_TOKENS_PER_GPU}" "${GBS}" "${SEED:-9714}" \
     "${QWEN38_PLE_INPUT_HALO_TRANSPORT}" "${LR:-2e-5}" "${MIN_LR:-2e-6}" \
     "${PIPELINE_LAYOUT:-${DEFAULT_LAYOUT}}" "$@"
 
@@ -475,12 +533,19 @@ PYDRY
 fi
 
 cd "${RELAX}"
-if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
+if [[ "${QWEN38_BACKEND_PROFILE}" != native ]]; then
     timeout 90 python3 "${RELAX_ROOT}/scripts/tools/validate_mok_architecture.py"
 fi
 
+RAY_NODE_ARGS=()
+if [[ -n "${RELAX_SFT_DATA_NODE_IP:-}" ]]; then
+    DATA_NODE_RESOURCES=$(python3 -c 'import json, sys; print(json.dumps({"node:" + sys.argv[1]: 0.001}))' \
+        "${RELAX_SFT_DATA_NODE_IP}")
+    RAY_NODE_ARGS+=(--entrypoint-resources "${DATA_NODE_RESOURCES}")
+fi
 mkdir -p "${SAVE_DIR}/${EXP_NAME}/logs"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
+    "${RAY_NODE_ARGS[@]}" \
     --submission-id "${SUBMISSION_ID}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
