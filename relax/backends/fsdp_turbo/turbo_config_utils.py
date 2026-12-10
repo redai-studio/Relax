@@ -14,7 +14,7 @@ import json
 import os
 from typing import TYPE_CHECKING, Any
 
-from relax.backends.sglang.admin_auth import admin_request_headers, read_private_admin_key
+from relax.backends.sglang.admin_auth import admin_request_headers, load_turbo_admin_key
 from relax.utils.logging_utils import get_logger
 
 
@@ -114,9 +114,6 @@ def get_turbo_dp_size(args) -> int:
     return world_size // (context * tensor)
 
 
-_ADMIN_KEY_FILE_ENV = "FSDPTURBO_ADMIN_KEY_FILE"
-
-
 def get_turbo_admin_auth(args, server_args: dict[str, Any]) -> dict[str, Any]:
     """Return admin-request kwargs for an fsdp_turbo engine, else ``{}``.
 
@@ -126,28 +123,11 @@ def get_turbo_admin_auth(args, server_args: dict[str, Any]) -> dict[str, Any]:
     by ``FSDPTURBO_ADMIN_KEY_FILE``, starts the engine with it and sends it on
     management requests.
     """
-    admin_key = _load_turbo_admin_key(args)
+    admin_key = load_turbo_admin_key(args)
     if admin_key is None:
         return {}
     server_args["admin_api_key"] = admin_key
     return {"headers": admin_request_headers(admin_key)}
-
-
-def get_turbo_admin_headers(args) -> dict[str, str] | None:
-    """Return the admin header for Relax code that calls engine admin routes
-    directly (e.g. ``/abort_request``), or ``None`` when no key is
-    configured."""
-    admin_key = _load_turbo_admin_key(args)
-    return admin_request_headers(admin_key) if admin_key else None
-
-
-def _load_turbo_admin_key(args) -> str | None:
-    """Return the Turbo admin key, or ``None`` outside fsdp_turbo / without a
-    key file."""
-    key_file = os.environ.get(_ADMIN_KEY_FILE_ENV)
-    if getattr(args, "train_backend", None) != "fsdp_turbo" or not key_file:
-        return None
-    return read_private_admin_key(key_file, owner="Turbo")
 
 
 def get_turbo_sglang_model_override(source: str, model_path: str, existing: str | None = None) -> str:

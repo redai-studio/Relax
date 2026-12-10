@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 import ray
 
-from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_headers
+from relax.backends.sglang.admin_auth import get_engine_admin_headers
 from relax.utils.http_utils import _post, is_expected_sglang_499
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
@@ -272,7 +272,7 @@ class PartialGenRM:
         # Repeat until drained: abort_all may reach a worker before an in-flight
         # HTTP generate has reached its scheduler. No new training requests can
         # enter after the rollout abort event is set.
-        abort_headers = get_turbo_admin_headers(self.args)
+        abort_headers = get_engine_admin_headers(self.args)
         async with httpx.AsyncClient(timeout=10) as control_client:
             while self.active:
                 urls = list(self.active)
