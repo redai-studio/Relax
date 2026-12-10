@@ -11,6 +11,7 @@ from torch import Tensor
 
 from relax.models.qwen3_8.ops.qsa_cute.layout import block_metadata, validate_bounds
 from relax.models.qwen3_8.ops.qsa_cute.profiling import profile_range
+from relax.utils.env import Envs
 
 
 def sparse_attention(
@@ -54,7 +55,9 @@ def sparse_attention(
             )
         return meta, ss_built
 
-    if replay_owner is not None:
+    # At long context the superset can exceed a GiB per layer. Rebuild from
+    # the replayed selection when retaining every layer would dominate memory.
+    if replay_owner is not None and Envs.RELAX_QWEN38_QSA_CACHE_CUTE_METADATA:
         from relax.models.qwen3_8 import qsa_cp
 
         metadata, ss = qsa_cp._cached("cute_meta_ss", replay_owner, _build_meta_and_ss)
@@ -80,7 +83,6 @@ def attention_for_selection(
 ) -> Tensor:
     """Keep short documents batched in Flash; send long queries to CuTe."""
     from relax.models.qwen3_8.ops.qsa_mixed_ops.cudnn import _flash
-    from relax.utils.env import Envs
 
     batch, length, heads, dim = query.shape
     validate_bounds(bounds, length)
