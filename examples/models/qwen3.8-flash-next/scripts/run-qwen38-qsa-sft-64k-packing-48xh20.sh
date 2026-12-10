@@ -37,10 +37,14 @@ fi
 if [[ -n "${LR_DECAY_ITERS:-}" ]]; then
     RUN_ARGS+=(--lr-decay-iters "${LR_DECAY_ITERS}")
 fi
-CKPT_ARGS=()
+CKPT_ARGS=(
+    --hf-checkpoint "${MODEL_DIR}"
+    --ref-load "${MODEL_DIR}"
+    --megatron-to-hf-mode bridge
+)
 case "${SAVE_CHECKPOINT:-1}" in
     1)
-        CKPT_ARGS=(
+        CKPT_ARGS+=(
             --load "${SAVE_DIR}/${EXP_NAME}"
             --save "${SAVE_DIR}/${EXP_NAME}"
             --save-interval "${SAVE_INTERVAL:-100}"
@@ -139,18 +143,16 @@ runtime.setdefault("worker_process_setup_hook", "relax.utils.logging_utils.insta
 print(json.dumps(runtime))
 PYRUNTIME
 )
-TRAIN_ARGS=(
+RESOURCE_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,48]}'
     --actor-num-nodes 6
     --actor-num-gpus-per-node 8
     --sft-max-in-flight-steps 2
     --num-data-storage-units 2
-    "${MODEL_ARGS[@]}"
-    --hf-checkpoint "${MODEL_DIR}"
-    --ref-load "${MODEL_DIR}"
-    --megatron-to-hf-mode bridge
-    "${RUN_ARGS[@]}"
-    "${CKPT_ARGS[@]}"
+    --colocate
+)
+
+SFT_ARGS=(
     --loss-type sft
     --prompt-data "${PROMPT_DATA}"
     --input-key messages
@@ -162,11 +164,7 @@ TRAIN_ARGS=(
     --sft-oversize-strategy keep
     --calculate-per-token-loss
     --global-batch-size 256
-    --micro-batch-size 1
     --seq-length 262144
-    --use-dynamic-batch-size
-    --max-tokens-per-gpu 65536
-    --data-pad-size-multiplier 128
     --per-rank-fetch
     --sft-prefetch-num-workers 16
     --sft-prefetch-buffer-size 64
@@ -174,7 +172,18 @@ TRAIN_ARGS=(
     --sft-train-data-prefetch
     --freeze-vision-model
     --freeze-vision-projection
-    --freeze-params-name-list 'self_attention\.indexer\.' 'per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$'
+    --freeze-params-name-list
+        'self_attention\.indexer\.'
+        'per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$'
+    --rollout-seed 42
+    --sft-packing-strategy balanced
+)
+
+PERF_ARGS=(
+    --micro-batch-size 1
+    --use-dynamic-batch-size
+    --max-tokens-per-gpu 65536
+    --data-pad-size-multiplier 128
     --tensor-model-parallel-size 2
     --pipeline-model-parallel-size 3
     --context-parallel-size 1
@@ -184,13 +193,25 @@ TRAIN_ARGS=(
     --moe-token-dispatcher-type flex
     --moe-flex-dispatcher-backend deepep
     --moe-grouped-gemm
-    --colocate
     --no-rope-fusion
     --sft-chunked-logits
     --sft-logits-chunk-size 2048
     --recompute-granularity full
     --recompute-method uniform
     --no-offload-train
+    --bf16
+    --attention-dropout 0.0
+    --hidden-dropout 0.0
+    --attention-softmax-in-fp32
+    --attention-backend flash
+    --accumulate-allreduce-grads-in-fp32
+    --recompute-num-layers 2
+    --empty-unused-memory-level 1
+    --num-layers-per-virtual-pipeline-stage 4
+    --moe-flex-dispatcher-num-sms 40
+)
+
+OPTIMIZER_ARGS=(
     --optimizer adam
     --lr 3e-6
     --lr-decay-style cosine
@@ -205,29 +226,35 @@ TRAIN_ARGS=(
     --use-distributed-optimizer
     --use-precision-aware-optimizer
     --no-store-param-remainders
-    --seed 42
-    --rollout-seed 42
-    --bf16
-    --attention-dropout 0.0
-    --hidden-dropout 0.0
-    --attention-softmax-in-fp32
-    --attention-backend flash
-    --accumulate-allreduce-grads-in-fp32
-    --use-health-check
-    --train-env-vars "${TRAIN_ENV_JSON}"
+    --chunked-optimizer-state-offload
+    --optimizer-state-offload-fraction 1.0
+    --optimizer-state-offload-chunk-size-mb 512
+)
+
+TRACKING_ARGS=(
     --use-clearml
     --use-metrics-service
     --tb-project-name "${PROJECT_NAME:-Relax/sft/qwen38}"
     --tb-experiment-name "${EXP_NAME}-${now}"
-    --sft-packing-strategy balanced
-    --recompute-num-layers 2
-    --chunked-optimizer-state-offload
-    --optimizer-state-offload-fraction 1.0
-    --optimizer-state-offload-chunk-size-mb 512
-    --empty-unused-memory-level 1
+)
+
+MISC_ARGS=(
+    --seed 42
+    --use-health-check
+    --train-env-vars "${TRAIN_ENV_JSON}"
     --max-global-restart 0
-    --num-layers-per-virtual-pipeline-stage 4
-    --moe-flex-dispatcher-num-sms 40
+)
+
+TRAIN_ARGS=(
+    "${RESOURCE_ARGS[@]}"
+    "${MODEL_ARGS[@]}"
+    "${CKPT_ARGS[@]}"
+    "${SFT_ARGS[@]}"
+    "${PERF_ARGS[@]}"
+    "${OPTIMIZER_ARGS[@]}"
+    "${TRACKING_ARGS[@]}"
+    "${MISC_ARGS[@]}"
+    "${RUN_ARGS[@]}"
     "$@"
 )
 if [[ "${DRY_RUN:-0}" == 1 ]]; then

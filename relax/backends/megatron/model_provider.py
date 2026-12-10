@@ -128,11 +128,56 @@ def _is_qwen38_provider(provider: Any) -> bool:
     return bool(getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "ple_layer_ids", None))
 
 
+def _configure_dsv4_pipeline_layout(provider: Any, *, split_decoder: bool) -> None:
+    from megatron.bridge.models.deepseek.deepseek_v4_bridge import set_deepseek_v4_pipeline_model_parallel_layout
+
+    logical_layout = provider.pipeline_model_parallel_layout
+    if not split_decoder or logical_layout is None:
+        set_deepseek_v4_pipeline_model_parallel_layout(provider)
+        return
+
+    from megatron.core.transformer.enums import LayerType
+    from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
+
+    pp_size = provider.pipeline_model_parallel_size
+    if isinstance(logical_layout, str):
+        logical_layout = PipelineParallelLayerLayout.from_str(logical_layout, pp_size)
+    elif isinstance(logical_layout, list):
+        logical_layout = PipelineParallelLayerLayout(logical_layout, pp_size)
+    vp_size = logical_layout.virtual_pipeline_model_parallel_size
+    if provider.virtual_pipeline_model_parallel_size not in (None, vp_size):
+        raise ValueError("DeepSeek-V4 pipeline layout conflicts with the virtual pipeline parallel size")
+    if vp_size > 1:
+        provider.virtual_pipeline_model_parallel_size = vp_size
+
+    stages = [logical_layout.layout[pp][vp] for vp in range(vp_size) for pp in range(pp_size)]
+    set_deepseek_v4_pipeline_model_parallel_layout(
+        provider, logical_layers_per_stage=[stage.count(LayerType.decoder) for stage in stages]
+    )
+    # Keep the caller's placement of embedding, MTP, and loss. Only the
+    # decoder entries expand into one physical attention and one MoE layer.
+    provider.pipeline_model_parallel_layout = [
+        [layer for entry in stage for layer in (entry,) * (2 if entry == LayerType.decoder else 1)] for stage in stages
+    ]
+
+
 def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -> Any:
     """Configure a Bridge provider shared by ordinary DDP and Megatron-FSDP."""
     if provider is None:
         provider = _initialize_model_provider(args)
     is_kimi_k3 = hasattr(provider, "kimi_kda_layers")
+    is_dsv4 = getattr(provider, "experimental_attention_variant", None) == "dsv4_hybrid"
+    is_split_dsv4 = is_dsv4 and bool(getattr(provider, "hybrid_layer_pattern", None))
+    if is_split_dsv4 and args.num_layers is not None:
+        from megatron.core.models.hybrid.hybrid_layer_allocation import get_hybrid_total_layer_count
+
+        # Rollout replay expects one column per attention/MoE pair in the decoder.
+        logical_layers = get_hybrid_total_layer_count(provider.hybrid_layer_pattern) // 2
+        if args.num_layers != logical_layers:
+            raise ValueError(
+                f"DeepSeek-V4 --num-layers={args.num_layers} conflicts with {logical_layers} logical decoder layers "
+                "in the checkpoint. Use the checkpoint's logical layer count for routing replay."
+            )
     architecture_keys = getattr(provider, "relax_architecture_keys", ())
     if is_kimi_k3:
         from relax.models.kimi_k3.configuration import ARCHITECTURE_KEYS, configure_runtime
@@ -263,8 +308,14 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         if attr in args_dict and attr in bridge_keys:
             if attr in architecture_keys:
                 continue
+            # A DSv4 Hybrid provider counts physical layers. The CLI and rollout
+            # tensors still count one logical layer per attention/MoE pair.
+            if is_split_dsv4 and attr in {"num_layers", "moe_layer_freq"}:
+                continue
             old_val = getattr(provider, attr)
             new_val = args_dict[attr]
+            if attr == "linear_cp_mode" and new_val is None:
+                continue
             if attr == "cp_comm_type" and isinstance(new_val, list) and len(new_val) == 1:
                 new_val = new_val[0]
             if getattr(args, "dynamic_context_parallel", False):
@@ -345,16 +396,12 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     # DSv4's hash-routed MoE layers must share a stage with the embedding, so mcore
     # requires an explicit pipeline_model_parallel_layout when PP > 1. The bridge
     # auto-installs one in apply_overrides_and_finalize(), which we bypass.
-    if (
-        getattr(provider, "experimental_attention_variant", None) == "dsv4_hybrid"
+    if is_split_dsv4 or (
+        is_dsv4
         and (getattr(provider, "pipeline_model_parallel_size", 1) or 1) > 1
         and getattr(provider, "pipeline_model_parallel_layout", None) is None
     ):
-        from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
-            set_deepseek_v4_pipeline_model_parallel_layout,
-        )
-
-        set_deepseek_v4_pipeline_model_parallel_layout(provider)
+        _configure_dsv4_pipeline_layout(provider, split_decoder=is_split_dsv4)
         logger.info(f"Set provider.pipeline_model_parallel_layout: {provider.pipeline_model_parallel_layout}")
 
         # mcore rejects a layout that coexists with num_layers_in_first/last_pipeline_stage
@@ -397,8 +444,8 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
             )
             provider.apply_dsa_kernel_fusion = want_fusion
 
-    _validate_linear_cp_mode(args, provider)
     provider.finalize()
+    _validate_linear_cp_mode(args, provider)
 
     # MindSpeed-Bridge activates itself lazily from the AutoBridge factory above and
     # publishes its own feature-argument Namespace through
@@ -993,6 +1040,8 @@ def get_bridge_distributed_model(
         raise ValueError("Megatron-FSDP does not support --custom-model-provider-path; use the Bridge provider")
     if is_lora_enabled(args):
         raise ValueError("Megatron-FSDP does not support Relax LoRA yet; use ordinary Megatron DDP for LoRA training")
+    if getattr(args, "megatron_fsdp_version", 1) != 1:
+        raise ValueError("Relax supports Megatron-FSDP v1. Use --megatron-fsdp-version 1.")
 
     provider = _configure_bridge_provider(args)
     if not hasattr(provider, "provide_distributed_model"):

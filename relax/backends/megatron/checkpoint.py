@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -607,6 +608,140 @@ def _checkpoint_base_check(model):
     return getattr(config, "relax_checkpoint_base_check", None)
 
 
+def _checkpoint_hybrid_pattern(model) -> str | None:
+    """Read the built decoder's global Hybrid layout."""
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+
+    for chunk in model:
+        while chunk is not None:
+            for candidate in (chunk, getattr(chunk, "language_model", None)):
+                if isinstance(candidate, HybridModel) and candidate.hybrid_layer_pattern:
+                    return candidate.hybrid_layer_pattern
+            chunk = getattr(chunk, "module", None)
+    return None
+
+
+_QWEN_CHECKPOINT_LAYOUT_GUIDANCE = (
+    "Resume this checkpoint with the original runtime to keep optimizer and scheduler state. "
+    "To start under the current runtime, export Hugging Face weights with the original runtime "
+    "and initialize a new run from those weights."
+)
+
+
+def _probe_unmarked_qwen_checkpoint_layout(common: dict, directory: Path, runtime_pattern: str) -> str | None:
+    """Recognize split Qwen layouts and reject fused checkpoints."""
+    from megatron.core.dist_checkpointing import load_tensors_metadata
+
+    saved_args = common.get("args")
+    if (
+        not saved_args
+        or _metadata_value(saved_args, "hybrid_layer_pattern")
+        or _metadata_value(saved_args, "hybrid_override_pattern")
+    ):
+        return None
+
+    main_pattern = runtime_pattern.partition("/")[0].replace("|", "")
+    if not re.fullmatch(r"(?:[G*][-E])+", main_pattern):
+        return None
+    block_count = len(main_pattern) // 2
+    if _metadata_value(saved_args, "num_layers") != block_count:
+        return None
+
+    role_pattern = re.compile(r"^((?:language_model\.)?decoder\.layers\.)(\d+)\.(mlp|self_attention)\.")
+    roles_by_prefix = {}
+    for key in load_tensors_metadata(directory):
+        if match := role_pattern.match(key):
+            prefix, layer, role = match.groups()
+            # Some mixer specs serialize a standalone norm under the fused
+            # FC1 norm key, even though the mixer owns no FFN weights.
+            if role == "mlp" and key[match.end() :].startswith("linear_fc1.layer_norm_"):
+                continue
+            roles_by_prefix.setdefault(prefix, {}).setdefault(int(layer), set()).add(role)
+    if not roles_by_prefix:
+        return None
+    if len(roles_by_prefix) > 1:
+        raise RuntimeError("This torch_dist checkpoint has ambiguous numbered decoder namespaces.")
+    layers = next(iter(roles_by_prefix.values()))
+    fused_roles = {"mlp", "self_attention"}
+    if any(layer_roles == fused_roles for layer_roles in layers.values()):
+        if layers.keys() == set(range(block_count)) and all(
+            layer_roles == fused_roles for layer_roles in layers.values()
+        ):
+            raise RuntimeError(
+                "This torch_dist checkpoint uses the legacy fused Qwen3.5 decoder layout. "
+                f"{_QWEN_CHECKPOINT_LAYOUT_GUIDANCE}"
+            )
+        raise RuntimeError(
+            "This torch_dist checkpoint has a mixed or incomplete numbered decoder layout. "
+            f"{_QWEN_CHECKPOINT_LAYOUT_GUIDANCE}"
+        )
+
+    # A split Hybrid FFN occupies a physical position beyond the HF block count.
+    if "mlp" in layers.get(len(main_pattern) - 1, ()):
+        return runtime_pattern
+    return None
+
+
+def _validate_rank_local_qwen_hybrid_state(state_dict: dict, model, runtime_pattern: str | None) -> None:
+    """Validate the rank-local decoder layout before loading weights."""
+    if runtime_pattern is None:
+        return
+    main_pattern = runtime_pattern.partition("/")[0]
+    decoder_layers = main_pattern.replace("|", "")
+    # Qwen's split decoder can contain only full-attention mixers when
+    # full_attention_interval=1. The alternating physical slots identify it.
+    if not re.fullmatch(r"(?:[G*][-E])+", decoder_layers):
+        return
+
+    saved_args = state_dict.get("args")
+    saved_pattern = _metadata_value(saved_args, "hybrid_layer_pattern") or _metadata_value(
+        saved_args, "hybrid_override_pattern"
+    )
+    guidance = _QWEN_CHECKPOINT_LAYOUT_GUIDANCE
+    if saved_pattern and (saved_main_pattern := saved_pattern.partition("/")[0]) != main_pattern:
+        raise RuntimeError(
+            "Rank-local torch checkpoint uses a different Qwen decoder layout or pipeline partition "
+            f"(checkpoint={saved_main_pattern!r}, current={main_pattern!r}). {guidance}"
+        )
+
+    # The native writer records one explicit entry for every local chunk,
+    # including empty chunks. A missing entry cannot represent partial weights.
+    model_keys = ("model",) if len(model) == 1 else tuple(f"model{i}" for i in range(len(model)))
+    saved_model_keys = {key for key in state_dict if re.fullmatch(r"model\d*", key)}
+    if saved_model_keys != set(model_keys):
+        raise RuntimeError(
+            "Rank-local torch checkpoint has incompatible model chunk keys "
+            f"(checkpoint={sorted(saved_model_keys)}, current={list(model_keys)}). {guidance}"
+        )
+
+    # These role prefixes describe the physical layer slots independently of
+    # TE extra state and adapter parameter names. Old GPT blocks contain both
+    # roles at one position, whereas each Hybrid position has only one.
+    role_pattern = re.compile(r"^((?:module\.)*(?:language_model\.)?decoder\.layers\.\d+\.(?:mlp|self_attention))\.")
+
+    def layer_roles(model_state: dict) -> set[str]:
+        return {
+            match[1]
+            for key, value in model_state.items()
+            if torch.is_tensor(value) and not key.endswith("._extra_state") and (match := role_pattern.match(key))
+        }
+
+    for model_key, chunk in zip(model_keys, model, strict=True):
+        saved_chunk = state_dict[model_key]
+        current_chunk = chunk.state_dict()
+        if not isinstance(saved_chunk, dict) or (not saved_chunk and current_chunk):
+            raise RuntimeError(f"Rank-local torch checkpoint has no usable state for {model_key}. {guidance}")
+        expected = layer_roles(current_chunk)
+        actual = layer_roles(saved_chunk)
+        unexpected = actual - expected
+        missing = expected - actual
+        if unexpected or (missing and not saved_pattern):
+            raise RuntimeError(
+                f"Rank-local torch checkpoint has incompatible Qwen decoder layer roles in {model_key} "
+                f"(unexpected={sorted(unexpected)[:4]}, missing={sorted(missing)[:4]}). {guidance}"
+            )
+
+
 def save_checkpoint(*args, lora_only: bool = False, **kwargs):
     """Save either the regular full DCP or a resumable LoRA-only DCP."""
     model = args[1] if len(args) > 1 else kwargs["model"]
@@ -622,6 +757,11 @@ def save_checkpoint(*args, lora_only: bool = False, **kwargs):
                 check_base(directory, record=True)
 
         _collective_checkpoint_probe(record_base)
+    # ROCm Core 4a4de8657 lacks the layout-aware loader. Retire the save/load
+    # probes when all supported builds expose HybridModel and checkpoint_hybrid_pattern.
+    if "checkpoint_hybrid_pattern" in inspect.signature(_load_checkpoint_megatron).parameters:
+        if (pattern := _checkpoint_hybrid_pattern(model)) is not None:
+            get_args().hybrid_layer_pattern = pattern
     if not lora_only:
         return _save_checkpoint_megatron(*args, **kwargs)
 
@@ -722,6 +862,13 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
         # A Megatron release checkpoint is explicitly a weights-only source.
         release = iter_dir is not None and Path(iter_dir).name == "release"
         load_optimizer = load_optimizer and not release
+        resume_kwargs = {}
+        # ROCm Core 4a4de865 lacks this keyword. Remove the probe when all supported loaders accept it.
+        native_parameters = inspect.signature(_load_checkpoint_megatron).parameters
+        if "restore_training_state" in native_parameters:
+            resume_kwargs["restore_training_state"] = load_optimizer
+        if "preserve_scheduler_progress" in native_parameters:
+            resume_kwargs["preserve_scheduler_progress"] = True
         if not state["valid_iteration"]:
             if current_is_rm:
                 raise RuntimeError(f"RM resume requires an existing checkpoint iteration: {iter_dir}")
@@ -737,6 +884,21 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                 f"Checkpoint {iter_dir} contains no optimizer state (saved with --no-save-optim). "
                 "Use --no-load-optim or --finetune for intentional weights-only loading."
             )
+
+        runtime_pattern = (
+            _checkpoint_hybrid_pattern(ddp_model) if "checkpoint_hybrid_pattern" in native_parameters else None
+        )
+        if runtime_pattern is not None:
+            args.hybrid_layer_pattern = runtime_pattern
+        if "validate_rank_local_model_state" in native_parameters:
+
+            def validate_rank_local_model_state(state_dict):
+                # Every checkpoint rank agrees before any rank writes model tensors.
+                _collective_checkpoint_probe(
+                    lambda: _validate_rank_local_qwen_hybrid_state(state_dict, ddp_model, runtime_pattern)
+                )
+
+            resume_kwargs["validate_rank_local_model_state"] = validate_rank_local_model_state
 
         _alias_renamed_transfer_queue_enum()
         if (
@@ -761,6 +923,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                     if (Path(iter_dir) / marker).is_file():
                         raise ValueError(f"This DCP requires {requirement}.")
             common = _load_checkpoint_metadata(args, ddp_model, Path(iter_dir))
+            recovered_pattern = None
             if (Path(iter_dir) / ".metadata").is_file():
                 common = validate_native_checkpoint(
                     iter_dir,
@@ -773,9 +936,13 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                     ),
                     common_state=common or None,
                 )
-            return _metadata_value(common.get("args"), _LORA_CHECKPOINT_METADATA_ATTR)
+                if runtime_pattern is not None and (Path(iter_dir) / "metadata.json").is_file():
+                    recovered_pattern = _probe_unmarked_qwen_checkpoint_layout(common, Path(iter_dir), runtime_pattern)
+            return _metadata_value(common.get("args"), _LORA_CHECKPOINT_METADATA_ATTR), recovered_pattern
 
-        lora_metadata = _collective_checkpoint_probe(probe_metadata)
+        lora_metadata, recovered_pattern = _collective_checkpoint_probe(probe_metadata)
+        if recovered_pattern is not None:
+            resume_kwargs["checkpoint_hybrid_pattern"] = recovered_pattern
         try:
             if lora_metadata is None:
                 step_context = (
@@ -793,6 +960,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                         opt_param_scheduler=opt_param_scheduler,
                         checkpointing_context=checkpointing_context,
                         skip_load_to_model_and_opt=skip_load_to_model_and_opt,
+                        **resume_kwargs,
                     )
                     if not skip_load_to_model_and_opt:
                         _refill_frozen_ple_tables(ddp_model)
@@ -819,6 +987,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                     checkpointing_context=checkpointing_context,
                     skip_load_to_model_and_opt=skip_load_to_model_and_opt,
                     strict=True,
+                    **resume_kwargs,
                 )
                 if not skip_load_to_model_and_opt:
                     _refill_frozen_ple_tables(ddp_model)
