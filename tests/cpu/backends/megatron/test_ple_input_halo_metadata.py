@@ -135,7 +135,15 @@ def test_batch_producer_binds_ple_layout_without_qsa_flag(monkeypatch, vl, enabl
     from relax.backends.megatron.qsa_layout_metadata import valid_physical_layout
 
     args = SimpleNamespace(
-        dynamic_context_parallel=False, enable_mtp_training=False, train_mode="sft", sft=True, allgather_cp=False
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
+        dynamic_context_parallel=False,
+        enable_mtp_training=False,
+        train_mode="sft",
+        sft=True,
+        allgather_cp=False,
     )
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 8)

@@ -558,9 +558,7 @@ class EngineGroup:
                 for key, default_val in {
                     "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
                     "SGLANG_QSA_DETERMINISTIC_TOPK": "0",
-                    "SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE": "0",
                     "RELAX_QWEN38_FP32_ROUTER": "0",
-                    "RELAX_QWEN_ROUTED_FP32_REDUCE": "0",
                     "RELAX_SG_ATTN_TP_FP32_REDUCE": "0",
                     "RELAX_GDN_PREFILL_FP32_PRODUCT": "0",
                     "RELAX_GDN_DECODE_FP32_PRODUCT": "0",
@@ -5261,8 +5259,9 @@ def _start_router(
     ):
         # The Ray worker can have a different installation from the driver.
         from relax.backends.sglang.arguments import validate_router_replay_support
+        from relax.distributed.replay_manager.config import references_enabled
 
-        validate_router_replay_support()
+        validate_router_replay_support(pd_references=has_pd_disaggregation and references_enabled())
 
     if (
         initial_pd_workers is None

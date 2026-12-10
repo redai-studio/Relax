@@ -284,7 +284,7 @@ relax/
     │   ├── eval_config.py           ← slime/utils/eval_config.py   评估配置
     │   ├── train_dump_utils.py      ← slime/utils/train_dump_utils.py
     │   ├── train_metric_utils.py    ← slime/utils/train_metric_utils.py
-    │   ├── tensor_backper.py        ← slime/utils/tensor_backper.py
+    │   ├── tensor_backuper.py       ← slime/utils/tensor_backper.py
     │   └── routing_replay.py        ← slime/utils/routing_replay.py
     │
     │  ── multimodal/ — 多模态处理（原样保留） ──

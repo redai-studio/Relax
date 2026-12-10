@@ -13,7 +13,7 @@ sglang:
           mamba_track_interval: 256
           enable_session_radix_cache: true
           enable_hierarchical_cache: true
-          hicache_size: 128  # GB of host memory per rank.
+          hicache_size: 144  # GB (10^9 bytes) per rank, shared by KV/Mamba/QSA.
           hicache_write_policy: write_through
           hicache_io_backend: direct
           hicache_mem_layout: page_first_direct
@@ -26,7 +26,7 @@ sglang:
           enable_session_radix_cache: false
           enable_hierarchical_cache: true
           disaggregation_decode_enable_radix_cache: true
-          hicache_size: 64  # GB of host memory per rank, shared by KV and Mamba.
+          hicache_size: 128  # GB (10^9 bytes) per rank, shared by KV/Mamba/QSA.
           hicache_write_policy: write_through
           hicache_io_backend: direct
           hicache_mem_layout: page_first_direct

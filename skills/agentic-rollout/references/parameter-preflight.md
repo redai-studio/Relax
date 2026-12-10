@@ -29,21 +29,20 @@ does not require `--partial-rollout`. Agentic dynamic GBS requires partial rollo
 configuration. Keep it distinct from dynamic token packing. Read
 [large-scale-rollout.md](large-scale-rollout.md) only when fixed defaults may be stressed.
 
-## Optional KV lifecycle and admission
+## Optional program admission
 
-If neither `--agentic-session-lifecycle` nor `--agentic-program-admission` is enabled, report this section `N/A` and
+If `--agentic-program-admission` is disabled, report this section `N/A` and
 skip its rows; continue with export checks when applicable.
 
 | Parameters | Required check | Detection |
 | --- | --- | --- |
-| `--agentic-session-lifecycle` and radix-cache dependencies | Installed SGLang support, session radix cache, priority eviction | Startup error |
 | `--agentic-program-admission` | Enable only for measured KV-bound scheduling | Startup wiring; effectiveness at runtime |
 | `--agentic-admission-headroom`, `--agentic-admission-pressure-threshold` | Values in `(0, 1]` | Startup validation when admission is enabled |
 | `--agentic-admission-expected-decode-cap`, `--agentic-admission-max-wait-s`, `--agentic-admission-scope` | Positive decode cap, nonnegative wait, and intended train/all scope | Startup validation/defaulting when admission is enabled |
 | Admission effectiveness | Router/engine discovery, pressure and queue behavior | Runtime `agentic_kv/*` metrics |
 
-When lifecycle or admission is enabled, verify router/engine discovery and `agentic_kv/*` metrics. Rising
-`agentic_kv/session/close_failure`, persistent `agentic_kv/admission/waiting`, frequent
+When admission is enabled, verify router/engine discovery and `agentic_kv/*` metrics. Rising
+persistent `agentic_kv/admission/waiting`, frequent
 `agentic_kv/admission/bypass_aged`, or `agentic_kv/budget/degraded == 1` prevents a `PASS` verdict. Protected work
 bypasses admission.
 

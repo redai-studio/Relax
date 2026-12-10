@@ -42,6 +42,14 @@ from relax.engine.rollout.request_permit import GenerationAborted, InferencePerm
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
 from relax.utils.async_utils import run
 from relax.utils.data.data import Dataset
+from relax.utils.data.data_utils import get_preencoded_text_prompt_ids
+from relax.utils.data.image_capture import (
+    get_image_token_id,
+    image_inputs,
+    validate_image_features,
+    validate_image_input_ids,
+    validate_prompt_token_ids,
+)
 from relax.utils.data.processing_utils import (
     async_encode_audio_for_rollout_engine,
     async_encode_image_for_rollout_engine,
@@ -60,12 +68,6 @@ from relax.utils.http_utils import (
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
-from relax.utils.opd.opd_multimodal import (
-    get_image_token_id,
-    image_inputs,
-    validate_image_input_ids,
-    validate_prompt_token_ids,
-)
 from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.score_centering import (
@@ -249,7 +251,7 @@ class GenerateState(metaclass=SingletonMeta):
 
 
 async def _run_image_processor(
-    state: GenerateState, args: Namespace, prompt: str | list[dict[str, str]], multimodal_inputs: dict
+    state: GenerateState, args: Namespace, prompt: str | list[dict[str, str]] | None, multimodal_inputs: dict
 ) -> tuple[list[int], dict | None, float]:
     """Run HF processor and return (prompt_ids, mm_train_inputs,
     elapsed_seconds)."""
@@ -416,6 +418,7 @@ async def _generate(
     if args.ci_test:
         assert isinstance(sample.prompt, str)
 
+    preencoded_prompt_ids = None if sample.prompt_token_ids is not None else get_preencoded_text_prompt_ids(sample)
     state = GenerateState(args)
     opd_enabled = opd.is_opd_enabled(args, evaluation=evaluation)
     url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
@@ -433,26 +436,39 @@ async def _generate(
     _has_media = sample.multimodal_inputs is not None and any(
         sample.multimodal_inputs.get(k) for k in ("images", "videos", "audio")
     )
-    native_image_opd = opd_enabled and _has_media
-    if native_image_opd:
+    image_sc = _has_media and not evaluation and score_centering_enabled(args)
+    if image_sc and (not getattr(args, "multimodal_keys", None) or state.processor is None):
+        raise ValueError("Image Score Centering requires image keys and a training processor")
+    verify_image_prefix = (opd_enabled and _has_media) or image_sc
+    if verify_image_prefix:
         image_inputs(sample.multimodal_inputs)
     from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
 
-    if is_kimi_k3_tokenizer(state.tokenizer):
+    if sample.prompt_token_ids is not None:
+        tokenizer_prompt_ids = sample.prompt_token_ids.copy()
+    elif preencoded_prompt_ids is not None:
+        tokenizer_prompt_ids = preencoded_prompt_ids
+    elif is_kimi_k3_tokenizer(state.tokenizer):
         tokenizer_prompt_ids = encode_kimi_k3_rollout_prompt(
             state.tokenizer, sample.prompt, len((sample.multimodal_inputs or {}).get("images") or [])
         )
     else:
         tokenizer_prompt_ids = state.tokenizer.encode(sample.prompt, add_special_tokens=False)
     if state.processor and _has_media:
+        text, inputs = sample.prompt, sample.multimodal_inputs
+        if sample.prompt_token_ids is not None:
+            text, inputs = None, {**inputs, "input_ids": sample.prompt_token_ids}
         processor_prompt_ids, sample.multimodal_train_inputs, _t_image_processor = await _run_image_processor(
-            state, args, sample.prompt, sample.multimodal_inputs
+            state, args, text, inputs
         )
     else:
         processor_prompt_ids = tokenizer_prompt_ids
+    if image_sc:
+        validate_image_features(sample.multimodal_inputs, sample.multimodal_train_inputs)
 
-    if len(sample.response) > 0:
-        sampling_params["max_new_tokens"] -= len(sample.tokens) - len(processor_prompt_ids)
+    # Generated tokens count even when detokenization produces no text.
+    prior_response_length = sample.response_length
+    sampling_params["max_new_tokens"] -= prior_response_length
 
     assert sampling_params["max_new_tokens"] >= 0, (
         f"max_new_tokens: {sampling_params['max_new_tokens']} should not be less than 0"
@@ -497,18 +513,18 @@ async def _generate(
             encoded_mm, _t_mm_encode = await _encode_multimodal_inputs(sample.multimodal_inputs)
         payload.update(encoded_mm)
 
-    # Use existing tokens for multi-turn or tokenize the new prompt
-    if len(sample.response) > 0:
+    # Resume with the exact rollout prefix, including any tokens that decoded to empty text.
+    if prior_response_length > 0:
         payload["input_ids"] = sample.rollout_tokens
     else:
         payload["input_ids"] = tokenizer_prompt_ids
         # Initialize sample.tokens for the first turn
-        if not sample.tokens:
+        if preencoded_prompt_ids is not None or not sample.tokens:
             sample.tokens = processor_prompt_ids
-        if not sample.rollout_tokens:
+        if preencoded_prompt_ids is not None or not sample.rollout_tokens:
             sample.rollout_tokens = tokenizer_prompt_ids
 
-    if native_image_opd:
+    if verify_image_prefix:
         validate_image_input_ids(
             payload["input_ids"],
             sample.tokens,
@@ -553,7 +569,7 @@ async def _generate(
             vocab_size=resolve_score_centering_vocab_size(args),
             return_support_complete=True,
         )
-    if native_image_opd:
+    if verify_image_prefix:
         validate_prompt_token_ids(output, sample.tokens)
 
     captured_replay_tokens = None
@@ -575,13 +591,13 @@ async def _generate(
         # Keep an independent copy to detect in-place token sanitization.
         sc_tokens_before_sanitization = list(new_response_tokens)
 
-    if native_image_opd:
+    if verify_image_prefix:
         media_token_ids = {
             getattr(state.tokenizer, name, None) for name in ("image_token_id", "audio_token_id", "video_token_id")
         }
         media_token_ids.add(get_image_token_id(state.processor, state.tokenizer))
         if any(token in media_token_ids for token in new_response_tokens):
-            raise ValueError("Native image OPD cannot replace sampled media tokens; configure a stop token.")
+            raise ValueError("Image rollout cannot replace sampled media tokens; configure a stop token.")
 
     captured_replay_tokens = replay_producer.capture_tokens_before_normalization(
         sample.tokens, new_response_tokens, state.tokenizer, state.processor, evaluation=evaluation

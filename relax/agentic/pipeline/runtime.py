@@ -592,9 +592,6 @@ class SGLangBackendAdapter:
 
     def __init__(self, args: Namespace) -> None:
         self._args = args
-        self._session_lifecycle = args.agentic_session_lifecycle
-        if getattr(args, "router_decode_policy", None) == "session_least_load" and not self._session_lifecycle:
-            raise ValueError("session_least_load requires agentic_session_lifecycle for binding cleanup")
         init_http_client(args)
         self._native_replay = None
         if replay_dir := args.agentic_native_replay_dir:
@@ -605,8 +602,6 @@ class SGLangBackendAdapter:
         if score_centering_enabled(args):
             resolve_score_centering_vocab_size(args)
         self._requests: dict[str, _BackendAttempt] = {}
-        self._session_endpoints: dict[str, set[str]] = {}
-        self._session_route_seals: set[str] = set()
         # Worker discovery and cleanup must not queue behind routed generation.
         # Managed generation also uses this client and is already bounded by request permits.
         self._managed_http = httpx.AsyncClient(timeout=None, limits=httpx.Limits(max_connections=None))
@@ -665,14 +660,8 @@ class SGLangBackendAdapter:
             payload["audio_data"] = list(audio_data)
         if video_data:
             payload["video_data"] = video_data
-        if session_id and self._session_lifecycle:
-            # The full input_ids remain authoritative; session_id only tags
-            # the resulting radix leaves for terminal cleanup.
-            payload["session_id"] = session_id
         if lora_path is not None:
             payload["lora_path"] = lora_path
-            if session_id:
-                self._session_endpoints.setdefault(session_id, set()).add(engine_url)
         headers = None
         if session_id and any(
             policy in ("consistent_hashing", "manual", "session_least_load")
@@ -919,156 +908,25 @@ class SGLangBackendAdapter:
             except asyncio.TimeoutError:
                 pass
 
-    async def close_session(self, session_id: str, *, timeout_s: float) -> bool:
-        """Confirm control delivery, retrying unconfirmed targets in three
-        bounded windows.
+    async def release_routing_key(self, session_id: str, *, timeout_s: float) -> None:
+        """Seal a sticky Router binding without touching engine KV caches.
 
-        Each window includes discovery and POSTs. An HTTP success is not proof
-        that scheduler/cache cleanup has completed.
+        Only session_least_load owns persistent bindings. Its seal ACK is a
+        routing receipt, not confirmation of request or physical cleanup.
         """
-        if not self._session_lifecycle:
-            self._session_endpoints.pop(session_id, None)
-            self._session_route_seals.discard(session_id)
-            return True
-
-        targets = self._session_endpoints.get(session_id)
-        pending = set(targets) if targets is not None else None
-        outcomes: dict[str, dict[str, Any]] = {}
-        seal_pending = (
-            getattr(self._args, "router_decode_policy", None) == "session_least_load"
-            and session_id not in self._session_route_seals
+        if getattr(self._args, "router_decode_policy", None) != "session_least_load":
+            return
+        receipt = await asyncio.wait_for(
+            post(
+                f"{self._router_url}/session_routes/close",
+                {"session_id": session_id},
+                max_retries=1,
+                client=self._managed_http,
+            ),
+            timeout=timeout_s,
         )
-
-        def endpoint(url: str) -> str:
-            try:
-                parsed = httpx.URL(url)
-                return f"{parsed.scheme}://{parsed.host}:{parsed.port}"
-            except Exception:
-                return "<invalid-worker-url>"
-
-        async def close_target(url: str) -> None:
-            key = endpoint(url)
-            try:
-                await post(
-                    f"{url}/close_session",
-                    {"session_id": session_id},
-                    max_retries=1,
-                    client=self._managed_http,
-                )
-            except Exception as error:
-                outcomes[key] = {
-                    "control_ack": "unknown",
-                    "error_type": type(error).__name__,
-                    "http_status": (error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None),
-                }
-            else:
-                # Save individual ACKs before waiting for slower peers.
-                outcomes[key] = {"control_ack": "http_success"}
-                pending.discard(url)
-
-        async def seal_route() -> None:
-            nonlocal seal_pending
-            # Routing seal is independent of physical worker cleanup. A failed
-            # seal must not prevent workers from receiving their close controls.
-            try:
-                receipt = await post(
-                    f"{self._router_url}/session_routes/close",
-                    {"session_id": session_id},
-                    max_retries=1,
-                    client=self._managed_http,
-                )
-                if not isinstance(receipt, dict) or receipt.get("sealed") is not True:
-                    raise RuntimeError("Router did not confirm the session routing seal")
-            except Exception as error:
-                outcomes["router_seal"] = {"control_ack": "unknown", "error_type": type(error).__name__}
-            else:
-                # 202 is only a seal ACK: uncertain requests stay owned by Router.
-                seal_pending = False
-                self._session_route_seals.add(session_id)
-                outcomes["router_seal"] = {"control_ack": "sealed"}
-
-        async def close_workers() -> None:
-            nonlocal pending
-            if pending is None:
-                urls = await self._worker_urls()
-                if not urls:
-                    raise RuntimeError("Cannot close a backend session without any worker targets")
-                pending = set(urls)
-            for url in pending:
-                outcomes[endpoint(url)] = {"control_ack": "unknown", "error_type": None, "http_status": None}
-            tasks = [asyncio.create_task(close_target(url)) for url in sorted(pending)]
-            try:
-                await asyncio.gather(*tasks)
-            finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-        async def close_window() -> None:
-            if not seal_pending:
-                await close_workers()
-                return
-            # Start the seal first, but allow cleanup to progress independently
-            # if its HTTP response is lost. Both fit the existing window deadline.
-            tasks = [asyncio.create_task(seal_route()), asyncio.create_task(close_workers())]
-            try:
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-                for result in results:
-                    if isinstance(result, BaseException):
-                        raise result
-            finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-        confirmed = False
-        try:
-            for attempt in range(1, 4):
-                started = time.monotonic()
-                stage = "router_seal" if seal_pending else ("discovery" if pending is None else "targets")
-                error_type = None
-                try:
-                    await asyncio.wait_for(close_window(), timeout=timeout_s)
-                except Exception as error:
-                    error_type = type(error).__name__
-                if pending is not None and not seal_pending:
-                    stage = "targets"
-                    for url in pending:
-                        key = endpoint(url)
-                        if error_type is not None and outcomes.get(key, {}).get("error_type") is None:
-                            outcomes[key] = {"control_ack": "unknown", "error_type": error_type, "http_status": None}
-                if not seal_pending and pending is not None and not pending:
-                    if attempt > 1:
-                        logger.info(
-                            "Backend session close control recovered session_id=%s attempt=%d targets=%s",
-                            session_id,
-                            attempt,
-                            outcomes,
-                        )
-                    confirmed = True
-                    self._session_endpoints.pop(session_id, None)
-                    self._session_route_seals.discard(session_id)
-                    return True
-                logger.warning(
-                    "Backend session close control unconfirmed session_id=%s attempt=%d/3 stage=%s "
-                    "elapsed_s=%.3f error_type=%s targets=%s",
-                    session_id,
-                    attempt,
-                    stage,
-                    time.monotonic() - started,
-                    error_type,
-                    outcomes,
-                )
-                if attempt < 3:
-                    await asyncio.sleep(0.25)
-            return False
-        finally:
-            # Lost close controls retain their original endpoints for the next
-            # owned retry, independently of request-abort and process receipts.
-            if pending is not None and not confirmed:
-                self._session_endpoints[session_id] = set(pending)
+        if not isinstance(receipt, dict) or receipt.get("sealed") is not True:
+            raise RuntimeError("Router did not confirm the session routing seal")
 
     async def _worker_urls(self) -> list[str]:
         """Include unhealthy workers: health is not proof that a request
@@ -2091,21 +1949,9 @@ class RuntimeDomain:
             logger.warning("Some Shards did not acknowledge startup metrics scope retirement")
 
     async def collect_agentic_kv_metrics(self) -> dict[str, float]:
-        if not self.args.agentic_program_admission and not getattr(self.args, "agentic_session_lifecycle", False):
+        if not self.args.agentic_program_admission:
             return {}
-        shard_metrics = await asyncio.gather(
-            *(shard.handle.agentic_kv_metrics.remote(reset=True) for shard in self._shards),
-            return_exceptions=True,
-        )
         metrics: dict[str, float] = {}
-        for snapshot in shard_metrics:
-            if isinstance(snapshot, BaseException):
-                continue
-            for key, value in snapshot.items():
-                if key == "session/lifecycle_enabled":
-                    metrics[key] = max(metrics.get(key, 0.0), float(value))
-                else:
-                    metrics[key] = metrics.get(key, 0.0) + float(value)
         if self._admission_coordinator is not None:
             try:
                 metrics.update(await self._admission_coordinator.metrics.remote(True))

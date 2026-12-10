@@ -269,6 +269,8 @@ def test_managed_health_check_never_enters_legacy_rollout_pause(monkeypatch, act
 def test_offline_and_no_peer_training_never_enter_rl_sync(monkeypatch, mode):
     args = SimpleNamespace(
         loss_type=mode,
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
         train_backend="megatron",
         debug_train_only=mode == "debug",
         debug_rollout_only=False,
