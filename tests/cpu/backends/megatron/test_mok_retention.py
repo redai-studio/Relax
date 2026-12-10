@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from relax.backends.megatron.mok_retention import _retain
+from relax.backends.megatron.mok_retention import _retain, retained_forward_backward
 
 
 class CpuExpert(torch.autograd.Function):
@@ -111,3 +111,25 @@ def test_saved_softmax_routes_use_original_support_and_gradient():
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     torch.testing.assert_close(mask, expected != 0)
     torch.testing.assert_close(replay_logits.grad, logits.grad)
+
+
+def test_retention_rejects_capacity_dropping_on_a_retained_router(monkeypatch):
+    monkeypatch.delenv("RELAX_MOK_OFFLOAD", raising=False)
+    layers = torch.nn.ModuleList(torch.nn.Module() for _ in range(8))
+    for number, layer in enumerate(layers, start=1):
+        layer.layer_number = number
+        layer.is_mtp_layer = False
+        layer.megakernel_experts = torch.nn.Module()
+        layer.megakernel_experts.use_mxfp8_weights = False
+        layer.router = SimpleNamespace(config=SimpleNamespace(moe_expert_capacity_factor=None))
+    layers[-1].router.config.moe_expert_capacity_factor = 1.0
+    args = SimpleNamespace(
+        loss_type="sft",
+        recompute_granularity="full",
+        recompute_method="uniform",
+        pipeline_model_parallel_size=1,
+        moe_megakernel_backend="mok",
+        moe_expert_capacity_factor=None,
+    )
+    with pytest.raises(ValueError, match="expert capacity dropping"):
+        retained_forward_backward(lambda: None, [layers], args)

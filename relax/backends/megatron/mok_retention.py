@@ -3,7 +3,6 @@
 checkpoints."""
 
 import json
-import os
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -13,6 +12,7 @@ from unittest.mock import patch
 
 import torch
 
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 from .mok_offload import BF16_ACTIVATIONS, MoKPrefetchSlot, OffloadedMoKContext, transfer_streams
@@ -74,9 +74,6 @@ def _route_replay(original: Callable, backend: Any, active: ContextVar) -> Calla
 
 
 def retained_forward_backward(run: Callable, chunks: Sequence[torch.nn.Module], args: Any) -> Callable:
-    from megatron.core import tensor_parallel
-    from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
-
     if not (
         args.loss_type == "sft"
         and args.recompute_granularity == "full"
@@ -85,7 +82,7 @@ def retained_forward_backward(run: Callable, chunks: Sequence[torch.nn.Module], 
         and args.moe_megakernel_backend == "mok"
     ):
         raise ValueError("MoK retention requires PP=1 SFT with full uniform recomputation and MoK")
-    mode = os.environ.get("RELAX_MOK_OFFLOAD", "")
+    mode = Envs.RELAX_MOK_OFFLOAD
     limit = 40 if mode == "offload_all" else 8
     modules = [
         layer
@@ -108,6 +105,12 @@ def retained_forward_backward(run: Callable, chunks: Sequence[torch.nn.Module], 
         raise ValueError(f"MoK retention requires BF16 MoK for layers {sorted(covered)}")
     layers = {**selected, 9: by_layer[9].megakernel_experts} if mode == "offload" else selected
     routers = {layer.megakernel_experts: layer.router for i, layer in by_layer.items() if i in selected}
+    # The retained route weights are captured after dropping. Replay needs the full softmax support.
+    if any(router.config.moe_expert_capacity_factor is not None for router in routers.values()):
+        raise ValueError("MoK retention does not support expert capacity dropping")
+
+    from megatron.core import tensor_parallel
+    from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
 
     @wraps(run)
     def wrapped(*a: Any, **kw: Any) -> Any:
