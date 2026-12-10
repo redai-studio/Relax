@@ -86,6 +86,10 @@ const formatDate = (date: string) =>
 </template>
 
 <style scoped>
+:root:not(.dark) .blog-index {
+  --vp-c-brand-1: #c7253c;
+}
+
 .blog-index {
   max-width: 1120px;
   margin: 0 auto;
@@ -153,7 +157,7 @@ h1 span {
 }
 
 .article-count {
-  color: var(--vp-c-text-3);
+  color: var(--vp-c-text-2);
   font-family: var(--vp-font-family-mono);
   font-size: 12px;
 }

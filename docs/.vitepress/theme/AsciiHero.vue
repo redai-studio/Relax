@@ -66,6 +66,15 @@ onUnmounted(() => {
 }
 
 /* Ambient glow blob behind title */
+:root:not(.dark) .hero-glow-blob {
+  opacity: 0.32;
+}
+
+:root:not(.dark) .hero-title,
+:root:not(.dark) .hero-brand {
+  text-shadow: none;
+}
+
 .hero-glow-blob {
   position: absolute;
   top: 50%;
@@ -91,7 +100,7 @@ onUnmounted(() => {
   font-weight: 700;
   letter-spacing: -4px;
   line-height: 1;
-  color: #e8384a;
+  color: var(--home-accent);
   text-shadow: 0 0 20px rgba(232, 56, 74, 0.4);
   margin-bottom: 32px;
 }
@@ -117,7 +126,7 @@ onUnmounted(() => {
   font-family: "Manrope", sans-serif;
   font-size: 1.125rem;
   line-height: 1.6;
-  color: #acaaae;
+  color: var(--home-muted);
   max-width: 600px;
   margin: 0 auto 20px;
 }
@@ -135,12 +144,12 @@ onUnmounted(() => {
 }
 
 .hero-emphasis {
-  color: #f0edf1;
+  color: var(--home-text);
   font-weight: 600;
 }
 
 .hero-brand {
-  color: #e8384a;
+  color: var(--home-accent);
   font-weight: 700;
   text-shadow: 0 0 12px rgba(232, 56, 74, 0.35);
 }
