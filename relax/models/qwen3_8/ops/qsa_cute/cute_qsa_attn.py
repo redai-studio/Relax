@@ -266,7 +266,7 @@ def _split_sum_cast(part: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 
 @triton.jit
 def _dkv_pack_fp8_kernel(source, target, scale, n, block: tl.constexpr):
-    off = tl.program_id(0) * block + tl.arange(0, block)
+    off = tl.program_id(0).to(tl.int64) * block + tl.arange(0, block)
     data = tl.load(source + off, off < n, 0).to(tl.float32)
     tl.store(target + off, data / tl.load(scale), off < n)
 

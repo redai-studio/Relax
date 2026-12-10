@@ -1327,9 +1327,10 @@ class QSADkvSm100:
         head_dim: int,
         group: int,
         tile_blocks: int = 16,
-        tile_group: int = 0,
-        double_buffer: bool = False,
-        fp8: bool = False,
+        *,
+        tile_group: int,
+        double_buffer: bool,
+        fp8: bool,
     ):
         assert head_dim in (128, 256)
         assert tile_blocks in (8, 16)
