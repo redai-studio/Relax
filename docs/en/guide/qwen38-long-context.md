@@ -1,23 +1,24 @@
 # Qwen3.8 and Qwen4 long-context SFT
 
-On 32 Blackwell GPUs, Qwen3.8 defaults to MoK BF16/FSDP for 128K–1M SFT. Qwen4 defaults to MoK BF16/DDP for 32K–1M SFT. The runtime needs the selected MoK backend, HC/head recomputation, PLE chunking and checkpoint-input offload support.
+On 32 Blackwell GPUs, Qwen3.8 selects a backend by sequence length for 32K–1M SFT. Qwen4 defaults to MoK BF16/DDP for 32K–1M SFT. The runtime needs the selected MoK backend, HC/head recomputation, PLE chunking and checkpoint-input offload support.
 
-Both MoK profiles support **SM103 only**, matching the supplied MoK wheel. Before submission, the recipe checks the GPU capability on every live GPU node. `DRY_RUN=1` skips hardware checks. Qwen3.8 also provides a native profile. `RELAX_SKIP_NONFINITE_GRAD=1` is incompatible with MoK/FSDP.
+The BF16 MoK profiles support **SM103 only**, matching the supplied MoK wheel. Before submission, the BF16 MoK recipe checks the GPU capability on every live GPU node. `DRY_RUN=1` skips hardware checks. Qwen3.8 also provides a native profile. `RELAX_SKIP_NONFINITE_GRAD=1` is incompatible with MoK/FSDP.
 
 The preflight preserves an explicit GCS or `ray://` address in `RAY_ADDRESS` and checks that it belongs to the Jobs endpoint resolved by Ray. With an HTTP(S) `RAY_ADDRESS`, it discovers an existing local Core connection and verifies that same membership; remote Jobs access alone does not discover a remote Core address. Set an explicit Core/Client address for remote clusters. The full preflight has a 90-second timeout.
 
 ## Configuration and data
 
-Qwen3.8 settings: 4 nodes × 8 GPUs, TP1/PP1/CP8/DP4/EP8/ETP1, 48 layers, MTP1, GBS32/MBS1, BF16 Adam, FSDP `optim_grads_params`, and seed9714. Vision, projection, PLE and indexer parameters are frozen. The recipes enable full uniform recompute2, DoSA ordinal-full, CuTe, HC Triton mix and head recomputation.
+Qwen3.8 uses 48 layers, EP8, ETP1 and MBS1 on four 8-GPU nodes. The 32K preset uses MTP0, FP8 parameter gather and radix selection. Longer presets use MTP1, Adam and the DoSA boundary selector. Sequence parallelism is enabled at TP2.
 
-| Sequence limit | Packing budget per GPU | PLE chunk rows | Checkpoint-input offload/async prefetch |
-| --- | --- | --- | --- |
-| 128K | 16K | Disabled | Disabled |
-| 256K | 32K | Disabled | Disabled |
-| 512K | 64K | 32768 | Enabled |
-| 1M | 128K | 32768 | Enabled |
+| Length | TP/PP/CP/DP | GBS | Backend | Packing budget | MoK local capacity |
+| --- | --- | --- | --- | --- | --- |
+| 32K | 1/1/1/32 | 128 | Muon DDP, MoK MXFP8 | 32K | 32K |
+| 128K | 2/2/1/8 | 1024 | FSDP, DeepEPv2 | 128K | — |
+| 256K | 2/1/1/16 | 32 | FSDP, MoK BF16 | 256K | 128K |
+| 512K | 1/1/8/4 | 32 | FSDP, MoK BF16 | 64K | 64K |
+| 1M | 1/1/8/4 | 32 | FSDP, MoK BF16 | 64K | 128K |
 
-K=1024 and M=1024². PLE uses halo communication. Override individual features with `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`, `RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`, `RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` and `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH`.
+K=1024 and M=1024². The 512K preset uses 32768-row PLE checkpointing and asynchronous checkpoint-input offload/prefetch. The 1M preset uses adaptive halo transport and disables checkpoint-input offload. Override individual features with `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`, `RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`, `RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` and `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH`.
 
 Supply text-only data in `messages` format. Native SFT handles rendering, supervision masks and data recovery without repeating or filling samples. Rendered samples above the sequence limit are filtered; other samples remain intact. At least GBS valid samples must remain after the evaluation split. Throughput depends on input lengths and packing.
 
@@ -43,7 +44,7 @@ CONTEXT_LENGTH=128k bash scripts/training/sft/run-qwen38-long-context.sh
 CONTEXT_LENGTH=256k bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-For Qwen3.8 with MoK/FSDP, the shared entrypoint accepts `CONTEXT_LENGTH=128k|256k|512k|1m` and defaults to 512K. Submission follows logs and waits for completion. Set `RAY_NO_WAIT=1` for asynchronous submission. Logs and effective arguments are saved under `$SAVE_DIR/$EXP_NAME/logs/`. Common overrides include `NUM_STEPS`, `EXP_NAME`, `SAVE_INTERVAL` and `MAX_TOKENS_PER_GPU`. Additional training arguments can be appended.
+The default Qwen3.8 profile is `qwen38-length`. Select `CONTEXT_LENGTH=32k|128k|256k|512k|1m` (default 512K). At 32K, set `RAY_JOBS_ADDRESS` and use the [Muon launcher](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh) checkpoint and logging conventions. For 128K–1M, the following conventions apply. Submission follows logs and waits for completion. Set `RAY_NO_WAIT=1` for asynchronous submission. Logs and effective arguments are saved under `$SAVE_DIR/$EXP_NAME/logs/`. Common overrides include `NUM_STEPS`, `EXP_NAME`, `SAVE_INTERVAL` and `MAX_TOKENS_PER_GPU`. Additional training arguments can be appended.
 
 Explicit CUDA cache clearing and checkpoint saving are disabled by default. `NUM_STEPS` controls optimizer updates; the native iterator reads across data epochs as needed.
 

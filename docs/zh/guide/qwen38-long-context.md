@@ -1,23 +1,24 @@
 # Qwen3.8 与 Qwen4 长上下文 SFT
 
-在 32 张 Blackwell GPU 上，Qwen3.8 默认使用 MoK BF16/FSDP，支持 128K–1M SFT。Qwen4 默认使用 MoK BF16/DDP，支持 32K–1M SFT。运行环境需包含所选 MoK 后端、HC/head 重计算、PLE 分块和 checkpoint 输入卸载实现。
+在 32 张 Blackwell GPU 上，Qwen3.8 按长度选择后端，支持 32K–1M SFT。Qwen4 默认使用 MoK BF16/DDP，支持 32K–1M SFT。运行环境需包含所选 MoK 后端、HC/head 重计算、PLE 分块和 checkpoint 输入卸载实现。
 
-两种 MoK 配方都要求 **SM103**，与镜像提供的 MoK wheel 一致。入口在提交前检查所有存活 GPU 节点的计算能力。`DRY_RUN=1` 会跳过硬件检查。Qwen3.8 另有 native 配方。`RELAX_SKIP_NONFINITE_GRAD=1` 与 MoK/FSDP 不兼容。
+MoK BF16 配方都要求 **SM103**，与镜像提供的 MoK wheel 一致。MoK BF16 入口在提交前检查所有存活 GPU 节点的计算能力。`DRY_RUN=1` 会跳过硬件检查。Qwen3.8 另有 native 配方。`RELAX_SKIP_NONFINITE_GRAD=1` 与 MoK/FSDP 不兼容。
 
 预检查保留 `RAY_ADDRESS` 中显式指定的 GCS 或 `ray://` 地址，并确认它属于 Ray 解析出的 Jobs 目标集群。若 `RAY_ADDRESS` 是 HTTP(S) 地址，则仅发现本地已有 Core 连接，再验证其集群归属；仅有远程 Jobs 地址不会自动发现远程 Core 地址，远程集群请显式设置 Core/Client 地址。整个预检查有 90 秒超时。
 
 ## 配置与数据
 
-Qwen3.8 配置：4 节点 × 8 GPU，TP1/PP1/CP8/DP4/EP8/ETP1，48 层、MTP1、GBS32/MBS1，BF16 Adam，FSDP `optim_grads_params`，seed9714。冻结 vision、projection、PLE 和 indexer；使用 full uniform recompute2、DoSA ordinal-full、CuTe、HC Triton mix 和 head 重计算。
+Qwen3.8 五档均使用四节点各八卡、48 层、EP8、ETP1、MBS1。32K 使用 MTP0、FP8 参数通信和 radix selector。其余四档使用 MTP1、Adam 和 DoSA boundary selector。TP2 时开启 sequence parallel。
 
-| 序列上限 | 每卡 packing 预算 | PLE 分块行数 | checkpoint 输入卸载/异步预取 |
-| --- | --- | --- | --- |
-| 128K | 16K | 关闭 | 关闭 |
-| 256K | 32K | 关闭 | 关闭 |
-| 512K | 64K | 32768 | 开启 |
-| 1M | 128K | 32768 | 开启 |
+| 长度 | TP/PP/CP/DP | GBS | 后端 | packing 预算 | MoK 每卡容量 |
+| --- | --- | --- | --- | --- | --- |
+| 32K | 1/1/1/32 | 128 | Muon DDP, MoK MXFP8 | 32K | 32K |
+| 128K | 2/2/1/8 | 1024 | FSDP, DeepEPv2 | 128K | — |
+| 256K | 2/1/1/16 | 32 | FSDP, MoK BF16 | 256K | 128K |
+| 512K | 1/1/8/4 | 32 | FSDP, MoK BF16 | 64K | 64K |
+| 1M | 1/1/8/4 | 32 | FSDP, MoK BF16 | 64K | 128K |
 
-K=1024，M=1024²。PLE 使用 halo 通信；可通过 `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`、`RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`、`RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` 和 `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH` 覆盖对应开关。
+K=1024，M=1024²。512K 使用 32768 行 PLE checkpoint 和 checkpoint 输入异步卸载、预取。1M 使用 adaptive halo，关闭 checkpoint 输入卸载。可通过 `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`、`RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`、`RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` 和 `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH` 覆盖对应开关。
 
 使用 `messages` 格式的纯文本数据。原生 SFT 负责渲染、监督 mask 和数据恢复，不重复或填满样本。渲染后超过序列上限的样本被过滤，其余完整保留；扣除验证集后至少需要 GBS 条有效样本。实际吞吐取决于样本长度及 packing。
 
@@ -43,7 +44,7 @@ CONTEXT_LENGTH=128k bash scripts/training/sft/run-qwen38-long-context.sh
 CONTEXT_LENGTH=256k bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-Qwen3.8 的 MoK/FSDP 入口支持 `CONTEXT_LENGTH=128k|256k|512k|1m`，默认 512K。默认跟随任务日志并等待结束，设置 `RAY_NO_WAIT=1` 可异步提交。日志和实际参数保存在 `$SAVE_DIR/$EXP_NAME/logs/`。常用变量包括 `NUM_STEPS`、`EXP_NAME`、`SAVE_INTERVAL`、`MAX_TOKENS_PER_GPU`。其他训练参数可追加到命令末尾。
+Qwen3.8 默认使用 `qwen38-length`，支持 `CONTEXT_LENGTH=32k|128k|256k|512k|1m`，默认 512K。32K 需设置 `RAY_JOBS_ADDRESS`，保存和日志沿用 [Muon 入口](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh) 的约定。以下说明适用于 128K–1M。默认跟随任务日志并等待结束，设置 `RAY_NO_WAIT=1` 可异步提交。日志和实际参数保存在 `$SAVE_DIR/$EXP_NAME/logs/`。常用变量包括 `NUM_STEPS`、`EXP_NAME`、`SAVE_INTERVAL`、`MAX_TOKENS_PER_GPU`。其他训练参数可追加到命令末尾。
 
 默认不主动清理 CUDA 缓存、不保存 checkpoint。`NUM_STEPS` 控制更新步数，原生数据迭代器按需跨轮读取。
 
