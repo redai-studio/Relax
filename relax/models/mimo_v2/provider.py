@@ -53,8 +53,8 @@ class MiMoV2ModelProvider(GPTModelProvider):
     def configure_runtime(self, args: Namespace) -> None:
         self.enable_image_inputs = "image" in (getattr(args, "multimodal_keys", None) or {})
         if self.context_parallel_size > 1:
-            if self.context_parallel_size != 2 or self.tensor_model_parallel_size != 2:
-                raise ValueError("MiMo context parallelism requires CP=2 and TP=2.")
+            if self.context_parallel_size not in (2, 4) or self.tensor_model_parallel_size != 2:
+                raise ValueError("MiMo context parallelism requires TP=2 with CP=2 or CP=4.")
             if (
                 args.qkv_format != "thd"
                 or args.allgather_cp
@@ -62,9 +62,9 @@ class MiMoV2ModelProvider(GPTModelProvider):
                 or args.dynamic_context_parallel
                 or self.cp_comm_type != "a2a"
             ):
-                raise ValueError("MiMo CP2 requires static zigzag THD packing with a2a communication.")
+                raise ValueError("MiMo context parallelism requires static zigzag THD packing with a2a communication.")
             if self.enable_image_inputs and not (self.freeze_vision_model and self.freeze_vision_projection):
-                raise ValueError("MiMo CP2 image SFT requires a frozen vision tower and projector.")
+                raise ValueError("MiMo context parallelism image SFT requires a frozen vision tower and projector.")
         # The model inserts image features into CP-local tokens. The generic VL
         # bridge instead takes unsplit tokens and shards them after embedding.
         args.mimo_local_image_cp = self.enable_image_inputs and self.context_parallel_size > 1

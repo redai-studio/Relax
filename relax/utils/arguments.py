@@ -261,6 +261,14 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help=("Max number of actor checkpoints to keep."),
             )
 
+            parser.add_argument(
+                "--keep-actor-ckpt-iterations",
+                type=int,
+                nargs="+",
+                default=(),
+                help="Native iteration IDs to protect from checkpoint rotation (e.g. 499 for update 500).",
+            )
+
             return parser
 
         def add_transfer_queue_arguments(parser):
