@@ -137,6 +137,40 @@ def _cp_shard_targets(targets: torch.Tensor, group, local_positions: int) -> tor
     return split_tensor_to_group(targets, group, dim=1)
 
 
+def _gather_fragments(local_flat: torch.Tensor, sizes_per_rank: list[list[int]], group) -> list[torch.Tensor]:
+    """All-gather per-rank flat response fragments across the CP group.
+
+    ``sizes_per_rank[r]`` lists rank ``r``'s per-document fragment lengths;
+    every rank computes the same list locally from the shared batch geometry,
+    so no size exchange is needed. Returns the unpadded flat fragment of each
+    rank, in rank order; callers re-split with ``sizes_per_rank[r]``.
+
+    Uses ``torch.distributed.nn.functional.all_gather`` — the same
+    torch.distributed.nn autograd family the SFT ulysses all-to-all relies on
+    (validated on NPU/HCCL with ulysses_parallel_size>1). Its backward
+    reduce-scatters (SUMs) every CP replica's loss-copy gradient per fragment,
+    which is exactly the undivided full-loss gradient the CP=1 path produces.
+    ``torch.distributed._functional_collectives.all_gather_tensor_autograd``
+    was tried first but its autograd registration is missing on the training
+    image's torch/torch_npu build: the gathered tensors come back detached,
+    which trips the no-grad diagnostics in ``grpo_microbatch_loss``.
+    """
+    from torch.distributed.nn.functional import all_gather
+
+    world_size = len(sizes_per_rank)
+    if world_size == 1:
+        return [local_flat]
+    totals = [sum(sizes) for sizes in sizes_per_rank]
+    max_size = max(totals)
+    if max_size == 0:
+        return [torch.empty(0, dtype=local_flat.dtype, device=local_flat.device) for _ in range(world_size)]
+    padded = local_flat
+    if local_flat.numel() < max_size:
+        padded = torch.nn.functional.pad(local_flat, (0, max_size - local_flat.numel()))
+    gathered = all_gather(padded.contiguous(), group=group)
+    return [tensor[:total] for tensor, total in zip(gathered, totals)]
+
+
 def _forward_token_nll(
     model: torch.nn.Module,
     input_ids: torch.Tensor,
@@ -158,6 +192,10 @@ def _forward_token_nll(
     mtp_loss_mask = model_kwargs.pop("mtp_loss_mask", None)
     forward_kwargs = {"use_cache": False, **model_kwargs}
     if sft_targets is not None:
+        if "sft_packing_layout" in forward_kwargs:
+            forward_kwargs.update(labels=labels, mtp_loss_mask=mtp_loss_mask)
+            if temperature != 1.0:
+                forward_kwargs["sft_temperature"] = temperature
         return model(input_ids=input_ids, attention_mask=attention_mask, sft_targets=sft_targets, **forward_kwargs)
     # MTP-patched models (Qwen3.8/qwen4_exp) consume the final hidden states
     # in their forward hook; without this the MTP loss silently never runs.
@@ -319,6 +357,14 @@ def compute_rollout_log_probs(
     # Retained eval graphs can exhaust HBM and hang the NPU at the next HCCL collective.
     with torch.no_grad():
         for microbatch in microbatches:
+            performance = getattr(getattr(model, "config", None), "relax_performance", None)
+            if getattr(performance, "use_packing", False):
+                from .packed_rl import packed_response_log_probs
+
+                packed, _ = packed_response_log_probs(model, rollout_data, microbatch, device, temperature=temperature)
+                for sample_index, sample_log_probs in zip(microbatch, packed):
+                    log_probs[sample_index] = sample_log_probs.clone()
+                continue
             input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
             token_log_probs = _forward_token_log_probs(model, input_ids, attention_mask, temperature=temperature)
             for row, sample_index in enumerate(microbatch):
@@ -341,6 +387,7 @@ def grpo_microbatch_loss(
     *,
     step_sample_count: float | None = None,
     step_token_count: float | None = None,
+    mtp_loss_scaling: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute GRPO clipped-surrogate loss for one microbatch.
 
@@ -355,10 +402,18 @@ def grpo_microbatch_loss(
     advantages = rollout_data["advantages"]
     old_log_probs = rollout_data["rollout_log_probs" if args.use_rollout_logprobs else "log_probs"]
 
-    input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
-    token_log_probs = _forward_token_log_probs(
-        model, input_ids, attention_mask, temperature=float(getattr(args, "rollout_temperature", 1.0))
-    )
+    temperature = float(getattr(args, "rollout_temperature", 1.0))
+    performance = getattr(getattr(model, "config", None), "relax_performance", None)
+    packed_log_probs = None
+    if getattr(performance, "use_packing", False):
+        from .packed_rl import packed_response_log_probs
+
+        packed_log_probs, _ = packed_response_log_probs(
+            model, rollout_data, microbatch, device, temperature=temperature, with_mtp=bool(mtp_loss_scaling)
+        )
+    else:
+        input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+        token_log_probs = _forward_token_log_probs(model, input_ids, attention_mask, temperature=temperature)
 
     ratio_clipped_frac = 0.0
     pg_losses: list[torch.Tensor] = []
@@ -366,7 +421,11 @@ def grpo_microbatch_loss(
     for row, sample_index in enumerate(microbatch):
         total_length = int(total_lengths[sample_index])
         response_length = int(response_lengths[sample_index])
-        new_logp = _slice_response_log_probs(token_log_probs, row, total_length, response_length)
+        new_logp = (
+            packed_log_probs[row]
+            if packed_log_probs is not None
+            else _slice_response_log_probs(token_log_probs, row, total_length, response_length)
+        )
         old_logp = old_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype)
         adv = advantages[sample_index].to(device=new_logp.device, dtype=torch.float32)
         mask = loss_masks[sample_index].to(device=new_logp.device, dtype=torch.float32)
@@ -417,6 +476,16 @@ def grpo_microbatch_loss(
         "ratio_clipped_frac": ratio_clipped_frac,
         "sampled_nll": float(torch.stack(sampled_nlls).mean().item()),
     }
+    if packed_log_probs is not None and mtp_loss_scaling:
+        mtp_loss = _take_mtp_loss(model)
+        if mtp_loss is not None:
+            mb_weight = sum(float(loss_masks[i].sum()) for i in microbatch)
+            denominator = (
+                step_token_count if step_token_count is not None else sum(float(mask.sum()) for mask in loss_masks)
+            )
+            loss = loss + mtp_loss_scaling * mtp_loss * (mb_weight / max(denominator, 1.0))
+            metrics["mtp_numerator"] = float(mtp_loss.detach().item()) * mb_weight
+            metrics["mtp_denominator"] = mb_weight
     return loss, metrics
 
 
@@ -485,6 +554,13 @@ def sft_microbatch_loss(
     Positive ``mtp_loss_scaling`` adds the CP-aware MTP loss stashed by the
     patched forward.
     """
+    performance = getattr(getattr(model, "config", None), "relax_performance", None)
+    if len(microbatch) > 1 and getattr(performance, "use_packing", False):
+        from .packed_sft import packed_sft_loss
+
+        return packed_sft_loss(
+            model, rollout_data, microbatch, device, mtp_loss_scaling, per_token_loss, step_token_count
+        )
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     mm_kwargs = _collate_multimodal_inputs(rollout_data.get("multimodal_train_inputs"), microbatch, device)
@@ -1751,6 +1827,10 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
         router_fp32 = Envs.RELAX_SFT_ROUTER_FP32
         patched_routers = enable_qwen4_router_fp32(model) if router_fp32 else 0
         logger.info(f"[qwen4_exp] router precision: fp32={router_fp32} patched_modules={patched_routers}")
+    if turbo_config.relax_performance.use_packing:
+        from .packed_model import prepare_packing
+
+        prepare_packing(model)
     convert_model_dtype(model, turbo_config.model.torch_dtype)
 
     from fsdp_turbo.models.qwen.modeling_qwen4_exp import restore_ngram_integer_buffers
