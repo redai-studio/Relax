@@ -51,7 +51,7 @@ def _get_head_node_id():
                 logger.info(f"Found head node: IP={head_ip}, NodeID={node_id}")
                 return node_id
 
-    if Envs.SLIME_HOST_IP and head_ip not in ("127.0.0.1", "::1", "[::1]", "localhost", "0.0.0.0", "::", "[::]"):
+    if Envs.SLIME_HOST_IP and head_ip not in ("127.0.0.1", "::1", "localhost", "0.0.0.0", "::"):
         raise RuntimeError(f"Configured SLIME_HOST_IP={head_ip} does not belong to an alive Ray node")
 
     # Local loopback/wildcard addresses refer to the current node.
@@ -144,7 +144,7 @@ def create_placement_group(
                 ).remote()
             )
         gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors], timeout=timeout)
-    except Exception:
+    except BaseException:
         remove_placement_group(pg)
         raise
     finally:

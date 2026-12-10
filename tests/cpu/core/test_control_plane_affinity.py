@@ -341,3 +341,116 @@ def test_gpu_capacity_precheck_allows_elastic_demand(monkeypatch, elastic):
     else:
         with pytest.raises(RuntimeError, match="10 GPUs required but only 8"):
             controller._validate_gpu_resources(roles, False, [])
+
+
+@pytest.mark.parametrize(
+    "nodes,expected_ip",
+    [
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 0, "GPU": 0, "stable_cpu": 8},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.2",
+                    "resources_total": {"CPU": 160, "GPU": 8, "stable_cpu": 160},
+                },
+            ],
+            "192.0.2.2",
+        ),
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 0, "GPU": 0, "stable_cpu": 8},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.2",
+                    "resources_total": {"CPU": 40, "GPU": 2, "elastic_cpu": 40},
+                },
+            ],
+            "192.0.2.1",
+        ),
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 0, "GPU": 0},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.3",
+                    "resources_total": {"CPU": 40, "GPU": 2, "elastic_cpu": 40},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.2",
+                    "resources_total": {"CPU": 160, "GPU": 8, "elastic_cpu": 160},
+                },
+            ],
+            "192.0.2.2",
+        ),
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.2",
+                    "resources_total": {"CPU": 160, "GPU": 8},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 160, "GPU": 8},
+                },
+            ],
+            "192.0.2.1",
+        ),
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 0, "GPU": 0},
+                },
+            ],
+            "192.0.2.1",
+        ),
+    ],
+)
+def test_ray_job_master_addr_prefers_schedulable_stable_then_baseline_gpu(nodes, expected_ip):
+    import json
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    if shutil.which("jq") is None:
+        pytest.skip("jq is required to test ray-job.sh MASTER_ADDR selection")
+
+    script = (Path(__file__).resolve().parents[3] / "scripts/entrypoint/ray-job.sh").read_text()
+    match = re.search(r"MASTER_ADDR=\$\(ray list nodes --format json \| jq -r --arg stable [^\n]+ '([^']+)'\)", script)
+    assert match is not None
+    result = subprocess.run(
+        ["jq", "-r", "--arg", "stable", "stable_cpu", match.group(1)],
+        input=json.dumps(nodes),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert result.stdout.strip() == expected_ip

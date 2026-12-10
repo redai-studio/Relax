@@ -17,7 +17,7 @@ def node_command():
     return module
 
 
-@pytest.mark.parametrize("outcome", ["success", "departed", "pending"])
+@pytest.mark.parametrize("outcome", ["success", "departed", "pending", "interrupted"])
 def test_node_command_batch_bounds_wait_and_cancels_on_failure(monkeypatch, capsys, node_command, outcome):
     module = node_command
     monkeypatch.setattr(
@@ -39,32 +39,64 @@ def test_node_command_batch_bounds_wait_and_cancels_on_failure(monkeypatch, caps
     command = Mock()
     command.options.return_value.remote.side_effect = ["first", "second"]
     monkeypatch.setattr(module, "run_command", command)
-    failure = {
-        "departed": module.ray.exceptions.TaskUnschedulableError,
-        "pending": module.ray.exceptions.GetTimeoutError,
-    }.get(outcome)
     success = {"node": "worker", "success": True, "stdout": "ready", "stderr": "", "error": ""}
-    get = Mock(return_value=[success, success], side_effect=failure("worker unavailable") if failure else None)
+    if outcome == "success":
+        wait_side_effect = [(["first"], ["second"]), (["second"], [])]
+        get_side_effect = lambda ref: success
+    elif outcome == "departed":
+        # Departed elastic node fails first; surviving baseline node must still finish.
+        wait_side_effect = [(["second"], ["first"]), (["first"], [])]
+
+        def get_side_effect(ref):
+            if ref == "second":
+                raise module.ray.exceptions.TaskUnschedulableError("worker unavailable")
+            return success
+    elif outcome == "pending":
+        wait_side_effect = [(["first"], ["second"]), ([], ["second"])]
+        get_side_effect = lambda ref: success
+    else:
+        wait_side_effect = [KeyboardInterrupt()]
+        get_side_effect = lambda ref: success
+
+    wait = Mock(side_effect=wait_side_effect)
+    get = Mock(side_effect=get_side_effect)
+    monkeypatch.setattr(module.ray, "wait", wait)
     monkeypatch.setattr(module.ray, "get", get)
     cancel = Mock()
     monkeypatch.setattr(module.ray, "cancel", cancel)
 
-    if failure:
-        with pytest.raises(failure):
-            module.main()
-        assert [call.args[0] for call in cancel.call_args_list] == ["first", "second"]
-        assert all(call.kwargs == {"force": False} for call in cancel.call_args_list)
-    else:
+    if outcome == "success":
         module.main()
         assert "ready" in capsys.readouterr().out
         cancel.assert_not_called()
-    assert get.call_args.args == (["first", "second"],)
-    assert 0 < get.call_args.kwargs["timeout"] <= 2
+    elif outcome == "departed":
+        with pytest.raises(RuntimeError, match="1 task\\(s\\) failed"):
+            module.main()
+        out = capsys.readouterr().out
+        assert "ready" in out
+        assert "worker unavailable" in out
+        cancel.assert_not_called()
+    elif outcome == "pending":
+        with pytest.raises(RuntimeError, match="1 task\\(s\\) failed"):
+            module.main()
+        out = capsys.readouterr().out
+        assert "ready" in out
+        assert "timed out after 2 seconds" in out
+        assert [call.args[0] for call in cancel.call_args_list] == ["second"]
+        assert all(call.kwargs == {"force": False} for call in cancel.call_args_list)
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            module.main()
+        assert [call.args[0] for call in cancel.call_args_list] == ["first", "second"]
+        assert all(call.kwargs == {"force": False} for call in cancel.call_args_list)
+
+    assert 0 < wait.call_args_list[0].kwargs["timeout"] <= 2
     assert [call.kwargs["scheduling_strategy"].node_id for call in command.options.call_args_list] == [
         "a" * 56,
         "b" * 56,
     ]
     assert all(not call.kwargs["scheduling_strategy"].soft for call in command.options.call_args_list)
+    assert all(call.kwargs["max_retries"] == 0 for call in command.options.call_args_list)
     assert all(call.args[-1] == 2 for call in command.options.return_value.remote.call_args_list)
 
 

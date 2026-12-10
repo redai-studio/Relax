@@ -346,7 +346,7 @@ def test_sft_data_node_rejects_unschedulable_affinity(monkeypatch, state):
     service.cls.options.assert_not_called()
 
 
-@pytest.mark.parametrize("failure_stage", ["ready", "probe"])
+@pytest.mark.parametrize("failure_stage", ["ready", "probe", "cancelled"])
 def test_create_pg_releases_owned_resources_on_failure(monkeypatch, failure_stage):
     from relax.distributed.ray import placement_group as module
 
@@ -356,14 +356,19 @@ def test_create_pg_releases_owned_resources_on_failure(monkeypatch, failure_stag
     monkeypatch.setattr(module, "get_ray_accelerator_kwargs", lambda _: {"num_gpus": 1})
     monkeypatch.setattr(module, "InfoActor", MagicMock())
     module.InfoActor.options.return_value.remote.return_value = actor
-    failure = module.ray.exceptions.GetTimeoutError("resource wait expired")
-    get = MagicMock(side_effect=[failure] if failure_stage == "ready" else [None, failure])
+    if failure_stage == "cancelled":
+        expected_exc = KeyboardInterrupt
+        get = MagicMock(side_effect=[KeyboardInterrupt()])
+    else:
+        expected_exc = module.ray.exceptions.GetTimeoutError
+        failure = expected_exc("resource wait expired")
+        get = MagicMock(side_effect=[failure] if failure_stage == "ready" else [None, failure])
     monkeypatch.setattr(module.ray, "get", get)
     remove, kill = MagicMock(), MagicMock()
     monkeypatch.setattr(module, "remove_placement_group", remove)
     monkeypatch.setattr(module.ray, "kill", kill)
 
-    with pytest.raises(module.ray.exceptions.GetTimeoutError, match="resource wait expired"):
+    with pytest.raises(expected_exc):
         module.create_placement_group(1, node_group_affinity=False, timeout=3)
 
     remove.assert_called_once_with(pg)
@@ -372,3 +377,24 @@ def test_create_pg_releases_owned_resources_on_failure(monkeypatch, failure_stag
         kill.assert_called_once_with(actor)
     else:
         kill.assert_not_called()
+
+
+@pytest.mark.parametrize("elastic", [False, True])
+def test_service_forwards_elastic_timeout_on_init_and_rebuild(elastic):
+    old_pg = (MagicMock(), [0], [0])
+    new_pg = (MagicMock(), [0], [0])
+    config = Namespace(enable_affinity=True, _relax_elastic_rollout_enabled=elastic)
+    expected_timeout = 1800 if elastic else None
+    with (
+        patch("relax.core.service.create_placement_group", side_effect=[old_pg, new_pg]) as mock_cpg,
+        patch("relax.core.service.ray.wait", return_value=([], [MagicMock()])),
+        patch("relax.core.service.remove_placement_group") as remove,
+        patch.object(Service, "_deploy", return_value=None),
+    ):
+        service = Service(cls=MagicMock(), role="actor", healthy=MagicMock(), config=config, num_gpus=2)
+        assert service._ensure_placement_group() is new_pg
+
+    assert mock_cpg.call_count == 2
+    for call in mock_cpg.call_args_list:
+        assert call.kwargs == {"num_gpus": 2, "node_group_affinity": True, "timeout": expected_timeout}
+    remove.assert_called_once_with(old_pg[0])

@@ -451,13 +451,53 @@ def main():
 
     logger.info(f"✨ 已向 {len(tasks)} 个节点发送命令 (timeout={timeout}s)")
 
-    # Bound scheduling as well as execution; keep the batch's fail-fast behavior.
+    # Bound scheduling and execution with one deadline while letting healthy
+    # nodes finish when another node disappears mid-batch.
+    task_to_index = {task: i for i, task in enumerate(tasks)}
+    results: list[Optional[dict[str, Any]]] = [None] * len(tasks)
+    pending = list(tasks)
     try:
-        results = ray.get(tasks, timeout=max(0, deadline - time.monotonic()))
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, pending = ray.wait(pending, num_returns=1, timeout=remaining)
+            if not ready:
+                break
+            for task in ready:
+                idx = task_to_index[task]
+                try:
+                    results[idx] = ray.get(task)
+                except Exception as exc:
+                    results[idx] = {
+                        "node": node_addresses[idx],
+                        "success": False,
+                        "output": "",
+                        "stdout": "",
+                        "stderr": "",
+                        "error": str(exc) or type(exc).__name__,
+                        "returncode": -1,
+                        "timed_out": False,
+                    }
     except BaseException:
-        for task in tasks:
+        for task in pending:
             ray.cancel(task, force=False)
         raise
+
+    if pending:
+        for task in pending:
+            ray.cancel(task, force=False)
+            idx = task_to_index[task]
+            results[idx] = {
+                "node": node_addresses[idx],
+                "success": False,
+                "output": "",
+                "stdout": "",
+                "stderr": "",
+                "error": f"Task timed out after {timeout} seconds",
+                "returncode": -1,
+                "timed_out": True,
+            }
 
     # Print formatted results
     print("\n" + "=" * 60)
