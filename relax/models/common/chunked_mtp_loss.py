@@ -129,14 +129,23 @@ def _chunked_head_ce(
                     f"MTP loss mask {tuple(loss_mask.shape)} does not match CP-local head layout {expected_shape}"
                 )
             full_seq_len = local_rows
-            # Compact only after the full hidden-state gather. Keep complete
-            # head participation for empty masks.
-            if (
-                not recompute
-                and selected_rows is not None
-                and batch_size == 1
-                and 0 < selected_rows.numel() < local_rows
-            ):
+            # Compact only after the eager full-sequence SP gather. The
+            # recomputed path keeps the original rank stripes.
+            selected_count = (
+                selected_rows.numel() if not recompute and selected_rows is not None and batch_size == 1 else None
+            )
+            empty_selective = selected_count == 0 and local_rows > 0
+            if empty_selective:
+                # Run a 1-row zero-weighted dummy projection so TP collectives
+                # and FSDP/DDP weight-grad hooks still fire without scoring
+                # every masked-out token.
+                mtp_hidden = mtp_hidden[:1]
+                mtp_labels = mtp_labels[:, :1].new_zeros((1, 1))
+                if loss_mask is not None:
+                    loss_mask = loss_mask[:, :1].new_zeros((1, 1))
+                local_rows = 1
+                selected_rows = None
+            elif selected_count is not None and 0 < selected_count < local_rows:
                 mtp_hidden = mtp_hidden.index_select(0, selected_rows)
                 mtp_labels = mtp_labels.index_select(1, selected_rows)
                 if loss_mask is not None:
@@ -217,9 +226,10 @@ def _chunked_head_ce(
         finally:
             if gather_hidden:
                 output_layer.sequence_parallel = True
-
     losses = torch.cat(chunk_losses, dim=-1).reshape_as(mtp_labels)
-    if selected_rows is not None:
+    if empty_selective:
+        losses = losses.new_zeros((1, full_seq_len)) + losses.sum() * 0
+    elif selected_rows is not None:
         losses = losses.new_zeros((1, full_seq_len)).index_copy(1, selected_rows, losses)
     return losses, correct, total
 

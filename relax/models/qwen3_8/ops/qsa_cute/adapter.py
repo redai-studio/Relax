@@ -21,6 +21,7 @@ def sparse_attention(
     bounds: tuple[int, ...],
     scale: float,
     query_positions: Tensor | None = None,
+    replay_owner: object | None = None,
 ) -> Tensor:
     if query.ndim != 4 or key.ndim != 4 or key.shape != value.shape:
         raise ValueError("CuTe QSA requires [batch, tokens, heads, dim] Q/K/V")
@@ -37,10 +38,28 @@ def sparse_attention(
         raise ValueError("CuTe QSA requires Q/K/V and IDs on the same CUDA device")
     if torch.cuda.get_device_capability(query.device)[0] != 10:
         raise ValueError("This CuTe QSA adapter targets Blackwell SM10x")
-    from relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn import qsa_sparse_attention
+    from relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn import (
+        _superset_builder,
+        cute_tile_queries,
+        qsa_sparse_attention,
+    )
 
-    with profile_range("metadata/blocks"):
-        metadata = block_metadata(ids, bounds, query_positions)
+    def _build_meta_and_ss():
+        with profile_range("metadata/blocks"):
+            meta = block_metadata(ids, bounds, query_positions)
+        bq = cute_tile_queries(query.shape[2], key.shape[2])
+        with profile_range("metadata/superset"):
+            ss_built = _superset_builder(True, bq)(
+                meta.indices, meta.counts, meta.bases, meta.ends, meta.bases.shape[0], bq
+            )
+        return meta, ss_built
+
+    if replay_owner is not None:
+        from relax.models.qwen3_8 import qsa_cp
+
+        metadata, ss = qsa_cp._cached("cute_meta_ss", replay_owner, _build_meta_and_ss)
+    else:
+        metadata, ss = _build_meta_and_ss()
     return qsa_sparse_attention(
         query,
         key,
@@ -52,6 +71,7 @@ def sparse_attention(
         scale=scale,
         q_positions=metadata.query_positions,
         static_shapes=True,
+        precomputed_ss=ss,
     )
 
 

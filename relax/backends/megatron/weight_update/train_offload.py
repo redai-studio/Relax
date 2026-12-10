@@ -41,7 +41,7 @@ logger = get_logger(__name__)
 
 
 # Host-side backup tensors may use pinned memory / async copies only where the backend
-# supports it — on Kunlunxin both segfault. Mirrors relax/utils/training/tensor_backper.py.
+# supports it — on Kunlunxin both segfault. Mirrors relax/utils/training/tensor_backuper.py.
 _PIN_MEMORY = device_utils.use_pinned_host_memory()
 _NON_BLOCKING = device_utils.use_non_blocking_copy()
 
@@ -648,6 +648,13 @@ class MegatronTrainStateOffloader:
         )
 
         if self.enabled:
+            # Offload can run after every rollout; discover model-owned activation caches only once.
+            self._release_hooks = []
+            for chunk in model or ():
+                for module in chunk.modules():
+                    release = getattr(module, "_release_transient_state", None)
+                    if callable(release):
+                        self._release_hooks.append(release)
             logger.info("Train-state offload enabled (strategy=%s)", "tms" if self.uses_tms else "selective")
 
     @staticmethod
@@ -675,6 +682,8 @@ class MegatronTrainStateOffloader:
         No-op when disabled.
         """
         if self.enabled:
+            for release in self._release_hooks:
+                release()
             self._strategy.offload()
 
     def reload(self) -> None:
@@ -690,6 +699,8 @@ class MegatronTrainStateOffloader:
         sender."""
         if not self.enabled or self.uses_tms:
             raise RuntimeError("Source weight sync requires selective train-state offload")
+        for release in self._release_hooks:
+            release()
         return self._strategy.begin_weight_sync(weights, overlap=overlap)
 
     def validate_actor_weight_retention(self) -> str | None:

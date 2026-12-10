@@ -56,6 +56,11 @@ from relax.utils.opd.opd_utils import consume_opd_train_data
 from relax.utils.replay import capture_hooks
 from relax.utils.straggler import note_microbatch_tokens, straggler_timers
 from relax.utils.timer import Timer, timer
+from relax.utils.training.metadata_metrics import (
+    METADATA_GROUP_FIELD,
+    align_metadata_step_metrics,
+    metadata_metrics_enabled,
+)
 from relax.utils.training.nonfinite_grad import (
     NonFiniteGradientNormError,
     configure_nonfinite_guard,
@@ -78,6 +83,7 @@ from .checkpoint import (
     save_checkpoint,
 )
 from .conditional_branch_sync import disable_frozen_conditional_branch_sync
+from .cp_utils import needs_unsplit_forward
 from .data import ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY, DataIterator, get_batch
 from .loss import (
     get_log_probs_and_entropy,
@@ -1180,7 +1186,7 @@ def forward_only(
         # takes the image_grid_thw=None branch.
         mm_kwargs = batch.get("multimodal_train_inputs") or {}
         has_mm_inputs = batch.get("multimodal_train_inputs", None) is not None
-        needs_unsplit = is_vl_model or has_mm_inputs or getattr(args, "uses_unsplit_forward", False)
+        needs_unsplit = needs_unsplit_forward(args, has_mm_inputs)
 
         # Bridge Qwen3VLModel.forward (VL or text-only Qwen3.6) does CP+SP
         # splitting internally, so pass unsplit tokens.
@@ -1565,6 +1571,7 @@ def train_one_step(
                     "loss_masks",
                     "classification_labels",
                     "dataset_ids",
+                    METADATA_GROUP_FIELD,
                     "log_probs",
                     "ref_log_probs",
                     "preference_branch_pair_ids",
@@ -1627,7 +1634,7 @@ def train_one_step(
                 )
         else:
             has_mm_inputs = batch.get("multimodal_train_inputs", None) is not None
-            needs_unsplit = is_vl_model or has_mm_inputs or getattr(args, "uses_unsplit_forward", False)
+            needs_unsplit = needs_unsplit_forward(args, has_mm_inputs)
             use_unsplit = needs_unsplit and "unsplit_tokens" in batch
 
             forward_kwargs = {
@@ -1922,13 +1929,21 @@ def train_one_step(
 
     if mpu.is_pipeline_last_stage(ignore_virtual=True):
         # Average loss across microbatches.
-        keys = losses_reduced[0]["keys"]
-        values = None
-        for x in losses_reduced:
-            if values is None:
-                values = x["values"]
-            else:
-                values += x["values"]
+        if args.loss_type == "sft" and args.task_type == "causal_lm" and metadata_metrics_enabled(args):
+            keys, values = align_metadata_step_metrics(
+                losses_reduced,
+                process_group=mpu.get_data_parallel_group_gloo(with_context_parallel=True),
+                known_keys=getattr(args, "_sft_metadata_metric_keys", ()),
+            )
+            args._sft_metadata_metric_keys = tuple(keys)
+        else:
+            keys = losses_reduced[0]["keys"]
+            values = None
+            for x in losses_reduced:
+                if values is None:
+                    values = x["values"]
+                else:
+                    values += x["values"]
         assert len(keys) + 1 == values.numel()
         torch.distributed.all_reduce(values, group=mpu.get_data_parallel_group(with_context_parallel=True))
 

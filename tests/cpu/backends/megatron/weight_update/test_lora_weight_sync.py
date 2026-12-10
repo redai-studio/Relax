@@ -227,23 +227,24 @@ class TestCheckpointModeDetection:
 # ---------------------------------------------------------------------------
 
 
-def _make_sync(save="/data/run"):
+def _make_sync(tmp_path, model_type="qwen3", save="/data/run"):
     # The helper imports relax.backends.megatron.misc_utils; skip if unavailable.
     lora_adapter_sync = pytest.importorskip("relax.backends.megatron.weight_update.lora_adapter_sync")
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     args = SimpleNamespace(
         lora_rank=8,
         lora_alpha=16,
         lora_dropout=0.05,
         lora_target_modules=["linear_qkv", "linear_proj"],
         save=save,
-        hf_checkpoint="/models/base",
+        hf_checkpoint=str(tmp_path),
     )
     return lora_adapter_sync.LoraAdapterSync(args, model=None)
 
 
 class TestConfigDict:
-    def test_config_dict_shape(self):
-        cd = _make_sync().config_dict()
+    def test_config_dict_shape(self, tmp_path):
+        cd = _make_sync(tmp_path).config_dict()
         assert cd["r"] == 8
         assert cd["lora_alpha"] == 16
         assert cd["lora_dropout"] == 0.05
@@ -251,16 +252,21 @@ class TestConfigDict:
         assert cd["task_type"] == "CAUSAL_LM"
         assert cd["bias"] == "none"
 
-    def test_config_dict_converts_target_modules_to_engine_flavor(self):
+    def test_config_dict_converts_target_modules_to_engine_flavor(self, tmp_path):
         # Canonical Megatron names must be expanded to the leaf names SGLang matches by.
-        cd = _make_sync().config_dict()
+        cd = _make_sync(tmp_path).config_dict()
         assert "linear_qkv" not in cd["target_modules"]
         assert {"q_proj", "k_proj", "v_proj", "o_proj"}.issubset(set(cd["target_modules"]))
 
+    def test_native_qwen4_config_preserves_gdn_gate_targets(self, tmp_path):
+        sync = _make_sync(tmp_path, model_type="qwen4_moe")
+        sync.args.lora_target_modules = ["in_proj"]
+        assert sync.config_dict()["target_modules"] == ["in_proj_qkvz", "in_proj_ba"]
+
 
 class TestInitialState:
-    def test_fresh_sync_state(self):
-        h = _make_sync()
+    def test_fresh_sync_state(self, tmp_path):
+        h = _make_sync(tmp_path)
         assert h.base_sync_done is False
         assert h.adapter_loaded is False
         assert h.prev_state is None
@@ -457,13 +463,14 @@ def _consume_lora_tensor_payload(payload, result):
 
 
 @pytest.fixture
-def adapter_server_args():
+def adapter_server_args(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
     return SimpleNamespace(
         custom_megatron_init_path=None,
         enable_mtp_training=False,
         rollout_num_gpus_per_engine=8,
         num_gpus_per_node=8,
-        hf_checkpoint="/test/model",
+        hf_checkpoint=str(tmp_path),
         sglang_hf_checkpoint=None,
         seed=42,
         offload_rollout=True,
@@ -477,6 +484,38 @@ def adapter_server_args():
         lora_adapter_mode=True,
         lora_target_modules=["linear_qkv"],
     )
+
+
+@pytest.mark.parametrize("consumer", ["engine", "sync"])
+def test_adapter_s3_metadata_preserves_model_source(monkeypatch, tmp_path, adapter_server_args, consumer):
+    from relax.backends.megatron.weight_update.lora_adapter_sync import LoraAdapterSync
+    from relax.backends.sglang.sglang_engine import _compute_server_args
+    from relax.utils import s3_model_loader
+    from relax.utils.model_source import ModelSource
+
+    def download_metadata(uri, dest, **kwargs):
+        Path(dest).mkdir(parents=True)
+        (Path(dest) / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+
+    monkeypatch.setattr(s3_model_loader, "_download_model_metadata_to_shm_once", download_metadata)
+    args = adapter_server_args
+    args.hf_checkpoint = "s3://bucket/qwen4/"
+    args.model_source = ModelSource(args.hf_checkpoint)
+    args.s3_model_shm_root = str(tmp_path)
+    args.s3_model_download_workers = 1
+    args.lora_target_modules = ["in_proj"]
+    args.lora_alpha = 8
+    args.lora_dropout = 0.0
+
+    if consumer == "engine":
+        server_args, _ = _compute_server_args(args, 0, "localhost:8000", 8001, "localhost", 8002, base_gpu_id=0)
+        targets = server_args["lora_target_modules"]
+        assert server_args["model_path"] == args.model_source.uri
+    else:
+        targets = LoraAdapterSync(args, model=None).config_dict()["target_modules"]
+
+    assert targets == ["in_proj_qkvz", "in_proj_ba"]
+    assert args.hf_checkpoint == args.model_source.uri
 
 
 @pytest.mark.parametrize("tp_size,global_pp_size", [(1, 1), (4, 1), (4, 2)])

@@ -5,12 +5,32 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
+import time
 from pathlib import Path
 
 from examples.claude_code_harbor.resource_release import ResourceReleaseGuard
 from examples.claude_code_harbor.session_pool import SessionPool
+
+
+def _report_startup(phase: str) -> None:
+    """Publish the executor phase to this Session's startup watchdog."""
+    if ready_path := os.environ.get("RELAX_AGENT_STARTUP_READY_PATH"):
+        ready = Path(ready_path)
+        temporary = ready.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(
+                {
+                    "session_id": os.environ["RELAX_SESSION_ID"],
+                    "nonce": os.environ["RELAX_AGENT_STARTUP_NONCE"],
+                    "phase": phase,
+                    "at_monotonic": time.monotonic(),
+                }
+            )
+        )
+        temporary.replace(ready)
 
 
 async def main_async() -> None:
@@ -53,12 +73,14 @@ async def main_async() -> None:
             ResourceReleaseGuard().finish()
 
     try:
+        _report_startup("queued")
         async with pool.acquire(
             os.environ["RELAX_SESSION_ID"], Path(os.environ["RELAX_SESSION_IO_DIR"]), stop
         ) as lease:
             try:
                 if stop.is_set():
                     raise asyncio.CancelledError
+                _report_startup("acquired")
                 from examples.claude_code_harbor.agent import main_async as run_agent
 
                 environment = lease.arm()
