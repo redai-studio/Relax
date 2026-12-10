@@ -4,7 +4,7 @@
 
 from argparse import Namespace
 
-from relax.engine.sft.runtime import is_sft_mode
+from relax.engine.sft.runtime import is_offline_mode, is_sft_mode
 
 
 GENRM_ROLE = "genrm"
@@ -19,6 +19,9 @@ def register_genrm(config: Namespace, algo: dict) -> list[str]:
     and multi-instance configs go through the same gate.
     """
     if getattr(config, "debug_train_only", False) or not getattr(config, "_genrm_instances_resolved", None):
+        return []
+
+    if is_offline_mode(config) and getattr(config, "sft_predict_interval", None) is None:
         return []
 
     from relax.components.inference_gateway import InferenceGatewayService

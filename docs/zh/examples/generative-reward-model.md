@@ -80,7 +80,7 @@ Relax 中 GenRM 有两种顶层部署模式：
  └─────────────────────────────────────────────────┘
 ```
 
-两种 colocate 布局在训练阶段都把全部 GPU 归还给 Actor。Split 在线评分；Shared / Defer-swap 在生成结束、请求排空后，由托管 phase coordinator 激活 GenRM，执行批量 `custom_reward_post_process`，完整校验后再发布。未托管的兼容路径仍由 hook 协调切换；split 与 defer-swap 的完整取舍见 [`examples/generate_reward_model/README.md`](https://github.com/redai-studio/Relax/blob/main/examples/generate_reward_model/README.md)。
+两种 colocate 布局在训练阶段都把全部 GPU 归还给 Actor。Split 在线评分；Shared / Defer-swap 在生成结束、请求排空后，由托管 phase coordinator 激活 GenRM，执行批量 `custom_reward_post_process`，完整校验后再发布。split 与 defer-swap 的完整取舍见 [`examples/generate_reward_model/README.md`](https://github.com/redai-studio/Relax/blob/main/examples/generate_reward_model/README.md)。
 
 ## 脚本
 

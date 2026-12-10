@@ -80,7 +80,7 @@ Under `--colocate`, how Rollout and GenRM cohabit the shared bundles uses two la
  └─────────────────────────────────────────────────┘
 ```
 
-Both colocated layouts return the GPUs to Actor for training. Split scores inline; Shared / Defer-swap drains generation, activates GenRM through the managed phase coordinator, runs the batch post-process hook and validates scores before publication. Compatibility paths retain hook-owned swaps. See [`examples/generate_reward_model/README.md`](https://github.com/redai-studio/Relax/blob/main/examples/generate_reward_model/README.md) for recipe details.
+Both colocated layouts return the GPUs to Actor for training. Split scores inline; Shared / Defer-swap drains generation, activates GenRM through the managed phase coordinator, runs the batch post-process hook and validates scores before publication. See [`examples/generate_reward_model/README.md`](https://github.com/redai-studio/Relax/blob/main/examples/generate_reward_model/README.md) for recipe details.
 
 ## Scripts
 

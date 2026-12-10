@@ -26,11 +26,12 @@ def test_register_sft_rollout_adds_rollout_when_enabled():
 
 
 def test_register_sft_rollout_noop_without_flag():
-    from relax.core.optional_roles import register_sft_rollout
+    from relax.core.optional_roles import register_genrm, register_sft_rollout
 
-    config = Namespace(loss_type="sft", sft_predict_interval=None)
+    config = Namespace(loss_type="sft", sft_predict_interval=None, _genrm_instances_resolved={"judge": {}})
     algo: dict = {}
 
+    assert register_genrm(config, algo) == []
     assert register_sft_rollout(config, algo) == []
     assert algo == {}
 

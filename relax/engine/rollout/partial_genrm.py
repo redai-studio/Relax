@@ -11,7 +11,6 @@ from collections.abc import Callable
 from typing import Any
 
 import httpx
-import ray
 
 from relax.utils.http_utils import _post, is_expected_sglang_499
 from relax.utils.logging_utils import get_logger
@@ -133,14 +132,8 @@ class PartialGenRM:
 
     async def _get_engine_urls(self, key: str) -> list[str]:
         if key not in self.engine_urls:
-            managers = getattr(self.args, "_genrm_managers", None)
-            if managers:
-                hosts_ports = await managers[key].dispatch.remote("genrm", key, "get_engine_hosts_ports")
-            else:
-                instances = getattr(self.args, "_genrm_instances_resolved", None) or {"__default__": {}}
-                name = "relax_genrm_manager" if list(instances) == ["__default__"] else f"relax_genrm_manager_{key}"
-                manager = ray.get_actor(name)
-                hosts_ports = await manager.get_engine_hosts_ports.remote()
+            manager = self.args._genrm_managers[key]
+            hosts_ports = await manager.dispatch.remote("genrm", key, "get_engine_hosts_ports")
             urls = [f"http://{host}:{port}" for host, port in hosts_ports]
             if not urls:
                 raise RuntimeError(f"No GenRM engines available for route_key={key!r}")
