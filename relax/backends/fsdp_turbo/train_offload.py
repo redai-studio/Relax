@@ -21,8 +21,9 @@ def _storages(tensors):
     for tensor in tensors:
         if isinstance(tensor, DTensor):
             tensor = tensor.to_local()
-        if isinstance(tensor, torch.Tensor) and tensor.device.type not in ("meta", "cpu"):
-            result.add(tensor.untyped_storage())
+        if not isinstance(tensor, torch.Tensor) or tensor.device.type in ("meta", "cpu"):
+            continue
+        result.add(tensor.untyped_storage())
     return result
 
 
