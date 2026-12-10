@@ -653,13 +653,14 @@ class SGLangEngine(RayActor):
             server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
         self._admin_request_kwargs = {}
         if self._weight_versioned_hicache:
+            from relax.backends.sglang.admin_auth import admin_request_headers
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
             admin_key = load_hicache_admin_key()
             if server_args_dict.get("admin_api_key") not in (None, admin_key):
                 raise ValueError("Versioned HiCache requires a shared admin API key")
             server_args_dict["admin_api_key"] = admin_key
-            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
+            self._admin_request_kwargs = {"headers": admin_request_headers(admin_key)}
         if not self._admin_request_kwargs:
             from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_auth
 

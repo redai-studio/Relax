@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 from typing import TYPE_CHECKING, Any
 
+from relax.backends.sglang.admin_auth import admin_request_headers, read_private_admin_key
 from relax.utils.logging_utils import get_logger
 
 
@@ -130,7 +130,7 @@ def get_turbo_admin_auth(args, server_args: dict[str, Any]) -> dict[str, Any]:
     if admin_key is None:
         return {}
     server_args["admin_api_key"] = admin_key
-    return {"headers": {"Authorization": f"Bearer {admin_key}"}}
+    return {"headers": admin_request_headers(admin_key)}
 
 
 def get_turbo_admin_headers(args) -> dict[str, str] | None:
@@ -138,7 +138,7 @@ def get_turbo_admin_headers(args) -> dict[str, str] | None:
     directly (e.g. ``/abort_request``), or ``None`` when no key is
     configured."""
     admin_key = _load_turbo_admin_key(args)
-    return {"Authorization": f"Bearer {admin_key}"} if admin_key else None
+    return admin_request_headers(admin_key) if admin_key else None
 
 
 def _load_turbo_admin_key(args) -> str | None:
@@ -147,13 +147,7 @@ def _load_turbo_admin_key(args) -> str | None:
     key_file = os.environ.get(_ADMIN_KEY_FILE_ENV)
     if getattr(args, "train_backend", None) != "fsdp_turbo" or not key_file:
         return None
-    with open(key_file) as stream:
-        if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) & 0o077:
-            raise ValueError("Turbo admin key file must be private to its owner")
-        admin_key = stream.read().strip()
-    if not admin_key:
-        raise ValueError("Turbo admin key file is empty")
-    return admin_key
+    return read_private_admin_key(key_file, owner="Turbo")
 
 
 def get_turbo_sglang_model_override(source: str, model_path: str, existing: str | None = None) -> str:

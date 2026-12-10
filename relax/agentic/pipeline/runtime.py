@@ -867,9 +867,10 @@ class SGLangBackendAdapter:
             return {}
         headers = getattr(self, "_hicache_abort_headers", None)
         if headers is None:
+            from relax.backends.sglang.admin_auth import admin_request_headers
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
-            headers = {"Authorization": f"Bearer {load_hicache_admin_key()}"}
+            headers = admin_request_headers(load_hicache_admin_key())
             self._hicache_abort_headers = headers
         return {url: headers for url in prefill_targets}
 
