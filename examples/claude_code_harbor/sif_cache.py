@@ -536,8 +536,8 @@ def run_supervised(parent_pid: int, command: list[str]) -> None:
                         returncode = process.wait(timeout=3.0)
                     except subprocess.TimeoutExpired:
                         _supervisor_shutdown_stage("direct-child-reap-timeout")
-                        # TimeoutExpired includes argv, which contains the
-                        # private cgroup handshake nonce. Keep only the owned ID.
+                        # TimeoutExpired includes potentially sensitive argv.
+                        # Keep diagnostics bound to the owned process ID.
                         raise RuntimeError(f"Apptainer direct child {process.pid} was not reaped after KILL") from None
                 else:
                     returncode = process.wait()

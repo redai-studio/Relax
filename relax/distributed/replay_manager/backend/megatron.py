@@ -203,6 +203,48 @@ def log_reference_replay_metrics(cache: ConsumerTensorCache | None, args: Any, r
         tracking_utils.log_direct(args, compute_rollout_step(args, rollout_id), metrics)
 
 
+def _pack_bshd_rows(
+    rows: list[torch.Tensor],
+    max_seq_lens: list[int] | None,
+    *,
+    allgather_cp: bool,
+    cp_size: int,
+    cp_rank: int,
+    pad_func: Callable[[torch.Tensor, int], torch.Tensor],
+) -> torch.Tensor:
+    """Match BSHD forward's per-sample CP slices and sequence-major MoE
+    flattening."""
+    from relax.backends.megatron.cp_utils import slice_bshd_contiguous_cp, slice_with_cp
+
+    if not max_seq_lens or len(rows) != len(max_seq_lens):
+        raise ValueError("BSHD routing replay requires max_seq_lens for every sample.")
+    max_seq_len = max_seq_lens[0]
+    if max_seq_len <= 0 or any(length != max_seq_len for length in max_seq_lens):
+        raise ValueError("BSHD routing replay requires a common padded length within each microbatch.")
+
+    local_routes = []
+    for experts in rows:
+        # SGLang records T-1 rows; the last token and all physical padding must
+        # receive valid filler routes, using the same padded length as get_batch.
+        if experts.size(0) >= max_seq_len:
+            raise ValueError("BSHD routing replay must leave room for the final unrecorded token.")
+        experts = pad_func(experts, max_seq_len - experts.size(0))
+        if allgather_cp:
+            experts = slice_bshd_contiguous_cp(experts, 0, max_seq_len, cp_size=cp_size, cp_rank=cp_rank)
+        else:
+            experts = slice_with_cp(
+                experts,
+                pad_func,
+                "bshd",
+                max_seq_len,
+                dynamic_cp_size=cp_size,
+                dynamic_cp_rank=cp_rank,
+            )
+        local_routes.append(experts)
+    # Hidden states reach MoE as [S_local, B, H], not a concatenation of samples.
+    return torch.stack(local_routes, dim=1).flatten(0, 1)
+
+
 def pack_token_rows(
     args: Any,
     rows: list[torch.Tensor],
@@ -211,17 +253,27 @@ def pack_token_rows(
     *,
     sequence_parallel: bool,
     has_mm_inputs: bool = False,
+    max_seq_lens: list[int] | None = None,
 ) -> torch.Tensor:
     """The existing token layout, independent of what each row contains."""
     from megatron.core import mpu
 
-    from relax.backends.megatron.cp_utils import maybe_padded_total_lengths, slice_with_cp
+    from relax.backends.megatron.cp_utils import maybe_padded_total_lengths, needs_unsplit_forward, slice_with_cp
 
     tp = mpu.get_tensor_model_parallel_world_size()
     cp = mpu.get_context_parallel_world_size()
-    unsplit = has_mm_inputs or getattr(args, "is_vl_model", False) or getattr(args, "uses_unsplit_forward", False)
+    unsplit = needs_unsplit_forward(args, has_mm_inputs)
     padded = maybe_padded_total_lengths(lengths, args.qkv_format, unsplit, args=args)
-    if padded is not None:
+    if args.qkv_format == "bshd":
+        packed = _pack_bshd_rows(
+            rows,
+            max_seq_lens,
+            allgather_cp=args.allgather_cp,
+            cp_size=cp,
+            cp_rank=mpu.get_context_parallel_rank(),
+            pad_func=pad,
+        )
+    elif padded is not None:
         rows = [pad(value, padded[i] - value.shape[0]) for i, value in enumerate(rows)]
         packed = torch.cat([slice_with_cp(value, pad) for value in rows], dim=0)
     else:
@@ -252,6 +304,7 @@ def consumer_batch_layout(
     sequence_parallel: bool,
     sample_spans: list[tuple[MoERouteSpan, ...]] | None = None,
     has_mm_inputs: bool = False,
+    max_seq_lens: list[int] | None = None,
 ) -> ConsumerBatchLayout:
     import numpy as np
 
@@ -286,7 +339,13 @@ def consumer_batch_layout(
         return torch.cat((value, torch.from_numpy(padding)), dim=0)
 
     coordinates = pack_token_rows(
-        args, rows, lengths, pad, sequence_parallel=sequence_parallel, has_mm_inputs=has_mm_inputs
+        args,
+        rows,
+        lengths,
+        pad,
+        sequence_parallel=sequence_parallel,
+        has_mm_inputs=has_mm_inputs,
+        max_seq_lens=max_seq_lens,
     ).numpy()
     return ConsumerBatchLayout.from_coordinates(coordinates)
 
@@ -348,6 +407,7 @@ def bind_full_moe_batch(args: Any, batch: dict, routers: list, tokens: list[torc
         pad,
         sequence_parallel=args.sequence_parallel,
         has_mm_inputs=batch.get("multimodal_train_inputs") is not None,
+        max_seq_lens=batch.get("max_seq_lens"),
     )
     for _, layer, router in routers:
         router.record(packed[:, layer])
@@ -396,6 +456,7 @@ def _bind_reference_batch(
         sequence_parallel=kind == "moe" and args.sequence_parallel,
         sample_spans=sample_spans,
         has_mm_inputs=batch.get("multimodal_train_inputs") is not None,
+        max_seq_lens=batch.get("max_seq_lens"),
     )
     with readers.reader(refs) as reader:
         _bind_microbatch(
@@ -417,6 +478,8 @@ def fill_full_moe_replay(actor: Any, data_iterator: list, num_microbatches: list
         raise ValueError("rollout_routed_experts is required in rollout_data when use_rollout_routing_replay is set.")
     routers = list(local_moe_routers(actor.model, actor.args.num_layers))
     keys = ["rollout_routed_experts", "tokens"]
+    if actor.args.qkv_format == "bshd":
+        keys.append("max_seq_lens")
     if "multimodal_train_inputs" in batch:
         keys.append("multimodal_train_inputs")
     for iterator in data_iterator:
@@ -461,6 +524,8 @@ def fill_reference_replay(
         start = len(layout.bindings[0].channel.entries) if layout.bindings else 0
         for microbatch in range(start, start + sum(num_microbatches)):
             keys = [REFERENCE_FIELD, "tokens"]
+            if actor.args.qkv_format == "bshd":
+                keys.append("max_seq_lens")
             if "multimodal_train_inputs" in getattr(data_iterator[0], "rollout_data", {}):
                 keys.append("multimodal_train_inputs")
             batch = data_iterator[0].get_next(keys)

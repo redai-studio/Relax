@@ -46,6 +46,13 @@ def selector_forward(self, *args, **kwargs):
 
 
 def indexer_forward(self, *args, **kwargs):
+    if getattr(self.config, "relax_use_indexer_replay", False):
+        from relax.utils.training.indexer_replay import IndexerReplay
+
+        if IndexerReplay.is_enabled() and IndexerReplay.get_stage() != "fallthrough":
+            from .qsa_cp import _reference_indexer_forward
+
+            return _reference_indexer_forward(self, *args, **kwargs)
     if Envs.RELAX_QWEN38_QSA_COMMUNITY_BACKEND == "mixed":
         from .ops.qsa_mixed_ops import forward
 

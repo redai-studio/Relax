@@ -82,6 +82,13 @@ def validate_indexer_replay_args(args: Any, *, is_offline: bool) -> None:
     settings. Without that hook, preserve the built-in contiguous allgather CP
     contract. Shared training and rollout restrictions always apply.
     """
+    custom_init_path = getattr(args, "custom_megatron_init_path", None)
+    validator = None
+    if custom_init_path:
+        from relax.utils.misc import load_function
+
+        validator = getattr(load_function(custom_init_path), "validate_indexer_replay_args", None)
+    custom_parallel_layout = validator is not None and getattr(validator, "handles_context_parallel_layout", False)
     unsupported = []
     if is_offline:
         unsupported.append(f"offline training ({args.loss_type})")
@@ -101,7 +108,7 @@ def validate_indexer_replay_args(args: Any, *, is_offline: bool) -> None:
         unsupported.append(f"custom generate_function_path={args.custom_generate_function_path}")
     if args.qkv_format != "thd":
         unsupported.append(f"qkv_format={args.qkv_format}")
-    if args.context_parallel_size <= 1:
+    if not custom_parallel_layout and args.context_parallel_size <= 1:
         unsupported.append(f"context_parallel_size={args.context_parallel_size}")
     if args.tensor_model_parallel_size != 1 or args.sequence_parallel:
         unsupported.append("TP>1/sequence parallel")
@@ -119,12 +126,6 @@ def validate_indexer_replay_args(args: Any, *, is_offline: bool) -> None:
         unsupported.append("combined-1f1b")
     if unsupported:
         raise ValueError("--use-rollout-indexer-replay: " + ", ".join(unsupported))
-    custom_init_path = getattr(args, "custom_megatron_init_path", None)
-    validator = None
-    if custom_init_path:
-        from relax.utils.misc import load_function
-
-        validator = getattr(load_function(custom_init_path), "validate_indexer_replay_args", None)
     if validator is not None:
         if not callable(validator):
             raise TypeError("Custom initializer validate_indexer_replay_args must be callable")

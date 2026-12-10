@@ -384,7 +384,7 @@ class ConsumerLayerReader(ConsumerSource):
         cache: ConsumerTensorCache | None = None,
     ) -> None:
         refs = reader.refs
-        allowed_codecs = {"int32", "uint8"} if kind == "moe" else {"int32"}
+        allowed_codecs = {"int32", "uint8", "int16"} if kind == "moe" else {"int32"}
         if kind not in {"moe", "indexer"} or any(ref.codec not in allowed_codecs for ref in refs):
             raise ValueError("The built-in layer consumer requires raw integer selections")
         if not refs or any(m.kind != kind or m.topk != refs[0].topk or not 0 <= layer < m.layers for m in refs):

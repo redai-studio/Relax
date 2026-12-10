@@ -50,7 +50,14 @@ def test_reference_non_owner_keeps_capture_but_skips_routing_snapshot(monkeypatc
 
 @pytest.mark.parametrize(
     "expert_config,expected_codec",
-    [({"num_experts": 256}, "uint8"), ({"n_routed_experts": 256}, "uint8"), ({"num_experts": 257}, "int32")],
+    [
+        ({"num_experts": 256}, "uint8"),
+        ({"n_routed_experts": 256}, "uint8"),
+        ({"num_experts": 257}, "int16"),
+        ({"num_experts": 512}, "int16"),
+        ({"num_experts": 32768}, "int16"),
+        ({"num_experts": 32769}, "int32"),
+    ],
 )
 def test_multimodal_r3_hashes_the_original_placeholder_tokens(monkeypatch, expert_config, expected_codec):
     import torch
@@ -89,7 +96,10 @@ def test_multimodal_r3_hashes_the_original_placeholder_tokens(monkeypatch, exper
         assert sample.rollout_replay_refs == refs
         ref = ReplayRef.from_dict(refs["moe"])
         assert ref.codec == expected_codec
-        assert sum(value.nbytes for value in body.blocks.values()) == (6 if expected_codec == "uint8" else 24)
+        assert (
+            sum(value.nbytes for value in body.blocks.values())
+            == {"uint8": 6, "int16": 12, "int32": 24}[expected_codec]
+        )
         output = np.empty((3, 2), dtype=np.int64)
         with store.reader([ref]) as session:
             session.read_into(0, 0, [0, 1, 2], output, [0, 1, 2])
@@ -436,3 +446,10 @@ def test_reference_tq_topology_cache_preserves_thread_restore_and_fallback(monke
     assert queries == [False]
     assert threads == [8, 24, 8, 24, 8, 24]
     assert fallback == [(None, "fallback"), (32, "fallback")]
+
+
+def test_indexer_publication_rejects_disaggregation_before_capture_setup():
+    from relax.distributed.replay_manager.backend.sglang import validate_configuration
+
+    with pytest.raises(ValueError, match="Indexer replay.*Prefill/Decode"):
+        validate_configuration(SimpleNamespace(use_rollout_indexer_replay=True), {"disaggregation_mode": "prefill"})

@@ -23,6 +23,8 @@ class ReplayCodec:
             raise ValueError(f"Unsupported replay shape/kind for codec {self.name!r}")
         if self.name == "uint8" and not 0 < topk <= 256:
             raise ValueError("Uint8 MoE replay supports at most 256 selected experts")
+        if self.name == "int16" and not 0 < topk <= 32768:
+            raise ValueError("Int16 MoE replay supports at most 32768 selected experts")
 
     def validate_width(self, width: int | None) -> None:
         if self.max_encoded_width is None or width is None or not 1 <= width <= self.max_encoded_width:
@@ -44,13 +46,20 @@ class ReplayCodec:
 BF16_RAW = ReplayCodec("bf16-raw-v1", kind="mm_embedding", element_bytes=2)
 RAW = ReplayCodec("int32")
 UINT8 = ReplayCodec("uint8", kind="moe", element_bytes=1)
+INT16 = ReplayCodec("int16", kind="moe", element_bytes=2)
 ORDERED_U16 = ReplayCodec("ordered-u16-v1", kind="indexer", topk=2048, max_encoded_width=1024)
-_CODECS = {codec.name: codec for codec in (RAW, UINT8, BF16_RAW, ORDERED_U16)}
+QSA_BITMAP = ReplayCodec("qsa-r4-bitmap-v1", kind="indexer", topk=512, max_encoded_width=2049)
+_CODECS = {codec.name: codec for codec in (RAW, UINT8, INT16, BF16_RAW, ORDERED_U16, QSA_BITMAP)}
 
 
 def moe_route_codec(num_experts: int | None) -> str:
-    """Narrow only when the model's complete expert ID range fits in a byte."""
-    return UINT8.name if num_experts is not None and 0 < num_experts <= 256 else RAW.name
+    """Select a lossless storage width for the model's complete expert ID
+    range."""
+    if num_experts is not None and 0 < num_experts <= 256:
+        return UINT8.name
+    if num_experts is not None and 0 < num_experts <= 32768:
+        return INT16.name
+    return RAW.name
 
 
 def replay_codec(name: str) -> ReplayCodec:

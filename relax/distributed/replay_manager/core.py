@@ -998,6 +998,14 @@ class ReplayInventory:
                 self.finish_response_attempt(previous)
             self._response_attempts.setdefault(rid, {})
 
+    def validate_response_attempt(self, rid: str, refs: Sequence[ReplayRef]) -> None:
+        """Check P/D handoff ownership without releasing any publication
+        hold."""
+        with self._state(write=False):
+            holds = self._response_attempts.get(rid)
+            if holds is None or any(holds.get(ref.record) != ref for ref in refs):
+                raise ValueError("P/D replay references are not owned by this response attempt")
+
     def finish_response_attempt(self, rid: str, accepted: Sequence[str] = ()) -> None:
         """Transfer delivered leases and reclaim those whose response was
         lost."""
