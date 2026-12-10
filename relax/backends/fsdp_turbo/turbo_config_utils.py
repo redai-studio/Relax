@@ -183,6 +183,8 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
             )
         ):
             raise ValueError("Relax chunk loss requires TP=1 and supports only Ulysses CP.")
+        if not allow_cp and int(getattr(config.model, "mtp_num_layers", 0) or 0):
+            raise ValueError("GRPO chunk loss does not support MTP.")
     if not allow_cp:
         for field in ("data_parallel_size", "tensor_parallel_size"):
             if int(getattr(distributed, field, 1) or 1) != 1:
