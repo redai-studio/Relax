@@ -5,6 +5,7 @@ from argparse import Namespace
 from collections.abc import Callable, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
 
 import numpy as np
@@ -25,6 +26,7 @@ from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.metric_utils import compute_rollout_step
+from relax.utils.misc import load_function
 from relax.utils.multimodal.stats import count_images, get_multimodal_token_counts
 from relax.utils.opd.opd_utils import OPD_ROLLOUT_LOG_SKIP_FIELDS
 from relax.utils.straggler import straggler_rollout_end
@@ -39,6 +41,8 @@ from .cp_utils import (
     dynamic_cp_split_data,
     get_sum_of_sample_mean,
     maybe_padded_total_lengths,
+    needs_unsplit_forward,
+    slice_bshd_contiguous_cp,
     slice_log_prob_with_cp,
     slice_with_cp,
 )
@@ -46,6 +50,7 @@ from .qsa_layout_metadata import bind_physical_layout, rebind_mapped_layout, val
 
 
 logger = get_logger(__name__)
+_load_multimodal_input_packer = cache(load_function)
 
 ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY = "rollout_mini_local_sample_counts"
 ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY = "rollout_mini_global_sample_counts"
@@ -550,6 +555,15 @@ def get_batch(
         max_seqlen = batch["max_seq_lens"][0]
         assert max([t.size(0) for t in tokens]) <= max_seqlen
 
+        if allgather_cp:
+            # Response fields were already CP-sliced against this length at ingestion.
+            alignment = 2 * cp_size * pad_size
+            if max_seqlen % alignment:
+                raise ValueError(
+                    "BSHD allgather CP length must be aligned in post_process_rollout_data "
+                    "before response fields are sliced; get_batch cannot change it."
+                )
+
         # For VL models with CP > 1, Bridge expects UNSPLIT tokens (it handles CP
         # splitting internally after vision embedding).  Save padded-but-unsplit
         # tokens so model.py can pass them to Bridge instead of the CP-split ones.
@@ -559,7 +573,12 @@ def get_batch(
             unsplit = [F.pad(t, (0, padded_len - t.size(0)), value=pad_token_id) for t in tokens]
             batch["unsplit_tokens"] = torch.stack(unsplit)
 
-        tokens = [slice_with_cp(t, pad_token_id, qkv_format, max_seqlen) for t in tokens]
+        if allgather_cp:
+            tokens = [
+                slice_bshd_contiguous_cp(t, pad_token_id, max_seqlen, cp_size=cp_size, cp_rank=cp_rank) for t in tokens
+            ]
+        else:
+            tokens = [slice_with_cp(t, pad_token_id, qkv_format, max_seqlen) for t in tokens]
         tokens = torch.stack(tokens)
         packed_seq_params = None
 
@@ -575,7 +594,7 @@ def get_batch(
         # multimodal_train_inputs, so VL models with text-only batches still
         # land here — bridge skips vision embedding when image_grid_thw is None.
         has_mm_inputs = batch.get("multimodal_train_inputs") is not None
-        needs_unsplit_input = is_vl_model or has_mm_inputs or getattr(get_args(), "uses_unsplit_forward", False)
+        needs_unsplit_input = needs_unsplit_forward(get_args(), has_mm_inputs or is_vl_model)
         if needs_unsplit_input and cp_size > 1:
             tp_size = mpu.get_tensor_model_parallel_world_size()
             args = get_args()
@@ -726,6 +745,8 @@ def get_batch(
         select_offsets = list(cu_seqlens_cpu)
         if allgather_cp:
             select_offsets[-1] += pad
+        # Packed model layouts need physical endpoints without a device read.
+        packed_seq_params.cu_seqlens_q_padded_cpu = tuple(select_offsets)
         packed_seq_params.qsa_select_offsets_cpu = tuple(select_offsets)
         if Envs.RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE and not use_dynamic_context_parallel and not allgather_cp:
             _prebuild_cp_route(packed_seq_params, select_offsets, cp_size, cp_rank, batch_device)
@@ -778,7 +799,9 @@ def get_batch(
         # Pre-CP, per-sample full-length mask used for the bridge-aligned MTP
         # labels/mask below (built after this loop closes).
         full_per_sample_loss_masks.append(loss_mask)
-        if not allgather_cp:
+        if qkv_format == "bshd" and allgather_cp:
+            loss_mask = slice_bshd_contiguous_cp(loss_mask, 0, max_seqlen, cp_size=cp_size, cp_rank=cp_rank)
+        elif not allgather_cp:
             loss_mask = slice_with_cp(
                 loss_mask, 0, qkv_format, max_seqlen, dynamic_cp_size=cp_size, dynamic_cp_rank=cp_rank
             )
@@ -846,7 +869,16 @@ def get_batch(
 
     # Process multimodal training tensors if present
     multimodal_train_inputs = batch.get("multimodal_train_inputs", None)
-    if multimodal_train_inputs is not None:
+    packer_path = getattr(get_args(), "multimodal_input_packer_path", None)
+    if multimodal_train_inputs is not None and packer_path:
+        pack_inputs = _load_multimodal_input_packer(packer_path)
+        batch["multimodal_train_inputs"] = pack_inputs(
+            multimodal_train_inputs,
+            [sample.numel() for sample in batch["unconcat_tokens"]],
+            qkv_format=qkv_format,
+            is_pipeline_first_stage=mpu.is_pipeline_first_stage(),
+        )
+    elif multimodal_train_inputs is not None:
         multimodal_data = {}  # key -> concatenated tensor
         multimodal_num_items = {}  # key -> list of item counts per sequence
         tensor_dict_list = {}
@@ -1466,11 +1498,7 @@ def get_data_iterator(
         assert len(samples) == num_local_samples
         # Bridge pads each THD document before CP splitting, including text-only
         # batches of VL models. Plan with those physical lengths as well.
-        needs_unsplit_input = (
-            getattr(args, "is_vl_model", False)
-            or getattr(args, "uses_unsplit_forward", False)
-            or rollout_data.get("multimodal_train_inputs") is not None
-        )
+        needs_unsplit_input = needs_unsplit_forward(args, rollout_data.get("multimodal_train_inputs") is not None)
         if args.qkv_format == "thd" and cp_size > 1 and needs_unsplit_input:
             alignment = vl_cp_document_alignment(args, mpu.get_tensor_model_parallel_world_size(), cp_size)
             samples = [padded_document_length(length, alignment) for length in samples]
@@ -1604,9 +1632,7 @@ def log_rollout_data(
         padded_total_lengths = maybe_padded_total_lengths(
             total_lengths,
             args.qkv_format,
-            getattr(args, "is_vl_model", False)
-            or rollout_data.get("multimodal_train_inputs") is not None
-            or getattr(args, "uses_unsplit_forward", False),
+            needs_unsplit_forward(args, rollout_data.get("multimodal_train_inputs") is not None),
             args=args,
         )
 

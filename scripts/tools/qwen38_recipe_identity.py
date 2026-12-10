@@ -151,6 +151,9 @@ def _normalize_saved_identity(
     profile = saved.get("profile")
     if profile:
         saved["extra_args"] = _without_save_interval(saved["extra_args"])
+        if profile.get("backend_profile") == "mok-bf16-ddp":
+            # Earlier DDP recipes recorded an unused LCE environment variable.
+            profile.get("features", {}).pop("RELAX_SFT_FUSED_LCE_CHUNK_SIZE", None)
     backend_record = profile if profile else saved
     backend = backend_record.get("cross_entropy_backend", saved_cli_backend or DEFAULT_CE_BACKEND)
     if legacy:

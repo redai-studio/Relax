@@ -48,6 +48,7 @@ def _trial_config(task: Path, session_dir: Path, base_url: str) -> Any:
         env={
             "ANTHROPIC_BASE_URL": base_url,
             "ANTHROPIC_AUTH_TOKEN": session_id,
+            "CLAUDE_CODE_HUMBLE_HAMMOCK": "1",
             "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS": os.environ["MAX_OUTPUT_TOKENS"],
             "CLAUDE_CODE_MAX_RETRIES": "0",

@@ -51,6 +51,18 @@ SGLang 按 token 和层采集专家编号，在视觉 merger 之后采集 embedd
 1. **样本携带的数据。** 原来的 SGLang rollout 将完整路由数组解码到 `Sample.rollout_routed_experts`，再把该字段写进训练队列。Reference R3 单独存放不可变数据。多行样本可以共享一条记录，各 rank 按本地层和 token 布局读取所需的路由行。
 2. **绑定时机和释放责任。** 原先由 Megatron Actor 重排队列中的数组并填充 router replay 状态。现在训练调度决定何时绑定，Replay Manager 管理 reader 和底层记录的生命周期。Agentic 分支取舍、队列写入结果未知时的引用归属也有了明确的处理路径。兼容配置仍可使用 R3 全量张量传递模式。
 
+### P/D 与 attention DP 的引擎侧发布
+
+Reference 模式下，托管 P/D 引擎直接将 R3 数据块写入 replay 存储。HTTP 的 `routed_experts` 只携带版本化 `replay_pd` manifest，最多包含三条记录；router 合并元数据，不再解码、拼接和重新编码路由数组。P 负责 prompt 行，D 只负责后续生成行。P 的最后一行单独保存，零输出 token 时可单独丢弃并回收；只有一个输出 token 时不需要 D 数据块。`routed_experts_start_len` 始终使用绝对 token 偏移，也适用于 Agentic 续跑。
+
+scheduler 子进程通过带认证的元数据连接访问已有 replay registry，不再各自初始化 Ray driver。registry 在同一事件循环处理 socket 与 Ray 请求，保留引用归属和取消操作的顺序。每个 scheduler 的发布线程共用一条懒加载连接，body 仍直接通过 TQ 传输；该传输层不会自动重试回复丢失的操作。
+
+每个 attention-DP 副本由自己的响应 rank（`attn_tp_rank=0`、`attn_cp_rank=0`、`pp_rank=0`）发布，即使该 rank 的全局 TP rank 非零。P、D 选中的 DP rank 可以不同。参与计算的所有 rank 仍执行 capture collective。引擎侧发布要求 PP1；P/D 暂不支持 MM embedding replay。
+
+两端的记录绑定同一个唯一 wire RID。接收端校验阶段、行覆盖、run/owner、记录是否归属本次请求及 token 摘要，再接受路由区间。取消会关闭请求、回收已返回和未采用的记录，并拒绝迟到发布。Scheduler abort 同时清理 P 的 bootstrap/inflight 队列和 D 的 preallocation/transfer/retracted 队列中的 writer。交接成功后继续沿用 Session、选中输出、训练分区和 reader 的引用归属规则。
+
+部署的 router wheel 必须在 `_relax_build.json` 中声明 `pd_replay_manifest_v1`；版本号相同的旧 wheel 不足以支持该协议。托管 router 启动前会检查此能力，构建方法见 [router 指南](../../../docker/patch/sglang-router/README.md)。外部未适配引擎及显式 full 模式保留原生数组路径。
+
 ### QSA / DSA indexer replay 的扩展位置
 
 图中虚线标出了未来 indexer 的决策采集和模型绑定位置。各参与进程在安装引擎 hook 前，通过 `ReplayManager.register_kind` 注册 `ReplayKind`，指定 replay 字段、生产端和消费端适配器，以及可选的引擎 patch hook。接入方还需实现 indexer 的采集格式、token 与布局校验、面向具体模型的读取和绑定逻辑。**本 PR 未实现 QSA 或 DSA 的 indexer 引用回放。** Qwen3.8 QSA 和 Keye DSA 的布局设计见独立的 [Draft PR #730](https://github.com/redai-studio/Relax/pull/730)。

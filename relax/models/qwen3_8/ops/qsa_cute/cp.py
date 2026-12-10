@@ -248,6 +248,7 @@ def core_forward(self: Any, query: Tensor, key: Tensor, value: Tensor, selection
         selection._relax_qsa_mixed_bounds,
         self.softmax_scale,
         selection._relax_qsa_query_positions,
+        replay_owner=self,
     )[0]
     output = output.reshape(query.shape[0], -1)
     return output if is_thd else output[:, None]

@@ -66,9 +66,9 @@ def test_validation_rejects_unsupported_loss_and_streaming_contracts(options, er
             "enable_mtp_training": False,
             "use_dynamic_batch_size": False,
             "use_opsm": False,
+            "mtp_only_training": False,
             **options,
         },
-        mtp_only_training=False,
     )
     if error is None:
         validate_args(args)
@@ -109,7 +109,7 @@ def _parent(mode):
         "response_lengths": response_lengths,
         "loss_masks": masks,
         "full_loss_masks": torch.cat(full_masks).unsqueeze(0),
-        "packed_seq_params": SimpleNamespace(cu_seqlens_q_cpu=cu, mtp_only_training=False),
+        "packed_seq_params": SimpleNamespace(cu_seqlens_q_cpu=cu),
     }
     if mode == "pre_shifted":
         # Deliberately differ from input[i+1], including a supervised final row.

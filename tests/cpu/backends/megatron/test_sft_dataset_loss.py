@@ -191,9 +191,7 @@ def test_masked_nonfinite_source_does_not_abort_step_metrics(monkeypatch, bad):
         optimizer = Optimizer(guard)
         optimizer.param = logits
         optimizer.adam = torch.optim.AdamW([logits], lr=0.01)
-        scheduler = SimpleNamespace(
-            step=lambda **_: pytest.fail("skipped step must not advance LR"), mtp_only_training=False
-        )
+        scheduler = SimpleNamespace(step=lambda **_: pytest.fail("skipped step must not advance LR"))
         result = update_block(guard)(optimizer, scheduler, [Chunk()])
         assert result["skipped_nonfinite_grad"] and not result["update_successful"]
         assert optimizer.param.grad is None and not optimizer.adam.state

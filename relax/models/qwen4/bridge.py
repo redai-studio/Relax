@@ -1,10 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from copy import copy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.models.conversion.param_mapping import ColumnParallelMapping
+from megatron.bridge.models.conversion.peft_bridge import AdapterWeight, AdapterWeightConversionTask
 from megatron.bridge.models.qwen.qwen4_exp_vl_bridge import Qwen3VLModel, Qwen4ExpVLBridge, Qwen4ExpVLMoEModelProvider
 from megatron.bridge.utils.common_utils import extract_expert_number_from_param
 from transformers import AutoConfig
@@ -54,6 +57,24 @@ class Qwen4MoeVLBridge(Qwen4ExpVLBridge):
             ]
             hf_pretrained = SimpleNamespace(config=config)
         return super().provider_bridge(hf_pretrained)
+
+    def materialize_adapter_weights(self, adapter_tasks: list[AdapterWeightConversionTask]) -> list[AdapterWeight]:
+        adapters = super().materialize_adapter_weights(adapter_tasks)
+        for i, (task, adapter) in enumerate(zip(adapter_tasks, adapters, strict=True)):
+            mapping = task.linear_out_task.mapping
+            b = adapter.linear_out_weight
+            if (
+                task.adapter_key is None
+                and isinstance(mapping, ColumnParallelMapping)
+                and mapping.hf_param.endswith(".experts.gate_up_proj.lora_B.weight")
+                and mapping.tp_size > 1
+                and b.weight.ndim == adapter.linear_in_weight.weight.ndim
+            ):
+                # Gathered FC1 rows are [gate_0, up_0, gate_1, up_1, ...] on the output axis.
+                by_rank = b.weight.unflatten(-2, (mapping.tp_size, 2, -1))
+                weight = by_rank.transpose(-4, -3).reshape_as(b.weight)
+                adapters[i] = replace(adapter, linear_out_weight=b._replace(weight=weight))
+        return adapters
 
     def _merge_grouped_export_adapter_weights(self, task, converted_weights_dict, adapter_weights, num_moe_experts):
         ep_size = task.mapping.ep_size

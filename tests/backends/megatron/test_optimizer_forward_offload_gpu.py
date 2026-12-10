@@ -177,8 +177,8 @@ def test_forward_offload_preserves_adam_updates_and_releases_master_memory(
         step=optimizer_step,
         mtp_only_training=False,
     )
-    scheduler = SimpleNamespace(step=advance_lr, mtp_only_training=False)
-    model = SimpleNamespace(zero_grad_buffer=Mock(), mtp_only_training=False)
+    scheduler = SimpleNamespace(step=advance_lr)
+    model = SimpleNamespace(zero_grad_buffer=Mock())
     monkeypatch.setattr(module, "get_forward_backward_func", lambda: forward_backward)
 
     for iteration in range(4):
