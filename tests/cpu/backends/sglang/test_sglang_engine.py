@@ -216,10 +216,7 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
                 "run_scheduler_process_func": run_reference_scheduler,
                 "run_detokenizer_process_func": run_reference_detokenizer,
             }
-        wrapper = http_server.launch_server.call_args.kwargs["run_scheduler_process_func"]
-        assert wrapper.func is module._run_scheduler_with_diagnostics
-        assert wrapper.keywords["scheduler_entrypoint"] is kwargs.pop("run_scheduler_process_func", None)
-        http_server.launch_server.assert_called_once_with(server_args, run_scheduler_process_func=wrapper, **kwargs)
+        http_server.launch_server.assert_called_once_with(server_args, **kwargs)
     else:
         assert events == ["guard", "parent_check"]
         http_server.launch_server.assert_not_called()
@@ -433,12 +430,8 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     )
     engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
     assert engine.process is process
-    wrapper = http_server.launch_server.call_args.kwargs["run_scheduler_process_func"]
-    assert wrapper.func is module._run_scheduler_with_diagnostics
-    assert wrapper.keywords["scheduler_entrypoint"] is None
     http_server.launch_server.assert_called_once_with(
-        SimpleNamespace(node_rank=0, host="127.0.0.1", port=5000, dp_size=1, disaggregation_mode="null"),
-        run_scheduler_process_func=wrapper,
+        SimpleNamespace(node_rank=0, host="127.0.0.1", port=5000, dp_size=1, disaggregation_mode="null")
     )
 
 
@@ -1256,104 +1249,3 @@ def test_file_hicache_config_enables_versioned_weight_control(
     assert module.requests.get.call_args.kwargs.get("headers") == (
         {"Authorization": "Bearer shared-test-admin"} if enabled else None
     )
-
-
-def test_failed_server_wait_releases_unreturned_process(monkeypatch, sglang_engine_module):
-    module = sglang_engine_module
-    process = Mock(pid=123, exitcode=-9)
-    process.is_alive.return_value = True
-    monkeypatch.setattr(module.multiprocessing, "set_start_method", Mock())
-    monkeypatch.setattr(module.multiprocessing, "Process", Mock(return_value=process))
-    failure = RuntimeError("device initialization failed")
-    monkeypatch.setattr(module, "_wait_server_healthy", Mock(side_effect=failure))
-    kill = Mock()
-    monkeypatch.setattr(module, "kill_process_tree", kill)
-    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
-    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
-    args = SimpleNamespace(node_rank=0, host="worker", url=lambda: "http://worker:8000", api_key=None)
-
-    with pytest.raises(RuntimeError, match=r"worker:8000.*pid=123, exitcode=-9") as error:
-        module.launch_server_process(args)
-
-    assert error.value.__cause__ is failure
-    kill.assert_called_once_with(123)
-    process.join.assert_called_once_with(timeout=5)
-
-
-def test_child_launch_failure_reports_loaded_cuda_library(monkeypatch, sglang_engine_module):
-    module = sglang_engine_module
-    http_server = ModuleType("sglang.srt.entrypoints.http_server")
-    failure = RuntimeError("No accelerator")
-    http_server.launch_server = Mock(side_effect=failure)
-    monkeypatch.setitem(sys.modules, http_server.__name__, http_server)
-    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", Mock(), raising=False)
-    monkeypatch.setattr(module.os, "getppid", lambda: 123)
-    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
-    monkeypatch.setattr(
-        module.Path,
-        "read_text",
-        lambda path: "driver branch" if path.name == "version" else "1 2 3 /actual/compat/libcuda.so.1\n",
-    )
-    args = SimpleNamespace(node_rank=0, host="worker")
-
-    with pytest.raises(RuntimeError, match="/actual/compat/libcuda.so.1") as error:
-        module._launch_server_with_patches(args, 123)
-
-    assert error.value.__cause__ is failure
-
-
-def test_scheduler_failure_is_diagnosed_before_vendor_signal(monkeypatch, caplog, sglang_engine_module):
-    module = sglang_engine_module
-    scheduler = ModuleType("sglang.srt.managers.scheduler")
-    failure = RuntimeError("CUDA device initialization failed")
-
-    class Scheduler:
-        def __init__(self, server_args):
-            raise failure
-
-    original_init = Scheduler.__init__
-    scheduler.Scheduler = Scheduler
-    vendor_signals = []
-
-    def run_scheduler_process(server_args):
-        try:
-            scheduler.Scheduler(server_args)
-        except RuntimeError as exc:
-            assert exc is failure
-            vendor_signals.append("SIGQUIT")
-
-    scheduler.run_scheduler_process = run_scheduler_process
-    managers = ModuleType("sglang.srt.managers")
-    managers.scheduler = scheduler
-    monkeypatch.setitem(sys.modules, managers.__name__, managers)
-    monkeypatch.setitem(sys.modules, scheduler.__name__, scheduler)
-    module._run_scheduler_with_diagnostics(SimpleNamespace(host="worker", node_rank=1))
-
-    assert vendor_signals == ["SIGQUIT"]
-    assert "SGLang scheduler startup failed" in caplog.text
-    assert "'process': 'scheduler'" in caplog.text
-    assert "'node_rank': 1" in caplog.text
-    assert Scheduler.__init__ is original_init
-
-
-def test_server_args_device_failure_reports_actor_context(monkeypatch, sglang_engine_module):
-    module = sglang_engine_module
-    engine = SimpleNamespace(
-        args=SimpleNamespace(
-            optimize_routing_replay=False, sglang_external_model_package=None, warm_hf_checkpoint_page_cache=False
-        ),
-        server_host="worker",
-        server_port=8000,
-    )
-    failure = RuntimeError("No accelerator")
-    monkeypatch.setattr(module, "ServerArgs", Mock(side_effect=failure))
-    launch = Mock()
-    monkeypatch.setattr(module, "launch_server_process", launch)
-    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
-
-    with pytest.raises(RuntimeError, match="SGLang argument initialization failed") as error:
-        module.SGLangEngine._init_normal(engine, {"host": "worker", "node_rank": 0}, apply_policy_load_plan=False)
-
-    assert error.value.__cause__ is failure
-    assert "'process': 'engine_actor'" in str(error.value)
-    launch.assert_not_called()
