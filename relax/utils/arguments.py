@@ -274,7 +274,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 nargs="+",
                 default=(),
-                help="Native iteration IDs to protect from checkpoint rotation (e.g. 499 for update 500).",
+                help="Exclude these saved native iteration IDs from automatic cleanup (e.g. 499 for update 500).",
             )
 
             return parser

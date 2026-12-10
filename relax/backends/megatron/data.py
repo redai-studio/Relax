@@ -430,9 +430,9 @@ def mimo_cp_image_rows(tokens, image_token_id, cp_size, cp_rank):
     document."""
     tokens = torch.as_tensor(tokens, device="cpu")
     slots = torch.where(tokens == image_token_id)[0]
-    chunk = max(1, (tokens.numel() + 2 * cp_size - 1) // (2 * cp_size))
-    chunks = slots // chunk
-    rows = torch.where((chunks == cp_rank) | (chunks == 2 * cp_size - 1 - cp_rank))[0]
+    chunk_size_tokens = max(1, (tokens.numel() + 2 * cp_size - 1) // (2 * cp_size))
+    chunk_indices = slots // chunk_size_tokens
+    rows = torch.where((chunk_indices == cp_rank) | (chunk_indices == 2 * cp_size - 1 - cp_rank))[0]
     return rows, slots.numel()
 
 
@@ -924,12 +924,7 @@ def get_batch(
                 multimodal_num_items[key] = [t.size(0) for t in tensor_list]
 
         if getattr(get_args(), "mimo_local_image_cp", False) and "pixel_values" in multimodal_data:
-            image_rows = batch.pop("mimo_cp_image_rows", None)
-            if image_rows is None:
-                image_rows = [
-                    mimo_cp_image_rows(t, get_args().mimo_image_token_id, cp_size, cp_rank)
-                    for t in batch["unconcat_tokens"]
-                ]
+            image_rows = batch.pop("mimo_cp_image_rows")
             full_count = 0
             local_rows = []
             for rows, count in image_rows:
@@ -1666,7 +1661,6 @@ def log_rollout_data(
             if key in [
                 "tokens",
                 "multimodal_train_inputs",
-                "mimo_cp_image_rows",
                 "loss_masks",
                 "sample_indices",
                 "dataset_ids",
