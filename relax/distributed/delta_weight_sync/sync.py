@@ -545,7 +545,6 @@ class ShardDeltaExporter:
         gpu_counts: list[int] | None,
         version: str,
         group: dist.ProcessGroup,
-        receiver_baseline: bool = True,
     ) -> bool:
         """Capture raw shards and begin receiver coverage before native DCS
         sends."""
@@ -556,15 +555,27 @@ class ShardDeltaExporter:
         with self._native_phase(group):
             shards = weights_getter()
             frozen = self.sharded.frozen_shards()
+            mutable = {name: value for name, value in shards.items() if name not in frozen}
+            live = self.config.sender_pipeline and self._can_read_live(mutable)
+            size = sum(t.nbytes for t in mutable.values())
+            bank_size = shard_bank_layout(mutable.items(), self.config.bucket_bytes)[1] if live else size
+            acknowledged = (
+                self._ack_bank.nbytes
+                if self._ack_bank is not None
+                else sum(t.nbytes for name, t in self._acknowledged.items() if name not in self._ack_frozen)
+            )
         states = [None] * dist.get_world_size(group)
-        live = self.config.sender_pipeline and self._can_read_live(
-            {name: value for name, value in shards.items() if name not in frozen}
-        )
-        dist.all_gather_object(states, live, group=group)
+        dist.all_gather_object(states, (live, size, bank_size, acknowledged, self.snapshot_budget_bytes), group=group)
+        live = all(row[0] for row in states)
+        if self.config.auto_select and any(
+            (needed := bank if live else size) + max(needed, previous) > budget
+            for _, size, bank, previous, budget in states
+        ):
+            raise NativeFullRequired("snapshot_budget")
         reconnected = [False]
         with self._native_phase(group):
-            self.begin(shards, live_locked=all(states), frozen=frozen)
-            if receiver_baseline and dist.get_rank(group) == 0:
+            self.begin(shards, live_locked=live, frozen=frozen)
+            if dist.get_rank(group) == 0:
                 if self.transfer is None:
                     from relax.utils.device import make_current_torch_device
 
@@ -586,21 +597,9 @@ class ShardDeltaExporter:
         *,
         version: str,
         group: dist.ProcessGroup,
-        receiver_baseline: bool = True,
     ) -> dict:
         """Adopt actual native bucket metadata without another conversion or
         weight send."""
-        if not receiver_baseline:
-            # Auto selected FULL permanently: retain the CPU snapshot without
-            # maintaining a receiver baseline that will never consume deltas.
-            with self._native_phase(group):
-                if self._backup is not None:
-                    self._finish_live_reads()
-            self._pending_version = version
-            self._pending_delta = False
-            self._seed_after_commit = False
-            self._exported = True
-            return {}
         directories = [None] * dist.get_world_size(group)
         dist.all_gather_object(directories, (local_schema, self.sharded.preserved_native_names()), group=group)
         with self._native_phase(group):
@@ -656,6 +655,16 @@ class ShardDeltaExporter:
             self._seed_after_commit = True
         else:
             self.invalidate()
+
+    def retire(self, *, group: dist.ProcessGroup) -> None:
+        """Release an unused Delta baseline at a completed publication
+        boundary."""
+        if self._pending is not None:
+            raise RuntimeError("Cannot retire an unacknowledged delta update")
+        self.disconnect(group=group)
+        self._acknowledged = {}
+        self._ack_frozen.clear()
+        self._ack_bank = self._spare_bank = None
 
     def begin(
         self,

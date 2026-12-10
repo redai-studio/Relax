@@ -21,7 +21,7 @@ from relax.backends.sglang.delta_weight_sync.delta_loader import DeltaReceiver
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.delta_weight_sync.codec import frame_flushes, schema_digest
 from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
-from relax.distributed.delta_weight_sync.sync import ShardDeltaExporter
+from relax.distributed.delta_weight_sync.sync import NativeFullRequired, ShardDeltaExporter
 from tests.cpu.distributed.checkpoint_service.test_weights_getter import _import_actor_module
 
 
@@ -106,6 +106,8 @@ def auto_case(monkeypatch, group, native_group):
     config = DeltaSyncConfig(stream="auto", auto_select=True, transport="nccl_socket", staging_budget_bytes=1024)
     source = ShardDeltaExporter(BridgeShardSource(SimpleNamespace()), snapshot_budget_bytes=4096, config=config)
     source.transfer = wire
+    closed_versions = []
+    wire.close = lambda: closed_versions.append(source.acknowledged_version)
     # A native identity mapping keeps the actual raw-word diff, projection and codec.
     source.sharded.schema = {"weight": ((2,), torch.bfloat16)}
     source.sharded.index = [
@@ -152,7 +154,7 @@ def auto_case(monkeypatch, group, native_group):
     backend.rollout_engines = {0: SimpleNamespace(flush_cache=remote(lambda: None))}
     backend.delta_exporter = source
     backend._delta_rollout_recipients = lambda: (True, [], [])
-    clock, native = [0.0], []
+    clock, native, native_versions = [0.0], [], []
     delays = dict(data=0.0, router=0.0)
     failure = dict(router=False, resume=False)
 
@@ -162,6 +164,7 @@ def auto_case(monkeypatch, group, native_group):
         names = payload[0]["names"]
         entries = [(name, native_tensors[name].detach().clone()) for name in names]
         native.append(entries)
+        native_versions.append(payload[0]["weight_version"])
         model.load_weights(entries)
         wire.receiver.record_native_full(
             payload[0]["weight_version"], names, payload[0]["shapes"], payload[0]["dtypes"], True
@@ -216,9 +219,11 @@ def auto_case(monkeypatch, group, native_group):
         model=model,
         wire=wire,
         native=native,
+        native_versions=native_versions,
         failure=failure,
         publish=publish,
         native_tensors=native_tensors,
+        closed_versions=closed_versions,
     )
 
 
@@ -281,6 +286,7 @@ def test_auto_failed_publication_keeps_samples_and_acknowledged_snapshot(case, p
             case.publish([1, 3])
     assert case.source._acknowledged is previous and case.source.acknowledged_version == version
     assert case.source._pending is None and case.backend._auto_sync_state == state
+    assert case.backend.delta_exporter is case.source and not case.closed_versions
     if failure != "ack":
         case.failure[failure] = False
         native_count = len(case.native)
@@ -290,27 +296,116 @@ def test_auto_failed_publication_keeps_samples_and_acknowledged_snapshot(case, p
         assert case.backend._auto_sync_state["choice"] is None
 
 
-def test_auto_selected_full_keeps_cpu_snapshots_without_receiver_adoption(case):
+def test_auto_selected_full_retires_snapshots_after_ack_and_keeps_native_updates(case):
+    case.backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
     case.publish([1, 1])
     case.publish([2, 1], 2)
     case.publish([1, 3], 5)
+    assert case.closed_versions == ["3"]
+    assert case.backend.delta_exporter is None
+    assert not case.source._acknowledged
+    assert case.source._ack_bank is None and case.source._spare_bank is None
 
     def unexpected(*args, **kwargs):
-        pytest.fail("Selected FULL must not update the unused Delta receiver baseline")
+        pytest.fail("Selected FULL must not capture or prepare another Delta publication")
 
     case.wire.connect = case.wire.begin = case.wire.adopt_native = unexpected
+    case.source.begin = unexpected
     case.source.sharded.adopt_schema = case.source.sharded.prepare = unexpected
+    case.backend._batch_request = Mock(wraps=case.backend._batch_request)
     case.publish([4, 5])
     assert len(case.native) == 3
-    assert case.source.acknowledged_version == "4"
     assert torch.equal(case.model.weight, torch.tensor([4, 5], dtype=torch.bfloat16))
-    assert torch.equal(case.source._acknowledged["weight"], case.model.weight)
-    previous = case.source._acknowledged
+    case.publish([6, 7])
+    assert len(case.native) == 4
+    assert torch.equal(case.model.weight, torch.tensor([6, 7], dtype=torch.bfloat16))
+    assert [
+        call.args[1]["new_version"]
+        for call in case.backend._batch_request.call_args_list
+        if call.args[0] == "/update_weight_version"
+    ] == ["4", "5"]
     case.failure["resume"] = True
     with pytest.raises(RuntimeError, match="injected resume failure"):
-        case.publish([6, 7])
-    assert case.source._acknowledged is previous and case.source.acknowledged_version == "4"
+        case.publish([8, 9])
+    assert not case.source._acknowledged and case.closed_versions == ["3"]
     assert case.source._pending is None
+
+
+def test_auto_small_snapshot_budget_uses_native_without_capture_or_receiver_connect(case):
+    case.backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
+    # Two BF16 values need 4 bytes per bank: the first fits, both require 8.
+    case.source.snapshot_budget_bytes = 6
+    case.source.begin = Mock(wraps=case.source.begin)
+    case.source.sharded.prepare = Mock(wraps=case.source.sharded.prepare)
+    case.wire.connect = Mock(wraps=case.wire.connect)
+    case.backend._batch_request = Mock(wraps=case.backend._batch_request)
+    for version, values in enumerate(([1, 1], [2, 3], [4, 5]), 1):
+        case.publish(values)
+        assert len(case.native) == version and not case.wire.payloads
+        assert torch.equal(case.model.weight, torch.tensor(values, dtype=torch.bfloat16))
+    case.source.begin.assert_not_called()
+    case.source.sharded.prepare.assert_not_called()
+    case.wire.connect.assert_not_called()
+    assert case.backend.delta_exporter is None and case.closed_versions == [None]
+    assert not case.source._acknowledged and case.source._pending is None
+    assert case.source._ack_bank is None and case.source._spare_bank is None
+    assert [
+        call.args[1]["new_version"]
+        for call in case.backend._batch_request.call_args_list
+        if call.args[0] == "/update_weight_version"
+    ] == ["2", "3"]
+    assert case.native_versions == ["1", "2", "3"]
+
+
+def test_auto_live_snapshot_admission_charges_both_padded_banks(case):
+    from dataclasses import replace
+
+    source = case.source
+    source.config = replace(source.config, sender_pipeline=True, bucket_bytes=8)
+    source.snapshot_budget_bytes = 12
+    source._can_read_live = lambda shards: True
+    source.begin = Mock(side_effect=AssertionError("Padded bank rejection must precede snapshot capture"))
+    case.wire.connect = Mock(side_effect=AssertionError("Padded bank rejection must precede receiver connect"))
+    # Six raw bytes fit twice; each real bank rounds to eight bytes.
+    with pytest.raises(NativeFullRequired, match="snapshot_budget"):
+        source.prepare_native(
+            lambda: {"weight": torch.ones(3, dtype=torch.bfloat16)},
+            engines=[],
+            gpu_counts=[],
+            version="1",
+            group=dist.group.WORLD,
+        )
+    assert not source._acknowledged and source._pending is None
+    assert source._ack_bank is None and source._spare_bank is None
+
+
+@pytest.mark.parametrize("failure", [None, "resume", "router"])
+def test_auto_unsupported_layout_retires_after_native_ack_without_probes(case, failure):
+    case.source.sharded.native_only_reason = "Streamed HF rows require one complete native TP owner group"
+    if failure:
+        case.failure[failure] = True
+        if failure == "router":
+            case.publish([1, 1])
+        else:
+            with pytest.raises(RuntimeError, match="injected resume failure"):
+                case.publish([1, 1])
+        assert case.backend.delta_exporter is case.source and not case.closed_versions
+        case.failure[failure] = False
+    case.publish([2, 3])
+    assert case.closed_versions == [str(2 if failure else 1)]
+    assert case.backend.delta_exporter is None
+    assert not case.source._acknowledged and case.source._pending is None
+    assert case.source._ack_bank is None and case.source._spare_bank is None
+    assert case.backend._auto_sync_state["choice"] == "full"
+    case.source.begin = Mock(side_effect=AssertionError("Unexpected snapshot capture after native-only admission"))
+    case.source.sharded.prepare = Mock(
+        side_effect=AssertionError("Unexpected Delta discovery after native-only admission")
+    )
+    case.wire.connect = Mock(side_effect=AssertionError("Unexpected Delta reconnect after native-only admission"))
+    for values in ([4, 5], [6, 7]):
+        case.publish(values)
+        assert torch.equal(case.model.weight, torch.tensor(values, dtype=torch.bfloat16))
+    assert len(case.native) == (4 if failure else 3) and not case.wire.payloads
 
 
 def test_auto_reconnected_native_full_does_not_count_as_the_full_probe(case):
@@ -406,25 +501,35 @@ def test_auto_native_prepare_stops_before_data_on_an_empty_message_exception(cas
     assert case.source._acknowledged is previous and case.source.acknowledged_version == "1"
 
 
-def _two_ranks(rank, rendezvous):
+def _two_ranks(rank, rendezvous, reject_budget):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=45))
     native_group = dist.new_group([0], backend="gloo")
     try:
         with pytest.MonkeyPatch.context() as patch:
             case = auto_case(patch, dist.group.WORLD, native_group)
+            if reject_budget:
+                if rank == 1:
+                    case.source.snapshot_budget_bytes = 6
+                case.source.begin = Mock(side_effect=AssertionError("A rejected rank must prevent every snapshot"))
+                case.wire.connect = Mock(side_effect=AssertionError("Budget rejection must precede receiver connect"))
             case.publish([1, 1])
             case.publish([2, 1], 2 if rank == 0 else 100)
             case.publish([1, 3], 5 if rank == 0 else 1)
             case.publish([4, 3])
             assert case.backend._auto_sync_state["choice"] == "full"
-            assert len(case.native) == (3 if rank == 0 else 0)
+            assert case.backend.delta_exporter is None
+            assert not case.source._acknowledged and case.source._pending is None
+            assert len(case.native) == ((4 if reject_budget else 3) if rank == 0 else 0)
+            if rank == 0:
+                assert torch.equal(case.model.weight, torch.tensor([4, 3], dtype=torch.bfloat16))
     finally:
         dist.destroy_process_group()
 
 
-def test_auto_source_ranks_follow_rank_zero_publication_choice(tmp_path):
+@pytest.mark.parametrize("reject_budget", [False, True])
+def test_auto_source_ranks_follow_rank_zero_publication_choice(tmp_path, reject_budget):
     torch.multiprocessing.start_processes(
-        _two_ranks, args=((tmp_path / "two-ranks").as_uri(),), nprocs=2, join=True, start_method="spawn"
+        _two_ranks, args=((tmp_path / "two-ranks").as_uri(), reject_budget), nprocs=2, join=True, start_method="spawn"
     )
 
 

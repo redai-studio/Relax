@@ -1075,31 +1075,39 @@ class DeviceDirectBackend(CommBackend):
         route = state[0]["choice"] if phase == "selected" else ("delta" if phase == "probe_delta" else "full")
         return phase, route
 
+    def _retire_auto_sync(self) -> None:
+        self.delta_exporter.retire(group=get_gloo_group())
+        self.delta_exporter = None
+
     def record_auto_sync(self, elapsed: float) -> None:
         """Record rank zero's complete, committed Actor API boundary once."""
         delivery = getattr(self, "_auto_sync_delivery", None)
         self._auto_sync_delivery = None
-        if delivery is None or dist.get_rank(get_gloo_group()) != 0:
+        if delivery is None:
             return
         version, phase, route = delivery
-        if self.delta_exporter.acknowledged_version != version:
-            return
-        state = self._auto_sync_state
-        if phase == "seed" or (phase == "probe_delta" and route == "full"):
-            state.update(phase="probe_full", full_seconds=None, delta_seconds=None)
-        elif phase == "probe_full":
-            state.update(phase="probe_delta", full_seconds=elapsed)
-        elif phase == "probe_delta":
-            choice = "delta" if elapsed < state["full_seconds"] else "full"
-            state.update(phase="selected", delta_seconds=elapsed, choice=choice)
-        logger.info(
-            "Auto weight sync committed: version=%s route=%s phase=%s actor_seconds=%.9f state=%s",
-            version,
-            route,
-            phase,
-            elapsed,
-            state,
-        )
+        if dist.get_rank(get_gloo_group()) == 0 and self.delta_exporter.acknowledged_version == version:
+            state = self._auto_sync_state
+            if self.delta_exporter.sharded.native_only_reason:
+                state.update(phase="selected", choice="full")
+                logger.info("Auto retains native FULL: %s", self.delta_exporter.sharded.native_only_reason)
+            elif phase == "seed" or (phase == "probe_delta" and route == "full"):
+                state.update(phase="probe_full", full_seconds=None, delta_seconds=None)
+            elif phase == "probe_full":
+                state.update(phase="probe_delta", full_seconds=elapsed)
+            elif phase == "probe_delta":
+                choice = "delta" if elapsed < state["full_seconds"] else "full"
+                state.update(phase="selected", delta_seconds=elapsed, choice=choice)
+            logger.info(
+                "Auto weight sync committed: version=%s route=%s phase=%s actor_seconds=%.9f state=%s",
+                version,
+                route,
+                phase,
+                elapsed,
+                state,
+            )
+        if self._auto_sync_route() == ("selected", "full"):
+            self._retire_auto_sync()
 
     @torch.no_grad()
     def update_weights_for_rollout(self, rollout_only=False, actor_fwd_only=False) -> None:
@@ -1292,20 +1300,29 @@ class DeviceDirectBackend(CommBackend):
         elif pause_rollout:
             pause_for_apply()
 
-        receiver_baseline = auto_native and not (auto_phase == "selected" and route == "full")
         if auto_native:
-            self._native_delta_schema = {} if receiver_baseline else None
-            native_reseed = self.delta_exporter.prepare_native(
-                weights_getter,
-                engines=delta_engines,
-                gpu_counts=delta_counts,
-                version=str(self.weight_version),
-                group=get_gloo_group(),
-                receiver_baseline=receiver_baseline,
-            )
-            if native_reseed:
-                self.param_filter.reset()
-                self.param_filter.begin(consumers, get_gloo_group())
+            self._native_delta_schema = {}
+            from relax.distributed.delta_weight_sync.sync import NativeFullRequired
+
+            try:
+                native_reseed = self.delta_exporter.prepare_native(
+                    weights_getter,
+                    engines=delta_engines,
+                    gpu_counts=delta_counts,
+                    version=str(self.weight_version),
+                    group=get_gloo_group(),
+                )
+            except NativeFullRequired as exc:
+                # No snapshot or receiver operation has started for this update.
+                logger.info("Auto retains native FULL: %s", exc)
+                self._retire_auto_sync()
+                self._auto_sync_state.update(phase="selected", choice="full")
+                self._native_delta_schema = None
+                auto_native = False
+            else:
+                if native_reseed:
+                    self.param_filter.reset()
+                    self.param_filter.begin(consumers, get_gloo_group())
 
         if not (delta and rollout_only):
             buffer_size = 0
@@ -1364,7 +1381,6 @@ class DeviceDirectBackend(CommBackend):
                 self._native_delta_schema,
                 version=str(self.weight_version),
                 group=get_gloo_group(),
-                receiver_baseline=receiver_baseline,
             )
             self._native_delta_schema = None
             phase = "seed" if native_reseed and auto_phase != "selected" else auto_phase
@@ -1432,7 +1448,7 @@ class DeviceDirectBackend(CommBackend):
                 if _sglang_has_weight_update_session():
                     self._rollout_control_request("/end_weight_update")
             # Delta delivery and native FULL adoption already publish the version in finalize().
-            if self.param_filter.active and not delta and not receiver_baseline:
+            if self.param_filter.active and not delta and not auto_native:
                 self._rollout_control_request(
                     "/update_weight_version", {"new_version": str(self.weight_version), "abort_all_requests": False}
                 )

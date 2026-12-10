@@ -10,6 +10,35 @@ from relax.backends.megatron.weight_update.delta_weight_sync.sharded_source impo
 from relax.distributed.delta_weight_sync.sync import ShardDeltaExporter
 
 
+@pytest.mark.parametrize("snapshot_bytes", [0, -1])
+def test_nonpositive_snapshot_budget_falls_back_only_in_auto_mode(tmp_path, snapshot_bytes):
+    import json
+    from types import SimpleNamespace
+
+    from relax.backends.megatron.weight_update.delta_weight_sync.delta_export import create_delta_exporter
+
+    path = tmp_path / "delta.json"
+    args = SimpleNamespace(memory_weight_sync_config=str(path), fully_async=True, bf16=True)
+    for auto_select in (True, False):
+        path.write_text(
+            json.dumps(
+                dict(
+                    stream="test",
+                    auto_select=auto_select,
+                    staging_budget_bytes=1024,
+                    host_budget_bytes=(16 << 20) + 2 * 1024 + snapshot_bytes,
+                )
+            )
+        )
+        if auto_select:
+            assert (
+                create_delta_exporter(args, [], model_name="test", quantization_config=None, param_filter=None) is None
+            )
+        else:
+            with pytest.raises(ValueError, match="Delta host budget"):
+                create_delta_exporter(args, [], model_name="test", quantization_config=None, param_filter=None)
+
+
 class LayoutIterator:
     """Conversion boundary: two chunks with a real transpose and numeric
     map."""

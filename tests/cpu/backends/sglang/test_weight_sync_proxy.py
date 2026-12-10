@@ -325,6 +325,11 @@ def test_native_full_fallbacks_do_not_spawn_receivers(monkeypatch, tmp_path, sgl
         with monkeypatch.context() as patch:
             patch.setattr(args, name, value, raising=False)
             engine._prewarm_weight_sync_receivers(server, ExitStack())
+    config.write_text("{}")
+    sync = tmp_path / "auto.json"
+    sync.write_text('{"stream":"auto","auto_select":true}')
+    args.memory_weight_sync_config = str(sync)
+    engine._prewarm_weight_sync_receivers(server, ExitStack())
     spawn.assert_not_called()
 
 

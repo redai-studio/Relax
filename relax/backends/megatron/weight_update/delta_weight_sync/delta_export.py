@@ -86,6 +86,9 @@ def create_delta_exporter(
     if config.receive_overlap:
         snapshots -= RETAINED_DIRECTORY_BYTES
     if snapshots <= 0:
+        if config.auto_select:
+            logger.info("Auto retains native FULL: no host budget remains for Delta snapshots")
+            return None
         raise ValueError("Delta host budget must cover snapshots, TCP staging copies and bounded control metadata")
     from ..hf_weight_iterator_base import HfWeightIteratorBase
 

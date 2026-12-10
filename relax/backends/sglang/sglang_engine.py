@@ -774,6 +774,9 @@ class SGLangEngine(RayActor):
             # Each child waits for prepare before selecting a CUDA device.
             hint = None
             sync = DeltaSyncConfig.load(args.memory_weight_sync_config)
+            if sync.auto_select:
+                # Source-side admission may retain native FULL without connecting.
+                return
             if sync.transport in ("nccl", "nccl_socket"):
                 # Match the training group's default and explicit override.
                 # Only prepare knows the source's actual runtime setting.
