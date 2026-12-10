@@ -16,6 +16,8 @@ cover:
 
 Sampling Replay 延续了 **[DeepSeek-V3.2](https://arxiv.org/abs/2512.02556)** 技术报告中 Keep Sampling Mask 的思路，通过重放 Rollout 阶段的采样支持集，缓解截断采样带来的训推失配。在 Relax 中，我们将这一技术集成到 SGLang 与 Megatron 的 RL 训练链路中，并实现了稀疏支持集传输、分布式训练适配以及多模态序列对齐。
 
+<!-- more -->
+
 在 Qwen3.5-35B-A3B 多模态 MoE 的强化学习实验中，我们观察到：
 
 - **稳定训练：** 在 BF16 训练与 FP8 Rollout 设置下，R3 + Sampling Replay 避免了 Vanilla 和单独使用 R3 时出现的训练后期崩盘，末段训练正确率达到 **57.72%**，与 R3 + Score Centering 的表现相近。
