@@ -63,3 +63,25 @@ class Qwen4SharedVisionModel(Qwen3VLVisionModel):
         params.max_seqlen_q = int(params.max_seqlen_q)
         params.max_seqlen_kv = int(params.max_seqlen_kv)
         return params
+
+
+def bind_vision(spec):
+    """Select the shared Qwen3-VL vision program without changing parameter
+    names."""
+    from copy import copy
+
+    from megatron.core.transformer.torch_norm import WrappedTorchNorm
+
+    spec = copy(spec)
+    spec.module = Qwen4SharedVisionModel
+    spec.params = dict(spec.params)
+    layer = copy(spec.params["transformer_layer_spec"])
+    layer.submodules = copy(layer.submodules)
+    attention = copy(layer.submodules.self_attention)
+    attention.module = Qwen4SharedVisionAttention
+    layer.submodules.self_attention = attention
+    spec.params["transformer_layer_spec"] = layer
+    merger = copy(spec.params["patch_merger_spec"])
+    merger.patch_norm = WrappedTorchNorm
+    spec.params["patch_merger_spec"] = merger
+    return spec
