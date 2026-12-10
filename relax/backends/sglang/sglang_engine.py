@@ -1637,6 +1637,7 @@ class SGLangEngine(RayActor):
                 "success": False,
                 "phase": TentSeedSyncPhase.PRE_WRITE,
                 "all_terminated_confirmed": True,
+                "loader_unavailable": True,
                 "failed_ranks": [],
                 "error": "Trainable draft model requires NCCL weight synchronization",
                 "ranks": [],
@@ -1646,6 +1647,7 @@ class SGLangEngine(RayActor):
                 "success": False,
                 "phase": TentSeedSyncPhase.PRE_WRITE,
                 "all_terminated_confirmed": True,
+                "loader_unavailable": True,
                 "failed_ranks": [],
                 "error": "TENT_SEED_SYNC_LOADER is not registered on this SGLang engine",
                 "ranks": [],
@@ -1675,10 +1677,10 @@ class SGLangEngine(RayActor):
                 expected_tp_size=len(per_rank_commands),
             )
         except requests.exceptions.RequestException as exc:
-            # Once a write/finalize HTTP request may have been delivered to the
-            # local SGLang server, a read timeout or connection drop leaves the
-            # remote scheduler/DMA state unknown and must fail closed.
-            in_flight_op = op in ("transfer_push", "finalize_target", "retire_target")
+            # Once a target-prepare/write/finalize HTTP request may have been
+            # delivered to the local SGLang server, a read timeout or connection
+            # drop leaves the remote scheduler/MR/DMA state unknown.
+            in_flight_op = op in ("prepare_target", "transfer_push", "finalize_target", "retire_target")
             uncertain = in_flight_op and not isinstance(exc, ConnectTimeout)
             return {
                 "success": False,

@@ -269,14 +269,19 @@ export RUNTIME_ENV_JSON="{
 
 relax_kernel_cache_inject_runtime_env
 
-if [[ -v RELAX_ELASTIC_NODE_GROUP ]]; then
-    RUNTIME_ENV_JSON="$(python3 - "$RELAX_ELASTIC_NODE_GROUP" <<'PY'
+if [[ -v RELAX_ELASTIC_NODE_GROUP || -v RELAX_SCALE_WEIGHT_SYNC_BACKEND || -v RELAX_SCALE_TENT_TRANSPORT ]]; then
+    RUNTIME_ENV_JSON="$(python3 - <<'PY'
 import json
 import os
-import sys
 
 runtime_env = json.loads(os.environ["RUNTIME_ENV_JSON"])
-runtime_env["env_vars"]["RELAX_ELASTIC_NODE_GROUP"] = sys.argv[1]
+for key in (
+    "RELAX_ELASTIC_NODE_GROUP",
+    "RELAX_SCALE_WEIGHT_SYNC_BACKEND",
+    "RELAX_SCALE_TENT_TRANSPORT",
+):
+    if key in os.environ:
+        runtime_env["env_vars"][key] = os.environ[key]
 print(json.dumps(runtime_env))
 PY
 )"

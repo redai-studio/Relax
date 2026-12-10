@@ -103,7 +103,7 @@ ______________________________________________________________________
 | **RolloutManager**  | Core execution layer — manages engine lifecycle, weight sync, and state machine               |
 | **SGLang Router**   | Request routing layer — distributes inference requests to engines (cache-aware policy)        |
 | **SGLang Engine**   | Inference engine — executes LLM generation tasks                                              |
-| **DCS Coordinator** | Weight distribution service — manages topology and weight broadcasts for initial engines only |
+| **DCS Coordinator** | Weight distribution service — manages topology and weight broadcasts for all admitted engines (initial and scaled-out) |
 
 ______________________________________________________________________
 
@@ -245,54 +245,56 @@ New engines must sync the latest model weights before they can receive inference
 ```
 ┌─────────────┐                    ┌─────────────┐
 │ Seed Engine │                    │ New Engine  │
-│   (initial) │                    │ (scaled-out)│
+│  (admitted) │                    │ (scaled-out)│
 └──────┬──────┘                    └──────┬──────┘
        │                                  │
-       │  Actor training complete, DCS sync done
+       │  Health check passed (paused)    │
        │                                  │
-       │  sync_weights_for_scaled_out_engines()
-       │                                  │
-       │  init_weights_send_group()       │
+       │  Out-of-lock: TENT MR prep /     │
+       │  Stage-1 & Stage-2 precheck      │
        │─────────────────────────────────►│
        │                                  │
-       │  send_weights_to_remote()        │
-       │══════════════════════════════════│  NCCL Broadcast
-       │         (GPU-to-GPU)             │
+       │  In-lock (_weight_sync_lock):    │
+       │  Mooncake-TENT GPU clone         │
+       │  (or NCCL Broadcast fallback)    │
+       │═════════════════════════════════►│
        │                                  │
+       │  continue_generation ->          │
+       │  register_dcs ->                 │
+       │  register_to_router              │
        ▼                                  ▼
-    Send complete                    Receive complete
+    Clone complete                  Admitted to DCS & Router
 ```
 
 **Workflow**:
 
-1. **Skip DCS registration on startup**: Scaled-out engines set `skip_dcs_registration=True` and do not register with the DCS Coordinator
-2. **Immediate Router registration**: After health check passes, engines immediately register with the SGLang Router and can start receiving requests (with old weights)
-3. **Actor triggers weight sync**: After Actor's `update_weights_fully_async()` completes, it calls `RolloutManager.sync_weights_for_scaled_out_engines()`
-4. **Weight sync**: Weights are transferred directly from a seed engine (initial engine) via NCCL Broadcast
+1. **Defer DCS and Router registration on startup**: Scaled-out engines start with `skip_dcs_registration=True` and `skip_router_registration=True`, so unsynced replicas never enter the DCS topology or receive Router traffic during initialization.
+2. **Initial weight cloning from a confirmed seed**: After health checks pass, `RolloutManager` pauses generation on the new replica and clones the latest confirmed weights from a healthy seed engine (controlled by `RELAX_SCALE_WEIGHT_SYNC_BACKEND=auto|tent|nccl` and `RELAX_SCALE_TENT_TRANSPORT=auto|rdma|tcp|nvlink`, defaulting to `auto` which prefers Mooncake-TENT GPU-to-GPU cloning and falls back to NCCL Broadcast prior to any unconfirmed write).
+3. **In-lock DCS and Router admission**: While holding `_weight_sync_lock`, once weight cloning and cache flushing succeed across all TP ranks, `RolloutManager` resumes generation (`continue_generation`), registers the replica with DCS (`register_dcs`), and registers it with the SGLang Router (`register_to_router`).
+4. **Subsequent updates via DCS**: Once admitted, scaled-out replicas participate in the standard DCS topology and receive all subsequent Actor weight broadcasts directly alongside initial engines.
 
 **Prerequisites**:
 
-Weight sync depends on a healthy seed engine. The following conditions must be met:
+Initial admission depends on a healthy seed engine confirmed by the latest DCS publication receipt:
 
 | Condition                                | Behavior on Failure                                    |
 | ---------------------------------------- | ------------------------------------------------------ |
-| Healthy seed engine exists               | Weight sync fails, engine serves requests with old weights |
-| Seed engine has valid weight_version     | Weight sync fails, engine serves requests with old weights |
-| Can retrieve seed engine URL             | Weight sync fails, engine serves requests with old weights |
+| Confirmed healthy seed engine exists     | Weight sync fails closed; replica is not admitted and is rolled back |
+| Seed engine has confirmed weight_version | Weight sync fails closed; replica is not admitted and is rolled back |
+| Can retrieve seed engine URL             | Weight sync fails closed; replica is not admitted and is rolled back |
 
 **Characteristics**:
 
-- **Simpler code**: Avoids DCS topology management complexity
-- **No DCS impact**: Scaled-out engines don't participate in DCS topology, so dynamic scaling doesn't affect weight sync for existing engines
-- **Automatic triggering**: Weight sync is automatically triggered after Actor's DCS sync completes — no additional configuration needed
-- **Fast failure**: When weight sync fails, it returns immediately; the engine remains running and can serve requests (with old weights)
+- **Zero stale-weight traffic**: New replicas are registered with DCS and the Router only inside `_weight_sync_lock` after weight cloning succeeds; failed replicas never serve requests with stale weights.
+- **Out-of-lock preparation**: TENT memory registration and Stage-1/Stage-2 NCCL prechecks execute before acquiring `_weight_sync_lock`, minimizing lock contention with Actor weight publications.
+- **Unified post-admission DCS broadcasts**: Admitted replicas join DCS so future Actor updates broadcast to the entire active pool in a single collective pass.
 
 **Concurrency Protection**:
 
-During Direct Sync, `_is_weight_updating = True` is set to prevent concurrent weight update operations.
+Scale-out weight cloning and DCS/Router admission coordinate with Actor weight publication through the distributed `_weight_sync_lock` and `_active_scale_out_weight_syncs` lifecycle tracking.
 
 ::: warning
-When weight sync fails, scaled-out engines will serve requests with stale weights. If strict weight consistency is required, you can mark them as unhealthy in the Router first, then mark them healthy after sync completes.
+When initial weight synchronization, DCS registration, or Router registration fails, scale-out fails closed: the failed replica is never admitted to the Router with old weights and is cleaned up according to `--scale-out-partial-success-policy`.
 :::
 
 ### Weight Sync Precheck
@@ -581,7 +583,7 @@ ______________________________________________________________________
 | **Scale operation mutex**         | Only one scale-out or scale-in operation can execute at a time; concurrent requests return HTTP 409             |
 | **Weight sync mutex**             | Scale-in checks weight sync state before draining; waits for in-progress weight updates to complete             |
 | **Health monitoring integration** | Scaled-in engines are marked as "intentionally removed" and won't be auto-recovered by the health check system  |
-| **Weight sync**                   | Scaled-out engines use Remote Instance Sync for weight synchronization, not participating in DCS topology management |
+| **Weight sync**                   | Scaled-out engines clone initial weights from a confirmed seed engine (Mooncake-TENT or NCCL fallback) before registering with DCS and the Router in-lock; subsequent updates are broadcast via DCS |
 
 ______________________________________________________________________
 

@@ -5,6 +5,7 @@ ARG NO_PROXY
 ARG BASE_IMAGE=ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129
 ARG TRAIN_IMAGE=train
 ARG HYBRID_EP_COMMIT=eb9cee7de5a24193bf09500668d3a619d3d3f3fb
+ARG MOONCAKE_COMMIT=df4fa10146799029ee4bbc30a12eb7dac7e82afb
 FROM ${BASE_IMAGE} as base
 
 ENV NVIDIA_PYTORCH_VERSION=25.06 \
@@ -208,6 +209,17 @@ RUN --mount=type=bind,source=docker/scripts/build_transfer_queue.sh,target=/tmp/
     --mount=type=bind,source=docker/patch/transferqueue/9784ad0-assignment-transform.patch,target=/tmp/tq.patch \
     TQ_BUILD_PYTHON=/tmp/tq-build-venv/bin/python bash /tmp/build_transfer_queue.sh /opt/tq-wheels /tmp/tq.patch
 
+# Build top-level Mooncake-TENT (USE_TENT=ON) from pinned community source.
+FROM ${TRAIN_IMAGE} as mooncake_tent_builder
+ARG MOONCAKE_COMMIT
+RUN --mount=type=bind,source=docker/scripts/build_mooncake_tent.py,target=/tmp/build_mooncake_tent.py \
+    git clone https://github.com/kvcache-ai/Mooncake.git /tmp/Mooncake && \
+    cd /tmp/Mooncake && git checkout --detach "$MOONCAKE_COMMIT" && \
+    test "$(git rev-parse HEAD)" = "$MOONCAKE_COMMIT" && \
+    git submodule update --init --recursive && \
+    env -u LD_PRELOAD CUDA_VISIBLE_DEVICES="" python /tmp/build_mooncake_tent.py /opt/tent-wheels --source-dir /tmp/Mooncake && \
+    cd / && rm -rf /tmp/Mooncake
+
 FROM ${TRAIN_IMAGE} as relax
 
 WORKDIR /root
@@ -238,12 +250,15 @@ RUN wget -q https://github.com/apptainer/apptainer/releases/download/v1.4.1/appt
 COPY requirements.txt /tmp/requirements.txt
 
 RUN --mount=type=bind,from=transferqueue_builder,source=/opt/tq-wheels,target=/tmp/tq-wheels \
+    --mount=type=bind,from=mooncake_tent_builder,source=/opt/tent-wheels,target=/tmp/tent-wheels \
     pip install --no-cache-dir "ray[default,serve]==2.56.1" && \
     pip install --ignore-installed PyJWT && \
     pip install -r /tmp/requirements.txt --no-cache-dir && \
     pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
     python -m pip install --no-index --no-deps --force-reinstall \
-        /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.9784ad0.lifecycle.ack-py3-none-any.whl
+        /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.9784ad0.lifecycle.ack-py3-none-any.whl \
+        /tmp/tent-wheels/*.whl && \
+    python -c "import tent; assert hasattr(tent, 'TransferEngine')"
 
 # MCore's pinned revision requires the NVRx 0.6 async checkpoint API.
 # Build the fixed v0.6.0 source for bases older than the wheel's glibc 2.39.

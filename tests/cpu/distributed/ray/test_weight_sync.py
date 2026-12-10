@@ -169,9 +169,9 @@ class TestGetHealthySeedEngines:
         )
         synced = asyncio.run(client.update_weights_for_rollout(rollout_only=True))
         assert synced == []
-        assert client._last_rollout_full_sync_reported is True
+        assert synced.full_sync is True
 
-        manager.register_recovered_engines(synced)
+        manager.register_recovered_engines(synced, weight_version=synced.weight_version)
         assert manager._get_healthy_seed_engines("default") == []
 
 
@@ -1253,8 +1253,8 @@ class TestSyncWeightsForScaledOutEngines:
         srv = make_rollout_server(engine_groups=[grp])
         manager = create_test_manager(servers={"default": srv})
 
-        # At v8, Actor reported [actor-a, actor-b] (or [actor-a])
-        manager.register_recovered_engines(["actor-a", "actor-b"])
+        # At v8, Actor reported [actor-a, actor-b] with weight_version="v8"
+        manager.register_recovered_engines(["actor-a", "actor-b"], weight_version="v8")
         assert manager._last_synced_weight_version == "v8"
         assert manager._get_healthy_seed_engines() == [engine_a, engine_b]
 
@@ -1269,3 +1269,60 @@ class TestSyncWeightsForScaledOutEngines:
         # Once v9's recipient report [actor-b] arrives, engine_b at v9 is selected
         manager.register_recovered_engines(["actor-b"], weight_version="v9")
         assert manager._get_healthy_seed_engines() == [engine_b]
+
+        # If the very first publication receipt is lost (set_weight_updating(True) -> False without receipt),
+        # self-reported version alone must not admit a seed
+        manager_no_receipt = create_test_manager(servers={"default": srv})
+        manager_no_receipt.set_weight_updating(True)
+        manager_no_receipt.set_weight_updating(False)
+        assert manager_no_receipt._get_healthy_seed_engines() == []
+
+    @pytest.mark.asyncio
+    async def test_post_finalize_version_read_timeout_does_not_retry_second_seed_on_retired_target(
+        self, patch_async_helpers
+    ):
+        """Round-4 Item 3: When precheck is disabled and two seeds exist, if
+        the first seed finishes TENT clone and finalize_target (deregistering
+        target MRs) and the subsequent read-only get_weight_version times out,
+        RolloutManager must only retry the version read and abort if still
+        unconfirmed—never pushing from the second seed to retired target
+        MRs."""
+        seed1 = make_mock_engine(url="http://seed1:30000", weight_version="v5")
+        seed2 = make_mock_engine(url="http://seed2:30000", weight_version="v5")
+        target = make_mock_engine(url="http://target:30000", weight_version="default")
+
+        rank_meta = {
+            "tp_rank": 0,
+            "ok": True,
+            "session_id": "target:15000",
+            "layout_digest": "digest_same",
+            "segments": [(1000, 4096)],
+            "ptrs": [1000],
+            "lengths": [1024],
+        }
+
+        def ctrl_ok(cmds, **kw):
+            return AwaitableValue(
+                {
+                    "success": True,
+                    "all_terminated_confirmed": True,
+                    "ranks": [dict(rank_meta, tp_rank=r) for r in range(len(cmds))],
+                }
+            )
+
+        seed1.tent_seed_sync_control.remote.side_effect = ctrl_ok
+        seed2.tent_seed_sync_control.remote.side_effect = ctrl_ok
+        target.tent_seed_sync_control.remote.side_effect = ctrl_ok
+        target.get_weight_version.remote.side_effect = [
+            asyncio.TimeoutError("version read 1 timed out"),
+            asyncio.TimeoutError("version read 2 timed out"),
+        ]
+
+        group = make_engine_group(engines=[seed1, seed2])
+        manager = create_test_manager(servers={"default": make_rollout_server(engine_groups=[group])})
+        ok = await manager._sync_weights_from_seed_engine([target], timeout=60, run_precheck=False)
+
+        assert ok is False
+        assert target.get_weight_version.remote.call_count == 2
+        seed2.tent_seed_sync_control.remote.assert_not_called()
+        seed2.init_weights_send_group_for_remote_instance.remote.assert_not_called()

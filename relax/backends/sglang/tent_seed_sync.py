@@ -9,10 +9,10 @@ Build & Runtime Availability Notes:
   this loader reports ``TentSeedSyncPhase.PRE_WRITE`` with
   ``all_terminated_confirmed=True`` so ``RolloutManager`` falls back cleanly to
   NCCL before any target weight mutation occurs.
-- To enable TENT GPU seed weight cloning, build ``kvcache-ai/Mooncake``
-  (verified at commit ``cb23c122918e7b83e58711f7e0c6097e4f10c07a``) with:
-  ``cmake -B build -DUSE_TENT=ON -DUSE_CUDA=ON -DUSE_INTRA_NVLINK=ON -DUSE_IB=ON -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF``
-  and install the resulting ``tent.cpython-*.so`` into the active Python environment.
+- Standard CUDA training images build ``kvcache-ai/Mooncake`` (pinned at
+  community commit ``df4fa10146799029ee4bbc30a12eb7dac7e82afb``) with
+  ``USE_TENT=ON`` via ``docker/scripts/build_mooncake_tent.py`` and install the
+  resulting ``mooncake_tent`` wheel into the Python environment.
 """
 
 from __future__ import annotations
@@ -74,12 +74,12 @@ def resolve_scale_weight_sync_backend(args: Any = None) -> str:
     """Resolve the effective scale-out weight-sync backend ('tent', 'auto', or
     'nccl').
 
-    PR 1 scope covers only pure Fully Async rollout replicas without trainable
-    MTP draft models (``--enable-mtp-training``). Hybrid, Colocate, external
-    SGLang engines, or trainable draft configurations always resolve to
-    ``'nccl'``.
+    PR 1 scope covers only single-node-per-replica pure Fully Async rollout
+    replicas without trainable MTP draft models (``--enable-mtp-training``).
+    Hybrid, Colocate, external SGLang engines, multi-node single-replica TP
+    topologies, or trainable draft configurations always resolve to ``'nccl'``.
     """
-    raw = getattr(args, "scale_weight_sync_backend", None) or getattr(Envs, "RELAX_SCALE_WEIGHT_SYNC_BACKEND", "auto")
+    raw = getattr(Envs, "RELAX_SCALE_WEIGHT_SYNC_BACKEND", "auto")
     backend = str(raw).strip().lower()
     if backend not in ("auto", "tent", "nccl"):
         backend = "auto"
@@ -89,6 +89,10 @@ def resolve_scale_weight_sync_backend(args: Any = None) -> str:
         if bool(getattr(args, "enable_mtp_training", False)):
             return "nccl"
         if int(getattr(args, "sglang_pp_size", 1) or 1) > 1:
+            return "nccl"
+        num_gpus_per_engine = int(getattr(args, "rollout_num_gpus_per_engine", 1) or 1)
+        num_gpus_per_node = int(getattr(args, "num_gpus_per_node", 8) or 8)
+        if num_gpus_per_engine > num_gpus_per_node:
             return "nccl"
         if not is_pure_fully_async_rollout(args):
             return "nccl"
@@ -431,7 +435,11 @@ def execute_tent_batch_transfer(
 
 
 def _retire_state(model: torch.nn.Module, attr_name: str) -> bool:
-    """Deregister local memory regions owned by ``attr_name`` on ``model``."""
+    """Deregister local memory regions owned by ``attr_name`` on ``model``.
+
+    Preserves ``attr_name`` on ``model`` if deregistration fails so a
+    subsequent call cannot falsely report that the memory regions were retired.
+    """
     state = getattr(model, attr_name, None)
     if state is None:
         return True
@@ -440,11 +448,14 @@ def _retire_state(model: torch.nn.Module, attr_name: str) -> bool:
     ok = True
     if eng is not None and segs:
         try:
-            eng.unregister_local_memory_batch([s[0] for s in segs], [s[1] for s in segs])
+            rc = eng.unregister_local_memory_batch([s[0] for s in segs], [s[1] for s in segs])
+            if isinstance(rc, int) and rc != 0:
+                raise RuntimeError(f"unregister_local_memory_batch failed with rc={rc}")
         except Exception as exc:
             logger.warning(f"[ScaleOut][TENT] Failed to unregister memory regions ({attr_name}): {exc}")
             ok = False
-    model.__dict__.pop(attr_name, None)
+    if ok:
+        model.__dict__.pop(attr_name, None)
     return ok
 
 
@@ -518,7 +529,14 @@ def _run_rank_command(model: torch.nn.Module, command: dict[str, Any], tp_rank: 
         }
 
     if op == "prepare_target":
-        _retire_state(model, "_relax_tent_target_state")
+        if not _retire_state(model, "_relax_tent_target_state"):
+            return {
+                "tp_rank": tp_rank,
+                "ok": False,
+                "phase": TentSeedSyncPhase.IN_FLIGHT_UNCERTAIN,
+                "terminated_confirmed": False,
+                "error": f"Failed to retire previous target TENT memory regions on tp_rank={tp_rank}",
+            }
         t0 = time.perf_counter()
         eng, sid, protocol = create_tent_engine(hostname, transport_mode=transport_mode)
         segs = get_cuda_malloc_segments(tensors)
@@ -583,34 +601,6 @@ def _run_rank_command(model: torch.nn.Module, command: dict[str, Any], tp_rank: 
         )
         xfer_timeout_s = command.get("timeout_s", 60.0)
         t0 = time.perf_counter()
-        if command.get("inject_fail_on_rank") == tp_rank:
-            # Deterministic partial-write fault injection for testing rank-failure propagation.
-            partial = min(4, len(s_ptrs))
-            _, term_part, err_part = execute_tent_batch_transfer(
-                state["engine"],
-                "WRITE",
-                peer["session_id"],
-                s_ptrs[:partial],
-                d_ptrs[:partial],
-                req_lens[:partial],
-                timeout_s=xfer_timeout_s,
-            )
-            sync_err = ""
-            if torch.cuda.is_available():
-                try:
-                    torch.cuda.synchronize()
-                except Exception as exc:
-                    sync_err = f"{type(exc).__name__}: {exc}"
-            return {
-                "tp_rank": tp_rank,
-                "ok": False,
-                "phase": (
-                    TentSeedSyncPhase.IN_FLIGHT_TERMINATED if term_part else TentSeedSyncPhase.IN_FLIGHT_UNCERTAIN
-                ),
-                "terminated_confirmed": term_part,
-                "error": err_part or sync_err or f"Injected partial-write transfer failure on tp_rank={tp_rank}",
-            }
-
         ok, terminated, err = execute_tent_batch_transfer(
             state["engine"],
             "WRITE",
@@ -753,22 +743,137 @@ def _install_runner_weight_updater_hook(runner_updater_type: type | None = None)
     setattr(runner_updater_type, "update_weights_from_tensor", wrapped_runner_update)
 
 
+def _is_readonly_tent_seed_request(obj: Any) -> bool:
+    """Return True when ``obj`` is a read-only TENT seed command
+    (``export_seed`` or ``transfer_push``) that does not mutate the seed's
+    weights, version, or KV cache."""
+    if getattr(obj, "load_format", None) != TENT_SEED_SYNC_LOADER:
+        return False
+    if getattr(obj, "weight_version", None) is not None or bool(getattr(obj, "flush_cache", False)):
+        return False
+    if bool(getattr(obj, "abort_all_requests", False)):
+        return False
+    payloads = getattr(obj, "serialized_named_tensors", None)
+    if not isinstance(payloads, (list, tuple)) or not payloads:
+        return False
+    try:
+        from sglang.srt.utils import MultiprocessingSerializer
+
+        for item in payloads:
+            marker = MultiprocessingSerializer.deserialize(item)
+            if not isinstance(marker, (list, tuple)) or len(marker) != 1:
+                return False
+            cmd = json.loads(marker[0][0])
+            if not isinstance(cmd, dict) or cmd.get("op") not in ("export_seed", "transfer_push"):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _install_tokenizer_control_hook(tokenizer_control_type: type | None = None) -> None:
+    """Wrap ``TokenizerControlMixin.update_weights_from_tensor`` so read-only
+    seed commands (``export_seed``, ``transfer_push``) dispatch directly to the
+    scheduler without waiting on ``model_update_lock.writer_lock`` behind
+    active generations, while preserving target-side write protection."""
+    if tokenizer_control_type is None:
+        try:
+            from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
+
+            tokenizer_control_type = TokenizerControlMixin
+        except ImportError:
+            return
+
+    original = getattr(tokenizer_control_type, "update_weights_from_tensor", None)
+    if original is None or getattr(original, "_relax_tent_seed_sync_hooked", False):
+        return
+
+    @wraps(original)
+    async def wrapped_tokenizer_update(self, obj, request=None):
+        if not _is_readonly_tent_seed_request(obj):
+            return await original(self, obj, request)
+
+        from sglang.srt.managers.tokenizer_communicator_mixin import FanOutCommunicator
+        from sglang.srt.utils import get_parallel, normalize_serialized_named_tensor_payloads
+
+        self.auto_create_handle_loop()
+        assert get_parallel().dp_size == 1 or get_parallel().enable_dp_attention, (
+            "dp_size must be 1 or dp attention must be enabled for update weights from tensor"
+        )
+        obj.serialized_named_tensors = normalize_serialized_named_tensor_payloads(obj.serialized_named_tensors)
+        results = await self.update_weights_from_tensor_communicator(obj)
+        return FanOutCommunicator.merge_results(results)
+
+    wrapped_tokenizer_update._relax_tent_seed_sync_hooked = True
+    setattr(tokenizer_control_type, "update_weights_from_tensor", wrapped_tokenizer_update)
+
+
+def _run_and_aggregate_tp_flush_cache(
+    manager: Any,
+    recv_req: Any,
+    reply: dict[str, Any],
+) -> dict[str, Any]:
+    """Run ``flush_cache_after_weight_update`` on this TP rank and aggregate
+    all-rank flush status across ``manager.tp_cpu_group``."""
+    recv_req.flush_cache = True
+    flush_ok = True
+    flush_err = ""
+    try:
+        manager.flush_cache_after_weight_update(recv_req)
+    except Exception as exc:
+        flush_ok = False
+        flush_err = str(exc) or f"{type(exc).__name__}: cache flush failed"
+    tp_cpu_group = getattr(manager, "tp_cpu_group", None)
+    tp_rank = 0
+    tp_size = 1
+    if tp_cpu_group is not None and dist.is_initialized():
+        try:
+            tp_rank = dist.get_rank(group=tp_cpu_group)
+            tp_size = dist.get_world_size(group=tp_cpu_group)
+        except Exception:
+            tp_rank, tp_size = 0, 1
+    local_flush = {"tp_rank": tp_rank, "ok": flush_ok, "error": flush_err}
+    if tp_size > 1 and tp_cpu_group is not None:
+        flush_gathered: list[dict[str, Any]] = [None] * tp_size  # type: ignore[list-item]
+        dist.all_gather_object(flush_gathered, local_flush, group=tp_cpu_group)
+    else:
+        flush_gathered = [local_flush]
+    if all(bool(item and item.get("ok", False)) for item in flush_gathered):
+        return reply
+    ranks_by_id = {
+        int(r.get("tp_rank", idx)): dict(r) for idx, r in enumerate(reply.get("ranks") or []) if isinstance(r, dict)
+    }
+    for item in flush_gathered:
+        if not isinstance(item, dict) or item.get("ok", False):
+            continue
+        r_id = int(item.get("tp_rank", 0))
+        entry = ranks_by_id.get(r_id, {"tp_rank": r_id})
+        entry["ok"] = False
+        entry["phase"] = TentSeedSyncPhase.IN_FLIGHT_UNCERTAIN
+        entry["terminated_confirmed"] = False
+        entry["error"] = item.get("error") or "Cache flush failed after updating weights"
+        ranks_by_id[r_id] = entry
+    return aggregate_rank_results(list(ranks_by_id.values()))
+
+
 def install_tent_seed_sync_hook(
     manager_type: type | None = None,
     runner_updater_type: type | None = None,
+    tokenizer_control_type: type | None = None,
 ) -> None:
-    """Wrap SGLang's WeightUpdater and SchedulerWeightUpdaterManager to
-    propagate collective TENT replies and errors back to RolloutManager.
+    """Wrap SGLang's WeightUpdater, SchedulerWeightUpdaterManager, and
+    TokenizerControlMixin to propagate collective TENT replies and errors back
+    to RolloutManager.
 
     Installed at scheduler process startup (before ``Scheduler`` binds
     ``self.weight_updater.update_weights_from_tensor`` into
-    ``TypeBasedDispatcher``), and also hooks ``WeightUpdater`` so that even
-    already-bound scheduler dispatchers receive ``(reply['success'], json_msg)``
-    from ``runner.weight_updater.update_weights_from_tensor`` and gate
-    ``flush_cache`` / ``record_weight_version_after_update`` on collective
-    all-rank success.
+    ``TypeBasedDispatcher``), and also hooks ``WeightUpdater`` and
+    ``TokenizerControlMixin`` so that read-only seed commands bypass
+    ``model_update_lock.writer_lock`` and target ``weight_version`` commits
+    only after all TP ranks pass both the loader command and ``flush_cache``.
     """
     _install_runner_weight_updater_hook(runner_updater_type)
+    _install_tokenizer_control_hook(tokenizer_control_type)
 
     if manager_type is None:
         try:
@@ -789,14 +894,10 @@ def install_tent_seed_sync_hook(
 
         requested_version = getattr(recv_req, "weight_version", None)
         requested_flush = getattr(recv_req, "flush_cache", False)
-        orig_record_version = getattr(manager_type, "record_weight_version_after_update", None)
         recv_req.weight_version = None
         recv_req.flush_cache = False
-        setattr(manager_type, "record_weight_version_after_update", lambda *_a, **_kw: None)
         try:
             result = original(self, recv_req)
-            if orig_record_version is not None:
-                setattr(manager_type, "record_weight_version_after_update", orig_record_version)
             selector = getattr(self, "_select_runners", None)
             models = (
                 [runner.weight_updater.get_model() for _, runner in selector("all")]
@@ -815,46 +916,7 @@ def install_tent_seed_sync_hook(
                     reply = None
             if isinstance(reply, dict):
                 if bool(reply.get("success", False)) and requested_flush:
-                    recv_req.flush_cache = True
-                    flush_ok = True
-                    flush_err = ""
-                    try:
-                        self.flush_cache_after_weight_update(recv_req)
-                    except Exception as exc:
-                        flush_ok = False
-                        flush_err = str(exc) or f"{type(exc).__name__}: cache flush failed"
-                    tp_cpu_group = getattr(self, "tp_cpu_group", None)
-                    tp_rank = 0
-                    tp_size = 1
-                    if tp_cpu_group is not None and dist.is_initialized():
-                        try:
-                            tp_rank = dist.get_rank(group=tp_cpu_group)
-                            tp_size = dist.get_world_size(group=tp_cpu_group)
-                        except Exception:
-                            tp_rank, tp_size = 0, 1
-                    local_flush = {"tp_rank": tp_rank, "ok": flush_ok, "error": flush_err}
-                    if tp_size > 1 and tp_cpu_group is not None:
-                        flush_gathered: list[dict[str, Any]] = [None] * tp_size  # type: ignore[list-item]
-                        dist.all_gather_object(flush_gathered, local_flush, group=tp_cpu_group)
-                    else:
-                        flush_gathered = [local_flush]
-                    if not all(bool(item and item.get("ok", False)) for item in flush_gathered):
-                        ranks_by_id = {
-                            int(r.get("tp_rank", idx)): dict(r)
-                            for idx, r in enumerate(reply.get("ranks") or [])
-                            if isinstance(r, dict)
-                        }
-                        for item in flush_gathered:
-                            if not isinstance(item, dict) or item.get("ok", False):
-                                continue
-                            r_id = int(item.get("tp_rank", 0))
-                            entry = ranks_by_id.get(r_id, {"tp_rank": r_id})
-                            entry["ok"] = False
-                            entry["phase"] = TentSeedSyncPhase.IN_FLIGHT_UNCERTAIN
-                            entry["terminated_confirmed"] = False
-                            entry["error"] = item.get("error") or "Cache flush failed after updating weights"
-                            ranks_by_id[r_id] = entry
-                        reply = aggregate_rank_results(list(ranks_by_id.values()))
+                    reply = _run_and_aggregate_tp_flush_cache(self, recv_req, reply)
                 result.success = bool(reply.get("success", False))
                 result.message = json.dumps(reply, separators=(",", ":"))
                 if result.success and requested_version is not None:
@@ -862,8 +924,6 @@ def install_tent_seed_sync_hook(
                     self.record_weight_version_after_update(requested_version)
             return result
         finally:
-            if orig_record_version is not None:
-                setattr(manager_type, "record_weight_version_after_update", orig_record_version)
             recv_req.weight_version = requested_version
             recv_req.flush_cache = requested_flush
 

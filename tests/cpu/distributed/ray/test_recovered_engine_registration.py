@@ -177,7 +177,9 @@ def test_actor_publishes_only_after_successful_rollout_update(monkeypatch, fail,
     actor = object.__new__(actor_module.MegatronTrainRayActor)
     actor.checkpoint_engine_client = make_client(fail=fail)
     actor.rollout_manager = MagicMock()
-    actor.rollout_manager.register_recovered_engines.remote.side_effect = lambda ids: events.append(("publish", ids))
+    actor.rollout_manager.register_recovered_engines.remote.side_effect = lambda ids, **kw: events.append(
+        ("publish", ids)
+    )
     actor._weight_sync_lock = None
     monkeypatch.setattr(actor_module, "get_gloo_group", lambda: "gloo")
     monkeypatch.setattr(actor_module.dist, "barrier", lambda **kwargs: None)

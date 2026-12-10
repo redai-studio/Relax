@@ -3335,32 +3335,17 @@ class MegatronTrainRayActor(TrainRayActor):
             sync_options = {}
             if expected_rollout_actor_ids is not None:
                 sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
-            synced_actor_ids = run(
+            publication = run(
                 self.checkpoint_engine_client.update_weights_for_rollout(rollout_only, actor_fwd_only, **sync_options)
             )
-            full_sync_reported = bool(
-                synced_actor_ids or getattr(self.checkpoint_engine_client, "_last_rollout_full_sync_reported", False)
-            )
-            if not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0 and full_sync_reported:
+            full_sync = getattr(publication, "full_sync", bool(publication))
+            if not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0 and full_sync:
                 try:
-                    published_version = getattr(self.checkpoint_engine_client, "_last_rollout_weight_version", None)
-                    if published_version is None:
-                        raw_ver = getattr(
-                            getattr(self.checkpoint_engine_client, "_backend", None), "weight_version", None
-                        )
-                        if isinstance(raw_ver, (int, str)) and not isinstance(raw_ver, bool):
-                            published_version = str(raw_ver)
-                    if published_version is not None:
-                        try:
-                            reg_ref = self.rollout_manager.register_recovered_engines.remote(
-                                synced_actor_ids, weight_version=published_version
-                            )
-                        except TypeError:
-                            reg_ref = self.rollout_manager.register_recovered_engines.remote(synced_actor_ids)
-                    else:
-                        reg_ref = self.rollout_manager.register_recovered_engines.remote(synced_actor_ids)
                     ray.get(
-                        reg_ref,
+                        self.rollout_manager.register_recovered_engines.remote(
+                            list(publication),
+                            weight_version=getattr(publication, "weight_version", None),
+                        ),
                         timeout=self.args.rollout_http_timeout,
                     )
                 except Exception:

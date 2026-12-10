@@ -596,7 +596,9 @@ def test_tent_seed_sync_finalize_target_propagates_rank1_flush_cache_failure_and
         flush_cache=lambda **kw: True,  # Rank 0 succeeds, while Rank 1 fails in fake_all_gather_object
         is_fully_idle=lambda: True,
         scheduler=SimpleNamespace(
-            record_weight_version_change=lambda new_version=None: committed_versions.append(new_version)
+            record_weight_version_change=lambda new_version=None: (
+                committed_versions.append(new_version) if new_version is not None else None
+            )
         ),
         metrics_collector=None,
     )
@@ -682,3 +684,94 @@ def test_tent_seed_sync_execute_batch_transfer_enforces_polling_deadline(monkeyp
     assert terminated is False
     assert freed_bids == [99]
     assert "polling timed out" in err
+
+
+def test_tent_seed_sync_retire_state_preserves_unretired_state_and_readonly_seed_bypasses_writer_lock():
+    """Round-4 Items 2 & 3:
+
+    1. When unregister_local_memory_batch fails, _retire_state must preserve
+       _relax_tent_target_state so a subsequent retire_target or prepare_target
+       does not falsely report success.
+    2. Read-only seed commands (export_seed, transfer_push) must bypass
+       TokenizerControlMixin's model_update_lock.writer_lock while target
+       commands (prepare_target, finalize_target, retire_target) still acquire
+       writer_lock.
+    3. Multi-node single-replica TP (rollout_num_gpus_per_engine > num_gpus_per_node)
+       resolves to 'nccl', whereas single-node-per-replica TP4 (4 <= 8) resolves
+       to 'auto'/'tent'.
+    """
+    model = torch.nn.Linear(4, 4, bias=False)
+
+    class _FailingUnregEngine:
+        def __init__(self):
+            self.fail = True
+
+        def unregister_local_memory_batch(self, addrs, sizes):
+            if self.fail:
+                raise RuntimeError("ibv_dereg_mr busy")
+            return 0
+
+    unreg_eng = _FailingUnregEngine()
+    model._relax_tent_target_state = {"engine": unreg_eng, "segments": [(1000, 4096)]}
+
+    r1 = tent_mod._run_rank_command(model, {"op": "retire_target"}, tp_rank=0, tp_size=1)
+    assert r1["ok"] is False
+    assert r1["terminated_confirmed"] is False
+    assert hasattr(model, "_relax_tent_target_state")
+
+    # A second retire_target while deregistration still fails must STILL report ok=False
+    r2 = tent_mod._run_rank_command(model, {"op": "retire_target"}, tp_rank=0, tp_size=1)
+    assert r2["ok"] is False
+    assert r2["terminated_confirmed"] is False
+
+    # And prepare_target must refuse to overwrite an unretired target state
+    r_prep = tent_mod._run_rank_command(model, {"op": "prepare_target"}, tp_rank=0, tp_size=1)
+    assert r_prep["ok"] is False
+    assert r_prep["phase"] == TentSeedSyncPhase.IN_FLIGHT_UNCERTAIN
+
+    # Once deregistration succeeds, the state is retired and removed
+    unreg_eng.fail = False
+    r3 = tent_mod._run_rank_command(model, {"op": "retire_target"}, tp_rank=0, tp_size=1)
+    assert r3["ok"] is True
+    assert not hasattr(model, "_relax_tent_target_state")
+
+    # Multi-node single-replica TP (8 GPUs/node, 16 GPUs/engine) -> nccl; TP4 (4 <= 8) -> auto
+    args_multinode_tp = SimpleNamespace(
+        fully_async=True,
+        hybrid=False,
+        colocate=False,
+        rollout_external=False,
+        enable_mtp_training=False,
+        sglang_pp_size=1,
+        rollout_num_gpus_per_engine=16,
+        num_gpus_per_node=8,
+    )
+    assert resolve_scale_weight_sync_backend(args_multinode_tp) == "nccl"
+    args_tp4 = SimpleNamespace(**{**args_multinode_tp.__dict__, "rollout_num_gpus_per_engine": 4})
+    assert resolve_scale_weight_sync_backend(args_tp4) == "auto"
+
+    # Read-only seed commands vs target commands on _is_readonly_tent_seed_request
+    seed_export_req = SimpleNamespace(
+        load_format=TENT_SEED_SYNC_LOADER,
+        weight_version=None,
+        flush_cache=False,
+        abort_all_requests=False,
+        serialized_named_tensors=encode_tent_control_payload([{"op": "export_seed"}]),
+    )
+    seed_push_req = SimpleNamespace(
+        load_format=TENT_SEED_SYNC_LOADER,
+        weight_version=None,
+        flush_cache=False,
+        abort_all_requests=False,
+        serialized_named_tensors=encode_tent_control_payload([{"op": "transfer_push"}]),
+    )
+    target_prep_req = SimpleNamespace(
+        load_format=TENT_SEED_SYNC_LOADER,
+        weight_version=None,
+        flush_cache=False,
+        abort_all_requests=False,
+        serialized_named_tensors=encode_tent_control_payload([{"op": "prepare_target"}]),
+    )
+    assert tent_mod._is_readonly_tent_seed_request(seed_export_req) is True
+    assert tent_mod._is_readonly_tent_seed_request(seed_push_req) is True
+    assert tent_mod._is_readonly_tent_seed_request(target_prep_req) is False

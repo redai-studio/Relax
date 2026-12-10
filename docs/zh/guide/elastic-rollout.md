@@ -102,7 +102,7 @@ ______________________________________________________________________
 | **RolloutManager**  | 核心执行层，管理引擎生命周期、权重同步、状态机             |
 | **SGLang Router**   | 请求路由层，负责将推理请求分发到各引擎（cache-aware 策略） |
 | **SGLang Engine**   | 推理引擎，执行 LLM 生成任务                                |
-| **DCS Coordinator** | 权重分发服务，仅管理初始引擎的拓扑信息和权重广播           |
+| **DCS Coordinator** | 权重分发服务，管理全部已准入引擎（初始与扩容副本）的拓扑信息和权重广播 |
 
 ______________________________________________________________________
 
@@ -243,34 +243,33 @@ curl -X POST http://<rollout-host>/rollout/scale_out_cancel \
 
 **工作流程**：
 
-1. **引擎启动时跳过 DCS 注册**：Scaled-out 引擎设置 `skip_dcs_registration=True`，不注册到 DCS Coordinator
-2. **引擎立即注册到 Router**：健康检查通过后立即注册到 SGLang Router，可开始接收请求（使用旧权重）
-3. **Actor 触发权重同步**：在 Actor 的 `update_weights_fully_async()` 完成后，调用 `RolloutManager.sync_weights_for_scaled_out_engines()`
-4. **权重同步**：从 seed engine（初始引擎）通过 NCCL Broadcast 直接传输权重到 scaled-out 引擎
+1. **引擎启动时推迟 DCS 与 Router 注册**：Scaled-out 引擎启动时设置 `skip_dcs_registration=True` 与 `skip_router_registration=True`，确保未完成权重同步的副本不会进入 DCS 拓扑或提前接收 Router 流量。
+2. **从已确认的 Seed 副本克隆初始权重**：健康检查通过后，`RolloutManager` 先暂停新副本生成，并从最近一轮 DCS 发布回执确认的健康 Seed 引擎克隆当前版本权重（由 `RELAX_SCALE_WEIGHT_SYNC_BACKEND=auto|tent|nccl` 与 `RELAX_SCALE_TENT_TRANSPORT=auto|rdma|tcp|nvlink` 控制，默认 `auto` 优先尝试 Mooncake-TENT GPU-to-GPU 克隆，并在未发生不确定写入时可回退至 NCCL Broadcast）。
+3. **锁内注册 DCS 与 Router 准入接流**：在持有分布式 `_weight_sync_lock` 锁期间，当全 TP Rank 权重克隆与缓存刷新均确认成功后，`RolloutManager` 依次执行恢复生成（`continue_generation`）、注册 DCS（`register_dcs`）以及注册 SGLang Router（`register_to_router`）。
+4. **后续权重更新走标准 DCS 广播**：新副本完成准入后即加入 DCS 拓扑，后续 Actor 的每次权重发布均通过 DCS 直接广播至包括扩容副本在内的全部活跃引擎。
 
 **前提条件**：
 
-权重同步依赖健康的 seed engine，必须满足以下条件：
+初始准入依赖经最近一轮 DCS 发布回执确认的健康 Seed 引擎，必须满足以下条件：
 
 | 条件                          | 失败时行为                                   |
 | ----------------------------- | -------------------------------------------- |
-| 存在健康的 seed engine        | 权重同步失败，引擎使用旧权重处理请求         |
-| seed engine 有有效 weight_version | 权重同步失败，引擎使用旧权重处理请求     |
-| 能获取 seed engine 的 URL     | 权重同步失败，引擎使用旧权重处理请求         |
+| 存在经回执确认的健康 seed engine | 权重同步 fail-closed 失败，新副本不进入 Router 并按策略回滚 |
+| seed engine 具有已确认的 weight_version | 权重同步 fail-closed 失败，新副本不进入 Router 并按策略回滚 |
+| 能获取 seed engine 的 URL     | 权重同步 fail-closed 失败，新副本不进入 Router 并按策略回滚 |
 
 **特点**：
 
-- **代码简单**：避免 DCS 拓扑管理的复杂性
-- **不影响 DCS 稳定性**：Scaled-out 引擎不参与 DCS 拓扑，动态扩缩容不影响现有引擎的权重同步
-- **自动触发**：权重同步在 Actor 的 DCS 同步完成后自动触发，无需额外配置
-- **失败快速返回**：权重同步失败时直接返回，引擎保持运行状态，可正常处理请求（使用旧权重）
+- **杜绝旧权重接流**：新副本仅在 `_weight_sync_lock` 锁内完成权重克隆校验后才注册 DCS 与 Router，同步失败的副本绝不会带着旧权重处理请求。
+- **锁外预备降低训练阻塞**：TENT 显存段注册与 Stage-1/Stage-2 NCCL 预检查在获取 `_weight_sync_lock` 之前完成，大幅缩短对 Actor 权重发布的等锁阻塞。
+- **准入后统一走 DCS 广播**：已准入副本直接参与 DCS 拓扑，后续训练步无需在 DCS 广播后再额外触发二次单播同步。
 
 **并发保护**：
 
-Direct Sync 期间会设置 `_is_weight_updating = True`，阻止并发的权重更新操作。
+扩容权重克隆与 DCS/Router 准入通过分布式 `_weight_sync_lock` 及 `_active_scale_out_weight_syncs` 与 Actor 权重发布及缩容排空互斥协调。
 
 ::: warning
-权重同步失败时，scaled-out 引擎将使用旧权重处理请求。如果对权重一致性要求严格，可以在 Router 中先标记为不健康，权重同步完成后再标记为健康。
+当初始权重同步、DCS 注册或 Router 注册失败时，扩容按 fail-closed 处理：失败副本不会以旧权重接入 Router，并按 `--scale-out-partial-success-policy` 回滚清理。
 :::
 
 ### 权重同步预检查（precheck）
@@ -559,7 +558,7 @@ ______________________________________________________________________
 | **扩缩容互斥**   | 同一时刻只允许一个扩容或缩容操作执行，并发请求返回 HTTP 409              |
 | **权重同步互斥** | 缩容在 Drain 前检查权重同步状态，如正在进行权重更新则等待完成            |
 | **健康监控集成** | 缩容的引擎会被标记为 "intentionally removed"，不会被健康检查系统自动恢复 |
-| **权重同步**     | Scaled-out 引擎通过 Remote Instance Sync 同步权重，不参与 DCS 拓扑管理   |
+| **权重同步**     | Scaled-out 引擎先从已确认的 Seed 引擎克隆初始权重（Mooncake-TENT 或 NCCL 回退），再在锁内注册 DCS 与 Router；后续更新通过 DCS 统一广播 |
 
 ______________________________________________________________________
 

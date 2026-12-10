@@ -8,6 +8,7 @@ ARG BASE_IMAGE=lmsysorg/sglang:v0.5.21
 ARG TRAIN_IMAGE=train
 ARG HYBRID_EP_COMMIT=eb9cee7de5a24193bf09500668d3a619d3d3f3fb
 ARG DEEP_EP_V2_COMMIT=099d5f2bad488b9c534ea785062b12f2e91d1d41
+ARG MOONCAKE_COMMIT=df4fa10146799029ee4bbc30a12eb7dac7e82afb
 # GPU_ARCH: hopper (H20/H800, SM90) or blackwell (SM100/SM103, AWS EFA).
 ARG GPU_ARCH=blackwell
 FROM ${BASE_IMAGE} as base
@@ -236,6 +237,17 @@ RUN --mount=type=bind,source=docker/scripts/build_transfer_queue.sh,target=/tmp/
     --mount=type=bind,source=docker/patch/transferqueue/9784ad0-assignment-transform.patch,target=/tmp/tq.patch \
     TQ_BUILD_PYTHON=/tmp/tq-build-venv/bin/python bash /tmp/build_transfer_queue.sh /opt/tq-wheels /tmp/tq.patch
 
+# Build top-level Mooncake-TENT (USE_TENT=ON) from pinned community source.
+FROM ${TRAIN_IMAGE} as mooncake_tent_builder
+ARG MOONCAKE_COMMIT
+RUN --mount=type=bind,source=docker/scripts/build_mooncake_tent.py,target=/tmp/build_mooncake_tent.py \
+    git clone https://github.com/kvcache-ai/Mooncake.git /tmp/Mooncake && \
+    cd /tmp/Mooncake && git checkout --detach "$MOONCAKE_COMMIT" && \
+    test "$(git rev-parse HEAD)" = "$MOONCAKE_COMMIT" && \
+    git submodule update --init --recursive && \
+    env -u LD_PRELOAD CUDA_VISIBLE_DEVICES="" python /tmp/build_mooncake_tent.py /opt/tent-wheels --source-dir /tmp/Mooncake && \
+    cd / && rm -rf /tmp/Mooncake
+
 FROM ${TRAIN_IMAGE} as relax_build
 
 WORKDIR /root
@@ -331,6 +343,7 @@ RUN --mount=type=bind,source=docker/patch/sglang/v0.5.21.patch,target=/tmp/sglan
 
 # Install runtime requirements and the router without retaining temporary inputs.
 RUN --mount=type=bind,from=transferqueue_builder,source=/opt/tq-wheels,target=/tmp/tq-wheels \
+    --mount=type=bind,from=mooncake_tent_builder,source=/opt/tent-wheels,target=/tmp/tent-wheels \
     --mount=type=bind,source=requirements.txt,target=/tmp/requirements.in \
     --mount=type=bind,from=router_builder,source=/opt/router-wheels,target=/tmp/router-wheels \
     --mount=type=bind,source=docker/scripts/nvcc-without-preload.sh,target=/tmp/nvcc-without-preload.sh \
@@ -345,7 +358,9 @@ RUN --mount=type=bind,from=transferqueue_builder,source=/opt/tq-wheels,target=/t
     pip install -r /tmp/requirements.txt --no-cache-dir && \
     pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
     python -m pip install --no-index --no-deps --force-reinstall \
-        /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.9784ad0.lifecycle.ack-py3-none-any.whl && \
+        /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.9784ad0.lifecycle.ack-py3-none-any.whl \
+        /tmp/tent-wheels/*.whl && \
+    python -c "import tent; assert hasattr(tent, 'TransferEngine')" && \
     NVCC_BIN=/usr/local/cuda/bin && \
     if [ -e "$NVCC_BIN/nvcc.real" ]; then \
         cmp /tmp/nvcc-without-preload.sh "$NVCC_BIN/nvcc"; \

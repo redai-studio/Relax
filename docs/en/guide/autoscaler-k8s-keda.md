@@ -448,9 +448,8 @@ For engines added in external mode, Relax uses **Remote Instance Sync**. Weights
 
 If the SGLang Pods and Ray cluster are not on the same network, such as in cross-cluster federated inference, NCCL Broadcast cannot be used:
 
-- The engine runs with the initial model weights.
-- Later weight updates are triggered automatically after the Actor finishes `update_weights_fully_async()`.
-- If strict weight consistency is required, see the weight synchronization section in [Elastic Rollout Scaling](./elastic-rollout.md).
+- Scale-out fails closed: the engine is not registered with DCS or admitted to the Router, and never serves requests with stale initial weights.
+- Ensure direct GPU/RDMA/TCP connectivity between the external SGLang Pods and the Ray cluster before calling `scale_out`; see the weight synchronization section in [Elastic Rollout Scaling](./elastic-rollout.md).
 
 ______________________________________________________________________
 

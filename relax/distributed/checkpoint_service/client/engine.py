@@ -13,7 +13,7 @@ Provides:
 
 import asyncio
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Dict, Optional, Sequence
 
 import httpx
@@ -28,6 +28,30 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+
+
+class RolloutPublicationResult(list[str]):
+    """Outcome of a rollout weight publication across all PP stages.
+
+    Behaves as a ``list[str]`` of recipient Actor IDs that received every PP
+    stage, while also carrying ``full_sync`` (whether a full rollout weight
+    publication completed on rank 0, distinguishing a confirmed empty recipient
+    intersection from a skipped or non-full sync) and ``weight_version`` (the
+    published weight version).
+    """
+
+    def __init__(
+        self,
+        recipients: Iterable[str] = (),
+        *,
+        full_sync: bool = False,
+        weight_version: str | None = None,
+    ) -> None:
+        super().__init__(recipients)
+        self.full_sync = bool(full_sync)
+        self.weight_version = (
+            str(weight_version) if weight_version is not None and not isinstance(weight_version, bool) else None
+        )
 
 
 class CheckpointEngineClient:
@@ -335,8 +359,9 @@ class CheckpointEngineClient:
 
     async def update_weights_for_rollout(
         self, rollout_only=False, actor_fwd_only=False, expected_rollout_actor_ids: list[str] | None = None
-    ) -> list[str]:
-        """Update rollout weights; rank 0 returns the actual recipient Actor
+    ) -> RolloutPublicationResult:
+        """Update rollout weights; rank 0 returns the publication result with
+        ``full_sync``, ``weight_version``, and the actual recipient Actor
         IDs."""
         group = get_gloo_group()
         managed = getattr(self._backend, "managed_lora_publication_enabled", False) is True
@@ -382,9 +407,7 @@ class CheckpointEngineClient:
         logger.info("Weights updated for rollout role.")
         # Adapter delta-skip can't confirm a replacement got base+adapter; keep existing behavior.
         if actor_fwd_only or self._backend._lora_adapter_mode:
-            self._last_rollout_full_sync_reported = False
-            self._last_rollout_weight_version = None
-            return []
+            return RolloutPublicationResult(full_sync=False, weight_version=None)
         # A publishable generation must have received every PP stage (each PP source prunes
         # independently; health checks may prune recipients).
         recipients = None
@@ -397,16 +420,12 @@ class CheckpointEngineClient:
         all_recipients = [None] * dist.get_world_size(group=group)
         dist.all_gather_object(all_recipients, recipients, group=group)
         sources = [ids for ids in all_recipients if ids is not None]
-        self._last_rollout_full_sync_reported = bool(self.rank == 0 and sources)
+        full_sync = bool(self.rank == 0 and sources)
         raw_ver = getattr(self._backend, "weight_version", None)
-        self._last_rollout_weight_version = (
-            str(raw_ver)
-            if self._last_rollout_full_sync_reported
-            and isinstance(raw_ver, (int, str))
-            and not isinstance(raw_ver, bool)
-            else None
+        published_version = (
+            str(raw_ver) if full_sync and isinstance(raw_ver, (int, str)) and not isinstance(raw_ver, bool) else None
         )
-        synced = sorted(set.intersection(*sources)) if self.rank == 0 and sources else []
+        synced = sorted(set.intersection(*sources)) if full_sync else []
         if expected_rollout_actor_ids is not None:
             error = [None]
             if dist.get_rank(group=group) == 0:
@@ -421,7 +440,7 @@ class CheckpointEngineClient:
             dist.broadcast_object_list(error, src=0, group=group)
             if error[0] is not None:
                 raise RuntimeError(error[0])
-        return synced
+        return RolloutPublicationResult(synced, full_sync=full_sync, weight_version=published_version)
 
     async def _heartbeat_loop(self) -> None:
         """Periodically send heartbeat signals to coordinator."""
