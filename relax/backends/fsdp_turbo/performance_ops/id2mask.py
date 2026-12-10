@@ -13,17 +13,17 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["S", "N", "SB", "SR", "SK", "TOTAL"])
 def _sanitize_block_ids(
     IDs,
     Safe,
-    S: tl.constexpr,
+    S,
     K: tl.constexpr,
-    N: tl.constexpr,
-    SB: tl.constexpr,
-    SR: tl.constexpr,
-    SK: tl.constexpr,
-    TOTAL: tl.constexpr,
+    N,
+    SB,
+    SR,
+    SK,
+    TOTAL,
     TILE: tl.constexpr,
 ):
     for start in range(tl.program_id(0) * TILE, TOTAL, tl.num_programs(0) * TILE):
@@ -36,18 +36,18 @@ def _sanitize_block_ids(
         tl.store(Safe + i, tl.where((x >= 0) & (x < N), x, N).to(tl.int32), i < TOTAL)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["Q", "KV", "PREFIX", "S", "N", "STRIDE", "ROWS"])
 def _materialize_mask(
     Table,
     Out,
-    Q: tl.constexpr,
-    KV: tl.constexpr,
-    PREFIX: tl.constexpr,
-    S: tl.constexpr,
+    Q,
+    KV,
+    PREFIX,
+    S,
     R: tl.constexpr,
-    N: tl.constexpr,
-    STRIDE: tl.constexpr,
-    ROWS: tl.constexpr,
+    N,
+    STRIDE,
+    ROWS,
     BINS: tl.constexpr,
     TILE: tl.constexpr,
     MIN: tl.constexpr,
@@ -74,18 +74,18 @@ def _materialize_mask(
             tl.store(Out + row.to(tl.int64) * KV + key, value, key < KV)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["Q", "KV", "PREFIX", "S", "N", "STRIDE", "ROWS"])
 def _materialize_packed16(
     Table,
     Out,
-    Q: tl.constexpr,
-    KV: tl.constexpr,
-    PREFIX: tl.constexpr,
-    S: tl.constexpr,
+    Q,
+    KV,
+    PREFIX,
+    S,
     R: tl.constexpr,
-    N: tl.constexpr,
-    STRIDE: tl.constexpr,
-    ROWS: tl.constexpr,
+    N,
+    STRIDE,
+    ROWS,
     BINS: tl.constexpr,
     TILE: tl.constexpr,
     MASK16: tl.constexpr,
