@@ -65,6 +65,9 @@ const formatDate = (date: string) =>
       </div>
       <div v-else class="posts">
         <article v-for="(post, index) in postsInPage" :key="post.url" class="post" :class="{ latest: currentPage === 1 && index === 0 }">
+          <a v-if="post.cover" class="cover-link" :href="withBase(post.url)" :aria-label="post.title" tabindex="-1">
+            <img :src="withBase(post.cover.src)" alt="" loading="lazy" />
+          </a>
           <div class="metadata">
             <span v-if="post.pinned" class="latest-label">{{ isChinese ? '置顶' : 'PINNED' }}</span>
             <span v-else-if="currentPage === 1 && index === 0" class="latest-label">{{ isChinese ? '最新发布' : 'LATEST' }}</span>
@@ -194,6 +197,37 @@ h1 span {
   grid-column: 1 / -1;
   padding: 40px;
   border-top: 2px solid var(--vp-c-brand-1);
+}
+
+.cover-link {
+  display: block;
+  margin-bottom: 24px;
+}
+
+.cover-link img {
+  width: 100%;
+  max-height: 240px;
+  object-fit: contain;
+  border-radius: 10px;
+}
+
+@media (min-width: 768px) {
+  .latest:has(.cover-link) {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    column-gap: 32px;
+  }
+
+  .latest .cover-link {
+    grid-column: 2;
+    grid-row: 1 / span 3;
+    align-self: center;
+    margin-bottom: 0;
+  }
+
+  .latest:has(.cover-link) .post-footer {
+    grid-column: 1 / -1;
+  }
 }
 
 .metadata {

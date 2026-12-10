@@ -8,6 +8,7 @@ interface Post {
   url: string
   date: string
   authors: Author[]
+  cover?: { src: string; alt: string }
   excerpt?: string
   pinned: boolean
 }
@@ -31,7 +32,7 @@ export default createContentLoader(['en/blog/**/*.md', 'zh/blog/**/*.md'], {
     return pages
       .filter(({ url }) => !/^\/(en|zh)\/blog\/(?:$|page\/)/.test(url))
       .map(({ url, frontmatter, excerpt }) => {
-        const { title, author, date, description } = frontmatter
+        const { title, author, date, description, cover } = frontmatter
         if (frontmatter.pinned !== undefined && typeof frontmatter.pinned !== 'boolean') {
           throw new Error(`${url}: pinned must be a boolean`)
         }
@@ -47,6 +48,16 @@ export default createContentLoader(['en/blog/**/*.md', 'zh/blog/**/*.md'], {
         }
         if (description !== undefined && (typeof description !== 'string' || !description.trim())) {
           throw new Error(`${url}: description must be a non-empty string when provided`)
+        }
+        if (
+          cover !== undefined &&
+          (typeof cover?.src !== 'string' ||
+            !/^(?:\/(?!\/)|https?:\/\/)[^\s]+$/.test(cover.src) ||
+            typeof cover.alt !== 'string')
+        ) {
+          throw new Error(
+            `${url}: cover requires an image src (site-root path or HTTP(S) URL) and alt text`
+          )
         }
         for (const [index, entry] of authors.entries()) {
           const field = index === 0 ? 'author' : `co_authors[${index - 1}]`
@@ -84,6 +95,7 @@ export default createContentLoader(['en/blog/**/*.md', 'zh/blog/**/*.md'], {
           url,
           date,
           authors,
+          cover,
           excerpt,
           pinned: frontmatter.pinned === true,
         }

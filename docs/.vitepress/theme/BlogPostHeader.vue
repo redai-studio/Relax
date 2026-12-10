@@ -24,6 +24,7 @@ const authors = computed(() => [frontmatter.value.author, ...(frontmatter.value.
           <span aria-hidden="true">←</span> {{ isChinese ? '所有文章' : 'All articles' }}
         </a>
       </div>
+      <img v-if="frontmatter.cover" class="post-cover" :src="withBase(frontmatter.cover.src)" :alt="frontmatter.cover.alt" />
     </header>
     <div class="blog-post-sidebar">
       <BlogAuthors class="blog-post-authors" :authors="authors" />
@@ -54,6 +55,15 @@ const authors = computed(() => [frontmatter.value.author, ...(frontmatter.value.
   letter-spacing: -0.035em;
   overflow-wrap: anywhere;
   text-wrap: balance;
+}
+
+.post-cover {
+  display: block;
+  width: min(100%, 800px);
+  max-height: 360px;
+  object-fit: contain;
+  margin: 24px auto 0;
+  border-radius: 12px;
 }
 
 .back-link {

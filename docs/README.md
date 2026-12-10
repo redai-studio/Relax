@@ -105,6 +105,9 @@ The following example uses fictional authors.
 ---
 title: Your article title
 date: '2026-10-02'
+cover:
+  src: /images/blog/hello-world/cover.webp
+  alt: A view of the training cluster
 author:
   name: Alice
 co_authors:
@@ -123,6 +126,8 @@ The rest of the article.
 ```
 
 `title`, `date`, and `author` are required; `co_authors` and `pinned` are optional. Use a valid `YYYY-MM-DD` date in quotes, such as `date: '2026-10-02'`. Quotes keep YAML from converting and normalizing the date before validation; unquoted date values are rejected. The page renders its heading from `title`, so start the body without repeating an H1 and use H2 (`##`) for sections.
+
+The optional `cover` appears as a thumbnail on the blog list and below the title and date on the article page. Set `src` to a site-root path (without the deployment base) or an HTTP(S) URL. Set `alt` in the language of the article, using an empty string for a decorative image. Omit `cover` for a text-only header. Keep technical figures in the body and include the cover only in frontmatter.
 
 For `author`, set `name` to the display name and `github` to the GitHub username without `@`. A plain author name is supported for authors without GitHub. Set `avatar` to an HTTP(S) image URL or a site-root path to override the GitHub avatar; store new avatar images in the image submodule as `/images/blog/<slug>/avatar.webp`. Failed images fall back to the first character of the name. `co_authors` is a list with the same structure as `author`, displayed after the primary author.
 

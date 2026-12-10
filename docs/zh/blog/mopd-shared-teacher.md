@@ -1,6 +1,9 @@
 ---
 title: "Relax Shared Teacher：面向 MOPD 的权重热切换与共享调度"
 date: '2026-12-04'
+cover:
+  src: /images/blog/mopd-shared-teacher/cover.webp
+  alt: Relax Shared Teacher 的权重热切换与共享调度
 author:
   name: Ryan
   github: DrRyanHuang
@@ -9,8 +12,6 @@ author:
 三个 27B Teacher 各占 8 张 GPU，却很少同时忙起来。我们让它们共享 **8 张 GPU**，在 40 张 Student 卡不变的情况下跑了 30 批在线蒸馏。平均每批 rollout 多花了 27.3 秒，Teacher 卡时减少 **62.1%**，整个 rollout 的总卡时减少 **14.74%**。
 
 <!-- more -->
-
-![Relax Shared Teacher 的权重热切换与共享调度](/images/blog/mopd-shared-teacher/cover.webp)
 
 在多教师在线蒸馏（MOPD）中，Shared Teacher 用 **ADTS（AdaptiveDelta Teacher Switching）** 在显存中原地切换权重，用 **实例级异步调度** 让各个推理实例按负载独立接单和切换。本文的数据来自[原始技术报告](https://github.com/redai-studio/Relax/pull/901)，仅统计 rollout 推理阶段。
 

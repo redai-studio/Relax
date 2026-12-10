@@ -1,6 +1,9 @@
 ---
 title: "Relax Shared Teacher: Hot-swapping weights and scheduling replicas for MOPD"
 date: '2026-12-04'
+cover:
+  src: /images/blog/mopd-shared-teacher/cover.webp
+  alt: Shared Teacher switches weights and schedules replicas independently
 author:
   name: Ryan
   github: DrRyanHuang
@@ -9,8 +12,6 @@ author:
 Each of our three 27B teachers had eight GPUs, but they rarely needed them at the same time. We gave them **eight GPUs to share** and kept the student on 40 GPUs. Over 30 batches, rollout took an extra 27.3 seconds per batch on average. Teacher GPU-hours fell by **62.1%** and total rollout GPU-hours by **14.74%**.
 
 <!-- more -->
-
-![Shared Teacher switches weights and schedules replicas independently](/images/blog/mopd-shared-teacher/cover.webp)
 
 In multi-teacher on-policy distillation (MOPD), Shared Teacher uses **AdaptiveDelta Teacher Switching (ADTS)** to update weights in place on the GPU. An **asynchronous scheduler** lets each inference replica take requests and switch teachers independently. The measurements below come from the [original report](https://github.com/redai-studio/Relax/pull/901) and cover rollout inference only.
 
