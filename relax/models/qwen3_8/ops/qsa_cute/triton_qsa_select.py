@@ -16,26 +16,11 @@ import functools
 import torch
 
 from relax.models.qwen3_8.ops.qsa_cute.layout import build_zigzag_cp_local_positions
+from relax.utils.data import zigzag
 
 
 def _per_document_positions(cu: torch.Tensor, s_local: int, cp_size: int, cp_rank: int):
-    """Local-row -> global-token map for per-document zigzag sharding, sync-
-    free.
-
-    Every document of length ``l`` contributes a front segment
-    ``[start + rank * h, + h)`` and a back segment ``[end - (rank + 1) * h, + h)`` with
-    ``h = (l // cp) // 2``; local rows are their concatenation in document order. Empty
-    segments are skipped by the ``searchsorted`` (no compaction needed).
-    """
-    device = cu.device
-    starts, ends = cu[:-1], cu[1:]
-    h = ((ends - starts) // cp_size) // 2
-    seg_starts = torch.stack((starts + cp_rank * h, ends - (cp_rank + 1) * h), dim=1).reshape(-1)
-    seg_lens = torch.stack((h, h), dim=1).reshape(-1)
-    cum = seg_lens.cumsum(0)
-    i = torch.arange(s_local, device=device, dtype=torch.int64)
-    seg = torch.searchsorted(cum, i, right=True).clamp(max=seg_lens.numel() - 1)
-    return seg_starts[seg] + i - (cum[seg] - seg_lens[seg])
+    return zigzag.local_positions(cu, s_local, cp_size, cp_rank)
 
 
 def qsa_cp_local_positions_static(

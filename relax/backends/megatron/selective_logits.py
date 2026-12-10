@@ -92,6 +92,7 @@ def prepare_selective_logits_zigzag(
 ) -> None:
     """Plan CP-local head rows using the CPU masks and the model's document
     boundaries."""
+    from relax.utils.data import zigzag
     from relax.utils.sft_utils import align_loss_mask_for_sft
 
     from .cp_utils import _slice_loss_mask_with_cp
@@ -116,20 +117,13 @@ def prepare_selective_logits_zigzag(
             continue
 
         width = offsets[i + 1] - offsets[i]
-        front = cp_rank
-        back = 2 * cp_size - cp_rank - 1
-        chunk = width // (2 * cp_size)
+        segments = zigzag.ranges(width, cp_size, cp_rank)
         left_pad = 0 if total == response else total - response - 1
         full_mask = F.pad(mask, (left_pad, width - mask.numel() - left_pad + mtp_depth))
         for depth, local_masks in enumerate(mtp_masks, start=1):
             # Offset in document coordinates so a row can read its target from
             # a neighboring CP shard. Extra zeros prevent reads into the next document.
-            local_masks.extend(
-                (
-                    full_mask[front * chunk + depth : (front + 1) * chunk + depth],
-                    full_mask[back * chunk + depth : (back + 1) * chunk + depth],
-                )
-            )
+            local_masks.extend(full_mask[a + depth : b + depth] for a, b in segments)
 
     batch["selective_logit_rows"] = main_rows
     batch["selective_logit_rows_cp_size"] = cp_size

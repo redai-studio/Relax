@@ -217,7 +217,7 @@ def get_responses(
             assert logits_chunk.size(0) == tokens_chunk.size(0), f"{logits_chunk.size(0)} vs {tokens_chunk.size(0)}"
         else:
             # TODO: this is super ugly... do better abstraction.
-            chunk_size, chunks_offset, logits_offset, tokens_offset = get_logits_and_tokens_offset_with_cp(
+            _, chunks_offset, logits_offset, tokens_offset = get_logits_and_tokens_offset_with_cp(
                 total_length,
                 response_length,
                 qkv_format,
@@ -227,27 +227,18 @@ def get_responses(
                 dynamic_cp_rank=dynamic_cp_rank,
             )
 
-            logits_0, logits_1 = logits[end : end + chunk_size], logits[end + chunk_size : end + 2 * chunk_size]
-            end += 2 * chunk_size
-
-            logits_0 = logits_0[logits_offset[0][0] - chunks_offset[0][0] : logits_offset[0][1] - chunks_offset[0][0]]
-            tokens_0 = tokens[tokens_offset[0][0] : tokens_offset[0][1]]
-
-            logits_1 = logits_1[logits_offset[1][0] - chunks_offset[1][0] : logits_offset[1][1] - chunks_offset[1][0]]
-            tokens_1 = tokens[tokens_offset[1][0] : tokens_offset[1][1]]
-
-            assert logits_0.size(0) == tokens_0.size(0), f"{logits_0.size(0)} vs {tokens_0.size(0)}"
-            assert logits_1.size(0) == tokens_1.size(0), f"{logits_1.size(0)} vs {tokens_1.size(0)}"
-
-            # The suffix of the first local chunk touches the prefix of the
-            # second in packed logits/hidden states, so both form one view.
-            if logits_0.size(0) and logits_1.size(0):
-                start = end - 2 * chunk_size + logits_offset[0][0] - chunks_offset[0][0]
-                stop = end - chunk_size + logits_offset[1][1] - chunks_offset[1][0]
-                logits_chunk = logits[start:stop]
-            else:
-                logits_chunk = logits_0 if logits_0.size(0) else logits_1
-            tokens_chunk = torch.cat([tokens_0, tokens_1], dim=0)
+            # Intersecting a contiguous response with ordered shards gives one local view.
+            first = last = end
+            token_parts = []
+            for (lo, hi), (start, stop), (t0, t1) in zip(chunks_offset, logits_offset, tokens_offset, strict=True):
+                if start < stop:
+                    if not token_parts:
+                        first = end + start - lo
+                    last = end + stop - lo
+                    token_parts.append(tokens[t0:t1])
+                end += hi - lo
+            logits_chunk = logits[first:last]
+            tokens_chunk = torch.cat(token_parts) if token_parts else tokens[:0]
 
         if qkv_format == "thd":
             seq_start += total_length
@@ -861,17 +852,12 @@ def compute_advantages_and_returns(
                 )
 
                 # Convert global offsets to response-space offsets
-                s0, e0 = token_offsets[0]
-                s1, e1 = token_offsets[1]
-                res_s0, res_e0 = max(0, s0 - prompt_len), max(0, e0 - prompt_len)
-                res_s1, res_e1 = max(0, s1 - prompt_len), max(0, e1 - prompt_len)
-
-                local_mask_parts = []
                 full_mask = loss_masks[i]
-                if res_e0 > res_s0:
-                    local_mask_parts.append(full_mask[res_s0:res_e0])
-                if res_e1 > res_s1:
-                    local_mask_parts.append(full_mask[res_s1:res_e1])
+                local_mask_parts = [
+                    full_mask[max(0, start - prompt_len) : max(0, stop - prompt_len)]
+                    for start, stop in token_offsets
+                    if stop > start
+                ]
 
                 # Concatenate the parts to form the final mask chunk for this rank and this sequence
                 local_mask_chunk = (

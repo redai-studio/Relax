@@ -3,6 +3,7 @@
 
 from datetime import timedelta
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -46,7 +47,9 @@ def _worker(rank, rendezvous):
         dist.destroy_process_group()
 
 
-def test_qsa_cp_all_gather_backward_sums_remote_queries(tmp_path):
+@pytest.mark.parametrize("double", ["0", "1"])
+def test_qsa_cp_all_gather_backward_sums_remote_queries(tmp_path, monkeypatch, double):
+    monkeypatch.setenv("RELAX_QWEN38_CP_DOUBLE_ZIGZAG", double)
     # One bounded two-process test is necessary: mocked collectives cannot expose
     # lost remote gradients or an erroneous CP averaging factor.
     mp.spawn(_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=2, join=True)
