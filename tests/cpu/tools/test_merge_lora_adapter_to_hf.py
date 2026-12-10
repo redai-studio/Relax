@@ -87,9 +87,7 @@ class TestResolveBaseKeys:
             merge_lora._resolve_base_keys({"model.layers.0.self_attn.q_proj": {}}, {"model.embed_tokens.weight"})
 
 
-@pytest.mark.parametrize(
-    ("quantized_target", "dry_run"), [(True, False), (True, True), (False, False)]
-)
+@pytest.mark.parametrize(("quantized_target", "dry_run"), [(True, False), (True, True), (False, False)])
 def test_merge_checks_quantization_for_peft_targets(tmp_path, monkeypatch, quantized_target, dry_run):
     from safetensors.torch import load_file, save_file
 
