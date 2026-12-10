@@ -1255,9 +1255,9 @@ index 75602c090ef02eb47890a06d71aad4edd78983fd..2a10827881d7aae5de068976a6ec7dba
 +                        backend_tag,
 +                        pending,
 +                    )
-+                elif tags:
++                else:
 +                    logger.info(
-+                        "'%s' was released; adding it to the resume tag set so "
++                        "'%s' is still released; its dependencies are back, so "
 +                        "the device communication domains are rebuilt.",
 +                        backend_tag,
 +                    )

@@ -132,3 +132,71 @@ def test_qwen38_weights_only_release_does_not_touch_kv_pools(lifecycle):
     assert lifecycle.events == ["export_static_state", "barrier", "pause:weights", "synchronize"]
     assert lifecycle.updater.offload_tags == {"weights"}
     assert lifecycle.scheduler.flush_cache()
+
+
+class _FakeCommBackend:
+    """Fails the first resume so the retry path is exercised."""
+
+    tag = "comm"
+    resume_requires = ("kv_cache",)
+    handles_cuda_graph = False
+
+    def __init__(self):
+        self.resume_calls = 0
+
+    def unsupported_reason(self):
+        return None
+
+    def agree(self, _decision):
+        return True
+
+    def resume(self):
+        self.resume_calls += 1
+        if self.resume_calls == 1:
+            raise RuntimeError("transient communication resume failure")
+
+
+@pytest.fixture
+def resume_lifecycle():
+    source = os.environ.get("SGLANG_SOURCE_DIR")
+    if not source:
+        pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
+    root = Path(source) / "python/sglang/srt/managers"
+    events = []
+    backend = _FakeCommBackend()
+    logger = SimpleNamespace(info=lambda *_args: None, warning=lambda *_args: None, exception=lambda *_args: None)
+    updater = SimpleNamespace(offload_tags={"kv_cache", "comm"}, scheduler=None)
+    updater.memory_saver_adapter = SimpleNamespace(
+        resume=lambda tag: events.append(f"resume:{tag}"),
+        pause=lambda tag: events.append(f"pause:{tag}"),
+    )
+    updater._assert_weight_cache_inactive = lambda _op: None
+    updater._sleep_comm_backend = lambda: backend
+    namespace = {
+        "GPU_MEMORY_TYPE_KV_CACHE": "kv_cache",
+        "GPU_MEMORY_TYPE_WEIGHTS": "weights",
+        "GPU_MEMORY_TYPE_CUDA_GRAPH": "cuda_graph",
+        "ResumeMemoryOccupationReqOutput": SimpleNamespace,
+        "resolve_release_tags": list,
+        "all_known_tags": lambda: ["kv_cache", "weights", "cuda_graph", "comm"],
+        "logger": logger,
+    }
+    path = root / "scheduler_components/weight_updater.py"
+    for method in ("resume_memory_occupation", "_resume_tags"):
+        method_fn = _load_method(path, "SchedulerWeightUpdaterManager", method, namespace)
+        setattr(updater, method, MethodType(method_fn, updater))
+    return SimpleNamespace(updater=updater, backend=backend, events=events)
+
+
+def test_qwen38_resume_retry_rebuilds_communication_domains(resume_lifecycle):
+    request = SimpleNamespace(tags=["kv_cache"])
+
+    first = resume_lifecycle.updater.resume_memory_occupation(request)
+    assert first.success is False
+    assert resume_lifecycle.backend.resume_calls == 1
+    assert resume_lifecycle.updater.offload_tags == {"comm"}
+
+    second = resume_lifecycle.updater.resume_memory_occupation(request)
+    assert second.success is True
+    assert resume_lifecycle.backend.resume_calls == 2
+    assert resume_lifecycle.updater.offload_tags == set()
