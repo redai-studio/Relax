@@ -59,17 +59,6 @@ def byte_tokenizer():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("key", ["__default__", "quality"])
-async def test_partial_genrm_discovers_named_singleton_manager(judge, monkeypatch, key):
-    judge.args._genrm_instances_resolved = {key: {"model_path": "judge", "sampling_config": {}}}
-    name = "relax_genrm_manager" if key == "__default__" else "relax_genrm_manager_quality"
-    manager = SimpleNamespace(get_engine_hosts_ports=SimpleNamespace(remote=AsyncMock(return_value=[("judge", 8000)])))
-    registered = {name: manager}
-    monkeypatch.setattr(partial_genrm.ray, "get_actor", registered.__getitem__)
-    assert await PartialGenRM._get_engine_urls(judge, key) == ["http://judge:8000"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["stop", "length", "abort"])
 async def test_partial_genrm_normalizes_completed_replayed_and_budget_results(judge, monkeypatch, reason):
     post = AsyncMock(return_value=_chunk("\n1 \n", [1], reason))

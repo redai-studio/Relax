@@ -2,6 +2,8 @@
 
 """Tests for scale-out request creation, idempotency, and cancellation."""
 
+import asyncio
+
 import pytest
 
 
@@ -59,6 +61,7 @@ async def test_component_recovery_rejects_scale_out_before_registration(patch_ra
         servers={"default": make_rollout_server()},
     )
     manager._closing = False
+    manager._disposed = False
     manager._active_calls = set()
     manager._readiness_changed = asyncio.Event()
     rpc = AsyncMock(side_effect=manager.pool_call)
