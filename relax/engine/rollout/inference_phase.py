@@ -10,19 +10,11 @@ from relax.engine.inference.phase_plans import (
     PHASE_GENERATE,
     placement_phase,
 )
+from relax.utils.async_utils import finish_before_cancellation
 
 
 async def _switch(args: Any, phase: str) -> None:
-    task = asyncio.ensure_future(args._inference_phase_coordinator.switch.remote(phase))
-    cancelled = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    task.result()
-    if cancelled:
-        raise asyncio.CancelledError
+    await finish_before_cancellation(args._inference_phase_coordinator.switch.remote(phase), f"switch-{phase}")
 
 
 @asynccontextmanager

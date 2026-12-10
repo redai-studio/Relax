@@ -1186,6 +1186,7 @@ class EnginePool:
     role: Role
 
     def __init__(self) -> None:
+        self._retirement_lock = threading.Lock()
         self.static_server: RolloutServer | None = None
         self.servers: dict[str, RolloutServer] | None = None
         self._last_health = 0.0
@@ -1195,7 +1196,6 @@ class EnginePool:
         self.revision = 0
         self._topology: Any = None
         self.state = LifecycleState.STARTING
-        self.memory_ready = False
         self._weights_resident = False
         self._transition = asyncio.Lock()
         self._readiness_changed = asyncio.Event()
@@ -1290,9 +1290,8 @@ class EnginePool:
                 raise RuntimeError("Inference manager is closed")
 
             await _blocking(self.start, args, binding, options)
-            self.memory_ready = not self.start_sleeping
-            self.state = LifecycleState.READY if self.memory_ready else LifecycleState.SLEEPING
-            if not self.memory_ready:
+            self.state = LifecycleState.SLEEPING if self.start_sleeping else LifecycleState.READY
+            if self.start_sleeping:
                 self.ledger.fences.add("memory")
             self._last_health = asyncio.get_running_loop().time()
             self._readiness_changed.set()
@@ -1301,7 +1300,7 @@ class EnginePool:
         async with self._transition:
             if self._closing:
                 raise RuntimeError("Inference manager is closed")
-            if not self.memory_ready or "memory" in self.ledger.fences:
+            if self.state in (LifecycleState.STARTING, LifecycleState.SLEEPING) or "memory" in self.ledger.fences:
                 return
             dead = await _blocking(self.static_server.unhealthy_ranks)
             self._last_health = asyncio.get_running_loop().time()
@@ -1337,7 +1336,7 @@ class EnginePool:
     async def snapshot(self) -> RoleSnapshot:
         if self._closing:
             raise RuntimeError("Inference manager is closing")
-        ready = self.memory_ready and not self.ledger.fences
+        ready = self.state is LifecycleState.READY and not self.ledger.fences
         models = self.observe(ready=ready, state=self.state)
         topology = tuple(
             (
@@ -1377,26 +1376,29 @@ class EnginePool:
             await self._refresh_static_health()
         model_id = resolve_model_id(self.model_names, model, route_key)
         selected = None
-        if self.memory_ready and not self.ledger.fences:
-            try:
-                selected = self.route_target(model_id, replica_cursor)
-                if target is not None and selected is not None:
-                    if self.static_weights:
-                        via_router = target == self.static_server.model_router.url
-                        if via_router or any(
-                            url == target and ready for _, url, ready in self.static_server.replica_endpoints()
-                        ):
-                            selected = target
-                        else:
+        with self._retirement_lock:
+            if self.state is LifecycleState.READY and not self.ledger.fences:
+                try:
+                    selected = self.route_target(model_id, replica_cursor)
+                    if target is not None and selected is not None:
+                        if self.static_weights:
+                            via_router = target == self.static_server.model_router.url
+                            if via_router or any(
+                                url == target and ready for _, url, ready in self.static_server.replica_endpoints()
+                            ):
+                                selected = target
+                            else:
+                                selected = None
+                        elif selected != target:
                             selected = None
-                    elif selected != target:
-                        selected = None
-            except BlockingIOError:
-                pass
-        if selected is None:
-            raise RoutingError("unavailable", "Model is not accepting requests", status_code=503, model_id=model_id)
-        # Target selection and permit registration share one actor-loop turn.
-        return selected, model_id, via_router, self.ledger.admit()
+                except BlockingIOError:
+                    pass
+            if selected is None:
+                raise RoutingError(
+                    "unavailable", "Model is not accepting requests", status_code=503, model_id=model_id
+                )
+            # Target selection and permit registration share one actor-loop turn.
+            return selected, model_id, via_router, self.ledger.admit()
 
     async def wait_ready(self, model_id: str | None = None) -> None:
         """Internal generation pauses across weight, memory and topology
@@ -1411,7 +1413,7 @@ class EnginePool:
                     raise RuntimeError("Scale-out rollback resource release is unconfirmed")
                 if self.state is LifecycleState.DEAD:
                     raise RuntimeError("Inference manager cannot restore engine residency")
-                if self.memory_ready and not self.ledger.fences:
+                if self.state is LifecycleState.READY and not self.ledger.fences:
                     names = self.model_names
                     try:
                         if any(self.route_target(name) for name in names if model_id is None or name == model_id):
@@ -1509,12 +1511,11 @@ class EnginePool:
                     except BaseException:
                         self.state = LifecycleState.DEAD
                         raise
-                    self.memory_ready = False
                     self._weights_resident = False
                     self.state = LifecycleState.SLEEPING
                 else:
                     if method == "onload" and not args and not kwargs:
-                        if self.state is LifecycleState.READY and self.memory_ready:
+                        if self.state is LifecycleState.READY:
                             return None
                         if (
                             self.role is Role.ROLLOUT
@@ -1536,12 +1537,10 @@ class EnginePool:
                         self.state = LifecycleState.DEAD
                         raise
                     tags = kwargs.get("tags", args[0] if args else None)
-                    self.memory_ready = method == "onload_kv" or (
-                        method == "onload" and (tags is None or "kv_cache" in tags)
-                    )
+                    kv_ready = method == "onload_kv" or (method == "onload" and (tags is None or "kv_cache" in tags))
                     self._weights_resident = self._weights_resident or method == "onload_weights"
-                    self.state = LifecycleState.READY if self.memory_ready else LifecycleState.SLEEPING
-                    if self.memory_ready:
+                    self.state = LifecycleState.READY if kv_ready else LifecycleState.SLEEPING
+                    if kv_ready:
                         self.ledger.fences.discard("memory")
                 return None
         return await self._call_engine_method(method, *args, **kwargs)
@@ -1595,7 +1594,6 @@ class EnginePool:
                 self.servers = None
                 self.static_server = None
                 self.state = LifecycleState.DEAD
-                self.memory_ready = False
                 # Pool disposal verifies shutdown of the engines and their Router.
                 for permit in tuple(self.ledger.unfinished_requests):
                     await self.ledger.complete(permit)
@@ -1849,7 +1847,6 @@ class RolloutEnginePool(EnginePool):
                 self._owner_loop = asyncio.get_running_loop()
                 await _blocking(self.start, args, binding)
                 self._on_eviction_settled = lambda: self._owner_loop.call_soon_threadsafe(self._readiness_changed.set)
-                self.memory_ready = True
                 self.state = LifecycleState.READY
                 self._readiness_changed.set()
             primary = next(iter(self.servers))
@@ -2032,7 +2029,9 @@ class RolloutEnginePool(EnginePool):
         ):
             for srv in self.servers.values():
                 for group in srv.engine_groups:
-                    monitor = RolloutHealthMonitor(group, args, require_confirmed_shutdown=managed)
+                    monitor = RolloutHealthMonitor(
+                        group, args, retirement_lock=self._retirement_lock, require_confirmed_shutdown=managed
+                    )
                     monitor.start()
                     self._health_monitors.append(monitor)
             self._ci_fault_injection_pending = self.args.ci_test
@@ -3648,6 +3647,7 @@ class RolloutEnginePool(EnginePool):
                 monitor = RolloutHealthMonitor(
                     engine_group,
                     self.args,
+                    retirement_lock=self._retirement_lock,
                     on_actor_dead=on_actor_dead,
                     require_confirmed_shutdown=self._inference_only,
                 )
@@ -5834,7 +5834,7 @@ class TeacherEnginePool(EnginePool):
         length = len(payload["input_ids"]) if token_count is None else token_count
         if self.state is LifecycleState.DEAD:
             raise RuntimeError("Shared Teacher failed")
-        if self._closing or not self.memory_ready or self.ledger.fences:
+        if self._closing or self.state is not LifecycleState.READY or self.ledger.fences:
             raise RuntimeError("Shared Teacher is draining or offloaded")
         teacher = self._teacher_ids[teacher]
 

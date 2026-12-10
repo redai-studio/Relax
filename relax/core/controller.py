@@ -1999,10 +1999,7 @@ class Controller:
             return
         service = self.serve_dict.get(GENRM_ROLE)
         if service is not None and getattr(service, "handle", None) is not None:
-            try:
-                service.handle.close.remote().result(timeout_s=120)
-            except Exception:
-                logger.exception("Could not confirm managed GenRM cleanup")
+            service.handle.close.remote().result(timeout_s=120)
 
     def shutdown(self) -> None:
         """Gracefully shut down all services, cleaning up SGLang engine

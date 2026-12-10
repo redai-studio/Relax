@@ -465,13 +465,20 @@ async def _post_generation(
                         return await executor.generate_json(payload, headers, replay_rid=payload.get("rid"))
                     if state.abort_event.is_set():
                         raise GenerationAborted
+                    dispatched = asyncio.Event() if getattr(args, "partial_rollout", False) else None
                     generation = asyncio.create_task(
-                        executor.generate_json(payload, headers, replay_rid=payload.get("rid"))
+                        executor.generate_json(
+                            payload,
+                            headers,
+                            replay_rid=payload.get("rid"),
+                            dispatched=dispatched,
+                            abort_event=state.abort_event,
+                        )
                     )
                     aborted = asyncio.create_task(state.abort_event.wait())
                     try:
                         await asyncio.wait((generation, aborted), return_when=asyncio.FIRST_COMPLETED)
-                        if state.abort_event.is_set():
+                        if state.abort_event.is_set() and not (dispatched and dispatched.is_set()):
                             raise GenerationAborted
                         return await generation
                     finally:

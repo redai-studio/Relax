@@ -65,7 +65,7 @@ def test_controller_shutdown_disposes_rollout_owner(monkeypatch, controller_modu
 def test_global_restart_disposes_owner_before_deleting_deployments(monkeypatch, controller_module):
     controller = object.__new__(controller_module.Controller)
     controller._global_restart_count = 0
-    controller._max_global_restart = 1
+    controller._max_global_restart = 2
     controller.config = SimpleNamespace()
     controller.runtime_env = {}
     controller._health_manager = SimpleNamespace(_checker=None, stop=Mock())
@@ -87,6 +87,14 @@ def test_global_restart_disposes_owner_before_deleting_deployments(monkeypatch, 
         raise ReachedDeletion
 
     monkeypatch.setattr(controller_module.serve, "delete", delete)
+    genrm = Mock()
+    genrm.handle.close.remote.return_value.result.side_effect = [RuntimeError("GenRM still live"), None]
+    controller.serve_dict[controller_module.GENRM_ROLE] = genrm
+    with pytest.raises(RuntimeError, match="GenRM still live"):
+        controller._run_global_restart()
+    assert controller.serve_dict[controller_module.GENRM_ROLE] is genrm
+    assert "delete" not in events
+    events.clear()
     with pytest.raises(ReachedDeletion):
         controller._run_global_restart()
     assert events == ["cancel", "dispose", "delete"]

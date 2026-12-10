@@ -29,7 +29,7 @@ GenRM（生成式奖励模型）服务提供基于 LLM 的响应评估。它以 
 
 未启用 `--colocate` 的标准 SGLang 任务通过公共推理管理器和请求执行链调用 GenRM。每个 judge 使用自己的 checkpoint 与 GPU 切片，Actor 权重更新不改变 judge 权重。请求会读取当前副本地址，因此引擎替换后可以使用新端口，避免服务持续访问旧地址。原有 `route_key` 与采样配置继续适用。
 
-使用自定义生命周期或生成 hook、Agentic rollout、外部 rollout 引擎的任务保留现有编排。Colocate 任务也继续使用现有 offload/onload 协调，包括训练阶段由 Actor 复用的不同推理切片。
+托管共置任务由协调器排空请求并释放当前角色，再在相同 bundle 上加载下一角色。
 
 ### 共置模式
 
@@ -41,7 +41,7 @@ GenRM（生成式奖励模型）服务提供基于 LLM 的响应评估。它以 
 根据 GPU 分配，框架会自动识别两种 colocate 子模式：
 
 - **Split**（`rollout_num_gpus + genrm_num_gpus == actor_total_gpus`）：GenRM 与 Rollout 占用不重叠的 bundle。
-- **Shared**（`rollout_num_gpus == genrm_num_gpus == actor_total_gpus`）：GenRM 与 Rollout 占用相同的 bundle，通过 SGLang 的 `mem_fraction_static` 切分每张 GPU 的显存。GenRM 的 `mem_fraction_static` 从 `--genrm-engine-config` 读取。GenRM 不会从 Actor 同步权重，onload 仅恢复 KV cache 和 CUDA graph。
+- **Shared**（`rollout_num_gpus == genrm_num_gpus == actor_total_gpus`）：Rollout 与 GenRM 分阶段复用相同的 bundle。协调器从生成阶段切换到 GenRM 评分阶段，各模型的显存比例在各自运行时生效。
 
 完整配置参见 [GenRM 示例](/zh/examples/generative-reward-model)。
 

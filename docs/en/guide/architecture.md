@@ -84,20 +84,9 @@ The deployed service graph depends on the algorithm and execution mode. Colocate
 
 ### 4. Engine Layer
 
-Standard SGLang rollout tasks use an `InferenceManager` to own engines and
-Router processes, and a separate CPU `RolloutWorker` to run generation,
-evaluation and data transfer. The Worker sends requests through the shared
-request executor; public HTTP requests use the Rollout service's Gateway.
-The Manager closes request admission before memory release
-or weight updates; a weights-only load keeps admission closed until KV cache is
-restored. Actor and Controller calls retain the rollout manager interface
-through a delegating handle.
+Standard managed SGLang tasks use `InferenceManager` for engine lifecycle and request admission. The CPU `RolloutWorker` runs generation, evaluation and data transfer. Callers obtain the two handles through `get_rollout_manager()` and `get_rollout_worker()`. Public HTTP requests enter through the Rollout service. Admission stays closed during weight updates and memory release until the KV cache is ready.
 
-This path is selected automatically for standard rollout and evaluation
-functions with framework-created placement groups. Tasks using GenRM, OPD,
-Agentic, native/custom engines, external engines, custom generation/dataset or
-post-processing hooks, and offline training retain their complete existing
-orchestration. No new launch flag is required. The managed Gateway returns a v2 discovery snapshot by default at
+Standard rollout and evaluation with framework-created placement groups select this path automatically. Eligible GenRM and managed Teacher roles use separate GPU slices or share bundles through coordinated scoring phases. The managed Gateway returns a v2 discovery snapshot by default at
 `/rollout/engines`. Request `?schema_version=1` for the legacy engine listing.
 
 The engine layer provides rollout data generation and reward computation:
