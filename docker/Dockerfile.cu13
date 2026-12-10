@@ -185,6 +185,20 @@ RUN . /etc/relax_build.env && \
         pip wheel --no-build-isolation --no-deps --wheel-dir /opt/ep-wheels . && \
     cd / && rm -rf /tmp/DeepEP-v2
 
+# UltraEP binds Torch symmetric-memory internals and is built for this image's ABI.
+FROM ${TRAIN_IMAGE} as ultra_ep_builder
+ARG ULTRA_EP_COMMIT=1474022d7e19b30d931d43364fe814c478b9fb3a
+RUN --mount=type=bind,source=docker/patch/ultra_ep/1474022-nvml-uuid.patch,target=/tmp/ultra-ep-nvml.patch \
+    git init /tmp/UltraEP && \
+    cd /tmp/UltraEP && \
+    git fetch --depth=1 https://github.com/Dots-Infra/UltraEP.git "$ULTRA_EP_COMMIT" && \
+    git checkout --detach FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = "$ULTRA_EP_COMMIT" && \
+    git apply /tmp/ultra-ep-nvml.patch && \
+    CUDA_VISIBLE_DEVICES="" TORCH_CUDA_ARCH_LIST=9.0 MAX_JOBS=8 \
+        python -m pip wheel --no-build-isolation --no-deps --wheel-dir /opt/ultra-ep-wheels . && \
+    cd / && rm -rf /tmp/UltraEP
+
 # Build the patched router against the same Python/libc as the final image.
 FROM ${TRAIN_IMAGE} as router_builder
 
@@ -441,8 +455,9 @@ FROM relax_ep as relax_hopper
 # Match the CUDA 12 FA3 source/API, rebuilt for this image's Torch/CUDA ABI.
 # Bind the wheel instead of retaining an archive or adding a COPY layer.
 RUN --mount=type=bind,from=fa3_builder,source=/opt/fa3-wheels,target=/tmp/fa3-wheels \
-    pip install --no-cache-dir --force-reinstall --no-deps /tmp/fa3-wheels/*.whl && \
-    python -c "import torch; import flash_attn_3._C"
+    --mount=type=bind,from=ultra_ep_builder,source=/opt/ultra-ep-wheels,target=/tmp/ultra-ep-wheels \
+    pip install --no-cache-dir --force-reinstall --no-deps /tmp/fa3-wheels/*.whl /tmp/ultra-ep-wheels/*.whl && \
+    python -c "import torch; import flash_attn_3._C; import ultra_ep._C"
 ENV LD_LIBRARY_PATH=/opt/sglang/lib/python3.12/site-packages/torch/lib:${LD_LIBRARY_PATH}
 
 FROM relax_ep as relax_blackwell

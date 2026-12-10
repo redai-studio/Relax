@@ -604,6 +604,10 @@ def setup_model_and_optimizer(
     """
     assert not args.moe_use_upcycling
     assert args.load is not None or args.pretrained_checkpoint is not None
+    if getattr(args, "moe_enable_ultraep", False) and (
+        getattr(args, "offload_train", False) or getattr(args, "use_megatron_fsdp", False)
+    ):
+        raise ValueError("UltraEP requires resident parameters with Megatron DDP")
     skip_nonfinite = configure_nonfinite_guard(args)
 
     if getattr(args, "use_megatron_fsdp", False):
