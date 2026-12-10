@@ -1058,24 +1058,6 @@ def _restore_micro_batch_output_order(values: list, micro_batch_indices: list[li
     return origin_values
 
 
-def _use_score_centering_response_head(args: Namespace) -> bool:
-    if not Envs.RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD or args.advantage_estimator != "score_centering":
-        return False
-    for option in (
-        "overlap_grad_reduce",
-        "defer_embedding_wgrad_compute",
-        "overlap_moe_expert_parallel_comm",
-        "enable_mtp_training",
-        "fp8",
-        "fp4",
-    ):
-        if getattr(args, option, None):
-            raise ValueError(f"Score Centering response-only LM head requires {option} off")
-    if not args.recompute_loss_function or not getattr(args, "recompute_loss_function_use_reentrant", True):
-        raise ValueError("Score Centering response-only LM head requires reentrant loss recomputation")
-    return True
-
-
 @torch.no_grad()
 def forward_only(
     f: Callable[..., dict[str, list[torch.Tensor]]],
@@ -1217,9 +1199,7 @@ def forward_only(
         }
         if batch.get("padding_mask") is not None:
             forward_kwargs["padding_mask"] = batch["padding_mask"]
-        response_head = f is get_log_probs_and_entropy and (
-            getattr(args, "response_only_lm_head", False) or _use_score_centering_response_head(args)
-        )
+        response_head = f is get_log_probs_and_entropy and getattr(args, "response_only_lm_head", False)
         score = f
         if response_head:
             if args.bf16 or args.fp16:
@@ -1459,10 +1439,7 @@ def train_one_step(
         and gradient norm for logging.
     """
     args = get_args()
-    # Validate before combined-1F1B can bypass the ordinary model forward.
-    response_head = _use_score_centering_response_head(args) or (
-        getattr(args, "response_only_lm_head", False) and args.loss_type == "policy_loss"
-    )
+    response_head = getattr(args, "response_only_lm_head", False) and args.loss_type == "policy_loss"
     from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
     from relax.distributed.replay_manager.backend.megatron import RoutingReplay
 

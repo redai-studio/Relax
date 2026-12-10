@@ -387,13 +387,10 @@ def test_response_only_rejects_non_policy_loss(arguments_module):
         ("opd_log_prob_top_k", 8, "--opd-log-prob-top-k"),
         ("fp8", "hybrid", "--fp8"),
         ("fp4", "nvfp4", "--fp4"),
-        ("advantage_estimator", "score_centering", "score_centering candidate scoring"),
     ],
 )
 def test_response_only_guards_apply_after_yaml_overrides(arguments_module, tmp_path, option, value, message):
-    # Use an otherwise valid candidate-scoring configuration so OPD's separate
-    # incompatibility does not mask the response-only guard under test.
-    args = _sc_args(advantage_estimator="grpo") if value == "score_centering" else _opd_args()
+    args = _opd_args()
     args.loss_type = "policy_loss"
     args.response_only_lm_head = True
     config = tmp_path / "override.yaml"
@@ -402,3 +399,59 @@ def test_response_only_guards_apply_after_yaml_overrides(arguments_module, tmp_p
 
     with pytest.raises(AssertionError, match=message):
         arguments_module.relax_validate_args(args)
+
+
+@pytest.mark.parametrize(
+    "cli,legacy,algorithm,expected",
+    [
+        (True, "0", "score_centering", True),
+        (False, "1", "score_centering", True),
+        (False, "0", "score_centering", False),
+        (False, "1", "grpo", False),
+    ],
+)
+def test_sc_response_head_cli_and_legacy_alias(
+    arguments_module, monkeypatch, tmp_path, cli, legacy, algorithm, expected
+):
+    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", legacy)
+    args = _sc_args(
+        response_only_lm_head=cli,
+        advantage_estimator="grpo",
+        recompute_loss_function=True,
+        recompute_loss_function_use_reentrant=True,
+    )
+    config = tmp_path / "algorithm.yaml"
+    config.write_text(f"advantage_estimator: {algorithm}\n")
+    args.custom_config_path = str(config)
+    arguments_module.relax_validate_args(args)
+    assert args.response_only_lm_head is expected
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "overlap_grad_reduce",
+        "defer_embedding_wgrad_compute",
+        "overlap_moe_expert_parallel_comm",
+        "enable_mtp_training",
+        "fp8",
+        "fp4",
+        "recompute_loss_function",
+        "recompute_loss_function_use_reentrant",
+    ],
+)
+def test_sc_response_head_schedule_is_validated_before_training(arguments_module, monkeypatch, option):
+    # Both the CLI and the legacy alias must reject schedules that skip or
+    # cannot safely replay the deferred output head.
+    for legacy in (False, True):
+        monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", str(int(legacy)))
+        args = _sc_args(
+            response_only_lm_head=not legacy,
+            recompute_loss_function=True,
+            recompute_loss_function_use_reentrant=True,
+        )
+        checkpoint_option = option.startswith("recompute_loss_function")
+        setattr(args, option, not checkpoint_option)
+        message = "reentrant loss recomputation" if checkpoint_option else option.replace("_", "-")
+        with pytest.raises(AssertionError, match=message):
+            arguments_module.relax_validate_args(args)

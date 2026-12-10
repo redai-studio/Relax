@@ -230,6 +230,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QWEN38_HC_FUSED_COMBINE = EnvProperty("RELAX_QWEN38_HC_FUSED_COMBINE", bool, False)
     RELAX_QWEN38_PLE_COMPACT_GRAD = EnvProperty("RELAX_QWEN38_PLE_COMPACT_GRAD", bool, False)
     RELAX_QWEN38_PLE_FUSED_CONV = EnvProperty("RELAX_QWEN38_PLE_FUSED_CONV", bool, False)
+    # Legacy Score Centering alias for --response-only-lm-head.
     RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD = EnvProperty(
         "RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", bool, False
     )
