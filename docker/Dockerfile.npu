@@ -168,8 +168,9 @@ RUN git clone https://gitcode.com/Ascend/MegatronAdaptor.git /root/MegatronAdapt
     git clone https://github.com/NVIDIA-NeMo/Megatron-Bridge.git /root/Megatron-Bridge
 
 # The MindSpeed-Bridge requirements pin is part of its existing runtime patch,
-# so the patch bundle must be present before its dependency install.
-COPY docker/npu_patch /root/Relax/docker/npu_patch
+# so copy only that patch before its dependency install; the rest of the patch
+# bundle is copied after the stable dependency layer.
+COPY docker/npu_patch/mindspeed-bridge-qwen3-vl-gdn-backend.patch /tmp/mindspeed-bridge-qwen3-vl-gdn-backend.patch
 
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
@@ -182,10 +183,11 @@ RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org
     cd /root/MindSpeed && git checkout ${MINDSPEED_COMMIT} && \
     cd /root/MindSpeed-Ops && git checkout ${MINDSPEED_OPS_COMMIT} && pip_install regex && pip_install -e . --no-build-isolation --no-deps && \
     cd /root/MindSpeed-Bridge && git checkout ${MINDSPEED_BRIDGE_COMMIT} && \
-    git apply /root/Relax/docker/npu_patch/mindspeed-bridge-qwen3-vl-gdn-backend.patch && \
+    git apply /tmp/mindspeed-bridge-qwen3-vl-gdn-backend.patch && \
     pip install -r requirements.txt && pip install -e . --no-deps
 
 # Keep Relax code changes out of the dependency cache.
+COPY docker/npu_patch /root/Relax/docker/npu_patch
 # Apply NPU patches.
 RUN cd /root/Megatron-Bridge && \
     patch -p1 < /root/Relax/docker/npu_patch/megatron-bridge.patch && \
@@ -319,13 +321,14 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router
 COPY requirements.txt /tmp/requirements.txt
 # Keep the final resolver consistent with the pinned NPU stack. grpcio's
 # reflection/health packages require protobuf >=7.35.1; datasets with the
-# shared PyArrow 14 pin requires an older fsspec; triton-ascend pins psutil;
-# pyvers caps packaging; profiler/FLA imports need their runtime deps.
+# shared PyArrow 14 pin requires an older fsspec; Energon requires s3fs; pin the
+# s3fs/aiobotocore/boto set together; triton-ascend pins psutil; pyvers caps
+# packaging; profiler/FLA imports need their runtime deps.
 RUN pip install -r /tmp/requirements.txt --no-cache-dir --constraint /tmp/constraint.txt && \
     pip install ray==2.55.1 protobuf==7.35.1 fastokens==0.3.1 transformers==5.16.1 tokenizers==0.23.3 \
-        datasets==2.21.0 fsspec==2024.3.1 boto3==1.43.117 botocore==1.43.117 \
-        packaging==25.0 psutil==6.0.0 plotly matplotlib expecttest msguard && \
-    pip uninstall -y s3fs && \
+        datasets==2.21.0 fsspec==2024.3.1 s3fs==2024.3.1 aiobotocore==2.7.0 \
+        boto3==1.31.64 botocore==1.31.64 packaging==25.0 psutil==6.0.0 \
+        plotly matplotlib expecttest msguard && \
     python -m pip check
 
 # Clean caches.

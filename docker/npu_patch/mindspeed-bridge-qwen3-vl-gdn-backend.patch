@@ -54,6 +54,7 @@ index 600cf3f..2e5e4a0 100644
 +            raise ValueError(f"Invalid MINDSPEED_BRIDGE_GDN_BACKEND={gdn_backend!r}; expected ascendc, triton, triton_gdn or torch")
  
      return patched_init
+ 
 diff --git a/requirements.txt b/requirements.txt
 --- a/requirements.txt
 +++ b/requirements.txt
@@ -62,4 +63,3 @@ diff --git a/requirements.txt b/requirements.txt
 -transformers==5.3.0
 +transformers==5.16.1
  qwen_vl_utils
- 
