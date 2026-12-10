@@ -61,6 +61,10 @@ SFT 使用可训练视觉塔时，各 rank 每个 microbatch 必须进入相同�
 
 Ulysses CP 目前仅支持 SFT。Qwen4 Exp SFT 可以组合 CP 与 `memory.chunk_loss: true`，通过 `memory.chunk_loss_size` 指定分块行数；要求 TP=1、MTP 关闭，且保持 `memory.chunk_batch: false`。`chunk_batch` 与 `chunk_loss` 是不同配置，不能用前者替代后者。
 
+Qwen4 Exp SFT 可通过 `relax_performance.use_packing: true` 显式开启文档装包。原生路径要求 TP1、MBS1、正数 token 预算、逐 token loss 和 chunk loss。继续遵循现有 chunk loss 限制，每篇文档保留各自的注意力和监督边界。
+
+`sft_length_sorted_rounds` 开启同步长度分轮，装包时可同时用 `sft_greedy_packing` 启用全局贪心分配。Qwen4 Exp RL 在具备 chunk loss 时，可通过 `use_packing` 启用按身份窗口生成的全局装包计划。响应 log-prob 按各自的文档边界计算。非 1.0 的 rollout temperature 依赖支持温度参数的 Turbo chunk-loss head。
+
 全层 128-NPU SFT 脚本为 `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`，使用 `configs/turbo_config/qwen3_8_flash_next.yaml`。通过 `HF_CHECKPOINT` 指定模型目录、`DATA_DIR` 指定训练 parquet 所在目录；`LOAD_PATH` 用于续训，`SAVE_INTERVAL` 可覆盖默认的 5000 步保存间隔。始终开启 per-token loss。
 
 八机配方需在各节点设置 `MASTER_ADDR` 为头节点名称、`POD_NAME` 为本节点名称、`HOST_IP` 为本节点通信 IP。

@@ -27,6 +27,49 @@ class _Partition:
         return {index: self._custom_meta[index] for index in global_indexes}
 
 
+def test_rl_train_packs_the_complete_identity_window_and_replays_metadata():
+    from relax.utils.data.packed_length_rounds import PLAN_KEY, packed_microbatches, restore_packed_plans
+
+    lengths = dict(enumerate([15, 5, 4, 3, 2, 2, 1]))
+    partition = _Partition(lengths)
+    partition.set_custom_meta = partition._custom_meta.update
+    # Six logical samples, seven physical rows. The first identity has two rows.
+    partition._custom_meta[6]["sample_index"] = 0
+    sampler = IdentityWindowSampler(dp_size=2, placement="sequential")
+    kwargs = dict(
+        batch_size=3,
+        partition_id="p",
+        task_name="train",
+        batch_index=0,
+        partition=partition,
+        rl_train_packing=dict(ep_width=2, mbs=1, limit=16, cp=1, ratio=4),
+    )
+    assert sampler.sample(list(range(6)), dp_rank=1, **kwargs) == ([], [])
+    plans = []
+    for rank in (0, 1):
+        ids, used = sampler.sample(list(lengths), dp_rank=rank, **kwargs)
+        assert ids == used
+        metadata = [partition._custom_meta[i] for i in ids]
+        assert all(m["total_lengths"] == lengths[i] for i, m in zip(ids, metadata))
+        plans.append(
+            restore_packed_plans([lengths[i] for i in ids], [dict(ids=ids, metadata=metadata)], rank, 1, 16, 1, 4)
+        )
+    groups = packed_microbatches(plans, 1, 2)
+    assert [len(rank) for rank in groups] == [1, 1]
+    assert max(len(rank[0]) for rank in groups) > 2
+    assert sorted(i for rank in plans for i in rank[0]["ids"]) == list(lengths)
+    restored = IdentityWindowSampler(dp_size=2, placement="sequential")
+    restored.load_checkpoint(sampler.save_checkpoint())
+    for meta in partition._custom_meta.values():
+        meta.pop(PLAN_KEY)
+    ids, _ = restored.sample([], dp_rank=1, **kwargs)
+    assert ids == plans[1][0]["ids"]
+    assert all(PLAN_KEY in partition._custom_meta[i] for i in ids)
+    # Other consumers still see the original sequential sampler.
+    kwargs["task_name"] = "ref"
+    assert sampler.sample(list(lengths), dp_rank=0, **kwargs)[0] == [0, 6, 1, 2]
+
+
 @pytest.mark.parametrize("first_rank", [0, 1])
 def test_identity_window_sampler_balances_count_windows_after_delayed_arrival(first_rank: int) -> None:
     sampler = IdentityWindowSampler(dp_size=2, placement="balanced")

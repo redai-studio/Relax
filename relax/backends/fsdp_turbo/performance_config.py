@@ -26,6 +26,13 @@ class PerformanceConfig:
     token_chunk_size: int = 0
     vision_frame_chunk_size: int = 0
     vision_load_balance: bool = False
+    use_packing: bool = False
+    sft_length_sorted_rounds: bool = False
+    sft_greedy_packing: bool = False
+
+    @property
+    def uses_global_sft_plan(self) -> bool:
+        return self.sft_length_sorted_rounds or self.sft_greedy_packing
 
     @classmethod
     def from_dict(cls, payload):
@@ -57,6 +64,9 @@ class PerformanceConfig:
             "skip_gdn_recompute",
             "qsa_triton_validate_prefix_mask",
             "adamw_fused",
+            "use_packing",
+            "sft_length_sorted_rounds",
+            "sft_greedy_packing",
             "vision_load_balance",
             "gdn_grouped_qk",
         ):
@@ -79,6 +89,8 @@ class PerformanceConfig:
             raise ValueError(
                 "Triton QHC already includes grouped RMSNorm; select either QHC or standalone grouped RMSNorm"
             )
+        if options.sft_greedy_packing and not options.use_packing:
+            raise ValueError("sft_greedy_packing requires use_packing")
         return options
 
 
