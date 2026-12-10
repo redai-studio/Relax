@@ -79,6 +79,12 @@ def log_perf_data_raw(
             for name in ("enable_mtp_training", "mtp_num_layers", "mtp_detach_paths", "mtp_only_training"):
                 if hasattr(args, name):
                     estimate_kwargs[name] = getattr(args, name)
+            resolved_vision_freeze = getattr(flops_counter, "vision_freeze_state", None)
+            if resolved_vision_freeze is not None:
+                # Actual post-freeze vision scopes from the backend that
+                # applied the policy; the estimator certifies vision freezes
+                # from this state instead of reconstructing regex semantics.
+                estimate_kwargs["resolved_vision_freeze"] = tuple(resolved_vision_freeze)
             estimate_kwargs.update(head_projection_tokens or {})
             estimated_tflops, peak_tflops = flops_counter.estimate(**estimate_kwargs)
         except Exception as e:  # noqa: BLE001 - perf metrics are advisory

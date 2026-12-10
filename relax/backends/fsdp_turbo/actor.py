@@ -191,6 +191,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from relax.utils.training.flops_counter import FlopsCounter
 
         self.flops_counter = FlopsCounter(self.hf_config)
+        vision_freeze_state = getattr(self.turbo.model, "vision_freeze_state", None)
+        if vision_freeze_state is not None:
+            # Certify vision freezes for the MFU estimator from the actual
+            # post-freeze requires_grad state resolved by build_turbo_model.
+            self.flops_counter.vision_freeze_state = vision_freeze_state
 
         # Initialize the metrics adapter on the primary rank.
         if (not dist.is_initialized()) or dist.get_rank() == 0:

@@ -1439,6 +1439,35 @@ def _exclude_frozen_visual_from_fsdp(model: torch.nn.Module, fsdp_plan: Any) -> 
     return True
 
 
+def _resolved_vision_freeze_state(model: torch.nn.Module) -> tuple[bool, bool] | None:
+    """Aggregate the visual subtree's actual freeze scopes after the policy.
+
+    The Qwen3.8 MFU estimator audits vision as one ViT-tower scope plus one
+    projection scope (patch embedding, merger, and the remaining visual
+    modules). Freeze regex semantics — including negative lookaheads that keep
+    single weights trainable — cannot be reconstructed from name probes, so the
+    post-freeze ``requires_grad`` state is the authoritative certification.
+    Returns None when the model has no visual parameters.
+    """
+    visual = getattr(getattr(model, "model", None), "visual", None)
+    if visual is None:
+        return None
+    tower_frozen = True
+    projection_frozen = True
+    saw_tower = False
+    saw_projection = False
+    for name, param in visual.named_parameters():
+        if name.startswith("blocks."):
+            saw_tower = True
+            tower_frozen = tower_frozen and not param.requires_grad
+        else:
+            saw_projection = True
+            projection_frozen = projection_frozen and not param.requires_grad
+    if not (saw_tower or saw_projection):
+        return None
+    return (tower_frozen, projection_frozen)
+
+
 def _materialize_frozen_visual(model: torch.nn.Module, fsdp_plan: Any, master_dtype: torch.dtype) -> None:
     """Place ignored vision weights on the compute device after checkpoint
     load."""
@@ -1760,6 +1789,7 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     _pin_fp_state_to_compute_dtype(model, turbo_config, torch_dtype)
     _apply_param_freeze(model, args)
     frozen_visual_replica = _exclude_frozen_visual_from_fsdp(model, turbo_config.distributed.fsdp_plan)
+    vision_freeze_state = _resolved_vision_freeze_state(model)
 
     # Clear the default ParallelState created by from_pretrained so FSDPTurbo uses the real plan.
     from fsdp_turbo.distributed.parallel_state import ParallelState, Singleton
@@ -1790,6 +1820,12 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
         turbo = FSDPTurbo(config=turbo_config, model=model)
     finally:
         _fsp.get_fsdp_modules = _orig_get_fsdp_modules
+
+    if vision_freeze_state is not None:
+        # Post-freeze vision scopes for the MFU estimator: freeze regex
+        # semantics (e.g. negative lookaheads) cannot be reconstructed from
+        # name probes, so the estimator certifies from this actual state.
+        model.vision_freeze_state = vision_freeze_state
 
     # Materialize meta shards without replacing the already loaded VP table.
     # Restore non-persistent buffers separately because checkpoints omit them.

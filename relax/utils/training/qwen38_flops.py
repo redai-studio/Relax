@@ -59,14 +59,16 @@ def _qwen38_ple_probes(layer: int, name: str, backend: str | None) -> tuple[str,
 def _qwen38_vision_probes(depth: int, backend: str | None) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """One backend's real vision parameter names, as (tower, projection).
 
-    Freeze regexes are written against the parameter names of the backend that
-    applies them: HF/fsdp_turbo matches ``model.visual.*`` (the transformers
-    Qwen3-VL modules), Megatron matches ``vision_model.*`` (the spelling its
-    freeze loop sees and the Qwen3.5 weight conversion maps to the HF names). A
-    regex from one backend never matches the other's names. An unknown backend
-    cannot certify anything, so only the explicit freeze flags apply. Tower
-    probes cover every block: single-weight or block-subset freezes must not
-    certify the whole tree.
+    Used to detect whether freeze regexes touch the vision tree at all:
+    fsdp/fsdp_turbo patterns are written against ``model.visual.*`` (the
+    transformers Qwen3-VL modules), Megatron patterns against
+    ``vision_model.*`` (the spelling its freeze loop sees and the Qwen3.5
+    weight conversion maps to the HF names). A regex from one backend never
+    matches the other's names. Whole-scope freezes are NOT certified from these
+    probes — regex semantics such as negative lookaheads cannot be
+    reconstructed — so only the resolved post-freeze parameter state or the
+    explicit Megatron freeze flags can certify a frozen scope. The tower probes
+    cover every block for sensitivity.
     """
     if backend in ("fsdp", "fsdp_turbo"):
         tower = tuple(
@@ -141,21 +143,31 @@ def _estimate_qwen38_flops(
     ]
     train_ple_branch = not any(frozen_ple[1:])
     images = kwargs.get("images_seqlens") or []
-    # Certify vision freeze scopes from the regexes against the backend's
-    # real visual parameter names, separately for the ViT tower (every
-    # block, so single-weight or block-subset freezes cannot certify) and
-    # for the projection (patch embedding + merger). Megatron keeps its
-    # split --freeze-vision-model/--freeze-vision-projection flags.
     vision = getattr(config, "vision_config", None)
     tower_probes, projection_probes = _qwen38_vision_probes(getattr(vision, "depth", 0), backend)
-    tower_pattern_frozen = bool(tower_probes) and all(
-        any(re.search(pattern, probe) for pattern in patterns) for probe in tower_probes
-    )
-    projection_pattern_frozen = bool(projection_probes) and all(
-        any(re.search(pattern, probe) for pattern in patterns) for probe in projection_probes
-    )
-    frozen_vision = bool(kwargs.get("freeze_vision_model", False)) or tower_pattern_frozen
-    frozen_vision_projection = bool(kwargs.get("freeze_vision_projection", False)) or projection_pattern_frozen
+    resolved_vision_freeze = kwargs.get("resolved_vision_freeze")
+    if resolved_vision_freeze is not None:
+        # The backend that applied the freeze reports the actual tower and
+        # projection scopes; regex semantics (including exclusions) cannot
+        # be reconstructed by probing names, so this state is authoritative.
+        frozen_vision = bool(resolved_vision_freeze[0])
+        frozen_vision_projection = bool(resolved_vision_freeze[1])
+    else:
+        # Without the resolved state, a regex that touches the vision tree
+        # cannot be certified as a whole-scope freeze: skip the estimate
+        # instead of guessing which parts stay trainable. Megatron keeps its
+        # split --freeze-vision-model/--freeze-vision-projection flags.
+        if images and any(
+            re.search(pattern, probe) for pattern in patterns for probe in tower_probes + projection_probes
+        ):
+            logger.warning(
+                "Qwen3.8 MFU cannot certify the vision freeze scope of the regexes without the "
+                "post-freeze parameter state; pass resolved_vision_freeze or use the split "
+                "--freeze-vision-model/--freeze-vision-projection flags."
+            )
+            return 0.0
+        frozen_vision = bool(kwargs.get("freeze_vision_model", False))
+        frozen_vision_projection = bool(kwargs.get("freeze_vision_projection", False))
     text = getattr(config, "text_config", config)
     # Layer indices can be PP-local. Reject prefix/layer-specific exceptions to
     # the suffix policy across the backend's parameter spellings.
