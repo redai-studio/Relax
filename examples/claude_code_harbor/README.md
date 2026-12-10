@@ -125,8 +125,8 @@ SC advantage 只减组内均值，不除以标准差，也不拒绝组；移除�
 
 R3 路由回放默认开启，全局预算固定为 512 GiB（`RELAX_REPLAY_CAPACITY_MB=524288`），
 由 trial 指定的 13 或 24 个 TQ 存储单元分担，不是每个单元各有 512 GiB。
-使用当前仓库构建的 TransferQueue（当前为 `0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready2`），
-以包含稀疏 readiness 扫描修复；仅更新共享 Relax 源码不会更新镜像内的 TQ 包。
+使用当前仓库构建的 TransferQueue（当前为 `0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4`），
+以包含稀疏 readiness 扫描及 CLEAR_META 增量 shape 清理修复；仅更新共享 Relax 源码不会更新镜像内的 TQ 包。
 TQ 按行索引分片并使用 Ray `SPREAD` 放置；启动后核对实际宿主和 NUMA 内存余量，
 因为分片不保证各单元字节数相等，`SPREAD` 也不是硬性的一节点一单元约束。
 

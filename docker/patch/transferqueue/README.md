@@ -21,6 +21,10 @@ this version, applied once with zero fuzz:
   production storage remain pending. Neither case pads the global-ID range.
 - Evaluate force-fetch readiness in bounded row batches with vectorized Torch
   reductions, preserving requested-index order and existing field/boundary behavior.
+- Maintain nested-field shape counts incrementally. Clearing a few replay bodies
+  no longer scans every surviving body's shape. Overwrites, nested-to-regular
+  conversion, empty-field reset and independent snapshots retain their semantics;
+  legacy checkpoints rebuild the derived counts once on first use.
 
 These incorporate the former source-branch
 `9784ad0-insert-idempotency-drain-terminal.patch` and
@@ -57,7 +61,7 @@ TQ_BUILD_PYTHON=/path/to/build-venv/bin/python \
 
 The environment needs `build`, `setuptools` and `wheel`. The script verifies
 the archive, patch and baseline source hashes, applies the single patch, and builds
-`0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready3`. It verifies the wheel RECORD and
+`0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4`. It verifies the wheel RECORD and
 packaged source hashes, includes `_relax_build.json`, and emits a build receipt.
 Optional second and third arguments provide the patch and a downloaded archive.
 
