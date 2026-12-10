@@ -1089,7 +1089,6 @@ class EnginePool:
         self.revision = 0
         self._topology: Any = None
         self.state = LifecycleState.STARTING
-        self.memory_ready = False
         self._transition = asyncio.Lock()
         self._readiness_changed = asyncio.Event()
         self._disposed = False
@@ -1100,7 +1099,6 @@ class EnginePool:
         async with self._transition:
             self.model_id = options.get("model_id", "default")
             await _blocking(self.start, args, binding, options)
-            self.memory_ready = True
             self.state = LifecycleState.READY
             self._last_health = asyncio.get_running_loop().time()
             self._readiness_changed.set()
@@ -1179,7 +1177,7 @@ class EnginePool:
                 self.state = LifecycleState.DEAD
                 self._readiness_changed.set()
                 raise
-            self.state = LifecycleState.READY
+            self.state = LifecycleState.SLEEPING if "memory" in self.ledger.fences else LifecycleState.READY
             self._last_health = asyncio.get_running_loop().time()
             self.ledger.fences.discard("health")
             self._readiness_changed.set()
@@ -1197,7 +1195,7 @@ class EnginePool:
     async def snapshot(self) -> RoleSnapshot:
         if self._closing:
             raise RuntimeError("Inference manager is closing")
-        ready = self.memory_ready and not self.ledger.fences
+        ready = self.state is LifecycleState.READY and not self.ledger.fences
         models = self._observe_static(ready=ready, state=self.state)
         topology = tuple(
             (
@@ -1234,7 +1232,7 @@ class EnginePool:
         await self._refresh_static_health()
         model_id = resolve_model_id((self.model_id,), model, route_key)
         target = None
-        if self.memory_ready and not self.ledger.fences:
+        if self.state is LifecycleState.READY and not self.ledger.fences:
             urls = [url for _, url, complete in self._replicas() if complete and url]
             if urls:
                 cursor = self._replica_cursor if replica_cursor is None else replica_cursor
@@ -1257,7 +1255,7 @@ class EnginePool:
                     raise RuntimeError("Inference manager is closing")
                 if self.state is LifecycleState.DEAD:
                     raise RuntimeError("Inference manager cannot restore engine residency")
-                if self.memory_ready and not self.ledger.fences:
+                if self.state is LifecycleState.READY and not self.ledger.fences:
                     if model_id in (None, self.model_id) and any(url and ready for _, url, ready in self._replicas()):
                         return
                 await self._readiness_changed.wait()
@@ -1317,7 +1315,6 @@ class EnginePool:
                 raise
             finally:
                 self._readiness_changed.set()
-            self.memory_ready = False
             self.state = LifecycleState.SLEEPING
 
     async def onload(self) -> None:
@@ -1333,7 +1330,6 @@ class EnginePool:
                 raise
             finally:
                 self._readiness_changed.set()
-            self.memory_ready = True
             self.state = LifecycleState.READY
             self.ledger.fences.discard("memory")
 
@@ -1361,7 +1357,6 @@ class EnginePool:
                 await _blocking(self._shutdown_engines)
                 self.static_backend = None
                 self.state = LifecycleState.DEAD
-                self.memory_ready = False
                 for permit in tuple(self.ledger.unfinished_requests):
                     await self.ledger.complete(permit)
             await self.ledger.drain("shutdown", timeout=10)
@@ -1458,7 +1453,6 @@ class RolloutManager(ReloadableMixin):
         self.revision = 0
         self._topology: Any = None
         self.state = LifecycleState.STARTING
-        self.memory_ready = False
         self._transition = asyncio.Lock()
         self._readiness_changed = asyncio.Event()
         self._updates: set[str] = set()
@@ -1610,7 +1604,6 @@ class RolloutManager(ReloadableMixin):
             owner_loop = asyncio.get_running_loop()
             self._on_rollback_failed = lambda: owner_loop.call_soon_threadsafe(self._fail_scale_out_rollback)
             self._on_eviction_settled = lambda: loop.call_soon_threadsafe(self._readiness_changed.set)
-            self.memory_ready = True
             self.state = LifecycleState.READY
             self._readiness_changed.set()
             return self.get_router_address(next(iter(self.servers)))
@@ -1628,7 +1621,7 @@ class RolloutManager(ReloadableMixin):
     async def snapshot(self) -> RoleSnapshot:
         if self._closing:
             raise RuntimeError("Rollout pool is not running")
-        ready = self.memory_ready and not self.ledger.fences
+        ready = self.state is LifecycleState.READY and not self.ledger.fences
         models = self.observe(ready=ready, state=self.state)
         topology = tuple(
             (
@@ -1665,7 +1658,7 @@ class RolloutManager(ReloadableMixin):
         model_id = resolve_model_id(self.servers, model, route_key)
         target = None
         with self._retirement_lock:
-            if self.memory_ready and not self.ledger.fences:
+            if self.state is LifecycleState.READY and not self.ledger.fences:
                 try:
                     target = self.route_target(model_id)
                 except BlockingIOError:
@@ -1695,7 +1688,7 @@ class RolloutManager(ReloadableMixin):
                     raise RuntimeError("Scale-out rollback resource release is unconfirmed")
                 if self.state is LifecycleState.DEAD:
                     raise RuntimeError("Inference manager cannot restore engine residency")
-                if self.memory_ready and not self.ledger.fences:
+                if self.state is LifecycleState.READY and not self.ledger.fences:
                     names = self.servers
                     try:
                         if any(self.route_target(name) for name in names if model_id is None or name == model_id):
@@ -1787,7 +1780,6 @@ class RolloutManager(ReloadableMixin):
                     except BaseException:
                         self.state = LifecycleState.DEAD
                         raise
-                    self.memory_ready = False
                     self.state = LifecycleState.SLEEPING
                 else:
                     # Close admission before even a partial memory transition.
@@ -1799,11 +1791,9 @@ class RolloutManager(ReloadableMixin):
                         self.state = LifecycleState.DEAD
                         raise
                     tags = kwargs.get("tags", args[0] if args else None)
-                    self.memory_ready = method == "onload_kv" or (
-                        method == "onload" and (tags is None or "kv_cache" in tags)
-                    )
-                    self.state = LifecycleState.READY if self.memory_ready else LifecycleState.SLEEPING
-                    if self.memory_ready:
+                    kv_ready = method == "onload_kv" or (method == "onload" and (tags is None or "kv_cache" in tags))
+                    self.state = LifecycleState.READY if kv_ready else LifecycleState.SLEEPING
+                    if kv_ready:
                         self.ledger.fences.discard("memory")
                 return None
         if method == "set_weight_updating":
@@ -1896,7 +1886,6 @@ class RolloutManager(ReloadableMixin):
                 self._dispose_locks()
                 self.servers = None
                 self.state = LifecycleState.DEAD
-                self.memory_ready = False
                 # Pool disposal verifies shutdown of the engines and their Router.
                 for permit in tuple(self.ledger.unfinished_requests):
                     await self.ledger.complete(permit)

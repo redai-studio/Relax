@@ -86,7 +86,7 @@ The deployed service graph depends on the algorithm and execution mode. Colocate
 
 Standard managed SGLang tasks use `RolloutManager` for engine lifecycle and request admission. The CPU `RolloutWorker` runs generation, evaluation and data transfer. Callers obtain the two handles through `get_rollout_manager()` and `get_rollout_worker()`. Public HTTP requests enter through the Rollout service. Admission stays closed during weight updates and memory release until the KV cache is ready.
 
-Standard rollout and evaluation with framework-created placement groups select this path automatically. GenRM, OPD, Agentic, external engines, offline training and custom hooks retain their existing orchestration. The existing `/rollout/engines`
+Standard rollout and evaluation with framework-created placement groups select this path automatically. Eligible tasks with independent GPUs also use managed GenRM and Teacher pools. Colocated auxiliary roles retain their existing orchestration. The existing `/rollout/engines`
 response remains the default; managed tasks additionally expose the Manager's
 discovery snapshot with `?schema_version=2`.
 
