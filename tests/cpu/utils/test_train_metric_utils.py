@@ -29,6 +29,9 @@ def _collect_perf_metrics(monkeypatch, peak_tflops):
     timer = FakeTimer()
     flops_counter = Mock()
     flops_counter.estimate.return_value = (300.0, peak_tflops)
+    # Bare Mocks auto-generate child mocks for unknown attributes; this
+    # counter models a backend without a resolved vision freeze state.
+    flops_counter.vision_freeze_state = None
     logged_metrics = {}
 
     monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
@@ -115,6 +118,9 @@ def test_projection_counts_are_training_only_and_consumed_once(monkeypatch):
     timer.head_projection_tokens = {"lm_head_tokens": 43, "mtp_head_tokens": 41}
     counter = Mock()
     counter.estimate.return_value = (300.0, 100.0)
+    # The resolved vision freeze state is persistent and forwarded on every
+    # estimate call, unlike the once-only head projection counts.
+    counter.vision_freeze_state = (True, True)
     monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
     monkeypatch.setattr(train_metric_utils.tracking_utils, "log", lambda *a, **k: None)
     args = Namespace(
@@ -134,3 +140,4 @@ def test_projection_counts_are_training_only_and_consumed_once(monkeypatch):
     for call in calls[1:]:
         assert "lm_head_tokens" not in call.kwargs
         assert "mtp_head_tokens" not in call.kwargs
+    assert all(call.kwargs["resolved_vision_freeze"] == (True, True) for call in calls)
