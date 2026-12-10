@@ -287,3 +287,44 @@ def test_qwen38_flops_single_weight_vision_freeze_scores_trainable(qwen38_config
     with_one, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256], **policy)
     trainable, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256])
     assert with_one == pytest.approx(trainable)
+
+
+def test_qwen38_flops_block_excluding_vision_freeze_refuses_estimate(qwen38_config):
+    # A regex that keeps one block trainable while freezing every other
+    # visual parameter must not certify the tower: the tower/projection
+    # scope mismatch refuses the estimate instead of missing that block's
+    # backward work.
+    policy = {
+        "train_backend": "fsdp_turbo",
+        "freeze_params_name_list": [r"^model\.visual\.(?!blocks\.1\.)"],
+    }
+    result, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256], **policy)
+    assert result == 0.0
+
+
+def test_qwen38_flops_hf_visual_regex_does_not_freeze_vision_under_megatron(qwen38_config):
+    # Megatron applies freeze regexes to its own vision_model.* names; an
+    # HF-side visual pattern matches nothing there, so the vision branch
+    # keeps its backward accounting instead of being certified frozen.
+    policy = {
+        "train_backend": "megatron",
+        "freeze_params_name_list": [r"^model\.visual\."],
+    }
+    with_pattern, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256], **policy)
+    trainable, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256])
+    assert with_pattern == pytest.approx(trainable)
+
+
+def test_qwen38_flops_megatron_visual_tree_pattern_freezes_vision(qwen38_config):
+    # Megatron's own vision_model.* spelling (per the Qwen3.5 weight
+    # conversion) certifies the full tree the same way the split
+    # --freeze-vision-model/--freeze-vision-projection flags do.
+    policy = {
+        "train_backend": "megatron",
+        "freeze_params_name_list": [r"^vision_model\."],
+    }
+    with_pattern, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256], **policy)
+    with_flags, _ = FlopsCounter(qwen38_config).estimate(
+        [1024], 1.0, images_seqlens=[256], freeze_vision_model=True, freeze_vision_projection=True
+    )
+    assert with_pattern == pytest.approx(with_flags)

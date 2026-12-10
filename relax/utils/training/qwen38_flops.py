@@ -56,6 +56,45 @@ def _qwen38_ple_probes(layer: int, name: str, backend: str | None) -> tuple[str,
     return ()
 
 
+def _qwen38_vision_probes(depth: int, backend: str | None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """One backend's real vision parameter names, as (tower, projection).
+
+    Freeze regexes are written against the parameter names of the backend that
+    applies them: HF/fsdp_turbo matches ``model.visual.*`` (the transformers
+    Qwen3-VL modules), Megatron matches ``vision_model.*`` (the spelling its
+    freeze loop sees and the Qwen3.5 weight conversion maps to the HF names). A
+    regex from one backend never matches the other's names. An unknown backend
+    cannot certify anything, so only the explicit freeze flags apply. Tower
+    probes cover every block: single-weight or block-subset freezes must not
+    certify the whole tree.
+    """
+    if backend in ("fsdp", "fsdp_turbo"):
+        tower = tuple(
+            f"model.visual.blocks.{block}.{leaf}"
+            for block in range(depth)
+            for leaf in ("attn.qkv.weight", "mlp.linear_fc1.weight")
+        )
+        projection = (
+            "model.visual.patch_embed.proj.weight",
+            "model.visual.merger.linear_fc1.weight",
+            "model.visual.merger.linear_fc2.weight",
+        )
+    elif backend == "megatron":
+        tower = tuple(
+            f"vision_model.decoder.layers.{block}.{leaf}"
+            for block in range(depth)
+            for leaf in ("self_attention.linear_qkv.weight", "mlp.linear_fc1.weight")
+        )
+        projection = (
+            "vision_model.patch_embed.proj.weight",
+            "vision_model.merger.linear_fc1.weight",
+            "vision_model.merger.linear_fc2.weight",
+        )
+    else:
+        return (), ()
+    return tower, projection
+
+
 def _estimate_qwen38_flops(
     config: Any, tokens_sum: int, batch_seqlens: list[int], delta_time: float, **kwargs: Any
 ) -> float:
@@ -102,26 +141,17 @@ def _estimate_qwen38_flops(
     ]
     train_ple_branch = not any(frozen_ple[1:])
     images = kwargs.get("images_seqlens") or []
-    # Certify vision freeze scopes from the regexes against the real HF/turbo
-    # visual parameter names, separately for the ViT tower (probe several
-    # blocks so single-weight or layer-subset freezes cannot certify) and for
-    # the projection (patch embedding + merger). Megatron patterns use
-    # different names and never certify here; its split
-    # --freeze-vision-model/--freeze-vision-projection flags still apply below.
+    # Certify vision freeze scopes from the regexes against the backend's
+    # real visual parameter names, separately for the ViT tower (every
+    # block, so single-weight or block-subset freezes cannot certify) and
+    # for the projection (patch embedding + merger). Megatron keeps its
+    # split --freeze-vision-model/--freeze-vision-projection flags.
     vision = getattr(config, "vision_config", None)
-    depth = getattr(vision, "depth", 0)
-    tower_probes = tuple(
-        f"model.visual.blocks.{block}.{leaf}"
-        for block in sorted({0, depth // 2, max(depth - 1, 0)})
-        for leaf in ("attn.qkv.weight", "mlp.linear_fc1.weight")
+    tower_probes, projection_probes = _qwen38_vision_probes(getattr(vision, "depth", 0), backend)
+    tower_pattern_frozen = bool(tower_probes) and all(
+        any(re.search(pattern, probe) for pattern in patterns) for probe in tower_probes
     )
-    projection_probes = (
-        "model.visual.patch_embed.proj.weight",
-        "model.visual.merger.linear_fc1.weight",
-        "model.visual.merger.linear_fc2.weight",
-    )
-    tower_pattern_frozen = all(any(re.search(pattern, probe) for pattern in patterns) for probe in tower_probes)
-    projection_pattern_frozen = all(
+    projection_pattern_frozen = bool(projection_probes) and all(
         any(re.search(pattern, probe) for pattern in patterns) for probe in projection_probes
     )
     frozen_vision = bool(kwargs.get("freeze_vision_model", False)) or tower_pattern_frozen
