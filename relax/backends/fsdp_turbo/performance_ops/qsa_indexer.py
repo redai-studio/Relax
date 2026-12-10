@@ -370,8 +370,6 @@ def qwen4_exp_qsa_indexer_forward_lightning(
     """Drop-in frozen Qwen4ExpTextQSAIndexer forward using CANN V2."""
     batch, sequence, _ = hidden_states.shape
     full_cos, full_sin = position_embeddings
-    if return_block_ids:
-        raise NotImplementedError("Block-ID attention is not supported by this adapter")
     if getattr(self, "qsa_triton_validate_prefix_mask", True):
         from ..performance import validate_lightning_mask
 

@@ -67,4 +67,11 @@ class _GroupedRMSNorm(torch.autograd.Function):
         return grad_x, partial.sum(0).to(weight.dtype), None, None
 
 
-grouped_rmsnorm = _GroupedRMSNorm.apply
+def grouped_rmsnorm(x, weight, group_size, eps):
+    if group_size <= 0 or x.device.type not in ("npu", "privateuseone") or x.shape[-1] % group_size:
+        raise ValueError("Triton grouped RMSNorm requires NPU tensors and complete groups")
+    if group_size > 4096:
+        from .wide_rmsnorm_triton import WideRMSNorm
+
+        return WideRMSNorm.apply(x, weight, group_size, eps)
+    return _GroupedRMSNorm.apply(x, weight, group_size, eps)
