@@ -2,10 +2,10 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 #
 # GLM-5.3-Flash full language-model SFT with frozen vision on 256 GPUs.
-# MODEL_DIR/GLM-5.3-Flash is the original HF checkpoint.
-# DATA_DIR/train.kimi_k3.jsonl contains messages, tools, and image paths.
+# Pass the HF checkpoint via MODEL_DIR, optionally with a relative MODEL_NAME.
+# TRAIN_FILE under DATA_DIR must contain messages, tools, and image paths.
 # From an existing Ray cluster:
-#   MODEL_DIR=... DATA_DIR=... SAVE_DIR=... RELAX_SKIP_CLUSTER_CLEANUP=1 RAY_JOB_ADDRESS=http://ray-head:8265 \
+#   MODEL_DIR=... DATA_DIR=... TRAIN_FILE=... SAVE_DIR=... RELAX_SKIP_CLUSTER_CLEANUP=1 RAY_JOB_ADDRESS=http://ray-head:8265 \
 #     bash scripts/entrypoint/ray-job.sh \
 #       scripts/training/sft/run-glm5.3-flash-320B-A18B-full-256xgpu.sh
 
@@ -13,11 +13,11 @@ set -eo pipefail
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-: "${MODEL_DIR:?Set MODEL_DIR to the model root}"
+: "${MODEL_DIR:?Set MODEL_DIR to the HF checkpoint directory or its parent when using MODEL_NAME}"
 : "${DATA_DIR:?Set DATA_DIR to the dataset root}"
+: "${TRAIN_FILE:?Set TRAIN_FILE to the training JSONL relative to DATA_DIR}"
 : "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}"
-MODEL_NAME="${MODEL_NAME:-GLM-5.3-Flash}"
-HF_CHECKPOINT="${MODEL_DIR}/${MODEL_NAME}"
+HF_CHECKPOINT="${MODEL_DIR}${MODEL_NAME:+/${MODEL_NAME}}"
 ACTOR_GPUS="${ACTOR_GPUS:-256}"
 TP_SIZE="${TP_SIZE:-4}"
 PP_SIZE="${PP_SIZE:-4}"
@@ -25,7 +25,6 @@ CP_SIZE="${CP_SIZE:-4}"
 # TP4 / PP4 / CP4 gives DP4. EP32 with ETP1 gives expert DP2.
 EP_SIZE="${EP_SIZE:-32}"
 RESOURCE="{\"actor\": [1, ${ACTOR_GPUS}], \"sft\": [1, 0]}"
-TRAIN_FILE="${TRAIN_FILE:-train.kimi_k3.jsonl}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/glm5.3-flash}"
 EXP_NAME="${EXP_NAME:-glm5.3-flash-kimi-k3-think-full-256xgpu-cp4-pp4-ep32-deepep-u2-vfrozen-ds1017-pp14-24-24-28}"
 SEQ_LENGTH="${SEQ_LENGTH:-131072}"

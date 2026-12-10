@@ -93,7 +93,7 @@ def check_services_health(args: Namespace, *, managed: bool = False) -> tuple[bo
     return rollout_only, actor_fwd_only
 
 
-def wait_for_previous_eval(max_wait_seconds: float = 1800) -> None:
+def wait_for_previous_eval(max_wait_seconds: int = 1800) -> None:
     """Wait for the existing Rollout evaluation before swapping its weights."""
     try:
         rollout_serve_url = get_serve_url("rollout")
@@ -161,10 +161,8 @@ def complete_inference_step(
         settle(train_group.async_inference_call("finish_training_metrics", step))
         return
     asynchronous = config.fully_async or config.hybrid
-    configured_timeout = getattr(config, "final_eval_wait_timeout", None)
-    max_wait_seconds = float(1800 if configured_timeout is None else configured_timeout)
     if asynchronous:
-        wait_for_previous_eval(max_wait_seconds)
+        wait_for_previous_eval()
         started = time.monotonic()
         rollout_only, actor_fwd_only = check_services_health(config, managed=managed)
         settle(train_group.async_inference_call("record_inference_wait", time.monotonic() - started))
@@ -184,6 +182,6 @@ def complete_inference_step(
         settle(train_group.async_inference_call("finish_training_metrics", step))
     _evaluate_rollout(config, step, asynchronous=asynchronous, managed=managed)
     if step + 1 == config.num_rollout:
-        wait_for_previous_eval(max_wait_seconds)
+        wait_for_previous_eval()
     if asynchronous:
         settle(train_group.async_inference_call("finish_training_metrics", step))

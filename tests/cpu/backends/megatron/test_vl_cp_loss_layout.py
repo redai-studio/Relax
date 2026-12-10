@@ -135,10 +135,7 @@ def test_vl_cp_sft_loss_gradients_and_eval_match_unpartitioned(
                 return h @ weight.T, None
 
             if selective:
-                from relax.backends.megatron.selective_logits import prepare_zigzag_cp_selective_logits
-
-                batch["tokens"] = local_hidden.new_empty((1, local_hidden.size(1)), dtype=torch.long)
-                prepare_zigzag_cp_selective_logits(batch, args, cp_size, rank)
+                prepare_selective_logits_zigzag(batch, args, cp_size, rank, masks_aligned=True)
             value, _ = loss_module.sft_loss_function_chunked(
                 args, batch, local_hidden, reducer, lm_head_forward=project
             )

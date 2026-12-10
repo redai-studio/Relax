@@ -32,17 +32,9 @@ class IpcBucketAllocator:
         live_sources: Iterable[torch.Tensor] = (),
         *,
         reuse_singleton_min_bytes: int | None = None,
-        check_source_allocation: bool = False,
     ) -> None:
-        self.live_storage_ptrs = set()
-        for tensor in live_sources:
-            # Megatron-FSDP stores model weights as DTensors. IPC can alias
-            # their CUDA-local shard, but the wrapper has no backing storage.
-            local_tensor = getattr(tensor, "_local_tensor", tensor)
-            if local_tensor.device == device:
-                self.live_storage_ptrs.add(local_tensor.untyped_storage().data_ptr())
+        self.live_storage_ptrs = {t.untyped_storage().data_ptr() for t in live_sources if t.device == device}
         self.reuse_singleton_min_bytes = reuse_singleton_min_bytes
-        self.check_source_allocation = check_source_allocation
         self.source_allocations_shareable = False
         self._enabled = False
         self._depth = 0
@@ -119,21 +111,3 @@ class IpcBucketAllocator:
             if self._restore_effective_settings is not None:
                 self._setter(self._restore_effective_settings)
             self._setter(self._settings)
-
-    def can_share(self, tensor: torch.Tensor) -> bool:
-        """Check the source allocation, not the current expandable setting.
-
-        Only call for oversized singleton buckets: taking a snapshot for every
-        small chunk would add substantial CPU overhead to weight export.
-        Unknown or expandable storage must use a fresh IPC allocation.
-        """
-        if tensor.device.type != "cuda" or torch.version.hip is not None:
-            return False
-        if torch.cuda.memory.get_allocator_backend() != "native":
-            return False
-        pointer = tensor.untyped_storage().data_ptr()
-        return any(
-            segment.get("is_expandable") is False
-            and segment["address"] <= pointer < segment["address"] + segment["total_size"]
-            for segment in torch.cuda.memory_snapshot()
-        )

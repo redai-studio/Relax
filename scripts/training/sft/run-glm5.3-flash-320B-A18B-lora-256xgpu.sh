@@ -1,11 +1,11 @@
 #!/bin/bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 #
-# GLM-5.3-Flash multimodal LoRA SFT on 256 GPUs using the Kimi K3 Think dataset.
-# MODEL_DIR/GLM-5.3-Flash is the original HF checkpoint.
-# DATA_DIR/train.kimi_k3.jsonl contains messages, tools, and image paths.
+# GLM-5.3-Flash multimodal LoRA SFT on 256 GPUs.
+# Pass the HF checkpoint via MODEL_DIR, optionally with a relative MODEL_NAME.
+# TRAIN_FILE under DATA_DIR must contain messages, tools, and image paths.
 # From an existing Ray cluster:
-#   MODEL_DIR=... DATA_DIR=... SAVE_DIR=... RELAX_SKIP_CLUSTER_CLEANUP=1 RAY_JOB_ADDRESS=http://ray-head:8265 \
+#   MODEL_DIR=... DATA_DIR=... TRAIN_FILE=... SAVE_DIR=... RELAX_SKIP_CLUSTER_CLEANUP=1 RAY_JOB_ADDRESS=http://ray-head:8265 \
 #     bash scripts/entrypoint/ray-job.sh \
 #       scripts/training/sft/run-glm5.3-flash-320B-A18B-lora-256xgpu.sh
 
@@ -13,8 +13,9 @@ set -eo pipefail
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-: "${MODEL_DIR:?Set MODEL_DIR to the model root}"
+: "${MODEL_DIR:?Set MODEL_DIR to the HF checkpoint directory or its parent when using MODEL_NAME}"
 : "${DATA_DIR:?Set DATA_DIR to the dataset root}"
+: "${TRAIN_FILE:?Set TRAIN_FILE to the training JSONL relative to DATA_DIR}"
 : "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}"
 
 DSA_KERNEL_BACKEND="${DSA_KERNEL_BACKEND:-tilelang}"
@@ -23,8 +24,7 @@ if [[ "${DSA_KERNEL_BACKEND}" == "tilelang" ]]; then
 else
     DEFAULT_DSA_SELECTION_REUSE=0
 fi
-MODEL_NAME="${MODEL_NAME:-GLM-5.3-Flash}"
-HF_CHECKPOINT="${MODEL_DIR}/${MODEL_NAME}"
+HF_CHECKPOINT="${MODEL_DIR}${MODEL_NAME:+/${MODEL_NAME}}"
 ACTOR_GPUS="${ACTOR_GPUS:-256}"
 TP_SIZE="${TP_SIZE:-4}"
 PP_SIZE="${PP_SIZE:-2}"
@@ -32,10 +32,9 @@ CP_SIZE="${CP_SIZE:-4}"
 # TP4 / PP2 / CP4 gives DP8. Keep expert sharding at EP32.
 EP_SIZE="${EP_SIZE:-32}"
 RESOURCE="{\"actor\": [1, ${ACTOR_GPUS}], \"sft\": [1, 0]}"
-TRAIN_FILE="${TRAIN_FILE:-train.kimi_k3.jsonl}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/glm5.3-flash}"
 EXP_NAME="${EXP_NAME:-glm5.3-flash-kimi-k3-think-lora-256xgpu-cp4-pp2-ep32-deepep-u2}"
-# HiClimb experiment 87 uses a separate packed-token budget from Megatron's seq-length.
+# The packed-token budget is separate from Megatron's sequence length.
 SEQ_LENGTH="${SEQ_LENGTH:-4096}"
 # Keep a 128K packed-token budget when changing the CP size.
 MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-$((131072 / CP_SIZE))}"

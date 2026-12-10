@@ -18,14 +18,6 @@ def supports_selective_head_rows(output_layer: torch.nn.Module) -> bool:
     return not isinstance(output_layer, TELMHeadColumnParallelLinear)
 
 
-def prepare_zigzag_cp_selective_logits(batch: dict, args: Namespace, cp_size: int, cp_rank: int) -> None:
-    """Plan global THD rows from CPU-held loss masks."""
-    masks_aligned = batch["tokens"].device.type == "cpu"
-    if not masks_aligned and batch.get("selective_loss_masks_cpu") is None:
-        return
-    prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, masks_aligned=masks_aligned)
-
-
 def prepare_selective_logits(batch: dict, args: Namespace) -> None:
     """Attach per-microbatch indices before pinning/copying the CPU batch.
 

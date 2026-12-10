@@ -1835,18 +1835,8 @@ def sft_loss_function_chunked(
     if plans and cp_size == 1 and Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
         # Compare the CPU-built plan against the actual supervision mask
         # after multimodal expansion and alignment.
-        local_masks = get_cp_local_loss_masks(
-            batch["total_lengths"],
-            batch["response_lengths"],
-            batch["loss_masks"],
-            args.qkv_format,
-            batch.get("max_seq_lens"),
-            batch.get("padded_total_lengths"),
-            dynamic_cp_size=batch.get("dynamic_cp_size"),
-            dynamic_cp_rank=batch.get("dynamic_cp_rank"),
-        )
         coverage = []
-        for mask, (full_rows, indices) in zip(local_masks, plans, strict=True):
+        for mask, (full_rows, indices) in zip(batch["loss_masks"], plans, strict=True):
             flat = mask.reshape(-1)
             if flat.numel() != full_rows or flat.device != indices.device:
                 raise ValueError("Selective SFT logits metadata does not match the loss mask")

@@ -177,6 +177,8 @@ def test_glm_shared_layers_omit_indexer_parameters_and_skip_computation(attentio
     assert not any(n.startswith(("wq_b", "wk", "k_norm", "weights_proj")) for n in shared.state_dict())
     value = torch.randn(5, 1, 8, requires_grad=True)
     params = _packed()
+    with pytest.raises(ValueError, match="same PP/VPP stage"):
+        shared(value, None, packed_seq_params=params)
     out, _ = full(value, None, packed_seq_params=params)
     out, _ = shared(out, None, packed_seq_params=params)
     out.square().sum().backward()

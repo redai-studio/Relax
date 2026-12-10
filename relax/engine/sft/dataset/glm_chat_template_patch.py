@@ -2,6 +2,7 @@
 
 """Adapt GLM-5.3-Flash's native template for explicit non-thinking requests."""
 
+import re
 from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any
@@ -14,6 +15,13 @@ _NATIVE_GATE = "{%- if (not clear_thinking or loop.index0 > ns.last_user_index) 
 _PLAIN_GATE = "{%- if enable_thinking is false -%}{{- '</think>' -}}" + _NATIVE_GATE.replace("if ", "elif ", 1)
 _NATIVE_CUE = "<|assistant|>{{- '<think>' -}}"
 _MODE_CUE = "<|assistant|>{{- '</think>' if enable_thinking is false else '<think>' -}}"
+_DYNAMIC_HEADER = re.compile(r"""['"]<\|['"]\s*~[^~]*(?:\.role|\[\s*['"]role['"]\s*\])\s*~\s*['"]\|>""")
+
+
+def is_glm_chat_template(template: object) -> bool:
+    return isinstance(template, str) and (
+        ("<|assistant|>" in template and "<|user|>" in template) or bool(_DYNAMIC_HEADER.search(template))
+    )
 
 
 @lru_cache(maxsize=32)

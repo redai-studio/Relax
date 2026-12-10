@@ -54,8 +54,8 @@ class IndexerFunction(torch.autograd.Function):
 
         if topk_indices is None:
             index_score, topk_indices = pytorch_topk_with_invalid_padding(logits, topk)
-
-        index_score = pytorch_extract_topk_scores(logits, topk_indices)
+        else:
+            index_score = pytorch_extract_topk_scores(logits, topk_indices)
 
         ctx.save_for_backward(index_q, index_k, weights, cu_seqlen_ks, cu_seqlen_ke, topk_indices)
         ctx.topk = topk

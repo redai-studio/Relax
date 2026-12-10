@@ -78,7 +78,6 @@ def _expert_adapter_worker(rank: int, rendezvous: str) -> None:
                 tp_group=local,
             )
             wrapper = child if memory_level == 0 else SimpleNamespace(chained_optimizers=[child, optimizer])
-            wrapper.scale_loss = lambda loss: loss
             exclude_replicated_expert_adapter_grads_from_norm(wrapper, ep_rank=rank)
             assert not param.shared
             assert master.shared == (rank > 0)
@@ -93,7 +92,6 @@ def _expert_adapter_worker(rank: int, rendezvous: str) -> None:
             )
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(training, "get_args", lambda: args)
-                patch.setattr(training.mpu, "get_expert_model_parallel_group", lambda: pg_collection.ep)
                 patch.setattr(training, "resident_sft_param_overlap_enabled", lambda _args: False)
                 patch.setattr(training, "should_disable_forward_pre_hook", stop_after_setup)
                 patch.setattr(training, "available_memory", lambda: {})
@@ -101,7 +99,7 @@ def _expert_adapter_worker(rank: int, rendezvous: str) -> None:
                 for step in (1, 2):
                     # Run the actual train() setup on every rollout, before any backward.
                     with pytest.raises(SetupComplete):
-                        training.train(0, [chunk], wrapper, None, [[]], [])
+                        training.train(0, [chunk], SimpleNamespace(scale_loss=lambda loss: loss), None, [[]], [])
                     assert not hasattr(param, "_expert_parallel_grad_hook")
                     optimizer.zero_grad()
                     chunk.zero_grad()

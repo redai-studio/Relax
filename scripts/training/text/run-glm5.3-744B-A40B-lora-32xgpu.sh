@@ -7,17 +7,18 @@
 # MODEL_DIR, DATA_DIR and SAVE_DIR must be visible on all nodes.
 # Use an explicit BF16 export; the original GLM-5.3 release has FP8 metadata.
 # Submit through the established cluster entrypoint, for example:
-#   MODEL_DIR=... DATA_DIR=... SAVE_DIR=... EVAL_DATA=... RAY_JOB_ADDRESS=http://ray-head:8265 \
+#   MODEL_DIR=... DATA_DIR=... TRAIN_FILE=... SAVE_DIR=... EVAL_DATA=... RAY_JOB_ADDRESS=http://ray-head:8265 \
 #     bash scripts/entrypoint/ray-job.sh scripts/training/text/run-glm5.3-744B-A40B-lora-32xgpu.sh
 
 set -eo pipefail
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
-: "${MODEL_DIR:?Set MODEL_DIR to the model root}"
+: "${MODEL_DIR:?Set MODEL_DIR to the HF checkpoint directory or its parent when using MODEL_NAME}"
+HF_CHECKPOINT="${MODEL_DIR}${MODEL_NAME:+/${MODEL_NAME}}"
 : "${DATA_DIR:?Set DATA_DIR to the dataset root}"
+: "${TRAIN_FILE:?Set TRAIN_FILE to the training JSONL relative to DATA_DIR}"
 : "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}"
-MODEL_NAME="${MODEL_NAME:-glm53-base-dequant-bf16}"
 if [[ -z "${EVAL_CONFIG:-}" ]]; then
     : "${EVAL_DATA:?Set EVAL_DATA to the fixed evaluation JSONL or provide EVAL_CONFIG}"
 fi
@@ -36,8 +37,8 @@ fi
 source "${SCRIPT_DIR}/../../models/glm5.3-744B-A40B.sh"
 
 CKPT_ARGS=(
-    --hf-checkpoint "${MODEL_DIR}/${MODEL_NAME}"
-    --ref-load "${MODEL_DIR}/${MODEL_NAME}"
+    --hf-checkpoint "${HF_CHECKPOINT}"
+    --ref-load "${HF_CHECKPOINT}"
     --megatron-to-hf-mode bridge
     --load "${SAVE_DIR}/${EXP_NAME}"
     --save "${SAVE_DIR}/${EXP_NAME}"
@@ -56,7 +57,7 @@ LORA_ARGS=(
 )
 
 ROLLOUT_ARGS=(
-    --prompt-data "${DATA_DIR}/train.jsonl"
+    --prompt-data "${DATA_DIR}/${TRAIN_FILE}"
     --input-key prompt
     --label-key label
     --apply-chat-template

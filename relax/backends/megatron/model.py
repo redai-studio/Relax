@@ -2022,10 +2022,7 @@ def train(
         )
 
         # Fused accumulation writes main_grad; remove the eager grad hooks before backward.
-        from relax.utils.training.lora_grad_sync import mark_expert_adapter_optimizer_replicas
-
         enable_expert_parallel_grad_sync_in_finalize(model)
-        mark_expert_adapter_optimizer_replicas(optimizer, expert_group=mpu.get_expert_model_parallel_group())
         finalize_grads_func = finalize_model_grads_with_expert_adapter_sync
     config.finalize_model_grads_func = (
         partial(_finalize_model_grads_with_memory_release, finalize_grads_func=finalize_grads_func)
@@ -2465,9 +2462,9 @@ def _install_vision_supplement(bridge, reference_hf_dir):
         )
         return None
 
-    from relax.utils.hf_export import bf16_export_reference_loader
+    from relax.models.qwen3_8.precision import get_bf16_reference_loader
 
-    bf16_weight = bf16_export_reference_loader(bridge)
+    bf16_weight = get_bf16_reference_loader(bridge)
     original_save_generator = source.save_generator
 
     def save_generator(generator, *args, **kwargs):

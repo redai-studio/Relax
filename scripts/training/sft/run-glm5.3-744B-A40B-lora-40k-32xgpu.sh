@@ -17,10 +17,10 @@ set -eo pipefail
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
-: "${MODEL_DIR:?Set MODEL_DIR to the model root}"
+: "${MODEL_DIR:?Set MODEL_DIR to the HF checkpoint directory or its parent when using MODEL_NAME}"
+HF_CHECKPOINT="${MODEL_DIR}${MODEL_NAME:+/${MODEL_NAME}}"
 : "${PROMPT_DATA:?Set PROMPT_DATA to the training JSONL path}"
 : "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}"
-MODEL_NAME="${MODEL_NAME:-GLM-5.3}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/glm5.3}"
 EXP_NAME="${EXP_NAME:-glm5.3-sft-lora-40k-32xgpu}"
 NUM_ROLLOUT="${NUM_ROLLOUT:-1000}"
@@ -40,8 +40,8 @@ fi
 source "${SCRIPT_DIR}/../../models/glm5.3-744B-A40B.sh"
 
 CKPT_ARGS=(
-    --hf-checkpoint "${MODEL_DIR}/${MODEL_NAME}"
-    --ref-load "${MODEL_DIR}/${MODEL_NAME}"
+    --hf-checkpoint "${HF_CHECKPOINT}"
+    --ref-load "${HF_CHECKPOINT}"
     --megatron-to-hf-mode bridge
     --load "${SAVE_DIR}/${EXP_NAME}"
     --save "${SAVE_DIR}/${EXP_NAME}"

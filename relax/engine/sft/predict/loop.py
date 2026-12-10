@@ -18,7 +18,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from relax.engine.sft.dataset.chat_template import _to_chat_messages, resolve_sft_template_kwargs
+from relax.engine.sft.dataset.chat_template import _merge_per_sample_kwargs, _to_chat_messages
 from relax.engine.sft.dataset.glm_chat_template_patch import (
     patch_glm53_thinking_template,
     try_patch_glm53_chat_template,
@@ -180,17 +180,18 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
                 continue
             prompt_msgs, reference = split_prompt_and_reference(sample)
             try:
-                patch_result = resolve_sft_template_kwargs(
-                    sample,
-                    tokenizer=tokenizer,
-                    apply_chat_template_kwargs=apply_chat_template_kwargs,
-                    patchers=(try_patch_glm53_chat_template,),
-                )
+                sample_kwargs = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
+                template = sample_kwargs.get("chat_template") or getattr(tokenizer, "chat_template", None)
+                patch_result = try_patch_glm53_chat_template(sample, template, sample_kwargs)
                 template_kwargs = {}
-                if patch_result.patch_name is not None:
+                if patch_result is not None:
                     prompt_msgs = _to_chat_messages(sample)[: len(prompt_msgs)]
-                    template_kwargs = patch_result.kwargs
-                    template_kwargs.update(continue_final_message=False, return_assistant_tokens_mask=False)
+                    template_kwargs = dict(
+                        patch_result.kwargs,
+                        chat_template=patch_result.template,
+                        continue_final_message=False,
+                        return_assistant_tokens_mask=False,
+                    )
                 template_kwargs.update(tools=sample.tools, tokenize=False, add_generation_prompt=True)
                 prompt = tokenizer.apply_chat_template(prompt_msgs, **template_kwargs)
             except Exception:

@@ -4,20 +4,20 @@
 # Geometry3K visual geometry, BF16 GLM-5.3-Flash LoRA GRPO, 32 colocated GPUs.
 # Use absolute model, data (including image paths), and checkpoint directories
 # visible on every Ray node. Set RAY_JOB_ADDRESS to the cluster's Jobs HTTP URL.
-#   MODEL_DIR=/shared/models DATA_DIR=/shared/data/geometry3k \
-#     SAVE_DIR=/shared/checkpoints RELAX_SKIP_CLUSTER_CLEANUP=1 \
-#     bash examples/geometry3k_rl/scripts/run-glm5.3-flash-lora-32xgpu.sh
+#   MODEL_DIR=... DATA_DIR=... TRAIN_FILE=... EVAL_FILE=... \
+#     SAVE_DIR=... RAY_JOB_ADDRESS=... RELAX_SKIP_CLUSTER_CLEANUP=1 \
+#     bash scripts/training/multimodal/run-glm5.3-flash-lora-32xgpu.sh
 
 set -eo pipefail
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
-: "${MODEL_DIR:?Set MODEL_DIR to a model directory shared by all Ray nodes}"
+: "${MODEL_DIR:?Set MODEL_DIR to the shared BF16 HF checkpoint directory or its parent when using MODEL_NAME}"
 : "${DATA_DIR:?Set DATA_DIR to a data directory shared by all Ray nodes}"
+: "${TRAIN_FILE:?Set TRAIN_FILE to the training JSONL relative to DATA_DIR}"
 : "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint directory shared by all Ray nodes}"
-MODEL_NAME="${MODEL_NAME:-relax-sft/glm5.3-flash-opensearch-vl-32xgpu/bf16/model-base}"
-HF_CHECKPOINT="${MODEL_DIR}/${MODEL_NAME}"
+HF_CHECKPOINT="${MODEL_DIR}${MODEL_NAME:+/${MODEL_NAME}}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/rl/geometry3k}"
 EXP_NAME="${EXP_NAME:-glm5.3-flash-geometry3k-lora-32xgpu}"
 NUM_ROLLOUT="${NUM_ROLLOUT:-8}"
@@ -29,11 +29,11 @@ MAX_PROMPT_LEN=1024
 MAX_CONTEXT_LEN=$((MAX_PROMPT_LEN + MAX_RESPONSE_LEN))
 EVAL_CONTEXT_LEN=$((MAX_PROMPT_LEN + EVAL_MAX_RESPONSE_LEN))
 SGLANG_CONTEXT_LEN=$((MAX_CONTEXT_LEN > EVAL_CONTEXT_LEN ? MAX_CONTEXT_LEN : EVAL_CONTEXT_LEN))
-EVAL_FILE="${EVAL_FILE:-${DATA_DIR}/validation-pilot.jsonl}"
+: "${EVAL_FILE:?Set EVAL_FILE to the evaluation JSONL path}"
 EVAL_NAME="${EVAL_NAME:-geometry3k_validation_pilot}"
 now=$(date "+%Y%m%d-%H%M%S")
 
-for input in "${HF_CHECKPOINT}/config.json" "${DATA_DIR}/train.jsonl" "${EVAL_FILE}"; do
+for input in "${HF_CHECKPOINT}/config.json" "${DATA_DIR}/${TRAIN_FILE}" "${EVAL_FILE}"; do
     if [[ ! -s "${input}" ]]; then
         echo "Missing checkpoint or data input: ${input}" >&2
         exit 1
@@ -86,7 +86,7 @@ LORA_ARGS=(
 )
 
 ROLLOUT_ARGS=(
-    --prompt-data "${DATA_DIR}/train.jsonl"
+    --prompt-data "${DATA_DIR}/${TRAIN_FILE}"
     --input-key prompt
     --label-key label
     --multimodal-keys '{"image":"images"}'

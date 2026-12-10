@@ -20,10 +20,3 @@ def test_glm_short_packed_sequences_preserve_causal_topk_and_invalid_padding(glm
     assert torch.all(indices[:, 5:] == -1)
     assert torch.all(scores[indices == -1] == -torch.inf)
     torch.testing.assert_close(module.pytorch_extract_topk_scores(logits, indices), scores)
-
-
-def test_glm_topk_respects_configured_width(glm_modules):
-    module = glm_modules("ops.indexer")
-    scores, indices = module.pytorch_topk_with_invalid_padding(torch.tensor([[1.0, 4.0, 3.0]]), 2)
-    torch.testing.assert_close(scores, torch.tensor([[4.0, 3.0]]))
-    torch.testing.assert_close(indices, torch.tensor([[1, 2]], dtype=torch.int32))

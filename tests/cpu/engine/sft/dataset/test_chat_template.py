@@ -25,7 +25,6 @@ from relax.engine.sft.dataset.gemma4_chat_template_patch import (
     GEMMA4_SFT_TOOL_TURN_BOUNDARY_SENTINEL,
     try_patch_gemma4_thinking,
 )
-from relax.engine.sft.dataset.glm_chat_template_patch import patch_glm53_thinking_template
 from relax.engine.sft.dataset.sample import (
     CanonicalMessage,
     CanonicalSample,
@@ -1359,17 +1358,6 @@ def test_glm53_sft_respects_per_sample_thinking():
     assert_render("<think>R</think>A", "R</think>A")
     sample.metadata["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "medium"}
     assert_render("</think>A", "A")
-    assert (
-        tokenizer.apply_chat_template(
-            _to_chat_messages(sample)[:-1],
-            chat_template=patch_glm53_thinking_template(tokenizer.chat_template),
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=False,
-            reasoning_effort="high",
-        )
-        == expected_prompt + "</think>"
-    )
     sample.metadata["apply_chat_template_kwargs"] = {"enable_thinking": True}
     assert_render("<think>R</think>A", "R</think>A")
 

@@ -512,11 +512,10 @@ class UpdateWeightFromTensor:
         """version++, flush caches, process buckets with pipelining.
 
         Pipelining: overlap chunk N's IPC transfer with chunk N+1's HF
-        conversion + serialization + Gloo gather. For chunks at or above
-        ``update_weight_buffer_size``, ordinary IPC gather leaders wait for
-        the receiver before converting the next chunk. Other members may
-        begin conversion earlier. Retained ranks coordinate large-chunk
-        waits, and routed experts coordinate after every chunk.
+        conversion + serialization + Gloo gather.  At most two chunks'
+        GPU tensors are alive simultaneously (bounded by
+        ``update_weight_buffer_size``). Routed experts complete each IPC before
+        advancing the iterator to agree on failures before the next collective.
 
         In LoRA merge mode the adapters are folded into the base weights during
         HF export so the rollout engine serves one merged model; otherwise all
@@ -570,16 +569,6 @@ class UpdateWeightFromTensor:
         dist.barrier(group=get_gloo_group())
 
         megatron_local_weights = live_weights if retained else self.weights_getter()
-        if not retained and self._ipc_engine is not None:
-            # A caller can return live weights when it uses no CPU backuper.
-            # SGLang may mutate weights in place, so protect source storage too.
-            self._ipc_bucket_allocator = IpcBucketAllocator(
-                make_current_torch_device(),
-                megatron_local_weights.values(),
-                reuse_singleton_min_bytes=self.args.update_weight_buffer_size,
-                check_source_allocation=True,
-            )
-            self._ipc_allocator_version = self.weight_version
 
         if self.lora_enabled and self.lora_merge_mode:
             renamed = {strip_param_name_prefix(k): v for k, v in megatron_local_weights.items()}
@@ -620,25 +609,12 @@ class UpdateWeightFromTensor:
                     else self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights)
                 )
                 for hf_named_tensors in hf_chunks:
-                    drain_chunk = self._route_experts or (
-                        sum(tensor.nbytes for _, tensor in hf_named_tensors) >= self.args.update_weight_buffer_size
-                    )
-                    if retained and not self._route_experts:
-                        # Every rank must wait on the same IPC round before
-                        # entering the next conversion or packing collective.
-                        agreed = torch.tensor(int(drain_chunk), dtype=torch.int32, device="cpu")
-                        dist.all_reduce(agreed, op=dist.ReduceOp.MAX, group=pack_error_group)
-                        drain_chunk = bool(agreed.item())
-                    if drain_chunk and not self._route_experts:
-                        self._wait_for_ipc(prev_refs, all_ranks=retained)
-                        prev_refs = []
-                        prev_long_lived_tensors = long_lived_tensors = None
                     dispatch_errors = []
                     current_refs, long_lived_tensors = self._send_hf_params(
                         hf_named_tensors, dispatch_errors=dispatch_errors, pack_error_group=pack_error_group
                     )
-                    if drain_chunk:
-                        self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors) or None, all_ranks=retained)
+                    if self._route_experts:
+                        self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors) or None)
                         current_refs = []
                     else:
                         self._wait_for_ipc(
@@ -651,9 +627,9 @@ class UpdateWeightFromTensor:
                             self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors))
                     prev_long_lived_tensors = long_lived_tensors
                     prev_refs, current_refs = current_refs, []
-                    if drain_chunk:
+                    if self._route_experts:
                         prev_long_lived_tensors = long_lived_tensors = None
-                    if drain_chunk or retained:
+                    if self._route_experts or retained:
                         # The IPC payload keeps its backing storage alive until ACK.
                         del hf_named_tensors
                     device_utils.maybe_backend_barrier_on_weight_chunk(group=get_gloo_group())
@@ -1149,28 +1125,28 @@ def _send_to_colocated_engine(
 def _pack_native_bucket(named_tensors, bucket_allocator):
     reuse_singleton_min_bytes = bucket_allocator.reuse_singleton_min_bytes
     with bucket_allocator.allocation():
-        if reuse_singleton_min_bytes is not None and FlattenedTensorMetadata is not None and len(named_tensors) == 1:
+        if (
+            reuse_singleton_min_bytes is not None
+            and FlattenedTensorMetadata is not None
+            and bucket_allocator.source_allocations_shareable
+            and len(named_tensors) == 1
+        ):
             name, tensor = named_tensors[0]
             if (
-                tensor.is_contiguous()
+                tensor.dtype == torch.bfloat16
+                and tensor.is_contiguous()
                 and tensor.nbytes >= reuse_singleton_min_bytes
                 # SGLang model loaders may modify IPC inputs in place.
                 and tensor.untyped_storage().data_ptr() not in bucket_allocator.live_storage_ptrs
             ):
-                if bucket_allocator.check_source_allocation:
-                    can_reuse = getattr(
-                        FlattenedTensorBucket, "supports_multi_dtypes", False
-                    ) and bucket_allocator.can_share(tensor)
-                else:
-                    can_reuse = tensor.dtype == torch.bfloat16 and bucket_allocator.source_allocations_shareable
-                if can_reuse:
-                    # The sender keeps this view alive until the receiver ACK.
-                    return {
-                        "flattened_tensor": tensor.reshape(-1).view(torch.uint8),
-                        "metadata": [
-                            FlattenedTensorMetadata(name, tensor.shape, tensor.dtype, 0, tensor.nbytes, tensor.nbytes)
-                        ],
-                    }
+                # The native receiver still sees the same flattened format.
+                # The retained sender keeps this view alive until the bucket ACK.
+                return {
+                    "flattened_tensor": tensor.reshape(-1).view(torch.uint8),
+                    "metadata": [
+                        FlattenedTensorMetadata(name, tensor.shape, tensor.dtype, 0, tensor.nbytes, tensor.nbytes)
+                    ],
+                }
         bucket = FlattenedTensorBucket(named_tensors=named_tensors)
     return {"flattened_tensor": bucket.get_flattened_tensor(), "metadata": bucket.get_metadata()}
 

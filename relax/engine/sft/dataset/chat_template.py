@@ -14,18 +14,14 @@ import hashlib
 import os
 import re
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Protocol
 
 import torch
 
-from relax.engine.sft.dataset.chat_template_patch import (
-    TemplatePatcher,
-    TemplatePatchResult,
-    apply_chat_template_patchers,
-)
+from relax.engine.sft.dataset.chat_template_patch import TemplatePatchResult, apply_chat_template_patchers
 from relax.engine.sft.dataset.deepseek_chat_template_patch import (
     _EMBEDDED_THINK_INDICES_KEY,
     split_embedded_thinking,
@@ -36,7 +32,7 @@ from relax.engine.sft.dataset.gemma4_chat_template_patch import (
     GEMMA4_SFT_TOOL_TURN_BOUNDARY_SENTINEL,
     try_patch_gemma4_thinking,
 )
-from relax.engine.sft.dataset.glm_chat_template_patch import try_patch_glm53_chat_template
+from relax.engine.sft.dataset.glm_chat_template_patch import is_glm_chat_template, try_patch_glm53_chat_template
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     is_qwen38_chat_template,
     split_qwen38_leading_thinking,
@@ -490,12 +486,8 @@ class _GLMDialect:
     _user = "<|user|>"
     _headers = ("<|system|>", _user, "<|assistant|>", _observation)
 
-    _dynamic_header = re.compile(r"""['"]<\|['"]\s*~[^~]*(?:\.role|\[\s*['"]role['"]\s*\])\s*~\s*['"]\|>""")
-
     def matches(self, template: str | None) -> bool:
-        return bool(template) and (
-            "<|assistant|>" in template and "<|user|>" in template or bool(self._dynamic_header.search(template))
-        )
+        return is_glm_chat_template(template)
 
     _probe_marker = re.compile(r"\x00relax-glm-mask:(\d+):\d+\x00")
 
@@ -1269,12 +1261,11 @@ def _merge_per_sample_kwargs(sample: CanonicalSample, apply_chat_template_kwargs
     return {**(apply_chat_template_kwargs or {}), **(per_sample or {})}
 
 
-def resolve_sft_template_kwargs(
+def _resolve_sft_template_kwargs(
     sample: CanonicalSample,
     *,
     tokenizer,
     apply_chat_template_kwargs: dict | None,
-    patchers: Sequence[TemplatePatcher] = _CHAT_TEMPLATE_PATCHERS,
 ) -> TemplatePatchResult:
     """Merge template kwargs and apply the unique matching model adapter."""
     merged = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
@@ -1283,7 +1274,7 @@ def resolve_sft_template_kwargs(
         sample,
         effective_template,
         merged,
-        patchers=patchers,
+        patchers=_CHAT_TEMPLATE_PATCHERS,
     )
 
 
@@ -1351,7 +1342,7 @@ def render_text_chat_batch(
             )
         ):
             continue
-        result = resolve_sft_template_kwargs(
+        result = _resolve_sft_template_kwargs(
             sample, tokenizer=tokenizer, apply_chat_template_kwargs=apply_chat_template_kwargs
         )
         if (
@@ -1465,7 +1456,7 @@ def render_with_loss_mask(
         )
         ids, mask = encode_kimi_k3_sft(tokenizer, request)
         return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long)
-    patch_result = resolve_sft_template_kwargs(
+    patch_result = _resolve_sft_template_kwargs(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
@@ -1544,7 +1535,7 @@ def render_to_text(
         return tokenizer.apply_chat_template(
             request["messages"], tools=request["tools"], tokenize=False, **request["kwargs"]
         )
-    patch_result = resolve_sft_template_kwargs(
+    patch_result = _resolve_sft_template_kwargs(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
