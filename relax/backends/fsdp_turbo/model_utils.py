@@ -1689,24 +1689,43 @@ def _qwen4_exp_fsdp_order(model: torch.nn.Module, distributed: Any) -> Iterator[
         dense.update(modules)
         return {unit: modules[unit] for _, unit in fsp._post_order_traverse(root) if unit in modules}
 
+    set_prefetch = fsp.set_modules_to_prefetch
+
+    def _configure(root, modules, plan, experts, moe_blocks):
+        if root is not model or not plan.num_to_forward_prefetch:
+            return set_prefetch(root, modules, plan, experts, moe_blocks)
+
+        if plan.num_to_backward_prefetch:
+            set_prefetch(root, modules, replace(plan, num_to_forward_prefetch=0), experts, moe_blocks)
+
+        # Turbo registers A2A waits from these same mappings immediately after this call.
+        if distributed.ep_plan is not None and distributed.ep_plan.apply_efsdp_modules:
+            owners, _ = fsp.get_layer_expert_units(root, distributed.ep_plan, dense)
+            experts.clear()
+            experts.update(owners)
+
+        forward = replace(plan, num_to_backward_prefetch=0)
+        modules.clear()
+        if plan.prefetch_modules is None:
+            # Vision is optional. Only prefetch its blocks once the tower actually runs.
+            visual = getattr(model.model, "visual", None)
+            if visual is not None:
+                vision = {unit: dense.pop(unit) for unit in visual.modules() if unit in dense}
+                if vision:
+                    set_prefetch(root, vision, forward, experts)
+            for unit in (model.model, model.model.get_input_embeddings()):
+                if unit in dense:
+                    modules[unit] = dense[unit]
+        modules.update(dense)
+        set_prefetch(root, modules, forward, experts)
+
     fsp.get_fsdp_modules = _post_order
+    fsp.set_modules_to_prefetch = _configure
     try:
         yield
     finally:
         fsp.get_fsdp_modules = get_modules
-
-    plan = distributed.fsdp_plan
-    if not dense or not plan.num_to_forward_prefetch:
-        return
-    experts = {}
-    if distributed.ep_plan is not None and distributed.ep_plan.apply_efsdp_modules:
-        experts, _ = fsp.get_layer_expert_units(model, distributed.ep_plan, dense)
-
-    # Qwen looks up tokens before calling the vision tower or language backbone.
-    if plan.prefetch_modules is None:
-        first = (model.model, model.model.get_input_embeddings())
-        dense = {unit: dense[unit] for unit in first if unit in dense} | dense
-    fsp.set_modules_to_prefetch(model, dense, replace(plan, num_to_backward_prefetch=0), experts)
+        fsp.set_modules_to_prefetch = set_prefetch
 
 
 def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
