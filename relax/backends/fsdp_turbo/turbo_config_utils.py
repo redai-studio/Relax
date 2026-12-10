@@ -145,7 +145,7 @@ def _load_turbo_admin_key(args) -> str | None:
     """Return the Turbo admin key, or ``None`` outside fsdp_turbo / without a
     key file."""
     key_file = os.environ.get(_ADMIN_KEY_FILE_ENV)
-    if args.train_backend != "fsdp_turbo" or not key_file:
+    if getattr(args, "train_backend", None) != "fsdp_turbo" or not key_file:
         return None
     with open(key_file) as stream:
         if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) & 0o077:
