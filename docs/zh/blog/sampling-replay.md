@@ -2,7 +2,7 @@
 title: "Sampling Replay：截断采样下的 RL 训练稳定性与稀疏传输"
 date: '2026-12-10'
 author:
-  name: Echo-Nie
+  name: 聂宇旋
   github: Echo-Nie
 cover:
   src: /images/blog/sampling-replay/cover.webp

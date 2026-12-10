@@ -2,7 +2,7 @@
 title: "Sampling Replay in Relax: Stable RL with truncated sampling and sparse transfers"
 date: '2026-12-10'
 author:
-  name: Echo-Nie
+  name: 聂宇旋
   github: Echo-Nie
 cover:
   src: /images/blog/sampling-replay/cover.webp

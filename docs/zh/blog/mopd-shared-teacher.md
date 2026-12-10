@@ -5,7 +5,7 @@ cover:
   src: /images/blog/mopd-shared-teacher/cover.webp
   alt: Relax Shared Teacher 的权重热切换与共享调度
 author:
-  name: Ryan
+  name: 伊优
   github: DrRyanHuang
 ---
 

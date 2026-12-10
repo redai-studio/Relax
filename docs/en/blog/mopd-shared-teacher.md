@@ -5,7 +5,7 @@ cover:
   src: /images/blog/mopd-shared-teacher/cover.webp
   alt: Shared Teacher switches weights and schedules replicas independently
 author:
-  name: Ryan
+  name: 伊优
   github: DrRyanHuang
 ---
 
