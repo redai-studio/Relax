@@ -727,12 +727,8 @@ class UnifiedMegatronSource:
         def _safe_group_size(group_fn: Any, size_fn: Any) -> int:
             if not mpu.model_parallel_is_initialized():
                 return 1
-            group = group_fn()
-            if group is not None and getattr(group, "group", _MISSING) is None:
-                ranks = group.group_info.get("ranks")
-                if ranks:
-                    return max(1, len(ranks))
-            return max(1, int(size_fn()))
+            _, size = _group_rank_and_size(group_fn(), rank_fn=lambda: 0, size_fn=size_fn)
+            return max(1, size)
 
         tp_size = _safe_group_size(mpu.get_tensor_model_parallel_group, mpu.get_tensor_model_parallel_world_size)
 

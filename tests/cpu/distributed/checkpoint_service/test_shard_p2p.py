@@ -1529,3 +1529,141 @@ def test_expert_fallback_uses_native_gpu_export_and_retains_expert_pgs_on_demand
     updater._retain_shard_p2p_fallback_groups(required_group_kinds=frozenset({"pp", "ep", "etp"}))
     assert retained_calls[-1] == [pp_pg, ep_pg, etp_pg]
     assert updater._shard_p2p_fallback_group_kinds == frozenset({"pp", "ep", "etp"})
+
+
+def test_plan_and_bind_parallel_launch_and_partial_failure_drain() -> None:
+    """Verify `plan_and_bind` launches `init_endpoint` and `bind_schedule`
+    across all rollout engines before awaiting, passes filtered remote senders,
+    and drains already-launched futures on partial launch failure."""
+    from relax.backends.sglang.shard_p2p_loader import decode_command
+    from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import ColocateShardP2PDriver
+
+    src_regions = [
+        SourceRegionSpec(
+            source_rank=0,
+            source_param="w",
+            logical_param="w",
+            region=TensorRegion(MatrixShard((0, 0), (4, 4)), 4, 2, 0),
+            dtype="torch.bfloat16",
+        )
+    ]
+    cand = {"w": {"shape": [4, 4], "dtype": "torch.bfloat16"}}
+
+    def _init_reply(engine_idx: int, cmd: dict) -> dict:
+        base = cmd["base_rollout_rank"]
+        return {
+            "success": True,
+            "message": json.dumps(
+                {
+                    "op": "init_endpoint",
+                    "replies": [
+                        {
+                            "rollout_rank": base,
+                            "replica_id": cmd["replica_id"],
+                            "tp_rank": 0,
+                            "pp_rank": 0,
+                            "identity": {"hostname": f"h{engine_idx}", "boot_id": f"b{engine_idx}", "device_index": 0},
+                            "endpoint": {"agent_metadata": "", "rx_ptrs": [], "device_index": 0},
+                            "target_regions": [
+                                {
+                                    "target_rank": base,
+                                    "param": "w",
+                                    "hf": "w",
+                                    "offset": [0, 0],
+                                    "shape": [4, 4],
+                                    "stride": 4,
+                                    "itemsize": 2,
+                                    "storage_offset": 0,
+                                    "dtype": "torch.bfloat16",
+                                    "nbytes": 32,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+        }
+
+    # 1. Happy path: launch all engines before waiting for both init_endpoint and bind_schedule.
+    events: list[str] = []
+    bind_cmds: list[dict] = []
+    driver = ColocateShardP2PDriver(rank=0, local_rank=0, world_size=1, gloo_group=None, device=torch.device("cpu"))
+
+    def _launch_ok(engine_idx: int, payload: list[tuple[str, torch.Tensor]]) -> tuple[int, dict]:
+        cmd = decode_command(payload)
+        events.append(f"launch:{cmd['op']}:{engine_idx}")
+        if cmd["op"] == "bind_schedule":
+            bind_cmds.append(cmd)
+        return (engine_idx, cmd)
+
+    def _wait_ok(futures: list[tuple[int, dict]]) -> list[dict]:
+        out = []
+        for engine_idx, cmd in futures:
+            events.append(f"wait:{cmd['op']}:{engine_idx}")
+            if cmd["op"] == "init_endpoint":
+                out.append(_init_reply(engine_idx, cmd))
+            else:
+                out.append({"success": True, "message": json.dumps({"op": "bind_schedule", "replies": []})})
+        return out
+
+    sched = driver.plan_and_bind(
+        rollout_engines=[0, 1],
+        source_regions=src_regions,
+        all_logical_params=["w"],
+        rpc_caller=lambda *_a: (_ for _ in ()).throw(AssertionError("should use async path")),
+        candidate_specs=cand,
+        async_rpc_launcher=_launch_ok,
+        rpc_waiter=_wait_ok,
+        engine_gpu_counts=[1, 1],
+    )
+    assert sched.direct_logical_params == frozenset({"w"})
+    assert events == [
+        "launch:init_endpoint:0",
+        "launch:init_endpoint:1",
+        "wait:init_endpoint:0",
+        "wait:init_endpoint:1",
+        "launch:bind_schedule:0",
+        "launch:bind_schedule:1",
+        "wait:bind_schedule:0",
+        "wait:bind_schedule:1",
+    ]
+    assert [cmd["remote_srcs_by_dst"] for cmd in bind_cmds] == [{"0": [0]}, {"1": [0]}]
+    driver.close()
+
+    # 2. Partial launch failure during init_endpoint and bind_schedule must drain launched futures.
+    for fail_op in ("init_endpoint", "bind_schedule"):
+        drained: list[tuple[str, int]] = []
+        d = ColocateShardP2PDriver(
+            rank=0, local_rank=0, world_size=1, gloo_group=None, slot_bytes=4096, device=torch.device("cpu")
+        )
+
+        def _launch_fail(engine_idx: int, payload, _fail_op=fail_op):
+            cmd = decode_command(payload)
+            if cmd["op"] == _fail_op and engine_idx == 1:
+                raise RuntimeError(f"{_fail_op} launch boom")
+            return (engine_idx, cmd)
+
+        def _wait_drain(futures: list[tuple[int, dict]], _drained=drained) -> list[dict]:
+            out = []
+            for engine_idx, cmd in futures:
+                _drained.append((cmd["op"], engine_idx))
+                if cmd["op"] == "init_endpoint":
+                    out.append(_init_reply(engine_idx, cmd))
+                else:
+                    out.append({"success": True, "message": json.dumps({"op": "bind_schedule", "replies": []})})
+            return out
+
+        with pytest.raises(RuntimeError, match=f"{fail_op} launch boom"):
+            d.plan_and_bind(
+                rollout_engines=[0, 1],
+                source_regions=src_regions,
+                all_logical_params=["w"],
+                rpc_caller=lambda *_a: (_ for _ in ()).throw(AssertionError("should use async path")),
+                candidate_specs=cand,
+                async_rpc_launcher=_launch_fail,
+                rpc_waiter=_wait_drain,
+                engine_gpu_counts=[1, 1],
+            )
+        assert (fail_op, 0) in drained
+        assert (fail_op, 1) not in drained
+        d.close()
