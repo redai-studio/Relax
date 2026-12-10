@@ -138,10 +138,8 @@ async def test_completion_weight_version_skips_rpc_when_observability_off():
     shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
     assert not shard._trajectory_recorder.enabled
     shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=AsyncMock()))
-    shard._generation_backend = SimpleNamespace(get_default_weight_version=AsyncMock())
-    assert await shard._completion_weight_version(session) == (None, None)
+    assert await shard._completion_weight_version(session) is None
     shard._lora_runtime.status.remote.assert_not_awaited()
-    shard._generation_backend.get_default_weight_version.assert_not_awaited()
 
 
 async def test_completion_weight_version_returns_none_on_hung_rpc(monkeypatch):
@@ -154,7 +152,7 @@ async def test_completion_weight_version_returns_none_on_hung_rpc(monkeypatch):
     # status.remote() is sync in Ray and returns an awaitable ObjectRef.
     shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=Mock(return_value=hung)))
     started = time.monotonic()
-    assert await shard._completion_weight_version(session) == (None, None)
+    assert await shard._completion_weight_version(session) is None
     assert time.monotonic() - started < 1.0
     shard._lora_runtime.status.remote.assert_called_once()
 
@@ -187,9 +185,8 @@ async def test_completion_stamp_reads_the_release_ledger_at_the_event(tmp_path):
     host, manager = _runtime_host()
     publish(manager, 4)
     shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=lambda: host.status()))
-    completion, engine_default = await shard._completion_weight_version(session)
+    completion = await shard._completion_weight_version(session)
     assert completion == "4"  # the ledger value where the finalize marker lands
-    assert engine_default is None  # managed path: no separate probe event
 
     stats = compute_sample_stats(
         [dataclasses.asdict(span) for span in ir.pending_weight_version_spans],
@@ -197,7 +194,7 @@ async def test_completion_stamp_reads_the_release_ledger_at_the_event(tmp_path):
         effective_ranges=[(0, 1)],
         completion_weight_version=completion,
     )
-    assert stats["newest_segment_lag"] == 2  # 5 - 3: includes the tool-wait release
+    assert stats["newest_lag"] == 2  # 5 - 3: includes the tool-wait release
     assert stats["post_generation_lag"] == 1  # 5 - 4: the wait past the boundary
 
 
@@ -243,9 +240,8 @@ async def test_completion_stamp_carries_a_commit_that_races_the_marker(tmp_path)
     await asyncio.wait_for(entered.wait(), 2.0)  # the status RPC is waiting at the gate
     publish(manager, 5)
     gated.set()
-    completion, engine_default = await asyncio.wait_for(read_task, 2.0)
+    completion = await asyncio.wait_for(read_task, 2.0)
     assert completion == "5"  # the boundary is the marker's arrival at the ledger
-    assert engine_default is None
 
     stats = compute_sample_stats(
         [dataclasses.asdict(span) for span in ir.pending_weight_version_spans],
@@ -253,7 +249,7 @@ async def test_completion_stamp_carries_a_commit_that_races_the_marker(tmp_path)
         effective_ranges=[(0, 1)],
         completion_weight_version=completion,
     )
-    assert stats["newest_segment_lag"] == 2  # 5 - 3: bound from the newest segment
+    assert stats["newest_lag"] == 2  # 5 - 3: bound from the newest segment
     assert stats["post_generation_lag"] == 0  # from the marker's arrival, v5 was already in force
 
 
@@ -267,55 +263,7 @@ async def test_completion_stamp_is_unknown_when_the_status_has_no_default(tmp_pa
     )
     assert shard._trajectory_recorder.enabled
     shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=AsyncMock(return_value={})))
-    assert await shard._completion_weight_version(session) == (None, None)
-
-
-async def test_completion_stamp_is_unknown_on_ordinary_paths(tmp_path):
-    """No publication ledger on the ordinary paths: the wait stays unknown.
-
-    colocate/hybrid/traditional DCS expose only per-engine labels behind router
-    discovery, readable only after termination. The probe answering 5 must not
-    become the boundary; it stays in the separate engine-default slot so the
-    audit keeps its approximation column without inventing a wait.
-    """
-
-    shard, session = _completion_version_shard()
-    shard._trajectory_recorder = ShardTrajectoryRecorder(
-        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test", dump_agentic_obs_media=False),
-        shard_ordinal=0,
-    )
-    assert shard._trajectory_recorder.enabled
-    shard._lora_runtime = None
-    shard._apply_generate_result(_requeue_ir(), _result([97], "stop", "3"), session=session)
-    shard._generation_backend = SimpleNamespace(get_default_weight_version=AsyncMock(return_value="5"))
-    assert await shard._completion_weight_version(session) == (None, "5")
-
-
-async def test_engine_probe_failure_leaves_both_slots_unknown(tmp_path, monkeypatch):
-    # A dead worker, an empty discovery, or a slow probe must never fail or
-    # delay finalization: the engine-default observation degrades to unknown,
-    # like the runtime status failures above, and the boundary was never
-    # available on this path to begin with.
-    monkeypatch.setattr(service_module, "_COMPLETION_VERSION_TIMEOUT_S", 0.05)
-    shard, session = _completion_version_shard()
-    shard._trajectory_recorder = ShardTrajectoryRecorder(
-        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test", dump_agentic_obs_media=False),
-        shard_ordinal=0,
-    )
-    assert shard._trajectory_recorder.enabled
-    shard._lora_runtime = None
-    hung = asyncio.get_running_loop().create_future()
-    shard._generation_backend = SimpleNamespace(get_default_weight_version=Mock(return_value=hung))
-    started = time.monotonic()
-    assert await shard._completion_weight_version(session) == (None, None)
-    assert time.monotonic() - started < 1.0
-    shard._generation_backend.get_default_weight_version.assert_called_once()
-
-    # A hard probe failure (discovery down, HTTP error) follows the same rule.
-    shard._generation_backend = SimpleNamespace(
-        get_default_weight_version=AsyncMock(side_effect=RuntimeError("router unreachable"))
-    )
-    assert await shard._completion_weight_version(session) == (None, None)
+    assert await shard._completion_weight_version(session) is None
 
 
 async def test_apply_generate_result_records_span_per_attempt():

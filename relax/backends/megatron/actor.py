@@ -368,29 +368,6 @@ class _SFTPrepackedDeviceIterator:
         self._next_ready_event = None
 
 
-def _consumed_weight_version(updater: Any, engine_client: Any) -> str | None:
-    """Weight version the actor consumed, per weight-management mode.
-
-    Colocate/hybrid track it on weight_updater. Pure fully-async reads the
-    backend, but which counter matters: managed LoRA publication labels
-    generation from its own version sequence (``session.lora_binding
-    .version_id``) and only advances the engine default on the publications it
-    confirms, so consumption must read the same publisher — a
-    ``capacity_skipped`` step keeps serving the previous version. The
-    traditional NCCL path uses the backend's published ordinal, which the
-    rollout engine echoes back in ``meta_info``. Offline SFT publishes no
-    weights.
-    """
-    if updater is not None:
-        return str(updater.weight_version)
-    if engine_client is not None:
-        # create_client() constructs the backend at startup, so it always
-        # exists here; a ``None`` version means no publication is confirmed yet.
-        version = engine_client.backend.published_weight_version
-        return str(version) if version is not None else None
-    return None
-
-
 class MegatronTrainRayActor(TrainRayActor):
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         super().set_rollout_manager(rollout_manager)
@@ -911,10 +888,28 @@ class MegatronTrainRayActor(TrainRayActor):
         self.weights_backuper.backup("actor", on_device=getattr(self, "_weights_backup_on_device", False))
 
     def _consumed_weight_version(self) -> str | None:
-        return _consumed_weight_version(
-            getattr(self, "weight_updater", None),
-            getattr(self, "checkpoint_engine_client", None),
-        )
+        """Weight version the actor consumed, per weight-management mode.
+
+        Colocate/hybrid track it on weight_updater. Pure fully-async reads the
+        backend, but which counter matters: managed LoRA publication labels
+        generation from its own version sequence (``session.lora_binding
+        .version_id``) and only advances the engine default on the publications
+        it confirms, so consumption must read the same publisher — a
+        ``capacity_skipped`` step keeps serving the previous version. The
+        traditional NCCL path uses the backend's published ordinal, which the
+        rollout engine echoes back in ``meta_info``. Offline SFT publishes no
+        weights.
+        """
+        updater = getattr(self, "weight_updater", None)
+        if updater is not None:
+            return str(updater.weight_version)
+        engine_client = getattr(self, "checkpoint_engine_client", None)
+        if engine_client is not None:
+            # create_client() constructs the backend at startup, so it always
+            # exists here; a ``None`` version means no publication is confirmed yet.
+            version = engine_client.backend.published_weight_version
+            return str(version) if version is not None else None
+        return None
 
     @timer
     def sleep(self, keep_process_groups: bool = False) -> None:

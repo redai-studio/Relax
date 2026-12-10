@@ -102,8 +102,7 @@ def test_session_export_to_audit_cli_carries_the_completion_version(tmp_path, ro
         reward={"score": 0.8},
         metadata={},
         output_records=(),
-        finalize_events={},
-        completion_version="4",
+        finalize_events={"generation_complete_weight_version": "4"},
     )
     asyncio.run(shard._trajectory_recorder.aclose())
 
@@ -163,7 +162,7 @@ def test_session_export_to_audit_cli_carries_the_completion_version(tmp_path, ro
     (detail,) = [json.loads(line) for line in out.splitlines() if line.strip()]
     assert detail["confirmed"] is True
     assert detail["consumed_weight_version"] == "7"
-    assert detail["newest_segment_lag"] == 4  # 7 - 3: bound from the newest segment
+    assert detail["newest_lag"] == 4  # 7 - 3: bound from the newest segment
     assert detail["post_generation_lag"] == 3  # 7 - 4: the wait after completion
 
 

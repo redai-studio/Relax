@@ -3624,7 +3624,7 @@ class AgenticSessionShard:
         finalize_arrive_at = time.time()
         outcome: _SessionResultPayload
         failure = None
-        completion_version, engine_default_version = await self._completion_weight_version(session)
+        completion_version = await self._completion_weight_version(session)
         async with session.lock:
             finalize_lock_acquired_at = time.time()
             if session.phase is not SessionPhase.ACTIVE:
@@ -3632,25 +3632,22 @@ class AgenticSessionShard:
             session.phase = SessionPhase.FINALIZING
             try:
                 output = cast(SessionResources, session.resources).process.output
+                # The completion stamp rides with the finalize timestamps: both
+                # land in the trajectory trace's ``events`` mapping via
+                # ``_build_sample``, and ``None`` (unknown boundary) writes
+                # nothing rather than publishing a guess.
                 finalize_events = {
                     "finalize_arrive_at": finalize_arrive_at,
                     "finalize_lock_acquired_at": finalize_lock_acquired_at,
                     "finalize_start_at": time.time(),
+                    "generation_complete_weight_version": completion_version,
                 }
-                if engine_default_version is not None:
-                    # Ordinary paths only: the late worker probe, read after
-                    # the boundary. On the managed path this is None — the
-                    # boundary itself was read from the publication ledger at
-                    # the completion event, and writing that same value here
-                    # too would publish one read under two names.
-                    finalize_events["engine_default_weight_version"] = engine_default_version
                 outcome = self._build_session_export_transport(
                     session=session,
                     reward=output.reward,
                     metadata=output.metadata,
                     output_records=output.records,
                     finalize_events=finalize_events,
-                    completion_version=completion_version,
                 )
             except AgentExecutionError as error:
                 logger.error(
@@ -3669,117 +3666,60 @@ class AgenticSessionShard:
                 failure = ("export_failed", "infra", str(outcome))
         await self._finish_session(session, outcome, failure=failure)
 
-    async def _completion_weight_version(self, session: _SessionRecord) -> tuple[str | None, str | None]:
-        """Confirmed release sampled where the completion marker meets the
-        ledger.
+    async def _completion_weight_version(self, session: _SessionRecord) -> str | None:
+        """Confirmed release read where the completion marker meets the ledger.
 
-        Returns ``(completion, engine_default)``. The completion stamp is read
-        once at the start of finalize — the point on the completion path
+        Read once at the start of finalize — the point on the completion path
         closest to the completion event itself — and only from a publication
-        ledger that carries confirmed releases in the same version-id space the
+        ledger carrying confirmed releases in the same version-id space the
         span labels use. On the managed LoRA path that ledger is the runtime's
         ``default_version`` (``LoRAVersionManager.commit`` advances it, and
         only then), so a release that landed while the Session's last tool call
-        was still returning is included. Unknown (``None``) rather than
-        guessed when the ledger cannot be read.
+        was still returning is included. The finalize marker arrives at the
+        actor as one status RPC, and the reply is the ledger snapshot taken
+        where that marker lands — the same single event loop the commits run
+        on, so the stamp and every publication are totally ordered and no
+        cross-process clock comparison is involved. Every release committing
+        between the Session's completion and the read is folded into the stamp,
+        so the wait undercounts all of them — the guide documents this bounded
+        approximation explicitly. Paths with no ledger to read (the ordinary
+        colocate/hybrid/traditional-DCS paths) leave the completion stamp
+        ``None`` and the wait unknown — never a substitute observation.
 
-        The boundary itself lives on the runtime: the finalize marker arrives
-        at the actor as one status RPC, and the reply is the ledger snapshot
-        taken where that marker lands — the same single event loop the commits
-        run on, so the stamp and every publication are totally ordered and no
-        cross-process clock comparison is involved. The edge sits after the
-        Session's completion event by one RPC transit, and every release
-        committing between the Session's completion and the status read is
-        folded into the stamp, so the wait undercounts all of them — there is
-        no bound of one release; the guide documents this bounded
-        approximation explicitly. Failed, timed-out, or empty reads
-        leave the wait unknown — never a substitute observation.
-
-        Two earlier sources were rejected as the boundary and must not return.
-        A probe of the engine's default version cannot serve: it is read after
-        termination (and involves router discovery), so a release landing in
-        between is misattributed and the wait underreports. The Session's own
-        last reported attempt version cannot serve either: the final tool wait
-        publishes without any new attempt, so the echo of the last attempt
-        misses releases that landed after it and before the Session completed —
-        the very releases that separate the wait from the newest-segment age.
-        A wall-clock comparison of the finalize-entry instant against the
-        ledger's commit timestamp cannot serve either: the two sides run on
-        different processes with no trusted skew bound, so neither direction
-        of the comparison is provable. When no ledger exists to read (the
-        ordinary colocate/hybrid/traditional-DCS paths expose only a per-engine
-        HTTP label behind discovery), the completion stamp is ``None`` and the
-        wait stays unknown.
-
-        The second element, ``engine_default``, is a separate late
-        approximation probed at finalize time after the boundary. On the
-        ordinary paths (no managed runtime) it comes from one worker probe and
-        feeds the ``engine_default_weight_version`` observation only; on the
-        managed path the runtime status read at the boundary already reports
-        the ledger value, so the completion stamp carries it and no separate
-        engine-default observation is written — writing both would publish one
-        read under two names and invite reading the pair as two observations.
-        This is audit metadata only, so with observability off these queries
-        would be pure extra RPCs: skip them. With observability on, the reads
-        stay bounded by ``_COMPLETION_VERSION_TIMEOUT_S`` — a queued or slow
-        reply must not delay the normal export.
+        Observability metadata only: with dumping off the query would be a pure
+        extra RPC on the finalize path, so it is skipped; the read stays bounded
+        by ``_COMPLETION_VERSION_TIMEOUT_S`` so a queued or slow reply cannot
+        delay the normal export.
         """
 
-        # getattr, not attribute access: a half-constructed shard (no __init__,
-        # e.g. test harnesses) must not crash the finalize path.
-        runtime = getattr(self, "_lora_runtime", None)
         if not self._trajectory_recorder.enabled:
-            # Observability off: no query at all — the recorder-disabled short
-            # circuit precedes every other branch.
-            return None, None
-        if runtime is not None:
-            try:
-                status = await asyncio.wait_for(runtime.status.remote(), timeout=_COMPLETION_VERSION_TIMEOUT_S)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "agentic_obs: completion weight version timed out after %ss for session_id=%s",
-                    _COMPLETION_VERSION_TIMEOUT_S,
-                    session.session_id,
-                )
-                return None, None
-            except Exception as error:  # noqa: BLE001 - observability must not fail finalization
-                logger.warning(
-                    "agentic_obs: completion weight version unavailable for session_id=%s: %s: %s",
-                    session.session_id,
-                    type(error).__name__,
-                    error,
-                )
-                return None, None
-            default = status.get("default_version") if isinstance(status, dict) else None
-            # The ledger snapshot taken where the finalize marker lands is the
-            # boundary itself; a missing value (no publisher, bare status
-            # shape) leaves the wait unknown rather than borrowing any other
-            # observation.
-            return (None if default is None else str(default)), None
+            return None
+        if self._lora_runtime is None:
+            # Ordinary path: no publication ledger at the completion event, so
+            # the boundary stays unknown.
+            return None
         try:
-            probed = await asyncio.wait_for(
-                self._generation_backend.get_default_weight_version(),
-                timeout=_COMPLETION_VERSION_TIMEOUT_S,
-            )
+            status = await asyncio.wait_for(self._lora_runtime.status.remote(), timeout=_COMPLETION_VERSION_TIMEOUT_S)
         except asyncio.TimeoutError:
             logger.warning(
-                "agentic_obs: engine default weight version timed out after %ss for session_id=%s",
+                "agentic_obs: completion weight version timed out after %ss for session_id=%s",
                 _COMPLETION_VERSION_TIMEOUT_S,
                 session.session_id,
             )
-            return None, None
+            return None
         except Exception as error:  # noqa: BLE001 - observability must not fail finalization
             logger.warning(
-                "agentic_obs: engine default weight version unavailable for session_id=%s: %s: %s",
+                "agentic_obs: completion weight version unavailable for session_id=%s: %s: %s",
                 session.session_id,
                 type(error).__name__,
                 error,
             )
-            return None, None
-        # Ordinary path: no ledger at the completion event, so the boundary
-        # stays unknown; the probe feeds only the separate engine-default
-        # observation.
-        return None, probed
+            return None
+        default = status.get("default_version") if isinstance(status, dict) else None
+        # The ledger snapshot taken where the finalize marker lands is the
+        # boundary itself; a missing value (no publisher, bare status shape)
+        # leaves the wait unknown rather than borrowing any other observation.
+        return None if default is None else str(default)
 
     def _build_session_export_transport(
         self,
@@ -3789,7 +3729,6 @@ class AgenticSessionShard:
         metadata: dict[str, Any],
         output_records: tuple[dict[str, Any], ...],
         finalize_events: dict[str, float],
-        completion_version: str | None = None,
     ) -> SessionExportTransport:
         forest = cast(SessionForest, session.forest)
         prepared: list[tuple[str, dict[str, Any]]] = []
@@ -3816,7 +3755,6 @@ class AgenticSessionShard:
                     metadata=unit_metadata,
                     mutate_node=False,
                     finalize_events=finalize_events,
-                    completion_version=completion_version,
                 )
                 sample.sample_export_id = self._trajectory_recorder.next_sample_export_id()
                 sample.agentic_group_id = session.group.group_id
@@ -3830,7 +3768,6 @@ class AgenticSessionShard:
                 metadata=metadata,
                 mutate_node=True,
                 finalize_events=finalize_events,
-                completion_version=completion_version,
             )
             sample.sample_export_id = self._trajectory_recorder.next_sample_export_id()
             sample.agentic_group_id = session.group.group_id
@@ -3881,7 +3818,6 @@ class AgenticSessionShard:
         metadata: dict[str, Any],
         mutate_node: bool,
         finalize_events: dict[str, float],
-        completion_version: str | None = None,
     ) -> Any:
         lineage = forest.lineage(state_hash)
         if not any(node.kind == "resp" for node in lineage):
@@ -3889,18 +3825,14 @@ class AgenticSessionShard:
         node = lineage[-1]
         if mutate_node:
             _merge_export_metadata(node.export_metadata_patch, metadata)
-            events = agentic_trace_events(node.export_metadata_patch)
-            events.update(finalize_events)
-            events["generation_complete_weight_version"] = completion_version
+            agentic_trace_events(node.export_metadata_patch).update(finalize_events)
         sample = forest.build_sample(leaf_state_hash=state_hash, tokenizer=self._generation_backend.tokenizer)
         prepare_replay_export(sample, self.args)
         if reward is not None:
             sample.reward = copy.deepcopy(reward)
         if not mutate_node:
             _merge_export_metadata(sample.metadata, metadata)
-            events = agentic_trace_events(sample.metadata)
-            events.update(finalize_events)
-            events["generation_complete_weight_version"] = completion_version
+            agentic_trace_events(sample.metadata).update(finalize_events)
         mark_sample_agentic_event(sample, "finalize_end_at")
         return sample
 

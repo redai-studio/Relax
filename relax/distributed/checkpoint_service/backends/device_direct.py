@@ -183,8 +183,6 @@ class DeviceDirectBackend(CommBackend):
         # engines advances it, so generation labels and training consumption
         # stamps stay on one sequence.
         self.weight_version = 0
-        # Every call, including actor_fwd-only refreshes that publish nothing.
-        self.weight_sync_attempts = 0
         self.http_client = httpx.Client(timeout=30.0)
         self.coordinator_url = coordinator_url
         self.lock = lock
@@ -848,7 +846,7 @@ class DeviceDirectBackend(CommBackend):
         model parameters (non-expert then expert), then resume generation.
 
         ``weight_version`` is the published ordinal generation reports back in
-        ``meta_info``, so it advances when this call pushes weights to the
+        ``meta_info``, so it advances only when this call pushes weights to the
         rollout engines. An ``actor_fwd_only`` call still moves tensors, but
         only to the reference model — generation keeps serving the previous
         ordinal, and counting the call would label the next generation one
@@ -860,14 +858,17 @@ class DeviceDirectBackend(CommBackend):
         sequence (``session.lora_binding.version_id``), so this counter is only
         the ordinal of the traditional weight-sync paths.
         """
-        self.weight_sync_attempts += 1
         if self._skip_empty_actor_fwd_ref_sync:
             # All TP ranks know the receiver topology. Avoid gathering full
             # raw weights (especially PLE) when only rollout consumes them.
             if actor_fwd_only:
                 return
             rollout_only = True
-        if not actor_fwd_only:
+        # The ordinal advances with the base-weight push below; the adapter-mode
+        # publish advances after its own confirmed push instead (a collective
+        # delta-skip publishes nothing), and the managed path uses the
+        # publisher's own confirmed sequence.
+        if not actor_fwd_only and not (self._lora_adapter_mode and rollout_only and self._lora_sync.base_sync_done):
             self.weight_version += 1
         managed = self.managed_lora_publication_enabled
         if managed:
@@ -1061,7 +1062,13 @@ class DeviceDirectBackend(CommBackend):
             self._publish_managed_lora()
         elif self._lora_adapter_mode and not actor_fwd_only:
             try:
-                self._push_lora_adapter_distributed(first_sync=not self._lora_sync.adapter_loaded)
+                # Advance the ordinal only after a confirmed publish: the
+                # collective delta-skip returns False on every rank (the skip
+                # decision is collective), and a push failure raises into the
+                # shared push_error path before generation resumes, so the
+                # advance below never runs on a failed or skipped call.
+                if self._push_lora_adapter_distributed(first_sync=not self._lora_sync.adapter_loaded):
+                    self.weight_version += 1
             except Exception as e:  # noqa: BLE001 - shared with the other ranks below
                 logger.exception("LoRA adapter push failed; keeping generation paused for shutdown")
                 push_error = e
@@ -1646,9 +1653,13 @@ class DeviceDirectBackend(CommBackend):
             .to(param.dtype)
         )
 
-    def _push_lora_adapter_distributed(self, *, first_sync: bool) -> None:
+    def _push_lora_adapter_distributed(self, *, first_sync: bool) -> bool:
         """Export the HF adapter and broadcast it to every rollout SGLang
         engine over the existing NCCL weight-update group — no disk IO.
+
+        Returns whether this call actually published (``False`` on the
+        collective delta-skip: nothing reached the engines, so the caller must
+        not advance ``weight_version`` or stamp them).
 
         Mirrors the base-weight NCCL path (``_update_bucket_weights_from_distributed``):
         rank 0 fans out metadata via ``_batch_request("/update_lora_from_distributed")``
@@ -1677,14 +1688,12 @@ class DeviceDirectBackend(CommBackend):
             logger.debug("LoRA adapter unchanged on all ranks, skipping adapter push")
             self._lora_sync.prev_state = new_state
             # Nothing reaches the rollout engines, so they keep serving the
-            # adapter — and the ordinal — from the previous sync. The caller
-            # already advanced ``weight_version`` for this call; undo it, or
-            # generation would label its tokens one version newer than the
-            # adapter it actually sampled from and every consumption age would
-            # read one too high. ``weight_sync_attempts`` stays advanced: the
-            # attempt did happen, it just published nothing.
-            self.weight_version -= 1
-            return
+            # adapter — and the ordinal — from the previous sync. Returning
+            # False is what keeps the caller from advancing ``weight_version``:
+            # advancing would label generation's tokens one version newer than
+            # the adapter it actually sampled from and read every consumption
+            # age one too high.
+            return False
 
         # Export full HF-format adapter tensors (bridge TP-gathers internally), then gather across
         # PP to rank 0 (== PP-rank 0, the group src) for a single broadcast; other ranks get None.
@@ -1740,16 +1749,17 @@ class DeviceDirectBackend(CommBackend):
                     offset += count
                 ray.get(futures)
                 # The adapter payload carries no version, so without this the engines keep
-                # labeling generation with the first base ordinal while ``weight_version``
-                # advances every push — every consumption age would read that push count too
-                # high. Stamp the just-published ordinal before generation resumes; failure
-                # flows into the caller's push_error path (fail on every rank, stay paused).
-                # ``abort_all_requests=False`` mirrors the ``sglang_engine`` wrapper: generation
-                # is already paused here, so no in-flight request needs aborting.
+                # labeling generation with the first base ordinal — every consumption age
+                # would read one too high. Stamp the ordinal this push publishes (the caller
+                # advances ``weight_version`` to it only after this returns True) before
+                # generation resumes; failure flows into the caller's push_error path (fail
+                # on every rank, stay paused). ``abort_all_requests=False`` mirrors the
+                # ``sglang_engine`` wrapper: generation is already paused here, so no
+                # in-flight request needs aborting.
                 ray.get(
                     self._batch_request(
                         "/update_weight_version",
-                        {"new_version": str(self.weight_version), "abort_all_requests": False},
+                        {"new_version": str(self.weight_version + 1), "abort_all_requests": False},
                     )
                 )
                 logger.info(
@@ -1761,6 +1771,7 @@ class DeviceDirectBackend(CommBackend):
             finally:
                 ray.get(self.lock.release.remote())
         self._lora_sync.prev_state = new_state
+        return True
 
 
 @ray.remote

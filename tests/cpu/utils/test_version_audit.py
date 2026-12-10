@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 
 from relax.utils.agentic_obs.version_audit import (
-    VersionOrdinals,
     compute_run_summary,
     compute_sample_stats,
     main,
@@ -54,8 +53,6 @@ class TestSampleStats:
         assert stats["oldest_lag"] == 6  # 7 - 1
         assert stats["newest_lag"] == 4  # 7 - 3
         assert stats["token_weighted_lag"] == pytest.approx(5.0)  # (6*2+4*2)/4
-        # Age of the newest segment, which equals the newest lag here.
-        assert stats["newest_segment_lag"] == 4
         assert stats["known_token_count"] == 4
         assert stats["unknown_token_count"] == 0
         assert stats["effective_token_count"] == 4
@@ -82,7 +79,6 @@ class TestSampleStats:
         assert stats["oldest_lag"] is None
         assert stats["newest_lag"] is None
         assert stats["token_weighted_lag"] is None
-        assert stats["newest_segment_lag"] is None
         assert stats["known_token_count"] == 0
         assert stats["unknown_token_count"] == 3
         assert stats["span_missing_rate"] == 1.0
@@ -155,79 +151,6 @@ class TestSampleStats:
         assert stats["oldest_lag"] == 6
         assert stats["generation_span"] == 0
 
-    def test_final_mask_reweights_only_the_tokens_the_loss_kept(self):
-        # OPSM zeroed the first span after the input mask was snapshotted: the
-        # input scope still counts all four tokens, the final scope weights
-        # only the tokens the pg-loss term actually trained on.
-        spans = [_span("3", 0, 2), _span("5", 2, 4)]
-        stats = compute_sample_stats(
-            spans,
-            consumed_weight_version="7",
-            effective_ranges=_full_mask(4),
-            final_ranges=[(2, 4)],
-        )
-        # Both scopes stay computed: the final one must not silently replace
-        # the input one.
-        assert stats["token_weighted_lag"] == pytest.approx(3.0)  # (4*2+2*2)/4, input mask
-        assert stats["final_token_weighted_lag"] == 2.0  # (7-5)*2/2, final mask
-        assert stats["final_known_token_count"] == 2
-        assert stats["final_effective_token_count"] == 2
-        assert stats["final_mask_known"] is True
-        assert stats["final_token_missing_rate"] == 0.0
-
-    def test_final_mask_all_zero_is_zero_evidence(self):
-        # OPSM rejected the whole sequence: the final mask is empty, which is
-        # evidence the pg-loss term trained on nothing — not a missing mask.
-        stats = compute_sample_stats(
-            [_span("3", 0, 4)],
-            consumed_weight_version="7",
-            effective_ranges=_full_mask(4),
-            final_ranges=[],
-        )
-        assert stats["final_mask_known"] is True
-        assert stats["final_effective_token_count"] == 0
-        assert stats["final_token_weighted_lag"] is None
-        # The input mask still describes what was captured at training input.
-        assert stats["effective_token_count"] == 4
-
-    def test_missing_final_mask_is_unknown_not_input_fallback(self):
-        # No final-loss evidence (older schema, score-centering, a capture that
-        # degraded to unknown): the final metrics stay unknown — they must not
-        # fall back to the input mask, which overstates the trained tokens
-        # whenever loss-side zeroing applied.
-        stats = compute_sample_stats(
-            [_span("3", 0, 4)],
-            consumed_weight_version="7",
-            effective_ranges=_full_mask(4),
-            final_ranges=None,
-        )
-        assert stats["final_mask_known"] is False
-        assert stats["final_known_token_count"] is None
-        assert stats["final_unknown_token_count"] is None
-        assert stats["final_effective_token_count"] is None
-        assert stats["final_token_weighted_lag"] is None
-        assert stats["final_token_missing_rate"] is None
-        assert stats["final_lag_token_count"] == 0
-        # The input scope is unaffected.
-        assert stats["known_token_count"] == 4
-        assert stats["token_weighted_lag"] == 4.0
-
-    def test_final_mask_excludes_unknown_version_tokens_from_its_lag(self):
-        # The final mask keeps tokens from a known and an unknown span: the
-        # final weighted lag covers the known ones, the unknown ones are its
-        # missing rate.
-        spans = [_span("3", 0, 2), _span(None, 2, 4)]
-        stats = compute_sample_stats(
-            spans,
-            consumed_weight_version="7",
-            effective_ranges=_full_mask(4),
-            final_ranges=_full_mask(4),
-        )
-        assert stats["final_known_token_count"] == 2
-        assert stats["final_unknown_token_count"] == 2
-        assert stats["final_token_weighted_lag"] == 4.0  # (7-3)*2/2
-        assert stats["final_token_missing_rate"] == pytest.approx(0.5)
-
 
 class TestPostGenerationLag:
     def test_wait_starts_at_the_completion_boundary(self):
@@ -240,68 +163,16 @@ class TestPostGenerationLag:
             effective_ranges=_full_mask(2),
             completion_weight_version="4",
         )
-        assert stats["newest_segment_lag"] == 2  # upper bound from the segment
         assert stats["post_generation_lag"] == 1  # what actually happened
 
     def test_missing_completion_boundary_leaves_the_wait_unknown(self):
         stats = compute_sample_stats([_span("3", 0, 2)], consumed_weight_version="5", effective_ranges=_full_mask(2))
-        assert stats["newest_segment_lag"] == 2
         assert stats["post_generation_lag"] is None
-
-    def test_late_engine_probe_never_replaces_the_wait(self):
-        """A release landing after termination must not vanish from the wait.
-
-        The Session finished generating at v4; while the finalize-time probe
-        (worker discovery plus one GET) was in flight, v5 was published, so the
-        probe answers 5. Treating the probe as the boundary would report the
-        wait as 0 when consumption at v5 actually crossed one post- termination
-        release: the true wait is 1, and the probe value lives in its own
-        column.
-        """
-
-        stats = compute_sample_stats(
-            [_span("4", 0, 2)],
-            consumed_weight_version="5",
-            effective_ranges=_full_mask(2),
-            completion_weight_version="4",
-            engine_default_weight_version="5",
-        )
-        assert stats["post_generation_lag"] == 1  # 5 - 4: the boundary the Session saw
-        assert stats["engine_default_lag"] == 0  # 5 - 5: the late approximation
-
-    def test_engine_default_approximates_when_the_boundary_is_unknown(self):
-        # The engine never reported a version to the Session itself: the wait
-        # stays unknown rather than being rescued by the late probe, which
-        # remains visible as its own approximation.
-        stats = compute_sample_stats(
-            [_span("4", 0, 2)],
-            consumed_weight_version="5",
-            effective_ranges=_full_mask(2),
-            engine_default_weight_version="4",
-        )
-        assert stats["post_generation_lag"] is None
-        assert stats["engine_default_lag"] == 1
-
-    def test_engine_default_lag_survives_when_no_span_has_a_version(self):
-        # The column depends on the consumption and probe observations alone:
-        # with every span unlabelled the segment-based metrics have no anchor
-        # and stay None, but consumed 5 vs. probe 4 still reads as a lag of 1.
-        stats = compute_sample_stats(
-            [_span(None, 0, 2)],
-            consumed_weight_version="5",
-            effective_ranges=_full_mask(2),
-            engine_default_weight_version="4",
-        )
-        assert stats["newest_segment_lag"] is None
-        assert stats["post_generation_lag"] is None
-        assert stats["engine_default_lag"] == 1
 
     def test_cli_reads_the_completion_version_from_the_trajectory(self, tmp_path, capsys):
         root = tmp_path / "run-1"
         row = json.loads(json.dumps(TRAJECTORY_ROW))
-        row["agentic_trace"] = {
-            "events": {"generation_complete_weight_version": "4", "engine_default_weight_version": "5"}
-        }
+        row["agentic_trace"] = {"events": {"generation_complete_weight_version": "4"}}
         _write_jsonl(root / "trajectories" / "shard_00.jsonl", [row])
         _write_jsonl(
             root / "train" / "step_00000003_dp_000.jsonl",
@@ -311,109 +182,9 @@ class TestPostGenerationLag:
 
         main([str(root), "--jsonl"])
         (detail,) = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-        # Spans are v1 and v3, consumed at 7, completed at v4, probe read 5.
-        assert detail["newest_segment_lag"] == 4  # 7 - 3
+        # Spans are v1 and v3, consumed at 7, completed at v4.
+        assert detail["newest_lag"] == 4  # 7 - 3
         assert detail["post_generation_lag"] == 3  # 7 - 4
-        assert detail["engine_default_lag"] == 2  # 7 - 5: the late observation
-
-
-class TestVersionOrdinals:
-    def test_capacity_skip_hole_is_not_counted_as_a_release(self):
-        # Published 0, capacity-skipped 1, published 2 is two successful
-        # publications; differencing raw ids would age the sample by an extra
-        # release that never happened.
-        ordinals = VersionOrdinals({"0": 0, "2": 1})
-        spans = [_span("0", 0, 2)]
-        raw = compute_sample_stats(spans, consumed_weight_version="2", effective_ranges=_full_mask(2))
-        mapped = compute_sample_stats(
-            spans, consumed_weight_version="2", effective_ranges=_full_mask(2), ordinals=ordinals
-        )
-        assert raw["newest_lag"] == 2  # what the raw ids report
-        assert mapped["newest_lag"] == 1  # what actually happened
-
-    def test_unmapped_version_leaves_the_age_unknown(self):
-        # A version the mapping does not know must not fall back to the raw id.
-        ordinals = VersionOrdinals({"0": 0})
-        stats = compute_sample_stats(
-            [_span("9", 0, 2)], consumed_weight_version="0", effective_ranges=_full_mask(2), ordinals=ordinals
-        )
-        assert stats["oldest_version"] is None
-        assert stats["newest_lag"] is None
-        assert stats["span_missing_rate"] == 1.0
-
-    def test_no_mapping_falls_back_to_raw_ids(self):
-        # The traditional path has no artifact mapping, and its ids only advance
-        # on a real publish, so the raw id is the ordinal there.
-        stats = compute_sample_stats([_span("7", 0, 2)], consumed_weight_version="9", effective_ranges=_full_mask(2))
-        assert stats["newest_lag"] == 2
-
-    @pytest.mark.parametrize(
-        "content",
-        [
-            pytest.param(None, id="missing_file"),
-            pytest.param("{bad", id="corrupt_json"),
-            pytest.param("[1, 2]", id="not_a_dict"),
-            pytest.param("{}", id="empty_dict"),
-        ],
-    )
-    def test_unreadable_mapping_in_required_mode_reports_unknown_ages(self, tmp_path, content):
-        # Managed LoRA ids carry capacity-skip holes. If the mapping cannot
-        # be read, report unknown ages.
-        artifacts = tmp_path / "artifacts"
-        artifacts.mkdir()
-        if content is not None:
-            (artifacts / "published-ordinals.json").write_text(content, encoding="utf-8")
-        ordinals = VersionOrdinals.load(artifacts)
-        stats = compute_sample_stats(
-            [_span("3", 0, 2)], consumed_weight_version="7", effective_ranges=_full_mask(2), ordinals=ordinals
-        )
-        # Before the three-state split this read 4: the raw ids differenced as
-        # if every attempt had published.
-        assert stats["oldest_lag"] is None
-        assert stats["newest_lag"] is None
-        assert stats["token_weighted_lag"] is None
-        assert stats["oldest_version"] is None
-        assert stats["span_missing_rate"] == 1.0
-
-    def test_cli_warns_when_the_required_mapping_is_unreadable(self, tmp_path, audit_warnings):
-        # End to end through main(): the CLI must say why every age reads as
-        # unknown instead of silently differencing raw ids.
-        root = tmp_path / "run-1"
-        root.mkdir()
-        artifacts = tmp_path / "artifacts"
-        artifacts.mkdir()
-        main([str(root), "--lora-artifact-dir", str(artifacts), "--jsonl"])
-        warnings = [
-            r for r in audit_warnings if r.levelno == logging.WARNING and "published-ordinals.json" in r.getMessage()
-        ]
-        assert len(warnings) == 1
-        assert "unknown" in warnings[0].getMessage()
-
-    def test_cli_reports_unknown_ages_when_the_mapping_is_empty(self, tmp_path, capsys, audit_warnings):
-        # An empty mapping file still says "managed LoRA run" (the dir was
-        # given), so no ordinal is known: the raw ids must not be differenced
-        # through their capacity-skip holes as if every attempt had published.
-        root = tmp_path / "run-1"
-        _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
-        _write_jsonl(
-            root / "train" / "step_00000003_dp_000.jsonl",
-            [{**TRAIN_ROW, "samples": [{**TRAIN_ROW["samples"][0], "loss_mask": _aligned_mask_ranges(8)}]}],
-        )
-        _write_committed_stage(root)
-        artifacts = tmp_path / "artifacts"
-        artifacts.mkdir()
-        (artifacts / "published-ordinals.json").write_text("{}", encoding="utf-8")
-
-        main([str(root), "--lora-artifact-dir", str(artifacts), "--jsonl"])
-        (row,) = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-        assert row["confirmed"] is True
-        assert row["oldest_lag"] is None
-        assert row["newest_lag"] is None
-        assert row["token_weighted_lag"] is None
-        warnings = [
-            r for r in audit_warnings if r.levelno == logging.WARNING and "published-ordinals.json" in r.getMessage()
-        ]
-        assert len(warnings) == 1
 
 
 class TestRunSummary:
@@ -422,64 +193,6 @@ class TestRunSummary:
         # the final loss target; the summary must say so in the data, not only
         # in the docs.
         assert compute_run_summary([])["mask_space"] == "training_input"
-
-    def test_summary_names_the_final_mask_scope(self):
-        # The final-objective block covers the pg-loss term only: entropy, KL,
-        # and the OPD losses keep the input-mask reducer, so "final" must never
-        # read as "every loss component".
-        summary = compute_run_summary([])
-        assert summary["final_mask_space"] == "final_pg_loss"
-        assert summary["final_token_weighted_lag_mean"] is None
-        assert summary["final_mask_missing_sample_count"] == 0
-
-    def test_final_block_aggregates_and_counts_missing_apart(self):
-        # One sample carries final-mask evidence, one does not: the mean is
-        # token-weighted over the proven tokens only, and the sample without
-        # evidence is counted, never folded into the input mask.
-        rows = [
-            {
-                "mask_known": True,
-                "final_mask_known": True,
-                "final_lag_token_sum": 8.0,
-                "final_lag_token_count": 4,
-                "final_known_token_count": 4,
-                "final_unknown_token_count": 0,
-                "final_effective_token_count": 4,
-                "spans_count": 1,
-            },
-            {
-                "mask_known": True,
-                "final_mask_known": False,
-                "final_lag_token_sum": None,
-                "final_lag_token_count": 0,
-                "final_known_token_count": None,
-                "final_unknown_token_count": None,
-                "final_effective_token_count": None,
-                "spans_count": 1,
-            },
-        ]
-        summary = compute_run_summary(rows)
-        assert summary["final_token_weighted_lag_mean"] == 2.0  # 8/4
-        assert summary["final_effective_token_count"] == 4
-        assert summary["final_mask_missing_sample_count"] == 1
-        assert summary["final_zero_effective_sample_count"] == 0
-
-    def test_final_zero_effective_samples_are_counted_apart(self):
-        rows = [
-            {
-                "mask_known": True,
-                "final_mask_known": True,
-                "final_lag_token_sum": None,
-                "final_lag_token_count": 0,
-                "final_known_token_count": 0,
-                "final_unknown_token_count": 0,
-                "final_effective_token_count": 0,
-                "spans_count": 1,
-            }
-        ]
-        summary = compute_run_summary(rows)
-        assert summary["final_zero_effective_sample_count"] == 1
-        assert summary["final_token_weighted_lag_mean"] is None
 
     def test_run_level_aggregates_exclude_unknown_from_means(self):
         rows = [
@@ -838,54 +551,6 @@ def test_cli_partial_loss_mask_weights_only_effective_tokens(tmp_path, capsys):
     summary = json.loads(capsys.readouterr().out.split("sample=")[0])
     assert summary["effective_token_count"] == 2
     assert summary["token_weighted_lag_mean"] == 6.0  # (7-1)*2/2, the v3 turn is masked out
-
-
-def test_cli_final_loss_mask_feeds_the_final_objective_block(tmp_path, capsys):
-    # The train record carries the loss-side final mask (e.g. OPSM zeroed the
-    # first turn after the input snapshot): the input block still reads the
-    # input mask, and the final block weights only the tokens the pg-loss term
-    # actually kept. A record without the field stays in the missing count.
-    root = tmp_path / "run-1"
-    with_final = {
-        **TRAIN_ROW,
-        "samples": [
-            {
-                **TRAIN_ROW["samples"][0],
-                "loss_mask": _aligned_mask_ranges(8),
-                "final_loss_mask": {"ranges": [[6, 8, 1]]},
-            }
-        ],
-    }
-    without_final = {
-        **TRAIN_ROW,
-        "samples": [
-            {"sample_export_id": "1002", "consumed_weight_version": "7", "loss_mask": _aligned_mask_ranges(8)}
-        ],
-    }
-    second = json.loads(json.dumps(TRAJECTORY_ROW))
-    second["sample_export_id"] = "1002"
-    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW, second])
-    _write_jsonl(root / "train" / "step_00000003_dp_000.jsonl", [with_final, without_final])
-    _write_committed_stage(root)
-
-    main([str(root), "--jsonl"])
-    out = capsys.readouterr().out
-    rows = [json.loads(line) for line in out.splitlines() if line.strip()]
-    confirmed = {row["sample_export_id"]: row for row in rows if row["confirmed"]}
-    # The final scope weights only the second turn's tokens; the input scope
-    # still covers the whole response.
-    assert confirmed["1001"]["final_token_weighted_lag"] == 4.0  # (7-3)*2/2
-    assert confirmed["1001"]["final_effective_token_count"] == 2
-    assert confirmed["1001"]["token_weighted_lag"] == 5.0  # (6*2+4*2)/8, input mask
-    # The record without final evidence reports unknown, not an input fallback.
-    assert confirmed["1002"]["final_mask_known"] is False
-    assert confirmed["1002"]["final_token_weighted_lag"] is None
-
-    main([str(root)])
-    summary = json.loads(capsys.readouterr().out.split("sample=")[0])
-    assert summary["final_mask_space"] == "final_pg_loss"
-    assert summary["final_token_weighted_lag_mean"] == 4.0
-    assert summary["final_mask_missing_sample_count"] == 1
 
 
 def test_cli_missing_only_filter_and_jsonl(tmp_path, capsys):

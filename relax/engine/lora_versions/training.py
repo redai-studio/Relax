@@ -2,7 +2,6 @@
 
 """Collective training-side export and publication of immutable adapters."""
 
-import json
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -20,11 +19,6 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
-
-
-# Maps each confirmed publication's ``version_id`` to its consecutive
-# successful-publication ordinal. Lives in the shared artifact directory.
-_ORDINAL_MAP_FILE = "published-ordinals.json"
 
 
 @dataclass(frozen=True)
@@ -102,33 +96,8 @@ class TrainingLoRAPublisher:
         self.pending_version: int | None = None
         self._pending_artifact: str | None = None
         self.published_version: int | None = None
-        # Consecutive successful publications, independent of the attempt-derived
-        # version id. -1 until the first confirmed publication.
-        self.published_ordinal = -1
         self.skipped_total = 0
         self.last_result: dict[str, Any] | None = None
-
-    def _record_published_ordinal(self, version: int, ordinal: int, rank: int) -> None:
-        """Publish ``version_id -> ordinal`` for the offline audit.
-
-        Rank 0 writes it atomically next to the artifacts, which every engine
-        and the trainer already share. A write failure must not fail the
-        publication itself: the audit then reports the age as unknown instead
-        of guessing.
-        """
-
-        if rank != 0:
-            return
-        from relax.utils.agentic_obs.writers import atomic_write_json
-
-        path = Path(self.config.artifact_dir) / _ORDINAL_MAP_FILE
-        try:
-            previous = json.loads(path.read_text(encoding="utf-8"))
-            mapping = previous if isinstance(previous, dict) else {}
-        except (OSError, ValueError):
-            mapping = {}
-        mapping[str(version)] = ordinal
-        atomic_write_json(path, mapping)
 
     def publish(self, all_params: Mapping[str, Any]) -> dict[str, Any]:
         import ray
@@ -191,12 +160,6 @@ class TrainingLoRAPublisher:
             if result["version_id"] != version:
                 raise RuntimeError("LoRA publication reply does not match the pending version")
             self.published_version = version
-            self.published_ordinal += 1
-            # Version ids come from the sync attempt counter, so a
-            # capacity-skipped attempt leaves a gap. Record the mapping to the
-            # consecutive successful-publication ordinal, which is what an
-            # offline stashiness audit must difference to age a sample.
-            self._record_published_ordinal(version, self.published_ordinal, rank)
         elif status == "capacity_skipped" and self.published_version is not None:
             self.skipped_total += 1
         else:

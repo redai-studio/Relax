@@ -121,15 +121,15 @@ def test_acceptance_6_tool_wait_two_weight_updates_reproducible_example():
     assert stats["generation_span"] == 2  # generation crossed v1 -> v3
     assert stats["oldest_lag"] == 4
     assert stats["newest_lag"] == 2
-    assert stats["newest_segment_lag"] == 2  # age of the newest segment: 5-3
+    assert stats["newest_lag"] == 2  # age of the newest segment: 5-3
     assert stats["token_weighted_lag"] == (4 * 2 + 2 * 3) / 5  # 2.8
     assert stats["known_token_count"] == 5
     assert stats["unknown_token_count"] == 0
 
 
-def test_metric_distinction_generation_span_vs_consumption_vs_newest_segment():
-    """Metric distinction: generation_span / consumption_lag /
-    newest_segment_lag stay numerically separate (acceptance criterion 4)."""
+def test_metric_distinction_generation_span_vs_consumption_lag():
+    """Metric distinction: generation_span and the consumption lags stay
+    numerically separate (acceptance criterion 4)."""
     spans = [
         {"version": "2", "token_start": 0, "token_end": 1, "attempt_seq": 0},
         {"version": "4", "token_start": 1, "token_end": 2, "attempt_seq": 0},
@@ -138,9 +138,8 @@ def test_metric_distinction_generation_span_vs_consumption_vs_newest_segment():
     assert stats["generation_span"] == 2  # generation crossed two versions (4-2)
     assert stats["oldest_lag"] == 8  # consumption lag (oldest): 10-2
     assert stats["newest_lag"] == 6
-    # The newest segment's age equals newest_lag; it is NOT the post-generation
-    # wait, which would need the release in force when generation finished.
-    assert stats["newest_segment_lag"] == 6
+    # The newest segment's age IS newest_lag; the post-generation wait (which
+    # needs the release in force when generation finished) is a separate column.
     assert stats["generation_span"] != stats["oldest_lag"] != stats["newest_lag"]
 
 

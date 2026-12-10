@@ -63,20 +63,6 @@ from .score_centering import (
 )
 
 
-def _micro_batch_cp_size(batch: dict[str, Any]) -> int:
-    """The CP degree of this micro-batch.
-
-    Dynamic CP first — it may shrink a static CP group back to 1 for a batch,
-    in which case every tensor is full-response again — and the static world
-    size otherwise, the same order the reducer's CP slicing uses. Called only
-    after the consumer gate passes, so the disabled path never touches mpu.
-    """
-
-    if batch.get("dynamic_cp_size") is not None:
-        return int(batch["dynamic_cp_size"])
-    return int(mpu.get_context_parallel_world_size())
-
-
 def normalize_reduced_loss_metrics(keys: list[str], values: list[float]) -> dict[str, float]:
     """Normalize all-reduced metric numerators without dividing by zero.
 
@@ -1241,77 +1227,6 @@ def policy_loss_function(
                 sum_of_sample_mean, modified_response_masks
             )
 
-    # The mask the loss actually trains on, after every loss-side zeroing
-    # downstream of the training-input snapshot: OPSM zeroes a whole rejected
-    # sequence, the vanilla tis_func clamps weights without dropping tokens,
-    # and the input mask gates both. Recorded only for the replay bundle
-    # (detached, no CPU sync) and the staleness audit's train stream; the
-    # ordinary loss math never consumes this list. When neither side effect
-    # applies the input masks are the final ones, so no per-token product is
-    # materialized and the payload carries no second copy.
-    #
-    # The derivation runs only for a consumer — an active replay-capture step
-    # or an active agentic-obs update — and only where the final pg-loss
-    # membership is provable in response coordinates. "Membership" here is the
-    # full PG dependency set — every log-prob whose gradient this update
-    # carries, at a nonzero coefficient — not merely which per-token gates are
-    # zero. Provable means the loss path is one of the built-in combinations
-    # whose mask semantics this module owns:
-    # - score-centering excludes rows through its logit context instead of
-    #   the mask, so its trained-token set cannot be encoded here;
-    # - a custom tis function may drop tokens (ICEPOP zeroes out-of-band
-    #   weights yet returns the input mask) or otherwise redefine membership;
-    # - a custom pg-loss reducer owns its own mask contract, and a top-level
-    #   custom loss may nest a built-in policy loss behind its own
-    #   token-filtering reducer with both custom-path fields left empty;
-    # - GSPO derives one sequence ratio from the pre-gate masks, so any
-    #   token-dropping gate (OPSM) couples the excluded log-probs into the
-    #   retained gradient: with a per-token OPD advantage, an OPSM-rejected
-    #   token still shapes the update through the shared ratio. A gate that
-    #   provably keeps every token stays derivable;
-    # - the vanilla tis path keeps every token only when its weight is
-    #   provably nonzero: ``tis_weights = clamp(exp(ratio), low, high)`` and
-    #   ``exp`` underflows to exactly 0 in FP32 for large enough train/rollout
-    #   log-prob gaps, so with the default lower bound 0 a masked-in token can
-    #   carry a zero PG coefficient while the returned mask still says 1. A
-    #   positive ``tis_clip_low`` clamps every weight to at least that bound,
-    #   which is the owner-provided support guarantee — below it the TIS
-    #   combination stays unknown.
-    # Under context parallelism the OPSM mask is CP-local (aligned with this
-    # rank's advantages and per-token pg-loss, exactly what the
-    # `pg_loss * opsm_mask` product above needs), while the input masks and
-    # response_lengths are full-response; splitting the local mask by full
-    # lengths crashes there. This rank's zig-zag shard cannot be reordered
-    # back into response coordinates, so CP > 1 cannot prove the final mask
-    # at all. Every unprovable path derives nothing: no replay payload, and
-    # the train record keeps those tokens unknown instead of guessing.
-    final_loss_masks = None
-    capture_active = capture_hooks.capture.current_step() is not None
-    if not capture_active:
-        from relax.utils.agentic_obs.train_hooks import final_mask_observation_active
-
-        capture_active = final_mask_observation_active()
-    tis_gate_active = args.get_mismatch_metrics or args.use_tis
-    if (
-        capture_active
-        and not is_score_centering
-        and not batch.get("__is_dummy__", False)
-        and _micro_batch_cp_size(batch) == 1
-        and getattr(args, "custom_tis_function_path", None) is None
-        and getattr(args, "custom_pg_loss_reducer_function_path", None) is None
-        and getattr(args, "loss_type", "policy_loss") != "custom_loss"
-        and not (algorithm.kl_level == "sequence" and args.use_opsm)
-        and not (tis_gate_active and args.tis_clip_low <= 0)
-    ):
-        final_loss_masks = batch["loss_masks"]
-        if args.use_opsm:
-            opsm_slices = opsm_mask.split(response_lengths, dim=0)
-            final_loss_masks = [mask * slice for mask, slice in zip(final_loss_masks, opsm_slices, strict=True)]
-        if args.get_mismatch_metrics or args.use_tis:
-            final_loss_masks = [
-                mask * modified for mask, modified in zip(final_loss_masks, modified_response_masks, strict=True)
-            ]
-
     # Determine pg_loss reducer: use custom if specified, otherwise default
     if args.custom_pg_loss_reducer_function_path is not None:
         custom_pg_loss_reducer_func = load_function(args.custom_pg_loss_reducer_function_path)
@@ -1407,23 +1322,7 @@ def policy_loss_function(
         total_lengths=total_lengths,
         reported_loss=reported_loss,
         micro_batch_index=batch.get("micro_batch_index"),
-        final_loss_masks=final_loss_masks,
     )
-
-    # The staleness audit's final-objective evidence: pair the pg-loss mask
-    # above with the training-input snapshot this micro-batch was captured
-    # under. Provable-only paths (score-centering, dummy micro-batches, CP > 1)
-    # already derived no final mask, so the hook stays silent there and the
-    # train record carries no final_loss_mask — the audit reports those tokens
-    # as unknown rather than guessing.
-    if final_loss_masks is not None:
-        from relax.utils.agentic_obs.train_hooks import record_final_loss_masks
-
-        record_final_loss_masks(
-            final_loss_masks,
-            response_lengths,
-            micro_batch_index=batch.get("micro_batch_index"),
-        )
 
     if train_rollout_logprob_abs_diff is not None:
         reported_loss["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diff.clone().detach()

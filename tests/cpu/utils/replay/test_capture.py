@@ -467,54 +467,6 @@ def test_capture_policy_loss_records_data_iterator_micro_batches(tmp_path):
     assert replay(tmp_path / "b-mb", batch_ids=["mb-0008"]).passed
 
 
-def test_capture_policy_loss_records_final_loss_masks_payload(tmp_path):
-    """The loss-side final objective mask travels to the bundle as its own
-    payload; the runner's replay parity still passes with the extra tensor."""
-    record = make_capture_record("b-final-mask")
-    enable(CaptureConfig(enabled=True, output_dir=str(tmp_path)))
-    begin_step((120, 0), identity=record.identity, config=record.config, bundle_id="b-final-mask")
-
-    input_masks = [torch.tensor(sample.loss_mask) for sample in record.samples]
-    # OPSM-style whole-sequence zeroing of the second sample, applied after the
-    # input snapshot.
-    final_masks = [
-        torch.cat(input_masks[:2]),
-        torch.zeros(sum(sample.response_length for sample in record.samples[2:])),
-    ]
-    flat_final = torch.cat(final_masks)
-    capture_hooks.capture_policy_loss(
-        old_log_probs=record.tensors["old_log_probs"],
-        log_probs=record.tensors["log_probs"],
-        entropy=record.tensors["entropy"],
-        advantages=record.tensors["advantages"],
-        loss_masks=input_masks,
-        response_lengths=[sample.response_length for sample in record.samples],
-        total_lengths=[sample.total_length for sample in record.samples],
-        reported_loss=_policy_reported_loss(
-            record.tensors["old_log_probs"],
-            record.tensors["log_probs"],
-            record.tensors["entropy"],
-            record.tensors["advantages"],
-            record.samples,
-            record.config,
-        ),
-        final_loss_masks=final_masks,
-    )
-    end_step()
-    disable()
-
-    loaded = BundleReader(tmp_path / "b-final-mask").load()
-    torch.testing.assert_close(loaded.tensors["final_loss_masks"], flat_final, rtol=0, atol=0)
-    # The input mask stays untouched: the final mask zeroes tokens the input
-    # mask kept (the second sample), which is exactly the downstream-zeroing
-    # gap this payload exists to expose.
-    assert torch.cat(input_masks).count_nonzero() == 8
-    assert loaded.tensors["final_loss_masks"].count_nonzero() == 4
-    # The extra payload must not break replay parity or batch selection.
-    assert replay(tmp_path / "b-final-mask").passed
-    assert replay(tmp_path / "b-final-mask", batch_ids=["mb-0000"]).passed
-
-
 def test_capture_cohort_try_finalize(tmp_path):
     record0 = make_capture_record("b-cohort")
     record0.capture_rank = 0

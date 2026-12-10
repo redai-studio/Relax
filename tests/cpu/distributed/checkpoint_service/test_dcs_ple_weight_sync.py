@@ -35,7 +35,6 @@ def _backend(converter, gather, send_hf, send_raw, *, source=True, skip_base=Fal
     backend._use_bridge = True
     backend._bridge_converter = converter
     backend.weight_version = 0
-    backend.weight_sync_attempts = 0
     backend._skip_empty_actor_fwd_ref_sync = False
     backend._megatron = SimpleNamespace(
         all_gather_param=gather,

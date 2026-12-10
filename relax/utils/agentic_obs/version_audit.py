@@ -18,6 +18,11 @@ explicitly unknown — it never enters a lag mean and is never treated as 0 or
 as the newest version; missing versions are reported through dedicated
 missing-rate metrics instead. Token-weighted metrics count only tokens the
 train loss mask keeps, so masked-out samples cannot dilute the average.
+
+Versions are differenced as raw ids. Managed LoRA publication derives ids
+from its sync-attempt counter, so a ``capacity_skipped`` attempt leaves a
+hole and lags read larger than the wait actually was; the publisher's
+``skipped_total`` log line quantifies the gap.
 """
 
 from __future__ import annotations
@@ -55,73 +60,6 @@ def _version_or_none(version: str | None) -> int | None:
         return None
 
 
-class VersionOrdinals:
-    """Map raw publication ``version_id``s to consecutive-success ordinals.
-
-    Managed LoRA publication allocates ``version_id`` from the sync-attempt
-    counter, so a ``capacity_skipped`` attempt leaves a hole: published 0,
-    skipped 1, published 2 is two *successful* publications, not three. Ages
-    must difference the successful-publication ordinal, not the raw id.
-
-    The trainer records the mapping in the shared artifact directory. Three
-    states follow from how the artifact dir was given:
-
-    - ``raw`` (no artifact dir): ids are used as-is, correct for the
-      traditional NCCL path, which only advances on a real publish.
-    - ``mapped`` (dir given, mapping read): a version the mapping does not
-      know leaves the age unknown rather than reporting a gap as a release.
-    - ``unavailable`` (dir given, mapping missing/empty/corrupt/unreadable):
-      every ordinal is unknown. Falling back to raw ids here would count the
-      holes as releases and inflate every age, so the audit must not guess.
-    """
-
-    def __init__(self, mapping: dict[str, int] | None, *, mapping_required: bool = False) -> None:
-        self._mapping = mapping or {}
-        self._mapping_required = mapping_required
-
-    @classmethod
-    def load(cls, artifact_dir: Path | None) -> "VersionOrdinals":
-        if artifact_dir is None:
-            return cls(None)
-        path = artifact_dir / "published-ordinals.json"
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return cls(None, mapping_required=True)
-        if not isinstance(payload, dict):
-            return cls(None, mapping_required=True)
-        mapping: dict[str, int] = {}
-        for key, value in payload.items():
-            if isinstance(key, str) and isinstance(value, int):
-                mapping[key] = value
-        if not mapping:
-            # A mapping with no usable entries is as good as no mapping: this
-            # run is managed LoRA (the dir was given), so no ordinal is known
-            # and the raw ids must not be differenced through their holes.
-            return cls(None, mapping_required=True)
-        return cls(mapping)
-
-    @property
-    def mapping_required(self) -> bool:
-        """A managed-LoRA run whose ordinal mapping could not be read."""
-
-        return self._mapping_required
-
-    def ordinal(self, version: str | None) -> int | None:
-        """Consecutive-success ordinal, or ``None`` when it cannot be known."""
-
-        raw = _version_or_none(version)
-        if raw is None:
-            return None
-        if self._mapping_required:
-            # The ids carry attempt-counter holes; differencing them would age
-            # the sample by releases that never happened.
-            return None
-        if not self._mapping:
-            return raw
-        return self._mapping.get(str(raw))
-
-
 def _effective_token_count(span: dict[str, Any], effective_ranges: list[tuple[int, int]]) -> int:
     """Tokens of one span the train loss mask actually keeps.
 
@@ -144,10 +82,7 @@ def compute_sample_stats(
     spans: list[dict[str, Any]],
     consumed_weight_version: str | None,
     effective_ranges: list[tuple[int, int]] | None = None,
-    ordinals: VersionOrdinals | None = None,
     completion_weight_version: str | None = None,
-    engine_default_weight_version: str | None = None,
-    final_ranges: list[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     """Per-sample staleness stats over that sample's weight version spans.
 
@@ -171,20 +106,6 @@ def compute_sample_stats(
     ordinary paths expose no ledger at that event, the read failed or timed
     out, or observability was off — that lag is ``None``.
 
-    ``engine_default_weight_version`` is the separate late observation the
-    finalizer probes after the completion boundary (one engine's default
-    version, ordinary paths only — the managed path's boundary already comes
-    from the ledger, so it writes no second observation). It is kept as its
-    own ``engine_default_lag`` column, never as the wait: the probe runs after
-    the boundary, so releases that landed in between would otherwise disappear
-    from the wait. Absent (``None``) when observability was off or the probe
-    failed or timed out.
-
-    ``ordinals`` converts raw publication ids to consecutive-success ordinals,
-    so a ``capacity_skipped`` hole is not counted as a release. Without a
-    mapping the raw ids are used; a version the mapping does not know leaves
-    that span's age unknown rather than reporting a gap as a release.
-
     Token metrics count only tokens inside ``effective_ranges`` — the loss mask
     training applied to its input — so ``effective_token_count == 0`` marks a
     sample that trained on none of its generation, and ``token_weighted_lag``
@@ -193,20 +114,8 @@ def compute_sample_stats(
     mask, so every token metric is ``None`` and ``mask_known`` is False.
     Span-level counts stay structural: a masked-out span is still reported by
     :func:`_span_rows`.
-
-    ``final_ranges`` is the loss-side final objective mask (the pg-loss term's
-    own target after every loss-side zeroing downstream of the training-input
-    snapshot — OPSM's whole-sequence zeroing, a rejection-sampling
-    ``tis_func``; entropy and KL keep the input-mask reducer and are not covered
-    by this scope). When present, the ``final_*`` token metrics restate the
-    token-weighted measures over exactly those tokens; when absent — older
-    schema, score-centering, or a capture that degraded to unknown — every
-    ``final_*`` metric is ``None`` and ``final_mask_known`` is False. The
-    input-mask metrics stay computed either way, so the two scopes can be
-    compared instead of the final one silently replacing the input one.
     """
 
-    ordinals = ordinals or VersionOrdinals(None)
     mask_known = effective_ranges is not None
     known: list[tuple[int, str, int]] = []  # (ordinal, original string, effective tokens)
     known_tokens = 0
@@ -214,13 +123,13 @@ def compute_sample_stats(
     unknown_spans = 0
     for span in spans:
         tokens = _effective_token_count(span, effective_ranges or [])
-        ordinal = ordinals.ordinal(span.get("version"))
-        if ordinal is None:
+        version_int = _version_or_none(span.get("version"))
+        if version_int is None:
             unknown_tokens += tokens
             unknown_spans += 1
         else:
             known_tokens += tokens
-            known.append((ordinal, span.get("version"), tokens))
+            known.append((version_int, span.get("version"), tokens))
     total_spans = len(spans)
     effective_tokens = known_tokens + unknown_tokens
 
@@ -249,22 +158,20 @@ def compute_sample_stats(
     # mask must not read as "this sample trained on nothing".
     stats["token_missing_rate"] = unknown_tokens / effective_tokens if mask_known and effective_tokens else None
 
-    current = ordinals.ordinal(consumed_weight_version)
+    current = _version_or_none(consumed_weight_version)
     if known and current is not None:
         stats["oldest_lag"] = current - min_version
+        # newest_lag is the age of the newest generation segment, not of the
+        # moment generation finished: a release that landed after the last
+        # segment was produced (e.g. while the final tool call returned) is
+        # counted here.
         stats["newest_lag"] = current - max_version
-        # Age of the newest generation segment, not of the moment generation
-        # finished: a release that landed after the last segment was produced
-        # (e.g. while the final tool call returned) is counted here.
-        stats["newest_segment_lag"] = current - max_version
         # The wait after generation completed, measured from the confirmed
         # publication read at the completion event rather than from the newest
-        # segment. Unknown when that stamp was not captured - never silently
-        # replaced by ``newest_segment_lag``, which counts releases that landed
-        # while the last tool call was still returning, nor by the late engine
-        # probe below, which counts releases that landed after generation
-        # finished.
-        completion = ordinals.ordinal(completion_weight_version)
+        # segment. Unknown when that stamp was not captured — never silently
+        # replaced by ``newest_lag``, which counts releases that landed while
+        # the last tool call was still returning.
+        completion = _version_or_none(completion_weight_version)
         stats["post_generation_lag"] = current - completion if completion is not None else None
         # Zero-effective known spans (fully masked out, or token_start ==
         # token_end) leave nothing to weight: undefined, reported as None
@@ -278,55 +185,12 @@ def compute_sample_stats(
     else:
         stats["oldest_lag"] = None
         stats["newest_lag"] = None
-        stats["newest_segment_lag"] = None
         stats["post_generation_lag"] = None
         # The numerator and its denominator travel with the lag so a run-level
         # mean can weight by tokens instead of by sample.
         stats["lag_token_sum"] = None
         stats["lag_token_count"] = 0
         stats["token_weighted_lag"] = None
-    # The final-objective scope: the same span/lag arithmetic restricted to the
-    # tokens the pg-loss term actually kept after loss-side zeroing. Absent
-    # mask evidence stays unknown, exactly like the input mask above.
-    final_known = final_ranges is not None
-    final_known_tokens = 0
-    final_unknown_tokens = 0
-    final_known_versions: list[tuple[int, int]] = []  # (ordinal, final tokens)
-    if final_known:
-        for span in spans:
-            tokens = _effective_token_count(span, final_ranges)
-            ordinal = ordinals.ordinal(span.get("version"))
-            if ordinal is None:
-                final_unknown_tokens += tokens
-            else:
-                final_known_tokens += tokens
-                final_known_versions.append((ordinal, tokens))
-    stats["final_mask_known"] = final_known
-    stats["final_known_token_count"] = final_known_tokens if final_known else None
-    stats["final_unknown_token_count"] = final_unknown_tokens if final_known else None
-    stats["final_effective_token_count"] = (final_known_tokens + final_unknown_tokens) if final_known else None
-    stats["final_token_missing_rate"] = (
-        final_unknown_tokens / (final_known_tokens + final_unknown_tokens)
-        if final_known and (final_known_tokens + final_unknown_tokens)
-        else None
-    )
-    if current is not None and final_known_versions and final_known_tokens:
-        stats["final_lag_token_sum"] = sum((current - version) * tokens for version, tokens in final_known_versions)
-        stats["final_lag_token_count"] = final_known_tokens
-        stats["final_token_weighted_lag"] = stats["final_lag_token_sum"] / final_known_tokens
-    else:
-        stats["final_lag_token_sum"] = None
-        stats["final_lag_token_count"] = 0
-        stats["final_token_weighted_lag"] = None
-    # The separately-probed engine default at finalize time: an approximation
-    # of the boundary when the exact one is unknown, kept apart because it also
-    # swallows every release that landed between completion and the probe. It
-    # is decided by the consumption and probe observations alone — a sample
-    # whose spans are all unlabelled still yields this column.
-    engine_default = ordinals.ordinal(engine_default_weight_version)
-    stats["engine_default_lag"] = (
-        current - engine_default if current is not None and engine_default is not None else None
-    )
     return stats
 
 
@@ -366,14 +230,6 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     the per-sample ratios, so it is a token-level mean over the whole run: a
     1-token sample cannot weigh as much as a 99-token one.
 
-    The ``final_*`` block restates the same token-weighted aggregation over the
-    loss-side final objective mask (the pg-loss term's own target after
-    loss-side zeroing; entropy and KL keep the input-mask reducer, so the final
-    scope never covers them). Samples whose train record carries no final mask
-    — older schema, score-centering, or a capture that degraded to unknown —
-    are counted in ``final_mask_missing_sample_count`` and contribute nothing
-    to any ``final_*`` metric: missing evidence stays unknown, never an
-    input-mask fallback.
     """
 
     def values(key: str) -> list[Any]:
@@ -395,16 +251,6 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     zero_effective = [
         row for row in masked if row.get("spans_count", 0) > 0 and row.get("effective_token_count", 0) == 0
     ]
-    final_masked = [row for row in rows if row.get("final_mask_known", False)]
-    final_missing_count = len(rows) - len(final_masked)
-    final_known_tokens = sum(row.get("final_known_token_count", 0) for row in final_masked)
-    final_unknown_tokens = sum(row.get("final_unknown_token_count", 0) for row in final_masked)
-    final_lag_token_sum = sum(row.get("final_lag_token_sum") or 0 for row in final_masked)
-    final_lag_token_count = sum(row.get("final_lag_token_count", 0) for row in final_masked)
-    final_zero_effective = [
-        row for row in final_masked if row.get("spans_count", 0) > 0 and row.get("final_effective_token_count", 0) == 0
-    ]
-    final_tokens_total = final_known_tokens + final_unknown_tokens
     tokens_total = known_tokens + unknown_tokens
     return {
         "sample_count": len(rows),
@@ -428,22 +274,6 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
         # more tokens downstream of that point. Named in the output so a
         # consumer cannot read the scope off the field names alone.
         "mask_space": "training_input",
-        # The final-objective scope, where the train record could prove it.
-        # Its token metrics weight by the mask the pg-loss term actually
-        # trained on; the samples without that evidence stay in
-        # final_mask_missing_sample_count rather than falling back to the
-        # input mask, and the input-scope block above remains computed in full.
-        "final_token_weighted_lag_mean": final_lag_token_sum / final_lag_token_count
-        if final_lag_token_count
-        else None,
-        "final_effective_token_count": final_tokens_total if final_masked else None,
-        "final_mask_missing_sample_count": final_missing_count,
-        "final_zero_effective_sample_count": len(final_zero_effective),
-        "final_token_missing_rate": final_unknown_tokens / final_tokens_total if final_tokens_total else None,
-        # The final scope covers the pg-loss term only: entropy, KL, and the
-        # OPD losses keep the input-mask reducer, so "final" never means
-        # "every loss component".
-        "final_mask_space": "final_pg_loss",
     }
 
 
@@ -572,11 +402,6 @@ class ConsumedSample:
     the version was not captured — still a confirmed training sample).
     ``effective_ranges`` is the loss mask as half-open response-coordinate
     intervals, or ``None`` when the record carries no mask (older schema).
-    ``final_ranges`` is the loss-side final objective mask — the pg-loss term's
-    own target after every loss-side zeroing downstream of the training-input
-    snapshot (OPSM, a rejection-sampling ``tis_func``) — or ``None`` when the
-    run could not prove it (older schema, score-centering, or a capture that
-    degraded to unknown), which is missing evidence, not an all-token mask.
     ``update_id`` and ``update_status`` tie the sample to the optimizer attempt
     that consumed it; ``update_status`` is ``"committed"`` only when every DP
     rank finished the optimizer step successfully.
@@ -586,7 +411,6 @@ class ConsumedSample:
     effective_ranges: list[tuple[int, int]] | None
     update_id: str | None = None
     update_status: str | None = None
-    final_ranges: list[tuple[int, int]] | None = None
 
 
 def _mask_ranges(loss_mask: Any) -> list[tuple[int, int]] | None:
@@ -594,10 +418,8 @@ def _mask_ranges(loss_mask: Any) -> list[tuple[int, int]] | None:
 
     The train stream encodes the mask as ``{"ranges": [[start, end, value]]}``
     over response coordinates; ``value`` is kept as-is (a rescaled mask) so the
-    interval set only matters for whether a token trains at all. Used for both
-    the training-input mask (``loss_mask``) and the loss-side final objective
-    mask (``final_loss_mask``). A missing or malformed mask is unknown
-    evidence, not an all-zero mask.
+    interval set only matters for whether a token trains at all. A missing or
+    malformed mask is unknown evidence, not an all-zero mask.
     """
 
     if not isinstance(loss_mask, dict):
@@ -613,6 +435,17 @@ def _mask_ranges(loss_mask: Any) -> list[tuple[int, int]] | None:
         if value:
             decoded.append((int(start), int(end)))
     return decoded
+
+
+def load_train_shards(run_dir: Path) -> list[dict[str, Any]]:
+    """Every train record in numeric ``(rollout_id, dp_rank, is_overflow)`` order.
+
+    Both the optimizer-outcome join and the consumed-sample lookup read these
+    records, so the CLI parses each train shard once instead of twice.
+    """
+
+    shards = [path for path in (run_dir / "train").glob("*step_*_dp_*.jsonl") if _TRAIN_SHARD_RE.match(path.name)]
+    return [row for path in sorted(shards, key=_train_shard_order) for row in _iter_jsonl(path)]
 
 
 def load_committed_updates(run_dir: Path) -> dict[tuple[str, str, str], dict[str, Any]] | None:
@@ -646,11 +479,10 @@ def load_committed_updates(run_dir: Path) -> dict[tuple[str, str, str], dict[str
     stages_paths = sorted((run_dir / "stages").glob("actor_*.jsonl"))
     if not stages_paths:
         return None
-    shards = [path for path in (run_dir / "train").glob("*step_*_dp_*.jsonl") if _TRAIN_SHARD_RE.match(path.name)]
     fragment_rows = [
         row for path in stages_paths for row in _iter_jsonl(path) if row.get("scope") == "update_fragment"
     ]
-    inputs = [row for path in shards for row in _iter_jsonl(path)]
+    inputs = load_train_shards(run_dir)
     # The merged summary drops per-DP detail, so the stage_id of each DP rank's
     # boundary is collected from the raw fragments. A rank's start and outcome
     # share a stage_id, so one value per rank suffices even when a conflicted
@@ -699,47 +531,44 @@ def load_consumed_samples(
     """
 
     consumed: dict[int, ConsumedSample] = {}
-    shards = [path for path in (run_dir / "train").glob("*step_*_dp_*.jsonl") if _TRAIN_SHARD_RE.match(path.name)]
-    for path in sorted(shards, key=_train_shard_order):
-        for row in _iter_jsonl(path):
-            update_id = row.get("update_id")
-            if update_outcomes is None:
-                # No stage stream to judge against.
-                status = None
+    for row in load_train_shards(run_dir):
+        update_id = row.get("update_id")
+        if update_outcomes is None:
+            # No stage stream to judge against.
+            status = None
+        else:
+            key = (row.get("run_id"), row.get("train_generation_id"), update_id)
+            outcome = update_outcomes.get(key)
+            # A missing stage identity cannot match anything: without the
+            # guard, the lookup's ``None`` for an absent rank would equal a
+            # record's missing stage_id and borrow the update's verdict —
+            # merge_train_updates requires a valid stage and rank first.
+            if (
+                outcome is None
+                or not row.get("stage_id")
+                or row.get("stage_id") != outcome["stage_ids"].get(row.get("dp_rank"))
+            ):
+                # Unknown: no record for this identity, an unidentifiable
+                # attempt, or a boundary that is not the one its own DP
+                # rank committed.
+                status = "unknown"
             else:
-                key = (row.get("run_id"), row.get("train_generation_id"), update_id)
-                outcome = update_outcomes.get(key)
-                # A missing stage identity cannot match anything: without the
-                # guard, the lookup's ``None`` for an absent rank would equal a
-                # record's missing stage_id and borrow the update's verdict —
-                # merge_train_updates requires a valid stage and rank first.
-                if (
-                    outcome is None
-                    or not row.get("stage_id")
-                    or row.get("stage_id") != outcome["stage_ids"].get(row.get("dp_rank"))
-                ):
-                    # Unknown: no record for this identity, an unidentifiable
-                    # attempt, or a boundary that is not the one its own DP
-                    # rank committed.
-                    status = "unknown"
-                else:
-                    status = outcome["status"]
-            for sample in row.get("samples", []):
-                export_id = sample.get("sample_export_id")
-                if export_id is None:
-                    continue
-                # A later step may re-record a sample after an earlier one did
-                # not commit; only a committed re-record replaces the stamp.
-                previous = consumed.get(int(export_id))
-                if previous is not None and previous.update_status == "committed" and status != "committed":
-                    continue
-                consumed[int(export_id)] = ConsumedSample(
-                    weight_version=sample.get("consumed_weight_version"),
-                    effective_ranges=_mask_ranges(sample.get("loss_mask")),
-                    update_id=update_id,
-                    update_status=status,
-                    final_ranges=_mask_ranges(sample.get("final_loss_mask")),
-                )
+                status = outcome["status"]
+        for sample in row.get("samples", []):
+            export_id = sample.get("sample_export_id")
+            if export_id is None:
+                continue
+            # A later step may re-record a sample after an earlier one did
+            # not commit; only a committed re-record replaces the stamp.
+            previous = consumed.get(int(export_id))
+            if previous is not None and previous.update_status == "committed" and status != "committed":
+                continue
+            consumed[int(export_id)] = ConsumedSample(
+                weight_version=sample.get("consumed_weight_version"),
+                effective_ranges=_mask_ranges(sample.get("loss_mask")),
+                update_id=update_id,
+                update_status=status,
+            )
     return consumed
 
 
@@ -785,15 +614,13 @@ def _span_rows(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
     return spans
 
 
-def _completion_version(trajectory: dict[str, Any]) -> str | None:
-    """Confirmed publication read where the completion marker reaches the
-    ledger, if captured.
+def _trace_event(trajectory: dict[str, Any], key: str) -> str | None:
+    """Read one string event out of the trajectory trace's ``events`` mapping.
 
-    Written by ``SessionShard._build_sample`` into the trajectory trace's
-    ``events`` mapping, the same place the finalize timestamps live. Absent for
-    the ordinary paths (no publication ledger at that event), failed or bounded
-    reads, and older exports — in all of which the post-generation wait stays
-    unknown.
+    The completion stamp (``generation_complete_weight_version``) is written by
+    ``SessionShard._build_sample`` next to the finalize timestamps. Absent for
+    failed or bounded reads, and older exports — the post-generation wait then
+    stays unknown.
     """
 
     trace = trajectory.get("agentic_trace")
@@ -802,41 +629,17 @@ def _completion_version(trajectory: dict[str, Any]) -> str | None:
     events = trace.get("events")
     if not isinstance(events, dict):
         return None
-    value = events.get("generation_complete_weight_version")
+    value = events.get(key)
     return value if isinstance(value, str) else None
 
 
-def _engine_default_version(trajectory: dict[str, Any]) -> str | None:
-    """Engine default version the finalizer probed after the boundary.
-
-    A separate late observation (one engine's default version, ordinary paths
-    only), not the completion boundary: the probe happens after generation
-    finished, so it also reflects releases that landed in between. Absent when
-    observability was off or the probe failed or timed out, and on the managed
-    path, whose boundary already comes from the publication ledger.
-    """
-
-    trace = trajectory.get("agentic_trace")
-    if not isinstance(trace, dict):
-        return None
-    events = trace.get("events")
-    if not isinstance(events, dict):
-        return None
-    value = events.get("engine_default_weight_version")
-    return value if isinstance(value, str) else None
-
-
-def _detail_row(
-    trajectory: dict[str, Any], consumed: ConsumedSample, *, ordinals: VersionOrdinals | None = None
-) -> dict[str, Any]:
+def _detail_row(trajectory: dict[str, Any], consumed: ConsumedSample) -> dict[str, Any]:
     """Join one trajectory with its train record into an audit detail row.
 
     ``spans`` stays the full detail list (the ``--jsonl`` payload), while
     ``spans_count`` / ``unknown_spans`` come straight from
     :func:`compute_sample_stats` so downstream aggregation needs no re-parse.
-    Token metrics use only the tokens ``consumed.effective_ranges`` keeps, and
-    the final-objective block uses ``consumed.final_ranges`` when the train
-    record could prove the loss-side mask.
+    Token metrics use only the tokens ``consumed.effective_ranges`` keeps.
     """
 
     spans = _span_rows(trajectory)
@@ -844,10 +647,7 @@ def _detail_row(
         spans,
         consumed.weight_version,
         consumed.effective_ranges,
-        ordinals,
-        completion_weight_version=_completion_version(trajectory),
-        engine_default_weight_version=_engine_default_version(trajectory),
-        final_ranges=consumed.final_ranges,
+        completion_weight_version=_trace_event(trajectory, "generation_complete_weight_version"),
     )
     return {
         "sample_export_id": trajectory.get("sample_export_id"),
@@ -883,11 +683,11 @@ def _unconfirmed_row(trajectory: dict[str, Any], kind: str) -> dict[str, Any]:
     }
 
 
-def _age(span_version: str | None, consumed: str | None, ordinals: VersionOrdinals) -> int | None:
+def _age(span_version: str | None, consumed: str | None) -> int | None:
     """Version age at consumption; ``None`` when either side is unknown."""
 
-    version = ordinals.ordinal(span_version)
-    current = ordinals.ordinal(consumed)
+    version = _version_or_none(span_version)
+    current = _version_or_none(consumed)
     return current - version if version is not None and current is not None else None
 
 
@@ -906,27 +706,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--jsonl", action="store_true", help="Emit one JSON detail row per sample instead of the report"
     )
-    parser.add_argument(
-        "--lora-artifact-dir",
-        help=(
-            "Managed LoRA publication artifact directory; its published-ordinals.json maps "
-            "version ids to consecutive successes so capacity-skipped attempts are not aged"
-        ),
-    )
     args = parser.parse_args(argv)
 
     run_dir = Path(args.run_dir)
     if not run_dir.is_dir():
         parser.error(f"run directory not found: {run_dir}")
-    ordinals = VersionOrdinals.load(Path(args.lora_artifact_dir) if args.lora_artifact_dir else None)
-    if ordinals.mapping_required:
-        # The ids of a managed-LoRA run carry attempt-counter holes, so without
-        # the mapping every age is unknown — never differenced as raw ids.
-        logger.warning(
-            "version_audit: %s/published-ordinals.json is missing, empty or unreadable; "
-            "every version age will be reported as unknown",
-            args.lora_artifact_dir,
-        )
     try:
         trajectories = load_trajectories(run_dir)
         update_outcomes = load_committed_updates(run_dir)
@@ -960,7 +744,7 @@ def main(argv: list[str] | None = None) -> int:
         if update_outcomes is not None and train_record.update_status != "committed":
             unconfirmed.append(_unconfirmed_row(trajectory, "optimizer-not-committed"))
             continue
-        rows.append(_detail_row(trajectory, train_record, ordinals=ordinals))
+        rows.append(_detail_row(trajectory, train_record))
     if args.missing_only:
         # A sample with no mask evidence is missing token information too, so it
         # belongs in the "needs a closer look" set alongside unknown versions.
@@ -977,34 +761,22 @@ def main(argv: list[str] | None = None) -> int:
         # alongside, so a run without a stage stream cannot look the same as
         # one where every step committed.
         filter_applied = update_outcomes is not None
-        for row in unconfirmed:
-            # The verdict the join reached travels with the row: a known
-            # "failed" stays visible instead of collapsing into "unknown".
-            status = train_status.get(str(row["sample_export_id"]), "unknown")
-            print(
-                json.dumps(
-                    {
-                        "confirmed": False,
-                        "optimizer_status": status,
-                        "optimizer_filter_applied": filter_applied,
-                        **row,
-                    },
-                    ensure_ascii=False,
+        # The verdict the join reached travels with the row: a known "failed"
+        # stays visible instead of collapsing into "unknown".
+        for confirmed, population in ((False, unconfirmed), (True, rows)):
+            for row in population:
+                status = train_status.get(str(row["sample_export_id"]), "unknown")
+                print(
+                    json.dumps(
+                        {
+                            "confirmed": confirmed,
+                            "optimizer_status": status,
+                            "optimizer_filter_applied": filter_applied,
+                            **row,
+                        },
+                        ensure_ascii=False,
+                    )
                 )
-            )
-        for row in rows:
-            status = train_status.get(str(row["sample_export_id"]), "unknown")
-            print(
-                json.dumps(
-                    {
-                        "confirmed": True,
-                        "optimizer_status": status,
-                        "optimizer_filter_applied": filter_applied,
-                        **row,
-                    },
-                    ensure_ascii=False,
-                )
-            )
         return 0
 
     summary = compute_run_summary(rows)
@@ -1018,7 +790,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     for row in rows:
         for span in row["spans"]:
-            age = _age(span.get("version"), row["consumed_weight_version"], ordinals)
+            age = _age(span.get("version"), row["consumed_weight_version"])
             print(
                 f"sample={row['sample_export_id']} session={row['session_id']} turn={span['turn']} "
                 f"attempt={span['attempt_seq']} tokens=[{span['token_start']},{span['token_end']}) "
@@ -1034,10 +806,10 @@ if __name__ == "__main__":
 __all__ = [
     "ConsumedSample",
     "CorruptStreamError",
-    "VersionOrdinals",
     "compute_run_summary",
     "compute_sample_stats",
     "load_consumed_samples",
     "load_trajectories",
+    "load_train_shards",
     "main",
 ]

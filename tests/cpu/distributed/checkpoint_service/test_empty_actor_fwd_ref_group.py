@@ -215,7 +215,6 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
         actor._weights_getter = None
         actor._named_params_and_buffers = lambda **kwargs: self.methods["_named_params_and_buffers"](actor, **kwargs)
         actor.weight_version = 0
-        actor.weight_sync_attempts = 0
         actor._use_bridge = actor._lora_merge_mode = actor._lora_adapter_mode = False
         actor.managed_lora_publication_enabled = False
         actor._group_name = "slime-pp_0"
