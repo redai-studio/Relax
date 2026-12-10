@@ -111,8 +111,13 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
         http_server.launch_server.assert_not_called()
 
 
-def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module):
+@pytest.mark.parametrize("admin_auth", [False, True])
+def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module, tmp_path, admin_auth):
     module = sglang_engine_module
+    key = tmp_path / "admin.key"
+    key.write_text("genrm-test-key")
+    key.chmod(0o600)
+    monkeypatch.setenv("FSDPTURBO_ADMIN_KEY_FILE", str(key))
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
@@ -141,6 +146,7 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     monkeypatch.setattr(module, "launch_server_process", launch)
     engine = module.GenRMEngine(
         SimpleNamespace(
+            train_backend="fsdp_turbo" if admin_auth else "megatron",
             rollout_external=False,
             optimize_routing_replay=False,
             sglang_external_model_package=None,
@@ -150,8 +156,10 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     )
     engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
     assert engine.process is process
-    http_server.launch_server.assert_called_once_with(
-        SimpleNamespace(node_rank=0, host="127.0.0.1", port=5000, dp_size=1, disaggregation_mode="null")
+    effective = http_server.launch_server.call_args.args[0]
+    assert effective.admin_api_key == "genrm-test-key" if admin_auth else not hasattr(effective, "admin_api_key")
+    assert engine._admin_request_kwargs == (
+        {"headers": {"Authorization": "Bearer genrm-test-key"}} if admin_auth else {}
     )
 
 

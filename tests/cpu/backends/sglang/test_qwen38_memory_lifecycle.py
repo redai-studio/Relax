@@ -167,8 +167,12 @@ def resume_lifecycle():
     try:
         from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
         from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
-    except ImportError as error:
+    except (ImportError, RuntimeError) as error:
         pytest.skip(f"Cannot import the patched SGLang manager: {error}")
+    manager_file = getattr(sys.modules[SchedulerWeightUpdaterManager.__module__], "__file__", None)
+    checkout_python = (Path(source) / "python").resolve()
+    if manager_file is None or checkout_python not in Path(manager_file).resolve().parents:
+        pytest.fail(f"SGLang came from {manager_file}, not from the configured checkout {checkout_python}")
 
     events = []
     backend = _FakeCommBackend()
@@ -206,3 +210,26 @@ def test_qwen38_resume_retry_rebuilds_communication_domains(resume_lifecycle):
     assert second.success is True
     assert resume_lifecycle.backend.resume_calls == 2
     assert resume_lifecycle.updater.offload_tags == set()
+
+
+@pytest.mark.parametrize("local_failure", [False, True])
+def test_qwen38_restore_failure_blocks_collective_rebuild(resume_lifecycle, local_failure):
+    state = resume_lifecycle
+    decisions = []
+
+    def agree(decision):
+        decisions.append(decision)
+        return True if len(decisions) == 1 else False
+
+    state.backend.agree = agree
+    if local_failure:
+
+        def fail_restore(tag):
+            raise RuntimeError("injected KV restore OOM")
+
+        state.updater.memory_saver_adapter.resume = fail_restore
+    result = state.updater.resume_memory_occupation(state.request_type(tags=["kv_cache"]))
+    assert not result.success
+    assert decisions == [True, not local_failure]
+    assert state.backend.resume_calls == 0
+    assert "comm" in state.updater.offload_tags

@@ -595,7 +595,9 @@ class EngineGroup:
                     # deprecation shim value-copies SGL_DISABLE_* into the ENABLE var,
                     # so setting them re-enables the check. Set ENABLE=false directly.
                     "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "false",
-                    "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
+                    "SGLANG_MEMORY_SAVER_CUDA_GRAPH": (
+                        "false" if os.environ.get("SGLANG_NPU_SLEEP_COMM", "0") == "1" else "true"
+                    ),
                     "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
                     "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
                     "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",

@@ -246,10 +246,10 @@ index f0159d5d..afd4b9e2 100644
              self._set_moe_dispatch_dtype(layer, "bf16")
 diff --git a/python/sglang/srt/hardware_backend/npu/sleep_comm.py b/python/sglang/srt/hardware_backend/npu/sleep_comm.py
 new file mode 100644
-index 0000000..89d5bc2
+index 0000000000..2159101cf9
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/npu/sleep_comm.py
-@@ -0,0 +1,702 @@
+@@ -0,0 +1,708 @@
 +"""NPU ``comm`` memory tag: release/resume of the device HCCL communication
 +domains.
 +
@@ -268,6 +268,7 @@ index 0000000..89d5bc2
 +
 +import gc
 +import logging
++import os
 +import sys
 +from typing import Any, List, Optional, Sequence, Tuple
 +
@@ -707,6 +708,9 @@ index 0000000..89d5bc2
 +    @classmethod
 +    def unsupported_reason(cls) -> Optional[str]:
 +        """Topologies where destroying the comms is known to break something."""
++        if os.environ.get("SGLANG_MEMORY_SAVER_CUDA_GRAPH", "0").lower() in ("1", "true"):
++            raise ValueError("NPU sleep-comm requires SGLANG_MEMORY_SAVER_CUDA_GRAPH=0")
++
 +        from sglang.srt.disaggregation.mode import DisaggregationMode
 +        from sglang.srt.runtime_context import (
 +            get_disagg,
@@ -810,7 +814,6 @@ index 0000000..89d5bc2
 +        free_before, _ = torch.npu.mem_get_info()
 +        reinit_process_group = self._reinit_process_group()
 +        rank = torch.distributed.get_rank()
-+        _DESTROYED_GROUP_NAMES.clear()
 +        failure: Optional[BaseException] = None
 +        for name, pg, backend, group_cpu_group in groups:
 +            _assert_group_members_agree(pg, group_cpu_group)
@@ -824,7 +827,8 @@ index 0000000..89d5bc2
 +            logger.info("[sleep-comm] destroying the comm of group '%s'", name)
 +            # Recorded before the call so a partial failure still resumes it.
 +            if _COMM_PROBE_SUPPORTED:
-+                _DESTROYED_GROUP_NAMES.append(name)
++                if name not in _DESTROYED_GROUP_NAMES:
++                    _DESTROYED_GROUP_NAMES.append(name)
 +            try:
 +                reinit_process_group(pg, rebuild_link=True)
 +            except Exception as e:  # noqa: BLE001 - reported after the barrier
@@ -899,7 +903,9 @@ index 0000000..89d5bc2
 +
 +        # 2. The MoE dispatchers and DeepEP must re-resolve the rebuilt comm.
 +        model_runners = self._target_model_runners()
-+        _invalidate_cached_comm_names(model_runners)
++        _invalidate_cached_comm_names(
++            model_runners + list(_spec_draft_model_runners(self.draft_worker))
++        )
 +        _invalidate_deepep_buffer()
 +
 +        # 3. Recapture the graphs. Every rank falls back to eager together,
@@ -1027,7 +1033,7 @@ index 4d019af9..cda97d6a 100644
          self,
          expert_data: torch.Tensor,
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 75602c090ef02eb47890a06d71aad4edd78983fd..2a10827881d7aae5de068976a6ec7dba463779ec 100644
+index 75602c090e..93daa183b6 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -21,7 +21,6 @@ import msgspec
@@ -1132,13 +1138,13 @@ index 75602c090ef02eb47890a06d71aad4edd78983fd..2a10827881d7aae5de068976a6ec7dba
 +            )
 +        finally:
 +            self.offload_tags |= applied
-+
-+        if error is not None:
-+            return ReleaseMemoryOccupationReqOutput(success=False, message=error)
-+        return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
  
 -        # Only tags not yet released; each is recorded once its own release succeeds.
 -        tags = set(tags) - self.offload_tags
++        if error is not None:
++            return ReleaseMemoryOccupationReqOutput(success=False, message=error)
++        return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
++
 +    def _release_tags(
 +        self, tags, comm_in_tags, backend, backend_tag, applied
 +    ) -> Optional[str]:
@@ -1163,7 +1169,7 @@ index 75602c090ef02eb47890a06d71aad4edd78983fd..2a10827881d7aae5de068976a6ec7dba
  
          if GPU_MEMORY_TYPE_WEIGHTS in tags:
              self._assert_weight_cache_inactive("release_memory_occupation")
-@@ -554,30 +623,140 @@ class SchedulerWeightUpdaterManager:
+@@ -554,57 +623,188 @@ class SchedulerWeightUpdaterManager:
              )
              control_request_barrier()
              self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
@@ -1194,7 +1200,8 @@ index 75602c090ef02eb47890a06d71aad4edd78983fd..2a10827881d7aae5de068976a6ec7dba
 +                    "Releasing the '%s' memory occupation tag failed.",
 +                    backend_tag,
 +                )
-+                # Half destroyed: leave the tag unclaimed so a retry re-runs it.
++                # Partial release still needs a matching resume.
++                applied.add(backend_tag)
 +                return f"Releasing '{backend_tag}' failed: {e}"
 +            applied.add(backend_tag)
  
@@ -1212,6 +1219,21 @@ index 75602c090ef02eb47890a06d71aad4edd78983fd..2a10827881d7aae5de068976a6ec7dba
 -
 -        if tags is None or len(tags) == 0:
 -            tags = GPU_MEMORY_ALL_TYPES
+-
+-        # Only released tags; each is cleared once its own resume succeeds.
+-        tags = self.offload_tags.intersection(tags)
+-
+-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+-            self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+-
+-        if GPU_MEMORY_TYPE_WEIGHTS in tags:
+-            self._assert_weight_cache_inactive("resume_memory_occupation")
+-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
+-            control_request_barrier()
+-            _import_static_state(
+-                self.tp_worker.model_runner.model,
+-                self.stashed_model_static_state,
 +        backend = self._sleep_comm_backend()
 +        backend_tag = backend.tag if backend is not None else None
 +        try:
@@ -1241,10 +1263,23 @@ index 75602c090ef02eb47890a06d71aad4edd78983fd..2a10827881d7aae5de068976a6ec7dba
 +                )
 +                if (comm_released and backend is not None)
 +                else []
-+            )
+             )
+-            del self.stashed_model_static_state
+-            self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
  
--        # Only released tags; each is cleared once its own resume succeeds.
--        tags = self.offload_tags.intersection(tags)
+-        if GPU_MEMORY_TYPE_KV_CACHE in tags:
+-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
+-            scheduler = self.scheduler
+-            if scheduler is not None:
+-                if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+-                    queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
+-                    if queue is not None:
+-                        queue.resume_memory_occupation()
+-                elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+-                    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
+-                    if queue is not None:
+-                        queue.resume_memory_occupation()
+-            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
 +            if comm_released and backend_tag not in requested:
 +                if pending:
 +                    # A legacy client waking in stages: rebuild the comms on the
@@ -1286,7 +1321,7 @@ index 75602c090ef02eb47890a06d71aad4edd78983fd..2a10827881d7aae5de068976a6ec7dba
 +                    success=False, message="Communication resume refused by another rank"
 +                )
  
--        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+-        return ResumeMemoryOccupationReqOutput()
 +        # Claim each tag as its step completes; a backend failure (logged in
 +        # place) only gates the cuda_graph claim below.
 +        applied = set()
@@ -1308,33 +1343,47 @@ index 75602c090ef02eb47890a06d71aad4edd78983fd..2a10827881d7aae5de068976a6ec7dba
 +        self, tags, comm_in_tags, backend, backend_tag, applied
 +    ) -> Optional[str]:
 +        """Restore the tags, claiming each one in ``applied``; return an error."""
-+        # The backend recaptures the graphs itself, so skip the memory saver.
-+        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags and not (
-+            comm_in_tags and backend.handles_cuda_graph
-+        ):
-             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
--            self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
-+            applied.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
- 
-         if GPU_MEMORY_TYPE_WEIGHTS in tags:
-             self._assert_weight_cache_inactive("resume_memory_occupation")
-@@ -588,7 +767,7 @@ class SchedulerWeightUpdaterManager:
-                 self.stashed_model_static_state,
-             )
-             del self.stashed_model_static_state
--            self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
-+            applied.add(GPU_MEMORY_TYPE_WEIGHTS)
- 
-         if GPU_MEMORY_TYPE_KV_CACHE in tags:
-             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
-@@ -602,9 +781,20 @@ class SchedulerWeightUpdaterManager:
-                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
-                     if queue is not None:
-                         queue.resume_memory_occupation()
--            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
-+            applied.add(GPU_MEMORY_TYPE_KV_CACHE)
- 
--        return ResumeMemoryOccupationReqOutput()
++        local_error = None
++        try:
++            # The backend recaptures the graphs itself, so skip the memory saver.
++            if GPU_MEMORY_TYPE_CUDA_GRAPH in tags and not (
++                comm_in_tags and backend.handles_cuda_graph
++            ):
++                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
++                applied.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
++
++            if GPU_MEMORY_TYPE_WEIGHTS in tags:
++                self._assert_weight_cache_inactive("resume_memory_occupation")
++                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
++                control_request_barrier()
++                _import_static_state(
++                    self.tp_worker.model_runner.model,
++                    self.stashed_model_static_state,
++                )
++                del self.stashed_model_static_state
++                applied.add(GPU_MEMORY_TYPE_WEIGHTS)
++
++            if GPU_MEMORY_TYPE_KV_CACHE in tags:
++                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
++                scheduler = self.scheduler
++                if scheduler is not None:
++                    if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
++                        queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
++                        if queue is not None:
++                            queue.resume_memory_occupation()
++                    elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
++                        queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
++                        if queue is not None:
++                            queue.resume_memory_occupation()
++                applied.add(GPU_MEMORY_TYPE_KV_CACHE)
++
++        except Exception as exc:
++            local_error = exc
++        if comm_in_tags and not backend.agree(local_error is None):
++            return f"Local memory restore failed on at least one rank: {local_error!r}"
++        if local_error is not None:
++            raise local_error
++
 +        # Backend last: recapturing graphs needs the rebuilt comms and weights.
 +        if comm_in_tags:
 +            try:

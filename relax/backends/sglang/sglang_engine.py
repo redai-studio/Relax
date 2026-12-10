@@ -1979,6 +1979,10 @@ class GenRMEngine(SGLangEngine):
             base_gpu_id=self.base_gpu_id,
         )
 
+        from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_auth
+
+        self._admin_request_kwargs = get_turbo_admin_auth(self.args, server_args_dict)
+
         self.node_rank = server_args_dict["node_rank"]
         self.server_host = server_args_dict["host"]  # with [] if ipv6
         self.server_port = server_args_dict["port"]
@@ -2022,6 +2026,7 @@ class GenRMEngine(SGLangEngine):
                     resp = requests.get(
                         f"http://{self.server_host}:{self.server_port}/flush_cache",
                         timeout=max(_MIN_HTTP_TIMEOUT_S, deadline - time.monotonic()),
+                        **getattr(self, "_admin_request_kwargs", {}),
                     )
                     if resp.status_code == 200:
                         break
