@@ -9,14 +9,15 @@ import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import httpx
 import pytest
 
 from relax.agentic.observability import SessionObservation
 from relax.agentic.pipeline import SessionExportTransport
 from relax.agentic.session import service
 from relax.agentic.session.service import AgenticSessionShard, ResidentGroup, _SessionRecord, _SessionResultCell
-from tests.cpu.agentic.test_session_close_control_retry import SID, make_backend
+
+
+SID = "cleanup-session"
 
 
 async def until(predicate):
@@ -27,11 +28,10 @@ async def until(predicate):
 
 def shard_session(backend):
     shard = object.__new__(AgenticSessionShard.__ray_metadata__.modified_class)
-    shard.args = SimpleNamespace(agentic_session_lifecycle=True, agentic_native_replay_dir="enabled")
+    shard.args = SimpleNamespace(agentic_native_replay_dir="enabled", router_decode_policy="session_least_load")
     shard._closed = False
     shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
     shard._pending_backend_cleanups = {}
-    shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
     shard._state_revision, shard._state_changed = 0, asyncio.Event()
     shard._generation_backend = backend
     shard._trajectory_recorder = SimpleNamespace(record_session=Mock(), aclose=AsyncMock())
@@ -48,16 +48,16 @@ async def test_cleanup_retries_release_delivered_exports_and_observe_terminal_on
     retry_entered, retry_allowed = asyncio.Event(), asyncio.Event()
     calls = 0
 
-    async def close_session(*_args, **_kwargs):
+    async def release_routing_key(*_args, **_kwargs):
         nonlocal calls
         calls += 1
         if calls == 1:
-            return False
+            raise RuntimeError("routing seal unavailable")
         retry_entered.set()
         await retry_allowed.wait()
         return True
 
-    backend = SimpleNamespace(close_session=close_session, record_session_outcome=Mock())
+    backend = SimpleNamespace(release_routing_key=release_routing_key, record_session_outcome=Mock())
     shard, group, session = shard_session(backend)
     monkeypatch.setattr(service, "_BACKEND_CLEANUP_RETRY_SECONDS", 0.01)
     outcome = SessionExportTransport(
@@ -89,42 +89,13 @@ async def test_cleanup_retries_release_delivered_exports_and_observe_terminal_on
 
 
 @pytest.mark.asyncio
-async def test_shutdown_allows_complete_final_three_window_close(monkeypatch):
-    import relax.agentic.pipeline.runtime as runtime
-
-    calls, cancelled = 0, []
-
-    async def transport(request):
-        nonlocal calls
-        calls += 1
-        if calls <= 2:
-            try:
-                await asyncio.Event().wait()
-            finally:
-                cancelled.append(calls)
-        await asyncio.sleep(0.6)
-        return httpx.Response(200)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
-        backend = make_backend(runtime, client, ["http://worker:8000"])
-        backend.shutdown = AsyncMock()
-        shard, _group, session = shard_session(backend)
-        shard.args.agentic_native_replay_dir = None
-        # A retired Session still owns its unconfirmed close target.
-        shard._groups.clear()
-        shard._session_records.clear()
-        shard._pending_backend_cleanups[SID] = session
-        await shard._shutdown()
-        assert calls == 3 and len(cancelled) == 2
-        assert not shard._pending_backend_cleanups
-        backend.shutdown.assert_awaited_once()
-        shard._trajectory_recorder.aclose.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_unconfirmed_shutdown_finalizes_recorders_and_keeps_backend_ownership():
     native = SimpleNamespace(close=Mock())
-    backend = SimpleNamespace(close_session=AsyncMock(return_value=False), shutdown=AsyncMock(), _native_replay=native)
+    backend = SimpleNamespace(
+        release_routing_key=AsyncMock(side_effect=RuntimeError("routing seal unavailable")),
+        shutdown=AsyncMock(),
+        _native_replay=native,
+    )
     shard, _group, session = shard_session(backend)
     shard.args.agentic_native_replay_dir = None
     shard._groups.clear()
