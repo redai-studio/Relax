@@ -64,14 +64,16 @@ async def test_invalid_image_reaches_client_without_retry(status: int):
     app.post("/generate")(replica.generate)
 
     engine = Mock(return_value=httpx.Response(status, json={"error": {"message": "Missing image URL"}}))
-    client = object.__new__(GenRMClient)
-    client.service_url = "http://genrm.example.org"
     messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]
-    async with (
-        httpx.AsyncClient(transport=httpx.MockTransport(engine)) as replica._http_client,
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False)) as client._async_client,
-    ):
-        with pytest.raises(httpx.HTTPStatusError) as error:
-            await client.generate(messages, route_key="vision")
+    with GenRMClient(service_url="http://genrm.example.org") as client:
+        async with (
+            client._async_client,
+            httpx.AsyncClient(transport=httpx.MockTransport(engine)) as replica._http_client,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, raise_app_exceptions=False)
+            ) as client._async_client,
+        ):
+            with pytest.raises(httpx.HTTPStatusError) as error:
+                await client.generate(messages, route_key="vision")
 
     assert (error.value.response.status_code, engine.call_count) == (status, 1)

@@ -8,11 +8,13 @@ import signal
 import socket
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from ray._private import auto_init_hook
 
 import relax.utils
 from relax.utils.fault_events import runtime as runtime_module
@@ -29,6 +31,7 @@ def train_loader(monkeypatch):
     modules = []
     monkeypatch.delenv("RELAX_KERNEL_CACHE_DIR", raising=False)
     monkeypatch.setattr(relax.utils, "try_import_telemetry_hook", lambda: None)
+    monkeypatch.setattr(auto_init_hook, "enable_auto_connect", True)
 
     def load(*, fail_at=None, on_train=None, metrics_enabled=False):
         events, timers = [], []
@@ -190,6 +193,37 @@ def test_failed_training_joins_driver_loop_before_ray_shutdown(train_loader, mon
         assert alive_at_disconnect == [False]
     finally:
         async_utils.shutdown_async_loop()
+
+
+def test_train_terminal_shutdown_prevents_late_ray_reconnect(train_loader, monkeypatch):
+    module, events, _ = train_loader(metrics_enabled=True)
+    monkeypatch.setattr(auto_init_hook, "ray", module.ray)
+    disconnected = threading.Event()
+    shutdown = module.ray.shutdown
+    callback = auto_init_hook.wrap_auto_init(lambda: events.append("late_callback"))
+
+    def run_late_callback():
+        assert disconnected.wait(timeout=5)
+        callback()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        late_callback = executor.submit(run_late_callback)
+
+        def shutdown_with_pending_callback():
+            shutdown()
+            disconnected.set()
+            late_callback.result(timeout=5)
+
+        monkeypatch.setattr(module.ray, "shutdown", shutdown_with_pending_callback)
+        args = SimpleNamespace(fault_events_enabled=False, use_health_check=False, fault_events_port=0)
+        with pytest.raises(SystemExit) as exc:
+            module.main(args)
+        late_callback.result(timeout=5)
+
+    assert exc.value.code == 0
+    assert not module.ray.is_initialized()
+    assert events.count("ray_init") == 1
+    assert events[-5:] == ["finish_tracking", "serve_shutdown", "ray_shutdown", "late_callback", ("exit", 0)]
 
 
 @pytest.mark.parametrize("enabled", [False, True])

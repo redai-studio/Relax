@@ -47,6 +47,7 @@ from .utils import (
     drain_ipc_refs,
     raise_if_any_rank_failed,
     run_with_distributed_error_check,
+    validate_colocate_ipc_completion,
     validate_sglang_weight_sync_support,
 )
 
@@ -89,6 +90,7 @@ class UpdateWeightFromTensor:
         self.actor_weight_retention_fallback_reason = "Actor GPU weight retention has not been validated"
         self._ipc_allocator_version: int | None = None
         self._ipc_bucket_allocator: IpcBucketAllocator | None = None
+        self._colocate_ipc_reclaim = False
 
         self.lora_enabled = is_lora_enabled(args)
         self.lora_merge_mode = is_lora_merge_mode(args) if self.lora_enabled else False
@@ -173,6 +175,7 @@ class UpdateWeightFromTensor:
         Global source rank (DP=TP=PP=0) creates NCCL for distributed. Map ranks
         to colocated IPC engines.
         """
+        self._colocate_ipc_reclaim = False
         if list(rollout_engines) != getattr(self, "rollout_engines", []):
             self._hf_weight_iterator.param_filter.reset()
         self.rollout_engines = rollout_engines
@@ -337,6 +340,61 @@ class UpdateWeightFromTensor:
             end = start + colocate_gpu_counts[i]
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
+
+        self._configure_colocate_ipc_reclaim(
+            gathered_actor_node_ids,
+            engine_node_ids,
+            colocate_gpu_counts,
+            colocate_gpu_offsets,
+            receiver_layouts=receiver_layouts,
+        )
+
+    def _configure_colocate_ipc_reclaim(
+        self,
+        actor_nodes: Sequence[str],
+        engine_nodes: Sequence[str],
+        counts: Sequence[int],
+        offsets: Sequence[int],
+        *,
+        receiver_layouts: list[dict] | None = None,
+    ) -> None:
+        """Agree on standard CUDA IPC completion support once per
+        connection."""
+        self._colocate_ipc_reclaim = False
+        if (
+            not self.args.colocate
+            or self.use_distribute
+            or self._route_experts
+            or self.actor_weight_retention_enabled
+            or (self.lora_enabled and self.lora_adapter_mode)
+            or not self.rollout_engines
+        ):
+            return
+        group = get_gloo_group()
+        ready = torch.tensor(
+            [
+                int(
+                    torch.cuda.is_available()
+                    and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA
+                )
+            ],
+            dtype=torch.int32,
+            device="cpu",
+        )
+        # Placeholder ranks must take the same fence/error collectives as senders.
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
+        if not ready.item():
+            return
+        reason = None
+        if receiver_layouts is None:
+            receiver_layouts, reason = _query_receiver_layouts(self.rollout_engines, group)
+        if reason is None:
+            reason = validate_colocate_ipc_completion(
+                actor_nodes, engine_nodes, counts, offsets, receiver_layouts, self.args.rollout_num_gpus_per_engine
+            )
+        self._colocate_ipc_reclaim = reason is None
+        if reason is not None and dist.get_rank(group=group) == 0:
+            logger.info("Standard colocate IPC reclamation unavailable: %s", reason)
 
     def _configure_sync_process_groups(self) -> None:
         """Retain the audited iterator's communicator closure, independently of
@@ -545,7 +603,8 @@ class UpdateWeightFromTensor:
         # otherwise NCCL-path engines see torn reads and stale radix-KV cache.
         all_engines = list(self.rollout_engines) + list(self.distributed_rollout_engines)
 
-        rank = dist.get_rank()
+        rank = dist.get_rank(group=get_gloo_group())
+        reclaim_ipc = not retained and not self._route_experts and self._colocate_ipc_reclaim
 
         def call_engines(method: str, **kwargs) -> None:
             if self._route_experts or retained:
@@ -601,6 +660,7 @@ class UpdateWeightFromTensor:
         prev_long_lived_tensors = None
         current_refs: list[ObjectRef] = []
         long_lived_tensors = None
+        hf_named_tensors = None
         try:
             with export_ctx:
                 hf_chunks = (
@@ -641,6 +701,9 @@ class UpdateWeightFromTensor:
             # waits occur on the successful pipelined path.
             drain_ipc_refs(prev_refs + current_refs)
             del prev_long_lived_tensors, long_lived_tensors
+        if reclaim_ipc:
+            # The final exported chunk may otherwise survive until this method returns.
+            del hf_named_tensors, hf_chunks
 
         # All ranks must finish sending before rank 0 triggers Marlin repack,
         # otherwise engines in slower gather groups may still be processing
@@ -651,17 +714,26 @@ class UpdateWeightFromTensor:
         defer_generation = (
             getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid
         )
-        if retained and not self._route_experts:
+        if (retained and not self._route_experts) or reclaim_ipc:
             # Fence receiver reads before repacking or releasing the Actor GPU source.
             serialized_empty = [
                 MultiprocessingSerializer.serialize([], output_str=True)
             ] * self.args.rollout_num_gpus_per_engine
-            call_engines(
-                "update_weights_from_tensor",
+            fence_kwargs = dict(
                 serialized_named_tensors=serialized_empty,
                 load_format=NATIVE_SYNC_FENCE_LOADER,
                 flush_cache=False,
             )
+            if reclaim_ipc:
+                self._call_engines_and_wait(self.rollout_engines, "update_weights_from_tensor", **fence_kwargs)
+
+                def reclaim_colocate_ipc() -> None:
+                    if self._ipc_engine is not None:
+                        torch.cuda.ipc_collect()
+
+                run_with_distributed_error_check(reclaim_colocate_ipc, get_gloo_group())
+            else:
+                call_engines("update_weights_from_tensor", **fence_kwargs)
         if postprocess_weights:
             call_engines("post_process_weights", restore_weights_before_load=False, post_process_quantization=True)
         if not explicit_expert_routing:

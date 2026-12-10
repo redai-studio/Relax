@@ -24,7 +24,9 @@ def module():
 def test_cpu_snapshot_recovery_reconnects_after_receiver_loses_fence(module, monkeypatch):
 
     updater = object.__new__(module.UpdateWeightFromTensor)
-    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, offload_train=False, use_direct_gpu_weight_sync=True)
+    updater.args = SimpleNamespace(
+        rollout_num_gpus_per_engine=1, offload_train=False, use_direct_gpu_weight_sync=True, colocate=True
+    )
     updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = True
     updater._hf_weight_iterator = SimpleNamespace(param_filter=WeightSyncFilter(updater.args, []))
     updater.lora_enabled = updater._route_experts = False
@@ -42,6 +44,7 @@ def test_cpu_snapshot_recovery_reconnects_after_receiver_loses_fence(module, mon
     monkeypatch.setattr(module.dist, "get_rank", lambda group=None: 0)
     monkeypatch.setattr(module.dist, "broadcast_object_list", Mock())
     monkeypatch.setattr(module.dist, "all_gather_object", lambda out, local, **kw: out.__setitem__(0, local))
+    monkeypatch.setattr(module.dist, "all_reduce", lambda *a, **kw: None)
     monkeypatch.setattr(module.dist, "new_group", Mock(return_value="ipc"))
     with pytest.raises(RuntimeError, match="lost its capability"):
         updater.connect_rollout_engines([replacement], None, [1], [0])
@@ -281,6 +284,141 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
         serialized_named_tensors=["empty"], load_format=module.NATIVE_SYNC_FENCE_LOADER, flush_cache=False
     )
     engine.continue_generation.remote.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["producer", "peer", "rejected_fence", "collect_failure", "peer_collect_failure"])
+def test_standard_colocate_reclaims_only_after_receiver_fence(module, monkeypatch, case):
+    from weakref import ref
+
+    class Chunk(list):
+        pass
+
+    rank = int(case in ("peer", "peer_collect_failure"))
+    events, exported = [], []
+    engine = Mock()
+    for method in (
+        "pause_generation",
+        "flush_cache",
+        "begin_weight_update",
+        "end_weight_update",
+        "continue_generation",
+    ):
+        getattr(engine, method).remote.side_effect = lambda name=method: events.append(name) or {"success": True}
+
+    def chunks(_weights):
+        chunk = Chunk()
+        exported.append(ref(chunk))
+        yield chunk
+
+    def fence(**kwargs):
+        assert kwargs["load_format"] == module.NATIVE_SYNC_FENCE_LOADER
+        assert "weight_version" not in kwargs
+        return "fence"
+
+    def get(refs):
+        if isinstance(refs, str):
+            refs = [refs]
+        results = []
+        for item in refs:
+            if isinstance(item, str):
+                events.append(item)
+                results.append({"success": item != "fence" or case != "rejected_fence"})
+            else:
+                results.append(item)
+        return results
+
+    def collect():
+        assert exported and exported[0]() is None
+        events.append("reclaim")
+        if case == "collect_failure":
+            raise RuntimeError("IPC collection failed")
+
+    updater = object.__new__(module.UpdateWeightFromTensor)
+    updater._route_experts = updater.lora_enabled = updater.use_distribute = False
+    updater._colocate_ipc_reclaim = True
+    updater._ipc_engine = engine if rank == 0 else None
+    updater.quantization_config = None
+    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, colocate=True)
+    updater.rollout_engines, updater.distributed_rollout_engines = [engine], []
+    updater.weight_version = 0
+    updater.weights_getter = lambda: {}
+    updater._hf_weight_iterator = SimpleNamespace(
+        get_hf_weight_chunks=chunks, param_filter=WeightSyncFilter(updater.args, [])
+    )
+    updater._send_hf_params = lambda *args, **kwargs: (["bucket_ack"] if rank == 0 else [], None)
+    engine.update_weights_from_tensor.remote.side_effect = fence
+    monkeypatch.setattr(module.torch.cuda, "ipc_collect", collect)
+    monkeypatch.setattr(module.ray, "get", get)
+    monkeypatch.setattr(module.MultiprocessingSerializer, "serialize", Mock(return_value="empty"))
+    monkeypatch.setattr(module, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(module.dist, "get_rank", lambda group=None: rank)
+    monkeypatch.setattr(module.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(module.dist, "barrier", lambda **kwargs: None)
+
+    def agree(failed, **kwargs):
+        events.append("agree")
+        if case == "peer_collect_failure" and len(events) == 2:
+            failed.fill_(1)
+
+    def gather_errors(out, local, **kwargs):
+        out[rank] = local
+        if case == "peer_collect_failure":
+            out[0] = "IPC collection failed"
+
+    monkeypatch.setattr(module.dist, "all_reduce", agree)
+    monkeypatch.setattr(module.dist, "all_gather_object", gather_errors)
+    monkeypatch.setattr(module.device_utils, "maybe_backend_barrier_on_weight_chunk", lambda **kwargs: None)
+
+    if case == "rejected_fence":
+        with pytest.raises(RuntimeError, match="Routed weight load failed"):
+            updater.update_weights()
+        assert events == [
+            "pause_generation",
+            "flush_cache",
+            "begin_weight_update",
+            "bucket_ack",
+            "fence",
+            "fence",
+            "agree",
+        ]
+    elif case in ("collect_failure", "peer_collect_failure"):
+        with pytest.raises(RuntimeError, match="IPC collection failed"):
+            updater.update_weights()
+        assert events == (
+            [
+                "pause_generation",
+                "flush_cache",
+                "begin_weight_update",
+                "bucket_ack",
+                "fence",
+                "agree",
+                "reclaim",
+                "agree",
+            ]
+            if case == "collect_failure"
+            else ["agree", "agree"]
+        )
+        engine.end_weight_update.remote.assert_not_called()
+        engine.continue_generation.remote.assert_not_called()
+    else:
+        updater.update_weights()
+        if case == "producer":
+            assert events == [
+                "pause_generation",
+                "flush_cache",
+                "begin_weight_update",
+                "bucket_ack",
+                "fence",
+                "agree",
+                "reclaim",
+                "agree",
+                "end_weight_update",
+                "continue_generation",
+            ]
+            assert updater.weight_version == 1
+        else:
+            assert events == ["agree", "agree"]
+            engine.update_weights_from_tensor.remote.assert_not_called()
 
 
 @pytest.mark.parametrize("shareable,source", [(True, "scratch"), (True, "live")])

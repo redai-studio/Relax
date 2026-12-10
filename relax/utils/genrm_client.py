@@ -7,12 +7,18 @@ generative reward model evaluations.
 """
 
 import asyncio
-from typing import Dict, List, Optional
+import math
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 import httpx
 
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.utils import get_serve_url
+
+
+if TYPE_CHECKING:
+    from ray.serve.handle import DeploymentHandle
 
 
 # Retry policy for transient network failures against the GenRM service.
@@ -33,22 +39,34 @@ class GenRMClient:
     """Async client for GenRM service.
 
     Provides async methods to interact with the GenRM service for
-    reward/preference evaluations. Uses httpx.AsyncClient to avoid blocking the
-    event loop in async rollout contexts.
+    reward/preference evaluations over HTTP or a Ray Serve deployment handle.
     """
 
-    def __init__(self, service_url: Optional[str] = None, timeout: float = 1800.0):
+    def __init__(self, service_url: Optional[str] = None, timeout: float = 1800.0) -> None:
         """Initialize GenRM client.
 
         Args:
-            service_url: URL of the GenRM service. If None, will use get_serve_url("genrm")
+            service_url: URL of the GenRM service. By default, use the head node's Serve proxy.
+                When no URL is supplied, GENRM_USE_RAY_HANDLE selects a Ray Serve handle.
             timeout: Request timeout in seconds
         """
+        self._use_ray_handle = service_url is None and Envs.GENRM_USE_RAY_HANDLE
+        self.timeout = timeout
+        self._ray_handle: Optional["DeploymentHandle"] = None
+        self.service_url: Optional[str] = None
+        if self._use_ray_handle:
+            concurrency = Envs.GENRM_RAY_MAX_CONCURRENCY
+            self._ray_timeout = min(timeout, Envs.GENRM_RAY_REQUEST_TIMEOUT_S)
+            if concurrency < 1 or not math.isfinite(self._ray_timeout) or self._ray_timeout <= 0:
+                raise ValueError("GenRM Ray concurrency and request timeout must be positive and finite")
+            self._ray_slots = asyncio.Semaphore(concurrency)
+            logger.info("GenRMClient using a Ray Serve handle (max_concurrency=%s)", concurrency)
+            return
+
         if service_url is None:
             service_url = get_serve_url("genrm")
 
         self.service_url = service_url.rstrip("/")
-        self.timeout = timeout
         # Raise pool limits above httpx's default 100 — a reward step can fire
         # thousands of concurrent judge calls and a small pool serializes them;
         # keepalive_expiry >> the default 5s so reused connections aren't reaped
@@ -61,6 +79,55 @@ class GenRMClient:
         self._sync_client = httpx.Client(timeout=timeout)
 
         logger.info(f"GenRMClient initialized with service URL: {self.service_url}")
+
+    def _get_ray_handle(self) -> "DeploymentHandle":
+        if self._ray_handle is None:
+            import ray
+            from ray import serve
+
+            if not ray.is_initialized():
+                raise RuntimeError("GENRM_USE_RAY_HANDLE requires an initialized Ray cluster")
+            self._ray_handle = serve.get_deployment_handle("GenRM", app_name="genrm").options(method_name="generate")
+        return self._ray_handle
+
+    async def _generate_via_ray(self, payload: dict) -> str:
+        from ray.exceptions import RayError
+
+        from relax.components.genrm import GenerateRequest
+
+        try:
+            request = GenerateRequest(**payload)
+        except ValueError:
+            # Pydantic validation errors can contain message content.
+            raise ValueError("Invalid GenRM request") from None
+
+        backoff = _GENRM_INITIAL_BACKOFF_SEC
+        for attempt in range(1, _GENRM_MAX_ATTEMPTS + 1):
+            try:
+                # Waiting callers stay in this worker instead of entering a Serve router queue.
+                async with self._ray_slots:
+                    response = self._get_ray_handle().remote(request)
+                    try:
+                        result = await asyncio.wait_for(response, timeout=self._ray_timeout)
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        response.cancel()
+                        raise
+                return result.response
+            except (asyncio.TimeoutError, RayError) as error:
+                error_type = type(error).__name__
+                if attempt == _GENRM_MAX_ATTEMPTS:
+                    raise RuntimeError(f"GenRM Ray request failed after {attempt} attempts ({error_type})") from None
+                logger.warning("GenRM Ray request attempt %s/%s failed (%s)", attempt, _GENRM_MAX_ATTEMPTS, error_type)
+            await asyncio.sleep(backoff)
+            backoff *= 2
+
+    def _get_ray_status(self, method_name: str) -> Dict:
+        response = self._get_ray_handle().options(method_name=method_name).remote()
+        try:
+            return response.result(timeout_s=self._ray_timeout)
+        except TimeoutError:
+            response.cancel()
+            raise
 
     async def generate(
         self,
@@ -88,7 +155,6 @@ class GenRMClient:
         Returns:
             Raw response string from the GenRM model
         """
-        url = f"{self.service_url}/generate"
         payload: Dict = {
             "messages": messages,
         }
@@ -96,7 +162,10 @@ class GenRMClient:
             payload["sampling_params"] = sampling_params
         if route_key is not None:
             payload["route_key"] = route_key
+        if self._use_ray_handle:
+            return await self._generate_via_ray(payload)
 
+        url = f"{self.service_url}/generate"
         backoff = _GENRM_INITIAL_BACKOFF_SEC
         for attempt in range(1, _GENRM_MAX_ATTEMPTS + 1):
             try:
@@ -137,6 +206,13 @@ class GenRMClient:
         Returns:
             Dictionary with status information
         """
+        if self._use_ray_handle:
+            try:
+                return self._get_ray_status("health")
+            except Exception as error:
+                error_type = type(error).__name__
+                logger.error("GenRM Ray health check failed (%s)", error_type)
+                return {"status": "unhealthy", "error": error_type}
         url = f"{self.service_url}/health"
         try:
             resp = self._sync_client.get(url)
@@ -155,6 +231,12 @@ class GenRMClient:
         Returns:
             Dictionary with service metrics
         """
+        if self._use_ray_handle:
+            try:
+                return self._get_ray_status("metrics")
+            except Exception as error:
+                logger.error("GenRM Ray metrics request failed (%s)", type(error).__name__)
+                return {}
         url = f"{self.service_url}/metrics"
         try:
             resp = self._sync_client.get(url)
@@ -166,6 +248,8 @@ class GenRMClient:
 
     def close(self):
         """Close both HTTP clients."""
+        if self._use_ray_handle:
+            return
         self._sync_client.close()
         try:
             self._async_client.close()
