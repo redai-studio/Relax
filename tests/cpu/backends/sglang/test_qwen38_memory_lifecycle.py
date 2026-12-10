@@ -3,92 +3,79 @@
 """GPU-free execution of lifecycle methods from a patched SGLang checkout.
 
 Set SGLANG_SOURCE_DIR to the checkout root used to validate/build the image.
-Most cases load method ASTs, so importing CUDA extensions is unnecessary; the
-comm-resume retry case imports the real manager and fakes only the hardware.
+Imports the real scheduler and manager; only hardware and collective boundaries
+are substituted in the single-process cases.
 """
 
-import ast
 import os
 import sys
 from pathlib import Path
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
 
-def _load_method(path: Path, class_name: str, method_name: str, namespace: dict):
-    tree = ast.parse(path.read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
-    method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == method_name)
-    method.decorator_list = []
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), method],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
-    return namespace[method_name]
-
-
 @pytest.fixture
-def lifecycle():
+def lifecycle(monkeypatch):
     source = os.environ.get("SGLANG_SOURCE_DIR")
     if not source:
         pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
-    root = Path(source) / "python/sglang/srt/managers"
+    sys.path.insert(0, str(Path(source) / "python"))
+    from sglang.srt.managers import scheduler as scheduler_module
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components import weight_updater as module
+
+    for imported in (module, scheduler_module):
+        assert (Path(source) / "python").resolve() in Path(imported.__file__).resolve().parents
     events = []
-    updater = SimpleNamespace(offload_tags=set(), scheduler=None, tp_cpu_group=object())
+
+    class Manager(module.SchedulerWeightUpdaterManager):
+        def _sleep_comm_backend(self):
+            return None
+
+    updater = object.__new__(Manager)
+    updater.offload_tags = set()
+    scheduler = object.__new__(Scheduler)
+    updater.scheduler = None
+    updater.draft_worker = None
+    scheduler.weight_updater = updater
+    scheduler.pause_state = SimpleNamespace(paused=False)
+    scheduler.uocr_runtime = None
+    scheduler.invariant_checker = SimpleNamespace(run=lambda *_: None)
+    scheduler.gc_freezer = SimpleNamespace(on_cache_reset=lambda: None)
+    scheduler.draft_worker = None
+    scheduler.waiting_queue = []
+    scheduler.running_batch = SimpleNamespace(reqs=[])
+    scheduler.is_fully_idle = lambda **_: True
 
     def clear_pool():
-        assert "kv_cache" not in updater.offload_tags, "Pool clear happened after KV was marked offloaded"
+        assert "kv_cache" not in updater.offload_tags
         events.append("clear_pool")
 
     def pause(tag):
-        assert tag in updater.offload_tags
+        assert tag not in updater.offload_tags
         events.append(f"pause:{tag}")
 
-    logger = SimpleNamespace(info=lambda *_args: None, warning=lambda *_args: None)
-    namespace = {
-        "GPU_MEMORY_TYPE_KV_CACHE": "kv_cache",
-        "GPU_MEMORY_TYPE_WEIGHTS": "weights",
-        "GPU_MEMORY_TYPE_CUDA_GRAPH": "cuda_graph",
-        "GPU_MEMORY_ALL_TYPES": ["kv_cache", "weights", "cuda_graph"],
-        "ReleaseMemoryOccupationReqOutput": SimpleNamespace,
-        "logger": logger,
-        "logging": logger,
-        "current_platform": SimpleNamespace(empty_cache=lambda: events.append("empty_cache")),
-        "torch": SimpleNamespace(
-            distributed=SimpleNamespace(barrier=lambda _group: events.append("barrier")),
-            get_device_module=lambda: SimpleNamespace(synchronize=lambda: events.append("synchronize")),
-        ),
-        "_export_static_state": lambda _model: events.append("export_static_state"),
-    }
-    scheduler = SimpleNamespace(
-        weight_updater=updater,
-        is_fully_idle=lambda **_kwargs: True,
-        _engine_paused=False,
-        tree_cache=SimpleNamespace(reset=clear_pool),
-        req_to_token_pool=SimpleNamespace(clear=clear_pool, reset_aux_cache_allocator=clear_pool),
-        token_to_kv_pool_allocator=SimpleNamespace(clear=clear_pool),
-        grammar_manager=SimpleNamespace(clear=clear_pool),
-        metrics_reporter=SimpleNamespace(reset_metrics=clear_pool, is_stats_logging_rank=False),
-        draft_worker=None,
-        waiting_queue=[],
-        running_batch=SimpleNamespace(reqs=[]),
+    scheduler.tree_cache = SimpleNamespace(reset=clear_pool)
+    scheduler.req_to_token_pool = SimpleNamespace(clear=clear_pool, reset_aux_cache_allocator=clear_pool)
+    scheduler.token_to_kv_pool_allocator = SimpleNamespace(clear=clear_pool)
+    scheduler.grammar_manager = SimpleNamespace(clear=clear_pool)
+    scheduler.metrics_reporter = SimpleNamespace(reset_metrics=clear_pool, is_stats_logging_rank=False)
+    monkeypatch.setattr(scheduler_module.current_platform, "empty_cache", lambda: events.append("empty_cache"))
+    monkeypatch.setattr(module, "control_request_all_gather_object", lambda value: [value])
+    monkeypatch.setattr(module, "control_request_barrier", lambda: events.append("barrier"))
+    monkeypatch.setattr(module, "_export_static_state", lambda _: events.append("export_static_state"))
+    monkeypatch.setattr(
+        module, "resolve_release_tags", lambda tags: list(tags or ["kv_cache", "weights", "cuda_graph"])
     )
-    flush = _load_method(root / "scheduler.py", "Scheduler", "flush_cache", namespace)
-    scheduler.flush_cache = MethodType(flush, scheduler)
+    monkeypatch.setattr(
+        module.torch, "get_device_module", lambda: SimpleNamespace(synchronize=lambda: events.append("synchronize"))
+    )
     updater.flush_cache = scheduler.flush_cache
-    updater.is_fully_idle = lambda **_kwargs: True
+    updater.is_fully_idle = lambda **_: True
     updater.memory_saver_adapter = SimpleNamespace(pause=pause)
-    updater._assert_weight_cache_inactive = lambda _op: None
+    updater._assert_weight_cache_inactive = lambda _: None
     updater.tp_worker = SimpleNamespace(model_runner=SimpleNamespace(model=object()))
-    release = _load_method(
-        root / "scheduler_components/weight_updater.py",
-        "SchedulerWeightUpdaterManager",
-        "release_memory_occupation",
-        namespace,
-    )
-    updater.release_memory_occupation = MethodType(release, updater)
     return SimpleNamespace(scheduler=scheduler, updater=updater, events=events)
 
 
@@ -111,18 +98,18 @@ def test_qwen38_live_flush_clears_pools_and_busy_flush_preserves_them(lifecycle)
 @pytest.mark.parametrize("tags", [["kv_cache"], None, []])
 def test_qwen38_release_flushes_before_marking_and_unmapping_kv(lifecycle, tags):
     lifecycle.updater.release_memory_occupation(SimpleNamespace(tags=tags))
-    assert lifecycle.events[:7] == ["clear_pool"] * 6 + ["empty_cache"]
-    assert lifecycle.events[7] == "pause:kv_cache"
-    assert lifecycle.events[-1] == "synchronize"
+    assert lifecycle.events[:6] == ["clear_pool"] * 6
+    assert lifecycle.events[6] == "pause:kv_cache"
+    assert lifecycle.events[-2:] == ["synchronize", "barrier"]
     if not tags:
-        assert lifecycle.events[8:-1] == ["export_static_state", "barrier", "pause:weights", "pause:cuda_graph"]
+        assert lifecycle.events[7:-2] == ["export_static_state", "barrier", "pause:weights", "pause:cuda_graph"]
     before = list(lifecycle.events)
     assert lifecycle.scheduler.flush_cache()
     assert lifecycle.events == before
 
 
 def test_qwen38_failed_flush_does_not_publish_offload_state_or_unmap(lifecycle):
-    lifecycle.updater.flush_cache = lambda: False
+    lifecycle.updater.flush_cache = lambda **_: False
     with pytest.raises(AssertionError, match="Cache flush failed"):
         lifecycle.updater.release_memory_occupation(SimpleNamespace(tags=["kv_cache"]))
     assert lifecycle.updater.offload_tags == set()
@@ -131,7 +118,7 @@ def test_qwen38_failed_flush_does_not_publish_offload_state_or_unmap(lifecycle):
 
 def test_qwen38_weights_only_release_does_not_touch_kv_pools(lifecycle):
     lifecycle.updater.release_memory_occupation(SimpleNamespace(tags=["weights"]))
-    assert lifecycle.events == ["export_static_state", "barrier", "pause:weights", "synchronize"]
+    assert lifecycle.events == ["export_static_state", "barrier", "pause:weights", "synchronize", "barrier"]
     assert lifecycle.updater.offload_tags == {"weights"}
     assert lifecycle.scheduler.flush_cache()
 

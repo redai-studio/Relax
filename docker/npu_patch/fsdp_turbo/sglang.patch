@@ -246,7 +246,7 @@ index f0159d5d..afd4b9e2 100644
              self._set_moe_dispatch_dtype(layer, "bf16")
 diff --git a/python/sglang/srt/hardware_backend/npu/sleep_comm.py b/python/sglang/srt/hardware_backend/npu/sleep_comm.py
 new file mode 100644
-index 0000000000..2159101cf9
+index 0000000000..b178b4d2de
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/npu/sleep_comm.py
 @@ -0,0 +1,708 @@
@@ -1033,7 +1033,7 @@ index 4d019af9..cda97d6a 100644
          self,
          expert_data: torch.Tensor,
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 75602c090e..93daa183b6 100644
+index 75602c090e..6b207cdea9 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -21,7 +21,6 @@ import msgspec
@@ -1160,7 +1160,7 @@ index 75602c090e..93daa183b6 100644
 +            # NPU: flush the radix/token caches BEFORE the TMS pause; clearing
 +            # cache metadata or sweeping the allocator with the KV region
 +            # unmap-paused is unsafe on NPU (kept from the earlier NPU hunk).
-+            self.flush_cache(empty_cache=False)
++            assert self.flush_cache(empty_cache=False), "Cache flush failed"
              self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
              # Cannot be refused: its idle gate is the check at the top.
 -            self.flush_cache()
@@ -1901,3 +1901,18 @@ index e5cfb3381b55d5934d7490b00b4e23611ffc0e33..480368b1d3374abc3c47c6e23d7c75c4
  
      async def collective_rpc(self: TokenizerManager, obj: RpcReqInput) -> RpcReqOutput:
          self.auto_create_handle_loop()
+
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 9b625575f3..62b58ca1b1 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -6569,6 +6569,9 @@ class Scheduler(
+         self, empty_cache: bool = True, *, pp_all_idle: bool = False
+     ) -> bool:
+         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
++        # KV metadata must not touch storage while its memory region is unmapped.
++        if "kv_cache" in self.weight_updater.offload_tags:
++            return True
+         # After the PP vote, every stage must enter reset on the same iteration.
+         if pp_all_idle or self.is_fully_idle(ignore_waiting=self.pause_state.paused):
+             self.cur_batch_for_debug = None
