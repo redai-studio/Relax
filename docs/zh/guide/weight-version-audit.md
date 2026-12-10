@@ -62,7 +62,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 
 - **未知版本显式呈现**：引擎未上报（`null`）或非数字版本字符串均按未知处理，绝不按版本 0 或最新版本猜测；lag 均值/中位数/最大值**只计入有已知版本的样本**，缺失不进分子分母，由三种缺失率单独量化。
 - **只统计实际参与训练的 token**：`--rollout-sample-filter-path` 可以把样本的 loss mask 清零但样本仍照常进入 GRPO 组处理，训练记录也保留这类行。token 加权滞后与 token 缺失率只按 mask 内的 token 计，否则被清零的样本会用从未训练的 token 稀释滞后；版本级指标（`oldest_lag` / `newest_lag` / `generation_span`）仍覆盖该样本全部已知 span。
-- **mask 是输入 mask，不等于最终训练目标**：train 流快照的是"采集训练输入时"生效的 mask。OPSM 与 TIS 会在该快照之后继续屏蔽 token，因此输入 mask 口径的 token 指标可能高估 loss 实际训练到的 token 数；版本级指标不受影响。loss 侧最终 mask 不在 v1 口径内——loss 实际训练到的 token 见[轨迹重放指南](trajectory-replay.md)。
+- **mask 是输入 mask，不等于最终训练目标**：train 流快照的是"采集训练输入时"生效的 mask。OPSM 与 TIS 会在该快照之后继续屏蔽 token，因此输入 mask 口径的 token 指标可能高估 loss 实际训练到的 token 数；版本级指标不受影响。v1 只提供 training_input 这一个 mask 口径：loss 侧不落盘最终 mask，轨迹重放也不提供最终 token 证据，因此"loss 实际训练到的 token"在本版没有可引用的证据来源——`skipped_total`、OPSM 拒绝计数等训练侧日志是现有的旁路参考。
 - **缺失 mask 记为未知，而非按全长统计**：旧记录没有 `loss_mask` 时不参与任何 token 指标——`effective_token_count`、`token_weighted_lag`、`token_missing_rate` 均为 `null`，并在汇总的 `mask_missing_sample_count` 中计数。按 span 全长统计会把训练从未使用的 token 算进去，且缺失 mask 绝不能与全零 mask 混为一谈。
 - **无有效 token 的样本单列**：若某样本有 mask 但其中没有有效 token（全零 mask），其 `token_weighted_lag` 与 `token_missing_rate` 为 `null`，并计入汇总的 `zero_effective_sample_count`，不贡献 `lag_token_count`，因此也不影响 token 加权均值。
 - **读法**：生成期跨度大说明生成过程跨越了多次发布（如工具等待期间被多次 update_weights 超过）；`newest_lag` 大说明样本在最后一段生成之后、被消费之前等待过久——其中也包含最后一次工具调用返回期间落地的发布。
