@@ -47,7 +47,7 @@ async def test_manual_engine_recovery_reports_whether_it_can_run(component_recov
     rpc = AsyncMock()
     replica = SimpleNamespace(
         config=make_mock_args(inference_recovery=component_recovery),
-        rollout_manager=SimpleNamespace(recover_rollout_engines=SimpleNamespace(remote=rpc)),
+        rollout_manager=SimpleNamespace(pool_call=SimpleNamespace(remote=rpc)),
         _logger=MagicMock(),
     )
     recover = Rollout.func_or_class.recover_rollout_engines
@@ -58,19 +58,22 @@ async def test_manual_engine_recovery_reports_whether_it_can_run(component_recov
         rpc.assert_not_awaited()
     else:
         assert await recover(replica) == {"status": "ok"}
-        rpc.assert_awaited_once()
+        rpc.assert_awaited_once_with("recover_rollout_engines")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("component_recovery", [False, True])
 async def test_generation_uses_legacy_fault_injection_only_with_engine_recovery(component_recovery):
+    from relax.distributed.ray.rollout import RolloutManager
+
     manager = create_test_manager(
         args=make_mock_args(
             ci_test=True,
             use_fault_tolerance=True,
             inference_recovery=component_recovery,
             partial_rollout=False,
-        )
+        ),
+        manager_class=RolloutManager.__ray_metadata__.modified_class,
     )
     manager._try_ci_fault_injection = MagicMock()
     manager._generate_batch = MagicMock()

@@ -149,12 +149,13 @@ class Actor(Base):
 
     def recovery_update_weights_colocate(
         self, engines: list, engine_lock: Any, engine_gpu_counts: list[int], engine_gpu_offsets: list[int]
-    ) -> None:
-        wait_all(
+    ) -> str:
+        versions = wait_all(
             self.actor_model.async_inference_call(
                 "recovery_update_weights_colocate", engines, engine_lock, engine_gpu_counts, engine_gpu_offsets
             )
         )
+        return versions[0]
 
     def reset_inference_transport(self, role: str) -> None:
         wait_all(self.actor_model.async_inference_call("reset_inference_transport", role))
@@ -171,10 +172,8 @@ class Actor(Base):
     def set_genrm_manager(self, genrm_manager: Any) -> None:
         """Set the genRM manager(s) for coordinated offload/onload.
 
-        ``genrm_manager`` is a list of manager handles -- one per genRM
-        instance (a single-instance config still passes a one-element list). In
-        colocated mode, they are used to offload genRM engines before training
-        and onload them before rollout, since they share GPU resources.
+        Shared tasks pass the model ID to InferenceManager mapping. Legacy
+        tasks pass a list of per-instance manager handles.
         """
         self.genrm_manager = genrm_manager
         self.actor_model.set_genrm_manager(self.genrm_manager)

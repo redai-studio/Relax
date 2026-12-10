@@ -537,6 +537,7 @@ class SGLangEngine(RayActor):
         self._is_scaled_out = register_sigterm_handler
         self._evicted = threading.Event()
         self._router_worker_id: str | None = None
+        self._router_registration_pending = False
         self._router_unregister_submitted = False
         self._sync_nextn_draft = False
         if register_sigterm_handler:
@@ -1200,8 +1201,8 @@ class SGLangEngine(RayActor):
 
         logger.info(f"Shutdown engine {getattr(self, 'server_host', None)}:{getattr(self, 'server_port', None)}...")
         try:
-            # Address allocation can fail before init creates server attributes.
-            if hasattr(self, "server_host") and hasattr(self, "server_port"):
+            # An address may have been allocated before any registration.
+            if self._router_worker_id is not None or self._router_registration_pending:
                 if self.unregister_from_router(wait_for_removal=True, timeout=5.0) is False:
                     raise RuntimeError("Worker router removal is unconfirmed")
         finally:
@@ -1439,14 +1440,17 @@ class SGLangEngine(RayActor):
                 "url": worker_url,
                 "worker_type": self.worker_type,
             }
-            if track_registration and router_version >= parse("0.3.0"):
+            if router_version >= parse("0.3.0"):
                 payload["labels"] = {"relax_actor_id": ray.get_runtime_context().get_actor_id()}
             if self.worker_type == "prefill" and bootstrap_port is not None:
                 payload["bootstrap_port"] = bootstrap_port
+            if self._router_unregister_submitted:
+                self._router_worker_id = None
+                self._router_registration_pending = False
+                self._router_unregister_submitted = False
+            was_pending = self._router_registration_pending
+            self._router_registration_pending = True
             if track_registration:
-                # The router may accept the worker before its HTTP response
-                # is lost. Reconcile that mutation instead of posting twice.
-                self._router_registration_pending = True
                 self._router_registration_outcome_unknown = False
                 self._router_worker_id = None
             try:
@@ -1454,10 +1458,9 @@ class SGLangEngine(RayActor):
                     f"http://{self.router_ip}:{self.router_port}/workers", json=payload, timeout=30
                 )
             except ConnectTimeout:
-                if track_registration:
-                    self._router_registration_pending = False
+                self._router_registration_pending = was_pending
                 raise
-            if track_registration and response.status_code >= 400:
+            if response.status_code >= 400:
                 # Client rejections and the router's queue errors prove
                 # that no registration was submitted. A gateway timeout
                 # or an unrecognized server error can still hide acceptance.
@@ -1478,7 +1481,7 @@ class SGLangEngine(RayActor):
                         )
                     )
                 if rejected:
-                    self._router_registration_pending = False
+                    self._router_registration_pending = was_pending
             response.raise_for_status()
             self._router_worker_id = None
             try:
@@ -1507,6 +1510,8 @@ class SGLangEngine(RayActor):
                 self._router_registration_pending = True
                 self._wait_for_registered_worker()
                 self._router_registration_pending = False
+            if not track_registration:
+                self._router_registration_pending = self._router_worker_id is None
             if deferred_registration and self._router_worker_id is None:
                 return False
             logger.info(f"Registered engine {worker_url} to router {self.router_ip}:{self.router_port}")

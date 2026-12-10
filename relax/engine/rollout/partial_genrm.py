@@ -132,20 +132,23 @@ class PartialGenRM:
         return self.tokenizers[key]
 
     async def _get_engine_urls(self, key: str) -> list[str]:
-        if key not in self.engine_urls:
-            managers = getattr(self.args, "_genrm_managers", None)
-            if managers:
-                hosts_ports = await managers[key].dispatch.remote("genrm", key, "get_engine_hosts_ports")
-            else:
-                instances = getattr(self.args, "_genrm_instances_resolved", None) or {"__default__": {}}
-                name = "relax_genrm_manager" if list(instances) == ["__default__"] else f"relax_genrm_manager_{key}"
-                manager = ray.get_actor(name)
-                hosts_ports = await manager.get_engine_hosts_ports.remote()
-            urls = [f"http://{host}:{port}" for host, port in hosts_ports]
-            if not urls:
-                raise RuntimeError(f"No GenRM engines available for route_key={key!r}")
+        managers = getattr(self.args, "_genrm_managers", None)
+        # Managed recovery can replace an engine within the same rollout.
+        if not managers and key in self.engine_urls:
+            return self.engine_urls[key]
+        if managers:
+            hosts_ports = await managers[key].dispatch.remote("genrm", key, "get_engine_hosts_ports")
+        else:
+            instances = getattr(self.args, "_genrm_instances_resolved", None) or {"__default__": {}}
+            name = "relax_genrm_manager" if list(instances) == ["__default__"] else f"relax_genrm_manager_{key}"
+            manager = ray.get_actor(name)
+            hosts_ports = await manager.get_engine_hosts_ports.remote()
+        urls = [f"http://{host}:{port}" for host, port in hosts_ports]
+        if not urls:
+            raise RuntimeError(f"No GenRM engines available for route_key={key!r}")
+        if not managers:
             self.engine_urls[key] = urls
-        return self.engine_urls[key]
+        return urls
 
     def _check_abort(self) -> None:
         if self.state.abort_event.is_set():

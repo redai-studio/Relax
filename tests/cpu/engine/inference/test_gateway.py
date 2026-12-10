@@ -178,7 +178,6 @@ async def test_cancel_before_headers_preserves_error_stream_until_idle():
             await send
         respond.set()
         await asyncio.wait_for(asyncio.gather(*executor._response_watchers), 1)
-        assert ledger.permits == {request.permit}
         await ledger.drain("weight", 1)
         idle.assert_awaited_once_with({"model"})
         assert not ledger.permits

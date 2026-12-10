@@ -83,7 +83,7 @@ def test_hybrid_init_weight_sync_routes_elastic_and_skips_offline(enabled, loss_
     )
     actor.actor_model = Mock()
     manager = Mock()
-    manager.get_lora_training_config.remote.return_value = None
+    manager.pool_call.remote.side_effect = {"get_lora_training_config": None}.__getitem__
     monkeypatch.setattr("ray.get", lambda value: value)
     actor.set_rollout_manager(manager)
     actor.actor_model.set_rollout_manager.assert_called_once_with(manager)
@@ -125,7 +125,7 @@ def test_full_async_does_not_add_hybrid_init_sync(config_path, monkeypatch):
     )
     actor.actor_model = Mock()
     manager = Mock()
-    manager.get_lora_training_config.remote.return_value = None
+    manager.pool_call.remote.side_effect = {"get_lora_training_config": None}.__getitem__
     monkeypatch.setattr("ray.get", lambda value: value)
     actor.set_rollout_manager(manager)
     actor.actor_model.update_weights.assert_not_called()

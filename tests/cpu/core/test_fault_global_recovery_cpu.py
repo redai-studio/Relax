@@ -2,7 +2,6 @@
 """Production startup/restart control flow; models and transports are CPU
 doubles."""
 
-import ast
 import asyncio
 import socket
 import sys
@@ -22,7 +21,7 @@ from relax.utils.fault_events.query_server import FaultQueryServer
 from relax.utils.fault_events.receipts import ReceiptInbox
 from relax.utils.fault_events.recovery import GlobalStartup, expected_evidence, global_plan
 from relax.utils.fault_events.runtime import FaultEventRuntime
-from tests.cpu.core.test_fault_local_recovery_cpu import ROOT, Roles, make_controller, make_service, observe, records
+from tests.cpu.core.test_fault_local_recovery_cpu import Roles, make_controller, make_service, observe, records
 from tests.cpu.core.test_fault_local_recovery_cpu import cpu_algorithm_registry as _cpu_registry
 from tests.cpu.utils.test_fault_health_flow import HealthStatusImpl, LocalStatusRPC
 
@@ -75,7 +74,7 @@ class StartupService:
     def __init__(self, role, trace, *, fail=None):
         self.role, self.trace, self.fail = role, trace, fail
         self._task_ref = None
-        self.handle = object()
+        self.handle = SimpleNamespace(get_rollout_worker=SimpleNamespace(remote=self.get_rollout_worker))
 
     async def set_rollout_manager(self, manager):
         self.trace.append((self.role, "rollout_manager"))
@@ -83,6 +82,9 @@ class StartupService:
             raise RuntimeError("injected manager failure")
 
     async def get_rollout_manager(self):
+        return object()
+
+    async def get_rollout_worker(self):
         drained = Future()
         drained.set_result(None)
         return SimpleNamespace(
@@ -521,15 +523,10 @@ def test_actual_checker_merges_receipts_before_callback_destroys_receiver(runtim
 
 @pytest.mark.parametrize("fully_async,hybrid", [(False, False), (True, True), (True, False)])
 @pytest.mark.parametrize("loss_type", [None, "sft", "dpo", "rm"])
-def test_actual_actor_setter_sync_matches_plan_condition(fully_async, hybrid, loss_type):
-    from relax.engine.sft.runtime import is_offline_mode
+def test_actual_actor_setter_sync_matches_plan_condition(monkeypatch, fully_async, hybrid, loss_type):
+    from relax.components import actor
 
-    tree = ast.parse((ROOT / "relax/components/actor.py").read_text())
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Actor")
-    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "set_rollout_manager")
-    module = ast.Module(body=ast.parse("from __future__ import annotations").body + [fn], type_ignores=[])
-    namespace = {"is_offline_mode": is_offline_mode, "ray": SimpleNamespace(get=lambda value: value)}
-    exec(compile(ast.fix_missing_locations(module), str(ROOT / "relax/components/actor.py"), "exec"), namespace)
+    monkeypatch.setattr(actor.ray, "get", lambda value: value)
     calls = []
     worker = SimpleNamespace(
         set_rollout_manager=lambda m: calls.append("manager"), update_weights=lambda: calls.append("sync")
@@ -538,8 +535,8 @@ def test_actual_actor_setter_sync_matches_plan_condition(fully_async, hybrid, lo
         config=SimpleNamespace(fully_async=fully_async, hybrid=hybrid, loss_type=loss_type, train_backend="megatron"),
         actor_model=worker,
     )
-    manager = SimpleNamespace(get_lora_training_config=SimpleNamespace(remote=lambda: None))
-    namespace[fn.name](owner, manager)
+    manager = SimpleNamespace(pool_call=SimpleNamespace(remote={"get_lora_training_config": None}.__getitem__))
+    actor.Actor.func_or_class.set_rollout_manager(owner, manager)
     assert calls == (["manager", "sync"] if (not fully_async or hybrid) and loss_type is None else ["manager"])
 
 

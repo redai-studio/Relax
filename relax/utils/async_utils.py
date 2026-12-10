@@ -36,17 +36,7 @@ async def finish_before_cancellation(work: Awaitable[_Result], task_name: str) -
 async def run_sync_to_completion(callback: Callable[..., _Result], *args: object) -> _Result:
     """Run a synchronous callback in a thread and defer cancellation until it
     finishes."""
-    task = asyncio.create_task(asyncio.to_thread(callback, *args))
-    cancelled = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    result = task.result()
-    if cancelled:
-        raise asyncio.CancelledError
-    return result
+    return await finish_before_cancellation(asyncio.to_thread(callback, *args), "sync-callback")
 
 
 # Create a background event loop thread
