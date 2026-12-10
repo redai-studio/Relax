@@ -102,13 +102,13 @@ _TEACHER_GROUP_REPLICA: dict[tuple[str, int], int] = {}
 _MAX_TEACHER_GROUP_REPLICA = 1 << 16
 
 
-def _round_robin(urls: list[str], key: str) -> str:
-    i = _TEACHER_URL_RR.get(key, 0)
-    _TEACHER_URL_RR[key] = i + 1
-    return urls[i % len(urls)]
-
-
 def _pick_replica(replicas: list[str], sample: Sample, rr_key: str) -> str:
+    if len(replicas) == 1:
+        return replicas[0]
+    return replicas[_replica_ordinal(sample, rr_key) % len(replicas)]
+
+
+def _replica_ordinal(sample: Sample, rr_key: str) -> int:
     """Load-balance across ONE teacher's replicas at GRPO-group granularity.
 
     ``rr_key`` already identifies the teacher — the caller resolved
@@ -128,11 +128,11 @@ def _pick_replica(replicas: list[str], sample: Sample, rr_key: str) -> str:
     collapses onto a subset of its replicas (e.g. an alternating text/VL dataset
     gives one teacher only even indices, which all map to replica 0).
     """
-    if len(replicas) == 1:
-        return replicas[0]
     group_index = sample.group_index
     if group_index is None:
-        return _round_robin(replicas, rr_key)
+        idx = _TEACHER_URL_RR.get(rr_key, 0)
+        _TEACHER_URL_RR[rr_key] = idx + 1
+        return idx
     key = (rr_key, int(group_index))
     idx = _TEACHER_GROUP_REPLICA.get(key)
     if idx is None:
@@ -141,7 +141,7 @@ def _pick_replica(replicas: list[str], sample: Sample, rr_key: str) -> str:
         idx = _TEACHER_URL_RR.get(rr_key, 0)
         _TEACHER_URL_RR[rr_key] = idx + 1
         _TEACHER_GROUP_REPLICA[key] = idx
-    return replicas[idx % len(replicas)]
+    return idx
 
 
 def bind_teacher(args, sample: Sample) -> None:
@@ -357,6 +357,7 @@ class OpdManager:
         from relax.engine.inference.executor import InferenceRequestExecutor
         from relax.utils import http_utils
 
+        cursor = _replica_ordinal(sample, "default") if sample.group_index is not None else None
         if not hasattr(self, "_teacher_executor"):
             self._teacher_executor = InferenceRequestExecutor(manager, http_utils._http_client)
             limit = int(getattr(self.args, "opd_teacher_connector_limit", 256))
@@ -364,16 +365,16 @@ class OpdManager:
 
         async def generate() -> dict:
             if self._teacher_slots is None:
-                return await self._teacher_executor.generate_json(payload, replica_cursor=sample.group_index)
+                return await self._teacher_executor.generate_json(payload, replica_cursor=cursor)
             async with self._teacher_slots:
-                return await self._teacher_executor.generate_json(payload, replica_cursor=sample.group_index)
+                return await self._teacher_executor.generate_json(payload, replica_cursor=cursor)
 
         return await asyncio.wait_for(generate(), timeout=float(self.args.opd_teacher_timeout_s))
 
     async def _post_logprob(
         self,
         session: aiohttp.ClientSession,
-        url: str,
+        url: str | None,
         payload: dict,
         sample: Sample,
         err_tag: str,
@@ -519,7 +520,8 @@ class OpdManager:
         if self.use_shared_teacher:
             resp_obj = await self._score_shared_teacher(sample, payload, expected_ids)
         else:
-            teacher_url = _pick_teacher_url(self.args, sample)
+            managed = getattr(self.args, "_teacher_inference_manager_handle", None) is not None
+            teacher_url = None if managed else _pick_teacher_url(self.args, sample)
             resp_obj = await self._post_logprob(session, teacher_url, payload, sample, "teacher prefill", expected_ids)
         if resp_obj is None:
             return False

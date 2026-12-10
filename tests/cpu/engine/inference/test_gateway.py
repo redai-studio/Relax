@@ -161,7 +161,7 @@ async def test_cancel_before_headers_preserves_error_stream_until_idle():
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
-        executor = InferenceRequestExecutor("rollout", None, client)
+        executor = InferenceRequestExecutor(None, client)
 
         async def rpc(method, *args):
             assert method == "end_error_stream"
@@ -186,7 +186,7 @@ async def test_cancel_before_headers_preserves_error_stream_until_idle():
 async def test_executor_release_can_retry_unacknowledged_permit():
     from relax.engine.inference.executor import InferenceRequestExecutor
 
-    executor = InferenceRequestExecutor("rollout", None, None)
+    executor = InferenceRequestExecutor(None, None)
     request = AdmittedRequest("model", "http://engine", False, "permit", "rid", finished=True)
     executor.manager_call = AsyncMock(side_effect=[ConnectionError("RPC lost"), None])
     with pytest.raises(ConnectionError):

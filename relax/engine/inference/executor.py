@@ -13,6 +13,7 @@ import httpx
 
 from relax.engine.inference.routing import RoutingError
 from relax.engine.inference.types import RoleSnapshot
+from relax.engine.rollout.request_permit import GenerationAborted
 from relax.utils.logging_utils import get_logger
 
 
@@ -285,6 +286,8 @@ class InferenceRequestExecutor:
         *,
         replica_cursor: int | None = None,
         replay_rid: str | None = None,
+        dispatched: asyncio.Event | None = None,
+        abort_event: asyncio.Event | None = None,
     ) -> Any:
         """Execute internal rollout directly, without re-entering its Serve
         deployment."""
@@ -304,6 +307,10 @@ class InferenceRequestExecutor:
             request.rid = replay_rid
         assign_backend_rids(request, payload)
         try:
+            if abort_event is not None and abort_event.is_set():
+                raise GenerationAborted
+            if dispatched is not None:
+                dispatched.set()
             response = await self.send(
                 request,
                 lambda target: self.client.build_request("POST", f"{target}/generate", json=payload, headers=headers),

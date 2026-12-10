@@ -40,7 +40,6 @@ async def test_health_retirement_blocks_new_permits_even_if_shutdown_times_out()
     owner._training_weight_updating = False
     owner._scale_out_weight_updating = False
     owner.synced_actor_ids = {"head"}
-    owner.memory_ready = True
     owner.state = LifecycleState.READY
     observed = []
 
@@ -80,7 +79,7 @@ async def test_health_retirement_blocks_new_permits_even_if_shutdown_times_out()
 
         retirement = None
         owner.route_target = route_while_retiring
-        _, _, _, permit = await owner.admit_request("rollout")
+        _, _, _, permit = await owner.admit_request()
         retirement.result(timeout=3)
         owner.route_target = route
     assert permit in owner.ledger.permits
@@ -99,7 +98,6 @@ async def test_internal_generation_waits_for_weight_update_then_resumes():
     owner = RolloutManager.__ray_metadata__.modified_class(None, None, inference_only=True)
     owner.servers = {"default": object()}
     owner.route_target = lambda _: "http://router"
-    owner.memory_ready = True
     owner.state = LifecycleState.READY
     token = await owner.begin_weight_update()
     remote = SimpleNamespace(
@@ -176,3 +174,20 @@ async def test_failed_scale_out_rollback_wakes_fenced_generation():
         await asyncio.to_thread(lambda: asyncio.run(owner._rollback_engines([engine])))
     with pytest.raises(RuntimeError, match="rollback"):
         await asyncio.wait_for(waiting, timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_rollout_admission_waits_for_kv_after_weights_load():
+    from unittest.mock import Mock
+
+    from relax.engine.inference.routing import RoutingError
+
+    owner = RolloutManager.__ray_metadata__.modified_class(None, None, inference_only=True)
+    owner.servers = {"default": Mock()}
+    owner.route_target = lambda _: "http://router"
+
+    await owner.pool_call("onload_weights")
+    with pytest.raises(RoutingError, match="not accepting requests"):
+        await owner.admit_request()
+    await owner.pool_call("onload_kv")
+    await owner.admit_request()

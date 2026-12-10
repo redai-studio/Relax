@@ -22,7 +22,6 @@ def _owner(owner):
     )
     owner.static_backend.all_engines = [object(), object()]
     owner.static_backend._engine_addr_and_ports[0] = {"host": "engine", "port": 16000}
-    owner.memory_ready = True
     owner.state = LifecycleState.READY
     owner._last_health = float("inf")
     remote = SimpleNamespace(
@@ -199,6 +198,10 @@ async def test_managed_teacher_group_affinity_uses_current_replica(monkeypatch):
     owner.static_backend._engine_addr_and_ports[1] = {"host": "other", "port": 16001}
     worker = OpdManager.__new__(OpdManager)
     worker.args = SimpleNamespace(opd_teacher_timeout_s=2)
+    from relax.engine.rollout import on_policy_distillation as opd
+
+    monkeypatch.setattr(opd, "_TEACHER_GROUP_REPLICA", {})
+    monkeypatch.setattr(opd, "_TEACHER_URL_RR", {})
     sent = []
 
     def respond(request):
@@ -210,7 +213,7 @@ async def test_managed_teacher_group_affinity_uses_current_replica(monkeypatch):
         await worker._post_managed_teacher(remote, {}, Sample(index=1, group_index=1))
         await worker._post_managed_teacher(remote, {}, Sample(index=2, group_index=1))
         await worker._post_managed_teacher(remote, {}, Sample(index=3, group_index=0))
-    assert sent == ["other", "other", "engine"]
+    assert sent == ["engine", "engine", "other"]
     assert not owner.ledger.permits
 
 
@@ -231,3 +234,20 @@ async def test_static_admission_skips_unready_followers_and_partial_replicas():
         await owner.admit_request()
     assert owner.ledger.permits == {permit}
     await owner.complete_request(permit)
+
+
+@pytest.mark.asyncio
+async def test_genrm_recovery_keeps_offloaded_pool_sleeping(monkeypatch):
+    from unittest.mock import Mock
+
+    owner, _ = _owner(GenRMEnginePool())
+    monkeypatch.setattr(owner.static_backend, "offload", Mock())
+    monkeypatch.setattr(owner.static_backend, "unhealthy_ranks", lambda: [0])
+    monkeypatch.setattr(owner.static_backend, "replace_unhealthy_replicas", Mock())
+    monkeypatch.setattr(owner, "validate_placement", Mock())
+
+    await owner.offload()
+    await owner.recover_static()
+    snapshot = await owner.snapshot()
+    assert snapshot.models[0].state is LifecycleState.SLEEPING
+    assert not snapshot.models[0].admission
