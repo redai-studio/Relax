@@ -2259,7 +2259,11 @@ def test_create_nixl_agent_uses_scoped_ucx_engine_config(monkeypatch: pytest.Mon
     assert created[0]["name"].startswith("actor-sp2p-r0-")
     assert created[0]["cfg"] == {"backends": [], "sync_mode": "STRICT"}
     assert agent.backends == [("UCX", {"engine_config": _UCX_ENGINE_CONFIG})]
-    assert _UCX_ENGINE_CONFIG == "RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda"
+    assert dict(entry.split("=", 1) for entry in _UCX_ENGINE_CONFIG.split(",")) == {
+        "RCACHE_ENABLE": "n",
+        "CUDA_IPC_CACHE": "n",
+        "TLS": "^rc_gda",
+    }
     for key in ("UCX_RCACHE_ENABLE", "UCX_CUDA_IPC_CACHE", "UCX_TLS"):
         assert key not in os.environ
 
