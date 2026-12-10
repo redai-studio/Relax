@@ -392,7 +392,7 @@ class DeviceDirectBackend(CommBackend):
         Filter before H2D so expert/non-expert pushes only stage their own
         subset.
         """
-        from relax.backends.megatron.weight_update.delta_weight_sync.streamed_row_projection import is_host_ple_table
+        from relax.backends.megatron.weight_update.common import is_host_ple_table
 
         def include(name: str) -> bool:
             return (name_filter is None or name_filter(name)) and not self.param_filter.should_skip(name)

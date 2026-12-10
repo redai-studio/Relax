@@ -39,14 +39,15 @@ from relax.utils.types import ParamInfo
 
 from .bridge_converter import BridgeConverter, _normalize_global_name
 from .common import (
+    QWEN4EXP_PLE_TABLE_SUFFIX,
     all_gather_param,
     all_gather_params_async,
     fsdp_gather_local_param,
     fsdp_tp_local_shape,
     gdn_component_sizes,
+    is_host_ple_table,
     named_params_and_buffers,
 )
-from .delta_weight_sync.streamed_row_projection import PLE_TABLE_SUFFIX, is_host_ple_table
 from .expert_gather import Bf16ExpertGather, PackedExpertGather, bucket_expert_projections, bucket_experts_by_owner
 from .expert_layout import DirectExpertLayout
 from .expert_routing import ExpertLayout, ExpertRouter
@@ -56,8 +57,6 @@ from .hf_weight_iterator_base import HfWeightIteratorBase
 logger = get_logger(__name__)
 
 _NON_BLOCKING = device_utils.use_non_blocking_copy()
-
-_QWEN4EXP_PLE_TABLE_SUFFIX = ".per_layer_embedding.ple_embedding.ngram_embedding.weight"
 
 
 def _is_lm_head(name: str) -> bool:
@@ -587,14 +586,14 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         [
                             (info, param)
                             for info, param in zip(bucket_infos, params, strict=True)
-                            if not info.name.endswith(PLE_TABLE_SUFFIX)
+                            if not info.name.endswith(QWEN4EXP_PLE_TABLE_SUFFIX)
                         ],
                         gdn_split_sizes=self._gdn_split_sizes,
                     )
                 )
                 t_gather_total += time.monotonic() - t_g0
             for info, param in zip(bucket_infos, params, strict=True):
-                if info.name.endswith(PLE_TABLE_SUFFIX):
+                if info.name.endswith(QWEN4EXP_PLE_TABLE_SUFFIX):
                     # Bridge's PLE mapping assembles one HF shard per TP collective.
                     # A full TP gather here would materialize the entire n-gram
                     # table (and convert() would retain all its shard views).
@@ -897,7 +896,7 @@ def _load_to_gpu(
             if (
                 isinstance(megatron_local_weights, CudaShardInputs)
                 and merge_fn is None
-                and info.name.endswith(PLE_TABLE_SUFFIX)
+                and info.name.endswith(QWEN4EXP_PLE_TABLE_SUFFIX)
             ):
                 # iter_ple_shards only reads the locked owner's rows. Cloning the entire table
                 # here would undo the native streaming bound before its first HF shard is produced.

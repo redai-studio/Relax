@@ -20,7 +20,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from relax.distributed.delta_weight_sync.codec import DeltaWeight
+from relax.distributed.delta_weight_sync.codec import WIRE_ALIGNMENT, DeltaWeight
 from relax.distributed.delta_weight_sync.shard_snapshot import CudaShardInputs
 from relax.distributed.delta_weight_sync.sparse_gather import (
     SparseGatherTraffic,
@@ -512,12 +512,15 @@ class BridgeShardSource:
                 if not idx.numel():
                     return
                 dtype = getattr(torch, dtype_str)
-                width = 4 + values.element_size()
-                max_count = max(1, (limit - 16) // width)
+                # Each change carries an int32 position and one native value.
+                width = torch.int32.itemsize + values.element_size()
+                # Reserve padding for the frame start and its aligned value section.
+                alignment_reserve = 2 * WIRE_ALIGNMENT
+                max_count = max(1, (limit - alignment_reserve) // width)
                 for lo in range(0, idx.numel(), max_count):
                     indices = idx[lo : lo + max_count]
                     data = values[lo : lo + max_count]
-                    size = indices.numel() * width + 16
+                    size = indices.numel() * width + alignment_reserve
                     if not chunks or used + size > limit:
                         chunks.append([])
                         used = 0

@@ -16,8 +16,11 @@ from megatron.core import mpu
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.megatron.weight_conversion.processors import quantize_params, remove_padding
-from relax.backends.megatron.weight_update.common import match_expert_index, named_params_and_buffers
-from relax.backends.megatron.weight_update.delta_weight_sync.streamed_row_projection import is_host_ple_table
+from relax.backends.megatron.weight_update.common import (
+    is_host_ple_table,
+    match_expert_index,
+    named_params_and_buffers,
+)
 from relax.backends.megatron.weight_update.expert_routing import bf16_expert_projection
 from relax.utils import device as device_utils
 from relax.utils.logging_utils import get_logger

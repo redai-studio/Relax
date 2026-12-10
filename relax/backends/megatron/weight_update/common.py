@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import inspect
+import os
 import re
 from argparse import Namespace
 from collections.abc import Iterator, Mapping, Sequence
@@ -16,6 +17,14 @@ from relax.backends.megatron.weight_update.train_offload import torch_memory_sav
 from relax.utils.device import is_npu_available, make_current_torch_device
 from relax.utils.misc import get_hf_config
 from relax.utils.types import ParamInfo
+
+
+QWEN4EXP_PLE_TABLE_SUFFIX = ".per_layer_embedding.ple_embedding.ngram_embedding.weight"
+
+
+def is_host_ple_table(name: str) -> bool:
+    """Identify Qwen PLE tables using the Bridge CPU-offload path."""
+    return name.endswith(QWEN4EXP_PLE_TABLE_SUFFIX) and os.environ.get("QWEN38_PLE_CPU_OFFLOAD") == "1"
 
 
 def _allgather_dim0_uneven(local: torch.Tensor, group) -> torch.Tensor:

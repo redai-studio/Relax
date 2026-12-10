@@ -4,7 +4,6 @@ table."""
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -14,17 +13,6 @@ import torch.distributed as dist
 
 from relax.distributed.delta_weight_sync.shard_snapshot import CudaShardInputs
 from relax.distributed.delta_weight_sync.sparse_gather import changed_words, shard_delta_indices
-
-
-PLE_TABLE_SUFFIX = ".per_layer_embedding.ple_embedding.ngram_embedding.weight"
-
-
-def host_ple_offload_enabled() -> bool:
-    return os.environ.get("QWEN38_PLE_CPU_OFFLOAD") == "1"
-
-
-def is_host_ple_table(name: str) -> bool:
-    return name.endswith(PLE_TABLE_SUFFIX) and host_ple_offload_enabled()
 
 
 class UnsupportedStreamedLayout(ValueError):
