@@ -64,7 +64,7 @@ const formatDate = (date: string) =>
         </a>
       </div>
       <div v-else class="posts">
-        <article v-for="(post, index) in postsInPage" :key="post.url" class="post" :class="{ latest: currentPage === 1 && index === 0 }">
+        <article v-for="(post, index) in postsInPage" :key="post.url" class="post">
           <a v-if="post.cover" class="cover-link" :href="withBase(post.url)" :aria-label="post.title" tabindex="-1">
             <img :src="withBase(post.cover.src)" alt="" loading="lazy" />
           </a>
@@ -173,7 +173,7 @@ h1 span {
 
 .posts {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 20px;
 }
 
@@ -193,12 +193,6 @@ h1 span {
   border-color: var(--vp-c-brand-1);
 }
 
-.latest {
-  grid-column: 1 / -1;
-  padding: 40px;
-  border-top: 2px solid var(--vp-c-brand-1);
-}
-
 .cover-link {
   display: block;
   margin-bottom: 24px;
@@ -212,20 +206,20 @@ h1 span {
 }
 
 @media (min-width: 768px) {
-  .latest:has(.cover-link) {
+  .post:has(.cover-link) {
     display: grid;
     grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
     column-gap: 32px;
   }
 
-  .latest .cover-link {
+  .post .cover-link {
     grid-column: 2;
     grid-row: 1 / span 3;
     align-self: center;
     margin-bottom: 0;
   }
 
-  .latest:has(.cover-link) .post-footer {
+  .post:has(.cover-link) .post-footer {
     grid-column: 1 / -1;
   }
 }
@@ -252,11 +246,6 @@ h1 span {
   font-size: 24px;
   font-weight: 600;
   line-height: 1.5;
-}
-
-.latest h3 {
-  max-width: 800px;
-  font-size: 32px;
 }
 
 .post h3 a {
@@ -347,17 +336,9 @@ a:hover,
     padding-bottom: 40px;
   }
 
-  .posts {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .post,
   .empty {
     padding: 24px;
-  }
-
-  .latest h3 {
-    font-size: 26px;
   }
 }
 
