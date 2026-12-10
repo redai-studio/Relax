@@ -202,6 +202,17 @@ def _independent_shard_units(config):
     return _fsp.module_name_match, dense, ignored, efsdp
 
 
+def _covered_by_ignored_ancestor(name, ignored, matches):
+    """Whether a dense ignore pattern covers this module or one of its parents.
+
+    Turbo drops an ignored dense subtree recursively, so a selected descendant
+    has no FSDP parameter group and runs no collective; rejecting it would only
+    block a safe configuration.
+    """
+    parts = name.split(".")
+    return any(matches(pattern, ".".join(parts[:depth])) for depth in range(1, len(parts) + 1) for pattern in ignored)
+
+
 def validate_repeated_forward_sharding(model, config, options):
     """Reject independently sharded modules that adapters enter per element.
 
@@ -222,7 +233,7 @@ def validate_repeated_forward_sharding(model, config, options):
         if not any(getattr(module, marker, False) for marker in markers):
             continue
         dense_hit = any(matches(pattern, name) for pattern in dense)
-        if dense_hit and not any(matches(pattern, name) for pattern in ignored):
+        if dense_hit and not _covered_by_ignored_ancestor(name, ignored, matches):
             raise ValueError(
                 f"dense FSDP shards {name!r} independently, but the enabled performance adapters "
                 "enter it a rank-dependent number of times per forward; shard the enclosing layer "
