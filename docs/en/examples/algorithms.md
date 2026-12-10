@@ -55,7 +55,7 @@ Relax records generation-time top-K candidate IDs and probabilities, scores the 
 
 ### Configuration
 
-For an existing text-only Megatron recipe, replace its algorithm arguments with the following block and pass `"${SC_ARGS[@]}"` to the training command:
+For an existing Megatron recipe (text-only, or image input with standard SGLang rollout), replace its algorithm arguments with the following block and pass `"${SC_ARGS[@]}"` to the training command:
 
 ```bash
 SC_ARGS=(
@@ -76,7 +76,7 @@ Keep reward normalization enabled and remove `--disable-rewards-normalization`, 
 
 | Parameter | Parser default | Description |
 |---|---|---|
-| `--rollout-top-logprobs-num` | `128` | Candidate count K, from 1 to the real vocabulary size; larger values increase collection, transfer, and scoring costs without changing sampling top-k |
+| `--rollout-top-logprobs-num` | `128` | SC candidate width K (1 to the real vocabulary size), independent of sampling top-k. When `0 < top_k <= K` and the configuration selects native capture, SC omits the top-K request. The SGLang server must support `sampling_logprobs_mode="support"` and return one `log-q` per support ID. A scalar `log-q` for the sampled token causes a parsing error. Other supported configurations request top-K logprobs. |
 | `--score-centering-is` | `none` | Internal importance weighting: `none`, `tis`, or `mis`, applied to both the sampled and centering terms |
 | `--score-centering-tis-clip` | `2.0` | Positive finite weight upper bound for TIS |
 | `--score-centering-mis-low` | `0.5` | Lower bound of the MIS retained-weight interval |
@@ -84,7 +84,7 @@ Keep reward normalization enabled and remove `--disable-rewards-normalization`, 
 
 To combine SC with TIS, use `--score-centering-is tis --score-centering-tis-clip 2.0`. Do not also enable `--use-tis` or `--custom-tis-function-path`. SC also rejects `--use-opsm`, `--use-unbiased-kl`, and a custom policy-loss reducer.
 
-Custom rollout functions must preserve the sampled behavior log-probabilities and aligned `rollout_topk_token_ids` / `rollout_topk_log_probs`, including loss masks for tool observations. Returned probabilities must reflect the actual sampling temperature and filters. Top-p/min-p filtering requires a finite sampling top-k; `top_p < 1` additionally requires `--sglang-sampling-backend pytorch`. Non-unit temperature requires `SGLANG_RETURN_ORIGINAL_LOGPROB=0`. Speculative decoding, `sglang_rl_on_policy_target`, and filtered sampling on the Ascend backend are not supported by this capture path. SC uses the Megatron text-token policy loss, not the FSDP diffusion training path.
+Custom rollout functions (text-only) must preserve the sampled behavior log-probabilities and aligned `rollout_topk_token_ids` / `rollout_topk_log_probs`, including loss masks for tool observations. Returned probabilities must reflect the actual sampling temperature and filters. Top-p/min-p filtering requires a finite sampling top-k; `top_p < 1` additionally requires `--sglang-sampling-backend pytorch`. Non-unit temperature requires `SGLANG_RETURN_ORIGINAL_LOGPROB=0`. Speculative decoding, `sglang_rl_on_policy_target`, and filtered sampling on the Ascend backend are not supported by this capture path. SC uses the Megatron text-token policy loss, not the FSDP diffusion training path.
 
 ### Diagnostics
 

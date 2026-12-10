@@ -10,8 +10,12 @@ from relax.utils.opd.opd_utils import (
 )
 
 
-def test_teacher_mem_fraction_is_projected_to_engine_args():
+def test_teacher_checkpoint_and_mem_fraction_are_projected_to_engine_args():
     args = SimpleNamespace(
+        hf_checkpoint="/student",
+        opd_teacher_delta_dir=None,
+        opd_teacher_routes=None,
+        opd_teacher_key=None,
         teacher_hf_checkpoint="/teacher",
         teacher_sglang_mem_fraction_static=0.73,
         sglang_mem_fraction_static=0.42,
@@ -25,8 +29,21 @@ def test_teacher_mem_fraction_is_projected_to_engine_args():
     assert overrides["enable_memory_saver"] is True
     assert overrides["mem_fraction_static"] == 0.73
     assert engine_args is not args
+    assert engine_args.hf_checkpoint == "/teacher"
+    assert args.hf_checkpoint == "/student"
     assert engine_args.sglang_mem_fraction_static == 0.73
     assert args.sglang_mem_fraction_static == 0.42
+
+
+def test_policy_replay_capture_is_excluded_from_managed_teacher():
+    flags = dict(
+        use_rollout_routing_replay=True, use_rollout_indexer_replay=True, use_rollout_mm_embedding_replay=True
+    )
+    policy = SimpleNamespace(**flags)
+    teacher = build_teacher_engine_args(policy, {})
+
+    assert all(getattr(policy, flag) for flag in flags)
+    assert all(not getattr(teacher, flag) for flag in flags)
 
 
 def test_teacher_sglang_parse_args_only_keeps_explicit_overrides(monkeypatch):

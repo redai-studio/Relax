@@ -112,6 +112,8 @@ def prepare_worker_images(images: list[np.ndarray]) -> list[Image.Image]:
     rules."""
     processor = get_worker_processor()
     restored_images = [Image.fromarray(arr) for arr in images]
+    if getattr(processor, "relax_uses_native_image_size", False) is True:
+        return restored_images
     if _is_qwen_vl_processor(processor):
         resized_images = []
         for image in restored_images:
@@ -206,6 +208,11 @@ def process_sample_from_paths_in_worker(
             maps this to its invalid-multimodal skip policy).
     """
     media = _load_media_for_worker(media_paths, use_audio_in_video=processor_kwargs.get("use_audio_in_video", False))
+    if "images" in media:
+        # Array IPC discards palettes and CMYK mode. Convert before dropping PIL metadata.
+        image_mode = getattr(get_worker_processor(), "relax_image_mode_before_ipc", None)
+        if isinstance(image_mode, str):
+            media["images"] = [image.convert(image_mode) for image in media["images"]]
     # These frames stay inside this worker; only parent-to-worker transfers
     # need prepare_mm_inputs_for_ipc's shared video storage.
     videos = media.pop("videos", None)

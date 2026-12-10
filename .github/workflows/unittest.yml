@@ -90,9 +90,17 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOST_UV_CACHE_DIR" "$ARTIFACT_DIR"
           if (( GPU_COUNT > 0 )); then
-            device_args=(--gpus "\"device=${CI_DEVICES:?Missing device allocation}\"")
+            jit_cache_dir="$HOME/.cache/jit"
+            mkdir -p "$jit_cache_dir"
+            runtime_args=(
+              --gpus "\"device=${CI_DEVICES:?Missing device allocation}\""
+              -v "$jit_cache_dir:/jit-cache"
+              --env TILELANG_CACHE_DIR=/jit-cache/tilelang
+              --env TRITON_CACHE_DIR=/jit-cache/triton
+              --env TORCHINDUCTOR_CACHE_DIR=/jit-cache/inductor
+            )
           else
-            device_args=(
+            runtime_args=(
               --env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void
               --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1
             )
@@ -101,7 +109,7 @@ jobs:
           # Keep network, IPC and /tmp private for parallel Ray/NCCL tests.
           docker create --pull never --rm --init \
             --name "$CI_CONTAINER_NAME" \
-            "${device_args[@]}" \
+            "${runtime_args[@]}" \
             --shm-size=32g \
             -v "$GITHUB_WORKSPACE:/source:ro" \
             -v "$ARTIFACT_DIR:/artifacts" \
@@ -126,10 +134,15 @@ jobs:
       - name: Run unit tests
         timeout-minutes: 20
         env:
+          GPU_COUNT: ${{ matrix.gpus }}
           PYTEST_ARGS: ${{ matrix.pytest-args }}
         run: |
           read -r -a pytest_args <<< "$PYTEST_ARGS"
-          docker exec "$CI_CONTAINER_NAME" bash -euo pipefail -c '
+          docker exec -e GPU_COUNT="$GPU_COUNT" "$CI_CONTAINER_NAME" bash -euo pipefail -c '
+            if [[ $GPU_COUNT == 0 ]]; then
+              # CUDA-linked extensions still need libcuda at import time.
+              export LD_LIBRARY_PATH="${CUDA_HOME}/compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            fi
             python -m pytest "$@" -v -ra --tb=short --durations=50 --junitxml=/artifacts/junit.xml \
               2>&1 | tee /artifacts/pytest.log
           ' bash "${pytest_args[@]}"

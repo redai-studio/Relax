@@ -608,6 +608,17 @@ batch size 保留原有模式约束。
 收到首个请求后停止这项计时，即使 Group 尚未分配到当前训练步；模型生成仍须等待原有生成开关放行。
 首个请求到达前退出或超时，会丢弃整组并补采样。这项启动期限与 `--agent-timeout` 分别计时。
 
+首请求指标沿用 rollout step 横轴，在 ClearML 的 `agentic` 类别下以 `startup/` 为前缀上报，不依赖轨迹落盘或
+KV lifecycle 开关。`first_ir_latency_s_mean/p50/p95/max` 统计进程任务调度到首个有效 IR 登记的秒数，包含
+executor 排队、容器启动和请求准备，不包含 IR 登记后的模型生成。分布只统计上次采集以来成功到达的首请求；
+超时单独计入 `first_ir_timeout_count`。`first_ir_waiting_count` 与 `first_ir_waiting_max_s` 表示采集时仍在
+等待首请求的 Session 数及最长等待秒数，`first_ir_ready_count` 表示窗口内成功到达的数量。没有成功到达时不
+上报耗时分位数，避免将缺失数据画成零。全局分位数合并所有 Shard 的原始耗时后计算，不平均 Shard 分位数；
+曲线名在节点位置及 Shard 拓扑变化后保持稳定。每个 Shard 为 train/Eval 各保留最多 4096 个
+到达耗时，超出部分由 `first_ir_sample_dropped_count` 显示；到达计数和实时等待年龄不受该上限影响。
+Train 与 Eval 分开采集，Eval 路径为 `eval/<dataset>/agentic/startup/`。`missing_shard_count` 显示未返回
+指标的 Shard 数。异步预取的首请求也进入该采集窗口，统计范围不限于当前 rollout 最终接纳的训练样本。
+
 逻辑训练需求为 `L = agentic_concurrency * n_samples_per_prompt`。每个 Eval dataset 的
 `G_d = n_samples_per_eval_prompt`；Eval Group 并发取显式 `--agentic-eval-concurrency`，默认取
 `ceil(L / G_d)`，Session 上限为 `E_d = C_d * G_d`。多个 Eval dataset 串行执行。
@@ -736,8 +747,8 @@ Fully async 留存不要求每个 session 都经过同一套 abort/resume 时序
 
 #### KV Scheduling
 
-Program-aware admission 可以根据预测的 KV 使用量延迟 backend attempt。Session lifecycle 可以在 session 结束时
-释放 Session radix-cache entry。参见 [Agentic KV Scheduling](./agentic-kv-scheduling.md)。
+Program-aware admission 可以根据预测的 KV 使用量延迟 backend attempt。参见
+[Agentic KV Scheduling](./agentic-kv-scheduling.md)。
 
 ## 运维与故障排除
 

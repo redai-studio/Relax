@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
+
 
 SOURCE = Path(__file__).resolve().parents[4] / "relax/distributed/checkpoint_service/backends/device_direct.py"
 
@@ -59,6 +61,8 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
                 )
             ),
             _model_update_groups_for_actor_fwd_ref=None,
+            param_filter=WeightSyncFilter(SimpleNamespace(), []),
+            _raw_sync_world_size=1,
             _skip_empty_actor_fwd_ref_sync=False,
             coordinator_url="http://coordinator",
             http_client=SimpleNamespace(post=Mock(return_value=SimpleNamespace(raise_for_status=Mock()))),
@@ -249,7 +253,7 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
             if size == 1:
                 self.assertEqual(metadata, [], "Empty sync must emit neither tensor metadata nor stop")
                 self.assertEqual(pending_tensors, [])
-                self.assertEqual(barrier.call_count, 2)  # No actor_fwd/reference completion barrier.
+                barrier.assert_not_called()  # A raw-only update has no work without a receiver.
             else:
                 self.assertEqual([item["names"] for item in metadata], [["weight"], ["weight_updated_stop"]])
                 self.assertEqual(barrier.call_count, 3)

@@ -38,7 +38,15 @@ def _collect_perf_metrics(monkeypatch, peak_tflops):
         lambda _args, metrics, step_key: logged_metrics.update(metrics),
     )
 
-    args = Namespace(wandb_always_use_train_step=False)
+    args = Namespace(
+        wandb_always_use_train_step=False,
+        freeze_vision_model=False,
+        freeze_vision_projection=False,
+        freeze_language_model=False,
+        lora_rank=0,
+        freeze_params_name_list=None,
+        only_train_params_name_list=None,
+    )
     train_metric_utils.log_perf_data_raw(
         rollout_id=3,
         args=args,
@@ -68,7 +76,15 @@ def test_log_perf_data_raw_sends_extra_metrics_in_the_same_call(monkeypatch):
 
     train_metric_utils.log_perf_data_raw(
         rollout_id=3,
-        args=Namespace(wandb_always_use_train_step=False),
+        args=Namespace(
+            wandb_always_use_train_step=False,
+            freeze_vision_model=False,
+            freeze_vision_projection=False,
+            freeze_language_model=False,
+            lora_rank=0,
+            freeze_params_name_list=None,
+            only_train_params_name_list=None,
+        ),
         is_primary_rank=True,
         extra_metrics={"straggler/self/median_ms": 700.0},
     )
@@ -92,3 +108,29 @@ def test_log_perf_data_raw_reports_baseline_per_card_throughput(monkeypatch):
     assert logged_metrics["perf/actor_train_tok_per_s_per_card"] == 75.0
     assert logged_metrics["perf/step_token_per_s_per_card"] == 50.0
     assert logged_metrics["perf/step_resp_token_per_s_per_card"] == 25.0
+
+
+def test_projection_counts_are_training_only_and_consumed_once(monkeypatch):
+    timer = FakeTimer()
+    timer.head_projection_tokens = {"lm_head_tokens": 43, "mtp_head_tokens": 41}
+    counter = Mock()
+    counter.estimate.return_value = (300.0, 100.0)
+    monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
+    monkeypatch.setattr(train_metric_utils.tracking_utils, "log", lambda *a, **k: None)
+    args = Namespace(
+        wandb_always_use_train_step=False,
+        freeze_language_model=False,
+        freeze_vision_model=False,
+        freeze_vision_projection=False,
+        lora_rank=0,
+        freeze_params_name_list=None,
+        only_train_params_name_list=None,
+    )
+    for rollout in range(2):
+        train_metric_utils.log_perf_data_raw(rollout, args, True, counter, world_size=2)
+    calls = counter.estimate.call_args_list
+    assert calls[0].kwargs["lm_head_tokens"] == 43
+    assert calls[0].kwargs["mtp_head_tokens"] == 41
+    for call in calls[1:]:
+        assert "lm_head_tokens" not in call.kwargs
+        assert "mtp_head_tokens" not in call.kwargs

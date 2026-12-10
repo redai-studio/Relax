@@ -84,7 +84,15 @@ def test_minimax_m3_flops_reports_frozen_vision_in_training_and_reference_mfu(mo
 
     train_metric_utils.log_perf_data_raw(
         rollout_id=0,
-        args=Namespace(wandb_always_use_train_step=False, freeze_vision_model=True, freeze_vision_projection=True),
+        args=Namespace(
+            wandb_always_use_train_step=False,
+            freeze_vision_model=True,
+            freeze_vision_projection=True,
+            freeze_language_model=False,
+            lora_rank=0,
+            freeze_params_name_list=None,
+            only_train_params_name_list=None,
+        ),
         is_primary_rank=True,
         flops_counter=FlopsCounter(_config()),
         world_size=2,

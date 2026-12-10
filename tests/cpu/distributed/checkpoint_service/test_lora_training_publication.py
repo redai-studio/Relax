@@ -12,6 +12,7 @@ from tests.cpu.engine.lora_versions.test_training import ThreadRanks, assert_ran
 
 pytest.importorskip("megatron.core")
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.client import engine as engine_module
 from relax.distributed.checkpoint_service.client.engine import CheckpointEngineClient
@@ -30,6 +31,8 @@ def backends(monkeypatch):
         events = []
         backend = object.__new__(device_direct.DeviceDirectBackend)
         backend.args = SimpleNamespace(num_experts=0, rollout_http_timeout=10)
+        backend.param_filter = WeightSyncFilter(backend.args, [])
+        backend._raw_sync_world_size = backend._raw_target_world_size = 1
         backend.weight_version = 0
         backend.quantization_config = None
         backend._weights_getter = None

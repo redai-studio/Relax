@@ -46,6 +46,10 @@ def test_train_one_step_releases_cache_before_optimizer_collectives(monkeypatch,
         seq_length=8,
         micro_batch_size=1,
         decoder_seq_length=None,
+        enable_mtp_training=False,
+        use_dynamic_batch_size=False,
+        use_rollout_indexer_replay=False,
+        mtp_only_training=False,
     )
     monkeypatch.setattr(module, "get_args", lambda: args)
     monkeypatch.setattr(module.capture_hooks, "begin_step_for", Mock())
@@ -107,6 +111,10 @@ def test_train_one_step_offloads_between_updates_before_forward(monkeypatch, mod
         decoder_seq_length=None,
         reuse_grad_buf_for_mxfp8_param_ag=mode.startswith("mxfp8"),
         overlap_param_gather=mode == "mxfp8_overlap",
+        enable_mtp_training=False,
+        use_dynamic_batch_size=False,
+        use_rollout_indexer_replay=False,
+        mtp_only_training=False,
     )
     monkeypatch.setattr(module, "get_args", lambda: args)
     monkeypatch.setattr(module.capture_hooks, "begin_step_for", Mock())
@@ -146,11 +154,13 @@ def test_train_one_step_offloads_between_updates_before_forward(monkeypatch, mod
         step=step,
         offload_optimizer_state_for_forward=offload_call,
         optimizer_state_offload_requires_pre_forward_param_sync=lambda: mode == "pre_forward_sync",
+        mtp_only_training=False,
     )
     if mode != "legacy":
         optimizer.config = SimpleNamespace(
             chunked_optimizer_state_offload=mode != "disabled",
             optimizer_state_offload_fraction=0.0 if mode == "zero_fraction" else 1.0,
+            mtp_only_training=False,
         )
     scheduler = SimpleNamespace(step=Mock())
     model = SimpleNamespace(zero_grad_buffer=lambda: events.append("clear_model_grads"))

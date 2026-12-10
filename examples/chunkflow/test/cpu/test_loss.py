@@ -2,16 +2,13 @@
 
 """CPU loss/gradient regression for the unit-to-native-loss boundary.
 
-Load the production loss functions unchanged, without their GPU-only import
-graph. Only metadata containers, process-group queries and the vocab-parallel
-CE kernel are CPU stand-ins; slicing, SFT dispatch and reduction are real code.
+Import the production loss module with CPU process-group and vocab-parallel CE
+stand-ins; slicing, SFT dispatch and reduction are real code.
 """
 
 from __future__ import annotations
 
-import ast
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -22,10 +19,7 @@ from examples.chunkflow.arguments import validate_args
 from examples.chunkflow.scheduler import build_chunks
 from examples.chunkflow.unit_batch import _rows_for_unit, slice_parent_batch
 from examples.chunkflow.units import build_micro_batches
-from relax.engine.sft.runtime import is_embedding_sft_mode
-
-
-ROOT = Path(__file__).resolve().parents[4]
+from tests.cpu.backends.megatron.test_score_centering_loss import _backend
 
 
 @pytest.mark.parametrize(
@@ -55,39 +49,32 @@ ROOT = Path(__file__).resolve().parents[4]
 )
 def test_validation_rejects_unsupported_loss_and_streaming_contracts(options, error):
     args = SimpleNamespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
+        opd_log_prob_top_k=0,
         **{
             "use_chunkflow": True,
             "chunkflow_chunk_size": 128,
             "calculate_per_token_loss": True,
             "loss_type": "policy_loss",
+            "advantage_estimator": None,
             "fully_async": False,
+            "enable_mtp_training": False,
+            "use_dynamic_batch_size": False,
+            "use_opsm": False,
+            "mtp_only_training": False,
             **options,
-        }
+        },
     )
     if error is None:
         validate_args(args)
     else:
         with pytest.raises(ValueError, match=error):
             validate_args(args)
-
-
-def _load_functions(path, names, namespace):
-    tree = ast.parse((ROOT / path).read_text())
-    definitions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-    assert set(names) <= definitions.keys()
-    # Include native helpers extracted by upstream refactors as well as the
-    # entry points, without importing the module's GPU-only dependencies.
-    selected = set(names)
-    pending = list(names)
-    while pending:
-        node = definitions[pending.pop()]
-        dependencies = {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
-        new = (dependencies & definitions.keys()) - selected
-        selected.update(new)
-        pending.extend(new)
-    functions = [node for name, node in definitions.items() if name in selected]
-    future = ast.parse("from __future__ import annotations").body
-    exec(compile(ast.Module(body=future + functions, type_ignores=[]), path, "exec"), namespace)
 
 
 def _cpu_log_probs(logits, targets, group, **kwargs):
@@ -97,33 +84,13 @@ def _cpu_log_probs(logits, targets, group, **kwargs):
 
 @pytest.fixture
 def native_loss(monkeypatch):
-    # No device probing, CUDA tensors or distributed initialization in this test.
+    loss, _ = _backend(monkeypatch)
     monkeypatch.setitem(
         sys.modules, "megatron.core.packed_seq_params", SimpleNamespace(PackedSeqParams=SimpleNamespace)
     )
     monkeypatch.setitem(sys.modules, "relax.backends.megatron.data", SimpleNamespace(PrepackedBatch=dict))
-    namespace = {
-        "torch": torch,
-        "mpu": SimpleNamespace(
-            get_context_parallel_world_size=lambda: 1, get_tensor_model_parallel_group=lambda: None
-        ),
-        "is_sft_mode": lambda args: args.loss_type == "sft",
-        "is_embedding_sft_mode": is_embedding_sft_mode,
-        "calculate_log_probs_and_entropy": _cpu_log_probs,
-        "validate_opd_topk_gather": lambda *args: None,
-        "ALGORITHM_SPECS": {},
-    }
-    _load_functions(
-        "relax/backends/megatron/cp_utils.py",
-        ["get_cp_local_mask_sums", "get_cp_local_num_tokens", "get_sum_of_sample_mean"],
-        namespace,
-    )
-    _load_functions(
-        "relax/backends/megatron/loss.py",
-        ["get_responses", "get_log_probs_and_entropy", "sft_loss_function", "loss_function"],
-        namespace,
-    )
-    return SimpleNamespace(**namespace)
+    monkeypatch.setattr(loss, "calculate_log_probs_and_entropy", _cpu_log_probs)
+    return loss
 
 
 def _parent(mode):
@@ -167,8 +134,16 @@ def _parent(mode):
 def test_unit_loss_and_gradients_match_unchunked_native_slicing(native_loss, mode, chunk_size):
     parent = _parent(mode)
     args = SimpleNamespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
+        opd_log_prob_top_k=0,
         loss_type="policy_loss" if mode == "rl" else "sft",
         task_type="causal_lm",
+        advantage_estimator=None,
         qkv_format="thd",
         rollout_temperature=1.0,
         log_probs_chunk_size=-1,
@@ -177,6 +152,7 @@ def test_unit_loss_and_gradients_match_unchunked_native_slicing(native_loss, mod
         allgather_cp=False,
         global_batch_size=3,
         sft_chunked_logits=False,
+        mtp_only_training=False,
     )
     full_logits = torch.randn(1, 11, 19, generator=torch.Generator().manual_seed(42), requires_grad=True)
     chunk_logits = full_logits.detach().clone().requires_grad_()

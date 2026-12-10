@@ -204,6 +204,7 @@ def test_kimi_k3_official_tiny_vision_backpropagates_and_text_batch_has_zero_vis
     spec.loader.exec_module(module)
     config = SimpleNamespace(
         provide_language_model=lambda **kwargs: TinyLanguageModel(),
+        megatron_to_hf_mode="raw",
         image_token_id=case.config.media_placeholder_token_id,
         params_dtype=torch.float32,
         hf_model_path=str(case.checkpoint),
@@ -309,7 +310,9 @@ def test_kimi_k3_core_mixed_precision_keeps_kda_state_in_fp32(official_k3):
     spec = importlib.util.spec_from_file_location("_relax_k3_fp32_cpu_model", model_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    config = SimpleNamespace(provide_language_model=lambda **kwargs: language_model, image_token_id=0)
+    config = SimpleNamespace(
+        provide_language_model=lambda **kwargs: language_model, image_token_id=0, megatron_to_hf_mode="raw"
+    )
     model = module.KimiK3VLModel(config)
 
     convert(model, torch.bfloat16)

@@ -34,6 +34,7 @@ import torch.distributed as dist
 from tqdm import tqdm
 from urllib3.exceptions import NewConnectionError
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.checkpoint_service.backends.base import CommBackend, TensorFusion
 from relax.distributed.checkpoint_service.config import BackendType, RoleInfo
@@ -63,7 +64,11 @@ def _load_megatron_dependencies() -> SimpleNamespace:
         from megatron.core import mpu
 
         from relax.backends.megatron.weight_conversion import convert_to_hf
-        from relax.backends.megatron.weight_update.common import all_gather_param, named_params_and_buffers
+        from relax.backends.megatron.weight_update.common import (
+            all_gather_param,
+            fsdp_gather_local_param,
+            named_params_and_buffers,
+        )
         from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
             _adapter_base_prefix,
             _base_param_prefix,
@@ -83,6 +88,7 @@ def _load_megatron_dependencies() -> SimpleNamespace:
         mpu=mpu,
         convert_to_hf=convert_to_hf,
         all_gather_param=all_gather_param,
+        fsdp_gather_local_param=fsdp_gather_local_param,
         named_params_and_buffers=named_params_and_buffers,
         adapter_base_prefix=_adapter_base_prefix,
         base_param_prefix=_base_param_prefix,
@@ -174,6 +180,8 @@ class DeviceDirectBackend(CommBackend):
         self.model_name = model_name
         self.quantization_config = quantization_config
         self.weight_version = 0
+        self.param_filter = WeightSyncFilter(args, model)
+        self._raw_sync_world_size = 1
         self.http_client = httpx.Client(timeout=30.0)
         self.coordinator_url = coordinator_url
         self.lock = lock
@@ -204,7 +212,7 @@ class DeviceDirectBackend(CommBackend):
         device_module.set_device(self.device)
 
         # Bridge-based HF weight converter (lazy-initialized on first use)
-        self._use_bridge = getattr(args, "megatron_to_hf_mode", None) == "bridge"
+        self._use_bridge = args.megatron_to_hf_mode == "bridge"
         self._rollout_bucket_splitter = self._megatron.get_dcs_bucket_splitter(
             model_name, use_bridge=self._use_bridge, has_model=bool(model)
         )
@@ -310,6 +318,8 @@ class DeviceDirectBackend(CommBackend):
                 vanilla_to_global = getattr(self, "_vanilla_to_global_name", None)
                 if vanilla_to_global is not None:
                     name = vanilla_to_global.get(name, name)
+                if self.param_filter.should_skip(name):
+                    continue
                 if name_filter is not None and not name_filter(name):
                     continue
                 if tensor.device != self.device:
@@ -323,9 +333,45 @@ class DeviceDirectBackend(CommBackend):
         for name, tensor in self._megatron.named_params_and_buffers(
             self.args, self.model, include_persistent_buffers=self._use_bridge
         ):
+            if self.param_filter.should_skip(name):
+                continue
             if name_filter is not None and not name_filter(name):
                 continue
             yield name, tensor
+
+    def reset_inference_transport(self, role: str) -> None:
+        """Discard one idle Actor-to-inference transport before replacement.
+
+        The caller must hold the recovery reservation and have observed every
+        old sender/receiver RPC finish. This does not abort collectives. Any
+        failure propagates to global restart; training process groups and model
+        state are never reset here.
+        """
+        if role not in {"rollout", "actor_fwd"}:
+            raise ValueError(f"Unsupported inference transport: {role}")
+        if self.role_info is None or self.role_info.role_name != "actor":
+            raise RuntimeError("Only the Actor sender can reset an inference transport")
+
+        self.param_filter.reset("raw" if role == "actor_fwd" else "rollout")
+        if role == "actor_fwd":
+            group = self._model_update_groups_for_actor_fwd_ref
+            if group is not None:
+                dist.destroy_process_group(group)
+                self._model_update_groups_for_actor_fwd_ref = None
+            return
+
+        if self._lora_adapter_mode:
+            raise NotImplementedError("Rollout transport recovery does not support LoRA adapter mode")
+        if self._model_update_groups is not None:
+            dist.destroy_process_group(self._model_update_groups)
+            self._model_update_groups = None
+        # These are HTTP proxy actors, not the inference engines themselves.
+        # Do not use _cleanup_rollout_engines: it suppresses cleanup failures.
+        for rank, engine in list(self.rollout_engines.items()):
+            ray.kill(engine, no_restart=True)
+            del self.rollout_engines[rank]
+        self.rollout_topology = {}
+        self._rollout_topology_signature = None
 
     @staticmethod
     def _rollout_topology_signature_of(rollout_topology: Dict[Any, Dict[str, Any]]) -> frozenset:
@@ -399,7 +445,7 @@ class DeviceDirectBackend(CommBackend):
             try:
                 future = engine.health.remote(
                     timeout=float(timeout_seconds),
-                    generate=not (getattr(self.args, "hybrid", False) and self.args.offload_rollout),
+                    generate=not (self.args.hybrid and self.args.offload_rollout),
                 )
                 futures_to_rank[future] = rank
             except Exception as e:
@@ -533,136 +579,173 @@ class DeviceDirectBackend(CommBackend):
         raise RuntimeError(f"No free port available in range [{port_min}, {port_max}]")
 
     def init_process_group_for_rollout(self, topology_data: Optional[Dict] = None) -> None:
-        """Initialize PyTorch distributed process group for rollout
-        communication."""
-
-        if self.role_info is None:
-            raise RuntimeError("Role info not set. Cannot initialize process group.")
-        self._is_pp_src_rank = (
-            self._megatron.mpu.get_data_parallel_rank(with_context_parallel=True) == 0
-            and self._megatron.mpu.get_tensor_model_parallel_rank() == 0
-        )
-        if self._is_pp_src_rank:
-            pp_rank = self._megatron.mpu.get_pipeline_model_parallel_rank()
-            master_address = ray._private.services.get_node_ip_address()
-            self._group_name = f"slime-pp_{pp_rank}"
-
+        """Agree on healthy recipients before any PP source rebuilds its
+        group."""
+        group = get_gloo_group()
+        # This Gloo group spans the training world in global-rank order, so
+        # its rank IDs are also valid global ``src`` IDs for broadcasts below.
+        training_rank = dist.get_rank(group)
+        state = {"rank": training_rank, "source": False, "pp_rank": None, "reuse": False, "error": None}
+        try:
+            if self.role_info is None:
+                raise RuntimeError("Role info not set. Cannot initialize process group.")
             if topology_data is None:
                 raise RuntimeError("topology_data is required for init_process_group_for_rollout")
-
-            self.rollout_topology = topology_data.get("nodes", {}).get("rollout", {})
-
-            # Fast path: when the rollout topology is unchanged and the engines are
-            # still healthy, reuse the existing proxy actors and NCCL weight-update
-            # group. We skip create/destroy/sleep/reinit entirely, and crucially do
-            # NOT send /destroy_weights_update_group or /init_weights_update_group to
-            # the rollout side either, so both ends keep the same persistent group.
-            new_sig = self._rollout_topology_signature_of(self.rollout_topology)
-            if (
-                self._model_update_groups is not None
-                and new_sig == self._rollout_topology_signature
-                and self.rollout_engines
-                and not self._healthcheck_rollout_engines()
-            ):
-                logger.info("Reusing rollout weight-update group (topology unchanged).")
-                return
-
-            # Rebuild path (first update, topology change, or an unhealthy engine):
-            # drop any stale engines/group before recreating, and invalidate the
-            # signature until the new group is successfully established.
-            if self.rollout_engines:
-                self._cleanup_rollout_engines()
-            self._rollout_topology_signature = None
-
-            self._create_rollout_engines(self.rollout_topology)
-            self._update_rollout_engines()
-
-            if self._model_update_groups is not None:
-                try:
-                    logger.info("Destroying old process group...")
-                    destroy_payload = {"group_name": self._group_name}
-                    futures = self._batch_request("/destroy_weights_update_group", destroy_payload)
-                    dist.destroy_process_group(self._model_update_groups)
-                    ray.get(futures)
-                    self._model_update_groups = None
-                    # Wait for NCCL socket ports to be released by the OS
-                    time.sleep(2.0)
-                except Exception as e:
-                    logger.warning(f"Error destroying old process group: {e}")
-                    self._model_update_groups = None
-
-            default_gpus = self.args.rollout_num_gpus_per_engine
-            cumulative_offset = 1
-            rank_offsets: dict[int, int] = {}
-            for rank, role_info in sorted(self.rollout_topology.items(), key=lambda kv: int(kv[0])):
-                metadata = role_info.get("metadata") if isinstance(role_info, dict) else {}
-                gpus_for_node = (metadata or {}).get("num_gpus_per_engine", default_gpus)
-                rank_offsets[int(rank)] = cumulative_offset
-                cumulative_offset += gpus_for_node
-            world_size = cumulative_offset
-
-            max_retries = 3
-            last_error = None
-            for attempt in range(1, max_retries + 1):
-                master_port = self._find_free_port_in_range(self._MASTER_PORT_MIN, self._MASTER_PORT_MAX)
-
-                init_payloads = {}
-                for rank, role_info in self.rollout_topology.items():
-                    init_payloads[int(rank)] = {
-                        "master_address": master_address,
-                        "master_port": master_port,
-                        "rank_offset": rank_offsets[int(rank)],
-                        "world_size": world_size,
-                        "group_name": self._group_name,
-                        "backend": self.backend_type,
-                    }
-
-                logger.info(
-                    f"Sending init_weights_update_group to {len(self.rollout_topology)} rollout nodes "
-                    f"(attempt {attempt}/{max_retries}, port={master_port})..."
+            self._is_pp_src_rank = (
+                self._megatron.mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+                and self._megatron.mpu.get_tensor_model_parallel_rank() == 0
+            )
+            state["source"] = self._is_pp_src_rank
+            if self._is_pp_src_rank:
+                state["pp_rank"] = self._megatron.mpu.get_pipeline_model_parallel_rank()
+                self._group_name = f"slime-pp_{state['pp_rank']}"
+                self.rollout_topology = dict(topology_data.get("nodes", {}).get("rollout", {}))
+                state["reuse"] = bool(
+                    self._model_update_groups is not None
+                    and self._rollout_topology_signature_of(self.rollout_topology) == self._rollout_topology_signature
+                    and self.rollout_engines
                 )
-                futures = self._batch_request("/init_weights_update_group", init_payloads, get_rank=True)
+        except Exception as error:
+            state["error"] = f"{type(error).__name__}: {error}"
 
+        states = [None] * dist.get_world_size(group)
+        dist.all_gather_object(states, state, group=group)
+        errors = [item["error"] for item in states if item["error"] is not None]
+        if errors:
+            raise RuntimeError(f"Rollout weight group preparation failed: {errors}")
+        sources = sorted((item for item in states if item["source"]), key=lambda item: item["pp_rank"])
+        if not sources or len({item["pp_rank"] for item in sources}) != len(sources):
+            raise RuntimeError("Rollout weight sync requires exactly one source for each pipeline stage")
+
+        # Only one source probes shared servers. Every training rank waits for
+        # this decision, so no other PP can block health checks with NCCL init.
+        health_source = sources[0]["rank"]
+        decision = [None]
+        if training_rank == health_source:
+            try:
+                if not state["reuse"]:
+                    self._cleanup_rollout_engines()
+                    self._create_rollout_engines(self.rollout_topology)
+                initial_failed = self._healthcheck_rollout_engines()
+                if initial_failed:
+                    self._update_rollout_engines()
+                if not self.rollout_engines:
+                    raise RuntimeError("No healthy rollout engines available")
+                decision[0] = {
+                    "error": None,
+                    "rebuild": bool(initial_failed) or not all(item["reuse"] for item in sources),
+                    "topology": self.rollout_topology,
+                }
+            except Exception as error:
+                decision[0] = {"error": f"{type(error).__name__}: {error}"}
+        dist.broadcast_object_list(decision, src=health_source, group=group)
+        if decision[0]["error"] is not None:
+            raise RuntimeError(f"Rollout weight group health check failed: {decision[0]['error']}")
+        if not decision[0]["rebuild"]:
+            if self._is_pp_src_rank:
+                logger.info("Reusing rollout weight-update group (topology unchanged).")
+            return
+
+        self.param_filter.reset()
+        # SGLang schedulers see each PP's destroy/init in the same order. The
+        # completion/error broadcast also keeps non-source training ranks aligned.
+        for source in sources:
+            outcome = [None]
+            if training_rank == source["rank"]:
                 try:
-                    self._model_update_groups = init_process_group(
-                        backend=self.backend_type,
-                        init_method=f"tcp://{_wrap_ipv6(master_address)}:{master_port}",
-                        world_size=world_size,
-                        rank=0,
-                        group_name=self._group_name,
-                        timeout=timedelta(seconds=180),
-                    )
-                    ray.get(futures)
-                    last_error = None
-                    break
-                except Exception as e:
-                    last_error = e
-                    logger.warning(
-                        f"Failed to init process group for rollout (attempt {attempt}/{max_retries}, "
-                        f"port={master_port}): {e}",
-                        exc_info=(attempt == max_retries),
-                    )
-                    self._model_update_groups = None
-                    try:
-                        ray.get(futures, timeout=5)
-                    except Exception:
-                        pass
-                    if attempt < max_retries:
-                        time.sleep(5.0 * attempt)
+                    self.rollout_topology = dict(decision[0]["topology"])
+                    self._cleanup_rollout_engines()
+                    self._rollout_topology_signature = None
+                    self._create_rollout_engines(self.rollout_topology)
+                    self._rebuild_rollout_process_group()
+                except Exception as error:
+                    outcome[0] = f"{type(error).__name__}: {error}"
+            dist.broadcast_object_list(outcome, src=source["rank"], group=group)
+            if outcome[0] is not None:
+                raise RuntimeError(f"Rollout weight group PP{source['pp_rank']} rebuild failed: {outcome[0]}")
 
-            if last_error is not None:
-                raise RuntimeError(
-                    f"Failed to init process group for rollout after {max_retries} attempts"
-                ) from last_error
+    def _rebuild_rollout_process_group(self) -> None:
+        """Rebuild one PP source's transport after shared health agreement."""
+        master_address = ray._private.services.get_node_ip_address()
+        if self._model_update_groups is not None:
+            try:
+                logger.info("Destroying old process group...")
+                destroy_payload = {"group_name": self._group_name}
+                futures = self._batch_request("/destroy_weights_update_group", destroy_payload)
+                dist.destroy_process_group(self._model_update_groups)
+                ray.get(futures)
+                self._model_update_groups = None
+                # Wait for NCCL socket ports to be released by the OS
+                time.sleep(2.0)
+            except Exception as e:
+                logger.warning(f"Error destroying old process group: {e}")
+                self._model_update_groups = None
 
-            # Group successfully (re)built — remember the topology it actually
-            # serves so the next update with the same topology takes the reuse
-            # fast path above. Recompute from ``self.rollout_topology`` rather
-            # than the pre-check ``new_sig`` because ``_update_rollout_engines``
-            # may have pruned dead engines from it; storing the stale full
-            # signature would let the fast path reuse a group that is missing a
-            # since-recovered engine (orphaning it).
-            self._rollout_topology_signature = self._rollout_topology_signature_of(self.rollout_topology)
+        default_gpus = self.args.rollout_num_gpus_per_engine
+        cumulative_offset = 1
+        rank_offsets: dict[int, int] = {}
+        for rank, role_info in sorted(self.rollout_topology.items(), key=lambda kv: int(kv[0])):
+            metadata = role_info.get("metadata") if isinstance(role_info, dict) else {}
+            gpus_for_node = (metadata or {}).get("num_gpus_per_engine", default_gpus)
+            rank_offsets[int(rank)] = cumulative_offset
+            cumulative_offset += gpus_for_node
+        world_size = cumulative_offset
+
+        max_retries = 3
+        last_error = None
+        for attempt in range(1, max_retries + 1):
+            master_port = self._find_free_port_in_range(self._MASTER_PORT_MIN, self._MASTER_PORT_MAX)
+
+            init_payloads = {}
+            for rank, role_info in self.rollout_topology.items():
+                init_payloads[int(rank)] = {
+                    "master_address": master_address,
+                    "master_port": master_port,
+                    "rank_offset": rank_offsets[int(rank)],
+                    "world_size": world_size,
+                    "group_name": self._group_name,
+                    "backend": self.backend_type,
+                }
+
+            logger.info(
+                f"Sending init_weights_update_group to {len(self.rollout_topology)} rollout nodes "
+                f"(attempt {attempt}/{max_retries}, port={master_port})..."
+            )
+            futures = self._batch_request("/init_weights_update_group", init_payloads, get_rank=True)
+
+            try:
+                self._model_update_groups = init_process_group(
+                    backend=self.backend_type,
+                    init_method=f"tcp://{_wrap_ipv6(master_address)}:{master_port}",
+                    world_size=world_size,
+                    rank=0,
+                    group_name=self._group_name,
+                    timeout=timedelta(seconds=180),
+                )
+                ray.get(futures)
+                last_error = None
+                break
+            except Exception as e:
+                last_error = e
+                logger.warning(
+                    f"Failed to init process group for rollout (attempt {attempt}/{max_retries}, "
+                    f"port={master_port}): {e}",
+                    exc_info=(attempt == max_retries),
+                )
+                self._model_update_groups = None
+                try:
+                    ray.get(futures, timeout=5)
+                except Exception:
+                    pass
+                if attempt < max_retries:
+                    time.sleep(5.0 * attempt)
+
+        if last_error is not None:
+            raise RuntimeError(
+                f"Failed to init process group for rollout after {max_retries} attempts"
+            ) from last_error
+
+        self._rollout_topology_signature = self._rollout_topology_signature_of(self.rollout_topology)
 
     def init_process_groups_for_actor_fwd_ref(self, topology_data) -> None:
         """Initialize process groups used for actor -> actor_fwd weight sync.
@@ -686,6 +769,10 @@ class DeviceDirectBackend(CommBackend):
         if self.role_info.role_name == "actor":
             # A source-only topology has no actor_fwd/reference recipients.
             self._skip_empty_actor_fwd_ref_sync = topology_data.get("world_size") == 1
+            self._raw_target_world_size = world_size
+            # Reference ranks may join later according to ref_update_interval.
+            if world_size > self._raw_sync_world_size:
+                self.param_filter.reset("raw")
             if self._skip_empty_actor_fwd_ref_sync:
                 return
             # Actor side: PP source rank (rank 0) manages connection for this PP stage
@@ -752,6 +839,16 @@ class DeviceDirectBackend(CommBackend):
         Sequence: pause rollout generation, flush caches, gather and broadcast
         model parameters (non-expert then expert), then resume generation.
         """
+        if self._skip_empty_actor_fwd_ref_sync:
+            # All TP ranks know the receiver topology. Avoid gathering full
+            # raw weights (especially PLE) when only rollout consumes them.
+            if actor_fwd_only:
+                return
+            rollout_only = True
+        consumers = tuple(
+            role for role, selected in (("rollout", not actor_fwd_only), ("raw", not rollout_only)) if selected
+        )
+        self.param_filter.begin(consumers, get_gloo_group())
         self.weight_version += 1
         managed = self.managed_lora_publication_enabled
         if managed:
@@ -821,12 +918,25 @@ class DeviceDirectBackend(CommBackend):
                 # Flush cache on all rollout nodes
                 logger.info("Flushing cache on all rollout nodes...")
                 for rank, engine in self.rollout_engines.items():
-                    ray.get(engine.flush_cache.remote())
+                    topology = getattr(self, "rollout_topology", {})
+                    info = topology.get(rank, topology.get(str(rank), {}))
+                    kwargs = {}
+                    if (info.get("metadata") or {}).get("weight_versioned_hicache"):
+                        kwargs["weight_version"] = str(self.weight_version)
+                    ray.get(engine.flush_cache.remote(**kwargs))
 
             if managed:
                 run_on_training_rank_zero(pause_and_flush, phase="initial LoRA base pause")
-            elif dist.get_rank() == 0:
-                pause_and_flush()
+            else:
+                error = [None]
+                if dist.get_rank(group=get_gloo_group()) == 0:
+                    try:
+                        pause_and_flush()
+                    except Exception as exc:
+                        error[0] = f"{type(exc).__name__}: {exc}"
+                dist.broadcast_object_list(error, src=0, group=get_gloo_group())
+                if error[0] is not None:
+                    raise RuntimeError(f"Rollout cache preparation failed: {error[0]}")
             dist.barrier(group=get_gloo_group())
             if reload_quantized_base:
                 self._rollout_control_request(
@@ -956,6 +1066,10 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
+            if self.param_filter.active:
+                self._rollout_control_request(
+                    "/update_weight_version", {"new_version": str(self.weight_version), "abort_all_requests": False}
+                )
             self._rollout_control_request("/continue_generation")
             dist.barrier(group=get_gloo_group())
             # NOTE: rollout proxy actors are intentionally kept alive across weight
@@ -973,6 +1087,9 @@ class DeviceDirectBackend(CommBackend):
         # fragmented, which can cause OOM when the optimizer later tries
         # to allocate contiguous Adam state buffers.
         device_module.empty_cache()
+        self.param_filter.complete(consumers)
+        if not rollout_only:
+            self._raw_sync_world_size = max(self._raw_sync_world_size, self._raw_target_world_size)
 
     def _rollout_control_request(self, endpoint: str, payload: Optional[Dict] = None) -> None:
         """Await receiver lifecycle operations and share failures with every
@@ -1108,6 +1225,11 @@ class DeviceDirectBackend(CommBackend):
 
         send_from_source(flush_previous_weights)
 
+        export_hf = not actor_fwd_only and not self._lora_skip_rollout_base
+        if export_hf and getattr(self.args, "use_megatron_fsdp", False):
+            # Bridge streams TP-local rows. Undo only DP sharding, once for both consumers.
+            local_rows = self._megatron.fsdp_gather_local_param(local_rows, name)
+
         if not rollout_only:
             # actor_fwd/ref still consume full Megatron weights. Do not retain
             # that separate payload while streaming the HF shards to rollout.
@@ -1120,10 +1242,11 @@ class DeviceDirectBackend(CommBackend):
                 del gathered
 
         def send_shard(converted: tuple[str, torch.Tensor]) -> None:
-            converted_named_tensors.append(converted)
+            name, shard = converted
+            converted_named_tensors.append((name, shard.to(self.device)))
             flush_rollout_bucket()
 
-        if not actor_fwd_only and not self._lora_skip_rollout_base:
+        if export_hf:
             # PLE mappings expect TP-local rows and perform an all-reduce per
             # HF shard. Neither gather the full table nor filter non-src ranks.
             with closing(self._bridge_converter.iter_ple_shards(name, local_rows)) as shards:
@@ -1619,6 +1742,14 @@ class RolloutEngine:
         self.rank = rank
         self.node_info = node_info
         self.base_url = f"http://{node_info['ip']}:{node_info['port']}"
+        self._hicache_weight_namespace = None
+        self._admin_request_kwargs = {}
+        if node_info.get("metadata", {}).get("weight_versioned_hicache"):
+            from relax.backends.sglang.hicache_weight_namespace import HiCacheWeightNamespace, load_hicache_admin_key
+
+            admin_key = load_hicache_admin_key()
+            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
+            self._hicache_weight_namespace = HiCacheWeightNamespace(self.base_url, admin_api_key=admin_key)
         logger.info(f"RolloutEngine #{self.rank} initialized for {self.base_url}")
 
     def health(self, timeout: float = 5.0, generate: bool = True) -> bool:
@@ -1639,7 +1770,7 @@ class RolloutEngine:
         """
         endpoint = endpoint.lstrip("/")
         url = f"{self.base_url}/{endpoint}"
-        response = requests.post(url, json=payload or {})
+        response = requests.post(url, json=payload or {}, **getattr(self, "_admin_request_kwargs", {}))
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -1647,7 +1778,7 @@ class RolloutEngine:
             raise
         return response.json()
 
-    def flush_cache(self) -> None:
+    def flush_cache(self, weight_version: str | None = None) -> None:
         """Poll the remote server until its cache is flushed or timeout.
 
         Retries for a short period and raises on timeout.
@@ -1656,7 +1787,10 @@ class RolloutEngine:
         url = f"{self.base_url}/flush_cache"
         for _ in range(60):
             try:
-                response = requests.get(url)
+                kwargs = dict(getattr(self, "_admin_request_kwargs", {}))
+                if getattr(self, "_hicache_weight_namespace", None) is not None:
+                    kwargs["timeout"] = 5.0
+                response = requests.get(url, **kwargs)
                 if response.status_code == 200:
                     break
             except NewConnectionError:
@@ -1667,3 +1801,7 @@ class RolloutEngine:
                 continue
         else:
             raise TimeoutError("Timeout while flushing cache.")
+
+        namespace = getattr(self, "_hicache_weight_namespace", None)
+        if namespace is not None:
+            namespace.prepare(weight_version)

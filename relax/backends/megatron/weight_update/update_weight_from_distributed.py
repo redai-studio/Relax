@@ -23,6 +23,7 @@ from relax.utils.megatron_peft_utils import is_lora_enabled
 from ..weight_conversion import convert_to_hf
 from .common import all_gather_param, named_params_and_buffers
 from .hf_weight_iterator_base import HfWeightIteratorBase
+from .param_filter import WeightSyncFilter
 
 
 logger = get_logger(__name__)
@@ -60,6 +61,9 @@ class UpdateWeightFromDistributed:
             else None
         )
         self.weight_version = 0
+        self.param_filter = (
+            self._bridge_iterator.param_filter if self._bridge_iterator is not None else WeightSyncFilter(args, model)
+        )
         self._model_update_groups = None
 
     def connect_rollout_engines(
@@ -73,6 +77,8 @@ class UpdateWeightFromDistributed:
 
         Lock prevents concurrent broadcasts.
         """
+        if list(rollout_engines) != getattr(self, "rollout_engines", []):
+            self.param_filter.reset()
         self.rollout_engines = rollout_engines
         self.rollout_engine_lock = rollout_engine_lock
         self._engine_gpu_counts = engine_gpu_counts
@@ -118,6 +124,7 @@ class UpdateWeightFromDistributed:
         Progress on PP source.
         """
         self.weight_version += 1
+        self.param_filter.begin(("rollout",), get_gloo_group())
 
         if dist.get_rank(group=dist.group.WORLD) == 0:
             ray.get([engine.pause_generation.remote() for engine in self.rollout_engines])
@@ -156,15 +163,20 @@ class UpdateWeightFromDistributed:
                     post_process_quantization=True,
                     rollout_engines=self.rollout_engines,
                 )
+            if self.param_filter.active:
+                ray.get(
+                    [engine.update_weight_version.remote(str(self.weight_version)) for engine in self.rollout_engines]
+                )
             ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
         dist.barrier(group=get_gloo_group())
+        self.param_filter.complete(("rollout",))
 
     def _push_raw_weights(self, pbar: tqdm | None) -> None:
         buffer_size = 0
         converted_named_tensors = []
         # non expert params
         for name, param in named_params_and_buffers(self.args, self.model):
-            if ".experts." in name:
+            if ".experts." in name or self.param_filter.should_skip(name):
                 continue
             buffer_size = self._update_weight_from_distributed(
                 name, param, converted_named_tensors, buffer_size, pbar=pbar

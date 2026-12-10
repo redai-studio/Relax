@@ -53,7 +53,7 @@ def _batch(monkeypatch, pair_ids=(8, 7), pad_multiplier=1, allgather_cp=False):
         "chosen_total_lengths": [3, 4],
         "rejected_total_lengths": [2, 2],
     }
-    monkeypatch.setattr(data_module, "get_args", lambda: Namespace())
+    monkeypatch.setattr(data_module, "get_args", lambda: Namespace(mtp_only_training=False))
     monkeypatch.setattr(data_module.mpu, "get_context_parallel_world_size", lambda: 1)
     monkeypatch.setattr(data_module.mpu, "get_context_parallel_rank", lambda: 0)
     monkeypatch.setattr(data_module.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -102,11 +102,14 @@ def test_reward_model_packing_preserves_terminal_scores_loss_and_gradients(
     logits = flat.reshape(1, -1, 1)
     args = Namespace(
         loss_type="rm",
+        task_type="causal_lm",
+        advantage_estimator=None,
         qkv_format="thd",
         calculate_per_token_loss=False,
         global_batch_size=2,
         recompute_loss_function=False,
         allgather_cp=allgather_cp,
+        mtp_only_training=False,
     )
     monkeypatch.setattr(data_module.mpu, "get_data_parallel_world_size", lambda **kwargs: 1)
     loss, _, log = loss_function(args, batch, num_microbatches=1, logits=logits)
@@ -153,4 +156,6 @@ def test_reward_model_loss_rejects_mismatched_pairs(monkeypatch, mutation, match
     batch = _batch(monkeypatch)
     mutation(batch)
     with pytest.raises(ValueError, match=match):
-        reward_model_loss_function(Namespace(), batch, torch.zeros(1, 11, 1), lambda value: value)
+        reward_model_loss_function(
+            Namespace(mtp_only_training=False), batch, torch.zeros(1, 11, 1), lambda value: value
+        )
