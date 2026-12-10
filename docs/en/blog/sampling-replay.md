@@ -33,6 +33,12 @@ We trained Qwen3.5-35B-A3B with on-policy GRPO. Megatron used BF16 training and 
 
 ![Training accuracy, full-vocabulary entropy, gradient norm, mismatch K3 KL, absolute log-probability difference and response length across the four runs](/images/blog/sampling-replay/training-stability.webp)
 
+Steps are zero-indexed. R3 stopped after 96 updates, so its final-window statistics use only the completed steps. All four runs averaged over 50% training accuracy in steps 60–79. Later, full-vocabulary entropy and the difference between training and rollout probabilities rose sharply for Vanilla. Its accuracy averaged 8.98% over its last four steps. R3 alone also degraded late in training.
+
+![OpenR1MM updates, accuracy and entropy for four methods. Over steps 80–99, training accuracy was 57.72% with R3 + Sampling Replay and 57.44% with R3 + Score Centering.](/images/blog/sampling-replay/openr1mm-results.webp)
+
+::: details View training results in English
+
 | Method | Completed updates | Training accuracy, steps 60–79 | Training accuracy, steps 80–99 | Full-vocabulary entropy, steps 80–99 |
 | --- | ---: | ---: | ---: | ---: |
 | Vanilla | 100 | 55.39% | 37.64% | 5.81 |
@@ -40,7 +46,7 @@ We trained Qwen3.5-35B-A3B with on-policy GRPO. Megatron used BF16 training and 
 | R3 + Sampling Replay | 100 | 55.43% | **57.72%** | 0.33 |
 | R3 + Score Centering | 100 | 55.93% | **57.44%** | 0.33 |
 
-Steps are zero-indexed. R3 stopped after 96 updates, so its final-window statistics use only the completed steps. All four runs averaged over 50% training accuracy in steps 60–79. Later, full-vocabulary entropy and the difference between training and rollout probabilities rose sharply for Vanilla. Its accuracy averaged 8.98% over its last four steps. R3 alone also degraded late in training.
+:::
 
 R3 + SR and R3 + SC both finished the planned updates, with late full-vocabulary entropy around 0.33. Accuracy here is measured on training samples. The mismatch metrics also need care when comparing runs. SR normalizes the actor probability over the sampling support, while the corresponding SC log uses the entire vocabulary. The trajectories show how each run evolves, but their absolute heights have different denominators.
 
@@ -50,14 +56,21 @@ Using the same code version and hardware, we compared R3 + SC with R3 + SR at re
 
 ![Candidate bytes, sample packing time, TP broadcast time and full step time under 2k and 4k response budgets](/images/blog/sampling-replay/system-cost.webp)
 
+Both 4k runs averaged about 2,650 generated tokens per response. At that load, SR used about **1/69.5** of the candidate bytes, packed samples about **3.8×** faster and completed TP broadcast about **54×** faster. A complete step still took **569.93 seconds** with SR and **562.08 seconds** with SC. The savings were local to candidate handling.
+
+![System efficiency at 2k and 4k response caps. At 4k, Sampling Replay reduced the candidate payload by a factor of 69.5 and took 569.93 seconds per full step.](/images/blog/sampling-replay/system-efficiency.webp)
+
+::: details View system efficiency data in English
+
 | Method | Response cap | Mean tokens per response | Candidate payload (MiB) | Sample packing (s) | TP broadcast (ms) | Full step (s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | R3 + SC | 2k | 1,635.16 | 818.38 | 3.80 | 671.78 | 439.66 |
 | R3 + SR | 2k | 1,642.12 | 11.79 | 1.20 | 15.59 | 440.49 |
 | R3 + SC | 4k | 2,646.27 | 1,324.43 | 6.33 | 926.71 | 562.08 |
 | R3 + SR | 4k | 2,658.53 | 19.04 | 1.67 | 17.19 | 569.93 |
+| Ratio at 4k (SC / SR) | 4k | — | 69.5× | 3.8× | 54× | — |
 
-Both 4k runs averaged about 2,650 generated tokens per response. At that load, SR used about **1/69.5** of the candidate bytes, packed samples about **3.8×** faster and completed TP broadcast about **54×** faster. A complete step still took **569.93 seconds** with SR and **562.08 seconds** with SC. The savings were local to candidate handling.
+:::
 
 We also normalized the change between the two budgets by the change in actual mean response length. For each additional 1,000 tokens per response, SC added **500.49 MiB** of payload, **2.51 seconds** of packing and **252.13 milliseconds** of TP broadcast per step. SR added **7.14 MiB**, **0.46 seconds** and **1.57 milliseconds**, respectively. These increments describe the two measured points. Long reasoning traces and agentic trajectories would need their own benchmarks.
 
