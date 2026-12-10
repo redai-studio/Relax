@@ -38,6 +38,7 @@ from relax.backends.fsdp_turbo.model_utils import (
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, load_turbo_config, validate_turbo_config
 from relax.backends.fsdp_turbo.weight_update import FSDPTurboUpdateWeight
 from relax.distributed.ray.train_actor import TrainRayActor
+from relax.engine.inference.lifecycle import managed_weight_update
 from relax.engine.sft.runtime import (
     evaluation_step_for_rollout,
     is_sft_mode,
@@ -892,7 +893,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     # ------------------------------------------------------------------
 
     @torch.no_grad()
-    def update_weights(self) -> None:
+    @managed_weight_update
+    def update_weights(self, *, weight_token: str | None = None) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
         if self.args.offload_rollout or self.args.use_fault_tolerance:
@@ -911,7 +913,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 raise RuntimeError(f"Rollout engine recovery failed: {recovery_error[0]}")
         dist.barrier(group=get_gloo_group())
         rollout_engines, rollout_engine_lock, num_new_engines, engine_gpu_counts, engine_gpu_offsets = ray.get(
-            self.rollout_manager.pool_call.remote("get_rollout_engines_and_lock")
+            self.rollout_manager.pool_call.remote(
+                "get_rollout_engines_and_lock", **({"weight_token": weight_token} if weight_token else {})
+            )
         )
         if num_new_engines > 0:
             self.weight_updater.connect_rollout_engines(
