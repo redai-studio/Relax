@@ -843,29 +843,14 @@ def compute_advantages_and_returns(
             for i in range(len(advantages)):
                 total_len = total_lengths[i]
                 response_len = response_lengths[i]
-                prompt_len = total_len - response_len
                 max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
                 padded_total_length = padded_total_lengths[i] if padded_total_lengths is not None else None
 
-                _, _, _, token_offsets = get_logits_and_tokens_offset_with_cp(
-                    total_len, response_len, args.qkv_format, max_seq_len, padded_total_length
+                mask_chunks.append(
+                    slice_log_prob_with_cp(
+                        loss_masks[i], total_len, response_len, args.qkv_format, max_seq_len, padded_total_length
+                    )
                 )
-
-                # Convert global offsets to response-space offsets
-                full_mask = loss_masks[i]
-                local_mask_parts = [
-                    full_mask[max(0, start - prompt_len) : max(0, stop - prompt_len)]
-                    for start, stop in token_offsets
-                    if stop > start
-                ]
-
-                # Concatenate the parts to form the final mask chunk for this rank and this sequence
-                local_mask_chunk = (
-                    torch.cat(local_mask_parts)
-                    if local_mask_parts
-                    else torch.tensor([], device=all_advs.device, dtype=full_mask.dtype)
-                )
-                mask_chunks.append(local_mask_chunk)
 
             all_masks = torch.cat(mask_chunks)
 

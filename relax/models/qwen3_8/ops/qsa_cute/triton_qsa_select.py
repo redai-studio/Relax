@@ -19,10 +19,6 @@ from relax.models.qwen3_8.ops.qsa_cute.layout import build_zigzag_cp_local_posit
 from relax.utils.data import zigzag
 
 
-def _per_document_positions(cu: torch.Tensor, s_local: int, cp_size: int, cp_rank: int):
-    return zigzag.local_positions(cu, s_local, cp_size, cp_rank)
-
-
 def qsa_cp_local_positions_static(
     cu_seqlens: torch.Tensor, s_local: int, cp_size: int, cp_rank: int, layout: str
 ) -> torch.Tensor:
@@ -32,7 +28,7 @@ def qsa_cp_local_positions_static(
         return build_zigzag_cp_local_positions(s_local * cp_size, cp_size, cp_rank, cu.device)
     if layout != "per_document":
         raise ValueError(f"unknown cp packing layout {layout!r}")
-    return _per_document_positions(cu, s_local, cp_size, cp_rank)
+    return zigzag.local_positions(cu, s_local, cp_size, cp_rank)
 
 
 def qsa_cp_layout_static(cu_seqlens: torch.Tensor, s_local: int, cp_size: int, cp_rank: int, layout: str):
