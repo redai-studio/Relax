@@ -4,6 +4,9 @@ date: '2026-12-10'
 author:
   name: 聂宇旋
   github: Echo-Nie
+co_authors:
+  - name: 孙火
+    github: yuanlehome
 cover:
   src: /images/blog/sampling-replay/cover.webp
   alt: Score Centering sends fixed-width candidates and probabilities from rollout to training. Sampling Replay sends sparse token IDs and offsets.

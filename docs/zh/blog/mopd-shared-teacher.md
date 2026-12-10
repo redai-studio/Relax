@@ -7,6 +7,9 @@ cover:
 author:
   name: 伊优
   github: DrRyanHuang
+co_authors:
+  - name: 孙火
+    github: yuanlehome
 ---
 
 三个 27B Teacher 各占 8 张 GPU，却很少同时忙起来。我们让它们共享 **8 张 GPU**，在 40 张 Student 卡不变的情况下跑了 30 批在线蒸馏。平均每批 rollout 多花了 27.3 秒，Teacher 卡时减少 **62.1%**，整个 rollout 的总卡时减少 **14.74%**。

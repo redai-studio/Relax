@@ -7,6 +7,9 @@ cover:
 author:
   name: 伊优
   github: DrRyanHuang
+co_authors:
+  - name: 孙火
+    github: yuanlehome
 ---
 
 Each of our three 27B teachers had eight GPUs, but they rarely needed them at the same time. We gave them **eight GPUs to share** and kept the student on 40 GPUs. Over 30 batches, rollout took an extra 27.3 seconds per batch on average. Teacher GPU-hours fell by **62.1%** and total rollout GPU-hours by **14.74%**.

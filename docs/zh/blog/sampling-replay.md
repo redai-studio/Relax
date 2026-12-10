@@ -4,6 +4,9 @@ date: '2026-12-10'
 author:
   name: 聂宇旋
   github: Echo-Nie
+co_authors:
+  - name: 孙火
+    github: yuanlehome
 cover:
   src: /images/blog/sampling-replay/cover.webp
   alt: 在 SGLang 与 Megatron 之间传输采样候选，Score Centering 传递定宽候选及概率，Sampling Replay 传递稀疏索引和偏移。
