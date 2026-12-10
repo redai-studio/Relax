@@ -438,17 +438,21 @@ def _mask_ranges(loss_mask: Any) -> list[tuple[int, int]] | None:
 
 
 def load_train_shards(run_dir: Path) -> list[dict[str, Any]]:
-    """Every train record in numeric ``(rollout_id, dp_rank, is_overflow)`` order.
+    """Every train record in numeric ``(rollout_id, dp_rank, is_overflow)``
+    order.
 
     Both the optimizer-outcome join and the consumed-sample lookup read these
-    records, so the CLI parses each train shard once instead of twice.
+    records, so the CLI parses each train shard once and hands the same rows to
+    both consumers (see :func:`load_committed_updates`).
     """
 
     shards = [path for path in (run_dir / "train").glob("*step_*_dp_*.jsonl") if _TRAIN_SHARD_RE.match(path.name)]
     return [row for path in sorted(shards, key=_train_shard_order) for row in _iter_jsonl(path)]
 
 
-def load_committed_updates(run_dir: Path) -> dict[tuple[str, str, str], dict[str, Any]] | None:
+def load_committed_updates(
+    run_dir: Path, train_rows: list[dict[str, Any]] | None = None
+) -> dict[tuple[str, str, str], dict[str, Any]] | None:
     """Optimizer outcome per full train update identity.
 
     A train record is written whenever an update captured its inputs, including
@@ -470,10 +474,16 @@ def load_committed_updates(run_dir: Path) -> dict[tuple[str, str, str], dict[str
     rank, so a train record written by a stale attempt — or stamped with
     another rank's stage — cannot borrow the outcome of a later retry.
 
-    ``None`` means the run has no stage stream at all (an older run, or one
-    whose stage writes were never enabled), so the optimizer outcome cannot be
-    judged either way. The caller must say so rather than silently reporting an
-    empty training population.
+    ``train_rows`` lets the CLI pass the rows it already materialized via
+    :func:`load_train_shards` instead of re-globbing and re-parsing every
+    shard, so the optimizer-outcome join and the consumed-sample lookup see
+    the same train-input snapshot. ``None`` (the default) reads the shards
+    here.
+
+    Returning ``None`` means the run has no stage stream at all (an older run,
+    or one whose stage writes were never enabled), so the optimizer outcome
+    cannot be judged either way. The caller must say so rather than silently
+    reporting an empty training population.
     """
 
     stages_paths = sorted((run_dir / "stages").glob("actor_*.jsonl"))
@@ -482,7 +492,7 @@ def load_committed_updates(run_dir: Path) -> dict[tuple[str, str, str], dict[str
     fragment_rows = [
         row for path in stages_paths for row in _iter_jsonl(path) if row.get("scope") == "update_fragment"
     ]
-    inputs = load_train_shards(run_dir)
+    inputs = load_train_shards(run_dir) if train_rows is None else train_rows
     # The merged summary drops per-DP detail, so the stage_id of each DP rank's
     # boundary is collected from the raw fragments. A rank's start and outcome
     # share a stage_id, so one value per rank suffices even when a conflicted
@@ -502,7 +512,9 @@ def load_committed_updates(run_dir: Path) -> dict[tuple[str, str, str], dict[str
 
 
 def load_consumed_samples(
-    run_dir: Path, update_outcomes: dict[tuple[str, str, str], dict[str, Any]] | None = None
+    run_dir: Path,
+    update_outcomes: dict[tuple[str, str, str], dict[str, Any]] | None = None,
+    train_rows: list[dict[str, Any]] | None = None,
 ) -> dict[int, ConsumedSample]:
     """Latest train-stream evidence per sample across train DP shards.
 
@@ -523,6 +535,11 @@ def load_consumed_samples(
     means the run has no stage stream, so the outcome is unjudged and
     ``update_status`` stays ``None`` on every row.
 
+    ``train_rows`` lets the CLI pass the rows it already materialized via
+    :func:`load_train_shards` instead of re-globbing and re-parsing every
+    shard — the same snapshot the optimizer-outcome join judged. ``None``
+    reads the shards here.
+
     Covers both regular ``step_*_dp_*.jsonl`` shards and the
     ``overflow_step_*_dp_*.jsonl`` shards train_hooks writes under backpressure
     — the regime where staleness is most interesting. Shards are ordered by
@@ -531,7 +548,8 @@ def load_consumed_samples(
     """
 
     consumed: dict[int, ConsumedSample] = {}
-    for row in load_train_shards(run_dir):
+    rows = train_rows if train_rows is not None else load_train_shards(run_dir)
+    for row in rows:
         update_id = row.get("update_id")
         if update_outcomes is None:
             # No stage stream to judge against.
@@ -713,8 +731,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"run directory not found: {run_dir}")
     try:
         trajectories = load_trajectories(run_dir)
-        update_outcomes = load_committed_updates(run_dir)
-        consumed = load_consumed_samples(run_dir, update_outcomes)
+        # One materialized train snapshot feeds both the optimizer-outcome join
+        # and the consumed-sample lookup: half the IO/JSON decoding, and both
+        # judgments read the same records.
+        train_rows = load_train_shards(run_dir)
+        update_outcomes = load_committed_updates(run_dir, train_rows)
+        consumed = load_consumed_samples(run_dir, update_outcomes, train_rows)
     except CorruptStreamError as error:
         # Refuse to print a report built on a stream that lost records: the
         # missing evidence would read as "this export was never trained on".
