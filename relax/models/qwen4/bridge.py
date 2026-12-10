@@ -32,6 +32,9 @@ if "qwen4_moe" not in CONFIG_MAPPING:
     class Qwen4MoeConfig(Qwen4ExpConfig):
         model_type = "qwen4_moe"
         sub_configs = {"text_config": Qwen4MoeTextConfig, "vision_config": Qwen4MoeVisionConfig}
+        if hasattr(Qwen4ExpConfig, "sub_configs_defaults"):
+            # Transformers 5.23 builds nested configs from this newer schema.
+            sub_configs_defaults = sub_configs
 
     AutoConfig.register(Qwen4MoeConfig.model_type, Qwen4MoeConfig)
 
