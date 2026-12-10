@@ -1,0 +1,17 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+import torch
+
+from relax.models.qwen4.static_expert_placement import place_weight
+
+
+def test_static_placement_preserves_router_to_expert_pairing():
+    router = torch.tensor([[2.0, 1.0], [1.0, -2.0], [0.0, 3.0]])
+    experts = torch.tensor([[0.5, 1.0], [2.0, -0.5], [3.0, 2.0]])
+    hidden = torch.tensor([1.0, 3.0])
+    permutation = [2, 0, 1]
+    physical_router = place_weight(router, permutation)
+    physical_experts = torch.stack([place_weight(experts, permutation, slot) for slot in range(3)])
+    expected = (router @ hidden).softmax(0) @ (experts @ hidden)
+    actual = (physical_router @ hidden).softmax(0) @ (physical_experts @ hidden)
+    torch.testing.assert_close(actual, expected)
