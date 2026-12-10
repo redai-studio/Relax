@@ -398,3 +398,53 @@ def test_service_forwards_elastic_timeout_on_init_and_rebuild(elastic):
     for call in mock_cpg.call_args_list:
         assert call.kwargs == {"num_gpus": 2, "node_group_affinity": True, "timeout": expected_timeout}
     remove.assert_called_once_with(old_pg[0])
+
+
+def test_create_pg_cold_start_without_accelerators_requests_gpu(monkeypatch):
+    from relax.distributed.ray import placement_group as module
+
+    captured = {}
+    pg, actor = MagicMock(), MagicMock()
+
+    def _fake_pg(bundles, strategy):
+        captured["bundles"] = bundles
+        captured["strategy"] = strategy
+        return pg
+
+    info_cls = MagicMock()
+    info_cls.options.return_value.remote.return_value = actor
+    monkeypatch.setattr(module, "placement_group", _fake_pg)
+    monkeypatch.setattr(module.device_utils, "get_ray_accelerator_name", lambda: "CPU")
+    monkeypatch.setattr(module, "InfoActor", info_cls)
+    monkeypatch.setattr(module.ray, "get", MagicMock(side_effect=[None, [("192.0.2.2", 0)]]))
+    monkeypatch.setattr(module.ray, "kill", MagicMock())
+
+    result = module.create_placement_group(1, node_group_affinity=False, timeout=5)
+
+    assert result == (pg, [0], [0])
+    assert captured["bundles"] == [{"GPU": 1, "CPU": 1}]
+    assert info_cls.options.call_args.kwargs["num_gpus"] == 1
+    assert "resources" not in info_cls.options.call_args.kwargs
+
+
+def test_create_pg_cleanup_isolates_secondary_errors(monkeypatch):
+    from relax.distributed.ray import placement_group as module
+
+    pg = MagicMock()
+    actors = [MagicMock(), MagicMock()]
+    info_cls = MagicMock()
+    info_cls.options.return_value.remote.side_effect = actors
+    monkeypatch.setattr(module, "placement_group", lambda *a, **k: pg)
+    monkeypatch.setattr(module.device_utils, "get_ray_accelerator_name", lambda: "GPU")
+    monkeypatch.setattr(module, "get_ray_accelerator_kwargs", lambda _: {"num_gpus": 1})
+    monkeypatch.setattr(module, "InfoActor", info_cls)
+    failure = module.ray.exceptions.GetTimeoutError("probe expired")
+    monkeypatch.setattr(module.ray, "get", MagicMock(side_effect=[None, failure]))
+    monkeypatch.setattr(module, "remove_placement_group", MagicMock(side_effect=RuntimeError("gcs down")))
+    kill = MagicMock(side_effect=[RuntimeError("kill failed"), None])
+    monkeypatch.setattr(module.ray, "kill", kill)
+
+    with pytest.raises(module.ray.exceptions.GetTimeoutError, match="probe expired"):
+        module.create_placement_group(2, node_group_affinity=False, timeout=3)
+
+    assert [call.args[0] for call in kill.call_args_list] == actors

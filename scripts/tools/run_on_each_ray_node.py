@@ -481,12 +481,18 @@ def main():
                     }
     except BaseException:
         for task in pending:
-            ray.cancel(task, force=False)
+            try:
+                ray.cancel(task, force=False)
+            except Exception as exc:
+                logger.warning(f"Failed to cancel pending task during interrupt: {exc}")
         raise
 
     if pending:
         for task in pending:
-            ray.cancel(task, force=False)
+            try:
+                ray.cancel(task, force=False)
+            except Exception as exc:
+                logger.warning(f"Failed to cancel timed-out task: {exc}")
             idx = task_to_index[task]
             results[idx] = {
                 "node": node_addresses[idx],

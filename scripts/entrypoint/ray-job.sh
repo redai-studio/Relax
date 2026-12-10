@@ -191,18 +191,21 @@ fi
 set -x
 
 # ── environment setup ───────────────────────────────────────────────────────
-# Prefer a schedulable stable node, then a schedulable GPU node (preferring the
-# head, then larger baseline workers over smaller elastic workers), and only
-# fall back to a zero-CPU head when no schedulable GPU/stable node exists.
+# Prefer a schedulable stable GPU node, then any stable node, then a
+# schedulable non-elastic GPU node (head first, then larger baseline workers
+# over smaller elastic workers), and only fall back to a zero-CPU head when no
+# schedulable GPU/stable node exists.
 # NOTE: assignment is split from `export` on purpose — `export VAR=$(...)`
 # always returns 0 (export's own exit code), which would mask failures of
 # the command substitution and defeat `set -eo pipefail` set above.
-MASTER_ADDR=$(ray list nodes --format json | jq -r --arg stable "${RELAX_INITIAL_NODE_GROUP:-stable}_cpu" '
+MASTER_ADDR=$(ray list nodes --format json | jq -r \
+  --arg stable "${RELAX_INITIAL_NODE_GROUP:-stable}_cpu" \
+  --arg elastic "${RELAX_ELASTIC_NODE_GROUP:-elastic}_cpu" '
   map(select(.state == "ALIVE")) |
   (map(select((.resources_total[$stable] // 0) > 0)) |
-    sort_by([(.resources_total.CPU // 0) == 0, (.is_head_node | not), -(.resources_total.GPU // 0), -(.resources_total.CPU // 0), .node_ip])) as $stable_nodes |
+    sort_by([(.resources_total.CPU // 0) == 0, (.resources_total.GPU // 0) == 0, (.is_head_node | not), -(.resources_total.GPU // 0), -(.resources_total.CPU // 0), .node_ip])) as $stable_nodes |
   (map(select((.resources_total.GPU // 0) > 0 and (.resources_total.CPU // 0) > 0)) |
-    sort_by([(.is_head_node | not), -(.resources_total.GPU // 0), -(.resources_total.CPU // 0), .node_ip])) as $gpu_nodes |
+    sort_by([(.is_head_node | not), (.resources_total[$elastic] // 0) > 0, -(.resources_total.GPU // 0), -(.resources_total.CPU // 0), .node_ip])) as $gpu_nodes |
   (
     if ($stable_nodes | length) > 0 then $stable_nodes
     elif ($gpu_nodes | length) > 0 then $gpu_nodes

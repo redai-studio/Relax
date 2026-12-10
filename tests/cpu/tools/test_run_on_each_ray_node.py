@@ -62,7 +62,10 @@ def test_node_command_batch_bounds_wait_and_cancels_on_failure(monkeypatch, caps
     get = Mock(side_effect=get_side_effect)
     monkeypatch.setattr(module.ray, "wait", wait)
     monkeypatch.setattr(module.ray, "get", get)
-    cancel = Mock()
+    if outcome == "interrupted":
+        cancel = Mock(side_effect=[RuntimeError("cancel failed"), None])
+    else:
+        cancel = Mock()
     monkeypatch.setattr(module.ray, "cancel", cancel)
 
     if outcome == "success":

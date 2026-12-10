@@ -119,7 +119,8 @@ def create_placement_group(
 ) -> tuple[PlacementGroup, list[int], list[int]]:
     """Create a packed GPU placement group with optional node-group
     affinity."""
-    accel_resource = device_utils.get_ray_accelerator_name()
+    detected_accel = device_utils.get_ray_accelerator_name()
+    accel_resource = "GPU" if detected_accel == "CPU" else detected_accel
     base_bundle = {accel_resource: 1, "CPU": 1}
     node_group = os.environ.get("RELAX_INITIAL_NODE_GROUP", "").strip()
     if node_group_affinity and node_group:
@@ -132,7 +133,7 @@ def create_placement_group(
     try:
         # Submit the real resource demand before waiting for elastic workers.
         ray.get(pg.ready(), timeout=timeout)
-        accelerator_kwargs = get_ray_accelerator_kwargs(1)
+        accelerator_kwargs = {"num_gpus": 1} if detected_accel == "CPU" else get_ray_accelerator_kwargs(1)
         for i in range(num_bundles):
             info_actors.append(
                 InfoActor.options(
@@ -145,11 +146,17 @@ def create_placement_group(
             )
         gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors], timeout=timeout)
     except BaseException:
-        remove_placement_group(pg)
+        try:
+            remove_placement_group(pg)
+        except Exception as exc:
+            logger.warning(f"Failed to remove placement group during cleanup: {exc}")
         raise
     finally:
         for actor in info_actors:
-            ray.kill(actor)
+            try:
+                ray.kill(actor)
+            except Exception as exc:
+                logger.warning(f"Failed to kill InfoActor during cleanup: {exc}")
 
     bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
     sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
