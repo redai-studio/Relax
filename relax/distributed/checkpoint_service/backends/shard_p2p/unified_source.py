@@ -268,16 +268,43 @@ class _FallbackPlanItem:
 
 
 class UnifiedMegatronSource:
-    """Extracts direct `SourceRegionSpec`s and exports `<1%` fallback params
-    over CPU Gloo."""
+    """Extracts direct `SourceRegionSpec`s and exports fallback params via
+    native GPU Bridge collectives (or CPU Gloo when NCCL is unavailable)."""
 
     def __init__(self, iterator: Any, args: Any) -> None:
         self.iterator = iterator
         self.args = args
         self._fallback_plan: list[_FallbackPlanItem] = []
+        self._expert_fb_phase_caches: list[tuple[dict[str, Any], dict[str, Any]]] = []
         self._direct_megatron_params: frozenset[str] = frozenset()
         self._rank = 0
         self._world_size = 1
+
+    @property
+    def required_fallback_group_kinds(self) -> frozenset[str]:
+        """Exact Megatron NCCL group kinds (`tp`, `pp`, `ep`, `etp`) needed by
+        `_fallback_plan` under native GPU Bridge export."""
+        if not self._fallback_plan:
+            return frozenset()
+        kinds: set[str] = {"pp"}
+        for item in self._fallback_plan:
+            name = item.info.name
+            is_expert = ".experts." in name
+            is_sharded = bool(
+                (
+                    item.info.attrs.get("tensor_model_parallel")
+                    and item.info.attrs.get("parallel_mode") != "duplicated"
+                    and "expert_bias" not in name
+                )
+                or name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight")
+            )
+            if is_expert:
+                kinds.add("ep")
+                if is_sharded:
+                    kinds.add("etp")
+            elif is_sharded:
+                kinds.add("tp")
+        return frozenset(kinds)
 
     @staticmethod
     def _parallel_coords(global_rank: int | None = None) -> tuple[int, int, int, int, int, int, int, int]:
@@ -526,6 +553,7 @@ class UnifiedMegatronSource:
             fallback_bytes += info.size * len(chosen_owners)
 
         self._fallback_plan = plan
+        self._expert_fb_phase_caches = []
         if rank == 0 and plan:
             top = sorted(plan, key=lambda it: it.info.size * len(it.owner_ranks), reverse=True)[:8]
             summary = ", ".join(
@@ -661,24 +689,23 @@ class UnifiedMegatronSource:
         self,
         weights: Mapping[str, torch.Tensor],
         *,
-        gloo_group: Any,
         chunk_bytes: int,
         device: torch.device,
     ) -> Iterator[list[tuple[str, torch.Tensor]]]:
-        """Export `<0.3%` non-expert fallback params via Base's fast GPU
-        `all_gather_params_async` using ONLY intra-node `tp_group` (+
-        `pp_group` when `PP > 1`), with ZERO `ep_group`/`etp_group`/`dp_group`.
+        """Export fallback params via native Bridge GPU collectives (`tp_group`
 
-        Any rare unmapped expert fallback param falls back to the zero-pickle
-        CPU Gloo path so EP/ETP groups are never woken.
+        + `pp_group` for non-experts, plus `ep_group` / `etp_group` on demand
+        only when `.experts.` parameters actually fall back).
         """
         if not self._fallback_plan:
             return
         from megatron.core import mpu
 
-        from relax.backends.megatron.weight_update.common import all_gather_params_async
+        from relax.backends.megatron.weight_update.common import all_gather_param, all_gather_params_async
         from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
+            _broadcast_converted_bucket,
             _chunk_with_mla_pairing,
+            _load_to_gpu,
             _pp_broadcast,
         )
 
@@ -695,8 +722,58 @@ class UnifiedMegatronSource:
             return
 
         non_expert_infos = [item.info for item in active_items if ".experts." not in item.info.name]
-        expert_items = [item for item in active_items if ".experts." in item.info.name]
-        tp_size = max(1, mpu.get_tensor_model_parallel_world_size()) if mpu.model_parallel_is_initialized() else 1
+        expert_infos = [item.info for item in active_items if ".experts." in item.info.name]
+
+        def _safe_group_size(group_fn: Any, size_fn: Any) -> int:
+            if not mpu.model_parallel_is_initialized():
+                return 1
+            group = group_fn()
+            if group is not None and getattr(group, "group", _MISSING) is None:
+                ranks = group.group_info.get("ranks")
+                if ranks:
+                    return max(1, len(ranks))
+            return max(1, int(size_fn()))
+
+        tp_size = _safe_group_size(mpu.get_tensor_model_parallel_group, mpu.get_tensor_model_parallel_world_size)
+
+        def _iter_expert_gpu() -> Iterator[tuple[str, torch.Tensor]]:
+            etp_size = _safe_group_size(
+                mpu.get_expert_tensor_parallel_group, mpu.get_expert_tensor_parallel_world_size
+            )
+            rank = dist.get_rank()
+            expert_buckets: list[list[Any]] = []
+            cur_bucket: list[Any] = []
+            cur_bytes = 0
+            for info in expert_infos:
+                est_bytes = info.size * etp_size
+                if cur_bucket and cur_bytes + est_bytes > chunk_bytes:
+                    expert_buckets.append(cur_bucket)
+                    cur_bucket = []
+                    cur_bytes = 0
+                cur_bucket.append(info)
+                cur_bytes += est_bytes
+            if cur_bucket:
+                expert_buckets.append(cur_bucket)
+
+            while len(self._expert_fb_phase_caches) < len(expert_buckets):
+                self._expert_fb_phase_caches.append(({}, {}))
+
+            for bucket_infos, phase_caches in zip(expert_buckets, self._expert_fb_phase_caches):
+                params = _load_to_gpu(bucket_infos, weights, self.iterator._vanilla_key_map, device, rank)
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                all_converted: list[list[tuple[str, torch.Tensor]] | None] = []
+                for info, param in zip(bucket_infos, params, strict=True):
+                    gathered = all_gather_param(self.args, info.name, param)
+                    if rank == info.src_rank:
+                        all_converted.append(converter.convert(info.name, gathered))
+                    else:
+                        all_converted.append(None)
+                    del gathered
+                del params
+                results = _broadcast_converted_bucket(bucket_infos, all_converted, device, phase_caches=phase_caches)
+                yield from results
+                del all_converted, results
 
         def _iter_non_expert_gpu() -> Iterator[tuple[str, torch.Tensor]]:
             batch: list[Any] = []
@@ -735,16 +812,11 @@ class UnifiedMegatronSource:
             if batch:
                 yield from _flush(batch)
 
-        fusion_groups = getattr(self.iterator, "_hf_weight_fusion_groups", ())
-        if non_expert_infos:
-            yield from _chunk_with_mla_pairing(_iter_non_expert_gpu(), chunk_bytes, extra_fused_groups=fusion_groups)
+        def _iter_all_gpu() -> Iterator[tuple[str, torch.Tensor]]:
+            if expert_infos:
+                yield from _iter_expert_gpu()
+            if non_expert_infos:
+                yield from _iter_non_expert_gpu()
 
-        if expert_items:
-            saved_plan = self._fallback_plan
-            try:
-                self._fallback_plan = expert_items
-                yield from self.iter_fallback_hf_chunks(
-                    weights, gloo_group=gloo_group, chunk_bytes=chunk_bytes, device=device
-                )
-            finally:
-                self._fallback_plan = saved_plan
+        fusion_groups = getattr(self.iterator, "_hf_weight_fusion_groups", ())
+        yield from _chunk_with_mla_pairing(_iter_all_gpu(), chunk_bytes, extra_fused_groups=fusion_groups)

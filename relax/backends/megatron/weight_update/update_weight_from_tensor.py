@@ -28,7 +28,7 @@ from relax.utils.megatron_peft_utils import (
     is_lora_merge_mode,
 )
 from relax.utils.memory_utils import clear_memory
-from relax.utils.reloadable_process_group import destroy_process_groups, retain_process_groups
+from relax.utils.reloadable_process_group import destroy_process_groups, reload_process_groups, retain_process_groups
 
 from ..sglang import FlattenedTensorBucket, FlattenedTensorMetadata, MultiprocessingSerializer
 from .expert_layout import DirectExpertLayout, direct_expert_chunk, expert_slice_chunk
@@ -103,6 +103,7 @@ class UpdateWeightFromTensor:
         self._shard_p2p_bound_engines: tuple[Any, ...] = ()
         self._shard_p2p_sync_seq: int = 0
         self._shard_p2p_parallel_coords: tuple[int, ...] | None = None
+        self._shard_p2p_fallback_group_kinds: frozenset[str] = frozenset()
         if self._use_shard_p2p and mpu.model_parallel_is_initialized():
             from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import UnifiedMegatronSource
 
@@ -399,14 +400,30 @@ class UpdateWeightFromTensor:
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
 
-    def _retain_shard_p2p_fallback_groups(self) -> None:
-        """Retain ONLY intra-node `tp_group` (+ `pp_group` if PP > 1) for fast
-        GPU fallback of `<0.3%` non-expert params; NEVER retain EP/ETP/DP."""
+    def _retain_shard_p2p_fallback_groups(
+        self, *, required_group_kinds: frozenset[str] = frozenset({"tp", "pp"})
+    ) -> None:
+        """Retain only the exact NCCL group kinds (`tp`, `pp`, `ep`, `etp`)
+        required by Shard P2P native GPU fallback."""
         for group in getattr(self, "process_groups_for_update", None) or ():
             group._keep_alive_for_weight_sync = False
         metadata_group = get_gloo_group()
         groups: list[Any] = []
         ready = False
+
+        def _maybe_add(kind: str, group_fn: Any, size_fn: Any) -> None:
+            if kind not in required_group_kinds:
+                return
+            group = group_fn()
+            if group is None:
+                return
+            if hasattr(group, "group") and group.group is None:
+                size = len(group.group_info["ranks"])
+            else:
+                size = int(size_fn())
+            if size > 1 and all(existing is not group for existing in groups):
+                groups.append(group)
+
         try:
             ready = (
                 torch.cuda.is_available()
@@ -414,11 +431,11 @@ class UpdateWeightFromTensor:
                 and dist.is_initialized()
                 and dist.get_backend(group=dist.group.WORLD) == "nccl"
             )
-            if ready:
-                if mpu.get_tensor_model_parallel_world_size() > 1:
-                    groups.append(mpu.get_tensor_model_parallel_group())
-                if mpu.get_pipeline_model_parallel_world_size() > 1:
-                    groups.append(mpu.get_pipeline_model_parallel_group())
+            if ready and required_group_kinds:
+                _maybe_add("tp", mpu.get_tensor_model_parallel_group, mpu.get_tensor_model_parallel_world_size)
+                _maybe_add("pp", mpu.get_pipeline_model_parallel_group, mpu.get_pipeline_model_parallel_world_size)
+                _maybe_add("ep", mpu.get_expert_model_parallel_group, mpu.get_expert_model_parallel_world_size)
+                _maybe_add("etp", mpu.get_expert_tensor_parallel_group, mpu.get_expert_tensor_parallel_world_size)
         except (AttributeError, RuntimeError, TypeError):
             ready = False
         agreed = torch.tensor([int(ready)], dtype=torch.int32, device="cpu")
@@ -427,11 +444,14 @@ class UpdateWeightFromTensor:
             self.process_groups_for_update = retain_process_groups(groups, metadata_group=metadata_group)
         else:
             self.process_groups_for_update = ()
+        self._shard_p2p_fallback_group_kinds = frozenset(required_group_kinds) if agreed.item() else frozenset()
         if dist.get_rank(group=metadata_group) == 0:
             n_pgs = 0 if self.process_groups_for_update is None else len(self.process_groups_for_update)
+            label = "/".join(sorted(required_group_kinds)) or "none"
             logger.info(
-                "Weight sync communicator plan (Shard P2P): retain %d TP/PP groups (0 EP/ETP/DP groups)",
+                "Weight sync communicator plan (Shard P2P): retain %d groups (requested=%s)",
                 n_pgs,
+                label,
             )
 
     def _configure_sync_process_groups(self) -> None:
@@ -924,16 +944,21 @@ class UpdateWeightFromTensor:
                 parallel_coords=self._shard_p2p_parallel_coords,
             )
             self._shard_p2p_bound_engines = tuple(all_engines)
+            required_pg_kinds = self._shard_p2p_source.required_fallback_group_kinds
+            if required_pg_kinds != self._shard_p2p_fallback_group_kinds:
+                self._retain_shard_p2p_fallback_groups(required_group_kinds=required_pg_kinds)
             if rank == 0:
                 logger.info(
                     "[Shard P2P] bound fp=%s direct_hf=%d direct_megatron=%d fallback_mib=%.2f "
-                    "local_gib=%.2f remote_gib=%.2f nccl_pgs=0",
+                    "local_gib=%.2f remote_gib=%.2f fallback_pg_kinds=%s fallback_pgs=%d",
                     schedule.topology_fingerprint[:12],
                     len(schedule.direct_logical_params),
                     len(direct_megatron),
                     fallback_bytes / 1024**2,
                     schedule.total_local_bytes / 1024**3,
                     schedule.total_remote_bytes / 1024**3,
+                    "/".join(sorted(required_pg_kinds)) or "none",
+                    len(self.process_groups_for_update or ()),
                 )
         else:
             # Refresh zero-copy views from the latest committed CPU backup dict (~0.1 ms)
@@ -969,16 +994,24 @@ class UpdateWeightFromTensor:
         )
         t_direct = monotonic() - t_direct0
 
-        # Stream <0.3% non-expert fallback params via Base's fast GPU TP/PP path (0 EP/ETP/DP groups)
+        # Stream fallback params via native GPU Bridge collectives (waking EP/ETP
+        # groups on demand only when `.experts.` actually fell back).
         t_fb0 = monotonic()
         fallback_chunk_bytes = min(128 * 1024 * 1024, self.args.update_weight_buffer_size)
         use_gpu_fallback = (
             cur_device.type == "cuda" and dist.is_initialized() and dist.get_backend(group=dist.group.WORLD) == "nccl"
         )
         if use_gpu_fallback:
+            if self._shard_p2p_source.required_fallback_group_kinds and (
+                self.process_groups_for_update is None
+                or any(getattr(g, "group", object()) is None for g in self.process_groups_for_update)
+            ):
+                reload_process_groups(
+                    timeout_minutes=getattr(self.args, "distributed_timeout_minutes", 30),
+                    process_groups=self.process_groups_for_update,
+                )
             fb_iter = self._shard_p2p_source.iter_fallback_hf_chunks_gpu(
                 megatron_local_weights,
-                gloo_group=gloo_group,
                 chunk_bytes=fallback_chunk_bytes,
                 device=cur_device,
             )

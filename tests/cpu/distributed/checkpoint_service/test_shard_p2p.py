@@ -1227,3 +1227,305 @@ def test_parallel_coords_survives_destroyed_reloadable_process_groups(monkeypatc
 
     coords = UnifiedMegatronSource._parallel_coords(global_rank=39)
     assert coords == (1, 7, 0, 7, 8, 0, 1, 0)
+
+
+def test_shard_p2p_send_hf_chunk_stream_partial_colocate_mopd(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression for MOPD (actor_gpus > rollout_gpus): _send_hf_chunk_stream
+    must scope pack_error_group to _ipc_gather_group (not world gloo_group),
+    keep empty chunks in lockstep, and propagate pack failures via
+    _wait_for_ipc."""
+    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
+    pytest.importorskip(
+        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
+    )
+    from relax.backends.megatron.weight_update.update_weight_from_tensor import UpdateWeightFromTensor
+
+    gather_group = object()
+    seen_pack_groups: list[object] = []
+    waited_calls: list[tuple[list[object], str | None, bool]] = []
+
+    updater = object.__new__(UpdateWeightFromTensor)
+    updater._ipc_gather_group = gather_group
+    updater._ipc_engine = object()
+    updater.use_distribute = False
+
+    def _fake_send(tensors, *, dispatch_errors=None, pack_error_group=None):
+        seen_pack_groups.append(pack_error_group)
+        if tensors and tensors[0][0] == "boom":
+            raise RuntimeError("pack failed on rollout rank")
+        return ([f"ref:{len(tensors)}"], None)
+
+    def _fake_wait(refs, *, error=None, all_ranks=False):
+        waited_calls.append((list(refs), error, all_ranks))
+        if error:
+            raise RuntimeError(error)
+
+    monkeypatch.setattr(updater, "_send_hf_params", _fake_send)
+    monkeypatch.setattr(updater, "_wait_for_ipc", _fake_wait)
+
+    # 1. Normal stream with empty chunk keeps all ranks in lockstep and scopes pack_error_group
+    chunks = [[("w0", torch.zeros(2))], [], [("w1", torch.ones(2))]]
+    updater._send_hf_chunk_stream(iter(chunks))
+    assert seen_pack_groups == [gather_group, gather_group, gather_group]
+    assert len(waited_calls) == 4
+    assert all(all_ranks for _, _, all_ranks in waited_calls)
+
+    # 2. Non-rollout rank (_ipc_engine=None) executes exact same all_ranks waits with pack_error_group=None
+    seen_pack_groups.clear()
+    waited_calls.clear()
+    updater._ipc_engine = None
+    updater._ipc_gather_group = None
+    updater._send_hf_chunk_stream(iter(chunks))
+    assert seen_pack_groups == [None, None, None]
+    assert len(waited_calls) == 4
+
+    # 3. Pack failure on rollout rank propagates to _wait_for_ipc(all_ranks=True)
+    waited_calls.clear()
+    updater._ipc_engine = object()
+    updater._ipc_gather_group = gather_group
+    with pytest.raises(RuntimeError, match="pack failed on rollout rank"):
+        updater._send_hf_chunk_stream(iter([[("boom", torch.zeros(1))]]))
+    assert len(waited_calls) == 1
+    assert waited_calls[0][1] == "pack failed on rollout rank"
+    assert waited_calls[0][2] is True
+
+
+def test_staging_pool_reconnect_disconnects_replaced_and_stale_peers() -> None:
+    """Re-binding after rollout recovery must unregister replaced NIXL remote
+    agents and disconnect removed peers instead of leaking stale metadata."""
+    import base64
+
+    from relax.backends.sglang.shard_p2p_loader import _handle_bind_schedule, _ShardP2PReceiverState
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import StagingPool
+
+    class _FakeAgent:
+        def __init__(self) -> None:
+            self.added: list[bytes] = []
+            self.removed: list[str] = []
+
+        def add_remote_agent(self, raw: bytes) -> str:
+            self.added.append(raw)
+            return raw.decode("utf-8")
+
+        def remove_remote_agent(self, name: str) -> None:
+            self.removed.append(name)
+
+        def release_xfer_handle(self, _hdl) -> None:
+            pass
+
+        def deregister_memory(self, _reg) -> None:
+            pass
+
+    agent = _FakeAgent()
+    pool = StagingPool(torch.device("cpu"), slot_bytes=1024)
+    pool.agent = agent
+
+    meta_a_v1 = {"agent_metadata": base64.b64encode(b"actor-r0-v1").decode(), "rx_ptrs": [], "device_index": 0}
+    meta_b_v1 = {"agent_metadata": base64.b64encode(b"actor-r1-v1").decode(), "rx_ptrs": [], "device_index": 1}
+    meta_a_v2 = {"agent_metadata": base64.b64encode(b"actor-r0-v2").decode(), "rx_ptrs": [], "device_index": 0}
+
+    model = torch.nn.Linear(2, 2)
+    model._relax_shard_p2p_state = _ShardP2PReceiverState(
+        pool=pool,
+        rollout_rank=0,
+        tp_rank=0,
+        pp_rank=0,
+        replica_id=0,
+        identity={},
+        needs_native_refresh=False,
+    )
+
+    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v1, "1": meta_b_v1}, "slots_by_dst": {}}, 0)
+    assert agent.added == [b"actor-r0-v1", b"actor-r1-v1"]
+    assert agent.removed == []
+
+    # Unchanged metadata reuses existing peers with zero add/remove churn
+    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v1, "1": meta_b_v1}, "slots_by_dst": {}}, 0)
+    assert agent.added == [b"actor-r0-v1", b"actor-r1-v1"]
+    assert agent.removed == []
+
+    # Recovery re-bind: peer 0 replaced, peer 1 removed -> both old agents unregistered
+    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v2}, "slots_by_dst": {}}, 0)
+    assert agent.removed == ["actor-r1-v1", "actor-r0-v1"]
+    assert agent.added == [b"actor-r0-v1", b"actor-r1-v1", b"actor-r0-v2"]
+    assert set(pool._peer_names.keys()) == {0}
+    pool.close()
+    assert agent.removed == ["actor-r1-v1", "actor-r0-v1", "actor-r0-v2"]
+
+
+def test_expert_fallback_uses_native_gpu_export_and_retains_expert_pgs_on_demand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `.experts.` parameters fall back, GPU fallback must export them via
+    native Bridge collectives (never CPU Gloo) and retain only the exact NCCL
+    group dimensions (`tp`/`pp`/`ep`/`etp`) required by the fallback plan."""
+    import torch.distributed as dist
+
+    exp_w = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
+    exp_bias = torch.arange(4, dtype=torch.bfloat16)
+    norm_w = torch.arange(4, dtype=torch.bfloat16)
+    info_exp = SimpleNamespace(
+        name="module.decoder.layers.0.mlp.experts.linear_fc2.weight0",
+        shape=exp_w.shape,
+        dtype=exp_w.dtype,
+        size=exp_w.numel() * exp_w.element_size(),
+        attrs={"tensor_model_parallel": True, "partition_dim": 1, "partition_stride": 1, "parallel_mode": None},
+        src_rank=0,
+    )
+    info_exp_bias = SimpleNamespace(
+        name="module.decoder.layers.0.mlp.experts.linear_fc2.bias0",
+        shape=exp_bias.shape,
+        dtype=exp_bias.dtype,
+        size=exp_bias.numel() * exp_bias.element_size(),
+        attrs={"tensor_model_parallel": False, "partition_dim": -1, "partition_stride": 1, "parallel_mode": None},
+        src_rank=0,
+    )
+    info_norm = SimpleNamespace(
+        name="module.decoder.layers.0.input_layernorm.weight",
+        shape=norm_w.shape,
+        dtype=norm_w.dtype,
+        size=norm_w.numel() * norm_w.element_size(),
+        attrs={"tensor_model_parallel": False, "partition_dim": -1, "partition_stride": 1, "parallel_mode": None},
+        src_rank=0,
+    )
+
+    class _Converter:
+        def broadcast_and_apply_configs(self) -> None:
+            pass
+
+        def convert(self, name: str, tensor: torch.Tensor):
+            return [(name.replace("module.decoder.", "model."), tensor)]
+
+    fake_iter = SimpleNamespace(
+        _bridge_converter=_Converter(),
+        _non_expert_buckets=[[info_norm]],
+        _expert_buckets=[[info_exp, info_exp_bias]],
+        _vanilla_key_map={info_exp.name: "v_exp", info_exp_bias.name: "v_exp_bias", info_norm.name: "v_norm"},
+        _gdn_split_sizes={},
+        _hf_weight_fusion_groups=(),
+        param_filter=SimpleNamespace(should_skip=lambda _name: False),
+    )
+    src = UnifiedMegatronSource(fake_iter, SimpleNamespace(vocab_size=None, use_megatron_fsdp=False))
+
+    # 1. Per-dimension required_fallback_group_kinds (runs unconditionally on CPU and GPU):
+    #    - Only replicated norm falls back -> {"pp"} (no tp, ep, or etp)
+    src.finalize_fallback_plan(
+        rank=0,
+        world_size=1,
+        gloo_group=None,
+        local_megatron_to_logical={
+            info_exp.name: {"exp.w"},
+            info_exp_bias.name: {"exp.b"},
+        },
+        direct_logical_params=frozenset({"exp.w", "exp.b"}),
+        parallel_coords=(0, 0, 0, 0, 1, 0, 1, 0),
+    )
+    assert src.required_fallback_group_kinds == frozenset({"pp"})
+
+    #    - Unsharded expert bias falls back -> {"pp", "ep"} (still does NOT request etp or tp)
+    src.finalize_fallback_plan(
+        rank=0,
+        world_size=1,
+        gloo_group=None,
+        local_megatron_to_logical={info_exp.name: {"exp.w"}},
+        direct_logical_params=frozenset({"exp.w"}),
+        parallel_coords=(0, 0, 0, 0, 1, 0, 1, 0),
+    )
+    assert src.required_fallback_group_kinds == frozenset({"pp", "ep"})
+
+    #    - Sharded expert weight falls back -> {"pp", "ep", "etp"} (still no tp)
+    src.finalize_fallback_plan(
+        rank=0,
+        world_size=1,
+        gloo_group=None,
+        local_megatron_to_logical={},
+        direct_logical_params=frozenset(),
+        parallel_coords=(0, 0, 0, 0, 1, 0, 1, 0),
+    )
+    assert src.required_fallback_group_kinds == frozenset({"pp", "ep", "etp"})
+
+    # 2. On Megatron+SGLang environments, verify native GPU export runs without CPU Gloo
+    #    and on-demand PG retention picks only the exact requested destroyed groups.
+    pytest.importorskip("megatron.core", reason="native GPU fallback requires Megatron Core", exc_type=ImportError)
+    pytest.importorskip(
+        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
+    )
+    from megatron.core import mpu
+
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
+
+    class _DestroyedPG:
+        def __init__(self, ranks: list[int]) -> None:
+            self.group = None
+            self.group_info = {"ranks": ranks}
+            self._keep_alive_for_weight_sync = False
+
+        def size(self) -> int:
+            raise AttributeError("'NoneType' object has no attribute 'size'")
+
+    tp_pg = _DestroyedPG([0, 1])
+    pp_pg = _DestroyedPG([0, 2])
+    ep_pg = _DestroyedPG([0, 1, 2, 3])
+    etp_pg = _DestroyedPG([0, 4])
+
+    # Use unsharded expert attrs for single-rank native GPU export check (no real NCCL needed),
+    # while keeping tp_pg / etp_pg destroyed to prove bucket sizing handles released groups safely.
+    info_exp.attrs["tensor_model_parallel"] = False
+    monkeypatch.setattr(src, "iter_fallback_hf_chunks", lambda *_a, **_kw: pytest.fail("CPU Gloo must not run"))
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(mpu, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: tp_pg)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_world_size", tp_pg.size)
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(mpu, "get_expert_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(mpu, "get_expert_tensor_parallel_group", lambda: etp_pg)
+    monkeypatch.setattr(mpu, "get_expert_tensor_parallel_world_size", etp_pg.size)
+
+    chunks = list(
+        src.iter_fallback_hf_chunks_gpu(
+            {"v_exp": exp_w, "v_exp_bias": exp_bias, "v_norm": norm_w},
+            chunk_bytes=4096,
+            device=torch.device("cpu"),
+        )
+    )
+    exported = dict(pair for chunk in chunks for pair in chunk)
+    assert torch.equal(exported["model.layers.0.mlp.experts.linear_fc2.weight0"], exp_w)
+    assert torch.equal(exported["model.layers.0.mlp.experts.linear_fc2.bias0"], exp_bias)
+    assert torch.equal(exported["model.layers.0.input_layernorm.weight"], norm_w)
+
+    # 3. _retain_shard_p2p_fallback_groups retains only requested dimensions, even when destroyed
+    monkeypatch.setattr(uw.mpu, "get_tensor_model_parallel_group", lambda: tp_pg)
+    monkeypatch.setattr(uw.mpu, "get_tensor_model_parallel_world_size", tp_pg.size)
+    monkeypatch.setattr(uw.mpu, "get_pipeline_model_parallel_group", lambda: pp_pg)
+    monkeypatch.setattr(uw.mpu, "get_pipeline_model_parallel_world_size", pp_pg.size)
+    monkeypatch.setattr(uw.mpu, "get_expert_model_parallel_group", lambda: ep_pg)
+    monkeypatch.setattr(uw.mpu, "get_expert_model_parallel_world_size", ep_pg.size)
+    monkeypatch.setattr(uw.mpu, "get_expert_tensor_parallel_group", lambda: etp_pg)
+    monkeypatch.setattr(uw.mpu, "get_expert_tensor_parallel_world_size", etp_pg.size)
+    monkeypatch.setattr(uw.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(uw.torch.version, "hip", None)
+    monkeypatch.setattr(uw.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(uw.dist, "get_backend", lambda group=None: "nccl")
+    monkeypatch.setattr(uw.dist, "all_reduce", lambda *_a, **_kw: None)
+    monkeypatch.setattr(uw.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(uw, "get_gloo_group", lambda: object())
+
+    retained_calls: list[list[object]] = []
+
+    def _fake_retain(groups, *, metadata_group):
+        retained_calls.append(list(groups))
+        return tuple(groups)
+
+    monkeypatch.setattr(uw, "retain_process_groups", _fake_retain)
+
+    updater = object.__new__(uw.UpdateWeightFromTensor)
+    updater.process_groups_for_update = ()
+    updater._shard_p2p_fallback_group_kinds = frozenset()
+
+    updater._retain_shard_p2p_fallback_groups(required_group_kinds=frozenset({"pp"}))
+    assert retained_calls[-1] == [pp_pg]
+    updater._retain_shard_p2p_fallback_groups(required_group_kinds=frozenset({"pp", "ep"}))
+    assert retained_calls[-1] == [pp_pg, ep_pg]
+    updater._retain_shard_p2p_fallback_groups(required_group_kinds=frozenset({"pp", "ep", "etp"}))
+    assert retained_calls[-1] == [pp_pg, ep_pg, etp_pg]
+    assert updater._shard_p2p_fallback_group_kinds == frozenset({"pp", "ep", "etp"})
