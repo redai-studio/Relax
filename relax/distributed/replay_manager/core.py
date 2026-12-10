@@ -163,8 +163,8 @@ class ConsumerChannel:
 class ReplayKind:
     """Importable producer/consumer contract for built-ins and future adapters.
 
-    New indexer kinds register their own implementation through this contract;
-    the manager only provides MoE routes and visual embeddings by default.
+    Model adapters supply capture and consumption semantics; the manager owns
+    MoE/indexer references and visual-embedding lifetimes.
     """
 
     name: str
@@ -189,7 +189,7 @@ def _builtin_kinds() -> dict[str, ReplayKind]:
             prefix + ".megatron:MegatronConsumer",
             (("sglang", prefix + ".sglang:apply_sglang_patch"),),
         )
-        for kind in ("moe", "mm_embedding")
+        for kind in ("moe", "indexer", "mm_embedding")
     }
 
 
@@ -467,12 +467,14 @@ class ReplayManager:
                 values.append(refs)
             return {REFERENCE_FIELD: values}
 
-        unknown = required_fields - frozenset((FIELDS["moe"],))
+        unknown = required_fields - frozenset((FIELDS["moe"], FIELDS["indexer"]))
         if unknown:
             raise KeyError(f"Unsupported replay fields: {sorted(unknown)}")
         fields = {}
         if samples[0].rollout_routed_experts is not None:
             fields["rollout_routed_experts"] = [sample.rollout_routed_experts for sample in samples]
+        if getattr(samples[0], "rollout_indexer_topk", None) is not None:
+            fields["rollout_indexer_topk"] = [sample.rollout_indexer_topk for sample in samples]
         return fields
 
     def handles(self, field: str) -> bool:
@@ -1010,7 +1012,7 @@ class ReplayInventory:
         with self._state():
             holds = self._response_attempts.get(rid, {})
             unused = holds.keys() - set(accepted)
-            routes = [holds[key] for key in unused if holds[key].kind == "moe"]
+            routes = [holds[key] for key in unused if holds[key].kind in {"moe", "indexer"}]
             media = [key for key in unused if holds[key].kind == "mm_embedding"]
             if routes:
                 self.discard(routes, unadopted=True)

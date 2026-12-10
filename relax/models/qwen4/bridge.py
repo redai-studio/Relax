@@ -56,7 +56,9 @@ class Qwen4MoeVLBridge(Qwen4ExpVLBridge):
                 for kind in config.text_config.layer_types
             ]
             hf_pretrained = SimpleNamespace(config=config)
-        return super().provider_bridge(hf_pretrained)
+        provider = super().provider_bridge(hf_pretrained)
+        provider.rollout_indexer_replay_prepare_path = "relax.models.qwen4.replay:prepare"
+        return provider
 
     def materialize_adapter_weights(self, adapter_tasks: list[AdapterWeightConversionTask]) -> list[AdapterWeight]:
         adapters = super().materialize_adapter_weights(adapter_tasks)

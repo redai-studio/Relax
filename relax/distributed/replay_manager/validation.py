@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Validation for frozen visual-embedding replay."""
+"""Argument validation for replay consumers."""
 
 from typing import Any
 
@@ -72,3 +72,74 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
         unsupported.append("requires packed THD")
     if unsupported:
         raise ValueError("--use-rollout-mm-embedding-replay: " + ", ".join(unsupported))
+
+
+def validate_indexer_replay_args(args: Any, *, is_offline: bool) -> None:
+    """Validate shared constraints and the model's indexer replay layout.
+
+    A custom Megatron initializer may expose ``validate_indexer_replay_args``:
+    a callable receiving args and returning model-specific unsupported
+    settings. Without that hook, preserve the built-in contiguous allgather CP
+    contract. Shared training and rollout restrictions always apply.
+    """
+    custom_init_path = getattr(args, "custom_megatron_init_path", None)
+    validator = None
+    if custom_init_path:
+        from relax.utils.misc import load_function
+
+        validator = getattr(load_function(custom_init_path), "validate_indexer_replay_args", None)
+    custom_parallel_layout = validator is not None and getattr(validator, "handles_context_parallel_layout", False)
+    unsupported = []
+    if is_offline:
+        unsupported.append(f"offline training ({args.loss_type})")
+    if args.train_backend != "megatron":
+        unsupported.append(f"train_backend={args.train_backend}")
+    if not args.colocate:
+        unsupported.append("non-colocated deployment")
+    if args.partial_rollout:
+        unsupported.append("partial rollout")
+    if args.fully_async or args.hybrid:
+        unsupported.append("fully-async/hybrid")
+    if args.use_agentic_rollout:
+        unsupported.append("agentic rollout")
+    if args.rollout_function_path != "relax.engine.rollout.sglang_rollout.generate_rollout":
+        unsupported.append(f"custom rollout_function_path={args.rollout_function_path}")
+    if args.custom_generate_function_path is not None:
+        unsupported.append(f"custom generate_function_path={args.custom_generate_function_path}")
+    if args.qkv_format != "thd":
+        unsupported.append(f"qkv_format={args.qkv_format}")
+    if not custom_parallel_layout and args.context_parallel_size <= 1:
+        unsupported.append(f"context_parallel_size={args.context_parallel_size}")
+    if args.tensor_model_parallel_size != 1 or args.sequence_parallel:
+        unsupported.append("TP>1/sequence parallel")
+    if args.dynamic_context_parallel:
+        unsupported.append("dynamic CP")
+    if args.enable_mtp_training or args.sglang_speculative_algorithm:
+        unsupported.append("MTP/speculative decoding")
+    if getattr(args, "sglang_enable_hierarchical_cache", False):
+        unsupported.append("SGLang hierarchical cache")
+    if args.dsa_indexer_loss_coeff not in (None, 0, 0.0):
+        unsupported.append(f"dsa_indexer_loss_coeff={args.dsa_indexer_loss_coeff}")
+    if args.recompute_granularity == "full" and args.recompute_method != "uniform":
+        unsupported.append(f"full recompute_method={args.recompute_method}")
+    if getattr(args, "overlap_moe_expert_parallel_comm", False):
+        unsupported.append("combined-1f1b")
+    if unsupported:
+        raise ValueError("--use-rollout-indexer-replay: " + ", ".join(unsupported))
+    if validator is not None:
+        if not callable(validator):
+            raise TypeError("Custom initializer validate_indexer_replay_args must be callable")
+        unsupported.extend(validator(args))
+    else:
+        if getattr(args, "multimodal_keys", None) is not None:
+            unsupported.append("multimodal model")
+        if not args.allgather_cp or args.cp_partition_mode != "contiguous":
+            unsupported.append("non-contiguous/non-allgather CP")
+        if not args.sglang_enable_dp_attention:
+            unsupported.append("SGLang attention TP>1")
+    if unsupported:
+        raise ValueError(
+            "--use-rollout-indexer-replay requires colocated Megatron THD, static CP>1, TP1 training, "
+            "no MTP, zero indexer teacher-loss coefficient, and a supported model layout; "
+            f"unsupported settings: {', '.join(unsupported)}."
+        )

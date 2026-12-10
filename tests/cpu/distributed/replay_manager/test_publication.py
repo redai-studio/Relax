@@ -513,3 +513,39 @@ def test_publication_sealing_wait_does_not_occupy_body_writer():
         release.set()
         writer.close()
     assert writer.pending_bytes == 0
+
+
+def test_indexer_chunk_cap_is_registered_before_writes_and_preserves_moe_policy():
+    config = ReplayConfig(delivery="reference", run_id="a", chunk_rows=4)
+    body = MemoryBody()
+    store = TQReplayStorage(config, inventory=ReplayInventory(config, body.delete))
+    store._backend = body
+    publications, refs = [], []
+    try:
+        indexer = store.begin_publication(
+            kind="indexer",
+            layers=1,
+            topk=2048,
+            codec="ordered-u16-v1",
+            max_chunk_rows=2,
+        )
+        moe = store.begin_publication(kind="moe", layers=1, topk=1)
+        publications.extend((indexer, moe))
+        for count in (2, 2, 1):
+            indexer.append(count, lambda _, count=count: np.zeros((count, 1024), dtype=np.int32), encoded_width=1024)
+        for count in (4, 1):
+            moe.append(count, lambda _, count=count: np.zeros((count, 1), dtype=np.int32))
+        index_ref = indexer.finish([10, 11, 12, 13, 14, 15])
+        refs.append(index_ref)
+        moe_ref = moe.finish([10, 11, 12, 13, 14, 15])
+        refs.append(moe_ref)
+        assert index_ref.chunk_rows == 2 and moe_ref.chunk_rows == 4
+        assert [len(body.blocks[f"{index_ref.record}:{chunk}:0"]) for chunk in range(3)] == [2, 2, 1]
+        assert [len(body.blocks[f"{moe_ref.record}:{chunk}:0"]) for chunk in range(2)] == [4, 1]
+    finally:
+        for publication in publications:
+            if not publication._sealed:
+                publication.abort()
+        store.discard(refs)
+        if store._writer is not None:
+            store._writer.close()

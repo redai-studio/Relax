@@ -6,6 +6,37 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 
+def install_tq_worker_topology_cache() -> None:
+    """Cover native TQ server workers without importing TQ or torch early.
+
+    Physical topology is constant for this worker's lifetime. Logical CPU
+    queries and TQ's original thread target/restore policy remain unchanged.
+    """
+    from functools import wraps
+
+    import psutil
+
+    from relax.utils.logging_utils import get_logger, install_asyncio_noise_filter
+
+    install_asyncio_noise_filter()
+    original = psutil.cpu_count
+    if getattr(original, "_relax_cached_physical_cores", None) is not None:
+        return
+    physical_cores = original(logical=False)
+    if not isinstance(physical_cores, int) or physical_cores <= 0:
+        return
+
+    @wraps(original)
+    def cached_cpu_count(logical: bool = True) -> int | None:
+        if logical is False:
+            return physical_cores
+        return original(logical=logical)
+
+    cached_cpu_count._relax_cached_physical_cores = physical_cores
+    psutil.cpu_count = cached_cpu_count
+    get_logger(__name__).info("TQ worker physical CPU count cached: physical=%s", physical_cores)
+
+
 def install_tq_topology_cache() -> None:
     """Cache topology for TQ RPCs without changing thread targets or restore.
 

@@ -671,7 +671,7 @@ async def _generate(
         sample, output["meta_info"], args, evaluation=evaluation, captured_tokens=captured_replay_tokens
     )
 
-    if args.use_rollout_indexer_replay and not evaluation:
+    if args.use_rollout_indexer_replay and not evaluation and not replay_data_manager.uses_references:
         setattr(
             sample,
             "rollout_indexer_topk",

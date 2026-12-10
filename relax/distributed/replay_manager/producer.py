@@ -119,11 +119,17 @@ class Producer:
         topk: int,
         codec: str = "int32",
         engine_publisher: tuple[int, str] | None = None,
+        max_chunk_rows: int | None = None,
     ) -> "ProducerPublication":
         if kind not in self.kinds:
             raise ValueError("Replay kind is not registered with this producer")
         return self.manager.store().begin_publication(
-            kind=kind, layers=layers, topk=topk, codec=codec, engine_publisher=engine_publisher
+            kind=kind,
+            layers=layers,
+            topk=topk,
+            codec=codec,
+            engine_publisher=engine_publisher,
+            max_chunk_rows=max_chunk_rows,
         )
 
     def _publish_response(self, values: Any, *, kind: str, tokens: list[int], codec: str = "int32") -> dict:
@@ -261,6 +267,7 @@ class ProducerPublication:
         record: str | None = None,
         media_hash: str | None = None,
         engine_publisher: tuple[int, str] | None = None,
+        max_chunk_rows: int | None = None,
     ):
         from .core import new_data_id
 
@@ -272,7 +279,15 @@ class ProducerPublication:
         self.store, self.writer = store, writer
         self.kind, self.layers, self.topk = kind, layers, topk
         self.codec = codec
-        self.chunk_rows = min(store.chunk_rows, writer.capacity_bytes // (topk * replay_codec(codec).element_bytes))
+        if max_chunk_rows is not None and (
+            isinstance(max_chunk_rows, bool) or not isinstance(max_chunk_rows, int) or max_chunk_rows <= 0
+        ):
+            raise ValueError("Replay chunk row cap must be a positive integer")
+        self.chunk_rows = min(
+            store.chunk_rows,
+            store.chunk_rows if max_chunk_rows is None else max_chunk_rows,
+            writer.capacity_bytes // (topk * replay_codec(codec).element_bytes),
+        )
         if not self.chunk_rows:
             raise BufferError("One replay row exceeds publication budget")
         self.record = new_data_id() if record is None else record

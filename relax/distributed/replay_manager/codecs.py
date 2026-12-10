@@ -47,7 +47,9 @@ BF16_RAW = ReplayCodec("bf16-raw-v1", kind="mm_embedding", element_bytes=2)
 RAW = ReplayCodec("int32")
 UINT8 = ReplayCodec("uint8", kind="moe", element_bytes=1)
 INT16 = ReplayCodec("int16", kind="moe", element_bytes=2)
-_CODECS = {codec.name: codec for codec in (RAW, UINT8, INT16, BF16_RAW)}
+ORDERED_U16 = ReplayCodec("ordered-u16-v1", kind="indexer", topk=2048, max_encoded_width=1024)
+QSA_BITMAP = ReplayCodec("qsa-r4-bitmap-v1", kind="indexer", topk=512, max_encoded_width=2049)
+_CODECS = {codec.name: codec for codec in (RAW, UINT8, INT16, BF16_RAW, ORDERED_U16, QSA_BITMAP)}
 
 
 def moe_route_codec(num_experts: int | None) -> str:

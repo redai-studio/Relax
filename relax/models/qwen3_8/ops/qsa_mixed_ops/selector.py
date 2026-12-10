@@ -80,6 +80,21 @@ def document_bounds(packed: Any, total: int) -> tuple[int, ...]:
     return bounds
 
 
+def query_intervals(first: int, last: int, missing: tuple[int, ...] | None) -> tuple[tuple[int, int], ...]:
+    """Coalesce authoritative CPU missing rows without device
+    synchronization."""
+    if missing is None:
+        return ((first, last),) if first < last else ()
+    result = []
+    for row in missing:
+        if first <= row < last:
+            if result and result[-1][1] == row:
+                result[-1] = (result[-1][0], row + 1)
+            else:
+                result.append((row, row + 1))
+    return tuple(result)
+
+
 @torch.no_grad()
 def forward(
     self: Any,
@@ -87,6 +102,8 @@ def forward(
     rotary_pos_emb: Any,
     packed_seq_params: Any = None,
     output_format: str = "bits",
+    *,
+    replay_data: tuple[Tensor, Tensor] | None = None,
 ) -> Any:
     """Run image norm/pool/RoPE/TopK, sharding query work over the explicit TP
     group."""
@@ -146,13 +163,22 @@ def forward(
     rows = torch.arange(total, dtype=torch.int32, device=hidden.device)
     docs = torch.searchsorted(layout_cu[1:], rows, right=True)
     positions = rows - layout_cu[docs.long()]
+    missing = getattr(replay_data[0], "_relax_indexer_missing_rows", None) if replay_data is not None else None
     all_short = maximum <= budget + ratio - 1
     # The image's all-short zero-row sentinel becomes legal native block IDs;
     # projection, norm and scoring are still skipped entirely for these packs.
     shard = total // size
     first_query, last_query = rank * shard, (rank + 1) * shard
     selected = torch.full((shard, topk), -1, dtype=torch.int32, device=hidden.device)
-    if not all_short:
+    if replay_data is not None and missing is not None:
+        if replay_data[0].shape != (total, topk):
+            raise ValueError("QSA replay row/width differs from the query layout")
+        selected = replay_data[0][first_query:last_query].clone()
+    needs_projection = not all_short and any(
+        end - start > budget + ratio - 1 and query_intervals(max(start, first_query), min(end, last_query), missing)
+        for start, end in zip(bounds, bounds[1:])
+    )
+    if needs_projection:
         qk, _ = self.index_qk_proj(hidden)
         q = gemma_rmsnorm(
             qk[:, : self.n_heads * self.head_dim].reshape(total, self.n_heads, self.head_dim),
@@ -168,16 +194,17 @@ def forward(
             q = apply_rotary_pos_emb(q, freqs, config=self.config, cu_seqlens=cu, cp_group=cp, max_seqlen=maximum)
     absolute = getattr(self.config, "mrope_section", None) is not None and freqs.shape[0] == total
     for start, end in zip(bounds, bounds[1:]):
-        first, last = max(start, first_query), min(end, last_query)
-        if first >= last:
+        intervals = query_intervals(max(start, first_query), min(end, last_query), missing)
+        if not intervals:
             continue
         blocks = (end - start) // ratio
         if end - start <= budget + ratio - 1:
-            local_positions = torch.arange(first - start, last - start, device=hidden.device)
-            ids = torch.arange(min(topk, blocks), device=hidden.device, dtype=torch.int32)
-            selected[first - first_query : last - first_query, : ids.numel()] = torch.where(
-                ids[None, :] < (local_positions[:, None] + 1) // ratio, ids[None, :], -1
-            )
+            for first, last in intervals:
+                local_positions = torch.arange(first - start, last - start, device=hidden.device)
+                ids = torch.arange(min(topk, blocks), device=hidden.device, dtype=torch.int32)
+                selected[first - first_query : last - first_query, : ids.numel()] = torch.where(
+                    ids[None, :] < (local_positions[:, None] + 1) // ratio, ids[None, :], -1
+                )
             continue
         pooled = raw_keys[start : start + blocks * ratio].float().reshape(blocks, ratio, self.head_dim).mean(1)
         pooled = gemma_rmsnorm(pooled.to(raw_keys.dtype), self.k_layernorm.weight, self.config.layernorm_epsilon)
@@ -187,6 +214,9 @@ def forward(
             pooled[:, None, None, :], key_freqs, rotary_interleaved=self.config.rotary_interleaved
         )[:, 0, 0]
         if selector_backend == "dosa":
+            if replay_data is not None:
+                raise NotImplementedError("QSA rollout replay currently supports torch/radix selectors")
+            first, last = intervals[0]
             from relax.models.qwen3_8.ops.qsa_cute.selector import select_ids
 
             # CuTe constructs canonical block metadata from the selected set.
@@ -204,8 +234,12 @@ def forward(
                 chunk_dosa_fallback=True,
             )
             continue
-        for a in range(first - start, last - start, 512):
-            b = min(a + 512, last - start)
+        chunks = (
+            (a, min(a + 512, last - start))
+            for first, last in intervals
+            for a in range(first - start, last - start, 512)
+        )
+        for a, b in chunks:
             local_positions = torch.arange(a, b, device=hidden.device)
             if selector_backend == "radix":
                 from relax.models.qwen3_8.ops.qsa_cute.selector import select_ids
@@ -230,6 +264,8 @@ def forward(
         combined = selected.new_empty((total, topk))
         dist.all_gather_into_tensor(combined, selected.contiguous(), group=tp)
         selected = combined
+    if replay_data is not None and missing is None:
+        selected = torch.where(replay_data[1][:, None], replay_data[0], selected)
     selection = QSASelection(
         doc_ids=docs.to(torch.int32).unsqueeze(0),
         positions=positions.to(torch.int32).unsqueeze(0),

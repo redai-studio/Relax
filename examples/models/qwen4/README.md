@@ -104,3 +104,7 @@ QWEN4_TEST_MODEL_DIR=/path/to/Qwen4-35B-A3B pytest -q \
 ```
 
 这需要包含本 PR 补丁的 Megatron / SGLang 环境。未指定本地模型目录时，依赖真实 tokenizer / processor 文件的用例会明确跳过。
+
+## QSA replay 探索
+
+8 卡短验证、开关和已有探索结果见 [QSA_REPLAY.md](QSA_REPLAY.md)。QSA replay 尚未测到稳定的 mismatch 收益，不作为本目录完整训练 recipe 的默认能力。

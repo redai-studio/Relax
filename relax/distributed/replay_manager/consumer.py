@@ -195,7 +195,7 @@ class Consumer:
 
     def receive_tensors(self, batch: dict[str, Any], *, device: Any) -> None:
         self.manager._ensure_open()
-        for kind in ("moe",):
+        for kind in ("moe", "indexer"):
             field = FIELDS[kind]
             if field in batch and (kind == "moe" or kind in self.kinds):
                 batch[field] = self.manager.receive(field, batch[field], device=device)
@@ -384,8 +384,9 @@ class ConsumerLayerReader(ConsumerSource):
         cache: ConsumerTensorCache | None = None,
     ) -> None:
         refs = reader.refs
-        if kind != "moe" or any(ref.codec not in {"int32", "uint8", "int16"} for ref in refs):
-            raise ValueError("The built-in layer consumer handles integer MoE routes only")
+        allowed_codecs = {"int32", "uint8", "int16"} if kind == "moe" else {"int32"}
+        if kind not in {"moe", "indexer"} or any(ref.codec not in allowed_codecs for ref in refs):
+            raise ValueError("The built-in layer consumer requires raw integer selections")
         if not refs or any(m.kind != kind or m.topk != refs[0].topk or not 0 <= layer < m.layers for m in refs):
             raise ValueError("Incompatible replay manifests for a layer")
         if any(rows.sample_index >= len(refs) for rows in batch_layout.samples):
@@ -487,6 +488,7 @@ class ConsumerLayerReader(ConsumerSource):
                 compact.numpy()[:] = output
                 staging = compact
             return staging, None
+        return staging, torch.from_numpy(self.batch_layout.valid.copy())
 
     def release(self) -> None:
         with self.cache._read_ahead.consumer_lock if self.cache is not None else nullcontext():

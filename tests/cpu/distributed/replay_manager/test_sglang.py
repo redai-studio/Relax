@@ -446,3 +446,10 @@ def test_reference_tq_topology_cache_preserves_thread_restore_and_fallback(monke
     assert queries == [False]
     assert threads == [8, 24, 8, 24, 8, 24]
     assert fallback == [(None, "fallback"), (32, "fallback")]
+
+
+def test_indexer_publication_rejects_disaggregation_before_capture_setup():
+    from relax.distributed.replay_manager.backend.sglang import validate_configuration
+
+    with pytest.raises(ValueError, match="Indexer replay.*Prefill/Decode"):
+        validate_configuration(SimpleNamespace(use_rollout_indexer_replay=True), {"disaggregation_mode": "prefill"})

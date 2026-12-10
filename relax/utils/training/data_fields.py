@@ -72,7 +72,7 @@ def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
     has_critic = algorithm_needs_critic(args)
 
     if has_critic and consumer == "critic":
-        return replay_fields(base_rollout_fields(args), kinds=rollout_kinds(args))
+        return replay_fields(base_rollout_fields(args), kinds=rollout_kinds(args) - {"indexer"})
 
     if has_critic and consumer == "advantages":
         # PPO colocate never runs actor_fwd, so ref/log_probs are only
@@ -87,7 +87,7 @@ def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
             from relax.utils.opd.opd_utils import consume_opd_train_data
 
             consume_opd_train_data(fields, args)
-        return replay_fields(fields, kinds=rollout_kinds(args))
+        return replay_fields(fields, kinds=rollout_kinds(args) - {"indexer"})
 
     fields = base_rollout_fields(args)
     if args.advantage_estimator == "score_centering":
