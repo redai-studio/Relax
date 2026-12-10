@@ -11,6 +11,7 @@ import aiohttp
 import ray
 
 from relax.backends.sglang.sglang_engine import SGLangEngine
+from relax.distributed.ray.engine_env import finalize_engine_env
 from relax.distributed.ray.multi_engine_manager import MultiEngineManager
 from relax.distributed.ray.placement_group import create_placement_group
 from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
@@ -49,14 +50,13 @@ def _build_teacher_engine_env(args) -> dict[str, str]:
         "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
         "SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
         "SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
-        "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
         "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
         "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
         "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
     }
     if getattr(args, "fp16", False):
         env_vars["SGLANG_MAMBA_CONV_DTYPE"] = "float16"
-    return env_vars
+    return finalize_engine_env(env_vars)
 
 
 @ray.remote

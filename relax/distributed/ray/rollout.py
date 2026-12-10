@@ -30,6 +30,7 @@ from relax.core.node_group_affinity import (
     get_scale_out_node_group,
     with_control_plane_affinity,
 )
+from relax.distributed.ray.engine_env import finalize_engine_env
 from relax.distributed.ray.rollout_scale_types import (
     ScaleInRequest,
     ScaleInStatus,
@@ -593,9 +594,6 @@ class EngineGroup:
                     # deprecation shim value-copies SGL_DISABLE_* into the ENABLE var,
                     # so setting them re-enables the check. Set ENABLE=false directly.
                     "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "false",
-                    "SGLANG_MEMORY_SAVER_CUDA_GRAPH": (
-                        "false" if os.environ.get("SGLANG_NPU_SLEEP_COMM", "0") == "1" else "true"
-                    ),
                     "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
                     "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
                     "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
@@ -627,6 +625,7 @@ class EngineGroup:
             if getattr(self.args, "fp16", False):
                 env_vars["SGLANG_MAMBA_CONV_DTYPE"] = "float16"
 
+            finalize_engine_env(env_vars)
             accelerator_kwargs = get_ray_accelerator_kwargs(num_gpus)
             rollout_engine = RolloutRayActor.options(
                 num_cpus=num_cpus,

@@ -221,3 +221,108 @@ def test_qwen38_restore_failure_blocks_collective_rebuild(resume_lifecycle, loca
     assert decisions == [True, not local_failure]
     assert state.backend.resume_calls == 0
     assert "comm" in state.updater.offload_tags
+
+
+def test_partial_comm_release_retry_runs_backend_again(lifecycle):
+    class Backend:
+        tag = "comm"
+        handles_cuda_graph = False
+
+        def __init__(self):
+            self.calls = 0
+
+        def unsupported_reason(self):
+            return None
+
+        def agree(self, decision):
+            return decision
+
+        def release(self):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("group B destroy failed after group A")
+
+    backend = Backend()
+    lifecycle.updater._sleep_comm_backend = lambda: backend
+    request = SimpleNamespace(tags=["comm"])
+    assert not lifecycle.updater.release_memory_occupation(request).success
+    assert "comm" in lifecycle.updater.offload_tags
+    assert lifecycle.updater.release_memory_occupation(request).success
+    assert backend.calls == 2
+    assert lifecycle.updater.release_memory_occupation(request).success
+    assert backend.calls == 2
+
+
+def _weights_failure_worker(rank, rendezvous, source, full):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    sys.path.insert(0, str(Path(source) / "python"))
+    from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
+    from sglang.srt.managers.scheduler_components import weight_updater as module
+
+    dist.init_process_group(
+        "gloo", init_method="file://" + rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+
+        def gather(value):
+            values = [None, None]
+            dist.all_gather_object(values, value, group=dist.group.WORLD)
+            return values
+
+        class Backend:
+            tag = "comm"
+            handles_cuda_graph = False
+            resume_requires = {"weights", "kv_cache"}
+
+            def unsupported_reason(self):
+                return None
+
+            def agree(self, decision):
+                return all(gather(decision))
+
+            def resume(self):
+                raise AssertionError("must not rebuild after failed weights restore")
+
+        class Manager(module.SchedulerWeightUpdaterManager):
+            def _sleep_comm_backend(self):
+                return Backend() if full else None
+
+        updater = object.__new__(Manager)
+        updater.offload_tags = {"weights", "kv_cache", "comm"} if full else {"weights"}
+        updater.scheduler = None
+        updater.tp_worker = SimpleNamespace(model_runner=SimpleNamespace(model=object()))
+        updater.stashed_model_static_state = object()
+        updater._assert_weight_cache_inactive = lambda _: None
+
+        def resume(tag):
+            if rank == 1 and tag == "weights":
+                raise RuntimeError("injected rank 1 weights OOM")
+
+        updater.memory_saver_adapter = SimpleNamespace(resume=resume)
+        with (
+            patch.object(module, "control_request_all_gather_object", gather),
+            patch.object(module, "control_request_barrier", lambda: dist.barrier(group=dist.group.WORLD)),
+            patch.object(module, "_import_static_state", lambda *args: None),
+        ):
+            tags = ["weights", "kv_cache", "comm"] if full else ["weights"]
+            result = updater.resume_memory_occupation(ResumeMemoryOccupationReqInput(tags=tags))
+        if result.success or "Weights restore failed" not in result.message:
+            raise AssertionError(f"rank {rank}: {result}")
+        if "weights" not in updater.offload_tags:
+            raise AssertionError("failed weight restore must remain retryable")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("full", [False, True], ids=["weights-only", "full-resume"])
+def test_weights_failure_returns_on_both_real_gloo_ranks(tmp_path, full):
+    source = os.environ.get("SGLANG_SOURCE_DIR")
+    if not source:
+        pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
+    import torch.multiprocessing as mp
+
+    mp.spawn(_weights_failure_worker, args=(str(tmp_path / "rendezvous"), source, full), nprocs=2, join=True)

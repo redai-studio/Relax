@@ -381,3 +381,13 @@ def test_multinode_teacher_routes_and_memory_operations_use_only_heads(monkeypat
 def test_teacher_rejects_partial_multinode_replica(monkeypatch):
     with pytest.raises(AssertionError, match="must be divisible"):
         _make_teacher_manager(monkeypatch, gpus_per_replica=12)
+
+
+def test_teacher_sleep_comm_disables_graph_saver_default(monkeypatch):
+    teacher_manager = _import_teacher_manager(monkeypatch)
+    monkeypatch.setenv("SGLANG_NPU_SLEEP_COMM", "1")
+    monkeypatch.delenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", raising=False)
+    args = SimpleNamespace(fp16=False)
+    assert teacher_manager._build_teacher_engine_env(args)["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "false"
+    monkeypatch.setenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", "true")
+    assert teacher_manager._build_teacher_engine_env(args)["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"
