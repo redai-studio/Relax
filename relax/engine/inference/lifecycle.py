@@ -103,7 +103,23 @@ def managed_weight_update(fn: Callable[..., Any]) -> Callable[..., Any]:
             return outcome[0]
 
         token = rank_zero(lambda: ray.get(manager.begin_weight_update.remote()))
-        result = fn(self, *args, **kwargs)
+        local_error = None
+        result = None
+        try:
+            result = fn(self, *args, **kwargs)
+        except Exception as exc:
+            local_error = exc
+        if group is not None:
+            failures = [None] * dist.get_world_size(group=group)
+            failure = f"{type(local_error).__name__}: {local_error}" if local_error is not None else None
+            dist.all_gather_object(failures, failure, group=group)
+            if any(item is not None for item in failures):
+                failed_ranks = [rank for rank, item in enumerate(failures) if item is not None]
+                raise RuntimeError(
+                    f"Policy weight synchronization failed on ranks {failed_ranks}: {failures}"
+                ) from local_error
+        elif local_error is not None:
+            raise local_error
         if getattr(self, "_use_dcs_hybrid_weight_sync", False):
             rank_zero(lambda: ray.get(manager.end_weight_update.remote(token, uses_dcs=True)))
         else:

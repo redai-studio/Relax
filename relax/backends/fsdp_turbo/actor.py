@@ -38,6 +38,7 @@ from relax.backends.fsdp_turbo.model_utils import (
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, load_turbo_config, validate_turbo_config
 from relax.backends.fsdp_turbo.weight_update import FSDPTurboUpdateWeight
 from relax.distributed.ray.train_actor import TrainRayActor
+from relax.engine.inference.lifecycle import managed_weight_update
 from relax.engine.sft.runtime import (
     evaluation_step_for_rollout,
     is_sft_mode,
@@ -892,6 +893,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     # ------------------------------------------------------------------
 
     @torch.no_grad()
+    @managed_weight_update
     def update_weights(self) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return

@@ -69,7 +69,9 @@ def test_actor_preserves_groups_across_per_step_offload_and_weight_sync(monkeypa
     actor._train_state_offloader = SimpleNamespace(offload=Mock(), disable_during_update=nullcontext)
     actor.weight_updater = SimpleNamespace(update_weights=Mock())
     actor.rollout_manager = Mock()
-    actor.rollout_manager.get_rollout_engines_and_lock.remote.return_value = ([], None, 0, [], [])
+    actor.rollout_manager.pool_call.remote.side_effect = {
+        "get_rollout_engines_and_lock": ([], None, 0, [], [])
+    }.__getitem__
     destroy = Mock()
     monkeypatch.setattr(module, "get_gloo_group", lambda: None)
     monkeypatch.setattr(module.ray, "get", lambda value: value)

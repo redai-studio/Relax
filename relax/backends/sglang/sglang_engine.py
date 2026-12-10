@@ -534,6 +534,7 @@ class SGLangEngine(RayActor):
         self._is_scaled_out = register_sigterm_handler
         self._evicted = threading.Event()
         self._router_worker_id: str | None = None
+        self._router_registration_pending = False
         self._router_unregister_submitted = False
         self._sync_nextn_draft = False
         if register_sigterm_handler:
@@ -1192,8 +1193,9 @@ class SGLangEngine(RayActor):
 
         logger.info(f"Shutdown engine {getattr(self, 'server_host', None)}:{getattr(self, 'server_port', None)}...")
         try:
-            # Address allocation can fail before init creates server attributes.
-            if hasattr(self, "server_host") and hasattr(self, "server_port"):
+            # A POST may have succeeded without returning an ID. Conversely,
+            # startup and scale-out can roll back before any POST was sent.
+            if self._router_worker_id is not None or self._router_registration_pending:
                 if self.unregister_from_router(timeout=5.0) is False:
                     raise RuntimeError("Worker router removal is unconfirmed")
         finally:
@@ -1341,7 +1343,7 @@ class SGLangEngine(RayActor):
         worker_url = f"http://{self.server_host}:{self.server_port}"
         try:
             if required and (
-                getattr(self, "_router_registration_pending", False)
+                self._router_registration_pending
                 or (self._router_worker_id is not None and not self._router_unregister_submitted)
             ):
                 # A POST may be accepted before health registration completes.
@@ -1361,11 +1363,13 @@ class SGLangEngine(RayActor):
                 payload["labels"] = {"relax_actor_id": ray.get_runtime_context().get_actor_id()}
             if self.worker_type == "prefill" and bootstrap_port is not None:
                 payload["bootstrap_port"] = bootstrap_port
-            if required:
-                # The router may accept the worker before its HTTP response
-                # is lost. Reconcile that mutation instead of posting twice.
-                self._router_registration_pending = True
+            # A fresh registration cannot reuse a previous DELETE receipt.
+            if self._router_unregister_submitted:
                 self._router_worker_id = None
+                self._router_registration_pending = False
+                self._router_unregister_submitted = False
+            was_pending = self._router_registration_pending
+            self._router_registration_pending = True
             try:
                 response = requests.post(
                     f"http://{self.router_ip}:{self.router_port}/workers",
@@ -1373,10 +1377,9 @@ class SGLangEngine(RayActor):
                     timeout=30,
                 )
             except ConnectTimeout:
-                if required:
-                    self._router_registration_pending = False
+                self._router_registration_pending = was_pending
                 raise
-            if required and response.status_code >= 400:
+            if response.status_code >= 400:
                 # Client rejections and the router's queue errors prove
                 # that no registration was submitted. A gateway timeout
                 # or an unrecognized server error can still hide acceptance.
@@ -1392,7 +1395,7 @@ class SGLangEngine(RayActor):
                         and isinstance(body.get("error"), str)
                     )
                 if rejected:
-                    self._router_registration_pending = False
+                    self._router_registration_pending = was_pending
             response.raise_for_status()
             self._router_worker_id = None
             try:
@@ -1416,11 +1419,9 @@ class SGLangEngine(RayActor):
                     self._router_worker_id = worker_id
             if self._router_worker_id is None:
                 logger.warning(f"Router did not return a worker_id while registering engine {worker_url}.")
-            self._router_unregister_submitted = False
             if required:
-                self._router_registration_pending = True
                 self._wait_for_registered_pd_worker()
-                self._router_registration_pending = False
+            self._router_registration_pending = self._router_worker_id is None
             logger.info(f"Registered engine {worker_url} to router {self.router_ip}:{self.router_port}")
             return True
         except Exception as e:
