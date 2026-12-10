@@ -239,9 +239,9 @@ GPU 占卡进程由外部实验运维流程管理，按集群约定在运行前�
 可保留较大的逻辑 Group 窗口，同时单独限制每节点实际运行的 Harbor trial。
 
 两份 trial 均设置 `HARBOR_SESSION_CAPACITY_PER_NODE=56`，通过 `session_command.py`
-限制每节点最多 56 个物理 Session。任务先在节点本地 FIFO 中等候，获得槽位后才启动原有
+限制每节点同时授予最多 56 个 Session 槽位。任务先在节点本地 FIFO 中等候，获得槽位后才启动原有
 Harbor agent。设为 0 可关闭物理池并使用原入口；逻辑 Group 窗口由上述参数单独控制。
-每个 Session 物理资源释放后即可归还槽位，不等待其同组其他 Session 结束。Train 和 Eval
+每个 Session 确认物理资源释放后即可正常归还槽位，不等待其同组其他 Session 结束。Train 和 Eval
 共享同一节点池，Prepare 中已启动的 trial 也占物理槽位。启动监视器分别限制
 排队到物理槽位授予为 1800 秒、获得槽位到首个可用 IR 注册为 1800 秒，
 从 Session 启动监视器开始到首个 IR 注册的总上限为 3600 秒。
@@ -267,7 +267,7 @@ bash examples/claude_code_harbor/scripts/start.sh
 
 池状态位于节点本地 `${HARBOR_SIF_CACHE_ROOT}/session-pools/<run-scope-hash>/`，
 作用域由本轮 submission ID 传入；所有参与进程必须使用相同配额。
-槽位复用要求现有 `ResourceReleaseGuard` 对精确 Session/nonce 发布 `released`：
+正常槽位复用由现有 `ResourceReleaseGuard` 对精确 Session/nonce 发布 `released`：
 已确认独立 supervisor 退出，且其 subreaper 通过 `waitpid` 的 `ECHILD` 确认全部后代已回收。
 清理凭据还须匹配 Session、nonce、启动 attempt 和 supervisor PID；根进程退出、超时或逻辑完成不能替代证明。
 释放链路不读取 cgroup 文件；CPU／内存／PID 限额仍由 Apptainer 执行。
@@ -275,8 +275,14 @@ Agent 入口先持有资源证明，再由唯一 Environment 接管；在 Admiss
 环境的阶段失败，也会发布未分配资源的释放证明。IPC 收到 owner 校验后的 `release_ack`
 才删除 Session 目录；断连不代表确认，未确认的凭据与诊断保留。该 ACK 使用独立的 v3
 Launcher 协议和 socket 命名空间，不与运行中的旧 Launcher 混用。
-清理不确定时槽位保持隔离，不因 TTL 自动回收，也不撤销已成功导出的结果；应检查相应
-资源证明和诊断文件，而不是删除活跃池状态。新代码应先在真实 Harbor 沙箱验证该释放链，
+清理预算固定为内部 20 秒（TERM 10 秒、KILL 后 5 秒、剩余时间处理收养后代），adapter 等待 25 秒。
+清理不确定时先隔离 60 秒；之后在原 owner 已退出且槽位锁空闲的条件下，后续申请自动归还该
+槽位配额。旧记录缺少隔离时间时，从首次发现开始计满 60 秒。计时使用同 boot 的单调时钟，
+不增加配置项、定时服务或清理重试。活 owner、锁仍占用或身份读取不明时不强退。
+这种到期回收不代表物理资源已确认释放；原 `unknown` 凭据保留，池状态的 `forced_reclaims`
+保存旧 owner 和回收原因，明确标记 `physical_release_confirmed=false`，不替代核心的回执或 ACK。
+该策略接受残留资源叠加占用的风险，也不撤销已成功导出的结果；应检查资源证明和诊断文件，
+而不是删除活跃池状态。新代码应先在真实 Harbor 沙箱验证该释放链，
 再验收完整训练步、权重同步和有效组吞吐；CPU 槽位测试不代表端到端提速。
 
 `session_least_load` 独立管理 Router 路由绑定，Session 结束时释放该绑定；Router 的 seal ACK
