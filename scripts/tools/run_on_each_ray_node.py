@@ -106,6 +106,7 @@ def run_command(cmd: str, expose_gpus: bool = False, timeout: Optional[int] = No
     if expose_gpus:
         env.pop("CUDA_VISIBLE_DEVICES", None)
 
+    process = None
     try:
         # Use Popen for better control, with timeout
         process = subprocess.Popen(
@@ -157,6 +158,12 @@ def run_command(cmd: str, expose_gpus: bool = False, timeout: Optional[int] = No
             "returncode": -1,
             "timed_out": False,
         }
+    finally:
+        # Cooperative Ray cancellation raises KeyboardInterrupt in this worker.
+        # Reap its command before allowing that cancellation to leave the task.
+        if process is not None and process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
 
 
 def format_output(result: dict[str, Any], show_stdout_stderr: bool = True) -> str:
@@ -440,7 +447,7 @@ def main():
             except ray.exceptions.RayError as exc:
                 results[i] = {"node": node_addresses[i], "success": False, "error": str(exc)}
     for task, i in pending.items():
-        ray.cancel(task, force=True)
+        ray.cancel(task, force=False)
         results[i] = {
             "node": node_addresses[i],
             "success": False,

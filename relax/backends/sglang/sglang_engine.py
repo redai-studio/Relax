@@ -369,14 +369,18 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
-def _server_failure_context(server_args) -> str:
+def _server_failure_context(server_args, process_role: str = "http_server") -> str:
     """Collect device/library information in the process that failed."""
     import torch
 
     details = {
+        "process": process_role,
+        "pid": os.getpid(),
         "node": os.uname().nodename,
-        "host": getattr(server_args, "host", None),
-        "node_rank": getattr(server_args, "node_rank", None),
+        "host": server_args.get("host") if isinstance(server_args, dict) else getattr(server_args, "host", None),
+        "node_rank": (
+            server_args.get("node_rank") if isinstance(server_args, dict) else getattr(server_args, "node_rank", None)
+        ),
         "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
@@ -393,6 +397,28 @@ def _server_failure_context(server_args) -> str:
         except OSError:
             details[field] = "unavailable"
     return str(details)
+
+
+def _run_scheduler_with_diagnostics(*args, scheduler_entrypoint=None, **kwargs):
+    from sglang.srt.managers import scheduler
+
+    original_init = scheduler.Scheduler.__init__
+
+    def init(self, *init_args, **init_kwargs):
+        try:
+            original_init(self, *init_args, **init_kwargs)
+        except Exception:
+            server_args = init_args[0] if init_args else init_kwargs.get("server_args")
+            logger.exception("SGLang scheduler startup failed: %s", _server_failure_context(server_args, "scheduler"))
+            raise
+
+    # The vendor entrypoint catches initialization errors and signals its parent.
+    # Record the failing scheduler's libraries before that signal tears it down.
+    scheduler.Scheduler.__init__ = init
+    try:
+        return (scheduler_entrypoint or scheduler.run_scheduler_process)(*args, **kwargs)
+    finally:
+        scheduler.Scheduler.__init__ = original_init
 
 
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
@@ -421,6 +447,10 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
             _run_scheduler_with_model_loading_timeout,
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
         )
+    launch_kwargs["run_scheduler_process_func"] = functools.partial(
+        _run_scheduler_with_diagnostics,
+        scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+    )
     try:
         launch_server(server_args, **launch_kwargs)
     except Exception as exc:
@@ -491,7 +521,7 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
         p.join(timeout=5)
         raise RuntimeError(
             f"SGLang server failed at {server_args.url()}: pid={p.pid}, exitcode={p.exitcode}, "
-            f"{_server_failure_context(server_args)}"
+            f"{_server_failure_context(server_args, 'engine_actor')}"
         ) from exc
 
     return p
@@ -863,7 +893,12 @@ class SGLangEngine(RayActor):
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
-        server_args = ServerArgs(**server_args_dict)
+        try:
+            server_args = ServerArgs(**server_args_dict)
+        except Exception as exc:
+            raise RuntimeError(
+                f"SGLang argument initialization failed: {_server_failure_context(server_args_dict, 'engine_actor')}"
+            ) from exc
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )

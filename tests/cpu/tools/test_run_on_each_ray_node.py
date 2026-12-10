@@ -62,7 +62,7 @@ def test_node_commands_preserve_success_and_bound_missing_node(monkeypatch, caps
     assert all(not call.kwargs["scheduling_strategy"].soft for call in command.options.call_args_list)
     assert all(call.args[-1] == 2 for call in command.options.return_value.remote.call_args_list)
     if node_failure == "pending":
-        cancel.assert_called_once_with("lost", force=True)
+        cancel.assert_called_once_with("lost", force=False)
     else:
         cancel.assert_not_called()
 
@@ -72,3 +72,63 @@ def test_remote_command_honors_explicit_timeout(node_command, monkeypatch):
     result = node_command.run_command._function("sleep 10", timeout=1)
     assert result["success"] is False
     assert "timed out after 1 seconds" in result["error"]
+
+
+def test_cancelled_worker_reaps_command_process_group(node_command, tmp_path):
+    import ctypes
+    import json
+    import multiprocessing
+    import os
+    import shlex
+    import signal
+    import sys
+    import time
+
+    ready = tmp_path / "command.json"
+    code = (
+        "import json,os,subprocess,sys; from pathlib import Path; "
+        "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); "
+        f"Path({str(ready)!r}).write_text(json.dumps([os.getpid(),child.pid])); child.wait()"
+    )
+    command = f"exec {shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+
+    def worker():
+        # Own and reap the command's descendants even after its parent is killed.
+        assert ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            node_command.run_command._function(command, timeout=30)
+        except KeyboardInterrupt:
+            pass
+        while True:
+            try:
+                os.waitpid(-1, 0)
+            except ChildProcessError:
+                break
+
+    process = multiprocessing.get_context("fork").Process(target=worker)
+    process.start()
+    command_pids = []
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.exists():
+            assert time.monotonic() < deadline, "Command did not start"
+            time.sleep(0.01)
+        command_pids = json.loads(ready.read_text())
+        os.kill(process.pid, signal.SIGINT)
+        process.join(timeout=3)
+        assert not process.is_alive(), "Cancelled worker left its command group running"
+        assert process.exitcode == 0
+        for pid in command_pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+    finally:
+        if command_pids:
+            try:
+                os.killpg(command_pids[0], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        process.join(timeout=3)
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=3)
