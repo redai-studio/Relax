@@ -36,6 +36,15 @@ def _owner(role, model_id=None):
 
 
 @pytest.mark.asyncio
+async def test_partial_genrm_discovers_registered_judge():
+    from relax.engine.rollout.partial_genrm import PartialGenRM
+
+    _, manager = _owner(Role.GENRM)
+    judge = PartialGenRM(SimpleNamespace(_genrm_managers={"judge": manager}), None)
+    assert await judge._get_engine_urls("judge") == ["http://engine:16000"]
+
+
+@pytest.mark.asyncio
 async def test_genrm_managed_request_scores_again_after_replica_replacement(monkeypatch):
     from unittest.mock import Mock
 
