@@ -525,7 +525,7 @@ def test_actual_global_teardown_retires_old_receiver_even_when_reinit_fails(runt
     controller, _ = make_controller(runtime, {Roles.actor: service}, trace)
     controller.runtime_env = {}
     controller.config.use_agentic_rollout = False
-    controller._autoscaler_config = None
+    controller._autoscaler_apps = []
     controller._health_manager.stop = lambda **kwargs: trace.append("health_stop")
     controller._tq_legacy_init = True
     namespace = type(controller)._run_global_restart.__globals__

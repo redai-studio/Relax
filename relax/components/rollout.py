@@ -16,6 +16,12 @@ from ray import serve
 
 from relax.components.base import Base
 from relax.components.recovery import RecoveryGate
+from relax.components.scale_api import (
+    CancelAllScaleOutRequestsRequest,
+    CancelAllScaleOutRequestsResponse,
+    CancelResponse,
+    ScaleInAPIRequest,
+)
 from relax.distributed.coordination import PeerStepBarrier
 from relax.distributed.ray.placement_group import create_rollout_manager
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
@@ -40,7 +46,6 @@ class ScaleOutAPIRequest(BaseModel):
     - If engine_urls is provided: external mode. engine_urls are filtered to exclude engines already active
       in the system or currently being processed by in-flight scale-out requests (status in
       PENDING, CREATING, CONNECTING, HEALTH_CHECKING, WEIGHT_SYNCING, READY, ACTIVE).
-    - num_gpus_per_engine is always taken from args.rollout_num_gpus_per_engine.
     """
 
     model_name: str = Field(default="default", description="Target model name")
@@ -95,14 +100,6 @@ class EnginesInfoResponse(BaseModel):
     total_engines: int
 
 
-class CancelResponse(BaseModel):
-    """Response model for cancel operation."""
-
-    request_id: str
-    status: str
-    message: str
-
-
 class ListScaleOutRequestsResponse(BaseModel):
     """Response model for list scale-out requests endpoint."""
 
@@ -112,45 +109,7 @@ class ListScaleOutRequestsResponse(BaseModel):
     status_filter: Optional[str] = Field(None, description="Filter used: status")
 
 
-class CancelAllScaleOutRequestsRequest(BaseModel):
-    """Request model for cancel all scale-out requests."""
-
-    model_name: Optional[str] = Field(None, description="Filter: only cancel requests for this model")
-    status_filter: Optional[str] = Field(None, description="Filter: only cancel requests with this status")
-    dry_run: bool = Field(False, description="If true, preview what would be cancelled without actually cancelling")
-
-
-class CancelAllScaleOutRequestsResponse(BaseModel):
-    """Response model for cancel all scale-out requests."""
-
-    succeeded: List[str] = Field(..., description="List of cancelled request IDs")
-    skipped: List[dict] = Field(  # pyright: ignore[reportMissingTypeArgument]
-        ..., description="List of requests that couldn't be cancelled, with reasons"
-    )
-    total_count: int = Field(..., description="Total requests matching filters")
-    dry_run: bool = Field(..., description="Whether this was a dry-run")
-    filters: dict = Field(..., description="Filters that were applied")  # pyright: ignore[reportMissingTypeArgument]
-
-
 # ===================== Scale-In API Models =====================
-
-
-class ScaleInAPIRequest(BaseModel):
-    """API request model for scale-in operation."""
-
-    model_name: str = Field(default="default", description="Target model name")
-    num_replicas: int = Field(
-        default=0,
-        ge=0,
-        description="Target number of remaining replicas after scale-in. If > 0, takes priority over engine_urls.",
-    )
-    engine_urls: List[str] = Field(
-        default_factory=list,
-        description="Engine URLs to remove (e.g., ['http://localhost:30000', 'http://localhost:30001'])",
-    )
-    force: bool = Field(default=False, description="Force removal without waiting for drain")
-    timeout_secs: Optional[float] = Field(default=None, gt=0, description="Total timeout for the operation")
-    dry_run: bool = Field(default=False, description="Preview which engines would be removed without removing them")
 
 
 class ScaleInResponse(BaseModel):

@@ -6,7 +6,29 @@ import dataclasses
 import enum
 import time
 import uuid
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+
+if TYPE_CHECKING:
+    from relax.utils.scale_utils import ScaleOutFailure
+
+    from .rollout import EngineGroup
+
+
+class EngineGroupLifecycle(str, enum.Enum):
+    ACTIVE = "ACTIVE"
+    DRAINING = "DRAINING"
+    REMOVING = "REMOVING"
+    REMOVED = "REMOVED"
+
+
+@dataclasses.dataclass
+class EngineFinalizeResult:
+    """Outcome of finalizing a new engine group's registration."""
+
+    success: bool
+    group: "EngineGroup | None" = None
+    reason: "ScaleOutFailure | None" = None
 
 
 class ScaleOutStatus(str, enum.Enum):
@@ -16,6 +38,7 @@ class ScaleOutStatus(str, enum.Enum):
     CREATING = "CREATING"  # (ray_native) Creating Ray actors and starting SGLang
     CONNECTING = "CONNECTING"  # (external) Connecting to external engines
     HEALTH_CHECKING = "HEALTH_CHECKING"  # Engines started, running health checks
+    WAITING_FOR_WEIGHT_SYNC = "WAITING_FOR_WEIGHT_SYNC"  # Healthy, awaiting the next Actor FULL
     WEIGHT_SYNCING = "WEIGHT_SYNCING"  # Engines healthy, syncing weights
     READY = "READY"  # Weight sync complete, can accept requests
     ACTIVE = "ACTIVE"  # Registered to router, processing requests
@@ -135,6 +158,25 @@ class ScaleInStatus(str, enum.Enum):
     FAILED = "FAILED"
 
 
+SCALE_OUT_TERMINAL_STATUSES = frozenset(
+    {
+        ScaleOutStatus.ACTIVE.value,
+        ScaleOutStatus.PARTIAL.value,
+        ScaleOutStatus.FAILED.value,
+        ScaleOutStatus.CANCELLED.value,
+    }
+)
+SCALE_IN_TERMINAL_STATUSES = frozenset({ScaleInStatus.COMPLETED.value, ScaleInStatus.FAILED.value})
+
+
+def is_scale_request_terminal(action: Optional[str], status: Optional[str]) -> bool:
+    """Check for a terminal status, defaulting to scale-out for other
+    actions."""
+    if action == "scale_in":
+        return status in SCALE_IN_TERMINAL_STATUSES
+    return status in SCALE_OUT_TERMINAL_STATUSES
+
+
 @dataclasses.dataclass
 class ScaleInRequest:
     request_id: str
@@ -186,3 +228,20 @@ class ScaleInRequest:
             "failed_engines": self.failed_engines,
             "error_message": self.error_message,
         }
+
+
+def normalize_engine_addr(addr: str) -> str:
+    """Strip ``http://`` or ``https://`` scheme prefix from an engine address.
+
+    Engine URLs stored internally are bare ``host:port`` strings (e.g.
+    ``10.0.0.1:30000``), but callers of the scale-out / scale-in APIs may
+    pass fully-qualified URLs like ``http://10.0.0.1:30000``.  This helper
+    ensures consistent comparison by removing the scheme if present.
+
+    Note: ``get_url()`` on ``SGLangEngine`` returns ``http://host:port``,
+    so we also strip that when collecting existing engine addresses.
+    """
+    for prefix in ("http://", "https://"):
+        if addr.startswith(prefix):
+            return addr[len(prefix) :]
+    return addr

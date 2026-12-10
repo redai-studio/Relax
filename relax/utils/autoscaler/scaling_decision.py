@@ -13,32 +13,21 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 
+from relax.distributed.ray.rollout_scale_types import (
+    SCALE_IN_TERMINAL_STATUSES as SCALE_IN_TERMINAL_STATUSES,
+)
+from relax.distributed.ray.rollout_scale_types import (
+    SCALE_OUT_TERMINAL_STATUSES as SCALE_OUT_TERMINAL_STATUSES,
+)
+from relax.distributed.ray.rollout_scale_types import (
+    is_scale_request_terminal as is_scale_request_terminal,
+)
 from relax.utils.autoscaler.config import AutoscalerConfig
 from relax.utils.autoscaler.metrics_collector import AggregatedMetrics
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-
-
-SCALE_OUT_TERMINAL_STATUSES = frozenset({"ACTIVE", "PARTIAL", "FAILED", "CANCELLED"})
-SCALE_IN_TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED"})
-
-
-def is_scale_request_terminal(action: Optional[str], status: Optional[str]) -> bool:
-    """Return True if a scale request has reached a terminal status.
-
-    Args:
-        action: "scale_out" or "scale_in". Anything other than "scale_in" is
-            treated as scale-out (matching the existing default in the service).
-        status: The request status string (may be None).
-
-    Returns:
-        True if the status is terminal for the given action.
-    """
-    if action == "scale_in":
-        return status in SCALE_IN_TERMINAL_STATUSES
-    return status in SCALE_OUT_TERMINAL_STATUSES
 
 
 class ScalingAction(Enum):
@@ -140,8 +129,17 @@ class ScalingDecisionEngine:
         self.scale_in_conditions: Dict[str, Callable[[AggregatedMetrics], bool]] = {
             "token_usage_low": lambda m: m.avg_token_usage < config.scale_in_policy.token_usage_threshold,
             "no_queue": lambda m: m.total_queue_reqs <= config.scale_in_policy.queue_depth_threshold,
+            # Health probes can leave a sub-token/s rate after scoring stops.
+            # Treat that background rate as stable in empty GenRM snapshots.
             "throughput_stable": lambda m: (
-                m.throughput_variance < config.scale_in_policy.throughput_variance_threshold
+                (
+                    0.0
+                    if config.genrm_model is not None
+                    and m.total_queue_reqs == m.total_running_reqs == 0
+                    and 0.0 <= m.total_throughput < 1.0
+                    else m.throughput_variance
+                )
+                < config.scale_in_policy.throughput_variance_threshold
             ),
         }
 
@@ -478,7 +476,8 @@ class ScalingDecisionEngine:
         # Each engine can handle ~queue_depth_per_engine requests efficiently
         expected_queue = current * policy.queue_depth_per_engine
         if queue_depth > expected_queue:
-            queue_delta = max(1, (queue_depth - expected_queue) // (policy.queue_depth_per_engine * 2))
+            requests_per_increment = max(1, policy.queue_depth_per_engine * 2)
+            queue_delta = max(1, (queue_depth - expected_queue) // requests_per_increment)
         else:
             queue_delta = 0
 

@@ -19,6 +19,7 @@ from relax.utils import device as device_utils
 from relax.utils import megatron_bridge_utils
 from relax.utils.device import make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     LORA_ADAPTER_NAME,
@@ -135,6 +136,8 @@ class UpdateWeightFromTensor:
         self._ipc_gather_src = None
         self._ipc_engine = None
         self._model_update_groups = None
+        self._colocate_remote_full = False
+        self._uncertain_group_removal: str | None = None
         self.distributed_rollout_engines: list[ActorHandle] = []
 
     def prepare_for_recovery(
@@ -167,6 +170,9 @@ class UpdateWeightFromTensor:
         rollout_engine_lock: ActorHandle,
         engine_gpu_counts: Sequence[int] | None = None,
         engine_gpu_offsets: Sequence[int] | None = None,
+        *,
+        shared_engine_count: int | None = None,
+        remote_group_name: str | None = None,
     ) -> None:
         """Split colocated/distributed engines.
 
@@ -196,84 +202,121 @@ class UpdateWeightFromTensor:
         # Route via CUDA IPC only for engines on the same Ray node as the actor;
         # cross-node IPC fails with cudaErrorMapBufferObjectFailed.
         group = get_gloo_group()
-        node = ray.get_runtime_context().get_node_id()
-        requested = self.actor_weight_retention_requested
-        receiver_inputs = (
-            (engine_gpu_counts, engine_gpu_offsets, self.args.rollout_num_gpus_per_engine, self.quantization_config)
-            if requested
-            else None
-        )
-        reason = self.actor_weight_retention_fallback_reason if requested else None
-        if requested and (self._route_experts or (self.lora_enabled and self.lora_adapter_mode)):
-            reason = "LoRA adapters or explicit expert routing requires the original lifecycle"
-        status = (reason, self.actor_weight_retention_enabled)
-        infos = [None] * dist.get_world_size(group)
-        dist.all_gather_object(infos, (node, receiver_inputs, status), group=group)
-        gathered_actor_node_ids, peer_inputs, statuses = zip(*infos, strict=True)
-        if any(inputs != receiver_inputs for inputs in peer_inputs):
-            raise RuntimeError("Actor ranks disagree on weight retention settings")
-        engine_node_ids = [
-            info.get("node_id", "")
-            for info in ray.get([engine.get_pid_and_node_id.remote() for engine in rollout_engines])
-        ]
         receiver_layouts = None
-        if requested and all(reason is None for reason, _ in statuses):
-            receiver_layouts, reason = _query_receiver_layouts(
-                rollout_engines,
-                group,
-                validate=lambda layouts: validate_sglang_weight_sync_support(
-                    gathered_actor_node_ids,
-                    engine_node_ids,
+        if shared_engine_count is None:
+            node = ray.get_runtime_context().get_node_id()
+            requested = self.actor_weight_retention_requested
+            receiver_inputs = (
+                (
                     engine_gpu_counts,
                     engine_gpu_offsets,
-                    layouts,
                     self.args.rollout_num_gpus_per_engine,
-                    quantization_config=self.quantization_config,
-                ),
+                    self.quantization_config,
+                )
+                if requested
+                else None
             )
-            statuses = [(reason, was_enabled) for _, was_enabled in statuses]
-        self.actor_weight_retention_enabled = agree_actor_weight_retention(requested, statuses, group)
-        if requested and dist.get_rank(group) == 0:
-            logger.info(
-                "Actor weight retention requested=%s enabled=%s overlap=%s",
-                requested,
-                self.actor_weight_retention_enabled,
-                self.args.use_direct_gpu_weight_sync,
-            )
+            reason = self.actor_weight_retention_fallback_reason if requested else None
+            if requested and (self._route_experts or (self.lora_enabled and self.lora_adapter_mode)):
+                reason = "LoRA adapters or explicit expert routing requires the original lifecycle"
+            status = (reason, self.actor_weight_retention_enabled)
+            infos = [None] * dist.get_world_size(group)
+            dist.all_gather_object(infos, (node, receiver_inputs, status), group=group)
+            gathered_actor_node_ids, peer_inputs, statuses = zip(*infos, strict=True)
+            if any(inputs != receiver_inputs for inputs in peer_inputs):
+                raise RuntimeError("Actor ranks disagree on weight retention settings")
+            engine_node_ids = [
+                info.get("node_id", "")
+                for info in ray.get([engine.get_pid_and_node_id.remote() for engine in rollout_engines])
+            ]
+            if requested and all(reason is None for reason, _ in statuses):
+                receiver_layouts, reason = _query_receiver_layouts(
+                    rollout_engines,
+                    group,
+                    validate=lambda layouts: validate_sglang_weight_sync_support(
+                        gathered_actor_node_ids,
+                        engine_node_ids,
+                        engine_gpu_counts,
+                        engine_gpu_offsets,
+                        layouts,
+                        self.args.rollout_num_gpus_per_engine,
+                        quantization_config=self.quantization_config,
+                    ),
+                )
+                statuses = [(reason, was_enabled) for _, was_enabled in statuses]
+            self.actor_weight_retention_enabled = agree_actor_weight_retention(requested, statuses, group)
+            if requested and dist.get_rank(group) == 0:
+                logger.info(
+                    "Actor weight retention requested=%s enabled=%s overlap=%s",
+                    requested,
+                    self.actor_weight_retention_enabled,
+                    self.args.use_direct_gpu_weight_sync,
+                )
 
-        actor_node_id_set = {nid for nid in gathered_actor_node_ids if nid}
-        colocate_engine_nums = 0
-        for engine_node_id in engine_node_ids:
-            if not engine_node_id or engine_node_id not in actor_node_id_set:
-                break
-            colocate_engine_nums += 1
+            actor_node_id_set = {nid for nid in gathered_actor_node_ids if nid}
+            colocate_engine_nums = 0
+            for engine_node_id in engine_node_ids:
+                if not engine_node_id or engine_node_id not in actor_node_id_set:
+                    break
+                colocate_engine_nums += 1
+        else:
+            # Engine ownership comes from their PG, even on the same Ray node.
+            colocate_engine_nums = shared_engine_count
 
         self.use_distribute = len(rollout_engines) > colocate_engine_nums
+        self._colocate_remote_full = shared_engine_count is not None and self.use_distribute
         if self._route_experts and self.use_distribute:
             raise ValueError("Expert routing does not support mixed remote/colocated engines")
 
+        self.rollout_engines = rollout_engines[:colocate_engine_nums]
+        distributed_engines = rollout_engines[colocate_engine_nums:]
         if self.use_distribute:
-            self.rollout_engines = rollout_engines[:colocate_engine_nums]
-            self.distributed_rollout_engines = rollout_engines[colocate_engine_nums:]
-            distributed_gpu_counts = engine_gpu_counts[colocate_engine_nums:]
-            self._is_distributed_src_rank = (
-                mpu.get_data_parallel_rank(with_context_parallel=True) == 0
-                and mpu.get_tensor_model_parallel_rank() == 0
-                and mpu.get_pipeline_model_parallel_rank() == 0
-            )
-            self._group_name = "slime"
-            if self._is_distributed_src_rank:
-                if self._model_update_groups is not None:
-                    disconnect_rollout_engines_from_distributed(
-                        self.args, self._group_name, self._model_update_groups, self.distributed_rollout_engines
-                    )
-
-                self._model_update_groups = connect_rollout_engines_from_distributed(
-                    self.args,
-                    self._group_name,
-                    self.distributed_rollout_engines,
-                    engine_gpu_counts=distributed_gpu_counts,
+            if shared_engine_count is None:
+                self._is_distributed_src_rank = (
+                    mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+                    and mpu.get_tensor_model_parallel_rank() == 0
+                    and mpu.get_pipeline_model_parallel_rank() == 0
                 )
+                self.disconnect_distributed_group()
+                self._group_name = "slime"
+            else:
+                # The training rank that owns the FULL lease also owns the remote group.
+                # Megatron's DP group can be unloaded during weight export.
+                self._is_distributed_src_rank = dist.get_rank(group=get_gloo_group()) == 0
+                if remote_group_name is None:
+                    raise ValueError("Independent engines require a weight-update group name")
+                if self._model_update_groups is not None and self._group_name != remote_group_name:
+                    raise RuntimeError("Old rollout weight-update group still connected")
+                self._group_name = remote_group_name
+
+            error = None
+            if self._is_distributed_src_rank and self._model_update_groups is None:
+                connection_options = (
+                    {
+                        "max_retries": 1,
+                        "timeout_secs": Envs.RELAX_COLOCATE_NCCL_TIMEOUT_SECS,
+                        "remember_group": lambda group: setattr(self, "_model_update_groups", group),
+                    }
+                    if self._colocate_remote_full
+                    else {}
+                )
+                try:
+                    self._model_update_groups = connect_rollout_engines_from_distributed(
+                        self.args,
+                        self._group_name,
+                        distributed_engines,
+                        engine_gpu_counts=engine_gpu_counts[colocate_engine_nums:],
+                        **connection_options,
+                    )
+                except Exception as exc:
+                    if shared_engine_count is None:
+                        raise
+                    error = str(exc)
+            if shared_engine_count is not None:
+                self._wait_for_ipc([], error=error)
+        elif shared_engine_count is None:
+            self.disconnect_distributed_group()
+        self.distributed_rollout_engines = distributed_engines
 
         colocate_gpu_offsets = engine_gpu_offsets[:colocate_engine_nums]
         colocate_gpu_counts = engine_gpu_counts[:colocate_engine_nums]
@@ -337,6 +380,34 @@ class UpdateWeightFromTensor:
             end = start + colocate_gpu_counts[i]
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
+
+    def disconnect_distributed_group(self, group_name: str | None = None) -> None:
+        if group_name is not None and getattr(self, "_uncertain_group_removal", None) == group_name:
+            raise RuntimeError(f"Removal of weight-update group {group_name} failed without all acknowledgments")
+        if self._model_update_groups is None or (group_name is not None and self._group_name != group_name):
+            return
+        # Remote acknowledgments can fail after the local handle has been destroyed.
+        strict = group_name is not None
+        cleanup = {"on_local_destroy": lambda: setattr(self, "_model_update_groups", None)} if strict else {}
+        try:
+            disconnect_rollout_engines_from_distributed(
+                self.args,
+                self._group_name,
+                self._model_update_groups,
+                self.distributed_rollout_engines,
+                strict=strict,
+                **cleanup,
+            )
+        except Exception:
+            self._uncertain_group_removal = group_name
+            raise
+        self._model_update_groups = None
+
+    def abort_colocate_group(self, group_name: str) -> None:
+        if self._model_update_groups is not None and self._group_name == group_name:
+            self._model_update_groups.abort()
+            dist.destroy_process_group(self._model_update_groups)
+            self._model_update_groups = None
 
     def _configure_sync_process_groups(self) -> None:
         """Retain the audited iterator's communicator closure, independently of
@@ -544,11 +615,12 @@ class UpdateWeightFromTensor:
         # Pause/flush must cover both IPC and distributed-broadcast engines,
         # otherwise NCCL-path engines see torn reads and stale radix-KV cache.
         all_engines = list(self.rollout_engines) + list(self.distributed_rollout_engines)
+        collective_errors = retained or getattr(self, "_colocate_remote_full", False)
 
         rank = dist.get_rank()
 
         def call_engines(method: str, **kwargs) -> None:
-            if self._route_experts or retained:
+            if self._route_experts or collective_errors:
                 self._call_engines_and_wait(all_engines, method, **kwargs)
             elif rank == 0:
                 ray.get([getattr(engine, method).remote(**kwargs) for engine in all_engines])
@@ -619,11 +691,11 @@ class UpdateWeightFromTensor:
                     else:
                         self._wait_for_ipc(
                             prev_refs,
-                            error=("; ".join(dispatch_errors) or None) if retained else None,
+                            error=("; ".join(dispatch_errors) or None) if collective_errors else None,
                             all_ranks=retained,
                         )
                         prev_refs = []
-                        if dispatch_errors and not retained:
+                        if dispatch_errors and not collective_errors:
                             self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors))
                     prev_long_lived_tensors = long_lived_tensors
                     prev_refs, current_refs = current_refs, []
@@ -711,13 +783,14 @@ class UpdateWeightFromTensor:
                     error = str(exc) or type(exc).__name__
                 # A batched wait may fail before the other readers finish.
                 drain_ipc_refs(refs)
-        if not self._route_experts and not all_ranks:
+        if not self._route_experts and not all_ranks and not getattr(self, "_colocate_remote_full", False):
             if error is not None:
                 raise RuntimeError(f"Weight load failed: {error}")
             return
         # All ranks finish the same IPC rounds. Propagate a receiver failure
         # before anyone proceeds to another all-to-all or publishes a version.
-        raise_if_any_rank_failed(error, get_gloo_group(), "Routed weight load failed")
+        label = "Weight load" if getattr(self, "_colocate_remote_full", False) else "Routed weight load"
+        raise_if_any_rank_failed(error, get_gloo_group(), f"{label} failed")
 
     def _update_weights_adapter_mode(self) -> None:
         """LoRA adapter mode: sync base once, then push only the adapter each
@@ -1002,15 +1075,29 @@ class UpdateWeightFromTensor:
             all_refs.extend(refs_colocated)
 
         if self.use_distribute and self._is_distributed_src_rank:
-            refs_distributed = update_weights_from_distributed(
-                self._group_name,
-                self._model_update_groups,
-                self.weight_version,
-                self.distributed_rollout_engines,
-                hf_named_tensors,
+            timeout_args = (
+                {"timeout_secs": Envs.RELAX_COLOCATE_NCCL_TIMEOUT_SECS}
+                if getattr(self, "_colocate_remote_full", False)
+                else {}
             )
-            if refs_distributed:
-                all_refs.extend(refs_distributed)
+            try:
+                remote_refs = update_weights_from_distributed(
+                    self._group_name,
+                    self._model_update_groups,
+                    self.weight_version,
+                    self.distributed_rollout_engines,
+                    hf_named_tensors,
+                    **timeout_args,
+                )
+            except Exception as exc:
+                # A failed broadcast can leave remote receivers waiting for data.
+                # Only the IPC readers already submitted here hold source storage.
+                if dispatch_errors is None or not getattr(self, "_colocate_remote_full", False):
+                    drain_ipc_refs(all_refs)
+                    raise
+                dispatch_errors.append(str(exc))
+            else:
+                all_refs.extend(remote_refs)
 
         return all_refs, long_lived_tensors
 

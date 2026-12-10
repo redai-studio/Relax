@@ -130,26 +130,35 @@ async def test_partial_genrm_closes_transport_without_hiding_rollout_failure(mon
 @pytest.mark.parametrize("distributed", [False, True])
 async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkeypatch, distributed):
     entered = asyncio.Event()
-    requests = set()
+    requests = {}
+    submitted_ids = set()
+    aborted_ids = set()
     control_requests = []
 
     async def generate(request):
+        rid = (await request.json())["rid"]
         released = asyncio.Event()
-        requests.add(released)
-        entered.set()
+        requests[rid] = released
+        submitted_ids.add(rid)
+        if len(requests) == 2:
+            entered.set()
         try:
             await released.wait()
             return web.json_response(
                 {"text": "pre", "output_ids": [1], "meta_info": {"finish_reason": {"type": "abort"}}}
             )
         finally:
-            requests.discard(released)
+            del requests[rid]
 
     async def abort_request(request):
         control_requests.append(request.path)
         if request.path == "/abort_request":
-            for released in requests:
-                released.set()
+            payload = await request.json()
+            assert set(payload) == {"rid"}
+            rid = payload["rid"]
+            aborted_ids.add(rid)
+            if rid in requests:
+                requests[rid].set()
         return web.json_response({})
 
     async def workers(request):
@@ -170,7 +179,7 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
     args = Namespace(
         genrm_model_path="judge",
         genrm_sampling_config={},
-        reward_max_concurrency=1,
+        reward_max_concurrency=2,
         reward_num_workers=4,
         partial_rollout=True,
         sglang_router_ip="127.0.0.1",
@@ -218,13 +227,13 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
         state.pendings.update(tasks)
         try:
             await asyncio.wait_for(entered.wait(), timeout=3)
-            assert helper.active[base] == 2
             carried, protected = await asyncio.wait_for(sglang_rollout.abort(args, 1), timeout=3)
             assert len(carried) == 2 and not protected
             assert all(sample.status == Sample.Status.ABORTED and sample.abort_count == 1 for sample in samples)
             assert "/abort_request" in control_requests and "/policy/abort_request" in control_requests
+            assert len(submitted_ids) == 2 and submitted_ids == aborted_ids
         finally:
-            for released in requests:
+            for released in requests.values():
                 released.set()
             for task in tasks:
                 task.cancel()

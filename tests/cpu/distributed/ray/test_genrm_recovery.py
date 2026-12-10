@@ -17,6 +17,7 @@ builtin ``ConnectionError``, so it has to be listed explicitly.
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -25,7 +26,10 @@ import requests
 try:
     import ray
 
+    from relax.distributed.ray import genrm as genrm_module
     from relax.distributed.ray.genrm import GenRMManager, _is_engine_dead
+    from relax.distributed.ray.genrm_elastic import ElasticReplica
+    from relax.distributed.ray.placement_group import create_genrm_managers
 
     HAS_DEPS = True
 except ImportError:
@@ -159,3 +163,57 @@ def test_genrm_placement_keeps_engines_inside_their_gpu_region(
         assert owns_pg is False
         assert gpu_index == expected_index
         assert gpu_index + manager.num_gpu_per_engine <= len(pg[1])
+
+
+@pytest.mark.parametrize(
+    ("elastic_config", "expected_width", "expected_memory_fraction"),
+    [
+        (None, 8, 0.35),
+        ({"num_gpus_per_engine": 4, "engine_config": {"mem_fraction_static": 0.8}}, 4, 0.8),
+    ],
+    ids=["inherit-fixed-spec", "elastic-spec"],
+)
+def test_genrm_scale_out_uses_same_width_for_placement_and_engine(
+    monkeypatch, elastic_config, expected_width, expected_memory_fraction
+):
+    from relax.backends.sglang.sglang_engine import _compute_genrm_server_args
+    from relax.utils.arguments import _resolve_genrm_instances
+
+    args = SimpleNamespace(
+        genrm_instances=None,
+        genrm_model_path="/judge",
+        genrm_num_gpus=8,
+        genrm_num_gpus_per_engine=8,
+        genrm_engine_config={"mem_fraction_static": 0.35, "context_length": 16384},
+        genrm_sampling_config=None,
+        genrm_elastic_config=elastic_config,
+        num_gpus_per_node=8,
+        enable_affinity=False,
+        offload_rollout=False,
+        enable_mtp_training=False,
+        use_rollout_routing_replay=False,
+        fp16=False,
+        seed=42,
+    )
+    args._genrm_instances_resolved = _resolve_genrm_instances(args)
+    manager_actor = Mock()
+    monkeypatch.setattr(genrm_module, "GenRMManager", manager_actor)
+    create_genrm_managers(args, "fixed-pg")
+    manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    manager.args = manager_actor.options.return_value.remote.call_args.args[0]
+    manager.port_window_index = 0
+
+    allocate, start_pool = Mock(), Mock()
+    endpoint = ("localhost", 16500)
+    start_pool.return_value.get_engine_hosts_ports.return_value = [endpoint]
+    monkeypatch.setattr(genrm_module, "allocate_replica", allocate)
+    monkeypatch.setattr(genrm_module, "_GenRMEnginePool", start_pool)
+    manager._bring_up_elastic(ElasticReplica(rank=1), deadline=10.0)
+
+    engine_args = start_pool.call_args.args[0]
+    server_args, _ = _compute_genrm_server_args(engine_args, 0, None, 16501, *endpoint, base_gpu_id=0)
+    assert allocate.call_args.args[1] == engine_args.genrm_num_gpus == server_args["tp_size"] == expected_width
+    assert server_args["mem_fraction_static"] == expected_memory_fraction
+    assert server_args["context_length"] == 16384
+    assert manager.args.genrm_num_gpus_per_engine == 8
+    assert manager.args.genrm_engine_config == {"mem_fraction_static": 0.35, "context_length": 16384}

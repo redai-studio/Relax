@@ -7,13 +7,29 @@ This module implements a simplified manager for genRM engines, built on top of
 onload/offload) with GenRM-specific placement and engine wiring.
 """
 
+import copy
 import logging
+import time
+from collections.abc import Callable
+from functools import partial
+from threading import Event, Thread
 
 import ray
 
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.backends.sglang.sglang_engine import GenRMEngine
-from relax.core.node_group_affinity import with_control_plane_affinity
+from relax.core.node_group_affinity import (
+    genrm_elastic_enabled,
+    get_genrm_scale_out_node_group,
+    with_control_plane_affinity,
+)
+from relax.distributed.ray.genrm_elastic import (
+    ElasticReplica,
+    GenRMElasticPool,
+    allocate_replica,
+    remaining,
+    wait_for_replica,
+)
 from relax.distributed.ray.multi_engine_manager import MultiEngineManager, _is_engine_dead  # noqa: F401
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
 from relax.utils.http_utils import init_http_client
@@ -30,18 +46,19 @@ _GENRM_PORT_WINDOW_SIZE = 1000
 _MAX_PORT = 65535
 
 
-@ray.remote
-class GenRMManager(MultiEngineManager):
-    """Manager for GenRM engines.
-
-    This is a simplified version of RolloutManager focused on:
-    - Initializing genRM engines
-    - Health checking
-    - Onload/offload operations
-    """
-
-    def __init__(self, args, pg, bundle_offset: int = 0, port_window_index: int = 0):
-        init_http_client(args)
+class _GenRMEnginePool(MultiEngineManager):
+    def __init__(
+        self,
+        args,
+        pg,
+        bundle_offset: int = 0,
+        port_window_index: int = 0,
+        *,
+        elastic_replica: bool = False,
+        wait_for_startup: Callable | None = None,
+    ):
+        if not elastic_replica:
+            init_http_client(args)
 
         num_gpu_per_engine = min(args.genrm_num_gpus_per_engine, args.num_gpus_per_node)
         num_slots = 0 if args.debug_train_only else args.genrm_num_gpus // num_gpu_per_engine
@@ -51,22 +68,24 @@ class GenRMManager(MultiEngineManager):
         self.num_gpu_per_engine = num_gpu_per_engine
         self.bundle_offset = bundle_offset
         self.port_window_index = port_window_index
+        self._elastic_replica = elastic_replica
+        self._ports_split = elastic_replica or genrm_elastic_enabled(args)
+        if self._ports_split:
+            args = copy.copy(args)
+            args.genrm_engine_config = {"enable_metrics": True, **(args.genrm_engine_config or {})}
+        self._placement_hosts = None
+        self._placement_nodes: tuple[str, ...] = ()
+        self._elastic_drained = False
+        self._wait_for_startup = wait_for_startup or ray.get
 
         super().__init__(
             args,
             num_slots=num_slots,
             nodes_per_engine=nodes_per_engine,
             engine_actor_cls=GenRMEngine,
-            skip_init=args.debug_train_only,
+            skip_init=args.debug_train_only or elastic_replica,
             log_prefix="GenRM",
         )
-        self.num_new_engines = len(self.engines)
-        self.genrm_engine_lock = Lock.options(
-            **with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})
-        ).remote()
-
-    def get_genrm_engines_and_lock(self):
-        return self.engines, self.genrm_engine_lock, self.num_new_engines
 
     def get_engine_hosts_ports(self):
         """Return a list of (host, port) tuples for each live genRM engine.
@@ -87,12 +106,15 @@ class GenRMManager(MultiEngineManager):
         The list is also compacted over dead engines, so callers must swap it
         and any derived round-robin state together.
         """
-        results = []
+        return list(self._baseline_endpoints().values())
+
+    def _baseline_endpoints(self) -> dict[int, tuple[str, int]]:
+        results = {}
         for rank in range(0, len(self.all_engines), self.nodes_per_engine):
             engine = self.all_engines[rank]
             if engine is not None and rank in self._engine_addr_and_ports:
                 info = self._engine_addr_and_ports[rank]
-                results.append((info["host"], info["port"]))
+                results[rank // self.nodes_per_engine] = (info["host"], info["port"])
         return results
 
     # ------------------------------------------------------------------
@@ -138,15 +160,285 @@ class GenRMManager(MultiEngineManager):
         env_vars.update(genrm_engine_env_vars(engine_config))
         return env_vars
 
-    def _allocate_engine_addr_and_ports(self, *, new_engines):
+    def _allocate_engine_addr_and_ports(self, *, new_engines, deadline: float | None = None):
         return _allocate_genrm_engine_addr_and_ports(
             args=self.args,
             new_engines=new_engines,
             port_window_index=self.port_window_index,
+            port_partition=int(self._elastic_replica) if self._ports_split else None,
+            deadline=deadline,
+            wait_for_startup=self._wait_for_startup,
         )
 
+    def _build_engine_ctor_kwargs(self, rank: int) -> dict:
+        return {"register_sigterm_handler": True} if self._elastic_replica else {}
 
-def _allocate_genrm_engine_addr_and_ports(*, args, new_engines, port_window_index=0):
+    def start_elastic(self, deadline: float) -> None:
+        wait = self._wait_for_startup
+        self._init_engines(
+            list(range(len(self.all_engines))), deadline=deadline, cleanup_on_failure=False, wait_for_init=wait
+        )
+        # Record every node's session before any rank can load the model.
+        timeout = remaining(deadline)
+        self._placement_hosts = wait(
+            [engine.get_elastic_server_info.remote(timeout=timeout) for engine in self.all_engines], timeout=timeout
+        )
+        timeout = remaining(deadline)
+        wait([engine.start_elastic_server.remote(timeout=timeout) for engine in self.all_engines], timeout=timeout)
+        if not wait(self.engines[0].health_generate.remote(), timeout=remaining(deadline)):
+            raise RuntimeError("New GenRM replica failed its health check")
+
+    def eviction_requested(self, *, require_response: bool = False) -> bool:
+        try:
+            refs = [engine.requires_elastic_retirement.remote() for engine in self.all_engines if engine is not None]
+            if len(refs) != len(self.all_engines):
+                return True
+            ready, pending = ray.wait(refs, num_returns=len(refs), timeout=2)
+            return any(ray.get(ref) for ref in ready) or (require_response and bool(pending))
+        except ray.exceptions.RayActorError:
+            return True
+        except ray.exceptions.RayError:
+            logger.warning("Could not verify GenRM replica eviction intent", exc_info=True)
+            return require_response
+
+    def retire_elastic(self, deadline: float, *, drain: bool, fence: bool, force: bool = False) -> None:
+        if (force or drain) and not self._elastic_drained:
+            head = self.engines[0]
+            if head is not None and force:
+                # Let SGLang report an abort/prefix when possible, then stop even
+                # if a stalled backend cannot acknowledge the pause.
+                timeout = min(2.0, remaining(deadline) / 2)
+                try:
+                    ray.get(head.pause_generation.remote(timeout=timeout), timeout=timeout)
+                except Exception:
+                    logger.warning("Could not pause GenRM before forced retirement", exc_info=True)
+            elif head is not None:
+                try:
+                    ray.get(
+                        head.drain_elastic.remote(fence=fence, timeout=remaining(deadline)),
+                        timeout=remaining(deadline),
+                    )
+                except ray.exceptions.RayActorError:
+                    # A vanished actor's node or server session is verified below.
+                    pass
+                except ConnectionError:
+                    # A dead server will never answer a drain. Its process
+                    # session is still checked by shutdown_elastic below.
+                    if ray.get(head.elastic_server_alive.remote(), timeout=remaining(deadline)):
+                        raise
+            self._elastic_drained = True
+        for rank, engine in enumerate(self.all_engines):
+            if engine is None:
+                continue
+            try:
+                timeout = remaining(deadline)
+                ray.get(engine.shutdown_elastic.remote(timeout=timeout), timeout=timeout)
+            except ray.exceptions.RayActorError:
+                if not self._confirmed_gone(rank, deadline):
+                    raise
+            else:
+                ray.kill(engine)
+            self.all_engines[rank] = None
+
+    def _confirmed_gone(self, rank: int, deadline: float) -> bool:
+        from relax.utils.process_utils import check_server_session_exit
+
+        if self._placement_hosts is None:
+            # The dead actor could only have spawned a gated child. It cannot
+            # start SGLang and the parent-death guard terminates it.
+            return True
+        node_id = self._placement_nodes[rank]
+        if not any(node["Alive"] and node["NodeID"] == node_id for node in ray.nodes()):
+            return True
+        return check_server_session_exit(self._placement_hosts[rank], timeout=remaining(deadline))
+
+
+@ray.remote(concurrency_groups={"genrm_scale": 1, "genrm_routing": 1})
+class GenRMManager(_GenRMEnginePool):
+    """Run baseline phase changes and elastic operations independently."""
+
+    def __init__(self, args, pg, bundle_offset: int = 0, port_window_index: int = 0):
+        super().__init__(args, pg, bundle_offset, port_window_index)
+        self.num_new_engines = len(self.engines)
+        self.genrm_engine_lock = Lock.options(
+            **with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})
+        ).remote()
+        self._elastic = (
+            GenRMElasticPool(
+                len(self.engines),
+                self._baseline_endpoints(),
+                keep_partial=args.scale_out_partial_success_policy == "keep_partial",
+            )
+            if genrm_elastic_enabled(args)
+            else None
+        )
+        self._maintenance_stop = Event()
+        self._maintenance: Thread | None = None
+
+    def get_genrm_engines_and_lock(self):
+        return self.engines, self.genrm_engine_lock, self.num_new_engines
+
+    def onload(self, tags: list[str] | None = None) -> None:
+        super().onload(tags)
+        if self._elastic is not None:
+            self._elastic.publish_baseline(self._baseline_endpoints())
+
+    def offload(self) -> None:
+        if self._elastic is not None:
+            self._elastic.publish_baseline({}, offloaded=True)
+        super().offload()
+
+    @ray.method(concurrency_group="genrm_routing")
+    def admit_genrm_request(self, request_id: str) -> tuple[str, int] | None:
+        return self._elastic.admit(request_id) if self._elastic is not None else None
+
+    @ray.method(concurrency_group="genrm_routing")
+    def finish_genrm_request(self, request_id: str, uncertain: bool = False) -> bool:
+        return self._elastic is not None and self._elastic.finish(request_id, uncertain=uncertain)
+
+    @ray.method(concurrency_group="genrm_routing")
+    def describe_genrm(self) -> dict:
+        if self._elastic is not None:
+            return self._elastic.describe()
+        return {
+            "engines": [
+                {"rank": rank, "url": f"http://{host}:{port}", "status": "active", "elastic": False}
+                for rank, (host, port) in self._baseline_endpoints().items()
+            ],
+            "current_replicas": len(self.engines),
+            "min_replicas": len(self.engines),
+            "offloaded_replicas": 0,
+            "active_requests": 0,
+            "draining_replicas": 0,
+        }
+
+    @ray.method(concurrency_group="genrm_routing")
+    def get_scale_status(self, direction: str, request_id: str) -> dict | None:
+        return self._elastic.status(direction, request_id) if self._elastic is not None else None
+
+    @ray.method(concurrency_group="genrm_routing")
+    def list_genrm_scale_requests(self, direction: str, status: str | None = None) -> list[dict]:
+        return self._elastic.list_requests(direction, status) if self._elastic is not None else []
+
+    @ray.method(concurrency_group="genrm_routing")
+    def cancel_genrm_scale_out(self, request_id: str) -> dict | None:
+        return self._elastic.cancel_scale_out(request_id) if self._elastic is not None else None
+
+    @ray.method(concurrency_group="genrm_routing")
+    def cancel_genrm_scale_out_requests(self, status: str | None, dry_run: bool) -> dict:
+        if self._elastic is None:
+            return {"succeeded": [], "skipped": []}
+        return self._elastic.cancel_scale_out_requests(status, dry_run)
+
+    @ray.method(concurrency_group="genrm_routing")
+    def request_scale(
+        self,
+        direction: str,
+        target: int,
+        timeout: float,
+        *,
+        engine_urls: tuple[str, ...] = (),
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict:
+        if self._elastic is None or self.args.rollout_external:
+            return {"status": "INVALID", "error_message": "Use --genrm-elastic with local GenRM engines"}
+        receipt, launch = self._elastic.reserve(
+            direction, target, timeout, engine_urls=engine_urls, force=force, dry_run=dry_run
+        )
+        if launch is not None:
+            manager = ray.get_runtime_context().current_actor
+            manager.execute_genrm_scale.remote(launch)
+            if self._maintenance is None:
+                interval = getattr(self.args, "eviction_check_interval", 10.0)
+                self._maintenance = Thread(target=self._maintain, args=(manager, interval), daemon=True)
+                self._maintenance.start()
+        return receipt
+
+    def _maintain(self, manager, interval: float) -> None:
+        cleanup = None
+        while not self._maintenance_stop.wait(interval):
+            try:
+                # Fence a signalled replica even while the scale lane waits for GPUs.
+                self._elastic.fence_evicted_replicas()
+                if cleanup is not None and ray.wait([cleanup], timeout=0)[0]:
+                    ray.get(cleanup)
+                    cleanup = None
+                if cleanup is None and self._elastic.needs_cleanup():
+                    cleanup = manager.maintain_genrm_replicas.remote()
+            except ray.exceptions.RayActorError:
+                return
+            except Exception:
+                cleanup = None
+                logger.exception("GenRM elastic maintenance failed")
+
+    @ray.method(concurrency_group="genrm_scale")
+    def maintain_genrm_replicas(self) -> None:
+        self._elastic.retry_cleanup()
+
+    @ray.method(concurrency_group="genrm_scale")
+    def execute_genrm_scale(self, request_id: str) -> None:
+        self._elastic.execute(request_id, self._bring_up_elastic)
+
+    def _bring_up_elastic(self, replica: ElasticReplica, deadline: float) -> None:
+        def poll():
+            if self._elastic.stopping():
+                raise RuntimeError("GenRM scale-out stopped")
+            if self._elastic.needs_cleanup():
+                # A retiring replica may hold the GPUs the candidate needs.
+                self._elastic.retry_cleanup(deadline=min(deadline, time.monotonic() + 2))
+
+        wait = partial(wait_for_replica, poll=poll)
+        elastic_config = getattr(self.args, "genrm_elastic_config", None)
+        width = self.args.genrm_num_gpus_per_engine
+        if elastic_config is not None:
+            width = elastic_config["num_gpus_per_engine"]
+        binding = allocate_replica(
+            replica,
+            width,
+            self.args.num_gpus_per_node,
+            get_genrm_scale_out_node_group(self.args),
+            deadline,
+            wait,
+        )
+        config = copy.copy(self.args)
+        config.genrm_num_gpus = width
+        config.genrm_num_gpus_per_engine = width
+        if elastic_config is not None:
+            config.genrm_engine_config = elastic_config["engine_config"]
+        config._genrm_colocate_with_rollout = False
+        config.colocate = False
+        config._genrm_elastic_replica = True
+        replica.pool = _GenRMEnginePool(
+            config, binding, port_window_index=self.port_window_index, elastic_replica=True, wait_for_startup=wait
+        )
+        replica.pool._placement_nodes = replica.nodes
+        replica.pool.start_elastic(deadline)
+        (replica.endpoint,) = replica.pool.get_engine_hosts_ports()
+
+    @ray.method(concurrency_group="genrm_routing")
+    def stop_genrm_admission(self) -> None:
+        self._maintenance_stop.set()
+        if self._elastic is not None:
+            self._elastic.stop_admission()
+
+    @ray.method(concurrency_group="genrm_scale")
+    def shutdown_elastic_replicas(self, *, force: bool = False) -> None:
+        self._elastic.close(force=force)
+
+    def shutdown(self, *, force: bool = False) -> None:
+        self.stop_genrm_admission()
+        try:
+            if self._elastic is not None:
+                manager = ray.get_runtime_context().current_actor
+                ray.get(manager.shutdown_elastic_replicas.remote(force=force))
+        finally:
+            super().shutdown()
+
+
+def _allocate_genrm_engine_addr_and_ports(
+    *, args, new_engines, port_window_index=0, port_partition=None, deadline=None, wait_for_startup=ray.get
+):
     """Allocate network addresses and ports for genRM engines.
 
     Similar to _allocate_rollout_engine_addr_and_ports_normal but for genRM.
@@ -165,6 +457,15 @@ def _allocate_genrm_engine_addr_and_ports(*, args, new_engines, port_window_inde
             f"GenRM port window index {port_window_index} is out of range; "
             f"at most {(_MAX_PORT - _GENRM_PORT_BASE + 1) // _GENRM_PORT_WINDOW_SIZE} instances are supported."
         )
+    if port_partition is not None:
+        midpoint = window_start + _GENRM_PORT_WINDOW_SIZE // 2
+        if port_partition == 0:
+            window_end = midpoint - 1
+        else:
+            window_start = midpoint
+
+    def get(ref):
+        return wait_for_startup(ref, timeout=None if deadline is None else remaining(deadline))
 
     num_engines_per_node = max(1, min(args.num_gpus_per_node, args.genrm_num_gpus) // args.genrm_num_gpus_per_engine)
     engine_config = args.genrm_engine_config or {}
@@ -184,7 +485,7 @@ def _allocate_genrm_engine_addr_and_ports(*, args, new_engines, port_window_inde
 
             def port(consecutive=1):
                 nonlocal start_port
-                _, port = ray.get(
+                _, port = get(
                     engine._get_current_node_ip_and_free_port.remote(
                         start_port=start_port,
                         consecutive=consecutive,
@@ -195,7 +496,7 @@ def _allocate_genrm_engine_addr_and_ports(*, args, new_engines, port_window_inde
                 return port
 
             def addr():
-                addr, _ = ray.get(engine._get_current_node_ip_and_free_port.remote())
+                addr, _ = get(engine._get_current_node_ip_and_free_port.remote())
                 return addr
 
             return addr, port

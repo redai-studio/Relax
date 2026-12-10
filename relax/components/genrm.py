@@ -19,15 +19,25 @@ from typing import Any, List, Optional, Union
 
 import httpx
 import ray
-from fastapi import FastAPI
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, model_validator
 from ray import serve
 from ray.serve.schema import LoggingConfig
 
 from relax.components.base import Base
+from relax.components.scale_api import (
+    CancelAllScaleOutRequestsRequest,
+    CancelAllScaleOutRequestsResponse,
+    CancelResponse,
+    ScaleInAPIRequest,
+)
+from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.distributed.ray.placement_group import create_genrm_managers
+from relax.distributed.ray.rollout_scale_types import ScaleInStatus, ScaleOutStatus, is_scale_request_terminal
 from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.env import Envs
+from relax.utils.genrm_client import GenRMUnavailable, genrm_request_lease
 from relax.utils.logging_utils import get_logger
 
 
@@ -95,6 +105,25 @@ class GenerateResponse(BaseModel):
     """
 
     response: str
+
+
+class GenRMScaleRequest(BaseModel):
+    model_name: str | None = None
+    num_replicas: int = Field(ge=1, strict=True)
+    timeout_secs: float = Field(default=300, gt=0, allow_inf_nan=False)
+    wait: bool = True
+
+
+class GenRMScaleInRequest(GenRMScaleRequest, ScaleInAPIRequest):
+    """Scale in by target count or by elastic engine URL."""
+
+    num_replicas: int = Field(default=0, ge=0, strict=True)
+
+    @model_validator(mode="after")
+    def require_target(self) -> "GenRMScaleInRequest":
+        if not self.num_replicas and not self.engine_urls:
+            raise ValueError("Specify a positive num_replicas or engine_urls")
+        return self
 
 
 class _EngineCacheState:
@@ -174,6 +203,7 @@ class GenRM(Base):
             _GENRM_HTTP_MAX_CONNECTIONS,
         )
         self.config = config
+        self._elastic = genrm_elastic_enabled(config)
         self.healthy = healthy
         self.role = role
 
@@ -213,7 +243,7 @@ class GenRM(Base):
         """
         return None
 
-    @app.post("/generate")
+    @app.post("/generate", responses={503: {"description": "GenRM is temporarily unavailable. Retry the request."}})
     async def generate(self, request: GenerateRequest) -> GenerateResponse:
         """Generate response for given chat messages.
 
@@ -234,6 +264,8 @@ class GenRM(Base):
             response = output.get("text", "").strip()
             return GenerateResponse(response=response)
 
+        except HTTPException:
+            raise
         except Exception as e:
             self._logger.error(f"GenRM generation failed (route_key={request.route_key}): {e}")
             raise
@@ -284,7 +316,7 @@ class GenRM(Base):
         Returns:
             Dict containing at least {"text": str} from the SGLang server.
         """
-        key, idx, host, port = self._pick_engine(route_key)
+        key = self._resolve_instance_key(route_key)
         spec = self.instance_specs[key]
         # ensure plain list — some tokenizers return BatchEncoding which is not JSON-serializable
         # Tokenization (chat-template render + encode) is synchronous CPU work; run it in a
@@ -335,26 +367,182 @@ class GenRM(Base):
         # bursty colocate contention), absorbing them before they surface as a 500
         # to the client. Set 1 to disable.
         retry_attempts = Envs.GENRM_ENGINE_RETRY_ATTEMPTS
-        for _attempt in range(1, retry_attempts + 1):
+        for attempt in range(1, retry_attempts + 1):
             try:
-                resp = await self._http_client.post(f"http://{host}:{port}/generate", json=payload)
-                resp.raise_for_status()
-                break
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                status = int(getattr(getattr(e, "response", None), "status_code", 0) or 0)
-                if (status == 0 or status >= 500) and _attempt < retry_attempts:
+                if self._elastic:
+                    async with genrm_request_lease(self.genrm_managers[key]) as lease:
+                        lease.dispatched = True
+                        try:
+                            resp = await self._http_client.post(
+                                f"{lease.url}/generate", json={**payload, "rid": lease.request_id}
+                            )
+                            resp.raise_for_status()
+                        except httpx.HTTPStatusError as error:
+                            if not lease.observe_error(error):
+                                raise
+                        else:
+                            output = resp.json()
+                            if lease.observe_response(output) != "abort":
+                                return output
+                    raise HTTPException(
+                        status_code=503, detail="GenRM generation was interrupted", headers={"Retry-After": "1"}
+                    )
+                else:
+                    _, _, host, port = self._pick_engine(route_key)
+                    resp = await self._http_client.post(f"http://{host}:{port}/generate", json=payload)
+                    resp.raise_for_status()
+                return resp.json()
+            except GenRMUnavailable as e:
+                raise HTTPException(status_code=503, detail=str(e), headers={"Retry-After": "1"}) from e
+            except httpx.HTTPError as e:
+                status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else 0
+                if (status == 0 or status >= 500) and attempt < retry_attempts:
                     # A transport error means this engine may be gone and its
                     # replacement will come back on a different port, so drop the
                     # cache and re-pick — retrying the same dead host is useless.
-                    if status == 0:
+                    if status == 0 and not self._elastic:
                         self._engine_caches[key].invalidate()
-                    key, idx, host, port = self._pick_engine(route_key)
-                    await asyncio.sleep(0.3 * _attempt)
+                    await asyncio.sleep(0.3 * attempt)
                     continue
                 raise
-        return resp.json()
+        raise RuntimeError("GenRM retry limit must be positive")
+
+    def _scale_manager(self, model_name: str | None) -> tuple[str, Any]:
+        try:
+            key = self._resolve_instance_key(model_name)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return key, self.genrm_managers[key]
+
+    def _scale_managers(self, model_name: str | None) -> dict[str, Any]:
+        if model_name is None:
+            return self.genrm_managers
+        key, manager = self._scale_manager(model_name)
+        return {key: manager}
+
+    @app.get("/engines")
+    async def engines(self, model_name: str | None = None) -> dict:
+        managers = self._scale_managers(model_name)
+        refs = [manager.describe_genrm.remote() for manager in managers.values()]
+        results = await asyncio.gather(*refs, return_exceptions=True)
+        models = {}
+        issues = []
+        for key, capacity in zip(managers, results, strict=True):
+            if isinstance(capacity, BaseException):
+                issues.append({"scope": key, "reason": "discovery_error"})
+                continue
+            engine_rows = capacity.pop("engines")
+            models[key] = {**capacity, "engine_groups": [{"engines": engine_rows}]}
+        return {"role": "genrm", "models": models, "observation": {"complete": not issues, "issues": issues}}
+
+    async def _scale(self, direction: str, request: GenRMScaleRequest) -> Any:
+        key, manager = self._scale_manager(request.model_name)
+        options = {}
+        if isinstance(request, GenRMScaleInRequest):
+            options = {"engine_urls": tuple(request.engine_urls), "force": request.force, "dry_run": request.dry_run}
+        result = await manager.request_scale.remote(direction, request.num_replicas, request.timeout_secs, **options)
+        if result["status"] == "INVALID":
+            raise HTTPException(status_code=400, detail=result["error_message"])
+        if result["status"] == "CONFLICT":
+            raise HTTPException(status_code=409, detail=result["error_message"])
+        if request.wait and result["status"] != "NOOP":
+            request_id = result["request_id"]
+            deadline = time.monotonic() + request.timeout_secs
+            while not is_scale_request_terminal(f"scale_{direction}", result["status"]):
+                if time.monotonic() >= deadline:
+                    raise HTTPException(status_code=504, detail={"request_id": request_id, "model_name": key})
+                await asyncio.sleep(0.25)
+                result = await manager.get_scale_status.remote(direction, request_id)
+                if result is None:
+                    raise HTTPException(status_code=404, detail=f"Unknown GenRM operation {request_id}")
+        result["model_name"] = key
+        if result["status"] == "FAILED":
+            return JSONResponse(result, status_code=503)
+        return result
+
+    @app.post("/scale_out")
+    async def scale_out(self, request: GenRMScaleRequest) -> Any:
+        return await self._scale("out", request)
+
+    @app.post("/scale_in")
+    async def scale_in(self, request: GenRMScaleInRequest) -> Any:
+        return await self._scale("in", request)
+
+    @staticmethod
+    def _validate_scale_filter(direction: str, status: str | None) -> None:
+        statuses = ScaleOutStatus if direction == "out" else ScaleInStatus
+        if status is not None and status not in {state.value for state in statuses}:
+            raise HTTPException(status_code=400, detail=f"Invalid scale-{direction} status: {status!r}")
+
+    async def _list_scale_requests(self, direction: str, model_name: str | None, status: str | None) -> dict:
+        self._validate_scale_filter(direction, status)
+        managers = self._scale_managers(model_name)
+        replies = await asyncio.gather(
+            *(manager.list_genrm_scale_requests.remote(direction, status) for manager in managers.values())
+        )
+        operations = [{**row, "model_name": key} for key, rows in zip(managers, replies, strict=True) for row in rows]
+        operations.sort(key=lambda row: row["created_at"], reverse=True)
+        return {
+            "requests": operations,
+            "total_count": len(operations),
+            "model_name": model_name,
+            "status_filter": status,
+        }
+
+    @app.get("/scale_out")
+    async def list_scale_out_requests(self, model_name: str | None = None, status: str | None = None) -> dict:
+        return await self._list_scale_requests("out", model_name, status)
+
+    @app.get("/scale_in")
+    async def list_scale_in_requests(self, model_name: str | None = None, status: str | None = None) -> dict:
+        return await self._list_scale_requests("in", model_name, status)
+
+    async def _scale_status(self, direction: str, request_id: str, model_name: str | None) -> dict:
+        for key, manager in self._scale_managers(model_name).items():
+            result = await manager.get_scale_status.remote(direction, request_id)
+            if result is not None:
+                return {**result, "model_name": key}
+        raise HTTPException(status_code=404, detail=f"Unknown GenRM operation {request_id}")
+
+    @app.get("/scale_out/{request_id}")
+    async def scale_out_status(self, request_id: str, model_name: str | None = None) -> dict:
+        return await self._scale_status("out", request_id, model_name)
+
+    @app.get("/scale_in/{request_id}")
+    async def scale_in_status(self, request_id: str, model_name: str | None = None) -> dict:
+        return await self._scale_status("in", request_id, model_name)
+
+    @app.post("/scale_out/{request_id}/cancel")
+    async def cancel_scale_out(self, request_id: str, model_name: str | None = None) -> CancelResponse:
+        for manager in self._scale_managers(model_name).values():
+            result = await manager.cancel_genrm_scale_out.remote(request_id)
+            if result is not None:
+                if "error" in result:
+                    raise HTTPException(status_code=400, detail=result["error"])
+                return CancelResponse(request_id=request_id, status=result["status"], message="Cancellation accepted")
+        raise HTTPException(status_code=404, detail=f"Unknown GenRM operation {request_id}")
+
+    @app.post("/scale_out_cancel")
+    async def cancel_all_scale_out_requests(
+        self, request: CancelAllScaleOutRequestsRequest
+    ) -> CancelAllScaleOutRequestsResponse:
+        self._validate_scale_filter("out", request.status_filter)
+        managers = self._scale_managers(request.model_name)
+        replies = await asyncio.gather(
+            *(
+                manager.cancel_genrm_scale_out_requests.remote(request.status_filter, request.dry_run)
+                for manager in managers.values()
+            )
+        )
+        succeeded = [request_id for result in replies for request_id in result["succeeded"]]
+        skipped = [row for result in replies for row in result["skipped"]]
+        return CancelAllScaleOutRequestsResponse(
+            succeeded=succeeded,
+            skipped=skipped,
+            total_count=len(succeeded) + len(skipped),
+            dry_run=request.dry_run,
+            filters={"model_name": request.model_name, "status_filter": request.status_filter},
+        )
 
     @app.get("/health")
     async def health(self) -> dict:
@@ -362,7 +550,7 @@ class GenRM(Base):
         instances = {}
         for key, manager in self.genrm_managers.items():
             try:
-                is_healthy = ray.get(manager.health_check.remote())
+                is_healthy = await manager.health_check.remote()
                 instances[key] = {"status": "healthy" if is_healthy else "unhealthy"}
             except Exception as e:
                 self._logger.error(f"GenRM health check failed for instance '{key}': {e}")
@@ -407,6 +595,11 @@ class GenRM(Base):
         """Offload genRM model weights from GPU, for every instance."""
         self._logger.info("GenRM offload requested")
         ray.get([m.offload.remote() for m in self.genrm_managers.values()])
+
+    async def dispose_genrm(self, *, force: bool = False) -> None:
+        await asyncio.gather(*(m.stop_genrm_admission.remote() for m in self.genrm_managers.values()))
+        await asyncio.gather(*(m.shutdown.remote(force=force) for m in self.genrm_managers.values()))
+        await self._http_client.aclose()
 
 
 # ── Compatibility wrapper for old imports ─────────────────────────────────
