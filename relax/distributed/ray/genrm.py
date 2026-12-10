@@ -11,6 +11,7 @@ import logging
 
 import ray
 
+from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.backends.sglang.sglang_engine import GenRMEngine
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.ray.multi_engine_manager import MultiEngineManager, _is_engine_dead  # noqa: F401
@@ -101,7 +102,7 @@ class GenRMManager(MultiEngineManager):
     def _resolve_placement(self, rank):
         gpu_idx = rank * self.num_gpu_per_engine + self.bundle_offset
         shared_with_rollout = getattr(self.args, "_genrm_colocate_with_rollout", False)
-        if not self.args.fully_async and not shared_with_rollout:
+        if self.args.colocate and not self.args.fully_async and not shared_with_rollout:
             gpu_idx += self.args.rollout_num_gpus
 
         return self.pg, False, gpu_idx
@@ -115,7 +116,7 @@ class GenRMManager(MultiEngineManager):
         num_gpus = getattr(self.args, "genrm_ray_num_gpus", default_ray_num_gpus)
         return {"num_cpus": num_gpus, "num_gpus": num_gpus}
 
-    def _build_engine_env_vars(self):
+    def _build_engine_env_vars(self) -> dict[str, str]:
         env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
             "SGL_JIT_DEEPGEMM_PRECOMPILE": "false",
             "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
@@ -131,8 +132,10 @@ class GenRMManager(MultiEngineManager):
             # custom_all_reduce.cuh:37: CUDA error: invalid argument during CUDA graph capture.
             "SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2": "0",
         }
-        if getattr(self.args, "fp16", False):
+        engine_config = self.args.genrm_engine_config or {}
+        if genrm_inherits_rollout_config(engine_config) and getattr(self.args, "fp16", False):
             env_vars["SGLANG_MAMBA_CONV_DTYPE"] = "float16"
+        env_vars.update(genrm_engine_env_vars(engine_config))
         return env_vars
 
     def _allocate_engine_addr_and_ports(self, *, new_engines):
@@ -164,6 +167,8 @@ def _allocate_genrm_engine_addr_and_ports(*, args, new_engines, port_window_inde
         )
 
     num_engines_per_node = max(1, min(args.num_gpus_per_node, args.genrm_num_gpus) // args.genrm_num_gpus_per_engine)
+    engine_config = args.genrm_engine_config or {}
+    dp_size = args.sglang_dp_size if genrm_inherits_rollout_config(engine_config) else engine_config.get("dp_size", 1)
     addr_and_ports = {}
 
     visited_nodes = set()
@@ -208,14 +213,14 @@ def _allocate_genrm_engine_addr_and_ports(*, args, new_engines, port_window_inde
             num_node_per_engine = args.genrm_num_gpus_per_engine // args.num_gpus_per_node
             if rank % num_node_per_engine == 0:
                 # First node in the engine, allocate dist_init_addr port
-                dist_init_addr = f"{get_addr()}:{get_port(30 + args.sglang_dp_size)}"
+                dist_init_addr = f"{get_addr()}:{get_port(30 + dp_size)}"
                 for i in range(num_node_per_engine):
                     addr_and_ports.setdefault(rank + i, {})
                     addr_and_ports[rank + i]["dist_init_addr"] = dist_init_addr
         else:
             for i in range(num_engines_on_this_node):
                 addr_and_ports.setdefault(rank + i, {})
-                addr_and_ports[rank + i]["dist_init_addr"] = f"{get_addr()}:{get_port(30 + args.sglang_dp_size)}"
+                addr_and_ports[rank + i]["dist_init_addr"] = f"{get_addr()}:{get_port(30 + dp_size)}"
 
     for rank, _ in new_engines:
         for key in ["port", "nccl_port", "dist_init_addr"]:

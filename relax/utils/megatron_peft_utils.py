@@ -10,6 +10,7 @@ from typing import Iterable, Tuple
 import torch
 
 from relax.utils.env import Envs, is_env_set
+from relax.utils.training.lora_grad_sync import inherit_lora_tp_grad_sync
 
 
 # Fixed name under which the trained policy LoRA adapter is registered on the rollout
@@ -126,7 +127,9 @@ def convert_megatron_to_hf_target_modules(megatron_modules: list[str]) -> list[s
     return _expand_target_modules(megatron_modules, {})
 
 
-def convert_megatron_to_sglang_target_modules(megatron_modules: list[str]) -> list[str]:
+def convert_megatron_to_sglang_target_modules(
+    megatron_modules: list[str], *, model_type: str | None = None
+) -> list[str]:
     """Expand Megatron-style LoRA target module names to the names SGLang
     matches by.
 
@@ -144,7 +147,10 @@ def convert_megatron_to_sglang_target_modules(megatron_modules: list[str]) -> li
     Returns:
         List of SGLang-style module names with duplicates removed.
     """
-    return _expand_target_modules(megatron_modules, MEGATRON_TO_SGLANG_MODULES)
+    overrides = MEGATRON_TO_SGLANG_MODULES
+    if model_type == "qwen4_moe":
+        overrides = {**overrides, "in_proj": ["in_proj_qkvz", "in_proj_ba"]}
+    return _expand_target_modules(megatron_modules, overrides)
 
 
 def is_lora_adapter_param(name: str) -> bool:
@@ -180,15 +186,17 @@ def _split_lora_tensor_name(name: str) -> Tuple[str, str] | None:
     return None
 
 
-def repack_gdn_adapter_for_sglang(adapter: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def repack_gdn_adapter_for_sglang(
+    adapter: dict[str, torch.Tensor], *, model_type: str | None = None
+) -> dict[str, torch.Tensor]:
     """Rewrite Bridge's 4-way GDN ``in_proj`` adapter into SGLang's fused
     ``in_proj_qkvz``.
 
     Megatron trains ONE adapter on the fused ``in_proj`` ([q, k, v, z, b, a]); Megatron-Bridge
     exports it as four HF tensors sharing a single ``lora_A``. SGLang instead expects the
     ``[q, k, v, z]`` block as one ``in_proj_qkvz`` adapter (``lora_A`` is replicated 4x by its
-    own ``_normalize_in_proj_qkvz``, which is exactly the fused semantics) and has no LoRA
-    support at all for the ``b``/``a`` gate slices. So:
+    own ``_normalize_in_proj_qkvz``). Qwen4 additionally hosts the ``[b, a]`` block
+    as ``in_proj_ba``. For other models:
 
     * ``lora_B`` of ``in_proj_qkv`` and ``in_proj_z`` are concatenated along the output dim;
     * the shared ``lora_A`` is emitted once, unchanged;
@@ -197,6 +205,7 @@ def repack_gdn_adapter_for_sglang(adapter: dict[str, torch.Tensor]) -> dict[str,
       value here would mean the trained policy and the rollout policy disagree on the GDN
       gates, so it is a hard error rather than a silent truncation.
 
+    Qwen4 also serves the b/a gates as in_proj_ba, so those trained rows are retained.
     Non-GDN entries and adapters from models without GDN layers pass through untouched.
 
     Args:
@@ -233,7 +242,7 @@ def repack_gdn_adapter_for_sglang(adapter: dict[str, torch.Tensor]) -> dict[str,
 
         if ".lora_B." in suffix:
             for gate_part in GDN_GATE_PARTS:
-                if bool(parts[gate_part].any()):
+                if model_type != "qwen4_moe" and bool(parts[gate_part].any()):
                     raise ValueError(
                         f"GDN gate adapter '{prefix}{gate_part}{suffix}' is nonzero, but SGLang "
                         "cannot host LoRA on the GDN b/a slices, so it would be dropped and the "
@@ -247,6 +256,13 @@ def repack_gdn_adapter_for_sglang(adapter: dict[str, torch.Tensor]) -> dict[str,
         else:
             # lora_A is shared across all four projections; emit one copy.
             repacked[f"{prefix}{GDN_SGLANG_FUSED_MODULE}{suffix}"] = parts[GDN_QKVZ_PARTS[0]]
+
+        if model_type == "qwen4_moe":
+            repacked[f"{prefix}in_proj_ba{suffix}"] = (
+                torch.cat([parts[part] for part in GDN_GATE_PARTS], dim=0)
+                if ".lora_B." in suffix
+                else parts[GDN_GATE_PARTS[0]]
+            )
 
     if not consumed:
         return adapter
@@ -508,6 +524,12 @@ def write_hf_peft_adapter(
     adapter_dir = Path(adapter_dir)
     adapter_dir.mkdir(parents=True, exist_ok=True)
 
+    # Qwen3.5 exports Megatron's MTP eh_proj as mtp.fc; DeepSeek/GLM keep
+    # eh_proj. Resolve this model-specific name from the exported tensors,
+    # rather than changing the shared mapping for every model family.
+    if "eh_proj" in target_modules and any(".mtp.fc.lora_" in f".{name}" for name in merged):
+        target_modules = list(dict.fromkeys("fc" if name == "eh_proj" else name for name in target_modules))
+
     # HF PEFT adapter config (JSON-safe: no enums).
     config_dict = build_hf_peft_config_dict(
         lora_rank=lora_rank,
@@ -659,6 +681,7 @@ __all__ = [
     "MEGATRON_TO_SGLANG_MODULES",
     "write_hf_peft_adapter",
     "extract_lora_delta",
+    "inherit_lora_tp_grad_sync",
     "install_gdn_gate_mask_hooks",
     "is_lora_enabled",
     "is_lora_merge_mode",

@@ -4,6 +4,18 @@ A practical guide to maximizing training throughput in Relax. All parameters men
 
 ---
 
+## Kimi K3 TFLOPS and MFU
+
+`perf/actor_train_tflops` estimates useful model FLOPs per GPU per second. `perf/mfu/actor_train` divides this rate by the device's BF16 dense peak (2250 TFLOPS for the 280G Blackwell configuration) and reports a fraction, so 0.4 means 40%. It uses the actor training time, not the total rollout/save wall time. Optimizer and offload time inside training reduce the rate.
+
+K3 counts KDA projections, convolutions and state contractions; MLA low-rank/output-gate projections and causal attention; active latent MoE experts, router and shared experts; the vocabulary output; and MoonViT-V2 plus PatchMergerMLPV2. It uses actual per-sample lengths and original image `(T,H,W)` grids: the vision encoder attends over all frames before temporal pooling. Training GPU count is applied once after gathering sample metadata across DP without CP replicas.
+
+The estimate counts each multiply-add as two FLOPs. Trainable text uses the conventional three-times-forward approximation; vision/projector backward costs honor `--freeze-vision-model`, `--freeze-vision-projection` and required input gradients independently. `--freeze-language-model` still permits gradients into trainable visual inputs. Actor/reference log-prob forward FLOPs are estimated separately rather than dividing frozen-region training FLOPs by three.
+
+This is a dominant-matmul model estimate, not a measurement of executed CUDA instructions. It excludes padding, recomputation, communication, embedding lookups, AttnRes reductions, normalization and elementwise operations. KDA counts three state contractions per token (6 × heads × head_dim² forward FLOPs); it does not count implementation-specific chunk/WY work. Hardware profiler counters use a different scope.
+
+For K3 LoRA or custom `--freeze-params-name-list` / `--only-train-params-name-list`, FLOPs/MFU are omitted with a one-time warning because HF configuration alone cannot determine adapter and parameter trainability. Timing and token throughput remain available. Other model estimators retain their existing conventions.
+
 ## Profiling
 
 Before tuning, identify the bottleneck. Relax provides three complementary profiling tools that cover **inference engine**, **training backend**, and **GPU memory**. All trace files are saved under `traces/<tb_experiment_name>/` by default, separated by subdirectory:
@@ -240,6 +252,28 @@ For long-context training, split the sequence across GPUs:
 ```bash
 --context-parallel-size 2
 ```
+
+---
+
+## Optimizer Offload Tuning
+
+There are two different ways to move optimizer memory to the CPU. `--optimizer-cpu-offload` uses a Hybrid Device Optimizer to run part of the update on the CPU, controlled by `--optimizer-offload-fraction`. `--chunked-optimizer-state-offload` keeps selected optimizer states and master weights in CPU memory between updates and runs Adam on the GPU. These modes are mutually exclusive.
+
+For GPU Adam with CPU-resident state, add the following to an otherwise complete launch configuration. The fraction and chunk size below are starting points for measurement, not defaults or guaranteed optimum settings:
+
+```bash
+--chunked-optimizer-state-offload \
+--optimizer-state-offload-fraction 0.5 \
+--optimizer-state-offload-chunk-size-mb 256
+```
+
+The fraction selects parameter bundles, including their tensor states and separate master weights; its parser default is `1.0`, and `0` disables offloading. Chunk size is a soft target in MiB for each tensor-state staging buffer. Two buffers can be live per active manager, and an atomic parameter state can exceed the target. Selected master weights are always restored in full, so chunk size does not bound total GPU memory. The default chunk size `0` restores all selected tensor states together.
+
+Profile before choosing a mode. If CPU Adam dominates, inspect CPU thread contention and NUMA placement, then compare GPU Adam if memory permits. If transfers dominate, vary offload fraction and chunk size separately; a larger chunk can increase memory use or reduce overlap. Reuse CPU canonical state buffers rather than rebuilding them each update. Separate cold initialization from steady-state timing, and record optimizer time, transfer time, peak memory, actor MFU and complete-step wall time with the same input and precision. Data prefetch can reduce input waiting outside the actor timer without changing actor MFU.
+
+With positive offload fraction, optimizer checkpoint I/O requires `--ckpt-format torch_dist`; optimizer-state saves must be synchronous. Megatron-FSDP and full-iteration CUDA graphs are unsupported. See [Asynchronous Checkpoint Saving](./async-checkpoint.md) for checkpoint constraints.
+
+To skip an entire update on nonfinite gradients, set `RELAX_SKIP_NONFINITE_GRAD=1` in the training worker environment. For chunked Adam, this requires BF16 precision-aware GPU Adam with full FP32 master weights, gradients and moments. Remainder storage, CPU optimizer computation and overlapped parameter gathering are unsupported by this guard; its other restrictions, including FP8/FP4 and Megatron-FSDP, still apply. A skipped update must preserve parameters, optimizer state and scheduler progress, clear gradients and allow the next finite update to proceed normally.
 
 ---
 

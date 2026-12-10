@@ -1,63 +1,26 @@
 # Agentic KV 调度
 
-两个相互独立、默认关闭的特性，用于降低 agentic rollout 期间的 KV cache 压力：**session KV lifecycle** 在 session 结束时立即释放其 KV，**program-aware admission** 在 request 边界上限制活跃工作集大小。
+**Program-aware admission** 默认关闭，在 request 边界上限制活跃工作集大小，以降低 agentic rollout 期间的 KV cache 压力。
 
 ## 概述
 
 在 agentic rollout 中，一个 session 是长生命周期的多轮 program，而不是单次 request。两轮之间 agent 在执行 tool——可能耗时数秒到数分钟——而该 session 的 KV prefix 一直驻留在 engine 里。并发 session 一多，KV pool 就会打满，engine 退化为 eviction 和 recompute，新到达的 request 排在这些并没有真正在 decode 的工作后面。
 
-Relax 从 session 生命周期的两端分别处理这个问题：
+Relax 可以在每次 request 开始前限制活跃工作集：
 
 | 特性 | Flag | 作用位置 | 效果 |
 |---|---|---|---|
-| Session KV lifecycle | `--agentic-session-lifecycle` | session 结束时 | 立即释放 session 的 KV，而不是等待 priority-aware radix-cache eviction（同 priority 内按 LRU） |
 | Program-aware admission | `--agentic-program-admission` | 每次 request 开始前 | 限制集群同时承诺出去的 KV 总量 |
 
-两个特性都**默认关闭**、**彼此独立**（可以只开其中一个）、并且都**fail-open**——任何信号缺失、过期或失败都会回退到原有行为。两者都不改变生成结果：完整的 replay payload（`input_ids`）始终会被发送，所以即使 cache 是冷的也能正确服务。
+Admission **默认关闭**，并且 **fail-open**——任何信号缺失、过期或失败都会回退到原有行为。它保持生成结果语义：完整的 replay payload（`input_ids`）始终会被发送，所以即使 cache 是冷的也能正确服务。
 
 ::: tip
-这两个特性优化的是*调度*开销，不是模型质量。当 rollout 是 KV-bound 时才需要开启——engine `token_usage` 高、频繁 eviction、GPU 没打满但 request 在排队。
+Admission 优化的是*调度*开销，不是模型质量。当 rollout 是 KV-bound 时才需要开启——engine `token_usage` 高、频繁 eviction、GPU 没打满但 request 在排队。
 :::
 
-## Session KV Lifecycle
+Group 并发限制驻留 agent 任务，已 lease 的 Session 在自身请求就绪后独立生成。进程和容器的物理配额由外部
+executor 约束，参见[组并发](./agentic-rollout.md#组并发与-session-独立生成)。
 
-### 做了什么
-
-开启后，SGLang backend adapter 会在每次 `generate` 调用时把 Relax session ID 作为顶层 `session_id` 字段发送。同一 session 的并发 request 与 SessionForest branch 共享该 ID，每次 backend attempt 仍保留独立 request ID。session 进入终态或被 drop 时，Relax 会先 abort 或等待在途 request，再发出幂等的 `/close_session`，立即释放该 session 的 KV。Partial rollout 和 fully async 会跨 step 保留未完成 session，因此不会提前关闭其 KV。
-
-### 路由
-
-sgl-router **不会**代理 `/close_session`。因此 Relax 直接向每个 engine base URL 扇出，方式与 request abort 一致。engine 的 DP controller 会把释放广播到所有 DP rank；不持有该 session 的 rank 会 no-op。
-
-```
-                    ┌──────────────────┐
-   generate ───────►│   sgl-router     │───────► engine (placement decided here)
-   (session_id)     └──────────────────┘
-                    ┌──────────────────┐
-   /close_session ─X│   sgl-router     │   not proxied
-                    └──────────────────┘
-                             │
-   /close_session ───────────┴──────────────► every engine base URL directly
-                                              (DP controller broadcasts to all DP ranks)
-```
-
-### 前置条件
-
-支持的 SGLang 目标版本为 0.5.15.post1。Server 必须同时启用 `--sglang-enable-session-radix-cache` 和 `--sglang-radix-eviction-policy priority`；Relax 会在启动时校验这一组合。
-
-::: warning
-`--sglang-enable-session-radix-cache` 和 `--sglang-radix-eviction-policy` 不是 Relax 定义的参数。它们是 SGLang `ServerArgs` 通过 `--sglang-` 前缀自动暴露出来的（见 `relax/backends/sglang/arguments.py`），因此只有当你安装的 SGLang 提供这两个参数时它们才存在。SGLang 0.5.15.post1 中两者均存在。
-:::
-
-### 失败行为
-
-Close 只是 KV 释放优化。失败不会阻塞逻辑终态；受影响的 session 继续由 SGLang 配置的 priority-aware radix-cache eviction 处理（同 priority 内按 LRU）。可以通过 `agentic_kv/session/close_failure` 观察 close fanout 失败。
-
-### 配置项
-
-| Flag | 类型 | 默认值 | 说明 |
-|---|---|---|---|
-| `--agentic-session-lifecycle` | flag | `False` | 开启该特性 |
 
 ## Program-Aware Admission
 
@@ -98,7 +61,7 @@ Close 只是 KV 释放优化。失败不会阻塞逻辑终态；受影响的 ses
 | **Coordinator** | 单写者 Ray actor、全局 FIFO、`/metrics` 轮询、lease TTL 回收 | `relax/agentic/session/admission_coordinator.py` |
 | **Shard 集成** | 在 fleet permit 前以 cancellation-safe 方式获取 lease | `relax/agentic/session/service.py` |
 
-`BudgetState` 与 Ray 解耦，容量、pressure、lease、TTL 和 usage accounting 都通过注入的 monotonic `now` 进行确定性的 CPU 测试。全局 FIFO、aging、cancellation 和 metrics polling 位于 Ray-backed `AdmissionCoordinator`；测试直接使用其底层类，无需启动 Ray（`tests/test_agentic_rollout.py`）。
+`BudgetState` 与 Ray 解耦，容量、pressure、lease、TTL 和 usage accounting 都通过注入的 monotonic `now` 进行确定性的 CPU 测试。全局 FIFO、aging、cancellation 和 metrics polling 位于 Ray-backed `AdmissionCoordinator`；测试直接使用其底层类，无需启动 Ray（`tests/cpu/test_agentic_rollout.py`）。
 
 ### Reservation 的计算
 
@@ -162,10 +125,6 @@ AGENTIC_ARGS=(
    --use-agentic-rollout
    # ... 已有的 agent flags ...
 
-   # Session KV lifecycle：依赖 server 侧的 session radix cache
-   --sglang-enable-session-radix-cache
-   --sglang-radix-eviction-policy priority
-   --agentic-session-lifecycle
 
    # Program-aware admission：默认值是一个合理的起点
    --agentic-program-admission
@@ -178,12 +137,10 @@ AGENTIC_ARGS=(
 
 ## 监控指标
 
-两个特性都按 rollout step 上报一次，与已有的 `rollout/` 和 `perf/` 指标并列。所有 series 共用 `agentic_kv/` 前缀，因此按首段路径分组的 tracker——ClearML 会以第一个 `/` 把 key 拆成 `(title, series)`——会把它们渲染成一个面板，而不是三个。
+Admission 按 rollout step 上报一次，与已有的 `rollout/` 和 `perf/` 指标并列。所有 series 共用 `agentic_kv/` 前缀，因此按首段路径分组的 tracker——ClearML 会以第一个 `/` 把 key 拆成 `(title, series)`——会把它们渲染成一个面板，而不是三个。
 
 | 指标 | 含义 |
 |---|---|
-| `agentic_kv/session/lifecycle_enabled` | 开启 session lifecycle 时为 `1.0`，否则不上报 |
-| `agentic_kv/session/close` / `close_failure` | Session close 尝试与失败次数 |
 | `agentic_kv/admission/admit` / `bypass` | 每 step 的 admission outcome；没有对应 outcome 时不上报 |
 | `agentic_kv/admission/wait` / `waiting` / `cancelled` | 入队、当前等待与已取消的 request 数 |
 | `agentic_kv/admission/bypass_protected` / `bypass_degraded` / `bypass_aged` | Fail-open bypass 原因 |
@@ -208,11 +165,9 @@ AGENTIC_ARGS=(
 | `agentic_kv/admission/waiting` 长期较高 | Capacity 或 pressure bound | 检查 reservation size、concurrency、headroom 与 engine KV usage。 |
 | `agentic_kv/admission/bypass_aged` 持续增加 | Request 经常达到 aging deadline | 放宽 headroom、降低并发，或降低 expected decode cap。 |
 | `agentic_kv/budget/reserved_utilization` 长期接近 `1.0` | 确实是容量受限 | 调高 headroom 或减少并发 session。 |
-| 开了 session lifecycle 但 KV 不下降 | server 侧 cache 未开启 | 确认 engine 启动时带了 `--sglang-enable-session-radix-cache`。 |
-| `agentic_kv/session/close_failure` 增加 | Worker discovery 或 close fanout 失败 | 检查 router discovery 与直接 `/close_session` 连通性。 |
 
 ## 下一步
 
-- 阅读 [Agentic Rollout](./agentic-rollout.md) 了解这两个特性所挂载的 session 生命周期。
+- 阅读 [Agentic Rollout](./agentic-rollout.md) 了解 admission 所挂载的 Session 执行流程。
 - 阅读 [性能调优](./performance-tuning.md) 了解更完整的 rollout 吞吐检查清单。
 - 阅读 [OOM 排查](./oom-troubleshooting.md) 了解 KV 压力演变成 OOM 时的处理方式。

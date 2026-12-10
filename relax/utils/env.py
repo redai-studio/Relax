@@ -37,28 +37,13 @@ OWNED_ENV_PREFIXES: Tuple[str, ...] = (
 # here even in principle.
 IGNORED_ENV_PREFIXES: Tuple[str, ...] = ("SLIME_SCRIPT_",)
 
-KERNEL_CACHE_ENV_NAMES: Tuple[str, ...] = (
-    "RELAX_KERNEL_CACHE_DIR",
-    "RELAX_KERNEL_CACHE_LOCAL_DIR",
-    "RELAX_KERNEL_CACHE_SESSION_ID",
-    "RELAX_KERNEL_CACHE_KEY",
-    "RELAX_KERNEL_CACHE_BUILD_FINGERPRINT",
-    "RELAX_KERNEL_CACHE_BUILD_KEY",
-    "RELAX_KERNEL_CACHE_COMPRESSION",
-    "RELAX_KERNEL_CACHE_SYNC_INTERVAL_SEC",
-    "RELAX_KERNEL_CACHE_LEASE_TIMEOUT_SEC",
-    "RELAX_KERNEL_CACHE_STARTUP_TIMEOUT_SEC",
-    "RELAX_KERNEL_CACHE_HEARTBEAT_INTERVAL_SEC",
-    "RELAX_KERNEL_CACHE_EXIT_TIMEOUT_SEC",
-)
-
 _TRUE_VALUES = frozenset({"1", "t", "true", "y", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "f", "false", "n", "no", "off"})
 
 
 # A variable whose name contains one of these has its value masked in
 # diagnostics. Substring matching, deliberately over-inclusive: masking a
-# non-secret (`RELAX_OPD_TOKEN_IDS_LOGPROB_K` is a top-k count, not a
+# non-secret (`RELAX_KERNEL_CACHE_KEY` is a cache identifier, not a
 # credential) only costs a line of diagnostic output, while missing a real
 # credential writes it to the log verbatim.
 _SENSITIVE_ENV_MARKERS: Tuple[str, ...] = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSWD", "AUTH")
@@ -109,22 +94,25 @@ class EnvProperty:
 
     Resolution is lazy on purpose: several call sites write to ``os.environ``
     and read the value back later in the same process (``LOCAL_RANK`` in
-    ``distributed/ray/train_actor.py``, ``RELAX_OPD_TOKEN_IDS_LOGPROB_K`` in
-    ``backends/sglang/sglang_engine.py``), so values must not be frozen at
+    ``distributed/ray/train_actor.py``), so values must not be frozen at
     import time. An unset *or empty* variable resolves to ``default``; a set but
     unparseable one raises ``ValueError``.
+
+    Set ``propagate=True`` to forward the driver's raw value (including an
+    empty string) to Ray workers when present. Defaults stay process-local.
 
     Bindings are read-only. ``Envs.<NAME> = value`` is rejected by
     :class:`_EnvsMeta`; mutate ``os.environ`` when a value genuinely has to
     change at runtime, so that child processes observe the change too.
     """
 
-    __slots__ = ("_env", "_type", "_default")
+    __slots__ = ("_env", "_type", "_default", "propagate")
 
-    def __init__(self, env: str, dtype: type, default: Optional[T] = None) -> None:
+    def __init__(self, env: str, dtype: type, default: Optional[T] = None, *, propagate: bool = False) -> None:
         self._env = env
         self._type = dtype
         self._default = default
+        self.propagate = propagate
 
     @property
     def env(self) -> str:
@@ -152,6 +140,19 @@ class EnvProperty:
 
     def __get__(self, instance: Any, owner: type) -> Any:
         return self.resolve()
+
+
+class _QSAFusedAttentionProperty(EnvProperty):
+    """Keep the boolean switch compatible while allowing explicit versioned
+    backends."""
+
+    def parse(self, raw: Optional[str]) -> Any:
+        value = raw.strip().lower() if raw is not None else ""
+        if value in ("triton_v2", "triton_v3"):
+            return value
+        if value == "triton":
+            return True
+        return super().parse(raw)
 
 
 class _EnvsMeta(type):
@@ -183,6 +184,7 @@ class Envs(metaclass=_EnvsMeta):
     ROLLOUT_IMAGE_FETCH_ATTEMPTS = EnvProperty("ROLLOUT_IMAGE_FETCH_ATTEMPTS", int, 3)
     ROLLOUT_IMAGE_FETCH_TIMEOUT_S = EnvProperty("ROLLOUT_IMAGE_FETCH_TIMEOUT_S", float, 10.0)
     ROLLOUT_IMAGE_FETCH_BACKOFF_S = EnvProperty("ROLLOUT_IMAGE_FETCH_BACKOFF_S", float, 0.5)
+    RELAX_ELASTIC_NODE_GROUP = EnvProperty("RELAX_ELASTIC_NODE_GROUP", str, "elastic", propagate=True)
 
     # ------------- DCS -------------
     DCS_SERVE_MAX_ONGOING_REQUESTS = EnvProperty("DCS_SERVE_MAX_ONGOING_REQUESTS", int, 100)
@@ -190,6 +192,7 @@ class Envs(metaclass=_EnvsMeta):
     # ------------- Metrics -------------
     METRICS_SERVE_MAX_ONGOING_REQUESTS = EnvProperty("METRICS_SERVE_MAX_ONGOING_REQUESTS", int, 200)
     TENSORBOARD_DIR = EnvProperty("TENSORBOARD_DIR", str, None)
+    TENSORBOARD_SYNC_INTERVAL_SECONDS = EnvProperty("TENSORBOARD_SYNC_INTERVAL_SECONDS", int, 10)
     CLEARML_PROJECT = EnvProperty("CLEARML_PROJECT", str, "unknown_project")
     CLEARML_TASK = EnvProperty("CLEARML_TASK", str, "unknown_task")
     CLEARML_TAGS = EnvProperty("CLEARML_TAGS", str, None)
@@ -200,11 +203,92 @@ class Envs(metaclass=_EnvsMeta):
     LOGNAME = EnvProperty("LOGNAME", str, None)
 
     # ------------- OPD / SGLang patches -------------
-    RELAX_OPD_PREEXPANDED_PATCH = EnvProperty("RELAX_OPD_PREEXPANDED_PATCH", bool, False)
     RELAX_OPD_PER_POS_TOKEN_IDS = EnvProperty("RELAX_OPD_PER_POS_TOKEN_IDS", bool, False)
-    RELAX_OPD_TOKEN_IDS_LOGPROB_K = EnvProperty("RELAX_OPD_TOKEN_IDS_LOGPROB_K", str, "0")
+    RELAX_REPLAY_REFERENCES = EnvProperty("RELAX_REPLAY_REFERENCES", bool, False)
+    RELAX_REPLAY_REGISTRATION = EnvProperty("RELAX_REPLAY_REGISTRATION", str, "")
+    RELAX_REPLAY_RUN_ID = EnvProperty("RELAX_REPLAY_RUN_ID", str, "")
+    RELAX_REPLAY_CAPACITY_MB = EnvProperty("RELAX_REPLAY_CAPACITY_MB", int, 16384)
     RELAX_OPTIMIZE_ROUTING_REPLAY = EnvProperty("RELAX_OPTIMIZE_ROUTING_REPLAY", bool, False)
+    # Post-load TP straggler barrier in SGLang; zero keeps the upstream timeout.
+    RELAX_MODEL_LOADING_TIMEOUT_S = EnvProperty("RELAX_MODEL_LOADING_TIMEOUT_S", int, 0)
     RELAX_FORCE_LOGPROBS_BASE64 = EnvProperty("RELAX_FORCE_LOGPROBS_BASE64", bool, False)
+
+    # Qwen model compatibility and optional training kernels.
+    RELAX_LOGPROB_FAST_PATH = EnvProperty("RELAX_LOGPROB_FAST_PATH", bool, False)
+    RELAX_SFT_RESIDENT_PARAM_OVERLAP = EnvProperty("RELAX_SFT_RESIDENT_PARAM_OVERLAP", bool, False)
+    RELAX_AUTOTUNE_LOG_DIR = EnvProperty("RELAX_AUTOTUNE_LOG_DIR", str, None)
+    RELAX_PROFILE_RANKS = EnvProperty("RELAX_PROFILE_RANKS", str, None)
+    RELAX_PROFILE_GZIP_LEVEL = EnvProperty("RELAX_PROFILE_GZIP_LEVEL", int, None)
+    RELAX_QWEN38_HC_FUSED_MIX = EnvProperty("RELAX_QWEN38_HC_FUSED_MIX", bool, True)
+    RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD = EnvProperty("RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD", bool, False)
+    RELAX_QWEN38_CHECKPOINT_ASYNC_D2H = EnvProperty("RELAX_QWEN38_CHECKPOINT_ASYNC_D2H", bool, False)
+    RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH = EnvProperty("RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH", bool, False)
+    RELAX_QWEN38_CHECKPOINT_CHUNK_BYTES = EnvProperty("RELAX_QWEN38_CHECKPOINT_CHUNK_BYTES", int, 1 << 30)
+    RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS = EnvProperty("RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS", int, 0)
+    RELAX_QWEN38_HC_HEAD_RECOMPUTE = EnvProperty("RELAX_QWEN38_HC_HEAD_RECOMPUTE", bool, False)
+    RELAX_QWEN38_HC_TRITON_MIX = EnvProperty("RELAX_QWEN38_HC_TRITON_MIX", bool, False)
+    RELAX_QWEN38_HC_FUSED_COMBINE = EnvProperty("RELAX_QWEN38_HC_FUSED_COMBINE", bool, False)
+    RELAX_QWEN38_PLE_COMPACT_GRAD = EnvProperty("RELAX_QWEN38_PLE_COMPACT_GRAD", bool, False)
+    RELAX_QWEN38_PLE_FUSED_CONV = EnvProperty("RELAX_QWEN38_PLE_FUSED_CONV", bool, False)
+    RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD = EnvProperty(
+        "RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", bool, False
+    )
+    RELAX_QWEN38_PLE_CP_FUSED_CONV = EnvProperty("RELAX_QWEN38_PLE_CP_FUSED_CONV", bool, False)
+    RELAX_CP4_FLASH_QLA = EnvProperty("RELAX_CP4_FLASH_QLA", bool, False)
+    RELAX_QWEN38_RECORD_FUNCTION_TAGS = EnvProperty("RELAX_QWEN38_RECORD_FUNCTION_TAGS", bool, False)
+    RELAX_QWEN38_QSA_CP_TP_SELECTOR = EnvProperty("RELAX_QWEN38_QSA_CP_TP_SELECTOR", bool, False)
+    RELAX_SFT_FUSED_LINEAR_CE = EnvProperty("RELAX_SFT_FUSED_LINEAR_CE", bool, False)
+    # Independent opt-ins for K3 training operator benchmarks and deployment.
+    RELAX_KIMI_K3_EXPERT_SPLIT = EnvProperty("RELAX_KIMI_K3_EXPERT_SPLIT", bool, False)
+    RELAX_KIMI_K3_FUSED_SITU = EnvProperty("RELAX_KIMI_K3_FUSED_SITU", bool, False)
+    RELAX_KIMI_K3_FUSED_ATTN_RES = EnvProperty("RELAX_KIMI_K3_FUSED_ATTN_RES", bool, False)
+    RELAX_KIMI_K31_EXPANDED_DSA_BACKEND = EnvProperty("RELAX_KIMI_K31_EXPANDED_DSA_BACKEND", str, None)
+    RELAX_KIMI_K31_DSA_SELECTION_REUSE = EnvProperty("RELAX_KIMI_K31_DSA_SELECTION_REUSE", bool, False)
+    RELAX_KIMI_K31_DSA_FUSED_INDEXER = EnvProperty("RELAX_KIMI_K31_DSA_FUSED_INDEXER", bool, False)
+    RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE = EnvProperty("RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE", int, 8192)
+    NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN = EnvProperty("NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN", str, "")
+    RELAX_QWEN38_RETAIN_QSA_ATTENTION = EnvProperty("RELAX_QWEN38_RETAIN_QSA_ATTENTION", bool, False)
+    RELAX_QWEN38_QSA_RETENTION_POLICY = EnvProperty("RELAX_QWEN38_QSA_RETENTION_POLICY", str, None)
+    # Compatibility with the earlier 128K SFT recipe.
+    AIO_TUNE_PP7_RETAIN = EnvProperty("AIO_TUNE_PP7_RETAIN", str, None)
+    AIO_TUNE_PP7_FULL_LAYER = EnvProperty("AIO_TUNE_PP7_FULL_LAYER", str, None)
+    AIO_TUNE_PP7_FULL_SCOPE = EnvProperty("AIO_TUNE_PP7_FULL_SCOPE", str, None)
+    RELAX_QWEN38_ROUTER_SORTED_REPLAY = EnvProperty("RELAX_QWEN38_ROUTER_SORTED_REPLAY", bool, False)
+    RELAX_QWEN38_GDN_OUTPUT_SAFE_CONFIG = EnvProperty("RELAX_QWEN38_GDN_OUTPUT_SAFE_CONFIG", bool, False)
+    RELAX_QWEN38_QSA_FIXED_POOL = EnvProperty("RELAX_QWEN38_QSA_FIXED_POOL", bool, False)
+    RELAX_QWEN38_FLA_CONV_CACHE_REUSE = EnvProperty("RELAX_QWEN38_FLA_CONV_CACHE_REUSE", bool, False)
+    RELAX_QWEN38_PLE_STREAMED = EnvProperty("RELAX_QWEN38_PLE_STREAMED", bool, False)
+    RELAX_QWEN38_QSA_FUSED_ATTENTION = _QSAFusedAttentionProperty("RELAX_QWEN38_QSA_FUSED_ATTENTION", bool, False)
+    RELAX_QWEN38_QSA_COMMUNITY_BACKEND = EnvProperty("RELAX_QWEN38_QSA_COMMUNITY_BACKEND", str, "")
+    RELAX_QWEN38_QSA_FLEX_SPARSE_MASK = EnvProperty("RELAX_QWEN38_QSA_FLEX_SPARSE_MASK", bool, True)
+    RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN = EnvProperty("RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN", int, 16384)
+    RELAX_QWEN38_QSA_MIXED_LONG_BACKEND = EnvProperty("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND", str, "grouped")
+    RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN = EnvProperty("RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN", int, -1)
+    RELAX_QWEN38_QSA_NV_MAX_PACK_TOKENS = EnvProperty("RELAX_QWEN38_QSA_NV_MAX_PACK_TOKENS", int, 0)
+    RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS = EnvProperty("RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS", int, 4)
+    RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES = EnvProperty("RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES", int, 1)
+    RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K = EnvProperty("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K", int, 64)
+    RELAX_QWEN38_QSA_SELECTOR_COMPILE = EnvProperty("RELAX_QWEN38_QSA_SELECTOR_COMPILE", bool, False)
+    RELAX_QSA_EXACT_FRESH_MODE = EnvProperty("RELAX_QSA_EXACT_FRESH_MODE", str, "")
+    RELAX_QWEN38_QSA_SELECTOR_BACKEND = EnvProperty("RELAX_QWEN38_QSA_SELECTOR_BACKEND", str, "torch")
+    RELAX_QWEN38_QSA_CP = EnvProperty("RELAX_QWEN38_QSA_CP", bool, False)
+    RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE = EnvProperty("RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE", bool, False)
+    RELAX_QWEN38_QSA_CPU_LAYOUT = EnvProperty("RELAX_QWEN38_QSA_CPU_LAYOUT", bool, False)
+    RELAX_QWEN38_QSA_FUSED_SELECTOR = EnvProperty("RELAX_QWEN38_QSA_FUSED_SELECTOR", bool, False)
+    RELAX_QWEN38_QSA_SELECTOR_TILE_MIB = EnvProperty("RELAX_QWEN38_QSA_SELECTOR_TILE_MIB", int, None)
+    RELAX_QWEN38_QSA_LOCAL_QUERY = EnvProperty("RELAX_QWEN38_QSA_LOCAL_QUERY", bool, False)
+    RELAX_QWEN38_QSA_RECOMPUTE_REPLAY = EnvProperty("RELAX_QWEN38_QSA_RECOMPUTE_REPLAY", bool, False)
+    RELAX_QWEN38_QSA_ROUTED_QKV = EnvProperty("RELAX_QWEN38_QSA_ROUTED_QKV", bool, False)
+    RELAX_QWEN38_QSA_TP_SELECTOR = EnvProperty("RELAX_QWEN38_QSA_TP_SELECTOR", bool, False)
+    RELAX_QWEN38_QSA_SPARSE_BLOCKMASK = EnvProperty("RELAX_QWEN38_QSA_SPARSE_BLOCKMASK", bool, False)
+    RELAX_SFT_SELECTIVE_LOGITS = EnvProperty("RELAX_SFT_SELECTIVE_LOGITS", bool, False)
+    RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS = EnvProperty("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", bool, False)
+    RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT = EnvProperty("RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT", bool, False)
+    RELAX_LOGPROB_CE_IMPL = EnvProperty("RELAX_LOGPROB_CE_IMPL", str, "native")
+    RELAX_MTP_CE_IMPL = EnvProperty("RELAX_MTP_CE_IMPL", str, "native")
+    RELAX_SFT_MTP_ACCEPTANCE_METRICS = EnvProperty("RELAX_SFT_MTP_ACCEPTANCE_METRICS", bool, True)
+    RELAX_SFT_PRE_SHIFTED_LABELS = EnvProperty("RELAX_SFT_PRE_SHIFTED_LABELS", bool, False)
+    RELAX_MEGATRON_WEIGHT_DECAY_ALL_PARAMS = EnvProperty("RELAX_MEGATRON_WEIGHT_DECAY_ALL_PARAMS", bool, False)
 
     # ------------- Telemetry / Log -------------
     RELAX_TELEMETRY_HOOK = EnvProperty("RELAX_TELEMETRY_HOOK", str, None)
@@ -217,32 +301,116 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_DEVICE_TYPE = EnvProperty("RELAX_DEVICE_TYPE", str, "")
     RELAX_EMPTY_POLL_SLEEP_MS = EnvProperty("RELAX_EMPTY_POLL_SLEEP_MS", float, 50.0)
     RELAX_FETCH_SPLIT_MAX_RETRIES = EnvProperty("RELAX_FETCH_SPLIT_MAX_RETRIES", int, 20)
-    RELAX_SFT_TQ_SHARDS = EnvProperty("RELAX_SFT_TQ_SHARDS", int, 1)
+    RELAX_SFT_TQ_SHARDS = EnvProperty("RELAX_SFT_TQ_SHARDS", int, 1, propagate=True)
+    WDM_MEDIA_BUNDLE_ROOTS = EnvProperty("WDM_MEDIA_BUNDLE_ROOTS", str, None, propagate=True)
+    WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE = EnvProperty("WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE", int, 128, propagate=True)
+    RELAX_GEMMA4_FORCE_FLEX_GLOBAL = EnvProperty("RELAX_GEMMA4_FORCE_FLEX_GLOBAL", bool, False)
+    # Rebuild Qwen4 rotary frequencies in FP32; set to 0 only for legacy comparisons.
+    RELAX_SFT_ROPE_FP32 = EnvProperty("RELAX_SFT_ROPE_FP32", bool, True, propagate=True)
+    # Match Megatron's FP32 router projection/scores; 0 restores the legacy path.
+    RELAX_SFT_ROUTER_FP32 = EnvProperty("RELAX_SFT_ROUTER_FP32", bool, True, propagate=True)
+    RELAX_JSONL_INDEX_WORKERS = EnvProperty("RELAX_JSONL_INDEX_WORKERS", int, 16, propagate=True)
+    RELAX_PROCESSOR_POOL_SIZE = EnvProperty("RELAX_PROCESSOR_POOL_SIZE", int, None)
+    TOKENIZERS_PARALLELISM = EnvProperty("TOKENIZERS_PARALLELISM", str, "true", propagate=True)
     RELAX_LORA_A_INIT_METHOD = EnvProperty("RELAX_LORA_A_INIT_METHOD", str, "")
     RELAX_LORA_EXCLUDE_FROZEN_MODULES = EnvProperty("RELAX_LORA_EXCLUDE_FROZEN_MODULES", bool, False)
     RELAX_LORA_SHARE_EXPERT_ADAPTERS = EnvProperty("RELAX_LORA_SHARE_EXPERT_ADAPTERS", bool, None)
 
+    # ------------- Straggler profiler (relax/utils/straggler) -------------
+    RELAX_STRAGGLER_PROFILER = EnvProperty("RELAX_STRAGGLER_PROFILER", bool, False)
+    RELAX_STRAGGLER_REPORT_INTERVAL = EnvProperty("RELAX_STRAGGLER_REPORT_INTERVAL", int, 10)
+    RELAX_STRAGGLER_Z_THRESHOLD = EnvProperty("RELAX_STRAGGLER_Z_THRESHOLD", float, 3.0)
+    RELAX_STRAGGLER_REL_THRESHOLD = EnvProperty("RELAX_STRAGGLER_REL_THRESHOLD", float, 0.10)
+    RELAX_STRAGGLER_PERSIST_WINDOWS = EnvProperty("RELAX_STRAGGLER_PERSIST_WINDOWS", int, 3)
+    RELAX_STRAGGLER_RECOVER_WINDOWS = EnvProperty("RELAX_STRAGGLER_RECOVER_WINDOWS", int, 2)
+    RELAX_STRAGGLER_GATHER_TIMEOUT_S = EnvProperty("RELAX_STRAGGLER_GATHER_TIMEOUT_S", float, 60.0)
+    # Sampled-step traces: written by the primary rank (default: straggler/ under --timeline-dump-dir,
+    # off without either), newest TRACE_KEEP files kept.
+    RELAX_STRAGGLER_TRACE_DIR = EnvProperty("RELAX_STRAGGLER_TRACE_DIR", str, "")
+    RELAX_STRAGGLER_TRACE_KEEP = EnvProperty("RELAX_STRAGGLER_TRACE_KEEP", int, 50)
+    # Level at start (0 paused, 1 coarse, 2 detail, 3 modules; -1: detail with a trace directory, else
+    # coarse), and how often the primary rank polls the metrics service for a level change.
+    RELAX_STRAGGLER_LEVEL = EnvProperty("RELAX_STRAGGLER_LEVEL", int, -1)
+    RELAX_STRAGGLER_CONTROL_POLL_S = EnvProperty("RELAX_STRAGGLER_CONTROL_POLL_S", float, 5.0)
+
+    # ------------- DeepSeek-V4 MXFP4 QAT -------------
+    # Used only by relax.models.deepseek_v4.provider.model_provider;
+    # these settings do not enable QAT without selecting that custom model provider.
+    # "native" (default): SFT V3, native P2 FP8 weights and configurable expert/indexer precision.
+    # "stock_fp8": MXFP4 experts + stock TE FP8 GEMM/FP32 scales, no P2 overrides or indexer simulation.
+    # stock_fp8 requires NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1; overrides EXPERT_COMPUTE and INDEXER below.
+    RELAX_DSV4_FP4_MODE = EnvProperty("RELAX_DSV4_FP4_MODE", str, "native")
+    # native mode routed expert GEMM: "bf16" (default) or "fp8" (P2 weights). Both use MXFP4 effective weights.
+    RELAX_DSV4_FP4_EXPERT_COMPUTE = EnvProperty("RELAX_DSV4_FP4_EXPERT_COMPUTE", str, "bf16")
+    # native mode: enable MXFP4 QDQ on indexer Q/K after Hadamard (bool; default False).
+    RELAX_DSV4_FP4_INDEXER = EnvProperty("RELAX_DSV4_FP4_INDEXER", bool, False)
+    # Round final indexer scores to BF16 values, retaining FP32 storage (bool; default True).
+    # Only applies when INDEXER is enabled; does not change the accumulation precision.
+    RELAX_DSV4_FP4_BF16_SCORES = EnvProperty("RELAX_DSV4_FP4_BF16_SCORES", bool, True)
+    # Directory for CPU-sampled FP32 master / recomputed MXFP4 update statistics (per-process/optimizer JSONL).
+    # Unset or empty disables these statistics; this is not the model checkpoint directory.
+    RELAX_DSV4_FP4_STATS_DIR = EnvProperty("RELAX_DSV4_FP4_STATS_DIR", str, None)
+    # Positive integer (default 10): record every N successful local optimizer updates, not global steps.
+    # Initialization/resume also records a fresh comparison baseline; requires STATS_DIR.
+    RELAX_DSV4_FP4_STATS_INTERVAL = EnvProperty("RELAX_DSV4_FP4_STATS_INTERVAL", int, 10)
+
+    # ------------- FSDPTurbo backend checkpointing -------------
+    # DCP sharded checkpoints are the default; set to "0" for legacy rank-0 full-gather HF checkpoints.
+    RELAX_FSDPTURBO_CKPT_DCP = EnvProperty("RELAX_FSDPTURBO_CKPT_DCP", bool, True)
+    # Optional HF export for external consumers; rank-0 gather is expensive and resume never reads it.
+    RELAX_FSDPTURBO_CKPT_EXPORT_HF = EnvProperty("RELAX_FSDPTURBO_CKPT_EXPORT_HF", bool, False)
+
     # ------------- Compiled kernel cache -------------
-    RELAX_KERNEL_CACHE_DIR = EnvProperty("RELAX_KERNEL_CACHE_DIR", str, None)
-    RELAX_KERNEL_CACHE_LOCAL_DIR = EnvProperty("RELAX_KERNEL_CACHE_LOCAL_DIR", str, None)
-    RELAX_KERNEL_CACHE_SESSION_ID = EnvProperty("RELAX_KERNEL_CACHE_SESSION_ID", str, None)
-    RELAX_KERNEL_CACHE_KEY = EnvProperty("RELAX_KERNEL_CACHE_KEY", str, None)
-    RELAX_KERNEL_CACHE_BUILD_FINGERPRINT = EnvProperty("RELAX_KERNEL_CACHE_BUILD_FINGERPRINT", str, None)
-    RELAX_KERNEL_CACHE_BUILD_KEY = EnvProperty("RELAX_KERNEL_CACHE_BUILD_KEY", str, None)
-    RELAX_KERNEL_CACHE_COMPRESSION = EnvProperty("RELAX_KERNEL_CACHE_COMPRESSION", str, "none")
-    RELAX_KERNEL_CACHE_SYNC_INTERVAL_SEC = EnvProperty("RELAX_KERNEL_CACHE_SYNC_INTERVAL_SEC", int, 900)
-    RELAX_KERNEL_CACHE_LEASE_TIMEOUT_SEC = EnvProperty("RELAX_KERNEL_CACHE_LEASE_TIMEOUT_SEC", int, 600)
-    RELAX_KERNEL_CACHE_STARTUP_TIMEOUT_SEC = EnvProperty("RELAX_KERNEL_CACHE_STARTUP_TIMEOUT_SEC", int, 7200)
-    RELAX_KERNEL_CACHE_HEARTBEAT_INTERVAL_SEC = EnvProperty("RELAX_KERNEL_CACHE_HEARTBEAT_INTERVAL_SEC", int, 30)
-    RELAX_KERNEL_CACHE_EXIT_TIMEOUT_SEC = EnvProperty("RELAX_KERNEL_CACHE_EXIT_TIMEOUT_SEC", int, 600)
+    # Carry the launcher session through detached Serve replicas to TrainGroup.
+    # actor_group.py sets compiler-specific paths only on training actors.
+    RELAX_KERNEL_CACHE_DIR = EnvProperty("RELAX_KERNEL_CACHE_DIR", str, None, propagate=True)
+    RELAX_KERNEL_CACHE_LOCAL_DIR = EnvProperty("RELAX_KERNEL_CACHE_LOCAL_DIR", str, None, propagate=True)
+    RELAX_KERNEL_CACHE_SESSION_ID = EnvProperty("RELAX_KERNEL_CACHE_SESSION_ID", str, None, propagate=True)
+    RELAX_KERNEL_CACHE_KEY = EnvProperty("RELAX_KERNEL_CACHE_KEY", str, None, propagate=True)
+    RELAX_KERNEL_CACHE_BUILD_FINGERPRINT = EnvProperty(
+        "RELAX_KERNEL_CACHE_BUILD_FINGERPRINT", str, None, propagate=True
+    )
+    RELAX_KERNEL_CACHE_BUILD_KEY = EnvProperty("RELAX_KERNEL_CACHE_BUILD_KEY", str, None, propagate=True)
+    RELAX_KERNEL_CACHE_COMPRESSION = EnvProperty("RELAX_KERNEL_CACHE_COMPRESSION", str, "none", propagate=True)
+    RELAX_KERNEL_CACHE_SYNC_INTERVAL_SEC = EnvProperty(
+        "RELAX_KERNEL_CACHE_SYNC_INTERVAL_SEC", int, 900, propagate=True
+    )
+    RELAX_KERNEL_CACHE_LEASE_TIMEOUT_SEC = EnvProperty(
+        "RELAX_KERNEL_CACHE_LEASE_TIMEOUT_SEC", int, 600, propagate=True
+    )
+    RELAX_KERNEL_CACHE_STARTUP_TIMEOUT_SEC = EnvProperty(
+        "RELAX_KERNEL_CACHE_STARTUP_TIMEOUT_SEC", int, 7200, propagate=True
+    )
+    RELAX_KERNEL_CACHE_HEARTBEAT_INTERVAL_SEC = EnvProperty(
+        "RELAX_KERNEL_CACHE_HEARTBEAT_INTERVAL_SEC", int, 30, propagate=True
+    )
+    RELAX_KERNEL_CACHE_EXIT_TIMEOUT_SEC = EnvProperty("RELAX_KERNEL_CACHE_EXIT_TIMEOUT_SEC", int, 600, propagate=True)
 
     # ------------- S3 model cache cleanup -------------
     RELAX_S3_MODEL_CLEANUP_TASK_TIMEOUT_S = EnvProperty("RELAX_S3_MODEL_CLEANUP_TASK_TIMEOUT_S", float, 600.0)
     RELAX_S3_MODEL_CLEANUP_CANCEL_TIMEOUT_S = EnvProperty("RELAX_S3_MODEL_CLEANUP_CANCEL_TIMEOUT_S", float, 30.0)
 
     # ------------- Extra Modules -------------
-    RELAX_EXTRA_MODULES = EnvProperty("RELAX_EXTRA_MODULES", str, "")
+    RELAX_EXTRA_MODULES = EnvProperty("RELAX_EXTRA_MODULES", str, "", propagate=True)
     RELAX_PROPAGATE_ENV_VARS = EnvProperty("RELAX_PROPAGATE_ENV_VARS", str, "")
+    # Training scripts can replace the generic passthrough list. Always carry the selected failure policy.
+    RELAX_SKIP_NONFINITE_GRAD = EnvProperty("RELAX_SKIP_NONFINITE_GRAD", bool, False, propagate=True)
+    # Rollout-only NAME=VALUE pairs; NPU/CANN performance knobs can hang FSDP backward in training actors.
+    RELAX_ROLLOUT_EXTRA_ENV_VARS = EnvProperty("RELAX_ROLLOUT_EXTRA_ENV_VARS", str, "")
+
+    # Model numerical alignment; enabled only by an explicit recipe.
+    RELAX_QWEN38_GDN_BF16_EXP = EnvProperty("RELAX_QWEN38_GDN_BF16_EXP", bool, False)
+    RELAX_QWEN38_FP32_ROUTER = EnvProperty("RELAX_QWEN38_FP32_ROUTER", bool, False)
+    RELAX_SG_ATTN_TP_FP32_REDUCE = EnvProperty("RELAX_SG_ATTN_TP_FP32_REDUCE", bool, False)
+    RELAX_GDN_PREFILL_FP32_PRODUCT = EnvProperty("RELAX_GDN_PREFILL_FP32_PRODUCT", bool, False)
+    RELAX_GDN_DECODE_FP32_PRODUCT = EnvProperty("RELAX_GDN_DECODE_FP32_PRODUCT", bool, False)
+    RELAX_GDN_NORM_BF16_ROUND = EnvProperty("RELAX_GDN_NORM_BF16_ROUND", bool, False)
+    RELAX_HC_MCORE_PRECISION = EnvProperty("RELAX_HC_MCORE_PRECISION", bool, False)
+    RELAX_HC_MCORE_PRECISION_SCOPE = EnvProperty("RELAX_HC_MCORE_PRECISION_SCOPE", str, "both")
+    RELAX_GDN_MATCH_TRAINING_CONV = EnvProperty("RELAX_GDN_MATCH_TRAINING_CONV", bool, False)
+    RELAX_HC_MATCH_TRAINING = EnvProperty("RELAX_HC_MATCH_TRAINING", bool, False)
+    RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT = EnvProperty("RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT", bool, False)
+    RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT = EnvProperty("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT", bool, False)
 
     # ------------- Env validation -------------
     RELAX_STRICT_ENV = EnvProperty("RELAX_STRICT_ENV", bool, False)
@@ -251,6 +419,10 @@ class Envs(metaclass=_EnvsMeta):
     # ------------- Healthcheck -------------
     # Unset means "keep whatever the caller passed in", hence a None default.
     RELAX_ROLLOUT_HEALTHCHECK_TIMEOUT = EnvProperty("RELAX_ROLLOUT_HEALTHCHECK_TIMEOUT", int, None)
+
+    # ------------- Inference recovery -------------
+    RELAX_INFERENCE_RECOVERY_MAX_ATTEMPTS = EnvProperty("RELAX_INFERENCE_RECOVERY_MAX_ATTEMPTS", int, 3)
+    RELAX_INFERENCE_RECOVERY_DRAIN_TIMEOUT = EnvProperty("RELAX_INFERENCE_RECOVERY_DRAIN_TIMEOUT", float, 180.0)
 
     # ------------- Scale-out / weight-sync -------------
     # Per-replica failure reasons are canonicalized and bounded before they reach
@@ -354,10 +526,13 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_REPRO_PROFILE_EXIT_AFTER_DUMP = EnvProperty("RELAX_REPRO_PROFILE_EXIT_AFTER_DUMP", str, "0")
     RELAX_REPRO_PROFILE_STEPS = EnvProperty("RELAX_REPRO_PROFILE_STEPS", int, 50)
     RELAX_REPRO_PROFILE_WARMUP = EnvProperty("RELAX_REPRO_PROFILE_WARMUP", int, 5)
+    RELAX_DEBUG_DSV4_CP_P2P_WARMUP = EnvProperty("RELAX_DEBUG_DSV4_CP_P2P_WARMUP", bool, False)
+    RELAX_DEBUG_DSV4_PP_GROUP_WARMUP = EnvProperty("RELAX_DEBUG_DSV4_PP_GROUP_WARMUP", bool, False)
 
     # ------------- NCCL / FP8 -------------
     NCCL_CUMEM_ENABLE = EnvProperty("NCCL_CUMEM_ENABLE", str, "0")
     NVTE_FP8_BLOCK_SCALING_FP32_SCALES = EnvProperty("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", str, "1")
+    RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRID = EnvProperty("RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRID", str, "0")
 
 
 def iter_env_properties() -> Iterator[Tuple[str, EnvProperty]]:
@@ -366,6 +541,15 @@ def iter_env_properties() -> Iterator[Tuple[str, EnvProperty]]:
     for name, value in vars(Envs).items():
         if isinstance(value, EnvProperty):
             yield name, value
+
+
+def propagated_env_vars() -> dict[str, str]:
+    """Collect raw driver values opted into Ray worker propagation."""
+    return {
+        prop.env: value
+        for _, prop in iter_env_properties()
+        if prop.propagate and (value := os.environ.get(prop.env)) is not None
+    }
 
 
 def known_env_names() -> FrozenSet[str]:
@@ -407,8 +591,7 @@ def validate_env(extra_env: Optional[Mapping[str, str]] = None) -> None:
 
     1. A *declared* variable whose value cannot be parsed raises. Resolution is
        lazy, so a bad value would otherwise surface at an arbitrary later point
-       — inside a hot loop, or at the import of
-       ``utils/opd/opd_sglang_patch.py`` — rather than at startup. This one is
+       — inside a hot loop or a worker import — rather than at startup. This one is
        fatal because the run will genuinely misbehave: ``RELAX_TGD_PROFILE=ture``
        is not profiling anything.
     2. A variable under :data:`OWNED_ENV_PREFIXES` that no :class:`EnvProperty`

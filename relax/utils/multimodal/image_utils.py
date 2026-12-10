@@ -1,8 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import base64
+import errno
 import math
-import os
 import time
 import urllib.parse
 from io import BytesIO
@@ -13,13 +13,20 @@ import requests
 from PIL import Image, ImageFile
 
 from relax.utils.env import Envs
+from relax.utils.logging_utils import get_logger
 
 from .config import MultimodalConfig, get_image_max_token_num, get_image_min_token_num, get_image_resize_scale_factor
+from .media_bundle import read_bundle_image_bytes
 
+
+logger = get_logger(__name__)
 
 SPATIAL_MERGE_SIZE = 2
 QWEN_VL_MAX_ASPECT_RATIO = 200
 QWEN_VL_SAFE_ASPECT_RATIO = 199
+_LOCAL_IMAGE_READ_ATTEMPTS = 3
+_LOCAL_IMAGE_READ_BACKOFF_S = 0.2
+_LOCAL_IMAGE_RETRY_ERRNOS = {errno.EAGAIN, errno.EIO, errno.ESTALE, errno.ETIMEDOUT}
 
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
@@ -157,10 +164,12 @@ def to_rgb(pil_image: Image.Image) -> Image.Image:
 
 
 def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
-    """Load an image from a local path or HTTP(S) URL.
+    """Load an image from a file, URL, or mounted WDM media bundle.
+
+    Retry transient local filesystem errors while opening or decoding an image.
 
     Parameters
-    - image: Local filesystem path, `file://` URI, or HTTP(S) URL.
+    - image: Local filesystem path, `file://` URI, HTTP(S) URL, or `wdm-bundle://` URI.
     - **kwargs: Ignored, present for forward compatibility.
 
     Returns
@@ -197,12 +206,31 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
         else:
             raise last_exc
     else:
+        is_bundle = image.startswith("wdm-bundle://")
         if image.startswith("file://"):
             image = image[7:]
-        assert os.path.exists(image), f"Image path {image} does not exist."
-        with open(image, "rb") as f:
-            image_obj = Image.open(f)
-            image_obj.load()
+        # Open directly so a failing filesystem stat cannot hide its errno.
+        for attempt in range(_LOCAL_IMAGE_READ_ATTEMPTS):
+            image_obj = None
+            try:
+                if is_bundle:
+                    return load_image_from_bytes(read_bundle_image_bytes(image), **kwargs)
+                try:
+                    f = open(image, "rb")
+                except (FileNotFoundError, NotADirectoryError) as exc:
+                    raise AssertionError(f"Image path {image} does not exist.") from exc
+                with f:
+                    image_obj = Image.open(f)
+                    image_obj.load()
+                break
+            except OSError as exc:
+                if image_obj is not None:
+                    image_obj.close()
+                if exc.errno not in _LOCAL_IMAGE_RETRY_ERRNOS or attempt + 1 == _LOCAL_IMAGE_READ_ATTEMPTS:
+                    raise
+                delay = _LOCAL_IMAGE_READ_BACKOFF_S * (attempt + 1)
+                logger.warning("Retrying local image read in %.1fs after %s: %s", delay, exc, image)
+                time.sleep(delay)
 
     return image_obj
 
@@ -269,6 +297,8 @@ def load_image(image: ImageInput, **kwargs: Any) -> Image.Image:
         raw = image.get("bytes")
         if isinstance(raw, (bytes, bytearray)):
             return load_image_from_bytes(bytes(raw), **kwargs)
+        if isinstance(raw, str):
+            return load_image_from_bytes(base64.b64decode(raw), **kwargs)
         b64 = image.get("base64")
         if isinstance(b64, str):
             return load_image_from_bytes(base64.b64decode(b64), **kwargs)

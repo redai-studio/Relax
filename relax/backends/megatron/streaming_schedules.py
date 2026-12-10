@@ -8,8 +8,8 @@ when ``--use-dynamic-batch-size`` and ``--fully-async`` are both active.
 Key difference from the standard schedules:
 - ``num_microbatches`` is NOT known upfront; each stage discovers it by
   pulling micro-batches from a ``StreamingTQIterator`` until ``StopIteration``.
-- All micro-batches run inside ``no_sync`` (gradient accumulation without
-  inter-rank reduction); ``finalize_model_grads_func`` is called once at the end.
+- Megatron-FSDP enables gradient synchronization before the last backward;
+  ``finalize_model_grads_func`` is called once at the end.
 - Loss normalisation is handled entirely via ``__loss_scale__`` injected by
   the iterator.  Megatron's ``output_tensor /= num_microbatches`` becomes a
   no-op because we pass ``num_microbatches=1`` to ``forward_step``.
@@ -67,9 +67,9 @@ def streaming_forward_backward_no_pipelining(
     """Streaming forward+backward with no pipeline parallelism (PP=1).
 
     Iterates ``data_iterator`` until ``StopIteration``, running one
-    forward+backward pass per micro-batch.  All passes use ``no_sync``
-    (gradient accumulation); ``finalize_model_grads_func`` syncs once at the
-    end.  ``num_microbatches`` is silently ignored.
+    forward+backward pass per micro-batch. Megatron-FSDP looks ahead one batch
+    to enable gradient synchronization before its final backward pass.
+    ``num_microbatches`` is silently ignored.
     """
     if isinstance(model, list):
         assert len(model) == 1, "streaming no-pipelining schedule requires single model chunk"
@@ -79,6 +79,12 @@ def streaming_forward_backward_no_pipelining(
         data_iterator = data_iterator[0]
 
     config = get_model_config(model)
+    if getattr(config, "fine_grained_activation_offloading", False):
+        # Native offload reuses a fixed microbatch chunk order after warmup.
+        raise ValueError(
+            "Streaming schedules do not support fine-grained activation offloading with variable microbatch counts. "
+            "Disable --fine-grained-activation-offloading or --use-dynamic-batch-size."
+        )
 
     pg_collection = kwargs.get("pg_collection", None)
     force_all_reduce = kwargs.get("force_all_reduce", False)
@@ -95,6 +101,7 @@ def streaming_forward_backward_no_pipelining(
         pg_collection.dp_cp = parallel_state.get_data_parallel_group(
             with_context_parallel=True, partial_data_parallel=False
         )
+        pg_collection.tp_dp_cp = parallel_state.get_tensor_and_data_parallel_group(with_context_parallel=True)
 
     cp_size = pg_collection.cp.size()
 
@@ -110,12 +117,15 @@ def streaming_forward_backward_no_pipelining(
 
     dp_rank = parallel_state.get_data_parallel_rank()
 
-    # All micro-batches run inside no_sync (gradient accumulation).
     # Cross-DP micro-batch alignment (dummy padding to the per-DP max) is done
     # inside the StreamingTQIterator, so every DP rank yields the same number
     # of micro-batches here — keeping the DP gradient all-reduce in lockstep.
-    with no_sync_func():
-        for batch in data_iterator:
+    fsdp_backward = not forward_only and getattr(getattr(model, "ddp_config", None), "use_megatron_fsdp", False)
+    stop = object()
+    with contextlib.ExitStack() as no_sync_context:
+        no_sync_context.enter_context(no_sync_func())
+        batch = next(data_iterator, stop)
+        while batch is not stop:
             single_mb_iter = iter([batch])
             output_tensor, num_tokens = forward_step(
                 forward_step_func,
@@ -131,6 +141,12 @@ def streaming_forward_backward_no_pipelining(
                 current_microbatch=mb_idx,
             )
             total_num_tokens += num_tokens
+            if fsdp_backward:
+                next_batch = next(data_iterator, stop)
+                if next_batch is stop:
+                    # FSDP launches its outer reduction during the last backward;
+                    # finalize alone cannot initiate a reduction skipped by no_sync.
+                    no_sync_context.close()
             if not forward_only:
                 backward_step(input_tensor, output_tensor, output_tensor_grad, config)
             if mb_idx == 0:
@@ -141,6 +157,7 @@ def streaming_forward_backward_no_pipelining(
                     num_tokens,
                 )
             mb_idx += 1
+            batch = next_batch if fsdp_backward else next(data_iterator, stop)
 
     if mb_idx == 0:
         logger.error(
@@ -211,6 +228,12 @@ def streaming_forward_backward_pipelining_without_interleaving(
         data_iterator = data_iterator[0]
 
     config = get_model_config(model)
+    if getattr(config, "fine_grained_activation_offloading", False):
+        # Native offload reuses a fixed microbatch chunk order after warmup.
+        raise ValueError(
+            "Streaming schedules do not support fine-grained activation offloading with variable microbatch counts. "
+            "Disable --fine-grained-activation-offloading or --use-dynamic-batch-size."
+        )
 
     if config.overlap_p2p_comm:
         raise ValueError("Streaming pipeline schedule does not support overlap_p2p_comm")
@@ -237,6 +260,7 @@ def streaming_forward_backward_pipelining_without_interleaving(
         pg_collection.dp_cp = parallel_state.get_data_parallel_group(
             with_context_parallel=True, partial_data_parallel=False
         )
+        pg_collection.tp_dp_cp = parallel_state.get_tensor_and_data_parallel_group(with_context_parallel=True)
     else:
         assert hasattr(pg_collection, "cp"), "pg_collection must have cp"
         cp_group = pg_collection.cp
@@ -353,6 +377,12 @@ def streaming_forward_backward_pipelining_without_interleaving(
             input_tensors.append(input_tensor)
             output_tensors.append(output_tensor)
             deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
+
+        # The in-flight graph owns the tensors needed for backward.
+        # Do not retain the consumed data dictionary for the rest of the window.
+        warmup_batches[i] = None
+        del batch
+    del warmup_batches
 
     # ── Steady 1F1B ─────────────────────────────────────────────────────────
     # Prefetch the first steady-state mb.  If none, steady phase is empty.

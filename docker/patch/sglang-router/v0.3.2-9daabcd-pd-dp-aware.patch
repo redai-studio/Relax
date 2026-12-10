@@ -1,0 +1,3626 @@
+diff --git a/bindings/python/src/lib.rs b/bindings/python/src/lib.rs
+--- a/bindings/python/src/lib.rs
++++ b/bindings/python/src/lib.rs
+@@ -15,6 +15,7 @@
+     Manual,
+     ConsistentHashing,
+     PrefixHash,
++    SessionLeastLoad,
+ }
+ 
+ #[pyclass(eq)]
+@@ -432,6 +433,7 @@
+             match policy {
+                 PolicyType::Random => ConfigPolicyConfig::Random,
+                 PolicyType::RoundRobin => ConfigPolicyConfig::RoundRobin,
++                PolicyType::SessionLeastLoad => ConfigPolicyConfig::SessionLeastLoad,
+                 PolicyType::CacheAware => ConfigPolicyConfig::CacheAware {
+                     cache_threshold: self.cache_threshold,
+                     balance_abs_threshold: self.balance_abs_threshold,
+diff --git a/bindings/python/src/sglang_router/router.py b/bindings/python/src/sglang_router/router.py
+--- a/bindings/python/src/sglang_router/router.py
++++ b/bindings/python/src/sglang_router/router.py
+@@ -23,6 +23,7 @@
+     policy_map = {
+         "random": PolicyType.Random,
+         "round_robin": PolicyType.RoundRobin,
++        "session_least_load": PolicyType.SessionLeastLoad,
+         "cache_aware": PolicyType.CacheAware,
+         "power_of_two": PolicyType.PowerOfTwo,
+         "bucket": PolicyType.Bucket,
+diff --git a/bindings/python/src/sglang_router/router_args.py b/bindings/python/src/sglang_router/router_args.py
+--- a/bindings/python/src/sglang_router/router_args.py
++++ b/bindings/python/src/sglang_router/router_args.py
+@@ -282,6 +282,7 @@
+             choices=[
+                 "random",
+                 "round_robin",
++                "session_least_load",
+                 "cache_aware",
+                 "power_of_two",
+                 "manual",
+diff --git a/src/app_context.rs b/src/app_context.rs
+--- a/src/app_context.rs
++++ b/src/app_context.rs
+@@ -328,13 +328,22 @@ impl AppContextBuilder {
+         // backend to avoid unnecessary TLS initialization overhead.
+         let has_tls_config = config.client_identity.is_some() || !config.ca_certificates.is_empty();
+
++        // Retire upstream connections before SGLang's default five-second keep-alive.
+         let mut client_builder = Client::builder()
+-            .pool_idle_timeout(Some(Duration::from_secs(50)))
++            .pool_idle_timeout(Some(Duration::from_secs(4)))
+             .pool_max_idle_per_host(500)
+             .timeout(Duration::from_secs(timeout_secs))
+             .connect_timeout(Duration::from_secs(10))
+             .tcp_nodelay(true)
+             .tcp_keepalive(Some(Duration::from_secs(30)));
++
++        // reqwest defaults TCP_USER_TIMEOUT to 30 seconds. Do not let that
++        // implicit transport deadline abort long requests under backpressure.
++        // Retain the system TCP liveness policy and the configured HTTP deadline.
++        #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
++        {
++            client_builder = client_builder.tcp_user_timeout(None);
++        }
+ 
+         // Force rustls backend when TLS is configured
+         if has_tls_config {
+diff --git a/src/config/types.rs b/src/config/types.rs
+--- a/src/config/types.rs
++++ b/src/config/types.rs
+@@ -229,6 +229,10 @@
+     #[serde(rename = "round_robin")]
+     RoundRobin,
+ 
++    /// HTTP PD decode placement with explicit session lifetime.
++    #[serde(rename = "session_least_load")]
++    SessionLeastLoad,
++
+     #[serde(rename = "cache_aware")]
+     CacheAware {
+         cache_threshold: f32,
+@@ -314,6 +318,7 @@
+         match self {
+             PolicyConfig::Random => "random",
+             PolicyConfig::RoundRobin => "round_robin",
++            PolicyConfig::SessionLeastLoad => "session_least_load",
+             PolicyConfig::CacheAware { .. } => "cache_aware",
+             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
+             PolicyConfig::Bucket { .. } => "bucket",
+diff --git a/src/config/validation.rs b/src/config/validation.rs
+--- a/src/config/validation.rs
++++ b/src/config/validation.rs
+@@ -1,10 +1,26 @@
+ use super::*;
++use crate::core::ConnectionMode;
+ 
+ /// Configuration validator
+ pub(crate) struct ConfigValidator;
+ 
+ impl ConfigValidator {
+     pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
++        // Session receipts and close control are implemented by HTTP PD only.
++        let (session_prefill, session_decode) = match &config.mode {
++            RoutingMode::PrefillDecode { prefill_policy, decode_policy, .. } => (
++                matches!(prefill_policy, Some(PolicyConfig::SessionLeastLoad)),
++                matches!(decode_policy, Some(PolicyConfig::SessionLeastLoad)),
++            ),
++            _ => (false, false),
++        };
++        if matches!(config.policy, PolicyConfig::SessionLeastLoad) || session_prefill
++            || (session_decode && (config.enable_igw || config.connection_mode != ConnectionMode::Http))
++        {
++            return Err(ConfigError::IncompatibleConfig {
++                reason: "session_least_load is supported only as the HTTP PD decode policy (without IGW)".into(),
++            });
++        }
+         Self::validate_mode(&config.mode)?;
+         Self::validate_policy(&config.policy)?;
+         Self::validate_server_settings(config)?;
+@@ -150,7 +166,8 @@
+             PolicyConfig::Random
+             | PolicyConfig::RoundRobin
+             | PolicyConfig::Manual { .. }
+-            | PolicyConfig::ConsistentHashing => {}
++            | PolicyConfig::ConsistentHashing
++            | PolicyConfig::SessionLeastLoad => {}
+             PolicyConfig::CacheAware {
+                 cache_threshold,
+                 balance_abs_threshold: _,
+diff --git a/src/core/worker_builder.rs b/src/core/worker_builder.rs
+--- a/src/core/worker_builder.rs
++++ b/src/core/worker_builder.rs
+@@ -316,7 +316,13 @@
+             builder = builder.api_key(api_key);
+         }
+ 
+-        let base_worker = builder.build();
++        let mut base_worker = builder.build();
++        // Keep per-rank identity and metrics, but use the physical host for KV bootstrap.
++        base_worker.metadata.bootstrap_host = url::Url::parse(&self.base_url)
++            .or_else(|_| url::Url::parse(&format!("http://{}", self.base_url)))
++            .ok()
++            .and_then(|url| url.host_str().map(str::to_owned))
++            .unwrap_or_else(|| "localhost".to_string());
+         DPAwareWorker::with_base_worker(base_worker, self.base_url, self.dp_rank, self.dp_size)
+     }
+ }
+@@ -432,6 +438,19 @@
+     }
+ 
+     #[test]
++    fn test_dp_aware_bootstrap_host_uses_physical_url() {
++        for (url, host) in [("http://127.0.0.1:8080", "127.0.0.1"), ("http://prefill:8080", "prefill")] {
++            let worker = DPAwareWorkerBuilder::new(url, 1, 2)
++                .worker_type(WorkerType::Prefill { bootstrap_port: Some(8998) })
++                .build();
++            assert_eq!(worker.url(), format!("{url}@1"));
++            assert_eq!(worker.base_url(), url);
++            assert_eq!(worker.bootstrap_host(), host);
++            assert_eq!(worker.bootstrap_port(), Some(8998));
++        }
++    }
++
++    #[test]
+     fn test_dp_aware_worker_builder_minimal() {
+         let worker = DPAwareWorkerBuilder::new("http://localhost:8080", 2, 8).build();
+ 
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -207,7 +207,7 @@
+     prefill_policy: Option<String>,
+ 
+     /// Specific policy for decode nodes in PD mode
+-    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "power_of_two", "prefix_hash", "manual"], help_heading = "PD Disaggregation")]
++    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "power_of_two", "prefix_hash", "manual", "session_least_load"], help_heading = "PD Disaggregation")]
+     decode_policy: Option<String>,
+ 
+     /// Timeout in seconds for worker startup and registration
+@@ -715,6 +715,7 @@
+ 
+     fn parse_policy(&self, policy_str: &str) -> PolicyConfig {
+         match policy_str {
++            "session_least_load" => PolicyConfig::SessionLeastLoad,
+             "random" => PolicyConfig::Random,
+             "round_robin" => PolicyConfig::RoundRobin,
+             "cache_aware" => PolicyConfig::CacheAware {
+diff --git a/src/policies/factory.rs b/src/policies/factory.rs
+--- a/src/policies/factory.rs
++++ b/src/policies/factory.rs
+@@ -5,7 +5,7 @@
+ use super::{
+     BucketConfig, BucketPolicy, CacheAwareConfig, CacheAwarePolicy, ConsistentHashingPolicy,
+     LoadBalancingPolicy, ManualConfig, ManualPolicy, PowerOfTwoPolicy, PrefixHashConfig,
+-    PrefixHashPolicy, RandomPolicy, RoundRobinPolicy,
++    PrefixHashPolicy, RandomPolicy, RoundRobinPolicy, SessionLeastLoadPolicy,
+ };
+ use crate::config::PolicyConfig;
+ 
+@@ -18,6 +18,7 @@
+         match config {
+             PolicyConfig::Random => Arc::new(RandomPolicy::new()),
+             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
++            PolicyConfig::SessionLeastLoad => Arc::new(SessionLeastLoadPolicy::new()),
+             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
+             PolicyConfig::CacheAware {
+                 cache_threshold,
+@@ -78,6 +79,7 @@
+         match name.to_lowercase().as_str() {
+             "random" => Some(Arc::new(RandomPolicy::new())),
+             "round_robin" | "roundrobin" => Some(Arc::new(RoundRobinPolicy::new())),
++            "session_least_load" => Some(Arc::new(SessionLeastLoadPolicy::new())),
+             "power_of_two" | "poweroftwo" => Some(Arc::new(PowerOfTwoPolicy::new())),
+             "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),
+             "bucket" => Some(Arc::new(BucketPolicy::new())),
+diff --git a/src/policies/mod.rs b/src/policies/mod.rs
+--- a/src/policies/mod.rs
++++ b/src/policies/mod.rs
+@@ -20,6 +20,7 @@
+ mod random;
+ mod registry;
+ mod round_robin;
++mod session_least_load;
+ pub mod tree;
+ pub(crate) mod utils;
+ pub use bucket::BucketPolicy;
+@@ -32,6 +33,7 @@
+ pub use random::RandomPolicy;
+ pub use registry::PolicyRegistry;
+ pub use round_robin::RoundRobinPolicy;
++pub use session_least_load::{SessionLeastLoadPolicy, SessionRequest};
+ pub use tree::PrefixMatchResult;
+ 
+ /// Core trait for load balancing policies
+@@ -160,8 +162,8 @@
+ pub struct SelectWorkerInfo<'a> {
+     /// Request text for cache-aware routing
+     pub request_text: Option<&'a str>,
+-    /// Tokenized request for prefix-hash routing
+-    /// Used by PrefixHashPolicy for token-based prefix hashing
++    /// Tokenized request for prefix-hash or cache-aware routing.
++    /// Preserved directly from native /generate input_ids when available.
+     pub tokens: Option<&'a [u32]>,
+     /// HTTP headers for header-based routing policies
+     /// Policies can extract routing information from headers like:
+diff --git a/src/policies/session_least_load.rs b/src/policies/session_least_load.rs
+new file mode 100644
+--- /dev/null
++++ b/src/policies/session_least_load.rs
+@@ -0,0 +1,424 @@
++//! Session-scoped decode placement. Data requests reserve load before dispatch;
++//! bindings survive tool waits and are never moved on health changes or a TTL.
++use std::{
++    collections::HashMap,
++    sync::{
++        atomic::{AtomicBool, Ordering},
++        Arc,
++    },
++};
++
++use async_trait::async_trait;
++use http::HeaderMap;
++use parking_lot::Mutex;
++use serde_json::{json, Value};
++
++use super::{LoadBalancingPolicy, SelectWorkerInfo};
++use crate::core::{Worker, WorkerLoadGuard};
++
++const MAX_ENTRIES: usize = 1_000_000;
++type Key = (String, String);
++
++#[derive(Debug)]
++struct Binding {
++    worker: Option<Arc<dyn Worker>>,
++    active: usize,
++    uncertain: usize,
++    closing: bool,
++}
++
++#[derive(Debug, Default)]
++struct WorkerCounts {
++    url: String,
++    bound: usize,
++    active: usize,
++    uncertain: usize,
++}
++
++#[derive(Debug, Default)]
++struct State {
++    bindings: HashMap<Key, Binding>,
++    workers: HashMap<usize, WorkerCounts>,
++    cursor: usize,
++    assignments: u64,
++    reuses: u64,
++    rejected: u64,
++}
++
++fn identity(worker: &Arc<dyn Worker>) -> usize {
++    Arc::as_ptr(worker) as *const () as usize
++}
++
++#[derive(Debug, Default)]
++pub struct SessionLeastLoadPolicy {
++    state: Arc<Mutex<State>>,
++}
++
++impl SessionLeastLoadPolicy {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    pub fn reserve(
++        &self,
++        workers: &[Arc<dyn Worker>],
++        model: &str,
++        session: &str,
++        headers: Option<&HeaderMap>,
++    ) -> Result<(Arc<dyn Worker>, SessionRequest), String> {
++        if session.is_empty() || session.len() > 512 {
++            return Err("invalid session routing key".into());
++        }
++        let key = (model.to_owned(), session.to_owned());
++        let mut state = self.state.lock();
++        let worker = if let Some(binding) = state.bindings.get(&key) {
++            if binding.closing || binding.uncertain > 0 {
++                state.rejected += 1;
++                return Err("session binding is closed or cleanup is unconfirmed".into());
++            }
++            let assigned = binding.worker.as_ref().expect("open binding owns worker");
++            // URL equality alone must not silently transfer ownership to a new
++            // worker incarnation registered at the same address.
++            if !workers
++                .iter()
++                .any(|w| Arc::ptr_eq(w, assigned) && w.is_available())
++            {
++                state.rejected += 1;
++                return Err(
++                    "bound decode worker is unavailable; automatic migration is disabled".into(),
++                );
++            }
++            let worker = assigned.clone();
++            state.reuses += 1;
++            worker
++        } else {
++            if state.bindings.len() >= MAX_ENTRIES {
++                state.rejected += 1;
++                return Err("session routing table capacity reached".into());
++            }
++            let mut candidates: Vec<_> = workers
++                .iter()
++                .filter(|w| w.is_available())
++                .cloned()
++                .collect();
++            candidates.sort_by(|a, b| a.url().cmp(b.url()));
++            if candidates.is_empty() {
++                return Err("no available decode worker".into());
++            }
++            let cursor = state.cursor % candidates.len();
++            let index = (0..candidates.len())
++                .min_by_key(|&i| {
++                    let worker = &candidates[i];
++                    let counts = state.workers.get(&identity(worker));
++                    (
++                        worker
++                            .load()
++                            .saturating_add(counts.map_or(0, |c| c.uncertain)),
++                        counts.map_or(0, |c| c.bound),
++                        (i + candidates.len() - cursor) % candidates.len(),
++                    )
++                })
++                .expect("nonempty candidates");
++            state.cursor = index + 1;
++            let worker = candidates[index].clone();
++            state
++                .workers
++                .entry(identity(&worker))
++                .or_insert_with(|| WorkerCounts {
++                    url: worker.url().to_string(),
++                    ..Default::default()
++                })
++                .bound += 1;
++            state.bindings.insert(
++                key.clone(),
++                Binding {
++                    worker: Some(worker.clone()),
++                    active: 0,
++                    uncertain: 0,
++                    closing: false,
++                },
++            );
++            state.assignments += 1;
++            worker
++        };
++        state.bindings.get_mut(&key).expect("binding exists").active += 1;
++        state
++            .workers
++            .get_mut(&identity(&worker))
++            .expect("worker exists")
++            .active += 1;
++        // Increment the actual Router worker load while holding the placement
++        // lock: simultaneous first turns cannot all observe the same empty DP.
++        let load = WorkerLoadGuard::new(worker.clone(), headers);
++        let request = SessionRequest(Arc::new(RequestInner {
++            state: self.state.clone(),
++            key,
++            worker_id: identity(&worker),
++            dispatched: AtomicBool::new(false),
++            terminal: AtomicBool::new(false),
++            _load: load,
++        }));
++        Ok((worker, request))
++    }
++
++    pub fn close(&self, model: &str, session: &str) -> Result<Value, String> {
++        if session.is_empty() || session.len() > 512 {
++            return Err("invalid session routing key".into());
++        }
++        let key = (model.to_owned(), session.to_owned());
++        let mut state = self.state.lock();
++        if !state.bindings.contains_key(&key) && state.bindings.len() >= MAX_ENTRIES {
++            return Err("session routing table capacity reached".into());
++        }
++        // Keep a compact tombstone for this Router's lifetime. A delayed first
++        // request must not reopen a closed session. No idle TTL moves live sessions.
++        state
++            .bindings
++            .entry(key.clone())
++            .or_insert(Binding {
++                worker: None,
++                active: 0,
++                uncertain: 0,
++                closing: true,
++            })
++            .closing = true;
++        Self::release_closed(&mut state, &key);
++        let binding = &state.bindings[&key];
++        Ok(json!({
++            "sealed": true, "active_requests": binding.active,
++            "cleanup_unconfirmed": binding.uncertain,
++            "binding_released": binding.worker.is_none(),
++            "physical_cleanup_confirmed": false
++        }))
++    }
++
++    fn release_closed(state: &mut State, key: &Key) {
++        let binding = state.bindings.get_mut(key).expect("binding exists");
++        if binding.closing && binding.active == 0 && binding.uncertain == 0 {
++            if let Some(worker) = binding.worker.take() {
++                let id = identity(&worker);
++                let counts = state.workers.get_mut(&id).expect("worker counts exist");
++                counts.bound -= 1;
++                if counts.bound == 0 && counts.uncertain == 0 {
++                    state.workers.remove(&id);
++                }
++            }
++        }
++    }
++
++    pub fn snapshot(&self) -> Value {
++        let state = self.state.lock();
++        let per_worker: Vec<_> = state.workers.values().map(|w| json!({
++            "worker": w.url, "bound_sessions": w.bound, "active_requests": w.active, "cleanup_unconfirmed": w.uncertain,
++        })).collect();
++        json!({
++            "policy": "session_least_load",
++            "open_bindings": state.bindings.values().filter(|b| !b.closing).count(),
++            "closing_bindings": state.bindings.values().filter(|b| b.closing && b.worker.is_some()).count(),
++            "closed_tombstones": state.bindings.values().filter(|b| b.worker.is_none()).count(),
++            "active_requests": state.bindings.values().map(|b| b.active).sum::<usize>(),
++            "cleanup_unconfirmed": state.bindings.values().map(|b| b.uncertain).sum::<usize>(),
++            "assignments": state.assignments, "reuses": state.reuses, "rejected": state.rejected,
++            "max_entries": MAX_ENTRIES, "workers": per_worker,
++        })
++    }
++}
++
++#[derive(Clone)]
++pub struct SessionRequest(Arc<RequestInner>);
++
++struct RequestInner {
++    state: Arc<Mutex<State>>,
++    key: Key,
++    worker_id: usize,
++    dispatched: AtomicBool,
++    terminal: AtomicBool,
++    _load: WorkerLoadGuard,
++}
++
++impl SessionRequest {
++    pub fn dispatched(&self) {
++        self.0.dispatched.store(true, Ordering::Release);
++    }
++    pub fn terminal(&self) {
++        self.0.terminal.store(true, Ordering::Release);
++    }
++}
++
++impl Drop for RequestInner {
++    fn drop(&mut self) {
++        let mut state = self.state.lock();
++        let uncertain =
++            self.dispatched.load(Ordering::Acquire) && !self.terminal.load(Ordering::Acquire);
++        let binding = state
++            .bindings
++            .get_mut(&self.key)
++            .expect("request owns binding");
++        binding.active -= 1;
++        if uncertain {
++            binding.uncertain += 1;
++            state
++                .workers
++                .get_mut(&self.worker_id)
++                .expect("request owns worker")
++                .uncertain += 1;
++        }
++        state
++            .workers
++            .get_mut(&self.worker_id)
++            .expect("worker exists")
++            .active -= 1;
++        SessionLeastLoadPolicy::release_closed(&mut state, &self.key);
++        // WorkerLoadGuard drops after this lock is released.
++    }
++}
++
++#[async_trait]
++impl LoadBalancingPolicy for SessionLeastLoadPolicy {
++    async fn select_worker(
++        &self,
++        workers: &[Arc<dyn Worker>],
++        info: &SelectWorkerInfo<'_>,
++    ) -> Option<usize> {
++        // Anonymous health probes have no session. Generation must use reserve()
++        // in the HTTP PD path, which owns the terminal-response receipt.
++        if info
++            .headers
++            .is_some_and(|h| h.contains_key("x-smg-routing-key"))
++        {
++            return None;
++        }
++        workers
++            .iter()
++            .enumerate()
++            .filter(|(_, w)| w.is_available())
++            .min_by_key(|(_, w)| w.load())
++            .map(|(i, _)| i)
++    }
++    fn name(&self) -> &'static str {
++        "session_least_load"
++    }
++    fn as_any(&self) -> &dyn std::any::Any {
++        self
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::core::{DPAwareWorkerBuilder, WorkerType};
++    fn workers() -> Vec<Arc<dyn Worker>> {
++        (0..12)
++            .map(|i| {
++                Arc::new(
++                    DPAwareWorkerBuilder::new(format!("http://d{}:8000", i / 2), i % 2, 2)
++                        .worker_type(WorkerType::Decode)
++                        .build(),
++                ) as Arc<dyn Worker>
++            })
++            .collect()
++    }
++    #[test]
++    fn concurrent_first_turns_reserve_atomically_across_twelve_dps() {
++        let policy = Arc::new(SessionLeastLoadPolicy::new());
++        let workers = workers();
++        let gate = Arc::new(std::sync::Barrier::new(97));
++        let mut handles = vec![];
++        for i in 0..96 {
++            let (policy, workers, gate) = (policy.clone(), workers.clone(), gate.clone());
++            handles.push(std::thread::spawn(move || {
++                gate.wait();
++                policy
++                    .reserve(&workers, "m", &format!("s{i}"), None)
++                    .unwrap()
++            }));
++        }
++        gate.wait();
++        let reservations: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
++        assert!(workers.iter().all(|w| w.load() == 8));
++        assert_eq!(policy.snapshot()["active_requests"], 96);
++        drop(reservations); // never dispatched: no quarantine
++        assert!(workers.iter().all(|w| w.load() == 0));
++        assert_eq!(policy.snapshot()["cleanup_unconfirmed"], 0);
++    }
++    #[test]
++    fn sticky_across_idle_and_health_changes_but_not_worker_incarnations() {
++        let policy = SessionLeastLoadPolicy::new();
++        let workers = workers();
++        let (first, receipt) = policy.reserve(&workers, "m", "s", None).unwrap();
++        receipt.dispatched();
++        receipt.terminal();
++        drop(receipt);
++        // Artificial load does not move an existing binding.
++        first.increment_load();
++        let (again, receipt) = policy.reserve(&workers, "m", "s", None).unwrap();
++        assert!(Arc::ptr_eq(&first, &again));
++        drop(receipt);
++        first.decrement_load();
++        first.set_healthy(false);
++        assert!(policy.reserve(&workers, "m", "s", None).is_err());
++        first.set_healthy(true);
++        assert!(policy.reserve(&self::workers(), "m", "s", None).is_err());
++        assert!(policy.reserve(&workers, "m", "s", None).is_ok());
++    }
++    #[test]
++    fn idle_binding_count_breaks_equal_load_ties_and_close_seals_late_requests() {
++        let policy = SessionLeastLoadPolicy::new();
++        let workers = workers();
++        let mut selected = std::collections::HashSet::new();
++        for i in 0..12 {
++            let (worker, receipt) = policy
++                .reserve(&workers, "m", &format!("s{i}"), None)
++                .unwrap();
++            selected.insert(worker.url().to_string());
++            receipt.dispatched();
++            receipt.terminal();
++            drop(receipt);
++        }
++        assert_eq!(selected.len(), 12);
++        assert_eq!(policy.close("m", "s0").unwrap()["binding_released"], true);
++        assert!(policy.reserve(&workers, "m", "s0", None).is_err());
++        policy.close("m", "late-first").unwrap();
++        assert!(policy.reserve(&workers, "m", "late-first", None).is_err());
++    }
++    #[test]
++    fn close_race_waits_for_terminal_receipt_and_abort_ack_cannot_release_uncertainty() {
++        let policy = SessionLeastLoadPolicy::new();
++        let workers = workers();
++        let (_, receipt) = policy.reserve(&workers, "m", "ok", None).unwrap();
++        receipt.dispatched();
++        assert_eq!(policy.close("m", "ok").unwrap()["binding_released"], false);
++        assert!(policy.reserve(&workers, "m", "ok", None).is_err());
++        receipt.terminal();
++        drop(receipt);
++        assert_eq!(policy.close("m", "ok").unwrap()["binding_released"], true);
++        let (_, receipt) = policy.reserve(&workers, "m", "unknown", None).unwrap();
++        receipt.dispatched();
++        drop(receipt);
++        assert!(policy.reserve(&workers, "m", "unknown", None).is_err());
++        for _ in 0..3 {
++            let ack = policy.close("m", "unknown").unwrap();
++            assert_eq!(ack["sealed"], true);
++            assert_eq!(ack["binding_released"], false);
++            assert_eq!(ack["cleanup_unconfirmed"], 1);
++            assert_eq!(ack["physical_cleanup_confirmed"], false);
++        }
++        assert!(workers.iter().all(|w| w.load() == 0));
++    }
++    #[test]
++    fn namespace_and_primary_load_override_bound_session_ties() {
++        let policy = SessionLeastLoadPolicy::new();
++        let workers = workers();
++        for w in &workers[..11] {
++            w.increment_load();
++        }
++        let (picked, receipt) = policy.reserve(&workers, "a", "same", None).unwrap();
++        assert!(Arc::ptr_eq(&picked, &workers[11]));
++        drop(receipt);
++        policy.close("a", "same").unwrap();
++        assert!(policy.reserve(&workers, "b", "same", None).is_ok());
++        for w in &workers[..11] {
++            w.decrement_load();
++        }
++    }
++}
+diff --git a/src/routers/http/mod.rs b/src/routers/http/mod.rs
+--- a/src/routers/http/mod.rs
++++ b/src/routers/http/mod.rs
+@@ -1,5 +1,43 @@
+ //! HTTP router implementations
+ 
+ pub mod pd_router;
++mod pd_routing;
+ pub mod pd_types;
+ pub mod router;
++
++use serde_json::Value;
++
++pub(super) fn request_rids(request: &Value) -> Vec<&str> {
++    // Native parallel sampling creates random child RIDs that cannot be
++    // cancelled safely using only the parent IDs in this HTTP payload.
++    let is_parallel = |params: &Value| {
++        params.get("n").is_some_and(|n| n.as_u64() != Some(1))
++    };
++    let has_parallel_samples = match request.get("sampling_params") {
++        Some(Value::Array(params)) => params.iter().any(is_parallel),
++        Some(params) => is_parallel(params),
++        None => false,
++    };
++    if has_parallel_samples {
++        return Vec::new();
++    }
++    match request.get("rid") {
++        Some(Value::String(rid)) if !rid.is_empty() => vec![rid],
++        Some(Value::Array(rids)) => rids
++            .iter()
++            .filter_map(Value::as_str)
++            .filter(|rid| !rid.is_empty())
++            .collect(),
++        _ => Vec::new(),
++    }
++}
++
++pub(super) fn is_request_abort(body: &[u8], rids: &[&str]) -> bool {
++    let Ok(value) = serde_json::from_slice::<Value>(body) else {
++        return false;
++    };
++    let message = value.pointer("/error/message").and_then(Value::as_str);
++    rids.iter()
++        .any(|rid| message == Some(format!("Request {rid} was aborted").as_str()))
++}
++
+diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
+--- a/src/routers/http/pd_router.rs
++++ b/src/routers/http/pd_router.rs
+@@ -1,4 +1,8 @@
+-use std::{sync::Arc, time::Instant};
++use std::{
++    future::Future,
++    sync::Arc,
++    time::{Duration, Instant},
++};
+ 
+ use async_trait::async_trait;
+ use axum::{
+@@ -10,16 +14,16 @@
+     },
+     response::{IntoResponse, Response},
+ };
++#[cfg(test)]
+ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+ use futures_util::StreamExt;
+-use memchr::memmem;
+ use reqwest::Client;
+ use serde::Serialize;
+ use serde_json::{json, Value};
+ use tokio_stream::wrappers::UnboundedReceiverStream;
+ use tracing::{debug, error, warn};
+ 
+-use super::pd_types::api_path;
++use super::{pd_routing, pd_types::api_path};
+ use crate::{
+     config::types::RetryConfig,
+     core::{
+@@ -31,7 +35,7 @@
+         metrics::{bool_to_static_str, metrics_labels, Metrics},
+         otel_trace::inject_trace_context_http,
+     },
+-    policies::{LoadBalancingPolicy, PolicyRegistry, SelectWorkerInfo},
++    policies::{LoadBalancingPolicy, PolicyRegistry, SelectWorkerInfo, SessionLeastLoadPolicy, SessionRequest},
+     protocols::{
+         chat::{ChatCompletionRequest, ChatMessage, MessageContent},
+         classify::ClassifyRequest,
+@@ -48,6 +52,11 @@
+     },
+ };
+ 
++// Once either side may have received a request, retrying the RID is unsafe.
++// This marker also covers transport failures and unconfirmed cancellation.
++#[derive(Clone, Copy, Debug)]
++struct PDDispatched;
++
+ #[derive(Debug)]
+ pub struct PDRouter {
+     pub worker_registry: Arc<WorkerRegistry>,
+@@ -55,6 +64,7 @@
+     pub client: Client,
+     pub retry_config: RetryConfig,
+     pub api_key: Option<String>,
++    prefill_admin_header: Option<HeaderValue>,
+     pub enable_igw: bool,
+ }
+ 
+@@ -65,6 +75,7 @@
+     is_stream: bool,
+     return_logprob: bool,
+     request_text: Option<String>,
++    tokens: Option<&'a [u32]>,
+     model_id: Option<&'a str>,
+     headers: Option<HeaderMap>,
+ }
+@@ -76,7 +87,7 @@
+         headers: Option<Vec<(String, String)>>,
+     ) -> Response {
+         let workers = self.worker_registry.get_prefill_workers();
+-        let first_worker_url = workers.first().map(|w| w.url().to_string());
++        let first_worker_url = workers.first().map(|w| w.base_url().to_string());
+ 
+         if let Some(worker_url) = first_worker_url {
+             self.proxy_to_worker(worker_url, endpoint, headers).await
+@@ -161,6 +172,49 @@
+         }
+     }
+ 
++    fn load_prefill_admin_header(
++        key_file: Option<std::ffi::OsString>,
++    ) -> Result<Option<HeaderValue>, String> {
++        use std::io::Read;
++
++        let Some(path) = key_file else {
++            return Ok(None);
++        };
++        if path.is_empty() {
++            return Err("RELAX_HICACHE_ADMIN_KEY_FILE must not be empty".to_string());
++        }
++        let file = std::fs::File::open(&path)
++            .map_err(|_| "Cannot open RELAX_HICACHE_ADMIN_KEY_FILE".to_string())?;
++        let metadata = file
++            .metadata()
++            .map_err(|_| "Cannot stat RELAX_HICACHE_ADMIN_KEY_FILE".to_string())?;
++        if !metadata.is_file() {
++            return Err("RELAX_HICACHE_ADMIN_KEY_FILE must be a regular file".to_string());
++        }
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            if metadata.permissions().mode() & 0o077 != 0 {
++                return Err("RELAX_HICACHE_ADMIN_KEY_FILE must be private to its owner".to_string());
++            }
++        }
++        #[cfg(not(unix))]
++        return Err("Cannot verify private admin key file permissions on this platform".to_string());
++
++        let mut key = String::new();
++        file.take(4097)
++            .read_to_string(&mut key)
++            .map_err(|_| "Cannot read RELAX_HICACHE_ADMIN_KEY_FILE as UTF-8".to_string())?;
++        if key.len() > 4096 || key.trim().is_empty() {
++            return Err("RELAX_HICACHE_ADMIN_KEY_FILE must contain a nonempty bounded key".to_string());
++        }
++        let mut header = HeaderValue::from_str(&format!("Bearer {}", key.trim()))
++            .map_err(|_| "RELAX_HICACHE_ADMIN_KEY_FILE contains an invalid header value".to_string())?;
++        // PDRouter derives Debug; credentials must never be rendered by it.
++        header.set_sensitive(true);
++        Ok(Some(header))
++    }
++
+     pub async fn new(ctx: &Arc<crate::app_context::AppContext>) -> Result<Self, String> {
+         Ok(PDRouter {
+             worker_registry: Arc::clone(&ctx.worker_registry),
+@@ -168,6 +222,9 @@
+             client: ctx.client.clone(),
+             retry_config: ctx.router_config.effective_retry_config(),
+             api_key: ctx.router_config.api_key.clone(),
++            prefill_admin_header: Self::load_prefill_admin_header(std::env::var_os(
++                "RELAX_HICACHE_ADMIN_KEY_FILE",
++            ))?,
+             enable_igw: ctx.router_config.enable_igw,
+         })
+     }
+@@ -213,6 +270,12 @@
+             is_stream: body.stream,
+             return_logprob: body.return_logprob.unwrap_or(false),
+             request_text,
++            // Preserve signed placeholder bit patterns without copying or
++            // changing the GenerateRequest forwarded to the backend.
++            tokens: match body.input_ids.as_ref() {
++                Some(InputIds::Single(ids)) => Some(bytemuck::cast_slice(ids)),
++                _ => None, // Independent prompts in a batch have no single prefix.
++            },
+             model_id,
+             headers: headers.cloned(),
+         }
+@@ -312,6 +375,11 @@
+         let route = context.route;
+         let model = context.model_id.unwrap_or(UNKNOWN_MODEL_ID);
+         let endpoint = route_to_endpoint(route);
++        if self.policy_registry.get_decode_policy().name() == "session_least_load"
++            && header_utils::extract_routing_key(headers).is_none_or(|key| key.is_empty() || key.len() > 512)
++        {
++            return error::bad_request("missing_session_routing_key", "session_least_load requires X-SMG-Routing-Key");
++        }
+ 
+         // Record request start (Layer 2)
+         Metrics::record_router_request(
+@@ -333,9 +401,10 @@
+                     let shared_request = Arc::clone(&shared_request);
+                     let context = context.clone();
+                     async move {
+-                        let (prefill, decode) = match self
++                        let (prefill, decode, session_request) = match self
+                             .select_pd_pair(
+                                 context.request_text.as_deref(),
++                                context.tokens,
+                                 context.model_id,
+                                 context.headers.as_ref(),
+                             )
+@@ -368,7 +437,9 @@
+                             Err(e) => return Self::handle_serialization_error(e),
+                         };
+ 
+-                        let response = self
++                        let is_stream = context.is_stream;
++                        if let Some(ref receipt) = session_request { receipt.dispatched(); }
++                        let mut response = self
+                             .execute_dual_dispatch_internal(
+                                 headers,
+                                 json_request,
+@@ -376,8 +447,16 @@
+                                 Arc::clone(&prefill),
+                                 Arc::clone(&decode),
+                                 start_time,
++                                session_request.clone(),
+                             )
+                             .await;
++                        if (!is_stream || !response.status().is_success())
++                            && response.status().as_u16() != 424
++                            && response.headers().get("x-sglang-pd-cleanup").is_none()
++                        {
++                            if let Some(ref receipt) = session_request { receipt.terminal(); }
++                        }
++                        response.extensions_mut().insert(PDDispatched);
+ 
+                         let status = response.status();
+                         let not_error = status.is_success() || status.is_client_error();
+@@ -403,7 +482,10 @@
+                     }
+                 }
+             },
+-            |res, _attempt| is_retryable_status(res.status()),
++            |res, _attempt| {
++                res.extensions().get::<PDDispatched>().is_none()
++                    && is_retryable_status(res.status())
++            },
+             |delay, attempt| {
+                 // Layer 3 worker metrics (PD mode uses both prefill and decode workers)
+                 Metrics::record_worker_retry(metrics_labels::WORKER_PREFILL, endpoint);
+@@ -428,7 +510,9 @@
+                 endpoint,
+                 duration,
+             );
+-        } else if !is_retryable_status(response.status()) {
++        } else if response.extensions().get::<PDDispatched>().is_some()
++            || !is_retryable_status(response.status())
++        {
+             Metrics::record_router_error(
+                 metrics_labels::ROUTER_HTTP,
+                 metrics_labels::BACKEND_PD,
+@@ -480,10 +564,12 @@
+                 None,
+                 context.return_logprob,
+                 false,
++                None,
+                 Some(decode_url),
+                 Some(response_headers),
+                 prefill,
+                 decode,
++                None,
+             )
+         } else {
+             // Handle non-streaming error response
+@@ -557,6 +643,542 @@
+         }
+     }
+ 
++    // Keep physical endpoints separate from virtual DP identities. Preserve the raw
++    // request so native extensions such as routed_experts survive the round trip.
++    fn prepare_dp_requests(
++        request: Value,
++        prefill: &dyn Worker,
++        decode: &dyn Worker,
++    ) -> (Value, Value) {
++        let mut prefill_request = request.clone();
++        let mut decode_request = request;
++        if let (Some(rank), Some(object)) = (prefill.dp_rank(), prefill_request.as_object_mut()) {
++            object.insert("routed_dp_rank".to_string(), Value::from(rank));
++        }
++        if let Some(object) = decode_request.as_object_mut() {
++            if let Some(rank) = decode.dp_rank() {
++                object.insert("routed_dp_rank".to_string(), Value::from(rank));
++            }
++            if let Some(rank) = prefill.dp_rank() {
++                object.insert("disagg_prefill_dp_rank".to_string(), Value::from(rank));
++            }
++        }
++        (prefill_request, decode_request)
++    }
++
++    // Buffer 499 responses to distinguish SGLang cancellation from gateway errors.
++    // Rebuild unknown 499s so they retain the existing error handling.
++    async fn read_pd_response(
++        request: reqwest::RequestBuilder,
++        rids: &[&str],
++    ) -> (Result<reqwest::Response, reqwest::Error>, bool, bool) {
++        let response = match request.send().await {
++            Ok(response) => response,
++            Err(error) => return (Err(error), false, false),
++        };
++        if response.status().as_u16() != 499 {
++            return (Ok(response), false, false);
++        }
++        let (response, aborted, settled) = Self::finish_pd_response(Ok(response), false, false).await;
++        let response = match response {
++            Ok(response) => response,
++            Err(error) => return (Err(error), aborted, settled),
++        };
++        // The buffered response can be read without another network operation.
++        let status = response.status();
++        let headers = response.headers().clone();
++        let version = response.version();
++        let body = response.bytes().await.expect("buffered PD response body");
++        let aborted = status.as_u16() == 499 && super::is_request_abort(&body, rids);
++        let mut response = http::Response::new(body);
++        *response.status_mut() = status;
++        *response.headers_mut() = headers;
++        *response.version_mut() = version;
++        (Ok(response.into()), aborted, true)
++    }
++
++    async fn finish_pd_response(
++        response: Result<reqwest::Response, reqwest::Error>,
++        aborted: bool,
++        settled: bool,
++    ) -> (Result<reqwest::Response, reqwest::Error>, bool, bool) {
++        if settled {
++            return (response, aborted, true);
++        }
++        let response = match response {
++            Ok(response) => response,
++            Err(error) => return (Err(error), aborted, false),
++        };
++        let status = response.status();
++        let headers = response.headers().clone();
++        let version = response.version();
++        let body = match response.bytes().await {
++            Ok(body) => body,
++            Err(error) => return (Err(error), aborted, false),
++        };
++        let mut response = http::Response::new(body);
++        *response.status_mut() = status;
++        *response.headers_mut() = headers;
++        *response.version_mut() = version;
++        (Ok(response.into()), aborted, true)
++    }
++
++    async fn native_abort_response(response: reqwest::Response) -> Response {
++        let headers = header_utils::preserve_response_headers(response.headers());
++        let body = response
++            .bytes()
++            .await
++            .expect("buffered PD abort response body");
++        let mut response = Response::new(Body::from(body));
++        *response.status_mut() = StatusCode::from_u16(499).unwrap();
++        *response.headers_mut() = headers;
++        response
++    }
++
++    fn cancellation_unconfirmed(detail: &str) -> Response {
++        (
++            StatusCode::FAILED_DEPENDENCY,
++            axum::Json(json!({"error": {
++                "code": "pd_cancellation_unconfirmed", "message": detail
++            }})),
++        )
++            .into_response()
++    }
++
++    async fn abort_pd_peer(
++        &self,
++        peer: &dyn Worker,
++        rids: &[&str],
++        headers: Option<&HeaderMap>,
++        deadline: tokio::time::Instant,
++    ) -> bool {
++        // Retry only this idempotent control for the same peer/RID. Keep all
++        // attempts inside the original cleanup deadline; never replay generate.
++        const MAX_CONTROL_ATTEMPTS: usize = 3;
++        let outcomes = futures_util::future::join_all(rids.iter().map(|rid| async move {
++            let attempt = async {
++                for control_attempt in 1..=MAX_CONTROL_ATTEMPTS {
++                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
++                    if remaining.is_zero() {
++                        warn!(peer = peer.url(), rid, "PD abort deadline expired before dispatch");
++                        return false;
++                    }
++                    let mut request = self
++                        .build_post_with_headers(
++                            &self.client,
++                            peer.base_url(),
++                            "/abort_request",
++                            &json!({"rid": rid, "abort_all": false}),
++                            headers,
++                            false,
++                        );
++                    // Only the selected registered prefill peer receives this
++                    // control credential. Never add it to generation or D traffic.
++                    if matches!(peer.worker_type(), WorkerType::Prefill { .. }) {
++                        if let Some(header) = &self.prefill_admin_header {
++                            let mut control_headers = HeaderMap::new();
++                            control_headers.insert("Authorization", header.clone());
++                            request = request.headers(control_headers);
++                        }
++                    }
++                    let retryable = match request.timeout(remaining).send().await {
++                        Ok(response) if response.status().is_success() => match response.bytes().await {
++                            Ok(_) => return true,
++                            Err(error) => {
++                                warn!(peer = peer.url(), rid, control_attempt, error_source = ?std::error::Error::source(&error), is_timeout = error.is_timeout(), is_body = error.is_body(), "PD sibling abort response failed");
++                                // reqwest0.12.28 bytes() wraps raw BodyExt::collect
++                                // failures in Decode. Admit only its nested Body
++                                // error here, not arbitrary decode/JSON failures.
++                                let wrapped_body_read = error.is_decode()
++                                    && std::error::Error::source(&error)
++                                        .and_then(|source| source.downcast_ref::<reqwest::Error>())
++                                        .is_some_and(reqwest::Error::is_body);
++                                error.is_body() || error.is_timeout() || wrapped_body_read
++                            }
++                        },
++                        Ok(response) => {
++                            // A definite HTTP rejection is not a lost ACK.
++                            warn!(peer = peer.url(), rid, status = %response.status(), "PD sibling abort failed");
++                            return false;
++                        }
++                        Err(error) => {
++                            warn!(peer = peer.url(), rid, control_attempt, error_source = ?std::error::Error::source(&error), is_connect = error.is_connect(), is_timeout = error.is_timeout(), "PD sibling abort request failed");
++                            !error.is_builder() && !error.is_redirect() && !error.is_status() && !error.is_decode()
++                                && (error.is_connect() || error.is_request() || error.is_body() || error.is_timeout())
++                        }
++                    };
++                    if !retryable || control_attempt == MAX_CONTROL_ATTEMPTS {
++                        return false;
++                    }
++                    let backoff = Duration::from_millis(25 * control_attempt as u64);
++                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
++                    if remaining <= backoff {
++                        return false;
++                    }
++                    warn!(peer = peer.url(), rid, control_attempt, "Retrying PD sibling abort control after transport failure");
++                    tokio::time::sleep(backoff).await;
++                }
++                false
++            };
++            match tokio::time::timeout_at(deadline, attempt).await {
++                Ok(confirmed) => confirmed,
++                Err(error) => {
++                    warn!(peer = peer.url(), rid, %error, "PD sibling abort deadline failed");
++                    false
++                }
++            }
++        }))
++        .await;
++        outcomes.into_iter().all(|confirmed| confirmed)
++    }
++
++    async fn settle_cancelled_peer<F, T>(
++        &self,
++        future: F,
++        peer: &dyn Worker,
++        rids: &[&str],
++        headers: Option<&HeaderMap>,
++        deadline: Duration,
++    ) -> Result<T, Response>
++    where
++        F: Future<Output = T>,
++    {
++        tokio::pin!(future);
++        let deadline_at = tokio::time::Instant::now() + deadline;
++        let expires = tokio::time::sleep_until(deadline_at);
++        tokio::pin!(expires);
++        let mut retry = tokio::time::interval(Duration::from_millis(250));
++        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++        let mut aborts_confirmed = true;
++        loop {
++            tokio::select! {
++                biased;
++                result = &mut future => return if aborts_confirmed {
++                    Ok(result)
++                } else {
++                    Err(Self::cancellation_unconfirmed(
++                        "A PD sibling abort request failed; safe RID reuse is unconfirmed",
++                    ))
++                },
++                _ = &mut expires => break,
++                _ = retry.tick() => {
++                    let abort = self.abort_pd_peer(peer, rids, headers, deadline_at);
++                    tokio::pin!(abort);
++                    tokio::select! {
++                        // Join the control request too: dropping an in-flight
++                        // abort could let it cancel the next use of this RID.
++                        result = &mut future => {
++                            aborts_confirmed &= (&mut abort).await;
++                            return if aborts_confirmed {
++                                Ok(result)
++                            } else {
++                                Err(Self::cancellation_unconfirmed(
++                                    "A PD sibling abort request failed; safe RID reuse is unconfirmed",
++                                ))
++                            };
++                        },
++                        confirmed = &mut abort => aborts_confirmed &= confirmed,
++                        _ = &mut expires => {
++                            (&mut abort).await;
++                            break;
++                        },
++                    }
++                },
++            }
++        }
++        warn!(
++            peer = peer.url(),
++            ?rids,
++            deadline_ms = deadline.as_millis(),
++            aborts_acknowledged = aborts_confirmed,
++            "PD sibling response did not settle before cleanup deadline"
++        );
++        // In-flight controls use the same deadline. Only this final explicit
++        // best-effort abort gets one additional second; it cannot prove release.
++        self.abort_pd_peer(
++            peer,
++            rids,
++            headers,
++            tokio::time::Instant::now() + Duration::from_secs(1),
++        )
++        .await;
++        Err(Self::cancellation_unconfirmed(
++            "Timed out waiting for the cancelled PD sibling to finish; remote cleanup is unconfirmed",
++        ))
++    }
++
++    fn mark_cleanup_unconfirmed(mut response: Response, reason: &'static str) -> Response {
++        warn!(reason, status = %response.status(), "PD cleanup is unconfirmed; preserving original error without replay");
++        response.headers_mut().insert(
++            "x-sglang-pd-cleanup",
++            HeaderValue::from_static("unconfirmed"),
++        );
++        response
++    }
++
++    // An interrupted response cannot prove that its own remote request ended.
++    // Abort that side as well, but only the original sibling response (not an
++    // abort ACK) can confirm sibling completion.
++    async fn settle_failed_peer<F, T>(
++        &self,
++        future: F,
++        peer: &dyn Worker,
++        uncertain_origin: Option<&dyn Worker>,
++        rids: &[&str],
++        headers: Option<&HeaderMap>,
++    ) -> Result<T, Response>
++    where
++        F: Future<Output = T>,
++    {
++        let deadline = Duration::from_secs(30);
++        let settle = self.settle_cancelled_peer(future, peer, rids, headers, deadline);
++        if let Some(origin) = uncertain_origin {
++            let (result, origin_abort_acknowledged) = tokio::join!(
++                settle,
++                self.abort_pd_peer(
++                    origin,
++                    rids,
++                    headers,
++                    tokio::time::Instant::now() + deadline,
++                ),
++            );
++            // An abort HTTP ACK is only an accepted command. The interrupted
++            // origin response still cannot prove remote completion.
++            warn!(
++                origin = origin.url(),
++                sibling = peer.url(),
++                ?rids,
++                origin_abort_acknowledged,
++                sibling_settle_succeeded = result.is_ok(),
++                "PD interrupted origin response has no terminal receipt"
++            );
++            result
++        } else {
++            settle.await
++        }
++    }
++
++    async fn decode_failure_response(
++        &self,
++        result: Result<reqwest::Response, reqwest::Error>,
++        context: &PDRequestContext<'_>,
++        prefill: Arc<dyn Worker>,
++        decode: Arc<dyn Worker>,
++    ) -> Response {
++        match result {
++            Ok(response) => {
++                self.handle_decode_error_response(response, context, prefill, decode)
++                    .await
++            }
++            Err(error) => {
++                error!(decode_url = %decode.url(), %error, "Decode request failed");
++                error::bad_gateway(
++                    "decode_server_error",
++                    format!("Decode server error: {error}"),
++                )
++            }
++        }
++    }
++
++    // Until P finishes, continue observing D's body as well as its headers.
++    // Otherwise a streaming D connection can fail while P waits for bootstrap.
++    // Preserve early bytes verbatim for the normal SSE/metadata processing.
++    async fn wait_prefill_with_decode_body<F, T>(
++        response: reqwest::Response,
++        prefill: &mut F,
++    ) -> Result<(T, reqwest::Response, bool), reqwest::Error>
++    where
++        F: Future<Output = T> + Unpin,
++    {
++        let status = response.status();
++        let headers = response.headers().clone();
++        let version = response.version();
++        let mut stream = response.bytes_stream();
++        let mut prefix = Vec::new();
++        let mut ended = false;
++        let result = loop {
++            tokio::select! {
++                result = &mut *prefill => break result,
++                chunk = stream.next(), if !ended => match chunk {
++                    Some(Ok(chunk)) => prefix.push(chunk),
++                    Some(Err(error)) => return Err(error),
++                    None => ended = true,
++                },
++            }
++        };
++        let stream = futures_util::stream::iter(
++            prefix.into_iter().map(Ok::<_, reqwest::Error>),
++        ).chain(stream);
++        let mut response = http::Response::new(reqwest::Body::wrap_stream(stream));
++        *response.status_mut() = status;
++        *response.headers_mut() = headers;
++        *response.version_mut() = version;
++        Ok((result, response.into(), ended))
++    }
++
++    // This span is created only on the failed dispatch path. It records no
++    // request text, token IDs, or headers, and emits no per-request start event.
++    #[tracing::instrument(
++        name = "pd_failure",
++        level = "error",
++        skip_all,
++        fields(
++            rid = ?request.get("rid"),
++            bootstrap_room = ?request.get("bootstrap_room"),
++            prefill_url = %prefill.url(),
++            decode_url = %decode.url(),
++        )
++    )]
++    async fn finish_prefill_failure<F>(
++        &self,
++        (result, aborted, settled): (
++            Result<(StatusCode, Option<bytes::Bytes>), Response>,
++            bool,
++            bool,
++        ),
++        decode_future: F,
++        context: &PDRequestContext<'_>,
++        prefill: Arc<dyn Worker>,
++        decode: Arc<dyn Worker>,
++        rids: &[&str],
++        headers: Option<&HeaderMap>,
++        request: &Value,
++    ) -> Response
++    where
++        F: Future<Output = (Result<reqwest::Response, reqwest::Error>, bool, bool)>,
++    {
++        let original = result.expect_err("failed prefill response");
++        let finish = async {
++            let (response, aborted, settled) = decode_future.await;
++            Self::finish_pd_response(response, aborted, settled).await
++        };
++        let peer = self
++            .settle_failed_peer(
++                finish,
++                decode.as_ref(),
++                (!settled).then_some(prefill.as_ref()),
++                rids,
++                headers,
++            )
++            .await;
++        match peer {
++            Err(cleanup_error) if aborted => cleanup_error,
++            Err(_) => Self::mark_cleanup_unconfirmed(original, "sibling_cleanup_failed"),
++            Ok((response, peer_aborted, peer_settled)) => {
++                if aborted {
++                    if !peer_settled {
++                        return Self::cancellation_unconfirmed(
++                            "The cancelled PD sibling response did not complete; remote cleanup is unconfirmed",
++                        );
++                    }
++                    if !peer_aborted && response.as_ref().is_ok_and(|r| !r.status().is_success()) {
++                        return self
++                            .decode_failure_response(response, context, prefill, decode)
++                            .await;
++                    }
++                }
++                if settled && peer_settled {
++                    original
++                } else {
++                    Self::mark_cleanup_unconfirmed(
++                        original,
++                        if !settled { "origin_response_incomplete" } else { "sibling_response_incomplete" },
++                    )
++                }
++            }
++        }
++    }
++
++    // This span is created only on the failed dispatch path. It records no
++    // request text, token IDs, or headers, and emits no per-request start event.
++    #[tracing::instrument(
++        name = "pd_failure",
++        level = "error",
++        skip_all,
++        fields(
++            rid = ?request.get("rid"),
++            bootstrap_room = ?request.get("bootstrap_room"),
++            prefill_url = %prefill.url(),
++            decode_url = %decode.url(),
++        )
++    )]
++    async fn finish_decode_failure<F>(
++        &self,
++        (result, aborted, _settled): (Result<reqwest::Response, reqwest::Error>, bool, bool),
++        prefill_future: F,
++        context: &PDRequestContext<'_>,
++        prefill: Arc<dyn Worker>,
++        decode: Arc<dyn Worker>,
++        rids: &[&str],
++        headers: Option<&HeaderMap>,
++        request: &Value,
++    ) -> Response
++    where
++        F: Future<
++            Output = (
++                Result<(StatusCode, Option<bytes::Bytes>), Response>,
++                bool,
++                bool,
++            ),
++        >,
++    {
++        let origin_uncertain = result.is_err();
++        if let Err(error) = &result {
++            // Record the observed transport failure before potentially waiting
++            // 30 seconds for cleanup. Display alone omits reqwest's source chain.
++            error!(
++                error_source = ?std::error::Error::source(error),
++                is_connect = error.is_connect(),
++                is_timeout = error.is_timeout(),
++                is_body = error.is_body(),
++                "Decode HTTP failure observed before cleanup"
++            );
++        }
++        let peer = self
++            .settle_failed_peer(
++                prefill_future,
++                prefill.as_ref(),
++                origin_uncertain.then_some(decode.as_ref()),
++                rids,
++                headers,
++            )
++            .await;
++        let cleanup_unconfirmed = match peer {
++            Err(cleanup_error) if aborted => return cleanup_error,
++            Err(_) => true,
++            Ok((peer_result, peer_aborted, peer_settled)) => {
++                if aborted {
++                    if !peer_settled {
++                        return Self::cancellation_unconfirmed(
++                            "The cancelled PD sibling response did not complete; remote cleanup is unconfirmed",
++                        );
++                    }
++                    if !peer_aborted {
++                        if let Err(error) = peer_result {
++                            return error;
++                        }
++                    }
++                }
++                !peer_settled
++            }
++        };
++        if aborted {
++            return Self::native_abort_response(result.expect("known PD abort response")).await;
++        }
++        let response = self
++            .decode_failure_response(result, context, prefill, decode)
++            .await;
++        if cleanup_unconfirmed || origin_uncertain {
++            warn!(origin_uncertain, sibling_cleanup_unconfirmed = cleanup_unconfirmed, "PD failure cleanup outcome");
++            Self::mark_cleanup_unconfirmed(
++                response,
++                if origin_uncertain { "origin_transport_uncertain" } else { "sibling_cleanup_failed" },
++            )
++        } else {
++            response
++        }
++    }
++
+     // Internal method that performs the actual dual dispatch (without retry logic)
+     async fn execute_dual_dispatch_internal(
+         &self,
+@@ -566,32 +1188,43 @@
+         prefill: Arc<dyn Worker>,
+         decode: Arc<dyn Worker>,
+         _start_time: Instant,
++        session_request: Option<SessionRequest>,
+     ) -> Response {
+         // For non-streaming: use guard for automatic load management
+         // For streaming: load will be managed in create_streaming_response
+         let _prefill_guard =
+             (!context.is_stream).then(|| WorkerLoadGuard::new(prefill.clone(), headers));
+         let _decode_guard =
+-            (!context.is_stream).then(|| WorkerLoadGuard::new(decode.clone(), headers));
++            (!context.is_stream && session_request.is_none()).then(|| WorkerLoadGuard::new(decode.clone(), headers));
+ 
+         let mut headers_with_trace = headers.cloned().unwrap_or_default();
+         inject_trace_context_http(&mut headers_with_trace);
+         let headers = Some(&headers_with_trace);
+ 
+-        // Build both requests
++        // Build both requests with their independently selected DP owners.
++        let routed_start = (context.route == "/generate"
++            && json_request.get("return_routed_experts").and_then(Value::as_bool) == Some(true))
++            .then(|| json_request.get("routed_experts_start_len").and_then(Value::as_u64).unwrap_or(0) as usize);
++        let (mut prefill_json, decode_json) =
++            Self::prepare_dp_requests(json_request, prefill.as_ref(), decode.as_ref());
++        // P returns a single complete metadata snapshot, including prompt routes.
++        // D alone owns the client-facing stream.
++        if context.route == "/generate" {
++            prefill_json["stream"] = Value::Bool(false);
++        }
+         let prefill_request = self.build_post_with_headers(
+             &self.client,
+-            prefill.url(),
++            prefill.base_url(),
+             context.route,
+-            &json_request,
++            &prefill_json,
+             headers,
+             false,
+         );
+         let decode_request = self.build_post_with_headers(
+             &self.client,
+-            decode.url(),
++            decode.base_url(),
+             context.route,
+-            &json_request,
++            &decode_json,
+             headers,
+             false,
+         );
+@@ -604,10 +1237,110 @@
+         }
+         .emit();
+ 
+-        let (prefill_result, decode_result) =
+-            tokio::join!(prefill_request.send(), decode_request.send());
++        let merge_prefill_meta = context.route == "/generate";
++        let capture_prefill_body = context.return_logprob || merge_prefill_meta;
++        let rids = super::request_rids(&prefill_json);
++        let prefill_url = prefill.url().to_string();
++        let prefill_future = async {
++            let mut settled = false;
++            let result = self
++                .process_prefill_response(
++                    prefill_request.send().await,
++                    &prefill_url,
++                    capture_prefill_body,
++                    &prefill_json,
++                    &mut settled,
++                )
++                .await;
++            let aborted = matches!(&result, Err(response) if response.status().as_u16() == 499);
++            (result, aborted, settled)
++        };
++        let decode_future = async {
++            let (response, aborted, settled) = Self::read_pd_response(decode_request, &rids).await;
++            // Non-streaming already buffers the complete D body below. Poll it
++            // concurrently with P so a truncated body cannot leave P stranded.
++            if !context.is_stream && response.as_ref().is_ok_and(|r| r.status().is_success()) {
++                Self::finish_pd_response(response, aborted, settled).await
++            } else {
++                (response, aborted, settled)
++            }
++        };
++        tokio::pin!(prefill_future);
++        tokio::pin!(decode_future);
++        // A failed side must not leave its sibling waiting for bootstrap.
++        // Retain the original response while cleanup runs; an induced 499 or
++        // cleanup failure must not hide the HTTP/transport failure that caused it.
++        let (prefill_result, decode_result) = tokio::select! {
++            p = &mut prefill_future => {
++                if p.0.is_err() {
++                    return self.finish_prefill_failure(
++                        p, &mut decode_future, &context, prefill, decode, &rids, headers, &prefill_json,
++                    ).await;
++                }
++                let d = (&mut decode_future).await;
++                if d.0.as_ref().map_or(true, |response| !response.status().is_success()) {
++                    return self.finish_decode_failure(
++                        d, async { p }, &context, prefill, decode, &rids, headers, &prefill_json,
++                    ).await;
++                }
++                (p.0, d)
++            },
++            d = &mut decode_future => {
++                if d.0.as_ref().map_or(true, |response| !response.status().is_success()) {
++                    return self.finish_decode_failure(
++                        d, &mut prefill_future, &context, prefill, decode, &rids, headers, &prefill_json,
++                    ).await;
++                }
++                let (p, d) = if context.is_stream {
++                    match Self::wait_prefill_with_decode_body(
++                        d.0.expect("successful decode headers"), &mut prefill_future,
++                    ).await {
++                        Ok((p, response, settled)) => (p, (Ok(response), false, settled)),
++                        Err(error) => return self.finish_decode_failure(
++                            (Err(error), false, false), &mut prefill_future,
++                            &context, prefill, decode, &rids, headers, &prefill_json,
++                        ).await,
++                    }
++                } else {
++                    ((&mut prefill_future).await, d)
++                };
++                if p.0.is_err() {
++                    return self.finish_prefill_failure(
++                        p, async { d }, &context, prefill, decode, &rids, headers, &prefill_json,
++                    ).await;
++                }
++                (p.0, d)
++            },
++        };
++        let (decode_result, decode_aborted, _) = decode_result;
+ 
+         events::RequestReceivedEvent {}.emit();
++
++        let prefill_body = match prefill_result {
++            Ok((_, body)) => body,
++            Err(error_response) => {
++                // A D timeout must not hide the original P HTTP/transport error.
++                match &decode_result {
++                    Ok(res) if !res.status().is_success() => error!(
++                        decode_url = %decode.url(),
++                        status = %res.status(),
++                        "Decode also failed after a prefill failure"
++                    ),
++                    Err(e) => error!(
++                        decode_url = %decode.url(),
++                        error = %e,
++                        "Decode request also failed after a prefill failure"
++                    ),
++                    _ => {}
++                }
++                return error_response;
++            }
++        };
++
++        if decode_aborted {
++            return Self::native_abort_response(decode_result.expect("known PD abort response"))
++                .await;
++        }
+ 
+         // Process decode response
+         match decode_result {
+@@ -628,23 +1361,13 @@
+                         .await;
+                 }
+ 
+-                let merge_prefill_meta = context.route == "/generate";
+-                let capture_prefill_body = context.return_logprob || merge_prefill_meta;
+-                let prefill_body = match self
+-                    .process_prefill_response(prefill_result, prefill.url(), capture_prefill_body)
+-                    .await
+-                {
+-                    Ok((_, body)) => body,
+-                    Err(error_response) => return error_response,
+-                };
+-
+                 if context.is_stream {
+                     // Streaming response
+                     let prefill_meta = if capture_prefill_body {
+                         prefill_body
+                             .as_ref()
+                             .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+-                            .and_then(|json| json.get("meta_info").cloned())
++                            .and_then(|json| pd_routing::prefill_metadata(&json))
+                     } else {
+                         None
+                     };
+@@ -657,10 +1380,12 @@
+                         prefill_meta,
+                         context.return_logprob,
+                         merge_prefill_meta,
++                        routed_start,
+                         None,
+                         Some(response_headers),
+                         prefill,
+                         decode,
++                        session_request,
+                     )
+                 } else {
+                     // Non-streaming response
+@@ -669,6 +1394,7 @@
+                         status,
+                         context.return_logprob,
+                         merge_prefill_meta,
++                        routed_start,
+                         prefill_body,
+                     )
+                     .await
+@@ -694,9 +1420,10 @@
+     async fn select_pd_pair(
+         &self,
+         request_text: Option<&str>,
++        tokens: Option<&[u32]>,
+         model_id: Option<&str>,
+         headers: Option<&HeaderMap>,
+-    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>), String> {
++    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>, Option<SessionRequest>), String> {
+         let effective_model_id = if !self.enable_igw { None } else { model_id };
+ 
+         debug!(
+@@ -738,21 +1465,34 @@
+             &prefill_workers,
+             &*prefill_policy,
+             request_text,
++            tokens,
+             headers,
+             hash_ring.clone(),
+             "prefill",
+         )
+         .await?;
+ 
++        let (decode, session_request) = if let (Some(policy), Some(session)) = (
++            decode_policy.as_any().downcast_ref::<SessionLeastLoadPolicy>(),
++            header_utils::extract_routing_key(headers),
++        ) {
++            let (worker, receipt) = policy.reserve(
++                &decode_workers, effective_model_id.unwrap_or(UNKNOWN_MODEL_ID), session, headers,
++            )?;
++            (worker, Some(receipt))
++        } else {
+         let decode = Self::pick_worker_by_policy_arc(
+             &decode_workers,
+             &*decode_policy,
+             request_text,
++            tokens,
+             headers,
+             hash_ring,
+             "decode",
+         )
+         .await?;
++        (decode, None)
++        };
+ 
+         // Record worker selection metrics (Layer 3)
+         let model = model_id.unwrap_or(UNKNOWN_MODEL_ID);
+@@ -769,13 +1509,14 @@
+             decode_policy.name(),
+         );
+ 
+-        Ok((prefill, decode))
++        Ok((prefill, decode, session_request))
+     }
+ 
+     async fn pick_worker_by_policy_arc(
+         workers: &[Arc<dyn Worker>],
+         policy: &dyn LoadBalancingPolicy,
+         request_text: Option<&str>,
++        tokens: Option<&[u32]>,
+         headers: Option<&HeaderMap>,
+         hash_ring: Option<Arc<HashRing>>,
+         worker_type: &str,
+@@ -805,7 +1546,7 @@
+                 &available_workers,
+                 &SelectWorkerInfo {
+                     request_text,
+-                    tokens: None, // HTTP doesn't have tokens, use gRPC for PrefixHash
++                    tokens,
+                     headers,
+                     hash_ring,
+                 },
+@@ -830,10 +1571,12 @@
+         prefill_meta: Option<Value>,
+         return_logprob: bool,
+         merge_prefill_meta: bool,
++        routed_start: Option<usize>,
+         decode_url: Option<String>,
+         headers: Option<HeaderMap>,
+         prefill: Arc<dyn Worker>,
+         decode: Arc<dyn Worker>,
++        session_request: Option<SessionRequest>,
+     ) -> Response {
+         use crate::core::AttachedBody;
+ 
+@@ -841,49 +1584,56 @@
+ 
+         tokio::spawn(async move {
+             futures_util::pin_mut!(stream);
++            let mut buffer = pd_routing::SseBuffer::default();
++            let mut completed = std::collections::HashSet::new();
++            let expected = prefill_meta.as_ref().and_then(Value::as_array).map_or(1, Vec::len);
+             while let Some(chunk_result) = stream.next().await {
+-                match chunk_result {
+-                    Ok(chunk) => {
+-                        let is_done = memmem::find(&chunk, b"data: [DONE]").is_some();
+-
+-                        let result = if prefill_meta.is_some() {
+-                            Self::merge_streaming_prefill_meta(
+-                                prefill_meta.clone(),
+-                                return_logprob,
+-                                merge_prefill_meta,
+-                                &chunk,
+-                            )
+-                            .unwrap_or(chunk)
+-                        } else {
+-                            chunk
+-                        };
+-
+-                        if tx.send(Ok(result)).is_err() {
+-                            break;
+-                        }
+-
+-                        if is_done {
+-                            break;
+-                        }
+-                    }
++                let chunk = match chunk_result {
++                    Ok(chunk) => chunk,
+                     Err(e) => {
+                         if let Some(ref url) = decode_url {
+                             error!("Stream error from decode server {}: {}", url, e);
+                         }
+                         let _ = tx.send(Err(format!("Stream error: {}", e)));
+-                        break;
++                        return;
++                    }
++                };
++                buffer.push(&chunk);
++                while let Some(event) = buffer.next_event() {
++                    let event = Self::merge_streaming_prefill_meta(
++                        prefill_meta.clone(), return_logprob, merge_prefill_meta, &event,
++                    ).unwrap_or(event);
++                    match pd_routing::merge_routing_event(prefill_meta.as_ref(), event, routed_start) {
++                        Ok((event, index, done)) => {
++                            if let Some(index) = index { completed.insert(index); }
++                            if done && routed_start.is_some() && !completed.contains(&usize::MAX) && completed.len() != expected {
++                                let _ = tx.send(Err("PD routing replay stream ended without complete routes".to_string()));
++                                return;
++                            }
++                            if done {
++                                if let Some(ref receipt) = session_request { receipt.terminal(); }
++                            }
++                            if tx.send(Ok(event)).is_err() || done { return; }
++                        }
++                        Err(error) => { let _ = tx.send(Err(error)); return; }
+                     }
+                 }
+             }
++            let tail = buffer.remaining();
++            if routed_start.is_some() && (!tail.is_empty() || !completed.contains(&usize::MAX) && completed.len() != expected) {
++                let _ = tx.send(Err("Incomplete PD routing replay stream".to_string()));
++            } else if !tail.is_empty() {
++                let _ = tx.send(Ok(tail));
++            }
+         });
+ 
+         let stream = UnboundedReceiverStream::new(rx);
+         let body = Body::from_stream(stream);
+ 
+-        let guards = vec![
+-            WorkerLoadGuard::new(prefill, headers.as_ref()),
+-            WorkerLoadGuard::new(decode, headers.as_ref()),
+-        ];
++        let mut guards = vec![WorkerLoadGuard::new(prefill, headers.as_ref())];
++        if self.policy_registry.get_decode_policy().name() != "session_least_load" {
++            guards.push(WorkerLoadGuard::new(decode, headers.as_ref()));
++        }
+ 
+         let mut response = Response::new(body);
+         *response.status_mut() = status;
+@@ -914,6 +1664,7 @@
+         status: StatusCode,
+         return_logprob: bool,
+         merge_prefill_meta: bool,
++        routed_start: Option<usize>,
+         prefill_body: Option<bytes::Bytes>,
+     ) -> Response {
+         let response_headers = header_utils::preserve_response_headers(res.headers());
+@@ -934,6 +1685,9 @@
+         }
+ 
+         let Ok(mut decode_json) = serde_json::from_slice::<Value>(&decode_body) else {
++            if routed_start.is_some() {
++                return error::bad_gateway("invalid_routing_replay", "Invalid decode JSON for PD routing replay");
++            }
+             warn!("Failed to parse decode response for PD meta normalization");
+             let mut response = Response::new(Body::from(decode_body));
+             *response.status_mut() = status;
+@@ -951,14 +1705,18 @@
+                         None
+                     }
+                 });
+-        let prefill_meta = prefill_json.as_ref().and_then(|json| json.get("meta_info"));
+-
+-        let changed = Self::merge_prefill_meta_in_json(
+-            prefill_meta,
++        let prefill_meta = prefill_json.as_ref().and_then(pd_routing::prefill_metadata);
++
++        let mut changed = Self::merge_prefill_meta_in_json(
++            prefill_meta.as_ref(),
+             &mut decode_json,
+             return_logprob,
+             merge_prefill_meta,
+         );
++        match pd_routing::merge_routed_experts(prefill_meta.as_ref(), &mut decode_json, routed_start) {
++            Ok(merged) => changed |= merged,
++            Err(message) => return error::bad_gateway("invalid_routing_replay", message),
++        }
+         if !changed {
+             let mut response = Response::new(Body::from(decode_body));
+             *response.status_mut() = status;
+@@ -991,24 +1749,24 @@
+         prefill_result: Result<reqwest::Response, reqwest::Error>,
+         prefill_url: &str,
+         capture_body: bool,
++        request: &Value,
++        settled: &mut bool,
+     ) -> Result<(StatusCode, Option<bytes::Bytes>), Response> {
+         // Check prefill result first - it's critical for disaggregated mode
+         let prefill_response = match prefill_result {
+             Ok(response) => response,
+             Err(e) => {
+                 error!(
+-                    "Prefill server failed (CRITICAL) prefill_url={} error={}. Decode will timeout without prefill KV cache.",
+                     prefill_url,
+-                    e
++                    rid = ?request.get("rid"),
++                    bootstrap_room = ?request.get("bootstrap_room"),
++                    error = ?e,
++                    "Prefill HTTP request failed"
+                 );
+ 
+-                // Return error immediately - don't wait for decode to timeout
+                 return Err(error::bad_gateway(
+                     "prefill_server_error",
+-                    format!(
+-                        "Prefill server error: {}. This will cause decode timeout.",
+-                        e
+-                    ),
++                    format!("Prefill server error: {}", e),
+                 ));
+             }
+         };
+@@ -1018,11 +1776,33 @@
+ 
+         // Check if prefill succeeded
+         if !prefill_status.is_success() {
++            error!(
++                prefill_url,
++                rid = ?request.get("rid"),
++                bootstrap_room = ?request.get("bootstrap_room"),
++                status = %prefill_status,
++                "Prefill HTTP error response"
++            );
+             // Get error body from prefill
+-            let error_msg = prefill_response
+-                .text()
+-                .await
+-                .unwrap_or_else(|_| "Unknown prefill error".to_string());
++            let error_msg = match prefill_response.text().await {
++                Ok(message) => {
++                    *settled = true;
++                    message
++                }
++                Err(_) => "Unknown prefill error".to_string(),
++            };
++
++            if *settled
++                && prefill_status.as_u16() == 499
++                && super::is_request_abort(error_msg.as_bytes(), &super::request_rids(request))
++            {
++                return Err((
++                    prefill_status,
++                    [(CONTENT_TYPE, "application/json")],
++                    error_msg,
++                )
++                    .into_response());
++            }
+ 
+             error!(
+                 "Prefill server returned error status prefill_url={} status={} body={}",
+@@ -1061,18 +1841,31 @@
+ 
+         let prefill_body = if capture_body {
+             match prefill_response.bytes().await {
+-                Ok(body) => Some(body),
++                Ok(body) => {
++                    *settled = true;
++                    Some(body)
++                }
+                 Err(e) => {
+-                    warn!("Failed to read prefill response body for merging: {}", e);
+-                    None
++                    return Err(error::bad_gateway(
++                        "prefill_read_failed",
++                        format!("Failed to read prefill response: {e}"),
++                    ));
+                 }
+             }
+         } else {
+             // For non-logprob requests, just consume the response without storing
+             debug!("Consuming prefill response body (non-logprob request)");
+             match prefill_response.bytes().await {
+-                Ok(_) => debug!("Prefill response consumed successfully"),
+-                Err(e) => warn!("Error consuming prefill response: {}", e),
++                Ok(_) => {
++                    *settled = true;
++                    debug!("Prefill response consumed successfully");
++                }
++                Err(e) => {
++                    return Err(error::bad_gateway(
++                        "prefill_read_failed",
++                        format!("Failed to read prefill response: {e}"),
++                    ))
++                }
+             }
+             None
+         };
+@@ -1111,6 +1904,18 @@
+         return_logprob: bool,
+         merge_prefill_meta: bool,
+     ) -> bool {
++        if let Value::Array(items) = decode_json {
++            let mut changed = false;
++            for (index, item) in items.iter_mut().enumerate() {
++                let prefix = match prefill_meta {
++                    Some(Value::Array(prefixes)) => prefixes.get(index),
++                    value => value,
++                };
++                changed |= Self::merge_prefill_meta_in_json(prefix, item, return_logprob, merge_prefill_meta);
++            }
++            return changed;
++        }
++        let prefill_meta = pd_routing::select_prefill(prefill_meta, decode_json);
+         let Some(decode_meta) = decode_json
+             .get_mut("meta_info")
+             .and_then(Value::as_object_mut)
+@@ -1140,27 +1945,6 @@
+             }
+         }
+ 
+-        if let Some(prefill_routed) = prefill_meta.and_then(|meta| meta.get("routed_experts")) {
+-            if let Some(decode_routed) = decode_meta.get_mut("routed_experts") {
+-                if Self::merge_base64_int32_meta_field(
+-                    prefill_routed,
+-                    decode_routed,
+-                    "routed_experts",
+-                ) {
+-                    changed = true;
+-                }
+-            } else if decode_meta
+-                .get("finish_reason")
+-                .is_some_and(|value| !value.is_null())
+-                && prefill_routed
+-                    .as_str()
+-                    .is_some_and(|value| !value.is_empty())
+-            {
+-                decode_meta.insert("routed_experts".to_string(), prefill_routed.clone());
+-                changed = true;
+-            }
+-        }
+-
+         if merge_prefill_meta {
+             if let Some(prefill_meta) = prefill_meta.and_then(Value::as_object) {
+                 for (key, value) in prefill_meta {
+@@ -1175,44 +1959,6 @@
+         changed
+     }
+ 
+-    fn merge_base64_int32_meta_field(
+-        prefill_value: &Value,
+-        decode_value: &mut Value,
+-        field_name: &str,
+-    ) -> bool {
+-        let Some(prefill_str) = prefill_value.as_str() else {
+-            return false;
+-        };
+-        if prefill_str.is_empty() {
+-            return false;
+-        }
+-
+-        let Some(decode_str) = decode_value.as_str() else {
+-            warn!(
+-                "Cannot merge PD {}: decode value is not a base64 string",
+-                field_name
+-            );
+-            return false;
+-        };
+-        if decode_str.is_empty() {
+-            *decode_value = Value::String(prefill_str.to_string());
+-            return true;
+-        }
+-
+-        let Ok(mut prefill_bytes) = BASE64_STANDARD.decode(prefill_str) else {
+-            warn!("Cannot merge PD {}: invalid prefill base64", field_name);
+-            return false;
+-        };
+-        let Ok(decode_bytes) = BASE64_STANDARD.decode(decode_str) else {
+-            warn!("Cannot merge PD {}: invalid decode base64", field_name);
+-            return false;
+-        };
+-
+-        prefill_bytes.extend_from_slice(&decode_bytes);
+-        *decode_value = Value::String(BASE64_STANDARD.encode(prefill_bytes));
+-        true
+-    }
+-
+     fn should_merge_prefill_meta_key(key: &str) -> bool {
+         key.starts_with("pd_prefill_") || key.starts_with("pd_transfer_")
+     }
+@@ -1223,31 +1969,19 @@
+         merge_prefill_meta: bool,
+         decode_chunk: &[u8],
+     ) -> Result<bytes::Bytes, ()> {
+-        // Skip non-data chunks
+         let chunk_str = std::str::from_utf8(decode_chunk).map_err(|_| ())?;
+-        if !chunk_str.starts_with("data: ") || chunk_str.contains("[DONE]") {
++        let data = chunk_str.lines()
++            .filter_map(|line| line.strip_prefix("data:").map(|value| value.strip_prefix(' ').unwrap_or(value)))
++            .collect::<Vec<_>>().join("\n");
++        if data.trim() == "[DONE]" || data.is_empty() { return Err(()); }
++        let mut decode_json: Value = serde_json::from_str(&data).map_err(|_| ())?;
++        if !Self::merge_prefill_meta_in_json(prefill_meta.as_ref(), &mut decode_json, return_logprob, merge_prefill_meta) {
+             return Err(());
+         }
+-
+-        // Parse JSON from chunk
+-        let json_str = chunk_str.trim_start_matches("data: ").trim();
+-        let mut decode_json: Value = serde_json::from_str(json_str).map_err(|_| ())?;
+-
+-        if !Self::merge_prefill_meta_in_json(
+-            prefill_meta.as_ref(),
+-            &mut decode_json,
+-            return_logprob,
+-            merge_prefill_meta,
+-        ) {
+-            return Err(());
+-        }
+-
+-        // Re-serialize
+-        let merged_str = format!(
+-            "data: {}\n\n",
+-            serde_json::to_string(&decode_json).unwrap_or_default()
+-        );
+-        Ok(bytes::Bytes::from(merged_str))
++        let mut merged = chunk_str.lines().filter(|line| !line.starts_with("data:") && !line.is_empty())
++            .map(|line| format!("{line}\n")).collect::<String>();
++        merged.push_str(&format!("data: {}\n\n", serde_json::to_string(&decode_json).map_err(|_| ())?));
++        Ok(bytes::Bytes::from(merged))
+     }
+ }
+ 
+@@ -1261,7 +1995,7 @@
+         // Note: This endpoint actually causes the model to generate tokens, so we only test one pair
+ 
+         // Select a random worker pair using the policy
+-        let (prefill, decode) = match self.select_pd_pair(None, None, None).await {
++        let (prefill, decode, _) = match self.select_pd_pair(None, None, None, None).await {
+             Ok(pair) => pair,
+             Err(e) => {
+                 return error::service_unavailable(
+@@ -1271,11 +2005,11 @@
+             }
+         };
+ 
+-        let prefill_url = format!("{}/health_generate", prefill.url());
++        let prefill_url = format!("{}/health_generate", prefill.base_url());
+         let (prefill_result, decode_result) = tokio::join!(
+             self.client.get(&prefill_url).send(),
+             self.client
+-                .get(format!("{}/health_generate", decode.url()))
++                .get(format!("{}/health_generate", decode.base_url()))
+                 .send()
+         );
+ 
+@@ -1418,6 +2152,7 @@
+             is_stream,
+             return_logprob,
+             request_text,
++            tokens: None,
+             model_id,
+             headers: headers.cloned(),
+         };
+@@ -1452,6 +2187,7 @@
+             is_stream,
+             return_logprob,
+             request_text,
++            tokens: None,
+             model_id,
+             headers: headers.cloned(),
+         };
+@@ -1478,6 +2214,7 @@
+             is_stream: false,
+             return_logprob: false,
+             request_text: req_text,
++            tokens: None,
+             model_id,
+             headers: headers.cloned(),
+         };
+@@ -1523,6 +2260,36 @@
+     use super::*;
+     use crate::core::{BasicWorkerBuilder, WorkerType};
+ 
++    #[test]
++    fn test_pd_dp_requests_select_independent_owners() {
++        let prefill = crate::core::DPAwareWorkerBuilder::new("http://p:8000", 1, 2)
++            .worker_type(WorkerType::Prefill { bootstrap_port: Some(8998) })
++            .build();
++        let decode = crate::core::DPAwareWorkerBuilder::new("http://d:8000", 0, 2)
++            .worker_type(WorkerType::Decode)
++            .build();
++        let request = serde_json::json!({"input_ids": [1, 2], "routed_experts": "raw-r3", "routed_dp_rank": 7});
++        let (p, d) = PDRouter::prepare_dp_requests(request, &prefill, &decode);
++        assert_eq!(p["routed_dp_rank"], 1);
++        assert_eq!(d["routed_dp_rank"], 0);
++        assert_eq!(d["disagg_prefill_dp_rank"], 1);
++        assert!(p.get("disagg_prefill_dp_rank").is_none());
++        assert_eq!(p["routed_experts"], "raw-r3");
++        assert_eq!(d["routed_experts"], "raw-r3");
++        assert_eq!(prefill.base_url(), "http://p:8000");
++        assert_eq!(prefill.bootstrap_host(), "p");
++    }
++
++    #[test]
++    fn test_pd_dp1_requests_preserve_native_fields() {
++        let prefill = BasicWorkerBuilder::new("http://p:8000").build();
++        let decode = BasicWorkerBuilder::new("http://d:8000").build();
++        let request = serde_json::json!({"input_ids": [1], "custom_native_field": {"value": 3}});
++        let (p, d) = PDRouter::prepare_dp_requests(request.clone(), &prefill, &decode);
++        assert_eq!(p, request);
++        assert_eq!(d, request);
++    }
++
+     fn create_test_pd_router() -> PDRouter {
+         let worker_registry = Arc::new(WorkerRegistry::new());
+         let policy_registry =
+@@ -1534,8 +2301,196 @@
+             client: Client::new(),
+             retry_config: RetryConfig::default(),
+             api_key: Some("test_api_key".to_string()),
++            prefill_admin_header: None,
+             enable_igw: false,
+         }
++    }
++
++
++    fn create_token_cache_pd_router() -> (PDRouter, Vec<Arc<dyn Worker>>, Vec<Arc<dyn Worker>>) {
++        let router = create_test_pd_router();
++        router.policy_registry.set_prefill_policy(Arc::new(
++            crate::policies::CacheAwarePolicy::with_config(crate::policies::CacheAwareConfig {
++                cache_threshold: 0.3,
++                balance_abs_threshold: 10,
++                balance_rel_threshold: 1.2,
++                eviction_interval_secs: 0,
++                max_tree_size: 10000,
++            }),
++        ));
++        router
++            .policy_registry
++            .set_decode_policy(Arc::new(SessionLeastLoadPolicy::new()));
++        let prefill: Vec<Arc<dyn Worker>> = (0..2)
++            .map(|dp| {
++                Arc::new(
++                    crate::core::DPAwareWorkerBuilder::new("http://p:8000", dp, 2)
++                        .worker_type(WorkerType::Prefill {
++                            bootstrap_port: Some(8998),
++                        })
++                        .build(),
++                ) as Arc<dyn Worker>
++            })
++            .collect();
++        let decode: Vec<Arc<dyn Worker>> = (0..2)
++            .map(|dp| {
++                Arc::new(
++                    crate::core::DPAwareWorkerBuilder::new("http://d:8000", dp, 2)
++                        .worker_type(WorkerType::Decode)
++                        .build(),
++                ) as Arc<dyn Worker>
++            })
++            .collect();
++        for w in prefill.iter().chain(decode.iter()) {
++            router.worker_registry.register(w.clone());
++        }
++        router
++            .policy_registry
++            .init_pd_cache_aware_policies(&prefill, &decode);
++        (router, prefill, decode)
++    }
++
++    #[tokio::test]
++    async fn test_native_tokens_keep_d_binding_when_prefill_dp_changes() {
++        let (router, _prefill, _) = create_token_cache_pd_router();
++        let mut headers = HeaderMap::new();
++        headers.insert("x-smg-routing-key", HeaderValue::from_static("session-a"));
++        let body: GenerateRequest = serde_json::from_value(json!({
++            "input_ids": [17, -1, 29, 31], "rid": "original-rid", "stream": false
++        }))
++        .unwrap();
++        let first = router.build_generate_context(Some(&headers), &body, None);
++        let (p0, d0, receipt) = router
++            .select_pd_pair(
++                first.request_text.as_deref(),
++                first.tokens,
++                None,
++                Some(&headers),
++            )
++            .await
++            .unwrap();
++        receipt.unwrap().terminal();
++        let original_dp = p0.dp_rank().unwrap();
++        let other_dp = 1 - original_dp;
++        p0.increment_load();
++        let warm = router.build_generate_context(Some(&headers), &body, None);
++        let (same_p, same_d, receipt) = router
++            .select_pd_pair(
++                warm.request_text.as_deref(),
++                warm.tokens,
++                None,
++                Some(&headers),
++            )
++            .await
++            .unwrap();
++        receipt.unwrap().terminal();
++        assert!(
++            Arc::ptr_eq(&same_p, &p0),
++            "input_ids must reach cache-aware"
++        );
++        assert!(Arc::ptr_eq(&same_d, &d0));
++        for _ in 0..19 {
++            p0.increment_load();
++        }
++        let moved = router.build_generate_context(Some(&headers), &body, None);
++        let (p1, bound_d, receipt) = router
++            .select_pd_pair(
++                moved.request_text.as_deref(),
++                moved.tokens,
++                None,
++                Some(&headers),
++            )
++            .await
++            .unwrap();
++        receipt.unwrap().terminal();
++        assert_eq!(p1.dp_rank(), Some(other_dp));
++        assert!(
++            Arc::ptr_eq(&bound_d, &d0),
++            "P migration must not move D owner"
++        );
++        let (p_wire, d_wire) = PDRouter::prepare_dp_requests(
++            serde_json::to_value(&body).unwrap(),
++            p1.as_ref(),
++            bound_d.as_ref(),
++        );
++        assert_eq!(p_wire["input_ids"], json!([17, -1, 29, 31]));
++        assert_eq!(d_wire["input_ids"], json!([17, -1, 29, 31]));
++        assert_eq!(p_wire["rid"], "original-rid");
++        assert_eq!(d_wire["rid"], "original-rid");
++        assert_eq!(p_wire["routed_dp_rank"], other_dp);
++        assert_eq!(d_wire["disagg_prefill_dp_rank"], other_dp);
++        assert_eq!(d_wire["routed_dp_rank"], d0.dp_rank().unwrap());
++        let policy = router.policy_registry.get_decode_policy();
++        assert_eq!(
++            policy
++                .as_any()
++                .downcast_ref::<SessionLeastLoadPolicy>()
++                .unwrap()
++                .close(UNKNOWN_MODEL_ID, "session-a")
++                .unwrap()["binding_released"],
++            true
++        );
++    }
++
++    #[tokio::test]
++    async fn test_batch_input_ids_do_not_create_a_false_shared_prefix() {
++        let (router, prefill, _) = create_token_cache_pd_router();
++        let body: GenerateRequest = serde_json::from_value(json!({
++            "input_ids": [[17, 29], [31, 37]], "stream": false
++        }))
++        .unwrap();
++        let ctx = router.build_generate_context(None, &body, None);
++        prefill[0].increment_load();
++        let (p, _, _) = router
++            .select_pd_pair(ctx.request_text.as_deref(), ctx.tokens, None, None)
++            .await
++            .unwrap();
++        assert_eq!(p.dp_rank(), Some(1), "batch routing must fall back to load");
++        assert_eq!(
++            serde_json::to_value(&body).unwrap()["input_ids"],
++            json!([[17, 29], [31, 37]])
++        );
++    }
++
++    #[tokio::test]
++    async fn test_prefill_rebalance_does_not_replay_an_uncertain_session() {
++        let (router, prefill, _) = create_token_cache_pd_router();
++        let mut headers = HeaderMap::new();
++        headers.insert(
++            "x-smg-routing-key",
++            HeaderValue::from_static("uncertain-session"),
++        );
++        let body: GenerateRequest = serde_json::from_value(json!({
++            "input_ids": [17, 29], "stream": false
++        }))
++        .unwrap();
++        let ctx = router.build_generate_context(Some(&headers), &body, None);
++        let (_, _, receipt) = router
++            .select_pd_pair(
++                ctx.request_text.as_deref(),
++                ctx.tokens,
++                None,
++                Some(&headers),
++            )
++            .await
++            .unwrap();
++        let receipt = receipt.unwrap();
++        receipt.dispatched();
++        drop(receipt);
++        for _ in 0..20 {
++            prefill[0].increment_load();
++        }
++        let err = router
++            .select_pd_pair(
++                ctx.request_text.as_deref(),
++                ctx.tokens,
++                None,
++                Some(&headers),
++            )
++            .await
++            .err()
++            .expect("uncertain session must reject replay");
++        assert!(err.contains("cleanup is unconfirmed"), "{err}");
+     }
+ 
+     fn create_test_worker(url: String, worker_type: WorkerType, healthy: bool) -> Box<dyn Worker> {
+@@ -1585,10 +2540,10 @@
+         router.worker_registry.register(Arc::from(healthy_worker));
+         router.worker_registry.register(Arc::from(decode_worker));
+ 
+-        let result = router.select_pd_pair(None, None, None).await;
++        let result = router.select_pd_pair(None, None, None, None).await;
+ 
+         assert!(result.is_ok());
+-        let (prefill, _decode) = result.unwrap();
++        let (prefill, _decode, _session_request) = result.unwrap();
+ 
+         assert_eq!(prefill.url(), "http://healthy");
+         assert!(prefill.is_healthy());
+@@ -1598,10 +2553,10 @@
+     async fn test_empty_worker_lists() {
+         let router = create_test_pd_router();
+ 
+-        let result = router.select_pd_pair(None, None, None).await;
++        let result = router.select_pd_pair(None, None, None, None).await;
+ 
+         assert!(result.is_err());
+-        assert!(result.unwrap_err().contains("No prefill workers available"));
++        assert!(result.err().unwrap().contains("No prefill workers available"));
+     }
+ 
+     #[test]
+@@ -1635,7 +2590,6 @@
+     #[test]
+     fn test_merge_prefill_pd_meta_whitelist_and_logprobs() {
+         let prefill_routed = b64_i32(&[1, 2, 3, 4]);
+-        let decode_routed = b64_i32(&[5, 6, 7, 8]);
+         let prefill_meta = json!({
+             "pd_prefill_bootstrap_queue_duration": 0.011,
+             "pd_prefill_bootstrap_duration": 0.012,
+@@ -1649,6 +2603,8 @@
+             "queue_time": 99.0,
+             "finish_reason": {"type": "length"},
+             "input_token_logprobs": [[-0.3, 10]],
++            "prompt_tokens": 2,
++            "completion_tokens": 1,
+             "routed_experts": prefill_routed,
+         });
+         let mut decode_json = json!({
+@@ -1659,7 +2615,9 @@
+                 "pd_decode_bootstrap_duration": 0.2,
+                 "pd_decode_forward_duration": 0.75,
+                 "input_token_logprobs": [[-0.2, 20]],
+-                "routed_experts": decode_routed,
++                "prompt_tokens": 2,
++                "completion_tokens": 3,
++                "routed_experts": b64_i32(&[99, 99, 99, 99, 5, 6, 7, 8]),
+             }
+         });
+ 
+@@ -1670,6 +2628,7 @@
+             true,
+         ));
+ 
++        pd_routing::merge_routed_experts(Some(&prefill_meta), &mut decode_json, Some(0)).unwrap();
+         let meta = &decode_json["meta_info"];
+         assert_eq!(meta["pd_prefill_bootstrap_queue_duration"], 0.011);
+         assert_eq!(meta["pd_prefill_bootstrap_duration"], 0.012);
+@@ -1708,21 +2667,24 @@
+     fn test_merge_prefill_routed_experts_when_decode_has_no_decode_rows() {
+         let prefill_routed = b64_i32(&[1, 2, 3, 4]);
+         let prefill_meta = json!({
++            "prompt_tokens": 2,
++            "completion_tokens": 1,
+             "routed_experts": prefill_routed,
+         });
+         let mut decode_json = json!({
+             "text": "ok",
+             "meta_info": {
+                 "finish_reason": {"type": "stop"},
++                "prompt_tokens": 2,
++                "completion_tokens": 1,
+             }
+         });
+ 
+-        assert!(PDRouter::merge_prefill_meta_in_json(
++        assert!(pd_routing::merge_routed_experts(
+             Some(&prefill_meta),
+             &mut decode_json,
+-            false,
+-            false,
+-        ));
++            Some(0),
++        ).unwrap());
+ 
+         let meta = &decode_json["meta_info"];
+         assert_eq!(
+@@ -1785,7 +2747,7 @@
+         assert_eq!(meta["queue_time"], 0.1);
+         assert_eq!(
+             decode_b64_i32(meta["routed_experts"].as_str().unwrap()),
+-            vec![11, 12, 21, 22]
++            vec![21, 22]
+         );
+     }
+ 
+@@ -1817,9 +2779,11 @@
+             false,
+             false,
+             None,
++            None,
+             Some(headers),
+             prefill_worker,
+             decode_worker,
++            None,
+         );
+ 
+         assert!(response.headers().get(CONTENT_LENGTH).is_none());
+@@ -1870,8 +2834,10 @@
+                 false,
+                 None,
+                 None,
++                None,
+                 prefill_ref.clone(),
+                 decode_ref.clone(),
++                None,
+             );
+ 
+             // Guards are now attached to response body, so load should be 1
+diff --git a/src/routers/http/pd_routing.rs b/src/routers/http/pd_routing.rs
+new file mode 100644
+index 0000000..a0d8f62
+--- /dev/null
++++ b/src/routers/http/pd_routing.rs
+@@ -0,0 +1,273 @@
++//! Native /generate routing replay: P owns prompt routes, D owns generated routes.
++
++use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
++use bytes::Bytes;
++use serde_json::Value;
++
++pub(super) fn prefill_metadata(response: &Value) -> Option<Value> {
++    match response {
++        Value::Array(items) => Some(Value::Array(
++            items.iter().map(|item| item.get("meta_info").cloned().unwrap_or(Value::Null)).collect(),
++        )),
++        _ => response.get("meta_info").cloned(),
++    }
++}
++
++pub(super) fn select_prefill<'a>(prefill: Option<&'a Value>, decode: &Value) -> Option<&'a Value> {
++    match prefill? {
++        Value::Array(items) => items.get(decode.get("index").and_then(Value::as_u64).unwrap_or(0) as usize),
++        item => Some(item),
++    }
++}
++
++fn count(meta: &Value, key: &str) -> Result<usize, String> {
++    meta.get(key).and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok())
++        .ok_or_else(|| format!("PD routing replay requires a valid {key}"))
++}
++
++fn routes(meta: &Value) -> Result<Vec<u8>, String> {
++    let text = meta.get("routed_experts").and_then(Value::as_str)
++        .ok_or_else(|| "PD routing replay response is missing routed_experts".to_string())?;
++    let bytes = BASE64_STANDARD.decode(text)
++        .map_err(|_| "PD routing replay response has invalid base64".to_string())?;
++    if bytes.len() % 4 != 0 {
++        return Err("PD routing replay response is not aligned to int32".to_string());
++    }
++    Ok(bytes)
++}
++
++pub(super) fn merge_routed_experts(
++    prefill: Option<&Value>,
++    decode: &mut Value,
++    start: Option<usize>,
++) -> Result<bool, String> {
++    let Some(start) = start else { return Ok(false) };
++    if let Value::Array(items) = decode {
++        let prefixes = prefill.and_then(Value::as_array)
++            .ok_or_else(|| "PD routing replay batch is missing prefill metadata".to_string())?;
++        if prefixes.len() != items.len() {
++            return Err("PD routing replay batch sizes differ".to_string());
++        }
++        for (prefix, item) in prefixes.iter().zip(items) {
++            merge_routed_experts(Some(prefix), item, Some(start))?;
++        }
++        return Ok(true);
++    }
++    let prefix = select_prefill(prefill, decode);
++    if decode.get("error").is_some() { return Ok(false); }
++    let Some(meta) = decode.get("meta_info") else {
++        return Err("PD routing replay response is missing meta_info".to_string());
++    };
++    // Preserve native errors and empty aborted attempts for the caller's retry path.
++    if decode.get("error").is_some() || (meta["finish_reason"]["type"] == "abort" && meta.get("routed_experts").is_none()) {
++        return Ok(false);
++    }
++    if meta.get("finish_reason").is_none_or(Value::is_null) {
++        return Ok(false);
++    }
++    let prefix = prefix.ok_or_else(|| "PD routing replay is missing prefill metadata".to_string())?;
++    let prompt = count(meta, "prompt_tokens")?;
++    let completion = count(meta, "completion_tokens")?;
++    if count(prefix, "prompt_tokens")? != prompt || start > prompt {
++        return Err("PD routing replay has inconsistent token counts".to_string());
++    }
++    let prefix_rows = prompt - start;
++    if count(prefix, "completion_tokens")? != 1 || prefix["finish_reason"]["type"] == "abort" {
++        return Err("PD routing replay prefill did not complete its handoff token".to_string());
++    }
++    let total_rows = prefix_rows.checked_add(completion)
++        .ok_or_else(|| "PD routing replay token count overflow".to_string())?.saturating_sub(1);
++    if prefix.get("routed_experts").is_some_and(Value::is_object)
++        || meta.get("routed_experts").is_some_and(Value::is_object)
++    {
++        decode["meta_info"]["routed_experts"] = merge_replay_manifests(prefix, meta, prompt, completion, start)?;
++        return Ok(true);
++    }
++    let mut p = routes(prefix)?;
++    let d = match meta.get("routed_experts") {
++        // A first-token EOS/length stop completes before D executes a forward.
++        None | Some(Value::Null) if completion <= 1 => None,
++        _ => Some(routes(meta)?),
++    };
++    if prefix_rows == 0 {
++        if !p.is_empty() { return Err("PD routing replay has unexpected prefill rows".to_string()); }
++        if total_rows == 0 {
++            if d.as_ref().is_some_and(|v| !v.is_empty()) {
++                return Err("PD routing replay has unexpected decode rows".to_string());
++            }
++        } else {
++            let bytes = d.ok_or_else(|| "PD routing replay is missing decode rows".to_string())?;
++            if bytes.is_empty() || bytes.len() % total_rows != 0 || (bytes.len() / total_rows) % 4 != 0 {
++                return Err("PD routing replay has an invalid decode shape".to_string());
++            }
++            p = bytes;
++        }
++    } else {
++        if p.is_empty() || p.len() % prefix_rows != 0 || (p.len() / prefix_rows) % 4 != 0 {
++            return Err("PD routing replay has an invalid prefill shape".to_string());
++        }
++        let width = p.len() / prefix_rows;
++        if let Some(d) = d {
++            let expected = total_rows.checked_mul(width)
++                .ok_or_else(|| "PD routing replay byte count overflow".to_string())?;
++            if d.len() != expected {
++                return Err(format!("PD routing replay decode byte count {} differs from expected {expected}", d.len()));
++            }
++            // D's prompt slots have KV, but were never forwarded on that worker.
++            if completion > 1 { p.extend_from_slice(&d[p.len()..]); }
++        }
++        if completion == 0 {
++            p.truncate(total_rows * width);
++        }
++    }
++    decode["meta_info"]["routed_experts"] = Value::String(BASE64_STANDARD.encode(p));
++    Ok(true)
++}
++
++#[derive(Default)]
++pub(super) struct SseBuffer {
++    bytes: Vec<u8>,
++}
++
++impl SseBuffer {
++    pub fn push(&mut self, chunk: &[u8]) { self.bytes.extend_from_slice(chunk); }
++
++    pub fn next_event(&mut self) -> Option<Bytes> {
++        // Parse bytes, not chunk-local UTF-8: both characters and CRLF can split.
++        let end = self.bytes.windows(2).position(|v| v == b"\n\n").map(|v| v + 2);
++        let crlf = self.bytes.windows(4).position(|v| v == b"\r\n\r\n").map(|v| v + 4);
++        let end = match (end, crlf) {
++            (Some(a), Some(b)) => a.min(b), (Some(a), None) | (None, Some(a)) => a,
++            (None, None) => return None,
++        };
++        Some(Bytes::from(self.bytes.drain(..end).collect::<Vec<_>>()))
++    }
++
++    pub fn remaining(self) -> Bytes { Bytes::from(self.bytes) }
++}
++
++pub(super) fn merge_routing_event(
++    prefill: Option<&Value>, event: Bytes, start: Option<usize>,
++) -> Result<(Bytes, Option<usize>, bool), String> {
++    let text = std::str::from_utf8(&event).map_err(|_| "Invalid UTF-8 in PD SSE event".to_string())?;
++    let data = text.lines().filter_map(|line| line.strip_prefix("data:").map(|s| s.strip_prefix(' ').unwrap_or(s)))
++        .collect::<Vec<_>>().join("\n");
++    if data.trim() == "[DONE]" { return Ok((event, None, true)); }
++    if data.is_empty() || start.is_none() { return Ok((event, None, false)); }
++    let mut decoded: Value = serde_json::from_str(&data).map_err(|_| "Invalid JSON in PD routing SSE event".to_string())?;
++    if decoded.get("error").is_some() || (decoded["meta_info"]["finish_reason"]["type"] == "abort" && decoded["meta_info"].get("routed_experts").is_none()) {
++        return Ok((event, Some(usize::MAX), false));
++    }
++    if !merge_routed_experts(prefill, &mut decoded, start)? { return Ok((event, None, false)); }
++    let index = decoded.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
++    let mut output = text.lines().filter(|line| !line.starts_with("data:") && !line.is_empty())
++        .map(|line| format!("{line}\n")).collect::<String>();
++    output.push_str(&format!("data: {}\n\n", serde_json::to_string(&decoded).map_err(|e| e.to_string())?));
++    Ok((Bytes::from(output), Some(index), false))
++}
++
++// The HTTP protocol is bounded metadata: at most two P records and one D record.
++// Each engine owns its own immutable TQ body, including independent attention-DP replicas.
++#[derive(Clone, serde::Deserialize, serde::Serialize)]
++#[serde(deny_unknown_fields)]
++struct RouteReference {
++    version: usize,
++    owner: String,
++    run: String,
++    record: String,
++    kind: String,
++    rows: usize,
++    layers: usize,
++    topk: usize,
++    chunk_rows: usize,
++    tokens: String,
++    codec: String,
++}
++
++#[derive(Clone, serde::Deserialize, serde::Serialize)]
++#[serde(deny_unknown_fields)]
++struct RouteSegment {
++    start: usize,
++    stop: usize,
++    #[serde(rename = "ref")]
++    reference: RouteReference,
++}
++
++#[derive(serde::Deserialize, serde::Serialize)]
++#[serde(deny_unknown_fields)]
++struct ReplayManifest {
++    version: usize,
++    phase: String,
++    rid: String,
++    prompt_tokens: usize,
++    completion_tokens: usize,
++    start: usize,
++    segments: Vec<RouteSegment>,
++}
++
++impl ReplayManifest {
++    fn validate(&self, phase: &str, prompt: usize, completion: usize, start: usize) -> Result<(), String> {
++        let invalid = || "Invalid PD replay manifest identity, ownership or row coverage".to_string();
++        if self.version != 1 || self.phase != phase || self.rid.is_empty() || self.rid.len() > 1024
++            || self.prompt_tokens != prompt || self.completion_tokens != completion || self.start != start
++            || prompt == 0 || start > prompt || (phase == "prefill" && completion != 1)
++            || self.segments.len() > match phase { "prefill" => 2, "decode" => 1, "merged" => 3, _ => 0 }
++        {
++            return Err(invalid());
++        }
++        let mut cursor = if phase == "decode" { prompt } else { start };
++        let end = prompt.checked_add(completion).ok_or_else(invalid)?.saturating_sub(1).max(cursor);
++        let mut records = std::collections::HashSet::new();
++        let first = self.segments.first().map(|s| &s.reference);
++        for segment in &self.segments {
++            let r = &segment.reference;
++            let hex = |value: &str| !value.is_empty() && value.len() <= 128
++                && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
++            if segment.start != cursor || segment.stop <= cursor || segment.stop > end
++                || r.version != 2 || r.kind != "moe" || r.rows != segment.stop - cursor
++                || r.layers == 0 || r.topk == 0 || r.chunk_rows == 0
++                || !hex(&r.owner) || !hex(&r.run) || !hex(&r.record) || r.record.len() != 32
++                || !hex(&r.tokens) || r.tokens.len() != 64 || r.codec.is_empty() || r.codec.len() > 64
++                || !records.insert(&r.record)
++                || first.is_some_and(|f| (&f.owner, &f.run, f.layers, f.topk) != (&r.owner, &r.run, r.layers, r.topk))
++                || (phase == "prefill" && segment.stop != if cursor < prompt - 1 { prompt - 1 } else { prompt })
++            {
++                return Err(invalid());
++            }
++            cursor = segment.stop;
++        }
++        if cursor != end { return Err(invalid()); }
++        Ok(())
++    }
++
++    fn read(meta: &Value, phase: &str, prompt: usize, completion: usize, start: usize) -> Result<Self, String> {
++        let envelope = meta.get("routed_experts").and_then(Value::as_object)
++            .filter(|v| v.len() == 1).and_then(|v| v.get("replay_pd"))
++            .ok_or_else(|| "PD replay requires manifests from both engines; inline/reference mixing is invalid".to_string())?;
++        let manifest: Self = serde_json::from_value(envelope.clone())
++            .map_err(|e| format!("Invalid PD replay manifest: {e}"))?;
++        manifest.validate(phase, prompt, completion, start)?;
++        Ok(manifest)
++    }
++}
++
++fn merge_replay_manifests(prefix: &Value, meta: &Value, prompt: usize, completion: usize, start: usize) -> Result<Value, String> {
++    let p = ReplayManifest::read(prefix, "prefill", prompt, 1, start)?;
++    let d = if meta.get("routed_experts").is_none_or(Value::is_null) && completion <= 1 {
++        // An immediate first-token stop may bypass D's collector entirely.
++        ReplayManifest { version: 1, phase: "decode".into(), rid: p.rid.clone(),
++            prompt_tokens: prompt, completion_tokens: completion, start, segments: vec![] }
++    } else {
++        ReplayManifest::read(meta, "decode", prompt, completion, start)?
++    };
++    if p.rid != d.rid {
++        return Err("PD replay manifests belong to different requests".to_string());
++    }
++    let end = prompt.checked_add(completion).ok_or("PD replay token count overflow")?.saturating_sub(1);
++    let mut segments = p.segments.into_iter().filter(|s| s.stop <= end).collect::<Vec<_>>();
++    segments.extend(d.segments);
++    let result = ReplayManifest { version: 1, phase: "merged".into(), rid: p.rid,
++        prompt_tokens: prompt, completion_tokens: completion, start, segments };
++    result.validate("merged", prompt, completion, start)?;
++    Ok(serde_json::json!({"replay_pd": result}))
++}
+diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
+--- a/src/routers/http/router.rs
++++ b/src/routers/http/router.rs
+@@ -12,6 +12,12 @@
+ use serde_json::Value;
+ use tokio_stream::wrappers::UnboundedReceiverStream;
+ use tracing::{debug, error};
++
++#[derive(Clone)]
++struct NativeRequestAbort;
++
++#[derive(Clone)]
++struct WorkerDispatched;
+ 
+ use crate::{
+     app_context::AppContext,
+@@ -253,7 +259,13 @@
+                 res
+             },
+             // should_retry predicate
+-            |res, _attempt| is_retryable_status(res.status()),
++            |res, _attempt| {
++                // A dispatched generation may still be running after a transport
++                // error. Never resend it or mask it with a later pre-dispatch 503.
++                is_retryable_status(res.status())
++                    && !(route == "/generate"
++                        && res.extensions().get::<WorkerDispatched>().is_some())
++            },
+             // on_backoff hook
+             |delay, attempt| {
+                 // Layer 3 worker metrics
+@@ -342,7 +354,10 @@
+         events::RequestReceivedEvent {}.emit();
+ 
+         let status = response.status();
+-        worker.record_outcome(status.is_success());
++        // Confirmed request cancellation is neutral, not worker success/failure.
++        if response.extensions().get::<NativeRequestAbort>().is_none() {
++            worker.record_outcome(status.is_success());
++        }
+ 
+         // Record worker errors for server errors (5xx)
+         if status.is_server_error() {
+@@ -591,23 +606,35 @@
+-                    "Failed to send typed request worker_url={} route={} error={}",
++                    "Failed to send typed request worker_url={} route={} error={:?}",
+                     worker_url, route, e
+                 );
+ 
+-                return convert_reqwest_error(e);
++                let connect_failed = e.is_connect();
++                let mut response = convert_reqwest_error(e);
++                if !connect_failed {
++                    response.extensions_mut().insert(WorkerDispatched);
++                }
++                return response;
+             }
+         };
+ 
+         let status = StatusCode::from_u16(res.status().as_u16())
+             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+ 
+-        if !is_stream {
+-            // For non-streaming requests, preserve headers
++        let mut response = if !is_stream || status.as_u16() == 499 {
++            // Error bodies are finite even for a streaming request. Preserve headers
+             let response_headers = header_utils::preserve_response_headers(res.headers());
+ 
+             let response = match res.bytes().await {
+                 Ok(body) => {
++                    let native_abort = status.as_u16() == 499
++                        && serde_json::to_value(typed_req).is_ok_and(|request| {
++                            super::is_request_abort(&body, &super::request_rids(&request))
++                        });
+                     let mut response = Response::new(Body::from(body));
+                     *response.status_mut() = status;
+                     *response.headers_mut() = response_headers;
++                    if native_abort {
++                        response.extensions_mut().insert(NativeRequestAbort);
++                    }
+                     response
+                 }
+                 Err(e) => {
+@@ -658,7 +685,9 @@
+                 response = AttachedBody::wrap_response(response, guard);
+             }
+             response
+-        }
++        };
++        response.extensions_mut().insert(WorkerDispatched);
++        response
+     }
+ 
+     async fn build_rerank_response(
+diff --git a/src/server.rs b/src/server.rs
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -416,6 +416,34 @@
+         &item_id,
+     )
+     .await
++}
++
++// This is a routing seal, never a claim that worker abort/cache cleanup ended.
++#[derive(Deserialize)]
++struct SessionRouteClose { session_id: String }
++
++async fn close_session_route(
++    State(state): State<Arc<AppState>>, Json(request): Json<SessionRouteClose>,
++) -> Response {
++    let policy = state.context.policy_registry.get_decode_policy();
++    let Some(policy) = policy.as_any().downcast_ref::<crate::policies::SessionLeastLoadPolicy>() else {
++        return (StatusCode::CONFLICT, Json(json!({"error": "session_least_load is not enabled"}))).into_response();
++    };
++    match policy.close(crate::core::UNKNOWN_MODEL_ID, &request.session_id) {
++        Ok(value) => {
++            let status = if value["binding_released"] == true { StatusCode::OK } else { StatusCode::ACCEPTED };
++            (status, Json(value)).into_response()
++        }
++        Err(reason) => (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response(),
++    }
++}
++
++async fn session_routes(State(state): State<Arc<AppState>>) -> Response {
++    let policy = state.context.policy_registry.get_decode_policy();
++    match policy.as_any().downcast_ref::<crate::policies::SessionLeastLoadPolicy>() {
++        Some(policy) => Json(policy.snapshot()).into_response(),
++        None => (StatusCode::CONFLICT, Json(json!({"error": "session_least_load is not enabled"}))).into_response(),
++    }
+ }
+ 
+ async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Response {
+@@ -625,6 +653,8 @@
+     let admin_routes = Router::new()
+         .route("/flush_cache", post(flush_cache))
+         .route("/get_loads", get(get_loads))
++        .route("/session_routes", get(session_routes))
++        .route("/session_routes/close", post(close_session_route))
+         .route("/parse/function_call", post(parse_function_call))
+         .route("/parse/reasoning", post(parse_reasoning))
+         .route("/wasm", post(add_wasm_module))
+
+diff --git a/src/policies/cache_aware.rs b/src/policies/cache_aware.rs
+--- a/src/policies/cache_aware.rs
++++ b/src/policies/cache_aware.rs
+@@ -280,6 +280,28 @@
+                 "Cache eviction for model {}, max_size: {}",
+                 model_id, max_size
+             );
++        }
++    }
++
++    /// Keep text and token requests in separate key domains. Each token uses
++    /// two Unicode scalars, preserving every u32 bit without detokenization.
++    /// Match lengths must be rounded down to complete tokens below.
++    fn request_cache_key(info: &SelectWorkerInfo<'_>) -> Option<String> {
++        if let Some(tokens) = info.tokens {
++            let mut key = String::with_capacity(1 + tokens.len() * 8);
++            key.push('\u{1}');
++            for &token in tokens {
++                key.push(char::from_u32(0x10000 + (token >> 16)).unwrap());
++                key.push(char::from_u32(0x10000 + (token & 0xffff)).unwrap());
++            }
++            Some(key)
++        } else {
++            info.request_text.map(|text| {
++                let mut key = String::with_capacity(1 + text.len());
++                key.push('\0');
++                key.push_str(text);
++                key
++            })
+         }
+     }
+ 
+@@ -353,7 +375,25 @@
+         workers: &[Arc<dyn Worker>],
+         info: &SelectWorkerInfo<'_>,
+     ) -> Option<usize> {
+-        let request_text = info.request_text;
++        let request_key = Self::request_cache_key(info);
++        let request_text = request_key.as_deref();
++        let input_kind = if info.tokens.is_some() {
++            "tokens"
++        } else if info.request_text.is_some() {
++            "text"
++        } else {
++            "none"
++        };
++        let record_selection = |idx: usize, reason: &'static str| {
++            metrics::counter!(
++                "smg_cache_aware_decisions_total",
++                "input" => input_kind,
++                "reason" => reason,
++                "worker" => workers[idx].url().to_owned()
++            )
++            .increment(1);
++            Some(idx)
++        };
+         let healthy_indices = get_healthy_worker_indices(workers);
+ 
+         if healthy_indices.is_empty() {
+@@ -363,6 +403,17 @@
+         // Determine the model for this set of workers (router pre-filters by model)
+         // All workers should be from the same model
+         let model_id = normalize_model_key(workers[healthy_indices[0]].model_id());
++
++        // PD workers register asynchronously, and the model's default policy
++        // may differ from its prefill policy. Do not require an initialization
++        // callback on the default policy before this policy can learn affinity.
++        self.trees.entry(model_id.to_string()).or_insert_with(|| {
++            let tree = Arc::new(Tree::new());
++            for &idx in &healthy_indices {
++                tree.insert("", workers[idx].url());
++            }
++            tree
++        });
+ 
+         // Get current load statistics - compute min/max in single pass without allocation
+         let (min_load, max_load) = workers.iter().fold((usize::MAX, 0usize), |(min, max), w| {
+@@ -376,14 +427,15 @@
+             && (max_load as f32) > (min_load as f32 * self.config.balance_rel_threshold);
+ 
+         if is_imbalanced {
+-            return self.select_worker_min_load(
++            let idx = self.select_worker_min_load(
+                 workers,
+                 &request_text,
+                 &healthy_indices,
+                 model_id,
+                 max_load,
+                 min_load,
+-            );
++            )?;
++            return record_selection(idx, "load_imbalance");
+         }
+ 
+         // Use cache-aware routing when balanced
+@@ -397,10 +449,14 @@
+             // Now we work with the tree without holding the HashMap lock
+             // Use prefix_match_with_counts to avoid redundant chars().count() calls
+             let result = tree.prefix_match_with_counts(text);
+-            let match_rate = if result.input_char_count == 0 {
++            // Exclude the key-domain marker; partial token matches are misses.
++            let unit_width = if info.tokens.is_some() { 2 } else { 1 };
++            let input_units = result.input_char_count.saturating_sub(1) / unit_width;
++            let matched_units = result.matched_char_count.saturating_sub(1) / unit_width;
++            let match_rate = if input_units == 0 {
+                 0.0
+             } else {
+-                result.matched_char_count as f32 / result.input_char_count as f32
++                matched_units as f32 / input_units as f32
+             };
+ 
+             // Select worker without String allocation
+@@ -439,7 +495,14 @@
+                 // Increment processed counter
+                 workers[idx].increment_processed();
+ 
+-                return Some(idx);
++                return record_selection(
++                    idx,
++                    if match_rate > self.config.cache_threshold {
++                        "prefix_match"
++                    } else {
++                        "low_match_min_load"
++                    },
++                );
+             }
+ 
+             // Selected worker no longer exists or unhealthy, remove stale tenant from tree
+@@ -462,7 +525,7 @@
+             }
+ 
+             // Fallback to first healthy worker
+-            healthy_indices.first().copied()
++            record_selection(*healthy_indices.first()?, "stale_match_fallback")
+         } else {
+             // No tree for this model, log warning and use random selection
+             debug!(
+@@ -472,7 +535,7 @@
+             // Return a random healthy worker
+             let mut rng = rand::rng();
+             let random_idx = rng.random_range(0..healthy_indices.len());
+-            Some(healthy_indices[random_idx])
++            record_selection(healthy_indices[random_idx], "no_tree_fallback")
+         }
+     }
+ 
+@@ -885,3 +948,273 @@
+         assert_eq!(idx, 0);
+     }
+ }
++
++#[cfg(test)]
++mod token_cache_regression {
++    use super::*;
++    use crate::core::DPAwareWorkerBuilder;
++
++    fn fixture() -> (CacheAwarePolicy, Vec<Arc<dyn Worker>>) {
++        fixture_with_init(true)
++    }
++
++    fn fixture_with_init(initialize: bool) -> (CacheAwarePolicy, Vec<Arc<dyn Worker>>) {
++        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
++            cache_threshold: 0.3,
++            balance_abs_threshold: 10,
++            balance_rel_threshold: 1.2,
++            eviction_interval_secs: 0,
++            max_tree_size: 10000,
++        });
++        let workers: Vec<Arc<dyn Worker>> = (0..2)
++            .map(|dp| {
++                Arc::new(
++                    DPAwareWorkerBuilder::new("http://prefill:8000", dp, 2)
++                        .worker_type(crate::core::WorkerType::Prefill {
++                            bootstrap_port: None,
++                        })
++                        .build(),
++                ) as Arc<dyn Worker>
++            })
++            .collect();
++        if initialize {
++            policy.init_workers(&workers);
++        }
++        (policy, workers)
++    }
++
++    #[tokio::test]
++    async fn cold_prefill_policy_learns_before_registration_callback() {
++        let (policy, workers) = fixture_with_init(false);
++        let info = SelectWorkerInfo {
++            tokens: Some(&[11, 22, 33]),
++            ..Default::default()
++        };
++        // Only one eligible worker makes the initial choice deterministic.
++        assert_eq!(policy.select_worker(&workers[..1], &info).await, Some(0));
++        // A cold-tree random fallback does not record the processed request.
++        assert_eq!(workers[0].processed_requests(), 1);
++        workers[0].increment_load();
++        // Add a second, cold worker. The first worker's learned prefix wins
++        // despite its slightly greater load.
++        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
++    }
++
++    #[tokio::test]
++    async fn token_prefix_keeps_affinity_with_small_load_difference() {
++        let (policy, workers) = fixture();
++        let first = [101, 202, 303, 404];
++        let next_turn = [101, 202, 303, 404, 505, 606];
++        assert_eq!(
++            policy
++                .select_worker(
++                    &workers,
++                    &SelectWorkerInfo {
++                        tokens: Some(&first),
++                        ..Default::default()
++                    }
++                )
++                .await,
++            Some(0)
++        );
++        workers[0].increment_load();
++        // A least-load-only implementation selects DP1; a 4/6 token prefix selects DP0.
++        assert_eq!(
++            policy
++                .select_worker(
++                    &workers,
++                    &SelectWorkerInfo {
++                        tokens: Some(&next_turn),
++                        ..Default::default()
++                    }
++                )
++                .await,
++            Some(0)
++        );
++    }
++
++    #[tokio::test]
++    async fn partial_token_encoding_is_not_a_cache_hit() {
++        let (policy, workers) = fixture();
++        policy
++            .select_worker(
++                &workers,
++                &SelectWorkerInfo {
++                    tokens: Some(&[0x1234ffff]),
++                    ..Default::default()
++                },
++            )
++            .await
++            .unwrap();
++        workers[0].increment_load();
++        // Equal high 16 bits are not a shared token.
++        assert_eq!(
++            policy
++                .select_worker(
++                    &workers,
++                    &SelectWorkerInfo {
++                        tokens: Some(&[0x1234fffe]),
++                        ..Default::default()
++                    }
++                )
++                .await,
++            Some(1)
++        );
++    }
++
++    #[tokio::test]
++    async fn text_cannot_alias_an_encoded_token_key() {
++        let (policy, workers) = fixture();
++        policy
++            .select_worker(
++                &workers,
++                &SelectWorkerInfo {
++                    tokens: Some(&[0x00120034]),
++                    ..Default::default()
++                },
++            )
++            .await
++            .unwrap();
++        workers[0].increment_load();
++        assert_eq!(
++            policy
++                .select_worker(
++                    &workers,
++                    &SelectWorkerInfo {
++                        request_text: Some("\u{1}\u{10012}\u{10034}"),
++                        ..Default::default()
++                    }
++                )
++                .await,
++            Some(1)
++        );
++    }
++
++    #[tokio::test]
++    async fn token_ids_take_precedence_over_optional_text() {
++        let (policy, workers) = fixture();
++        policy
++            .select_worker(
++                &workers,
++                &SelectWorkerInfo {
++                    request_text: Some("same text"),
++                    tokens: Some(&[1, 2, 3]),
++                    ..Default::default()
++                },
++            )
++            .await
++            .unwrap();
++        workers[0].increment_load();
++        assert_eq!(
++            policy
++                .select_worker(
++                    &workers,
++                    &SelectWorkerInfo {
++                        request_text: Some("same text"),
++                        tokens: Some(&[4, 5, 6]),
++                        ..Default::default()
++                    }
++                )
++                .await,
++            Some(1)
++        );
++    }
++
++    #[tokio::test]
++    async fn empty_token_input_does_not_invent_affinity() {
++        let (policy, workers) = fixture();
++        for load in 0..2 {
++            assert_eq!(
++                policy
++                    .select_worker(
++                        &workers,
++                        &SelectWorkerInfo {
++                            tokens: Some(&[]),
++                            ..Default::default()
++                        }
++                    )
++                    .await,
++                Some(load)
++            );
++            workers[load].increment_load();
++        }
++    }
++
++    #[tokio::test]
++    async fn overload_overrides_token_affinity_and_records_new_owner() {
++        let (policy, workers) = fixture();
++        let tokens = [7, 8, 9];
++        let info = SelectWorkerInfo {
++            tokens: Some(&tokens),
++            ..Default::default()
++        };
++        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
++        for _ in 0..20 {
++            workers[0].increment_load();
++        }
++        assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
++        // Both original owners may now hold the prefix. Remove the original
++        // owner and offer a new cold worker before the migrated owner. Choosing
++        // the migrated owner despite its larger load proves it was recorded.
++        policy.remove_worker(workers[0].as_ref());
++        let cold: Arc<dyn Worker> = Arc::new(
++            DPAwareWorkerBuilder::new("http://cold-prefill:8000", 0, 2)
++                .worker_type(crate::core::WorkerType::Prefill { bootstrap_port: None })
++                .build(),
++        );
++        policy.add_worker(cold.as_ref());
++        workers[1].increment_load();
++        let pool = vec![cold, workers[1].clone()];
++        assert_eq!(policy.select_worker(&pool, &info).await, Some(1));
++    }
++
++    #[tokio::test]
++    async fn full_u32_token_range_is_preserved() {
++        let (policy, workers) = fixture();
++        let tokens = [0, 0xd800, 0xffff, 0x10000, 0x10ffff, 0x11ffff, u32::MAX];
++        let info = SelectWorkerInfo {
++            tokens: Some(&tokens),
++            ..Default::default()
++        };
++        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
++        workers[0].increment_load();
++        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
++    }
++
++    #[tokio::test]
++    async fn full_128k_token_prefix_uses_real_policy() {
++        let (policy, workers) = fixture();
++        let mut tokens: Vec<u32> = (0..131072).map(|x| x % 250000).collect();
++        let start = std::time::Instant::now();
++        assert_eq!(
++            policy
++                .select_worker(
++                    &workers,
++                    &SelectWorkerInfo {
++                        tokens: Some(&tokens),
++                        ..Default::default()
++                    }
++                )
++                .await,
++            Some(0)
++        );
++        workers[0].increment_load();
++        tokens[131071] = 249999;
++        assert_eq!(
++            policy
++                .select_worker(
++                    &workers,
++                    &SelectWorkerInfo {
++                        tokens: Some(&tokens),
++                        ..Default::default()
++                    }
++                )
++                .await,
++            Some(0)
++        );
++        eprintln!(
++            "128k cold+warm policy elapsed_ms={}",
++            start.elapsed().as_millis()
++        );
++    }
++}
+diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
+--- a/src/routers/http/pd_router.rs
++++ b/src/routers/http/pd_router.rs
+@@ -679,7 +679,7 @@
+         if response.status().as_u16() != 499 {
+             return (Ok(response), false, false);
+         }
+-        let (response, aborted, settled) = Self::finish_pd_response(Ok(response), false, false).await;
++        let (response, aborted, settled) = Self::finish_pd_response(Ok(response), false, false, false).await;
+         let response = match response {
+             Ok(response) => response,
+             Err(error) => return (Err(error), aborted, settled),
+@@ -701,8 +701,9 @@
+         response: Result<reqwest::Response, reqwest::Error>,
+         aborted: bool,
+         settled: bool,
++        is_stream: bool,
+     ) -> (Result<reqwest::Response, reqwest::Error>, bool, bool) {
+-        if settled {
++        if settled && !is_stream {
+             return (response, aborted, true);
+         }
+         let response = match response {
+@@ -716,11 +717,17 @@
+             Ok(body) => body,
+             Err(error) => return (Err(error), aborted, false),
+         };
++        let terminal = !is_stream
++            || !status.is_success()
++            || body.split(|byte| *byte == b'\n').any(|line| {
++                line.strip_prefix(b"data:")
++                    .is_some_and(|data| data.trim_ascii() == b"[DONE]")
++            });
+         let mut response = http::Response::new(body);
+         *response.status_mut() = status;
+         *response.headers_mut() = headers;
+         *response.version_mut() = version;
+-        (Ok(response.into()), aborted, true)
++        (Ok(response.into()), aborted, terminal)
+     }
+ 
+     async fn native_abort_response(response: reqwest::Response) -> Response {
+@@ -868,6 +875,7 @@
+                         // Join the control request too: dropping an in-flight
+                         // abort could let it cancel the next use of this RID.
+                         result = &mut future => {
++                            debug!("PD sibling terminal response observed; joining abort control");
+                             aborts_confirmed &= (&mut abort).await;
+                             return if aborts_confirmed {
+                                 Ok(result)
+@@ -1050,7 +1058,7 @@
+         let original = result.expect_err("failed prefill response");
+         let finish = async {
+             let (response, aborted, settled) = decode_future.await;
+-            Self::finish_pd_response(response, aborted, settled).await
++            Self::finish_pd_response(response, aborted, settled, context.is_stream).await
+         };
+         let peer = self
+             .settle_failed_peer(
+@@ -1065,6 +1073,12 @@
+             Err(cleanup_error) if aborted => cleanup_error,
+             Err(_) => Self::mark_cleanup_unconfirmed(original, "sibling_cleanup_failed"),
+             Ok((response, peer_aborted, peer_settled)) => {
++                if !peer_settled {
++                    self.abort_pd_peer(
++                        decode.as_ref(), rids, headers,
++                        tokio::time::Instant::now() + Duration::from_secs(1),
++                    ).await;
++                }
+                 if aborted {
+                     if !peer_settled {
+                         return Self::cancellation_unconfirmed(
+@@ -1104,7 +1118,7 @@
+     )]
+     async fn finish_decode_failure<F>(
+         &self,
+-        (result, aborted, _settled): (Result<reqwest::Response, reqwest::Error>, bool, bool),
++        (result, aborted, settled): (Result<reqwest::Response, reqwest::Error>, bool, bool),
+         prefill_future: F,
+         context: &PDRequestContext<'_>,
+         prefill: Arc<dyn Worker>,
+@@ -1114,18 +1128,10 @@
+         request: &Value,
+     ) -> Response
+     where
+-        F: Future<
+-            Output = (
+-                Result<(StatusCode, Option<bytes::Bytes>), Response>,
+-                bool,
+-                bool,
+-            ),
+-        >,
++        F: Future<Output = (Result<(StatusCode, Option<bytes::Bytes>), Response>, bool, bool)>,
+     {
+-        let origin_uncertain = result.is_err();
++        let transport_uncertain = result.is_err();
+         if let Err(error) = &result {
+-            // Record the observed transport failure before potentially waiting
+-            // 30 seconds for cleanup. Display alone omits reqwest's source chain.
+             error!(
+                 error_source = ?std::error::Error::source(error),
+                 is_connect = error.is_connect(),
+@@ -1134,15 +1140,40 @@
+                 "Decode HTTP failure observed before cleanup"
+             );
+         }
+-        let peer = self
+-            .settle_failed_peer(
++        let origin_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
++        let mut finished_origin = None;
++        let finish = async {
++            // Keep polling P while reading D: an unpolled request must not be
++            // dispatched after its abort was already acknowledged.
++            let (_, peer) = tokio::join!(
++                async {
++                    let outcome = Self::finish_pd_response(
++                        result, aborted, settled, context.is_stream,
++                    ).await;
++                    if !transport_uncertain && (outcome.0.is_err() || !outcome.2) {
++                        self.abort_pd_peer(decode.as_ref(), rids, headers, origin_deadline).await;
++                    }
++                    finished_origin = Some(outcome);
++                },
+                 prefill_future,
+-                prefill.as_ref(),
+-                origin_uncertain.then_some(decode.as_ref()),
+-                rids,
+-                headers,
+-            )
+-            .await;
++            );
++            peer
++        };
++        let peer = self.settle_failed_peer(
++            finish, prefill.as_ref(),
++            transport_uncertain.then_some(decode.as_ref()), rids, headers,
++        ).await;
++        let Some((result, aborted, origin_settled)) = finished_origin else {
++            self.abort_pd_peer(
++                decode.as_ref(), rids, headers,
++                tokio::time::Instant::now() + Duration::from_secs(1),
++            ).await;
++            return Self::mark_cleanup_unconfirmed(
++                error::bad_gateway("decode_server_error", "Decode response body did not finish".to_string()),
++                "origin_response_incomplete",
++            );
++        };
++        let origin_uncertain = result.is_err() || !origin_settled;
+         let cleanup_unconfirmed = match peer {
+             Err(cleanup_error) if aborted => return cleanup_error,
+             Err(_) => true,
+@@ -1165,14 +1196,11 @@
+         if aborted {
+             return Self::native_abort_response(result.expect("known PD abort response")).await;
+         }
+-        let response = self
+-            .decode_failure_response(result, context, prefill, decode)
+-            .await;
++        let response = self.decode_failure_response(result, context, prefill, decode).await;
+         if cleanup_unconfirmed || origin_uncertain {
+-            warn!(origin_uncertain, sibling_cleanup_unconfirmed = cleanup_unconfirmed, "PD failure cleanup outcome");
+             Self::mark_cleanup_unconfirmed(
+                 response,
+-                if origin_uncertain { "origin_transport_uncertain" } else { "sibling_cleanup_failed" },
++                if origin_uncertain { "origin_response_incomplete" } else { "sibling_cleanup_failed" },
+             )
+         } else {
+             response
+@@ -1260,7 +1288,7 @@
+             // Non-streaming already buffers the complete D body below. Poll it
+             // concurrently with P so a truncated body cannot leave P stranded.
+             if !context.is_stream && response.as_ref().is_ok_and(|r| r.status().is_success()) {
+-                Self::finish_pd_response(response, aborted, settled).await
++                Self::finish_pd_response(response, aborted, settled, context.is_stream).await
+             } else {
+                 (response, aborted, settled)
+             }
+diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
+--- a/src/routers/http/pd_router.rs
++++ b/src/routers/http/pd_router.rs
+@@ -232,7 +232,7 @@
+     fn handle_server_selection_error(error: String) -> Response {
+         error!("Failed to select PD pair error={}", error);
+         error::service_unavailable(
+-            "server_selection_failed",
++            "no_available_workers",
+             format!("No available servers: {}", error),
+         )
+     }
+@@ -717,12 +717,19 @@
+             Ok(body) => body,
+             Err(error) => return (Err(error), aborted, false),
+         };
+-        let terminal = !is_stream
+-            || !status.is_success()
+-            || body.split(|byte| *byte == b'\n').any(|line| {
+-                line.strip_prefix(b"data:")
+-                    .is_some_and(|data| data.trim_ascii() == b"[DONE]")
+-            });
++        let mut terminal = !is_stream || !status.is_success();
++        if !terminal {
++            let mut events = pd_routing::SseBuffer::default();
++            events.push(&body);
++            while let Some(event) = events.next_event() {
++                if pd_routing::merge_routing_event(None, event, None)
++                    .is_ok_and(|(_, _, done)| done)
++                {
++                    terminal = true;
++                    break;
++                }
++            }
++        }
+         let mut response = http::Response::new(body);
+         *response.status_mut() = status;
+         *response.headers_mut() = headers;

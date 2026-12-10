@@ -101,7 +101,7 @@ ROLLOUT_ARGS=(
    --rollout-shuffle
 
    --use-agentic-rollout
-   --agent-command ". ${RUN_AGENT_SCRIPT}"
+   --agent-command "bash ${RUN_AGENT_SCRIPT}"
    --agent-cwd "${RELAX_ROOT}"
    --agent-env
      "NEMO_GYM_URL=${GATEWAY_URL}"
@@ -160,9 +160,7 @@ SGLANG_ARGS=(
    --sglang-mem-fraction-static 0.8
    --sglang-router-policy consistent_hashing
 
-   # --sglang-enable-session-radix-cache
    # --sglang-radix-eviction-policy priority
-   # --agentic-session-lifecycle
    # --agentic-program-admission
    # --agentic-admission-headroom 0.90
    # --agentic-admission-pressure-threshold 0.92

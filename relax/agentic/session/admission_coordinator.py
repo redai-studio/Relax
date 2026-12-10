@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 import ray
+from prometheus_client.parser import text_string_to_metric_families
 
 from relax.agentic.session.admission import AdmissionAction, AdmissionReason, BudgetState, GrantResult, WorkerSnapshot
 from relax.utils.http_utils import router_worker_base_urls
@@ -28,7 +29,7 @@ _KV_GAUGE_NAMES = (
     "sglang:token_usage",
     "sglang:full_token_usage",
 )
-_PROM_LINE_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(.+)$")
+_PROM_LINE_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{|\s)")
 
 
 @dataclass
@@ -39,22 +40,25 @@ class _Waiter:
     result: asyncio.Future[dict[str, Any]]
 
 
-def _parse_engine_kv_gauges(text: str) -> dict[str, float]:
-    gauges: dict[str, float] = {}
-    for line in text.split("\n"):
+def _parse_engine_kv_gauges(text: str) -> dict[str | None, dict[str, float]]:
+    """Deduplicate TP replicas within each independent DP token pool."""
+    metric_lines = []
+    for line in text.splitlines():
         line = line.strip()
-        if not line or line.startswith("#"):
-            continue
         match = _PROM_LINE_RE.match(line)
-        if match is None or match.group(1) not in _KV_GAUGE_NAMES:
-            continue
-        try:
-            value = float(match.group(2))
-        except ValueError:
-            continue
-        name = match.group(1)
-        gauges[name] = max(gauges.get(name, value), value)
-    return gauges
+        if match is not None and match.group(1) in _KV_GAUGE_NAMES:
+            metric_lines.append(line)
+
+    gauges_by_dp: dict[str | None, dict[str, float]] = {}
+    for family in text_string_to_metric_families("\n".join(metric_lines)):
+        for sample in family.samples:
+            # Prefill cache cannot fund leases held throughout decode. This also
+            # handles legacy routers whose worker discovery has no role metadata.
+            if sample.labels.get("engine_type") == "prefill":
+                continue
+            gauges = gauges_by_dp.setdefault(sample.labels.get("dp_rank"), {})
+            gauges[sample.name] = max(gauges.get(sample.name, sample.value), sample.value)
+    return gauges_by_dp
 
 
 def _decision(
@@ -84,9 +88,15 @@ class AdmissionCoordinator:
     Shards."""
 
     def __init__(self, args: Any) -> None:
+        self._program_admission = bool(args.agentic_program_admission)
         self._router_ip = args.sglang_router_ip
         self._router_port = args.sglang_router_port
         self._max_wait_s = float(args.agentic_admission_max_wait_s)
+        self._request_permits = asyncio.BoundedSemaphore(
+            args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
+        )
+        self._active_request_permits: set[str] = set()
+        self._cancelled_request_permits: dict[str, bool] = {}
         self._state = BudgetState(
             headroom=float(args.agentic_admission_headroom),
             pressure_threshold=float(args.agentic_admission_pressure_threshold),
@@ -101,8 +111,42 @@ class AdmissionCoordinator:
         self._poll_task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
+        if not self._program_admission or not self._router_ip or not self._router_port or self._poll_task is not None:
+            return
         await self._reconcile_once()
         self._poll_task = asyncio.create_task(self._poll_loop(), name="agentic-admission-reconcile")
+
+    async def set_router_address(self, router_ip: str, router_port: int) -> None:
+        """Start admission polling once the managed router is ready."""
+        if self._router_ip is not None and (self._router_ip, self._router_port) != (router_ip, router_port):
+            raise RuntimeError("Cannot replace an admission router within its lifecycle")
+        self._router_ip, self._router_port = router_ip, router_port
+        await self.start()
+
+    async def acquire_request_permit(self, permit_id: str) -> bool:
+        if self._cancelled_request_permits.pop(permit_id, False):
+            return False
+        await self._request_permits.acquire()
+        if self._cancelled_request_permits.pop(permit_id, False):
+            self._request_permits.release()
+            return False
+        self._active_request_permits.add(permit_id)
+        return True
+
+    @ray.method(max_task_retries=2)
+    async def cancel_request_permit(self, permit_id: str) -> None:
+        if permit_id in self._active_request_permits:
+            self._active_request_permits.remove(permit_id)
+            self._request_permits.release()
+            return
+        self._cancelled_request_permits[permit_id] = True
+
+    @ray.method(max_task_retries=2)
+    async def release_request_permit(self, permit_id: str) -> None:
+        if permit_id not in self._active_request_permits:
+            return
+        self._active_request_permits.remove(permit_id)
+        self._request_permits.release()
 
     async def acquire(self, request: dict[str, Any]) -> dict[str, Any]:
         ticket_id = str(request["ticket_id"])
@@ -164,6 +208,8 @@ class AdmissionCoordinator:
         self._drain_waiters()
 
     async def metrics(self, reset: bool = False) -> dict[str, float]:
+        if not self._program_admission:
+            return {}
         snapshot = self._state.snapshot(now=time.monotonic(), reset_usage_window=reset)
         counters = self._counters.copy()
         wait_granted = counters.pop("wait_granted", 0)
@@ -312,7 +358,9 @@ class AdmissionCoordinator:
             response = await self._client.get(f"{base_url}/workers")
             response.raise_for_status()
             raw_urls = [
-                worker["url"] for worker in response.json()["workers"] if worker["url"] and worker["is_healthy"]
+                worker["url"]
+                for worker in response.json()["workers"]
+                if worker["url"] and worker["is_healthy"] and worker.get("worker_type") != "prefill"
             ]
         except Exception:
             response = await self._client.get(f"{base_url}/list_workers")
@@ -321,15 +369,21 @@ class AdmissionCoordinator:
         urls = router_worker_base_urls(raw_urls)
         responses = await asyncio.gather(*(self._client.get(f"{url}/metrics") for url in urls))
         snapshots = []
+        worker_urls = set(raw_urls)
         for url, response in zip(urls, responses, strict=True):
             response.raise_for_status()
-            gauges = _parse_engine_kv_gauges(response.text)
-            capacity = int(gauges.get("sglang:max_total_num_tokens", 0))
-            used = int(gauges.get("sglang:num_used_tokens", 0))
-            usage = gauges.get("sglang:token_usage", gauges.get("sglang:full_token_usage", 0.0))
-            if usage == 0.0 and capacity:
-                usage = used / capacity
-            snapshots.append(WorkerSnapshot(url, capacity, usage, used))
+            for dp_rank, gauges in _parse_engine_kv_gauges(response.text).items():
+                engine_id = url if dp_rank is None else f"{url}@{dp_rank}"
+                # A base URL advertises the whole engine; a DP-qualified URL
+                # advertises only that healthy pool, even if /metrics exposes more.
+                if dp_rank is not None and url not in worker_urls and engine_id not in worker_urls:
+                    continue
+                capacity = int(gauges.get("sglang:max_total_num_tokens", 0))
+                used = int(gauges.get("sglang:num_used_tokens", 0))
+                usage = gauges.get("sglang:token_usage", gauges.get("sglang:full_token_usage", 0.0))
+                if usage == 0.0 and capacity:
+                    usage = used / capacity
+                snapshots.append(WorkerSnapshot(engine_id, capacity, usage, used))
         return snapshots
 
     def _increment(self, key: str, value: float = 1.0) -> None:

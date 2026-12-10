@@ -129,16 +129,9 @@ Fully Async 模式（流式并行）：
 
 **存储容量与 max_staleness**：
 
-```python
-# relax/core/controller.py
-total_storage_size = (
-    self.config.rollout_batch_size
-    * (self.config.max_staleness + 1)
-    * self.config.n_samples_per_prompt
-)
-```
+SimpleStorage 不设固定行数上限（`total_storage_size=None`），这不代表存在自动内存限制。MooncakeStore 则按字节检查容量，通过 `RELAX_TQ_GLOBAL_SEGMENT_SIZE_GB` 配置（见 `relax/utils/tq/config.py`）。
 
-TransferQueue 必须能同时缓存 `max_staleness + 1` 个 rollout batch 的数据。例如 `max_staleness=2`、`rollout_batch_size=8`、`n_samples_per_prompt=8` 时，需要 `8 × 3 × 8 = 192` 个样本的存储空间。
+容量规划应考虑 `max_staleness + 1` 个 rollout batch。固定 `rollout_batch_size=8`、`n_samples_per_prompt=8`、`max_staleness=2` 时，若每个生成样本只写入一行，基准估算为 `8 × 3 × 8 = 192` 行。Agent 或工具调用可能导出额外的物理行，因此该估算不是通用行数上限；实际内存需求还取决于每行的数据大小。
 
 **Task names** 用于追踪不同消费者的消费进度：
 
@@ -361,6 +354,8 @@ ______________________________________________________________________
 样本长度差异很大时，固定 micro-batch 数会浪费 GPU。开启 `--use-dynamic-batch-size` 后，Actor 不再按固定数量切 micro-batch，而是按 **token 预算**（`--max-tokens-per-gpu`）打包：每个 micro-batch 累积样本直到接近预算上限。
 
 在 fully-async 下，这一过程是**流式**的——Actor 边训练边从 TransferQueue 按需拉取下一个 micro-batch，无需等整批 rollout 数据就绪。
+
+Agentic 在每个完整 Group 完成奖励处理后即可写入 TransferQueue；Advantages 服务按每组的逻辑样本数增量取数，并保留同一 Session 的全部训练行。这两个阶段都不再等待整个 GBS。`global_batch_size` 和 `num_iters_per_train_update` 仍决定训练更新窗口与梯度累积；分区只有达到目标组数才发送 EOS。首个 micro-batch 仍需满足训练所需字段和 DP 分配条件。
 
 ```bash
 --use-dynamic-batch-size       # 启用动态 batch size

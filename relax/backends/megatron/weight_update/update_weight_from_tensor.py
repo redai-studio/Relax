@@ -14,6 +14,7 @@ from ray import ObjectRef
 from ray.actor import ActorHandle
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
+from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 from relax.utils import device as device_utils
 from relax.utils import megatron_bridge_utils
 from relax.utils.device import make_current_torch_device
@@ -26,15 +27,27 @@ from relax.utils.megatron_peft_utils import (
     is_lora_enabled,
     is_lora_merge_mode,
 )
+from relax.utils.reloadable_process_group import retain_process_groups
 
-from ..sglang import FlattenedTensorBucket, MultiprocessingSerializer
+from ..sglang import FlattenedTensorBucket, FlattenedTensorMetadata, MultiprocessingSerializer
+from .expert_layout import DirectExpertLayout, direct_expert_chunk, expert_slice_chunk
+from .expert_routing import ExpertLayout, validate_bf16_server_layout, validate_server_layout
 from .hf_weight_iterator_base import HfWeightIteratorBase
+from .ipc import dispatch_typed_buckets
+from .ipc_allocator import IpcBucketAllocator
 from .lora_adapter_sync import LoraAdapterSync
 from .update_weight_from_distributed import (
     connect_rollout_engines_from_distributed,
     disconnect_rollout_engines_from_distributed,
     post_process_weights,
     update_weights_from_distributed,
+)
+from .utils import (
+    agree_actor_weight_retention,
+    drain_ipc_refs,
+    raise_if_any_rank_failed,
+    run_with_distributed_error_check,
+    validate_sglang_weight_sync_support,
 )
 
 
@@ -69,6 +82,13 @@ class UpdateWeightFromTensor:
         self.model_name = model_name
         self.quantization_config = quantization_config
         self.weight_version = 0
+        # requested: a consumer needs GPU weights kept until sync completes.
+        # enabled: all Actor ranks and SGLang receivers passed the checks.
+        self.actor_weight_retention_requested = getattr(args, "use_direct_gpu_weight_sync", False)
+        self.actor_weight_retention_enabled = False
+        self.actor_weight_retention_fallback_reason = "Actor GPU weight retention has not been validated"
+        self._ipc_allocator_version: int | None = None
+        self._ipc_bucket_allocator: IpcBucketAllocator | None = None
 
         self.lora_enabled = is_lora_enabled(args)
         self.lora_merge_mode = is_lora_merge_mode(args) if self.lora_enabled else False
@@ -78,15 +98,68 @@ class UpdateWeightFromTensor:
         # shared LoraAdapterSync helper; the backend keeps only its in-memory transport below.
         self._lora_sync = LoraAdapterSync(args, model) if self.lora_adapter_mode else None
 
+        self._route_experts = args.colocate_expert_weight_routing
+        self._auto_expert_routing = False
+        self._auto_route_candidate = (
+            not self._route_experts
+            and args.colocate
+            and args.megatron_to_hf_mode == "bridge"
+            and not self.lora_enabled
+            and not quantization_config
+            and not args.rollout_external
+            and isinstance(getattr(args, "num_experts", None), int)
+            and args.num_experts > 0
+        )
+        self._expert_routing_placement = None
+        self._expert_routing_group = None
+        self.process_groups_for_update = None
+        self._sync_groups_configured = False
+        if self._route_experts and (
+            not args.colocate
+            or args.megatron_to_hf_mode != "bridge"
+            or "kimik3" not in model_name.lower().replace("_", "").replace("-", "")
+            or self.lora_enabled
+            or (quantization_config or {}).get("format") != "mxfp4-pack-quantized"
+            or args.rollout_external
+        ):
+            raise ValueError("Expert routing supports only colocated Kimi K3 MXFP4 Bridge full-parameter training")
+
         self._hf_weight_iterator = HfWeightIteratorBase.create(
             args=args, model=model, model_name=model_name, quantization_config=quantization_config
         )
 
+        self._direct_expert_layout: DirectExpertLayout | None = None
+
         self._ipc_gather_group = None
+        self._ipc_placement = None
         self._ipc_gather_src = None
         self._ipc_engine = None
         self._model_update_groups = None
         self.distributed_rollout_engines: list[ActorHandle] = []
+
+    def prepare_for_recovery(
+        self,
+        rollout_engines: Sequence[ActorHandle],
+        rollout_engine_lock: ActorHandle,
+        engine_gpu_counts: Sequence[int],
+        engine_gpu_offsets: Sequence[int],
+    ) -> None:
+        """Reconnect an idle transport for replay from the committed CPU
+        snapshot."""
+        if self.lora_enabled and self.lora_adapter_mode:
+            raise NotImplementedError("Colocate recovery does not support LoRA adapter mode")
+        self._hf_weight_iterator.param_filter.reset()
+        if self._model_update_groups is not None:
+            dist.destroy_process_group(self._model_update_groups)
+            self._model_update_groups = None
+        self._ipc_engine = None
+        self.actor_weight_retention_enabled = False
+        self.connect_rollout_engines(
+            rollout_engines,
+            rollout_engine_lock,
+            engine_gpu_counts=engine_gpu_counts,
+            engine_gpu_offsets=engine_gpu_offsets,
+        )
 
     def connect_rollout_engines(
         self,
@@ -100,7 +173,15 @@ class UpdateWeightFromTensor:
         Global source rank (DP=TP=PP=0) creates NCCL for distributed. Map ranks
         to colocated IPC engines.
         """
+        if list(rollout_engines) != getattr(self, "rollout_engines", []):
+            self._hf_weight_iterator.param_filter.reset()
         self.rollout_engines = rollout_engines
+        explicit_placement = engine_gpu_counts is not None and engine_gpu_offsets is not None
+        if getattr(self, "_auto_expert_routing", False):
+            self._hf_weight_iterator.configure_expert_routing(None)
+            self._route_experts = self._auto_expert_routing = False
+        if self._route_experts and (engine_gpu_counts is None or engine_gpu_offsets is None):
+            raise ValueError("Expert routing requires explicit engine GPU counts and offsets")
 
         if engine_gpu_counts is None:
             engine_gpu_counts = [self.args.rollout_num_gpus_per_engine] * len(rollout_engines)
@@ -114,15 +195,53 @@ class UpdateWeightFromTensor:
 
         # Route via CUDA IPC only for engines on the same Ray node as the actor;
         # cross-node IPC fails with cudaErrorMapBufferObjectFailed.
+        group = get_gloo_group()
+        node = ray.get_runtime_context().get_node_id()
+        requested = self.actor_weight_retention_requested
+        receiver_inputs = (
+            (engine_gpu_counts, engine_gpu_offsets, self.args.rollout_num_gpus_per_engine, self.quantization_config)
+            if requested
+            else None
+        )
+        reason = self.actor_weight_retention_fallback_reason if requested else None
+        if requested and (self._route_experts or (self.lora_enabled and self.lora_adapter_mode)):
+            reason = "LoRA adapters or explicit expert routing requires the original lifecycle"
+        status = (reason, self.actor_weight_retention_enabled)
+        infos = [None] * dist.get_world_size(group)
+        dist.all_gather_object(infos, (node, receiver_inputs, status), group=group)
+        gathered_actor_node_ids, peer_inputs, statuses = zip(*infos, strict=True)
+        if any(inputs != receiver_inputs for inputs in peer_inputs):
+            raise RuntimeError("Actor ranks disagree on weight retention settings")
         engine_node_ids = [
             info.get("node_id", "")
             for info in ray.get([engine.get_pid_and_node_id.remote() for engine in rollout_engines])
         ]
-        local_actor_node_id = ray.get_runtime_context().get_node_id()
-        gathered_actor_node_ids: list[str | None] = [None] * dist.get_world_size()
-        dist.all_gather_object(gathered_actor_node_ids, local_actor_node_id, group=get_gloo_group())
-        actor_node_id_set = {nid for nid in gathered_actor_node_ids if nid}
+        receiver_layouts = None
+        if requested and all(reason is None for reason, _ in statuses):
+            receiver_layouts, reason = _query_receiver_layouts(
+                rollout_engines,
+                group,
+                validate=lambda layouts: validate_sglang_weight_sync_support(
+                    gathered_actor_node_ids,
+                    engine_node_ids,
+                    engine_gpu_counts,
+                    engine_gpu_offsets,
+                    layouts,
+                    self.args.rollout_num_gpus_per_engine,
+                    quantization_config=self.quantization_config,
+                ),
+            )
+            statuses = [(reason, was_enabled) for _, was_enabled in statuses]
+        self.actor_weight_retention_enabled = agree_actor_weight_retention(requested, statuses, group)
+        if requested and dist.get_rank(group) == 0:
+            logger.info(
+                "Actor weight retention requested=%s enabled=%s overlap=%s",
+                requested,
+                self.actor_weight_retention_enabled,
+                self.args.use_direct_gpu_weight_sync,
+            )
 
+        actor_node_id_set = {nid for nid in gathered_actor_node_ids if nid}
         colocate_engine_nums = 0
         for engine_node_id in engine_node_ids:
             if not engine_node_id or engine_node_id not in actor_node_id_set:
@@ -130,6 +249,8 @@ class UpdateWeightFromTensor:
             colocate_engine_nums += 1
 
         self.use_distribute = len(rollout_engines) > colocate_engine_nums
+        if self._route_experts and self.use_distribute:
+            raise ValueError("Expert routing does not support mixed remote/colocated engines")
 
         if self.use_distribute:
             self.rollout_engines = rollout_engines[:colocate_engine_nums]
@@ -156,32 +277,245 @@ class UpdateWeightFromTensor:
 
         colocate_gpu_offsets = engine_gpu_offsets[:colocate_engine_nums]
         colocate_gpu_counts = engine_gpu_counts[:colocate_engine_nums]
+        placement = (tuple(colocate_gpu_offsets), tuple(colocate_gpu_counts))
+        if self._ipc_placement not in (None, placement):
+            raise ValueError("Weight sync cannot reconnect with changed IPC GPU placement")
+
+        self._configure_sync_process_groups()
+        if getattr(self, "_auto_route_candidate", False) and explicit_placement and not self.use_distribute:
+            self._configure_auto_expert_routing(colocate_gpu_counts, colocate_gpu_offsets)
+
+        if self._route_experts and not getattr(self, "_auto_expert_routing", False):
+            placement = (tuple(colocate_gpu_offsets), tuple(colocate_gpu_counts))
+            if self._expert_routing_placement not in (None, placement):
+                raise ValueError("Expert routing cannot reconnect with changed IPC GPU placement")
+            # Query the resolved runtime layout once, not once per trainer rank.
+            # Broadcast failures as data so peers do not hang after a rank-0 RPC error.
+            layouts, error = _query_receiver_layouts(self.rollout_engines, group)
+            if error is not None:
+                raise RuntimeError(f"Expert routing layout query failed: {error}")
+            for config, gpu_count in zip(layouts, colocate_gpu_counts, strict=True):
+                validate_server_layout(config, gpu_count, self.args.sglang_ep_size, self.args.num_experts)
+            layout = ExpertLayout(
+                self.args.num_experts,
+                self.args.sglang_ep_size,
+                tuple(colocate_gpu_offsets),
+                dist.get_world_size(get_gloo_group()),
+            )
+            if self._expert_routing_group is None:
+                self._expert_routing_group = (
+                    dist.group.WORLD
+                    if self.process_groups_for_update is not None
+                    else dist.new_group(ranks=list(range(layout.world_size)), backend=device_utils.get_dist_backend())
+                )
+            self._hf_weight_iterator.configure_expert_routing(
+                layout, payload_group=self._expert_routing_group, metadata_group=get_gloo_group()
+            )
+            self._expert_routing_placement = placement
+
+        self._configure_direct_experts(
+            colocate_gpu_counts, receiver_layouts=receiver_layouts if self.actor_weight_retention_enabled else None
+        )
 
         # Create IPC Gloo gather groups (only on first call; partitioning is
         # fixed across reconnects).
-        if self._ipc_gather_group is None:
+        if self._ipc_placement is None:
             for i in range(colocate_engine_nums):
                 group_ranks = list(range(colocate_gpu_offsets[i], colocate_gpu_offsets[i] + colocate_gpu_counts[i]))
                 new_group = dist.new_group(ranks=group_ranks, backend="gloo")
                 if dist.get_rank() in group_ranks:
                     self._ipc_gather_group = new_group
                     self._ipc_gather_src = colocate_gpu_offsets[i]
+            # Nonmembers also record creation: every world rank must enter
+            # new_group in the same order, including on engine reconnect.
+            self._ipc_placement = placement
 
         # Map training ranks to colocated engine actors.
+        self._ipc_engine = None
         for i, engine in enumerate(self.rollout_engines):
             start = colocate_gpu_offsets[i]
             end = start + colocate_gpu_counts[i]
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
 
+    def _configure_sync_process_groups(self) -> None:
+        """Retain the audited iterator's communicator closure, independently of
+        whether this receiver supports expert routing."""
+        if (
+            not self.args.offload_train
+            or not self.args.colocate
+            or not getattr(self.args, "num_experts", None)
+            or self.args.megatron_to_hf_mode != "bridge"
+            or self.args.rollout_external
+            or self.use_distribute
+            or self.lora_enabled
+        ):
+            for group in getattr(self, "process_groups_for_update", None) or ():
+                group._keep_alive_for_weight_sync = False
+            self.process_groups_for_update = None
+            self._sync_groups_configured = False
+            return
+        if getattr(self, "_sync_groups_configured", False):
+            return
+        metadata_group = get_gloo_group()
+        groups = []
+        ready = False
+        try:
+            configure = getattr(self._hf_weight_iterator, "weight_sync_process_groups", None)
+            ready = (
+                torch.cuda.is_available()
+                and torch.version.hip is None
+                and dist.get_backend(group=dist.group.WORLD) == "nccl"
+                and configure is not None
+            )
+            if ready:
+                groups = configure()
+        except (AttributeError, RuntimeError, TypeError):
+            ready = False
+        agreed = torch.tensor([int(ready)], dtype=torch.int32, device="cpu")
+        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=metadata_group)
+        if agreed.item():
+            self.process_groups_for_update = retain_process_groups(groups, metadata_group=metadata_group)
+        self._sync_groups_configured = True
+        if dist.get_rank(group=metadata_group) == 0:
+            logger.info(
+                "Weight sync communicator plan: %s",
+                "full reload"
+                if self.process_groups_for_update is None
+                else f"retain {len(self.process_groups_for_update)} PP/EP/TP/ETP groups",
+            )
+
+    def _configure_auto_expert_routing(self, gpu_counts: Sequence[int], gpu_offsets: Sequence[int]) -> None:
+        """Negotiate BF16 routing before changing any receiver weights."""
+        group = get_gloo_group()
+        if self.actor_weight_retention_enabled:
+            # Routed updates can resume generation before the Actor releases its GPU source.
+            if dist.get_rank(group=group) == 0:
+                logger.info("Automatic BF16 expert routing disabled for retained Actor weights")
+            return
+        configure = getattr(self._hf_weight_iterator, "configure_expert_routing", None)
+        ready = torch.tensor(
+            [
+                int(
+                    configure is not None
+                    # Routed EDP replicas elect one sender, but FSDP gathers
+                    # require every shard owner to participate.
+                    and not getattr(self.args, "use_megatron_fsdp", False)
+                    and torch.cuda.is_available()
+                    and torch.version.hip is None
+                    and mpu.get_expert_tensor_parallel_world_size() == 1
+                    and mpu.get_expert_model_parallel_world_size() > 1
+                    and dist.get_backend(group=dist.group.WORLD) == "nccl"
+                )
+            ],
+            dtype=torch.int32,
+            device="cpu",
+        )
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
+        if not ready.item():
+            return
+        receivers, reason = _query_receiver_layouts(self.rollout_engines, group)
+        layout = None
+        try:
+            if reason is not None or not receivers or len(receivers) != len(gpu_counts):
+                raise ValueError(reason or "Missing receiver placement/layout")
+            ep_size = receivers[0]["ep_size"]
+            for config, count in zip(receivers, gpu_counts, strict=True):
+                validate_bf16_server_layout(config, count, ep_size, self.args.num_experts)
+            layout = ExpertLayout(self.args.num_experts, ep_size, tuple(gpu_offsets), dist.get_world_size(group=group))
+            configure(layout, payload_group=dist.group.WORLD, metadata_group=group, allow_replicas=True)
+        except (ValueError, TypeError, KeyError, RuntimeError) as error:
+            reason = str(error)
+            layout = None
+        agreed = torch.tensor([int(layout is not None)], dtype=torch.int32, device="cpu")
+        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
+        if agreed.item():
+            self._route_experts = self._auto_expert_routing = True
+            self._expert_routing_placement = (tuple(gpu_offsets), tuple(gpu_counts))
+        else:
+            configure(None)
+        if dist.get_rank(group=group) == 0:
+            logger.info("Weight sync BF16 expert routing: %s", layout if agreed.item() else reason or "peer rejected")
+
+    def _configure_direct_experts(
+        self, gpu_counts: Sequence[int], *, receiver_layouts: list[dict] | None = None
+    ) -> None:
+        """Negotiate one fast path using actual training and receiver
+        capabilities."""
+        configure = getattr(self._hf_weight_iterator, "configure_direct_experts", None)
+        self._direct_expert_layout = None
+        if (
+            not self.args.colocate
+            or self.use_distribute
+            or self._route_experts
+            or self.lora_enabled
+            or self.quantization_config
+        ):
+            if configure is not None:
+                configure(None)
+            return
+        group = get_gloo_group()
+        ready = torch.tensor(
+            [int(configure is not None and bool(getattr(self._hf_weight_iterator, "_bf16_expert_buckets", None)))],
+            dtype=torch.int32,
+            device="cpu",
+        )
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
+        if not ready.item():
+            if configure is not None:
+                configure(None)
+            return
+        receivers, reason = (
+            _query_receiver_layouts(self.rollout_engines, group)
+            if receiver_layouts is None
+            else (receiver_layouts, None)
+        )
+        layout = None
+        if reason is None:
+            try:
+                layouts = [DirectExpertLayout.from_receiver(config) for config in receivers]
+                if (
+                    not layouts
+                    or len(layouts) != len(gpu_counts)
+                    or any(item != layouts[0] for item in layouts)
+                    or any(item.tp_size != count for item, count in zip(layouts, gpu_counts, strict=True))
+                ):
+                    raise ValueError("Direct experts require identical receiver geometry and matching TP placement")
+                layout = layouts[0]
+            except (ValueError, TypeError) as error:
+                reason = str(error)
+        try:
+            enabled = configure(layout)
+        except Exception as error:
+            # Mapping/schema validation is local. Reject collectively before
+            # any rank starts a packed gather with a different source plan.
+            enabled = False
+            reason = str(error)
+            logger.warning("Direct expert source rejected: %s", reason)
+        agreed = torch.tensor([int(enabled)], dtype=torch.int32, device="cpu")
+        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
+        if agreed.item():
+            self._direct_expert_layout = layout
+        else:
+            configure(None)
+        if dist.get_rank(group=group) == 0:
+            logger.info(
+                "Weight sync selected %s: %s",
+                "packed BF16 direct" if self._direct_expert_layout else "standard HF",
+                self._direct_expert_layout or reason or "source expert mapping/geometry requires HF loading",
+            )
+
     @torch.no_grad()
-    def update_weights(self) -> None:
+    def update_weights(
+        self, *, live_weights: dict[str, torch.Tensor] | None = None, backup_done: torch.cuda.Event | None = None
+    ) -> None:
         """version++, flush caches, process buckets with pipelining.
 
         Pipelining: overlap chunk N's IPC transfer with chunk N+1's HF
         conversion + serialization + Gloo gather.  At most two chunks'
         GPU tensors are alive simultaneously (bounded by
-        ``update_weight_buffer_size``).
+        ``update_weight_buffer_size``). Routed experts complete each IPC before
+        advancing the iterator to agree on failures before the next collective.
 
         In LoRA merge mode the adapters are folded into the base weights during
         HF export so the rollout engine serves one merged model; otherwise all
@@ -193,24 +527,48 @@ class UpdateWeightFromTensor:
             return
 
         self.weight_version += 1
+        self._hf_weight_iterator.param_filter.begin(("rollout",), get_gloo_group())
+        retained = live_weights is not None
+        pack_error_group = get_gloo_group() if retained else None
+        if retained and self.quantization_config and self._ipc_engine is not None:
+            self._ipc_bucket_allocator = run_with_distributed_error_check(
+                lambda: IpcBucketAllocator(
+                    make_current_torch_device(),
+                    live_weights.values(),
+                    reuse_singleton_min_bytes=(self.args.update_weight_buffer_size + 1) // 2,
+                ),
+                pack_error_group,
+            )
+            self._ipc_allocator_version = self.weight_version
 
         # Pause/flush must cover both IPC and distributed-broadcast engines,
         # otherwise NCCL-path engines see torn reads and stale radix-KV cache.
         all_engines = list(self.rollout_engines) + list(self.distributed_rollout_engines)
 
         rank = dist.get_rank()
-        if rank == 0:
-            ray.get([engine.pause_generation.remote() for engine in all_engines])
-            ray.get([engine.flush_cache.remote() for engine in all_engines])
-            if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
-                post_process_weights(
-                    restore_weights_before_load=True,
-                    post_process_quantization=False,
-                    rollout_engines=all_engines,
-                )
+
+        def call_engines(method: str, **kwargs) -> None:
+            if self._route_experts or retained:
+                self._call_engines_and_wait(all_engines, method, **kwargs)
+            elif rank == 0:
+                ray.get([getattr(engine, method).remote(**kwargs) for engine in all_engines])
+
+        # Explicit expert routing uses post-processing instead of an update session.
+        explicit_expert_routing = self._route_experts and not getattr(self, "_auto_expert_routing", False)
+        postprocess_weights = explicit_expert_routing or (
+            not self._route_experts
+            and self.quantization_config
+            and self.quantization_config["quant_method"] == "compressed-tensors"
+        )
+        call_engines("pause_generation")
+        call_engines("flush_cache")
+        if postprocess_weights:
+            call_engines("post_process_weights", restore_weights_before_load=True, post_process_quantization=False)
+        if not explicit_expert_routing:
+            call_engines("begin_weight_update")
         dist.barrier(group=get_gloo_group())
 
-        megatron_local_weights = self.weights_getter()
+        megatron_local_weights = live_weights if retained else self.weights_getter()
 
         if self.lora_enabled and self.lora_merge_mode:
             renamed = {strip_param_name_prefix(k): v for k, v in megatron_local_weights.items()}
@@ -241,23 +599,48 @@ class UpdateWeightFromTensor:
         # two stages overlap.
         prev_refs: list[ObjectRef] = []
         prev_long_lived_tensors = None
-        with export_ctx:
-            for hf_named_tensors in self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights):
-                refs, long_lived_tensors = self._send_hf_params(hf_named_tensors)
-                # Wait for the *previous* chunk's IPC to finish before
-                # releasing its GPU tensors.
-                if prev_refs:
-                    ray.get(prev_refs)
-                del prev_long_lived_tensors
-                prev_refs = refs
-                prev_long_lived_tensors = long_lived_tensors
-                # Backend-specific per-chunk synchronization is handled in device
-                # utils so this path stays hardware-agnostic.
-                device_utils.maybe_backend_barrier_on_weight_chunk(group=get_gloo_group())
-            # Drain the last chunk.
-            if prev_refs:
-                ray.get(prev_refs)
-            del prev_long_lived_tensors
+        current_refs: list[ObjectRef] = []
+        long_lived_tensors = None
+        try:
+            with export_ctx:
+                hf_chunks = (
+                    self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights, backup_done=backup_done)
+                    if retained
+                    else self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights)
+                )
+                for hf_named_tensors in hf_chunks:
+                    dispatch_errors = []
+                    current_refs, long_lived_tensors = self._send_hf_params(
+                        hf_named_tensors, dispatch_errors=dispatch_errors, pack_error_group=pack_error_group
+                    )
+                    if self._route_experts:
+                        self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors) or None)
+                        current_refs = []
+                    else:
+                        self._wait_for_ipc(
+                            prev_refs,
+                            error=("; ".join(dispatch_errors) or None) if retained else None,
+                            all_ranks=retained,
+                        )
+                        prev_refs = []
+                        if dispatch_errors and not retained:
+                            self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors))
+                    prev_long_lived_tensors = long_lived_tensors
+                    prev_refs, current_refs = current_refs, []
+                    if self._route_experts:
+                        prev_long_lived_tensors = long_lived_tensors = None
+                    if self._route_experts or retained:
+                        # The IPC payload keeps its backing storage alive until ACK.
+                        del hf_named_tensors
+                    device_utils.maybe_backend_barrier_on_weight_chunk(group=get_gloo_group())
+                self._wait_for_ipc(prev_refs, all_ranks=retained)
+                prev_refs = []
+        finally:
+            # Conversion or ACK failures must not release storage while an
+            # already submitted receiver is still reading it. No additional
+            # waits occur on the successful pipelined path.
+            drain_ipc_refs(prev_refs + current_refs)
+            del prev_long_lived_tensors, long_lived_tensors
 
         # All ranks must finish sending before rank 0 triggers Marlin repack,
         # otherwise engines in slower gather groups may still be processing
@@ -265,15 +648,76 @@ class UpdateWeightFromTensor:
         dist.barrier(group=get_gloo_group())
 
         # int4/fp4 post_process
-        if rank == 0:
-            if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
-                post_process_weights(
-                    restore_weights_before_load=False,
-                    post_process_quantization=True,
-                    rollout_engines=all_engines,
-                )
-            ray.get([engine.continue_generation.remote() for engine in all_engines])
+        defer_generation = (
+            getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid
+        )
+        if retained and not self._route_experts:
+            # Fence receiver reads before repacking or releasing the Actor GPU source.
+            serialized_empty = [
+                MultiprocessingSerializer.serialize([], output_str=True)
+            ] * self.args.rollout_num_gpus_per_engine
+            call_engines(
+                "update_weights_from_tensor",
+                serialized_named_tensors=serialized_empty,
+                load_format=NATIVE_SYNC_FENCE_LOADER,
+                flush_cache=False,
+            )
+        if postprocess_weights:
+            call_engines("post_process_weights", restore_weights_before_load=False, post_process_quantization=True)
+        if not explicit_expert_routing:
+            call_engines("end_weight_update")
+        if self._route_experts or self._hf_weight_iterator.param_filter.active:
+            call_engines("update_weight_version", weight_version=str(self.weight_version))
+        if not defer_generation and (self._route_experts or not retained):
+            call_engines("continue_generation")
         dist.barrier(group=get_gloo_group())
+        self._hf_weight_iterator.param_filter.complete(("rollout",))
+
+    def resume_generation_after_sync(self) -> None:
+        """Resume SGLang after Actor weight release and rollout KV-cache
+        reload.
+
+        All Actor ranks call this; group rank 0 submits the resume RPCs.
+        """
+        self._call_engines_and_wait(self.rollout_engines, "continue_generation")
+
+    def _call_engines_and_wait(self, engines: Sequence[ActorHandle], method: str, **kwargs) -> None:
+        refs = []
+        error = None
+        if dist.get_rank(get_gloo_group()) == 0:
+            try:
+                for engine in engines:
+                    refs.append(getattr(engine, method).remote(**kwargs))
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+                drain_ipc_refs(refs)
+                refs = []
+        self._wait_for_ipc(refs, error=error, all_ranks=True)
+
+    def _wait_for_ipc(self, refs: list[ObjectRef], *, error: str | None = None, all_ranks: bool = False) -> None:
+        """Wait for receiver ACKs before callers can reuse the transmitted
+        storage.
+
+        For expert routing or retained Actor weights, every rank calls this,
+        including ranks with no refs, so receiver failures reach all senders.
+        """
+        if refs:
+            try:
+                for result in ray.get(refs):
+                    if isinstance(result, Mapping) and result.get("success") is False:
+                        raise RuntimeError(f"SGLang rejected weights: {result}")
+            except Exception as exc:
+                if error is None:
+                    error = str(exc) or type(exc).__name__
+                # A batched wait may fail before the other readers finish.
+                drain_ipc_refs(refs)
+        if not self._route_experts and not all_ranks:
+            if error is not None:
+                raise RuntimeError(f"Weight load failed: {error}")
+            return
+        # All ranks finish the same IPC rounds. Propagate a receiver failure
+        # before anyone proceeds to another all-to-all or publishes a version.
+        raise_if_any_rank_failed(error, get_gloo_group(), "Routed weight load failed")
 
     def _update_weights_adapter_mode(self) -> None:
         """LoRA adapter mode: sync base once, then push only the adapter each
@@ -315,6 +759,7 @@ class UpdateWeightFromTensor:
                     post_process_quantization=False,
                     rollout_engines=self.rollout_engines,
                 )
+            ray.get([engine.begin_weight_update.remote() for engine in self.rollout_engines])
         dist.barrier(group=get_gloo_group())
 
         # Weights include base + LoRA adapter params (adapters are ordinary parameters).
@@ -363,6 +808,7 @@ class UpdateWeightFromTensor:
                     post_process_quantization=True,
                     rollout_engines=self.rollout_engines,
                 )
+            ray.get([engine.end_weight_update.remote() for engine in self.rollout_engines])
         dist.barrier(group=get_gloo_group())
 
         # 2) Register the LoRA adapter on the engines via SGLang's LoRA API. first_sync gates the
@@ -477,17 +923,18 @@ class UpdateWeightFromTensor:
 
         config_dict = self._lora_sync.config_dict()
 
-        # SGLang broadcasts this single blob to every TP worker (each slices its own shard), so the
-        # tensors must be host-shared, not CUDA-IPC handles. The default file_descriptor sharing
-        # strategy sends an fd that cannot cross the Ray -> HTTP hops to the server process; switch
-        # to file_system (self-describing /dev/shm filenames in the pickle) around the serialize.
+        # Each TP worker loads the full CPU adapter and slices its own shard.
+        # file_system storage handles survive the Ray -> HTTP hops; file descriptors do not.
         from torch.multiprocessing import get_sharing_strategy, set_sharing_strategy
 
         tensors = {name: t.contiguous() for name, t in full_adapter.items()}
         prev_strategy = get_sharing_strategy()
         set_sharing_strategy("file_system")
         try:
-            serialized = MultiprocessingSerializer.serialize(tensors, output_str=True)
+            # Serialize separately for each consumer to acquire its shared-storage reference.
+            # Adapter engines enforce PP1/DP1 after YAML overrides, so this engine's GPU group is TP.
+            tp_size = dist.get_world_size(self._ipc_gather_group)
+            serialized = [MultiprocessingSerializer.serialize(tensors, output_str=True) for _ in range(tp_size)]
             t3 = monotonic()
             if not first_sync:
                 # Tolerate "already gone". SGLang's unload raises when the name is not in its
@@ -527,17 +974,30 @@ class UpdateWeightFromTensor:
         finally:
             set_sharing_strategy(prev_strategy)
 
-    def _send_hf_params(self, hf_named_tensors) -> tuple[list[ObjectRef], Any]:
+    def _send_hf_params(
+        self,
+        hf_named_tensors,
+        *,
+        dispatch_errors: list[str] | None = None,
+        pack_error_group=None,
+    ) -> tuple[list[ObjectRef], Any]:
         all_refs = []
 
         long_lived_tensors = None
         if self._ipc_engine is not None:
+            if self._ipc_allocator_version != self.weight_version:
+                self._ipc_bucket_allocator = IpcBucketAllocator(make_current_torch_device())
+                self._ipc_allocator_version = self.weight_version
             refs_colocated, long_lived_tensors = _send_to_colocated_engine(
                 hf_named_tensors,
                 ipc_engine=self._ipc_engine,
+                bucket_allocator=self._ipc_bucket_allocator,
                 ipc_gather_src=self._ipc_gather_src,
                 ipc_gather_group=self._ipc_gather_group,
-                weight_version=self.weight_version,
+                weight_version=None if self._route_experts else self.weight_version,
+                dispatch_errors=dispatch_errors,
+                direct_layout=getattr(self, "_direct_expert_layout", None),
+                pack_error_group=pack_error_group,
             )
             all_refs.extend(refs_colocated)
 
@@ -555,6 +1015,20 @@ class UpdateWeightFromTensor:
         return all_refs, long_lived_tensors
 
 
+def _query_receiver_layouts(
+    engines: Sequence[ActorHandle], group, *, validate: Callable[[list[dict]], str | None] | None = None
+) -> tuple[list[dict], str | None]:
+    status = [None]
+    if dist.get_rank(group=group) == 0:
+        try:
+            layouts = ray.get([engine.get_expert_weight_sync_layout.remote() for engine in engines])
+            status[0] = (layouts, validate(layouts) if validate is not None else None)
+        except Exception as error:
+            status[0] = ([], str(error))
+    dist.broadcast_object_list(status, src=0, group=group)
+    return status[0]
+
+
 def _send_to_colocated_engine(
     hf_named_tensors: list[tuple[str, torch.Tensor]],
     *,
@@ -562,48 +1036,63 @@ def _send_to_colocated_engine(
     ipc_gather_src,
     ipc_gather_group,
     weight_version,
+    bucket_allocator: IpcBucketAllocator | None = None,
+    dispatch_errors: list[str] | None = None,
+    direct_layout: DirectExpertLayout | None = None,
+    pack_error_group=None,
 ) -> tuple[list[ObjectRef], Any]:
     # Placeholder ranks (GPU slots reserved but no engine) have no gather group.
     # gather_object is only collective among group members, so we skip entirely.
     if ipc_gather_group is None:
         return [], None
 
-    long_live_tensors = []
+    def pack():
+        # Bridge can yield CPU tensors. Copy synchronously before packing on GPU.
+        cur_device = make_current_torch_device()
+        local_tensors = [
+            (name, tensor.to(cur_device) if tensor.device != cur_device else tensor)
+            for name, tensor in hf_named_tensors
+        ]
 
-    # Colocated IPC requires accelerator tensors (uses device IPC handles via
-    # shared memory). The bridge usually returns device tensors, but for K2.x
-    # multi-modal wrappers some text-backbone tensors leak through on cpu —
-    # coerce here so FlattenedTensorBucket's torch.cat doesn't see mixed
-    # devices. Synchronous copy: this runs on the weight-update path (not the
-    # rollout/train hot path) and FlattenedTensorBucket may flatten on a
-    # different stream — correctness over a few µs.
-    cur_device = make_current_torch_device()
-    hf_named_tensors = [
-        (name, tensor.to(cur_device) if tensor.device != cur_device else tensor) for name, tensor in hf_named_tensors
-    ]
+        direct_chunk = None
+        direct_format = "direct"
+        if direct_layout is not None:
+            if dist.get_world_size(ipc_gather_group) != direct_layout.tp_size:
+                raise ValueError("Expert layout does not match the receiver TP group")
+            direct_chunk = direct_expert_chunk(local_tensors, direct_layout, dist.get_rank(group=ipc_gather_group))
+            if direct_chunk is None and direct_layout.supports_expert_slices:
+                direct_chunk = expert_slice_chunk(local_tensors, direct_layout, dist.get_rank(group=ipc_gather_group))
+                direct_format = EXPERT_SLICE_LOADER
+        if direct_chunk is not None:
+            converted_named_tensors_by_dtypes = {"direct": direct_chunk}
+        elif getattr(FlattenedTensorBucket, "supports_multi_dtypes", False):
+            # An empty local chunk contributes no bucket; FlattenedTensorBucket
+            # rejects an empty named_tensors list, so skip building one.
+            converted_named_tensors_by_dtypes = {"dtype": local_tensors} if local_tensors else {}
+        else:
+            converted_named_tensors_by_dtypes = {}
+            for name, tensor in local_tensors:
+                dtype = tensor.dtype
+                if dtype not in converted_named_tensors_by_dtypes:
+                    converted_named_tensors_by_dtypes[dtype] = []
+                converted_named_tensors_by_dtypes[dtype].append((name, tensor))
 
-    if getattr(FlattenedTensorBucket, "supports_multi_dtypes", False):
-        # An empty local chunk contributes no bucket; FlattenedTensorBucket
-        # rejects an empty named_tensors list, so skip building one.
-        converted_named_tensors_by_dtypes = {"dtype": hf_named_tensors} if hf_named_tensors else {}
-    else:
-        converted_named_tensors_by_dtypes = {}
-        for name, tensor in hf_named_tensors:
-            dtype = tensor.dtype
-            if dtype not in converted_named_tensors_by_dtypes:
-                converted_named_tensors_by_dtypes[dtype] = []
-            converted_named_tensors_by_dtypes[dtype].append((name, tensor))
+        allocator = bucket_allocator or IpcBucketAllocator(cur_device)
+        serialized_tensors, long_live_tensors = [], []
+        for _dtype, named_tensors in converted_named_tensors_by_dtypes.items():
+            if direct_chunk is not None:
+                payload, load_format = named_tensors, direct_format
+            else:
+                payload = _pack_native_bucket(named_tensors, allocator)
+                load_format = "flattened_bucket"
+            long_live_tensors.append(payload)
+            serialized = MultiprocessingSerializer.serialize(payload, output_str=True)
+            serialized_tensors.append((load_format, serialized))
+        return serialized_tensors, long_live_tensors, cur_device
 
-    serialized_tensors = []
-    for _dtype, named_tensors in converted_named_tensors_by_dtypes.items():
-        flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=named_tensors)
-        metadata = flattened_tensor_bucket.get_metadata()
-        flattened_tensor_data = {
-            "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
-            "metadata": metadata,
-        }
-        long_live_tensors.append(flattened_tensor_data)
-        serialized_tensors.append(MultiprocessingSerializer.serialize(flattened_tensor_data, output_str=True))
+    serialized_tensors, long_live_tensors, cur_device = (
+        pack() if pack_error_group is None else run_with_distributed_error_check(pack, pack_error_group)
+    )
 
     serialized_named_tensors = (
         [None] * dist.get_world_size(ipc_gather_group) if ipc_gather_src == dist.get_rank() else None
@@ -616,32 +1105,50 @@ def _send_to_colocated_engine(
     )
 
     refs = []
-    if dist.get_rank() == ipc_gather_src:
-        # Ranks can contribute uneven bucket counts: under PP/EP/MoE layouts a TP
-        # rank may legitimately hold no HF tensors for a chunk. Pad short ranks
-        # with an empty bucket so every engine call gets one entry per rank. When
-        # all ranks are empty num_buckets is 0 and no update is issued.
-        num_buckets = max(len(tensors) for tensors in serialized_named_tensors)
-        empty_serialized_tensor = None
-        for i in range(num_buckets):
-            serialized_tensors_for_bucket = []
-            for tensors in serialized_named_tensors:
-                if i < len(tensors):
-                    serialized_tensors_for_bucket.append(tensors[i])
-                    continue
-                if empty_serialized_tensor is None:
-                    empty_tensor_data = _empty_flattened_tensor_data(cur_device)
-                    long_live_tensors.append(empty_tensor_data)
-                    empty_serialized_tensor = MultiprocessingSerializer.serialize(empty_tensor_data, output_str=True)
-                serialized_tensors_for_bucket.append(empty_serialized_tensor)
-            kwargs = {
-                "serialized_named_tensors": serialized_tensors_for_bucket,
-                "load_format": "flattened_bucket",
-                "weight_version": str(weight_version),
-            }
-            refs.append(ipc_engine.update_weights_from_tensor.remote(**kwargs))
-
+    errors = dispatch_errors if dispatch_errors is not None else []
+    if dist.get_rank(group=ipc_gather_group) == 0:
+        refs = dispatch_typed_buckets(
+            serialized_named_tensors,
+            engine=ipc_engine,
+            version=weight_version,
+            serializer=MultiprocessingSerializer,
+            empty_flattened=lambda: _empty_flattened_tensor_data(cur_device),
+            held=long_live_tensors,
+            dispatch_errors=errors,
+        )
+        if errors and dispatch_errors is None:
+            drain_ipc_refs(refs)
+            raise RuntimeError(f"Weight dispatch failed: {errors}")
     return refs, long_live_tensors
+
+
+def _pack_native_bucket(named_tensors, bucket_allocator):
+    reuse_singleton_min_bytes = bucket_allocator.reuse_singleton_min_bytes
+    with bucket_allocator.allocation():
+        if (
+            reuse_singleton_min_bytes is not None
+            and FlattenedTensorMetadata is not None
+            and bucket_allocator.source_allocations_shareable
+            and len(named_tensors) == 1
+        ):
+            name, tensor = named_tensors[0]
+            if (
+                tensor.dtype == torch.bfloat16
+                and tensor.is_contiguous()
+                and tensor.nbytes >= reuse_singleton_min_bytes
+                # SGLang model loaders may modify IPC inputs in place.
+                and tensor.untyped_storage().data_ptr() not in bucket_allocator.live_storage_ptrs
+            ):
+                # The native receiver still sees the same flattened format.
+                # The retained sender keeps this view alive until the bucket ACK.
+                return {
+                    "flattened_tensor": tensor.reshape(-1).view(torch.uint8),
+                    "metadata": [
+                        FlattenedTensorMetadata(name, tensor.shape, tensor.dtype, 0, tensor.nbytes, tensor.nbytes)
+                    ],
+                }
+        bucket = FlattenedTensorBucket(named_tensors=named_tensors)
+    return {"flattened_tensor": bucket.get_flattened_tensor(), "metadata": bucket.get_metadata()}
 
 
 def _empty_flattened_tensor_data(device):

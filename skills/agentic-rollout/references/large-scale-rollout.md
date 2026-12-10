@@ -9,8 +9,10 @@ return `Internal scale: N/A` without naming internal constants.
 
 ## Establish the possible mismatch
 
-One resident Session owns one agent process. Runtime assigns a complete Group to one SessionShard by Group ID
-hash, so inspect the maximum observed load on any Shard instead of dividing the total by the Shard count.
+A started Session owns an agent process; pending members may own no process yet. Runtime assigns each complete Group
+to one Shard, balancing node/shard load and, when enabled, available host Session credits. Inspect actual maximum load
+on each host and Shard instead of dividing logical `C * N` evenly. Concurrent model calls within one Session can make
+HTTP demand larger than the occupied Session count.
 
 Escalate this check only when at least one signal exists:
 
@@ -27,11 +29,9 @@ Read values from the exact checkout. Report only rows connected to the observed 
 | --- | --- |
 | `_DEFAULT_SESSION_SHARD_COUNT` | Controls both SessionShard actor count and Serve ingress replica count. Every ingress replica can route to every Shard. Increase only when group-affine per-Shard load needs redistribution, then validate the changed deployment topology. |
 | `_AGENTIC_CHAT_MAX_ONGOING_REQUESTS` | Per-ingress-replica ongoing request ceiling. Excess work queues because no separate Serve queue limit is configured. Increase only when ingress admission is the measured bottleneck. |
-| `_AGENTIC_SHARD_MAX_CONCURRENCY` | Default Ray actor lane used by long Chat and ordinary Session control methods. Increase when this lane delays first requests or lifecycle progress on a loaded Shard. |
-| `_SGLANG_PERMIT_CONCURRENCY` | Remote permit-acquire lane on the limiter hosted by Shard 0; Shard 0 local acquisition does not traverse this Ray lane. Increase when remote acquires queue before permit arbitration. |
-| `_SGLANG_PERMIT_CONTROL_CONCURRENCY` | Separate lane for remote permit release plus health, debug, trim, and Agentic KV metric RPCs. It does not own SGLang `close_session`. Increase only when this lane delays those operations. |
+| `_AGENTIC_SHARD_MAX_CONCURRENCY` | Ray actor width shared by all SessionShard methods. Increase when this lane delays first requests, lifecycle progress, or diagnostics on a loaded Shard. |
 | `_LAUNCHER_SERVER_BACKLOG` | Per-node launcher socket burst backlog, also subject to the host kernel limit. Inspect only when launch bursts produce socket accept failures. |
-| admission coordinator module `_MAX_CONCURRENCY` | Optional admission actor method width. Inspect only when program admission is enabled and the coordinator itself is demonstrably saturated. |
+| admission coordinator module `_MAX_CONCURRENCY` | Coordinator method width for fleet request permits and optional program admission. Inspect only when coordinator RPCs are demonstrably saturated. |
 
 The actual fleet generation-permit capacity is:
 
@@ -46,7 +46,7 @@ target-load validation.
 ## Validate the change
 
 1. Record the exact revision, relevant current values, target Session counts, and maximum observed per-Shard load.
-2. Prove one complete Group and its first-request barrier.
+2. Prove complete-Group results while leased members generate independently when ready.
 3. Reach the target Prepare/prelaunch fanout without stalled first-request progress.
 4. Complete a target-size train rollout and optimizer step.
 5. Exercise train/Eval overlap when configured.

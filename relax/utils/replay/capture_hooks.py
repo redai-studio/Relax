@@ -19,14 +19,12 @@ from relax.utils.replay.schema import ActorStepId, Identity, RecomputeConfig, St
 def build_config_from_args(args: Any) -> RecomputeConfig:
     """Build a RecomputeConfig from the runtime args namespace."""
     return RecomputeConfig(
-        advantage_estimator=str(getattr(args, "advantage_estimator", "grpo")),
-        n_samples_per_prompt=int(getattr(args, "n_samples_per_prompt", 1)),
-        grpo_std_normalization=bool(getattr(args, "grpo_std_normalization", False)),
-        kl_loss_type=str(getattr(args, "kl_loss_type", "k1")),
-        kl_coef=float(getattr(args, "kl_coef", 0.0)),
-        eps_clip=float(getattr(args, "eps_clip", 0.2)),
-        eps_clip_high=float(getattr(args, "eps_clip_high", 0.2)),
-        entropy_coef=float(getattr(args, "entropy_coef", 0.0)),
+        advantage_estimator=str(args.advantage_estimator),
+        kl_loss_type=str(args.kl_loss_type),
+        kl_coef=float(args.kl_coef),
+        eps_clip=float(args.eps_clip),
+        eps_clip_high=float(args.eps_clip_high),
+        entropy_coef=float(args.entropy_coef),
     )
 
 
@@ -142,7 +140,7 @@ def _group_indices_from_rollout(rollout_data: Any, args: Any) -> Any:
     if "group_index" in rollout_data:
         return rollout_data["group_index"]
     n_samples = len(rollout_data["response_lengths"])
-    n = int(getattr(args, "n_samples_per_prompt", 1) or 1)
+    n = int(args.n_samples_per_prompt or 1)
     return [index // n for index in range(n_samples)]
 
 
@@ -158,13 +156,11 @@ def capture_rollout_advantage(*, rollout_data: Any, args: Any) -> None:
 
     from relax.utils.training.ppo_utils import compute_approx_kl  # train-side only
 
-    use_rollout = bool(getattr(args, "use_rollout_logprobs", False))
-    kl_loss_type = str(getattr(args, "kl_loss_type", "k1"))
-    kl_coef = float(getattr(args, "kl_coef", 0.0))
+    use_rollout = bool(args.use_rollout_logprobs)
+    kl_loss_type = str(args.kl_loss_type)
+    kl_coef = float(args.kl_coef)
 
     step.stages = {
-        StageId.REWARD_RAW,
-        StageId.REWARD_POST_PROCESS,
         StageId.ADVANTAGE_KL,
         StageId.ADVANTAGE_ESTIMATE,
     }
@@ -174,8 +170,7 @@ def capture_rollout_advantage(*, rollout_data: Any, args: Any) -> None:
     if rollout_data.get("loss_masks"):
         step.loss_masks_tensor = _cat(list(rollout_data["loss_masks"]))
     step.group_indices_tensor = _detach_1d(_group_indices_from_rollout(rollout_data, args), torch.long)
-    step.raw_rewards_tensor = _detach_1d(rollout_data["raw_reward"], torch.float32)
-    step.rewards_tensor = _detach_1d(rollout_data["rewards"], torch.float32)
+    step.rewards = list(rollout_data["rewards"])
 
     log_probs_key = "rollout_log_probs" if use_rollout else "log_probs"
     old_log_probs = list(rollout_data[log_probs_key])

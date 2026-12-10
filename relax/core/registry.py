@@ -11,6 +11,9 @@ except ImportError:
             return self.value
 
 
+from argparse import Namespace
+from typing import Any
+
 from relax.algorithms import ALGORITHM_SPECS, algorithm_needs_critic
 from relax.components.actor import Actor
 from relax.components.actor_fwd import ActorFwd
@@ -43,6 +46,14 @@ class ROLES_ROLLOUT_ONLY(StrEnum):
 class ROLES_COLOCATE(StrEnum):
     actor: str = "actor"
     critic: str = "critic"
+    rollout: str = "rollout"
+
+
+class ROLES_FSDP_TURBO(StrEnum):
+    """Colocate synchronous GRPO roles for fsdp_turbo; SFT uses
+    ROLES_SFT_ONLY."""
+
+    actor: str = "actor"
     rollout: str = "rollout"
 
 
@@ -127,6 +138,9 @@ def process_role(config):
         return ROLES_TRAIN_ONLY
     if is_offline_mode(config):
         return ROLES_SFT_ONLY
+    if getattr(config, "train_backend", "megatron") == "fsdp_turbo":
+        # Colocate synchronous GRPO: KL disabled and advantages computed inline.
+        return ROLES_FSDP_TURBO
     if algorithm_needs_critic(config):
         if config.fully_async:
             if getattr(config, "true_on_policy_mode", False):
@@ -145,3 +159,17 @@ def process_role(config):
         return ROLES
     else:
         return ROLES_COLOCATE
+
+
+def resolve_algorithm(config: Namespace) -> dict[str, Any]:
+    """Resolve model-independent SFT orchestration for registration and
+    restart."""
+    from relax.engine.sft.bootstrap import resolve_sft_algo_key
+    from relax.engine.sft.runtime import is_i2i_sft
+
+    algo = ALGOS[resolve_sft_algo_key(config)].copy()
+    if is_i2i_sft(config):
+        from relax.components.image_sft import ImageSFT
+
+        algo[ROLES.sft] = ImageSFT
+    return algo

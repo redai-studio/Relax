@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
 import random
 import socket
 
@@ -103,7 +105,7 @@ def init(args):
     )
 
     # https://github.com/NVIDIA/Megatron-LM/issues/1563
-    assert np.__version__.startswith("1."), "Megatron does not support numpy 2.x"
+    assert np.__version__.startswith(("1.", "2.")), f"Megatron supports numpy 1.x/2.x, got {np.__version__}"
 
     # Random seeds for reproducibility.
     if args.rank == 0:
@@ -137,7 +139,7 @@ def init(args):
 
         _initialize_tp_communicators()
 
-    if getattr(args, "custom_megatron_init_path", None):
+    if args.custom_megatron_init_path:
         from relax.utils.misc import load_function
 
         custom_init = load_function(args.custom_megatron_init_path)
