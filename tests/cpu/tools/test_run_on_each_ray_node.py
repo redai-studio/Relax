@@ -17,8 +17,8 @@ def node_command():
     return module
 
 
-@pytest.mark.parametrize("node_failure", ["departed", "pending"])
-def test_node_commands_preserve_success_and_bound_missing_node(monkeypatch, capsys, node_command, node_failure):
+@pytest.mark.parametrize("outcome", ["success", "departed", "pending"])
+def test_node_command_batch_bounds_wait_and_cancels_on_failure(monkeypatch, capsys, node_command, outcome):
     module = node_command
     monkeypatch.setattr(
         module,
@@ -37,34 +37,35 @@ def test_node_commands_preserve_success_and_bound_missing_node(monkeypatch, caps
         ],
     )
     command = Mock()
-    command.options.return_value.remote.side_effect = ["good", "lost"]
+    command.options.return_value.remote.side_effect = ["first", "second"]
     monkeypatch.setattr(module, "run_command", command)
-    waits = [(["good"], ["lost"]), (["lost"], []) if node_failure == "departed" else ([], ["lost"])]
-    monkeypatch.setattr(module.ray, "wait", Mock(side_effect=waits))
-    monkeypatch.setattr(module.time, "monotonic", lambda: 0)
-
-    def get(ref):
-        if ref == "lost":
-            raise module.ray.exceptions.TaskUnschedulableError("node left")
-        return {"node": "192.0.2.1", "success": True, "stdout": "ready", "stderr": "", "error": ""}
-
+    failure = {
+        "departed": module.ray.exceptions.TaskUnschedulableError,
+        "pending": module.ray.exceptions.GetTimeoutError,
+    }.get(outcome)
+    success = {"node": "worker", "success": True, "stdout": "ready", "stderr": "", "error": ""}
+    get = Mock(return_value=[success, success], side_effect=failure("worker unavailable") if failure else None)
     monkeypatch.setattr(module.ray, "get", get)
     cancel = Mock()
     monkeypatch.setattr(module.ray, "cancel", cancel)
-    with pytest.raises(RuntimeError, match=r"1 task\(s\) failed"):
-        module.main()
 
-    assert "ready" in capsys.readouterr().out
+    if failure:
+        with pytest.raises(failure):
+            module.main()
+        assert [call.args[0] for call in cancel.call_args_list] == ["first", "second"]
+        assert all(call.kwargs == {"force": False} for call in cancel.call_args_list)
+    else:
+        module.main()
+        assert "ready" in capsys.readouterr().out
+        cancel.assert_not_called()
+    assert get.call_args.args == (["first", "second"],)
+    assert 0 < get.call_args.kwargs["timeout"] <= 2
     assert [call.kwargs["scheduling_strategy"].node_id for call in command.options.call_args_list] == [
         "a" * 56,
         "b" * 56,
     ]
     assert all(not call.kwargs["scheduling_strategy"].soft for call in command.options.call_args_list)
     assert all(call.args[-1] == 2 for call in command.options.return_value.remote.call_args_list)
-    if node_failure == "pending":
-        cancel.assert_called_once_with("lost", force=False)
-    else:
-        cancel.assert_not_called()
 
 
 def test_remote_command_honors_explicit_timeout(node_command, monkeypatch):

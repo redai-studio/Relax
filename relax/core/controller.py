@@ -1206,13 +1206,7 @@ class Controller:
             f"Resource validation: required GPUs={total_required}, cluster GPUs={total_available}, colocate={colocate}"
         )
 
-        if total_required > total_available:
-            if elastic_rollout_enabled(self.config):
-                logger.info(
-                    f"Waiting for elastic placement groups to acquire {total_required} GPUs "
-                    f"(currently registered: {total_available})"
-                )
-                return
+        if total_required > total_available and not elastic_rollout_enabled(self.config):
             role_details = ", ".join(f"{role}={num_gpus}" for role, _, num_gpus, _ in roles_to_create)
             raise RuntimeError(
                 f"Insufficient GPU resources: {total_required} GPUs required but only "

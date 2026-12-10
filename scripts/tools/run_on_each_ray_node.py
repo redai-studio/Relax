@@ -451,26 +451,13 @@ def main():
 
     logger.info(f"✨ 已向 {len(tasks)} 个节点发送命令 (timeout={timeout}s)")
 
-    # A node may disappear after enumeration. Bound scheduling as well as execution.
-    results = [None] * len(tasks)
-    pending = {task: i for i, task in enumerate(tasks)}
-    while pending:
-        ready, _ = ray.wait(list(pending), num_returns=1, timeout=max(0, deadline - time.monotonic()))
-        if not ready:
-            break
-        for task in ready:
-            i = pending.pop(task)
-            try:
-                results[i] = ray.get(task)
-            except ray.exceptions.RayError as exc:
-                results[i] = {"node": node_addresses[i], "success": False, "error": str(exc)}
-    for task, i in pending.items():
-        ray.cancel(task, force=False)
-        results[i] = {
-            "node": node_addresses[i],
-            "success": False,
-            "error": f"Scheduling/command timed out after {timeout} seconds",
-        }
+    # Bound scheduling as well as execution; keep the batch's fail-fast behavior.
+    try:
+        results = ray.get(tasks, timeout=max(0, deadline - time.monotonic()))
+    except BaseException:
+        for task in tasks:
+            ray.cancel(task, force=False)
+        raise
 
     # Print formatted results
     print("\n" + "=" * 60)
