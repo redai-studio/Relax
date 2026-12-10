@@ -14,6 +14,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from ray import serve
+from ray.serve._private.http_util import ASGIAppReplicaWrapper
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from relax.components.rollout_api import CancelAllScaleOutRequestsRequest, ScaleInAPIRequest, ScaleOutAPIRequest
@@ -575,12 +576,10 @@ def _limit_role_requests(app: FastAPI, limit: int) -> ASGIApp:
 
 
 @serve.deployment(name="InferenceGateway")
-@serve.ingress()
-class InferenceGatewayService:
+class InferenceGatewayService(ASGIAppReplicaWrapper):
     def __init__(self, roles: tuple[str, ...], **kwargs: Any) -> None:
         self.services = {role: InferenceGateway(role, **kwargs) for role in roles}
 
-    def __serve_build_asgi_app__(self) -> FastAPI:
         @asynccontextmanager
         async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             try:
@@ -594,7 +593,7 @@ class InferenceGatewayService:
             if role == "teacher" and getattr(service.config, "_opd_delta_pool_id", None) is not None:
                 continue
             root.mount(f"/{role}", _limit_role_requests(gateway_app(role, service), limits[role]))
-        return root
+        super().__init__(root)
 
     async def run(self, role: str) -> Any:
         return await self.services[role].run()

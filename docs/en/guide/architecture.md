@@ -84,7 +84,7 @@ The deployed service graph depends on the algorithm and execution mode. Colocate
 
 ### 4. Engine Layer
 
-Standard managed SGLang tasks use `InferenceManager` for engine lifecycle and request admission. The CPU `RolloutWorker` runs generation, evaluation and data transfer. Callers obtain the two handles through `get_rollout_manager()` and `get_rollout_worker()`. Public HTTP requests enter through the Rollout service. Admission stays closed during weight updates and memory release until the KV cache is ready.
+Standard managed SGLang tasks use `InferenceManager` for engine lifecycle and request admission. The CPU `RolloutWorker` runs generation, evaluation and data transfer. Callers obtain the two handles through `get_rollout_manager()` and `get_rollout_worker()`. Public HTTP requests enter through the task Gateway. Admission stays closed during weight updates and memory release until the KV cache is ready.
 
 Standard rollout and evaluation with framework-created placement groups select this path automatically. Eligible GenRM and managed Teacher roles use separate GPU slices or share bundles through coordinated scoring phases. The managed Gateway returns a v2 discovery snapshot by default at
 `/rollout/engines`. Request `?schema_version=1` for the legacy engine listing.
