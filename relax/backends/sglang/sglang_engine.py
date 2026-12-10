@@ -32,6 +32,7 @@ except ImportError:
     # imports working, but fail closed if S3 streaming is requested.
     _SGLANG_LOAD_FORMAT_CHOICES = None
 
+from relax.backends.sglang.admin_auth import admin_bearer_headers, get_turbo_admin_key
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
 from relax.utils import device as device_utils
@@ -659,11 +660,12 @@ class SGLangEngine(RayActor):
             if server_args_dict.get("admin_api_key") not in (None, admin_key):
                 raise ValueError("Versioned HiCache requires a shared admin API key")
             server_args_dict["admin_api_key"] = admin_key
-            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
+            self._admin_request_kwargs = {"headers": admin_bearer_headers(admin_key)}
         if not self._admin_request_kwargs:
-            from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_auth
-
-            self._admin_request_kwargs = get_turbo_admin_auth(self.args, server_args_dict)
+            turbo_admin_key = get_turbo_admin_key(self.args)
+            if turbo_admin_key:
+                server_args_dict["admin_api_key"] = turbo_admin_key
+                self._admin_request_kwargs = {"headers": admin_bearer_headers(turbo_admin_key)}
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
