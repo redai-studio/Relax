@@ -18,7 +18,7 @@ Qwen3.8 uses 48 layers, EP8, ETP1 and MBS1 on four 8-GPU nodes. The 32K preset u
 | 512K | 1/1/8/4 | 32 | FSDP, MoK BF16 | 64K | 64K |
 | 1M | 1/1/8/4 | 32 | FSDP, MoK BF16 | 64K | 128K |
 
-K=1024 and M=1024². The 512K preset uses 32768-row PLE checkpointing and asynchronous checkpoint-input offload/prefetch. The 1M preset uses adaptive halo transport and disables checkpoint-input offload. Override individual features with `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`, `RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`, `RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` and `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH`.
+K=1024 and M=1024². The 512K preset uses 32768-row PLE checkpointing and asynchronous checkpoint-input offload/prefetch. The 256K and 1M presets keep checkpoint-input offload disabled as in the historical runs, and 1M uses adaptive halo transport. The 128K–1M presets use the compiled HC residual mix. The historical per-HC AOT recomputation budget, 128K ragged wgrad and 1M bounded superset have no corresponding production switch. Override individual features with `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`, `RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`, `RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` and `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH`.
 
 Supply text-only data in `messages` format. Native SFT handles rendering, supervision masks and data recovery without repeating or filling samples. Rendered samples above the sequence limit are filtered; other samples remain intact. At least GBS valid samples must remain after the evaluation split. Throughput depends on input lengths and packing.
 

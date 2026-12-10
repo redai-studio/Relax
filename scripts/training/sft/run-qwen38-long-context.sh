@@ -47,6 +47,8 @@ case "${QWEN38_BACKEND_PROFILE}" in
                 echo '32k Muon uses its original SAVE_DIR/EXP_NAME checkpoint directory' >&2; exit 2
             fi
             export RELAX_QWEN38_QSA_SELECTOR_BACKEND="${RELAX_QWEN38_QSA_SELECTOR_BACKEND:-radix}"
+            export RELAX_QWEN38_RECORD_FUNCTION_TAGS="${RELAX_QWEN38_RECORD_FUNCTION_TAGS:-1}"
+            export QWEN38_DOSA_INTERVAL_CONFIG=${QWEN38_DOSA_INTERVAL_CONFIG:-'{}'}
             export NUM_STEPS="${NUM_STEPS:-200}"
             exec bash "${RELAX_ROOT}/examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh" \
                 --moe-megakernel-backend-config '{"shared_expert_mode":"native","fixed_num_local_tokens":32768,"fwd_num_comm_sms":48,"bwd_num_comm_sms":56,"minibatch_size":8192}' "$@"
@@ -113,6 +115,10 @@ default_eval=none
 default_seed=9714
 lr_decay_iters=200
 default_head_recompute=1
+linear_cp_mode=headwise
+queue_timeout=120
+default_project="Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context"
+default_straggler=0
 router_balance=aux_loss
 if [[ "${QWEN38_BACKEND_PROFILE}" == qwen38-length ]]; then
     export QWEN38_DOSA_VARIANT="${QWEN38_DOSA_VARIANT:-boundary}"
@@ -122,12 +128,13 @@ if [[ "${QWEN38_BACKEND_PROFILE}" == qwen38-length ]]; then
             TP_SIZE=2; PP_SIZE=2; CP_SIZE=1; budget=131072; default_gbs=1024
             DEFAULT_LAYOUT='Et*26|t*22mL'; TOKEN_DISPATCHER=flex; logits_chunk_size=8192
             pad_multiple=16384; default_eval=512; default_seed=1234; lr_decay_iters=2023
+            linear_cp_mode=chunkwise; queue_timeout=30; default_project=Relax/sft/qwen38-qsa; default_straggler=1
             router_balance=global_aux_loss; default_head_recompute=0
             dosa_interval_default='{"boundary_bins":1024,"capacity":128}'
             ;;
         256k) TP_SIZE=2; CP_SIZE=1; budget=262144; mok_macro=262144; transport=adaptive ;;
         512k) ;; # CP8, local pack and MoK capacity are both 65536.
-        1m) budget=65536; mok_macro=262144; transport=adaptive; default_offload=0; default_pointwise=0 ;;
+        1m) budget=65536; mok_macro=262144; transport=adaptive; default_offload=0; default_pointwise=0; default_straggler=1 ;;
     esac
     export QWEN38_DOSA_INTERVAL_CONFIG="${QWEN38_DOSA_INTERVAL_CONFIG:-${dosa_interval_default}}"
 fi
@@ -180,7 +187,7 @@ fi
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
 export EXP_NAME="${EXP_NAME:-${QWEN_LONG_CONTEXT_MODEL}-${CONTEXT_LENGTH}-32gpu}"
-export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context}"
+export PROJECT_NAME="${PROJECT_NAME:-${default_project}}"
 export LOAD_DIR="${LOAD_DIR:-${SAVE_DIR}/${EXP_NAME}}"
 if [[ "${RESUME:-0}" != 1 && "${LOAD_DIR}" != "${SAVE_DIR}/${EXP_NAME}" ]]; then
     echo 'A separate LOAD_DIR requires RESUME=1' >&2; exit 2
@@ -280,6 +287,10 @@ if [[ "${QWEN38_BACKEND_PROFILE}" != native ]]; then
         esac
         filtered_env+=("${entry}")
     done
+    hc_selector_env=()
+    if [[ "${QWEN38_BACKEND_PROFILE}" != qwen38-length ]]; then
+        hc_selector_env=(RELAX_QWEN38_HC_TRITON_MIX=1 RELAX_QSA_EXACT_FRESH_MODE=ordinal-full)
+    fi
     ENV_ARGS=("${filtered_env[@]}"
         PYTHONUNBUFFERED=1
         "OMP_NUM_THREADS=${OMP_NUM_THREADS:-${default_omp_threads}}"
@@ -289,8 +300,7 @@ if [[ "${QWEN38_BACKEND_PROFILE}" != native ]]; then
         "NVSHMEM_DISABLE_NCCL=${NVSHMEM_DISABLE_NCCL:-1}"
         "NVTE_USE_CUTLASS_GROUPED_GEMM=${NVTE_USE_CUTLASS_GROUPED_GEMM:-0}"
         "NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK=${NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK:-1}"
-        RELAX_QWEN38_HC_TRITON_MIX=1
-        RELAX_QSA_EXACT_FRESH_MODE=ordinal-full
+        "${hc_selector_env[@]}"
         "RELAX_QWEN38_QSA_SELECTOR_BACKEND=${RELAX_QWEN38_QSA_SELECTOR_BACKEND:-dosa}"
         "RELAX_QWEN38_HC_HEAD_RECOMPUTE=${RELAX_QWEN38_HC_HEAD_RECOMPUTE:-${default_head_recompute}}"
         "RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS=${RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS:-${default_pointwise}}"
@@ -312,13 +322,20 @@ if [[ "${QWEN38_BACKEND_PROFILE}" == mok-bf16-ddp ]]; then
     )
 fi
 if [[ "${QWEN38_BACKEND_PROFILE}" == qwen38-length ]]; then
-    ENV_ARGS+=(RELAX_FLA_CONV_NB_MODE=none)
+    # The historical HC path compiled the residual mix at every length.
+    ENV_ARGS+=("RELAX_QWEN38_HC_TRITON_MIX=${RELAX_QWEN38_HC_TRITON_MIX:-0}"
+        "RELAX_STRAGGLER_PROFILER=${RELAX_STRAGGLER_PROFILER:-${default_straggler}}"
+        "RELAX_STRAGGLER_LEVEL=${RELAX_STRAGGLER_LEVEL:-2}"
+        "RELAX_STRAGGLER_REPORT_INTERVAL=${RELAX_STRAGGLER_REPORT_INTERVAL:-2}"
+        "RELAX_STRAGGLER_TRACE_DIR=${RELAX_STRAGGLER_TRACE_DIR:-${SAVE_DIR}/${EXP_NAME}/straggler}")
+    if (( CP_SIZE > 1 )); then ENV_ARGS+=(RELAX_QSA_EXACT_FRESH_MODE=ordinal-full); fi
     if [[ "${CONTEXT_LENGTH}" == 128k ]]; then
         ENV_ARGS+=(EP_DISABLE_GIN=1 NCCL_CUMEM_ENABLE=1 DEEPEP_V2_MAX_TOKENS_PER_RANK=65536
-            RELAX_QWEN38_QSA_CPU_LAYOUT=0 RELAX_QWEN38_HC_RECOMPUTE=0
+            NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM=0 RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN=-1
+            RELAX_QWEN38_QSA_NV_MAX_PACK_TOKENS=0 RELAX_QWEN38_QSA_CPU_LAYOUT=0 RELAX_QWEN38_HC_RECOMPUTE=0
             RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS=0)
     else
-        ENV_ARGS+=(RELAX_QWEN38_HC_RECOMPUTE=1 RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS=131072)
+        ENV_ARGS+=(RELAX_FLA_CONV_NB_MODE=none RELAX_QWEN38_HC_RECOMPUTE=1 RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS=131072)
     fi
 fi
 unset NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN
@@ -362,7 +379,7 @@ PARALLEL_ARGS=(
     --tensor-model-parallel-size "${TP_SIZE}"
     --pipeline-model-parallel-size "${PP_SIZE}"
     --context-parallel-size "${CP_SIZE}"
-    --linear-cp-mode headwise
+    --linear-cp-mode "${linear_cp_mode}"
     --expert-model-parallel-size 8
     --expert-tensor-parallel-size 1
     --pipeline-model-parallel-layout "${PIPELINE_LAYOUT:-${DEFAULT_LAYOUT}}"
@@ -389,9 +406,12 @@ elif [[ "${QWEN38_BACKEND_PROFILE}" != mok-bf16-ddp ]]; then
         --megatron-fsdp-main-grads-dtype fp32 --megatron-fsdp-grad-comm-dtype bf16
         --no-gradient-accumulation-fusion
     )
-    if [[ "${TOKEN_DISPATCHER}" == flex ]]; then
+    if [[ "${QWEN38_BACKEND_PROFILE}" == qwen38-length ]]; then
         PARALLEL_ARGS+=(--moe-flex-dispatcher-backend deepepv2 --moe-flex-dispatcher-num-sms 80
-            --moe-router-fusion --moe-shared-expert-overlap)
+            --moe-hybridep-pad-variable-tokens)
+    fi
+    if [[ "${TOKEN_DISPATCHER}" == flex ]]; then
+        PARALLEL_ARGS+=(--moe-router-fusion --moe-shared-expert-overlap)
     else
         PARALLEL_ARGS+=(--moe-megakernel-backend mok --moe-megakernel-backend-config "${MOK_CONFIG}")
     fi
@@ -421,8 +441,10 @@ CKPT_ARGS=(
     --load "${LOAD_DIR}"
     "${SAVE_ARGS[@]}"
     --ckpt-format "${CKPT_FORMAT}"
-    --max-actor-ckpt-to-keep 2
 )
+if [[ "${QWEN38_BACKEND_PROFILE}" != qwen38-length || "${CONTEXT_LENGTH}" != 128k ]]; then
+    CKPT_ARGS+=(--max-actor-ckpt-to-keep 2)
+fi
 
 if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]]; then CKPT_ARGS+=(--trust-remote-code); fi
 chat_template_kwargs='{"add_generation_prompt":false,"preserve_thinking":true,"add_non_thinking_prefix":false}'
@@ -533,7 +555,7 @@ TRAIN_ARGS=(
     --actor-num-gpus-per-node 8
     --sft-max-in-flight-steps 4
     # The first 512k step can exceed the default 30-minute queue timeout.
-    --sft-tq-timeout-minutes 120
+    --sft-tq-timeout-minutes "${queue_timeout}"
     --num-data-storage-units 2
     "${MODEL_ARGS[@]}"
     "${CKPT_ARGS[@]}"
