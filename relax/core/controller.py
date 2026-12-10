@@ -9,7 +9,7 @@ import traceback
 from argparse import Namespace
 from enum import Enum, IntEnum
 from functools import partial
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import ray
 import transfer_queue as tq
@@ -27,7 +27,11 @@ from relax.agentic.session.service import (
 from relax.algorithms import algorithm_needs_critic
 from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
 from relax.components.recovery import InferenceRecoveryState, inference_recovery_enabled
-from relax.core.node_group_affinity import require_control_plane_resource, with_control_plane_affinity
+from relax.core.node_group_affinity import (
+    genrm_elastic_enabled,
+    require_control_plane_resource,
+    with_control_plane_affinity,
+)
 from relax.core.optional_roles import GENRM_ROLE, register_extra_roles
 from relax.core.registry import ALGOS, ROLES, process_role
 from relax.core.service import Service, create_placement_group
@@ -74,6 +78,10 @@ from relax.utils.tq.lifecycle import (
 )
 from relax.utils.training.ppo_utils import validate_ppo_config
 from relax.utils.utils import compute_dp_size, recovery_load_path
+
+
+if TYPE_CHECKING:
+    from relax.utils.autoscaler.config import AutoscalerConfig
 
 
 def create_data_source_actor(config: Namespace, data_source_cls: Any) -> Any:
@@ -299,7 +307,7 @@ class Controller:
                     config=self.config,
                     runtime_env=self.runtime_env,
                 )
-            self._autoscaler_config = None
+            self._autoscaler_apps: list[str] = []
             try:
                 self.register_all_serve()
             except Exception as e:
@@ -312,8 +320,13 @@ class Controller:
                 from relax.utils.utils import get_serve_url
 
                 rollout_service_url = get_serve_url("/rollout")
-                self._autoscaler_config = AutoscalerConfig.from_yaml(autoscaler_config_path, rollout_service_url)
-                self._deploy_autoscaler_service()
+                policies = AutoscalerConfig.deployments_from_yaml(autoscaler_config_path, rollout_service_url)
+                for name, policy in policies.items():
+                    if policy.enabled and policy.genrm_model is not None:
+                        models = config._genrm_instances_resolved
+                        if policy.genrm_model not in models:
+                            raise ValueError(f"Autoscaler '{name}' targets unknown GenRM model '{policy.genrm_model}'")
+                    self._deploy_autoscaler_service(name, policy)
 
             # Start health management with service restart callback
             if self._health_check_enabled:
@@ -726,13 +739,8 @@ class Controller:
         serve.run(deployment, name="metrics", route_prefix="/metrics")
         logger.info("MetricsService deployed at /metrics")
 
-    def _deploy_autoscaler_service(self):
-        """Deploy the AutoscalerService as a lightweight Ray Serve deployment.
-
-        The autoscaler service runs on CPU only, monitoring engine metrics and
-        triggering scale-out/scale-in operations through the Rollout service
-        API. It must be deployed after Rollout service is available.
-        """
+    def _deploy_autoscaler_service(self, name: str, policy: "AutoscalerConfig") -> None:
+        """Start a policy after its inference service is available."""
         from relax.utils.autoscaler.autoscaler_service import AutoscalerService
 
         deployment = AutoscalerService.options(
@@ -740,11 +748,12 @@ class Controller:
         ).bind(
             healthy=self._health_manager.status,
             pg=None,
-            autoscaler_config=self._autoscaler_config,
+            autoscaler_config=policy,
             role="autoscaler",
         )
-        handle = serve.run(deployment, name="autoscaler", route_prefix="/autoscaler")
-        logger.info("AutoscalerService deployed at /autoscaler")
+        handle = serve.run(deployment, name=name, route_prefix=f"/{name}")
+        self._autoscaler_apps.append(name)
+        logger.info("AutoscalerService deployed at /%s", name)
 
         try:
             handle.start.remote()
@@ -1849,6 +1858,29 @@ class Controller:
                 logger.warning(f"Failed to tear down data system during controller shutdown: {e}")
         logger.info("Controller shutdown complete.")
 
+    def _dispose_elastic_genrm(self, *, force: bool = False) -> Exception | None:
+        service = self.serve_dict.get(GENRM_ROLE)
+        if service is None or not genrm_elastic_enabled(self.config):
+            return None
+
+        async def dispose() -> None:
+            await asyncio.wait_for(service.handle.dispose_genrm.remote(force=force), timeout=70)
+
+        try:
+            run(dispose())
+        except Exception as error:
+            logger.warning("GenRM disposal did not complete; resource cleanup is unverified", exc_info=True)
+            return error
+        return None
+
+    def _delete_autoscaler_apps(self) -> None:
+        for name in self._autoscaler_apps:
+            try:
+                serve.delete(name)
+            except Exception as e:
+                logger.warning("Failed to delete autoscaler deployment '%s': %s", name, e)
+        self._autoscaler_apps = []
+
     def _shutdown_services(self) -> None:
         if hasattr(self, "_health_manager"):
             self.stop_health_check()
@@ -1871,6 +1903,11 @@ class Controller:
                 logger.warning(f"Image SFT producer shutdown failed: {exc}")
 
         self._dispose_rollout_manager()
+        if getattr(self, "_autoscaler_apps", ()):
+            self._delete_autoscaler_apps()
+        genrm_dispose_error = None
+        if getattr(getattr(self, "config", None), "_relax_elastic_genrm_enabled", False):
+            genrm_dispose_error = self._dispose_elastic_genrm()
 
         shutdown_managed_opd_teacher(self._teacher_manager)
 
@@ -1891,6 +1928,9 @@ class Controller:
             self._cleanup_s3_model_weights_after_init(force=True)
         except Exception as e:
             logger.warning(f"Failed to clean S3 model SHM cache during shutdown: {e}")
+
+        if genrm_dispose_error is not None:
+            raise genrm_dispose_error
 
     def add_serve(self, role: str) -> None:
         """Placeholder for future dynamic service addition."""
@@ -2154,6 +2194,11 @@ class Controller:
 
         # The rollout actor owns router subprocesses; dispose before deleting its handle.
         self._dispose_rollout_manager()
+        if self._autoscaler_apps:
+            self._delete_autoscaler_apps()
+        # Training has already been cancelled. A stale scoring lease must not
+        # keep an elastic replica alive during a full restart.
+        genrm_dispose_error = self._dispose_elastic_genrm(force=True)
 
         # --- 1.3 Tear down all service deployments ---
         for svc_role, service in self.serve_dict.items():
@@ -2197,14 +2242,6 @@ class Controller:
             self.config.sglang_router_ip = None
             self.config.sglang_router_port = None
             logger.info(f"[Global Restart] Terminated {driver_stopped_routers} driver-owned Router(s), endpoint reset")
-
-        # --- 1.5 Tear down autoscaler deployment ---
-        if self._autoscaler_config is not None:
-            try:
-                serve.delete("autoscaler")
-                logger.info("[Global Restart] Deleted autoscaler deployment")
-            except Exception as e:
-                logger.warning(f"[Global Restart] Failed to delete autoscaler deployment: {e}")
 
         # --- 1.6 Tear down DCS coordinator ---
         try:
@@ -2251,6 +2288,11 @@ class Controller:
             logger.info("[Global Restart] Ray shutdown completed")
         except Exception as e:
             logger.warning(f"[Global Restart] Failed to shutdown Ray: {e}")
+
+        if genrm_dispose_error is not None:
+            raise RuntimeError(
+                "Cannot rebuild services without confirming elastic GenRM cleanup"
+            ) from genrm_dispose_error
 
         # Wait for all processes to fully terminate
         time.sleep(5)

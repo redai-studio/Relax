@@ -93,6 +93,7 @@ def make_manager(engines, refs):
         num_gpus_per_node=8,
         rollout_num_gpus_per_engine=1,
         scale_out_partial_success_policy="keep_partial",
+        rollout_external=False,
         use_fault_tolerance=False,
         scale_weight_sync_precheck=True,
     )

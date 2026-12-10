@@ -141,7 +141,7 @@ def test_global_restart_cleans_both_router_owners(
     controller._close_data_system = Mock()
     controller.serve_dict = {controller_module.ROLES.rollout: service}
     controller._metrics_service_enabled = False
-    controller._autoscaler_config = None
+    controller._autoscaler_apps = []
     controller._shutdown_agentic_rollout_services = Mock()
     controller._restart_error = None
     controller._restart_done_event = threading.Event()
