@@ -63,7 +63,6 @@ ROLLOUT_ARGS=(
     --apply-chat-template
     --rollout-shuffle
     --rm-type dapo
-    --custom-rm-path relax.engine.rewards.math_dapo_utils.compute_completed_math_score
     --reward-key score
     --eval-reward-key acc
     --rollout-seed 20261116

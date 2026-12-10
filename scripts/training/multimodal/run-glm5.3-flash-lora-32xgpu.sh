@@ -98,7 +98,6 @@ ROLLOUT_ARGS=(
     --rollout-seed 2401
     --rollout-result-dir "${SAVE_DIR}/${EXP_NAME}/results"
     --rm-type dapo
-    --custom-rm-path relax.engine.rewards.math_dapo_utils.compute_completed_math_score
     --reward-key score
     --eval-reward-key acc
     --num-rollout "${NUM_ROLLOUT}"
