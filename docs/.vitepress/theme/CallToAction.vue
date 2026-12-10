@@ -144,12 +144,12 @@ const secondaryLink = 'https://github.com/redai-studio/Relax/discussions'
   transform: scale(0.95);
 }
 
-.cta-btn--primary {
+.dark .cta-btn--primary {
   background: var(--home-accent);
   color: #ffffff;
 }
 
-.cta-btn--primary:hover {
+.dark .cta-btn--primary:hover {
   filter: brightness(1.1);
   box-shadow: 0 0 24px rgba(232, 56, 74, 0.3);
 }

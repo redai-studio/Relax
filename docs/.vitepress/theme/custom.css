@@ -533,19 +533,23 @@ body:has(.VPContent.is-home) {
   letter-spacing: -0.2px !important;
 }
 
-:root:not(.dark) .VPHome .VPButton.brand {
-  --vp-button-brand-bg: #ffe4e7;
-  --vp-button-brand-hover-bg: #ffd4da;
-  --vp-button-brand-active-bg: #ffc3cc;
-  --vp-button-brand-text: #981f35;
-  --vp-button-brand-hover-text: var(--vp-button-brand-text);
-  --vp-button-brand-active-text: var(--vp-button-brand-text);
-  --vp-button-brand-border: #e9a2ae;
-  --vp-button-brand-hover-border: var(--home-accent);
-  --vp-button-brand-active-border: var(--home-accent);
+:root:not(.dark) .VPHome :is(.VPButton.brand, .cta-btn--primary) {
+  background-color: #ffe4e7;
+  color: #981f35;
+  border: 1px solid #e9a2ae;
 }
 
-:root:not(.dark) .VPHome .VPButton.brand:focus-visible {
+:root:not(.dark) .VPHome :is(.VPButton.brand, .cta-btn--primary):hover {
+  background-color: #ffd4da;
+  border-color: var(--home-accent);
+}
+
+:root:not(.dark) .VPHome :is(.VPButton.brand, .cta-btn--primary):active {
+  background-color: #ffc3cc;
+  border-color: var(--home-accent);
+}
+
+:root:not(.dark) .VPHome :is(.VPButton.brand, .cta-btn--primary):focus-visible {
   outline: 2px solid var(--home-accent);
   outline-offset: 3px;
 }
