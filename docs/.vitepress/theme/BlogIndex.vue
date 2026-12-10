@@ -174,23 +174,18 @@ h1 span {
 .posts {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 20px;
 }
 
 .post {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  padding: 32px;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 16px;
-  background: var(--vp-c-bg-soft);
-  transition: border-color 0.2s;
+  padding: 32px 0;
   overflow-wrap: anywhere;
 }
 
-.post:hover {
-  border-color: var(--vp-c-brand-1);
+.post + .post {
+  border-top: 1px solid var(--vp-c-divider);
 }
 
 .cover-link {
@@ -341,15 +336,12 @@ a:hover,
     padding-bottom: 40px;
   }
 
-  .post,
+  .post {
+    padding: 24px 0;
+  }
+
   .empty {
     padding: 24px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .post {
-    transition: none;
   }
 }
 </style>
