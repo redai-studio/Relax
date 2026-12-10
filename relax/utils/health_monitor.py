@@ -2,6 +2,7 @@
 
 import threading
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 
 import ray
 from ray.actor import ActorHandle
@@ -33,7 +34,9 @@ class RolloutHealthMonitor:
         on_actor_dead: Callable[[int, ActorHandle], None] | None = None,
         *,
         require_confirmed_shutdown: bool = False,
+        retirement_lock: AbstractContextManager = nullcontext(),
     ):
+        self._retirement_lock = retirement_lock
         self._engine_group = engine_group
         self._on_actor_dead = on_actor_dead
         self._require_confirmed_shutdown = require_confirmed_shutdown
@@ -241,7 +244,8 @@ class RolloutHealthMonitor:
             rollout_engine_id * self._engine_group.nodes_per_engine,
             (rollout_engine_id + 1) * self._engine_group.nodes_per_engine,
         )
-        self._engine_group.pending_shutdown_indices.update(indices)
+        with self._retirement_lock:
+            self._engine_group.pending_shutdown_indices.update(indices)
         for i in indices:
             engine = self._engine_group.all_engines[i]
             if engine:

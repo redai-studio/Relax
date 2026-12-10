@@ -124,3 +124,41 @@ def test_managed_fence_publishes_transport_version_after_sync(monkeypatch, trans
         expected = "23"
     assert backend.sync() == "completed"
     assert events == [("transaction", expected)]
+
+
+def test_fsdp_turbo_confirms_recovered_rollout_after_weight_transfer(monkeypatch):
+    from unittest.mock import Mock, call
+
+    from relax.backends.fsdp_turbo import actor
+
+    monkeypatch.setattr(ray, "get", lambda value: value)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "barrier", lambda **kwargs: None)
+    monkeypatch.setattr(dist, "broadcast_object_list", lambda *args, **kwargs: None)
+    monkeypatch.setattr(actor, "get_gloo_group", lambda: None)
+    calls = Mock()
+    calls.begin.return_value = "weight-token"
+    calls.pool.side_effect = [None, (["replacement"], "lock", 1, [1], [0]), None]
+    backend = SimpleNamespace(
+        args=SimpleNamespace(
+            rank=0, debug_train_only=False, debug_rollout_only=False, offload_rollout=False, use_fault_tolerance=True
+        ),
+        inference_manager=SimpleNamespace(
+            begin_weight_update=SimpleNamespace(remote=calls.begin),
+            end_weight_update=SimpleNamespace(remote=calls.end),
+        ),
+        rollout_manager=SimpleNamespace(pool_call=SimpleNamespace(remote=calls.pool)),
+        weight_updater=SimpleNamespace(
+            connect_rollout_engines=calls.connect, update_weights=calls.transfer, weight_version=7
+        ),
+    )
+    actor.FSDPTurboTrainRayActor.update_weights(backend)
+    assert calls.mock_calls == [
+        call.begin("backend"),
+        call.pool("recover_rollout_engines"),
+        call.pool("get_rollout_engines_and_lock", weight_token="weight-token"),
+        call.connect(["replacement"], "lock", engine_gpu_counts=[1], engine_gpu_offsets=[0]),
+        call.pool("clear_num_new_engines"),
+        call.transfer(),
+        call.end("weight-token", "7"),
+    ]

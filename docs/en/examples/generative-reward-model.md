@@ -217,7 +217,7 @@ python3 relax/entrypoints/train.py \
     --rm-type dapo-genrm
 ```
 
-**Colocated / Shared** (large GenRM, NEW): set rollout and genrm to the full actor allocation; the framework auto-detects shared mode and lets the two engines split each GPU's memory via `mem_fraction_static`:
+**Colocated / Shared** (large GenRM, NEW): set rollout and genrm to the full actor allocation; the framework auto-detects shared mode and switches the shared bundles between rollout and GenRM scoring:
 
 ```bash
 python3 relax/entrypoints/train.py \
@@ -248,7 +248,7 @@ Shared bundles always use a separate `genrm` phase, regardless of `--defer-rewar
 
 
 
-For manual scoring, omit `--defer-reward-to-post-process`. After generation requests have finished, use `args._inference_phase_coordinator.switch.remote("genrm")` and await the switch before calling the ordinary `/genrm/generate` endpoint. Complete the requests before switching back to `"inference"`; use `try/finally` for restoration. `async_inference_phase(args, "genrm")` also performs this handoff and restoration without creating a deferred queue. A sleeping model rejects requests rather than waking itself. Use one phase orchestrator per task; do not switch inside a still-active generation request or race an independent automatic phase loop.
+Managed workers run in a separate process. Migrate manual scoring hooks that call `get_local_rollout_manager()` to the phase coordinator. For manual scoring, omit `--defer-reward-to-post-process`. After generation requests have finished, use `args._inference_phase_coordinator.switch.remote("genrm")` and await the switch before calling the ordinary `/genrm/generate` endpoint. Complete the requests before switching back to `"inference"`; use `try/finally` for restoration. `async_inference_phase(args, "genrm")` also performs this handoff and restoration without creating a deferred queue. A sleeping model rejects requests rather than waking itself. Use one phase orchestrator per task; do not switch inside a still-active generation request or race an independent automatic phase loop.
 
 **Fully-Async mode**:
 
@@ -529,7 +529,7 @@ print(response)  # "1" or "0"
 2. **Choose the right colocate sub-mode**:
    - Use **split** when GenRM is small enough to run on a partial slice (e.g., a 4B reward model on 4 GPUs).
    - Use **shared** when GenRM is large and benefits from cluster-wide TP (e.g., a 30B MoE on TP=8). Shared mode also avoids the "GenRM is too small to use a dedicated bundle and Rollout is starved for GPUs" tradeoff.
-3. **Size `mem_fraction_static` carefully in shared mode**: Sum across engines should be ≤ 0.9. Common starting point: rollout 0.6, genrm 0.3.
+3. **Size `mem_fraction_static` carefully in shared mode**: Set each fraction for its own active phase. Common starting point: rollout 0.6, genrm 0.3.
 4. **Set appropriate context length**: `max_context_len` in engine config should accommodate your longest prompt + response combination.
 5. **Use low sampling temperature**: A temperature of 0.1 produces deterministic evaluations; increase only if evaluation diversity is desired.
 6. **Monitor health**: Periodically check the `/health` endpoint to ensure GenRM engines are running properly.
@@ -554,7 +554,7 @@ Anything else (e.g., `rollout + genrm < actor_total`, or `rollout < actor_total 
 
 ### Shared Mode: OOM or Engine Init Fails
 
-If shared mode hits OOM during engine startup or cuda graph capture, lower `mem_fraction_static` for one or both engines so that the per-GPU sum stays ≤ 0.9. With large MoE GenRM models, you may also need to disable cuda graphs or reduce `max_context_len`.
+If shared mode hits OOM during engine startup or cuda graph capture, lower `mem_fraction_static` for the engine that runs out of memory. With large MoE GenRM models, you may also need to disable cuda graphs or reduce `max_context_len`.
 
 ### Engine Initialization Timeout
 

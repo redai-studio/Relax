@@ -15,9 +15,9 @@ from relax.distributed.ray.rollout import EngineGroup, GenRMEnginePool, RolloutS
 from relax.engine.inference.types import LifecycleState, Role
 
 
-def _owner(role):
+def _owner(role, model_id=None):
     owner = pool = {Role.GENRM: GenRMEnginePool, Role.TEACHER: TeacherEnginePool}[role]()
-    pool.model_id = "judge" if role is Role.GENRM else "default"
+    pool.model_id = model_id or ("judge" if role is Role.GENRM else "default")
     router = ModelRouter()
     router.ready = True
     router.endpoint = ("router", 8000)
@@ -25,7 +25,6 @@ def _owner(role):
     group.engine_init_records[0] = SimpleNamespace(router_url="http://engine:16000")
     pool.static_server = RolloutServer([group], model_router=router)
     owner.role = role
-    owner.memory_ready = True
     owner.state = LifecycleState.READY
     owner._last_health = float("inf")
     from relax.distributed.ray.inference_manager import InferenceManager
@@ -178,12 +177,20 @@ async def test_managed_teacher_group_affinity_uses_current_replica(monkeypatch):
     from relax.utils import http_utils
     from relax.utils.types import Sample
 
-    owner, remote = _owner(Role.TEACHER)
-    group = owner.static_server.engine_groups[0]
-    group.num_gpus_per_engine = 1
-    group.engine_init_records[1] = SimpleNamespace(router_url="http://other:16001")
+    replicas = {}
+    for source in ("a", "b"):
+        owner, remote = _owner(Role.TEACHER, source)
+        group = owner.static_server.engine_groups[0]
+        group.num_gpus_per_engine = 1
+        group.engine_init_records[1] = SimpleNamespace(router_url=f"http://{source}-1:16001")
+        group.engine_init_records[0] = SimpleNamespace(router_url=f"http://{source}-0:16000")
+        replicas[source] = owner, remote
     worker = OpdManager.__new__(OpdManager)
     worker.args = SimpleNamespace(opd_teacher_timeout_s=2)
+    from relax.engine.rollout import on_policy_distillation as opd
+
+    monkeypatch.setattr(opd, "_TEACHER_GROUP_REPLICA", {})
+    monkeypatch.setattr(opd, "_TEACHER_URL_RR", {})
     sent = []
 
     def respond(request):
@@ -192,11 +199,11 @@ async def test_managed_teacher_group_affinity_uses_current_replica(monkeypatch):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         monkeypatch.setattr(http_utils, "_http_client", client)
-        await worker._post_managed_teacher(remote, {}, Sample(index=1, group_index=1))
-        await worker._post_managed_teacher(remote, {}, Sample(index=2, group_index=1))
-        await worker._post_managed_teacher(remote, {}, Sample(index=3, group_index=0))
-    assert sent == ["other", "other", "engine"]
-    assert not owner.ledger.permits
+        for source, group_index in (("a", 0), ("b", 1), ("a", 0), ("a", 2), ("b", 3)):
+            _, remote = replicas[source]
+            await worker._post_managed_teacher(remote, {}, Sample(group_index=group_index), source)
+    assert sent == ["a-0", "b-0", "a-0", "a-1", "b-1"]
+    assert all(not owner.ledger.permits for owner, _ in replicas.values())
 
 
 @pytest.mark.asyncio
@@ -269,6 +276,7 @@ async def test_shared_static_pool_borrows_binding_and_records_selected_phase(mon
         from relax.engine.inference.routing import RoutingError
 
         await pool.recover_static()
+        assert (await pool.snapshot()).models[0].state is LifecycleState.SLEEPING
         with pytest.raises(RoutingError):
             await pool.admit_request()
     (group,) = pool.static_server.engine_groups
