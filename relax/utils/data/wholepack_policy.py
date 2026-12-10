@@ -44,7 +44,7 @@ def config_contract(args) -> tuple[int, int]:
         raise ValueError("wholepack requires dynamic THD binpack")
     if getattr(args, "virtual_pipeline_model_parallel_size", None) not in (None, 1):
         raise ValueError("wholepack does not support VPP")
-    if getattr(args, "sft_async_prepack", False) or getattr(args, "dynamic_context_parallel", False):
+    if args.sft_async_prepack or getattr(args, "dynamic_context_parallel", False):
         raise ValueError("wholepack draft does not support async prepack or dynamicCP")
     if args.global_batch_size <= 0:
         raise ValueError("wholepack requires positive GBS")

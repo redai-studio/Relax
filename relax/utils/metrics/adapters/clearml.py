@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -53,11 +54,13 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
         self._task.set_repo(str(repo_root))
         self._task.set_user_properties(relax_repo_root=str(repo_root))
 
-        self._task.connect_configuration(vars(args), name="Hyperparameters")
+        # ClearML may serialize the entire configuration as JSON, including Megatron dtypes.
+        config_json = json.dumps(vars(args), ensure_ascii=False, indent=2, default=str)
+        self._task.connect_configuration(json.loads(config_json), name="Hyperparameters")
         self._task.connect_configuration(
             {
                 "repo_root": str(repo_root),
-                "config json": self._safe_json(vars(args)),
+                "config json": config_json,
             },
             name="config",
         )
@@ -69,15 +72,6 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
             {"git status": self._run_git_command(["git", "status"], repo_root)},
             name="git status",
         )
-
-    @staticmethod
-    def _safe_json(value: dict) -> str:
-        import json
-
-        try:
-            return json.dumps(value, ensure_ascii=False, indent=2, default=str)
-        except Exception as exc:  # pragma: no cover - defensive logging path
-            return f"error: failed to serialize config: {exc}"
 
     def __init__(self, args):
         assert args.use_clearml, f"{args.use_clearml=}"
@@ -130,6 +124,12 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
             title, series = k.split("/", 1)
 
             if isinstance(v, int | float | np.floating | np.integer):
+                if title == "train" and series.startswith("group/"):
+                    parts = series.split("/")
+                    if len(parts) == 4 and parts[-1] in {"loss", "tokens", "samples"}:
+                        if parts[-1] == "samples":
+                            continue
+                        series = f"{parts[-1]}/{parts[1]}/{parts[2]}"
                 if title == "train" and series.startswith("dataset/"):
                     source, separator, metric = series[len("dataset/") :].rpartition("/")
                     if (

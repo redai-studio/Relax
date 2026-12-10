@@ -117,6 +117,7 @@ async def test_dynamic_filter_group_metrics_reset_between_reports():
 @pytest.mark.parametrize("filter_enabled", [False, True])
 async def test_dynamic_zero_variance_filter_controls_replenishment(monkeypatch, filter_enabled):
     from relax.agentic import rollout as agentic_rollout
+    from relax.utils.metrics.metric_utils import compute_rollout_reward_metrics
 
     values = vars(_runtime_args())
     values.update(vars(_conversion_args()))
@@ -139,6 +140,7 @@ async def test_dynamic_zero_variance_filter_controls_replenishment(monkeypatch, 
         debug_rollout_only=False,
         save_debug_rollout_data=None,
         reward_key=None,
+        log_passrate=False,
     )
     args = SimpleNamespace(**values)
     # Actor context and metrics I/O must not depend on other tests' import stubs.
@@ -242,6 +244,14 @@ async def test_dynamic_zero_variance_filter_controls_replenishment(monkeypatch, 
         assert output.metrics["rollout/groups_delivered"] == 64
         assert rollout_log.call_args.args[3]["rollout/groups_total"] == decided_groups
         assert rollout_log.call_args.args[3]["rollout/groups_filtered"] == filtered_groups
+        # Fanout duplicates member 0, which succeeds in every mixed Group.
+        # Count outcomes once per Session: 64/512 with filtering, or
+        # (6*8 + 39)/512 when the first 25 uniform Groups are retained.
+        expected_mean_reward = 0.125 if filter_enabled else 87 / 512
+        logged_samples = rollout_log.call_args.args[2]
+        assert rollout_log.call_args.args[3]["outcome_reward/mean"] == expected_mean_reward
+        assert compute_rollout_reward_metrics(args, logged_samples)["raw_reward"] == expected_mean_reward
+        assert sum(row.reward is not None for row in logged_samples) == 512
         assert fetched == list(range(decided_groups))
         assert len(fetch_sizes) > 1
         assert len(pending) == 89 - decided_groups
@@ -252,6 +262,11 @@ async def test_dynamic_zero_variance_filter_controls_replenishment(monkeypatch, 
         indices = [index for data, _ in writes for index in data["sample_indices"].tolist()]
         assert len(indices) == 576
         assert set(indices) == set(range(filtered_groups * 8, decided_groups * 8))
+        # Verify the real serialized training rewards, not just metric values.
+        for data, _ in writes:
+            for index, reward_value in zip(data["sample_indices"].tolist(), data["rewards"].tolist(), strict=True):
+                expected = 0.0 if index < 200 else (0.875 if index % 8 == 0 else -0.125)
+                assert reward_value == expected
         for group in output.samples:
             assert len(group) == 9
             assert len({row.index for row in group}) == 8

@@ -11,7 +11,7 @@ import pytest
 from relax.agentic.pipeline import runtime
 
 
-def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
+def adapter(monkeypatch, client: httpx.AsyncClient):
     backend = object.__new__(runtime.SGLangBackendAdapter)
     backend._args = SimpleNamespace(
         sglang_router_ip="router",
@@ -24,9 +24,6 @@ def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
     attempt = runtime._BackendAttempt("relax-agentic-r3-mm-exact-wire-id", set())
     attempt.send_done.set()  # The generate response was lost before cleanup began.
     backend._requests = {"request": attempt}
-    backend._session_endpoints = {}
-    backend._session_route_seals = set()
-    backend._session_lifecycle = lifecycle
 
     backend._managed_http = client
 
@@ -91,27 +88,6 @@ async def test_abort_empty_worker_discovery_keeps_request_owner(monkeypatch):
             await backend.abort_request("request")
         assert backend._requests["request"].wire_id == "relax-agentic-r3-mm-exact-wire-id"
     assert calls == ["/workers"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("lifecycle", [False, True])
-async def test_session_close_retains_managed_endpoint_until_abort_ack(monkeypatch, lifecycle):
-    calls = []
-
-    def handle(request):
-        calls.append((request.url.host, request.url.path))
-        return httpx.Response(200, json={})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(monkeypatch, client, lifecycle=lifecycle)
-        backend._requests["request"].targets.add("http://original-engine")
-        backend._session_endpoints["session"] = {"http://original-engine"}
-        assert await backend.close_session("session", timeout_s=1)
-        assert backend._requests["request"].targets == {"http://original-engine"}
-        await backend.abort_request("request")
-        assert not backend._requests and not backend._session_endpoints
-    assert ("original-engine", "/abort_request") in calls
-    assert all(host == "original-engine" for host, _ in calls)
 
 
 @pytest.mark.asyncio
@@ -217,7 +193,6 @@ async def test_terminal_abort_reaches_worker_while_generate_holds_only_connectio
             rollout_num_gpus=1,
             rollout_num_gpus_per_engine=1,
             use_distributed_post=False,
-            agentic_session_lifecycle=False,
             apply_chat_template_kwargs={},
             use_audio_in_video=False,
             advantage_estimator="grpo",

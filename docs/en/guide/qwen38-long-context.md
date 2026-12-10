@@ -1,23 +1,29 @@
-# Qwen3.8 512K / 1M training
+# Qwen3.8 and Qwen4 128K–1M training
 
-Two 32-GPU native SFT recipes consume real training data up to 512K or 1M tokens. They require a CUDA 13 Blackwell image with HybridEP, the FlashQLA small-head fix, and the PLE local-computation patch. Scripts alone do not add these capabilities to an older checkout.
+The existing long-context SFT entrypoints now default to MoK BF16/FSDP for 128K–1M training on 32 Blackwell GPUs. The 512K/1M script names remain unchanged; no additional profile selection is needed. The runtime must include MoK/FSDP, HC/head recomputation, PLE chunking and checkpoint-input offload support.
+
+The MoK/FSDP recipe supports **SM103 only**, matching the supplied MoK wheel. Before submission the recipe checks the GPU capability on every live GPU node; `DRY_RUN=1` skips hardware checks. Installing a different MoK wheel does not relax this restriction. Qwen3.8 also provides the native profile; Qwen4 requires MoK/FSDP and currently has no recipe for other GPU architectures. `RELAX_SKIP_NONFINITE_GRAD=1` is not supported with MoK/FSDP.
+
+The preflight preserves an explicit GCS or `ray://` address in `RAY_ADDRESS` and checks that it belongs to the Jobs endpoint resolved by Ray. With an HTTP(S) `RAY_ADDRESS`, it discovers an existing local Core connection and verifies that same membership; remote Jobs access alone does not discover a remote Core address. Set an explicit Core/Client address for remote clusters. The full preflight has a 90-second timeout.
 
 ## Configuration and data
 
-Shared settings: 4 nodes × 8 GPUs, TP1/PP2/EP8/ETP1, 48 layers split 24+24, MTP1, GBS32/MBS1, and seed9714. Vision, projection, PLE, and indexer parameters are frozen; full uniform recomputation uses two layers per chunk, with all optimizer state offloaded.
+Qwen3.8 settings: 4 nodes × 8 GPUs, TP1/PP1/CP8/DP4/EP8/ETP1, 48 layers, MTP1, GBS32/MBS1, BF16 Adam, FSDP `optim_grads_params`, and seed9714. Vision, projection, PLE and indexer parameters are frozen. The recipes enable full uniform recompute2, DoSA ordinal-full, CuTe, HC Triton mix and head recomputation.
 
-| Recipe | CP / DP | Sequence limit | Ordinary packing budget per GPU | PLE transport |
-| --- | --- | --- | --- | --- |
-| 512K | 8 / 2 | 512K | 64K | `full` |
-| 1M | 16 / 1 | 1M | 32K | `adaptive` |
+| Sequence limit | Packing budget per GPU | PLE chunk rows | Checkpoint-input offload/async prefetch |
+| --- | --- | --- | --- |
+| 128K | 16K | Disabled | Disabled |
+| 256K | 32K | Disabled | Disabled |
+| 512K | 64K | 32768 | Enabled |
+| 1M | 128K | 32768 | Enabled |
 
-K=1024 and M=1024². Native SFT handles rendering, supervision masks, and data recovery without repeating or filling samples. Supply data in `messages` format; its lengths determine whether batches contain mixed or full-length samples. Rendered samples above the sequence limit are filtered; other samples remain intact. Supply enough valid training samples; native initialization requires at least GBS records after the evaluation split.
+K=1024 and M=1024². PLE uses halo communication. Override individual features with `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`, `RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`, `RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` and `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH`.
 
-The 1M recipe's 32K budget is **not a hard per-GPU input limit**. Oversized samples occupy their own microbatch; a 1M singleton at CP16 still has 64K local tokens. `full` retains PLE local computation; see the [PLE usage guide](./qwen38-qsa.md#local-computation-for-frozen-ple).
+Supply text-only data in `messages` format. Native SFT handles rendering, supervision masks and data recovery without repeating or filling samples. Rendered samples above the sequence limit are filtered; other samples remain intact. At least GBS valid samples must remain after the evaluation split. Throughput depends on input lengths and packing.
 
 ## Run
 
-Prepare an exclusive 32-GPU Ray cluster and model, data, and output paths accessible on every node. The entrypoint does not clean up existing jobs or guarantee GPU sharing with other training. Use the new image's Megatron and HybridEP; the image supplies `RELAX_HYBRID_EP_COMMIT`.
+Prepare an exclusive 32-GPU Ray cluster and model, data and output paths accessible on every node.
 
 ```bash
 export MODEL_DIR=/shared/models/Qwen3.8-Flash-Next
@@ -27,67 +33,68 @@ export MEGATRON=/root/Megatron-LM
 # Optional: otherwise Ray resolves the existing cluster's Jobs address.
 export RAY_API_SERVER_ADDRESS=http://127.0.0.1:8265
 
-# Inspect actual argv and worker environment, without submission or output writes.
+# Inspect actual argv and worker environment without submission or output writes.
 DRY_RUN=1 bash scripts/training/sft/run-qwen38-512k-cp.sh
 
-# Default ceiling: 200 steps. Choose one entrypoint.
+# Choose one entrypoint; the default training horizon is 200 steps.
 bash scripts/training/sft/run-qwen38-512k-cp.sh
 bash scripts/training/sft/run-qwen38-1m-cp.sh
+CONTEXT_LENGTH=128k bash scripts/training/sft/run-qwen38-long-context.sh
+CONTEXT_LENGTH=256k bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-The shared entrypoint also accepts `CONTEXT_LENGTH=512k` or `CONTEXT_LENGTH=1m`.
+The shared entrypoint accepts `CONTEXT_LENGTH=128k|256k|512k|1m` and defaults to 512K. Submission follows logs and waits for completion; set `RAY_NO_WAIT=1` for asynchronous submission. Logs and effective arguments are saved under `$SAVE_DIR/$EXP_NAME/logs/`. Common overrides include `NUM_STEPS`, `EXP_NAME`, `SAVE_INTERVAL` and `MAX_TOKENS_PER_GPU`; additional training arguments can be appended.
 
-To reproduce the validated 512K DoSA boundary selector on SM103 GPUs, set the following variables before launching the recipe. Both entrypoints forward them to the Ray job and training workers and record them in `logs/effective-config.json`.
+Explicit CUDA cache clearing and checkpoint saving are disabled by default. `NUM_STEPS` controls optimizer updates; the native iterator reads across data epochs as needed.
+
+## Qwen4
+
+Set `QWEN_LONG_CONTEXT_MODEL=qwen4` and use a Qwen4-35B-A3B model directory. Qwen4 requires the MoK BF16/FSDP profile and uses 40 layers, TP1/PP1/EP8, DoSA boundary mode and CP1/2/4/8 for 128K/256K/512K/1M respectively. Its default context is 128K; the packing budget is 128K per GPU at each length. The default GBS remains 32 and can be overridden independently of context length. PLE chunking and checkpoint-input offload follow the length-dependent settings above.
 
 ```bash
-export RELAX_QWEN38_QSA_SELECTOR_BACKEND=dosa
-export QWEN38_DOSA_VARIANT=boundary
-export QWEN38_DOSA_INTERVAL_CONFIG='{"coarse_rows":128,"coarse_keys":128,"chunk_rows":1024,"compact_tile":1024,"refine_tile":64,"capacity":256,"half_scores":true,"boundary_reuse_topk":true}'
+export QWEN_LONG_CONTEXT_MODEL=qwen4
+export MODEL_DIR=/shared/models/Qwen4-35B-A3B
+export SAVE_DIR=/shared/output/qwen4
+
+# Choose one workload; DATA_DIR must contain enough valid samples for its GBS.
+CONTEXT_LENGTH=128k GBS=512 EXP_NAME=qwen4-128k \
+  bash scripts/training/sft/run-qwen38-long-context.sh
+CONTEXT_LENGTH=1m GBS=32 EXP_NAME=qwen4-1m \
+  bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-Submission waits for the job to finish and follows its logs by default; set `RAY_NO_WAIT=1` for asynchronous submission. The two recipes have separate default `EXP_NAME` values; each `SUBMISSION_ID` is unique. Submission logs and effective arguments are saved under `$SAVE_DIR/$EXP_NAME/logs/`. Common overrides include `NUM_STEPS`, `EXP_NAME`, `SAVE_INTERVAL`, `MAX_TOKENS_PER_GPU`, and `QWEN38_PLE_INPUT_HALO_TRANSPORT`. Checkpoint paths must use `SAVE_DIR`, `EXP_NAME`, and `SAVE_INTERVAL`; extra `--load` / `--save` arguments are rejected. Additional training arguments can be appended; changed configurations require revalidation.
-
-Recipes do not explicitly clear the CUDA cache (`--empty-unused-memory-level 0`), including the first step. Checkpoint saving is disabled by default. `NUM_STEPS` controls optimizer updates; the native iterator reads across data epochs as needed. Do not count incomplete final batches as GBS32 validation.
+Both model routes leave ClearML disabled by default. To enable it explicitly, configure ClearML in the runtime and set `USE_CLEARML=1`. The default project is `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`; `PROJECT_NAME` overrides it and `EXP_NAME` names the run. Save and resume use the same contract below, including matching the selected model and training horizon.
 
 ## Save and resume
 
 ```bash
-# Save iter_0000099 / iter_0000199 after 100 / 200 updates.
-EXP_NAME=qwen38-512k-save SAVE_INTERVAL=100 \
+# Save iter_0000179 / iter_0000199 after 180 / 200 updates.
+EXP_NAME=reference SAVE_INTERVAL=180 NUM_STEPS=200 \
   bash scripts/training/sft/run-qwen38-512k-cp.sh
 
-# Resume after update 100, retaining the total ceiling of 200.
-EXP_NAME=qwen38-512k-save RESUME=1 SAVE_INTERVAL=100 \
-  bash scripts/training/sft/run-qwen38-512k-cp.sh --ckpt-step 99
+# Resume checkpoint 179 into separate output, preserving the continuous reference.
+RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_STEPS=200 \
+  bash scripts/training/sft/run-qwen38-512k-cp.sh --ckpt-step 179
 ```
 
-A fresh run rejects an existing checkpoint instead of resuming implicitly. Resume requires `RESUME=1`, the original `EXP_NAME`, the checkpoint tracker, and the generated `recipe-config.json`. The entrypoint compares context length, data/model paths, parallel configuration, packing budget, GBS, seed, learning rates, and extra arguments to prevent loading incompatible configurations. Do not edit the record to bypass validation.
+Without `LOAD_DIR`, resume reads `$SAVE_DIR/$EXP_NAME`. The entrypoint checks the checkpoint tracker and `recipe-config.json`, requiring matching model, data, optimizer, parallelism, training horizon and feature settings. Save interval, output locations and checkpoint step may change. Fresh runs reject existing checkpoints; a separate resume destination must also have no checkpoints. Set paths through `SAVE_DIR`, `LOAD_DIR` and `EXP_NAME`; extra `--load` / `--save` arguments are rejected.
 
-Resume automatically adds `--use-checkpoint-opt_param-scheduler`, restoring the saved LR/WD schedule. `NUM_STEPS` controls the stopping point, not a new restored schedule. Model, optimizer, and data position use native checkpoint recovery. Without `SAVE_INTERVAL`, data position is not saved separately; this recipe has no separate data-state directory.
+Resume enables `--use-checkpoint-opt_param-scheduler` and uses native checkpoint recovery for model, optimizer, LR/WD schedule and data position.
 
-## Validation scope
+## Legacy checkpoints
 
-These are historical results from a PR3 version with benchmark data construction, not GPU revalidation of the new native SFT entrypoints. Mixed-length 512K used original samples; mixed-length 1M doubled them, and full-length inputs repeated samples to the target length. Production throughput depends on actual lengths and packing.
+To resume an existing PP2/native checkpoint, set `QWEN38_BACKEND_PROFILE=native` and retain the original `EXP_NAME` and training configuration. This preserves CP8/DP2 for 512K, CP16/DP1 for 1M, HybridEP and optimizer offload. The image must supply `RELAX_HYBRID_EP_COMMIT`. Legacy native checkpoints are not converted to the default FSDP format.
 
-That version completed 20 steps per scenario on 4 nodes × 8 Blackwell GPUs (approximately 269 GiB visible memory per GPU), without explicit cache clearing at any step. TPS/card and MFU use aggregate training time over steps 5–19. Memory covers the complete 20-step prefix; free memory is sampled through NVML.
+The 32K MXFP8/Muon entrypoint remains `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh`.
 
-| Scenario | TPS/card | MFU | Peak reserved | Minimum sampled free memory |
-| --- | ---: | ---: | ---: | ---: |
-| mixed512 | 2624 | 5.52% | 219.33 GiB | 24.72 GiB |
-| filled512 | 3314 | 7.07% | 229.51 GiB | 14.14 GiB |
-| mixed1m | 2496 | 5.28% | 176.11 GiB | 66.93 GiB |
-| filled1m | 2701 | 5.87% | 214.85 GiB | 25.29 GiB |
+## Existing GPU validation
 
-All scenarios had complete GBS 32 batches, finite loss/MTP loss/grad norm, and no reported skipped updates. Per-step comparisons cover loss, MTP loss, grad norm, LR, and token/packing metrics.
+These are earlier Qwen3.8 runs of this recipe on 32 Blackwell GPUs. MFU and TPS/card use complete training-step time.
 
-mixed512 and mixed1m matched history exactly. For the first 20 steps, filled512 had maximum absolute loss difference 3.59e-6 and relative grad-norm difference 0.41%; filled1m had 3.30e-6 and 0.65%, respectively.
+| Length | Completed steps | Measurement window | TPS/card | MFU |
+| --- | ---: | --- | ---: | ---: |
+| 256K | 27 | steps 3–26 | 5221 | 11.04% |
+| 512K | 200 | steps 3–178, before saving | 4846 | 10.35% |
+| 1M | 5 | steps 2–4 | 4806 | 10.45% |
 
-Extending the first filled512 run to 25 steps produced a maximum relative grad-norm difference of 2.02%; a separate 20-step repeat with the same configuration matched history exactly. Repeated runs are not guaranteed to be bitwise identical; the cause remains unresolved.
-
-A further 100-step mixed1m run used no explicit cache clearing: steps 5–99 reached 2580 TPS/card and 5.46% MFU, with peak reserved memory of 195.21 GiB and minimum sampled free memory of 47.26 GiB. LR, token and packing metrics matched history; maximum absolute loss/MTP CE differences were 2.87e-4/3.09e-4 and relative grad-norm difference was 31.21%. All values were finite, but the cause remains unresolved and long-run numerical equivalence is not established. This run did not save checkpoints.
-
-A same-code 10-step mixed512 cache-control comparison matched loss/MTP loss/grad norm/LR exactly. Over steps 5–9, no explicit cache clearing achieved 2884 TPS/card, versus 1444 with per-step clearing (level 1).
-
-Earlier long runs covered 200 mixed512 steps plus 10 resumed steps, 100 mixed1m steps, and 40 steps for each filled scenario. The resumed mixed512 loss/MTP loss/grad norm/LR/data position matched continuous training exactly; save/resume was not separately validated for the other scenarios. This 20-step revalidation did not repeat GPU checkpoint recovery or rebuild the image.
-
-The native SFT entrypoints reject resume manifests from the old benchmark-data recipes; use a new experiment name.
+Physical peak memory was 143.2/231.1 GiB for 256K/1M. The 512K run resumed checkpoint 179 through step199: all 240 training metrics and 20 data boundaries matched exactly. State samples before resuming across 32 ranks and 390 final on-disk state checks also matched, covering model/main/Adam samples, RNG, scheduler and optimizer metadata.

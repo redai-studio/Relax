@@ -57,3 +57,15 @@ def test_rollout_summary_record_includes_token_and_agent_stats():
     assert record["image_token_count"] == 16
     assert record["multimodal_token_count"] == 16
     assert record["agent_turns"] == 2
+
+
+def test_native_image_spans_count_expanded_tokens_including_delimiters():
+    sample = Sample(
+        multimodal_train_inputs={
+            "image_grid_hws": torch.tensor([[4, 5], [2, 5]]),
+            "image_spans": torch.tensor([[1, 8], [11, 5]]),
+        },
+    )
+    stats = get_sample_multimodal_stats(sample)
+    assert stats["image_count"] == 2
+    assert stats["image_token_count"] == 13

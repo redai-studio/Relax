@@ -34,6 +34,7 @@ import torch.distributed as dist
 from tqdm import tqdm
 from urllib3.exceptions import NewConnectionError
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.checkpoint_service.backends.base import CommBackend, TensorFusion
 from relax.distributed.checkpoint_service.config import BackendType, RoleInfo
@@ -183,6 +184,8 @@ class DeviceDirectBackend(CommBackend):
         # engines advances it, so generation labels and training consumption
         # stamps stay on one sequence.
         self.weight_version = 0
+        self.param_filter = WeightSyncFilter(args, model)
+        self._raw_sync_world_size = 1
         self.http_client = httpx.Client(timeout=30.0)
         self.coordinator_url = coordinator_url
         self.lock = lock
@@ -334,6 +337,8 @@ class DeviceDirectBackend(CommBackend):
                 vanilla_to_global = getattr(self, "_vanilla_to_global_name", None)
                 if vanilla_to_global is not None:
                     name = vanilla_to_global.get(name, name)
+                if self.param_filter.should_skip(name):
+                    continue
                 if name_filter is not None and not name_filter(name):
                     continue
                 if tensor.device != self.device:
@@ -347,6 +352,8 @@ class DeviceDirectBackend(CommBackend):
         for name, tensor in self._megatron.named_params_and_buffers(
             self.args, self.model, include_persistent_buffers=self._use_bridge
         ):
+            if self.param_filter.should_skip(name):
+                continue
             if name_filter is not None and not name_filter(name):
                 continue
             yield name, tensor
@@ -364,6 +371,7 @@ class DeviceDirectBackend(CommBackend):
         if self.role_info is None or self.role_info.role_name != "actor":
             raise RuntimeError("Only the Actor sender can reset an inference transport")
 
+        self.param_filter.reset("raw" if role == "actor_fwd" else "rollout")
         if role == "actor_fwd":
             group = self._model_update_groups_for_actor_fwd_ref
             if group is not None:
@@ -657,6 +665,7 @@ class DeviceDirectBackend(CommBackend):
                 logger.info("Reusing rollout weight-update group (topology unchanged).")
             return
 
+        self.param_filter.reset()
         # SGLang schedulers see each PP's destroy/init in the same order. The
         # completion/error broadcast also keeps non-source training ranks aligned.
         for source in sources:
@@ -779,6 +788,10 @@ class DeviceDirectBackend(CommBackend):
         if self.role_info.role_name == "actor":
             # A source-only topology has no actor_fwd/reference recipients.
             self._skip_empty_actor_fwd_ref_sync = topology_data.get("world_size") == 1
+            self._raw_target_world_size = world_size
+            # Reference ranks may join later according to ref_update_interval.
+            if world_size > self._raw_sync_world_size:
+                self.param_filter.reset("raw")
             if self._skip_empty_actor_fwd_ref_sync:
                 return
             # Actor side: PP source rank (rank 0) manages connection for this PP stage
@@ -864,6 +877,10 @@ class DeviceDirectBackend(CommBackend):
             if actor_fwd_only:
                 return
             rollout_only = True
+        consumers = tuple(
+            role for role, selected in (("rollout", not actor_fwd_only), ("raw", not rollout_only)) if selected
+        )
+        self.param_filter.begin(consumers, get_gloo_group())
         # The ordinal advances with the base-weight push below; the adapter-mode
         # publish advances after its own confirmed push instead (a collective
         # delta-skip publishes nothing), and the managed path uses the
@@ -1092,6 +1109,10 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
+            if self.param_filter.active:
+                self._rollout_control_request(
+                    "/update_weight_version", {"new_version": str(self.weight_version), "abort_all_requests": False}
+                )
             self._rollout_control_request("/continue_generation")
             dist.barrier(group=get_gloo_group())
             # NOTE: rollout proxy actors are intentionally kept alive across weight
@@ -1109,6 +1130,9 @@ class DeviceDirectBackend(CommBackend):
         # fragmented, which can cause OOM when the optimizer later tries
         # to allocate contiguous Adam state buffers.
         device_module.empty_cache()
+        self.param_filter.complete(consumers)
+        if not rollout_only:
+            self._raw_sync_world_size = max(self._raw_sync_world_size, self._raw_target_world_size)
 
     def _rollout_control_request(self, endpoint: str, payload: Optional[Dict] = None) -> None:
         """Await receiver lifecycle operations and share failures with every

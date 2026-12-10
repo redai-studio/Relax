@@ -48,6 +48,10 @@ def arguments_module(monkeypatch):
 
 def _args(estimator="grpo", **overrides):
     base = dict(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
         advantage_estimator=estimator,
         num_steps_per_rollout=None,
         normalize_advantages=False,

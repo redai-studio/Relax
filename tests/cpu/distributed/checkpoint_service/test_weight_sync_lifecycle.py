@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 import torch
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.client import engine as engine_module
 
@@ -62,6 +63,7 @@ def rollout_backend(monkeypatch):
     backend._group_name = "pp0"
     backend._is_pp_src_rank = True
     backend.args = SimpleNamespace(num_experts=4)
+    backend.param_filter = WeightSyncFilter(backend.args, [])
     backend.quantization_config = None
     backend.rollout_engines = {0: Mock()}
     backend.rollout_topology = {0: {"metadata": {"weight_versioned_hicache": True}}}

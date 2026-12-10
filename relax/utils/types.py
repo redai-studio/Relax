@@ -50,6 +50,7 @@ class Sample:
     index: int | None = None
     # prompt
     prompt: str | list[dict[str, str]] = ""
+    prompt_token_ids: list[int] | None = None  # Native prompt IDs before multimodal expansion or generation.
     tokens: list[int] = field(default_factory=list)
     rollout_tokens: list[int] = field(default_factory=list)
     multimodal_inputs: dict[str, Any] | None = None  # raw multimodal data, e.g. images, videos, etc.

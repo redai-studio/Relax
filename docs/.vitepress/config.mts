@@ -296,6 +296,7 @@ export default withMermaid({
                 { text: 'Metrics Service', link: '/en/guide/metrics-service-detailed' },
                 { text: 'Notification System', link: '/en/guide/notification-system' },
                 { text: 'Update Weights Pipeline', link: '/en/guide/update-weights-pipeline' },
+                { text: 'Weight Sync Parameter Filtering', link: '/en/guide/weight-sync-filter' },
                 {
                   text: 'Low-Rank Adaptation (LoRA) Training',
                   link: '/en/guide/low-rank-adaptation-training',
@@ -441,6 +442,7 @@ export default withMermaid({
                 { text: 'Metrics 服务', link: '/zh/guide/metrics-service-detailed' },
                 { text: '通知系统', link: '/zh/guide/notification-system' },
                 { text: '权重更新流水线优化', link: '/zh/guide/update-weights-pipeline' },
+                { text: '权重同步参数过滤', link: '/zh/guide/weight-sync-filter' },
                 { text: '低秩适配（LoRA）训练', link: '/zh/guide/low-rank-adaptation-training' },
                 { text: '扩散生成式 RL', link: '/zh/guide/diffusion-generative-rl' },
                 { text: '多模态训练优化', link: '/zh/guide/multimodal-training' },

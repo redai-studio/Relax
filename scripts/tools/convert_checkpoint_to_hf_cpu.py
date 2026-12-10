@@ -11,11 +11,21 @@ the HF configuration and rejects unsupported architectures or tensors.
 Input batches default to 2 GiB and use four concurrent file readers. The memory
 budget can split batches further; an indivisible conversion can exceed the batch
 target but must still fit the budget. --cpu-threads controls tensor operations,
-independently of --read-workers. One batch is prefetched when the memory budget
-allows it. --no-prefetch disables overlap. Missing frozen tensors stream through
-a bounded copy buffer. Load and write work can overlap; load_wait measures the
+independently of --read-workers. --prefetch-batches controls the number of upcoming
+batches loaded concurrently within the memory budget (default one). --no-prefetch
+disables overlap. Missing frozen tensors stream through a bounded copy buffer.
+Load and write work can overlap; load_wait measures the
 main thread's wait. Write time is included in append/frozen/finalize, and
 preflight is excluded from seconds.
+
+Full native LoRA checkpoints merge their saved factors in FP32 before mapping
+to HF. A Qwen3.8 FP8 reference can provide the HF schema for these exports:
+quantized targets are written in BF16 from the floating-point DCP weights.
+For a grouped MoE base [experts, out, in], both LoRA factors must include the
+expert axis. Legacy checkpoints with shared 2-D expert factors are unsupported.
+The Qwen4-35B-A3B recipe saves an adapter-only native/ checkpoint for resume.
+For offline merging, pass hf-{rollout_id}/lora_adapter/ and the original BF16
+HF base to merge_lora_adapter_to_hf.py.
 """
 
 from __future__ import annotations
@@ -32,11 +42,14 @@ import struct
 import sys
 import tempfile
 import time
+from bisect import bisect_right
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
+from itertools import accumulate
 from pathlib import Path
+from threading import local
 from typing import Any
 
 
@@ -44,7 +57,15 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from relax.utils.logging_utils import get_logger
-from scripts.tools.convert_checkpoint_mapping import Conversion, TensorSlice, build_conversions, model_key
+from relax.utils.model_assets import iter_model_assets
+from scripts.tools.convert_checkpoint_lora import LoRAConversion, build_lora_conversions, read_lora_args
+from scripts.tools.convert_checkpoint_mapping import (
+    Conversion,
+    TensorSlice,
+    build_conversions,
+    get_checkpoint_exporter,
+    model_key,
+)
 from scripts.tools.convert_checkpoint_reader import READ_BLOCK_BYTES, prepare_range_reads, read_tensor_range
 
 
@@ -205,7 +226,7 @@ def make_reader(checkpoint: Path, read_workers: int, range_records: dict[Any, An
 
 
 def plan_batches(
-    jobs: list[Conversion],
+    jobs: list[Conversion | LoRAConversion],
     input_bytes: list[int],
     extra_bytes: list[int],
     batch_bytes: int,
@@ -236,7 +257,7 @@ def plan_batches(
 
 
 def _reader_workspace(
-    jobs: list[Conversion],
+    jobs: list[Conversion | LoRAConversion],
     tensors: dict[str, Any],
     storage_data: dict[Any, Any],
     read_workers: int,
@@ -278,6 +299,25 @@ def _reader_workspace(
         )
 
     return workspace
+
+
+def _prefetch_plan(
+    current_buffers: list[int], load_buffers: list[int], depth: int, budget: int
+) -> tuple[list[int], int]:
+    """Last batch that may be in flight while each current batch is
+    converted."""
+    cumulative = list(accumulate(load_buffers))
+    ends = list(range(len(current_buffers)))
+    peak = max(current_buffers)
+    for current in range(len(ends) - 2, -1, -1):
+        # A future already submitted here can still own its input and reader
+        # workspace when a later batch with larger mapping/writer buffers starts.
+        last = min(current + depth, ends[current + 1])
+        limit = cumulative[current] + max(0, budget - current_buffers[current])
+        end = bisect_right(cumulative, limit, current, last + 1) - 1
+        ends[current] = end
+        peak = max(peak, current_buffers[current] + cumulative[end] - cumulative[current])
+    return ends, peak
 
 
 def load_slices(reader: Any, items: tuple[TensorSlice, ...], metadata: Any) -> dict[str, Any]:
@@ -486,6 +526,7 @@ def export_checkpoint(
     batch_bytes: int = 2 * 1024**3,
     read_workers: int = 4,
     prefetch: bool = True,
+    prefetch_batches: int = 1,
     allow_base_fallback: tuple[str, ...] = (),
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -495,16 +536,18 @@ def export_checkpoint(
     if torch.cuda.is_initialized() or torch.distributed.is_initialized():
         raise RuntimeError("CPU conversion must run without CUDA or a distributed process group")
     preflight_started = time.monotonic()
-    if min(shard_bytes, memory_budget, batch_bytes, read_workers) <= 0:
-        raise ValueError("Shard size, memory budget, batch size and read workers must be positive")
+    if min(shard_bytes, memory_budget, batch_bytes, read_workers, prefetch_batches) <= 0:
+        raise ValueError("Shard size, memory budget, batch size, read workers and prefetch batches must be positive")
     checkpoint, model, output = resolve_checkpoint(checkpoint), model.resolve(), output.resolve()
     if output.exists():
         raise FileExistsError(f"Output already exists: {output}; choose a fresh output directory")
     if output.is_relative_to(checkpoint) or output.is_relative_to(model):
         raise ValueError("Output must be outside the source checkpoint/model directories")
     config = json.loads((model / "config.json").read_text())
-    if config.get("quantization_config") or config.get("text_config", {}).get("quantization_config"):
-        raise ValueError("Quantized source models are not supported")
+    quantization = config.get("quantization_config") or config.get("text_config", {}).get("quantization_config")
+    model_exporter = get_checkpoint_exporter(config, checkpoint)
+    if model_exporter is not None:
+        model_exporter.validate_export_base(checkpoint, model, config)
     fingerprint = hashlib.sha256((checkpoint / ".metadata").read_bytes()).hexdigest()
     reader = make_reader(checkpoint, read_workers)
     metadata = reader.read_metadata()
@@ -517,6 +560,14 @@ def export_checkpoint(
     }
     if not tensors:
         raise ValueError("Checkpoint contains no supported model tensors")
+    has_lora = any(".adapter." in key for key in tensors)
+    if quantization and not (
+        has_lora
+        and config.get("model_type") in ("qwen4_exp", "qwen4_exp_text")
+        and isinstance(quantization, dict)
+        and quantization.get("quant_method") == "fp8"
+    ):
+        raise ValueError("Quantized source models are supported only as Qwen3.8 FP8 references for full LoRA DCPs")
     for key, value in tensors.items():
         check_chunks(key, value)
     range_records = prepare_range_reads(checkpoint, metadata, tensors)
@@ -524,7 +575,23 @@ def export_checkpoint(
         reader = make_reader(checkpoint, read_workers, range_records)
         reader.read_metadata = lambda: metadata
     weight_map, schema = read_hf_schema(model)
-    jobs = build_conversions(tensors, config, schema)
+    fp8_weights = set()
+    bf16_targets = set()
+    if quantization:
+        fp8_weights = {name for name, entry in schema.items() if entry["dtype"].startswith("F8_")}
+        ple_shards = {
+            name for name in schema if ".ple_embedding.ngram_embedding.shard_" in name and name.endswith(".weight")
+        }
+        bf16_targets = fp8_weights | ple_shards
+        # Qwen experts have individual block scales; PLE shards share one table scale.
+        scales = {name + suffix for name in fp8_weights for suffix in ("_scale", "_scale_inv")}
+        scales.update(name.rsplit(".shard_", 1)[0] + ".weight_scale" for name in ple_shards)
+        schema = {name: entry for name, entry in schema.items() if name not in scales}
+    jobs = (
+        build_lora_conversions(tensors, config, schema, read_lora_args(checkpoint, reader))
+        if has_lora
+        else build_conversions(tensors, config, schema)
+    )
     expected: dict[str, tuple[tuple[int, ...], Any]] = {}
     expected_schema = dict(schema)
     dtype_changes = {}
@@ -564,20 +631,34 @@ def export_checkpoint(
             + owned_copy_bytes
             + shard_bytes
             + max(shard_bytes, largest_output)
+            + (job.workspace_bytes if isinstance(job, LoRAConversion) else 0)
         )
         for name, tensor in converted.items():
             if name in expected or name not in schema or list(tensor.shape) != schema[name]["shape"]:
                 raise ValueError(f"Duplicate/unexpected HF key or shape mismatch: {name}: {tuple(tensor.shape)}")
-            expected[name] = (tuple(tensor.shape), tensor.dtype)
-            dtype = _dtype_name(tensor.dtype)
-            if dtype != schema[name]["dtype"]:
+            output_dtype = tensor.dtype
+            if name in bf16_targets:
+                if tensor.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                    raise ValueError(f"Expected unquantized DCP values for FP8 reference tensor: {name}")
+                output_dtype = torch.bfloat16
+                if tensor.dtype != output_dtype:
+                    extra_bytes[-1] += 2 * tensor.numel()
+            expected[name] = (tuple(tensor.shape), output_dtype)
+            dtype = _dtype_name(output_dtype)
+            if name not in fp8_weights and dtype != schema[name]["dtype"]:
                 floating = {"F64", "F32", "F16", "BF16"}
                 if dtype not in floating or schema[name]["dtype"] not in floating:
                     raise ValueError(f"Incompatible checkpoint dtype: {name}: {dtype} vs {schema[name]['dtype']}")
                 dtype_changes[name] = {"base": schema[name]["dtype"], "export": dtype}
             expected_schema[name] = {"shape": list(tensor.shape), "dtype": dtype}
     missing = sorted(schema.keys() - expected.keys())
-    forbidden = [key for key in missing if _fallback_group(key) not in allow_base_fallback]
+    for name in missing:
+        if name in bf16_targets and schema[name]["dtype"] != "BF16":
+            raise ValueError(f"Conversion to BF16 requires floating-point values in the full DCP: {name}")
+    fallback_group = _fallback_group
+    if model_exporter is not None:
+        fallback_group = model_exporter.frozen_tensor_groups(config, schema).get
+    forbidden = [key for key in missing if fallback_group(key) not in allow_base_fallback]
     if forbidden:
         raise ValueError(
             f"Missing {len(forbidden)} HF tensors; base fallback is disabled for these keys: {forbidden[:5]}"
@@ -591,14 +672,14 @@ def export_checkpoint(
     batch_read_buffers = [read_workspace(batch) for batch in batches]
     batch_inputs = [sum(input_bytes[i] for i in batch) for batch in batches]
     batch_buffers = [size + max(extra_bytes[i] for i in batch) for size, batch in zip(batch_inputs, batches)]
-    overlap_buffers = [
-        current + following + read_bytes
-        for current, following, read_bytes in zip(batch_buffers, batch_inputs[1:], batch_read_buffers[1:])
-    ]
-    prefetch_after = [prefetch and size <= memory_budget for size in overlap_buffers]
+    load_buffers = [size + read_bytes for size, read_bytes in zip(batch_inputs, batch_read_buffers)]
+    prefetch_ends, overlap_peak = _prefetch_plan(
+        batch_buffers, load_buffers, prefetch_batches if prefetch else 0, memory_budget
+    )
+    max_prefetched = max(end - i for i, end in enumerate(prefetch_ends))
     reservation = max(
         max(size + read_bytes for size, read_bytes in zip(batch_buffers, batch_read_buffers)),
-        max((size for size, enabled in zip(overlap_buffers, prefetch_after) if enabled), default=0),
+        overlap_peak,
         copy_buffer_bytes,
     )
     report = {
@@ -606,12 +687,15 @@ def export_checkpoint(
         "model": str(model),
         "output": str(output),
         "model_tensors": len(tensors),
+        "lora_merged": has_lora,
+        "fp8_reference_weights": len(fp8_weights),
         "conversion_groups": len(jobs),
         "hf_tensors": len(schema),
         "base_fallback_keys": missing,
         "max_input_bytes": max(input_bytes),
         "load_batches": len(batches),
-        "prefetched_batches": sum(prefetch_after),
+        "prefetched_batches": sum(end > i for i, end in enumerate(prefetch_ends)),
+        "max_prefetched_batches": max_prefetched,
         "copy_buffer_bytes": copy_buffer_bytes,
         "batch_bytes": batch_bytes,
         "peak_batch_input_bytes": max(sum(input_bytes[i] for i in batch) for batch in batches),
@@ -624,6 +708,8 @@ def export_checkpoint(
         "metadata_sha256": fingerprint,
         "dtype_changes": dtype_changes,
     }
+    if model_exporter is not None:
+        report.update(model_exporter.export_metadata(model))
     if reservation > memory_budget:
         raise ValueError(
             f"Planned buffers need {reservation / 1024**3:.1f} GiB, above budget {memory_budget / 1024**3:.1f} GiB; increase --memory-budget-gb. This excludes Python and OS overhead."
@@ -636,23 +722,35 @@ def export_checkpoint(
     started = time.monotonic()
     timing = {"preflight": started - preflight_started, "load": 0.0, "load_wait": 0.0, "map": 0.0, "append": 0.0}
 
+    readers = local()
+    readers.reader = reader
+
     def load_batch(batch: list[int]) -> tuple[dict[str, Any], float]:
         begin = time.monotonic()
-        state = load_slices(reader, tuple(item for i in batch for item in jobs[i].inputs), metadata)
+        if not hasattr(readers, "reader"):
+            # DCP sets storage_data on its reader during each load; the parsed
+            # metadata and range descriptions are immutable and can be shared.
+            readers.reader = make_reader(checkpoint, read_workers, range_records)
+            readers.reader.read_metadata = lambda: metadata
+        state = load_slices(readers.reader, tuple(item for i in batch for item in jobs[i].inputs), metadata)
         return state, time.monotonic() - begin
 
     try:
         writer = ShardWriter(staging, shard_bytes)
-        with ThreadPoolExecutor(max_workers=1) as loader:
-            future = None
+        with ExitStack() as cleanup:
+            loader = ThreadPoolExecutor(max_workers=max(1, max_prefetched))
+            pending = {}
+            cleanup.callback(pending.clear)
+            cleanup.callback(loader.shutdown, cancel_futures=True)
+            submitted = -1
             for number, batch in enumerate(batches):
                 phase_started = time.monotonic()
-                state, elapsed = load_batch(batch) if future is None else future.result()
-                future = None
+                state, elapsed = pending.pop(number).result() if number in pending else load_batch(batch)
                 timing["load_wait"] += time.monotonic() - phase_started
                 timing["load"] += elapsed
-                if number < len(prefetch_after) and prefetch_after[number]:
-                    future = loader.submit(load_batch, batches[number + 1])
+                for following in range(max(submitted, number) + 1, prefetch_ends[number] + 1):
+                    pending[following] = loader.submit(load_batch, batches[following])
+                submitted = prefetch_ends[number]
                 for i in batch:
                     job = jobs[i]
                     phase_started = time.monotonic()
@@ -663,6 +761,8 @@ def export_checkpoint(
                     phase_started = time.monotonic()
                     for name in list(converted):
                         tensor = converted.pop(name)
+                        if name in bf16_targets:
+                            tensor = tensor.to(torch.bfloat16)
                         if (tuple(tensor.shape), tensor.dtype) != expected[name]:
                             raise ValueError(f"Conversion changed after preflight: {name}")
                         writer.add(name, tensor)
@@ -689,7 +789,13 @@ def export_checkpoint(
         timing["frozen_read"] = writer.copy_read_seconds
         phase_started = time.monotonic()
         _copy_assets(model, staging)
+        if quantization:
+            from relax.utils.hf_export import write_bf16_export_config
+
+            write_bf16_export_config(staging / "config.json")
         writer.finish()
+        if model_exporter is not None:
+            model_exporter.finalize_export(config, model, staging, set(writer.weight_map.values()))
         _, actual = read_hf_schema(staging)
         if actual != expected_schema:
             raise ValueError("Final HF schema verification failed")
@@ -729,7 +835,13 @@ def main() -> None:
         "--memory-budget-gb", type=float, default=64, help="Conservative tensor-buffer budget in GiB, not an RSS limit"
     )
     parser.add_argument("--cpu-threads", type=int, default=2)
-    parser.add_argument("--read-workers", type=int, default=4, help="Concurrent checkpoint file readers")
+    parser.add_argument("--read-workers", type=int, default=4, help="Concurrent checkpoint file readers per batch")
+    parser.add_argument(
+        "--prefetch-batches",
+        type=int,
+        default=1,
+        help="Maximum upcoming load batches in flight within the memory budget",
+    )
     parser.add_argument(
         "--no-prefetch", action="store_true", help="Disable memory-budgeted overlap of loading and writing"
     )
@@ -739,9 +851,12 @@ def main() -> None:
         default=2,
         help="Target input batch size in GiB, capped by the memory budget",
     )
+    fallback_groups = ["vision", "ple", "mtp"]
+    for assets in iter_model_assets():
+        fallback_groups.extend(getattr(assets, "CHECKPOINT_FALLBACK_GROUPS", ()))
     parser.add_argument(
         "--allow-base-fallback",
-        choices=("vision", "ple", "mtp"),
+        choices=fallback_groups,
         action="append",
         default=[],
         help="Explicitly copy missing tensors in this group from the exact training base",
@@ -770,6 +885,7 @@ def main() -> None:
         memory_budget=int(args.memory_budget_gb * 1024**3),
         batch_bytes=int(args.load_batch_size_gb * 1024**3),
         read_workers=args.read_workers,
+        prefetch_batches=args.prefetch_batches,
         prefetch=not args.no_prefetch,
         allow_base_fallback=tuple(args.allow_base_fallback),
         dry_run=args.dry_run,

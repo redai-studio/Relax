@@ -340,12 +340,13 @@ RUN --mount=type=bind,from=transferqueue_builder,source=/opt/tq-wheels,target=/t
     -e 's/numpy<2/numpy==2.2.6/g' \
     -e 's/pyarrow==14\.0\.2/pyarrow==20.0.0/g' \
     -e 's/huggingface_hub==1\.7\.2/huggingface_hub==1.10.0/g' \
+    -e 's/^librosa$/librosa==0.11.0/' \
     /tmp/requirements.txt && \
     pip install --no-cache-dir --ignore-installed 'PyJWT>=2.10.1,<3' && \
     pip install -r /tmp/requirements.txt --no-cache-dir && \
     pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
     python -m pip install --no-index --no-deps --force-reinstall \
-        /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.9784ad0.lifecycle.ack-py3-none-any.whl && \
+        /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready3-py3-none-any.whl && \
     NVCC_BIN=/usr/local/cuda/bin && \
     if [ -e "$NVCC_BIN/nvcc.real" ]; then \
         cmp /tmp/nvcc-without-preload.sh "$NVCC_BIN/nvcc"; \

@@ -170,7 +170,7 @@ def _validate_linear_cp_mode(args: Namespace, config: Optional[object] = None) -
 
 
 def _validate_qwen38_sft_mok_packing(args: Namespace) -> None:
-    if not getattr(args, "qwen38_sft_mok_packing", False):
+    if not args.qwen38_sft_mok_packing:
         return
     from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
 

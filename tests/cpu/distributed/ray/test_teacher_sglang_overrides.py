@@ -10,8 +10,9 @@ from relax.utils.opd.opd_utils import (
 )
 
 
-def test_teacher_mem_fraction_is_projected_to_engine_args():
+def test_teacher_checkpoint_and_mem_fraction_are_projected_to_engine_args():
     args = SimpleNamespace(
+        hf_checkpoint="/student",
         opd_teacher_delta_dir=None,
         opd_teacher_routes=None,
         opd_teacher_key=None,
@@ -28,6 +29,8 @@ def test_teacher_mem_fraction_is_projected_to_engine_args():
     assert overrides["enable_memory_saver"] is True
     assert overrides["mem_fraction_static"] == 0.73
     assert engine_args is not args
+    assert engine_args.hf_checkpoint == "/teacher"
+    assert args.hf_checkpoint == "/student"
     assert engine_args.sglang_mem_fraction_static == 0.73
     assert args.sglang_mem_fraction_static == 0.42
 
