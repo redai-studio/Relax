@@ -175,6 +175,11 @@
   background: rgba(0, 0, 0, 0.9) !important;
 }
 
+.no-section-dividers .vp-doc h2 {
+  margin-top: 24px;
+  border-top: 0;
+}
+
 /**
  * Component: Task List
  * -------------------------------------------------------------------------- */

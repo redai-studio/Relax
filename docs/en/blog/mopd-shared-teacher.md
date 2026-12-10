@@ -1,6 +1,7 @@
 ---
 title: "Relax Shared Teacher: Hot-swapping weights and shared scheduling for MOPD"
 date: '2026-11-18'
+pageClass: no-section-dividers
 cover:
   src: /images/blog/mopd-shared-teacher/cover.webp
   alt: "Relax Shared Teacher: Hot-swapping weights and shared scheduling for MOPD"
@@ -14,8 +15,6 @@ co_authors:
 
 In MOPD, dedicating GPUs to each teacher leaves substantial compute idle because requests for different teachers peak at different times within a batch. Relax addresses this with **Shared Teacher**, using two techniques to share GPUs and improve throughput. **ADTS (AdaptiveDelta Teacher Switching)** generates reversible weight deltas offline and updates the target weights in place in GPU memory, allowing **subsecond switching** with **100% lossless weight reconstruction**. **Asynchronous scheduling at the replica level** lets replicas in the pool serve different teachers simultaneously. Each replica takes requests according to load and switches weights independently, avoiding the waits caused by switching the entire pool together. This reduces the number of switches and increases parallel utilization. In 30 measured batches of a production distillation workload with three 27B teachers, **eight shared GPUs** took over the scoring work that previously required **24 dedicated GPUs**, with the student allocation unchanged at 40 GPUs. During rollout, teacher inference GPU-hours fell by **62.1%** and total rollout GPU-hours by **14.7%**.
 
-______________________________________________________________________
-
 ## 1. Introduction
 
 This report comes from a **64-GPU** multi-teacher on-policy distillation (MOPD) workload. The student generates trajectories on **40 GPUs**. Three full-parameter 27B teachers (A, B and C) each use eight dedicated GPUs for online scoring, for a total of **24 GPUs**. The three streams differ considerably in their number of interaction turns and generated lengths, so their peaks fall at different times within a batch. B handles mostly short, single-turn tasks. C sees brief, light bursts of traffic. Both peak early or midway through the batch. A handles long, multi-turn trajectories that arrive mainly in the second half.
@@ -28,8 +27,6 @@ The timeline below compares 24 dedicated GPUs with eight shared GPUs in one meas
 - **Relax Shared Teacher (eight shared GPUs, 4×TP2).** Once the peaks for B and C passed, engines switched immediately to help clear A’s queue. The eight-GPU pool was active **83.8%** of the time, with **58.9%** average concurrency. The batch finished scoring in **222 seconds**.
 
 Handling all three workloads with one third of the GPUs while preserving accuracy depends on two things. Can the engine **switch weights losslessly in under a second**? Can the shared replicas **schedule work independently without blocking one another**?
-
-______________________________________________________________________
 
 ## 2. Method
 
@@ -57,8 +54,6 @@ Relax implements **SharedTeacherManager** with **asynchronous scheduling per rep
 2. **Anti-Starvation Switching.** When a replica becomes available, first serve a teacher that has waited too long without a replica, then allocate remaining capacity according to each queue’s backlog. Prefer a replica with matching weights and avoid taking the only replica serving another active queue.
 3. **Non-Blocking Single-Instance Drain.** If the entire pool is busy and a teacher has no available replica, stop sending requests to just one replica. Choose one whose current teacher has another replica, or choose the least-loaded replica. Once its in-flight requests finish, it switches teachers. The other replicas continue inference.
 4. **Colocated Lifecycle Handover.** Before returning colocated GPUs to the actor for training, stop accepting scoring requests and wait for all outstanding results, then release GPU memory. When inference resumes, restore the initial weights from host memory and apply the delta to the target weights as needed. A restarted replica reloads its initial state. Verify the active weights after every switch or restore. A failure at any step stops the whole pool to keep scores from mismatched weights out of the training gradients.
-
-______________________________________________________________________
 
 ## 3. Experiments
 
@@ -91,8 +86,6 @@ For a cluster allocated in **whole eight-GPU nodes**, **one shared eight-GPU nod
 
 - **Prefer eight shared GPUs.** This frees **16 GPUs** and cuts teacher GPU-hours by **62.1%**. Waiting for the teacher tail increases the waiting overhead for the 40 student GPUs by 13.7%, but total GPU-hours still fall by **14.74%** (90.77 vs. 106.47 GPU·h). The pool occupies one whole node without fragmentation. The 16 GPUs can be released or used by the student to speed up sampling.
 - **Why not 12 or 16 GPUs?** Twelve GPUs reduce the teacher tail to 2.94 seconds, but half-node allocations can leave unused fragments in the cluster. With 16 GPUs, the batch is only 5.07 seconds faster than with 12, while the total GPU-hour savings fall to **9.96%**, making this option less cost-effective.
-
-______________________________________________________________________
 
 ## 4. Conclusion
 
