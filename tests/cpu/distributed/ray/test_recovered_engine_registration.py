@@ -188,8 +188,11 @@ def test_same_endpoint_replacement_invalidates_weight_group_cache():
     ) != DeviceDirectBackend._rollout_topology_signature_of(new)
 
 
-@pytest.mark.parametrize("fail,actor_fwd_only", [(False, False), (True, False), (False, True)])
-def test_actor_publishes_only_after_successful_rollout_update(monkeypatch, fail, actor_fwd_only):
+@pytest.mark.parametrize(
+    "fail,actor_fwd_only,managed",
+    [(False, False, False), (True, False, False), (False, True, False), (False, False, True)],
+)
+def test_actor_publishes_only_after_successful_rollout_update(monkeypatch, fail, actor_fwd_only, managed):
     actor_module = pytest.importorskip("relax.backends.megatron.actor", exc_type=ModuleNotFoundError)
     actor = object.__new__(actor_module.MegatronTrainRayActor)
     actor.checkpoint_engine_client = make_client(fail=fail)
@@ -202,6 +205,15 @@ def test_actor_publishes_only_after_successful_rollout_update(monkeypatch, fail,
     monkeypatch.setattr(actor_module, "run", asyncio.run)
     monkeypatch.setattr(actor_module.ray, "get", lambda ref, **kwargs: ref)
     actor.args = SimpleNamespace(rollout_http_timeout=120)
+    if managed:
+        actor.inference_manager = MagicMock()
+        actor.inference_manager.begin_weight_update.remote.return_value = "txn"
+        actor.checkpoint_engine_client.backend.weight_version = 7
+        actor.checkpoint_engine_client.backend._lora_skip_rollout_base = False
+        actor.rollout_manager.pool_call.remote.return_value = {"success": True}
+        monkeypatch.setattr(
+            "relax.engine.inference.lifecycle.run_on_training_rank_zero", lambda function, **_: function()
+        )
     # rollout_only bypasses actor_fwd setup but still performs real client update flow.
     if fail:
         with pytest.raises(RuntimeError, match="weight transfer failed"):
@@ -211,6 +223,16 @@ def test_actor_publishes_only_after_successful_rollout_update(monkeypatch, fail,
     publish = actor.rollout_manager.pool_call.remote
     if fail or actor_fwd_only:
         publish.assert_not_called()
+    elif managed:
+        publish.assert_any_call(
+            "register_recovered_engines",
+            ["actor-b"],
+            weight_token="txn",
+            weight_version="7",
+            base_weights_confirmed=True,
+        )
+        publish.assert_any_call("sync_weights_for_scaled_out_engines")
+        actor.inference_manager.end_weight_update.remote.assert_called_once_with("txn", "7")
     else:
         publish.assert_called_once_with("register_recovered_engines", ["actor-b"])
 

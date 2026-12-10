@@ -3378,7 +3378,8 @@ class MegatronTrainRayActor(TrainRayActor):
             if policy_token is not None:
                 run_on_training_rank_zero(
                     lambda: ray.get(
-                        self.rollout_manager.register_recovered_engines.remote(
+                        self.rollout_manager.pool_call.remote(
+                            "register_recovered_engines",
                             synced_actor_ids,
                             weight_token=policy_token,
                             weight_version=str(self.checkpoint_engine_client.backend.weight_version),
@@ -3418,7 +3419,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
             def sync_scaled_out_engines() -> None:
                 result = ray.get(
-                    self.rollout_manager.sync_weights_for_scaled_out_engines.remote(),
+                    self.rollout_manager.pool_call.remote("sync_weights_for_scaled_out_engines"),
                     timeout=self.args.rollout_http_timeout,
                 )
                 if not result.get("success"):

@@ -154,11 +154,11 @@ def test_fsdp_turbo_confirms_recovered_rollout_after_weight_transfer(monkeypatch
     )
     actor.FSDPTurboTrainRayActor.update_weights(backend)
     assert calls.mock_calls == [
-        call.begin(),
+        call.begin("backend"),
         call.pool("recover_rollout_engines"),
-        call.pool("get_rollout_engines_and_lock"),
+        call.pool("get_rollout_engines_and_lock", weight_token="weight-token"),
         call.connect(["replacement"], "lock", engine_gpu_counts=[1], engine_gpu_offsets=[0]),
         call.pool("clear_num_new_engines"),
         call.transfer(),
-        call.end("weight-token"),
+        call.end("weight-token", "7"),
     ]
