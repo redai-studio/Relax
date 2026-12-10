@@ -566,11 +566,11 @@ def get_log_probs_and_entropy(
             dynamic_cp_size=dynamic_cp_size,
             dynamic_cp_rank=dynamic_cp_rank,
         )
-    policy_head = lm_head_forward is not None and getattr(args, "response_only_lm_head", False)
+    policy_head = (
+        lm_head_forward is not None and getattr(args, "response_only_lm_head", False) and not is_score_centering
+    )
     if policy_head:
-        assert not with_topk and gather_topk_token_ids is None and not is_score_centering, (
-            "Unsupported top-k policy head"
-        )
+        assert not with_topk and gather_topk_token_ids is None, "Unsupported top-k policy head"
     elif lm_head_forward is not None and not is_score_centering:
         assert not with_entropy and not with_topk, (
             "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."

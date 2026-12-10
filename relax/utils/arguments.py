@@ -607,7 +607,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--response-only-lm-head",
                 action="store_true",
-                help="Megatron policy loss: project only response hidden states to vocabulary logits. "
+                help="Megatron policy loss (including Score Centering): project only response hidden states "
+                "to vocabulary logits. "
                 "Preserves entropy metrics and loss recomputation; default off.",
             )
             parser.add_argument(
@@ -5012,12 +5013,13 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
-    if getattr(args, "response_only_lm_head", False):
+    # Keep the legacy Score Centering switch as an alias for the shared RL flag.
+    args.response_only_lm_head = getattr(args, "response_only_lm_head", False) or (
+        args.advantage_estimator == "score_centering" and Envs.RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD
+    )
+    if args.response_only_lm_head:
         assert args.train_backend == "megatron" and args.loss_type == "policy_loss", (
             "--response-only-lm-head requires Megatron policy_loss."
-        )
-        assert args.advantage_estimator != "score_centering", (
-            "--response-only-lm-head does not support score_centering candidate scoring."
         )
         # Empty-response CP shards do not call the head. Overlapped gradient
         # reduction expects its parameter hooks; deferred wgrad and combined
@@ -5027,13 +5029,18 @@ def relax_validate_args(args):
             "defer_embedding_wgrad_compute",
             "overlap_moe_expert_parallel_comm",
             "enable_mtp_training",
-            "opd_log_prob_top_k",
             "fp8",
             "fp4",
         ):
             assert not getattr(args, option, None), (
                 f"--response-only-lm-head does not support --{option.replace('_', '-')}."
             )
+        if args.advantage_estimator == "score_centering":
+            assert args.recompute_loss_function and args.recompute_loss_function_use_reentrant, (
+                "Score Centering response-only LM head requires reentrant loss recomputation."
+            )
+        else:
+            assert not args.opd_log_prob_top_k, "--response-only-lm-head does not support --opd-log-prob-top-k."
 
     if args.loss_type == "sft" and args.task_type == "causal_lm" and args.custom_dataset_class_path:
         from relax.utils.training.metadata_metrics import metadata_metrics_enabled
