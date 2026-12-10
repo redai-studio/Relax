@@ -3,11 +3,13 @@
 """GPU-free execution of lifecycle methods from a patched SGLang checkout.
 
 Set SGLANG_SOURCE_DIR to the checkout root used to validate/build the image.
-Only method ASTs are loaded, so importing CUDA extensions is unnecessary.
+Most cases load method ASTs, so importing CUDA extensions is unnecessary; the
+comm-resume retry case imports the real manager and fakes only the hardware.
 """
 
 import ast
 import os
+import sys
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
@@ -161,35 +163,39 @@ def resume_lifecycle():
     source = os.environ.get("SGLANG_SOURCE_DIR")
     if not source:
         pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
-    root = Path(source) / "python/sglang/srt/managers"
+    sys.path.insert(0, str(Path(source) / "python"))
+    try:
+        from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
+        from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
+    except ImportError as error:
+        pytest.skip(f"Cannot import the patched SGLang manager: {error}")
+
     events = []
     backend = _FakeCommBackend()
-    logger = SimpleNamespace(info=lambda *_args: None, warning=lambda *_args: None, exception=lambda *_args: None)
-    updater = SimpleNamespace(offload_tags={"kv_cache", "comm"}, scheduler=None)
+
+    class _Manager(SchedulerWeightUpdaterManager):
+        def _sleep_comm_backend(self):
+            return backend
+
+    # Real manager, real module globals, tag resolution and response type; only
+    # the hardware side (backend and memory saver) is faked.
+    updater = object.__new__(_Manager)
+    updater.offload_tags = {"kv_cache", "comm"}
+    updater.scheduler = None
     updater.memory_saver_adapter = SimpleNamespace(
         resume=lambda tag: events.append(f"resume:{tag}"),
         pause=lambda tag: events.append(f"pause:{tag}"),
     )
-    updater._assert_weight_cache_inactive = lambda _op: None
-    updater._sleep_comm_backend = lambda: backend
-    namespace = {
-        "GPU_MEMORY_TYPE_KV_CACHE": "kv_cache",
-        "GPU_MEMORY_TYPE_WEIGHTS": "weights",
-        "GPU_MEMORY_TYPE_CUDA_GRAPH": "cuda_graph",
-        "ResumeMemoryOccupationReqOutput": SimpleNamespace,
-        "resolve_release_tags": list,
-        "all_known_tags": lambda: ["kv_cache", "weights", "cuda_graph", "comm"],
-        "logger": logger,
-    }
-    path = root / "scheduler_components/weight_updater.py"
-    for method in ("resume_memory_occupation", "_resume_tags"):
-        method_fn = _load_method(path, "SchedulerWeightUpdaterManager", method, namespace)
-        setattr(updater, method, MethodType(method_fn, updater))
-    return SimpleNamespace(updater=updater, backend=backend, events=events)
+    return SimpleNamespace(
+        updater=updater,
+        backend=backend,
+        events=events,
+        request_type=ResumeMemoryOccupationReqInput,
+    )
 
 
 def test_qwen38_resume_retry_rebuilds_communication_domains(resume_lifecycle):
-    request = SimpleNamespace(tags=["kv_cache"])
+    request = resume_lifecycle.request_type(tags=["kv_cache"])
 
     first = resume_lifecycle.updater.resume_memory_occupation(request)
     assert first.success is False
