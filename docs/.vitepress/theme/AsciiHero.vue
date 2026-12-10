@@ -70,6 +70,10 @@ onUnmounted(() => {
   opacity: 0.32;
 }
 
+:root:not(.dark) .hero-title {
+  color: var(--home-text);
+}
+
 :root:not(.dark) .hero-title,
 :root:not(.dark) .hero-brand {
   text-shadow: none;

@@ -526,16 +526,30 @@ body:has(.VPContent.is-home) {
   border-color: rgba(var(--home-ink), 0.18) !important;
 }
 
-/* Brand button: ensure it pops on dark bg with neon glow */
+/* Primary hero button */
 .VPHome .VPButton.brand {
   font-family: var(--vp-font-family-headline, 'Space Grotesk', sans-serif) !important;
   font-weight: 600 !important;
   letter-spacing: -0.2px !important;
+}
+
+:root:not(.dark) .VPHome .VPButton.brand {
+  --vp-button-brand-bg: var(--home-text);
+  --vp-button-brand-hover-bg: #41414e;
+  --vp-button-brand-active-bg: #19191f;
+}
+
+:root:not(.dark) .VPHome .VPButton.brand:focus-visible {
+  outline: 2px solid var(--home-text);
+  outline-offset: 3px;
+}
+
+.dark .VPHome .VPButton.brand {
   box-shadow: 0 0 20px rgba(232, 56, 74, 0.25);
   background: linear-gradient(135deg, var(--home-accent), var(--vp-c-brand-2)) !important;
 }
 
-.VPHome .VPButton.brand:hover {
+.dark .VPHome .VPButton.brand:hover {
   box-shadow: 0 0 30px rgba(232, 56, 74, 0.4);
 }
 
