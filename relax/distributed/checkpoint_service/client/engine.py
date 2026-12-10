@@ -389,8 +389,7 @@ class CheckpointEngineClient:
                         for info in data["nodes"].get("rollout", {}).values()
                     }
                     if requested - self._confirmed_adapter_recipients:
-                        self._backend._lora_sync.base_sync_done = False
-                        self._backend._lora_sync.adapter_loaded = False
+                        self._backend.invalidate_lora_recipients()
                 self._backend.init_process_group_for_rollout(data)
             self._backend.update_weights_for_rollout(rollout_only, actor_fwd_only)
             logger.info("Weights updated for rollout role.")

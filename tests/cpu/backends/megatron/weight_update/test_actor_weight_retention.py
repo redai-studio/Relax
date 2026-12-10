@@ -120,9 +120,13 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
         resume_generation_after_sync=lambda: events.append("resume"),
     )
     actor.rollout_manager = Mock()
-    actor.rollout_manager.onload_weights.remote.side_effect = lambda: events.append("onload")
-    actor.rollout_manager.onload_kv.remote.side_effect = lambda: events.append("kv")
-    actor.rollout_manager.get_rollout_engines_and_lock.remote.return_value = ([], None, 0, [], [])
+
+    def pool_call(method):
+        if method == "get_rollout_engines_and_lock":
+            return [], None, 0, [], []
+        events.append({"onload_weights": "onload", "onload_kv": "kv"}[method])
+
+    actor.rollout_manager.pool_call.remote.side_effect = pool_call
 
     monkeypatch.setattr(module.device_module, "synchronize", lambda: None)
     monkeypatch.setattr(module, "get_gloo_group", lambda: None)

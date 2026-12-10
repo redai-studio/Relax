@@ -164,8 +164,14 @@ def test_failed_weight_update_does_not_return_publishable_ids():
         asyncio.run(client.update_weights_for_rollout())
 
 
-def test_replacement_receives_base_and_adapter_before_publication():
+def test_replacement_invalidates_lora_sync_before_publication():
+    from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
+
     client = make_client()
+    client._backend._lora_sync = SimpleNamespace(base_sync_done=True, adapter_loaded=True)
+    client._backend.invalidate_lora_recipients = DeviceDirectBackend.invalidate_lora_recipients.__get__(
+        client._backend
+    )
     client._confirmed_adapter_recipients = {"actor-a"}
     client._http_client.get.return_value.json.return_value = {"nodes": {"rollout": client._backend.rollout_topology}}
     client._backend._lora_adapter_mode = True

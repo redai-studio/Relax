@@ -65,7 +65,7 @@ def test_managed_weight_sync_releases_topology_lease_on_all_exit_paths(monkeypat
     monkeypatch.setattr(actor_module, "print_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(actor_module, "run", asyncio.run)
     monkeypatch.setattr(actor_module.ray, "get", lambda value, **kwargs: value)
-    manager = SimpleNamespace(set_weight_updating=SimpleNamespace(remote=Mock(return_value=True)))
+    manager = SimpleNamespace(pool_call=SimpleNamespace(remote=Mock(return_value=True)))
     lock = SimpleNamespace(
         acquire=SimpleNamespace(remote=Mock(return_value=True)),
         release=SimpleNamespace(remote=Mock()),
@@ -97,7 +97,10 @@ def test_managed_weight_sync_releases_topology_lease_on_all_exit_paths(monkeypat
         assert results == [None, None]
     else:
         assert_rank_errors(results, f"{failure} failed")
-    assert [call.args for call in manager.set_weight_updating.remote.call_args_list] == [(True,), (False,)]
+    assert [call.args for call in manager.pool_call.remote.call_args_list] == [
+        ("set_weight_updating", True),
+        ("set_weight_updating", False),
+    ]
     assert lock.release.remote.call_count == (0 if failure == "acquire" else 1)
 
 
@@ -108,7 +111,7 @@ def test_single_rank_actor_fwd_initialization_failure_exits_all_trainers(monkeyp
     monkeypatch.setattr(actor_module, "print_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(actor_module, "run", asyncio.run)
     monkeypatch.setattr(actor_module.ray, "get", lambda value, **kwargs: value)
-    manager = SimpleNamespace(set_weight_updating=SimpleNamespace(remote=Mock(return_value=True)))
+    manager = SimpleNamespace(pool_call=SimpleNamespace(remote=Mock(return_value=True)))
     lock = SimpleNamespace(
         acquire=SimpleNamespace(remote=Mock(return_value=True)), release=SimpleNamespace(remote=Mock())
     )
@@ -141,7 +144,10 @@ def test_single_rank_actor_fwd_initialization_failure_exits_all_trainers(monkeyp
     )
     assert all(actor.checkpoint_engine_client.update_weights_for_rollout.call_count == 0 for actor in actors)
     lock.release.remote.assert_called_once()
-    assert [call.args for call in manager.set_weight_updating.remote.call_args_list] == [(True,), (False,)]
+    assert [call.args for call in manager.pool_call.remote.call_args_list] == [
+        ("set_weight_updating", True),
+        ("set_weight_updating", False),
+    ]
 
 
 @pytest.mark.parametrize("managed", [False, True])
@@ -150,6 +156,7 @@ def test_manager_assignment_configures_publication_on_every_training_rank(monkey
     config = object() if managed else None
     lock = object()
     manager = SimpleNamespace(
+        get_rollout_worker=SimpleNamespace(remote=Mock(return_value=None)),
         set_train_parallel_config=SimpleNamespace(remote=Mock()),
         get_weight_sync_lock=SimpleNamespace(remote=Mock(return_value=lock)),
         get_lora_training_config=SimpleNamespace(remote=Mock(return_value=config)),
