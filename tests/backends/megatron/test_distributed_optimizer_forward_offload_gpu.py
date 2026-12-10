@@ -9,6 +9,7 @@ colocate park/wake between updates with real optimizer-owned state.
 """
 
 import os
+import traceback
 from argparse import Namespace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -260,7 +261,12 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
             ):
                 left_opt, right_opt = left_child.optimizer, right_child.optimizer
                 for left_group, right_group in zip(left_opt.param_groups, right_opt.param_groups, strict=True):
-                    assert left_group["step"] == right_group["step"] == step + 1
+                    assert len(left_group["params"]) == len(right_group["params"])
+                    if left_group["params"]:
+                        assert left_group["step"] == right_group["step"] == step + 1
+                    else:
+                        # DistOpt preserves groups with no local shard; no Adam step is scheduled for them.
+                        assert left_group.get("step") == right_group.get("step")
                     assert left_group["lr"] == right_group["lr"] > 0
                     for left, right in zip(left_group["params"], right_group["params"], strict=True):
                         for key in ("master_param", "exp_avg", "exp_avg_sq"):
@@ -292,6 +298,10 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
         record_property("model_parameter_bytes", model_bytes)
         record_property("gradient_norms", [float(norm) for norm in gradient_norms])
         record_property("param_gather_calls", gather.call_count)
+    except BaseException:
+        # A peer may still be in NCCL; expose the first failure before collective teardown can wait on it.
+        traceback.print_exc()
+        raise
     finally:
         torch.cuda.synchronize()
         parallel_state.destroy_model_parallel()
