@@ -115,7 +115,7 @@ co_authors:
 pinned: true
 ---
 
-An introduction with **emphasis** and a [link](./example-debugging-notes.md).
+An introduction with **emphasis** and a [link](./mopd-shared-teacher.md).
 
 <!-- more -->
 
