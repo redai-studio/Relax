@@ -269,10 +269,14 @@ class CheckpointEngineClient:
             logger.warning(f"Failed to unregister from coordinator: {e}")
 
     async def _init_backend(self, lock) -> None:
-        """Initialize communication backend (currently DeviceDirectBackend)."""
+        """Initialize data transport for model owners.
+
+        Rollout only registers its HTTP endpoint here. SGLang's scheduler owns
+        weight reception; a second backend would allocate unused GPU resources.
+        """
         if self.backend_type == BackendType.TCP:
             raise TypeError(f"Not support {BackendType.TCP} now!")
-        else:
+        elif self.role != "rollout":
             self._backend = DeviceDirectBackend(
                 args=self.args,
                 backend_type=self.backend_type,
