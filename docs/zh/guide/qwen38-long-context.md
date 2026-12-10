@@ -20,6 +20,8 @@ Qwen3.8 五档均使用四节点各八卡、48 层、EP8、ETP1、MBS1。32K 使
 
 K=1024，M=1024²。512K 使用 32768 行 PLE checkpoint 和 checkpoint 输入异步卸载、预取。256K 和 1M 按历史设置关闭 checkpoint 输入卸载，1M 使用 adaptive halo。128K–1M 使用编译版 HC residual mix。历史实现中的 HC 局部 AOT 重计算预算、128K 的 ragged wgrad 和 1M 的 bounded superset 仍缺少主线开关。可通过 `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`、`RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`、`RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` 和 `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH` 覆盖对应开关。
 
+在 12 月 5 日的 Blackwell 镜像上，使用历史定长输入时，256K 和 1M 默认配方均在首步反向发生显存不足。两次都发生在重新执行 decoder 层 checkpoint 的 HC mix 中。
+
 使用 `messages` 格式的纯文本数据。原生 SFT 负责渲染、监督 mask 和数据恢复，不重复或填满样本。渲染后超过序列上限的样本被过滤，其余完整保留；扣除验证集后至少需要 GBS 条有效样本。实际吞吐取决于样本长度及 packing。
 
 ## 运行
@@ -100,9 +102,9 @@ RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_S
 
 32K MXFP8/Muon 继续使用 `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh`。
 
-## 已有 GPU 验证
+## 旧 `mok-fsdp-bf16` 配方的 GPU 验证
 
-以下为本配方此前在 32 张 Blackwell 上的运行结果，MFU 和 TPS/card 使用完整训练步耗时。
+下表来自旧 CP8 配方 `mok-fsdp-bf16` 在 32 张 Blackwell 上的实跑。MFU 和 TPS/card 使用完整训练步耗时。
 
 | 长度 | 完成步数 | 统计窗口 | TPS/card | MFU |
 | --- | ---: | --- | ---: | ---: |
