@@ -549,8 +549,8 @@ export default withMermaid({
   },
 
   head: [
-    ['link', { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/Relax/favicon-32.png' }],
-    ['link', { rel: 'icon', type: 'image/png', sizes: '16x16', href: '/Relax/favicon-16.png' }],
+    ['link', { rel: 'icon', type: 'image/png', href: '/Relax/favicon.png' }],
+    ['link', { rel: 'apple-touch-icon', href: '/Relax/favicon.png' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
     [
