@@ -86,7 +86,7 @@ Relax 是一个基于 Ray Serve 的大模型强化学习训练框架，支持 Me
 
 标准托管 SGLang 任务由 `RolloutManager` 管理引擎生命周期和请求准入，CPU `RolloutWorker` 执行生成、评估和数据传输。调用方通过 `get_rollout_manager()` 获取资源管理句柄，通过 `get_rollout_worker()` 获取生成和评估句柄。外部 HTTP 请求经过Rollout 服务。更新权重或释放显存时关闭准入，KV cache 就绪后恢复。
 
-使用标准生成、评估函数和框架创建的 placement group 时，框架自动选择此路径。GenRM、OPD、Agentic、外部引擎、离线训练及自定义 hook 保留原编排。
+使用标准生成、评估函数和框架创建的 placement group 时，框架自动选择此路径。符合条件的独立 GPU 任务也使用托管 GenRM 和 Teacher 池。共置辅助角色沿用原有编排。
 `/rollout/engines` 默认响应保持原格式；使用新路径的任务还可通过
 `?schema_version=2` 获取 Manager 的发现快照。
 
