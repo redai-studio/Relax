@@ -16,7 +16,7 @@ def layer_context(layer: Any, packed: Any) -> Iterator[None]:
     record = expert if expert is not None else gdn
     assert packed is not None and hasattr(packed, record["mask_key"]), "Frozen packed mask required"
     mask = tuple(getattr(packed, record["mask_key"]))
-    assert len(set(mask)) == len(mask) and all(0 <= index < 40 for index in mask)
+    assert len(set(mask)) == len(mask) and all(0 <= index < record["num_layers"] for index in mask)
     if expert is not None:
         assert expert["active"] is None, "Unexpected recursive transformer layer invocation"
     if gdn is not None:
