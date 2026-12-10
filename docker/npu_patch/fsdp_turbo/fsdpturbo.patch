@@ -459,6 +459,11 @@ index 5d34e59..21b6be3 100644
 +        detach_embedding = bool(getattr(self.config, "mtp_detach_embedding", False))
 +        detach_backbone = bool(getattr(self.config, "mtp_detach_backbone", False))
 +        detach_lm_head = bool(getattr(self.config, "mtp_detach_lm_head", False))
++        if detach_backbone:
++            # Cut only the backbone input. Later depths must backpropagate
++            # through earlier MTP predictions. Keep the new leaf trainable
++            # for activation checkpointing.
++            hidden_states = hidden_states.detach().requires_grad_(True)
          for _mtp_step in range(self.config.mtp_num_layers):
              input_ids = input_ids[:, :original_length]
              labels = labels[:, :original_length]
@@ -467,11 +472,6 @@ index 5d34e59..21b6be3 100644
 +                original_position_ids, -(_mtp_step + 1), cu_seqlens
 +            )
              attention_mask = original_attention_mask
-+            # Megatron parity: MTP trains only the MTP head — cut the backbone
-+            # and cross-depth gradient chain (bridge: "not the embedding rows
-+            # or the backbone") before the per-depth projections.
-+            if detach_backbone:
-+                hidden_states = hidden_states.detach()
              decoder_layer = self.layers[0]
              input_ids = shift_tensor(input_ids, cu_seqlens=cu_seqlens)
              labels = shift_tensor(labels, fill_value=-100, cu_seqlens=cu_seqlens)
