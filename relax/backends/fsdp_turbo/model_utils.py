@@ -1439,33 +1439,66 @@ def _exclude_frozen_visual_from_fsdp(model: torch.nn.Module, fsdp_plan: Any) -> 
     return True
 
 
-def _resolved_vision_freeze_state(model: torch.nn.Module) -> tuple[bool, bool] | None:
+def _resolved_vision_freeze_state(model: torch.nn.Module) -> tuple[bool | None, bool | None] | None:
     """Aggregate the visual subtree's actual freeze scopes after the policy.
 
-    The Qwen3.8 MFU estimator audits vision as one ViT-tower scope plus one
-    projection scope (patch embedding, merger, and the remaining visual
-    modules). Freeze regex semantics — including negative lookaheads that keep
-    single weights trainable — cannot be reconstructed from name probes, so the
-    post-freeze ``requires_grad`` state is the authoritative certification.
-    Returns None when the model has no visual parameters.
+    Each scope is True (fully frozen), False (fully trainable), or None
+    (partially frozen). The Qwen3.8 MFU estimator scores whole scopes only, so
+    partial scopes must refuse the estimate instead of over- or under-counting.
+    Freeze regex semantics — including negative lookaheads that keep single
+    weights trainable — cannot be reconstructed from name probes, so the post-
+    freeze ``requires_grad`` state is the authoritative certification. Returns
+    None when the model has no visual parameters.
     """
     visual = getattr(getattr(model, "model", None), "visual", None)
     if visual is None:
         return None
-    tower_frozen = True
-    projection_frozen = True
-    saw_tower = False
-    saw_projection = False
+    tower_seen = tower_frozen = 0
+    projection_seen = projection_frozen = 0
     for name, param in visual.named_parameters():
+        frozen = not param.requires_grad
         if name.startswith("blocks."):
-            saw_tower = True
-            tower_frozen = tower_frozen and not param.requires_grad
+            tower_seen += 1
+            tower_frozen += frozen
+        else:
+            projection_seen += 1
+            projection_frozen += frozen
+
+    def _scope_state(seen: int, frozen_count: int) -> bool | None:
+        if seen == 0 or frozen_count == 0:
+            return False
+        return True if frozen_count == seen else None
+
+    if not tower_seen and not projection_seen:
+        return None
+    return (_scope_state(tower_seen, tower_frozen), _scope_state(projection_seen, projection_frozen))
+
+
+def _resolved_ple_freeze_state(model: torch.nn.Module) -> tuple[bool, bool] | None:
+    """Aggregate the PLE parameters' actual freeze state after the build.
+
+    Returns (lookup_frozen, projections_frozen). The non-VP build materializes
+    the CPU n-gram lookup table with a forced freeze, so the freeze regexes do
+    not describe it; the built parameters are the authoritative state. Mixed
+    per-layer states collapse to the trainable side, which the estimator over-
+    counts rather than under-counts. Returns None when the model has no PLE
+    parameters.
+    """
+    lookup_frozen = None
+    projections_frozen = True
+    saw_projection = False
+    for name, param in model.named_parameters():
+        if ".ple." not in name:
+            continue
+        if name.endswith("ple_embedding.ngram_embedding.weight"):
+            frozen = not param.requires_grad
+            lookup_frozen = frozen if lookup_frozen is None else (lookup_frozen and frozen)
         else:
             saw_projection = True
-            projection_frozen = projection_frozen and not param.requires_grad
-    if not (saw_tower or saw_projection):
+            projections_frozen = projections_frozen and not param.requires_grad
+    if lookup_frozen is None:
         return None
-    return (tower_frozen, projection_frozen)
+    return (lookup_frozen, projections_frozen if saw_projection else True)
 
 
 def _materialize_frozen_visual(model: torch.nn.Module, fsdp_plan: Any, master_dtype: torch.dtype) -> None:
@@ -1856,6 +1889,13 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
 
         materialize_ngram_embedding_on_cpu(turbo, dtype=torch.bfloat16, hf_dir=model_path, freeze=True)
         _pin_ngram_tables_to_bf16(turbo)
+
+    ple_freeze_state = _resolved_ple_freeze_state(turbo.model)
+    if ple_freeze_state is not None:
+        # Post-build PLE state for the MFU estimator: without VP the build
+        # force-freezes the n-gram lookup table regardless of the freeze
+        # regexes, so the estimator certifies from this actual state.
+        turbo.model.ple_freeze_state = ple_freeze_state
 
     logger.info("[qwen4_exp] meta model materialized with local shards and wrapped by FSDPTurbo")
     return turbo

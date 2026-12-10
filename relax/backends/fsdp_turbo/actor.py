@@ -196,6 +196,20 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             # Certify vision freezes for the MFU estimator from the actual
             # post-freeze requires_grad state resolved by build_turbo_model.
             self.flops_counter.vision_freeze_state = vision_freeze_state
+        ple_freeze_state = getattr(self.turbo.model, "ple_freeze_state", None)
+        if ple_freeze_state is not None:
+            # Same for PLE: the non-VP build force-freezes the n-gram lookup
+            # table, which the freeze regexes do not describe.
+            self.flops_counter.ple_freeze_state = ple_freeze_state
+        # Turbo builds its MTP depth from the YAML alone (mtp_num_layers +
+        # mtp_loss_scaling_factor) and trains it jointly; the shared MFU
+        # logger must score the effective recipe, not the default
+        # Megatron-side args flags.
+        self.flops_counter.mtp_state = {
+            "enable_mtp_training": bool(self._mtp_loss_scaling),
+            "mtp_num_layers": mtp_depth,
+            "mtp_detach_paths": (),
+        }
 
         # Initialize the metrics adapter on the primary rank.
         if (not dist.is_initialized()) or dist.get_rank() == 0:
@@ -562,6 +576,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         Timer().start("train_wait")
 
         self._log_rollout_and_perf(rollout_id, rollout_data, is_primary)
+        # Rank 0 waits for the final eval only after every rank finished the
+        # perf collectives above: the final generation can outlive
+        # --distributed-timeout-minutes, and the other ranks must not block
+        # in the Gloo gather while it runs.
+        self._await_final_evaluation(rollout_id)
 
     def _train_sft(
         self,
@@ -909,9 +928,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         Mirrors ``backends/fsdp/actor.py::_run_step_evaluation`` for the RL
         path: the actor only pokes ``GET /evaluate``; the rollout side decides
         whether this step is an eval step (``--eval-interval`` /
-        ``--eval-prompt-data``). Deliberately no HTTP timeout — an eval pass
-        runs real generation and can legitimately take minutes. Failures are
-        logged, never fatal.
+        ``--eval-prompt-data``). The endpoint only queues the pass — real
+        generation runs in the background — so the request carries a short
+        HTTP timeout. Failures are logged, never fatal; the final-step
+        completion wait lives in ``_await_final_evaluation`` and runs after
+        the perf collectives.
         """
         if (not dist.is_initialized()) or dist.get_rank() != 0:
             return
@@ -925,12 +946,34 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             from relax.utils.utils import get_serve_url
 
             rollout_serve_url = get_serve_url("rollout")
-            response = requests.get(f"{rollout_serve_url}/evaluate", params={"train_step": rollout_id})
+            # The endpoint only schedules the pass (generation runs in the
+            # background), so a short HTTP timeout is enough.
+            response = requests.get(f"{rollout_serve_url}/evaluate", params={"train_step": rollout_id}, timeout=60)
             response.raise_for_status()
-            if rollout_id + 1 >= self.args.num_rollout:
-                self._wait_for_final_evaluation(rollout_serve_url)
         except Exception as e:
             logger.warning(f"[train {rollout_id}] post-train evaluation failed: {e}")
+
+    def _await_final_evaluation(self, rollout_id: int) -> None:
+        """Keep the final eval alive after the last training collectives.
+
+        Runs after ``_log_rollout_and_perf`` so every rank has finished the
+        perf gather: the final generation can outlive ``--distributed-timeout-
+        minutes``, and the other ranks must not block in the Gloo collective
+        while rank 0 polls for completion. Only rank 0 waits, and only when it
+        scheduled eval passes at all.
+        """
+        if (not dist.is_initialized()) or dist.get_rank() != 0:
+            return
+        if self.rollout_manager is None or self.args.eval_interval is None:
+            return
+        if rollout_id + 1 < self.args.num_rollout:
+            return
+        try:
+            from relax.utils.utils import get_serve_url
+
+            self._wait_for_final_evaluation(get_serve_url("rollout"))
+        except Exception as e:
+            logger.warning(f"[train {rollout_id}] final evaluation wait failed: {e}")
 
     def _wait_for_final_evaluation(self, rollout_serve_url: str) -> None:
         """Keep the final eval alive before Ray tears down Serve.

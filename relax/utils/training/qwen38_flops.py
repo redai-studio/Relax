@@ -137,10 +137,17 @@ def _estimate_qwen38_flops(
         "conv1d.weight",
     )
     backend = kwargs.get("train_backend")
-    frozen_ple = [
-        any(re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(0, name, backend))
-        for name in ple_parameters
-    ]
+    resolved_ple_freeze = kwargs.get("resolved_ple_freeze")
+    if resolved_ple_freeze is not None:
+        # Post-build parameter state, authoritative: without VP the build
+        # force-freezes the n-gram lookup table, which the freeze regexes do
+        # not describe.
+        frozen_ple = [bool(resolved_ple_freeze[0])] + [bool(resolved_ple_freeze[1])] * (len(ple_parameters) - 1)
+    else:
+        frozen_ple = [
+            any(re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(0, name, backend))
+            for name in ple_parameters
+        ]
     train_ple_branch = not any(frozen_ple[1:])
     images = kwargs.get("images_seqlens") or []
     vision = getattr(config, "vision_config", None)
@@ -150,6 +157,15 @@ def _estimate_qwen38_flops(
         # The backend that applied the freeze reports the actual tower and
         # projection scopes; regex semantics (including exclusions) cannot
         # be reconstructed by probing names, so this state is authoritative.
+        # Each scope is fully frozen (True), fully trainable (False), or
+        # partially frozen (None); whole-scope scoring cannot price a
+        # partial scope, so refuse instead of over- or under-counting.
+        if images and (resolved_vision_freeze[0] is None or resolved_vision_freeze[1] is None):
+            logger.warning(
+                "Qwen3.8 MFU cannot score partially frozen vision scopes; pass a whole-scope freeze "
+                "policy or split the partial scope into its own estimate."
+            )
+            return 0.0
         frozen_vision = bool(resolved_vision_freeze[0])
         frozen_vision_projection = bool(resolved_vision_freeze[1])
     else:
@@ -171,12 +187,20 @@ def _estimate_qwen38_flops(
     text = getattr(config, "text_config", config)
     # Layer indices can be PP-local. Reject prefix/layer-specific exceptions to
     # the suffix policy across the backend's parameter spellings.
-    uniform_ple_policy = all(
-        any(re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(layer, name, backend))
-        == frozen
-        for layer in range(text.num_hidden_layers)
-        for name, frozen in zip(ple_parameters, frozen_ple)
-    )
+    if resolved_ple_freeze is not None:
+        # The resolved state already collapses mixed per-layer freeze states
+        # into one conservative (lookup, projections) pair; treat it as
+        # uniform without re-deriving regex semantics.
+        uniform_ple_policy = True
+    else:
+        uniform_ple_policy = all(
+            any(
+                re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(layer, name, backend)
+            )
+            == frozen
+            for layer in range(text.num_hidden_layers)
+            for name, frozen in zip(ple_parameters, frozen_ple)
+        )
     mtp_layers = 0
     mtp_head_factor = 6
     if kwargs.get("enable_mtp_training", False):

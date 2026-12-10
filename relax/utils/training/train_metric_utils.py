@@ -85,6 +85,17 @@ def log_perf_data_raw(
                 # applied the policy; the estimator certifies vision freezes
                 # from this state instead of reconstructing regex semantics.
                 estimate_kwargs["resolved_vision_freeze"] = tuple(resolved_vision_freeze)
+            resolved_ple_freeze = getattr(flops_counter, "ple_freeze_state", None)
+            if resolved_ple_freeze is not None:
+                # Actual post-build PLE state: without VP the build
+                # force-freezes the n-gram lookup table, which the freeze
+                # regexes do not describe.
+                estimate_kwargs["resolved_ple_freeze"] = tuple(resolved_ple_freeze)
+            resolved_mtp_state = getattr(flops_counter, "mtp_state", None)
+            if resolved_mtp_state:
+                # The backend's effective MTP recipe (e.g. Turbo trains it
+                # from the YAML config) overrides the shared args-side flags.
+                estimate_kwargs.update(dict(resolved_mtp_state))
             estimate_kwargs.update(head_projection_tokens or {})
             estimated_tflops, peak_tflops = flops_counter.estimate(**estimate_kwargs)
         except Exception as e:  # noqa: BLE001 - perf metrics are advisory

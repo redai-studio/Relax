@@ -30,8 +30,10 @@ def _collect_perf_metrics(monkeypatch, peak_tflops):
     flops_counter = Mock()
     flops_counter.estimate.return_value = (300.0, peak_tflops)
     # Bare Mocks auto-generate child mocks for unknown attributes; this
-    # counter models a backend without a resolved vision freeze state.
+    # counter models a backend without resolved backend-side states.
     flops_counter.vision_freeze_state = None
+    flops_counter.ple_freeze_state = None
+    flops_counter.mtp_state = None
     logged_metrics = {}
 
     monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
@@ -121,6 +123,8 @@ def test_projection_counts_are_training_only_and_consumed_once(monkeypatch):
     # The resolved vision freeze state is persistent and forwarded on every
     # estimate call, unlike the once-only head projection counts.
     counter.vision_freeze_state = (True, True)
+    counter.ple_freeze_state = None
+    counter.mtp_state = None
     monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
     monkeypatch.setattr(train_metric_utils.tracking_utils, "log", lambda *a, **k: None)
     args = Namespace(
@@ -141,3 +145,40 @@ def test_projection_counts_are_training_only_and_consumed_once(monkeypatch):
         assert "lm_head_tokens" not in call.kwargs
         assert "mtp_head_tokens" not in call.kwargs
     assert all(call.kwargs["resolved_vision_freeze"] == (True, True) for call in calls)
+
+
+def test_log_perf_data_raw_forwards_backend_side_states_to_estimate(monkeypatch):
+    # Turbo configures its MTP depth from the YAML alone (no args-side MTP
+    # flags exist) and force-freezes the PLE lookup table without VP; the
+    # backend reports both states on the counter, and every estimate call
+    # must receive them instead of the estimator falling back to the
+    # args-side defaults.
+    timer = FakeTimer()
+    counter = Mock()
+    counter.estimate.return_value = (300.0, 100.0)
+    counter.vision_freeze_state = None
+    counter.ple_freeze_state = (True, False)
+    counter.mtp_state = {
+        "enable_mtp_training": True,
+        "mtp_num_layers": 1,
+        "mtp_detach_paths": (),
+    }
+    monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
+    monkeypatch.setattr(train_metric_utils.tracking_utils, "log", lambda *a, **k: None)
+    args = Namespace(
+        wandb_always_use_train_step=False,
+        freeze_language_model=False,
+        freeze_vision_model=False,
+        freeze_vision_projection=False,
+        lora_rank=0,
+        freeze_params_name_list=None,
+        only_train_params_name_list=None,
+    )
+    train_metric_utils.log_perf_data_raw(3, args, True, counter, world_size=2)
+
+    assert counter.estimate.call_count >= 1
+    for call in counter.estimate.call_args_list:
+        assert call.kwargs["enable_mtp_training"] is True
+        assert call.kwargs["mtp_num_layers"] == 1
+        assert call.kwargs["mtp_detach_paths"] == ()
+        assert call.kwargs["resolved_ple_freeze"] == (True, False)

@@ -282,16 +282,54 @@ def test_qwen38_flops_blocks_only_vision_freeze_refuses_estimate(qwen38_config):
 
 def test_qwen38_flops_layer_partial_vision_freeze_refuses_estimate(qwen38_config):
     # Every block keeps a trainable dense weight (fc2) under a lookahead
-    # exclusion; the resolved scopes disagree (tower trainable, projection
-    # frozen) and the estimator refuses instead of missing that backward
-    # work.
+    # exclusion; the tower scope is partially frozen (None) and the estimator
+    # refuses instead of scoring it as a whole trainable scope and missing
+    # that backward work.
     policy = {
         "train_backend": "fsdp_turbo",
         "freeze_params_name_list": [r"^model\.visual\.(?!blocks\.\d+\.mlp\.linear_fc2\.)"],
-        "resolved_vision_freeze": (False, True),
+        "resolved_vision_freeze": (None, True),
     }
     result, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256], **policy)
     assert result == 0.0
+
+
+def test_qwen38_flops_partially_frozen_tower_scope_skips_estimate(qwen38_config):
+    # A single frozen block already splits the tower scope into frozen and
+    # trainable weights; whole-scope scoring cannot price that mix, so the
+    # estimator refuses instead of over- or under-counting either side.
+    policy = {
+        "train_backend": "fsdp_turbo",
+        "freeze_params_name_list": [r"^model\.visual\.blocks\.0\."],
+        "resolved_vision_freeze": (None, False),
+    }
+    result, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256], **policy)
+    assert result == 0.0
+
+
+def test_qwen38_flops_resolved_ple_freeze_state_prices_force_frozen_lookup(qwen38_config):
+    # Without VP the Turbo build force-freezes the n-gram lookup table even
+    # when the freeze regexes leave the whole PLE branch trainable; the
+    # resolved state must price that actual policy identically to the
+    # equivalent lookup-only regex instead of counting the frozen table's
+    # input gradient.
+    base = {
+        "train_backend": "fsdp_turbo",
+        "freeze_vision_model": True,
+        "freeze_vision_projection": True,
+    }
+    resolved, _ = FlopsCounter(qwen38_config).estimate(
+        [512, 1024, 4096], delta_time=2.0, resolved_ple_freeze=(True, False), **base
+    )
+    via_regex, _ = FlopsCounter(qwen38_config).estimate(
+        [512, 1024, 4096],
+        delta_time=2.0,
+        freeze_params_name_list=[r"ple_embedding\.ngram_embedding\.weight$"],
+        **base,
+    )
+    trainable, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **base)
+    assert resolved == pytest.approx(via_regex)
+    assert resolved < trainable
 
 
 def test_qwen38_flops_uncertified_vision_regex_skips_estimate(qwen38_config):
