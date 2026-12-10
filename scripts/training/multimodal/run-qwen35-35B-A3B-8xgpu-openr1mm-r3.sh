@@ -1,151 +1,105 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-#
-# Qwen3.5-35B-A3B 8xGPU colocate training script.
-#
-# Usage:
-#   bash scripts/training/multimodal/run-qwen35-35B-A3B-8xgpu-openr1mm-r3.sh
+# Qwen3.5-35B-A3B + full vision/embedding/head; native GRPO alignment recipe.
+# Isolated cluster: 8 training GPUs (two EP4 groups) + 1 rollout GPU.
+set -euo pipefail
 
-set -ex
-set -o pipefail
+RELAX=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+: "${RUN_DIR:?Set RUN_DIR}" "${RAY_ADDRESS:?Set the isolated Ray GCS address}"
+: "${MODEL_PATH:?Set the Qwen3.5 MoE checkpoint path}" "${TRAIN_DATA:?Set the multimodal parquet path}"
+source "$RELAX/scripts/models/qwen35-35B-A3B.sh"
 
-now=$(date "+%Y-%m-%d-%H:%M:%S")
-echo "当前时间: $now"
+export PATH="/opt/sglang/bin:$PATH"
+export PYTHONPATH="$RELAX:${PYTHONPATH:-}"
+# CUDA 13 requires the image's forward-compatibility libcuda before the host driver.
+export LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH:-}"
+export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false CUDA_DEVICE_MAX_CONNECTIONS=1
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
+export RELAX_EXTRA_MODULES=relax.models.qwen3_5.bitwise
+# This recipe keeps each four-rank expert group inside one NVLink domain.
+export EP_DISABLE_GIN=1
+# Match training cuMem for NCCL IPC weight transfer; mixed 1/0 fails.
+# Bound MM input IPC storage; a full pool falls back to CPU transport.
+export RELAX_ROLLOUT_EXTRA_ENV_VARS="NCCL_CUMEM_ENABLE=1,SGLANG_MM_FEATURE_CACHE_MB=256"
+# Shared MoE router uses the same FP32 logits on both sides.
+export RELAX_QWEN38_FP32_ROUTER=1
+export RELAX_REPLAY_CAPTURE=1 RELAX_REPLAY_CAPTURE_DIR="$RUN_DIR/native-replay"
+export RELAX_REPLAY_CAPTURE_ROLLOUTS=0,1,2
+propagate=(LD_LIBRARY_PATH HF_HUB_OFFLINE TOKENIZERS_PARALLELISM CUDA_DEVICE_MAX_CONNECTIONS
+           RELAX_ROLLOUT_EXTRA_ENV_VARS OMP_NUM_THREADS OPENBLAS_NUM_THREADS
+           RELAX_EXTRA_MODULES EP_DISABLE_GIN RELAX_QWEN38_FP32_ROUTER
+           RELAX_REPLAY_CAPTURE RELAX_REPLAY_CAPTURE_DIR RELAX_REPLAY_CAPTURE_ROLLOUTS)
+export RELAX_PROPAGATE_ENV_VARS="$(IFS=,; echo "${propagate[*]}")"
+unset APR_CONFIG SGLANG_PLUGINS
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
-# Auto-source local environment when not launched via an external entrypoint
-if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ]; then
-    source "${SCRIPT_DIR}/../../entrypoint/local.sh"
-fi
-source "${MODEL_CONFIG_DIR}/qwen35-35B-A3B.sh"
-
-PROJECT_NAME="${PROJECT_NAME:=Relax/dev/openr1mm}"
-EXP_DIR="${EXP_DIR:-${SCRIPT_DIR}/../../../../exps}"
-MODEL_DIR="${MODEL_DIR:-${EXP_DIR}}"
-DATA_DIR="${DATA_DIR:-${EXP_DIR}}"
-NUM_ROLLOUT="${NUM_ROLLOUT:=200}"
-
-CKPT_ARGS=(
-   --hf-checkpoint ${MODEL_DIR}/Qwen3.5-35B-A3B
-   --megatron-to-hf-mode bridge
-   --warm-hf-checkpoint-page-cache
+TRAIN_ARGS=(
+    # DeepEP device windows need cuMem in fresh training workers.
+    --train-env-vars '{"NCCL_CUMEM_ENABLE":"1"}'
+    --resource '{"actor":[1,8],"rollout":[1,1]}' --hybrid --no-enable-affinity
+    --actor-num-nodes 1 --actor-num-gpus-per-node 8 --rollout-num-gpus 1
+    --num-data-storage-units 1 --max-staleness 0 --update-weights-interval 1
+    --tensor-model-parallel-size 1 --context-parallel-size 1 --pipeline-model-parallel-size 1
+    --expert-model-parallel-size 4 --expert-tensor-parallel-size 1
+    --batch-invariant-mode --bf16 --seq-length 65536 --max-position-embeddings 65536
+    --moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepep --moe-grouped-gemm
+    # Recompute four-layer groups; preserve the 64K per-GPU token budget.
+    --recompute-granularity full --recompute-method uniform --recompute-num-layers 4
+    --use-dynamic-batch-size --max-tokens-per-gpu 65536 --log-probs-max-tokens-per-gpu 65536
+    # Bound FP32 scoring workspace; keep the full training token budgets above.
+    --log-probs-chunk-size 512
+    # Release old-logprob workspace before grad-forward and optimizer communication.
+    --empty-unused-memory-level 1
+    --attention-backend flash --no-rope-fusion --attention-dropout 0 --hidden-dropout 0
+    --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32
+    --moe-router-load-balancing-type none --moe-aux-loss-coeff 0
 )
-
-PROMPT_SET=${DATA_DIR}/multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet
-SYSTEM_PROMPT="A conversation between User and Assistant. The user asks a question, and the Assistant solves it. The assistant first thinks about the reasoning process in the mind and then provides the user with the answer. The reasoning process and answer are enclosed within <think> </think> and <answer> </answer> tags, respectively, i.e., <think> reasoning process here </think><answer> answer here </answer>"
-
-ROLLOUT_ARGS=(
-   --prompt-data ${PROMPT_SET}
-   --input-key prompt
-   --label-key label
-   --apply-chat-template
-   --rollout-shuffle
-   --rm-type openr1mm
-   --num-rollout ${NUM_ROLLOUT}
-   --rollout-batch-size 64
-   --n-samples-per-prompt 8
-   --rollout-max-response-len 2048
-   --rollout-max-prompt-len 2048
-   --rollout-temperature 1
-   --global-batch-size 512
-   --use-streaming-dataset
-   --balance-data
-   --use-fault-tolerance
-   --system-prompt "${SYSTEM_PROMPT}"
-   --multimodal-keys '{"image":"image"}'
-   --no-rope-fusion
-)
-
-PERF_ARGS=(
-   --tensor-model-parallel-size 2
-   --sequence-parallel
-   --pipeline-model-parallel-size 1
-   --calculate-per-token-loss
-   --context-parallel-size 1
-   --expert-model-parallel-size 8
-   --expert-tensor-parallel-size 1
-   --recompute-granularity full
-   --recompute-method uniform
-   --recompute-num-layers 1
-   # --qkv-format bshd
-   # --micro-batch-size 1 # avoid OOM
-   --use-dynamic-batch-size
-   --max-tokens-per-gpu 8192
-   --moe-token-dispatcher-type flex
-   --moe-flex-dispatcher-backend deepep
-)
-
 GRPO_ARGS=(
-   --advantage-estimator grpo
-   --true-on-policy-mode
-   # Zero KL coefficient: skip the reference model and its forward pass.
-   --kl-loss-coef 0.00
-   --entropy-coef 0.00
-   --eps-clip 0.2
-   --eps-clip-high 0.28
-   --use-tis
+    --advantage-estimator grpo --calculate-per-token-loss --kl-coef 0 --kl-loss-coef 0
+    --eps-clip 0.2 --eps-clip-high 0.28 --use-tis --entropy-coef 0
+    --optimizer adam --lr 1e-5 --lr-decay-style constant --weight-decay 0.1
+    --adam-beta1 0.9 --adam-beta2 0.98 --clip-grad 1.0
+    --optimizer-cpu-offload --use-precision-aware-optimizer --overlap-cpu-optimizer-d2h-h2d
 )
-
-OPTIMIZER_ARGS=(
-   --optimizer adam
-   --lr 1e-6
-   --lr-decay-style constant
-   --weight-decay 0.1
-   --adam-beta1 0.9
-   --adam-beta2 0.98
-
-   --optimizer-cpu-offload
-   --overlap-cpu-optimizer-d2h-h2d
-   --use-precision-aware-optimizer
-
-   # NOTE(wuhuan): to avoid algorithm performance degradation
-   --moe-router-load-balancing-type "none"
-   --moe-aux-loss-coeff 0.0
-
-   # --fp16 # Qwen3.5 does not support fp16 training for now
-   --use-rollout-routing-replay
+ROLLOUT_ARGS=(
+    --prompt-data "$TRAIN_DATA" --input-key prompt --label-key label
+    --multimodal-keys '{"image":"image"}' --image-min-token-num 64
+    --system-prompt 'Solve the problem using the image. Put the final answer in <answer>...</answer>.'
+    --apply-chat-template --rollout-shuffle --balance-data --rm-type openr1mm
+    --num-rollout 3 --rollout-batch-size 2 --n-samples-per-prompt 8 --global-batch-size 16
+    --rollout-max-context-len 65536 --rollout-max-prompt-len 65535
+    --rollout-max-response-len 8192 --rollout-temperature 1
 )
-
 SGLANG_ARGS=(
-   --rollout-num-gpus-per-engine 2
-   --sglang-mem-fraction-static 0.8
+    --rollout-num-gpus-per-engine 1 --sglang-ep-size 1
+    --sglang-load-format safetensors --sglang-attention-backend fa3
+    --sglang-router-policy round_robin --sglang-mem-fraction-static 0.965
+    --sglang-kv-cache-dtype auto --sglang-max-total-tokens 65536
+    --sglang-context-length 65536 --sglang-chunked-prefill-size 16384
+    --sglang-cuda-graph-max-bs-prefill 16384
+    --sglang-max-running-requests 16 --sglang-max-mamba-cache-size 80
+    --sglang-cuda-graph-backend-decode full --sglang-cuda-graph-max-bs-decode 64
+    --sglang-mamba-radix-cache-strategy extra_buffer
+    --sglang-linear-attn-prefill-backend triton --sglang-enable-deterministic-inference
 )
-
-WANDB_ARGS=(
-   --use-clearml
-   --use-metrics-service
-   --tb-project-name  ${PROJECT_NAME}
-   --tb-experiment-name qwen35-35B-A3B-openr1mm-r3-${now}
+DEBUG_ARGS=(
+    --get-mismatch-metrics --custom-tis-function-path relax.backends.megatron.loss.vanilla_tis_function
+    --save-debug-rollout-data "$RUN_DIR/rollout-{rollout_id}.pt"
+    --save-debug-train-data "$RUN_DIR/train-{rollout_id}-{rank}.pt"
 )
-
-MISC_ARGS=(
-   # default dropout in megatron is 0.1
-   --attention-dropout 0.0
-   --hidden-dropout 0.0
-   # should be good for model performance
-   --accumulate-allreduce-grads-in-fp32
-   --attention-softmax-in-fp32
-   # need to comment this when using model with MLA
-   --attention-backend flash
+CKPT_ARGS=(
+    --hf-checkpoint "$MODEL_PATH" --trust-remote-code --megatron-to-hf-mode bridge --warm-hf-checkpoint-page-cache
+    --update-weight-buffer-size 536870912
 )
-
-mkdir -p log
-
-ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
-   ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
-   --runtime-env-json="${RUNTIME_ENV_JSON}" \
-   -- python3 -m relax.entrypoints.train \
-   --resource '{"actor": [1, 8], "rollout": [1, 8]}'\
-   --max-staleness 0 \
-   --num-data-storage-units 1 \
-   --colocate \
-   --use-direct-gpu-weight-sync \
-   "${MODEL_ARGS[@]}" \
-   "${CKPT_ARGS[@]}" \
-   "${ROLLOUT_ARGS[@]}" \
-   "${OPTIMIZER_ARGS[@]}" \
-   "${GRPO_ARGS[@]}" \
-   "${WANDB_ARGS[@]}" \
-   "${PERF_ARGS[@]}" \
-   "${SGLANG_ARGS[@]}" \
-   "${MISC_ARGS[@]}"  2>&1 | tee log/qwen35-35B-A3B-openr1mm-r3-GRPO-gpu8-${now}.log
+# No PLE or QSA indexer in Qwen3.5: all native base-model parameters remain trainable.
+# No checkpoint writes for this short alignment run.
+mkdir -p "$RUN_DIR"
+cd "$RELAX"
+cmd=(python -u -m relax.entrypoints.train "${MODEL_ARGS[@]}" "${TRAIN_ARGS[@]}" "${GRPO_ARGS[@]}"
+     "${ROLLOUT_ARGS[@]}" "${SGLANG_ARGS[@]}" "${DEBUG_ARGS[@]}" "${CKPT_ARGS[@]}" "$@")
+printf '%q ' "${cmd[@]}" > "$RUN_DIR/command.txt"
+printf '\n' >> "$RUN_DIR/command.txt"
+if [[ ${DRY_RUN:-0} == 1 ]]; then
+    cat "$RUN_DIR/command.txt"
+    exit 0
+fi
+exec "${cmd[@]}"

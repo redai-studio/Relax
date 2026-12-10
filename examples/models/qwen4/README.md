@@ -241,3 +241,52 @@ agreement also does not assert bitwise identity with every former native
 backward implementation.
 
 See [NOTICE](../../../relax/models/qwen4/NOTICE) for upstream operator provenance.
+
+## Qwen3.5 MoE extension
+
+The shared programs also have an opt-in Qwen3.5-35B-A3B binding in
+`relax.models.qwen3_5.bitwise`. It preserves native parameter names and uses
+Qwen3.5's SiLU GDN gate, full attention and fused residual/RMSNorm ordering.
+Qwen3.5 does not have Qwen4's PLE table or QSA indexer; neither freeze is applied.
+The normal Qwen3.5 provider remains selected unless this extra module is loaded.
+
+The [alignment recipe](../../../scripts/training/multimodal/run-qwen35-35B-A3B-8xgpu-openr1mm-r3.sh)
+uses eight training GPUs and one rollout GPU on an isolated Ray cluster:
+TP1/CP1/PP1/EP4/ETP1, BF16 weights and KV, FP32 recurrent state, 64K context,
+two questions with eight samples each, and an 8192-token response limit.
+Prefill chunks and prefill Graph capture are capped at 16K. Decode CUDA Graph
+and radix cache remain enabled. The historical filename retains `8xgpu` and
+`r3`, but this alignment recipe requires nine GPUs and does not enable R3.
+Set `RUN_DIR`, `RAY_ADDRESS`, `MODEL_PATH` and `TRAIN_DATA` before launching it;
+the script runs inside the selected runtime and does not create a Ray cluster.
+It is a three-batch diagnostic recipe with dumps and no checkpoint writes.
+
+The dependency patches also remove redundant rollout DCS allocation, release
+GDN inference scratch after its last use, skip completed input-logprob work
+on re-prefill, and keep the last valid radix snapshot when a partial prefill
+ends off the shared GDN program's global chunk grid. These changes preserve
+CUDA Graph and radix cache rather than disabling them.
+
+### Qwen3.5 validation boundary (2026-12-10)
+
+- The full 40-layer model completed three native OpenR1MM batches at the former
+  1024-token response cap: 48 trajectories and 49,152 response-token scores.
+  Rollout, old-logprob and gradient-enabled forward scores matched bit for bit.
+  All rewards, advantages and gradient norms were zero. Optimizer calls and
+  weight-decay changes are **not** evidence of effective policy updates.
+- The 8192-token rollout-only rerun completed all six original questions with
+  eight samples each. All three dumps were read back: 300,870 output tokens,
+  24 completed responses and 24 length-truncated responses. The unchanged
+  OpenR1MM scorer produced reward variation, but also a confirmed false positive
+  from an intermediate reasoning number in an unfinished response. Training on
+  this batch is not accepted until the reward contract is resolved.
+- GDN full/split/cache-restore comparisons covered 66,969,600 BF16 output
+  elements and FP32 states with no bit mismatches. These operator checks do not
+  establish full-model gradients or end-to-end performance.
+
+Nonzero-gradient RL updates, the updated 8192-token training path, naturally
+occurring full-length 64K examples, rebuilt-image validation and the agreed
+five-pair performance gate remain open. The proposed `--train-infer-bitwise`
+unified switch is not implemented by this extension; it currently uses
+`RELAX_EXTRA_MODULES`, `--batch-invariant-mode` and
+`--sglang-enable-deterministic-inference` together.
