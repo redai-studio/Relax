@@ -111,3 +111,24 @@ def managed_weight_update(fn: Callable[..., Any]) -> Callable[..., Any]:
         return result
 
     return wrapped
+
+
+def run_on_training_rank_zero(function: Callable[[], Any], *, phase: str) -> Any:
+    """Share a control operation's result before any rank can raise."""
+    import torch.distributed as dist
+
+    from relax.utils.distributed_utils import get_gloo_group
+
+    if not dist.is_initialized():
+        return function()
+    group = get_gloo_group()
+    outcome = [None]
+    if dist.get_rank(group) == 0:
+        try:
+            outcome[0] = {"value": function(), "error": None}
+        except Exception as error:
+            outcome[0] = {"value": None, "error": f"{type(error).__name__}: {error}"}
+    dist.broadcast_object_list(outcome, src=0, group=group)
+    if outcome[0]["error"] is not None:
+        raise RuntimeError(f"{phase} failed: {outcome[0]['error']}")
+    return outcome[0]["value"]

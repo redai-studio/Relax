@@ -261,6 +261,7 @@ def create_test_manager(args=None, servers=None):
     manager._scale_out_requests = {}
     manager._scale_in_requests = {}
     manager._engine_lifecycle_lock = threading.RLock()
+    manager._retirement_lock = threading.Lock()
     manager._training_weight_updating = False
     manager._scale_out_weight_updating = False
     manager._next_engine_rank = max(

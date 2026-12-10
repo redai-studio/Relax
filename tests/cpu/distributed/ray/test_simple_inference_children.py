@@ -178,11 +178,12 @@ def test_engine_shutdown_confirms_entire_captured_process_tree(monkeypatch, sgla
         process.status.return_value = psutil.STATUS_RUNNING
     monkeypatch.setattr(psutil, "Process", Mock(return_value=root))
     events = []
-    kill = Mock(side_effect=lambda _pid: events.append("kill"))
+    kill = Mock(side_effect=lambda _pid, *, wait_timeout: events.append("kill"))
     monkeypatch.setattr(sglang_engine_module, "kill_process_tree", kill)
     engine = SimpleNamespace(
         args=SimpleNamespace(rollout_external=False),
         process=Mock(pid=100),
+        _router_worker_id="registered",
         server_host="engine",
         server_port=1,
         unregister_from_router=Mock(side_effect=lambda **_kwargs: events.append("unregister")),
@@ -198,7 +199,7 @@ def test_engine_shutdown_confirms_entire_captured_process_tree(monkeypatch, sgla
     sglang_engine_module.SGLangEngine.shutdown_for_recovery(engine, timeout=7)
     root.children.assert_called_once_with(recursive=True)
     engine.unregister_from_router.assert_called_once_with(timeout=5.0)
-    kill.assert_called_once_with(engine.process.pid)
+    kill.assert_called_once_with(engine.process.pid, wait_timeout=5)
 
 
 def test_engine_shutdown_rejects_surviving_child(monkeypatch, sglang_engine_module):
