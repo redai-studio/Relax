@@ -628,6 +628,100 @@ def test_unified_source_zero_nccl_gloo_fallback_and_target_deser() -> None:
     assert deser[0].nbytes == 16 * 8 * 2
 
 
+def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: under TP=2, EP=8, DP=4, non-expert TP fallback params (e.g.
+    A_log / conv1d / visual.qkv) share `(pp_r, dp_r)` even though `ep_r` differs
+    across TP ranks — must elect exact 2-rank group `(0, 1)` (NOT all 8 ranks!)
+    and fail loud if any TP shard is missing."""
+    import torch.distributed as dist
+
+    info_a_log = SimpleNamespace(
+        name="module.module.language_model.decoder.layers.0.self_attention.A_log",
+        shape=(16,),
+        dtype=torch.float32,
+        size=16 * 4,
+        attrs={"tensor_model_parallel": True, "partition_dim": 0},
+    )
+
+    class _IdentityConverter:
+        def convert(self, name: str, tensor: torch.Tensor):
+            return [(name.replace("module.module.language_model.decoder.", "model."), tensor)]
+
+    fake_iter = SimpleNamespace(
+        _bridge_converter=_IdentityConverter(),
+        _non_expert_buckets=[[info_a_log]],
+        _expert_buckets=[],
+        _vanilla_key_map={info_a_log.name: "v_alog"},
+    )
+    src = UnifiedMegatronSource(fake_iter, SimpleNamespace(vocab_size=None, use_megatron_fsdp=False))
+
+    # Simulate 8 ranks: TP=2, PP=1, DP=4, EP=8, ETP=1 -> rank r has (pp=0, ep=r, dp=r//2, tp=r%2, tp_sz=2, etp=0, etp_sz=1, edp=0)
+    simulated_entries = [(r, (0, r, r // 2, r % 2, 2, 0, 1, 0), [info_a_log.name], {}) for r in range(8)]
+
+    def fake_all_gather(out_list, _obj, group=None):
+        out_list[:] = simulated_entries
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather)
+
+    _direct, fb_bytes = src.finalize_fallback_plan(
+        rank=0,
+        world_size=8,
+        gloo_group=object(),
+        local_megatron_to_logical={},
+        direct_logical_params=frozenset(),
+        parallel_coords=(0, 0, 0, 0, 2, 0, 1, 0),
+    )
+    assert fb_bytes == info_a_log.size * 2
+
+    # Missing tp=1 shard must raise RuntimeError (never silently concatenate partial/wrong shards)
+    broken_entries = [(0, (0, 0, 0, 0, 2, 0, 1, 0), [info_a_log.name], {})]
+    monkeypatch.setattr(
+        dist, "all_gather_object", lambda out, _o, group=None: out.__setitem__(slice(None), broken_entries)
+    )
+    with pytest.raises(RuntimeError, match="complete TP group"):
+        src.finalize_fallback_plan(
+            rank=0,
+            world_size=1,
+            gloo_group=object(),
+            local_megatron_to_logical={},
+            direct_logical_params=frozenset(),
+            parallel_coords=(0, 0, 0, 0, 2, 0, 1, 0),
+        )
+
+    # Restore full 8-rank plan and execute the real fallback iterator + production
+    # _restore_tp_weight helper (never stubbing the restoration logic).
+    pytest.importorskip("megatron.core", reason="TP fallback restoration requires Megatron Core", exc_type=ImportError)
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather)
+    src.finalize_fallback_plan(
+        rank=0,
+        world_size=8,
+        gloo_group=object(),
+        local_megatron_to_logical={},
+        direct_logical_params=frozenset(),
+        parallel_coords=(0, 0, 0, 0, 2, 0, 1, 0),
+    )
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as us
+
+    tp0_shard = torch.arange(16, dtype=torch.float32)
+    tp1_shard = torch.arange(100, 116, dtype=torch.float32)
+    expected_full = torch.cat([tp0_shard, tp1_shard], dim=0)
+
+    def _fake_gloo_gather(local_pairs, *, rank, world_size, gloo_group):
+        if any(k.startswith("0\x00") for k, _ in local_pairs):
+            return list(local_pairs) + [(f"1\x00{info_a_log.name}", tp1_shard)]
+        return list(local_pairs)
+
+    monkeypatch.setattr(us, "_gloo_gather_named_tensors", _fake_gloo_gather)
+    chunks = list(src.iter_fallback_hf_chunks({"v_alog": tp0_shard}, gloo_group=object(), chunk_bytes=4096))
+    assert len(chunks) == 1
+    assert len(chunks[0]) == 1
+    hf_name, restored = chunks[0][0]
+    assert hf_name == "model.layers.0.self_attention.A_log"
+    assert torch.equal(restored, expected_full)
+
+
 def test_tensor_bitwise_fingerprint_detects_bitflip_swap_and_zero() -> None:
     from relax.backends.sglang.shard_p2p_loader import tensor_bitwise_fingerprint
 
