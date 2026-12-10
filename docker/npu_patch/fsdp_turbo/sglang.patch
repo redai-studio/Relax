@@ -1153,14 +1153,15 @@ index 75602c090e..6b207cdea9 100644
  
          if GPU_MEMORY_TYPE_KV_CACHE in tags:
              if scheduler is not None:
-@@ -542,10 +608,13 @@ class SchedulerWeightUpdaterManager:
+@@ -542,10 +608,14 @@ class SchedulerWeightUpdaterManager:
                      queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                      if queue is not None:
                          queue.release_memory_occupation()
 +            # NPU: flush the radix/token caches BEFORE the TMS pause; clearing
 +            # cache metadata or sweeping the allocator with the KV region
 +            # unmap-paused is unsafe on NPU (kept from the earlier NPU hunk).
-+            assert self.flush_cache(empty_cache=False), "Cache flush failed"
++            if not self.flush_cache(empty_cache=False):
++                return "Cache flush failed"
              self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
              # Cannot be refused: its idle gate is the check at the top.
 -            self.flush_cache()

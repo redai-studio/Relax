@@ -110,8 +110,9 @@ def test_qwen38_release_flushes_before_marking_and_unmapping_kv(lifecycle, tags)
 
 def test_qwen38_failed_flush_does_not_publish_offload_state_or_unmap(lifecycle):
     lifecycle.updater.flush_cache = lambda **_: False
-    with pytest.raises(AssertionError, match="Cache flush failed"):
-        lifecycle.updater.release_memory_occupation(SimpleNamespace(tags=["kv_cache"]))
+    result = lifecycle.updater.release_memory_occupation(SimpleNamespace(tags=["kv_cache"]))
+    assert not result.success
+    assert result.message == "Cache flush failed"
     assert lifecycle.updater.offload_tags == set()
     assert lifecycle.events == []
 
