@@ -2432,11 +2432,10 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
 +                or getattr(packed_seq_params, "local_cp_size", None) is not None
 +                or getattr(packed_seq_params, "cp_partition_mode", "zigzag") != "zigzag"
 +                or cu_seqlens is None
-+                or parallel_state.get_context_parallel_world_size() != 2
 +                or parallel_state.get_tensor_model_parallel_world_size() != 4
 +                or not self.config.sequence_parallel
 +            ):
-+                raise ValueError("Sharded PLE requires static zigzag THD, TP4 with SP and CP2")
++                raise ValueError("Sharded PLE requires static zigzag THD and TP4 with SP")
 +            layout = valid_physical_layout(packed_seq_params)
 +            if layout is None:
 +                raise ValueError("Sharded PLE requires producer-bound physical THD boundaries")
@@ -2563,7 +2562,7 @@ diff --git a/megatron/core/transformer/per_layer_embedding.py b/megatron/core/tr
 new file mode 100644
 --- /dev/null
 +++ b/megatron/core/transformer/per_layer_embedding.py
-@@ -0,0 +1,632 @@
+@@ -0,0 +1,637 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Per-Layer (hashed n-gram) Embedding of Qwen4-Exp / Qwen3.8-Flash-Next.
@@ -2985,9 +2984,9 @@ new file mode 100644
 +        self._ngram_ids: Optional[Tensor] = None
 +        self._position_in_segment: Optional[Tensor] = None
 +        self._position_in_sequence: Optional[Tensor] = None
-+        # Set by ``prepare`` when running THD (packed) under CP>1: the layer then
-+        # reconstructs the full causal stream TP/CP-replicated (QSA pattern) instead
-+        # of the sbhd SP-sharded path. None means sbhd / CP=1.
++        # THD CP>1 reconstructs the full stream. Sharded PLE also uses this
++        # metadata at CP1 to preserve each microbatch for recomputation.
++        # None means the non-sharded sbhd / CP1 path.
 +        self._cp_packed_seq_params: Optional["PackedSeqParams"] = None
 +
 +    def prepare_sharded(self, physical_bounds: tuple[int, ...], route):
@@ -2995,6 +2994,11 @@ new file mode 100644
 +        from relax.models.qwen3_8.ops.ple_sharded import prepare_sharded_ple
 +
 +        state = prepare_sharded_ple(self, physical_bounds, route)
++        if self._cp_packed_seq_params is None:
++            from megatron.core.packed_seq_params import PackedSeqParams
++
++            # CP1 still needs distinct state for activation recomputation.
++            self._cp_packed_seq_params = PackedSeqParams(qkv_format="thd")
 +        self._cp_packed_seq_params.sharded_ple = state
 +        return state.route
 +
@@ -3018,11 +3022,11 @@ new file mode 100644
 +        """
 +        from megatron.core.ssm.mamba_context_parallel import reconstruct_tensor_cp
 +
++        self._cp_packed_seq_params = None
 +        if parallel_state.get_context_parallel_world_size() > 1:
 +            # THD (packed) inputs: thread the sequence boundaries through a
 +            # PackedSeqParams so the reconstruct undoes the same per-sequence zigzag
 +            # partition the data loader applied (sbhd keeps the plain reorder path).
-+            self._cp_packed_seq_params = None
 +            if cu_seqlens is not None:
 +                from megatron.core.packed_seq_params import PackedSeqParams
 +

@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Static TP4/CP2 PLE recompute, DDP gradient scaling and convolution
-rounding."""
+"""Static TP4 PLE recompute, DDP gradient scaling and convolution rounding."""
 
 import os
 from datetime import timedelta
@@ -48,7 +47,7 @@ class _CheckpointBlock(torch.nn.Module):
         )
 
 
-def _worker(rank: int, rendezvous: str) -> None:
+def _worker(rank: int, rendezvous: str, cp_size: int = 2, local_rank: int | None = None) -> None:
     from megatron.core import parallel_state as ps
     from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig, finalize_model_grads
     from megatron.core.models.gpt.gpt_model import GPTModel
@@ -61,10 +60,12 @@ def _worker(rank: int, rendezvous: str) -> None:
     from relax.backends.megatron.qsa_layout_metadata import bind_physical_layout
     from relax.models.qwen3_8.ops import ple_sharded
 
-    torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=8, timeout=timedelta(minutes=8))
+    torch.cuda.set_device(rank if local_rank is None else local_rank)
+    dist.init_process_group(
+        "nccl", init_method=rendezvous, rank=rank, world_size=4 * cp_size, timeout=timedelta(minutes=8)
+    )
     try:
-        ps.initialize_model_parallel(tensor_model_parallel_size=4, context_parallel_size=2)
+        ps.initialize_model_parallel(tensor_model_parallel_size=4, context_parallel_size=cp_size)
         model_parallel_cuda_manual_seed(92)
         os.environ.update(
             QWEN38_PLE_CPU_OFFLOAD="1",
@@ -78,7 +79,7 @@ def _worker(rank: int, rendezvous: str) -> None:
             hidden_size=2560,
             num_attention_heads=16,
             tensor_model_parallel_size=4,
-            context_parallel_size=2,
+            context_parallel_size=cp_size,
             sequence_parallel=True,
             bf16=True,
             params_dtype=torch.bfloat16,
@@ -158,7 +159,7 @@ def _worker(rank: int, rendezvous: str) -> None:
             dy = torch.randn_like(x)
             for tensor in (ids, x, dy):
                 dist.broadcast(tensor, src=0, group=dist.group.WORLD)
-            # Physical ownership from the native TP4/CP2 packer. The first batch leaves
+            # Physical ownership from the native TP4/CP packer. The first batch leaves
             # one whole CP rank unsupervised while its halos can affect a peer's loss.
             cp_rows = split_tensor_cp(torch.arange(total, device="cuda"), physical, dim=0)
             rows = cp_rows.chunk(4)[tp_rank]
@@ -188,7 +189,7 @@ def _worker(rank: int, rendezvous: str) -> None:
             for output, batch in zip(reversed(outs), reversed(batches), strict=True):
                 output.backward(batch[2])
 
-            # Separate oracle for the reduction factor. All eight owners contribute
+            # Separate oracle for the reduction factor. All TP/CP owners contribute
             # to these replicated parameters; count supervised tokens once per CP
             # shard (replicated on TP). We never manually alter the DDP buffers.
             reduced = {n: p.main_grad.clone() for n, p in params.items()}

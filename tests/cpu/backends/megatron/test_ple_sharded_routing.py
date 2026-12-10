@@ -12,14 +12,19 @@ from relax.models.qwen3_8.ops.ple_sharded import _build_route, _convolve
 
 
 @pytest.mark.parametrize("lengths,kernel", [((16, 0, 32), 4), ((16, 32), 1)])
-def test_sharded_taps_match_document_convolution_and_gradients(lengths, kernel):
+@pytest.mark.parametrize("cp_size", [1, 2, 4])
+def test_sharded_taps_match_document_convolution_and_gradients(lengths, kernel, cp_size):
     torch.manual_seed(315)
     dilation = 3
     # Neither cp-major nor tp-major ordering. Transport slots follow the process group.
-    coords = ((1, 2), (0, 3), (1, 0), (0, 1), (0, 2), (1, 1), (0, 0), (1, 3))
+    coords = tuple(itertools.product(range(cp_size), range(4)))
+    coords = coords[::2] + coords[1::2]
     bounds = (0, *itertools.accumulate(lengths))
     docs = [torch.arange(begin, end) for begin, end in zip(bounds, bounds[1:], strict=False) if begin != end]
-    cp_rows = [torch.cat([doc.chunk(4)[i] for doc in docs for i in (cp, 3 - cp)]) for cp in range(2)]
+    cp_rows = [
+        torch.cat([doc.chunk(2 * cp_size)[i] for doc in docs for i in (cp, 2 * cp_size - cp - 1)])
+        for cp in range(cp_size)
+    ]
     local_rows = [cp_rows[cp].chunk(4)[tp] for cp, tp in coords]
     n, channels = bounds[-1], 5
     activation = torch.randn(n, 1, channels, requires_grad=True)
