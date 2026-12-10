@@ -74,6 +74,15 @@ export PATH="$(dirname -- "$TRAIN_PYTHON"):/usr/local/cuda/bin:$PATH"
 export RELAX="${RELAX:-$(cd -- "${HERE}/../../.." && pwd)}"
 export PYTHONPATH="${RELAX}:${MEGATRON:-/root/Megatron-LM}${PYTHONPATH:+:${PYTHONPATH}}"
 
+# The head and workers may use different driver branches; forward the image's
+# CUDA compatibility libraries to every Ray worker when they are available.
+if [[ -r /usr/local/cuda/compat/libcuda.so.1 ]]; then
+    export LD_LIBRARY_PATH="/usr/local/cuda/compat${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    if [[ -n "${RELAX_RAY_LD_LIBRARY_PATH:-}" ]]; then
+        export RELAX_RAY_LD_LIBRARY_PATH="/usr/local/cuda/compat:${RELAX_RAY_LD_LIBRARY_PATH}"
+    fi
+fi
+
 # The platform prepares Ray. Resolve the existing head and its network interface.
 nodes="$(NO_PROXY='*' no_proxy='*' ray list nodes --format json)"
 MASTER_ADDR="$(jq -er '[.[] | select(.state == "ALIVE" and (.resources_total.GPU // 0) > 0)] |
