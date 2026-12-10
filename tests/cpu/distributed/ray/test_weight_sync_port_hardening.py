@@ -65,7 +65,13 @@ def test_adjacent_engine_ranks_allocate_ports_on_their_own_nodes(patch_ray_get, 
         return engine
 
     host_a, host_b = "192.0.2.1", "192.0.2.2"
-    args = SimpleNamespace(num_gpus_per_node=8, rollout_num_gpus_per_engine=gpus_per_engine, sglang_dp_size=1)
+    args = SimpleNamespace(
+        num_gpus_per_node=8,
+        rollout_num_gpus_per_engine=gpus_per_engine,
+        sglang_dp_size=1,
+        genrm_instances=None,
+        genrm_model_path=None,
+    )
     ports, _ = _allocate_rollout_engine_addr_and_ports_normal(
         args=args,
         rollout_engines=[
@@ -118,7 +124,8 @@ def test_rollout_ports_exclude_configured_genrm_windows(
     TCPStore."""
     from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
 
-    args = SimpleNamespace(num_gpus_per_node=1, rollout_num_gpus_per_engine=1, sglang_dp_size=1, **genrm_config)
+    genrm_kwargs = {"genrm_instances": None, "genrm_model_path": None, **genrm_config}
+    args = SimpleNamespace(num_gpus_per_node=1, rollout_num_gpus_per_engine=1, sglang_dp_size=1, **genrm_kwargs)
     engine = make_mock_engine()
     monkeypatch.setattr(misc, "is_port_available", lambda port: port >= busy_below)
 

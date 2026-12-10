@@ -26,7 +26,9 @@ class _AdapterModel(torch.nn.Module):
 
 def _runtime_args():
     return SimpleNamespace(
+        ref_load=None,
         hf_checkpoint="/models/base",
+        megatron_to_hf_mode="raw",
         lora_rank=8,
         lora_alpha=16,
         lora_dropout=0.05,
@@ -152,6 +154,7 @@ def test_lora_only_save_keeps_full_model_for_hf_export(monkeypatch, tmp_path):
     args.save_lora_only = True
     args.save_hf = str(tmp_path / "hf")
     args.save_hf_dtype = "bf16"
+    args.save_hf_post_hook_path = None
     model = [_AdapterModel()]
     original = {name: tensor.clone() for name, tensor in model[0].state_dict().items()}
     captured = {}
@@ -240,7 +243,9 @@ def test_lightweight_resume_loads_hf_base_before_lora_dcp(
         (resume_path / "latest_checkpointed_iteration.txt").write_text(tracker)
     (checkpoint_dir / "common.pt").touch()
     args = SimpleNamespace(
+        ref_load=None,
         load=str(checkpoint_dir if direct_path else resume_path),
+        megatron_to_hf_mode="raw",
         hf_checkpoint="/models/base",
         dist_ckpt_strictness="assume_ok_unexpected",
         ckpt_step=ckpt_step,

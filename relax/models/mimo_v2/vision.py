@@ -42,6 +42,7 @@ class MiMoV2ImageModel(GPTModel):
         pixels: Tensor | None,
         grid: Tensor | None,
         image_feature_indices: Tensor | None = None,
+        image_slot_count: int | None = None,
     ) -> Tensor:
         embeddings = self.embedding(input_ids=input_ids, position_ids=position_ids).transpose(0, 1)
         mask = input_ids == self.config.image_token_id
@@ -50,6 +51,10 @@ class MiMoV2ImageModel(GPTModel):
         if pixels is not None:
             features = self.visual(pixel_values=pixels, grid_thw=grid)
             if image_feature_indices is not None:
+                if features.shape[0] != image_slot_count:
+                    raise ValueError(
+                        "MiMo full image slot count must match the visual feature count before CP slicing."
+                    )
                 features = features.index_select(0, image_feature_indices)
             torch._assert_async(mask.sum() == features.shape[0], "MiMo image token and feature counts must match")
             embeddings = embeddings.masked_scatter(mask.unsqueeze(-1), features.to(embeddings))
@@ -75,6 +80,7 @@ class MiMoV2ImageModel(GPTModel):
         decoder_input: Tensor | None = None,
         *args,
         image_feature_indices: Tensor | None = None,
+        image_slot_count: int | None = None,
         pixel_values: Tensor | None = None,
         image_grid_thw: Tensor | None = None,
         grid_thws: Tensor | None = None,
@@ -84,7 +90,9 @@ class MiMoV2ImageModel(GPTModel):
     ) -> Tensor:
         if self.pre_process and decoder_input is None:
             grid = grid_thws if grid_thws is not None else image_grid_thw
-            decoder_input = self.image_embeddings(input_ids, position_ids, pixel_values, grid, image_feature_indices)
+            decoder_input = self.image_embeddings(
+                input_ids, position_ids, pixel_values, grid, image_feature_indices, image_slot_count
+            )
             if padding_mask is not None and self.config.sequence_parallel:
                 padding_mask = scatter_to_sequence_parallel_region(
                     padding_mask.T.contiguous(), group=self.pg_collection.tp

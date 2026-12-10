@@ -258,7 +258,9 @@ def test_kimi_k31_selection_reuse_isolates_inflight_microbatches_and_repeated_ba
     from torch.utils.checkpoint import checkpoint
 
     class Block:
-        config = SimpleNamespace(recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1)
+        config = SimpleNamespace(
+            recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1, megatron_to_hf_mode="raw"
+        )
 
         def __init__(self, attention):
             self.attention = attention
@@ -325,7 +327,9 @@ def test_kimi_k31_selection_reuse_releases_abandoned_graph(dsa_module, recompute
     owners = []
 
     class Block:
-        config = SimpleNamespace(recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1)
+        config = SimpleNamespace(
+            recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1, megatron_to_hf_mode="raw"
+        )
 
         def _checkpointed_forward(self, hidden, packed_seq_params):
             owners.append(weakref.ref(getattr(packed_seq_params, recompute_module._SCOPE_ATTR)))
@@ -354,7 +358,9 @@ def test_kimi_k31_selection_scope_clears_partial_forward_on_error(dsa_module, re
     scopes = []
 
     class Block:
-        config = SimpleNamespace(recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1)
+        config = SimpleNamespace(
+            recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1, megatron_to_hf_mode="raw"
+        )
         fail = True
 
         def _checkpointed_forward(self, hidden, packed_seq_params):

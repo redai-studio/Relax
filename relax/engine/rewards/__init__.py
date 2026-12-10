@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import random
+from contextlib import nullcontext
 from typing import Any, Callable
 
 import aiohttp
@@ -13,7 +14,13 @@ from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
 from relax.utils.types import Sample
 
-from .async_eval import collect_eval_rewards, defer_eval_reward, eval_reward_deferral_enabled
+from .async_eval import (
+    collect_eval_rewards,
+    defer_eval_reward,
+    eval_judge_errors,
+    eval_reward_deferral_enabled,
+    raw_score_errors,
+)
 from .dapo_genrm import async_compute_score_genrm
 from .math_utils import extract_answer as extract_boxed_answer
 from .registry import get_reward_spec, list_reward_types, register_reward, resolve_rm_type
@@ -188,7 +195,10 @@ class RewardWorker:
     ) -> Any:
         """Execute a synchronous custom reward payload."""
         function = self._load_custom_reward(path)
-        result = function(args, sample, **_custom_reward_kwargs(function, kwargs or {}))
+        # Context variables from the submitting process do not reach this worker.
+        eval_recovery = (kwargs or {}).get("evaluation", False) and getattr(args, "inference_recovery", False)
+        with raw_score_errors() if eval_recovery else nullcontext():
+            result = function(args, sample, **_custom_reward_kwargs(function, kwargs or {}))
         if inspect.isawaitable(result):
             close = getattr(result, "close", None)
             if close is not None:
@@ -428,8 +438,8 @@ class RewardExecutor:
             metadata_rm_type=metadata.get("rm_type"),
             args_rm_type=args.rm_type,
             label=sample.label,
-            infer=getattr(args, "rm_type_infer", False),
-            fallback=getattr(args, "rm_type_fallback", None),
+            infer=args.rm_type_infer,
+            fallback=args.rm_type_fallback,
             sample_index=getattr(sample, "index", None),
         )
         # Managed GenRM may share/offload policy GPUs; only independent
@@ -475,10 +485,10 @@ class RewardExecutor:
 
 
 def _get_reward_executor(args):
-    max_concurrency = getattr(args, "reward_max_concurrency", None)
+    max_concurrency = args.reward_max_concurrency
     if max_concurrency is None:
         max_concurrency = 64
-    num_workers = getattr(args, "reward_num_workers", 16)
+    num_workers = args.reward_num_workers
     return RewardExecutor.get_or_create(
         max_concurrency=max_concurrency,
         num_workers=num_workers,
@@ -490,7 +500,7 @@ async def _dummy_reward(args):
     # scoring is deferred to a post-rollout batch pass. Returns a dict when
     # reward_key is set so downstream sample.reward[reward_key] access does
     # not KeyError before the post-process step overwrites everything.
-    reward_key = getattr(args, "reward_key", None)
+    reward_key = args.reward_key
     if reward_key:
         return {reward_key: 0.0}
     return 0.0
@@ -532,7 +542,8 @@ async def async_rm(args, sample: Sample, **kwargs):
     Delegates to RewardExecutor which handles concurrency control and process
     isolation for CPU-bound / thread-unsafe reward functions.
     """
-    return await _get_reward_executor(args).execute(args, sample, **kwargs)
+    with eval_judge_errors(kwargs.get("evaluation", False) and getattr(args, "inference_recovery", False)):
+        return await _get_reward_executor(args).execute(args, sample, **kwargs)
 
 
 async def batched_async_rm(
@@ -545,4 +556,5 @@ async def batched_async_rm(
     Custom rewards receive the complete sample payload in one invocation.
     Built-in rewards are evaluated independently for each sample.
     """
-    return await _get_reward_executor(args).execute_batch(args, samples, **kwargs)
+    with eval_judge_errors(kwargs.get("evaluation", False) and getattr(args, "inference_recovery", False)):
+        return await _get_reward_executor(args).execute_batch(args, samples, **kwargs)

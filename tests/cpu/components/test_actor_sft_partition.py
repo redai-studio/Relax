@@ -13,6 +13,7 @@ def _mk_actor_config(loss_type: str):
         loss_type=loss_type,
         dpo_reference_free=False,
         kl_coef=0.0,
+        megatron_to_hf_mode="raw",
         use_kl_loss=False,
         opd_teacher_load=False,
         fully_async=False,
@@ -24,6 +25,7 @@ def _mk_actor_config(loss_type: str):
         num_critic_only_steps=0,
         start_rollout_id=0,
         tq_config={},
+        generation_task=None,
     )
 
 

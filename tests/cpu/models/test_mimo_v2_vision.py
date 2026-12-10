@@ -94,6 +94,14 @@ def test_cp_image_embeddings_select_only_rank_local_rows(model):
     for ids, indices in (([3, 1, 3], [0, 2]), ([3, 0], [1]), ([0, 1], [])):
         ids = torch.tensor([ids])
         indices = torch.tensor(indices, dtype=torch.long)
-        result = model.image_embeddings(ids, None, pixels, grid, indices).transpose(0, 1)
+        result = model.image_embeddings(ids, None, pixels, grid, indices, 3).transpose(0, 1)
         torch.testing.assert_close(result[ids == 3], features[indices])
         torch.testing.assert_close(result[ids != 3], model.embedding.weight[ids[ids != 3]])
+
+
+def test_cp_rejects_truncated_image_slots_before_selecting_local_rows(model):
+    ids = torch.tensor([[3, 3]])
+    pixels = torch.ones(4, 2)
+    grid = torch.tensor([[1, 1, 2], [1, 1, 2]])
+    with pytest.raises(ValueError, match="full image slot count"):
+        model.image_embeddings(ids, None, pixels, grid, torch.tensor([0, 1]), 2)

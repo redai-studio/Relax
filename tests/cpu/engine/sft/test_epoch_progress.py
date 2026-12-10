@@ -61,7 +61,9 @@ def _reported_metrics(args: Namespace, step: int, steps_per_rollout: int = 1) ->
 
 @pytest.mark.parametrize("step", [0, 17, 240, 241, 722])
 def test_sft_epoch_progress_reports_nondivisible_dataset(sized_dataset, step):
-    args = Namespace(loss_type="sft", prompt_data=30890, rollout_batch_size=128, num_epoch=3, num_rollout=1000)
+    args = Namespace(
+        loss_type="sft", prompt_data=30890, rollout_batch_size=128, num_epoch=3, num_rollout=1000, generation_task=None
+    )
     resolve_sft_num_rollout(args)
 
     assert args.num_rollout == 723
@@ -72,7 +74,13 @@ def test_sft_epoch_progress_reports_nondivisible_dataset(sized_dataset, step):
 @pytest.mark.parametrize("eval_size,train_size,interval", [(None, 1024, 8), (128, 896, 7), (42, 982, None)])
 def test_sft_epoch_progress_uses_training_split(sized_dataset, eval_size, train_size, interval):
     args = Namespace(
-        loss_type="sft", prompt_data=1024, rollout_batch_size=128, num_epoch=3, num_rollout=1000, eval_size=eval_size
+        loss_type="sft",
+        prompt_data=1024,
+        rollout_batch_size=128,
+        num_epoch=3,
+        num_rollout=1000,
+        eval_size=eval_size,
+        generation_task=None,
     )
     resolve_sft_num_rollout(args)
 
@@ -87,6 +95,7 @@ def test_sft_epoch_progress_custom_dataset_clears_unknown_denominator():
         num_rollout=10,
         num_epoch=None,
         num_rollout_per_epoch_for_metrics=2,
+        generation_task=None,
     )
     resolve_sft_num_rollout(args)
 
@@ -95,7 +104,7 @@ def test_sft_epoch_progress_custom_dataset_clears_unknown_denominator():
 
 
 def test_epoch_progress_preserves_rl_multiple_updates_per_rollout():
-    args = Namespace(num_rollout_per_epoch=10)
+    args = Namespace(num_rollout_per_epoch=10, generation_task=None)
     assert _reported_metrics(args, 7, steps_per_rollout=4)["train/cur_epoch"] == pytest.approx(0.2)
 
 
@@ -116,7 +125,10 @@ def test_epoch_intervals_cover_nondivisible_training_without_changing_step_inter
         num_rollout=None,
         save="ckpt",
         save_interval=interval,
+        rotate_ckpt=False,
         eval_interval=interval,
+        eval_prompt_data=None,
+        generation_task=None,
     )
     resolve_sft_num_rollout(args)
     assert args.num_rollout == steps
@@ -126,3 +138,22 @@ def test_epoch_intervals_cover_nondivisible_training_without_changing_step_inter
     assert [s for s in range(steps + 1) if should_save_checkpoint(args, s)] == expected_saves
     # A checkpoint at completed step 11 resumes with step 12, without replaying the boundary.
     assert [s for s in range(12, steps + 1) if should_save_checkpoint(args, s)] == expected_saves[1:]
+
+
+def test_sft_explicit_steps_are_not_limited_to_one_dataset_epoch(tmp_path):
+    import json
+
+    data = tmp_path / "data.jsonl"
+    data.write_text((json.dumps({"messages": [{"role": "user", "content": "hello"}]}) + "\n") * 32)
+    args = Namespace(
+        loss_type="sft",
+        prompt_data=str(data),
+        rollout_batch_size=32,
+        num_epoch=None,
+        num_rollout=200,
+        generation_task=None,
+    )
+    resolve_sft_num_rollout(args)
+
+    assert args.num_rollout == 200
+    assert args.num_rollout_per_epoch == 1

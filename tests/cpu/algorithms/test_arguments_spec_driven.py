@@ -48,7 +48,12 @@ def arguments_module(monkeypatch):
 
 def _args(estimator="grpo", **overrides):
     base = dict(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
         advantage_estimator=estimator,
+        num_steps_per_rollout=None,
         normalize_advantages=False,
         rewards_normalization=True,
         custom_reward_post_process_path=None,
@@ -64,6 +69,7 @@ def _args(estimator="grpo", **overrides):
         m2po_kl2_budget=0.01,
         m2po_miniclip_low=0.3,
         m2po_miniclip_high=0.5,
+        rollout_batch_size=None,
     )
     base.update(overrides)
     return SimpleNamespace(**base)

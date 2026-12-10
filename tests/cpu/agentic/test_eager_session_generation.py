@@ -20,6 +20,7 @@ from relax.agentic.pipeline.runtime import BackendGenerateResult, EncodedMessage
 from relax.agentic.runner import AgentExecutionError
 from relax.agentic.session import service as service_module
 from relax.agentic.session.service import AgenticSessionShard, SessionPhase
+from relax.agentic.startup_metrics import FirstRequestMetrics
 from relax.utils.types import Sample
 
 
@@ -35,14 +36,22 @@ async def eventually(predicate):
 @asynccontextmanager
 async def harness(*, mode="train", **overrides):
     args = Namespace(
+        opd_teacher_delta_dir=None,
+        opd_teacher_eos_token_id=None,
+        opd_teacher_response_prefix_token_ids=None,
+        opd_student_eos_token_id=None,
+        opd_teacher_prompt_key=None,
+        opd_teacher_image_key=None,
+        use_opd=False,
         fully_async=False,
         partial_rollout=False,
         partial_rollout_max_aborted_count=None,
-        use_slime_router=False,
         rollout_global_dataset=False,
         agentic_program_admission=False,
+        agentic_native_replay_dir=None,
+        agentic_runtime_groups=None,
+        agentic_prepare_groups=16,
         agentic_admission_scope="all",
-        agentic_session_lifecycle=True,
         use_rollout_routing_replay=False,
         n_samples_per_prompt=2,
         rollout_temperature=1.0,
@@ -68,8 +77,8 @@ async def harness(*, mode="train", **overrides):
     shard._generation_gate_lock = asyncio.Lock()
     shard._state_revision, shard._state_changed = 0, asyncio.Event()
     shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
+    shard._pending_backend_cleanups = {}
     shard._admission_client = None
-    shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=0)
     processes, generated, held_permits = {}, [], set()
     generation_gate = asyncio.Event()
@@ -117,7 +126,7 @@ async def harness(*, mode="train", **overrides):
         tokenizer=SimpleNamespace(decode=lambda ids, **_kw: "".join(chr(i) for i in ids)),
         generate=generate,
         abort_request=AsyncMock(),
-        close_session=AsyncMock(return_value=True),
+        release_routing_key=AsyncMock(return_value=True),
         shutdown=AsyncMock(),
     )
 
@@ -168,6 +177,11 @@ async def harness(*, mode="train", **overrides):
     try:
         yield h
     finally:
+        shard._closed = True
+        for session in tuple(shard._pending_backend_cleanups.values()):
+            retry = getattr(session, "cleanup_retry", None)
+            if retry is not None:
+                retry.cancel()
         for process in processes.values():
             process.cleanup.set()
         generation_gate.set()
@@ -175,6 +189,47 @@ async def harness(*, mode="train", **overrides):
         while shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
         await shard._trajectory_recorder.aclose()
+
+
+async def test_unconfirmed_routing_release_keeps_owner_and_retries_without_blocking_exports(monkeypatch):
+    monkeypatch.setattr(service_module, "_BACKEND_CLEANUP_RETRY_SECONDS", 0.01, raising=False)
+    async with harness() as h:
+        stream = await h.prepare()
+        sessions = tuple(h.shard._groups[stream.group_id].sessions)
+        target = sessions[0]
+        retried, allow_ack = asyncio.Event(), asyncio.Event()
+        attempts = 0
+
+        async def close(session_id, **_kwargs):
+            nonlocal attempts
+            if session_id != target.session_id:
+                return True
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("routing seal unavailable")
+            retried.set()
+            await allow_ack.wait()
+            return True
+
+        h.shard.args.router_decode_policy = "session_least_load"
+        h.shard._generation_backend.release_routing_key = close
+        try:
+            await h.runtime.resume_generation(0)
+            await h.runtime.lease_group(stream, 0)
+            for session in sessions:
+                await h.chat(session)
+                h.processes[session.session_id].exit.set()
+            group = await asyncio.wait_for(h.runtime.collect_group(stream), 3)
+            assert len(group.sessions) == 2 and h.runtime.resident_group_count == 0
+            await eventually(lambda: attempts >= 1)
+            assert h.shard._pending_backend_cleanups.get(target.session_id) is target
+            await asyncio.wait_for(retried.wait(), 1)
+            assert h.shard._pending_backend_cleanups.get(target.session_id) is target
+            allow_ack.set()
+            await eventually(lambda: target.session_id not in h.shard._pending_backend_cleanups)
+            assert attempts == 2
+        finally:
+            allow_ack.set()
 
 
 @pytest.mark.parametrize("mode", ["train", "eval"])
@@ -245,7 +300,8 @@ async def test_export_and_group_capacity_do_not_wait_for_cleanup(cleanup_failure
             if cleanup_failure:
                 process.cleanup_error = OSError("process cleanup unavailable")
             process.exit.set()
-        h.shard._generation_backend.close_session = AsyncMock(side_effect=OSError("cleanup unavailable"))
+        h.shard.args.router_decode_policy = "session_least_load"
+        h.shard._generation_backend.release_routing_key = AsyncMock(side_effect=OSError("cleanup unavailable"))
         group = await asyncio.wait_for(h.runtime.collect_group(stream), 3)
         assert len(group.sessions) == 2 and h.runtime.resident_group_count == 0
         replacement = await asyncio.wait_for(h.prepare("replacement"), 3)
@@ -260,14 +316,22 @@ async def test_failed_member_drops_siblings_and_compensates_inflight_permits():
         first, sibling = tuple(h.shard._groups[stream.group_id].sessions)
         await h.runtime.resume_generation(0)
         await h.runtime.lease_group(stream, 0)
+        backend = h.shard._generation_backend
+        backend.generate = AsyncMock(wraps=backend.generate)
         h.generation_gate.clear()
         pending = asyncio.create_task(h.chat(sibling))
-        await eventually(lambda: bool(h.held_permits))
+        await eventually(lambda: h.generated == [sibling.session_id])
+        assert h.held_permits
+        request_id = backend.generate.await_args.kwargs["request_id"]
         h.processes[sibling.session_id].cleanup.clear()
         h.processes[first.session_id].error = AgentExecutionError("agent failed")
         h.processes[first.session_id].exit.set()
         assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
         assert (await asyncio.wait_for(pending, 3))["error"]["code"] == "session_discarded"
+        await eventually(lambda: backend.abort_request.await_count)
+        backend.abort_request.assert_awaited_once_with(request_id)
+        # The worker returns its in-flight response after receiving the abort.
+        h.generation_gate.set()
         await eventually(lambda: not h.held_permits)
         assert not h.runtime.resident_group_count and not h.shard._session_records
 
@@ -351,7 +415,39 @@ async def test_first_ir_timeout_drops_group_and_releases_capacity(monkeypatch, m
         assert await asyncio.wait_for(h.runtime.collect_group(stream), 2) is None
         assert any(s.observation.failure[0] == "agent_startup_timeout" for s in sessions if s.observation.failure)
         assert h.runtime.resident_group_count == 0
+        # Group capacity is released before the shard finishes discarding sibling sessions.
+        await eventually(lambda: not h.shard._session_records)
+        metrics = await h.runtime.collect_first_request_metrics()
+        assert metrics["agentic/startup/first_ir_timeout_count"] >= 1
+        assert metrics["agentic/startup/first_ir_waiting_count"] == 0
+        assert "agentic/startup/first_ir_latency_s_p95" not in metrics
         assert (await asyncio.wait_for(h.prepare("replacement"), 2)).group_id == "replacement"
+
+
+async def test_first_request_metrics_follow_actual_ir_registration_and_keep_pending_across_steps(monkeypatch):
+    now = 100.0
+    async with harness(agentic_program_admission=False) as h:
+        h.shard._first_request_metrics = FirstRequestMetrics(clock=lambda: now)
+        stream = await h.prepare()
+        sessions = tuple(h.shard._groups[stream.group_id].sessions)
+        await h.runtime.resume_generation(0)
+        await h.runtime.lease_group(stream, 0)
+        now = 112.0
+        await h.chat(sessions[0])
+        now = 135.0
+        metrics = await h.runtime.collect_first_request_metrics()
+        prefix = "agentic/startup/"
+        assert metrics[prefix + "first_ir_latency_s_p95"] == 12.0
+        assert metrics[prefix + "first_ir_waiting_count"] == 1
+        assert metrics[prefix + "first_ir_waiting_max_s"] == 35.0
+        assert metrics[prefix + "first_ir_ready_count"] == 1
+        now = 140.0
+        await h.chat(sessions[1])
+        metrics = await h.runtime.collect_first_request_metrics()
+        assert metrics[prefix + "first_ir_ready_count"] == 1
+        assert metrics[prefix + "first_ir_latency_s_p95"] == 40.0
+        assert metrics[prefix + "first_ir_waiting_count"] == 0
+        assert (await h.runtime.collect_first_request_metrics())[prefix + "first_ir_ready_count"] == 0
 
 
 async def test_first_ir_disarms_startup_deadline_before_lease(monkeypatch):
@@ -382,3 +478,83 @@ async def test_drop_before_first_ir_does_not_publish_again_on_late_event():
             session.first_ir_ready.set()
         await asyncio.gather(*watchers, return_exceptions=True)
         assert all(session.result_cell.dropped for session in sessions)
+        assert (await h.runtime.collect_first_request_metrics())["agentic/startup/first_ir_waiting_count"] == 0
+
+
+async def test_lost_startup_rpc_reply_does_not_advance_runtime_cursor():
+    async with harness(agentic_program_admission=False) as h:
+        stream = await h.prepare()
+        sessions = tuple(h.shard._groups[stream.group_id].sessions)
+        await h.runtime.resume_generation(0)
+        await h.runtime.lease_group(stream, 0)
+        await h.chat(sessions[0])
+        binding = h.runtime._shards[0]
+        original = binding.handle
+        dropped = False
+
+        class LostReply:
+            def __getattr__(self, name):
+                async def invoke(*args, **kwargs):
+                    nonlocal dropped
+                    result = await getattr(original, name).remote(*args, **kwargs)
+                    if name.endswith("first_request_metrics") and not dropped:
+                        dropped = True
+                        raise TimeoutError("controlled loss after remote metrics execution")
+                    return result
+
+                return SimpleNamespace(remote=lambda *a, **kw: asyncio.create_task(invoke(*a, **kw)))
+
+        binding.handle = LostReply()
+        prefix = "agentic/startup/"
+        missing = await h.runtime.collect_first_request_metrics()
+        assert dropped and missing[prefix + "missing_shard_count"] == 1
+        recovered = await h.runtime.collect_first_request_metrics()
+        assert recovered[prefix + "first_ir_ready_count"] == 1
+        assert recovered[prefix + "first_ir_waiting_count"] == 1
+        assert (await h.runtime.collect_first_request_metrics())[prefix + "first_ir_ready_count"] == 0
+
+
+async def test_eval_runtimes_share_shards_without_sharing_late_startup_observations():
+    async with harness(mode="eval") as h:
+        binding = _SessionShardBinding("same-owner", h.runtime._shards[0].handle)
+        other = RuntimeDomain(h.runtime.args, "eval", [binding], concurrency=1)
+        try:
+            a = await h.prepare("eval-a")
+            b = await other.prepare_group(GroupInput("eval-b", [Sample(prompt="p", index=i) for i in range(2)]))
+            sessions_a = tuple(h.shard._groups[a.group_id].sessions)
+            sessions_b = tuple(h.shard._groups[b.group_id].sessions)
+            await h.runtime.lease_group(a, 0)
+            await other.lease_group(b, 0)
+            await h.chat(sessions_a[0])
+            prefix = "agentic/startup/"
+            assert (await h.runtime.collect_first_request_metrics())[prefix + "first_ir_ready_count"] == 1
+            # Dataset A's second Session arrives only after A's reporting boundary.
+            await h.chat(sessions_a[1])
+            await h.chat(sessions_b[0])
+            second = await other.collect_first_request_metrics()
+            assert second[prefix + "first_ir_ready_count"] == 1
+            assert second[prefix + "first_ir_waiting_count"] == 1
+            await h.runtime.shutdown()
+            assert h.shard._first_request_metrics.read(h.runtime._startup_metrics_scope)["ready_count"] == 0
+            assert (await other.collect_first_request_metrics())[prefix + "first_ir_waiting_count"] == 1
+        finally:
+            await other.shutdown()
+
+
+async def test_total_first_ir_deadline_also_bounds_a_pending_stage_waiter(monkeypatch):
+    monkeypatch.setattr(service_module, "_FIRST_IR_TIMEOUT_S", 0.03)
+    async with harness() as h:
+        stream = await h.prepare()
+        sessions = tuple(h.shard._groups[stream.group_id].sessions)
+
+        async def wait_for_first_ir(first_ir_ready, **_kwargs):
+            await first_ir_ready.wait()
+
+        for session in sessions:
+            h.processes[session.session_id].wait_for_first_ir = wait_for_first_ir
+        await h.runtime.lease_group(stream, 0)
+        assert await asyncio.wait_for(h.runtime.collect_group(stream), 2) is None
+        assert not h.runtime.resident_group_count
+        metrics = await h.runtime.collect_first_request_metrics()
+        assert metrics["agentic/startup/first_ir_timeout_count"] >= 1
+        assert metrics["agentic/startup/first_ir_waiting_count"] == 0

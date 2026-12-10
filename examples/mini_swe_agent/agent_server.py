@@ -9,7 +9,6 @@ import json
 import logging
 import os
 import random
-import re
 import shutil
 import signal
 import subprocess
@@ -35,6 +34,8 @@ from minisweagent.environments.singularity import SingularityEnvironment, Singul
 from minisweagent.exceptions import FormatError, Submitted
 from minisweagent.models.litellm_model import LitellmModel
 from minisweagent.utils.serialize import recursive_merge
+from r2e_reward import _r2e_reward
+from session_process import direct_children
 
 
 if TYPE_CHECKING:
@@ -43,6 +44,9 @@ if TYPE_CHECKING:
 
 INSTANCE_PREFIX = "mswe-"
 SETUP_AND_REWARD_TIMEOUT_SECONDS = 300
+R2E_PYTEST_PLUGIN = Path("/opt/relax-r2e/r2e_pytest_nodeid.py")
+R2E_XML_PATH = Path("/r2e-reward.xml")
+R2E_JSON_PATH = Path("/r2e-reward.json")
 CHILD_KILL_WAIT_TIMEOUT_SECONDS = 5
 
 
@@ -82,11 +86,6 @@ _owned_child_pids: set[int] = set()
 _owned_lock = threading.Lock()
 
 
-def _register_child(pid: int) -> None:
-    with _owned_lock:
-        _owned_child_pids.add(pid)
-
-
 def _unregister_child(pid: int) -> None:
     with _owned_lock:
         _owned_child_pids.discard(pid)
@@ -108,8 +107,9 @@ def _tracked_run(
     orphan reaper never reaps it out from under us (see
     ``_owned_child_pids``)."""
     kwargs.setdefault("stdout", subprocess.PIPE)
-    proc = subprocess.Popen(cmd, **kwargs)
-    _register_child(proc.pid)
+    with _owned_lock:
+        proc = subprocess.Popen(cmd, **kwargs)
+        _owned_child_pids.add(proc.pid)
     try:
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
@@ -159,33 +159,21 @@ def _install_child_subreaper_and_reaper() -> None:
 def _reap_orphan_children() -> int:
     """Reap reparented (orphaned) descendants of this process.
 
-    Enumerates our children via ``/proc`` and ``waitpid``s only those NOT in
+    Enumerates our children with psutil and ``waitpid``s only those outside
     ``_owned_child_pids`` -- i.e. daemonized apptainer ``starter`` orphans that
     no ``_tracked_run`` is waiting on. This is deliberately NOT ``waitpid(-1)``:
     an indiscriminate reap steals a live subprocess's exit status (see
     ``_owned_child_pids``). Returns the number of children actually reaped.
     """
-    my_pid = os.getpid()
     reaped = 0
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return 0
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
+    for child in direct_children():
         with _owned_lock:
-            if pid in _owned_child_pids:
+            if child.pid in _owned_child_pids:
                 continue
-        if _ppid(pid) != my_pid:
-            continue
-        try:
-            waited, _status = os.waitpid(pid, os.WNOHANG)
-        except ChildProcessError:
-            continue
-        except OSError:
-            continue
+            try:
+                waited, _status = os.waitpid(child.pid, os.WNOHANG)
+            except OSError:
+                continue
         if waited:
             reaped += 1
     return reaped
@@ -233,18 +221,6 @@ def _apptainer_instances(executable: str, global_args: list[str]) -> dict[str, i
         if len(parts) >= 2 and parts[0].startswith(INSTANCE_PREFIX):
             instances[parts[0]] = int(parts[1])
     return instances
-
-
-def _ppid(pid: int) -> int:
-    try:
-        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-            if line.startswith("PPid:"):
-                return int(line.split()[1])
-    except OSError:
-        # ENOENT / ESRCH: the pid vanished between /proc enumeration and this
-        # read (routine in the reaper's scan). Treat as "not our child".
-        pass
-    return 0
 
 
 def _stop_apptainer_instance(executable: str, global_args: list[str], instance_name: str) -> str:
@@ -444,24 +420,6 @@ class SessionRecord:
         self.finished_at = time.time()
 
 
-def _parse_log_pytest(log: str | None) -> dict[str, str]:
-    if log is None or "short test summary info" not in log:
-        return {}
-    status_map: dict[str, str] = {}
-    for line in log.split("short test summary info", 1)[1].strip().splitlines():
-        if "PASSED" in line:
-            status_map[".".join(line.split("::")[1:])] = "PASSED"
-        elif "FAILED" in line:
-            status_map[".".join(line.split("::")[1:]).split(" - ")[0]] = "FAILED"
-        elif "ERROR" in line:
-            status_map[".".join(line.split("::")[1:]).split(" - ")[0]] = "ERROR"
-    return status_map
-
-
-def _decolor_dict_keys(data: dict[str, str]) -> dict[str, str]:
-    return {re.sub(r"\u001b\[\d+m", "", key): value for key, value in data.items()}
-
-
 def _trim_error_output(output: str) -> str:
     if len(output) <= MAX_ERROR_OUTPUT_CHARS:
         return output
@@ -494,21 +452,6 @@ def _format_command_result(label: str, result: dict[str, Any]) -> str:
     if output:
         parts.append("output:\n" + output)
     return "\n".join(parts)
-
-
-def _r2e_reward(row: dict[str, Any], output: str) -> float:
-    parsed = _decolor_dict_keys(_parse_log_pytest(output))
-    expected = _decolor_dict_keys(json.loads(row["expected_output_json"]))
-    parsed = {key.split(" - ")[0]: parsed[key] for key in sorted(parsed.keys())}
-    expected = {key.split(" - ")[0]: expected[key] for key in sorted(expected.keys())}
-    if len(parsed) != len(expected):
-        return 0.0
-    for key in parsed.keys():
-        if not key:
-            continue
-        if key not in expected or parsed[key] != expected[key]:
-            return 0.0
-    return 1.0
 
 
 def make_test_spec_without_deps(row: dict[str, Any]) -> "TestSpec":
@@ -584,6 +527,7 @@ class ApptainerInstanceEnvironment(SingularityEnvironment):
         # already `instance start`ed one (in that case `env` is never bound in
         # the caller, so `env.cleanup()` would be skipped -> instance leak).
         self.instance_name = instance_name or _new_instance_name()
+        self.tmp_dir = tmp_dir
         self.apptainer_env = {
             **os.environ,
             "TMPDIR": str(tmp_dir),
@@ -797,14 +741,33 @@ class MyAgent(DefaultAgent):
         # a real submission so reward only reflects "fixed it and submitted".
         if info.get("exit_status") == "Submitted":
             with _reward_slot():
-                reward_result = self.env.execute(
-                    {"command": self.reward_command}, timeout=SETUP_AND_REWARD_TIMEOUT_SECONDS
-                )
+                reward_command = self.reward_command
+                if self.rollout_mode == "train":
+                    xml_path = self.env.tmp_dir / R2E_XML_PATH.name
+                    json_path = self.env.tmp_dir / R2E_JSON_PATH.name
+                    xml_path.write_bytes(b"")
+                    json_path.write_bytes(b"")
+                    prep_result = self.env.execute(
+                        {"command": "python /r2e_unittest_adapter.py"}, timeout=SETUP_AND_REWARD_TIMEOUT_SECONDS
+                    )
+                    if prep_result.get("returncode") != 0 or prep_result.get("exception_info"):
+                        raise RuntimeError(_format_command_result("reward preparation", prep_result))
+                    reward_command = (
+                        f"export R2E_RESULTS_JSON={R2E_JSON_PATH} "
+                        f'PYTHONPATH="{R2E_PYTEST_PLUGIN.parent}${{PYTHONPATH:+:$PYTHONPATH}}" '
+                        f'PYTEST_ADDOPTS="${{PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }}'
+                        f'-p {R2E_PYTEST_PLUGIN.stem} --junitxml={R2E_XML_PATH} -o junit_family=xunit1" && '
+                        f"(\n{self.reward_command}\n)"
+                    )
+                reward_result = self.env.execute({"command": reward_command}, timeout=SETUP_AND_REWARD_TIMEOUT_SECONDS)
                 if reward_result.get("exception_info"):
                     raise RuntimeError(_format_command_result("reward", reward_result))
-                output = reward_result.get("output", "")
-                reward_func = _r2e_reward if self.rollout_mode == "train" else _swebench_reward
-                reward = reward_func(self.row, output)
+
+                if self.rollout_mode == "train":
+                    report = json_path.read_text(encoding="utf-8") or xml_path.read_text(encoding="utf-8")
+                    reward = _r2e_reward(self.row, report)
+                else:
+                    reward = _swebench_reward(self.row, reward_result.get("output", ""))
         else:
             reward = 0.0
         return {**info, "reward": reward, "n_calls": self.n_calls}
@@ -1209,6 +1172,16 @@ class AgentServer:
             environment.setdefault("exec_args", []).extend(
                 ["--bind", f"{self.wheel_dir}:{self.r2e_config['wheel_mount']}:ro"]
             )
+            if record.mode == "train":
+                adapter = Path(__file__).resolve().with_name("r2e_unittest_adapter.py")
+                environment["exec_args"].extend(["--bind", f"{adapter}:/r2e_unittest_adapter.py:ro"])
+                plugin = adapter.with_name(R2E_PYTEST_PLUGIN.name)
+                environment["exec_args"].extend(["--bind", f"{plugin}:{R2E_PYTEST_PLUGIN}:ro"])
+                # Bind only the report files. Each session owns its host files and its instance.
+                for dest in (R2E_XML_PATH, R2E_JSON_PATH):
+                    report_path = tmp_dir / dest.name
+                    report_path.touch()
+                    environment["exec_args"].extend(["--bind", f"{report_path}:{dest}:rw"])
             environment.pop("environment_class", None)
             model = MyLitellmModel(**config["model"])
             env = ApptainerInstanceEnvironment(tmp_dir=tmp_dir, instance_name=instance_name, **config["environment"])

@@ -12,14 +12,18 @@ from unittest.mock import Mock
 
 import pytest
 
+from relax.distributed.replay_manager import ReplayManager, rollout_kinds
+from relax.distributed.replay_manager.backend.megatron import reference_execution
 from relax.engine.sft.runtime import (
     is_dpo_mode,
     is_offline_mode,
     is_preference_mode,
     resident_sft_param_overlap_enabled,
+    sft_partition_id,
     should_skip_sft_weight_management,
 )
 from relax.utils.env import Envs
+from relax.utils.timer import Timer
 
 
 _ROOT = Path(__file__).resolve().parents[4]
@@ -41,6 +45,7 @@ def _functions(path, names, namespace, *, class_method=False):
 def _args():
     return Namespace(
         loss_type="sft",
+        offload_train=False,
         use_distributed_optimizer=True,
         overlap_grad_reduce=True,
         overlap_param_gather=True,
@@ -52,6 +57,9 @@ def _args():
         global_batch_size=1536,
         num_rollout=3,
         _relax_resident_sft_actor_verified=True,
+        keep_old_actor=False,
+        use_rollout_indexer_replay=False,
+        sft_predict_interval=None,
     )
 
 
@@ -112,6 +120,7 @@ def test_resident_sft_preserves_hooks_across_single_step_calls(monkeypatch, enab
 
     namespace = dict(
         Envs=Envs,
+        Timer=Timer,
         get_args=lambda: args,
         get_model_config=lambda _: config,
         DDP=DDP,
@@ -264,13 +273,13 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
 
     actor.prof = SimpleNamespace(step=Mock(side_effect=ReachedAfterTrain))
     namespace = dict(
-        self=actor,
-        with_ref=False,
-        with_opd_teacher=False,
         logger=Mock(),
-        TensorBackuper=Mock(),
         should_skip_sft_weight_management=should_skip_sft_weight_management,
         resident_sft_param_overlap_enabled=resident_sft_param_overlap_enabled,
+        reference_execution=reference_execution,
+        replay_data_manager=ReplayManager(),
+        rollout_kinds=rollout_kinds,
+        sft_partition_id=sft_partition_id,
         is_preference_mode=is_preference_mode,
         is_offline_mode=is_offline_mode,
         is_dpo_mode=is_dpo_mode,
@@ -281,26 +290,15 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
         log_rollout_data=Mock(),
         train=train,
     )
-    source = _ROOT / "relax/backends/megatron/actor.py"
-    tree = ast.parse(source.read_text())
-    init = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_init")
-    # Execute the actual weight-management initialization branch, including the
-    # real skip predicate; Ray/CUDA bootstrap is outside this CPU regression.
-    setup = [
-        node
-        for node in init.body
-        if (
-            isinstance(node, ast.Assign)
-            and any(
-                isinstance(target, ast.Name) and target.id in {"skip_weight_management", "use_tensor_backuper"}
-                for target in node.targets
-            )
-        )
-        or (isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "use_tensor_backuper")
-    ]
-    assert len(setup) == 3
-    exec(compile(ast.Module(body=setup, type_ignores=[]), str(source), "exec"), namespace)
-    namespace["TensorBackuper"].create.assert_not_called()
+    from relax.backends.megatron.actor import MegatronTrainRayActor
+
+    MegatronTrainRayActor._init_weight_management(
+        actor,
+        with_ref=False,
+        with_opd_teacher=False,
+        resumed_from_megatron=False,
+        loaded_rollout_id=-1,
+    )
     for name in ("weights_backuper", "_active_model_tag", "weight_updater", "checkpoint_engine_client"):
         assert not hasattr(actor, name)
 

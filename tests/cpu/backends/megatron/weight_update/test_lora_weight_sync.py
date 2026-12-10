@@ -227,23 +227,24 @@ class TestCheckpointModeDetection:
 # ---------------------------------------------------------------------------
 
 
-def _make_sync(save="/data/run"):
+def _make_sync(tmp_path, model_type="qwen3", save="/data/run"):
     # The helper imports relax.backends.megatron.misc_utils; skip if unavailable.
     lora_adapter_sync = pytest.importorskip("relax.backends.megatron.weight_update.lora_adapter_sync")
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     args = SimpleNamespace(
         lora_rank=8,
         lora_alpha=16,
         lora_dropout=0.05,
         lora_target_modules=["linear_qkv", "linear_proj"],
         save=save,
-        hf_checkpoint="/models/base",
+        hf_checkpoint=str(tmp_path),
     )
     return lora_adapter_sync.LoraAdapterSync(args, model=None)
 
 
 class TestConfigDict:
-    def test_config_dict_shape(self):
-        cd = _make_sync().config_dict()
+    def test_config_dict_shape(self, tmp_path):
+        cd = _make_sync(tmp_path).config_dict()
         assert cd["r"] == 8
         assert cd["lora_alpha"] == 16
         assert cd["lora_dropout"] == 0.05
@@ -251,16 +252,21 @@ class TestConfigDict:
         assert cd["task_type"] == "CAUSAL_LM"
         assert cd["bias"] == "none"
 
-    def test_config_dict_converts_target_modules_to_engine_flavor(self):
+    def test_config_dict_converts_target_modules_to_engine_flavor(self, tmp_path):
         # Canonical Megatron names must be expanded to the leaf names SGLang matches by.
-        cd = _make_sync().config_dict()
+        cd = _make_sync(tmp_path).config_dict()
         assert "linear_qkv" not in cd["target_modules"]
         assert {"q_proj", "k_proj", "v_proj", "o_proj"}.issubset(set(cd["target_modules"]))
 
+    def test_native_qwen4_config_preserves_gdn_gate_targets(self, tmp_path):
+        sync = _make_sync(tmp_path, model_type="qwen4_moe")
+        sync.args.lora_target_modules = ["in_proj"]
+        assert sync.config_dict()["target_modules"] == ["in_proj_qkvz", "in_proj_ba"]
+
 
 class TestInitialState:
-    def test_fresh_sync_state(self):
-        h = _make_sync()
+    def test_fresh_sync_state(self, tmp_path):
+        h = _make_sync(tmp_path)
         assert h.base_sync_done is False
         assert h.adapter_loaded is False
         assert h.prev_state is None
@@ -447,3 +453,206 @@ class TestPrefixJoin:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def _consume_lora_tensor_payload(payload, result):
+    from sglang.srt.utils import MultiprocessingSerializer
+
+    tensors = MultiprocessingSerializer.deserialize(payload)
+    result.put({name: tensor.tolist() for name, tensor in tensors.items()})
+
+
+@pytest.fixture
+def adapter_server_args(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    return SimpleNamespace(
+        custom_megatron_init_path=None,
+        enable_mtp_training=False,
+        rollout_num_gpus_per_engine=8,
+        num_gpus_per_node=8,
+        hf_checkpoint=str(tmp_path),
+        sglang_hf_checkpoint=None,
+        seed=42,
+        offload_rollout=True,
+        sglang_pp_size=1,
+        sglang_dp_size=1,
+        sglang_ep_size=1,
+        use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        fp16=False,
+        lora_rank=4,
+        lora_adapter_mode=True,
+        lora_target_modules=["linear_qkv"],
+    )
+
+
+@pytest.mark.parametrize("consumer", ["engine", "sync"])
+def test_adapter_s3_metadata_preserves_model_source(monkeypatch, tmp_path, adapter_server_args, consumer):
+    from relax.backends.megatron.weight_update.lora_adapter_sync import LoraAdapterSync
+    from relax.backends.sglang.sglang_engine import _compute_server_args
+    from relax.utils import s3_model_loader
+    from relax.utils.model_source import ModelSource
+
+    def download_metadata(uri, dest, **kwargs):
+        Path(dest).mkdir(parents=True)
+        (Path(dest) / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+
+    monkeypatch.setattr(s3_model_loader, "_download_model_metadata_to_shm_once", download_metadata)
+    args = adapter_server_args
+    args.hf_checkpoint = "s3://bucket/qwen4/"
+    args.model_source = ModelSource(args.hf_checkpoint)
+    args.s3_model_shm_root = str(tmp_path)
+    args.s3_model_download_workers = 1
+    args.lora_target_modules = ["in_proj"]
+    args.lora_alpha = 8
+    args.lora_dropout = 0.0
+
+    if consumer == "engine":
+        server_args, _ = _compute_server_args(args, 0, "localhost:8000", 8001, "localhost", 8002, base_gpu_id=0)
+        targets = server_args["lora_target_modules"]
+        assert server_args["model_path"] == args.model_source.uri
+    else:
+        targets = LoraAdapterSync(args, model=None).config_dict()["target_modules"]
+
+    assert targets == ["in_proj_qkvz", "in_proj_ba"]
+    assert args.hf_checkpoint == args.model_source.uri
+
+
+@pytest.mark.parametrize("tp_size,global_pp_size", [(1, 1), (4, 1), (4, 2)])
+def test_colocate_adapter_tensor_rpc_roundtrip(monkeypatch, tmp_path, adapter_server_args, tp_size, global_pp_size):
+    """Exercise the producer, HTTP body, installed schema, and independent TP
+    consumers."""
+    import multiprocessing
+
+    from pydantic import TypeAdapter
+    from sglang.srt.managers.io_struct import LoadLoRAAdapterFromTensorsReqInput
+    from torch.multiprocessing import get_sharing_strategy
+
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as sync_module
+    from relax.backends.sglang.sglang_engine import SGLangEngine, _compute_server_args
+    from relax.distributed.ray.rollout import SglangConfig
+
+    args = adapter_server_args
+    args.sglang_pp_size = global_pp_size
+    yaml_path = tmp_path / "sglang.yaml"
+    yaml_path.write_text(
+        f"""sglang:
+  - name: actor
+    engine_groups:
+      - worker_type: regular
+        num_gpus: {tp_size}
+        num_gpus_per_engine: {tp_size}
+        overrides:
+          tp_size: {tp_size}
+          pp_size: 1
+          dp_size: 1
+"""
+    )
+    model = SglangConfig.from_yaml(str(yaml_path)).models[0]
+    model.resolve(args)
+    group = model.engine_groups[0]
+    server_args, _ = _compute_server_args(
+        args,
+        0,
+        "localhost:8000",
+        8001,
+        "localhost",
+        8002,
+        base_gpu_id=0,
+        sglang_overrides=group.overrides,
+        num_gpus_per_engine=group.num_gpus_per_engine,
+    )
+
+    adapter = {
+        "base_model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.arange(16, dtype=torch.bfloat16).reshape(
+            4, 4
+        ),
+        "base_model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.arange(16, dtype=torch.bfloat16).reshape(
+            4, 4
+        ),
+    }
+    config = {"r": 4, "lora_alpha": 8, "target_modules": ["q_proj"]}
+    calls = []
+
+    def request(endpoint, body):
+        assert endpoint == "load_lora_adapter_from_tensors"
+        req = TypeAdapter(LoadLoRAAdapterFromTensorsReqInput).validate_python(json.loads(json.dumps(body)))
+        assert req.config_dict == config
+        assert len(req.serialized_named_tensors) == server_args["tp_size"] == tp_size
+        context = multiprocessing.get_context("spawn")
+        results = context.Queue()
+        processes = [
+            context.Process(target=_consume_lora_tensor_payload, args=(payload, results))
+            for payload in req.serialized_named_tensors
+        ]
+        for process in processes:
+            process.start()
+        try:
+            expected = {name: value.tolist() for name, value in adapter.items()}
+            for _ in processes:
+                assert results.get(timeout=120) == expected
+            for process in processes:
+                process.join(timeout=30)
+                assert process.exitcode == 0
+            assert {name: value.tolist() for name, value in adapter.items()} == expected
+        finally:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+                    process.join()
+            results.close()
+        calls.append(req)
+        return {"success": True}
+
+    engine = object.__new__(SGLangEngine)
+    engine._make_request = request
+    unload = MagicMock(return_value={"success": True})
+    updater = object.__new__(sync_module.UpdateWeightFromTensor)
+    updater.args = args
+    updater._ipc_gather_group = object()
+    updater._ipc_gather_src = 0
+    updater._ipc_engine = SimpleNamespace(
+        load_lora_adapter_from_tensors=SimpleNamespace(remote=engine.load_lora_adapter_from_tensors),
+        unload_lora_adapter=SimpleNamespace(remote=unload),
+    )
+    updater._lora_sync = SimpleNamespace(
+        export_local_adapter=lambda _: adapter,
+        gather_full_adapter=lambda value, all_gather: value,
+        config_dict=lambda: config,
+    )
+    monkeypatch.setattr(sync_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(sync_module.dist, "get_world_size", lambda _: group.num_gpus_per_engine)
+    monkeypatch.setattr(sync_module.ray, "get", lambda value: value)
+    strategy = get_sharing_strategy()
+    updater._push_lora_adapter({}, first_sync=True)
+    adapter[next(iter(adapter))].add_(1)
+    updater._push_lora_adapter({}, first_sync=False)
+    assert len(calls) == 2
+    unload.assert_called_once()
+    assert get_sharing_strategy() == strategy
+
+
+@pytest.mark.parametrize(
+    "overrides,adapter_mode,error",
+    [
+        ({"tp_size": 2, "pp_size": 2}, True, "pp_size=1"),
+        ({"tp_size": 4, "dp_size": 2}, True, "dp_size=1"),
+        ({"tp_size": 2}, True, "tp_size to equal num_gpus_per_engine"),
+        ({"tp_size": 2, "pp_size": 2}, False, None),
+    ],
+    ids=["pipeline-parallel", "data-parallel", "tp-allocation-mismatch", "merge-pp2"],
+)
+def test_lora_engine_effective_topology(adapter_server_args, overrides, adapter_mode, error):
+    from relax.backends.sglang.sglang_engine import _compute_server_args
+
+    args = adapter_server_args
+    args.lora_adapter_mode = adapter_mode
+    positional = (args, 0, "localhost:8000", 8001, "localhost", 8002)
+    kwargs = dict(base_gpu_id=0, sglang_overrides=overrides, num_gpus_per_engine=4)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            _compute_server_args(*positional, **kwargs)
+    else:
+        server_args, _ = _compute_server_args(*positional, **kwargs)
+        assert server_args["tp_size"] == 2
+        assert server_args["pp_size"] == 2
