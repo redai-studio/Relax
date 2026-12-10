@@ -8,7 +8,7 @@ co_authors:
   - name: 孙火
     github: yuanlehome
 cover:
-  src: /images/blog/sampling-replay/cover.webp
+  src: /images/blog/sampling-replay/cover-zh.webp
   alt: Sampling Replay in Relax
 ---
 
@@ -61,7 +61,7 @@ Sampling Replay 提供了一种直接的处理方式：在 Rollout 时记录采�
 
 采样设为 `temperature=1.0`、`top_p=0.95`、`top_k=64`，每步 64×8 条、回答上限 2k、`lr=1e-6`，对比 Vanilla、R3、R3 + Sampling Replay 和 R3 + Score Centering 四组方案。
 
-![截断采样下的训练稳定性](/images/blog/sampling-replay/training-stability.webp)
+![截断采样下的训练稳定性](/images/blog/sampling-replay/training-stability-zh.webp)
 
 四组方案在训练前中期表现相近，训练正确率均逐步提升至 50% 以上。然而，随着训练推进，不同方案开始呈现明显的稳定性差异。
 
@@ -69,7 +69,7 @@ Vanilla 与单独使用 R3 的实验均在训练后期出现全词表熵快速�
 
 相比之下，**R3 + Sampling Replay 与 R3 + Score Centering 均保持了稳定的训练过程**，并完成了计划内的训练更新。
 
-![OpenR1MM 截断采样训练结果](/images/blog/sampling-replay/openr1mm-results.webp)
+![OpenR1MM 截断采样训练结果](/images/blog/sampling-replay/openr1mm-results-zh.webp)
 
 R3 + Sampling Replay 的末段训练正确率达到 **57.72%**，与 R3 + Score Centering 的 **57.44%** 表现相近，两组末段全词表熵均维持在约 0.33。
 
@@ -85,7 +85,7 @@ Relax 中的 Score Centering 实现采用定宽候选表示，需要传递候选
 
 为了量化这一收益，我们在相同代码版本与硬件环境下，对 Score Centering 与 Sampling Replay 进行了 2k 和 4k 两档输出预算的系统效率测试。
 
-![候选数据传输与端到端步耗时](/images/blog/sampling-replay/system-cost.webp)
+![候选数据传输与端到端步耗时](/images/blog/sampling-replay/system-overhead-zh.webp)
 
 在 4k 输出预算下，两组方案的实际平均回答长度均约为 2,650 token。在相近的生成负载下，Sampling Replay 带来了显著的候选数据处理收益：
 
@@ -93,7 +93,7 @@ Relax 中的 Score Centering 实现采用定宽候选表示，需要传递候选
 - **54× TP 广播加速：** 从 926.71 ms 降至 17.19 ms。
 - **3.8× 样本打包加速：** 从 6.33 s 降至 1.67 s。
 
-![同版训练环境下的候选传输与系统效率](/images/blog/sampling-replay/system-efficiency.webp)
+![同版训练环境下的候选传输与系统效率](/images/blog/sampling-replay/system-efficiency-zh.webp)
 
 随着实际生成长度增加，两种实现之间的绝对开销差距进一步扩大。
 

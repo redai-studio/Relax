@@ -1,5 +1,5 @@
 ---
-title: "Sampling Replay in Relax: Stable RL with truncated sampling and sparse transfers"
+title: "Sampling Replay in Relax: Stabilizing RL Training under Truncated Sampling with Sparse Transfers"
 date: '2026-12-10'
 author:
   name: 聂宇旋
@@ -8,77 +8,115 @@ co_authors:
   - name: 孙火
     github: yuanlehome
 cover:
-  src: /images/blog/sampling-replay/cover.webp
-  alt: Score Centering sends fixed-width candidates and probabilities from rollout to training. Sampling Replay sends sparse token IDs and offsets.
+  src: /images/blog/sampling-replay/cover-en.webp
+  alt: Sampling Replay in Relax
 ---
 
-On OpenR1MM, a Qwen3.5-35B-A3B run that replayed the sampler’s surviving tokens finished all 100 updates with **57.72% training accuracy** over the final 20. In a separate experiment with a 4k response budget, the candidate payload fell from **1,324.43 MiB to 19.04 MiB per step**. Packing and communication got faster, but the full training step did not.
+**Relax now supports Sampling Replay for both text-only and vision-language reinforcement learning.**
+
+Inspired by the Keep Sampling Mask approach in the **[DeepSeek-V3.2](https://arxiv.org/abs/2512.02556)** technical report, Sampling Replay addresses training-inference mismatch under truncated sampling by replaying the exact rollout sampling support set during training. In Relax, we have integrated this mechanism across the SGLang and Megatron RL pipeline, featuring sparse support-set transfers, distributed training compatibility, and multimodal sequence alignment.
 
 <!-- more -->
 
-## Why replay sampling after replaying expert routes?
+In our RL experiments with the Qwen3.5-35B-A3B multimodal MoE model, we observed:
 
-Before SGLang generates a token, top-k and top-p filtering narrow the set of words it can select. If only one word survives, the sampler selects it with probability one. If Megatron then scores that word over the full vocabulary, the denominator includes words the sampler had already ruled out. The two probabilities can differ even when both engines select the same MoE experts.
+- **Training Stability:** Under BF16 training and FP8 rollout, R3 + Sampling Replay prevents the late-stage collapse seen in Vanilla and R3-only runs, reaching **57.72%** final-stage accuracy—matching R3 + Score Centering.
+- **Sparse Transfers:** At a 4k output budget, Sampling Replay slashes per-step candidate payload from 1,324.43 MiB to 19.04 MiB compared to Relax’s Score Centering implementation—a **69.5×** reduction.
+- **System Efficiency:** Sample packing and TP broadcast achieve **3.8×** and **54×** local speedups, respectively, while keeping standard GRPO/PPO policy loss formulations intact.
 
-[Rollout Routing Replay (R3)](https://arxiv.org/abs/2510.11370) replays expert choices to address routing differences. [Score Centering (SC)](https://arxiv.org/abs/2609.20807) uses rollout candidate probabilities to correct policy-gradient drift. **Sampling Replay (SR)** follows the *Keep Sampling Mask* approach from [DeepSeek-V3.2](https://arxiv.org/abs/2512.02556). SGLang records the vocabulary IDs that survive filtering at each position. Megatron normalizes the actor’s logits over those same IDs to obtain the conditional log-probability of the sampled token. GRPO and PPO keep their existing advantage estimators and clipped objectives.
+With Sampling Replay, Relax expands its suite of training-inference consistency techniques, offering a lightweight and robust approach for RL workflows relying on truncated sampling.
 
-## What travels from the sampler to the trainer?
+## Why Sampling Replay: From Routing Alignment to Sampling Alignment
 
-- **Sparse candidate IDs and offsets.** Rollout packs two arrays per response. One holds the IDs of all surviving candidates. The other marks where each position’s candidates begin and end. This compressed sparse row (CSR) representation requires no padding to a fixed width and no separate probability for each candidate. In the 4k benchmark, only 1.67 candidates survived per generated position on average.
-- **Probabilities computed across shards.** Each Megatron context-parallel (CP) shard selects the candidate rows for its positions. The trainer computes the conditional normalization across tensor-parallel (TP) vocabulary shards without gathering the full vocabulary.
-- **Alignment for image prompts.** An image can expand to many prompt tokens. The standard SGLang rollout path checks the expanded prefix against the training processor so that the first candidate row lines up with the first response token.
+Maintaining training-inference consistency is a core challenge in large-scale RL. This is particularly acute for MoE models running FP8 rollouts alongside BF16 training, where small numerical discrepancies compound across policy updates and destabilize training.
 
-The transfer measurements below used direct delivery of CSR data. The [implementation in PR #952](https://github.com/redai-studio/Relax/pull/952) also supports storing that data in Replay Manager and passing references in TransferQueue rows. The 19.04 MiB figure measures the candidate payload itself. A reference descriptor measures only how much the queue needs to identify it.
+Previously, Relax introduced two mechanisms to address this mismatch:
 
-## Four training runs on OpenR1MM
+- **[Rollout Routing Replay (R3)](https://arxiv.org/abs/2510.11370):** Replays expert routing decisions from the rollout phase to eliminate routing divergence in MoE models.
+- **[Score Centering](https://arxiv.org/abs/2609.20807):** Applies a policy gradient correction term to counteract bias introduced by training-inference distribution shifts.
 
-We trained Qwen3.5-35B-A3B with on-policy GRPO. Megatron used BF16 training and SGLang used W8A8 block FP8 rollout, a BF16 KV cache and FP32 GDN SSM state. Each update used 64 prompts with eight responses per prompt and a 2k-token cap per response. We set temperature to 1.0, top-p to 0.95, top-k to 64 and the learning rate to `1e-6`. The four runs used Vanilla, R3 alone, R3 + SR and R3 + SC.
+With R3 and Score Centering already in place, why add Sampling Replay?
 
-![Training accuracy, full-vocabulary entropy, gradient norm, mismatch K3 KL, absolute log-probability difference and response length across the four runs](/images/blog/sampling-replay/training-stability.webp)
+When rollouts use top-$p$ or top-$k$ truncated sampling, tokens are drawn exclusively from a filtered subset of candidates, whereas the training pass typically computes probabilities over the full vocabulary. Even when expert routing is aligned via R3, the active probability support sets between inference and training still diverge.
 
-Steps are zero-indexed. R3 stopped after 96 updates, so its final-window statistics use only the completed steps. All four runs averaged over 50% training accuracy in steps 60–79. Later, full-vocabulary entropy and the difference between training and rollout probabilities rose sharply for Vanilla. Its accuracy averaged 8.98% over its last four steps. R3 alone also degraded late in training.
+Sampling Replay addresses this directly: it records the active candidate set retained by the sampler during rollout and reuses that exact support set to normalize probabilities during training.
 
-![OpenR1MM updates, accuracy and entropy for four methods. Over steps 80–99, training accuracy was 57.72% with R3 + Sampling Replay and 57.44% with R3 + Score Centering.](/images/blog/sampling-replay/openr1mm-results.webp)
+Unlike Relax’s Score Centering implementation, Sampling Replay requires neither per-candidate probability transfers nor modifications to the policy gradient objective. By exploiting the natural sparsity of truncated support sets, it significantly cuts communication and data-processing overhead without altering existing loss formulations.
 
-::: details View training results in English
+**Rather than replacing Score Centering, Sampling Replay gives Relax users an alternative built specifically for truncated sampling—balancing training stability with minimal system overhead.**
 
-| Method | Completed updates | Training accuracy, steps 60–79 | Training accuracy, steps 80–99 | Full-vocabulary entropy, steps 80–99 |
-| --- | ---: | ---: | ---: | ---: |
-| Vanilla | 100 | 55.39% | 37.64% | 5.81 |
-| R3 | 96 | 53.33% | 15.50% | 8.32 |
-| R3 + Sampling Replay | 100 | 55.43% | **57.72%** | 0.33 |
-| R3 + Score Centering | 100 | 55.93% | **57.44%** | 0.33 |
+## Sampling Replay in Relax
 
-:::
+To integrate Sampling Replay seamlessly into our RL pipeline, we introduced three key system capabilities in Relax:
 
-R3 + SR and R3 + SC both finished the planned updates, with late full-vocabulary entropy around 0.33. Accuracy here is measured on training samples. The mismatch metrics also need care when comparing runs. SR normalizes the actor probability over the sampling support, while the corresponding SC log uses the entire vocabulary. The trajectories show how each run evolves, but their absolute heights have different denominators.
+**Sparse Support-Set Transfer.** Truncated sampling produces highly sparse candidate sets. Relax encodes these support sets using Compressed Sparse Row (CSR) format, eliminating the padding overhead of fixed-width candidate matrices. In our 4k efficiency benchmarks, each generated token position contained an average of just 1.67 active candidates.
 
-## A 69.5-fold smaller payload. What happened to step time?
+**Distributed Training Compatibility.** We integrated support-set replay directly into the Megatron Actor’s distributed execution path. It supports both Tensor Parallelism (TP) and Context Parallelism (CP), computing probabilities over the support set without gathering full-vocabulary logits, and works out of the box with existing GRPO and PPO pipelines.
 
-Using the same code version and hardware, we compared R3 + SC with R3 + SR at response caps of 2k and 4k tokens. Each step generated 512 responses. After warm-up, we averaged steps 1–5 for the 2k runs and steps 1–3 for the 4k runs. Times and payload sizes in the table are per training step.
+**Native Multimodal Support.** Relax aligns support-set token positions between rollout and training across vision-language inputs, enabling Sampling Replay for both text-only and standard multimodal RL tasks.
 
-![Candidate bytes, sample packing time, TP broadcast time and full step time under 2k and 4k response budgets](/images/blog/sampling-replay/system-cost.webp)
+## Validating Training Stability on a 35B Multimodal MoE
 
-Both 4k runs averaged about 2,650 generated tokens per response. At that load, SR used about **1/69.5** of the candidate bytes, packed samples about **3.8×** faster and completed TP broadcast about **54×** faster. A complete step still took **569.93 seconds** with SR and **562.08 seconds** with SC. The savings were local to candidate handling.
+We evaluated on-policy GRPO on Qwen3.5-35B-A3B using the OpenR1MM dataset, pairing Megatron BF16 training with SGLang W8A8 Block FP8 rollouts (BF16 KV Cache, FP32 GDN SSM State).
 
-![System efficiency at 2k and 4k response caps. At 4k, Sampling Replay reduced the candidate payload by a factor of 69.5 and took 569.93 seconds per full step.](/images/blog/sampling-replay/system-efficiency.webp)
+Sampling was configured with `temperature=1.0`, `top_p=0.95`, and `top_k=64`, using a batch of $64 \times 8$ rollouts per step, a 2k response length cap, and `lr=1e-6`. We compared four setups: Vanilla, R3, R3 + Sampling Replay, and R3 + Score Centering.
 
-::: details View system efficiency data in English
+![Training Stability under Truncated Sampling](/images/blog/sampling-replay/training-stability-en.webp)
 
-| Method | Response cap | Mean tokens per response | Candidate payload (MiB) | Sample packing (s) | TP broadcast (ms) | Full step (s) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| R3 + SC | 2k | 1,635.16 | 818.38 | 3.80 | 671.78 | 439.66 |
-| R3 + SR | 2k | 1,642.12 | 11.79 | 1.20 | 15.59 | 440.49 |
-| R3 + SC | 4k | 2,646.27 | 1,324.43 | 6.33 | 926.71 | 562.08 |
-| R3 + SR | 4k | 2,658.53 | 19.04 | 1.67 | 17.19 | 569.93 |
-| Ratio at 4k (SC / SR) | 4k | — | 69.5× | 3.8× | 54× | — |
+All four runs progressed similarly during early and mid-training, steadily climbing past 50% accuracy. Later in training, however, their stability diverged sharply.
 
-:::
+Both Vanilla and R3-only runs suffered late-stage collapse, marked by surging full-vocabulary entropy, widening training-inference divergence, and plummeting accuracy. Vanilla dropped to 8.98% average accuracy over its final four steps, while the R3-only run had to be terminated early due to instability.
 
-We also normalized the change between the two budgets by the change in actual mean response length. For each additional 1,000 tokens per response, SC added **500.49 MiB** of payload, **2.51 seconds** of packing and **252.13 milliseconds** of TP broadcast per step. SR added **7.14 MiB**, **0.46 seconds** and **1.57 milliseconds**, respectively. These increments describe the two measured points. Long reasoning traces and agentic trajectories would need their own benchmarks.
+In contrast, **both R3 + Sampling Replay and R3 + Score Centering remained stable** through the entire training schedule.
 
-## Trying the feature branch
+![OpenR1MM Truncated Sampling Results](/images/blog/sampling-replay/openr1mm-results-en.webp)
 
-As of December 10, 2026, both the implementation and the guide are under public review. See the [Sampling Replay implementation](https://github.com/redai-studio/Relax/pull/952) and the [English usage guide](https://github.com/Echo-Nie/Relax/blob/d1bebb4fe7bd395ab76e028433b93bfb1fce2332/docs/en/examples/algorithms.md#sampling-replay). The implementation covers standard SGLang text and image rollouts with the PyTorch sampler and a positive top-k. For full-vocabulary sampling without truncation, see [Score Centering](../examples/algorithms.md#score-centering-sc).
+R3 + Sampling Replay reached **57.72%** final-stage accuracy—on par with R3 + Score Centering (**57.44%**) —while keeping full-vocabulary entropy steady around 0.33.
 
-Future work includes improving end-to-end execution time and exploring [Hidden-State Sampler Replay](https://arxiv.org/pdf/2611.41862v1). We thank DeepSeek, the authors of Score Centering, the Miles community, and the SGLang and Megatron communities.
+Furthermore, R3 + Sampling Replay avoided the late-stage spikes in gradient norm and training-inference divergence seen in the collapsed baselines. (Note: because each method normalizes probabilities differently, divergence metrics are primarily used to track relative stability within each run.)
+
+In this multimodal MoE benchmark, Sampling Replay matches the training stability of Score Centering while preserving the standard GRPO policy loss.
+
+## Cutting System Overhead via Sparse Support Sets
+
+Beyond stability, Sampling Replay substantially reduces the overhead of transferring and processing candidate token data.
+
+Relax’s Score Centering implementation uses a fixed-width candidate representation, requiring both candidate token IDs and their corresponding probabilities to be transferred. By pairing Sampling Replay with CSR sparse encoding, Relax transmits only the active support set—scaling communication cost with the actual number of retained candidates rather than a fixed matrix width.
+
+To quantify these gains, we benchmarked Score Centering against Sampling Replay at 2k and 4k output budgets on identical code revisions and hardware.
+
+![Candidate Transfer and End-to-End Step Latency](/images/blog/sampling-replay/system-overhead-en.webp)
+
+At the 4k output budget, both methods generated an average response length of roughly 2,650 tokens. Under this comparable workload, Sampling Replay delivered substantial data-handling improvements:
+
+- **69.5× Candidate Payload Reduction:** Dropped from 1,324.43 MiB to 19.04 MiB per step.
+- **54× Faster TP Broadcast:** Reduced from 926.71 ms to 17.19 ms.
+- **3.8× Faster Sample Packing:** Cut from 6.33 s to 1.67 s.
+
+![Candidate Transfer and System Efficiency under Identical Environment](/images/blog/sampling-replay/system-efficiency-en.webp)
+
+As response lengths grow, the absolute overhead gap widens further.
+
+With 512 rollouts per step, normalizing by average response length shows that every additional 1,000 generated tokens per response adds **500.49 MiB** of candidate payload per step under Score Centering, compared to just **7.14 MiB** with Sampling Replay.
+
+For Long-CoT reasoning and long-horizon agentic RL tasks, sparse support-set transfers offer a clear path to relieving communication and memory bottlenecks on long sequences.
+
+It is worth noting that these local speedups do not yet translate into end-to-end step-time reductions: at the 4k budget, total step times for R3 + Score Centering and R3 + Sampling Replay were 562.08 s and 569.93 s, respectively. Optimizing the rollout data-processing pipeline to unlock end-to-end gains from sparse transfers is a key focus of our upcoming work.
+
+## What's Next
+
+With Routing Replay, Score Centering, and Sampling Replay now integrated, Relax offers flexible alignment strategies across diverse model architectures, inference precisions, and sampling regimes. For workflows using top-$p$ or top-$k$ truncated sampling, Sampling Replay provides a low-overhead alignment path; for untruncated full-vocabulary sampling, Score Centering remains a viable option for mitigating training-inference mismatch.
+
+Next, we will focus on optimizing the end-to-end execution efficiency of Sampling Replay and exploring emerging consistency techniques such as [Hidden-State Sampler Replay](https://arxiv.org/pdf/2611.41862v1) to further strengthen Relax for large-scale RL.
+
+**Sampling Replay is now available on Relax’s public feature branch. We invite the community to try it out, share feedback, and contribute.**
+
+- **GitHub:** [Relax: An Asynchronous Reinforcement Learning Engine for Omni-Modal Post-Training at Scale](https://github.com/redai-studio/Relax)
+- **Sampling Replay:** [Sampling Replay Implementation](https://github.com/redai-studio/Relax/pull/952)
+- **Documentation:** [Sampling Replay Documentation](https://github.com/redai-studio/Relax/pull/966)
+
+## Acknowledgments
+
+We thank the DeepSeek team, the Score Centering authors, and the Miles community for their pioneering work on training-inference consistency, as well as the SGLang and Megatron communities for their foundational infrastructure.
+
+We look forward to continuing to build open-source RL infrastructure alongside the community.
