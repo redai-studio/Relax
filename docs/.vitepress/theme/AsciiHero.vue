@@ -71,7 +71,7 @@ onUnmounted(() => {
 }
 
 :root:not(.dark) .hero-title {
-  color: var(--home-text);
+  color: #df4758;
 }
 
 :root:not(.dark) .hero-title,

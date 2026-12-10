@@ -534,13 +534,19 @@ body:has(.VPContent.is-home) {
 }
 
 :root:not(.dark) .VPHome .VPButton.brand {
-  --vp-button-brand-bg: var(--home-text);
-  --vp-button-brand-hover-bg: #41414e;
-  --vp-button-brand-active-bg: #19191f;
+  --vp-button-brand-bg: #ffe4e7;
+  --vp-button-brand-hover-bg: #ffd4da;
+  --vp-button-brand-active-bg: #ffc3cc;
+  --vp-button-brand-text: #981f35;
+  --vp-button-brand-hover-text: var(--vp-button-brand-text);
+  --vp-button-brand-active-text: var(--vp-button-brand-text);
+  --vp-button-brand-border: #e9a2ae;
+  --vp-button-brand-hover-border: var(--home-accent);
+  --vp-button-brand-active-border: var(--home-accent);
 }
 
 :root:not(.dark) .VPHome .VPButton.brand:focus-visible {
-  outline: 2px solid var(--home-text);
+  outline: 2px solid var(--home-accent);
   outline-offset: 3px;
 }
 
