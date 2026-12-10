@@ -20,44 +20,72 @@ EXP_NAME="${EXP_NAME:-qwen3-0.6b-ultrafeedback-dpo-gpu1}"
 now=$(date "+%Y-%m-%d-%H:%M:%S")
 
 mkdir -p log "${SAVE_DIR}"
+CKPT_ARGS=(
+    --hf-checkpoint "${HF_CHECKPOINT}"
+    --ref-load "${HF_CHECKPOINT}"
+    --megatron-to-hf-mode bridge
+    --save "${SAVE_DIR}/${EXP_NAME}"
+    --load "${SAVE_DIR}/${EXP_NAME}"
+    --save-interval "${SAVE_INTERVAL:-50}"
+)
+
+RESOURCE_ARGS=(
+    --resource '{"sft":[1,0],"actor":[1,1]}'
+    --colocate
+)
+
+DPO_ARGS=(
+    --loss-type dpo
+    --dpo-beta 0.1
+    --prompt-data "${PROMPT_DATA}"
+    --input-key prompt
+    --preference-max-length 1024
+    --preference-max-completion-length 512
+    --num-rollout "${NUM_ROLLOUT:-200}"
+    --global-batch-size "${GLOBAL_BATCH_SIZE:-32}"
+)
+
+EVAL_ARGS=(
+    --eval-prompt-data task31 "${EVAL_PROMPT_DATA}"
+    --eval-interval "${EVAL_INTERVAL:-200}"
+)
+
+PERF_ARGS=(
+    --use-dynamic-batch-size
+    --use-gloo-process-groups
+    --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-8192}"
+    --tensor-model-parallel-size 1
+    --pipeline-model-parallel-size 1
+    --context-parallel-size 1
+    --attention-dropout 0.0
+    --hidden-dropout 0.0
+    --attention-backend flash
+    --no-rope-fusion
+)
+
+OPTIMIZER_ARGS=(
+    --optimizer adam
+    --lr "${LR:-5e-7}"
+    --lr-decay-style cosine
+    --min-lr 0
+    ${OVERRIDE_OPT_PARAM_SCHEDULER:+--override-opt-param-scheduler}
+    --weight-decay 0.0
+    --clip-grad 1.0
+)
+
+MISC_ARGS=(
+    --enable-weights-backuper
+)
+
 ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train \
-    --resource '{"sft":[1,0],"actor":[1,1]}' \
-    --loss-type dpo \
-    --dpo-beta 0.1 \
-    --prompt-data "${PROMPT_DATA}" \
-    --eval-prompt-data task31 "${EVAL_PROMPT_DATA}" \
-    --eval-interval "${EVAL_INTERVAL:-200}" \
-    --input-key prompt \
-    --preference-max-length 1024 \
-    --preference-max-completion-length 512 \
-    --hf-checkpoint "${HF_CHECKPOINT}" \
-    --ref-load "${HF_CHECKPOINT}" \
-    --megatron-to-hf-mode bridge \
-    --enable-weights-backuper \
-    --save "${SAVE_DIR}/${EXP_NAME}" \
-    --load "${SAVE_DIR}/${EXP_NAME}" \
-    --save-interval "${SAVE_INTERVAL:-50}" \
-    --num-rollout "${NUM_ROLLOUT:-200}" \
-    --global-batch-size "${GLOBAL_BATCH_SIZE:-32}" \
-    --use-dynamic-batch-size \
-    --use-gloo-process-groups \
-    --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-8192}" \
-    --tensor-model-parallel-size 1 \
-    --pipeline-model-parallel-size 1 \
-    --context-parallel-size 1 \
-    --optimizer adam \
-    --lr "${LR:-5e-7}" \
-    --lr-decay-style cosine \
-    --min-lr 0 \
-    ${OVERRIDE_OPT_PARAM_SCHEDULER:+--override-opt-param-scheduler} \
-    --weight-decay 0.0 \
-    --clip-grad 1.0 \
-    --attention-dropout 0.0 \
-    --hidden-dropout 0.0 \
-    --attention-backend flash \
-    --no-rope-fusion \
-    --colocate \
+    "${CKPT_ARGS[@]}" \
+    "${RESOURCE_ARGS[@]}" \
+    "${DPO_ARGS[@]}" \
+    "${EVAL_ARGS[@]}" \
+    "${PERF_ARGS[@]}" \
+    "${OPTIMIZER_ARGS[@]}" \
+    "${MISC_ARGS[@]}" \
     "${MODEL_ARGS[@]}" 2>&1 | tee "log/${EXP_NAME}-${now}.log"

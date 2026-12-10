@@ -937,14 +937,44 @@ def test_bridge_provider_preserves_native_offload_policy(monkeypatch, distribute
 
 
 def test_bridge_distributed_model_uses_megatron_fsdp(monkeypatch):
-    module, provider = _load_model_provider(monkeypatch)
+    training = pytest.importorskip("megatron.training.training")
+    arguments = pytest.importorskip("megatron.training.arguments")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train",
+            "--use-megatron-fsdp",
+            "--use-precision-aware-optimizer",
+            "--data-parallel-sharding-strategy",
+            "optim_grads_params",
+        ],
+    )
+    args = arguments.parse_args()
+    vars(args).update(
+        vars(
+            _bridge_args(
+                use_megatron_fsdp=True,
+                use_cpu_initialization=False,
+                init_model_with_meta_device=False,
+            )
+        )
+    )
 
-    model = module.get_bridge_distributed_model(_bridge_args(use_megatron_fsdp=True), role="actor")
+    module, provider = _load_model_provider(monkeypatch)
+    # Stub model allocation, but pass the installed Core configuration helper through unchanged.
+    monkeypatch.setattr(
+        sys.modules["megatron.training.training"], "get_megatron_ddp_config", training.get_megatron_ddp_config
+    )
+    model = module.get_bridge_distributed_model(args, role="actor")
 
     assert len(model) == 1
     assert len(provider.pre_wrap_hooks) == 1
-    ddp_config = sys.modules["megatron.training.training"].get_megatron_ddp_config.return_value
-    assert provider.distributed_calls[0]["ddp_config"] is ddp_config
+    ddp_config = provider.distributed_calls[0]["ddp_config"]
+    assert isinstance(ddp_config, training.DistributedDataParallelConfig)
+    assert ddp_config.use_megatron_fsdp
+    assert ddp_config.megatron_fsdp_use_decoupled_grad
+    assert ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
     assert provider.distributed_calls == [
         {
             "wrap_with_ddp": True,
@@ -1227,6 +1257,7 @@ def test_bridge_ddp_preserves_task_head_lora_freeze_order(monkeypatch):
         ({"megatron_to_hf_mode": "raw"}, "bridge"),
         ({"custom_model_provider_path": "custom.provider"}, "custom-model-provider-path"),
         ({"lora_rank": 4}, "LoRA"),
+        ({"megatron_fsdp_version": 2}, "supports Megatron-FSDP v1"),
     ],
 )
 def test_bridge_fsdp_rejects_ignored_options_before_provider_creation(monkeypatch, overrides, match):
