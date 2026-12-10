@@ -543,7 +543,7 @@ def set_managed_opd_teacher_on_train_group(train_group: Any, teacher_manager: An
     ray.get([actor.set_teacher_manager.remote(teacher_manager) for actor in train_group._actor_handlers])
 
 
-def shutdown_managed_opd_teacher(teacher_manager: Any) -> None:
+def shutdown_managed_opd_teacher(teacher_manager: Any, *, require_confirmation: bool = False) -> None:
     if teacher_manager is None:
         return
 
@@ -557,6 +557,8 @@ def shutdown_managed_opd_teacher(teacher_manager: Any) -> None:
             ray.kill(mgr)
             logger.info("OPD teacher shut down.")
         except Exception as e:
+            if require_confirmation:
+                raise
             logger.warning(f"Failed to shut down OPD teacher: {e}")
 
 

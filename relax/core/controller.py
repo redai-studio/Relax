@@ -1617,13 +1617,19 @@ class Controller:
             await asyncio.gather(*sends)
         else:
             # Service lifecycle belongs here, not to the training rank or tensor updater.
-            engines, lock, _, counts, offsets = await manager.pool_call.remote("get_rollout_engines_and_lock")
+            managed = await manager.get_rollout_worker.remote() is not None
+            token = await manager.begin_weight_update.remote("backend") if managed else None
+            engines, lock, _, counts, offsets = await manager.pool_call.remote(
+                "get_rollout_engines_and_lock", **({"weight_token": token} if managed else {})
+            )
             if not engines or any(engine is None for engine in engines):
                 raise RuntimeError("Replacement Rollout engines are incomplete; require global restart")
             await manager.pool_call.remote("onload_weights")
-            await actor.handle.recovery_update_weights_colocate.remote(engines, lock, counts, offsets)
+            version = await actor.handle.recovery_update_weights_colocate.remote(engines, lock, counts, offsets)
             await manager.pool_call.remote("onload_kv")
             await manager.pool_call.remote("clear_num_new_engines")
+            if managed:
+                await manager.end_weight_update.remote(token, version)
         ray.get(state.end_sync.remote())
         # Every old writer is terminal and every replacement weight RPC succeeded.
         self._check_inference_recovery(state)
@@ -2017,7 +2023,10 @@ class Controller:
 
         if not self._dispose_shared_inference_task():
             self._dispose_rollout_manager()
-            self._dispose_managed_genrm()
+            try:
+                self._dispose_managed_genrm()
+            except Exception as exc:
+                logger.warning(f"GenRM shutdown failed: {exc}")
             shutdown_managed_opd_teacher(getattr(self, "_teacher_manager", None))
 
         self._shutdown_agentic_rollout_services()
@@ -2303,7 +2312,7 @@ class Controller:
             if not self._dispose_rollout_manager():
                 raise RuntimeError("Global restart halted because rollout resource release could not be confirmed")
             self._dispose_managed_genrm()
-            shutdown_managed_opd_teacher(getattr(self, "_teacher_manager", None))
+            shutdown_managed_opd_teacher(getattr(self, "_teacher_manager", None), require_confirmation=True)
         self._teacher_manager = None
         if hasattr(self.config, "_teacher_inference_manager_handle"):
             delattr(self.config, "_teacher_inference_manager_handle")

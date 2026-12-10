@@ -179,6 +179,7 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
         assert updater.weights_getter() is weights
         if mode == "export_error":
             raise RuntimeError("export failed")
+        updater.weight_version = 41
         events.append("export")
 
     updater.update_weights.side_effect = update
@@ -214,7 +215,8 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
         manager.onload_kv.remote.assert_not_called()
         manager.clear_num_new_engines.remote.assert_not_called()
     else:
-        backend.MegatronTrainRayActor.recovery_update_weights_colocate(worker, ["new"], "lock", [1], [0])
+        version = backend.MegatronTrainRayActor.recovery_update_weights_colocate(worker, ["new"], "lock", [1], [0])
+        assert version == "41"
         assert events == ["enter", "export", "clear", "exit", "destroy"]
         manager.clear_num_new_engines.remote.assert_not_called()
     assert (worker.model, worker.optimizer, worker.opt_param_scheduler) == identities

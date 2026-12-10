@@ -47,7 +47,7 @@ async def test_manual_engine_recovery_reports_whether_it_can_run(component_recov
     rpc = AsyncMock()
     replica = SimpleNamespace(
         config=make_mock_args(inference_recovery=component_recovery),
-        rollout_manager=SimpleNamespace(recover_rollout_engines=SimpleNamespace(remote=rpc)),
+        rollout_manager=SimpleNamespace(pool_call=SimpleNamespace(remote=rpc)),
         _logger=MagicMock(),
     )
     recover = Rollout.func_or_class.recover_rollout_engines
@@ -58,7 +58,7 @@ async def test_manual_engine_recovery_reports_whether_it_can_run(component_recov
         rpc.assert_not_awaited()
     else:
         assert await recover(replica) == {"status": "ok"}
-        rpc.assert_awaited_once()
+        rpc.assert_awaited_once_with("recover_rollout_engines")
 
 
 @pytest.mark.asyncio

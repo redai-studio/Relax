@@ -75,7 +75,7 @@ class StartupService:
     def __init__(self, role, trace, *, fail=None):
         self.role, self.trace, self.fail = role, trace, fail
         self._task_ref = None
-        self.handle = object()
+        self.handle = SimpleNamespace(get_rollout_worker=SimpleNamespace(remote=self.get_rollout_worker))
 
     async def set_rollout_manager(self, manager):
         self.trace.append((self.role, "rollout_manager"))
@@ -83,6 +83,9 @@ class StartupService:
             raise RuntimeError("injected manager failure")
 
     async def get_rollout_manager(self):
+        return object()
+
+    async def get_rollout_worker(self):
         drained = Future()
         drained.set_result(None)
         return SimpleNamespace(

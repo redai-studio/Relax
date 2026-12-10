@@ -40,7 +40,7 @@ from relax.distributed.replay_manager.backend.megatron import (
     log_reference_replay_metrics,
     reference_execution,
 )
-from relax.engine.inference.lifecycle import managed_weight_update
+from relax.engine.inference.lifecycle import managed_weight_update, run_on_training_rank_zero
 from relax.engine.sft.eval.runner import run_sft_eval
 from relax.engine.sft.image_prefetch import SFTImagePrefetch
 from relax.engine.sft.predict.runner import run_sft_predict
@@ -3095,7 +3095,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
     def recovery_update_weights_colocate(
         self, engines: list, engine_lock: Any, engine_gpu_counts: list[int], engine_gpu_offsets: list[int]
-    ) -> None:
+    ) -> str:
         """Push the existing CPU Actor backup without waking or rotating
         training state."""
         if (
@@ -3122,6 +3122,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     clear_memory()
         finally:
             destroy_process_groups()
+        return str(self.weight_updater.weight_version)
 
     @timer
     @managed_weight_update
@@ -3225,8 +3226,10 @@ class MegatronTrainRayActor(TrainRayActor):
                 engine_gpu_offsets=engine_gpu_offsets,
             )
             dist.barrier(group=get_gloo_group())
-            if dist.get_rank() == 0:
-                ray.get(self.rollout_manager.pool_call.remote("clear_num_new_engines"))
+            run_on_training_rank_zero(
+                lambda: ray.get(self.rollout_manager.pool_call.remote("clear_num_new_engines")),
+                phase="Rollout engine registration",
+            )
 
         with self._train_state_offloader.disable_during_update():
             print_memory("before update_weights")
@@ -3292,14 +3295,16 @@ class MegatronTrainRayActor(TrainRayActor):
             self.weight_updater.resume_generation_after_sync()
 
     def _onload_rollout_weights(self, *, include_kv: bool = False) -> None:
-        if dist.get_rank() == 0:
+        def onload() -> None:
             # DCS health probes generate a token, so Hybrid must restore KV too.
             handles = [self.rollout_manager.pool_call.remote("onload" if include_kv else "onload_weights")]
             append_managed_opd_teacher_onload_handle(handles, self)
             ray.get(handles)
 
+        run_on_training_rank_zero(onload, phase="Rollout weights onload")
+
     def _onload_rollout_kv(self, *, include_kv: bool = True) -> None:
-        if dist.get_rank() == 0:
+        def onload() -> None:
             handles = (
                 [self.rollout_manager.pool_call.remote("onload_kv")] if include_kv and self._per_step_rollout else []
             )
@@ -3307,6 +3312,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 handles.extend(manager.onload.remote() for manager in self.genrm_manager)
             if handles:
                 ray.get(handles)
+
+        run_on_training_rank_zero(onload, phase="Rollout KV onload")
 
     @timer
     def update_weights_fully_async(
@@ -3330,8 +3337,6 @@ class MegatronTrainRayActor(TrainRayActor):
 
         dist.barrier(group=get_gloo_group())
         print_memory("before update_weights")
-
-        from relax.engine.inference.lifecycle import run_on_training_rank_zero
 
         task_manager = self.inference_manager
         policy_token = dcs_token

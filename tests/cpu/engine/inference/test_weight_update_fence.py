@@ -10,7 +10,7 @@ import ray
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from relax.engine.inference.lifecycle import managed_weight_update
+from relax.engine.inference.lifecycle import managed_weight_update, run_on_training_rank_zero
 
 
 def _rank(rank: int, rendezvous: str, directory: str, fail: bool | str) -> None:
@@ -42,8 +42,13 @@ def _rank(rank: int, rendezvous: str, directory: str, fail: bool | str) -> None:
             nonlocal entered
             entered = True
             dist.all_reduce(value, group=group)
-            if fail == "body" and rank == 1:
-                raise RuntimeError("rank-local post-sync failed")
+
+            def onload():
+                if fail == "body":
+                    raise RuntimeError("KV onload failed")
+
+            run_on_training_rank_zero(onload, phase="Rollout KV onload")
+            dist.all_reduce(value, group=group)
 
     import torch
 
@@ -77,12 +82,12 @@ def test_weight_fence_outcome_reaches_all_ranks_before_collectives(tmp_path, fai
             process.join(timeout=5)
     results = [(tmp_path / f"rank-{rank}.txt").read_text() for rank in range(2)]
     if fail == "body":
-        assert all("Policy weight synchronization failed on ranks [1]" in result for result in results)
+        assert all("KV onload failed" in result for result in results)
         assert not list(tmp_path.glob("end-*.txt"))
     elif fail:
         assert results == ["entered=False,error=Inference weight-update fence failed: RuntimeError"] * 2
     else:
-        assert results == ["entered=True,sum=2"] * 2
+        assert results == ["entered=True,sum=4"] * 2
 
 
 @pytest.mark.parametrize("transport", ["megatron", "dcs", "fsdp"])

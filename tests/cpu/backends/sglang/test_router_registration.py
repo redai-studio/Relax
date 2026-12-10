@@ -169,6 +169,7 @@ def _make_engine(sglang_engine_module):
     engine.server_port = 8000
     engine._router_worker_id = None
     engine._router_unregister_submitted = False
+    engine._router_registration_pending = False
     engine._evicted = threading.Event()
     return engine
 
@@ -454,6 +455,25 @@ def test_unregister_rejects_ambiguous_exact_and_dp_rank_workers(monkeypatch, sgl
     assert requests.deletes == []
 
 
+def test_shutdown_distinguishes_unsubmitted_and_unacknowledged_registration(monkeypatch, sglang_engine_module):
+    requests = _RouterRequests(worker_lists=[[]])
+    monkeypatch.setattr(sglang_engine_module, "requests", requests)
+    engine = _make_engine(sglang_engine_module)
+    engine.args.rollout_external = False
+    engine.shutdown()
+    assert not requests.gets and not requests.deletes
+
+    def lose_response(*args, **kwargs):
+        raise ReadTimeout()
+
+    engine = _make_engine(sglang_engine_module)
+    engine.args.rollout_external = False
+    monkeypatch.setattr(requests, "post", lose_response)
+    assert not engine.register_to_router()
+    with pytest.raises(RuntimeError, match="router removal is unconfirmed"):
+        engine.shutdown()
+
+
 def test_unregister_can_retry_after_worker_is_not_listed_yet(monkeypatch, sglang_engine_module):
     requests = _RouterRequests(
         worker_lists=[
@@ -699,6 +719,7 @@ def test_pd_shutdown_kills_owned_server_even_if_unregister_raises(monkeypatch, s
 
     engine = _pd_engine(sglang_engine_module)
     engine.args.rollout_external = False
+    engine._router_worker_id = "registered"
     engine.process = SimpleNamespace(pid=123, is_alive=lambda: True)
     unregister = Mock(side_effect=RuntimeError("router is unavailable"))
     killed = Mock()
@@ -830,3 +851,21 @@ def test_pd_id_cleanup_rejects_url_shared_with_another_generation(monkeypatch, s
     )
     assert not sglang_engine_module.remove_dead_router_worker("http://router:3000", old["url"], cleanup)
     assert requests.deletes == []
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_registration_without_worker_id_can_remove_owned_worker(monkeypatch, sglang_engine_module, lost_reply):
+    router = _RouterRequests()
+    engine = _make_engine(sglang_engine_module)
+
+    def accept(url, json, timeout):
+        router.worker_lists = [[{"id": "owned", "url": json["url"], "metadata": json.get("labels", {})}]]
+        if lost_reply:
+            raise ReadTimeout("accepted")
+        return _Response(202)
+
+    monkeypatch.setattr(router, "post", accept)
+    monkeypatch.setattr(sglang_engine_module, "requests", router)
+    assert engine.register_to_router() is not lost_reply
+    assert engine.unregister_from_router()
+    assert router.deletes == ["http://router:30000/workers/owned"]
