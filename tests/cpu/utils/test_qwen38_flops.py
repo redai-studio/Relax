@@ -332,6 +332,20 @@ def test_qwen38_flops_resolved_ple_freeze_state_prices_force_frozen_lookup(qwen3
     assert resolved < trainable
 
 
+def test_qwen38_flops_partially_frozen_ple_bucket_refuses_estimate(qwen38_config):
+    # The force-frozen lookup plus a regex that freezes only key_proj leaves
+    # the projections bucket partially frozen; the resolved state must refuse
+    # the estimate instead of collapsing the bucket to the trainable side and
+    # over-counting the frozen key weights' backward work.
+    policy = {
+        "train_backend": "fsdp_turbo",
+        "freeze_params_name_list": [r"\.ple\.key_proj\.weight$"],
+        "resolved_ple_freeze": (True, None),
+    }
+    result, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **policy)
+    assert result == 0.0
+
+
 def test_qwen38_flops_uncertified_vision_regex_skips_estimate(qwen38_config):
     # Without the resolved post-freeze state, a regex that touches the
     # vision tree cannot be certified as a whole-scope freeze; the estimator

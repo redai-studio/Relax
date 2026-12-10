@@ -141,7 +141,16 @@ def _estimate_qwen38_flops(
     if resolved_ple_freeze is not None:
         # Post-build parameter state, authoritative: without VP the build
         # force-freezes the n-gram lookup table, which the freeze regexes do
-        # not describe.
+        # not describe. Each bucket is fully frozen (True), fully trainable
+        # (False), or partially frozen (None); whole-bucket scoring cannot
+        # price a partial freeze, so refuse instead of over-counting the
+        # frozen weights' backward work.
+        if resolved_ple_freeze[0] is None or resolved_ple_freeze[1] is None:
+            logger.warning(
+                "Qwen3.8 MFU cannot score partially frozen PLE buckets (lookup=%s, projections=%s); "
+                "refusing the estimate." % (resolved_ple_freeze[0], resolved_ple_freeze[1])
+            )
+            return 0.0
         frozen_ple = [bool(resolved_ple_freeze[0])] + [bool(resolved_ple_freeze[1])] * (len(ple_parameters) - 1)
     else:
         frozen_ple = [

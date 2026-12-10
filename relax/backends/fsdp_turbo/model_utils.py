@@ -1439,6 +1439,18 @@ def _exclude_frozen_visual_from_fsdp(model: torch.nn.Module, fsdp_plan: Any) -> 
     return True
 
 
+def _bucket_freeze_state(seen: int, frozen_count: int) -> bool | None:
+    """Map a counted parameter bucket to fully frozen / trainable / partial.
+
+    Returns True when every parameter is frozen, False when none is (or the
+    bucket is empty), and None when the bucket mixes both — whole-bucket
+    scoring cannot price that mix.
+    """
+    if seen == 0 or frozen_count == 0:
+        return False
+    return True if frozen_count == seen else None
+
+
 def _resolved_vision_freeze_state(model: torch.nn.Module) -> tuple[bool | None, bool | None] | None:
     """Aggregate the visual subtree's actual freeze scopes after the policy.
 
@@ -1463,42 +1475,38 @@ def _resolved_vision_freeze_state(model: torch.nn.Module) -> tuple[bool | None, 
         else:
             projection_seen += 1
             projection_frozen += frozen
-
-    def _scope_state(seen: int, frozen_count: int) -> bool | None:
-        if seen == 0 or frozen_count == 0:
-            return False
-        return True if frozen_count == seen else None
-
     if not tower_seen and not projection_seen:
         return None
-    return (_scope_state(tower_seen, tower_frozen), _scope_state(projection_seen, projection_frozen))
+    return (_bucket_freeze_state(tower_seen, tower_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
 
 
-def _resolved_ple_freeze_state(model: torch.nn.Module) -> tuple[bool, bool] | None:
+def _resolved_ple_freeze_state(model: torch.nn.Module) -> tuple[bool | None, bool | None] | None:
     """Aggregate the PLE parameters' actual freeze state after the build.
 
-    Returns (lookup_frozen, projections_frozen). The non-VP build materializes
-    the CPU n-gram lookup table with a forced freeze, so the freeze regexes do
-    not describe it; the built parameters are the authoritative state. Mixed
-    per-layer states collapse to the trainable side, which the estimator over-
-    counts rather than under-counts. Returns None when the model has no PLE
-    parameters.
+    Each bucket is True (fully frozen), False (fully trainable), or None
+    (partially frozen — e.g. the force-frozen lookup plus a regex that freezes
+    only ``key_proj``). The Qwen3.8 MFU estimator scores whole buckets only, so
+    a partial bucket must refuse the estimate instead of collapsing it to the
+    trainable side and over-counting the frozen weights' backward work. The
+    non-VP build materializes the CPU n-gram lookup table with a forced freeze,
+    so the freeze regexes do not describe it; the built parameters are the
+    authoritative state. Returns None when the model has no PLE parameters.
     """
-    lookup_frozen = None
-    projections_frozen = True
-    saw_projection = False
+    lookup_seen = lookup_frozen = 0
+    projection_seen = projection_frozen = 0
     for name, param in model.named_parameters():
         if ".ple." not in name:
             continue
+        frozen = not param.requires_grad
         if name.endswith("ple_embedding.ngram_embedding.weight"):
-            frozen = not param.requires_grad
-            lookup_frozen = frozen if lookup_frozen is None else (lookup_frozen and frozen)
+            lookup_seen += 1
+            lookup_frozen += frozen
         else:
-            saw_projection = True
-            projections_frozen = projections_frozen and not param.requires_grad
-    if lookup_frozen is None:
+            projection_seen += 1
+            projection_frozen += frozen
+    if not lookup_seen and not projection_seen:
         return None
-    return (lookup_frozen, projections_frozen if saw_projection else True)
+    return (_bucket_freeze_state(lookup_seen, lookup_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
 
 
 def _materialize_frozen_visual(model: torch.nn.Module, fsdp_plan: Any, master_dtype: torch.dtype) -> None:
