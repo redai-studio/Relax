@@ -110,6 +110,7 @@ def test_engine_shutdown_confirms_entire_captured_process_tree(monkeypatch, sgla
     engine = SimpleNamespace(
         args=SimpleNamespace(rollout_external=False),
         process=Mock(pid=100),
+        _router_worker_id="registered",
         server_host="engine",
         server_port=1,
         unregister_from_router=Mock(side_effect=lambda **_kwargs: events.append("unregister")),

@@ -6,7 +6,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -44,6 +44,7 @@ class AdmittedRequest:
     trace_id: str | None = None
     dispatched: bool = False
     finished: bool = False
+    release_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
     released: bool = False
     unconfirmed_poster: Any = None
 
@@ -224,18 +225,11 @@ class InferenceRequestExecutor:
             raise GenerationAborted()
         upstream = build(request.target)
         request.dispatched = True
-        if self._send_request is not None:
-            try:
-                return await self._send_request(upstream)
-            except DistributedPostUnconfirmed as exc:
-                request.unconfirmed_poster = exc.poster
-                raise
-            except REQUEST_NOT_SENT_ERRORS:
-                request.dispatched = False
-                raise
 
         async def send_upstream() -> httpx.Response:
             try:
+                if self._send_request is not None:
+                    return await self._send_request(upstream)
                 return await self.client.send(upstream, stream=True)
             except REQUEST_NOT_SENT_ERRORS:
                 request.dispatched = False
@@ -244,10 +238,18 @@ class InferenceRequestExecutor:
         send = asyncio.create_task(send_upstream())
         try:
             return await asyncio.shield(send)
+        except DistributedPostUnconfirmed as exc:
+            request.unconfirmed_poster = exc.poster
+            raise
         except asyncio.CancelledError:
 
             async def consume() -> None:
-                response = await send
+                try:
+                    response = await send
+                except DistributedPostUnconfirmed as exc:
+                    # Caller cleanup may already have retained the permit.
+                    await self._fail_transport(request, exc.poster)
+                    return
                 if response.headers.get("content-type", "").startswith("text/event-stream"):
                     outcome = StreamOutcome()
                     try:
@@ -256,6 +258,8 @@ class InferenceRequestExecutor:
                     finally:
                         await response.aclose()
                     request.finished = outcome.finished and response.status_code < 500
+                    if outcome.done and outcome.error and response.status_code < 500:
+                        await self.manager_call("end_error_stream", request.permit, request.model_id)
                 else:
                     await self._read_body(request, response)
 
@@ -313,6 +317,7 @@ class InferenceRequestExecutor:
         target: str | None = None,
         abort_event: asyncio.Event | None = None,
         replay_rid: str | None = None,
+        dispatched: asyncio.Event | None = None,
     ) -> Any:
         """Execute internal rollout directly, without re-entering its Serve
         deployment."""
@@ -332,6 +337,10 @@ class InferenceRequestExecutor:
             if replay_rid is not None:
                 request.rid = replay_rid
             assign_backend_rids(request, payload)
+            if abort_event is not None and abort_event.is_set():
+                raise GenerationAborted
+            if dispatched is not None:
+                dispatched.set()
             response = await self.send(
                 request,
                 lambda target: self.client.build_request("POST", f"{target}/generate", json=payload, headers=headers),
@@ -354,23 +363,20 @@ class InferenceRequestExecutor:
             if cancelled and request.unconfirmed_poster is None:
                 raise asyncio.CancelledError
 
+    async def _fail_transport(self, request: AdmittedRequest, poster: Any) -> None:
+        await self.manager_call(
+            "fail_request_transport", request.permit, request.model_id, request.engine_rids or (request.rid,), poster
+        )
+
     async def release(self, request: AdmittedRequest) -> None:
         """Return completed permits and retain requests with uncertain
         outcomes."""
-        if request.released:
-            return
-        request.released = True
-        try:
-            if request.unconfirmed_poster is not None:
-                await self.manager_call(
-                    "fail_request_transport",
-                    request.permit,
-                    request.model_id,
-                    request.engine_rids or (request.rid,),
-                    request.unconfirmed_poster,
-                )
+        async with request.release_lock:
+            if request.released:
                 return
-            if request.dispatched and not request.finished:
+            if request.unconfirmed_poster is not None:
+                await self._fail_transport(request, request.unconfirmed_poster)
+            elif request.dispatched and not request.finished:
                 # The abort endpoint acknowledges submission, not scheduler exit.
                 await self.abort(request)
                 await self.manager_call(
@@ -381,8 +387,7 @@ class InferenceRequestExecutor:
                 )
             else:
                 await self.manager_call("complete_request", request.permit)
-        except Exception as exc:
-            logger.warning("Failed to clean up inference request %s (permit %s): %s", request.rid, request.permit, exc)
+            request.released = True
 
     async def abort(self, request: AdmittedRequest) -> None:
         """Send an abort for the request to the engines that may run it.

@@ -391,17 +391,27 @@ async def managed_teacher(pool, monkeypatch):
         await teacher.dispose()
 
 
-async def test_managed_delta_pool_drains_cancelled_score_before_phase_handoff(pool, managed_teacher):
+async def test_managed_delta_pool_drains_cancelled_score_before_phase_handoff(pool, managed_teacher, monkeypatch):
     _, _, engines, _, released, arrived = pool
     manager, backend, _ = managed_teacher
+    teacher = manager.models["teacher", "A"]
     try:
         score = asyncio.create_task(manager.dispatch("teacher", "A", "score", "B", {"input_ids": [77]}))
         await asyncio.wait_for(arrived[77].wait(), 3)
         score.cancel()
         with pytest.raises(asyncio.CancelledError):
             await score
+        draining = asyncio.Event()
+        drain = teacher._drain_delta
+
+        async def observed_drain():
+            draining.set()
+            await drain()
+            assert released[77].is_set(), "Teacher drain returned while scoring was blocked"
+
+        monkeypatch.setattr(teacher, "_drain_delta", observed_drain)
         handoff = asyncio.create_task(manager.switch("startup"))
-        await asyncio.sleep(0)
+        await asyncio.wait_for(draining.wait(), 3)
         backend.offload.assert_not_called()
         released[77].set()
         await asyncio.wait_for(handoff, 3)

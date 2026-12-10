@@ -65,7 +65,7 @@ def test_managed_weight_sync_releases_topology_lease_on_all_exit_paths(monkeypat
     monkeypatch.setattr(actor_module, "print_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(actor_module, "run", asyncio.run)
     monkeypatch.setattr(actor_module.ray, "get", lambda value, **kwargs: value)
-    manager = SimpleNamespace(set_weight_updating=SimpleNamespace(remote=Mock(return_value=True)))
+    manager = SimpleNamespace(pool_call=SimpleNamespace(remote=Mock(return_value=True)))
     lock = SimpleNamespace(
         acquire=SimpleNamespace(remote=Mock(return_value=True)),
         release=SimpleNamespace(remote=Mock()),
@@ -78,6 +78,7 @@ def test_managed_weight_sync_releases_topology_lease_on_all_exit_paths(monkeypat
     for _rank in range(2):
         actor = object.__new__(actor_module.MegatronTrainRayActor)
         actor.args = SimpleNamespace(rollout_http_timeout=10)
+        actor.inference_manager = None
         actor._managed_lora_publication = True
         actor.rollout_manager = manager
         actor._weight_sync_lock = lock
@@ -97,7 +98,10 @@ def test_managed_weight_sync_releases_topology_lease_on_all_exit_paths(monkeypat
         assert results == [None, None]
     else:
         assert_rank_errors(results, f"{failure} failed")
-    assert [call.args for call in manager.set_weight_updating.remote.call_args_list] == [(True,), (False,)]
+    assert [call.args for call in manager.pool_call.remote.call_args_list] == [
+        ("set_weight_updating", True),
+        ("set_weight_updating", False),
+    ]
     assert lock.release.remote.call_count == (0 if failure == "acquire" else 1)
 
 
@@ -108,7 +112,7 @@ def test_single_rank_actor_fwd_initialization_failure_exits_all_trainers(monkeyp
     monkeypatch.setattr(actor_module, "print_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(actor_module, "run", asyncio.run)
     monkeypatch.setattr(actor_module.ray, "get", lambda value, **kwargs: value)
-    manager = SimpleNamespace(set_weight_updating=SimpleNamespace(remote=Mock(return_value=True)))
+    manager = SimpleNamespace(pool_call=SimpleNamespace(remote=Mock(return_value=True)))
     lock = SimpleNamespace(
         acquire=SimpleNamespace(remote=Mock(return_value=True)), release=SimpleNamespace(remote=Mock())
     )
@@ -129,6 +133,7 @@ def test_single_rank_actor_fwd_initialization_failure_exits_all_trainers(monkeyp
             else:
                 client._backend.init_process_groups_for_actor_fwd_ref.side_effect = RuntimeError("one rank failed")
         actor = object.__new__(actor_module.MegatronTrainRayActor)
+        actor.inference_manager = None
         actor._managed_lora_publication = True
         actor.rollout_manager, actor._weight_sync_lock = manager, lock
         actor.checkpoint_engine_client = client
@@ -141,7 +146,10 @@ def test_single_rank_actor_fwd_initialization_failure_exits_all_trainers(monkeyp
     )
     assert all(actor.checkpoint_engine_client.update_weights_for_rollout.call_count == 0 for actor in actors)
     lock.release.remote.assert_called_once()
-    assert [call.args for call in manager.set_weight_updating.remote.call_args_list] == [(True,), (False,)]
+    assert [call.args for call in manager.pool_call.remote.call_args_list] == [
+        ("set_weight_updating", True),
+        ("set_weight_updating", False),
+    ]
 
 
 @pytest.mark.parametrize("managed", [False, True])
@@ -149,10 +157,15 @@ def test_manager_assignment_configures_publication_on_every_training_rank(monkey
     monkeypatch.setattr(actor_module.ray, "get", lambda value, **kwargs: value)
     config = object() if managed else None
     lock = object()
+
+    def pool_call(method, *args):
+        return {"set_train_parallel_config": None, "get_weight_sync_lock": lock, "get_lora_training_config": config}[
+            method
+        ]
+
     manager = SimpleNamespace(
-        set_train_parallel_config=SimpleNamespace(remote=Mock()),
-        get_weight_sync_lock=SimpleNamespace(remote=Mock(return_value=lock)),
-        get_lora_training_config=SimpleNamespace(remote=Mock(return_value=config)),
+        get_rollout_worker=SimpleNamespace(remote=Mock(return_value=None)),
+        pool_call=SimpleNamespace(remote=Mock(side_effect=pool_call)),
     )
     for rank in (0, 1):
         actor = object.__new__(actor_module.MegatronTrainRayActor)
@@ -175,7 +188,7 @@ def test_manager_assignment_configures_publication_on_every_training_rank(monkey
             backend.configure_lora_publication.assert_called_once_with(config, manager)
         else:
             backend.configure_lora_publication.assert_not_called()
-    manager.set_train_parallel_config.remote.assert_called_once()
+    assert [c.args for c in manager.pool_call.remote.call_args_list].count(("set_train_parallel_config", {})) == 1
 
 
 @pytest.fixture

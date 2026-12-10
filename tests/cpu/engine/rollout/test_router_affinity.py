@@ -13,7 +13,10 @@ from relax.utils.types import Sample
 sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
 
 
-async def test_generate_resumes_preencoded_prompt_after_tokens_decode_to_empty_text(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("managed", [False, True])
+async def test_generate_resumes_preencoded_prompt_after_tokens_decode_to_empty_text(
+    monkeypatch: pytest.MonkeyPatch, managed
+):
     args = SimpleNamespace(
         use_opd=False,
         ci_test=False,
@@ -57,6 +60,31 @@ async def test_generate_resumes_preencoded_prompt_after_tokens_decode_to_empty_t
 
     monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: state)
     monkeypatch.setattr(sglang_rollout, "post", post)
+    if managed:
+        import json
+        from unittest.mock import AsyncMock
+
+        import httpx
+
+        from relax.utils import http_utils
+
+        state.abort_event = asyncio.Event()
+        admitted = AsyncMock(return_value=("http://engine", "default", False, "permit"))
+        complete = AsyncMock()
+
+        async def dispatch(role, model, method, *args):
+            return await {"admit_request": admitted, "complete_request": complete}[method](*args)
+
+        args._inference_manager_handle = SimpleNamespace(dispatch=SimpleNamespace(remote=dispatch))
+
+        async def transport(request):
+            if not requests:
+                state.abort_event.set()
+                await asyncio.sleep(0)
+            return httpx.Response(200, json=await post(str(request.url), json.loads(request.content)))
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(transport))
+        monkeypatch.setattr(http_utils, "_http_client", client)
     sample = Sample(prompt="readable prompt", metadata={"prompt_token_ids": [20, 21]}, tokens=[10])
     params = {"max_new_tokens": 2, "skip_special_tokens": True}
 
@@ -66,7 +94,11 @@ async def test_generate_resumes_preencoded_prompt_after_tokens_decode_to_empty_t
     assert partial.response_length == 1
     assert partial.tokens == partial.rollout_tokens == [20, 21, 11]
 
+    if managed:
+        state.abort_event.clear()
     result = await sglang_rollout.generate_and_rm(args, partial, params.copy())
+    if managed:
+        await client.aclose()
 
     assert requests == [([20, 21], 2), ([20, 21, 11], 1)]
     assert result.status is Sample.Status.COMPLETED

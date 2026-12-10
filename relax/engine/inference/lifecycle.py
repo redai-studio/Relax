@@ -118,24 +118,8 @@ def managed_weight_update(fn: Callable[..., Any]) -> Callable[..., Any]:
 
         source = "dcs" if getattr(self, "_use_dcs_hybrid_weight_sync", False) else "backend"
         token = rank_zero(lambda: ray.get(manager.begin_weight_update.remote(source)))
-        local_error = None
-        result = None
-        try:
-            kwargs["weight_token"] = token
-            result = fn(self, *args, **kwargs)
-        except Exception as exc:
-            local_error = exc
-        if group is not None:
-            failures = [None] * dist.get_world_size(group=group)
-            failure = f"{type(local_error).__name__}: {local_error}" if local_error is not None else None
-            dist.all_gather_object(failures, failure, group=group)
-            if any(item is not None for item in failures):
-                failed_ranks = [rank for rank, item in enumerate(failures) if item is not None]
-                raise RuntimeError(
-                    f"Policy weight synchronization failed on ranks {failed_ranks}: {failures}"
-                ) from local_error
-        elif local_error is not None:
-            raise local_error
+        kwargs["weight_token"] = token
+        result = fn(self, *args, **kwargs)
         rank_zero(lambda: ray.get(manager.end_weight_update.remote(token, committed_policy_weight_version(self))))
         return result
 
@@ -148,6 +132,8 @@ def run_on_training_rank_zero(function: Callable[[], Any], *, phase: str) -> Any
 
     from relax.utils.distributed_utils import get_gloo_group
 
+    if not dist.is_initialized():
+        return function()
     group = get_gloo_group()
     outcome = [None]
     if dist.get_rank(group) == 0:

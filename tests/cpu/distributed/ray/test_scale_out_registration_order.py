@@ -538,4 +538,4 @@ async def test_native_scale_out_monitor_only_cleans_registrations_for_elastic_jo
 
     assert result.success
     callback = group.cleanup_confirmed_dead_engine if autoscaler_enabled else None
-    monitor.assert_called_once_with(group, args, on_actor_dead=callback)
+    monitor.assert_called_once_with(group, args, on_actor_dead=callback, retirement_lock=manager._retirement_lock)

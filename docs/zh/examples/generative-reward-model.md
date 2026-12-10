@@ -216,7 +216,7 @@ python3 relax/entrypoints/train.py \
     --rm-type dapo-genrm
 ```
 
-**Colocated / Shared**（大 GenRM，新增）：把 rollout 和 genrm 都设为 actor 的全部 GPU；框架自动识别为 shared 模式，让两个引擎通过 `mem_fraction_static` 切分每张 GPU 的显存：
+**Colocated / Shared**（大 GenRM，新增）：把 rollout 和 genrm 都设为 actor 的全部 GPU；框架自动识别为 shared 模式，在 Rollout 和 GenRM 评分阶段之间交接 GPU：
 
 ```bash
 python3 relax/entrypoints/train.py \
@@ -247,7 +247,7 @@ Shared bundles 始终注册独立的 `genrm` 阶段，与 `--defer-reward-to-pos
 
 
 
-手动评分时不指定 `--defer-reward-to-post-process`。生成请求结束后，通过 `args._inference_phase_coordinator.switch.remote("genrm")` 切换并等待完成，再调用普通 `/genrm/generate` 接口；请求全部完成后切回 `"inference"`，用 `try/finally` 保证恢复。也可以使用 `async_inference_phase(args, "genrm")` 完成交接和恢复，该上下文本身不会创建 deferred 队列。休眠模型拒绝请求，不会因请求自动唤醒。每个任务只使用一个阶段编排者，不在仍活跃的生成请求内部强行切阶段，也不与独立的自动阶段循环并行切换。
+托管 Worker 在独立进程中运行。依赖 `get_local_rollout_manager()` 的手动评分 hook 需要改用阶段协调器。手动评分时不指定 `--defer-reward-to-post-process`。生成请求结束后，通过 `args._inference_phase_coordinator.switch.remote("genrm")` 切换并等待完成，再调用普通 `/genrm/generate` 接口；请求全部完成后切回 `"inference"`，用 `try/finally` 保证恢复。也可以使用 `async_inference_phase(args, "genrm")` 完成交接和恢复，该上下文本身不会创建 deferred 队列。休眠模型拒绝请求，不会因请求自动唤醒。每个任务只使用一个阶段编排者，不在仍活跃的生成请求内部强行切阶段，也不与独立的自动阶段循环并行切换。
 
 **Fully-Async 模式**：
 
@@ -528,7 +528,7 @@ print(response)  # "1" 或 "0"
 2. **选对 colocate 子模式**：
    - GenRM 较小、能放在部分 GPU 上时（如 4B reward model 用 4 GPU），用 **Split**。
    - GenRM 较大、需要全集群 TP 时（如 30B MoE 用 TP=8），用 **Shared**。Shared 模式还能避免「GenRM 太大装不下 4 GPU、Rollout 又被挤压」的两难。
-3. **Shared 模式下谨慎设置 `mem_fraction_static`**：单卡上各引擎之和 ≤ 0.9。常用起点：rollout 0.6、genrm 0.3。
+3. **Shared 模式下谨慎设置 `mem_fraction_static`**：按各引擎运行阶段的显存需求分别设置。常用起点：rollout 0.6、genrm 0.3。
 4. **设置合适的上下文长度**：引擎配置中的 `max_context_len` 应能容纳最长的 prompt + 响应组合。
 5. **使用低采样温度**：温度 0.1 可产生确定性的评估结果；仅在需要评估多样性时提高。
 6. **监控健康状态**：定期检查 `/health` 端点，确保 GenRM 引擎正常运行。
@@ -553,7 +553,7 @@ print(response)  # "1" 或 "0"
 
 ### Shared 模式 OOM 或引擎初始化失败
 
-如果 shared 模式启动时 OOM 或 cuda graph capture 失败，降低一个或两个引擎的 `mem_fraction_static`，让单卡之和 ≤ 0.9。对大 MoE GenRM，可能还需要禁用 cuda graph 或减小 `max_context_len`。
+如果 shared 模式启动时 OOM 或 cuda graph capture 失败，降低发生 OOM 的引擎的 `mem_fraction_static`。对大 MoE GenRM，可能还需要禁用 cuda graph 或减小 `max_context_len`。
 
 ### 引擎初始化超时
 

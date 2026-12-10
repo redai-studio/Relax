@@ -29,7 +29,7 @@ The service uses SGLang engines to perform preference evaluation:
 
 Standard SGLang tasks without `--colocate` use the common inference owner and request executor for GenRM. Each judge keeps its own checkpoint and GPU slice; Actor weight updates do not change judge weights. Requests resolve current replica addresses, so an engine replacement can change its port without leaving the service with a stale address cache. The existing `route_key` and sampling configuration remain applicable.
 
-Tasks with custom lifecycle or generation hooks, Agentic rollout, or external rollout engines retain their existing orchestration. Colocated tasks also retain their existing offload/onload coordination, including split bundles that the Actor reuses during training.
+For managed colocated tasks, the coordinator drains requests and releases the active role before another role loads on the same bundles.
 
 ### Colocated Mode
 
@@ -41,7 +41,7 @@ When colocated with the Actor (sharing GPU resources), GenRM supports offload/on
 Two colocate sub-modes are auto-detected from the GPU allocation:
 
 - **Split** (`rollout_num_gpus + genrm_num_gpus == actor_total_gpus`): GenRM and Rollout occupy disjoint bundles.
-- **Shared** (`rollout_num_gpus == genrm_num_gpus == actor_total_gpus`): GenRM and Rollout occupy the same bundles, splitting each GPU's memory via SGLang `mem_fraction_static`. GenRM reads its `mem_fraction_static` from `--genrm-engine-config`. GenRM never sources weights from the Actor; onload only resumes its KV cache and CUDA graphs.
+- **Shared** (`rollout_num_gpus == genrm_num_gpus == actor_total_gpus`): Rollout and GenRM take turns on the same bundles. The coordinator switches from generation to the GenRM scoring phase. Each model uses its own memory fraction while active.
 
 See [GenRM example](/en/examples/generative-reward-model) for full configuration.
 
