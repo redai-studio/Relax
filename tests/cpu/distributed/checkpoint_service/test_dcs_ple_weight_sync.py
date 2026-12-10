@@ -539,14 +539,17 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     if expect_raw or expect_hf:
                         assert converter_calls == ["init", "configs"]
                         assert cache_releases == [True]
-                        assert backend.weight_version == previous_version + 1
+                        if not actor_fwd_only:
+                            # An actor_fwd-only refresh reaches the reference
+                            # model only: the ordinal must not advance (F3).
+                            assert backend.weight_version == previous_version + 1
                     else:
                         assert converter_calls == cache_releases == []
                     # Only a sync that reaches the rollout engines publishes a new
-                    # ordinal. An actor_fwd-only refresh moves tensors to the
-                    # reference model but leaves generation on the previous
-                    # version, so its label must not advance.
-                    assert backend.weight_version == (0 if actor_fwd_only else step + 1)
+                    # ordinal: an actor_fwd-only refresh leaves generation on the
+                    # previous version. skip_ple steps already assert per-send.
+                    if not skip_ple:
+                        assert backend.weight_version == (0 if actor_fwd_only else step + 1)
                     dist.barrier(group=dist.group.WORLD)
         from relax.backends.megatron.weight_update import common
         from relax.distributed.checkpoint_service import utils as checkpoint_utils
