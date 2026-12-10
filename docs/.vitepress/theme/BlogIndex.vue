@@ -118,7 +118,7 @@ const formatDate = (date: string) =>
   height: 8px;
   margin-right: 12px;
   border-radius: 50%;
-  background: var(--vp-c-brand-1);
+  background: var(--hero-accent);
   content: '';
 }
 
@@ -131,7 +131,7 @@ h1 {
 }
 
 h1 span {
-  color: var(--vp-c-brand-1);
+  color: var(--hero-accent);
 }
 
 .period {

@@ -197,6 +197,7 @@
   --home-surface: rgba(255, 255, 255, 0.88);
   --home-hover: #fff;
   --home-accent: #c7253c;
+  --hero-accent: #df4758;
   --home-purple: #7042b6;
   --home-green: #007861;
   --home-pink: #ac2675;
@@ -211,6 +212,7 @@
   --home-surface: rgba(19, 19, 22, 0.7);
   --home-hover: rgba(31, 31, 35, 0.8);
   --home-accent: var(--vp-c-brand-1);
+  --hero-accent: var(--vp-c-brand-1);
   --home-purple: #bda2ff;
   --home-green: #38e8c4;
   --home-pink: #ff69b4;

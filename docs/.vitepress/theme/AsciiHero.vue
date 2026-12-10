@@ -70,10 +70,6 @@ onUnmounted(() => {
   opacity: 0.32;
 }
 
-:root:not(.dark) .hero-title {
-  color: #df4758;
-}
-
 :root:not(.dark) .hero-title,
 :root:not(.dark) .hero-brand {
   text-shadow: none;
@@ -104,7 +100,7 @@ onUnmounted(() => {
   font-weight: 700;
   letter-spacing: -4px;
   line-height: 1;
-  color: var(--home-accent);
+  color: var(--hero-accent);
   text-shadow: 0 0 20px rgba(232, 56, 74, 0.4);
   margin-bottom: 32px;
 }
