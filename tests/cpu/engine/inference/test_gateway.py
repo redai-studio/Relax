@@ -141,3 +141,57 @@ async def test_gateway_stream_disconnect_aborts_backend_request(stream_error) ->
         assert upstream.is_closed
     finally:
         await gateway.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_headers_preserves_error_stream_until_idle():
+    from relax.engine.inference.executor import InferenceRequestExecutor
+    from relax.engine.inference.lifecycle import AdmissionLedger
+
+    headers_requested, respond = asyncio.Event(), asyncio.Event()
+    idle = AsyncMock()
+    ledger = AdmissionLedger(idle)
+
+    async def transport(_request):
+        headers_requested.set()
+        await respond.wait()
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'data: {"error":"bad prompt"}\n\ndata: [DONE]\n\n',
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        executor = InferenceRequestExecutor("rollout", None, client)
+
+        async def rpc(method, *args):
+            assert method == "end_error_stream"
+            await ledger.end_error_stream(*args)
+
+        executor.manager_call = rpc
+        request = AdmittedRequest("model", "http://engine", False, ledger.admit(), "rid")
+        send = asyncio.create_task(executor.send(request, lambda target: client.build_request("POST", target)))
+        await asyncio.wait_for(headers_requested.wait(), 1)
+        send.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await send
+        respond.set()
+        await asyncio.wait_for(asyncio.gather(*executor._response_watchers), 1)
+        assert ledger.permits == {request.permit}
+        await ledger.drain("weight", 1)
+        idle.assert_awaited_once_with({"model"})
+        assert not ledger.permits
+
+
+@pytest.mark.asyncio
+async def test_executor_release_can_retry_unacknowledged_permit():
+    from relax.engine.inference.executor import InferenceRequestExecutor
+
+    executor = InferenceRequestExecutor("rollout", None, None)
+    request = AdmittedRequest("model", "http://engine", False, "permit", "rid", finished=True)
+    executor.manager_call = AsyncMock(side_effect=[ConnectionError("RPC lost"), None])
+    with pytest.raises(ConnectionError):
+        await executor.release(request)
+    await asyncio.gather(executor.release(request), executor.release(request))
+    assert executor.manager_call.await_count == 2
+    executor.manager_call.assert_awaited_with("complete_request", "permit")

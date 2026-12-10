@@ -6,7 +6,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -45,6 +45,7 @@ class AdmittedRequest:
     trace_id: str | None = None
     dispatched: bool = False
     finished: bool = False
+    release_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
     released: bool = False
 
 
@@ -221,6 +222,8 @@ class InferenceRequestExecutor:
                     finally:
                         await response.aclose()
                     request.finished = outcome.finished and response.status_code < 500
+                    if outcome.done and outcome.error and response.status_code < 500:
+                        await self.manager_call("end_error_stream", request.permit, request.model_id)
                 else:
                     await self._read_body(request, response)
 
@@ -314,10 +317,9 @@ class InferenceRequestExecutor:
     async def release(self, request: AdmittedRequest) -> None:
         """Return completed permits and retain requests with uncertain
         outcomes."""
-        if request.released:
-            return
-        request.released = True
-        try:
+        async with request.release_lock:
+            if request.released:
+                return
             if request.dispatched and not request.finished:
                 # The abort endpoint acknowledges submission, not scheduler exit.
                 await self.abort(request)
@@ -329,8 +331,7 @@ class InferenceRequestExecutor:
                 )
             else:
                 await self.manager_call("complete_request", request.permit)
-        except Exception as exc:
-            logger.warning("Failed to clean up inference request %s (permit %s): %s", request.rid, request.permit, exc)
+            request.released = True
 
     async def abort(self, request: AdmittedRequest) -> None:
         """Send an abort for the request to the engines that may run it.
