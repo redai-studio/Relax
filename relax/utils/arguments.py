@@ -1216,6 +1216,19 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--fsdp-turbo-expert-sync-mode",
+                type=str,
+                choices=["auto", "local"],
+                default="auto",
+                help=(
+                    "fsdp_turbo colocated weight sync mode for fused MoE expert tensors. "
+                    "local: gather only the EFS-dim shards and stream this rank's EP group of experts "
+                    "as per-expert HF names; engines keep their own local experts through SGLang's "
+                    "per-expert filter. auto: same per-expert stream when DTensor fused experts are "
+                    "present, dense stream only otherwise."
+                ),
+            )
+            parser.add_argument(
                 "--colocate-expert-weight-routing",
                 action="store_true",
                 help=(

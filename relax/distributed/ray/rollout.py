@@ -1117,6 +1117,10 @@ class RolloutManager(ReloadableMixin):
                     self._health_monitors.append(monitor)
             self._ci_fault_injection_pending = self.args.ci_test  # Flag for CI fault injection
         self.status = None
+        # Fire-and-forget KV onload started by the training actor's weight
+        # sync; generate/eval join it via _begin_generation before touching
+        # engines.
+        self._kv_onload_task = None
 
         # In-process singleton so user code running inside this actor (notably
         # custom_reward_post_process_func loaded and invoked on the rollout
@@ -1394,7 +1398,12 @@ class RolloutManager(ReloadableMixin):
         ):
             raise RuntimeError("managed LoRA currently requires a fixed engine pool")
 
-    def _begin_generation(self) -> None:
+    async def _begin_generation(self) -> None:
+        task = getattr(self, "_kv_onload_task", None)
+        if task is not None and not task.done():
+            # A fire-and-forget KV onload from weight sync may still be
+            # draining; generation must not touch engines before it lands.
+            await task
         with self._engine_lifecycle_lock:
             if getattr(self, "_lora_configuring", False) or getattr(self, "_lora_configuration_failed", False):
                 raise RuntimeError("LoRA configuration is incomplete")
@@ -1626,7 +1635,7 @@ class RolloutManager(ReloadableMixin):
         parent_headers="trace_headers",
     )
     async def generate(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> bool | None:
-        self._begin_generation()
+        await self._begin_generation()
         self.rollout_id = rollout_id
         self.health_monitoring_resume()
         if (
@@ -1646,7 +1655,7 @@ class RolloutManager(ReloadableMixin):
         return output.partition_complete
 
     async def eval(self, rollout_id):
-        self._begin_generation()
+        await self._begin_generation()
         self.health_monitoring_resume()
 
         try:
@@ -1907,6 +1916,31 @@ class RolloutManager(ReloadableMixin):
         await self.onload(tags=[GPU_MEMORY_TYPE_WEIGHTS])
 
     async def onload_kv(self):
+        """Join an in-flight KV onload or run one inline, then flip status.
+
+        The training actor triggers KV onload fire-and-forget during weight
+        sync; SFT predict calls this to wait for it (or start one) before
+        generation.
+        """
+        if self._kv_onload_task is not None and not self._kv_onload_task.done():
+            await self._kv_onload_task
+            return
+        if self.status == "onload":
+            return
+        self._kv_onload_task = asyncio.create_task(self._onload_kv_impl())
+        await self._kv_onload_task
+
+    async def start_kv_onload(self):
+        """Fire-and-forget KV onload for the training actor's weight
+        sync: start draining KV cache back in the background; the next
+        generate or eval joins it via _begin_generation."""
+        if self._kv_onload_task is not None and not self._kv_onload_task.done():
+            return
+        if self.status == "onload":
+            return
+        self._kv_onload_task = asyncio.create_task(self._onload_kv_impl())
+
+    async def _onload_kv_impl(self):
         if getattr(self.args, "inference_recovery", False):
             from relax.distributed.settlement import wait_all
 

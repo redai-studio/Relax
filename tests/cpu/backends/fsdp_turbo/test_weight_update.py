@@ -1,0 +1,176 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+"""Tests for the fsdp_turbo colocated weight-sync dense stream helpers.
+
+The dense stream (``_iter_weight_chunks``) must stay rank-consistent: every
+rank walks the same parameters in the same order and applies the same
+filters, or the ``full_tensor()`` collectives inside diverge and deadlock.
+These tests pin the three filtering contracts that keep the walk aligned -
+FP32 master weights cast to the engine dtype before the gather (with chunk
+sizing counting the cast bytes, not the master bytes), frozen parameters
+dropped only when every rank agrees, and PLE tables never entering the dense
+stream - plus the fused-expert name contract and the per-stream timing
+accumulator.
+"""
+
+from __future__ import annotations
+
+import importlib
+import sys
+from unittest.mock import MagicMock
+
+import pytest
+
+
+torch = pytest.importorskip("torch")
+
+
+_SGLANG_STUBS = [
+    "sglang",
+    "sglang.srt",
+    "sglang.srt.utils",
+    "sglang.srt.utils.patch_torch",
+    "sglang.srt.weight_sync",
+    "sglang.srt.weight_sync.tensor_bucket",
+]
+
+
+def _load_module():
+    # The weight-sync module pulls its IPC bucket/serializer types from
+    # sglang through relax.backends.megatron.sglang; stub that chain so the
+    # module loads on CPU-only environments, then drop the loaded modules
+    # from sys.modules so later imports see the real sglang bindings.
+    saved = {name: sys.modules.get(name) for name in _SGLANG_STUBS}
+    for name in _SGLANG_STUBS:
+        sys.modules[name] = MagicMock()
+    loaded = [
+        "relax.backends.fsdp_turbo.weight_update",
+        "relax.backends.megatron.sglang",
+    ]
+    saved_loaded = {name: sys.modules.get(name) for name in loaded}
+    try:
+        return importlib.import_module("relax.backends.fsdp_turbo.weight_update")
+    finally:
+        for name, orig in saved.items():
+            if orig is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = orig
+        for name, orig in saved_loaded.items():
+            if orig is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = orig
+
+
+wu = _load_module()
+
+
+def _param(name: str, tensor: torch.Tensor, requires_grad: bool = True):
+    return name, torch.nn.Parameter(tensor, requires_grad=requires_grad)
+
+
+def _chunks(params, buffer_size_bytes: int, target_dtype=None, skip_frozen=False, skip_experts=False):
+    device = torch.device("cpu")
+    chunks = list(
+        wu._iter_weight_chunks(
+            lambda: iter(params),
+            buffer_size_bytes,
+            device,
+            target_dtype=target_dtype,
+            skip_frozen=skip_frozen,
+            skip_experts=skip_experts,
+        )
+    )
+    return chunks
+
+
+def test_dense_stream_casts_fp32_masters_to_engine_dtype_and_counts_cast_bytes():
+    # FP32 masters (optimizer state) must reach the engine at the rollout
+    # dtype; a missed cast doubles the all-gather volume, and counting the
+    # master bytes instead of the cast bytes would mis-split the chunks.
+    params = [
+        _param(f"model.layers.{i}.self_attn.q_proj.weight", torch.tensor([float(i), 1.5, -2.0])) for i in range(3)
+    ]
+
+    chunks = _chunks(params, 15, target_dtype=torch.bfloat16)
+
+    assert [len(chunk) for chunk in chunks] == [2, 1]
+    for chunk in chunks:
+        for name, tensor in chunk:
+            assert tensor.dtype == torch.bfloat16
+    # Values survive the cast; names lose the turbo-only "model." prefix.
+    assert chunks[0][0][1].float().tolist() == [0.0, 1.5, -2.0]
+    assert chunks[0][0][0] == "layers.0.self_attn.q_proj.weight"
+
+
+def test_dense_stream_keeps_integer_params_at_their_dtype():
+    # Buffers-like integer tensors are not floating point: casting them to
+    # the engine dtype would corrupt their values. (skip_frozen stays off,
+    # so the stream never reads requires_grad on this plain tensor.)
+    params = [("model.layers.0.mlp.gate.weight", torch.tensor([1, 2, 3], dtype=torch.int64))]
+
+    chunks = _chunks(params, 1024, target_dtype=torch.bfloat16)
+
+    assert chunks[0][0][1].dtype == torch.int64
+
+
+def test_dense_stream_skip_frozen_drops_frozen_params_only_when_requested():
+    # Steady-state RL rounds re-send only trainable weights; the freeze
+    # regexes are rank-identical so the collective walk stays aligned.
+    frozen = _param("model.layers.0.embed_tokens.weight", torch.zeros(4), requires_grad=False)
+    trainable = _param("model.layers.0.self_attn.q_proj.weight", torch.ones(4))
+
+    kept = [name for chunk in _chunks([frozen, trainable], 1024, skip_frozen=True) for name, _ in chunk]
+    everything = [name for chunk in _chunks([frozen, trainable], 1024) for name, _ in chunk]
+
+    assert kept == ["layers.0.self_attn.q_proj.weight"]
+    assert everything == ["layers.0.embed_tokens.weight", "layers.0.self_attn.q_proj.weight"]
+
+
+def test_dense_stream_never_yields_ple_tables():
+    # PLE tables stream as HF row shards on their own channel; entering the
+    # dense stream would double-send them and break the shard accounting.
+    ple = _param("model.layers.0.ple.ple_embedding.ngram_embedding.weight", torch.zeros(8, 4))
+    dense = _param("model.layers.0.self_attn.q_proj.weight", torch.zeros(4, 4))
+
+    kept = [name for chunk in _chunks([ple, dense], 1024) for name, _ in chunk]
+
+    assert kept == ["layers.0.self_attn.q_proj.weight"]
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("layers.0.mlp.experts.gate_up_proj.weight", True),
+        ("layers.0.mlp.experts.down_proj.weight", True),
+        ("layers.0.mtp.0.mlp.experts.gate_up_proj.weight", False),
+        ("layers.0.mlp.experts.7.gate_proj.weight", False),
+        ("layers.0.mlp.experts.7.up_proj.weight", False),
+        ("layers.0.mlp.gate_proj.weight", False),
+    ],
+    ids=["fused-gate-up", "fused-down", "mtp-draft-layer", "per-expert-gate", "per-expert-up", "dense-gate"],
+)
+def test_is_fused_expert_param_matches_fused_markers_and_excludes_mtp(name, expected):
+    # MTP draft weights load through SGLang's NEXTN path and per-expert
+    # names only exist on the engine side; neither may take the fused
+    # expert stream.
+    assert wu._is_fused_expert_param(name) is expected
+
+
+def test_wsync_stage_accumulates_repeated_enters(monkeypatch):
+    # Per-stream timing sums repeated enters under one key; a broken
+    # accumulator would overwrite instead of add and under-report every
+    # multi-chunk stream.
+    clock = iter([0.0, 1.0, 1.0, 3.5])
+    monkeypatch.setattr(wu.time, "perf_counter", lambda: next(clock))
+
+    timings = {}
+    with wu._wsync_stage(timings, "dense_stream_s"):
+        pass
+    with wu._wsync_stage(timings, "dense_stream_s"):
+        pass
+
+    assert timings == {"dense_stream_s": pytest.approx(3.5)}
+    with wu._wsync_stage(None, "dense_stream_s"):
+        pass
+    assert timings == {"dense_stream_s": pytest.approx(3.5)}
