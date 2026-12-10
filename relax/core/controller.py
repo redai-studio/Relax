@@ -1977,10 +1977,7 @@ class Controller:
             return
         service = self.serve_dict.get(GENRM_ROLE)
         if service is not None and getattr(service, "handle", None) is not None:
-            try:
-                service.handle.close.remote().result(timeout_s=120)
-            except Exception:
-                logger.exception("Could not confirm managed GenRM cleanup")
+            service.handle.close.remote().result(timeout_s=120)
 
     def shutdown(self) -> None:
         """Gracefully shut down all services, cleaning up SGLang engine
@@ -2020,7 +2017,10 @@ class Controller:
 
         if not self._dispose_shared_inference_task():
             self._dispose_rollout_manager()
-            self._dispose_managed_genrm()
+            try:
+                self._dispose_managed_genrm()
+            except Exception as exc:
+                logger.warning(f"GenRM shutdown failed: {exc}")
             shutdown_managed_opd_teacher(getattr(self, "_teacher_manager", None))
 
         self._shutdown_agentic_rollout_services()
@@ -2306,7 +2306,7 @@ class Controller:
             if not self._dispose_rollout_manager():
                 raise RuntimeError("Global restart halted because rollout resource release could not be confirmed")
             self._dispose_managed_genrm()
-            shutdown_managed_opd_teacher(getattr(self, "_teacher_manager", None))
+            shutdown_managed_opd_teacher(getattr(self, "_teacher_manager", None), require_confirmation=True)
         self._teacher_manager = None
         if hasattr(self.config, "_teacher_inference_manager_handle"):
             delattr(self.config, "_teacher_inference_manager_handle")

@@ -264,6 +264,12 @@ class DeviceDirectBackend(CommBackend):
     def managed_lora_publication_enabled(self) -> bool:
         return getattr(self, "_managed_lora_publisher", None) is not None
 
+    def invalidate_lora_recipients(self) -> None:
+        """A new rollout actor needs both the frozen base and its first
+        adapter."""
+        self._lora_sync.base_sync_done = False
+        self._lora_sync.adapter_loaded = False
+
     def configure_lora_publication(self, config: Any, rollout_manager: Any) -> None:
         """Install the same immutable publication configuration on every
         rank."""
