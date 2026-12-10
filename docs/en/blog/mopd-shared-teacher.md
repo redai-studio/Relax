@@ -12,8 +12,6 @@ co_authors:
     github: yuanlehome
 ---
 
-## Abstract
-
 In MOPD, dedicating GPUs to each teacher leaves substantial compute idle because requests for different teachers peak at different times within a batch. Relax addresses this with **Shared Teacher**, using two techniques to share GPUs and improve throughput. **ADTS (AdaptiveDelta Teacher Switching)** generates reversible weight deltas offline and updates the target weights in place in GPU memory, allowing **subsecond switching** with **100% lossless weight reconstruction**. **Asynchronous scheduling at the replica level** lets replicas in the pool serve different teachers simultaneously. Each replica takes requests according to load and switches weights independently, avoiding the waits caused by switching the entire pool together. This reduces the number of switches and increases parallel utilization. In 30 measured batches of a production distillation workload with three 27B teachers, **eight shared GPUs** took over the scoring work that previously required **24 dedicated GPUs**, with the student allocation unchanged at 40 GPUs. During rollout, teacher inference GPU-hours fell by **62.1%** and total rollout GPU-hours by **14.7%**.
 
 ______________________________________________________________________
