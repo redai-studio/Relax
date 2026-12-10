@@ -180,24 +180,26 @@ def configure_model(config, text_config):
 def _independent_shard_units(config):
     """Resolve the selectors of FSDP/E-FSDP axes that actually split modules.
 
-    The returned matcher is the backend's own, so selectors with ``*`` or
-    ``{*}`` keep exactly the meaning they have during sharding.
+    Dense selectors and their ignore list belong together; E-FSDP has its own
+    selectors and ignores nothing from the dense plan. The backend matcher is
+    returned as-is, so ``*``/``{*}`` keep their sharding meaning for both the
+    unit selectors and the dense ignore patterns.
     """
     from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as _fsp
 
     distributed = config.distributed
-    patterns, ignored = [], ()
+    dense, ignored, efsdp = [], (), ()
     if int(getattr(distributed, "fully_shard_parallel_size", 1) or 1) > 1:
         fsdp_plan = getattr(distributed, "fsdp_plan", None)
-        patterns.extend(getattr(fsdp_plan, "apply_modules", None) or ())
+        dense = list(getattr(fsdp_plan, "apply_modules", None) or ())
         ignored = tuple(getattr(fsdp_plan, "ignored_modules", None) or ())
-    ep_plan = getattr(distributed, "ep_plan", None)
-    if ep_plan is not None and (
+    if (
         int(getattr(distributed, "expert_parallel_size", 1) or 1) > 1
-        or int(getattr(distributed, "expert_fully_shard_parallel_size", 1) or 1) > 1
+        and int(getattr(distributed, "expert_fully_shard_parallel_size", 1) or 1) > 1
     ):
-        patterns.extend(getattr(ep_plan, "apply_efsdp_modules", None) or ())
-    return _fsp.module_name_match, patterns, ignored
+        ep_plan = getattr(distributed, "ep_plan", None)
+        efsdp = list(getattr(ep_plan, "apply_efsdp_modules", None) or ())
+    return _fsp.module_name_match, dense, ignored, efsdp
 
 
 def validate_repeated_forward_sharding(model, config, options):
@@ -215,17 +217,23 @@ def validate_repeated_forward_sharding(model, config, options):
         markers.append("_relax_repeated_vision_call")
     if not markers:
         return
-    matches, patterns, ignored = _independent_shard_units(config)
+    matches, dense, ignored, efsdp = _independent_shard_units(config)
     for name, module in model.named_modules():
-        if name in ignored or not any(getattr(module, marker, False) for marker in markers):
+        if not any(getattr(module, marker, False) for marker in markers):
             continue
-        for pattern in patterns:
-            if matches(pattern, name):
-                raise ValueError(
-                    f"{pattern!r} shards {name!r} independently, but the enabled performance adapters "
-                    "enter it a rank-dependent number of times per forward; shard the enclosing layer "
-                    "or block instead"
-                )
+        dense_hit = any(matches(pattern, name) for pattern in dense)
+        if dense_hit and not any(matches(pattern, name) for pattern in ignored):
+            raise ValueError(
+                f"dense FSDP shards {name!r} independently, but the enabled performance adapters "
+                "enter it a rank-dependent number of times per forward; shard the enclosing layer "
+                "or block instead"
+            )
+        if any(matches(pattern, name) for pattern in efsdp):
+            raise ValueError(
+                f"E-FSDP shards {name!r} independently, but the enabled performance adapters "
+                "enter it a rank-dependent number of times per forward; shard the enclosing layer "
+                "or block instead"
+            )
 
 
 def install_model_optimizations(model, config, options):
