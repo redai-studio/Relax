@@ -17,28 +17,88 @@ PROJECT_NAME="${PROJECT_NAME:-Relax/retool}"
 EXP_NAME="${EXP_NAME:-qwen25-7b-retool-sft-8xgpu}"
 now=$(date +%Y%m%d-%H%M%S)
 START_ROLLOUT_ID=$(python3 -m examples.retool.checkpoint "${SAVE_DIR}/${EXP_NAME}" --sft)
-ARGS=(
-    --disable-s3-model-download --hf-checkpoint "${MODEL_DIR}" --megatron-to-hf-mode bridge
-    --load "${SAVE_DIR}/${EXP_NAME}" --save "${SAVE_DIR}/${EXP_NAME}"
+CKPT_ARGS=(
+    --disable-s3-model-download
+    --hf-checkpoint "${MODEL_DIR}"
+    --megatron-to-hf-mode bridge
+    --load "${SAVE_DIR}/${EXP_NAME}"
+    --save "${SAVE_DIR}/${EXP_NAME}"
     --start-rollout-id "${START_ROLLOUT_ID}"
-    --save-interval 25 --max-actor-ckpt-to-keep 2 --save-hf "${SAVE_DIR}/${EXP_NAME}/hf_{rollout_id}"
-    --loss-type sft --prompt-data "${DATA_DIR}/sft/rows.jsonl" --input-key author_masked
+    --save-interval 25
+    --max-actor-ckpt-to-keep 2
+    --save-hf "${SAVE_DIR}/${EXP_NAME}/hf_{rollout_id}"
+)
+
+RESOURCE_ARGS=(
+    --resource '{"sft":[1,0],"actor":[1,8]}'
+    --max-staleness 1
+    --num-data-storage-units 1
+)
+
+SFT_ARGS=(
+    --loss-type sft
+    --prompt-data "${DATA_DIR}/sft/rows.jsonl"
+    --input-key author_masked
     --custom-dataset-class examples.retool.sft_dataset.AuthorMaskedSFTDataset
-    --num-rollout 50 --rollout-batch-size 80 --global-batch-size 80 --n-samples-per-prompt 1
-    --num-steps-per-rollout 1 --num-iters-per-train-update 1 --seed 20261102
-    --seq-length 16384 --use-dynamic-batch-size --max-tokens-per-gpu 16384 --micro-batch-size 1
-    --sft-oversize-strategy keep --balance-data --sft-prefetch-num-workers 1
-    --resource '{"sft":[1,0],"actor":[1,8]}' --max-staleness 1 --num-data-storage-units 1
-    --weight-decay 0 --data-parallel-sharding-strategy optim
-    --cross-entropy-fusion-impl te --accumulate-allreduce-grads-in-fp32
-    --recompute-loss-function --log-probs-chunk-size 256 --skip-eval-before-train
-    --optimizer adam --lr 1e-6 --lr-decay-style constant
-    --adam-beta1 0.9 --adam-beta2 0.999 --adam-eps 1e-8 --clip-grad 1
-    --use-distributed-optimizer --bf16
-    --tensor-model-parallel-size 2 --pipeline-model-parallel-size 1 --context-parallel-size 1 --sequence-parallel
-    --recompute-granularity full --recompute-method uniform --recompute-num-layers 1
-    --attention-dropout 0 --hidden-dropout 0 --attention-backend flash
-    --use-clearml --use-metrics-service --tb-project-name "${PROJECT_NAME}" --tb-experiment-name "${EXP_NAME}-${now}"
+    --num-rollout 50
+    --rollout-batch-size 80
+    --global-batch-size 80
+    --n-samples-per-prompt 1
+    --num-steps-per-rollout 1
+    --num-iters-per-train-update 1
+    --seq-length 16384
+    --sft-oversize-strategy keep
+    --sft-prefetch-num-workers 1
+)
+
+EVAL_ARGS=(
+    --skip-eval-before-train
+)
+
+PERF_ARGS=(
+    --use-dynamic-batch-size
+    --max-tokens-per-gpu 16384
+    --micro-batch-size 1
+    --balance-data
+    --data-parallel-sharding-strategy optim
+    --cross-entropy-fusion-impl te
+    --accumulate-allreduce-grads-in-fp32
+    --recompute-loss-function
+    --log-probs-chunk-size 256
+    --bf16
+    --tensor-model-parallel-size 2
+    --pipeline-model-parallel-size 1
+    --context-parallel-size 1
+    --sequence-parallel
+    --recompute-granularity full
+    --recompute-method uniform
+    --recompute-num-layers 1
+    --attention-dropout 0
+    --hidden-dropout 0
+    --attention-backend flash
+)
+
+OPTIMIZER_ARGS=(
+    --weight-decay 0
+    --optimizer adam
+    --lr 1e-6
+    --lr-decay-style constant
+    --adam-beta1 0.9
+    --adam-beta2 0.999
+    --adam-eps 1e-8
+    --clip-grad 1
+    --use-distributed-optimizer
+)
+
+TRACKING_ARGS=(
+    --use-clearml
+    --use-metrics-service
+    --tb-project-name "${PROJECT_NAME}"
+    --tb-experiment-name "${EXP_NAME}-${now}"
+)
+
+MISC_ARGS=(
+    --seed 20261102
 )
 mkdir -p "${SCRIPT_DIR}/log"
 RAY_JOB_ARGS=()
@@ -47,5 +107,12 @@ if [[ -n "${RETOOL_RAY_SUBMISSION_ID:-}" ]]; then
 fi
 ray job submit "${RAY_JOB_ARGS[@]}" ${RAY_NO_WAIT:+--no-wait} --address="${RAY_ADDRESS:-http://127.0.0.1:8265}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} --runtime-env-json="${RUNTIME_ENV_JSON}" \
-    -- python3 -m relax.entrypoints.train "${MODEL_ARGS[@]}" "${ARGS[@]}" "$@" \
+    -- python3 -m relax.entrypoints.train "${MODEL_ARGS[@]}" "${CKPT_ARGS[@]}" \
+    "${RESOURCE_ARGS[@]}" \
+    "${SFT_ARGS[@]}" \
+    "${EVAL_ARGS[@]}" \
+    "${PERF_ARGS[@]}" \
+    "${OPTIMIZER_ARGS[@]}" \
+    "${TRACKING_ARGS[@]}" \
+    "${MISC_ARGS[@]}" "$@" \
     2>&1 | tee "${SCRIPT_DIR}/log/${EXP_NAME}-${now}.log"
