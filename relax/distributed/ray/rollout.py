@@ -1445,6 +1445,7 @@ class RolloutManager(ReloadableMixin):
         self.args = args
         self.pg = pg
         self._rollout_worker = None
+        self._retirement_lock = threading.Lock()
         self._inference_only = inference_only
         if not inference_only:
             self._initialize_rollout(data_source)
@@ -1548,7 +1549,9 @@ class RolloutManager(ReloadableMixin):
         ):
             for srv in self.servers.values():
                 for group in srv.engine_groups:
-                    monitor = RolloutHealthMonitor(group, args, require_confirmed_shutdown=inference_only)
+                    monitor = RolloutHealthMonitor(
+                        group, args, retirement_lock=self._retirement_lock, require_confirmed_shutdown=inference_only
+                    )
                     monitor.start()
                     self._health_monitors.append(monitor)
             self._ci_fault_injection_pending = self.args.ci_test
@@ -1661,15 +1664,18 @@ class RolloutManager(ReloadableMixin):
             raise RuntimeError("Rollout pool is not running")
         model_id = resolve_model_id(self.servers, model, route_key)
         target = None
-        if self.memory_ready and not self.ledger.fences:
-            try:
-                target = self.route_target(model_id)
-            except BlockingIOError:
-                pass
-        if target is None:
-            raise RoutingError("unavailable", "Model is not accepting requests", status_code=503, model_id=model_id)
-        # Target selection and permit registration share one actor-loop turn.
-        return target, model_id, True, self.ledger.admit()
+        with self._retirement_lock:
+            if self.memory_ready and not self.ledger.fences:
+                try:
+                    target = self.route_target(model_id)
+                except BlockingIOError:
+                    pass
+            if target is None:
+                raise RoutingError(
+                    "unavailable", "Model is not accepting requests", status_code=503, model_id=model_id
+                )
+            # Target selection and permit registration share one actor-loop turn.
+            return target, model_id, True, self.ledger.admit()
 
     def _fail_scale_out_rollback(self) -> None:
         self.ledger.fences.add("scale_out_rollback")
@@ -4011,7 +4017,11 @@ class RolloutManager(ReloadableMixin):
                 engine_group.cleanup_confirmed_dead_engine if engine_group.uses_elastic_registry_cleanup() else None
             )
             monitor = RolloutHealthMonitor(
-                engine_group, self.args, on_actor_dead=on_actor_dead, require_confirmed_shutdown=self._inference_only
+                engine_group,
+                self.args,
+                retirement_lock=self._retirement_lock,
+                on_actor_dead=on_actor_dead,
+                require_confirmed_shutdown=self._inference_only,
             )
             monitor.start()
             self._health_monitors.append(monitor)
