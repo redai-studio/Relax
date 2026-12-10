@@ -177,49 +177,50 @@ def configure_model(config, text_config):
     return options
 
 
-def _matches_shard_pattern(name, pattern):
-    """Match one plan selector against a module name.
+def _independent_shard_units(config):
+    """Resolve the selectors of FSDP/E-FSDP axes that actually split modules.
 
-    ``{*}`` stands for exactly one path component, so a unit such as
-    ``model.visual`` does not claim the modules nested below it.
+    The returned matcher is the backend's own, so selectors with ``*`` or
+    ``{*}`` keep exactly the meaning they have during sharding.
     """
-    name_parts, pattern_parts = name.split("."), pattern.split(".")
-    return len(name_parts) == len(pattern_parts) and all(
-        expected == "{*}" or expected == actual for actual, expected in zip(name_parts, pattern_parts)
-    )
+    from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as _fsp
 
-
-def _independent_shard_patterns(config):
     distributed = config.distributed
-    fsdp_plan = getattr(distributed, "fsdp_plan", None)
-    patterns = list(getattr(fsdp_plan, "apply_modules", None) or ())
+    patterns, ignored = [], ()
+    if int(getattr(distributed, "fully_shard_parallel_size", 1) or 1) > 1:
+        fsdp_plan = getattr(distributed, "fsdp_plan", None)
+        patterns.extend(getattr(fsdp_plan, "apply_modules", None) or ())
+        ignored = tuple(getattr(fsdp_plan, "ignored_modules", None) or ())
     ep_plan = getattr(distributed, "ep_plan", None)
-    if ep_plan is not None:
+    if ep_plan is not None and (
+        int(getattr(distributed, "expert_parallel_size", 1) or 1) > 1
+        or int(getattr(distributed, "expert_fully_shard_parallel_size", 1) or 1) > 1
+    ):
         patterns.extend(getattr(ep_plan, "apply_efsdp_modules", None) or ())
-    return patterns
+    return _fsp.module_name_match, patterns, ignored
 
 
 def validate_repeated_forward_sharding(model, config, options):
     """Reject independently sharded modules that adapters enter per element.
 
-    Token chunks and balanced vision call these modules through ``__call__`` a
-    rank-dependent number of times, so a separate FSDP unit would run a rank-
+    Token chunks and frame-local vision call these modules through ``__call__``
+    a rank-dependent number of times, so a separate FSDP unit would run a rank-
     dependent number of collectives per forward. Sharding the enclosing layer
     or block keeps one collective per forward instead.
     """
     markers = []
     if options.token_chunk_size:
         markers.append("_relax_repeated_token_call")
-    if options.vision_load_balance:
+    if options.vision_load_balance or options.vision_frame_chunk_size:
         markers.append("_relax_repeated_vision_call")
     if not markers:
         return
-    patterns = _independent_shard_patterns(config)
+    matches, patterns, ignored = _independent_shard_units(config)
     for name, module in model.named_modules():
-        if not any(getattr(module, marker, False) for marker in markers):
+        if name in ignored or not any(getattr(module, marker, False) for marker in markers):
             continue
         for pattern in patterns:
-            if _matches_shard_pattern(name, pattern):
+            if matches(pattern, name):
                 raise ValueError(
                     f"{pattern!r} shards {name!r} independently, but the enabled performance adapters "
                     "enter it a rank-dependent number of times per forward; shard the enclosing layer "
