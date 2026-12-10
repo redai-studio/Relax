@@ -180,15 +180,19 @@ def test_dedicated_teacher_recovery_requires_global_restart(monkeypatch):
         manager.recover()
 
 
-@pytest.mark.parametrize("shared", [False, True])
-@pytest.mark.parametrize("affinity", [False, True])
-def test_teacher_placement_uses_distributed_factory_and_preserves_ownership(monkeypatch, shared, affinity):
+@pytest.mark.parametrize(
+    "shared,affinity,elastic",
+    [(False, False, False), (False, True, False), (True, False, False), (True, True, False), (False, True, True)],
+)
+def test_teacher_placement_uses_distributed_factory_and_preserves_ownership(monkeypatch, shared, affinity, elastic):
     teacher_manager = _import_teacher_manager(monkeypatch)
     placement = importlib.import_module("relax.distributed.ray.placement_group")
     assert teacher_manager.create_placement_group is placement.create_placement_group
     manager_cls = teacher_manager.TeacherManager.__ray_metadata__.modified_class
     manager = object.__new__(manager_cls)
-    manager.args = SimpleNamespace(enable_affinity=affinity, rollout_num_gpus=4, num_gpus_per_node=8)
+    manager.args = SimpleNamespace(
+        enable_affinity=affinity, rollout_num_gpus=4, num_gpus_per_node=8, _relax_elastic_rollout_enabled=elastic
+    )
     manager.nodes_per_engine = 1
     manager.gpus_per_replica = 2
     manager._shared_pg = shared
@@ -206,7 +210,9 @@ def test_teacher_placement_uses_distributed_factory_and_preserves_ownership(monk
     else:
         assert pg is placement.create_placement_group.return_value
         assert gpu_index == 0
-        placement.create_placement_group.assert_called_once_with(num_gpus=2, node_group_affinity=affinity)
+        placement.create_placement_group.assert_called_once_with(
+            num_gpus=2, node_group_affinity=affinity, timeout=1800 if elastic else None
+        )
 
 
 @pytest.mark.parametrize("bundle_offset", [0, 16, 32, 48, 64])

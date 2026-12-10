@@ -89,7 +89,8 @@ def test_cancelled_worker_reaps_command_process_group(node_command, tmp_path):
     code = (
         "import json,os,subprocess,sys; from pathlib import Path; "
         "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); "
-        f"Path({str(ready)!r}).write_text(json.dumps([os.getpid(),child.pid])); child.wait()"
+        f"ready=Path({str(ready)!r}); temp=ready.with_suffix('.tmp'); "
+        "temp.write_text(json.dumps([os.getpid(),child.pid])); os.replace(temp,ready); child.wait()"
     )
     command = f"exec {shlex.quote(sys.executable)} -c {shlex.quote(code)}"
 
@@ -133,3 +134,12 @@ def test_cancelled_worker_reaps_command_process_group(node_command, tmp_path):
         if process.is_alive():
             process.kill()
             process.join(timeout=3)
+
+
+@pytest.mark.parametrize("cli,expected", [([], 600), (["--timeout", "42"], 42)])
+def test_cli_timeout_preserves_environment_default(monkeypatch, node_command, cli, expected):
+    import sys
+
+    monkeypatch.setenv("RAY_CMD_TIMEOUT", "600")
+    monkeypatch.setattr(sys, "argv", ["run_on_each_ray_node.py", *cli, "echo", "ready"])
+    assert node_command.parse_args().timeout == expected

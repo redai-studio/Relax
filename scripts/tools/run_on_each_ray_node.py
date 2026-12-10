@@ -332,8 +332,8 @@ Examples:
         "-t",
         "--timeout",
         type=int,
-        default=DEFAULT_TIMEOUT,
-        help=f"Scheduling and command timeout in seconds (default: {DEFAULT_TIMEOUT})",
+        default=int(os.environ.get("RAY_CMD_TIMEOUT", DEFAULT_TIMEOUT)),
+        help="Scheduling and command timeout in seconds (default: %(default)s)",
     )
 
     parser.add_argument(
