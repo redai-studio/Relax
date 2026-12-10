@@ -39,13 +39,15 @@ def rollout_owner():
     owner._scale_out_weight_updating = False
     owner.get_rollout_engines_and_lock = lambda: ([group.all_engines[0]], None, 0, [], [])
     owner.register_recovered_engines = lambda ids: None
-    owner.memory_ready = True
     owner.state = LifecycleState.READY
     return owner
 
 
 @pytest.mark.asyncio
 async def test_health_retirement_blocks_new_permits_even_if_shutdown_times_out(rollout_owner):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
     from unittest.mock import Mock
 
     from relax.engine.inference.routing import RoutingError
@@ -58,14 +60,46 @@ async def test_health_retirement_blocks_new_permits_even_if_shutdown_times_out(r
     observed = []
 
     def shutdown():
-        observed.append(owner.route_target("default"))
+        observed.append((route("default"), len(owner.ledger.permits)))
+        retiring.set()
         raise TimeoutError
 
     for engine in group.all_engines:
         engine.shutdown = SimpleNamespace(remote=shutdown)
     assert owner.route_target("default") == "http://router:80"
-    RolloutHealthMonitor(group, Mock(), require_confirmed_shutdown=True)._kill_engine(0)
-    assert observed == [None, None]
+    # Signal once retirement either waits behind admission or has already marked the slots.
+    retiring = Event()
+
+    @contextmanager
+    def retirement_boundary():
+        if not owner._retirement_lock.acquire(blocking=False):
+            retiring.set()
+            owner._retirement_lock.acquire()
+        try:
+            yield
+        finally:
+            owner._retirement_lock.release()
+
+    route = owner.route_target
+    monitor = RolloutHealthMonitor(
+        group, Mock(), require_confirmed_shutdown=True, retirement_lock=retirement_boundary()
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+
+        def route_while_retiring(*args):
+            nonlocal retirement
+            target = route(*args)
+            retirement = executor.submit(monitor._kill_engine, 0)
+            assert retiring.wait(timeout=3)
+            return target
+
+        retirement = None
+        owner.route_target = route_while_retiring
+        _, _, _, permit = await owner.admit_request()
+        retirement.result(timeout=3)
+        owner.route_target = route
+    assert permit in owner.ledger.permits
+    assert observed == [(None, 1), (None, 1)]
     assert not (await owner.snapshot()).models[0].admission
     with pytest.raises(RoutingError, match="not accepting requests"):
         await owner.admit_request()
@@ -219,3 +253,20 @@ async def test_failed_scale_out_rollback_wakes_fenced_generation():
         await asyncio.to_thread(lambda: asyncio.run(owner._rollback_engines([engine])))
     with pytest.raises(RuntimeError, match="rollback"):
         await asyncio.wait_for(waiting, timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_rollout_admission_waits_for_kv_after_weights_load():
+    from unittest.mock import Mock
+
+    from relax.engine.inference.routing import RoutingError
+
+    owner = RolloutManager.__ray_metadata__.modified_class(None, None, inference_only=True)
+    owner.servers = {"default": Mock()}
+    owner.route_target = lambda _: "http://router"
+
+    await owner.pool_call("onload_weights")
+    with pytest.raises(RoutingError, match="not accepting requests"):
+        await owner.admit_request()
+    await owner.pool_call("onload_kv")
+    await owner.admit_request()

@@ -15,6 +15,7 @@ async def test_shared_rollout_allows_training_only_after_round_and_all_releases(
     from relax.distributed.ray import rollout_worker
 
     entered, finish = asyncio.Event(), asyncio.Event()
+    offload_started = asyncio.Event()
     release = asyncio.Event()
 
     async def generate(rollout_id):
@@ -23,6 +24,7 @@ async def test_shared_rollout_allows_training_only_after_round_and_all_releases(
 
     async def transition(owner, method):
         if method == "offload":
+            offload_started.set()
             await release.wait()
 
     coordinator = PhaseCoordinator.__ray_metadata__.modified_class(
@@ -48,7 +50,7 @@ async def test_shared_rollout_allows_training_only_after_round_and_all_releases(
     finish.set()
     await asyncio.wait_for(task, 2)
     handoff = asyncio.create_task(coordinator.offload())
-    await asyncio.sleep(0)
+    await asyncio.wait_for(offload_started.wait(), 2)
     assert await coordinator.get_status() == "onload"
     release.set()
     await asyncio.wait_for(handoff, 2)
