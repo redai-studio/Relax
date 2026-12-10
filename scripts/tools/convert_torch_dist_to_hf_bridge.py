@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 import sys
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -21,6 +22,7 @@ _pythonpath_entries = [
 os.environ["PYTHONPATH"] = os.pathsep.join([_RELAX_ROOT, *_pythonpath_entries])
 
 from relax.utils.logging_utils import get_logger  # noqa: E402
+from scripts.tools.convert_checkpoint_lora import pair_lora_factors  # noqa: E402
 
 
 logger = get_logger(__name__)
@@ -31,6 +33,7 @@ _original_transformer_config_from_args = None
 _original_save_file = None
 _provider_override = {}
 _lora_checkpoint_spec = None
+_GDN_SPLIT_NAMES = ("query", "key", "value", "z", "beta", "alpha")
 
 
 def _resolve_checkpoint_dir(input_dir):
@@ -60,6 +63,9 @@ def _build_lora_checkpoint_spec(metadata):
     """
     adapter_shapes = {}
     for key, value in metadata.state_dict_metadata.items():
+        # Model-space optimizer moments can end in the same names as the adapters.
+        if re.match(r"^(?:chained_\d+\.)?optimizer(?:\.|$)", key):
+            continue
         if ".adapter." not in key or not key.endswith(".weight"):
             continue
         size = getattr(value, "size", None)
@@ -69,36 +75,8 @@ def _build_lora_checkpoint_spec(metadata):
     if not adapter_shapes:
         return None
 
-    suffixes = (".adapter.linear_in.weight", ".adapter.linear_out.weight")
-    pairs = {}
-    unrecognized = []
-    for key in adapter_shapes:
-        for side, suffix in zip(("in", "out"), suffixes):
-            if key.endswith(suffix):
-                pairs.setdefault(key[: -len(suffix)], {})[side] = key
-                break
-        else:
-            unrecognized.append(key)
-
-    if unrecognized:
-        raise ValueError(
-            f"Checkpoint contains {len(unrecognized)} unsupported adapter weight key(s), "
-            f"e.g. {sorted(unrecognized)[:3]}"
-        )
-    incomplete = sorted(prefix for prefix, pair in pairs.items() if set(pair) != {"in", "out"})
-    if incomplete:
-        raise ValueError(f"Checkpoint contains {len(incomplete)} incomplete LoRA adapter pair(s): {incomplete[:3]}")
-
-    ranks = set()
-    for pair in pairs.values():
-        in_shape = adapter_shapes[pair["in"]]
-        out_shape = adapter_shapes[pair["out"]]
-        if len(in_shape) not in (2, 3) or len(out_shape) != len(in_shape):
-            raise ValueError(f"Unsupported LoRA adapter shapes: linear_in={in_shape}, linear_out={out_shape}")
-        ranks.add(in_shape[-2])
-        if out_shape[-1] != in_shape[-2] or out_shape[:-2] != in_shape[:-2]:
-            raise ValueError(f"LoRA rank mismatch: linear_in={in_shape}, linear_out={out_shape}")
-
+    pairs = pair_lora_factors(adapter_shapes)
+    ranks = {pair.rank for pair in pairs.values()}
     if len(ranks) != 1:
         raise ValueError(
             f"Checkpoint contains multiple LoRA ranks {sorted(ranks)}; automatic reconstruction is unsafe"
@@ -108,14 +86,23 @@ def _build_lora_checkpoint_spec(metadata):
     if len(model_targets) != len(pairs):
         raise ValueError("Multiple checkpoint LoRA paths collapse to the same model module path")
 
+    # GDN base weights have separate DCP factory keys, but their LoRA B is
+    # saved as one row-sharded tensor with all six projections on each rank.
+    gdn_sections = {}
+    for prefix, pair in pairs.items():
+        if prefix.endswith(".self_attention.in_proj") and f"{prefix}.weight.query" in metadata.state_dict_metadata:
+            gdn_sections[pair.b] = tuple(
+                metadata.state_dict_metadata[f"{prefix}.weight.{field}"].size[0] for field in _GDN_SPLIT_NAMES
+            )
     return {
         "rank": ranks.pop(),
         "target_modules": sorted(model_targets),
         "adapter_keys": set(adapter_shapes),
+        "gdn_sections": gdn_sections,
         # Vision layers also prepend a layer axis to otherwise dense adapters.
         # Only grouped MoE paths carry an expert axis.
         "share_expert_adapters": not any(
-            ".mlp.experts." in prefix and len(adapter_shapes[pair["in"]]) == 3 for prefix, pair in pairs.items()
+            ".mlp.experts." in prefix and len(adapter_shapes[pair.a]) == 3 for prefix, pair in pairs.items()
         ),
     }
 
@@ -146,14 +133,31 @@ def _assert_adapter_coverage(expected, actual):
         )
 
 
-def _adapter_checkpoint_keys_from_model(model_chunks):
-    actual = set()
-    for chunk in model_chunks:
+def _restore_gdn_lora_rows(model_chunks: list[torch.nn.Module], spec: dict) -> None:
+    """Restore GDN LoRA B rows for the single-rank Bridge merge."""
+    source_tp = spec["source_tp"]
+    if source_tp == 1:
+        return
+    from megatron.core.utils import unwrap_model
+
+    chunks = unwrap_model(model_chunks)
+    for (index, name), sections in spec["gdn_local_sections"].items():
+        weight = chunks[index].get_parameter(name)
+        if weight.ndim != 2 or sum(sections) != weight.shape[0] or any(n <= 0 or n % source_tp for n in sections):
+            raise ValueError(f"Invalid GDN LoRA layout for {name}: {weight.shape=}, {sections=}, {source_tp=}")
+        per_rank = weight.reshape(source_tp, -1, weight.shape[1])
+        parts = per_rank.split([n // source_tp for n in sections], dim=1)
+        weight.copy_(torch.cat([part.reshape(-1, weight.shape[1]) for part in parts]))
+
+
+def _adapter_checkpoint_paths(model_chunks: list[torch.nn.Module]) -> dict[tuple[int, str], str]:
+    paths = {}
+    for index, chunk in enumerate(model_chunks):
         for dict_key, sharded_value in chunk.sharded_state_dict().items():
             checkpoint_key = getattr(sharded_value, "key", dict_key)
             if ".adapter." in checkpoint_key and checkpoint_key.endswith(".weight"):
-                actual.add(checkpoint_key)
-    return actual
+                paths[index, dict_key] = checkpoint_key
+    return paths
 
 
 def _register_lora_hook(provider, checkpoint_args, spec):
@@ -199,8 +203,26 @@ def _register_lora_hook(provider, checkpoint_args, spec):
         else:
             peft = create_peft(peft_config)
         model_chunks = peft(model_chunks, training=False)
-        actual = _adapter_checkpoint_keys_from_model(model_chunks)
+        paths = _adapter_checkpoint_paths(model_chunks)
+        actual = set(paths.values())
         _assert_adapter_coverage(spec["adapter_keys"], actual)
+        sections = spec["gdn_sections"]
+        local_sections = {path: sections[key] for path, key in paths.items() if key in sections}
+        if getattr(checkpoint_args, "relax_lora_checkpoint_metadata", None) is not None:
+            # Adapter-only DCPs omit the base projection. The single-rank
+            # attention module has the same split table used by its DCP writer.
+            for (index, name), key in paths.items():
+                if not key.endswith(".self_attention.in_proj.adapter.linear_out.weight"):
+                    continue
+                attention = model_chunks[index].get_submodule(name.rsplit(".", 4)[0])
+                if tuple(getattr(attention, "in_proj_split_names", ())) == _GDN_SPLIT_NAMES:
+                    local_sections[index, name] = attention.in_proj_split_sections
+        if local_sections:
+            source_tp = getattr(checkpoint_args, "tensor_model_parallel_size", None)
+            if not isinstance(source_tp, int) or source_tp < 1:
+                raise ValueError("GDN LoRA export requires the checkpoint's tensor_model_parallel_size")
+            spec["source_tp"] = source_tp
+            spec["gdn_local_sections"] = local_sections
         print(
             f"[convert] Reconstructed {len(actual) // 2} LoRA module(s): rank={rank}, alpha={alpha}, "
             f"share_expert_adapters={spec['share_expert_adapters']}"
@@ -272,9 +294,20 @@ def _apply_checkpoint_precision(provider: Any, checkpoint_args: Any) -> None:
     logger.info("Loading Megatron parameters using checkpoint precision: %s", dtype)
 
 
-# Here we need to patch Megatron Bridge's `load_model_config`, since the checkpoint is saved
-# by Megatron and lack of provider information.
+def _configure_export_provider(provider, mlm_args, lora_spec):
+    _apply_checkpoint_precision(provider, mlm_args)
+    checkpoint_moe_layer_freq = getattr(mlm_args, "moe_layer_freq", None)
+    if isinstance(checkpoint_moe_layer_freq, list):
+        provider.moe_layer_freq = checkpoint_moe_layer_freq
+        logger.info("Using the saved MoE layout for %d layers", len(checkpoint_moe_layer_freq))
+    if lora_spec is not None and not getattr(provider, "_relax_lora_export_hook", False):
+        _register_lora_hook(provider, mlm_args, lora_spec)
+        provider._relax_lora_export_hook = True
+
+
 def _patched_load_model_config(checkpoint_path):
+    """Relax MLM checkpoints store training arguments in place of a Bridge
+    provider."""
     provider = _provider_override.get("provider")
     if provider is not None:
         # The HF Bridge provider replaces the MLM TransformerConfig. Load only the
@@ -284,17 +317,7 @@ def _patched_load_model_config(checkpoint_path):
         from megatron.bridge.training.mlm_compat.arguments import _load_args_from_checkpoint
 
         mlm_args = _load_args_from_checkpoint(checkpoint_path)
-        _apply_checkpoint_precision(provider, mlm_args)
-        checkpoint_moe_layer_freq = getattr(mlm_args, "moe_layer_freq", None)
-        if isinstance(checkpoint_moe_layer_freq, list):
-            provider.moe_layer_freq = checkpoint_moe_layer_freq
-            print(
-                "[convert] Preserving checkpoint moe_layer_freq list "
-                f"({len(checkpoint_moe_layer_freq)} layers) for sharded key compatibility"
-            )
-        if _lora_checkpoint_spec is not None and not getattr(provider, "_relax_lora_export_hook", False):
-            _register_lora_hook(provider, mlm_args, _lora_checkpoint_spec)
-            provider._relax_lora_export_hook = True
+        _configure_export_provider(provider, mlm_args, _lora_checkpoint_spec)
         print(f"[convert] Overriding MLM TransformerConfig with Bridge provider: {type(provider).__name__}")
         return provider, mlm_args
     return _original_load_model_config(checkpoint_path)
@@ -314,8 +337,9 @@ def _initialize_bridge_patches():
     _original_save_file = safetensors_torch.save_file
     model_load_save_module.load_model_config = _patched_load_model_config
     safetensors_torch.save_file = _save_file_ensure_contiguous
-    # A dict comprehension here would materialize every PLE shard at once.
-    MegatronModelBridge._cast_export_weight_dtype = staticmethod(_cast_export_weight_dtype)
+    # Older Bridge images cast the entire mapping before yielding its first shard.
+    if hasattr(MegatronModelBridge, "_cast_export_weight_dtype"):
+        MegatronModelBridge._cast_export_weight_dtype = staticmethod(_cast_export_weight_dtype)
     _original_transformer_config_from_args = mlm_compat_args_module._transformer_config_from_args
     mlm_compat_args_module._transformer_config_from_args = _patched_transformer_config_from_args
     # Some Bridge revisions import this helper by name.
@@ -375,8 +399,63 @@ def _checkpoint_has_mtp(input_dir):
     return any("mtp" in k.lower() for k in metadata.state_dict_metadata)
 
 
+def _restore_lora_weights(model, input_dir):
+    from megatron.bridge.training.checkpointing import _generate_model_state_dict
+    from megatron.core import dist_checkpointing
+
+    from relax.backends.megatron.checkpoint import (
+        _filter_lora_checkpoint_state_dict,
+        _validate_lora_model_state_load,
+    )
+
+    state = _filter_lora_checkpoint_state_dict(_generate_model_state_dict(model))
+    # Require each requested adapter shard, leaving optimizer and RNG state on disk.
+    loaded = dist_checkpointing.load(state, input_dir, strict="raise_unexpected")
+    with _validate_lora_model_state_load(model):
+        for i, chunk in enumerate(model):
+            chunk.load_state_dict(loaded["model" if len(model) == 1 else f"model{i}"])
+
+
+def _load_lightweight_lora(bridge, input_dir, origin_hf_dir, saved_args, metadata, spec):
+    from megatron.bridge.training.model_load_save import megatron_cpu_init_context
+
+    from relax.backends.megatron.checkpoint import _LORA_CHECKPOINT_FORMAT_VERSION, _hf_checkpoint_identity
+
+    if metadata.get("format_version") != _LORA_CHECKPOINT_FORMAT_VERSION:
+        raise ValueError(f"Unsupported lightweight LoRA checkpoint version: {metadata.get('format_version')}")
+    if metadata.get("base_hf_checkpoint") != _hf_checkpoint_identity(origin_hf_dir):
+        raise ValueError("--origin-hf-dir does not match the HF base recorded in the lightweight LoRA checkpoint")
+    if spec is None:
+        raise ValueError("Lightweight LoRA checkpoint has no adapter weights")
+    for name in ("lora_rank", "lora_alpha", "tensor_model_parallel_size"):
+        if metadata.get(name) != getattr(saved_args, name, None):
+            raise ValueError(f"Lightweight LoRA checkpoint metadata disagrees with training args for {name}")
+
+    # Layers can deepcopy their config during construction. Keep the HF reader
+    # (which owns file handles and locks) out of that copy.
+    provider = bridge.to_megatron_provider(load_weights=False)
+    provider.perform_initialization = False
+
+    def load_base(chunks):
+        bridge.load_hf_weights(chunks)
+        return chunks
+
+    # Import base weights before LoRA wrappers change their parameter names.
+    provider.register_pre_wrap_hook(load_base)
+    provider.mtp_num_layers = getattr(saved_args, "mtp_num_layers", None) or 0
+    _configure_export_provider(provider, saved_args, spec)
+    provider.finalize()
+    with megatron_cpu_init_context(provider):
+        model = provider.provide_distributed_model(wrap_with_ddp=False, use_cpu_initialization=True)
+
+    _restore_lora_weights(model, input_dir)
+    return model
+
+
 @torch.no_grad()
-def _export_checkpoint(bridge, input_dir, output_dir, strict, *, weight_dtype=None):
+def _export_checkpoint(
+    bridge, input_dir, output_dir, strict, *, weight_dtype=None, origin_hf_dir=None, lora_spec=None
+):
     """Load torch-dist weights and explicitly merge any reconstructed LoRA on
     HF export."""
     from megatron.bridge.training.model_load_save import temporary_distributed_context
@@ -385,7 +464,20 @@ def _export_checkpoint(bridge, input_dir, output_dir, strict, *, weight_dtype=No
     if weight_dtype is not None:
         save_kwargs["weight_dtype"] = weight_dtype
     with temporary_distributed_context(backend="gloo"):
-        megatron_model = bridge.load_megatron_model(input_dir, wrap_with_ddp=False, use_cpu_initialization=True)
+        metadata = None
+        if origin_hf_dir is not None:
+            from megatron.bridge.training.mlm_compat.arguments import _load_args_from_checkpoint
+
+            saved_args = _load_args_from_checkpoint(input_dir)
+            metadata = getattr(saved_args, "relax_lora_checkpoint_metadata", None)
+        if metadata is None:
+            megatron_model = bridge.load_megatron_model(input_dir, wrap_with_ddp=False, use_cpu_initialization=True)
+        else:
+            megatron_model = _load_lightweight_lora(bridge, input_dir, origin_hf_dir, saved_args, metadata, lora_spec)
+        if lora_spec and lora_spec.get("gdn_local_sections"):
+            # Bridge can retry load_state_dict with tensors aliasing the model.
+            # Repack once, after the final load and before either HF writer.
+            _restore_gdn_lora_rows(megatron_model, lora_spec)
         bridge.save_hf_pretrained(megatron_model, output_dir, **save_kwargs)
 
 
@@ -401,7 +493,7 @@ if __name__ == "__main__":
         "--origin-hf-dir",
         type=str,
         required=True,
-        help="Path to the original HuggingFace model directory (for config)",
+        help="Original HuggingFace model. For --save-lora-only checkpoints it supplies the frozen base weights.",
     )
     parser.add_argument(
         "-f", "--force", action="store_true", help="Force overwrite the output directory if it exists."
@@ -414,11 +506,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--bf16",
         action="store_true",
-        help="Export plain bf16 weights (no quantization). When the origin is a quantized model "
-        "(fp8/MXFP4), the default export RE-quantizes the trained weights back to that scheme; "
-        "pass --bf16 to instead write dequantized bf16 (no .scale companions, ~570GB for DSv4-Flash) "
-        "and preserve full SFT precision. Routes through save_hf_pretrained(weight_dtype=torch.bfloat16), "
-        "which export_ckpt does not expose. Mutually exclusive with --fp8.",
+        help="Export dequantized BF16 weights without scale tensors. Qwen3.8 FP8 origins require an "
+        "explicit choice of --bf16 or --fp8. Other models retain their Bridge default when both flags are omitted.",
     )
     parser.add_argument(
         "--copy-config",
@@ -478,16 +567,6 @@ if __name__ == "__main__":
     _initialize_bridge_patches()
     from megatron.bridge import AutoBridge
 
-    checkpoint_metadata = _read_checkpoint_metadata(args.input_dir)
-    _lora_checkpoint_spec = _build_lora_checkpoint_spec(checkpoint_metadata)
-    if _lora_checkpoint_spec is None:
-        print("[convert] No LoRA adapter weights detected; exporting the full checkpoint directly")
-    else:
-        print(
-            f"[convert] Detected {len(_lora_checkpoint_spec['adapter_keys']) // 2} LoRA module(s); "
-            "they will be reconstructed and merged into the exported HF weights"
-        )
-
     if args.fp8 or args.bf16:
         try:
             output_is_origin = os.path.samefile(args.output_dir, args.origin_hf_dir)
@@ -513,7 +592,25 @@ if __name__ == "__main__":
             raise ValueError("--fp8-device points to CUDA, but torch.cuda.is_available() is false")
 
     print(f"Loading config from {args.origin_hf_dir}")
+    from relax.models.qwen3_8.precision import get_bf16_reference_loader, is_qwen_fp8_source
+
     bridge = AutoBridge.from_hf_pretrained(args.origin_hf_dir, trust_remote_code=True)
+    if not (args.fp8 or args.bf16) and is_qwen_fp8_source(bridge):
+        parser.error("Qwen3.8 FP8 origins require --fp8 to requantize or --bf16 to export dequantized weights")
+
+    # Pin metadata inspection and all subsequent reads to the same iteration.
+    args.input_dir = str(_resolve_checkpoint_dir(args.input_dir))
+    checkpoint_metadata = _read_checkpoint_metadata(args.input_dir)
+    _lora_checkpoint_spec = _build_lora_checkpoint_spec(checkpoint_metadata)
+    if _lora_checkpoint_spec is None:
+        print("[convert] No LoRA adapter weights detected; exporting the full checkpoint directly")
+    else:
+        print(
+            f"[convert] Detected {len(_lora_checkpoint_spec['adapter_keys']) // 2} LoRA module(s); "
+            "they will be reconstructed and merged into the exported HF weights"
+        )
+
+    bf16_reference = get_bf16_reference_loader(bridge) if args.bf16 else None
 
     # Use Bridge's provider so the correct model class is created (e.g., Qwen3VLModel
     # instead of GPTModel). This is needed because MLM checkpoints lack run_config.yaml.
@@ -545,6 +642,7 @@ if __name__ == "__main__":
                 fp8_block_size,
                 args.fp8_device,
                 args.fp8_max_shard_size_mb * 1024**2,
+                source_config=bridge.hf_pretrained.config.to_dict(),
             )
             source.save_generator = fp8_writer.save_generator
             logger.info("Enabled streaming FP8: max_shard_size_mb=%d", args.fp8_max_shard_size_mb)
@@ -566,6 +664,8 @@ if __name__ == "__main__":
             args.output_dir,
             strict=not allow_missing_mtp_keys,
             weight_dtype=torch.bfloat16 if args.bf16 else None,
+            origin_hf_dir=args.origin_hf_dir,
+            lora_spec=_lora_checkpoint_spec,
         )
     finally:
         if source is not None and original_save_generator is not None:
@@ -585,6 +685,7 @@ if __name__ == "__main__":
             args.output_dir,
             reference_hf_dir=args.origin_hf_dir,
             supplement_mtp=allow_missing_mtp_keys,
+            bf16_reference_weight=bf16_reference,
         )
         if reconcile_summary["ghosts"]:
             print(
@@ -615,6 +716,8 @@ if __name__ == "__main__":
     # transformers-4.x consumable, carry the quantization_config over when the weights are
     # quantized, and restore native fields the bridge dropped (guarded by matching
     # model_type + num_hidden_layers). Safe for arch-changed / custom exports.
+    from relax.utils.hf_export import write_bf16_export_config
+
     cfg_path = os.path.join(args.output_dir, "config.json")
     origin_cfg_path = os.path.join(args.origin_hf_dir, "config.json")
     if os.path.isfile(cfg_path):
@@ -622,15 +725,7 @@ if __name__ == "__main__":
             if not os.path.isfile(origin_cfg_path):
                 raise ValueError("--copy-config requires --origin-hf-dir to contain a config.json")
             shutil.copyfile(origin_cfg_path, cfg_path)
-            note = f"[convert] --copy-config: copied origin config.json verbatim -> {cfg_path}"
-            if args.bf16:
-                with open(cfg_path) as f:
-                    c = json.load(f)
-                if c.pop("quantization_config", None) is not None:
-                    with open(cfg_path, "w") as f:
-                        json.dump(c, f, indent=2, ensure_ascii=False)
-                    note += " (removed quantization_config; --bf16 weights are dequantized)"
-            print(note)
+            print(f"[convert] copied origin config.json to {cfg_path}")
         else:
             with open(cfg_path) as f:
                 cfg = json.load(f)
@@ -655,6 +750,8 @@ if __name__ == "__main__":
                     fp8_block_size,
                     fp8_writer.result.modules_to_not_convert,
                 )
+                if cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text"):
+                    cfg.get("text_config", cfg)["ple_embedding_dtype"] = "bfloat16"
             elif "quantization_config" not in cfg:
                 index_path = os.path.join(args.output_dir, "model.safetensors.index.json")
                 output_is_quantized = False
@@ -676,14 +773,15 @@ if __name__ == "__main__":
                         f"[convert] restored {len(restored)} native config field(s) dropped by the "
                         f"bridge: {sorted(restored)}"
                     )
-            if args.bf16:
-                cfg.pop("quantization_config", None)
             with open(cfg_path, "w") as f:
                 json.dump(cfg, f, indent=2, ensure_ascii=False)
             print(
                 f"[convert] post-processed {cfg_path} (bridge-config path; pass --copy-config for a "
                 "byte-identical native config)"
             )
+
+        if args.bf16:
+            write_bf16_export_config(cfg_path)
 
     for fname in ("tokenizer_config.json", "vocab.json", "merges.txt"):
         src = os.path.join(args.origin_hf_dir, fname)

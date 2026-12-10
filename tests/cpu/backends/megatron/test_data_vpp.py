@@ -97,7 +97,7 @@ def test_vpp_microbatch_rounding_uses_ceil_multiple(monkeypatch):
 @pytest.mark.parametrize("cp_rank, expected_rows", [(0, [6, 7]), (1, [0, 1, 2, 3, 4, 5])])
 def test_dynamic_cp_microbatch_slices_score_centering_heads_with_sampled_probs(monkeypatch, cp_rank, expected_rows):
     data_module = _load_data_module(monkeypatch)
-    args = Namespace(dynamic_context_parallel=True, max_tokens_per_gpu=6)
+    args = Namespace(dynamic_context_parallel=True, max_tokens_per_gpu=6, qwen38_sft_mok_packing=False)
     monkeypatch.setattr(data_module, "get_args", lambda: args)
     monkeypatch.setattr(data_module, "dynamic_cp_split_data", lambda batch, budget: 2)
     monkeypatch.setattr(data_module, "PackedSeqParams", types.SimpleNamespace)
@@ -285,6 +285,7 @@ def test_log_rollout_data_creates_collective_stats_on_training_device(monkeypatc
         ci_test=False,
         log_multi_turn=False,
         log_correct_samples=False,
+        opd_fkl_entropy_gate=False,
     )
     rollout_data = {
         "total_lengths": [4, 6],
@@ -408,12 +409,14 @@ def test_sft_multimodal_metrics_include_text_samples(monkeypatch, cp_size, text_
     monkeypatch.setattr(data_module, "gather_log_data", capture)
     args = Namespace(
         loss_type="sft",
+        sft_chunked_logits=False,
         qkv_format="thd",
         use_opd=False,
         rollout_batch_size=3,
         n_samples_per_prompt=1,
         ci_test=False,
         log_multi_turn=False,
+        opd_fkl_entropy_gate=False,
     )
     batch = {
         "total_lengths": [10, 100, 80],
@@ -486,3 +489,155 @@ def test_gather_multimodal_metrics_weights_dp_samples_and_preserves_extrema(monk
     assert result["rollout/image_count/mean"] == pytest.approx(4 / 3)
     assert result["rollout/image_count/max"] == 3
     assert logged == [result]
+
+
+@pytest.mark.parametrize("first_stage", [True, False])
+def test_native_vision_thd_keeps_image_spans_across_cp_and_text_samples(monkeypatch, first_stage):
+    data = _load_data_module(monkeypatch)
+    args = Namespace(
+        loss_type="sft",
+        is_vl_model=True,
+        multimodal_input_packer_path="relax.models.deepseekv41.thd.images.pack_image_inputs",
+        cp_partition_mode="contiguous",
+    )
+    monkeypatch.setattr(data, "get_args", lambda: args)
+    monkeypatch.setattr(data, "PackedSeqParams", types.SimpleNamespace)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: 1, raising=False)
+    monkeypatch.setattr(data.mpu, "is_pipeline_first_stage", lambda: first_stage, raising=False)
+
+    # The image starts at global row 4 and crosses the contiguous CP boundary at row 8.
+    rows = [torch.arange(3), torch.tensor([11] + [99] * 8 + [13, 14])]
+    pixels = torch.randn(25, 3, 14, 14)
+    sample = {
+        "image_grid_hws": torch.tensor([[5, 5]]),
+        "image_spans": torch.tensor([[1, 8]]),
+    }
+    if first_stage:
+        sample["pixel_values"] = pixels
+    batch = {
+        "tokens": rows,
+        "total_lengths": [3, 11],
+        "response_lengths": [3, 11],
+        "loss_masks": [torch.tensor([0, 1, 1]), torch.tensor([0] * 9 + [1, 1])],
+        "multimodal_train_inputs": [None, sample],
+    }
+    out = data.get_batch(iter([(batch, None)]), ["tokens"], pad_multiplier=2, allgather_cp=True, is_vl_model=True)
+    assert "unsplit_tokens" not in out and "vlm_packed_seq_params" not in out
+    assert out["packed_seq_params"].valid_seqlens_q_cpu == [3, 11]
+    torch.testing.assert_close(out["tokens"], torch.tensor([[99, 99, 99, 99, 13, 14, 0, 0]]))
+    mm = out["multimodal_train_inputs"]
+    assert mm["image_spans"] == ((4, 8),)
+    assert mm["image_grid_hws"] == ((5, 5),)
+    if first_stage:
+        torch.testing.assert_close(mm["pixel_values"], pixels)
+    else:
+        assert "pixel_values" not in mm
+
+
+def test_bshd_allgather_ingestion_and_batch_share_physical_cp_length(monkeypatch):
+    from relax.utils.data import stream_dataloader
+
+    data = _load_data_module(monkeypatch)
+    args = Namespace(
+        train_backend="megatron", qkv_format="bshd", data_pad_size_multiplier=1, allgather_cp=True, use_opd=False
+    )
+    monkeypatch.setattr(data, "get_args", lambda: args)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: 1, raising=False)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(stream_dataloader, "mpu", data.mpu)
+    monkeypatch.setattr(stream_dataloader.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    batch = {
+        "tokens": [torch.arange(3), torch.arange(10, 16)],
+        "total_lengths": [3, 6],
+        "response_lengths": [2, 3],
+        "loss_masks": [[1, 1], [1, 1, 1]],
+        "rollout_log_probs": [[-1, -2], [-3, -4, -5]],
+    }
+    stream_dataloader.post_process_rollout_data(args, batch)
+    result = data.get_batch(iter([(batch, None)]), list(batch), pad_multiplier=1, qkv_format="bshd", allgather_cp=True)
+    assert result["max_seq_lens"] == [8, 8]
+    assert result["tokens"].tolist() == [[0, 0, 0, 0], [14, 15, 0, 0]]
+    assert result["full_loss_masks"].tolist() == [[0, 0, 0, 0], [1, 0, 0, 0]]
+    assert [values.tolist() for values in result["rollout_log_probs"]] == [[], [-3, -4, -5]]
+
+
+@pytest.mark.parametrize("enabled,expected_lengths", [(False, [40, 88]), (True, [128, 128])])
+def test_vl_cp_mxfp8_padding_preserves_supervised_tokens(monkeypatch, enabled, expected_lengths):
+    data_module = _load_data_module(monkeypatch)
+    args = Namespace(
+        qwen38_sft_mok_packing=enabled,
+        moe_megakernel_backend="mok",
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        enable_mtp_training=True,
+        loss_type="sft",
+    )
+    monkeypatch.setattr(data_module, "get_args", lambda: args)
+    monkeypatch.setattr(data_module, "PackedSeqParams", types.SimpleNamespace)
+    monkeypatch.setattr(data_module.mpu, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
+    monkeypatch.setattr(data_module.mpu, "get_context_parallel_world_size", lambda: 4, raising=False)
+    lengths = [37, 83]
+    supervised = []
+    for rank in range(4):
+        monkeypatch.setattr(data_module.mpu, "get_context_parallel_rank", lambda: rank, raising=False)
+        tokens = [torch.arange(n) + 1000 * i for i, n in enumerate(lengths)]
+        raw = dict(
+            tokens=tokens,
+            total_lengths=lengths,
+            response_lengths=lengths,
+            loss_masks=[torch.ones(n, dtype=torch.int) for n in lengths],
+        )
+        batch = data_module.get_batch(
+            iter([(raw, None)]), list(raw), is_vl_model=True, pack_device=torch.device("cpu")
+        )
+        assert batch["padded_total_lengths"] == expected_lengths
+        assert batch["unsplit_attention_mask"].sum(dim=1).tolist() == lengths
+        assert batch["vlm_packed_seq_params"].qsa_select_offsets_cpu == (0, expected_lengths[0], sum(expected_lengths))
+        params = batch["vlm_packed_seq_params"]
+        assert getattr(params, "qwen38_sft_document_alignment", None) == (128 if enabled else None)
+        labels = batch["unsplit_mtp_labels"]
+        mask = batch["unsplit_mtp_loss_mask"].bool()
+        assert labels.shape == mask.shape == (1, sum(expected_lengths) // 4)
+        supervised.extend(labels[mask].tolist())
+    # Each true next-token target occurs exactly once across CP ranks; pads
+    # contribute neither labels nor loss weight, even when a rank is all pad.
+    expected = list(range(1, 37)) + list(range(1001, 1083))
+    assert sorted(supervised) == expected
+
+
+@pytest.mark.parametrize("enabled,expected_batches", [(True, 2), (False, 1)])
+def test_vl_cp_mxfp8_planning_accounts_for_physical_padding(monkeypatch, enabled, expected_batches):
+    data_module = _load_data_module(monkeypatch)
+    monkeypatch.setattr(data_module.mpu, "get_data_parallel_world_size", lambda **kwargs: 1, raising=False)
+    monkeypatch.setattr(data_module.mpu, "get_data_parallel_group", lambda: object(), raising=False)
+    monkeypatch.setattr(data_module.mpu, "get_virtual_pipeline_model_parallel_world_size", lambda: None, raising=False)
+    monkeypatch.setattr(data_module.mpu, "get_context_parallel_world_size", lambda: 4, raising=False)
+    monkeypatch.setattr(data_module.mpu, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
+    monkeypatch.setattr(data_module.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(data_module.dist, "all_reduce", lambda tensor, op=None, group=None: None)
+    args = Namespace(
+        qwen38_sft_mok_packing=enabled,
+        balance_data=False,
+        global_batch_size=3,
+        use_dynamic_batch_size=True,
+        partial_rollout=False,
+        max_tokens_per_gpu=64,
+        allgather_cp=False,
+        sft_packing_strategy="binpack",
+        qkv_format="thd",
+        is_vl_model=True,
+        moe_megakernel_backend="mok",
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+    )
+    iterators, counts = data_module.get_data_iterator(args, object(), {"total_lengths": [37, 83, 97]})
+    assert counts == [expected_batches]
+    batches = [iterators[0].get_next(["total_lengths"])["total_lengths"] for _ in range(expected_batches)]
+    assert sorted(length for batch in batches for length in batch) == [37, 83, 97]
+    # Each document occupies 32 local rows after MXFP8 alignment. Three
+    # documents fit by raw lengths but exceed this 64-row physical budget.
+    if enabled:
+        assert all(len(batch) * 32 <= 64 for batch in batches)

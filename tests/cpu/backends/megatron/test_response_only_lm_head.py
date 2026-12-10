@@ -58,6 +58,7 @@ def _args(*, response_only, entropy_coef=0.0, checkpoint_mode=None):
     return Namespace(
         response_only_lm_head=response_only,
         loss_type="policy_loss",
+        mtp_only_training=False,
         task_type="causal_lm",
         advantage_estimator="grpo",
         qkv_format="thd",

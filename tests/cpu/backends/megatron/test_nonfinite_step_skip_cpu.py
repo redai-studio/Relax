@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from relax.backends.megatron.async_checkpoint import wait_for_checkpoint_copy
 from relax.utils.agentic_obs.train_hooks import record_optimizer_result
 from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
 
@@ -56,6 +57,7 @@ def update_block(guard):
             args=SimpleNamespace(check_for_nan_in_loss_and_grad=False),
             losses_reduced=[],
             _is_global_zero_token_step=lambda _: False,
+            wait_for_checkpoint_copy=wait_for_checkpoint_copy,
             record_optimizer_result=record_optimizer_result,
             step_id=128,
             rollout_id=128,
@@ -230,7 +232,7 @@ def test_one_bad_rank_causes_all_ranks_to_skip_and_continue(tmp_path):
 def test_generic_guard_defaults_off_without_changing_bucket_checks(monkeypatch):
     monkeypatch.delenv("RELAX_SKIP_NONFINITE_GRAD", raising=False)
     monkeypatch.delenv("RELAX_QWEN35_SKIP_NONFINITE_GRAD", raising=False)
-    args = SimpleNamespace(check_for_nan_in_loss_and_grad=True)
+    args = SimpleNamespace(check_for_nan_in_loss_and_grad=True, only_load_weight=False)
     assert configure_nonfinite_guard(args) is False
     assert args.check_for_nan_in_loss_and_grad is True
 
@@ -240,6 +242,7 @@ def test_generic_guard_configuration_does_not_restrict_topology(monkeypatch, tp,
     monkeypatch.setenv("RELAX_SKIP_NONFINITE_GRAD", "1")
     args = SimpleNamespace(
         bf16=True,
+        only_load_weight=False,
         fp16=False,
         check_for_nan_in_loss_and_grad=True,
         tensor_model_parallel_size=tp,
@@ -254,7 +257,7 @@ def test_generic_guard_configuration_does_not_restrict_topology(monkeypatch, tp,
 @pytest.mark.parametrize("option", ["fp8", "use_megatron_fsdp", "chunked_optimizer_state_offload"])
 def test_unvalidated_storage_modes_fail_explicitly(monkeypatch, option):
     monkeypatch.setenv("RELAX_SKIP_NONFINITE_GRAD", "1")
-    args = SimpleNamespace(bf16=True, fp16=False, check_for_nan_in_loss_and_grad=True)
+    args = SimpleNamespace(bf16=True, fp16=False, check_for_nan_in_loss_and_grad=True, only_load_weight=False)
     setattr(args, option, True)
     with pytest.raises(ValueError, match=option):
         configure_nonfinite_guard(args)
@@ -270,6 +273,7 @@ def test_real_mcore_chain_guard_survives_checkpoint_and_skips_all_children(tmp_p
     mcore = pytest.importorskip("megatron.core.optimizer.optimizer")
     config = SimpleNamespace(
         clip_grad=0.0,
+        only_load_weight=False,
         grad_norm_skip_threshold=float("inf"),
         log_num_zeros_in_grad=False,
         reuse_grad_buf_for_mxfp8_param_ag=False,
@@ -279,6 +283,8 @@ def test_real_mcore_chain_guard_survives_checkpoint_and_skips_all_children(tmp_p
     )
 
     class Child:
+        param_groups = ()
+
         def __init__(self):
             self.config = config
             self.param = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
@@ -344,3 +350,24 @@ def test_real_mcore_chain_guard_survives_checkpoint_and_skips_all_children(tmp_p
             assert child.state_dict()["state"][0]["step"] == 2
     finally:
         torch.distributed.destroy_process_group()
+
+
+def test_chunked_guard_accepts_fp32_precision_aware_adam(monkeypatch):
+    monkeypatch.setenv("RELAX_SKIP_NONFINITE_GRAD", "1")
+    args = SimpleNamespace(
+        bf16=True,
+        only_load_weight=False,
+        chunked_optimizer_state_offload=True,
+        use_precision_aware_optimizer=True,
+        store_param_remainders=False,
+        optimizer_cpu_offload=False,
+        optimizer="adam",
+        overlap_param_gather=False,
+        main_params_dtype=torch.float32,
+        main_grads_dtype=torch.float32,
+        exp_avg_dtype=torch.float32,
+        exp_avg_sq_dtype=torch.float32,
+        check_for_nan_in_loss_and_grad=True,
+    )
+    assert configure_nonfinite_guard(args)
+    assert args.check_for_nan_in_loss_and_grad is False

@@ -30,6 +30,12 @@ from relax.utils.opd.opd_utils import (
 from relax.utils.replay import capture_hooks
 from relax.utils.training.dataset_metrics import dataset_loss_sums, finalize_dataset_loss_metrics
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
+from relax.utils.training.metadata_metrics import (
+    METADATA_GROUP_FIELD,
+    finalize_metadata_loss_metrics,
+    metadata_loss_sums,
+)
+from relax.utils.training.packing_metrics import record_head_rows
 from relax.utils.training.ppo_utils import (
     calculate_log_probs_and_entropy,
     compute_approx_kl,
@@ -54,6 +60,7 @@ from .cp_utils import (
     get_logits_and_tokens_offset_with_cp,
     get_sum_of_sample_mean,
     maybe_padded_total_lengths,
+    needs_unsplit_forward,
     slice_log_prob_with_cp,
 )
 from .score_centering import (
@@ -78,6 +85,7 @@ def normalize_reduced_loss_metrics(keys: list[str], values: list[float]) -> dict
     denominator = values[0]
     metrics = dict(zip(keys, values[1:], strict=True))
     dataset_metrics = finalize_dataset_loss_metrics(metrics)
+    dataset_metrics.update(finalize_metadata_loss_metrics(metrics))
     keys = list(metrics)
     numerators = list(metrics.values())
     if denominator == 0:
@@ -141,6 +149,7 @@ def get_responses(
     else:
         assert logits.dtype == torch.float32, f"{logits.dtype}"
     assert len(logits.shape) == 3, f"{logits.shape}"
+    bshd_local_length = logits.size(1) if qkv_format == "bshd" else None
 
     if qkv_format == "thd":
         assert logits.size(0) == 1, f"{logits.shape}"
@@ -185,9 +194,12 @@ def get_responses(
                 logits_chunk = logits[start - 1 : end - 1]
                 tokens_chunk = tokens[total_length - response_length : total_length]
         elif args.allgather_cp and not cp_output_is_zigzag:
-            # DSA: global concat then contiguous CP split. Each rank owns logits for
-            # global positions [chunk_start, chunk_end).
-            logits_local_len = logits.size(0)
+            # THD owns one global concatenation; BSHD owns the same contiguous
+            # position range independently in every batch row.
+            logits_local_len = bshd_local_length if qkv_format == "bshd" else logits.size(0)
+            sample_logits = (
+                logits[i * logits_local_len : (i + 1) * logits_local_len] if qkv_format == "bshd" else logits
+            )
             cp_rank = dynamic_cp_rank if dynamic_cp_rank is not None else mpu.get_context_parallel_rank()
             chunk_start = cp_rank * logits_local_len
             chunk_end = chunk_start + logits_local_len
@@ -201,10 +213,10 @@ def get_responses(
             s = max(logit_global_start, chunk_start)
             e = min(logit_global_end, chunk_end)
             if e <= s:
-                logits_chunk = logits[0:0]
+                logits_chunk = sample_logits[0:0]
                 tokens_chunk = tokens[0:0]
             else:
-                logits_chunk = logits[s - chunk_start : e - chunk_start]
+                logits_chunk = sample_logits[s - chunk_start : e - chunk_start]
                 tokens_chunk = tokens[(s + 1) - seq_start : (e + 1) - seq_start]
             assert logits_chunk.size(0) == tokens_chunk.size(0), f"{logits_chunk.size(0)} vs {tokens_chunk.size(0)}"
         else:
@@ -231,20 +243,18 @@ def get_responses(
             assert logits_0.size(0) == tokens_0.size(0), f"{logits_0.size(0)} vs {tokens_0.size(0)}"
             assert logits_1.size(0) == tokens_1.size(0), f"{logits_1.size(0)} vs {tokens_1.size(0)}"
 
-            if raw_score_centering:
-                # When the response intersects both local chunks, it covers
-                # the end of the first and the beginning of the second.
-                if logits_0.size(0) and logits_1.size(0):
-                    start = end - 2 * chunk_size + logits_offset[0][0] - chunks_offset[0][0]
-                    stop = end - chunk_size + logits_offset[1][1] - chunks_offset[1][0]
-                    logits_chunk = logits[start:stop]
-                else:
-                    logits_chunk = logits_0 if logits_0.size(0) else logits_1
+            # The suffix of the first local chunk touches the prefix of the
+            # second in packed logits/hidden states, so both form one view.
+            if logits_0.size(0) and logits_1.size(0):
+                start = end - 2 * chunk_size + logits_offset[0][0] - chunks_offset[0][0]
+                stop = end - chunk_size + logits_offset[1][1] - chunks_offset[1][0]
+                logits_chunk = logits[start:stop]
             else:
-                logits_chunk = torch.cat([logits_0, logits_1], dim=0)
+                logits_chunk = logits_0 if logits_0.size(0) else logits_1
             tokens_chunk = torch.cat([tokens_0, tokens_1], dim=0)
 
-        seq_start += total_length
+        if qkv_format == "thd":
+            seq_start += total_length
 
         # Apply temperature per-chunk instead of on the full [T, V] logits to avoid
         # a single ~16GiB allocation that OOMs under fragmentation.
@@ -293,6 +303,9 @@ def _allgather_cp_redistribute(
         response_lengths: Response segment lengths per sample.
         max_seq_lens: Optional padded max sequence lengths per sample.
     """
+    cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
+    if args.qkv_format == "bshd" and cp_size == 1:
+        return
     cp_group = (
         mpu.get_dynamic_data_context_parallel_groups(group_size=dynamic_cp_size)
         if dynamic_cp_size is not None
@@ -330,7 +343,8 @@ def _allgather_cp_redistribute(
 
             assert full_resp.size(0) == response_length, f"Expected {response_length}, got {full_resp.size(0)}"
             full_resps.append(full_resp)
-            seq_start += total_length
+            if args.qkv_format == "thd":
+                seq_start += total_length
 
         # Single differentiable all-reduce to gather full response from all CP ranks
         all_cat = torch.cat(full_resps, dim=0)
@@ -402,7 +416,7 @@ def _chunked_sft_log_probs(
                 continue
 
         labels = targets[start:stop]
-        if getattr(args, "recompute_loss_function", False) and torch.is_grad_enabled():
+        if args.recompute_loss_function and torch.is_grad_enabled():
             # Checkpoint the head and CE together. Chunking only the forward
             # would still retain every chunk's full-vocabulary softmax until
             # backward, using O(sequence * vocabulary / TP) activation memory.
@@ -515,9 +529,10 @@ def get_log_probs_and_entropy(
             the lm_head into this loss path. Policy scoring projects only response
             rows in log_probs_chunk_size blocks (default 1024). SFT chunks the matmul at
             ``args.sft_logits_chunk_size`` so the full ``[B, S, V/TP]`` logits
-            never materialize. The SFT path requires ``with_entropy=False``
-            and ``with_topk=False`` — chunked path has no full-vocab tensor to
-            derive entropy/top-k from.
+            never materialize. SFT requires ``with_entropy=False`` and
+            ``with_topk=False``. Score centering uses ``args.log_probs_chunk_size``
+            and supports entropy plus scoring saved candidate IDs; collecting
+            new per-rank top-k indices is unsupported.
 
     Returns:
         Tuple of:
@@ -556,13 +571,13 @@ def get_log_probs_and_entropy(
         assert not with_topk and gather_topk_token_ids is None and not is_score_centering, (
             "Unsupported top-k policy head"
         )
-    elif lm_head_forward is not None:
+    elif lm_head_forward is not None and not is_score_centering:
         assert not with_entropy and not with_topk, (
             "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."
         )
         unfused_wgrad = getattr(lm_head_forward, "_relax_unfused_head_wgrad", False)
-        if getattr(args, "recompute_loss_function", False) and not unfused_wgrad:
-            if not getattr(args, "recompute_loss_function_use_reentrant", True):
+        if args.recompute_loss_function and not unfused_wgrad:
+            if not args.recompute_loss_function_use_reentrant:
                 raise ValueError("Chunked SFT recomputation requires reentrant checkpointing to preserve main_grad")
             if getattr(args, "overlap_grad_reduce", False) and not getattr(
                 lm_head_forward, "_relax_chunked_grad_overlap_safe", False
@@ -573,12 +588,12 @@ def get_log_probs_and_entropy(
         sft_chunk_size = getattr(args, "sft_logits_chunk_size", 1024)
         if sft_chunk_size <= 0:
             sft_chunk_size = 1024
-    resolved_topk_k = topk_k if topk_k is not None else getattr(args, "opd_log_prob_top_k", 0)
+    resolved_topk_k = topk_k if topk_k is not None else args.opd_log_prob_top_k
     tp_group = mpu.get_tensor_model_parallel_group()
 
     # Keep entropy metrics, but skip saving entropy-backward activations when
     # the entropy term cannot affect the loss.
-    with_entropy_grad = with_entropy and getattr(args, "entropy_coef", 0.0) != 0
+    with_entropy_grad = with_entropy and args.entropy_coef != 0
     responses = get_responses(
         logits,
         args=args,
@@ -594,7 +609,10 @@ def get_log_probs_and_entropy(
         dynamic_cp_rank=dynamic_cp_rank,
     )
     if is_score_centering:
-        with torch.no_grad():
+        if lm_head_forward is None:
+            with torch.no_grad():
+                response_views = list(responses)
+        else:
             response_views = list(responses)
         res = get_score_centering_batch(
             logits,
@@ -605,6 +623,7 @@ def get_log_probs_and_entropy(
             with_entropy=with_entropy,
             with_topk=with_topk,
             topk_k=resolved_topk_k,
+            lm_head_forward=lm_head_forward,
         )
     elif policy_head:
         res = {"log_probs": []}
@@ -631,17 +650,31 @@ def get_log_probs_and_entropy(
             full_rows = hidden.size(0)
             selected_rows = None
             if Envs.RELAX_SFT_SELECTIVE_LOGITS and selective_logit_rows is not None:
-                cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
-                if cp_size == 1:
-                    expected_rows, indices = selective_logit_rows[sample_idx]
-                    if expected_rows != full_rows:
-                        raise ValueError("Selective logits metadata does not match response length")
-                    # Keep the original head/collective path for all-zero masks.
-                    if 0 < indices.numel() < full_rows:
-                        selected_rows = indices
-                        hidden = hidden.index_select(0, indices)
-                        tokens = tokens.index_select(0, indices)
+                expected_rows, indices = selective_logit_rows[sample_idx]
+                if expected_rows != full_rows:
+                    raise ValueError("Selective logits metadata does not match response length")
+                if indices.numel() == 0 and full_rows > 0 and gather_topk_token_ids is None:
+                    # Run a 1-row zero-weighted dummy projection so TP collectives
+                    # and FSDP/DDP weight-grad hooks still fire without scoring
+                    # every masked-out token.
+                    record_head_rows("lm", 1)
+                    dummy_lp = _chunked_sft_log_probs(
+                        hidden[:1],
+                        tokens.new_zeros(1),
+                        args=args,
+                        lm_head_forward=lm_head_forward,
+                        tp_group=tp_group,
+                        chunk_size=sft_chunk_size,
+                        unfused_wgrad=unfused_wgrad,
+                    )
+                    res["log_probs"].append(dummy_lp.new_zeros(full_rows) + dummy_lp.sum() * 0)
+                    continue
+                if 0 < indices.numel() < full_rows:
+                    selected_rows = indices
+                    hidden = hidden.index_select(0, indices)
+                    tokens = tokens.index_select(0, indices)
 
+            record_head_rows("lm", hidden.size(0))
             log_prob = _chunked_sft_log_probs(
                 hidden,
                 tokens,
@@ -815,9 +848,8 @@ def compute_advantages_and_returns(
     padded_total_lengths: list[int] | None = maybe_padded_total_lengths(
         total_lengths,
         args.qkv_format,
-        getattr(args, "is_vl_model", False)
-        or rollout_data.get("multimodal_train_inputs") is not None
-        or getattr(args, "uses_unsplit_forward", False),
+        needs_unsplit_forward(args, rollout_data.get("multimodal_train_inputs") is not None),
+        args=args,
     )
 
     # return when not the last pp stage.
@@ -861,7 +893,7 @@ def compute_advantages_and_returns(
 
     # Optional pure OPD mode: remove all non-OPD reward contribution.
     # This keeps only the OPD KL term injected below.
-    if args.use_opd and getattr(args, "opd_only_reward", False):
+    if args.use_opd and args.opd_only_reward:
         assert isinstance(advantages, list), f"Expected list advantages, got {type(advantages)}"
         assert isinstance(returns, list), f"Expected list returns, got {type(returns)}"
         advantages = [torch.zeros_like(a) for a in advantages]
@@ -1072,7 +1104,7 @@ def policy_loss_function(
     sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
     *,
     reentrant_checkpoint: bool = False,
-    lm_head_forward: Callable | None = None,
+    lm_head_forward: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute policy loss (PPO/GSPO/SAPO) and metrics.
 
@@ -1112,11 +1144,16 @@ def policy_loss_function(
     algorithm = get_algorithm(args.advantage_estimator)
     is_token_global = algorithm.advantage_normalization == "token_global"
     is_score_centering = algorithm.policy_loss_fn == "score_centering"
+    if is_score_centering:
+        # Checkpoint replay must not mutate the CPU-resident batch or retain GPU tables.
+        batch = batch.copy()
+        for key in ("rollout_topk_token_ids", "rollout_topk_log_probs"):
+            batch[key] = [row.to(logits.device) for row in batch[key]]
 
     if is_token_global:
         sum_of_sample_mean = _get_reinforce_plus_plus_mask_safe_reducer(sum_of_sample_mean, batch["loss_masks"])
 
-    true_on_policy = getattr(args, "true_on_policy_mode", False)
+    true_on_policy = args.true_on_policy_mode
     # In true on-policy mode, actor_fwd is absent so batch["log_probs"] is missing;
     # old_log_probs is derived inline from this forward (assigned after the pass below).
     if not true_on_policy:
@@ -1136,7 +1173,6 @@ def policy_loss_function(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         with_entropy=with_entropy,
-        lm_head_forward=lm_head_forward,
         gather_topk_token_ids=(
             batch["rollout_topk_token_ids"] if is_score_centering else resolve_opd_gather_topk_token_ids(args, batch)
         ),
@@ -1145,6 +1181,7 @@ def policy_loss_function(
         cp_output_is_zigzag=batch.get("cp_output_is_zigzag", False),
         dynamic_cp_size=batch.get("dynamic_cp_size", None),
         dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+        lm_head_forward=lm_head_forward,
     )
 
     log_probs = log_probs_and_entropy["log_probs"]
@@ -1285,7 +1322,7 @@ def policy_loss_function(
             )
 
     # Determine pg_loss reducer: use custom if specified, otherwise default
-    if getattr(args, "custom_pg_loss_reducer_function_path", None) is not None:
+    if args.custom_pg_loss_reducer_function_path is not None:
         custom_pg_loss_reducer_func = load_function(args.custom_pg_loss_reducer_function_path)
         # Determine which loss_masks to use for pg_loss reducer
         pg_loss_masks = modified_response_masks if (args.get_mismatch_metrics or args.use_tis) else batch["loss_masks"]
@@ -1488,13 +1525,11 @@ def _sft_loss_metrics(
     loss."""
     metrics = {"loss": loss.clone().detach()}
     names = getattr(args, "_sft_dataset_names", ())
-    if not names:
+    groups = batch.get(METADATA_GROUP_FIELD)
+    if not names and groups is None:
         return metrics
     if negate:
         token_losses = -token_losses.detach()
-    dataset_ids = batch.get("dataset_ids")
-    if dataset_ids is None:
-        raise ValueError("YAML mixture training requires dataset_ids in every microbatch")
     masks = get_cp_local_loss_masks(
         batch["total_lengths"],
         batch["response_lengths"],
@@ -1508,7 +1543,13 @@ def _sft_loss_metrics(
     cp_rank = batch.get("dynamic_cp_rank")
     if cp_rank is None:
         cp_rank = mpu.get_context_parallel_rank()
-    metrics.update(dataset_loss_sums(names, dataset_ids, token_losses, masks, count_samples=cp_rank == 0))
+    if names:
+        dataset_ids = batch.get("dataset_ids")
+        if dataset_ids is None:
+            raise ValueError("YAML mixture training requires dataset_ids in every microbatch")
+        metrics.update(dataset_loss_sums(names, dataset_ids, token_losses, masks, count_samples=cp_rank == 0))
+    if groups is not None:
+        metrics.update(metadata_loss_sums(groups, token_losses, masks, count_samples=cp_rank == 0))
     return metrics
 
 
@@ -1775,7 +1816,7 @@ def embedding_loss_function(
         padded_lengths=batch.get("padded_total_lengths"),
     )
     group = mpu.get_data_parallel_group(with_context_parallel=False)
-    loss_path = getattr(args, "custom_loss_function_path", None)
+    loss_path = args.custom_loss_function_path
     compute_loss = load_function(loss_path) if loss_path else infonce_loss
     mean_loss = compute_loss(
         features[::2], features[1::2], temperature=args.contrastive_temperature, process_group=group
@@ -1852,7 +1893,12 @@ def sft_loss_function_chunked(
     passing [B, S, H] hidden states and the original output_layer.forward.
     """
     plans = batch.get("selective_logit_rows")
-    if plans and Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
+    cp_size = batch.get("dynamic_cp_size") or mpu.get_context_parallel_world_size()
+    if batch.get("selective_logit_rows_cp_size", 1) != cp_size or not getattr(
+        lm_head_forward, "_relax_supports_selective_rows", True
+    ):
+        plans = None
+    if plans and cp_size == 1 and Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
         # Compare the CPU-built plan against the actual supervision mask
         # after multimodal expansion and alignment.
         coverage = []
@@ -1864,7 +1910,7 @@ def sft_loss_function_chunked(
             coverage.append(((flat == 0) | kept).all())
         torch._assert_async(torch.stack(coverage).all(), "Selective SFT logits omit supervised rows")
 
-    if getattr(args, "_qwen_fused_head", False):
+    if getattr(args, "_qwen_fused_head", False) and getattr(lm_head_forward, "_relax_supports_fused_head", True):
         assert args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == "linear"
         assert args.context_parallel_size == 1 and args.rollout_temperature == 1.0
         assert batch.get("dynamic_cp_size", 1) in (None, 1)
@@ -1923,12 +1969,13 @@ def _compute_loss_and_metrics(
     is_embedding: bool,
     lm_head_forward: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    if getattr(args, "mtp_only_training", False):
+    if args.mtp_only_training:
         func = mtp_only_loss_function
     else:
         match args.loss_type:
             case "policy_loss":
                 if lm_head_forward is not None:
+                    # Each bounded head projection and score calculation share a checkpoint.
                     return policy_loss_function(
                         args, batch, logits, sum_of_sample_mean, lm_head_forward=lm_head_forward
                     )
@@ -1957,7 +2004,7 @@ def _compute_loss_and_metrics(
                 raise ValueError(f"Unknown loss type: {args.loss_type}")
 
     if args.recompute_loss_function:
-        use_reentrant = getattr(args, "recompute_loss_function_use_reentrant", True)
+        use_reentrant = args.recompute_loss_function_use_reentrant
         if use_reentrant and func is policy_loss_function:
             func = partial(func, reentrant_checkpoint=True)
         return checkpoint(

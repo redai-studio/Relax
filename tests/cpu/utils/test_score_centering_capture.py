@@ -6,6 +6,7 @@ import importlib
 import math
 import pickle
 import sys
+import warnings
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -24,6 +25,7 @@ from relax.utils.types import Sample
 
 def _args(**overrides):
     values = dict(
+        use_opd=False,
         advantage_estimator="score_centering",
         rollout_temperature=0.7,
         rollout_top_logprobs_num=2,
@@ -32,7 +34,12 @@ def _args(**overrides):
         use_rollout_indexer_replay=False,
         lora_rank=0,
         lora_adapter_mode=False,
-        slime_router_sticky=False,
+        custom_convert_samples_to_train_data_path=None,
+        rollout_external=False,
+        debug_train_only=False,
+        train_backend="megatron",
+        sglang_config=None,
+        prefill_num_servers=None,
     )
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -69,6 +76,33 @@ def test_score_centering_capture_decodes_base64_head_and_tail_sample():
     np.testing.assert_allclose(actual[1], expected[1])
     np.testing.assert_array_equal(actual[2], expected[2])
     np.testing.assert_allclose(actual[3], expected[3])
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_score_centering_capture_preserves_padding_and_signed_zero(packed):
+    meta = {
+        "output_token_logprobs": [[-0.0, 2]],
+        "output_top_logprobs": [[[-np.inf, 4, None], [-0.0, 2]]],
+    }
+    response = _packed_metadata(meta) if packed else meta
+    tokens, sampled, ids, logprobs, complete = parse_score_centering_response(
+        response, 2, return_support_complete=True
+    )
+    assert tokens == [2] and len(sampled) == 1 and np.signbit(sampled[0])
+    assert ids.tolist() == [[-1, 2]] and complete.tolist() == [False]
+    assert logprobs.tobytes() == np.array([[-np.inf, -0.0]], dtype=np.float32).tobytes()
+
+    meta["output_top_logprobs"][0][0][1] = -1
+    with pytest.raises(ValueError, match="position 0: invalid candidate token ID"):
+        parse_score_centering_response(_packed_metadata(meta) if packed else meta, 2)
+
+
+@pytest.mark.parametrize("token_id", [1.5, "1", 2**32])
+def test_score_centering_capture_rejects_json_ids_before_numpy_conversion(token_id):
+    meta = _metadata()
+    meta["output_top_logprobs"][1][0][1] = token_id
+    with pytest.raises(ValueError, match="position 1: invalid candidate token ID"):
+        parse_score_centering_response(meta, 2)
 
 
 @pytest.mark.parametrize("change", ["missing_ids", "short_values", "row_lengths", "sample_alignment"])
@@ -184,6 +218,15 @@ def test_score_centering_capture_uses_real_support_at_tied_top_k_boundary():
     np.testing.assert_allclose(np.exp(logprobs), [[2 / 3, 0]])
     np.testing.assert_array_equal(coverage, [False])
 
+    del meta["output_top_logprobs"]
+    _, sampled, ids, logprobs, coverage = parse_score_centering_response(
+        meta, 2, sampling_mode="native_support", return_support_complete=True
+    )
+    np.testing.assert_array_equal(ids, [[0, 1]])
+    np.testing.assert_allclose(logprobs, [[math.log(2 / 3), math.log(1 / 3)]])
+    assert sampled == pytest.approx([math.log(2 / 3)])
+    np.testing.assert_array_equal(coverage, [True])
+
 
 def test_score_centering_capture_near_unit_mass_does_not_prove_complete_support():
     meta = {
@@ -282,8 +325,84 @@ def test_score_centering_capture_rejects_top_p_with_batch_dependent_support(back
 @pytest.mark.parametrize("min_p", [0.0, 0.1])
 def test_score_centering_capture_top_k_min_p_without_top_p_is_batch_independent(backend, min_p):
     payload = {"sampling_params": {"top_k": 2, "top_p": 1.0, "min_p": min_p}}
-    assert configure_score_centering_request(_args(sglang_sampling_backend=backend), payload) == "support"
+    configure_score_centering_request(_args(sglang_sampling_backend=backend), payload)
+    if backend == "pytorch":
+        assert "top_logprobs_num" not in payload
+    else:
+        assert payload["top_logprobs_num"] == 2
     assert payload.get("sampling_logprobs_mode") == ("support" if backend == "pytorch" else None)
+
+
+def _native_response():
+    return {
+        "output_token_logprobs": [[math.log(0.4), 3], [math.log(0.7), 2]],
+        "output_token_sampling_mask": [[1, 3], [2]],
+        "output_token_sampling_logprobs": [[math.log(0.45), math.log(0.55)], [0.0]],
+    }
+
+
+@pytest.mark.parametrize("dtype_name,tolerance", [("float32", 1e-6), ("float64", 1e-14)])
+def test_native_candidates_preserve_complete_head_loss_and_logits_gradient(dtype_name, tolerance):
+    import torch
+
+    from relax.algorithms.score_centering import compute_score_centering_loss
+
+    meta = _native_response()
+    payload = {"sampling_params": {"top_p": 0.95, "top_k": 3}, "top_logprobs_num": 128}
+    mode = configure_score_centering_request(
+        _args(sglang_sampling_backend="pytorch", rollout_top_logprobs_num=128), payload
+    )
+    assert mode == "native_support" and "top_logprobs_num" not in payload
+    assert payload["return_sampling_mask"] and payload["sampling_logprobs_mode"] == "support"
+    actual = parse_score_centering_response(
+        meta, 128, sampling_mode=mode, expected_tokens=[3, 2], return_support_complete=True
+    )
+    # Complete legacy head, with the native pair in reverse order and a tied singleton outside the head.
+    filler = [[math.log(0.0001), i] for i in range(4, 132)]
+    old = dict(meta, output_top_logprobs=[[[math.log(0.4), 3], [math.log(0.3), 1], *filler[:126]], filler])
+    reference = parse_score_centering_response(old, 128, sampling_mode="support", return_support_complete=True)
+    np.testing.assert_array_equal(actual[2][:, :2], [[1, 3], [2, -1]])
+    np.testing.assert_array_equal(actual[4], [True, True])
+    assert actual[1] == pytest.approx([math.log(0.55), 0.0])
+    dtype = getattr(torch, dtype_name)
+
+    def score(parsed):
+        tokens, selected, ids, q, complete = parsed
+        logits = torch.linspace(-1, 1, 264, dtype=dtype).reshape(2, 132).requires_grad_()
+        logp = logits.log_softmax(-1)
+        loss, _ = compute_score_centering_loss(
+            log_probs=logp[torch.arange(2), tokens],
+            advantages=torch.tensor([0.8, -1.2], dtype=dtype),
+            rollout_log_probs=torch.tensor(selected, dtype=dtype),
+            train_topk_log_probs=logp.gather(1, torch.from_numpy(ids).long().clamp_min(0)),
+            rollout_topk_log_probs=torch.from_numpy(q).to(dtype),
+            support_complete=torch.from_numpy(complete),
+            loss_mask=torch.ones(2, dtype=dtype),
+        )
+        return loss, torch.autograd.grad(loss.sum(), logits)[0]
+
+    for got, expected in zip(score(actual), score(reference), strict=True):
+        torch.testing.assert_close(got, expected, atol=tolerance, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("output_token_sampling_logprobs", None),
+        ("output_token_sampling_logprobs", [[0.0], [0.0]]),
+        ("output_token_sampling_logprobs", [[-1.0, -1.0], [0.0]]),
+        ("output_token_sampling_mask", [[3, 3], [2]]),
+        ("output_token_sampling_mask", [[1, 4], [2]]),
+    ],
+)
+def test_native_candidates_reject_incomplete_response(field, value):
+    meta = _native_response()
+    if value is None:
+        del meta[field]
+    else:
+        meta[field] = value
+    with pytest.raises(ValueError, match="Score Centering"):
+        parse_score_centering_response(meta, 128, sampling_mode="native_support")
 
 
 @pytest.mark.parametrize(
@@ -324,6 +443,7 @@ def test_score_centering_capture_request_preserves_penalties_and_checks_temperat
         (_args(sglang_speculative_algorithm="EAGLE"), {}, "per-accepted-token"),
         (_args(sglang_rl_on_policy_target="fsdp"), {}, "rounded BF16"),
         (_args(), {"top_p": 0.9}, "finite top_k"),
+        (_args(sglang_sampling_backend="pytorch"), {"top_p": 0.95, "top_k": -1}, "finite top_k"),
         (_args(sglang_sampling_backend="ascend"), {"top_k": 2}, "ascend"),
     ],
 )
@@ -332,15 +452,20 @@ def test_score_centering_capture_reports_specific_backend_probability_gaps(args,
         configure_score_centering_request(args, {"sampling_params": sampling})
 
 
-def test_score_centering_capture_rejects_actual_multimodal_sample():
+def test_score_centering_requires_matching_raw_images_and_training_features():
     sample = _sample()
     sample.multimodal_inputs = {"images": [object()]}
-    with pytest.raises(ValueError, match="text-only"):
+    with pytest.raises(ValueError, match="pixel_values"):
         validate_score_centering_sample(sample, 2, vocab_size=8)
     sample.multimodal_inputs = {"images": []}
-    sample.multimodal_train_inputs = {"pixel_values": np.zeros((1, 3, 2, 2))}
-    with pytest.raises(ValueError, match="text-only"):
-        validate_score_centering_sample(sample, 2, vocab_size=8)
+    for features in (
+        {"pixel_values": np.zeros((1, 3, 2, 2))},
+        {"image_grid_thw": [[1, 2, 2]]},
+        {"pixel_values": [], "other": [1]},
+    ):
+        sample.multimodal_train_inputs = features
+        with pytest.raises(ValueError, match="matching rollout images"):
+            validate_score_centering_sample(sample, 2, vocab_size=8)
 
 
 def test_score_centering_capture_resolves_real_model_vocab_once(monkeypatch):
@@ -385,7 +510,6 @@ def test_score_centering_native_generation_appends_resume_without_rescoring(monk
         sglang_router_ip="localhost",
         sglang_router_port=1,
         use_rollout_routing_replay=False,
-        use_slime_router=False,
         sglang_router_policy="round_robin",
         sglang_sampling_backend="pytorch",
         partial_rollout=True,
@@ -410,6 +534,7 @@ def test_score_centering_native_generation_appends_resume_without_rescoring(monk
 def test_score_centering_converter_flattens_candidates_and_rejects_missing_fields(monkeypatch):
     tensordict = ModuleType("tensordict")
     tensordict.TensorDict = dict
+    tensordict.TensorDictBase = dict
     monkeypatch.setitem(sys.modules, "tensordict", tensordict)
     monkeypatch.setattr(importlib.import_module("relax.utils"), "utils", None, raising=False)
     previous = sys.modules.pop("relax.utils.utils", None)
@@ -419,9 +544,11 @@ def test_score_centering_converter_flattens_candidates_and_rejects_missing_field
         args = _args(debug_train_only=True, multimodal_keys=None, use_opd=False)
         sample = _sample()
         data = module.convert_samples_to_train_data(args, [sample])
-        assert data["rollout_topk_token_ids"] == [[1, 2, 2, 3]]
+        assert data["rollout_topk_token_ids"][0].tolist() == [1, 2, 2, 3]
         assert data["rollout_topk_support_complete"][0].tolist() == [False, False]
-        np.testing.assert_allclose(np.reshape(data["rollout_topk_log_probs"], (2, 2)), sample.rollout_topk_log_probs)
+        np.testing.assert_allclose(
+            data["rollout_topk_log_probs"][0].reshape(2, 2).numpy(), sample.rollout_topk_log_probs
+        )
         monkeypatch.setattr(module, "post_process_rewards", lambda args, samples: [[0.3, -0.2]] * len(samples))
         assert module.convert_samples_to_train_data(args, [sample])["rewards"] == [[0.3, -0.2]]
         args.custom_convert_samples_to_train_data_path = "custom.converter"
@@ -441,3 +568,45 @@ def test_score_centering_converter_flattens_candidates_and_rejects_missing_field
         sys.modules.pop("relax.utils.utils", None)
         if previous is not None:
             sys.modules["relax.utils.utils"] = previous
+
+
+@pytest.mark.parametrize("layout", ["contiguous", "strided", "reversed", "read_only"])
+def test_sc_tensordict_preserves_candidate_bytes_and_dtype(layout):
+    import torch
+
+    from relax.utils.utils import convert_samples_to_train_data
+
+    sample = _sample()
+    sample.rollout_topk_log_probs[1, 1] = math.log(0.4)
+    sample.rollout_topk_support_complete = np.array([False, True])
+    sample.reward = 0.5
+    fields = {
+        "rollout_topk_token_ids": torch.int32,
+        "rollout_topk_log_probs": torch.float32,
+        "rollout_topk_support_complete": torch.bool,
+    }
+    for field in fields:
+        array = getattr(sample, field)
+        if layout == "strided":
+            array = np.repeat(array, 2, axis=0)[::2]
+        elif layout == "reversed":
+            array = array[::-1].copy()[::-1]
+        elif layout == "read_only":
+            array.setflags(write=False)
+        setattr(sample, field, array)
+    args = _args(
+        debug_train_only=False,
+        multimodal_keys=None,
+        use_opd=False,
+        reward_key=None,
+        agentic_custom_advantage_path=None,
+        custom_reward_post_process_path=None,
+        rewards_normalization=False,
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*not writable.*|.*not writeable.*")
+        batch = convert_samples_to_train_data(args, [sample])
+    for field, dtype in fields.items():
+        row = batch[field].unbind()[0]
+        assert row.dtype == dtype
+        assert row.numpy().tobytes() == getattr(sample, field).tobytes()

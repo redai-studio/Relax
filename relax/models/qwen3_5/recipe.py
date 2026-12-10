@@ -42,10 +42,10 @@ def _check_args(args: Any) -> None:
     assert (args.expert_model_parallel_size, args.expert_tensor_parallel_size) == (8, 1)
     assert args.qkv_format == "thd" and args.use_dynamic_batch_size
     assert getattr(args, "virtual_pipeline_model_parallel_size", None) in (None, 1)
-    assert not getattr(args, "sft_async_prepack", False)
+    assert not args.sft_async_prepack
     assert not getattr(args, "dynamic_context_parallel", False)
     assert args.global_batch_size > 0
-    assert getattr(args, "rollout_batch_size", args.global_batch_size) == args.global_batch_size
+    assert args.rollout_batch_size == args.global_batch_size
     padding = args.tensor_model_parallel_size * args.data_pad_size_multiplier
     assert padding > 0 and args.max_tokens_per_gpu > 0 and args.max_tokens_per_gpu % padding == 0
     assert args.tensor_model_parallel_size == 4
@@ -109,7 +109,7 @@ def before_step(args: Any, rollout_id: int, step_id: int, model: list, optimizer
     from relax.utils.env import Envs
 
     _check_args(args)
-    _TEXT_ONLY_CPT = getattr(args, "sft_training_mode", None) == "cpt"
+    _TEXT_ONLY_CPT = args.sft_training_mode == "cpt"
     assert args.max_tokens_per_gpu == 262144
     dp_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
     assert dp_size > 0 and dp_size % (args.expert_model_parallel_size // args.tensor_model_parallel_size) == 0

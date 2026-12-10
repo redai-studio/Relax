@@ -25,7 +25,7 @@ def wait_for(predicate, timeout=8):
     raise AssertionError("Timed out waiting for owned process state")
 
 
-@pytest.mark.parametrize("outcome", ["success", "nonzero", "truncated", "cancel", "cancel_pipe"])
+@pytest.mark.parametrize("outcome", ["success", "unreadable_pid", "nonzero", "truncated", "cancel", "cancel_pipe"])
 def test_release_joins_detached_descendants_and_preserves_graceful_stop(tmp_path, outcome):
     cli = tmp_path / "apptainer"
     cli.write_text(
@@ -43,7 +43,8 @@ def test_release_joins_detached_descendants_and_preserves_graceful_stop(tmp_path
             }
         )
     )
-    child_code = "import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(60)"
+    child_lifetime = 12 if outcome == "unreadable_pid" else 60
+    child_code = f"import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep({child_lifetime})"
     worker_result = "{" if outcome == "truncated" else json.dumps({"info": {}, "error": ""})
     worker_code = (
         "import subprocess,sys,time;from pathlib import Path;"
@@ -63,6 +64,18 @@ def test_release_joins_detached_descendants_and_preserves_graceful_stop(tmp_path
         f"supervise(Path({str(spec)!r}),Path({str(report)!r}),"
         f"worker_command=[sys.executable,'-c',{worker_code!r}],cancel_fd={read_fd})"
     )
+    if outcome == "unreadable_pid":
+        # Simulate hidepid=1 on the test process, which is not owned by the supervisor.
+        runner = f"""
+from psutil import _pslinux
+read_proc_file = _pslinux.open_binary
+def open_binary(path):
+    if path == "/proc/{os.getpid()}/stat":
+        raise PermissionError(13, "Permission denied", path)
+    return read_proc_file(path)
+_pslinux.open_binary = open_binary
+{runner}
+"""
     proc = subprocess.Popen([sys.executable, "-c", runner], pass_fds=(read_fd,))
     os.close(read_fd)
     try:

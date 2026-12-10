@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import torch
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.client import engine as engine_module
 
@@ -56,17 +57,25 @@ def test_rollout_update_shares_one_topology_snapshot(monkeypatch, rank, fail_fet
 def rollout_backend(monkeypatch):
     backend = object.__new__(device_direct.DeviceDirectBackend)
     backend.weight_version = 0
+    backend._skip_empty_actor_fwd_ref_sync = False
     backend._use_bridge = backend._lora_merge_mode = backend._lora_adapter_mode = False
     backend._group_name = "pp0"
     backend._is_pp_src_rank = True
     backend.args = SimpleNamespace(num_experts=4)
+    backend.param_filter = WeightSyncFilter(backend.args, [])
     backend.quantization_config = None
     backend.rollout_engines = {0: Mock()}
+    backend.rollout_topology = {0: {"metadata": {"weight_versioned_hicache": True}}}
     events = []
     backend._named_params_and_buffers = lambda **kw: iter(())
     backend._run_expert_pass = lambda **kw: events.append("push")
     backend._batch_request = lambda endpoint, payload=None: events.append((endpoint, payload)) or [endpoint]
-    backend.rollout_engines[0].flush_cache.remote.side_effect = lambda: events.append("flush")
+
+    def flush(**kwargs):
+        assert kwargs == {"weight_version": str(backend.weight_version)}
+        events.append("flush")
+
+    backend.rollout_engines[0].flush_cache.remote.side_effect = flush
     monkeypatch.setattr(device_direct.dist, "get_rank", lambda *a, **kw: 0)
     monkeypatch.setattr(device_direct.dist, "barrier", lambda **kw: None)
     monkeypatch.setattr(device_direct.dist, "broadcast_object_list", lambda *a, **kw: None)
@@ -172,3 +181,73 @@ def test_rollout_health_can_probe_without_generating(monkeypatch, generate):
     monkeypatch.setattr(device_direct.requests, "get", request)
     assert engine.health(timeout=7, generate=generate)
     request.assert_called_once_with(f"http://engine/{'health_generate' if generate else 'get_server_info'}", timeout=7)
+
+
+@pytest.mark.parametrize(
+    "sources,expected,rank,incomplete",
+    [
+        ([{"A", "B"}, {"A", "B"}], ["A", "B"], 0, False),
+        ([{"A", "B"}, {"A"}], ["A", "B"], 0, True),
+        ([{"A", "B", "C"}], ["A", "B"], 0, True),
+        ([set()], [], 0, True),
+        ([{"A"}], ["A", "B"], 1, True),
+    ],
+)
+def test_replacement_sync_requires_every_pp_source_and_expected_engine(
+    monkeypatch, sources, expected, rank, incomplete
+):
+    client = engine_module.CheckpointEngineClient(
+        args=SimpleNamespace(), coordinator_url="http://dcs", role="actor", rank=rank
+    )
+    topology = {"nodes": {"rollout": {"0": {"metadata": {"actor_id": "A"}}}}}
+    response = Mock()
+    response.json.return_value = topology
+    client._http_client = SimpleNamespace(get=AsyncMock(return_value=response))
+    client._backend = Mock(
+        _lora_adapter_mode=False, _is_pp_src_rank=True, rollout_topology=topology["nodes"]["rollout"]
+    )
+    group = object()
+    monkeypatch.setattr(engine_module, "get_gloo_group", lambda: group)
+    monkeypatch.setattr(engine_module.dist, "get_rank", lambda **kw: rank)
+    monkeypatch.setattr(engine_module.dist, "get_world_size", lambda **kw: len(sources))
+    monkeypatch.setattr(
+        engine_module.dist, "all_gather_object", lambda out, ids, **kw: out.__setitem__(slice(None), sources)
+    )
+    broadcasts = []
+
+    def broadcast(payload, src, group):
+        broadcasts.append(payload)
+        if rank == 1:
+            payload[0] = (
+                (topology, None)
+                if len(broadcasts) == 1
+                else "Replacement Rollout weight synchronization is incomplete"
+            )
+
+    monkeypatch.setattr(engine_module.dist, "broadcast_object_list", broadcast)
+    if incomplete:
+        with pytest.raises(RuntimeError, match="Replacement Rollout weight synchronization is incomplete"):
+            asyncio.run(client.update_weights_for_rollout(rollout_only=True, expected_rollout_actor_ids=expected))
+    else:
+        assert asyncio.run(
+            client.update_weights_for_rollout(rollout_only=True, expected_rollout_actor_ids=expected)
+        ) == ["A", "B"]
+    assert len(broadcasts) == 2
+    client._backend.update_weights_for_rollout.assert_called_once_with(True, False)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_dcs_namespace_failure_is_shared_before_weights_or_resume(rollout_backend, monkeypatch, rank):
+    backend, events, _ = rollout_backend
+    monkeypatch.setattr(device_direct.dist, "get_rank", lambda **kw: rank)
+    backend.rollout_engines[0].flush_cache.remote.side_effect = RuntimeError("namespace unconfirmed")
+
+    def broadcast(status, **kwargs):
+        if rank == 1:
+            status[0] = "RuntimeError: namespace unconfirmed"
+
+    monkeypatch.setattr(device_direct.dist, "broadcast_object_list", broadcast)
+    with pytest.raises(RuntimeError, match="namespace unconfirmed"):
+        backend.update_weights_for_rollout(rollout_only=True)
+    assert "push" not in events
+    assert ("/continue_generation", None) not in events

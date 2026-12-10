@@ -24,6 +24,7 @@ def operator_imports(monkeypatch):
     monkeypatch.setitem(sys.modules, "relax.backends.megatron", backend)
     existing = set(sys.modules)
     exports = {
+        "cute_qsa_attn": ("cute_tile_queries",),
         "cp": ("rotary_rows", "selector_query_plan", "restore_selected_shards"),
         "layout": ("block_metadata", "validate_bounds"),
         "selector": ("select_ids",),
@@ -109,7 +110,12 @@ def test_cp_selector_tiles_restore_ids_with_empty_owners(operator_imports, bound
 
 
 @pytest.mark.parametrize("local", [False, True])
-def test_qsa_cute_metadata_preserves_tails_documents_and_inverse_csr(operator_imports, local):
+@pytest.mark.parametrize("geometry", [(1, 1), (2, 1), (3, 1), (4, 1), (6, 2), (12, 1)])
+def test_qsa_cute_metadata_preserves_tails_documents_and_inverse_csr(operator_imports, local, geometry):
+    from relax.models.qwen3_8.ops.qsa_mixed_ops.geometry import validate_geometry
+
+    validate_geometry("cute", *geometry, 256, 256)
+    tile_queries = operator_imports.cute_tile_queries(*geometry)
     bounds = (0, 0, 1, 8, 12, 23)
     positions = torch.tensor([0, 1, 4, 7, 8, 11, 12, 18, 22]) if local else torch.arange(23)
     cu = torch.tensor(bounds)
@@ -121,7 +127,7 @@ def test_qsa_cute_metadata_preserves_tails_documents_and_inverse_csr(operator_im
     )[None].int()
     meta = operator_imports.block_metadata(ids, bounds, positions)
     superset = operator_imports.build_qsa_supersets(
-        meta.indices, meta.counts, meta.bases, meta.ends, meta.bases.numel(), 3
+        meta.indices, meta.counts, meta.bases, meta.ends, meta.bases.numel(), tile_queries
     )
     csr = operator_imports.build_qsa_kv_tile_csr(meta.indices, meta.counts, meta.bases.numel(), 4)
     for row, (absolute, relative, doc) in enumerate(zip(positions.tolist(), doc_pos.tolist(), docs.tolist())):
@@ -131,9 +137,9 @@ def test_qsa_cute_metadata_preserves_tails_documents_and_inverse_csr(operator_im
                 expected.update(range(bounds[doc] + block * 4, bounds[doc] + block * 4 + 4))
         expected.update(range(bounds[doc] + (relative + 1) // 4 * 4, absolute + 1))
         actual = set()
-        tile = row // 3
+        tile = row // tile_queries
         for entry in range(int(superset.tile_offsets[tile]), int(superset.tile_offsets[tile + 1])):
-            if superset.membership[entry, row % 3]:
+            if superset.membership[entry, row % tile_queries]:
                 actual.update(
                     range(int(superset.entry_base[entry]), min(int(superset.entry_end[entry]), absolute + 1))
                 )
@@ -256,13 +262,13 @@ def test_qsa_cp_rejects_dynamic_groups_before_collectives(operator_imports):
         cp.producer_bounds(SimpleNamespace(local_cp_size=1), 16, 2)
 
 
-@pytest.mark.parametrize("unsupported_group", [3, 129])
+@pytest.mark.parametrize("unsupported_group", [0, 129])
 def test_qsa_cute_rejects_unsupported_group_before_kernel_import(operator_imports, unsupported_group):
     from relax.models.qwen3_8.ops.qsa_mixed_ops.geometry import validate_geometry
 
     validate_geometry("cute", 12, 1, 256, 256)
     validate_geometry("cute", 6, 1, 256, 256)
-    with pytest.raises(NotImplementedError, match="membership"):
+    with pytest.raises(NotImplementedError, match="positive" if unsupported_group == 0 else "membership"):
         validate_geometry("cute", unsupported_group, 1, 256, 256)
 
 
@@ -326,3 +332,111 @@ def test_mtp_physical_offsets_preserve_qsa_cp_producer_contract(operator_imports
     assert result.cp_partition_mode == "zigzag"
     if bound_layout:
         assert valid_physical_layout(result) == valid_physical_layout(original)
+
+
+@pytest.mark.parametrize("value,expected", [(None, False), (" TrUe ", True), ("off", False)])
+def test_qsa_profile_range_uses_registered_boolean(monkeypatch, value, expected):
+    from relax.models.qwen3_8.ops.qsa_cute.profiling import profile_range
+
+    if value is None:
+        monkeypatch.delenv("RELAX_QWEN38_RECORD_FUNCTION_TAGS", raising=False)
+    else:
+        monkeypatch.setenv("RELAX_QWEN38_RECORD_FUNCTION_TAGS", value)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        with profile_range("boolean-regression"):
+            torch.zeros(1)
+    assert ("QSA/boolean-regression" in {event.key for event in profile.key_averages()}) == expected
+
+
+def test_qsa_cp_core_forward_caches_cute_metadata_and_superset_per_checkpoint(operator_imports, monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+
+    qsa_cp = importlib.import_module("relax.models.qwen3_8.qsa_cp")
+    cp = importlib.import_module("relax.models.qwen3_8.ops.qsa_cute.cp")
+    adapter = importlib.import_module("relax.models.qwen3_8.ops.qsa_cute.adapter")
+    cute_op = importlib.import_module("relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn")
+
+    class _CudaFacade(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    real_block_metadata = adapter.block_metadata
+    real_superset_builder = cute_op._superset_builder
+    meta_calls = 0
+    superset_calls = 0
+    captured = []
+
+    def spy_block_metadata(ids_arg, *args, **kwargs):
+        nonlocal meta_calls
+        meta_calls += 1
+        return real_block_metadata(ids_arg.as_subclass(torch.Tensor), *args, **kwargs)
+
+    def spy_superset_builder(static_shapes: bool, tile_queries: int):
+        builder = real_superset_builder(static_shapes, tile_queries)
+
+        def _wrapped(*args, **kwargs):
+            nonlocal superset_calls
+            superset_calls += 1
+            return builder(*args, **kwargs)
+
+        return _wrapped
+
+    def fake_apply(q, k, v, q_pos, ss, kv_csr, block_bases, block_ends, scale, bq):
+        captured.append((ss, q_pos, block_bases, block_ends))
+        return q
+
+    def run_native_checkpoint(ctx, fn, distribute_saved_activations, *args):
+        out = fn(*args)
+        recomputed = fn(*args)
+        return out, recomputed
+
+    cp_group = object()
+    monkeypatch.setattr(
+        qsa_cp.tp_random.CheckpointFunction, "_relax_native_forward", run_native_checkpoint, raising=False
+    )
+    monkeypatch.setattr(cp.dist, "get_world_size", lambda group: 2 if group is cp_group else 1)
+    monkeypatch.setattr(cp, "gather_sequence", lambda kv, group, reorder: torch.cat((kv, kv), dim=0))
+    monkeypatch.setattr(adapter, "block_metadata", spy_block_metadata)
+    monkeypatch.setattr(cute_op, "_superset_builder", spy_superset_builder)
+    monkeypatch.setattr(cute_op.QSASparseAttnFunction, "apply", staticmethod(fake_apply))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (10, 0))
+
+    query = torch.zeros((4, 4, 256), dtype=torch.bfloat16).as_subclass(_CudaFacade)
+    key = torch.zeros((4, 2, 256), dtype=torch.bfloat16).as_subclass(_CudaFacade)
+    value = torch.zeros((4, 2, 256), dtype=torch.bfloat16).as_subclass(_CudaFacade)
+    selection = SimpleNamespace(
+        selected_ids=torch.tensor([[0, -1], [0, -1], [0, -1], [0, 1]], dtype=torch.int32).as_subclass(_CudaFacade),
+        _relax_qsa_mixed_bounds=(0, 8),
+        _relax_qsa_query_positions=torch.arange(4, dtype=torch.int64),
+        _relax_qsa_key_reorder=torch.arange(8, dtype=torch.int64),
+    )
+    packed = SimpleNamespace(qkv_format="thd")
+    owner = SimpleNamespace(pg_collection=SimpleNamespace(cp=cp_group), softmax_scale=0.125)
+
+    def forward(q_in, k_in, v_in):
+        return cp.core_forward(owner, q_in, k_in, v_in, selection, packed)
+
+    out1, recomputed1 = qsa_cp._checkpoint_forward(SimpleNamespace(), forward, False, query, key, value)
+    assert out1.shape == (4, 1024) and recomputed1.shape == (4, 1024)
+    assert meta_calls == 1 and superset_calls == 1
+    for field in ("tile_offsets", "entry_base", "entry_end", "membership"):
+        first_tensor = getattr(captured[0][0], field)
+        replay_tensor = getattr(captured[1][0], field)
+        assert first_tensor.untyped_storage().data_ptr() == replay_tensor.untyped_storage().data_ptr()
+        torch.testing.assert_close(first_tensor, replay_tensor)
+    for idx in (1, 2, 3):
+        torch.testing.assert_close(captured[0][idx], captured[1][idx])
+
+    qsa_cp._checkpoint_forward(SimpleNamespace(), forward, False, query, key, value)
+    assert meta_calls == 2 and superset_calls == 2
+    for field in ("tile_offsets", "entry_base", "entry_end", "membership"):
+        first_tensor = getattr(captured[2][0], field)
+        replay_tensor = getattr(captured[3][0], field)
+        assert first_tensor.untyped_storage().data_ptr() == replay_tensor.untyped_storage().data_ptr()
+    assert qsa_cp._active_tape.get() is None
+
+    forward(query, key, value)
+    forward(query, key, value)
+    assert meta_calls == 4 and superset_calls == 4

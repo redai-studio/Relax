@@ -604,8 +604,9 @@ def test_kimi_k3_vision_builder_loads_only_vision_classes_and_marks_tp_gradients
     monkeypatch.setitem(sys.modules, "transformers.utils.output_capturing", SimpleNamespace(OutputRecorder=recorder))
     config = SimpleNamespace(
         hf_model_path="test-k3",
+        megatron_to_hf_mode="raw",
         trust_remote_code=True,
-        vision_config=SimpleNamespace(mm_projector_type="patchmergerv2"),
+        vision_config=SimpleNamespace(mm_projector_type="patchmergerv2", megatron_to_hf_mode="raw"),
         params_dtype=torch.float64,
     )
 

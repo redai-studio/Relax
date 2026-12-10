@@ -1,11 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from relax.engine.sft.runtime import sft_tq_num_shards
-from relax.utils.env import Envs, known_env_names
+from relax.utils.env import EnvProperty, Envs, known_env_names
 from relax.utils.utils import post_process_env
 
 
@@ -19,6 +21,23 @@ def _make_args() -> SimpleNamespace:
         use_dynamic_global_batch_size=False,
         over_sampling_batch_size=1,
     )
+
+
+def test_post_process_env_keeps_credentials_out_of_logs(monkeypatch):
+    logger = Mock()
+    monkeypatch.setattr("relax.utils.utils.logger", logger)
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    monkeypatch.setenv("RELAX_PROPAGATE_ENV_VARS", "HF_TOKEN,CLEARML_API_SECRET_KEY")
+    monkeypatch.setenv("CLEARML_API_SECRET_KEY", "test-clearml-secret-do-not-log")
+    configured = {"HF_TOKEN": "test-hf-token-do-not-log", "CUSTOM_AUTH": "test-custom-secret-do-not-log"}
+
+    result = post_process_env(_make_args(), {"env_vars": configured.copy()})["env_vars"]
+
+    expected = {**configured, "CLEARML_API_SECRET_KEY": "test-clearml-secret-do-not-log"}
+    assert all(result[name] == value for name, value in expected.items())
+    messages = "\n".join(str(call) for call in logger.mock_calls)
+    assert all(value not in messages for value in expected.values())
+    assert all(name in messages for name in expected)
 
 
 def test_sft_tq_shards_is_registered_and_typed(monkeypatch):
@@ -39,13 +58,82 @@ def test_post_process_env_propagates_sft_tq_shards(monkeypatch):
     assert runtime_env["env_vars"]["RELAX_SFT_TQ_SHARDS"] == "4"
 
 
-def test_post_process_env_preserves_configured_sft_tq_shards(monkeypatch):
+@pytest.mark.parametrize(
+    "configured",
+    [
+        {},
+        {
+            "WDM_MEDIA_BUNDLE_ROOTS": "/worker/bundles",
+            "WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE": "256",
+        },
+    ],
+)
+def test_post_process_env_forwards_wdm_settings(monkeypatch, configured):
+    driver_wdm = {
+        "WDM_MEDIA_BUNDLE_ROOTS": "/driver/bundles",
+        "WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE": "64",
+    }
+    monkeypatch.setenv("RELAX_PROPAGATE_ENV_VARS", "OMP_NUM_THREADS")
+    monkeypatch.setenv("OMP_NUM_THREADS", "2")
+    for name, value in driver_wdm.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+
+    worker_env = post_process_env(_make_args(), {"env_vars": configured.copy()})["env_vars"]
+
+    assert {name: worker_env[name] for name in driver_wdm} == driver_wdm | configured
+    assert worker_env["OMP_NUM_THREADS"] == "2"
+
+
+@pytest.mark.parametrize(("configured_shards", "expected_capacity"), [("2", "4"), ("", "1"), (None, "2")])
+def test_post_process_env_preserves_configured_sft_tq_shards(monkeypatch, configured_shards, expected_capacity):
     monkeypatch.setenv("RELAX_SFT_TQ_SHARDS", "4")
     monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
 
-    runtime_env = post_process_env(_make_args(), {"env_vars": {"RELAX_SFT_TQ_SHARDS": "2"}})
+    args = _make_args()
+    args.loss_type = "sft"
+    args.sft_async_prepack = True
+    args.global_batch_size = 8
+    env_vars = {} if configured_shards is None else {"RELAX_SFT_TQ_SHARDS": configured_shards}
+    runtime_env = post_process_env(args, {"env_vars": env_vars})
 
-    assert runtime_env["env_vars"]["RELAX_SFT_TQ_SHARDS"] == "2"
+    assert runtime_env["env_vars"]["RELAX_SFT_TQ_SHARDS"] == ("4" if configured_shards is None else configured_shards)
+    assert runtime_env["env_vars"]["TQ_PRE_ALLOC_SAMPLE_NUM"] == expected_capacity
+
+
+@pytest.mark.parametrize(
+    ("driver_group", "configured_group", "expected_group"),
+    [
+        (None, None, None),
+        ("", None, ""),
+        ("overflow", None, "overflow"),
+        ("overflow", "", ""),
+        ("overflow", "custom", "custom"),
+    ],
+)
+def test_post_process_env_preserves_elastic_node_group(monkeypatch, driver_group, configured_group, expected_group):
+    monkeypatch.delenv("RELAX_ELASTIC_NODE_GROUP", raising=False)
+    if driver_group is not None:
+        monkeypatch.setenv("RELAX_ELASTIC_NODE_GROUP", driver_group)
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+
+    env_vars = {} if configured_group is None else {"RELAX_ELASTIC_NODE_GROUP": configured_group}
+    runtime_env = post_process_env(_make_args(), {"env_vars": env_vars})
+
+    assert runtime_env["env_vars"].get("RELAX_ELASTIC_NODE_GROUP") == expected_group
+
+
+def test_post_process_env_forwards_only_opted_in_bindings(monkeypatch):
+    monkeypatch.setattr(Envs, "TEST_FLAG", EnvProperty("TEST_DRIVER_FLAG", bool, propagate=True), raising=False)
+    monkeypatch.setenv("TEST_DRIVER_FLAG", "off")
+    monkeypatch.setenv("LOCAL_RANK", "3")
+    monkeypatch.delenv("RELAX_PROPAGATE_ENV_VARS", raising=False)
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+
+    env = post_process_env(_make_args(), {})["env_vars"]
+
+    assert env["TEST_DRIVER_FLAG"] == "off"
+    assert "LOCAL_RANK" not in env
 
 
 def test_post_process_env_propagates_kernel_cache_session(monkeypatch):
@@ -102,10 +190,29 @@ def test_post_process_env_tokenizer_passthrough(monkeypatch, configured, expecte
     assert env["RELAX_PROCESSOR_POOL_SIZE"] == "96"
 
 
-def test_post_process_env_keeps_tokenizer_default(monkeypatch):
-    monkeypatch.delenv("RELAX_PROPAGATE_ENV_VARS", raising=False)
+def test_post_process_env_preserves_ray_job_library_path_reference(monkeypatch):
+    monkeypatch.setenv("RELAX_PROPAGATE_ENV_VARS", "LD_LIBRARY_PATH")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/head/cuda/compat:/head/torch")
+    monkeypatch.setenv(
+        "RAY_JOB_CONFIG_JSON_ENV_VAR",
+        json.dumps({"runtime_env": {"env_vars": {"LD_LIBRARY_PATH": "${LD_LIBRARY_PATH}"}}}),
+    )
     monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
-    assert post_process_env(_make_args(), {"env_vars": {}})["env_vars"]["TOKENIZERS_PARALLELISM"] == "true"
+
+    runtime_env = post_process_env(_make_args(), {"env_vars": {}})
+    assert runtime_env["env_vars"]["LD_LIBRARY_PATH"] == "${LD_LIBRARY_PATH}"
+
+
+@pytest.mark.parametrize("driver_value", [None, "false"])
+def test_post_process_env_tokenizer_without_passthrough_list(monkeypatch, driver_value):
+    monkeypatch.delenv("RELAX_PROPAGATE_ENV_VARS", raising=False)
+    if driver_value is None:
+        monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)
+    else:
+        monkeypatch.setenv("TOKENIZERS_PARALLELISM", driver_value)
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    env = post_process_env(_make_args(), {"env_vars": {}})["env_vars"]
+    assert env.get("TOKENIZERS_PARALLELISM") == driver_value
 
 
 def test_nonfinite_delivery_policy_reaches_training_workers(monkeypatch):

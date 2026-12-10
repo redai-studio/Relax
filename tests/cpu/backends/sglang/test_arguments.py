@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import importlib
+import json
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -40,6 +41,9 @@ def _args(**overrides):
         "prefill_num_servers": None,
         "sglang_config": None,
         "rollout_external": False,
+        "debug_train_only": False,
+        "load_debug_rollout_data": None,
+        "use_agentic_rollout": False,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -83,3 +87,106 @@ def test_router_dp_aware_is_unchanged_without_dp_attention(sglang_arguments_modu
 
     assert args.router_dp_aware is router_dp_aware
     logger.warning.assert_not_called()
+
+
+@pytest.mark.parametrize("prefix", ["router", "sglang-router"])
+def test_router_arguments_preserve_explicit_manual_options(sglang_arguments_module, monkeypatch, prefix):
+    from sglang_router.router_args import RouterArgs
+
+    # Isolate only the unrelated inference-server CLI. Router registration,
+    # parsing and construction all use the real implementations.
+    monkeypatch.setattr(sglang_arguments_module, "ServerArgs", SimpleNamespace(add_cli_args=lambda parser: None))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train", f"--{prefix}-assignment-mode", "min_load", f"--{prefix}-max-idle-secs", "600"],
+    )
+
+    router_args = RouterArgs.from_cli_args(sglang_arguments_module.sglang_parse_args(), use_router_prefix=True)
+
+    assert router_args.assignment_mode == "min_load"
+    assert router_args.max_idle_secs == 600
+
+
+def test_router_arguments_mixed_prefixes_use_last_value(sglang_arguments_module, monkeypatch):
+    from sglang_router.router_args import RouterArgs
+
+    monkeypatch.setattr(sglang_arguments_module, "ServerArgs", SimpleNamespace(add_cli_args=lambda parser: None))
+    monkeypatch.setattr(
+        sys, "argv", ["train", "--sglang-router-max-idle-secs", "300", "--router-max-idle-secs", "600"]
+    )
+
+    router_args = RouterArgs.from_cli_args(sglang_arguments_module.sglang_parse_args(), use_router_prefix=True)
+
+    assert router_args.max_idle_secs == 600
+
+
+@pytest.mark.parametrize("build", ["stock", "unrecorded-fork", "recorded-fork", "other-source"])
+def test_routing_replay_requires_raw_generate_router(sglang_arguments_module, monkeypatch, tmp_path, build):
+    router = ModuleType("sglang_router")
+    router.__file__ = str(tmp_path / "__init__.py")
+    router.__version__ = "0.3.2" if build == "stock" else "0.3.2+slime.dpaware"
+    monkeypatch.setitem(sys.modules, "sglang_router", router)
+    if build in ("recorded-fork", "other-source"):
+        (tmp_path / "_relax_build.json").write_text(
+            json.dumps(
+                {
+                    "version": router.__version__,
+                    "source_commit": "9daabcd801c861088d93b8ce8a2a831490ce4bee"
+                    if build == "recorded-fork"
+                    else "another-source",
+                }
+            )
+        )
+    args = _args(use_rollout_routing_replay=True)
+    if build == "recorded-fork":
+        sglang_arguments_module.validate_args(args)
+    else:
+        with pytest.raises(ValueError, match="return_routed_experts"):
+            sglang_arguments_module.validate_args(args)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"use_rollout_routing_replay": False},
+        {"debug_train_only": True},
+        {"load_debug_rollout_data": "saved-rollout.pt"},
+        {"sglang_router_ip": "external-router"},
+    ],
+)
+def test_routing_replay_does_not_gate_unused_local_router(sglang_arguments_module, monkeypatch, overrides):
+    # No local router is launched in these modes. In particular, a local stock
+    # installation says nothing about an externally managed router's capability.
+    monkeypatch.setitem(sys.modules, "sglang_router", None)
+    args = _args(**{"use_rollout_routing_replay": True, **overrides})
+    sglang_arguments_module.validate_args(args)
+
+
+def test_session_least_load_is_valid_without_kv_lifecycle_settings(sglang_arguments_module):
+    args = _args(router_decode_policy="session_least_load", use_agentic_rollout=True)
+    sglang_arguments_module.validate_args(args)
+    assert args.router_decode_policy == "session_least_load"
+
+
+@pytest.mark.parametrize("capabilities", [[], ["pd_replay_manifest_v1"]])
+def test_pd_reference_requires_manifest_router(sglang_arguments_module, monkeypatch, tmp_path, capabilities):
+    router = ModuleType("sglang_router")
+    router.__file__ = str(tmp_path / "__init__.py")
+    router.__version__ = "0.3.2+slime.dpaware"
+    monkeypatch.setitem(sys.modules, "sglang_router", router)
+    (tmp_path / "_relax_build.json").write_text(
+        json.dumps(
+            {
+                "version": router.__version__,
+                "source_commit": "9daabcd801c861088d93b8ce8a2a831490ce4bee",
+                "capabilities": capabilities,
+            }
+        )
+    )
+    sglang_arguments_module.validate_router_replay_support()
+    if capabilities:
+        sglang_arguments_module.validate_router_replay_support(pd_references=True)
+    else:
+        with pytest.raises(ValueError, match="pd_replay_manifest_v1"):
+            sglang_arguments_module.validate_router_replay_support(pd_references=True)

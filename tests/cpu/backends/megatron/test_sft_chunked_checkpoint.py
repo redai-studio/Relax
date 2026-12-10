@@ -36,6 +36,8 @@ def _setup(monkeypatch, labels, chunk_size, temperature):
     monkeypatch.setattr(loss_module, "validate_opd_topk_gather", lambda *_: None)
     monkeypatch.setattr(loss_module, "get_responses", lambda hidden, **_: iter([(hidden.squeeze(0), labels)]))
     return Namespace(
+        recompute_loss_function_use_reentrant=True,
+        opd_log_prob_top_k=0,
         sft_logits_chunk_size=chunk_size,
         rollout_temperature=temperature,
         entropy_coef=0,
@@ -229,6 +231,10 @@ def test_sft_chunk_checkpoint_rejects_unsupported_backward_mode(monkeypatch, fla
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("frozen_hidden", [False, True])
 def test_selective_logits_loss_main_grad_and_work(monkeypatch, mask_kind, enabled, frozen_hidden):
+    # Isolate the distributed transport; real multi-rank reduction is covered
+    # by test_packing_metrics. Assert the public metrics consumed by training.
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda _group: 1)
     monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", str(int(enabled)))
     torch.manual_seed(71)
     hidden = torch.randn(23, 9, requires_grad=not frozen_hidden)
@@ -255,23 +261,70 @@ def test_selective_logits_loss_main_grad_and_work(monkeypatch, mask_kind, enable
         calls.append(values.shape[0])
         return _MainGradLinear.apply(values, weight), None
 
+    from relax.utils.training.packing_metrics import PackingMetrics
+
+    metrics = PackingMetrics()
+    with metrics.collect_head_rows():
+        _, result = loss_module.get_log_probs_and_entropy(
+            hidden.unsqueeze(0),
+            args=args,
+            unconcat_tokens=[labels],
+            total_lengths=[23],
+            response_lengths=[23],
+            with_entropy=False,
+            lm_head_forward=head,
+            selective_logit_rows=[(23, indices)],
+        )
+        actual = -result["log_probs"][0]
+        torch.testing.assert_close(actual * mask, expected * mask)
+        forward_rows = sum(calls)
+        wanted_rows = max(indices.numel(), 1) if enabled else 23
+        assert forward_rows == wanted_rows
+        (actual * mask).sum().backward()
+        assert sum(calls) == 2 * wanted_rows  # checkpoint recomputes exactly the selected head rows
+    assert metrics.reduce(None, torch.device("cpu"))["lm_head_tokens"] == wanted_rows
+    torch.testing.assert_close(weight.main_grad, expected_grads[-1], atol=3e-6, rtol=3e-5)
+    if not frozen_hidden:
+        torch.testing.assert_close(hidden.grad, expected_grads[0], atol=3e-6, rtol=3e-5)
+
+
+def test_selective_logits_empty_mask_fused_ce_runs_single_dummy_row(monkeypatch):
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SFT_FUSED_LINEAR_CE", "1")
+    torch.manual_seed(73)
+    hidden = torch.randn(17, 9, requires_grad=True)
+    weight = torch.randn(31, 9, requires_grad=True)
+    labels = torch.full((17,), -100, dtype=torch.long)
+    args = _setup(monkeypatch, labels, 7, 1.0)
+    fused_calls = []
+
+    def head(values):
+        raise AssertionError("unfused lm_head_forward should not run when fused_ce is active")
+
+    def fused_ce(h, targets, temperature):
+        fused_calls.append((tuple(h.shape), targets.tolist(), temperature))
+        logits = F.linear(h[:, 0], weight)
+        return F.cross_entropy(logits, targets, reduction="none").unsqueeze(-1)
+
+    head._relax_fused_linear_ce = fused_ce
     _, result = loss_module.get_log_probs_and_entropy(
         hidden.unsqueeze(0),
         args=args,
         unconcat_tokens=[labels],
-        total_lengths=[23],
-        response_lengths=[23],
+        total_lengths=[17],
+        response_lengths=[17],
         with_entropy=False,
         lm_head_forward=head,
-        selective_logit_rows=[(23, indices)],
+        selective_logit_rows=[(17, torch.empty(0, dtype=torch.long))],
     )
-    actual = -result["log_probs"][0]
-    torch.testing.assert_close(actual * mask, expected * mask)
-    forward_rows = sum(calls)
-    wanted_rows = indices.numel() if enabled and indices.numel() else 23
-    assert forward_rows == wanted_rows
-    (actual * mask).sum().backward()
-    assert sum(calls) == 2 * wanted_rows  # checkpoint recomputes exactly the selected head rows
-    torch.testing.assert_close(weight.main_grad, expected_grads[-1], atol=3e-6, rtol=3e-5)
-    if not frozen_hidden:
-        torch.testing.assert_close(hidden.grad, expected_grads[0], atol=3e-6, rtol=3e-5)
+    log_probs = result["log_probs"][0]
+    assert log_probs.shape == (17,)
+    assert torch.count_nonzero(log_probs).item() == 0
+    assert len(fused_calls) == 1
+    hidden_shape, dummy_targets, temperature = fused_calls[0]
+    assert hidden_shape == (1, 1, 9) and temperature == 1.0
+    assert len(dummy_targets) == 1
+    assert 0 <= dummy_targets[0] < weight.shape[0]
+    grads = torch.autograd.grad(log_probs.sum(), (hidden, weight))
+    for g in grads:
+        assert torch.count_nonzero(g).item() == 0

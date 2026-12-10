@@ -35,7 +35,7 @@ from typing import Any
 import ray
 import torch.nn.functional as F
 from ray import serve
-from transformers import AutoConfig, AutoTokenizer, PretrainedConfig
+from transformers import AutoConfig, PretrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from relax.components.base import Base
@@ -48,6 +48,7 @@ from relax.engine.sft.dataset.preference import (
     pack_preference_pairs_for_tq,
 )
 from relax.engine.sft.dataset.streaming import ProcessedSample, SFTStreamingDataset, pack_samples_for_tq
+from relax.engine.sft.dataset.tq_payload import compact_sft_text_payload, restore_sft_text_rows
 from relax.engine.sft.debug_print import print_first_sample
 from relax.engine.sft.runtime import (
     is_preference_mode,
@@ -57,6 +58,7 @@ from relax.engine.sft.runtime import (
     sft_tq_num_shards,
     should_run_sft_eval,
 )
+from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.data.processor_pool import ProcessorPool
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -177,6 +179,7 @@ def _create_sft_train_dataset(
     task_type: str,
     classification_sentinel_token_id: int | None,
     image_preprocess_on_rank: bool = False,
+    collect_metric_groups: bool = True,
 ) -> Any:
     if is_preference_mode(config):
         return PreferenceStreamingDataset(
@@ -211,6 +214,7 @@ def _create_sft_train_dataset(
             conversation_key_map=getattr(config, "conversation_key_map", None),
             metadata_key=config.metadata_key,
             tool_key=config.tool_key,
+            metric_groups=getattr(config, "sft_metric_groups", None) if collect_metric_groups else None,
             system_prompt=config.system_prompt,
             seed=getattr(config, "seed", 42),
             prefetch_max_cached=prefetch_buffer_size,
@@ -246,6 +250,7 @@ def _prepare_sft_tq_payload(
     *,
     force_multimodal_field: bool,
     force_image_refs_field: bool = False,
+    storage_manager: Any = None,
 ) -> dict[str, Any]:
     if samples and isinstance(samples[0], ProcessedPreferencePair):
         backend_batch, custom_meta = pack_preference_pairs_for_tq(samples)
@@ -259,9 +264,16 @@ def _prepare_sft_tq_payload(
         force_image_refs_field=force_image_refs_field,
     )
     assert backend_batch is not None
+    custom_meta = [{"total_lengths": int(length)} for length in backend_batch["total_lengths"]]
+    from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
+
+    if isinstance(storage_manager, AsyncSimpleStorageManager):
+        compact = compact_sft_text_payload(backend_batch)
+        if compact is not None:
+            return {"data": compact, "custom_meta": custom_meta, "data_parser": restore_sft_text_rows}
     return {
         "data": dict_to_tensordict(backend_batch, batch_size=len(backend_batch["tokens"])),
-        "custom_meta": [{"total_lengths": int(length)} for length in backend_batch["total_lengths"]],
+        "custom_meta": custom_meta,
     }
 
 
@@ -333,10 +345,8 @@ def _set_sft_dataset_position(dataset: Any, epoch: int, position: int, prefetch_
     prefetch = getattr(dataset, "_prefetch", None)
     indices = getattr(index_manager, "indices", None)
     if prefetch is not None and indices is not None:
-        remaining = list(indices[target_position:])
-        if prefetch_limit is not None:
-            remaining = remaining[: max(0, prefetch_limit)]
-        prefetch.set_index_order(remaining)
+        end_position = None if prefetch_limit is None else target_position + max(0, prefetch_limit)
+        prefetch.set_index_order(list(indices[target_position:end_position]))
 
 
 def _has_sft_eval_work(config: Any) -> bool:
@@ -407,7 +417,7 @@ class _SFTBatchProducerActor:
             if self._prefetch_num_workers is not None
             else _sft_prefetch_workers_per_shard(self.config, self._num_shards)
         )
-        self._tokenizer = AutoTokenizer.from_pretrained(self.config.hf_checkpoint, trust_remote_code=True)
+        self._tokenizer = load_tokenizer(self.config.hf_checkpoint, trust_remote_code=True)
         try:
             self._processor_pool = ProcessorPool(
                 self.config.hf_checkpoint,
@@ -531,12 +541,9 @@ class _SFTBatchProducerActor:
             samples,
             force_multimodal_field=force_multimodal_field,
             force_image_refs_field=getattr(self.config, "sft_image_preprocess_on_rank", False),
+            storage_manager=getattr(self.data_system_client, "storage_manager", None),
         )
-        await self.data_system_client.async_put(
-            data=payload["data"],
-            partition_id=partition_id,
-            custom_meta=payload["custom_meta"],
-        )
+        await self.data_system_client.async_put(partition_id=partition_id, **payload)
         return {
             "status": "ok",
             "partition_id": partition_id,
@@ -674,7 +681,7 @@ class SFT(Base):
             return
 
         prepare_model_maybe_update_args(self.config, completeness="metadata")
-        self._tokenizer = AutoTokenizer.from_pretrained(self.config.hf_checkpoint, trust_remote_code=True)
+        self._tokenizer = load_tokenizer(self.config.hf_checkpoint, trust_remote_code=True)
         try:
             self._processor_pool = ProcessorPool(
                 self.config.hf_checkpoint,
@@ -709,6 +716,7 @@ class SFT(Base):
                 pad_token_ids=pad_token_ids,
                 task_type=task_type,
                 classification_sentinel_token_id=classification_sentinel_token_id,
+                collect_metric_groups=False,
                 image_preprocess_on_rank=getattr(self.config, "sft_image_preprocess_on_rank", False),
                 **dataset_options,
             )
@@ -780,7 +788,7 @@ class SFT(Base):
             self._init_remote_eval_pipeline()
             return
         prepare_model_maybe_update_args(self.config, completeness="metadata")
-        self._tokenizer = AutoTokenizer.from_pretrained(self.config.hf_checkpoint, trust_remote_code=True)
+        self._tokenizer = load_tokenizer(self.config.hf_checkpoint, trust_remote_code=True)
         if not is_preference_mode(self.config):
             try:
                 self._processor_pool = ProcessorPool(
@@ -1093,12 +1101,9 @@ class SFT(Base):
                 shard_samples,
                 force_multimodal_field=self.config.multimodal_keys is not None,
                 force_image_refs_field=getattr(self.config, "sft_image_preprocess_on_rank", False),
+                storage_manager=getattr(self.data_system_client, "storage_manager", None),
             )
-            await self.data_system_client.async_put(
-                data=payload["data"],
-                partition_id=partition_id,
-                custom_meta=payload["custom_meta"],
-            )
+            await self.data_system_client.async_put(partition_id=partition_id, **payload)
         # The consumer's ``per_rank_fetch_time`` converges to this cadence once the
         # producer is the pacer, so keep the split visible per step.
         self._logger.info(
@@ -1120,6 +1125,8 @@ class SFT(Base):
         """
         if self._eval_indices is not None:
             assert self._dataset is not None
+            if type(self._dataset) is streaming_dataset.SFTStreamingDataset:
+                return self._dataset.get_batch_by_indices(self._eval_indices, collect_metric_groups=False)
             return self._dataset.get_batch_by_indices(self._eval_indices)
         if self._eval_dataset is not None:
             return self._eval_dataset.get_batch_in_order(0, len(self._eval_dataset))

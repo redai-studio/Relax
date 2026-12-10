@@ -14,6 +14,10 @@ from relax.utils.http_utils import router_worker_base_url
 
 @pytest.fixture()
 def sglang_engine_module(monkeypatch):
+    # Publication adapters share process-global configuration. Load them before
+    # substituting the server/process boundaries so no dependency caches test Envs.
+    importlib.import_module("relax.distributed.replay_manager.backend.sglang")
+
     ray = ModuleType("ray")
     ray.get_runtime_context = lambda: SimpleNamespace(get_actor_id=lambda: "replacement-actor")
     monkeypatch.setitem(sys.modules, "ray", ray)
@@ -52,6 +56,7 @@ def sglang_engine_module(monkeypatch):
     env = ModuleType("relax.utils.env")
     env.Envs = SimpleNamespace(
         RELAX_REPLAY_REFERENCES=False,
+        RELAX_MODEL_LOADING_TIMEOUT_S=0,
         RELAX_SCALE_OUT_MAX_REASON_ITEMS=3,
         RELAX_SCALE_OUT_MAX_REASON_ITEM_LEN=120,
         RELAX_SCALE_OUT_MAX_REASON_TOTAL_LEN=512,
@@ -149,7 +154,11 @@ class _Clock:
 
 def _make_engine(sglang_engine_module):
     engine = sglang_engine_module.SGLangEngine.__new__(sglang_engine_module.SGLangEngine)
-    engine.args = SimpleNamespace(use_slime_router=False)
+    engine.args = SimpleNamespace(
+        optimize_routing_replay=False,
+        sglang_external_model_package=None,
+        warm_hf_checkpoint_page_cache=False,
+    )
     engine.node_rank = 0
     engine.worker_type = "regular"
     engine.router_ip = "router"
@@ -171,14 +180,44 @@ def test_registration_rejects_eviction_before_rpc_execution(monkeypatch, sglang_
     assert requests.posts == []
 
 
-def test_dead_worker_cleanup_confirms_removal_and_is_idempotent(monkeypatch, sglang_engine_module):
-    old = {"id": "old", "url": "http://worker:8000", "is_healthy": False, "metadata": {"relax_actor_id": "A"}}
+@pytest.mark.parametrize("actor_confirmed_dead", [False, True])
+def test_dead_worker_cleanup_confirms_removal_and_is_idempotent(
+    monkeypatch, sglang_engine_module, actor_confirmed_dead
+):
+    old = {
+        "id": "old",
+        "url": "http://worker:8000",
+        "is_healthy": actor_confirmed_dead,
+        "metadata": {"relax_actor_id": "A"},
+    }
     other = {"id": "other", "url": "http://other:8000", "is_healthy": False}
-    requests = _RouterRequests(worker_lists=[[old, other], [other]])
+    requests = _RouterRequests(worker_lists=[[old, other]])
+    get = requests.get
+    delete = requests.delete
+    observed_workers = []
+
+    def list_workers(url, timeout=None):
+        response = get(url, timeout)
+        if url.endswith("/workers"):
+            observed_workers.append(response.json()["workers"])
+        return response
+
+    def queue_removal(url, timeout=None):
+        response = delete(url, timeout)
+        # Leave the worker visible for one poll after Router accepts the DELETE.
+        requests.worker_lists = [[old, other], [other]]
+        return response
+
+    monkeypatch.setattr(requests, "get", list_workers)
+    monkeypatch.setattr(requests, "delete", queue_removal)
     monkeypatch.setattr(sglang_engine_module, "requests", requests)
     cleanup = sglang_engine_module.remove_dead_router_worker
-    state = sglang_engine_module.RouterWorkerCleanup("A")
+    state = sglang_engine_module.RouterWorkerCleanup("A", actor_confirmed_dead=actor_confirmed_dead)
+
     assert cleanup("http://router:30000", old["url"], state)
+    assert observed_workers[-1] == [other]
+    assert requests.deletes == ["http://router:30000/workers/old"]
+
     assert cleanup("http://router:30000", old["url"], state)
     assert state.worker_id == "old"
     assert requests.deletes == ["http://router:30000/workers/old"]
@@ -326,18 +365,28 @@ def test_missing_load_format_choices_fails_closed(sglang_engine_module):
         sglang_engine_module._preferred_s3_stream_load_format()
 
 
-def test_unregister_uses_registration_worker_id_once(monkeypatch, sglang_engine_module):
-    requests = _RouterRequests()
+@pytest.mark.parametrize(
+    ("version", "worker_id", "delete_path"),
+    [
+        ("0.2.3", None, "http%3A%2F%2Fworker%3A8000"),
+        ("0.3.2", "physical-worker-id", "physical-worker-id"),
+    ],
+)
+def test_router_registration_and_removal_follow_versioned_protocol(
+    monkeypatch, sglang_engine_module, version, worker_id, delete_path
+):
+    monkeypatch.setattr(sglang_engine_module.sglang_router, "__version__", version)
+    requests = _RouterRequests(worker_id=worker_id)
     monkeypatch.setattr(sglang_engine_module, "requests", requests)
     engine = _make_engine(sglang_engine_module)
 
     assert engine.register_to_router()
-    assert engine._router_worker_id == "physical-worker-id"
+    assert engine._router_worker_id == worker_id
     assert engine.unregister_from_router()
     assert engine.unregister_from_router()
 
     assert requests.posts == ["http://router:30000/workers"]
-    assert requests.deletes == ["http://router:30000/workers/physical-worker-id"]
+    assert requests.deletes == [f"http://router:30000/workers/{delete_path}"]
 
 
 def test_registration_normalizes_numeric_worker_id(monkeypatch, sglang_engine_module):

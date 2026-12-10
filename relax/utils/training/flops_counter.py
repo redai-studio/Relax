@@ -5,9 +5,12 @@
 import importlib
 import inspect
 import math
+from collections.abc import Callable
+from functools import cache
 
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+from relax.utils.model_assets import iter_model_assets, load_model_assets
 from relax.utils.training.gemma4_flops import estimate_gemma4_flops
 from relax.utils.training.kimi_k3_flops import estimate_kimi_k3_flops
 from relax.utils.training.qwen38_flops import _estimate_qwen38_flops
@@ -555,7 +558,28 @@ _ESTIMATE_FUNC = {
     "qwen3_vl_moe": _estimate_qwen3_vl_moe_flops,
     "qwen4_exp": _estimate_qwen38_flops,
     "qwen4_exp_text": _estimate_qwen38_flops,
+    "qwen4_moe": _estimate_qwen38_flops,
+    "qwen4_moe_text": _estimate_qwen38_flops,
 }
+
+_UNSUPPORTED_WARNINGS = {
+    estimate_gemma4_flops: (
+        "Gemma4 FLOPs/MFU omitted: the estimator supports full-parameter causal text training "
+        "without PLE, cross-layer KV sharing, adapters, custom parameter masks or MTP. "
+        "Image/audio batches require a separate modality formula. Token throughput and timing remain available."
+    ),
+}
+for _assets in iter_model_assets():
+    if _target := getattr(_assets, "FLOPS_ESTIMATOR", None):
+        _module = load_model_assets(*_target)
+        _ESTIMATE_FUNC.update(dict.fromkeys(_assets.MODEL_TYPES, _module.estimate_flops))
+        _UNSUPPORTED_WARNINGS[_module.estimate_flops] = getattr(_module, "UNSUPPORTED_WARNING", None)
+
+
+@cache
+def _estimator_options(func: Callable) -> tuple[bool, bool]:
+    params = inspect.signature(func).parameters
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()), "forward_only" in params
 
 
 class FlopsCounter:
@@ -572,7 +596,7 @@ class FlopsCounter:
         if hasattr(config, "model_type") and config.model_type not in _ESTIMATE_FUNC:
             logger.warning(
                 "Unsupported model_type '%s' for FLOPS estimation — falling back to dense transformer formula. "
-                "Supported: %s.",
+                "Heterogeneous per-layer configs omit FLOPS/MFU. Supported: %s.",
                 config.model_type,
                 list(_ESTIMATE_FUNC.keys()),
             )
@@ -583,8 +607,8 @@ class FlopsCounter:
         """Return (estimated_tflops, peak_device_tflops).
 
         ``estimated_tflops`` includes fwd+bwd unless ``forward_only=True``.
-        K3/K3.1 honors independent frozen-region flags; other estimators retain
-        their existing 3x-forward training convention.
+        Estimators can count forward-only work directly when training includes
+        frozen regions.
         """
         tokens_sum = sum(batch_seqlens)
         model_type = getattr(self.config, "model_type", None)
@@ -604,21 +628,17 @@ class FlopsCounter:
                     )
                     self._warned_unsupported_trainability = True
                 return float("nan"), get_device_peak_flops(unit="T")
+        accepts_kwargs, counts_forward_only = _estimator_options(func)
+        if not accepts_kwargs:
+            kwargs.clear()
+        if counts_forward_only:
             kwargs["forward_only"] = forward_only
-        sig = inspect.signature(func)
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-            estimated_tflops = func(self.config, tokens_sum, batch_seqlens, delta_time, **kwargs)
-        else:
-            estimated_tflops = func(self.config, tokens_sum, batch_seqlens, delta_time)
-        if func is estimate_gemma4_flops and not math.isfinite(estimated_tflops):
-            if not self._warned_unsupported_trainability:
-                logger.warning(
-                    "Gemma4 FLOPs/MFU omitted: the estimator supports full-parameter causal text training "
-                    "without PLE, cross-layer KV sharing, adapters, custom parameter masks or MTP. "
-                    "Image/audio batches require a separate modality formula. Token throughput and timing remain available."
-                )
+        estimated_tflops = func(self.config, tokens_sum, batch_seqlens, delta_time, **kwargs)
+        if not math.isfinite(estimated_tflops) and not self._warned_unsupported_trainability:
+            if warning := _UNSUPPORTED_WARNINGS.get(func):
+                logger.warning(warning)
                 self._warned_unsupported_trainability = True
-        if forward_only and func is not estimate_kimi_k3_flops:
+        if forward_only and not counts_forward_only:
             estimated_tflops /= 3
         peak_tflops = get_device_peak_flops(unit="T")
         return estimated_tflops, peak_tflops

@@ -75,6 +75,42 @@ args.use_clearml = True
 # ClearML automatically reads configuration from environment variables
 ```
 
+### TensorBoard event sync
+
+With MetricsService, TensorBoard writes to a node-local event file and appends to the configured log directory every 10 seconds by default. Direct logging with `--no-use-metrics-service` writes to the configured directory.
+
+Set `TENSORBOARD_SYNC_INTERVAL_SECONDS=0` to write directly with MetricsService. On an existing Ray cluster, set the variable in the job's runtime environment. If your training script uses `ray-job.sh`, add the following after the script prepares `RUNTIME_ENV_JSON` and before it passes that value to `ray job submit --runtime-env-json`.
+
+```bash
+RUNTIME_ENV_JSON=$(jq -c '.env_vars.TENSORBOARD_SYNC_INTERVAL_SECONDS = "0"' <<< "$RUNTIME_ENV_JSON")
+```
+
+Ray starts a recovery actor on the same node as the writer to copy any remaining complete events after the writer exits. If the actor fails to start, periodic sync and the normal final sync still run. After a writer restart, a running TensorBoard server may miss events appended to the older file after it has opened the newer one. Restart the TensorBoard server to read both files again.
+
+## Rollout Group Selection Metrics
+
+The built-in SGLang and Agentic rollout paths report the same Group selection metrics once per rollout step.
+They count logical prompt Groups, not individual samples, Sessions, or exported training rows. In Agentic tasks,
+multiple exported contexts from one Session do not create additional Groups.
+
+| Metric | Meaning |
+| --- | --- |
+| `rollout/groups_total` | Groups reaching the final dynamic-filter decision since the previous report; accepted + filtered |
+| `rollout/groups_accepted` | Groups accepted by the final dynamic-filter stage |
+| `rollout/groups_filtered` | Groups rejected by dynamic filtering |
+| `rollout/groups_filtered_dynamic` | Groups rejected by dynamic filtering, including filters without a reason string |
+| `rollout/groups_filter_ratio` | Filtered / total; zero for an empty reporting window |
+| `rollout/groups_delivered` | Logical Groups delivered by this rollout step, including backfill and accepted extra Groups |
+
+Selection counts use a fresh reporting window for each step. Unfinished or aborted Groups and execution failures
+without a selection decision are excluded. A selection stage that is not configured contributes zero drops.
+Async carry-over, completed buffers, oversampling, and DP trimming can make the accepted count differ from the
+delivered count. The ordinary SGLang path may evaluate a carried Group again in a later step; counts describe
+selection decisions in each reporting window, not globally unique Group identities.
+
+The existing rollout-step reporting path sends these metrics to enabled ClearML, TensorBoard, and WandB backends.
+Custom rollout implementations need to provide their own selection metrics when bypassing these built-in paths.
+
 ## Migration Guide
 
 ### Migrating from Old System

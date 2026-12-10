@@ -366,6 +366,8 @@ def test_retool_generate_uses_native_sglang_parameters(monkeypatch, evaluation):
         rollout_max_prompt_len=2048,
         rollout_max_context_len=10240,
         max_turns=16,
+        eval_max_prompt_len=None,
+        eval_max_context_len=None,
     )
     sample = Sample(index=0, prompt="Question", metadata=dict(policy_outer=0, tool_enabled=False, question="1+1?"))
     result = asyncio.run(

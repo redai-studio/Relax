@@ -22,6 +22,7 @@ from relax.utils.types import Sample
 def _args(**overrides):
     values = dict(
         advantage_estimator="grpo",
+        opd_teacher_key=None,
         reward_key=None,
         log_reward_category=None,
         log_passrate=False,

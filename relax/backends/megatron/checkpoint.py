@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -18,12 +19,14 @@ from megatron.training.checkpointing import save_checkpoint as _save_checkpoint_
 from megatron.training.global_vars import get_args
 
 from relax.engine.sft.runtime import is_rm_mode
+from relax.models import CHECKPOINT_BASE_REQUIREMENTS
 from relax.utils import megatron_bridge_utils
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.hf_page_cache import warm_hf_checkpoint_page_cache
 from relax.utils.logging_utils import get_logger
 from relax.utils.model_source import is_model_source_alias
 from relax.utils.training.ppo_utils import (
+    update_task_head_master_weights,
     use_critic_lm_head_for_hf_load,
     use_sequence_classification_lm_head_for_hf_load,
 )
@@ -325,7 +328,7 @@ def _lora_checkpoint_metadata(args, trainable_names: tuple[str, ...]) -> dict:
         "lora_target_modules": tuple(args.lora_target_modules or ()),
         "lora_scope": args.lora_scope,
         "lora_merge_mode": args.lora_merge_mode,
-        "lora_adapter_mode": getattr(args, "lora_adapter_mode", False),
+        "lora_adapter_mode": args.lora_adapter_mode,
         "tensor_model_parallel_size": args.tensor_model_parallel_size,
         "pipeline_model_parallel_size": args.pipeline_model_parallel_size,
         "context_parallel_size": args.context_parallel_size,
@@ -600,13 +603,169 @@ def _validate_lora_checkpoint_metadata(args, model, metadata: dict) -> None:
         raise RuntimeError(f"Lightweight LoRA checkpoint is incompatible with the current run: {details}")
 
 
+def _checkpoint_base_check(model):
+    config = getattr(model[0], "config", None) if model else None
+    return getattr(config, "relax_checkpoint_base_check", None)
+
+
+def _checkpoint_hybrid_pattern(model) -> str | None:
+    """Read the built decoder's global Hybrid layout."""
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+
+    for chunk in model:
+        while chunk is not None:
+            for candidate in (chunk, getattr(chunk, "language_model", None)):
+                if isinstance(candidate, HybridModel) and candidate.hybrid_layer_pattern:
+                    return candidate.hybrid_layer_pattern
+            chunk = getattr(chunk, "module", None)
+    return None
+
+
+_QWEN_CHECKPOINT_LAYOUT_GUIDANCE = (
+    "Resume this checkpoint with the original runtime to keep optimizer and scheduler state. "
+    "To start under the current runtime, export Hugging Face weights with the original runtime "
+    "and initialize a new run from those weights."
+)
+
+
+def _probe_unmarked_qwen_checkpoint_layout(common: dict, directory: Path, runtime_pattern: str) -> str | None:
+    """Recognize split Qwen layouts and reject fused checkpoints."""
+    from megatron.core.dist_checkpointing import load_tensors_metadata
+
+    saved_args = common.get("args")
+    if (
+        not saved_args
+        or _metadata_value(saved_args, "hybrid_layer_pattern")
+        or _metadata_value(saved_args, "hybrid_override_pattern")
+    ):
+        return None
+
+    main_pattern = runtime_pattern.partition("/")[0].replace("|", "")
+    if not re.fullmatch(r"(?:[G*][-E])+", main_pattern):
+        return None
+    block_count = len(main_pattern) // 2
+    if _metadata_value(saved_args, "num_layers") != block_count:
+        return None
+
+    role_pattern = re.compile(r"^((?:language_model\.)?decoder\.layers\.)(\d+)\.(mlp|self_attention)\.")
+    roles_by_prefix = {}
+    for key in load_tensors_metadata(directory):
+        if match := role_pattern.match(key):
+            prefix, layer, role = match.groups()
+            # Some mixer specs serialize a standalone norm under the fused
+            # FC1 norm key, even though the mixer owns no FFN weights.
+            if role == "mlp" and key[match.end() :].startswith("linear_fc1.layer_norm_"):
+                continue
+            roles_by_prefix.setdefault(prefix, {}).setdefault(int(layer), set()).add(role)
+    if not roles_by_prefix:
+        return None
+    if len(roles_by_prefix) > 1:
+        raise RuntimeError("This torch_dist checkpoint has ambiguous numbered decoder namespaces.")
+    layers = next(iter(roles_by_prefix.values()))
+    fused_roles = {"mlp", "self_attention"}
+    if any(layer_roles == fused_roles for layer_roles in layers.values()):
+        if layers.keys() == set(range(block_count)) and all(
+            layer_roles == fused_roles for layer_roles in layers.values()
+        ):
+            raise RuntimeError(
+                "This torch_dist checkpoint uses the legacy fused Qwen3.5 decoder layout. "
+                f"{_QWEN_CHECKPOINT_LAYOUT_GUIDANCE}"
+            )
+        raise RuntimeError(
+            "This torch_dist checkpoint has a mixed or incomplete numbered decoder layout. "
+            f"{_QWEN_CHECKPOINT_LAYOUT_GUIDANCE}"
+        )
+
+    # A split Hybrid FFN occupies a physical position beyond the HF block count.
+    if "mlp" in layers.get(len(main_pattern) - 1, ()):
+        return runtime_pattern
+    return None
+
+
+def _validate_rank_local_qwen_hybrid_state(state_dict: dict, model, runtime_pattern: str | None) -> None:
+    """Validate the rank-local decoder layout before loading weights."""
+    if runtime_pattern is None:
+        return
+    main_pattern = runtime_pattern.partition("/")[0]
+    decoder_layers = main_pattern.replace("|", "")
+    # Qwen's split decoder can contain only full-attention mixers when
+    # full_attention_interval=1. The alternating physical slots identify it.
+    if not re.fullmatch(r"(?:[G*][-E])+", decoder_layers):
+        return
+
+    saved_args = state_dict.get("args")
+    saved_pattern = _metadata_value(saved_args, "hybrid_layer_pattern") or _metadata_value(
+        saved_args, "hybrid_override_pattern"
+    )
+    guidance = _QWEN_CHECKPOINT_LAYOUT_GUIDANCE
+    if saved_pattern and (saved_main_pattern := saved_pattern.partition("/")[0]) != main_pattern:
+        raise RuntimeError(
+            "Rank-local torch checkpoint uses a different Qwen decoder layout or pipeline partition "
+            f"(checkpoint={saved_main_pattern!r}, current={main_pattern!r}). {guidance}"
+        )
+
+    # The native writer records one explicit entry for every local chunk,
+    # including empty chunks. A missing entry cannot represent partial weights.
+    model_keys = ("model",) if len(model) == 1 else tuple(f"model{i}" for i in range(len(model)))
+    saved_model_keys = {key for key in state_dict if re.fullmatch(r"model\d*", key)}
+    if saved_model_keys != set(model_keys):
+        raise RuntimeError(
+            "Rank-local torch checkpoint has incompatible model chunk keys "
+            f"(checkpoint={sorted(saved_model_keys)}, current={list(model_keys)}). {guidance}"
+        )
+
+    # These role prefixes describe the physical layer slots independently of
+    # TE extra state and adapter parameter names. Old GPT blocks contain both
+    # roles at one position, whereas each Hybrid position has only one.
+    role_pattern = re.compile(r"^((?:module\.)*(?:language_model\.)?decoder\.layers\.\d+\.(?:mlp|self_attention))\.")
+
+    def layer_roles(model_state: dict) -> set[str]:
+        return {
+            match[1]
+            for key, value in model_state.items()
+            if torch.is_tensor(value) and not key.endswith("._extra_state") and (match := role_pattern.match(key))
+        }
+
+    for model_key, chunk in zip(model_keys, model, strict=True):
+        saved_chunk = state_dict[model_key]
+        current_chunk = chunk.state_dict()
+        if not isinstance(saved_chunk, dict) or (not saved_chunk and current_chunk):
+            raise RuntimeError(f"Rank-local torch checkpoint has no usable state for {model_key}. {guidance}")
+        expected = layer_roles(current_chunk)
+        actual = layer_roles(saved_chunk)
+        unexpected = actual - expected
+        missing = expected - actual
+        if unexpected or (missing and not saved_pattern):
+            raise RuntimeError(
+                f"Rank-local torch checkpoint has incompatible Qwen decoder layer roles in {model_key} "
+                f"(unexpected={sorted(unexpected)[:4]}, missing={sorted(missing)[:4]}). {guidance}"
+            )
+
+
 def save_checkpoint(*args, lora_only: bool = False, **kwargs):
     """Save either the regular full DCP or a resumable LoRA-only DCP."""
+    model = args[1] if len(args) > 1 else kwargs["model"]
+    check_base = _checkpoint_base_check(model)
+    if check_base is not None:
+        from megatron.training.checkpointing import get_checkpoint_name
+
+        iteration = args[0] if args else kwargs["iteration"]
+        directory = Path(get_checkpoint_name(get_args().save, iteration, return_base_dir=True))
+
+        def record_base() -> None:
+            if not dist.is_initialized() or dist.get_rank(get_gloo_group()) == 0:
+                check_base(directory, record=True)
+
+        _collective_checkpoint_probe(record_base)
+    # ROCm Core 4a4de8657 lacks the layout-aware loader. Retire the save/load
+    # probes when all supported builds expose HybridModel and checkpoint_hybrid_pattern.
+    if "checkpoint_hybrid_pattern" in inspect.signature(_load_checkpoint_megatron).parameters:
+        if (pattern := _checkpoint_hybrid_pattern(model)) is not None:
+            get_args().hybrid_layer_pattern = pattern
     if not lora_only:
         return _save_checkpoint_megatron(*args, **kwargs)
 
     runtime_args = get_args()
-    model = args[1] if len(args) > 1 else kwargs["model"]
     optimizer = args[2] if len(args) > 2 else kwargs.get("optimizer")
     _sync_hybrid_optimizer_checkpoint_steps(optimizer)
     trainable_names = _global_trainable_lora_parameter_names(model)
@@ -669,11 +828,21 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
     exist = state["exists"]
 
     if state["megatron"]:
+        from relax.backends.megatron.fsdp_pp_patch import check_fsdp_pp_checkpoint_support
+
+        check_fsdp_pp_checkpoint_support(args)
         current_is_rm = is_rm_mode(args) and getattr(ddp_model[0], "role", "actor") == "actor"
         iter_dir = state["iteration_dir"]
         # A Megatron release checkpoint is explicitly a weights-only source.
         release = iter_dir is not None and Path(iter_dir).name == "release"
         load_optimizer = load_optimizer and not release
+        resume_kwargs = {}
+        # ROCm Core 4a4de865 lacks this keyword. Remove the probe when all supported loaders accept it.
+        native_parameters = inspect.signature(_load_checkpoint_megatron).parameters
+        if "restore_training_state" in native_parameters:
+            resume_kwargs["restore_training_state"] = load_optimizer
+        if "preserve_scheduler_progress" in native_parameters:
+            resume_kwargs["preserve_scheduler_progress"] = True
         if not state["valid_iteration"]:
             if current_is_rm:
                 raise RuntimeError(f"RM resume requires an existing checkpoint iteration: {iter_dir}")
@@ -690,6 +859,21 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                 "Use --no-load-optim or --finetune for intentional weights-only loading."
             )
 
+        runtime_pattern = (
+            _checkpoint_hybrid_pattern(ddp_model) if "checkpoint_hybrid_pattern" in native_parameters else None
+        )
+        if runtime_pattern is not None:
+            args.hybrid_layer_pattern = runtime_pattern
+        if "validate_rank_local_model_state" in native_parameters:
+
+            def validate_rank_local_model_state(state_dict):
+                # Every checkpoint rank agrees before any rank writes model tensors.
+                _collective_checkpoint_probe(
+                    lambda: _validate_rank_local_qwen_hybrid_state(state_dict, ddp_model, runtime_pattern)
+                )
+
+            resume_kwargs["validate_rank_local_model_state"] = validate_rank_local_model_state
+
         _alias_renamed_transfer_queue_enum()
         if (
             load_optimizer
@@ -705,7 +889,15 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
             logger.info("Applied compatibility fix for native-FP32 CPU-offloaded optimizer checkpoint load")
 
         def probe_metadata():
+            check_base = _checkpoint_base_check(ddp_model)
+            if check_base is not None:
+                check_base(Path(iter_dir))
+            else:
+                for marker, requirement in CHECKPOINT_BASE_REQUIREMENTS.items():
+                    if (Path(iter_dir) / marker).is_file():
+                        raise ValueError(f"This DCP requires {requirement}.")
             common = _load_checkpoint_metadata(args, ddp_model, Path(iter_dir))
+            recovered_pattern = None
             if (Path(iter_dir) / ".metadata").is_file():
                 common = validate_native_checkpoint(
                     iter_dir,
@@ -718,9 +910,13 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                     ),
                     common_state=common or None,
                 )
-            return _metadata_value(common.get("args"), _LORA_CHECKPOINT_METADATA_ATTR)
+                if runtime_pattern is not None and (Path(iter_dir) / "metadata.json").is_file():
+                    recovered_pattern = _probe_unmarked_qwen_checkpoint_layout(common, Path(iter_dir), runtime_pattern)
+            return _metadata_value(common.get("args"), _LORA_CHECKPOINT_METADATA_ATTR), recovered_pattern
 
-        lora_metadata = _collective_checkpoint_probe(probe_metadata)
+        lora_metadata, recovered_pattern = _collective_checkpoint_probe(probe_metadata)
+        if recovered_pattern is not None:
+            resume_kwargs["checkpoint_hybrid_pattern"] = recovered_pattern
         try:
             if lora_metadata is None:
                 step_context = (
@@ -738,6 +934,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                         opt_param_scheduler=opt_param_scheduler,
                         checkpointing_context=checkpointing_context,
                         skip_load_to_model_and_opt=skip_load_to_model_and_opt,
+                        **resume_kwargs,
                     )
 
             _validate_lora_checkpoint_metadata(args, ddp_model, lora_metadata)
@@ -761,6 +958,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                     checkpointing_context=checkpointing_context,
                     skip_load_to_model_and_opt=skip_load_to_model_and_opt,
                     strict=True,
+                    **resume_kwargs,
                 )
         except AssertionError as e:
             if "OptimizerParamScheduler" in str(e):
@@ -796,9 +994,9 @@ def _format_opt_param_scheduler_error(args, original: AssertionError) -> str:
         f"by changing one of the args that feed into `lr_decay_steps` / `wd_incr_steps`:\n"
         f"    lr_decay_steps = num_rollout * rollout_batch_size * n_samples_per_prompt\n"
         f"Current values:\n"
-        f"    --num-rollout            {getattr(args, 'num_rollout', None)}\n"
-        f"    --rollout-batch-size     {getattr(args, 'rollout_batch_size', None)}\n"
-        f"    --n-samples-per-prompt   {getattr(args, 'n_samples_per_prompt', None)}\n"
+        f"    --num-rollout            {args.num_rollout}\n"
+        f"    --rollout-batch-size     {args.rollout_batch_size}\n"
+        f"    --n-samples-per-prompt   {args.n_samples_per_prompt}\n"
         f"    --global-batch-size      {getattr(args, 'global_batch_size', None)}\n"
         f"    --lr-decay-iters         {getattr(args, 'lr_decay_iters', None)}\n"
         f"    --lr-warmup-iters        {getattr(args, 'lr_warmup_iters', None)}\n"
@@ -880,25 +1078,48 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
     assert args.megatron_to_hf_mode == "bridge", "Only bridge mode is supported for loading HF checkpoint"
     from megatron.bridge import AutoBridge
 
+    from relax.models.qwen3_8.precision import validate_fp8_hf_import
+
     source_path = _select_hf_load_source(args, load_path)
     logger.info(
         f"Load checkpoint from HuggingFace model into Megatron (requested_path={load_path}, source_path={source_path})"
     )
 
-    if getattr(args, "warm_hf_checkpoint_page_cache", False):
+    if args.warm_hf_checkpoint_page_cache:
         warm_hf_checkpoint_page_cache(source_path)
 
     with use_critic_lm_head_for_hf_load(ddp_model):
         with use_sequence_classification_lm_head_for_hf_load(ddp_model):
             with megatron_bridge_utils.patch_megatron_model(ddp_model):
                 bridge = AutoBridge.from_hf_pretrained(source_path, trust_remote_code=True)
+                fp8_source = validate_fp8_hf_import(bridge, optimizer)
+                capture_original = optimizer is not None and (
+                    fp8_source
+                    or (
+                        getattr(args, "fp8_param_gather", False)
+                        and not getattr(args, "use_layer_wise_distributed_optimizer", False)
+                        and not getattr(args, "use_megatron_fsdp", False)
+                    )
+                )
+                if capture_original:
+                    # Capture the HF values before copying into quantized model
+                    # parameters; master weights must not start from FP8 rounding.
+                    bridge.export_weight_dtype = "fp8"
                 with _patch_scatter_dtype_cast():
                     bridge.load_hf_weights(ddp_model)
 
     # Copied from Megatron-core :: load_checkpoint (with simplifications)
     if (args.fp16 or args.bf16) and optimizer is not None:
         assert not args.load_main_params_from_ckpt
-        optimizer.reload_model_params()
+        if capture_original:
+            original_weights = getattr(bridge, "unquantized_state_dict", None)
+            if original_weights is None:
+                raise RuntimeError("FP8 initialization requires Bridge unquantized HF weight capture")
+            update_task_head_master_weights(ddp_model, original_weights)
+            optimizer.reload_model_params(state_dict=original_weights)
+            bridge.unquantized_state_dict = None
+        else:
+            optimizer.reload_model_params()
 
     # We can see `successfully loaded checkpoint from ... [ t 1/2, p 1/1 ] at iteration 0`
     # when loading Megatron, thus it is 0
@@ -1000,7 +1221,7 @@ def _save_lora_to_checkpoint(model, checkpoint_dir: str, args, bridge=None) -> N
                 "lora_target_modules": list(args.lora_target_modules),
                 "lora_dropout": args.lora_dropout,
                 "lora_merge_mode": args.lora_merge_mode,
-                "lora_adapter_mode": getattr(args, "lora_adapter_mode", False),
+                "lora_adapter_mode": args.lora_adapter_mode,
             }
             with open(adapter_dir / "relax_lora_meta.json", "w") as f:
                 json.dump(metadata, f)

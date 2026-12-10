@@ -16,9 +16,7 @@ import httpx
 import numpy as np
 import pybase64
 import ray
-import sglang_router
 import torch
-from packaging.version import parse
 from tqdm import tqdm
 
 from relax.distributed.ray.rollout import _log_rollout_data
@@ -30,13 +28,27 @@ from relax.distributed.replay_manager.backend.sglang import (
 )
 from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter
 from relax.engine.rewards import async_rm, batched_async_rm
-from relax.engine.rewards.async_eval import is_eval_reward_pending
+from relax.engine.rewards.async_eval import (
+    eval_judge_errors,
+    is_eval_reward_pending,
+    observe_eval_task,
+    prefer_eval_judge_error,
+)
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, request_slots
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
+from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
 from relax.utils.async_utils import run
 from relax.utils.data.data import Dataset
+from relax.utils.data.data_utils import get_preencoded_text_prompt_ids
+from relax.utils.data.image_capture import (
+    get_image_token_id,
+    image_inputs,
+    validate_image_features,
+    validate_image_input_ids,
+    validate_prompt_token_ids,
+)
 from relax.utils.data.processing_utils import (
     async_encode_audio_for_rollout_engine,
     async_encode_image_for_rollout_engine,
@@ -47,20 +59,14 @@ from relax.utils.data.processing_utils import (
 )
 from relax.utils.data.processor_pool import ProcessorPool, prepare_mm_inputs_for_ipc, process_sample_in_worker
 from relax.utils.http_utils import (
-    get,
+    get_router_worker_urls,
     is_expected_sglang_499,
     is_router_no_available_workers,
     post,
-    router_worker_base_urls,
+    router_routing_policies,
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
-from relax.utils.opd.opd_multimodal import (
-    get_image_token_id,
-    image_inputs,
-    validate_image_input_ids,
-    validate_prompt_token_ids,
-)
 from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.score_centering import (
@@ -224,7 +230,7 @@ class GenerateState(metaclass=SingletonMeta):
             self.last_step_current_deficit = 0
 
     def submit_generate_tasks(self, samples: list[list[Sample]]) -> None:
-        max_aborted_count = getattr(self.args, "partial_rollout_max_aborted_count", None)
+        max_aborted_count = self.args.partial_rollout_max_aborted_count
         for group in samples:
             task = asyncio.create_task(
                 generate_and_rm_group(
@@ -244,7 +250,7 @@ class GenerateState(metaclass=SingletonMeta):
 
 
 async def _run_image_processor(
-    state: GenerateState, args: Namespace, prompt: str | list[dict[str, str]], multimodal_inputs: dict
+    state: GenerateState, args: Namespace, prompt: str | list[dict[str, str]] | None, multimodal_inputs: dict
 ) -> tuple[list[int], dict | None, float]:
     """Run HF processor and return (prompt_ids, mm_train_inputs,
     elapsed_seconds)."""
@@ -364,7 +370,7 @@ def _decode_rollout_indexer_topk(meta_info: dict[str, Any], num_rows: int) -> np
 async def _post_generation(
     args: Namespace, state: "GenerateState", url: str, payload: dict, headers: dict | None, evaluation: bool
 ) -> Any:
-    router_recovery_enabled = not evaluation and args.fully_async and not args.use_slime_router
+    router_recovery_enabled = not evaluation and args.fully_async
     for attempt in range(2):
         if attempt and state.abort_event.is_set():
             raise GenerationAborted
@@ -411,6 +417,7 @@ async def _generate(
     if args.ci_test:
         assert isinstance(sample.prompt, str)
 
+    preencoded_prompt_ids = None if sample.prompt_token_ids is not None else get_preencoded_text_prompt_ids(sample)
     state = GenerateState(args)
     opd_enabled = opd.is_opd_enabled(args, evaluation=evaluation)
     url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
@@ -428,33 +435,39 @@ async def _generate(
     _has_media = sample.multimodal_inputs is not None and any(
         sample.multimodal_inputs.get(k) for k in ("images", "videos", "audio")
     )
-    native_image_opd = opd_enabled and _has_media
-    if native_image_opd:
+    image_sc = _has_media and not evaluation and score_centering_enabled(args)
+    if image_sc and (not getattr(args, "multimodal_keys", None) or state.processor is None):
+        raise ValueError("Image Score Centering requires image keys and a training processor")
+    verify_image_prefix = (opd_enabled and _has_media) or image_sc
+    if verify_image_prefix:
         image_inputs(sample.multimodal_inputs)
-    if (
-        opd_enabled
-        and args.use_slime_router
-        and "RadixTreeMiddleware" in args.slime_router_middleware_paths
-        and (_has_media or image_inputs(sample.teacher_multimodal_inputs))
-    ):
-        raise ValueError("Native image OPD requires token-preserving routing; RadixTreeMiddleware uses text lookup.")
     from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
 
-    if is_kimi_k3_tokenizer(state.tokenizer):
+    if sample.prompt_token_ids is not None:
+        tokenizer_prompt_ids = sample.prompt_token_ids.copy()
+    elif preencoded_prompt_ids is not None:
+        tokenizer_prompt_ids = preencoded_prompt_ids
+    elif is_kimi_k3_tokenizer(state.tokenizer):
         tokenizer_prompt_ids = encode_kimi_k3_rollout_prompt(
             state.tokenizer, sample.prompt, len((sample.multimodal_inputs or {}).get("images") or [])
         )
     else:
         tokenizer_prompt_ids = state.tokenizer.encode(sample.prompt, add_special_tokens=False)
     if state.processor and _has_media:
+        text, inputs = sample.prompt, sample.multimodal_inputs
+        if sample.prompt_token_ids is not None:
+            text, inputs = None, {**inputs, "input_ids": sample.prompt_token_ids}
         processor_prompt_ids, sample.multimodal_train_inputs, _t_image_processor = await _run_image_processor(
-            state, args, sample.prompt, sample.multimodal_inputs
+            state, args, text, inputs
         )
     else:
         processor_prompt_ids = tokenizer_prompt_ids
+    if image_sc:
+        validate_image_features(sample.multimodal_inputs, sample.multimodal_train_inputs)
 
-    if len(sample.response) > 0:
-        sampling_params["max_new_tokens"] -= len(sample.tokens) - len(processor_prompt_ids)
+    # Generated tokens count even when detokenization produces no text.
+    prior_response_length = sample.response_length
+    sampling_params["max_new_tokens"] -= prior_response_length
 
     assert sampling_params["max_new_tokens"] >= 0, (
         f"max_new_tokens: {sampling_params['max_new_tokens']} should not be less than 0"
@@ -499,18 +512,18 @@ async def _generate(
             encoded_mm, _t_mm_encode = await _encode_multimodal_inputs(sample.multimodal_inputs)
         payload.update(encoded_mm)
 
-    # Use existing tokens for multi-turn or tokenize the new prompt
-    if len(sample.response) > 0:
+    # Resume with the exact rollout prefix, including any tokens that decoded to empty text.
+    if prior_response_length > 0:
         payload["input_ids"] = sample.rollout_tokens
     else:
         payload["input_ids"] = tokenizer_prompt_ids
         # Initialize sample.tokens for the first turn
-        if not sample.tokens:
+        if preencoded_prompt_ids is not None or not sample.tokens:
             sample.tokens = processor_prompt_ids
-        if not sample.rollout_tokens:
+        if preencoded_prompt_ids is not None or not sample.rollout_tokens:
             sample.rollout_tokens = tokenizer_prompt_ids
 
-    if native_image_opd:
+    if verify_image_prefix:
         validate_image_input_ids(
             payload["input_ids"],
             sample.tokens,
@@ -523,12 +536,15 @@ async def _generate(
     # Provide a routing key so cache-affinity routers pin related requests to the same
     # engine and reuse its prefix/KV cache.
     headers = None
-    if args.sglang_router_policy == "consistent_hashing" and sample.session_id:
-        headers = {"X-SMG-Routing-Key": sample.session_id}
-    elif args.slime_router_sticky and sample.group_index is not None:
+    routing_policies = router_routing_policies(args)
+    if "manual" in routing_policies:
         # Pin all samples of one prompt group to the same engine so the shared prompt
         # prefix is prefilled once and reused across the group.
-        headers = {"X-SMG-Routing-Key": str(sample.group_index)}
+        routing_key = str(sample.group_index) if sample.group_index is not None else sample.session_id
+        if routing_key:
+            headers = {"X-SMG-Routing-Key": routing_key}
+    elif "consistent_hashing" in routing_policies and sample.session_id:
+        headers = {"X-SMG-Routing-Key": sample.session_id}
 
     _t_generate_start = monotonic()
     output = await _post_generation(args, state, url, payload, headers, evaluation)
@@ -552,120 +568,102 @@ async def _generate(
             vocab_size=resolve_score_centering_vocab_size(args),
             return_support_complete=True,
         )
-    if native_image_opd:
+    if verify_image_prefix:
         validate_prompt_token_ids(output, sample.tokens)
 
     captured_replay_tokens = None
     _t_post_generate_start = monotonic()
-    if args.use_slime_router and "RadixTreeMiddleware" in args.slime_router_middleware_paths:
-        from relax.engine.router.middleware.radix_tree_middleware import postprocess_sample_with_radix_tree
-
-        sample = await postprocess_sample_with_radix_tree(args, sample, output)
-        if sc_result is not None:
-            sc_tokens, sc_sampled, sc_ids, sc_logprobs, sc_complete = sc_result
-            response_tokens = sample.tokens[-sample.response_length :] if sample.response_length else []
-            if response_tokens != sc_tokens:
-                raise ValueError(
-                    "Score Centering cannot align generation-time candidates with the radix-tree retrieved trajectory"
-                )
-            sample.rollout_log_probs = sc_sampled
-            sample.rollout_topk_token_ids = sc_ids
-            sample.rollout_topk_log_probs = sc_logprobs
-            sample.rollout_topk_support_complete = sc_complete
+    if "output_token_logprobs" in output["meta_info"]:
+        new_response_tokens = [item[1] for item in output["meta_info"]["output_token_logprobs"]]
+        new_response_log_probs = [item[0] for item in output["meta_info"]["output_token_logprobs"]]
     else:
-        if "output_token_logprobs" in output["meta_info"]:
-            new_response_tokens = [item[1] for item in output["meta_info"]["output_token_logprobs"]]
-            new_response_log_probs = [item[0] for item in output["meta_info"]["output_token_logprobs"]]
-        else:
-            new_response_tokens = output["output_ids"]
-            new_response_log_probs = []
+        new_response_tokens = output["output_ids"]
+        new_response_log_probs = []
 
-        if opd_enabled:
-            new_response_tokens, new_response_log_probs = state.opd_manager.parse_rollout_logprobs(
-                output["meta_info"], new_response_tokens, new_response_log_probs
-            )
-
-        if sc_result is not None:
-            new_response_tokens, new_response_log_probs, *_ = sc_result
-            # Keep an independent copy to detect in-place token sanitization.
-            sc_tokens_before_sanitization = list(new_response_tokens)
-
-        if native_image_opd:
-            media_token_ids = {
-                getattr(state.tokenizer, name, None) for name in ("image_token_id", "audio_token_id", "video_token_id")
-            }
-            media_token_ids.add(get_image_token_id(state.processor, state.tokenizer))
-            if any(token in media_token_ids for token in new_response_tokens):
-                raise ValueError("Native image OPD cannot replace sampled media tokens; configure a stop token.")
-
-        captured_replay_tokens = replay_producer.capture_tokens_before_normalization(
-            sample.tokens, new_response_tokens, state.tokenizer, state.processor, evaluation=evaluation
+    if opd_enabled:
+        new_response_tokens, new_response_log_probs = state.opd_manager.parse_rollout_logprobs(
+            output["meta_info"], new_response_tokens, new_response_log_probs
         )
 
-        while hasattr(state.tokenizer, "image_token_id") and state.tokenizer.image_token_id in new_response_tokens:
-            index = new_response_tokens.index(state.tokenizer.image_token_id)
-            new_response_tokens[index] = state.tokenizer.pad_token_id
-            logger.warning(
-                "Image token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at image_token_id if you want to avoid this."
-            )
+    if sc_result is not None:
+        new_response_tokens, new_response_log_probs, *_ = sc_result
+        # Keep an independent copy to detect in-place token sanitization.
+        sc_tokens_before_sanitization = list(new_response_tokens)
 
-        while hasattr(state.tokenizer, "audio_token_id") and state.tokenizer.audio_token_id in new_response_tokens:
-            index = new_response_tokens.index(state.tokenizer.audio_token_id)
-            new_response_tokens[index] = state.tokenizer.pad_token_id
-            logger.warning(
-                "Audio token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at audio_token_id if you want to avoid this."
-            )
+    if verify_image_prefix:
+        media_token_ids = {
+            getattr(state.tokenizer, name, None) for name in ("image_token_id", "audio_token_id", "video_token_id")
+        }
+        media_token_ids.add(get_image_token_id(state.processor, state.tokenizer))
+        if any(token in media_token_ids for token in new_response_tokens):
+            raise ValueError("Image rollout cannot replace sampled media tokens; configure a stop token.")
 
-        while hasattr(state.tokenizer, "video_token_id") and state.tokenizer.video_token_id in new_response_tokens:
-            index = new_response_tokens.index(state.tokenizer.video_token_id)
-            new_response_tokens[index] = state.tokenizer.pad_token_id
-            logger.warning(
-                "Video token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at video_token_id if you want to avoid this."
-            )
+    captured_replay_tokens = replay_producer.capture_tokens_before_normalization(
+        sample.tokens, new_response_tokens, state.tokenizer, state.processor, evaluation=evaluation
+    )
 
-        # K2.x tokenizers don't expose image_token_id but reserve <|media_pad|>
-        # for vision input slots. A hallucinated <|media_pad|> in the response
-        # inflates num_placeholders past sum(feature_lengths) in the bridge,
-        # forcing dynamic expansion → broadcast → 233 GiB OOM. Replace in-place
-        # so positional accounting matches sglang's per-token logprobs.
-        if state.processor is not None:
-            from relax.utils.data.processing_utils import sanitize_kimi_k25_response_tokens
+    while hasattr(state.tokenizer, "image_token_id") and state.tokenizer.image_token_id in new_response_tokens:
+        index = new_response_tokens.index(state.tokenizer.image_token_id)
+        new_response_tokens[index] = state.tokenizer.pad_token_id
+        logger.warning(
+            "Image token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at image_token_id if you want to avoid this."
+        )
 
-            sanitized = sanitize_kimi_k25_response_tokens(state.processor, new_response_tokens)
-            if sanitized is not new_response_tokens:
-                replaced = sum(1 for a, b in zip(new_response_tokens, sanitized, strict=True) if a != b)
-                if replaced:
-                    logger.warning(
-                        f"K2.x: replaced {replaced} stray <|media_pad|> token(s) in rollout response with pad_token_id."
-                    )
-                new_response_tokens = sanitized
+    while hasattr(state.tokenizer, "audio_token_id") and state.tokenizer.audio_token_id in new_response_tokens:
+        index = new_response_tokens.index(state.tokenizer.audio_token_id)
+        new_response_tokens[index] = state.tokenizer.pad_token_id
+        logger.warning(
+            "Audio token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at audio_token_id if you want to avoid this."
+        )
 
-        if captured_replay_tokens is not None:
-            normalized_replay_tokens = sample.tokens + new_response_tokens
+    while hasattr(state.tokenizer, "video_token_id") and state.tokenizer.video_token_id in new_response_tokens:
+        index = new_response_tokens.index(state.tokenizer.video_token_id)
+        new_response_tokens[index] = state.tokenizer.pad_token_id
+        logger.warning(
+            "Video token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at video_token_id if you want to avoid this."
+        )
 
-        # Update sample with tokens directly - avoiding re-tokenization
-        if sc_result is not None and new_response_tokens != sc_tokens_before_sanitization:
-            raise ValueError(
-                "Score Centering requires unchanged generated token IDs to preserve behavior probabilities"
-            )
-        sample.tokens = sample.tokens + new_response_tokens
-        sample.rollout_tokens = sample.rollout_tokens + new_response_tokens
-        sample.response_length += len(new_response_tokens)
-        sample.response += output["text"]
+    # K2.x tokenizers don't expose image_token_id but reserve <|media_pad|>
+    # for vision input slots. A hallucinated <|media_pad|> in the response
+    # inflates num_placeholders past sum(feature_lengths) in the bridge,
+    # forcing dynamic expansion → broadcast → 233 GiB OOM. Replace in-place
+    # so positional accounting matches sglang's per-token logprobs.
+    if state.processor is not None:
+        from relax.utils.data.processing_utils import sanitize_kimi_k25_response_tokens
 
-        # When partial rollout and masking off policy is enabled, update the loss mask
-        if sample.loss_mask is not None:
-            assert args.partial_rollout and args.mask_offpolicy_in_partial_rollout
-            sample.loss_mask += [1] * len(new_response_tokens)
+        sanitized = sanitize_kimi_k25_response_tokens(state.processor, new_response_tokens)
+        if sanitized is not new_response_tokens:
+            replaced = sum(1 for a, b in zip(new_response_tokens, sanitized, strict=True) if a != b)
+            if replaced:
+                logger.warning(
+                    f"K2.x: replaced {replaced} stray <|media_pad|> token(s) in rollout response with pad_token_id."
+                )
+            new_response_tokens = sanitized
 
-        if sample.rollout_log_probs is None:
-            sample.rollout_log_probs = []
-        sample.rollout_log_probs += new_response_log_probs
-        if sc_result is not None:
-            append_score_centering_candidates(sample, *sc_result[2:])
+    if captured_replay_tokens is not None:
+        normalized_replay_tokens = sample.tokens + new_response_tokens
 
-        if opd_enabled:
-            state.opd_manager.after_rollout(sample, output)
+    # Update sample with tokens directly - avoiding re-tokenization
+    if sc_result is not None and new_response_tokens != sc_tokens_before_sanitization:
+        raise ValueError("Score Centering requires unchanged generated token IDs to preserve behavior probabilities")
+    sample.tokens = sample.tokens + new_response_tokens
+    sample.rollout_tokens = sample.rollout_tokens + new_response_tokens
+    sample.response_length += len(new_response_tokens)
+    sample.response += output["text"]
+
+    # When partial rollout and masking off policy is enabled, update the loss mask
+    if sample.loss_mask is not None:
+        assert args.partial_rollout and args.mask_offpolicy_in_partial_rollout
+        sample.loss_mask += [1] * len(new_response_tokens)
+
+    if sample.rollout_log_probs is None:
+        sample.rollout_log_probs = []
+    sample.rollout_log_probs += new_response_log_probs
+    if sc_result is not None:
+        append_score_centering_candidates(sample, *sc_result[2:])
+
+    if opd_enabled:
+        state.opd_manager.after_rollout(sample, output)
 
     if captured_replay_tokens is not None and sample.tokens != normalized_replay_tokens:
         raise ValueError("Replay tokens changed after media normalization")
@@ -841,6 +839,34 @@ def _aggregate_rollout_timing(all_samples: list[Sample], get_samples_times: list
     return metrics
 
 
+_REWARD_TIMING: list[tuple[float, float]] = []
+
+
+def _reset_reward_timing() -> None:
+    _REWARD_TIMING.clear()
+
+
+def _record_reward_timing(start: float, end: float) -> None:
+    _REWARD_TIMING.append((start, end))
+
+
+def _aggregate_reward_timing() -> dict[str, float]:
+    intervals = _REWARD_TIMING
+    if not intervals:
+        return {}
+    durations = [end - start for start, end in intervals]
+    last_end = max(end for _, end in intervals)
+    return {
+        "perf/reward_time/groups": float(len(intervals)),
+        "perf/reward_time/sum": sum(durations),
+        "perf/reward_time/mean": sum(durations) / len(durations),
+        "perf/reward_time/max": max(durations),
+        "perf/reward_time/wall": last_end - min(start for start, _ in intervals),
+        # Parallel work is not additive wall time: only this tail extends generation.
+        "perf/reward_time/critical": max(0.0, last_end - max(start for start, _ in intervals)),
+    }
+
+
 async def generate_and_rm_group(
     args: Namespace, group: list[Sample], sampling_params: dict[str, Any], evaluation: bool = False
 ) -> list[Sample]:
@@ -876,13 +902,14 @@ async def generate_and_rm_group(
             state.opd_manager.response_stats.admit(sample.response_key, sample.metadata["teacher_id"])
 
     tasks = []
+    generate_sample = observe_eval_task(generate_and_rm) if evaluation else generate_and_rm
     for slot, sample in zip(request_slots(group), group, strict=True):
         current_sampling_params = sampling_params.copy()
         if args.sglang_enable_deterministic_inference:
             seed = state.group_sampling_seeds[slot]
             current_sampling_params["sampling_seed"] = seed
         tasks.append(
-            asyncio.create_task(generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation))
+            asyncio.create_task(generate_sample(args, sample, current_sampling_params, evaluation=evaluation))
         )
 
     try:
@@ -901,8 +928,11 @@ async def generate_and_rm_group(
             rows.extend(outputs)
         return await _score_generated_group(args, state, rows, evaluation, teacher_routing_enabled)
     except BaseException as error:
-        if references_enabled() and not evaluation:
-            await discard_failed_generation(replay_data_manager, tasks, group, error)
+        try:
+            await _cancel_after_error(error, tasks)
+        finally:
+            if references_enabled() and not evaluation:
+                await discard_failed_generation(replay_data_manager, tasks, group, error)
         raise
 
 
@@ -919,7 +949,10 @@ async def _score_generated_group(
                 state.opd_manager.response_stats.finish(sample.response_key)
         return group
 
+    reward_start = monotonic()
     rewards = await batched_async_rm(args, group, evaluation=evaluation)
+    if not evaluation:
+        _record_reward_timing(reward_start, monotonic())
     for sample, reward in zip(group, rewards, strict=False):
         sample.reward = reward
 
@@ -967,14 +1000,7 @@ async def abort(args: Namespace, rollout_id: int) -> tuple[list[list[Sample]], l
     state.aborted = True
     state.abort_event.set()
 
-    if parse(sglang_router.__version__) <= parse("0.2.1") or args.use_slime_router:
-        response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/list_workers")
-        urls = response["urls"]
-    else:
-        response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/workers")
-        urls = [worker["url"] for worker in response["workers"]]
-
-    urls = router_worker_base_urls(urls)
+    urls = await get_router_worker_urls(f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
     logger.info(f"Abort request for {urls}")
     abort_tasks = [post(f"{url}/abort_request", {"abort_all": True}) for url in urls]
     partial_genrm = getattr(state, "partial_genrm", None)
@@ -1016,13 +1042,47 @@ async def abort(args: Namespace, rollout_id: int) -> tuple[list[list[Sample]], l
     return aborted_samples, completed_protected_samples
 
 
+def reset_data_window(timeout: float = 30.0) -> None:
+    """Discard settled native carryover without rewinding the input cursor."""
+    from relax.distributed.settlement import wait_all
+    from relax.utils.utils import CURRENT_ROLLOUT_BATCH
+
+    state = GenerateState._instances.get(GenerateState)
+    if state is None:
+        return
+    transfers = getattr(state, "recovery_transfers", [])
+    tasks = state.pendings | state.protected_pendings | set(transfers)
+    if state.evaluating or any(not task.done() for task in tasks):
+        raise RuntimeError("Old generation operations are not terminal")
+    if any(task.cancelled() or task.exception() is not None for task in transfers):
+        raise RuntimeError("Old storage writes failed or have an unknown result")
+    if state.prefetched_samples_ref is not None:
+        wait_all([state.prefetched_samples_ref], timeout=timeout)
+    state.reset()
+    state.prefetched_samples_ref = None
+    state.last_step_current_deficit = 0
+    CURRENT_ROLLOUT_BATCH.clear()
+
+
 async def generate_rollout_async(
     args: Namespace, rollout_id: int, data_source: Callable[[int], list[list[Sample]]], data_system_client: Any
 ) -> tuple[RolloutFnTrainOutput, list[list[Sample]]]:
-    """Generate a rollout and release Judge HTTP resources on every exit."""
     state = GenerateState(args)
+    recovery = getattr(args, "inference_recovery", False)
+    state.recovery_transfers = []
     try:
         return await _generate_rollout_async(args, rollout_id, data_source, data_system_client)
+    except BaseException as error:
+        state.aborted = True
+        state.abort_event.set()
+        owned = list(state.pendings | state.protected_pendings)
+        try:
+            await _settle_after_error(error, owned, state.recovery_transfers, recovery=recovery)
+        finally:
+            settled = {task for task in owned if task.done()}
+            state.pendings.difference_update(settled)
+            state.protected_pendings.difference_update(settled)
+        raise
     finally:
         if (partial_genrm := getattr(state, "partial_genrm", None)) is not None:
             await partial_genrm.aclose()
@@ -1093,8 +1153,10 @@ async def _generate_rollout_async(
 
     data = []
     do_print = True
+    _reset_reward_timing()
     pbar = tqdm(total=target_data_size * args.n_samples_per_prompt, desc=f"Rollout {rollout_id} generation")
     transfer_tasks = []
+    state.recovery_transfers = transfer_tasks
     batch_to_transfer = []
     aborted_samples = []
     # Collect completed surplus until this step ends. Plain synchronous mode
@@ -1146,18 +1208,20 @@ async def _generate_rollout_async(
             else:
                 ref = data_source.get_samples.remote(args.over_sampling_batch_size + num_old_samples)
 
-            samples = await loop.run_in_executor(None, ray.get, ref)
+            samples = await _await_with_transfers(loop.run_in_executor(None, ray.get, ref), transfer_tasks)
             replay_data_manager.receive_buffered_routes(samples)
 
             get_samples_times.append(monotonic() - _t_get_samples)
             state.submit_generate_tasks(samples)
         # wait for the generation to finish (from both normal and protected pending sets)
         all_pendings = state.pendings | state.protected_pendings
-        done, remaining = await asyncio.wait(all_pendings, return_when=asyncio.FIRST_COMPLETED)
-        state.pendings = state.pendings & remaining
-        state.protected_pendings = state.protected_pendings & remaining
+        done, _ = await _await_with_transfers(
+            asyncio.wait(all_pendings, return_when=asyncio.FIRST_COMPLETED), transfer_tasks
+        )
         for task in done:
             group: list[Sample] = task.result()
+            state.pendings.discard(task)
+            state.protected_pendings.discard(task)
 
             if do_print:
                 sample = group[0]
@@ -1180,6 +1244,7 @@ async def _generate_rollout_async(
                     metric_gatherer.on_dynamic_filter_drop(reason=dynamic_filter_output.reason)
                     state.remaining_batch_size -= 1
                     continue
+                metric_gatherer.on_group_accepted()
 
             # Commit completed groups up to the target. Surplus and aborted
             # groups may survive this step only in explicit off-policy modes.
@@ -1267,7 +1332,9 @@ async def _generate_rollout_async(
                     n = len(batch_to_transfer)
                     # is_last for the current partition ONLY if this step fully meets its
                     # target (no deficit carried) — otherwise the tail is backfilled next step.
-                    curr_is_last = args.fully_async and (committed_curr + n >= curr_target)
+                    curr_is_last = (args.fully_async or getattr(args, "inference_recovery", False)) and (
+                        committed_curr + n >= curr_target
+                    )
                     transfer_task = asyncio.create_task(
                         transfer_batch_to_data_system(
                             args,
@@ -1330,7 +1397,8 @@ async def _generate_rollout_async(
                             n,
                             rollout_id,
                             data_system_client,
-                            is_last=args.fully_async and committed_curr + n >= curr_target,
+                            is_last=(args.fully_async or getattr(args, "inference_recovery", False))
+                            and committed_curr + n >= curr_target,
                         )
                     )
                 )
@@ -1340,7 +1408,8 @@ async def _generate_rollout_async(
     logger.info(f"Generator exhausted. Waiting for {len(transfer_tasks)} transfer tasks to complete...")
     # Wait for all transfer tasks to complete
     if transfer_tasks:
-        await asyncio.gather(*transfer_tasks)
+        # Cancellation must not cancel writes already dispatched to storage.
+        await asyncio.shield(asyncio.gather(*transfer_tasks))
     pbar.close()
 
     # Stop SGLang profiling if enabled (no-op if num_steps was set — SGLang auto-stops)
@@ -1355,6 +1424,7 @@ async def _generate_rollout_async(
 
     all_samples = [sample for group in data for sample in (group if isinstance(group, list) else [group])]
     timing_metrics = _aggregate_rollout_timing(all_samples, get_samples_times)
+    timing_metrics |= _aggregate_reward_timing()
 
     # there are still some unfinished requests, abort them
     # abort() returns (aborted_samples, completed_protected_samples)
@@ -1374,6 +1444,7 @@ async def _generate_rollout_async(
                 await replay_data_manager.discard_async(group)
                 metric_gatherer.on_dynamic_filter_drop(reason=dynamic_filter_output.reason)
                 continue
+            metric_gatherer.on_group_accepted()
         aborted_samples.append(group)
     if aborted_samples:
         logger.info(
@@ -1408,6 +1479,8 @@ async def _generate_rollout_async(
         f"aborted={len(aborted_samples) - len(carried_surplus)}"
     )
 
+    delivered_groups = total_transfer_samples
+
     # When dynamic global batch size is enabled, extract fully-completed groups
     # from aborted_samples and send them to training instead of carrying over.
     if args.partial_rollout and args.use_dynamic_global_batch_size:
@@ -1432,11 +1505,17 @@ async def _generate_rollout_async(
             for group in accepted:
                 data.append(group)
             if accepted:
-                await transfer_batch_to_data_system(args, accepted, len(accepted), rollout_id, data_system_client)
+                transfer_task = asyncio.create_task(
+                    transfer_batch_to_data_system(args, accepted, len(accepted), rollout_id, data_system_client)
+                )
+                transfer_tasks.append(transfer_task)
+                await asyncio.shield(transfer_task)
+                delivered_groups += len(accepted)
             logger.info(f"Transferred {len(accepted)} extra completed groups to training ")
 
     global CURRENT_ROLLOUT_BATCH
     filter_metrics = metric_gatherer.collect()
+    filter_metrics["rollout/groups_delivered"] = delivered_groups
     if teacher_routing_enabled:
         filter_metrics.update(state.opd_manager.response_stats.metrics())
     if CURRENT_ROLLOUT_BATCH:
@@ -1475,10 +1554,10 @@ async def eval_rollout(args: Namespace, rollout_id: int) -> tuple[RolloutFnEvalO
     # This prevents abort_all from killing in-flight eval requests on SGLang workers.
     state.evaluating += 1
     try:
-        coros = []
-        for dataset_cfg in getattr(args, "eval_datasets", []) or []:
-            coros.append(eval_rollout_single_dataset(args, rollout_id, dataset_cfg))
-        results_list = await asyncio.gather(*coros)
+        with prefer_eval_judge_error(getattr(args, "inference_recovery", False)):
+            evaluate_dataset = observe_eval_task(eval_rollout_single_dataset)
+            coros = [evaluate_dataset(args, rollout_id, cfg) for cfg in getattr(args, "eval_datasets", []) or []]
+            results_list = await asyncio.gather(*coros)
         results = {}
         for r in results_list:
             results.update(r)
@@ -1539,6 +1618,7 @@ async def eval_rollout_single_dataset(
     if args.group_rm:
         # group_rm mode: group samples by prompt and use generate_and_rm_group
         # so that the RM can see all responses for the same prompt together.
+        generate_group = observe_eval_task(generate_and_rm_group)
         tasks = []
         for _i, prompt_sample in enumerate(dataset.samples):
             group = []
@@ -1554,9 +1634,7 @@ async def eval_rollout_single_dataset(
                 sampling_params = base_sampling_params.copy()
                 sampling_params["sampling_seed"] = args.rollout_seed
             tasks.append(
-                asyncio.create_task(
-                    generate_and_rm_group(args, group, sampling_params=sampling_params, evaluation=True)
-                )
+                asyncio.create_task(generate_group(args, group, sampling_params=sampling_params, evaluation=True))
             )
 
         data = []
@@ -1576,6 +1654,7 @@ async def eval_rollout_single_dataset(
             data.extend(group)
         pbar.close()
     else:
+        generate_sample = observe_eval_task(generate_and_rm)
         tasks = []
         for _i, prompt_sample in enumerate(dataset.samples):
             for j in range(dataset_cfg.n_samples_per_eval_prompt):
@@ -1590,7 +1669,7 @@ async def eval_rollout_single_dataset(
                     sampling_params["sampling_seed"] = args.rollout_seed + j
                 tasks.append(
                     asyncio.create_task(
-                        generate_and_rm(args, sample, sampling_params=sampling_params, evaluation=True)
+                        generate_sample(args, sample, sampling_params=sampling_params, evaluation=True)
                     )
                 )
 
@@ -1615,7 +1694,6 @@ async def eval_rollout_single_dataset(
 
     data.sort(key=lambda sample: sample.index)
 
-    reward_key = args.eval_reward_key or args.reward_key
     # Preserve original prompt boundaries for pass@k, including missing samples.
     group_size = dataset_cfg.n_samples_per_eval_prompt
     valid_data = []
@@ -1640,12 +1718,14 @@ async def eval_rollout_single_dataset(
             len(dataset.samples),
         )
     data = valid_data
+    with eval_judge_errors(getattr(args, "inference_recovery", False)):
+        reward_key = args.eval_reward_key or args.reward_key
+        rewards = [
+            sample.reward if not reward_key or sample.reward is None else sample.reward[reward_key] for sample in data
+        ]
     return {
         dataset_cfg.name: {
-            "rewards": [
-                sample.reward if not reward_key or sample.reward is None else sample.reward[reward_key]
-                for sample in data
-            ],
+            "rewards": rewards,
             "truncated": [sample.status == Sample.Status.TRUNCATED for sample in data],
             "samples": data,
             "group_size": group_size,

@@ -183,3 +183,125 @@ def test_fill_routing_replay_cpu_int32_matches_legacy_int64_layout(
                         assert actual.dtype == torch.int32
                         assert actual.device.type == "cpu"
                         assert torch.equal(actual.to(torch.int64), expected)
+
+
+def test_bshd_routing_replay_interleaves_samples_in_local_sequence_order(replay_method):
+    from relax.backends.megatron.data import DataIterator
+
+    fill, parallel, _ = replay_method
+    parallel.get_context_parallel_world_size = lambda: 2
+    parallel.get_context_parallel_rank = lambda: 0
+    parallel.get_tensor_model_parallel_world_size = lambda: 1
+    layer = _RecordedLayer(0)
+    router = SimpleNamespace(layer_number=1, routing_replay=layer)
+    args = SimpleNamespace(
+        qkv_format="bshd", allgather_cp=True, sequence_parallel=False, num_layers=1, num_experts=32, moe_router_topk=1
+    )
+    actor = SimpleNamespace(args=args, model=[SimpleNamespace(modules=lambda: iter([router]))])
+    batch = {
+        "tokens": [torch.arange(6), torch.arange(3)],
+        "rollout_routed_experts": [torch.tensor(ids).view(-1, 1) for ids in ([10, 11, 12, 13, 14], [20, 21])],
+        "max_seq_lens": [8, 8],
+    }
+    fill(actor, [DataIterator(batch, micro_batch_size=2)], [1], batch)
+    assert layer.entries[0][:, 0].tolist() == [10, 20, 11, 21, 12, 0, 13, 1]
+
+
+def test_hybrid_qwen_replay_uses_global_hf_block_columns(replay_method):
+    from relax.distributed.replay_manager.backend.megatron import bind_full_moe_batch, local_moe_routers
+
+    _, parallel, _ = replay_method
+    parallel.get_context_parallel_world_size = lambda: 1
+    parallel.get_context_parallel_rank = lambda: 0
+    parallel.get_tensor_model_parallel_world_size = lambda: 1
+    args = SimpleNamespace(
+        num_layers=8,
+        moe_router_topk=1,
+        num_experts=32,
+        qkv_format="thd",
+        allgather_cp=False,
+        sequence_parallel=False,
+        data_pad_size_multiplier=1,
+    )
+    # PP rank 1 of PP2/VPP2 has HF blocks 2, 3 in the first chunk and
+    # blocks 6, 7 in the next. Core assigns the routers global physical IDs.
+    models = []
+    stages = [(6, 8), (14, 16)]
+    expected_columns = [(2, 3), (6, 7)]
+    all_records = []
+    for physical_ids, columns in zip(stages, expected_columns, strict=True):
+        records = [_RecordedLayer(index) for index in columns]
+        all_records.extend(records)
+        modules = [
+            SimpleNamespace(layer_number=number, routing_replay=record)
+            for number, record in zip(physical_ids, records, strict=True)
+        ]
+        decoder = SimpleNamespace(config=SimpleNamespace(num_layers=16), layer_type_list=["G", "E", "*", "E"])
+        models.append(
+            SimpleNamespace(
+                module=SimpleNamespace(language_model=SimpleNamespace(decoder=decoder)),
+                modules=lambda modules=modules: iter(modules),
+            )
+        )
+    routes = torch.arange(16, dtype=torch.int32).reshape(2, 8)
+    bindings = list(local_moe_routers(models, args.num_layers))
+    bind_full_moe_batch(args, {"rollout_routed_experts": [routes]}, bindings, [torch.arange(3)])
+
+    for record, column in zip(all_records, (2, 3, 6, 7), strict=True):
+        [packed] = record.entries
+        torch.testing.assert_close(packed[:2, 0], routes[:, column])
+
+
+@pytest.mark.parametrize(
+    ("decoder_layers", "pattern", "physical_numbers", "route_columns"),
+    [
+        (86, "WECEHE", (2, 4, 6), (0, 1, 2)),
+        (86, "HEWECEHEWE", (78, 80, 82, 84, 86), (38, 39, 40, 41, 42)),
+        (43, "", (39, 40, 41, 42, 43), (38, 39, 40, 41, 42)),
+    ],
+)
+def test_dsv4_replay_binds_rollout_columns_on_each_pipeline_stage(
+    replay_method, decoder_layers, pattern, physical_numbers, route_columns
+):
+    from relax.distributed.replay_manager.backend.megatron import bind_full_moe_batch, local_moe_routers
+
+    _, parallel, _ = replay_method
+    parallel.get_context_parallel_world_size = lambda: 1
+    parallel.get_context_parallel_rank = lambda: 0
+    parallel.get_tensor_model_parallel_world_size = lambda: 1
+    args = SimpleNamespace(
+        num_layers=43,
+        moe_router_topk=1,
+        num_experts=128,
+        qkv_format="thd",
+        allgather_cp=False,
+        sequence_parallel=False,
+        data_pad_size_multiplier=1,
+    )
+    model = torch.nn.Module()
+    model.decoder = torch.nn.Module()
+    model.decoder.config = SimpleNamespace(num_layers=decoder_layers, experimental_attention_variant="dsv4_hybrid")
+    if pattern:
+        model.decoder.layer_type_list = list(pattern)
+    routers = []
+    for index, number in enumerate(physical_numbers):
+        router = torch.nn.Module()
+        router.layer_number = number
+        router.routing_replay = _RecordedLayer(number)
+        model.decoder.add_module(f"router{index}", router)
+        routers.append(router)
+    model.mtp = torch.nn.Module()
+    model.mtp.layer_number = 2
+    model.mtp.is_mtp_layer = True
+    model.mtp.routing_replay = _RecordedLayer(2)
+
+    # Every rollout column has distinct expert IDs, so even a silently
+    # in-range physical offset on PP rank 0 produces the wrong expert IDs.
+    routes = torch.arange(86, dtype=torch.int32).reshape(2, 43)
+    bindings = list(local_moe_routers([model], args.num_layers))
+    bind_full_moe_batch(args, {"rollout_routed_experts": [routes]}, bindings, [torch.arange(3)])
+
+    for router, column in zip(routers, route_columns, strict=True):
+        [packed] = router.routing_replay.entries
+        torch.testing.assert_close(packed[:2, 0], routes[:, column])
+    assert model.mtp.routing_replay.entries == []

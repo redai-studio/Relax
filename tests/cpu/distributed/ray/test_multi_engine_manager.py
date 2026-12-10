@@ -65,7 +65,7 @@ class _FakeManager(MultiEngineManager):
         self._removed_pg = False
         self._instance_owns_pg = owns_pg
         super().__init__(
-            SimpleNamespace(),
+            SimpleNamespace(debug_train_only=False),
             num_slots=num_slots,
             nodes_per_engine=nodes_per_engine,
             engine_actor_cls=_FakeEngineActorCls,

@@ -15,6 +15,11 @@ the offline counterpart of the inline merge done during RL weight sync
 ``base + (alpha/r)*(B @ A)`` into the base weight, so the result matches what the
 rollout engine saw in ``--lora-merge-mode`` training.
 
+For DeepSeek V4.1-Flash-1017, ``--adapter-dir`` also accepts a native LoRA-only
+Megatron DCP iteration. Run in the Relax training environment with the original
+frozen-vision BF16 HF base. The DCP reader uses Megatron checkpoint metadata,
+and the merge follows the model's Bridge mappings and BF16 arithmetic.
+
 Usage:
     python scripts/tools/merge_lora_adapter_to_hf.py \\
         --base-hf-dir  /path/to/Qwen3.6-35B-A3B \\
@@ -47,8 +52,9 @@ Notes:
     * ``--base-hf-dir`` must be the SAME base model used for training (the
       ``--hf-checkpoint`` / ``--ref-load`` dir); LoRA deltas are only meaningful
       against the weights they were trained on.
-    * Memory is bounded by the largest single shard (a few GB), not by the model
-      size -- shards are streamed one at a time.
+    * Shards are processed one at a time. For native V4.1 DCP, unchanged
+      tensor data is streamed and only the current shard's adapters and merge
+      buffers need to be materialized.
     * ``--device cuda`` only moves the merge matmuls to the GPU; the model is never
       materialized there.
     * MoE ``router`` LoRA (base tensor ``mlp.gate.weight``) is merged like any other
@@ -60,6 +66,7 @@ import argparse
 import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -78,7 +85,7 @@ _INDEX_FILE = "model.safetensors.index.json"
 
 def _parse_args():
     parser = argparse.ArgumentParser(
-        description="Merge a trained LoRA adapter (HF-PEFT dir) back into its base HF model, offline."
+        description="Merge an HF-PEFT adapter or native V4.1 LoRA DCP into its base HF model, offline."
     )
     parser.add_argument(
         "--base-hf-dir",
@@ -91,7 +98,7 @@ def _parse_args():
         type=str,
         required=True,
         help="Exported LoRA adapter directory (contains adapter_config.json + adapter_model.safetensors, "
-        "e.g. <save>/iter_XXXXXXX/lora_adapter).",
+        "e.g. <save>/iter_XXXXXXX/lora_adapter), or a native V4.1 LoRA DCP iteration directory.",
     )
     parser.add_argument(
         "--output-dir",
@@ -296,6 +303,51 @@ def _copy_aux_files(base_dir: Path, output_dir: Path) -> None:
         print(f"[merge-lora]   copied {item.name}")
 
 
+def _merge_native_dcp(args, base: Path, checkpoint: Path, output: Path) -> None:
+    from scripts.tools.convert_checkpoint_mapping import get_checkpoint_exporter
+
+    config = json.loads((base / "config.json").read_text())
+    exporter = get_checkpoint_exporter(config, checkpoint)
+    if not hasattr(exporter, "lora_merge_plan"):
+        raise ValueError(f"No native LoRA DCP merge for model_type={config.get('model_type')!r}")
+    if not args.dry_run:
+        for source in (base.resolve(), checkpoint.resolve()):
+            dest = output.resolve()
+            if dest == source or dest in source.parents or source in dest.parents:
+                raise ValueError("The output directory must be separate from the base and adapter directories.")
+        if output.is_symlink() or (output.exists() and not output.is_dir()):
+            raise ValueError(f"Expected an output directory: {output}")
+        if output.exists() and any(output.iterdir()) and not args.force:
+            raise ValueError(f"Output directory {output} is non-empty. Use --force to overwrite.")
+
+    plan, scale, reader, metadata = exporter.lora_merge_plan(checkpoint, base, config)
+    print(f"[merge-lora] {sum(map(len, plan.values()))} HF tensors to merge across {len(plan)} base shards")
+    if args.dry_run:
+        return
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as work:
+        staging = Path(work) / "merged"
+        staging.mkdir()
+        _copy_aux_files(base, staging)
+        for idx, (shard, targets) in enumerate(plan.items(), 1):
+            exporter.merge_lora_shard(base / shard, staging / shard, targets, scale, reader, metadata, args.device)
+            print(f"[merge-lora] [{idx}/{len(plan)}] {shard}: merged {len(targets)} tensor(s)", flush=True)
+        exporter.finalize_export(config, base, staging, set(plan))
+        if output.exists() and any(output.iterdir()) and args.force:
+            # Keep the previous complete export recoverable even if publication fails.
+            backup = Path(tempfile.mkdtemp(dir=output.parent, prefix=f".{output.name}-previous-"))
+            output.rename(backup / "previous")
+            try:
+                staging.rename(output)
+            except BaseException:
+                (backup / "previous").rename(output)
+                backup.rmdir()
+                raise
+            shutil.rmtree(backup)
+        else:
+            staging.rename(output)
+
+
 def main() -> None:
     args = _parse_args()
 
@@ -305,6 +357,9 @@ def main() -> None:
 
     if not base_dir.is_dir():
         raise FileNotFoundError(f"--base-hf-dir {base_dir} does not exist.")
+    if (adapter_dir / ".metadata").is_file() and not (adapter_dir / "adapter_config.json").is_file():
+        _merge_native_dcp(args, base_dir, adapter_dir, output_dir)
+        return
     _validate_adapter_dir(adapter_dir)
 
     if not args.dry_run and output_dir.exists() and any(output_dir.iterdir()) and not args.force:
@@ -343,6 +398,15 @@ def main() -> None:
         per_shard: dict = {}
         for prefix, base_key in targets_by_key.items():
             per_shard.setdefault(weight_map[base_key], {})[prefix] = base_key
+
+        # Raw FP8 values require their saved scales. Check only tensors we
+        # merge: a mixed-precision base can still have ordinary BF16 targets.
+        for shard, targets in per_shard.items():
+            with safe_open(str(base_dir / shard), framework="pt") as source:
+                for key in targets.values():
+                    dtype = source.get_slice(key).get_dtype()
+                    if dtype not in {"BF16", "F16", "F32", "F64"}:
+                        raise ValueError(f"LoRA merge needs an unquantized base tensor for {key}, got {dtype}")
 
         if args.dry_run:
             for shard in shard_names:
