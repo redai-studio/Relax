@@ -77,6 +77,14 @@ def is_command_safe(cmd: str) -> tuple[bool, Optional[str]]:
     return True, None
 
 
+def _terminate_command_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
 @ray.remote
 def run_command(cmd: str, expose_gpus: bool = False, timeout: Optional[int] = None) -> dict[str, Any]:
     """Run command on remote Ray node with timeout."""
@@ -107,6 +115,7 @@ def run_command(cmd: str, expose_gpus: bool = False, timeout: Optional[int] = No
         env.pop("CUDA_VISIBLE_DEVICES", None)
 
     process = None
+    completed = False
     try:
         # Use Popen for better control, with timeout
         process = subprocess.Popen(
@@ -119,12 +128,22 @@ def run_command(cmd: str, expose_gpus: bool = False, timeout: Optional[int] = No
             start_new_session=True,
         )
 
+        deadline = time.monotonic() + timeout
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
-            returncode = process.returncode
+            while True:
+                try:
+                    # Return to Python regularly so Ray can deliver cancellation.
+                    stdout, stderr = process.communicate(timeout=min(0.2, max(0, deadline - time.monotonic())))
+                    completed = True
+                    returncode = process.returncode
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
+            _terminate_command_group(process)
             stdout, stderr = process.communicate()
+            completed = True
             returncode = -1
             return {
                 "node": os.uname()[1],
@@ -161,9 +180,8 @@ def run_command(cmd: str, expose_gpus: bool = False, timeout: Optional[int] = No
     finally:
         # Cooperative Ray cancellation raises KeyboardInterrupt in this worker.
         # Reap its command before allowing that cancellation to leave the task.
-        if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+        if process is not None and not completed:
+            _terminate_command_group(process)
 
 
 def format_output(result: dict[str, Any], show_stdout_stderr: bool = True) -> str:
