@@ -366,7 +366,6 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_FSDPTURBO_CKPT_EXPORT_HF = EnvProperty("RELAX_FSDPTURBO_CKPT_EXPORT_HF", bool, False)
 
     # ------------- Compiled kernel cache -------------
-    RELAX_TRITON_CACHE_SEED_DIR = EnvProperty("RELAX_TRITON_CACHE_SEED_DIR", str, None)
     # Carry the launcher session through detached Serve replicas to TrainGroup.
     # actor_group.py sets compiler-specific paths only on training actors.
     RELAX_KERNEL_CACHE_DIR = EnvProperty("RELAX_KERNEL_CACHE_DIR", str, None, propagate=True)
