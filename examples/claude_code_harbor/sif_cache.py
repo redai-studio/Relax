@@ -502,9 +502,9 @@ def run_supervised(parent_pid: int, command: list[str]) -> None:
                 break
             time.sleep(0.2)
     finally:
-        # Reuse the existing 5 + 3 + 1.5s inner budget, without extending the
-        # adapter or launcher grace when the direct child is reaped early.
-        shutdown_deadline = time.monotonic() + 9.5 if release_profile else None
+        # Bound the release profile to 20s; early direct-child exit leaves more
+        # of that budget for adopted descendants. The adapter allows 25s.
+        shutdown_deadline = time.monotonic() + 20.0 if release_profile else None
         _supervisor_shutdown_stage("terminate-child-group")
 
         def signal_owned_group(sig: int) -> None:
@@ -522,10 +522,10 @@ def run_supervised(parent_pid: int, command: list[str]) -> None:
             signal_owned_group(signal.SIGTERM)
             try:
                 # Apptainer performs host cgroup and mount cleanup after its
-                # payload exits. The release profile reserves 11s in the adapter
-                # and 15s in the launcher for this 5 + 3 + 1.5s inner cleanup.
+                # payload exits. Reserve 10s for TERM, 5s after KILL and the
+                # remaining inner budget for adopted descendants.
                 _supervisor_shutdown_stage("term-grace-direct-child")
-                returncode = process.wait(timeout=5.0 if release_profile else 1.0)
+                returncode = process.wait(timeout=10.0 if release_profile else 1.0)
             except subprocess.TimeoutExpired:
                 signal_owned_group(signal.SIGKILL)
                 _supervisor_shutdown_stage("wait-direct-child")
@@ -533,7 +533,7 @@ def run_supervised(parent_pid: int, command: list[str]) -> None:
                     # A kernel-blocked task may remain after KILL. Do not hang
                     # the supervisor forever or publish a proof without wait().
                     try:
-                        returncode = process.wait(timeout=3.0)
+                        returncode = process.wait(timeout=5.0)
                     except subprocess.TimeoutExpired:
                         _supervisor_shutdown_stage("direct-child-reap-timeout")
                         # TimeoutExpired includes potentially sensitive argv.

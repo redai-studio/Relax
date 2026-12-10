@@ -19,7 +19,7 @@ bash examples/claude_code_harbor/docker/build.sh \
 安装前会验证底座内 TransferQueue 的 `_relax_build.json`：版本与安装包相符，patch SHA256
 与当前 `docker/patch/transferqueue/9784ad0-assignment-transform.patch` 一致，且已安装源码
 与构建记录相符。缺少记录或 patch 过旧时直接失败，需重建训练镜像。
-当前 TQ 版本为 `0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready2`，包含稀疏 readiness 扫描修复。
+当前 TQ 版本为 `0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4`，包含稀疏 readiness 扫描及 CLEAR_META 增量 shape 清理修复。
 
 资产目录包含 `harbor-wheelhouse-0.24.0/` 与
 `claude-code-runtime-2.1.308-srt-0.0.77.tar.gz`；文件及 SHA256 由 `assets.lock.json` 固定。
