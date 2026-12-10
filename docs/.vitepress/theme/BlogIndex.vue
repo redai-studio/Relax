@@ -258,6 +258,11 @@ a:hover,
 }
 
 .summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  align-self: start;
   min-width: 0;
   max-width: 800px;
   margin: 16px 0 28px;
