@@ -31,6 +31,10 @@ EXP_NAME="${EXP_NAME:-qwen4-35B-A3B-sft-64xh800}"
 now=$(date +%Y%m%d-%H%M%S)
 # The attempt ID changes on restart; checkpoint identity does not.
 export SUBMISSION_ID="${SUBMISSION_ID:-${EXP_NAME}-${now}-$$}"
+if [[ "${DRY_RUN:-0}" != 1 ]]; then
+    # Ray prefers this variable over --address and a stale RAY_ADDRESS.
+    export RAY_API_SERVER_ADDRESS="${RAY_JOBS_ADDRESS:?Set RAY_JOBS_ADDRESS to the Ray Jobs endpoint}"
+fi
 if [[ "${DRY_RUN:-0}" != 1 && -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     exec bash "${RELAX_ROOT}/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
 fi
