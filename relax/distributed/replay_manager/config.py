@@ -107,14 +107,15 @@ def default_reference_delivery(args: Any) -> bool:
     user leaves it unset."""
     from relax.engine.sft.runtime import is_offline_mode
 
+    kinds = rollout_kinds(args)
     return (
-        bool(rollout_kinds(args) & {"moe", "sampling"})
+        bool(kinds & {"moe", "sampling"})
         and not os.environ.get("RELAX_REPLAY_REFERENCES", "").strip()
-        and _supports_reference_training(args, rollout_kinds(args))
+        and _supports_reference_training(args, kinds)
         and _r3_unsupported_layout(args) is None
         and not is_offline_mode(args)
         and not args.debug_train_only
-        and not getattr(args, "load_debug_rollout_data", None)
+        and args.load_debug_rollout_data is None
         and not args.load_forge_rollout_data
         and args.rollout_function_path
         in {"relax.engine.rollout.sglang_rollout.generate_rollout", "relax.agentic.rollout.generate_rollout"}

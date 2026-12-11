@@ -612,8 +612,8 @@ def test_sc_tensordict_preserves_candidate_bytes_and_dtype(layout):
         assert row.numpy().tobytes() == getattr(sample, field).tobytes()
 
 
-@pytest.mark.parametrize("debug_flags", [{"load_debug_rollout_data": "rollout.pt"}, {"debug_train_only": True}])
-def test_sampling_replay_debug_validates_training_without_a_sampler(debug_flags):
+@pytest.mark.parametrize(("dump_path", "train_only"), [("rollout.pt", False), (None, True)])
+def test_sampling_replay_debug_validates_training_without_a_sampler(dump_path, train_only):
     from relax.utils.sampling_replay import validate_sampling_replay_args
 
     args = _args(
@@ -624,7 +624,11 @@ def test_sampling_replay_debug_validates_training_without_a_sampler(debug_flags)
         rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
         rollout_top_k=-1,
         rollout_top_p=1.0,
-        **debug_flags,
+        custom_generate_function_path=None,
+        use_agentic_rollout=False,
+        rollout_engine_class_path=None,
+        load_debug_rollout_data=dump_path,
+        debug_train_only=train_only,
     )
     validate_sampling_replay_args(args)
     for override, error in (

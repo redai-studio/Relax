@@ -1775,6 +1775,7 @@ def test_online_sampling_delivery_matches_r3(monkeypatch, env, colocate, referen
         colocate=colocate,
         qkv_format="thd",
         debug_train_only=False,
+        load_debug_rollout_data=None,
         load_forge_rollout_data=False,
         rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
         custom_generate_function_path=None,

@@ -188,7 +188,6 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     # Native generative RL emits a lightweight diffusion TQ row (numeric-only)
     # via a declared hook, so the default token converter below is bypassed
     # (design doc 8.3). When unset the standard token path runs unchanged.
-    replay_enabled = getattr(args, "use_rollout_sampling_replay", False)
     custom_convert_path = args.custom_convert_samples_to_train_data_path
     if custom_convert_path is not None:
         custom_convert_func = load_function(custom_convert_path)
@@ -270,7 +269,7 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         "sample_indices": sample_indices,
     }
 
-    if replay_enabled:
+    if getattr(args, "use_rollout_sampling_replay", False):
         for sample in samples:
             mask = sample.rollout_sampling_mask
             if mask is None:
@@ -764,7 +763,7 @@ async def put_rollout_batch(
     """Attach replay holds before sending samples and sampler metadata to
     TQ."""
     if batch is None:
-        if getattr(args, "use_rollout_sampling_replay", False) and replay_data_manager.uses_references:
+        if replay_data_manager.uses_references and getattr(args, "use_rollout_sampling_replay", False):
             producer = replay_data_manager.register_producer({"sampling"})
             from relax.utils.async_utils import finish_before_cancellation
 

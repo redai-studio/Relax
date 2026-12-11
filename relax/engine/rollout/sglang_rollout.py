@@ -425,7 +425,7 @@ async def _generate(
 
     preencoded_prompt_ids = None if sample.prompt_token_ids is not None else get_preencoded_text_prompt_ids(sample)
     state = GenerateState(args)
-    sr_enabled = getattr(args, "use_rollout_sampling_replay", False) and not evaluation
+    sr_enabled = not evaluation and getattr(args, "use_rollout_sampling_replay", False)
     if sr_enabled and getattr(state, "partial_genrm", None) is not None:
         raise ValueError("sampling replay does not support Partial GenRM token rewriting")
     prefix = sampling_replay_prefix(sample) if sr_enabled else None

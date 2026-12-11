@@ -458,13 +458,13 @@ def get_batch(
 
     assert "tokens" in keys
     sampling_reference = False
-    if "rollout_sampling_mask_ids" in keys and getattr(get_args(), "use_rollout_sampling_replay", False):
+    if "rollout_sampling_mask_ids" in keys and get_args().use_rollout_sampling_replay:
         from megatron.core.utils import unwrap_model
 
         from relax.distributed.replay_manager import replay_data_manager
 
         sampling_reference = replay_data_manager.uses_references and (
-            model_chunk is None or getattr(unwrap_model(model_chunk), "post_process", True)
+            model_chunk is None or unwrap_model(model_chunk).post_process
         )
     if sampling_reference:
         keys = (

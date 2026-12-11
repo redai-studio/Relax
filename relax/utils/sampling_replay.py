@@ -21,31 +21,30 @@ def validate_sampling_replay_args(args: Namespace) -> None:
         raise ValueError("sampling replay requires standard policy scoring without Score Centering or OPD")
     if args.multimodal_keys and set(args.multimodal_keys) != {"image"}:
         raise ValueError("sampling replay supports text and standard image inputs only")
-    for field in (
-        "custom_convert_samples_to_train_data_path",
-        "custom_generate_function_path",
-        "use_agentic_rollout",
-        "rollout_external",
-        "sglang_config",
-        "rollout_engine_class_path",
-    ):
-        if getattr(args, field, None):
-            raise ValueError(f"sampling replay does not support {field}")
+    if args.custom_convert_samples_to_train_data_path:
+        raise ValueError("sampling replay does not support custom_convert_samples_to_train_data_path")
+    if args.custom_generate_function_path:
+        raise ValueError("sampling replay does not support custom_generate_function_path")
+    if args.use_agentic_rollout:
+        raise ValueError("sampling replay does not support use_agentic_rollout")
+    if args.rollout_external:
+        raise ValueError("sampling replay does not support rollout_external")
+    if args.rollout_engine_class_path:
+        raise ValueError("sampling replay does not support rollout_engine_class_path")
     if args.rollout_function_path != "relax.engine.rollout.sglang_rollout.generate_rollout":
         raise ValueError("sampling replay requires the standard SGLang rollout")
     temperature = float(args.rollout_temperature)
     if not math.isfinite(temperature) or temperature < 1e-6:
         raise ValueError("sampling replay requires finite rollout_temperature >= 1e-6")
 
-    is_debug_replay = (
-        bool(getattr(args, "debug_train_only", False)) or getattr(args, "load_debug_rollout_data", None) is not None
-    )
-    if is_debug_replay:
+    if args.debug_train_only or args.load_debug_rollout_data is not None:
         return
 
-    if getattr(args, "sglang_speculative_algorithm", None):
+    if args.sglang_config:
+        raise ValueError("sampling replay does not support sglang_config")
+    if args.sglang_speculative_algorithm:
         raise ValueError("sampling replay does not support speculative decoding")
-    if getattr(args, "sglang_sampling_backend", None) != "pytorch":
+    if args.sglang_sampling_backend != "pytorch":
         raise ValueError("sampling replay requires --sglang-sampling-backend pytorch for native support capture")
     if not isinstance(args.rollout_top_k, int) or args.rollout_top_k < 1:
         raise ValueError("sampling replay requires finite positive rollout_top_k (SGLang support capture limit)")

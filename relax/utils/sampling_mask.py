@@ -19,7 +19,7 @@ def _owned_integer_tensor(values: Sequence[int] | torch.Tensor, dtype: torch.dty
         tensor = tensor.to(torch.int64)
         if (tensor < 0).any() or (tensor > torch.iinfo(dtype).max).any():
             raise ValueError(f"sampling mask values must fit nonnegative {dtype}")
-    return tensor.to(dtype=dtype).clone()
+    return tensor.to(dtype=dtype, copy=True)
 
 
 @dataclass(frozen=True, eq=False)
