@@ -1590,10 +1590,10 @@ index 0000000..83a1587
 +]
 diff --git a/megatron/bridge/models/qwen/qwen4_exp_vl_bridge.py b/megatron/bridge/models/qwen/qwen4_exp_vl_bridge.py
 new file mode 100644
-index 0000000..1057d16
+index 0000000..c95def9
 --- /dev/null
 +++ b/megatron/bridge/models/qwen/qwen4_exp_vl_bridge.py
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,373 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -1692,16 +1692,15 @@ index 0000000..1057d16
 +        return spec
 +
 +    def provide(self, pre_process=None, post_process=None, vp_stage=None) -> Qwen3VLModel:
-+        """Provide a VL model with an MTP HybridStack on its final pipeline stage."""
-+        if not self.mtp_num_layers:
-+            return super().provide(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
-+
++        """Build the Qwen4 decoder with optional MTP on the final pipeline stage."""
 +        self.vision_config.torch_dtype = self.params_dtype
 +        language_spec = self.build_language_spec(vp_stage=vp_stage)
 +        mtp_spec = self.build_mtp_spec(vp_stage=vp_stage)
-+        # The published MTP layer is one full QSA attention layer followed by MoE.
-+        # Reuse the corresponding decoder spec so HC, QSA and expert dispatch agree.
-+        full_attention_spec = get_transformer_block_with_experimental_attention_variant_spec(self).layer_specs[-1]
++        mtp_submodules = None
++        if mtp_spec is not None:
++            # The published MTP layer is one full QSA attention layer followed by MoE.
++            full_attention_spec = get_transformer_block_with_experimental_attention_variant_spec(self).layer_specs[-1]
++            mtp_submodules = HybridStackSubmodules(attention_layer=full_attention_spec)
 +        model = Qwen3VLModel(
 +            language_transformer_config=self,
 +            language_transformer_layer_spec=language_spec,
@@ -1710,8 +1709,8 @@ index 0000000..1057d16
 +            post_process=post_process,
 +            pg_collection=self._pg_collection,
 +            mtp_block_spec=mtp_spec,
-+            mtp_layer_pattern="*",
-+            mtp_hybrid_submodules=HybridStackSubmodules(attention_layer=full_attention_spec),
++            mtp_layer_pattern="*" if mtp_spec is not None else None,
++            mtp_hybrid_submodules=mtp_submodules,
 +            vp_stage=vp_stage,
 +        )
 +        if self.freeze_language_model or self.freeze_vision_model or self.freeze_vision_projection:
