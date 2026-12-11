@@ -392,13 +392,14 @@ class DeviceDirectBackend(CommBackend):
         Filter before H2D so expert/non-expert pushes only stage their own
         subset.
         """
-        from relax.backends.megatron.weight_update.common import is_host_ple_table
 
         def include(name: str) -> bool:
             return (name_filter is None or name_filter(name)) and not self.param_filter.should_skip(name)
 
         if self._weights_getter is not None:
             from megatron.core.tensor_parallel import copy_tensor_model_parallel_attributes
+
+            from relax.backends.megatron.weight_update.common import is_host_ple_table
 
             weights = self._weights_getter()
             for name, tensor in weights.items():
