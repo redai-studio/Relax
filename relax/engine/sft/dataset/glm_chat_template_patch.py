@@ -70,6 +70,14 @@ def _mark_media_emissions(template: str) -> str:
     return _MEDIA_EMIT.sub(r"\g<0>{{- item.relax_media_marker | default('') -}}", template)
 
 
+def has_reorderable_tool_media(sample: CanonicalSample) -> bool:
+    # Reordering cannot change the input of a media type represented only once.
+    return (
+        max(len(sample.images or []), len(sample.videos or []), len(sample.audios or [])) >= 2
+        and sum(message.role == "tool" and message.tool_call_id is not None for message in sample.messages) >= 2
+    )
+
+
 def align_glm_tool_media(
     sample: CanonicalSample,
     messages: list[dict[str, Any]],
@@ -100,9 +108,7 @@ def align_glm_tool_media(
 
     probe = tokenizer.apply_chat_template(
         tagged_messages,
-        tools=sample.tools,
-        tokenize=False,
-        **{**template_kwargs, "chat_template": marked_template},
+        **{**template_kwargs, "tools": sample.tools, "tokenize": False, "chat_template": marked_template},
     )
     order = [int(match[1]) for match in _MEDIA_MARKER.finditer(probe)]
     if _MEDIA_MARKER.sub("", probe) != rendered_text or sorted(order) != list(range(len(sources))):

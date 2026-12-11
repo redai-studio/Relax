@@ -2,12 +2,12 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 #
 # GLM-5.3 BF16 LoRA GRPO, 32 physical GPUs, colocated Actor/Rollout.
-# Baseline: docker/Dockerfile (SGLang 0.5.17) or Dockerfile.cu13 (0.5.21),
+# Baseline: docker/Dockerfile or docker/Dockerfile.cu13 (SGLang 0.5.21),
 # including their Megatron/SGLang patches. GPU validation is still required.
 # MODEL_DIR, DATA_DIR and SAVE_DIR must be visible on all nodes.
 # Use an explicit BF16 export; the original GLM-5.3 release has FP8 metadata.
 # Submit through the established cluster entrypoint, for example:
-#   MODEL_DIR=... DATA_DIR=... TRAIN_FILE=... SAVE_DIR=... EVAL_DATA=... RAY_JOB_ADDRESS=http://ray-head:8265 \
+#   MODEL_DIR=... DATA_DIR=... TRAIN_FILE=... SAVE_DIR=... EVAL_DATA=... RAY_JOBS_ADDRESS=http://ray-head:8265 \
 #     bash scripts/entrypoint/ray-job.sh scripts/training/text/run-glm5.3-744B-A40B-lora-32xgpu.sh
 
 set -eo pipefail
@@ -28,12 +28,15 @@ NUM_ROLLOUT="${NUM_ROLLOUT:-200}"
 now=$(date "+%Y%m%d-%H%M%S")
 
 if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ]; then
+    if [[ -n "${RAY_JOBS_ADDRESS:-}" ]]; then
+        exec bash "${SCRIPT_DIR}/../../entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
+    fi
     source "${SCRIPT_DIR}/../../entrypoint/local.sh"
 fi
 if [ "${RELAX_ENTRYPOINT_MODE}" = local ]; then
-    RAY_JOB_ADDRESS="${RAY_JOB_ADDRESS:-http://${MASTER_ADDR}:8265}"
+    RAY_JOBS_ADDRESS="${RAY_JOBS_ADDRESS:-http://${MASTER_ADDR}:8265}"
 fi
-: "${RAY_JOB_ADDRESS:?Set RAY_JOB_ADDRESS to the Ray Jobs HTTP URL}"
+: "${RAY_JOBS_ADDRESS:?Set RAY_JOBS_ADDRESS to the Ray Jobs HTTP URL}"
 source "${SCRIPT_DIR}/../../models/glm5.3-744B-A40B.sh"
 
 CKPT_ARGS=(
@@ -232,7 +235,7 @@ PYENV
 )
 mkdir -p "${SCRIPT_DIR}/log"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
-    --address="${RAY_JOB_ADDRESS}" \
+    --address="${RAY_JOBS_ADDRESS}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train \

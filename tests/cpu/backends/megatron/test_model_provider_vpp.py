@@ -281,7 +281,7 @@ def test_bridge_swiglu_fusion(monkeypatch, provider_overrides, fusion_flag, expe
 
 def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypatch):
     class GLM53FlashModelProvider(_FakeProvider):
-        pass
+        vision_dp_when_tp = False
 
     provider = GLM53FlashModelProvider()
     provider.num_layers = 90
@@ -292,7 +292,15 @@ def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypat
     provider.mtp_use_repeated_layer = True
     module, _ = _load_model_provider(monkeypatch, provider)
 
-    args = _bridge_args(loss_type="sft", num_layers=45, moe_layer_freq=[0] * 3 + [1] * 42, qkv_format="thd")
+    args = _bridge_args(
+        loss_type="sft",
+        num_layers=45,
+        moe_layer_freq=[0] * 3 + [1] * 42,
+        qkv_format="thd",
+        hybrid_layer_pattern=None,
+        dynamic_context_parallel=False,
+        enable_mtp_training=False,
+    )
     module.get_model_provider_func(args)
 
     assert provider.finalized

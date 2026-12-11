@@ -5,7 +5,7 @@
 # Pass the HF checkpoint via MODEL_DIR, optionally with a relative MODEL_NAME.
 # TRAIN_FILE under DATA_DIR must contain messages, tools, and image paths.
 # From an existing Ray cluster:
-#   MODEL_DIR=... DATA_DIR=... TRAIN_FILE=... SAVE_DIR=... RELAX_SKIP_CLUSTER_CLEANUP=1 RAY_JOB_ADDRESS=http://ray-head:8265 \
+#   MODEL_DIR=... DATA_DIR=... TRAIN_FILE=... SAVE_DIR=... RELAX_SKIP_CLUSTER_CLEANUP=1 RAY_JOBS_ADDRESS=http://ray-head:8265 \
 #     bash scripts/entrypoint/ray-job.sh \
 #       scripts/training/sft/run-glm5.3-flash-320B-A18B-full-256xgpu.sh
 
@@ -39,12 +39,15 @@ if [[ ! -f "${DATA_DIR}/${TRAIN_FILE}" ]]; then
 fi
 
 if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
+    if [[ -n "${RAY_JOBS_ADDRESS:-}" ]]; then
+        exec bash "${SCRIPT_DIR}/../../entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
+    fi
     source "${SCRIPT_DIR}/../../entrypoint/local.sh"
 fi
 if [[ "${RELAX_ENTRYPOINT_MODE}" == "local" ]]; then
-    RAY_JOB_ADDRESS="${RAY_JOB_ADDRESS:-http://${MASTER_ADDR}:8265}"
+    RAY_JOBS_ADDRESS="${RAY_JOBS_ADDRESS:-http://${MASTER_ADDR}:8265}"
 fi
-: "${RAY_JOB_ADDRESS:?Set RAY_JOB_ADDRESS to the Ray Jobs HTTP URL}"
+: "${RAY_JOBS_ADDRESS:?Set RAY_JOBS_ADDRESS to the Ray Jobs HTTP URL}"
 source "${SCRIPT_DIR}/../../models/glm5.3-flash-320B-A18B.sh"
 
 PIPELINE_ARGS=()
@@ -192,7 +195,7 @@ METRICS_ARGS=(
 
 mkdir -p "${SCRIPT_DIR}/log"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
-    --address="${RAY_JOB_ADDRESS}" \
+    --address="${RAY_JOBS_ADDRESS}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train \

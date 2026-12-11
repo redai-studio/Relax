@@ -15,17 +15,21 @@ random subset of ``--prompt-data``). Argparse guarantees one of them is set when
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from relax.engine.sft.dataset.chat_template import _merge_per_sample_kwargs, _to_chat_messages
 from relax.engine.sft.dataset.glm_chat_template_patch import (
+    align_glm_tool_media,
+    has_reorderable_tool_media,
     patch_glm53_thinking_template,
     try_patch_glm53_chat_template,
     validate_glm53_enable_thinking,
 )
 from relax.engine.sft.dataset.sample import CanonicalSample
 from relax.engine.sft.runtime import resolve_sft_split_indices
+from relax.utils.data.data_utils import collect_message_multimodal_data
 from relax.utils.logging_utils import get_logger
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.training.eval_config import build_named_prompt_data_configs
@@ -194,6 +198,24 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
                     )
                 template_kwargs.update(tools=sample.tools, tokenize=False, add_generation_prompt=True)
                 prompt = tokenizer.apply_chat_template(prompt_msgs, **template_kwargs)
+                if sample.images or sample.videos or sample.audios:
+                    # Only send media belonging to the retained prompt turns.
+                    media = collect_message_multimodal_data(prompt_msgs)
+                    sample = replace(
+                        sample,
+                        messages=sample.messages[: len(prompt_msgs)],
+                        images=media["image"],
+                        videos=media["video"],
+                        audios=media["audio"],
+                    )
+                    if patch_result is not None and has_reorderable_tool_media(sample):
+                        sample = align_glm_tool_media(
+                            sample,
+                            prompt_msgs,
+                            tokenizer=tokenizer,
+                            template_kwargs=template_kwargs,
+                            rendered_text=prompt,
+                        )
             except Exception:
                 logger.exception(f"render_eval_prompts: chat_template failed for idx={idx}; skipping.")
                 continue

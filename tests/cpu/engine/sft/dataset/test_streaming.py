@@ -8,7 +8,7 @@ import sys
 from concurrent.futures import Future
 from copy import deepcopy
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -237,17 +237,18 @@ def test_streaming_sft_completion_stop_is_glm_specific(tmp_path, template_suffix
 
 
 @pytest.mark.parametrize(
-    ("template_kwargs", "expected_tokens", "expected_mask"),
+    ("generation_marker", "template_kwargs", "expected_tokens", "expected_mask"),
     [
-        ({"truncation": True, "max_length": 3}, [4, 1, 3], [0, 0, 0]),
-        ({"truncation": True, "max_length": 5}, [4, 1, 3, 5, 2], [0, 0, 0, 0, 1]),
-        ({"truncation": True, "max_length": 7}, [4, 1, 3, 5, 2, 2, 3], [0, 0, 0, 0, 1, 1, 1]),
-        ({"truncation": None, "max_length": 3}, [4, 1, 3], [0, 0, 0]),
-        ({"max_length": 3}, [4, 1, 3, 5, 2, 2, 3], [0, 0, 0, 0, 1, 1, 1]),
+        (True, {"truncation": True, "max_length": 3}, [4, 1, 3], [0, 0, 0]),
+        (True, {"truncation": True, "max_length": 5}, [4, 1, 3, 5, 2], [0, 0, 0, 0, 1]),
+        (True, {"truncation": True, "max_length": 7}, [4, 1, 3, 5, 2, 2, 3], [0, 0, 0, 0, 1, 1, 1]),
+        (True, {"truncation": None, "max_length": 3}, [4, 1, 3], [0, 0, 0]),
+        (True, {"max_length": 3}, [4, 1, 3, 5, 2, 2, 3], [0, 0, 0, 0, 1, 1, 1]),
+        (False, {"truncation": True, "max_length": 5}, [4, 1, 3, 5, 2], [0, 0, 0, 0, 1]),
     ],
 )
 def test_streaming_sft_preserves_native_truncated_completion(
-    tmp_path, template_kwargs, expected_tokens, expected_mask
+    tmp_path, generation_marker, template_kwargs, expected_tokens, expected_mask
 ):
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
@@ -259,10 +260,10 @@ def test_streaming_sft_preserves_native_truncated_completion(
     backend.pre_tokenizer = WhitespaceSplit()
     backend.add_special_tokens(["<|user|>", "<|assistant|>"])
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="[EOS]")
-    tokenizer.chat_template = (
-        "<|user|>{{ messages[0].content }} [EOS] <|assistant|>"
-        "{% generation %}{{ messages[1].content }}{% endgeneration %} [EOS]"
-    )
+    answer = "{{ messages[1].content }}"
+    if generation_marker:
+        answer = "{% generation %}" + answer + "{% endgeneration %}"
+    tokenizer.chat_template = "<|user|>{{ messages[0].content }} [EOS] <|assistant|>" + answer + " [EOS]"
     path = tmp_path / "rows.jsonl"
     _write_jsonl(path, [{"messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A A"}]}])
     dataset = SFTStreamingDataset(
@@ -1907,11 +1908,14 @@ def test_multimodal_tool_call_null_content_normalizes_before_media_resolution(tm
     assert sample.messages[1].tool_calls[0]["function"]["arguments"] == {}
 
 
-def test_glm_streaming_sft_keeps_images_with_reordered_tool_results(tmp_path, monkeypatch):
+def test_glm_sft_training_and_predict_keep_images_with_reordered_tool_results(tmp_path, monkeypatch):
+    from PIL import Image
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import WhitespaceSplit
-    from transformers import PreTrainedTokenizerFast
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    from relax.engine.sft.predict.loop import render_eval_prompts
 
     markers = ("<|user|>", "<|assistant|>", "<|observation|>", "<think>", "</think>", "<|image|>", "<|endoftext|>")
     backend = Tokenizer(WordLevel({word: i for i, word in enumerate(("[UNK]", *markers))}, unk_token="[UNK]"))
@@ -1930,12 +1934,12 @@ def test_glm_streaming_sft_keeps_images_with_reordered_tool_results(tmp_path, mo
         <|user|>{{ visible(messages[0].content) }}
         <|assistant|><think></think><tool_call>lookup</tool_call><|observation|>
         {%- for call in messages[1].tool_calls -%}
-            {%- for result in messages[2:-1] if result.tool_call_id == call.id -%}
+            {%- for result in messages[2:] if result.tool_call_id == call.id -%}
                 <tool_response>{{ visible(result.content) }}</tool_response>
             {%- endfor -%}
         {%- endfor -%}
         {%- set clear_thinking = false -%}{%- set ns = namespace(last_user_index=0) -%}
-        {%- for message in messages[-1:] -%}
+        {%- for message in messages[-1:] if message.role == 'assistant' -%}
             <|assistant|>
             {%- set reasoning_content = message.reasoning_content -%}
             {%- if (not clear_thinking or loop.index0 > ns.last_user_index) and reasoning_content is defined -%}
@@ -1945,11 +1949,16 @@ def test_glm_streaming_sft_keeps_images_with_reordered_tool_results(tmp_path, mo
         {%- endfor -%}
         {%- if add_generation_prompt -%}<|assistant|>{{- '<think>' -}}{%- endif -%}
     """
+    image_paths = {}
+    for color in ("green", "red", "blue", "white"):
+        path = tmp_path / f"{color}.png"
+        Image.new("RGB", (4, 4), color).save(path)
+        image_paths[color] = str(path)
     first = {"role": "tool", "tool_call_id": "z", "content": "first<image>"}
     second = {
         "role": "tool",
         "tool_call_id": "a",
-        "content": [{"type": "text", "text": "second"}, {"type": "image", "image": "/blue.png"}],
+        "content": [{"type": "text", "text": "second"}, {"type": "image", "image": image_paths["blue"]}],
     }
     assistant = {
         "role": "assistant",
@@ -1967,9 +1976,9 @@ def test_glm_streaming_sft_keeps_images_with_reordered_tool_results(tmp_path, mo
                     {"role": "user", "content": "query<image>"},
                     assistant,
                     *replies,
-                    {"role": "assistant", "content": "answer"},
+                    {"role": "assistant", "content": "answer<image>"},
                 ],
-                "images": ["/green.png", "/red.png"],
+                "images": [image_paths["green"], image_paths["red"], image_paths["white"]],
             }
             for replies in ((first, second), (second, first))
         ],
@@ -1993,9 +2002,28 @@ def test_glm_streaming_sft_keeps_images_with_reordered_tool_results(tmp_path, mo
     assert processor_inputs[0] == processor_inputs[1]
     rendered, paths = processor_inputs[1]
     assert "first<|image|></tool_response><tool_response>second<|image|>" in rendered
-    assert paths == ["/green.png", "/red.png", "/blue.png"]
+    assert paths == [image_paths[color] for color in ("green", "red", "blue", "white")]
     assert torch.equal(ordered.tokens, reversed_.tokens)
     assert torch.equal(ordered.loss_mask, reversed_.loss_mask)
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: tokenizer)
+    config = SimpleNamespace(
+        hf_checkpoint=str(tmp_path),
+        max_tokens_per_gpu=128,
+        eval_prompt_data=["eval", str(path)],
+        input_key="messages",
+        label_key=None,
+        multimodal_keys={"image": "images"},
+        metadata_key="metadata",
+        tool_key=None,
+        system_prompt=None,
+    )
+    predictions = render_eval_prompts(config)
+    assert len(predictions) == 2
+    for prompt, reference, media in predictions:
+        assert "first<|image|></tool_response><tool_response>second<|image|>" in prompt
+        assert image_paths["white"] in reference
+        assert [image.getpixel((0, 0)) for image in media["images"]] == [(0, 128, 0), (255, 0, 0), (0, 0, 255)]
 
 
 def test_expand_loss_mask_alignment_multiple_pad_kinds():

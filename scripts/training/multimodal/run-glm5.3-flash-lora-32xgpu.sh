@@ -3,9 +3,9 @@
 #
 # Geometry3K visual geometry, BF16 GLM-5.3-Flash LoRA GRPO, 32 colocated GPUs.
 # Use absolute model, data (including image paths), and checkpoint directories
-# visible on every Ray node. Set RAY_JOB_ADDRESS to the cluster's Jobs HTTP URL.
+# visible on every Ray node. Set RAY_JOBS_ADDRESS to the cluster's Jobs HTTP URL.
 #   MODEL_DIR=... DATA_DIR=... TRAIN_FILE=... EVAL_FILE=... \
-#     SAVE_DIR=... RAY_JOB_ADDRESS=... RELAX_SKIP_CLUSTER_CLEANUP=1 \
+#     SAVE_DIR=... RAY_JOBS_ADDRESS=... RELAX_SKIP_CLUSTER_CLEANUP=1 \
 #     bash scripts/training/multimodal/run-glm5.3-flash-lora-32xgpu.sh
 
 set -eo pipefail
@@ -57,7 +57,7 @@ if (
     raise SystemExit("Require a dequantized BF16 GLM-5.3-Flash HF checkpoint")
 PYCONFIG
 
-: "${RAY_JOB_ADDRESS:?Set RAY_JOB_ADDRESS to the Ray Jobs HTTP URL}"
+: "${RAY_JOBS_ADDRESS:?Set RAY_JOBS_ADDRESS to the Ray Jobs HTTP URL}"
 if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
     exec bash "${RELAX_ROOT}/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}"
@@ -214,7 +214,7 @@ METRICS_ARGS=(
 
 mkdir -p "${SCRIPT_DIR}/log"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
-    --address="${RAY_JOB_ADDRESS}" \
+    --address="${RAY_JOBS_ADDRESS}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train \

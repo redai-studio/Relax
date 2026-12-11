@@ -345,7 +345,7 @@ index faa198b..73e0daf 100644
                  return result
              if output_gate:
 diff --git a/megatron/bridge/models/glm5next/glm53flash_bridge.py b/megatron/bridge/models/glm5next/glm53flash_bridge.py
-index 902588e..a6aa167 100644
+index 902588e..3401f98 100644
 --- a/megatron/bridge/models/glm5next/glm53flash_bridge.py
 +++ b/megatron/bridge/models/glm5next/glm53flash_bridge.py
 @@ -28,9 +28,11 @@
@@ -599,7 +599,27 @@ index 902588e..a6aa167 100644
 
      def _pack_rows(self, tensor: Tensor, keep_mask: Tensor) -> tuple[Tensor, "PackedSeqParams"]:
          """Pack the kept tokens of dense rows into this rank's TP/CP/FP8-aligned THD stream."""
-@@ -716,7 +832,16 @@
+@@ -668,14 +784,11 @@
+         modules = []
+         if freeze_language_model and hasattr(self, "language_model") and self.language_model is not None:
+             modules.append(self.language_model)
+-        if freeze_vision_model and hasattr(self, "visual") and self.visual is not None:
+-            if hasattr(self.visual, "patch_embed"):
+-                modules.append(self.visual.patch_embed)
+-            if hasattr(self.visual, "blocks"):
+-                modules.append(self.visual.blocks)
+-        if freeze_vision_projection and hasattr(self, "visual") and self.visual is not None:
+-            if hasattr(self.visual, "merger"):
+-                modules.append(self.visual.merger)
++        if getattr(self, "visual", None) is not None:
++            if freeze_vision_model:
++                modules.extend((self.visual.patch_embed, self.visual.blocks, self.visual.post_layernorm))
++            if freeze_vision_projection:
++                modules.extend((self.visual.downsample, self.visual.merger))
+         for module in modules:
+             for param in module.parameters():
+                 param.requires_grad = False
+@@ -716,7 +829,16 @@
          main_pattern, moe_layer_freq = _glm5next_hybrid_layout(hf_config)
          lin = text_config.linear_attn_config
          num_mtp = int(getattr(text_config, "num_nextn_predict_layers", 0) or 0)

@@ -30,13 +30,16 @@ EVAL_INTERVAL="${EVAL_INTERVAL:-50}"
 now=$(date "+%Y%m%d-%H%M%S")
 
 if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ]; then
+    if [[ -n "${RAY_JOBS_ADDRESS:-}" ]]; then
+        exec bash "${SCRIPT_DIR}/../../entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
+    fi
     source "${SCRIPT_DIR}/../../entrypoint/local.sh"
 fi
 # local.sh starts the dashboard on port 8265; preserve an explicit Jobs URL.
 if [[ "${RELAX_ENTRYPOINT_MODE}" == "local" ]]; then
-    RAY_JOB_ADDRESS="${RAY_JOB_ADDRESS:-http://${MASTER_ADDR}:8265}"
+    RAY_JOBS_ADDRESS="${RAY_JOBS_ADDRESS:-http://${MASTER_ADDR}:8265}"
 fi
-: "${RAY_JOB_ADDRESS:?Set RAY_JOB_ADDRESS to the existing cluster Ray Jobs HTTP URL}"
+: "${RAY_JOBS_ADDRESS:?Set RAY_JOBS_ADDRESS to the existing cluster Ray Jobs HTTP URL}"
 source "${SCRIPT_DIR}/../../models/glm5.3-744B-A40B.sh"
 
 CKPT_ARGS=(
@@ -160,7 +163,7 @@ fi
 
 mkdir -p "${SCRIPT_DIR}/log"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
-    --address="${RAY_JOB_ADDRESS}" \
+    --address="${RAY_JOBS_ADDRESS}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train \

@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from relax.models.dsa_recompute import _SCOPE_ATTR, configure_indexer_recompute_reuse, with_selection_scope
+from relax.models.common.dsa_recompute import _SCOPE_ATTR, configure_indexer_recompute_reuse, with_selection_scope
 
 
 def configure_checkpoint_scope(block: Any) -> None:

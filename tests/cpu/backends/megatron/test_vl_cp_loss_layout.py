@@ -496,6 +496,44 @@ def test_glm_packed_cp_excludes_alignment_padding_from_moe_aux_loss(monkeypatch)
     assert actual_grad[0].abs().sum() > 0
 
 
+@pytest.mark.parametrize("freeze_tower,freeze_projection", [(True, False), (False, True), (True, True)])
+def test_glm_flash_vision_freeze_controls_gradients(freeze_tower, freeze_projection):
+    try:
+        from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashModel
+        from transformers import Glm5NextVisionConfig
+        from transformers.models.glm5_next.modeling_glm5_next import Glm5NextVisionModel
+    except (ImportError, AttributeError) as exc:
+        pytest.skip(f"Requires the pinned GLM Bridge runtime: {exc}")
+
+    vision_config = Glm5NextVisionConfig(
+        depth=1,
+        hidden_size=16,
+        num_heads=2,
+        intermediate_size=24,
+        out_hidden_size=8,
+        projection_intermediate_size=16,
+        patch_size=2,
+        temporal_patch_size=1,
+        rope_parameters={"rope_type": "axial", "rope_theta": 10000.0},
+    )
+    model = GLM53FlashModel.__new__(GLM53FlashModel)
+    torch.nn.Module.__init__(model)
+    model.visual = Glm5NextVisionModel._from_config(vision_config, attn_implementation="eager")
+    model.language_model = torch.nn.Linear(8, 1)
+    model.freeze(
+        freeze_language_model=False, freeze_vision_model=freeze_tower, freeze_vision_projection=freeze_projection
+    )
+
+    pixels = torch.randn(4, 12)
+    features = model.visual(pixels, grid_thw=torch.tensor([[1, 2, 2]])).pooler_output
+    model.language_model(features).sum().backward()
+    assert model.language_model.weight.grad is not None
+    for name, param in model.visual.named_parameters():
+        frozen = freeze_projection if name.startswith(("downsample.", "merger.")) else freeze_tower
+        assert param.requires_grad == (not frozen), name
+        assert (param.grad is None) == frozen, name
+
+
 def test_glm_frozen_tp_vision_shards_complete_images_and_keeps_order(monkeypatch):
     try:
         from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashModel

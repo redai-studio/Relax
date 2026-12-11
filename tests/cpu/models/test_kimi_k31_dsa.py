@@ -240,7 +240,7 @@ def test_kimi_k31_kv_adapter_preserves_sparse_attention_and_adapter_gradients(ds
 
 @pytest.fixture
 def recompute_module(monkeypatch):
-    from relax.models import dsa_recompute
+    from relax.models.common import dsa_recompute
 
     path = Path(__file__).resolve().parents[3] / "relax/models/kimi_k3/dsa_recompute.py"
     spec = importlib.util.spec_from_file_location("_k31_dsa_recompute", path)

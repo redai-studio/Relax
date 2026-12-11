@@ -34,6 +34,7 @@ from relax.engine.sft.dataset.gemma4_chat_template_patch import (
 )
 from relax.engine.sft.dataset.glm_chat_template_patch import (
     align_glm_tool_media,
+    has_reorderable_tool_media,
     is_glm_chat_template,
     try_patch_glm53_chat_template,
 )
@@ -906,7 +907,17 @@ def _render_per_message_fallback(
             raise ValueError("GLM template boundary probe changed the original rendering")
         boundary_text = glm.mask_text(marked_text)
 
-    tokenized = tokenizer(rendered_text, add_special_tokens=False, return_offsets_mapping=True)
+    # Match HF apply_chat_template's encoding options. In particular, it
+    # defaults truncation to False, while tokenizer(text, max_length=N) can truncate.
+    offset_kwargs = dict(extra_kwargs.get("tokenizer_kwargs") or {})
+    offset_kwargs.update(
+        add_special_tokens=False,
+        return_offsets_mapping=True,
+        padding=extra_kwargs.get("padding", False),
+        truncation=extra_kwargs.get("truncation", False),
+        max_length=extra_kwargs.get("max_length"),
+    )
+    tokenized = tokenizer(rendered_text, **offset_kwargs)
     token_ids = tokenized["input_ids"]
     offset_mapping = tokenized.get("offset_mapping")
     if offset_mapping is None:
@@ -981,10 +992,19 @@ def _render_per_message_fallback(
                         if start >= cursor and rendered_text[start : span.learn_start] == opener:
                             if mask_reasoning:
                                 mask_start = _reasoning_region_end(rendered_text, start, span.span_end, reasoning)
-                            elif not (reasoning or "").strip():
-                                mask_start = max(
-                                    mask_start, _empty_think_region_end(rendered_text, start, span.span_end)
-                                )
+                            elif (empty_end := _empty_think_region_end(rendered_text, start, span.span_end)) >= 0:
+                                # A literal </think> at the start of structured reasoning
+                                # looks identical to an empty rendered block. Check whether
+                                # this field survived the template's history-clearing gate.
+                                if reasoning and reasoning.lstrip().startswith(_THINK_CLOSE_TAG):
+                                    probe = list(msgs)
+                                    probe[msg_idx] = {
+                                        **msgs[msg_idx],
+                                        "reasoning_content": reasoning.replace(_THINK_CLOSE_TAG, "", 1),
+                                    }
+                                    if render_marked(probe) != marked_text:
+                                        break
+                                mask_start = empty_end
                             break
                 for pos in range(mask_start, span.span_end):
                     char_mask[pos] = 1
@@ -1567,10 +1587,7 @@ def align_glm_sft_media(
     last_turn_only: bool,
     rendered_text: str,
 ) -> CanonicalSample:
-    # Reordering cannot change the input of a media type represented only once.
-    if max(len(sample.images or []), len(sample.videos or []), len(sample.audios or [])) < 2:
-        return sample
-    if sum(message.role == "tool" and message.tool_call_id is not None for message in sample.messages) < 2:
+    if not has_reorderable_tool_media(sample):
         return sample
     patch = _resolve_sft_template_kwargs(
         sample, tokenizer=tokenizer, apply_chat_template_kwargs=apply_chat_template_kwargs

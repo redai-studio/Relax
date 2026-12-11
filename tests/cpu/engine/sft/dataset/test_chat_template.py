@@ -1362,6 +1362,37 @@ def test_glm53_sft_respects_per_sample_thinking():
     assert_render("<think>R</think>A", "R</think>A")
 
 
+def test_glm_empty_think_mask_follows_rendered_history():
+    tokenizer = _FakeGLMTokenizer()
+    tokenizer.chat_template = """
+        {%- for message in messages -%}
+            {%- if message.role == 'user' -%}
+                {{- '<|user|>' + message.content -}}
+            {%- elif message.role == 'assistant' -%}
+                {{- '<|assistant|><think>' -}}
+                {{- message.reasoning_content if loop.last or not clear_thinking else '' -}}
+                {{- '</think>' + message.content -}}
+            {%- endif -%}
+        {%- endfor -%}
+    """
+    sample = CanonicalSample(
+        messages=[
+            CanonicalMessage("user", "first", False),
+            CanonicalMessage("assistant", "literal</think>OLD_ANSWER", True, reasoning_content="</think>literal"),
+            CanonicalMessage("user", "second", False),
+            CanonicalMessage("assistant", "ANSWER", True, reasoning_content="</think> literal"),
+        ],
+        metadata={"source_dataset": "test", "row_index": 0},
+    )
+
+    ids, mask = render_with_loss_mask(
+        sample, tokenizer=tokenizer, apply_chat_template_kwargs={"clear_thinking": True}, ignore_empty_think=True
+    )
+
+    assert "<think></think>literal</think>OLD_ANSWER" in _learned_text(ids, torch.ones_like(mask))
+    assert _learned_text(ids, mask) == "literal</think>OLD_ANSWER<|user|></think> literal</think>ANSWER"
+
+
 @pytest.mark.parametrize("last_turn_only", [False, True])
 def test_glm_fallback_masks_roles_tools_and_preserves_reasoning(last_turn_only):
     sample = CanonicalSample(

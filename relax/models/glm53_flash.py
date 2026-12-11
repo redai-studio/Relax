@@ -8,32 +8,31 @@ from typing import Any
 
 import torch
 
+from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.logging_utils import get_logger
 
 
 def configure_runtime(provider: Any, args: Namespace) -> None:
     """Configure the Flash Bridge input layout without changing CLI
     defaults."""
-    pattern = getattr(args, "hybrid_layer_pattern", None)
+    pattern = args.hybrid_layer_pattern
     if pattern and "|" in pattern:
         if pattern.replace("|", "") != provider.hybrid_layer_pattern:
             raise ValueError("GLM Flash pipeline cuts must preserve the source model's physical layer pattern.")
         provider.hybrid_layer_pattern = pattern
 
-    is_sft = getattr(args, "loss_type", None) == "sft"
+    is_sft = is_sft_mode(args)
     packed_cp = provider.context_parallel_size > 1
-    packed = getattr(args, "qkv_format", "thd") == "thd"
-    args.needs_cpu_image_grid = (
-        getattr(provider, "vision_dp_when_tp", False) and provider.tensor_model_parallel_size > 1
-    )
+    packed = args.qkv_format == "thd"
+    args.needs_cpu_image_grid = provider.vision_dp_when_tp and provider.tensor_model_parallel_size > 1
     if (packed_cp or is_sft) and not packed:
         raise ValueError("GLM-5.3-Flash SFT and CP require packed THD batches.")
-    if getattr(args, "dynamic_context_parallel", False):
+    if args.dynamic_context_parallel:
         raise ValueError("GLM-5.3-Flash Bridge requires static context parallelism.")
-    if getattr(args, "enable_mtp_training", False):
+    if args.enable_mtp_training:
         raise ValueError("GLM-5.3-Flash Bridge requires MTP training to be disabled.")
     if packed_cp:
-        if getattr(args, "allgather_cp", False) or getattr(args, "cp_partition_mode", "zigzag") != "zigzag":
+        if args.allgather_cp or args.cp_partition_mode != "zigzag":
             raise ValueError("GLM-5.3-Flash Bridge requires per-document zigzag CP packing.")
         if provider.cp_comm_type != "allgather":
             raise ValueError("GLM-5.3-Flash DSA requires --cp-comm-type allgather with CP > 1.")
@@ -94,7 +93,7 @@ def configure_dsa_selection_reuse(model: torch.nn.Module) -> None:
     """Install KPool selection reuse on the local GLM Flash language stack."""
     from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
 
-    from relax.models.dsa_recompute import configure_indexer_recompute_reuse, with_selection_scope
+    from relax.models.common.dsa_recompute import configure_indexer_recompute_reuse, with_selection_scope
 
     stack = model.language_model.decoder
     attentions = [module for module in stack.modules() if isinstance(module, DSAttention)]
