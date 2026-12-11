@@ -12,29 +12,7 @@ from typing import Any
 
 import torch
 
-from .packed_sft import DocumentLayout
-
-
-def _document_positions(model, data, index: int, length: int) -> torch.Tensor:
-    """M-RoPE positions for one document, mirroring the packed SFT call."""
-    from .model_utils import _ensure_mm_token_type_ids
-
-    multimodal = data.get("multimodal_train_inputs")
-    grid = (
-        {}
-        if multimodal is None
-        else {
-            key: torch.as_tensor(value).cpu()
-            for key, value in (multimodal[index] or {}).items()
-            if key in ("image_grid_thw", "video_grid_thw")
-        }
-    )
-    if grid:
-        doc = data["tokens"][index][:length].reshape(1, -1).cpu()
-        _ensure_mm_token_type_ids(model, doc, grid)
-        position_ids, _ = model.model.model.get_rope_index(input_ids=doc, **grid)
-        return position_ids
-    return torch.arange(length).view(1, 1, -1).expand(3, 1, -1)
+from .packed_sft import DocumentLayout, _document_positions
 
 
 def packed_response_log_probs(
@@ -154,7 +132,8 @@ def packed_response_log_probs(
             response_length = int(data["response_lengths"][index])
             prompt_length = length - response_length
             if prompt_length < 1 or response_length < 1:
-                response_log_probs.append(torch.empty(0, dtype=nll.dtype, device=nll.device))
+                # An empty pack still needs to backpropagate through the model.
+                response_log_probs.append(-row[:0])
                 if response_entropies is not None:
                     response_entropies.append(torch.empty(0, dtype=torch.float32, device=nll.device))
             else:
@@ -189,7 +168,7 @@ def packed_response_log_probs(
     for frame, local_start, local_length in zip(frames, layout.local_offsets, layout.local_lengths):
         low, high = rank * local_length, (rank + 1) * local_length
         if frame is None or min(frame[1], high) <= max(frame[0], low):
-            fragments.append(torch.empty(0, dtype=nll.dtype, device=nll.device))
+            fragments.append(-row[:0])
             if entropy_fragments is not None:
                 entropy_fragments.append(torch.empty(0, dtype=torch.float32, device=nll.device))
             continue
@@ -199,11 +178,6 @@ def packed_response_log_probs(
         if entropy_fragments is not None:
             entropy_fragments.append(entropy_row[begin:end])
     local_flat = torch.cat(fragments)
-    if torch.is_grad_enabled() and not local_flat.requires_grad:
-        # This rank's document shard misses every response frame, so the
-        # concatenation holds only detached empty slices; anchor it to the
-        # (attached) NLL shard so the collective autograd stays connected.
-        local_flat = local_flat + nll.sum() * 0.0
     gathered = _gather_fragments(local_flat, sizes_per_rank, group)
     response_log_probs = [
         torch.cat([gathered[shard].split(sizes_per_rank[shard])[doc] for shard in range(size)])

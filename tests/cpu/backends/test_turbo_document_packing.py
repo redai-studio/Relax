@@ -290,6 +290,80 @@ def test_switch_defaults_off_and_rejects_truthy_strings():
         PerformanceConfig.from_dict({"use_packing": "false"})
 
 
+def test_sft_loss_uses_unpacked_forward_by_default():
+    from relax.backends.fsdp_turbo.model_utils import sft_microbatch_loss
+
+    class TinyCausalLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(relax_performance=PerformanceConfig.from_dict({}))
+            self.logits = nn.Parameter(torch.zeros(2))
+
+        def forward(self, input_ids, attention_mask, use_cache):
+            return SimpleNamespace(logits=self.logits.expand(*input_ids.shape, -1))
+
+    model = TinyCausalLM()
+    data = {
+        "tokens": [torch.tensor([0, 1]), torch.tensor([1, 1])],
+        "total_lengths": [2, 2],
+        "loss_masks": [torch.tensor([0, 1]), torch.tensor([0, 1])],
+    }
+    loss, _ = sft_microbatch_loss(model, data, [0, 1], torch.device("cpu"), 2, per_token_loss=True, step_token_count=2)
+    torch.testing.assert_close(loss, torch.tensor(2.0).log())
+    loss.backward()
+    torch.testing.assert_close(model.logits.grad, torch.tensor([0.5, -0.5]))
+
+
+@pytest.mark.parametrize(("cp_size", "rank"), [(1, 0), (2, 0), (2, 1)])
+def test_grpo_empty_response_pack_backpropagates_zero(monkeypatch, cp_size, rank):
+    from relax.backends.fsdp_turbo import model_utils
+
+    class TinyChunkedLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.sft_chunk_rows = 2
+            self.config = SimpleNamespace(
+                relax_performance=PerformanceConfig.from_dict({"use_packing": True}),
+                text_config=SimpleNamespace(indexer_compress_ratio=2),
+            )
+            self.logits = nn.Parameter(torch.zeros(2))
+
+        def forward(self, input_ids, attention_mask, sft_targets, sft_packing_layout, **kwargs):
+            targets = sft_packing_layout.shard(sft_targets, fill=-100)
+            return nn.functional.cross_entropy(
+                self.logits.expand(targets.numel(), -1), targets.flatten(), reduction="none"
+            ).view_as(targets)
+
+    # Exercise the real zero-size gather branch with both CP ranks' geometry.
+    # Since neither rank has a fragment, the branch needs no process group.
+    monkeypatch.setattr(model_utils, "_ulysses_cp_context", lambda: (None, rank, cp_size))
+    # Use the same eager policy math as the NPU training path.
+    monkeypatch.setattr(model_utils, "compute_policy_loss", model_utils.compute_policy_loss._torchdynamo_orig_callable)
+    model = TinyChunkedLM()
+    args = SimpleNamespace(
+        use_rollout_logprobs=False,
+        rollout_temperature=1.0,
+        eps_clip=0.2,
+        eps_clip_high=None,
+        eps_clip_c=None,
+        advantage_estimator="grpo",
+        calculate_per_token_loss=True,
+    )
+    data = {
+        "tokens": [torch.tensor([0, 1, 0]), torch.tensor([1, 0, 1])],
+        "total_lengths": [3, 3],
+        "response_lengths": [0, 1],
+        "loss_masks": [torch.empty(0), torch.ones(1)],
+        "advantages": [torch.empty(0), torch.ones(1)],
+        "log_probs": [torch.empty(0), -torch.tensor([2.0]).log()],
+    }
+    # The second pack contributes a token to the step, but this pack has none.
+    loss, _ = model_utils.grpo_microbatch_loss(model, args, data, [0], torch.device("cpu"), step_token_count=1)
+    torch.testing.assert_close(loss, torch.tensor(0.0))
+    loss.backward()
+    torch.testing.assert_close(model.logits.grad, torch.zeros(2))
+
+
 def _distributed_mtp_worker(rank, world_size, rendezvous):
     import torch.distributed as dist
 
