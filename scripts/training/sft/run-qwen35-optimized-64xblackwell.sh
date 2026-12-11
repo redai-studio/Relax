@@ -35,7 +35,7 @@ for arg in "$@"; do
 done
 
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen35_optimized}"
-EXP_NAME="${EXP_NAME:-qwen35-optimized-64xblackwell-280g}"
+EXP_NAME="${EXP_NAME:-qwen35-optimized-64xblackwell}"
 now="$(date +%Y%m%d-%H%M%S)"
 TASK_NAME="${EXP_NAME}-${now}-$$"
 SUBMISSION_ID="${SUBMISSION_ID:-$TASK_NAME}"

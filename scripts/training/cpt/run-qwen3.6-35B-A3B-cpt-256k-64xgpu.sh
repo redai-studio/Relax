@@ -31,7 +31,7 @@ fi
 source "${MODEL_CONFIG_DIR:-$RELAX/scripts/models}/qwen36-35B-A3B.sh"
 
 PROJECT_NAME="${PROJECT_NAME:-Relax/cpt/qwen36_optimized}"
-EXP_NAME="${EXP_NAME:-qwen36-cpt-256k-64xblackwell-280g}"
+EXP_NAME="${EXP_NAME:-qwen36-cpt-256k-64xblackwell}"
 now="$(date +%Y%m%d-%H%M%S)"
 TASK_NAME="${EXP_NAME}-${now}-$$"
 export SUBMISSION_ID="${SUBMISSION_ID:-$TASK_NAME}"

@@ -71,7 +71,7 @@ if [[ ! "${SEQ_LENGTH}" =~ ^[1-9][0-9]*$ || ! "${MAX_TOKENS_PER_GPU}" =~ ^[1-9][
 fi
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
-DEFAULT_EXP_NAME=qwen38-qsa-sft-256k-32xblackwell-280g
+DEFAULT_EXP_NAME=qwen38-qsa-sft-256k-32xblackwell
 if [[ "${MOE_BACKEND}" == mok ]]; then DEFAULT_EXP_NAME+=-mok; fi
 export EXP_NAME="${EXP_NAME:-${DEFAULT_EXP_NAME}}"
 export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen38-qsa-256k}"

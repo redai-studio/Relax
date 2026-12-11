@@ -25,7 +25,7 @@ case "${QWEN38_SFT_MODALITY:-multimodal}" in
 esac
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
-export EXP_NAME="${EXP_NAME:-qwen38-qsa-mfsdp-pp2-32xblackwell-280g-${QWEN38_SFT_MODALITY:-multimodal}}"
+export EXP_NAME="${EXP_NAME:-qwen38-qsa-mfsdp-pp2-32xblackwell-${QWEN38_SFT_MODALITY:-multimodal}}"
 export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen38-qsa}"
 # Preserve this recipe's setting when ray-job.sh resets the generic variable.
 export QWEN38_CUDA_DEVICE_MAX_CONNECTIONS="${QWEN38_CUDA_DEVICE_MAX_CONNECTIONS:-32}"

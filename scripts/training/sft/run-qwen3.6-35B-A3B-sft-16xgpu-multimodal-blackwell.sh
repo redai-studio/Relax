@@ -35,7 +35,7 @@ if [[ "${MOE_FLEX_DISPATCHER_BACKEND:-hybridep}" != hybridep ]]; then
 fi
 MOE_FLEX_DISPATCHER_BACKEND=hybridep
 HF_CHECKPOINT="${HF_CHECKPOINT:-$MODEL_DIR/Qwen3.6-35B-A3B}"
-EXP_NAME="${EXP_NAME:-qwen36-35b-sft-multimodal-16xblackwell-280g}"
+EXP_NAME="${EXP_NAME:-qwen36-35b-sft-multimodal-16xblackwell}"
 RUN_TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 TRAIN_STEPS="${TRAIN_STEPS:-100}"
 [[ "$TRAIN_STEPS" =~ ^[1-9][0-9]*$ ]] || { echo 'TRAIN_STEPS must be positive' >&2; exit 2; }
