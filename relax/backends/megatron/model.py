@@ -655,6 +655,11 @@ def setup_model_and_optimizer(
             ModelType.encoder_or_decoder,
             wrap_with_ddp=role in ["actor", "critic"],
         )
+    if role == "actor" and getattr(args, "activation_offload_modules", None):
+        from .activation_offload import install
+
+        for chunk in model:
+            install(_unwrap_module(chunk), args.actor_num_gpus_per_node, modules=args.activation_offload_modules)
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
     if args.enable_mtp_training and args.sft_chunked_logits:

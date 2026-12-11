@@ -387,6 +387,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help=("Equivalent to --offload-train + --offload-rollout. "),
             )
             parser.add_argument(
+                "--activation-offload-modules",
+                nargs="+",
+                metavar="MODULE",
+                help="Retain selected decoder activations and offload eligible saves in the background. "
+                "Use self_attention, layer, or an attention/layer class name. qsa and gdn are aliases.",
+            )
+            parser.add_argument(
                 "--offload-train",
                 action=argparse.BooleanOptionalAction,
                 help=(
