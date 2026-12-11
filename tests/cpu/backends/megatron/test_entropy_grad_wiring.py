@@ -318,3 +318,118 @@ def test_allgather_cp_empty_response_keeps_graph_and_topk_shape(monkeypatch, tra
         result.sum().backward()
         assert origin.grad is not None
         assert origin.grad.shape == origin.shape
+
+
+def test_actor_sampling_replay_rejects_collect_topk():
+    from relax.backends.megatron.actor import MegatronTrainRayActor
+
+    actor = object.__new__(MegatronTrainRayActor)
+    actor.args = Namespace(use_rollout_sampling_replay=True)
+    with pytest.raises(ValueError, match=r"^Sampling Replay cannot be used with collect_topk\.$"):
+        actor.compute_log_prob([], [], collect_topk=True)
+
+
+def test_sampling_replay_dump_preserves_conditional_logprob_and_gradient(monkeypatch, tmp_path):
+    from relax.utils.sampling_mask import RolloutSamplingMask
+    from relax.utils.training.train_dump_utils import load_debug_rollout_samples, save_debug_rollout_data
+    from relax.utils.types import Sample
+
+    for name, value in (
+        ("get_context_parallel_world_size", 1),
+        ("get_context_parallel_rank", 0),
+        ("get_tensor_model_parallel_rank", 0),
+        ("get_tensor_model_parallel_group", None),
+    ):
+        monkeypatch.setattr(loss_module.mpu, name, lambda v=value: v)
+    args = Namespace(
+        advantage_estimator="grpo",
+        qkv_format="thd",
+        rollout_temperature=0.7,
+        allgather_cp=False,
+        loss_type="policy_loss",
+        entropy_coef=0.0,
+        log_probs_chunk_size=-1,
+        opd_log_prob_top_k=0,
+        sampling_replay_vocab_size=4,
+        use_rollout_sampling_replay=True,
+        save_debug_rollout_data=str(tmp_path / "rollout.pt"),
+    )
+    rows = [[1, 3], [2]]
+    sample = Sample(
+        tokens=[0, 3, 2],
+        response_length=2,
+        rollout_sampling_mask=RolloutSamplingMask.from_rows(rows),
+        rollout_log_probs=[-0.7, 0.0],
+    )
+    save_debug_rollout_data(args, [sample], rollout_id=0, evaluation=False)
+    [restored] = load_debug_rollout_samples(args.save_debug_rollout_data, args)
+    assert restored.rollout_log_probs == sample.rollout_log_probs
+    mask = restored.rollout_sampling_mask
+    logits = torch.arange(12).reshape(1, 3, 4).float().sin().requires_grad_()
+    ref = logits.detach().clone().requires_grad_()
+    _, result = loss_module.get_log_probs_and_entropy(
+        logits,
+        args=args,
+        unconcat_tokens=[torch.tensor(restored.tokens)],
+        total_lengths=[len(restored.tokens)],
+        response_lengths=[restored.response_length],
+        use_rollout_sampling_replay=True,
+        rollout_sampling_mask_ids=[mask.ids],
+        rollout_sampling_mask_offsets=[mask.offsets],
+    )
+    expected = torch.stack(
+        [(ref[0, t, ids] / 0.7).log_softmax(0)[idx] for t, (ids, idx) in enumerate(zip(rows, [1, 0], strict=True))]
+    )
+    actual = result["log_probs"][0]
+    torch.testing.assert_close(actual, expected)
+    actual.sum().backward()
+    expected.sum().backward()
+    torch.testing.assert_close(logits.grad, ref.grad)
+    assert logits.grad[0, 1].count_nonzero() == 0
+
+
+@pytest.mark.parametrize(
+    "cp_rank, response_rows, local_predictors",
+    [(0, slice(0, 1), slice(255, 256)), (1, slice(1, 256), slice(0, 255))],
+)
+def test_sampling_replay_bshd_contiguous_cp(monkeypatch, cp_rank, response_rows, local_predictors):
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_rank", lambda: cp_rank)
+    monkeypatch.setattr(loss_module.mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(loss_module.mpu, "get_tensor_model_parallel_group", lambda: None)
+    # Inspect each rank's scores before the collective redistributes them into zigzag order.
+    monkeypatch.setattr(loss_module, "_allgather_cp_redistribute", lambda *args, **kwargs: None)
+    args = Namespace(
+        advantage_estimator="grpo",
+        qkv_format="bshd",
+        rollout_temperature=1.0,
+        allgather_cp=True,
+        loss_type="policy_loss",
+        entropy_coef=0.0,
+        log_probs_chunk_size=-1,
+        opd_log_prob_top_k=0,
+        sampling_replay_vocab_size=258,
+    )
+    # The target identifies its response row; the other candidate identifies the sample.
+    targets = torch.arange(256)
+    candidates = torch.stack([torch.stack((targets, torch.full_like(targets, other)), dim=1) for other in (256, 257)])
+    tokens = torch.cat((torch.zeros_like(targets), targets))
+    offsets = torch.arange(257) * 2
+    logits = torch.randn(2, 256, 258, generator=torch.Generator().manual_seed(0), requires_grad=True)
+    _, result = loss_module.get_log_probs_and_entropy(
+        logits,
+        args=args,
+        unconcat_tokens=[tokens, tokens],
+        total_lengths=[512, 512],
+        response_lengths=[256, 256],
+        max_seq_lens=[512, 512],
+        use_rollout_sampling_replay=True,
+        rollout_sampling_mask_ids=[sample.flatten().int() for sample in candidates],
+        rollout_sampling_mask_offsets=[offsets, offsets],
+    )
+    actual = torch.stack(result["log_probs"])
+    expected = logits[:, local_predictors].gather(-1, candidates[:, response_rows]).log_softmax(-1)[..., 0]
+    torch.testing.assert_close(actual, expected)
+    (actual_grad,) = torch.autograd.grad(actual.sum(), logits)
+    (expected_grad,) = torch.autograd.grad(expected.sum(), logits)
+    torch.testing.assert_close(actual_grad, expected_grad)

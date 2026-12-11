@@ -13,7 +13,11 @@ from .codecs import replay_codec
 
 
 REFERENCE_FIELD = "rollout_replay_refs"
-FIELDS = {"moe": "rollout_routed_experts", "mm_embedding": "rollout_mm_embeddings"}
+FIELDS = {
+    "moe": "rollout_routed_experts",
+    "mm_embedding": "rollout_mm_embeddings",
+    "sampling": "rollout_sampling_mask",
+}
 
 
 def register_kind(kind: str, field: str) -> None:
@@ -37,6 +41,11 @@ def register_kind(kind: str, field: str) -> None:
 
 def token_digest(tokens: list[int]) -> str:
     return hashlib.sha256(struct.pack(f"<{len(tokens)}q", *tokens)).hexdigest()
+
+
+def sampling_digest(tokens: list[int], response_length: int) -> str:
+    # Bind the response boundary as well as the expanded training prefix.
+    return token_digest([response_length, *tokens])
 
 
 @dataclass(frozen=True)
@@ -293,12 +302,22 @@ def decode_refs(payload: bytes) -> dict[str, Any]:
     return result
 
 
-def validate_sample(value: dict[str, Any], tokens: list[int]) -> None:
+def validate_sample(value: dict[str, Any], tokens: list[int], response_length: int | None = None) -> None:
     if not value:
         raise ValueError("Missing replay reference")
     for kind, item in value.items():
         if kind == "mm_embedding":
             validate_mm_envelope(item)
+            continue
+        if kind == "sampling":
+            ref = ReplayRef.from_dict(item)
+            if (ref.kind, ref.layers, ref.topk, ref.codec) != (
+                "sampling",
+                1,
+                1,
+                "int32",
+            ) or ref.tokens != sampling_digest(tokens, response_length):
+                raise ValueError("Sampling replay reference does not match the response")
             continue
         if kind == "moe" and "spans" in item:
             spans = selection_route_spans(item, kind)

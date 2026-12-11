@@ -610,3 +610,68 @@ def test_sc_tensordict_preserves_candidate_bytes_and_dtype(layout):
         row = batch[field].unbind()[0]
         assert row.dtype == dtype
         assert row.numpy().tobytes() == getattr(sample, field).tobytes()
+
+
+@pytest.mark.parametrize(("dump_path", "train_only"), [("rollout.pt", False), (None, True)])
+def test_sampling_replay_debug_validates_training_without_a_sampler(dump_path, train_only):
+    from relax.utils.sampling_replay import validate_sampling_replay_args
+
+    args = _args(
+        use_rollout_sampling_replay=True,
+        loss_type="policy_loss",
+        advantage_estimator="grpo",
+        multimodal_keys=None,
+        rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
+        rollout_top_k=-1,
+        rollout_top_p=1.0,
+        custom_generate_function_path=None,
+        use_agentic_rollout=False,
+        rollout_engine_class_path=None,
+        load_debug_rollout_data=dump_path,
+        debug_train_only=train_only,
+    )
+    validate_sampling_replay_args(args)
+    for override, error in (
+        ({"rollout_temperature": 0.0}, "rollout_temperature"),
+        ({"advantage_estimator": "score_centering"}, "Score Centering or OPD"),
+        ({"use_opd": True}, "Score Centering or OPD"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            validate_sampling_replay_args(SimpleNamespace(**(vars(args) | override)))
+
+
+def test_sampling_replay_packs_empty_and_generated_rows_without_losing_boundaries():
+    import torch
+
+    from relax.utils.sampling_mask import RolloutSamplingMask
+    from relax.utils.utils import convert_samples_to_train_data
+
+    args = _args(
+        advantage_estimator="grpo",
+        use_rollout_sampling_replay=True,
+        reward_key=None,
+        rewards_normalization=False,
+        agentic_custom_advantage_path=None,
+        custom_reward_post_process_path=None,
+        multimodal_keys=None,
+    )
+    samples = [
+        Sample(
+            index=i,
+            prompt="p",
+            tokens=[1, *tokens],
+            response_length=len(tokens),
+            reward=0.0,
+            rollout_sampling_mask=RolloutSamplingMask.from_rows(rows),
+            rollout_log_probs=q,
+        )
+        for i, (tokens, rows, q) in enumerate([([], [], []), ([2, 3], [[2], [1, 3]], [0.0, math.log(0.5)])])
+    ]
+    batch = convert_samples_to_train_data(args, samples)
+    for field, dtype, expected in (
+        ("rollout_sampling_mask_ids", torch.int32, [[], [2, 1, 3]]),
+        ("rollout_sampling_mask_offsets", torch.int64, [[0], [0, 1, 3]]),
+    ):
+        assert batch[field].dtype == dtype
+        assert [row.tolist() for row in batch[field].unbind()] == expected
+    assert [len(q) for q in batch["rollout_log_probs"].unbind()] == [0, 2]

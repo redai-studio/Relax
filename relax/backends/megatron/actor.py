@@ -592,9 +592,11 @@ class MegatronTrainRayActor(TrainRayActor):
 
         if self.args.vocab_size is None:
             self.args.vocab_size = self.tokenizer.vocab_size
+        text_config = getattr(self.hf_config, "text_config", self.hf_config)
         if self.args.advantage_estimator == "score_centering":
-            text_config = getattr(self.hf_config, "text_config", self.hf_config)
             self.args.score_centering_vocab_size = text_config.vocab_size
+        if self.args.use_rollout_sampling_replay:
+            self.args.sampling_replay_vocab_size = text_config.vocab_size
         self._init_weight_management(
             with_ref=with_ref,
             with_opd_teacher=with_opd_teacher,
@@ -1366,7 +1368,12 @@ class MegatronTrainRayActor(TrainRayActor):
             vision = native_vision_forward()
         with timer(f"{store_prefix}log_probs"), vision:
             log_prob_func = get_log_probs_and_entropy
-            if collect_topk:
+            use_sampling_replay = self.args.use_rollout_sampling_replay and store_prefix == ""
+            if use_sampling_replay and collect_topk:
+                raise ValueError("Sampling Replay cannot be used with collect_topk.")
+            if use_sampling_replay:
+                log_prob_func = partial(log_prob_func, use_rollout_sampling_replay=True)
+            elif collect_topk:
                 log_prob_func = partial(log_prob_func, with_topk=True, topk_k=self.args.opd_log_prob_top_k)
             return forward_only(
                 log_prob_func,
@@ -2355,8 +2362,8 @@ class MegatronTrainRayActor(TrainRayActor):
         data_fields = ["tokens", "total_lengths", "response_lengths", "loss_masks", "rollout_log_probs"]
         if self.args.multimodal_keys is not None:
             data_fields.append("multimodal_train_inputs")
-        if self.args.use_rollout_routing_replay:
-            data_fields = replay_data_manager.register_consumer({"moe"}).fields(data_fields)
+        if kinds := rollout_kinds(self.args) & {"moe", "sampling"}:
+            data_fields = replay_data_manager.register_consumer(kinds).fields(data_fields)
 
         self._compute_log_probs_from_queue(
             rollout_id, "actor_log_probs", "", data_fields, routing_replay=self.args.use_rollout_routing_replay

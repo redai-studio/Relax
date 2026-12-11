@@ -590,3 +590,30 @@ async def test_image_processor_excludes_transport_cache_from_local_and_worker_in
     assert train_inputs is None
     assert received == [["raw-image"]]
     assert media["_opd_image_b64_cache"] == ["encoded-image"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image", [False, True], ids=["text", "image"])
+async def test_sampling_replay_captures_behavior_on_the_generated_suffix(native_generate, image):
+    rollout, args, sample, state, output, requests = native_generate
+    args.use_opd = False
+    args.use_rollout_sampling_replay = True
+    args.rollout_top_k, args.rollout_top_p, args.rollout_temperature = 2, 0.95, 1.0
+    args.multimodal_keys = {"image": "images"} if image else None
+    if not image:
+        sample.multimodal_inputs = None
+        state.tokenizer.encode = lambda *a, **kw: [1, 2]
+    output["meta_info"].update(
+        output_token_sampling_mask=[[10, 12], [11]],
+        output_token_sampling_logprobs=[[math.log(0.6), math.log(0.4)], [0.0]],
+    )
+    await rollout.generate(args, sample, {"max_new_tokens": 2})
+    (request,) = requests
+    assert request["return_sampling_mask"] and request["sampling_logprobs_mode"] == "support"
+    assert request["input_ids"] == ([1, 99, 2] if image else [1, 2])
+    assert request.get("return_prompt_token_ids", False) == image
+    assert sample.tokens == ([1, 99, 99, 99, 2] if image else [1, 2]) + [10, 11]
+    assert sample.rollout_log_probs == pytest.approx([math.log(0.6), 0.0])
+    restored = Sample.from_dict(sample.to_dict())
+    assert restored.rollout_sampling_mask.ids.tolist() == [10, 12, 11]
+    assert restored.rollout_sampling_mask.offsets.tolist() == [0, 2, 3]

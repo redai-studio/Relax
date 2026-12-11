@@ -29,6 +29,7 @@ from relax.utils.metrics.metric_utils import compute_rollout_step
 from relax.utils.misc import load_function
 from relax.utils.multimodal.stats import count_images, get_multimodal_token_counts
 from relax.utils.opd.opd_utils import OPD_ROLLOUT_LOG_SKIP_FIELDS
+from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
 from relax.utils.straggler import straggler_rollout_end
 from relax.utils.timer import Timer
 from relax.utils.training import train_metric_utils
@@ -456,6 +457,21 @@ def get_batch(
     """
 
     assert "tokens" in keys
+    sampling_reference = False
+    if "rollout_sampling_mask_ids" in keys and get_args().use_rollout_sampling_replay:
+        from megatron.core.utils import unwrap_model
+
+        from relax.distributed.replay_manager import replay_data_manager
+
+        sampling_reference = replay_data_manager.uses_references and (
+            model_chunk is None or unwrap_model(model_chunk).post_process
+        )
+    if sampling_reference:
+        keys = (
+            *[key for key in keys if key not in SAMPLING_MASK_FIELDS],
+            "rollout_replay_refs",
+            "sampling_replay_partition",
+        )
     replay_mm = False
     if isinstance(data_iterator, DataIterator):
         if getattr(get_args(), "use_rollout_mm_embedding_replay", False):
@@ -490,6 +506,12 @@ def get_batch(
     capture_training_input(batch)
     if isinstance(batch, PrepackedBatch):
         return batch
+
+    if sampling_reference:
+        from relax.distributed.replay_manager.sampling import materialize
+
+        batch = dict(batch)
+        materialize(batch, replay_data_manager.region(batch.pop("sampling_replay_partition")[0]))
 
     if pack_device is not None:
         for key, dtype in (
@@ -1703,6 +1725,8 @@ def log_rollout_data(
                 "agentic_group_ids",
                 "rollout_routed_experts",
                 "rollout_replay_refs",
+                "sampling_replay_partition",
+                *SAMPLING_MASK_FIELDS,
                 "rollout_topk_token_ids",
                 "rollout_topk_log_probs",
                 "rollout_topk_support_complete",
@@ -1994,8 +2018,11 @@ def move_tensors_to_device(data: Any, device: torch.device, *, non_blocking: boo
     if isinstance(data, dict):
         # MoonViT consumes grid_thws as Python geometry. Preserve host metadata
         # instead of copying it to CUDA only to synchronize it back in forward.
+        # Sampling replay also selects CSR rows on CPU before building its GPU mask.
         return {
-            k: v if k == "grid_thws" else move_tensors_to_device(v, device, non_blocking=non_blocking)
+            k: v
+            if k in ("grid_thws", *SAMPLING_MASK_FIELDS)
+            else move_tensors_to_device(v, device, non_blocking=non_blocking)
             for k, v in data.items()
         }
     if isinstance(data, list):

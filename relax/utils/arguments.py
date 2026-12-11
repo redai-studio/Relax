@@ -30,6 +30,7 @@ from relax.utils.opd.opd_utils import (
     validate_managed_opd_teacher_colocate_args,
     validate_opd_args,
 )
+from relax.utils.sampling_replay import validate_sampling_replay_args
 from relax.utils.training.eval_config import (
     EvalDatasetConfig,
     build_eval_dataset_configs,
@@ -2337,6 +2338,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="The rollout routing replay technique from https://arxiv.org/abs/2510.11370",
             )
             parser.add_argument(
+                "--use-rollout-sampling-replay",
+                action="store_true",
+                help="Replay SGLang's truncated sampling support when scoring tokens with the Megatron actor.",
+            )
+            parser.add_argument(
                 "--use-rollout-indexer-replay",
                 action="store_true",
                 default=False,
@@ -4150,6 +4156,7 @@ def apply_custom_config_overrides(args) -> None:
     # Check before normalization, as on the CLI path: conflicting coefficients
     # must not become valid merely because sync PPO later disables reward KL.
     validate_kl_coefficients(args)
+    validate_sampling_replay_args(args)
 
     if is_offline_mode(args):
         return
@@ -4515,6 +4522,7 @@ def relax_validate_args(args):
         )
 
     validate_kl_coefficients(args)
+    validate_sampling_replay_args(args)
 
     _validate_reinforce_plus_plus_args(args, is_offline)
 

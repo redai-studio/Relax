@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
 from .codecs import replay_codec
-from .config import ReplayConfig, default_reference_r3, get_store, rollout_kinds, validate_reference_training
+from .config import ReplayConfig, default_reference_delivery, get_store, rollout_kinds, validate_reference_training
 from .consumer import ConsumerRecord, ConsumerSource
 from .ref_data import FIELDS, REFERENCE_FIELD, ReplayRef, iter_refs, publisher_holds, register_kind
 
@@ -187,9 +187,9 @@ def _builtin_kinds() -> dict[str, ReplayKind]:
             FIELDS[kind],
             prefix + ".sglang:SGLangProducer",
             prefix + ".megatron:MegatronConsumer",
-            (("sglang", prefix + ".sglang:apply_sglang_patch"),),
+            () if kind == "sampling" else (("sglang", prefix + ".sglang:apply_sglang_patch"),),
         )
-        for kind in ("moe", "mm_embedding")
+        for kind in ("moe", "mm_embedding", "sampling")
     }
 
 
@@ -459,15 +459,15 @@ class ReplayManager:
             for sample in samples:
                 refs = sample.rollout_replay_refs
                 if not refs:
-                    raise RuntimeError("Reference mode requires SGLang-published replay manifests")
-                validate_sample(refs, sample.tokens)
+                    raise RuntimeError("Reference mode: missing replay manifest")
+                validate_sample(refs, sample.tokens, sample.response_length if "sampling" in refs else None)
                 for kind, field in FIELDS.items():
                     if field in required_fields and kind not in refs:
                         raise RuntimeError(f"Reference mode is missing {kind} replay")
                 values.append(refs)
             return {REFERENCE_FIELD: values}
 
-        unknown = required_fields - frozenset((FIELDS["moe"],))
+        unknown = required_fields - {FIELDS["moe"], FIELDS["sampling"]}
         if unknown:
             raise KeyError(f"Unsupported replay fields: {sorted(unknown)}")
         fields = {}
@@ -1263,7 +1263,7 @@ def enable_reference_replay() -> None:
 def configure_training_replay(args: Any, runtime_env: dict) -> None:
     """Resolve delivery on the driver and register worker hooks before Ray
     starts."""
-    if replay_data_manager.uses_references or default_reference_r3(args):
+    if replay_data_manager.uses_references or default_reference_delivery(args):
         enable_reference_replay()
     validate_reference_training(args)
     kinds = rollout_kinds(args)

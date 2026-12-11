@@ -1472,3 +1472,326 @@ async def test_registry_reclaim_survives_repeated_cancellation_and_waits_for_cap
         await asyncio.gather(*(task for task in (retirement, reserve) if task is not None), return_exceptions=True)
         store._writer.close()
         registry._reclaim_executor.shutdown(wait=True)
+
+
+@pytest.fixture
+def sampling_manager():
+    config = ReplayConfig(delivery="reference", run_id="a" * 32)
+    body = MemoryBody()
+    inventory = ReplayInventory(config, body.delete)
+    store = TQReplayStorage(config, inventory=inventory)
+    store._backend = body
+    try:
+        yield ReplayManager(config=config, store_factory=lambda: store)
+    finally:
+        store.close_run()
+
+
+@pytest.mark.parametrize("other", [None, "moe", "mm_embedding"])
+def test_sampling_reference_handoff_matches_full_rows(other, sampling_manager, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from relax.backends.megatron import data
+    from relax.distributed import replay_manager
+    from relax.distributed.replay_manager.mm_embedding import MMPublisher
+    from relax.distributed.replay_manager.sampling import materialize
+    from relax.utils import utils
+    from relax.utils.data.image_capture import validate_image_input_ids
+    from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS, RolloutSamplingMask
+    from relax.utils.types import Sample
+    from tests.cpu.utils.test_score_centering_capture import _args
+
+    manager = sampling_manager
+    store = manager.store()
+    body, inventory = store._backend, store._inventory
+    args = _args(
+        advantage_estimator="grpo",
+        use_rollout_sampling_replay=True,
+        use_rollout_routing_replay=other == "moe",
+        use_rollout_mm_embedding_replay=other == "mm_embedding",
+        save_debug_rollout_data=None,
+        reward_key=None,
+        rewards_normalization=False,
+        agentic_custom_advantage_path=None,
+        custom_reward_post_process_path=None,
+        multimodal_keys=None,
+    )
+    monkeypatch.setattr(utils, "replay_data_manager", manager)
+    monkeypatch.setattr(replay_manager, "replay_data_manager", manager)
+    monkeypatch.setattr(data, "get_args", lambda: args)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    producer = manager.register_producer({"sampling", other} if other else {"sampling"})
+    for step in range(2):
+        samples = []
+        for i, rows in enumerate(([], [[1], [1, 2]])):
+            image = other == "mm_embedding" and i == 1
+            prefix = [20, 20, 20, 20] if image else [3]
+            sample = Sample(
+                index=i,
+                tokens=prefix + [1] * len(rows),
+                response_length=len(rows),
+                reward=0.0,
+                rollout_sampling_mask=RolloutSamplingMask.from_rows(rows),
+                rollout_log_probs=[0.0, -0.7][: len(rows)],
+            )
+            if image:
+                validate_image_input_ids([20, 1, 1], sample.tokens, len(rows), 1, 20)
+            if other == "moe":
+                # Even an empty response has a prompt route.
+                sample.tokens.insert(0, 3)
+                value = np.ones((len(sample.tokens) - 1, 1, 1), dtype=np.int32)
+                sample.rollout_replay_refs = {
+                    "moe": producer._publish_response(value, kind="moe", tokens=sample.tokens)
+                }
+            if other == "mm_embedding":
+                media = []
+                if image:
+                    sample.multimodal_inputs = {"images": ["image"]}
+                    sample.multimodal_train_inputs = {"pixel_values": torch.ones(4, 1)}
+                    entry = MMPublisher(store, hidden_size=2048).publish(
+                        "a" * 64, np.zeros((4, 4096), dtype=np.uint8), [1, 4, 4]
+                    )
+                    media.append(entry)
+                sample.rollout_replay_refs = {"mm_embedding": {"version": 1, "media": media}}
+            samples.append(sample)
+        region = manager.region(f"train_{step}")
+        client = SimpleNamespace(async_put=AsyncMock())
+        asyncio.run(utils.put_rollout_batch(args, client, region.partition, samples))
+        wire = client.async_put.await_args.kwargs["data"]
+        assert all(field not in wire for field in SAMPLING_MASK_FIELDS)
+        if other is None:
+            from relax.distributed.replay_manager.consumer import materialize_debug_routes
+
+            saved = materialize_debug_routes(samples[1].to_dict())
+            assert not saved["rollout_replay_refs"] and saved["rollout_sampling_mask"]["ids"] == [1, 1, 2]
+        batch = {
+            "tokens": [s.tokens for s in samples],
+            "response_lengths": [s.response_length for s in samples],
+            "rollout_replay_refs": wire["rollout_replay_refs"].unbind(),
+        }
+        manager.register_consumer({"sampling"}).receive_references(batch)
+        assert all(set(row) == producer.kinds for row in batch["rollout_replay_refs"])
+        if other is None:
+            # Scoring and training may choose different orders and token budgets.
+            inputs = dict(
+                batch,
+                tokens=[torch.tensor(s.tokens) for s in samples],
+                total_lengths=[len(s.tokens) for s in samples],
+                loss_masks=[torch.ones(s.response_length) for s in samples],
+                sampling_replay_partition=[region.partition] * len(samples),
+            )
+            keys = ["tokens", "total_lengths", "response_lengths", "loss_masks", *SAMPLING_MASK_FIELDS]
+            for plan in ([[1, 0]], [[0], [1]]):
+                iterator = data.DataIterator(inputs, micro_batch_indices=plan)
+                for indices in plan:
+                    packed = data.get_batch(iterator, keys, pad_multiplier=1, pack_device=torch.device("cpu"))
+                    assert isinstance(packed, data.PrepackedBatch)
+                    assert data.get_batch(iter([(packed, None)]), keys) is packed
+                    for i, actual_ids, actual_offsets in zip(
+                        indices, *(packed[k] for k in SAMPLING_MASK_FIELDS), strict=True
+                    ):
+                        assert torch.equal(actual_ids, samples[i].rollout_sampling_mask.ids)
+                        assert torch.equal(actual_offsets, samples[i].rollout_sampling_mask.offsets)
+        materialize(batch, region)
+        for i, sample in enumerate(samples):
+            for field, expected in zip(
+                SAMPLING_MASK_FIELDS,
+                (sample.rollout_sampling_mask.ids, sample.rollout_sampling_mask.offsets),
+                strict=True,
+            ):
+                actual = batch[field][i]
+                assert actual.dtype == expected.dtype and actual.numpy().tobytes() == expected.numpy().tobytes()
+        region.retire()
+        assert not inventory.state["objects"] and not body.blocks and inventory._used_bytes == 0
+
+
+def test_sampling_4k_body_uses_byte_sized_chunks_and_batch_reads(sampling_manager, record_property):
+    from relax.distributed.replay_manager.ref_data import encode_refs
+    from relax.distributed.replay_manager.sampling import materialize
+    from relax.utils.sampling_mask import RolloutSamplingMask
+    from relax.utils.types import Sample
+
+    manager = sampling_manager
+    store = manager.store()
+    body, inventory = store._backend, store._inventory
+    for i, width in enumerate((None, 64)):
+        rows = [list(range(width or (1 if t % 3 == 0 else 2))) for t in range(4096)]
+        mask = RolloutSamplingMask.from_rows(rows)
+        sample = Sample(tokens=[7] + [0] * len(mask), response_length=len(mask), rollout_sampling_mask=mask)
+        desc = manager.register_producer({"sampling"}).publish_sampling(sample)
+        sample.rollout_replay_refs = {"sampling": desc}
+        region = manager.region(f"train_{i}")
+
+        async def write():
+            pass
+
+        asyncio.run(region.put([sample], write))
+        full = mask.offsets.nbytes + mask.ids.nbytes
+        assert sum(x.nbytes for x in body.blocks.values()) == full
+        assert desc["chunk_rows"] == 262144
+        assert len(body.blocks) == (1 if width is None else 2)
+        wire = manager.pack("rollout_replay_refs", [sample.rollout_replay_refs])
+        row_bytes = wire.values().nbytes
+        assert row_bytes == len(encode_refs(sample.rollout_replay_refs)) < full
+        record_property(
+            f"width_{width}", str((mask.ids.numel(), len(body.blocks), full, row_bytes, inventory._used_bytes))
+        )
+        batch = {"response_lengths": [len(mask)], "rollout_replay_refs": [sample.rollout_replay_refs]}
+        materialize(batch, region)
+        assert torch.equal(batch["rollout_sampling_mask_ids"][0], mask.ids)
+        assert torch.equal(batch["rollout_sampling_mask_offsets"][0], mask.offsets)
+        region.retire()
+        assert not inventory.state["objects"] and not body.blocks
+
+
+def _sampling_gloo_worker(rank, rendezvous, direct, replayed):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from relax.backends.megatron import loss
+    from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", rank=rank, world_size=4, init_method=rendezvous, timeout=timedelta(seconds=90))
+    try:
+        tp_groups = [dist.new_group([0, 1]), dist.new_group([2, 3])]
+        cp_groups = [dist.new_group([0, 2]), dist.new_group([1, 3])]
+        cp, tp = divmod(rank, 2)
+        tokens = torch.tensor([5, 4, 3, 2, 1, 6, 0, 7])
+        args = SimpleNamespace(
+            advantage_estimator="grpo",
+            qkv_format="thd",
+            rollout_temperature=0.7,
+            entropy_coef=0.0,
+            use_rollout_sampling_replay=True,
+            true_on_policy_mode=True,
+            use_opsm=False,
+            use_tis=False,
+            use_kl_loss=False,
+            use_opd=False,
+            get_mismatch_metrics=False,
+            use_rollout_logprobs=False,
+            loss_type="policy_loss",
+            eps_clip=0.2,
+            eps_clip_high=0.2,
+            log_probs_chunk_size=-1,
+            sampling_replay_vocab_size=8,
+            custom_pg_loss_reducer_function_path=None,
+            opd_loss_coef=0.0,
+            opd_token_selection="student_sampled",
+            opd_log_prob_top_k=0,
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            for prefix, group, r in (("tensor", tp_groups[cp], tp), ("context", cp_groups[tp], cp)):
+                for suffix, val in (("world_size", 2), ("rank", r), ("group", group)):
+                    mp.setattr(
+                        loss.mpu,
+                        f"get_{prefix}{'_model' if prefix == 'tensor' else ''}_parallel_{suffix}",
+                        lambda v=val: v,
+                    )
+            score, mask = loss.get_log_probs_and_entropy, loss.sampling_replay_keep_mask
+            for gathered in (False, True):
+                args.allgather_cp = gathered
+                positions = range(4 * cp, 4 * cp + 4) if gathered else ([0, 1, 6, 7] if cp == 0 else [2, 3, 4, 5])
+                values = torch.arange(64).reshape(8, 8).float().sin()[list(positions), tp * 4 : (tp + 1) * 4]
+                outcomes = []
+                for ids, offsets in (direct, replayed):
+                    captured = []
+
+                    def observe_mask(*a, **kw):
+                        result = mask(*a, **kw)
+                        captured.append(result)
+                        return result
+
+                    def observe_score(*a, **kw):
+                        result = score(*a, **kw)
+                        captured.extend(result[1]["log_probs"])
+                        return result
+
+                    logits = values.unsqueeze(0).clone().requires_grad_()
+                    batch = {
+                        "unconcat_tokens": [tokens],
+                        "response_lengths": [4],
+                        "total_lengths": [8],
+                        "padded_total_lengths": [8],
+                        "loss_masks": [torch.ones(4)],
+                        "advantages": [torch.arange(1, 2 if cp == 0 else 4).float()],
+                        SAMPLING_MASK_FIELDS[0]: [ids],
+                        SAMPLING_MASK_FIELDS[1]: [offsets],
+                    }
+                    with (
+                        patch.object(loss, "get_log_probs_and_entropy", observe_score),
+                        patch.object(loss, "sampling_replay_keep_mask", observe_mask),
+                    ):
+                        objective, _ = loss.policy_loss_function(args, batch, logits, torch.mean)
+                        objective.backward()
+                    outcomes.append([*captured, objective, logits.grad])
+                assert len(outcomes[0]) >= 4 and outcomes[0][-1].abs().sum() > 0
+                for a, b in zip(*outcomes, strict=True):
+                    torch.testing.assert_close(a, b, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sampling_gloo_tp2_cp2_matches_direct_policy(sampling_manager, tmp_path):
+    from unittest.mock import AsyncMock
+
+    from relax.distributed.replay_manager.sampling import materialize
+    from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS, RolloutSamplingMask
+    from relax.utils.types import Sample
+
+    mask = RolloutSamplingMask.from_rows([[1, 5], [0, 6, 2], [0], [3, 7]])
+    sample = Sample(tokens=[5, 4, 3, 2, 1, 6, 0, 7], response_length=4, rollout_sampling_mask=mask)
+    sampling_manager.register_producer({"sampling"}).publish_sampling_batch([sample])
+    region = sampling_manager.region("train_0")
+    asyncio.run(region.put([sample], AsyncMock()))
+    batch = {"rollout_replay_refs": [sample.rollout_replay_refs], "response_lengths": [4]}
+    materialize(batch, region)
+    region.retire()
+    torch.multiprocessing.spawn(
+        _sampling_gloo_worker,
+        nprocs=4,
+        args=(
+            (tmp_path / "sampling_gloo").as_uri(),
+            (mask.ids, mask.offsets),
+            tuple(batch[key][0] for key in SAMPLING_MASK_FIELDS),
+        ),
+    )
+
+
+@pytest.mark.parametrize("env,colocate,reference", [(None, True, True), ("0", True, False), (None, False, False)])
+def test_online_sampling_delivery_matches_r3(monkeypatch, env, colocate, reference):
+    from relax.distributed.replay_manager.config import default_reference_delivery
+    from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
+
+    args = SimpleNamespace(
+        train_backend="megatron",
+        fully_async=False,
+        hybrid=False,
+        colocate=colocate,
+        qkv_format="thd",
+        debug_train_only=False,
+        load_debug_rollout_data=None,
+        load_forge_rollout_data=False,
+        rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
+        custom_generate_function_path=None,
+        custom_convert_samples_to_train_data_path=None,
+        rollout_external=False,
+        use_rollout_sampling_replay=True,
+    )
+    if env is None:
+        monkeypatch.delenv("RELAX_REPLAY_REFERENCES", raising=False)
+    else:
+        monkeypatch.setenv("RELAX_REPLAY_REFERENCES", env)
+    assert default_reference_delivery(args) == reference
+    args.use_rollout_sampling_replay = False
+    args.use_rollout_routing_replay = True
+    assert default_reference_delivery(args) == reference
+    config = ReplayConfig(delivery="reference" if reference else "full")
+    assert config.fields([], kinds=["sampling"]) == (
+        ["rollout_replay_refs"] if reference else list(SAMPLING_MASK_FIELDS)
+    )

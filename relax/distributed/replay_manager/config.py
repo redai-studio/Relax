@@ -44,13 +44,22 @@ class ReplayConfig:
         )
 
     def fields(self, fields: Sequence[str], *, kinds: Iterable[str] = ()) -> list[str]:
+        from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
+
         replay = [FIELDS[kind] for kind in sorted(kinds)]
         result = list(dict.fromkeys([*fields, *replay]))
         if self.delivery == "reference":
-            has_replay = bool(set(FIELDS.values()).intersection(result))
-            result = [field for field in result if field not in FIELDS.values()]
+            managed = set(FIELDS.values()).union(SAMPLING_MASK_FIELDS)
+            has_replay = bool(managed.intersection(result))
+            result = [field for field in result if field not in managed]
             if has_replay and REFERENCE_FIELD not in result:
                 result.append(REFERENCE_FIELD)
+        elif FIELDS["sampling"] in result:
+            result = list(
+                dict.fromkeys(
+                    f for key in result for f in (SAMPLING_MASK_FIELDS if key == FIELDS["sampling"] else (key,))
+                )
+            )
         return result
 
 
@@ -67,6 +76,7 @@ def rollout_kinds(args: Any) -> frozenset[str]:
     return frozenset(
         kind
         for kind, flag in (
+            ("sampling", "use_rollout_sampling_replay"),
             ("moe", "use_rollout_routing_replay"),
             ("mm_embedding", "use_rollout_mm_embedding_replay"),
         )
@@ -78,7 +88,7 @@ def _supports_reference_training(args: Any, kinds: frozenset[str]) -> bool:
     if args.train_backend != "megatron":
         return False
     if args.fully_async or args.hybrid:
-        return kinds.issubset({"moe", "mm_embedding"})
+        return kinds.issubset({"moe", "mm_embedding", "sampling"})
     return args.colocate
 
 
@@ -92,18 +102,20 @@ def _r3_unsupported_layout(args: Any) -> str | None:
     return None
 
 
-def default_reference_r3(args: Any) -> bool:
-    """Select reference delivery for online R3 when the user leaves it
-    unset."""
+def default_reference_delivery(args: Any) -> bool:
+    """Select reference delivery for online route or sampling replay when the
+    user leaves it unset."""
     from relax.engine.sft.runtime import is_offline_mode
 
+    kinds = rollout_kinds(args)
     return (
-        getattr(args, "use_rollout_routing_replay", False)
+        bool(kinds & {"moe", "sampling"})
         and not os.environ.get("RELAX_REPLAY_REFERENCES", "").strip()
-        and _supports_reference_training(args, rollout_kinds(args))
+        and _supports_reference_training(args, kinds)
         and _r3_unsupported_layout(args) is None
         and not is_offline_mode(args)
         and not args.debug_train_only
+        and args.load_debug_rollout_data is None
         and not args.load_forge_rollout_data
         and args.rollout_function_path
         in {"relax.engine.rollout.sglang_rollout.generate_rollout", "relax.agentic.rollout.generate_rollout"}
@@ -131,7 +143,7 @@ def validate_reference_training(args: Any) -> None:
         )
     if not _supports_reference_training(args, kinds):
         raise ValueError(
-            "Reference replay requires colocated Megatron training, or hybrid/fully-async Megatron for R3 and frozen visual embeddings"
+            "Reference replay requires colocated Megatron training, or hybrid/fully-async Megatron for route, sampling and frozen visual embedding replay"
         )
     if "moe" in kinds and (layout := _r3_unsupported_layout(args)) is not None:
         raise ValueError(f"Reference R3 does not support {layout}")
