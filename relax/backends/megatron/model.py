@@ -150,7 +150,7 @@ def _find_lm_output_layer(model: torch.nn.Module) -> torch.nn.Module | None:
 def _native_mtp_output_calls(args: Namespace, model: torch.nn.Module) -> int:
     from relax.models.common.chunked_mtp_loss import should_chunk_mtp_loss
 
-    if not getattr(args, "enable_mtp_training", False):
+    if not args.enable_mtp_training:
         return 0
     owner = _find_lm_output_layer_owner(model)
     if owner is None:
@@ -2651,7 +2651,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         restore_draft_supplement = None
         try:
             hf_config = getattr(getattr(bridge, "hf_pretrained", None), "config", None)
-            if getattr(hf_config, "model_type", None) == "glm5_next" and getattr(args, "loss_type", None) == "sft":
+            if getattr(hf_config, "model_type", None) == "glm5_next" and args.loss_type == "sft":
                 from relax.models.glm53_flash import supplement_draft_weights
 
                 restore_draft_supplement = supplement_draft_weights(

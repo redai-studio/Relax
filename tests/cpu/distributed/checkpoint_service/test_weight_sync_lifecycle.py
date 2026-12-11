@@ -61,7 +61,7 @@ def rollout_backend(monkeypatch):
     backend._use_bridge = backend._lora_merge_mode = backend._lora_adapter_mode = False
     backend._group_name = "pp0"
     backend._is_pp_src_rank = True
-    backend.args = SimpleNamespace(num_experts=4)
+    backend.args = SimpleNamespace(num_experts=4, qwen_ple_skip_frozen_sync=False)
     backend.param_filter = WeightSyncFilter(backend.args, [])
     backend.quantization_config = None
     backend.rollout_engines = {0: Mock()}

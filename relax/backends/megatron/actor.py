@@ -693,7 +693,7 @@ class MegatronTrainRayActor(TrainRayActor):
             shared_cpu_buffers=shared_cpu_buffers,
             pack_host_tags=(
                 ("actor",)
-                if getattr(args, "use_shard_p2p_weight_sync", False)
+                if args.use_shard_p2p_weight_sync
                 and args.colocate
                 and not getattr(args, "sglang_enable_dp_attention", False)
                 and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA

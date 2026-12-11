@@ -29,7 +29,7 @@ def validate_actor_weight_retention(args, *, role: str, with_ref: bool, with_tea
     # Required lifecycle: one Actor snapshot, consumed by synchronous rollout.
     if is_offline_mode(args) or args.fully_async or args.hybrid:
         return "requires the synchronous Actor-to-rollout lifecycle"
-    if role != "actor" or with_ref or with_teacher or getattr(args, "keep_old_actor", False):
+    if role != "actor" or with_ref or with_teacher or args.keep_old_actor:
         return "requires a single actor snapshot"
     if getattr(args, "optimizer", "adam") != "adam":
         return "requires optimizer=adam (including its AdamW mode)"
@@ -39,10 +39,10 @@ def validate_actor_weight_retention(args, *, role: str, with_ref: bool, with_tea
         if not getattr(args, name, False):
             return f"requires {name}"
 
-    resource = getattr(args, "resource", {})
+    resource = args.resource
     actor_gpus = resource.get("actor", (0, 0))[1]
     rollout_gpus = resource.get("rollout", (0, 0))[1]
-    engine_size = getattr(args, "rollout_num_gpus_per_engine", None)
+    engine_size = args.rollout_num_gpus_per_engine
     if not actor_gpus or actor_gpus != rollout_gpus:
         return "requires equal Actor and rollout GPU counts"
     if type(engine_size) is not int or engine_size <= 0 or actor_gpus % engine_size:
@@ -54,7 +54,7 @@ def validate_actor_weight_retention(args, *, role: str, with_ref: bool, with_tea
 
     if getattr(args, "use_megatron_fsdp", False):
         return "selective offload releases Megatron-FSDP shard storage before GPU weight sync"
-    if getattr(args, "megatron_to_hf_mode", None) != "bridge":
+    if args.megatron_to_hf_mode != "bridge":
         return "raw export uses different snapshot keys from the retained-weight getter"
     if (is_lora_enabled(args) and is_lora_adapter_mode(args)) or getattr(
         args, "colocate_expert_weight_routing", False
@@ -62,7 +62,7 @@ def validate_actor_weight_retention(args, *, role: str, with_ref: bool, with_tea
         return "adapter and expert-routing protocols resume generation before Actor weight release"
     if is_managed_opd_teacher_enabled(args):
         return "managed teacher onload is not connected to the retained-weight lifecycle"
-    if getattr(args, "rollout_external", False):
+    if args.rollout_external:
         return "external rollout is outside the managed offload and completion protocol"
     if (
         getattr(args, "nccl_ub", False)

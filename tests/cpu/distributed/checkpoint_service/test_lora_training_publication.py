@@ -30,7 +30,7 @@ def backends(monkeypatch):
     for _rank in range(2):
         events = []
         backend = object.__new__(device_direct.DeviceDirectBackend)
-        backend.args = SimpleNamespace(num_experts=0, rollout_http_timeout=10)
+        backend.args = SimpleNamespace(num_experts=0, rollout_http_timeout=10, qwen_ple_skip_frozen_sync=False)
         backend.param_filter = WeightSyncFilter(backend.args, [])
         backend._raw_sync_world_size = backend._raw_target_world_size = 1
         backend.weight_version = 0
