@@ -87,11 +87,11 @@ help:
 	@echo "  Existing remote images are skipped; DO_PUSH=0 checks local images"
 
 install:
-	python -m pip install -e '.[examples]'
+	pip install -e '.[examples]'
 
 test:
-	python -m pip install --group test
-	python -m pytest tests/
+	pip install --group test
+	pytest tests/
 
 lint:
 	ruff check relax/

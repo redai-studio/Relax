@@ -41,8 +41,8 @@ python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
 
 # 安装示例和测试依赖（pip 25.1+）
-python -m pip install 'pip>=25.1'
-python -m pip install -e '.[examples]' --group test
+pip install 'pip>=25.1'
+pip install -e '.[examples]' --group test
 
 # 安装并启用 pre-commit 钩子
 pip install pre-commit

@@ -41,8 +41,8 @@ python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
 
 # Install the example and test dependencies (pip 25.1+)
-python -m pip install 'pip>=25.1'
-python -m pip install -e '.[examples]' --group test
+pip install 'pip>=25.1'
+pip install -e '.[examples]' --group test
 
 # Install pre-commit and register Git hooks
 pip install pre-commit

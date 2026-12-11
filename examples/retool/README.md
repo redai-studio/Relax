@@ -5,7 +5,7 @@
 ## Requirements
 
 - A single Linux node with eight GPUs; the recorded run used eight 80 GB GPUs, TP2 and BF16.
-- The [Relax runtime image](../../README.md#installation) and its matching Megatron-LM checkout. Install the repository with `python -m pip install --no-deps -e .` inside that environment; the preparation commands also use `datasets`, `huggingface_hub`, `pyarrow` and `transformers`.
+- The [Relax runtime image](../../README.md#installation) and its matching Megatron-LM checkout. Install the repository with `pip install --no-deps -e .` inside that environment; the preparation commands also use `datasets`, `huggingface_hub`, `pyarrow` and `transformers`.
 - Root access for the Python execution service, with either a supported Landlock kernel or Apptainer with the namespaces required by the sandbox. Set `RETOOL_SANDBOX_BACKEND=landlock`, `apptainer` or `auto` (Landlock first).
 - A new directory on persistent storage for inputs, checkpoints, TensorBoard events and evaluation results. Keep the separate Ray runtime path short and on local storage: its complete Unix socket path must fit within 107 bytes.
 - Network access to the public model and datasets during preparation. Download proxies are optional and are removed from training and tool-execution child environments.

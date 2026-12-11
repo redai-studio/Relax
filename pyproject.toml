@@ -84,13 +84,6 @@ examples = [
     "openai",    # examples/deepeyes_agentic and examples/search_r1 call the rollout API
     "pandas",    # examples/on_policy_distillation/{eopd,mopd} prepare parquet data
 ]
-# Keep the legacy backend extras accepted by existing install commands.
-gpu = []
-math = []
-vllm = []
-sglang = []
-mcore = []
-transferqueue = []
 
 [dependency-groups]
 test = ["pytest", "pytest-asyncio", "pytest-xdist"]
@@ -148,7 +141,7 @@ fallback-version = "0+unknown"
 describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match", "v[0-9]*"]
 
 [tool.hatch.build.targets.sdist]
-only-include = ["relax", "examples", "scripts", "tests", "configs", "README.md", "LICENSE", "pyproject.toml", "requirements.txt"]
+only-include = ["relax", "examples", "scripts", "tests", "configs", "README.md", "LICENSE", "pyproject.toml"]
 
 [tool.hatch.build.targets.wheel]
 include = [

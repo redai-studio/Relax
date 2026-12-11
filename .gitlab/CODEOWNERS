@@ -133,7 +133,6 @@ tests/                     @ningbenzhe @lijiaxing @yangrui6
 docker/                    @lijiaxing
 Makefile                   @yangrui6
 pyproject.toml             @yangrui6
-requirements.txt           @yangrui6
 CONTRIBUTING.md            @yangrui6
 .pre-commit-config.yaml    @yangrui6
 

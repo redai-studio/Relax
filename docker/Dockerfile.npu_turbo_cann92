@@ -176,9 +176,11 @@ FROM train AS relax
 
 WORKDIR /root
 
-COPY requirements.txt pyproject.toml /opt/relax/
+COPY pyproject.toml docker/scripts/print_runtime_requirements.py /opt/relax/
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
-    pip install -r /opt/relax/requirements.txt --no-cache-dir && \
+    python /opt/relax/print_runtime_requirements.py /opt/relax/pyproject.toml > /tmp/relax-deps.txt && \
+    pip install --no-cache-dir -r /tmp/relax-deps.txt && \
+    rm /tmp/relax-deps.txt && \
     pip_install --no-cache-dir 'pip>=25.1' && \
     pip_install --group /opt/relax/pyproject.toml:ascend
 

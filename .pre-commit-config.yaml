@@ -51,17 +51,6 @@ repos:
         exclude_types: [yaml, toml]
   - repo: local
     hooks:
-      - id: export-requirements
-        name: Export default and example requirements
-        language: python
-        additional_dependencies: ["hatch==1.18.2"]
-        entry: >-
-          bash -ec '
-            runtime=$(hatch dep show requirements --project-only);
-            examples=$(hatch dep show requirements --project-only --feature examples);
-            printf "%s\n" "# Generated from pyproject.toml by pre-commit (export-requirements)." "$runtime" "" "# examples" "$examples" > requirements.txt'
-        files: ^(pyproject\.toml|requirements\.txt)$
-        pass_filenames: false
       - id: docformatter
         name: docformatter
         entry: python .pre-commit-hooks/docformatter_compat.py --in-place --wrap-descriptions 79

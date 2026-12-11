@@ -178,14 +178,15 @@ RUN wget -q https://github.com/apptainer/apptainer/releases/download/v1.4.1/appt
     rm -rf /var/lib/apt/lists/*
 
 # Preserve the ROCm base ABI when installing Relax and example dependencies.
-COPY requirements.txt pyproject.toml /opt/relax/
+COPY pyproject.toml docker/scripts/print_runtime_requirements.py /opt/relax/
 RUN --mount=type=bind,source=docker/patch/transferqueue/9784ad0-assignment-transform.patch,target=/tmp/tq-assignment.patch \
     python -c 'import importlib.metadata as m; keep = ("torch", "torchvision", "torchaudio", "triton", "numpy", "sglang", "sglang-router", "transformer-engine", "apex", "flash-attn", "aiter"); print("\n".join("{}=={}".format(d.metadata["Name"], d.version) for d in m.distributions() if d.metadata["Name"].lower().replace("_", "-") in keep))' > /tmp/rocm-constraints.txt && \
-    sed -E '/^(numpy|pyarrow|huggingface-hub|av)([^[:alnum:]_.-]|$)/d' /opt/relax/requirements.txt > /tmp/requirements.txt && \
+    python /opt/relax/print_runtime_requirements.py /opt/relax/pyproject.toml > /tmp/relax-deps.txt && \
+    sed -i -E '/^(numpy|pyarrow|huggingface[-_.]+hub|av)([^[:alnum:]_.-]|$)/Id' /tmp/relax-deps.txt && \
     pip install --no-cache-dir 'pip>=25.1' && \
     pip install --no-cache-dir -c "$PIP_CONSTRAINT" -c /tmp/rocm-constraints.txt \
-        -r /tmp/requirements.txt --group /opt/relax/pyproject.toml:rocm && \
-    rm /tmp/requirements.txt && \
+        -r /tmp/relax-deps.txt --group /opt/relax/pyproject.toml:rocm && \
+    rm /tmp/relax-deps.txt && \
     pip install --no-cache-dir --no-deps tensordict==0.10.0 pyvers==0.1.0 && \
     pip install --no-cache-dir --no-deps "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@9784ad0d8a5f0db93ff8326379ab2a6d06e640a0" && \
     TQ_SITE="$(python -c 'import importlib.util; from pathlib import Path; print(Path(importlib.util.find_spec("transfer_queue").origin).parent.parent)')" && \

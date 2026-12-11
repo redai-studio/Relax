@@ -74,7 +74,7 @@ python -m tools.mopd.pack_teacher_pair \
 
 ```bash
 # 独立数据准备环境；官方 Relax 镜像已包含这些依赖
-python -m pip install datasets pandas huggingface-hub
+pip install datasets pandas huggingface-hub
 
 # GSM8K + Geometry3K
 python -c "

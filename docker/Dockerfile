@@ -240,12 +240,14 @@ RUN for sources in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt
     && rm apptainer_1.4.1_amd64.deb \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt /tmp/requirements.txt
+COPY pyproject.toml docker/scripts/print_runtime_requirements.py /opt/relax/
 
 RUN --mount=type=bind,from=transferqueue_builder,source=/opt/tq-wheels,target=/tmp/tq-wheels \
     pip install --no-cache-dir "ray[default,serve]==2.56.1" && \
     pip install --ignore-installed PyJWT && \
-    pip install -r /tmp/requirements.txt --no-cache-dir && \
+    python /opt/relax/print_runtime_requirements.py /opt/relax/pyproject.toml > /tmp/relax-deps.txt && \
+    pip install --no-cache-dir -r /tmp/relax-deps.txt && \
+    rm /tmp/relax-deps.txt && \
     pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
     python -m pip install --no-index --no-deps --force-reinstall \
         /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4-py3-none-any.whl
@@ -316,7 +318,6 @@ COPY --from=hybridep_builder /opt/ep-wheels /tmp/ep-wheels
 COPY docker/patch/transformer_engine/2.14.1-cu12-wheel-tag.patch /opt/relax/te-wheel-tag.patch
 # Frontend 1.31.0+cu12 uses the same SM90 top-k clamps as 1.30.0 with CuTe DSL 4.6.2.
 COPY docker/patch/cudnn/1.30.0-dsa-sm90-signature-cache.patch /tmp/cudnn-dsa-sm90-signature-cache.patch
-COPY pyproject.toml /opt/relax/
 # Resolve late so existing compiled layers remain cached. NIXL packages both
 # backends, but dispatches to cu12 based on Torch; this does not change CUDA.
 # Pin Qwen3.8 HF support without replacing the CUDA/Torch/TE/DeepEP stack.

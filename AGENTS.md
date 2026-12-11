@@ -115,7 +115,7 @@ CRITICAL: 以下规则不可违反。
 ## Development Workflow
 
 ```bash
-python -m pip install -e '.[examples]' --group test   # 开发环境，pip 25.1+
+pip install -e '.[examples]' --group test   # 开发环境，pip 25.1+
 pre-commit run --all-files           # lint + format（等同 make format）
 make docs-dev                       # 启动 VitePress 文档开发服务器
 ```

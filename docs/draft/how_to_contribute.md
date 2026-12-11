@@ -5,7 +5,7 @@
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[examples]'
+pip install -e '.[examples]'
 ```
 
 2. Run training (see `scripts/` for example launch scripts):

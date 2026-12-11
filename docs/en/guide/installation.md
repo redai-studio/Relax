@@ -120,7 +120,7 @@ git clone https://github.com/redai-studio/Relax.git
 cd Relax
 
 # Install Relax and the dependencies used by the examples
-python -m pip install -e '.[examples]'
+pip install -e '.[examples]'
 
 # Set environment variable for example scripts
 export RELAX="your relax path"
@@ -128,7 +128,7 @@ export RELAX="your relax path"
 export PYTHONPATH=your_relax_path:$PYTHONPATH
 ```
 
-For the framework alone, use `python -m pip install -e .`. The official runtime images install both the default and example dependencies with platform-specific versions. Inside a matching image, register your checkout with `python -m pip install --no-deps -e .`.
+For the framework alone, use `pip install -e .`. The official runtime images install both the default and example dependencies with platform-specific versions. Inside a matching image, register your checkout with `pip install --no-deps -e .`.
 
 Fully async training currently requires a training image built with
 [Relax's TransferQueue patch](https://github.com/redai-studio/Relax/blob/main/docker/patch/transferqueue/README.md).
