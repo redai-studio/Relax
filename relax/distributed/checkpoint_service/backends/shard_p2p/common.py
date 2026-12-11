@@ -121,6 +121,8 @@ def shard_p2p_admission_reason(
         return "Megatron FSDP enabled"
     if getattr(args, "sglang_speculative_algorithm", None):
         return "speculative decoding enabled"
+    if getattr(args, "sglang_enable_dp_attention", False):
+        return "DP attention enabled"
     if getattr(args, "enable_mtp_training", False):
         return "MTP training enabled"
     return None

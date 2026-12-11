@@ -52,7 +52,6 @@ from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
 from relax.utils.logging_utils import get_logger
 
 from .native_expert_layout import static_expert_layout
-from .quantized_expert_layout import quantized_expert_targets
 from .tp_shard_adapters import full_copy_module, needs_native_refresh, target_parameter
 from .tp_shard_layout import _linear_module, _target_regions
 
@@ -432,16 +431,6 @@ def describe_target_regions(
     # 2. BF16 FusedMoE (`UnquantizedFusedMoEMethod`)
     results.extend(_bf16_fused_moe_targets(model, candidate_specs, modules, params, aliased))
 
-    # 3. Quantized FP8 / MXFP4 FusedMoE experts
-    quant_candidates = {hf: [hf] for hf, spec in candidate_specs.items() if spec.get("dtype") != str(torch.bfloat16)}
-    if quant_candidates:
-        quant_targets, _ = quantized_expert_targets(model, quant_candidates, candidate_specs, modules, params, aliased)
-        for param_name, regions in sorted(quant_targets.items()):
-            nbytes = params[param_name].numel() * params[param_name].element_size()
-            for region in regions:
-                region["nbytes"] = nbytes
-                results.append(region)
-
     return results
 
 
@@ -663,38 +652,60 @@ def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
 @torch.no_grad()
 def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]]) -> None:
     """SGLang custom_weight_loader entry point for Shard P2P."""
-    cmd = decode_command(weights)
-    op = cmd["op"]
     tp_rank, pp_rank, local_rank, engine_cpu_group = _get_worker_context()
-
-    if op == "init_endpoint":
-        reply = _handle_init_endpoint(model, cmd, tp_rank, pp_rank, local_rank)
-    elif op == "bind_schedule":
-        reply = _handle_bind_schedule(model, cmd, tp_rank)
-    elif op == "execute_sync":
-        reply = _handle_execute_sync(model, cmd)
-    elif op == "fingerprints":
-        reply = _handle_fingerprints(model, tp_rank)
-        reply["pp_rank"] = pp_rank
-        reply["local_rank"] = local_rank
-    elif op == "zero_params":
-        reply = _handle_zero_params(model, tp_rank)
-    elif op == "retire":
-        state = model.__dict__.pop("_relax_shard_p2p_state", None)
-        if state is not None:
-            for ch in state.local_channels.values():
-                ch.close()
-            state.local_channels.clear()
-            state.pool.close()
-        reply = {"rollout_rank": local_rank, "retired": True}
-    else:
-        raise ValueError(f"Unsupported Shard P2P control op: {op}")
+    op = "unknown"
+    try:
+        cmd = decode_command(weights)
+        op = str(cmd["op"])
+        if op == "init_endpoint":
+            reply = _handle_init_endpoint(model, cmd, tp_rank, pp_rank, local_rank)
+        elif op == "bind_schedule":
+            reply = _handle_bind_schedule(model, cmd, tp_rank)
+        elif op == "execute_sync":
+            reply = _handle_execute_sync(model, cmd)
+        elif op == "fingerprints":
+            reply = _handle_fingerprints(model, tp_rank)
+            reply["pp_rank"] = pp_rank
+            reply["local_rank"] = local_rank
+        elif op == "zero_params":
+            reply = _handle_zero_params(model, tp_rank)
+        elif op == "retire":
+            state = model.__dict__.pop("_relax_shard_p2p_state", None)
+            if state is not None:
+                for ch in state.local_channels.values():
+                    ch.close()
+                state.local_channels.clear()
+                state.pool.close()
+            reply = {"rollout_rank": local_rank, "retired": True}
+        else:
+            raise ValueError(f"Unsupported Shard P2P control op: {op}")
+        entry: dict[str, Any] = {"ok": True, "reply": reply}
+    except Exception as exc:
+        entry = {
+            "ok": False,
+            "op": op,
+            "tp_rank": tp_rank,
+            "pp_rank": pp_rank,
+            "local_rank": local_rank,
+            "error": str(exc) or type(exc).__name__,
+        }
 
     if engine_cpu_group is not None and dist.is_initialized() and dist.get_world_size(engine_cpu_group) > 1:
-        replies = [None] * dist.get_world_size(engine_cpu_group)
-        dist.all_gather_object(replies, reply, group=engine_cpu_group)
+        entries: list[dict[str, Any] | None] = [None] * dist.get_world_size(engine_cpu_group)
+        dist.all_gather_object(entries, entry, group=engine_cpu_group)
     else:
-        replies = [reply]
+        entries = [entry]
+
+    errors = [item for item in entries if item is not None and not item.get("ok", False)]
+    if errors:
+        detail = "; ".join(
+            f"rank(local={item.get('local_rank')},tp={item.get('tp_rank')},pp={item.get('pp_rank')}) "
+            f"op={item.get('op', op)}: {item.get('error')}"
+            for item in errors
+        )
+        raise RuntimeError(f"Shard P2P receiver control failed: {detail}")
+
+    replies = [item["reply"] for item in entries if item is not None]
     model._relax_shard_p2p_reply = json.dumps({"op": op, "replies": replies}, separators=(",", ":"))
 
 

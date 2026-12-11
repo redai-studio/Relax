@@ -703,6 +703,7 @@ class UnifiedMegatronSource:
 
         from relax.backends.megatron.weight_update.common import all_gather_param, all_gather_params_async
         from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
+            _QWEN4EXP_PLE_TABLE_SUFFIX,
             _broadcast_converted_bucket,
             _chunk_with_mla_pairing,
             _load_to_gpu,
@@ -787,18 +788,33 @@ class UnifiedMegatronSource:
                         setattr(tensor, attr_name, attr_val)
                     params.append(tensor)
                 _pp_broadcast(cur_infos, params)
-                gathered_list = all_gather_params_async(
-                    list(zip(cur_infos, params, strict=True)),
-                    gdn_split_sizes=split_sizes_map,
+                non_ple_pairs = [
+                    (info, param)
+                    for info, param in zip(cur_infos, params, strict=True)
+                    if not info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX)
+                ]
+                gathered_iter = (
+                    iter(all_gather_params_async(non_ple_pairs, gdn_split_sizes=split_sizes_map))
+                    if non_ple_pairs
+                    else iter(())
                 )
-                for info, gathered in zip(cur_infos, gathered_list, strict=True):
+                for info, param in zip(cur_infos, params, strict=True):
+                    if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX):
+                        # Mirror native Bridge: assemble one HF PLE shard per TP
+                        # collective instead of materializing the full n-gram table.
+                        for converted in converter.iter_ple_shards(info.name, param):
+                            yield converted
+                            del converted
+                        del param
+                        continue
+                    gathered = next(gathered_iter)
                     converted = converter.convert(info.name, gathered)
                     yield from converted
                     del gathered, converted
-                del params, gathered_list
+                del params, non_ple_pairs, gathered_iter
 
             for info in non_expert_infos:
-                est_bytes = info.size * tp_size
+                est_bytes = info.size if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX) else info.size * tp_size
                 if batch and batch_bytes + est_bytes > chunk_bytes:
                     yield from _flush(batch)
                     batch = []

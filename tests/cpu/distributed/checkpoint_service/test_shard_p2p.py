@@ -477,6 +477,9 @@ def test_shard_p2p_admission_checks_cuda_device() -> None:
     for non_cuda in (AcceleratorType.NPU, AcceleratorType.ROCM, AcceleratorType.KLX, AcceleratorType.CPU):
         reason = shard_p2p_admission_reason(base, accelerator_type=non_cuda)
         assert reason is not None and "non-CUDA" in reason
+    dp_attn = SimpleNamespace(**{**base.__dict__, "sglang_enable_dp_attention": True})
+    dp_reason = shard_p2p_admission_reason(dp_attn, accelerator_type=AcceleratorType.CUDA)
+    assert dp_reason is not None and "DP attention" in dp_reason
     off = SimpleNamespace(**{**base.__dict__, "use_shard_p2p_weight_sync": False})
     assert shard_p2p_admission_reason(off, accelerator_type=AcceleratorType.CUDA) == "disabled"
 
@@ -1763,3 +1766,265 @@ def test_plan_and_bind_parallel_launch_and_partial_failure_drain() -> None:
         assert (fail_op, 0) in drained
         assert (fail_op, 1) not in drained
         d.close()
+
+
+def _gloo_control_error_worker(rank: int, world_size: int, store_path: str, fail_rank: int | None, out_q) -> None:
+    import os
+    import sys
+    import time
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from relax.backends.sglang import shard_p2p_loader as loader
+
+    if "GLOO_SOCKET_IFNAME" not in os.environ:
+        os.environ["GLOO_SOCKET_IFNAME"] = "lo0" if sys.platform == "darwin" else "lo"
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=5),
+    )
+    model = torch.nn.Linear(2, 2, bias=False)
+    orig_ctx = loader._get_worker_context
+    orig_init = loader._handle_init_endpoint
+    try:
+        loader._get_worker_context = lambda: (rank, 0, rank, dist.group.WORLD)
+        if fail_rank is not None and rank == fail_rank:
+
+            def _boom(*_a, **_k):
+                raise RuntimeError("injected staging alloc boom")
+
+            loader._handle_init_endpoint = _boom
+        cmd = loader.encode_command(
+            "init_endpoint",
+            {"slot_bytes": 4096, "base_rollout_rank": 0, "replica_id": 0, "candidate_specs": {}},
+        )
+        t0 = time.monotonic()
+        err_msg: str | None = None
+        reply_json: str | None = None
+        try:
+            loader.control(model, cmd)
+            reply_json = getattr(model, "_relax_shard_p2p_reply", None)
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+        elapsed = time.monotonic() - t0
+        out_q.put((rank, elapsed, err_msg, reply_json))
+    finally:
+        loader._get_worker_context = orig_ctx
+        loader._handle_init_endpoint = orig_init
+        state = model.__dict__.pop("_relax_shard_p2p_state", None)
+        if state is not None:
+            state.pool.close()
+        dist.destroy_process_group()
+
+
+def test_receiver_control_propagates_rank_error_over_real_gloo(tmp_path) -> None:
+    """When one TP rank raises inside `control()`, all ranks must still join
+    the single Gloo `all_gather_object` and receive the original error instead
+    of timing out."""
+    import torch.multiprocessing as mp
+
+    ctx = mp.get_context("spawn")
+
+    # 1. Rank 0 fails staging init; rank 1 succeeds locally -> both immediately get the original error.
+    err_q = ctx.Queue()
+    err_store = str(tmp_path / "gloo_err_store")
+    procs = [ctx.Process(target=_gloo_control_error_worker, args=(r, 2, err_store, 0, err_q)) for r in range(2)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+        assert p.exitcode == 0, f"worker exited with code {p.exitcode}"
+
+    results = {r: (elapsed, err, rep) for r, elapsed, err, rep in (err_q.get(timeout=5) for _ in range(2))}
+    for r in (0, 1):
+        elapsed, err, rep = results[r]
+        assert rep is None
+        assert err is not None and "injected staging alloc boom" in err, f"rank {r} got unexpected error: {err}"
+        assert "rank(local=0,tp=0,pp=0)" in err and "op=init_endpoint" in err
+        assert elapsed < 4.0, f"rank {r} waited too long ({elapsed:.2f}s), likely hit Gloo timeout"
+
+    # 2. Happy path over real 2-rank Gloo gathers both replies cleanly.
+    ok_q = ctx.Queue()
+    ok_store = str(tmp_path / "gloo_ok_store")
+    procs = [ctx.Process(target=_gloo_control_error_worker, args=(r, 2, ok_store, None, ok_q)) for r in range(2)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+        assert p.exitcode == 0, f"worker exited with code {p.exitcode}"
+
+    ok_results = {r: (elapsed, err, rep) for r, elapsed, err, rep in (ok_q.get(timeout=5) for _ in range(2))}
+    for r in (0, 1):
+        _, err, rep = ok_results[r]
+        assert err is None, f"rank {r} failed on happy path: {err}"
+        decoded = json.loads(rep)
+        assert decoded["op"] == "init_endpoint"
+        assert [item["rollout_rank"] for item in decoded["replies"]] == [0, 1]
+
+
+def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(monkeypatch) -> None:
+    """PLE fallback parameters must preserve PP broadcast and stream via
+    `converter.iter_ple_shards()` in original order without entering
+    `all_gather_params_async()`."""
+    import sys
+    import types
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import (
+        UnifiedMegatronSource,
+        _FallbackPlanItem,
+    )
+
+    ple_suffix = ".per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    ple_name = f"module.embedding{ple_suffix}"
+    norm0_name = "module.decoder.layers.0.input_layernorm.weight"
+    norm1_name = "module.decoder.final_layernorm.weight"
+
+    # Stub megatron.core.mpu & hf_weight_iterator_bridge helpers so test runs on pure CPU CI.
+    fake_mpu = types.ModuleType("megatron.core.mpu")
+    fake_mpu.model_parallel_is_initialized = lambda: True
+    fake_mpu.get_tensor_model_parallel_group = lambda: object()
+    fake_mpu.get_tensor_model_parallel_world_size = lambda: 2
+    if "megatron" not in sys.modules:
+        fake_meg = types.ModuleType("megatron")
+        fake_core = types.ModuleType("megatron.core")
+        fake_core.mpu = fake_mpu
+        monkeypatch.setitem(sys.modules, "megatron", fake_meg)
+        monkeypatch.setitem(sys.modules, "megatron.core", fake_core)
+        monkeypatch.setitem(sys.modules, "megatron.core.mpu", fake_mpu)
+    else:
+        monkeypatch.setattr(sys.modules["megatron.core"], "mpu", fake_mpu, raising=False)
+        monkeypatch.setitem(sys.modules, "megatron.core.mpu", fake_mpu)
+
+    pp_seen: list[str] = []
+    gather_seen: list[str] = []
+    ple_seen: list[tuple[str, tuple[int, ...]]] = []
+
+    fake_common = types.ModuleType("relax.backends.megatron.weight_update.common")
+    fake_common.all_gather_param = lambda *_a, **_k: (_ for _ in ()).throw(
+        AssertionError("unexpected all_gather_param")
+    )
+
+    def _fake_all_gather_async(pairs, *, gdn_split_sizes=None):
+        gather_seen.extend(info.name for info, _ in pairs)
+        return [param.clone() for _, param in pairs]
+
+    fake_common.all_gather_params_async = _fake_all_gather_async
+    monkeypatch.setitem(sys.modules, "relax.backends.megatron.weight_update.common", fake_common)
+
+    fake_bridge = types.ModuleType("relax.backends.megatron.weight_update.hf_weight_iterator_bridge")
+    fake_bridge._QWEN4EXP_PLE_TABLE_SUFFIX = ple_suffix
+    fake_bridge._pp_broadcast = lambda infos, _params: pp_seen.extend(info.name for info in infos)
+    fake_bridge._broadcast_converted_bucket = lambda *_a, **_k: []
+    fake_bridge._load_to_gpu = lambda *_a, **_k: []
+    fake_bridge._chunk_with_mla_pairing = lambda it, _chunk_bytes, extra_fused_groups=(): iter([list(it)])
+    monkeypatch.setitem(sys.modules, "relax.backends.megatron.weight_update.hf_weight_iterator_bridge", fake_bridge)
+
+    class _FakeConverter:
+        def broadcast_and_apply_configs(self) -> None:
+            pass
+
+        def convert(self, name: str, gathered: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
+            return [(f"hf.{name}", gathered)]
+
+        def iter_ple_shards(self, name: str, local_param: torch.Tensor):
+            ple_seen.append((name, tuple(local_param.shape)))
+            yield (f"hf.{name}.shard0", local_param[:2])
+            yield (f"hf.{name}.shard1", local_param[2:])
+
+    t_norm0 = torch.ones(4, dtype=torch.bfloat16)
+    t_ple = torch.arange(16, dtype=torch.bfloat16).view(4, 4)
+    t_norm1 = torch.full((4,), 2.0, dtype=torch.bfloat16)
+
+    def _mk_info(name: str, tensor: torch.Tensor):
+        return SimpleNamespace(
+            name=name,
+            shape=tuple(tensor.shape),
+            dtype=tensor.dtype,
+            size=tensor.numel() * tensor.element_size(),
+            src_rank=0,
+            attrs={},
+        )
+
+    fake_iter = SimpleNamespace(
+        _bridge_converter=_FakeConverter(),
+        _gdn_split_sizes={},
+        param_filter=None,
+        _vanilla_key_map={norm0_name: "k0", ple_name: "k_ple", norm1_name: "k1"},
+        _hf_weight_fusion_groups=(),
+    )
+    src = UnifiedMegatronSource(fake_iter, SimpleNamespace())
+    src._rank = 0
+    src._fallback_plan = [
+        _FallbackPlanItem(info=_mk_info(norm0_name, t_norm0), owner_ranks=(0,), is_tp_sharded=False),
+        _FallbackPlanItem(info=_mk_info(ple_name, t_ple), owner_ranks=(0,), is_tp_sharded=True),
+        _FallbackPlanItem(info=_mk_info(norm1_name, t_norm1), owner_ranks=(0,), is_tp_sharded=False),
+    ]
+
+    chunks = list(
+        src.iter_fallback_hf_chunks_gpu(
+            {"k0": t_norm0, "k_ple": t_ple, "k1": t_norm1},
+            chunk_bytes=1024 * 1024,
+            device=torch.device("cpu"),
+        )
+    )
+    exported_names = [name for chunk in chunks for name, _ in chunk]
+    assert pp_seen == [norm0_name, ple_name, norm1_name]
+    assert gather_seen == [norm0_name, norm1_name]
+    assert ple_seen == [(ple_name, (4, 4))]
+    assert exported_names == [
+        f"hf.{norm0_name}",
+        f"hf.{ple_name}.shard0",
+        f"hf.{ple_name}.shard1",
+        f"hf.{norm1_name}",
+    ]
+
+
+def test_connect_rollout_engines_disables_shard_p2p_on_dp_attention_layout(monkeypatch) -> None:
+    """`connect_rollout_engines` must disable Shard P2P when any receiver
+    reports `enable_dp_attention=True` in its resolved layout (covering YAML
+    overrides as well as CLI flags)."""
+    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
+    pytest.importorskip(
+        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
+    )
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
+
+    monkeypatch.setattr(uw, "get_gloo_group", lambda: object())
+    monkeypatch.setattr(uw.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(uw.dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(
+        uw, "_query_receiver_layouts", lambda _engines, _group: ([{"enable_dp_attention": True}], None)
+    )
+
+    updater = object.__new__(uw.UpdateWeightFromTensor)
+    updater.args = SimpleNamespace(
+        colocate=True,
+        offload_train=False,
+        rollout_external=False,
+        megatron_to_hf_mode="bridge",
+        num_experts=0,
+    )
+    updater.use_distribute = False
+    updater.lora_enabled = False
+    updater._use_shard_p2p = True
+    updater._shard_p2p_driver = None
+    updater._shard_p2p_bound_engines = ()
+    updater._route_experts = False
+    updater._auto_route_candidate = False
+    updater._ipc_placement = None
+    updater._ipc_gather_group = None
+    updater._ipc_gather_src = None
+    updater._ipc_engine = None
+    updater.process_groups_for_update = None
+    updater._sync_groups_configured = False
+    updater._hf_weight_iterator = SimpleNamespace(param_filter=SimpleNamespace(reset=lambda: None))
+    updater.rollout_engines = []
+    monkeypatch.setattr(updater, "_configure_sync_process_groups", lambda: None)
+
+    updater.connect_rollout_engines([object()], object(), engine_gpu_counts=[1], engine_gpu_offsets=[0])
+    assert updater._use_shard_p2p is False

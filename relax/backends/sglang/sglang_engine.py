@@ -992,6 +992,7 @@ class SGLangEngine(RayActor):
             "dtype",
             "quantization",
             "enable_lora",
+            "enable_dp_attention",
             "disable_shared_experts_fusion",
             "enforce_shared_experts_fusion",
             "kt_weight_path",
