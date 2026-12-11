@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 import weakref
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -13,7 +14,7 @@ from typing import Any, Callable, Iterator
 
 import torch
 
-from relax.utils.activation_transfer import Transfer, TransferQueue
+from relax.utils.activation_transfer import Transfer, TransferQueue, TransferRequest, priority_scalar
 from relax.utils.logging_utils import get_logger
 
 
@@ -94,7 +95,9 @@ class _Save:
         self.lease: weakref.finalize | None = None
         self.lock = RLock()
 
-    def spill(self, rt: _Runtime, stream: torch.cuda.Stream, gate: torch.cuda.Event, label: str) -> bool:
+    def spill(
+        self, rt: _Runtime, stream: torch.cuda.Stream, gate: torch.cuda.Event, label: str, batch: list[TransferRequest]
+    ) -> bool:
         with self.lock:
             source = self.value
             assert source is not None
@@ -103,32 +106,38 @@ class _Save:
                 return False
             self.witness = _version_witness(source)
             host = buf[: self.size].view(self.dtype)
-            self.done = rt.downloads.submit(
+            request = TransferRequest(
                 host,
                 source.as_strided((source.numel(),), (1,)),
                 _COPY_BYTES,
                 (gate,) if self.producer == stream else (gate, self.producer.record_event()),
                 label,
             )
-            source.record_stream(rt.d2h)
+            batch.append(request)
+            self.done = request.ticket
             self.host, self.value = host, None
             self.lease = weakref.finalize(self, rt.pool.put, buf, self.done)
             return True
 
-    def restore(self, rt: _Runtime, label: str) -> None:
+    def restore(self, rt: _Runtime, label: str, batch: list[TransferRequest] | None = None) -> None:
         with self.lock:
             if self.host is None:
                 return
             assert self.done is not None and self.lease is not None
             with torch.cuda.stream(rt.h2d):
                 value = torch.empty_strided(self.shape, self.stride, dtype=self.dtype, device=rt.device)
-                self.ready = rt.uploads.submit(
+                request = TransferRequest(
                     value.as_strided((value.numel(),), (1,)),
                     self.host,
                     _COPY_BYTES,
                     (self.done,),
                     label,
                 )
+            if batch is None:
+                rt.uploads.submit_many([request])
+            else:
+                batch.append(request)
+            self.ready = request.ticket
             # If autograd discards an unused save instead, the finalizer returns the buffer after D2H.
             _, put, (buf, _), _ = self.lease.detach()
             put(buf, self.ready)
@@ -154,8 +163,8 @@ class _Runtime:
         self.device = device
         self.d2h = torch.cuda.Stream(device=device)
         self.h2d = torch.cuda.Stream(device=device)
-        self.downloads = TransferQueue(self.d2h)
-        self.uploads = TransferQueue(self.h2d)
+        self.downloads = TransferQueue(self.d2h, "d2h")
+        self.uploads = TransferQueue(self.h2d, "h2d")
         self.pool = _Pool(_host_budget(local_ranks))
         # Sample the CUDA driver once. Layer decisions only read CPU-side allocator counters.
         free, total = torch.cuda.mem_get_info(device)
@@ -213,11 +222,11 @@ class _LayerSaves:
         label = f"{self.kind}/D2H/L{self.number}"
         stream = torch.cuda.current_stream(self.rt.device)
         gate = stream.record_event()
-        with torch.profiler.record_function(label):
+        with torch.profiler.record_function(label), self.rt.downloads.batch() as batch:
             for ref in self.handles:
                 saved = ref()
                 if saved is not None:
-                    if saved.spill(self.rt, stream, gate, label):
+                    if saved.spill(self.rt, stream, gate, label, batch):
                         self.spilled += saved.size
                     else:
                         self.budget_resident += saved.size
@@ -228,11 +237,11 @@ class _LayerSaves:
             return
         room = max(0, self.rt.limit - torch.cuda.memory_allocated(self.rt.device))
         label = f"{self.kind}/H2D-prefetch/L{self.number}"
-        with torch.profiler.record_function(label):
+        with torch.profiler.record_function(label), self.rt.uploads.batch() as batch:
             for ref in reversed(self.handles):
                 saved = ref()
                 if saved is not None and saved.host is not None and saved.size <= room:
-                    saved.restore(self.rt, label)
+                    saved.restore(self.rt, label, batch)
                     room -= saved.size
 
     @torch.compiler.disable
@@ -255,9 +264,23 @@ def _on_gradient(output: Any, saves: _LayerSaves) -> None:
         hidden.register_hook(saves.prefetch)
 
 
+def _validation_rejected(value: Any) -> bool:
+    if isinstance(value, torch.Tensor) and value.is_cuda and value.numel() == 1:
+        return bool(priority_scalar(value))
+    return bool(value)
+
+
 def _prioritize_metadata(model: torch.nn.Module, get_runtime: Callable[[], _Runtime | None]) -> None:
-    """Give native MoE metadata a submission window on its original CUDA
-    stream."""
+    """Give control scalars and MoE metadata priority on their native copy
+    paths."""
+
+    from megatron.core import rerun_state_machine
+
+    if hasattr(rerun_state_machine, "_validation_rejected"):
+        rerun_state_machine._validation_rejected = _validation_rejected
+    qsa = sys.modules.get("megatron.core.transformer.experimental_attention_variant.qsa")
+    if hasattr(qsa, "_read_host_scalar"):
+        qsa._read_host_scalar = priority_scalar
 
     def wrap_dispatch(dispatcher: Any) -> None:
         native = dispatcher._maybe_dtoh_and_synchronize

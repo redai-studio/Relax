@@ -20,6 +20,7 @@ from torch.nn.utils.rnn import pad_sequence
 from relax.engine.sft.runtime import is_embedding_sft_mode, is_preference_mode, is_sft_mode
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
+from relax.utils.activation_transfer import priority_transfers
 from relax.utils.data.data import get_minimum_num_micro_batch_size
 from relax.utils.data.packing import get_binpack_partitions, padded_document_length, vl_cp_document_alignment
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
@@ -2008,6 +2009,15 @@ def move_tensors_to_device(data: Any, device: torch.device, *, non_blocking: boo
             lambda value: move_tensors_to_device(value, device, non_blocking=non_blocking),
         )
     if isinstance(data, torch.Tensor):
+        if data.device.type == "cpu" and data.nbytes <= 64 * 1024 and torch.device(device).type == "cuda":
+            # Small input and layout tensors can gate the next microbatch. Only
+            # record a fence if an activation upload queue exists on this device.
+            with priority_transfers(
+                torch.device(device),
+                "h2d",
+                (lambda: torch.cuda.current_stream(device).record_event()) if non_blocking else None,
+            ):
+                return data.to(device, non_blocking=non_blocking)
         return data.to(device, non_blocking=non_blocking)
     return data  # e.g., int, str, None, etc.
 
