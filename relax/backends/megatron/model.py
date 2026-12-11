@@ -1119,6 +1119,9 @@ def forward_only(
         iterator.reset()
 
     config = get_model_config(model[0])
+    score_with_sampling = (
+        getattr(args, "use_rollout_sampling_replay", False) and not store_prefix and f is not get_values
+    )
 
     def forward_step(
         data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False
@@ -1151,7 +1154,7 @@ def forward_only(
                 "classification_labels",
                 "sample_weights",
                 "pre_shifted_labels",
-                *(SAMPLING_MASK_FIELDS if not store_prefix and f is not get_values else ()),
+                *(SAMPLING_MASK_FIELDS if score_with_sampling else ()),
             ],
             args.data_pad_size_multiplier,
             args.qkv_format,
@@ -1467,6 +1470,7 @@ def train_one_step(
     from relax.distributed.replay_manager.backend.megatron import RoutingReplay
 
     role = getattr(model[0], "role", None)
+    train_with_sampling = role == "actor" and getattr(args, "use_rollout_sampling_replay", False)
     bind_routing_replay = None
     if (kinds := rollout_kinds(args) - {"sampling"}) and args.fully_async and not args.hybrid and role == "actor":
         consumer = replay_data_manager.register_consumer(kinds)
@@ -1558,7 +1562,7 @@ def train_one_step(
                     "advantages",
                     "returns",
                     "rollout_log_probs",
-                    *(SAMPLING_MASK_FIELDS if role == "actor" else ()),
+                    *(SAMPLING_MASK_FIELDS if train_with_sampling else ()),
                     "rollout_topk_token_ids",
                     "rollout_topk_log_probs",
                     "rollout_topk_support_complete",

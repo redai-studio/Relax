@@ -31,10 +31,7 @@ def validate_sampling_replay_args(args: Namespace) -> None:
     ):
         if getattr(args, field, None):
             raise ValueError(f"sampling replay does not support {field}")
-    if args.rollout_function_path not in (
-        None,
-        "relax.engine.rollout.sglang_rollout.generate_rollout",
-    ):
+    if args.rollout_function_path != "relax.engine.rollout.sglang_rollout.generate_rollout":
         raise ValueError("sampling replay requires the standard SGLang rollout")
     temperature = float(args.rollout_temperature)
     if not math.isfinite(temperature) or temperature < 1e-6:

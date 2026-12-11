@@ -621,7 +621,7 @@ def test_sampling_replay_debug_validates_training_without_a_sampler(debug_flags)
         loss_type="policy_loss",
         advantage_estimator="grpo",
         multimodal_keys=None,
-        rollout_function_path=None,
+        rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
         rollout_top_k=-1,
         rollout_top_p=1.0,
         **debug_flags,

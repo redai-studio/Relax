@@ -467,8 +467,6 @@ def get_batch(
             model_chunk is None or getattr(unwrap_model(model_chunk), "post_process", True)
         )
     if sampling_reference:
-        from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
-
         keys = (
             *[key for key in keys if key not in SAMPLING_MASK_FIELDS],
             "rollout_replay_refs",

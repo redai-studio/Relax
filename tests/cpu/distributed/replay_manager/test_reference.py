@@ -1509,7 +1509,7 @@ def test_sampling_reference_handoff_matches_full_rows(other, sampling_manager, m
         use_rollout_sampling_replay=True,
         use_rollout_routing_replay=other == "moe",
         use_rollout_mm_embedding_replay=other == "mm_embedding",
-        save_debug_rollout_data=False,
+        save_debug_rollout_data=None,
         reward_key=None,
         rewards_normalization=False,
         agentic_custom_advantage_path=None,
