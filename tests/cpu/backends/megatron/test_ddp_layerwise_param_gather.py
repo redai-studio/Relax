@@ -18,9 +18,10 @@ def _pending_bucket(buffers, gathered_value):
     # still holds its pre-gather value until Megatron completes the work handle.
     work = Mock()
     group = object.__new__(buffers._ParamAndGradBucketGroup)
-    group.ddp_config = SimpleNamespace(
+    group.ddp_config = buffers.DistributedDataParallelConfig(
         use_distributed_optimizer=False,
         overlap_param_gather=True,
+        fp8_param_gather=True,
         reuse_grad_buf_for_mxfp8_param_ag=True,
     )
     group.param_gather_handle = buffers._LayerwiseAllGatherHandle([work])

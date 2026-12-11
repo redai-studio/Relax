@@ -402,7 +402,7 @@ def grpo_microbatch_loss(
     advantages = rollout_data["advantages"]
     old_log_probs = rollout_data["rollout_log_probs" if args.use_rollout_logprobs else "log_probs"]
 
-    temperature = float(getattr(args, "rollout_temperature", 1.0))
+    temperature = float(args.rollout_temperature)
     performance = getattr(getattr(model, "config", None), "relax_performance", None)
     packed_log_probs = None
     if getattr(performance, "use_packing", False):
@@ -430,8 +430,8 @@ def grpo_microbatch_loss(
         adv = advantages[sample_index].to(device=new_logp.device, dtype=torch.float32)
         mask = loss_masks[sample_index].to(device=new_logp.device, dtype=torch.float32)
 
-        clip_eps = float(getattr(args, "eps_clip", 0.2))
-        high = getattr(args, "eps_clip_high", None)
+        clip_eps = float(args.eps_clip)
+        high = args.eps_clip_high
         high = clip_eps if high is None else float(high)
         # The shared helper is torch.compile-decorated for CUDA. Its eager
         # function keeps the same math without invoking CUDA Inductor on NPU.
@@ -443,7 +443,7 @@ def grpo_microbatch_loss(
             adv.detach(),
             clip_eps,
             high,
-            getattr(args, "eps_clip_c", None),
+            args.eps_clip_c,
         )
         with torch.no_grad():
             ratio_clipped_frac += ((clipped * mask).sum() / mask.sum().clamp(min=1.0)).item() / len(microbatch)
@@ -454,7 +454,7 @@ def grpo_microbatch_loss(
     from relax.algorithms import get_algorithm
 
     is_token_global = get_algorithm(args.advantage_estimator).advantage_normalization == "token_global"
-    if is_token_global or getattr(args, "calculate_per_token_loss", False):
+    if is_token_global or args.calculate_per_token_loss:
         # Weight sample means by supervised tokens so microbatch gradients sum to the global token mean.
         local_total = step_token_count
         if local_total is None:

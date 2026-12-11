@@ -16,6 +16,7 @@ import torch.multiprocessing as mp
 def _expert_adapter_worker(rank: int, rendezvous: str) -> None:
     from megatron.bridge.peft.utils import mark_expert_parallel_replicated
     from megatron.core.optimizer.optimizer import MegatronOptimizer, copy_optimizer_param_metadata
+    from megatron.core.transformer.transformer_config import TransformerConfig
 
     from relax.backends.megatron import model as training
     from relax.utils.training.lora_grad_sync import exclude_replicated_expert_adapter_grads_from_norm
@@ -46,7 +47,7 @@ def _expert_adapter_worker(rank: int, rendezvous: str) -> None:
                     self.weight.main_grad.mul_(scale)
 
             chunk = Chunk(2, 1, bias=False)
-            chunk.config = SimpleNamespace(moe_router_enable_expert_bias=False, moe_router_load_balancing_type="none")
+            chunk.config = TransformerConfig(num_layers=1, hidden_size=2, num_attention_heads=1)
             param = chunk.weight
             with torch.no_grad():
                 param.fill_(1)

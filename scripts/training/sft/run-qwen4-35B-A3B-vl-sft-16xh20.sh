@@ -57,19 +57,28 @@ PYENV
 )
 
 seq_length=${SEQ_LENGTH:-65536}
-train_args=(
-    # Model and Ray resources.
-    "${MODEL_ARGS[@]}"
-    --moe-aux-loss-coeff 0
+CKPT_ARGS=(
     --hf-checkpoint "$MODEL_DIR"
     --ref-load "$MODEL_DIR"
     --trust-remote-code
     --megatron-to-hf-mode bridge
+    --load "$SAVE_DIR"
+    --save "$SAVE_DIR"
+    --save-interval 20
+    --max-actor-ckpt-to-keep 3
+    --ckpt-format torch_dist
+)
+
+RESOURCE_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,16]}'
     --actor-num-nodes 2
     --actor-num-gpus-per-node 8
+    --sft-max-in-flight-steps 2
+    --num-data-storage-units 2
+    --colocate
+)
 
-    # SFT data and batching.
+SFT_ARGS=(
     --loss-type sft
     --prompt-data "$DATA_PATH"
     --input-key messages
@@ -82,27 +91,29 @@ train_args=(
     --sft-oversize-strategy skip
     --num-epoch 1
     --global-batch-size "${GLOBAL_BATCH_SIZE:-1024}"
-    --micro-batch-size 1
     --seq-length "$seq_length"
     --rollout-max-context-len "$seq_length"
-    --max-tokens-per-gpu "$seq_length"
-    --use-dynamic-batch-size
     --calculate-per-token-loss
-    --data-pad-size-multiplier 128
     --sft-prefetch-num-workers 16
-    --sft-max-in-flight-steps 2
-    --num-data-storage-units 2
-
-    # Trainable parameters and MTP.
     --freeze-vision-model
     --freeze-vision-projection
     --freeze-params-name-list '(^|\.)per_layer_embedding\.|self_attention\.indexer\.'
+    --rollout-seed 1234
+)
+
+MTP_ARGS=(
     --enable-mtp-training
     --mtp-num-layers 1
     --mtp-loss-scaling-factor 0.1
     --mtp-detach-paths none
+)
 
-    # Parallelism and expert dispatch.
+PERF_ARGS=(
+    --moe-aux-loss-coeff 0
+    --micro-batch-size 1
+    --max-tokens-per-gpu "$seq_length"
+    --use-dynamic-batch-size
+    --data-pad-size-multiplier 128
     --tensor-model-parallel-size 2
     --pipeline-model-parallel-size 1
     --context-parallel-size 1
@@ -112,9 +123,6 @@ train_args=(
     --moe-token-dispatcher-type flex
     --moe-flex-dispatcher-backend deepep
     --moe-grouped-gemm
-
-    # Precision and activation memory.
-    --colocate
     --no-offload-train
     --no-rope-fusion
     --attention-backend flash
@@ -129,8 +137,9 @@ train_args=(
     --recompute-loss-function
     --sft-chunked-logits
     --sft-logits-chunk-size 1024
+)
 
-    # Optimizer and schedule.
+OPTIMIZER_ARGS=(
     --optimizer muon
     --use-distributed-optimizer
     --no-store-param-remainders
@@ -144,15 +153,10 @@ train_args=(
     --adam-beta1 0.9
     --adam-beta2 0.98
     --clip-grad 1.0
-    --seed 1234
-    --rollout-seed 1234
+)
 
-    # Checkpointing and actor environment.
-    --load "$SAVE_DIR"
-    --save "$SAVE_DIR"
-    --save-interval 20
-    --max-actor-ckpt-to-keep 3
-    --ckpt-format torch_dist
+MISC_ARGS=(
+    --seed 1234
     --use-health-check
     --train-env-vars "$train_env"
 )
@@ -161,4 +165,11 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --address="${RAY_JOBS_ADDRESS:-http://127.0.0.1:8265}" \
     --submission-id "${SUBMISSION_ID:-qwen4-h20-sft-$(date +%Y%m%d-%H%M%S)}" \
     --runtime-env-json="$RUNTIME_ENV_JSON" \
-    -- python3 -m relax.entrypoints.train "${train_args[@]}" "$@"
+    -- python3 -m relax.entrypoints.train "${MODEL_ARGS[@]}" \
+    "${CKPT_ARGS[@]}" \
+    "${RESOURCE_ARGS[@]}" \
+    "${SFT_ARGS[@]}" \
+    "${MTP_ARGS[@]}" \
+    "${PERF_ARGS[@]}" \
+    "${OPTIMIZER_ARGS[@]}" \
+    "${MISC_ARGS[@]}" "$@"

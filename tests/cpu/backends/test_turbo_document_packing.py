@@ -15,8 +15,9 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from relax.backends.fsdp_turbo.packed_model import _backbone_forward, _bind, _decoder_forward, _ple_forward
-from relax.backends.fsdp_turbo.packed_sft import DocumentLayout, document_packs, document_weighted_mean
+from relax.backends.fsdp_turbo.packed_sft import DocumentLayout, document_weighted_mean
 from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
+from relax.utils.data.document_packing import document_packs
 
 
 def test_wrapped_decoder_keeps_recompute_argument_binding():
