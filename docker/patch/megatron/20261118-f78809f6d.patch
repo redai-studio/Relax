@@ -1590,10 +1590,10 @@ index 0000000..83a1587
 +]
 diff --git a/megatron/bridge/models/qwen/qwen4_exp_vl_bridge.py b/megatron/bridge/models/qwen/qwen4_exp_vl_bridge.py
 new file mode 100644
-index 0000000..acdf2bb
+index 0000000..1057d16
 --- /dev/null
 +++ b/megatron/bridge/models/qwen/qwen4_exp_vl_bridge.py
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,374 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -1744,6 +1744,8 @@ index 0000000..acdf2bb
 +        )
 +
 +        provider = Qwen4ExpVLMoEModelProvider(
++            # GPT MTP calls this with the config, unlike the inherited zero-argument Qwen3.5 HybridStack factory.
++            transformer_layer_spec=get_transformer_block_with_experimental_attention_variant_spec,
 +            num_layers=text_config.num_hidden_layers,
 +            hidden_size=text_config.hidden_size,
 +            ffn_hidden_size=text_config.moe_intermediate_size,
