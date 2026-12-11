@@ -1507,12 +1507,28 @@ class DeviceDirectBackend(CommBackend):
                 )
             except Exception as exc:
                 # Planning/binding failed BEFORE touching any Rollout weights:
-                # disable Shard P2P cleanly across all Actor ranks and fall back to native sync.
+                # best-effort retire any partially initialized Rollout state (rx_buf / SHM),
+                # disable Shard P2P cleanly across all Actor ranks, and fall back to native sync.
                 if rank == 0:
                     logger.warning(
-                        "[Shard P2P async] plan_and_bind failed (%s); disabling Shard P2P and falling back to native",
+                        "[Shard P2P async] plan_and_bind failed (%s); retiring Rollout Shard P2P state and falling back to native",
                         exc,
                     )
+                    if ordered_engines:
+                        retire_cmd = encode_command("retire")
+                        retire_refs: list[Any] = []
+                        for eng in ordered_engines:
+                            try:
+                                retire_refs.append(_launch_shard_p2p_rpc(eng, retire_cmd))
+                            except Exception:
+                                pass
+                        if retire_refs:
+                            try:
+                                _wait_all_futures(retire_refs, ray.get, parse_replies=False)
+                            except Exception:
+                                pass
+                if dist.is_initialized() and gloo_group is not None:
+                    dist.barrier(group=gloo_group)
                 self._use_shard_p2p = False
                 self._close_shard_p2p()
                 self._run_distributed_weight_passes(

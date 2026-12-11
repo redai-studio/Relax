@@ -574,9 +574,9 @@ class ColocateShardP2PDriver:
                 if self.device.type == "cuda" and my_local_dsts
                 else {}
             )
+            reap_dead_pid_shm_files()
             my_signal_names: dict[str, str] = {}
             if my_local_dsts:
-                reap_dead_pid_shm_files()
                 my_pid = os.getpid()
                 for dst_rank in my_local_dsts:
                     shm_name = f"rsp_{self._session_tag}_p{my_pid}_{self.rank}_{dst_rank}"

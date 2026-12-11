@@ -751,18 +751,34 @@ def _get_worker_context() -> tuple[int, int, int, Any | None]:
     """Return `(tp_rank, pp_rank, engine_local_rank, engine_cpu_group)` across
     arbitrary SGLang TP × PP layouts."""
     try:
-        from sglang.srt.distributed.parallel_state import get_pp_group, get_tp_group, get_world_group
+        from sglang.srt.distributed import parallel_state
 
-        tp_group = get_tp_group()
+        get_parallel = getattr(parallel_state, "get_parallel", None)
+        if callable(get_parallel):
+            parallel = get_parallel()
+            tp_group = parallel.tp_group
+            tp_rank = int(tp_group.rank_in_group)
+            try:
+                pp_group = parallel.pp_group
+                pp_rank = int(pp_group.rank_in_group)
+                pp_size = int(pp_group.world_size)
+            except Exception:
+                pp_rank, pp_size = 0, 1
+            if pp_size > 1:
+                world_group = parallel.world_group
+                return tp_rank, pp_rank, int(world_group.rank_in_group), world_group.cpu_group
+            return tp_rank, pp_rank, tp_rank, tp_group.cpu_group
+
+        tp_group = parallel_state.get_tp_group()
         tp_rank = int(tp_group.rank_in_group)
         try:
-            pp_group = get_pp_group()
+            pp_group = parallel_state.get_pp_group()
             pp_rank = int(pp_group.rank_in_group)
             pp_size = int(pp_group.world_size)
         except Exception:
             pp_rank, pp_size = 0, 1
         if pp_size > 1:
-            world_group = get_world_group()
+            world_group = parallel_state.get_world_group()
             return tp_rank, pp_rank, int(world_group.rank_in_group), world_group.cpu_group
         return tp_rank, pp_rank, tp_rank, tp_group.cpu_group
     except Exception:
@@ -772,6 +788,7 @@ def _get_worker_context() -> tuple[int, int, int, Any | None]:
 def _handle_init_endpoint(
     model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int, pp_rank: int, local_rank: int
 ) -> dict[str, Any]:
+    reap_dead_pid_shm_files()
     slot_bytes = int(cmd.get("slot_bytes", DEFAULT_SLOT_BYTES))
     allocate_rx = bool(cmd.get("allocate_rx", True))
     candidate_specs = cmd.get("candidate_specs") or {}
@@ -843,8 +860,7 @@ def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any])
             ch.close()
         state.relay_out_channels.clear()
 
-    if reqs:
-        reap_dead_pid_shm_files()
+    reap_dead_pid_shm_files()
 
     unique_followers: set[int] = set()
     relay_shm_names: dict[str, str] = {}

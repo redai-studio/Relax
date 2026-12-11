@@ -3160,10 +3160,12 @@ def test_colocate_wave_strategy_sender_grouped_eliminates_cross_wave_h2d_dup() -
 
 def test_device_direct_plan_and_bind_failure_gracefully_falls_back_to_native(monkeypatch) -> None:
     """If `plan_and_bind` fails before touching any Rollout weights,
-    `DeviceDirectBackend._update_weights_via_shard_p2p` disables Shard P2P and
-    falls back cleanly to `_run_distributed_weight_passes`."""
+    `DeviceDirectBackend._update_weights_via_shard_p2p` sends best-effort
+    `retire` RPCs to release any partially initialized Rollout state, disables
+    Shard P2P, and falls back cleanly to `_run_distributed_weight_passes`."""
     import torch.distributed as dist
 
+    from relax.backends.sglang.shard_p2p_loader import decode_command
     from relax.distributed.checkpoint_service.backends import device_direct as dd_mod
     from relax.distributed.checkpoint_service.backends.shard_p2p import colocate_driver as cd_mod
     from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as us_mod
@@ -3174,11 +3176,32 @@ def test_device_direct_plan_and_bind_failure_gracefully_falls_back_to_native(mon
     monkeypatch.setattr(dist, "all_reduce", lambda *_a, **_k: None)
     monkeypatch.setattr(us_mod, "collect_direct_local_sources", lambda *_a, **_k: ([], {}, {}, {}))
     monkeypatch.setattr(us_mod, "compute_logical_model_bytes", lambda *_a, **_k: 0)
+    monkeypatch.setattr(dd_mod, "_serialize_shard_p2p_payload", lambda payload: payload)
+    monkeypatch.setattr(dd_mod.ray, "get", lambda refs: [r() for r in refs])
 
     def _boom_plan_and_bind(self, **_kwargs):
         raise RuntimeError("UCX NIXL backend init failed")
 
     monkeypatch.setattr(cd_mod.ColocateShardP2PDriver, "plan_and_bind", _boom_plan_and_bind)
+
+    retire_ops: list[str] = []
+
+    class _FakeEngine:
+        def __init__(self, fail_retire: bool = False) -> None:
+            self.fail_retire = fail_retire
+            self.make_request = SimpleNamespace(remote=self._remote)
+
+        def _remote(self, endpoint: str, body: dict[str, object]):
+            assert endpoint == "/update_weights_from_tensor"
+            cmd = decode_command(body["serialized_named_tensors"][0])  # type: ignore[index]
+            retire_ops.append(str(cmd["op"]))
+
+            def _resolve():
+                if self.fail_retire:
+                    raise RuntimeError("engine crashed during retire")
+                return {"success": True, "message": '{"op":"retire","replies":[]}'}
+
+            return _resolve
 
     native_calls: list[dict[str, object]] = []
     backend = object.__new__(dd_mod.DeviceDirectBackend)
@@ -3197,12 +3220,13 @@ def test_device_direct_plan_and_bind_failure_gracefully_falls_back_to_native(mon
     backend._shard_p2p_sync_seq = 0
     backend._megatron = SimpleNamespace(mpu=SimpleNamespace(model_parallel_is_initialized=lambda: False))
     backend._bridge_converter = SimpleNamespace()
-    backend.rollout_engines = {0: SimpleNamespace()}
+    backend.rollout_engines = {0: _FakeEngine(fail_retire=False), 1: _FakeEngine(fail_retire=True)}
     backend.rollout_topology = {}
     backend._iter_shard_p2p_local_weights = lambda: iter(())
     backend._run_distributed_weight_passes = lambda **kw: native_calls.append(kw)
 
     backend._update_weights_via_shard_p2p(rollout_only=True, pbar=None)
+    assert retire_ops == ["retire", "retire"]
     assert backend._use_shard_p2p is False
     assert backend._shard_p2p_driver is None
     assert len(native_calls) == 1
