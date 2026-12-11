@@ -130,7 +130,14 @@ class ColocateShardP2PDriver:
 
     def ensure_pool(self, *, need_h2d: bool, need_tx: bool) -> StagingPool:
         if self.pool is not None:
-            return self.pool
+            has_h2d = self.pool.h2d_buf is not None
+            has_tx = bool(self.pool.tx_bufs)
+            if (not need_h2d or has_h2d) and (not need_tx or has_tx):
+                return self.pool
+            need_h2d = need_h2d or has_h2d
+            need_tx = need_tx or has_tx
+            self.pool.close()
+            self.pool = None
         self.pool = StagingPool(
             self.device,
             slot_bytes=self.slot_bytes,
@@ -154,6 +161,7 @@ class ColocateShardP2PDriver:
         async_rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any] | None = None,
         rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]] | None = None,
         engine_gpu_counts: Sequence[int] | None = None,
+        source_is_live_gpu: bool = False,
     ) -> SlotSchedule:
         """Initialize Rollout StagingPools, compute static SlotSchedule, and
         bind once.
@@ -284,6 +292,9 @@ class ColocateShardP2PDriver:
                 self._rollout_endpoints = rollout_eps
                 builder = target_builder if target_builder is not None else deserialize_target_regions
                 target_regions = builder(rollout_replies)
+                rejected_logical_params = frozenset(
+                    lp for r in rollout_replies for lp in (r.get("rejected_logical_params") or ())
+                )
                 full_schedule = build_slot_schedule(
                     actor_eps,
                     rollout_eps,
@@ -292,6 +303,7 @@ class ColocateShardP2PDriver:
                     slot_bytes=self.slot_bytes,
                     all_logical_params=sorted(set(all_logical_params) | set(merged_specs.keys())),
                     enable_replica_allgather=enable_replica_allgather,
+                    rejected_logical_params=rejected_logical_params,
                 )
                 reply_endpoint_by_rank = {int(r["rollout_rank"]): r["endpoint"] for r in rollout_replies}
                 scatter_payloads = []
@@ -349,9 +361,11 @@ class ColocateShardP2PDriver:
         setup_error: str | None = None
         my_bind_contrib: tuple[int, dict[str, Any], dict[str, Any], dict[str, str]] = (self.rank, {}, {}, {})
         try:
-            need_h2d = bool(my_slots)
+            has_local_ipc = any(bool(slot.local_ipc_scatters) for slot in my_slots)
+            need_h2d = bool(my_slots) and (not source_is_live_gpu or has_local_ipc)
             need_tx = any(bool(slot.remote_writes) for slot in my_slots)
             pool = self.ensure_pool(need_h2d=need_h2d, need_tx=need_tx)
+            pool.clear_live_pack_cache()
 
             # Connect remote Rollout peers on Actor's NIXL agent
             my_remote_dsts = {pw.dst_rank for slot in my_slots for pw in slot.remote_writes}

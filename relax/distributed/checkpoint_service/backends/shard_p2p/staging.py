@@ -17,6 +17,7 @@ Hard invariants:
 from __future__ import annotations
 
 import base64
+import bisect
 import collections
 import os
 import struct
@@ -211,6 +212,40 @@ def create_nixl_agent(name_prefix: str) -> Any:
     return agent
 
 
+def remap_remote_packs_to_live_params(slot: TransferSlot) -> tuple[RectOp, ...]:
+    """Remap `slot.remote_packs` from `h2d_buf` offsets directly to live GPU
+    source parameter names and byte offsets using O(R log S) binary search."""
+    if not slot.remote_packs:
+        return ()
+    slices = sorted(slot.source_chunk.param_slices, key=lambda item: item[2])
+    starts = [item[2] for item in slices]
+    remapped: list[RectOp] = []
+    for op in slot.remote_packs:
+        idx = bisect.bisect_right(starts, op.src_offset) - 1
+        if idx < 0:
+            raise RuntimeError(f"Could not map live GPU slice for {op}")
+        pname, poff, boff, nbytes = slices[idx]
+        op_span = (op.rows - 1) * op.src_stride + op.row_bytes
+        if not (boff <= op.src_offset and op.src_offset + op_span <= boff + nbytes):
+            raise RuntimeError(
+                f"Live GPU rect exceeds source slice bounds: op={op}, slice=({pname}, {poff}, {boff}, {nbytes})"
+            )
+        remapped.append(
+            RectOp(
+                src_key=pname,
+                dst_key="tx_buf",
+                src_offset=poff + (op.src_offset - boff),
+                dst_offset=op.dst_offset,
+                rows=op.rows,
+                row_bytes=op.row_bytes,
+                src_stride=op.src_stride,
+                dst_stride=op.dst_stride,
+                itemsize=op.itemsize,
+            )
+        )
+    return tuple(remapped)
+
+
 def group_rects_cpu(
     rects: Sequence[RectOp],
     src_ptrs: Mapping[str, int],
@@ -336,6 +371,7 @@ class StagingPool:
         self._reusable_handles: dict[tuple[int, int, int, int, int], Any] = {}
         self._handle_reuse_ok: bool | None = None
         self.imported_ipc_bufs: dict[int, torch.Tensor] = {}  # same-host src_rank -> mapped (2, slot_bytes)
+        self._live_pack_cache: dict[int, tuple[RectOp, ...]] = {}
 
         with _tms_disable_ctx():
             if device.type == "cuda" and (allocate_h2d or allocate_tx or allocate_rx):
@@ -468,7 +504,20 @@ class StagingPool:
             return None, False
         return hdl, True
 
+    def get_live_remote_packs(self, slot: TransferSlot) -> tuple[RectOp, ...]:
+        """Return cached address-free live-GPU `RectOp`s for `slot`."""
+        key = id(slot)
+        cached = self._live_pack_cache.get(key)
+        if cached is None:
+            cached = remap_remote_packs_to_live_params(slot)
+            self._live_pack_cache[key] = cached
+        return cached
+
+    def clear_live_pack_cache(self) -> None:
+        self._live_pack_cache.clear()
+
     def close(self) -> None:
+        self._live_pack_cache.clear()
         for peer_rank in list(self._peer_names):
             self.disconnect_peer(peer_rank)
         for hdl in self._reusable_handles.values():
@@ -523,6 +572,12 @@ def run_sender_slots_gpu(
     device = pool.device
     h2d_stream = torch.cuda.Stream(device=device)
     pack_stream = torch.cuda.Stream(device=device)
+    # Wait for any caller-stream writes (e.g. optimizer.step() on live GPU params)
+    # before H2D/D2D staging or live-GPU Triton 2D Pack reads them.
+    caller_done = torch.cuda.Event()
+    caller_done.record(torch.cuda.current_stream(device))
+    h2d_stream.wait_event(caller_done)
+    pack_stream.wait_event(caller_done)
     h2d_done = [torch.cuda.Event() for _ in range(2)]
 
     # Expected ACKs per slot_id = set of dst_ranks receiving that slot (local + remote)
@@ -608,13 +663,18 @@ def run_sender_slots_gpu(
             prev_ready = next_idx < 2 or slot_fully_acked(slots[next_idx - 2].slot_id)
             if prev_ready and not inflight_xfers[p] and packing[p] is None:
                 next_idx += 1
-                # Determine if any source param in this chunk lives on CPU (Colocate) or GPU (Async)
-                uses_h2d = pool.h2d_buf is not None and (
-                    bool(slot.local_ipc_scatters)
-                    or any(
-                        source_tensors[name].device.type != "cuda" for name, _, _, _ in slot.source_chunk.param_slices
-                    )
+                # Determine if any source param in this chunk lives on CPU (Colocate/Hybrid) or uses local IPC
+                has_cpu_source = any(
+                    source_tensors[name].device.type != "cuda" for name, _, _, _ in slot.source_chunk.param_slices
                 )
+                need_h2d_for_slot = bool(slot.local_ipc_scatters) or has_cpu_source
+                if need_h2d_for_slot and pool.h2d_buf is None:
+                    raise RuntimeError(
+                        f"Shard P2P slot {slot.slot_id} requires h2d_buf "
+                        f"(local_ipc={bool(slot.local_ipc_scatters)}, has_cpu_source={has_cpu_source}) "
+                        "but StagingPool has h2d_buf=None"
+                    )
+                uses_h2d = pool.h2d_buf is not None and need_h2d_for_slot
                 if uses_h2d:
                     load_source_chunk_into_buffer(slot, source_tensors, pool.h2d_buf[p], stream=h2d_stream)
                     h2d_done[p].record(h2d_stream)
@@ -631,33 +691,18 @@ def run_sender_slots_gpu(
                     # Async GPU live source: skip H2D completely, pack directly from live GPU params
                     with torch.cuda.stream(pack_stream):
                         if slot.remote_packs:
-                            src_ptrs = {}
-                            remapped: list[RectOp] = []
-                            # Map h2d_buf offsets back to live GPU parameter pointers directly
-                            slice_lookup = slot.source_chunk.param_slices
-                            for op in slot.remote_packs:
-                                matched = None
-                                for pname, poff, boff, nbytes in slice_lookup:
-                                    if boff <= op.src_offset < boff + nbytes:
-                                        matched = (pname, poff + (op.src_offset - boff))
-                                        break
-                                if matched is None:
-                                    raise RuntimeError(f"Could not map live GPU slice for {op}")
-                                pname, live_off = matched
-                                src_ptrs[pname] = source_tensors[pname].data_ptr()
-                                remapped.append(
-                                    RectOp(
-                                        src_key=pname,
-                                        dst_key="tx_buf",
-                                        src_offset=live_off,
-                                        dst_offset=op.dst_offset,
-                                        rows=op.rows,
-                                        row_bytes=op.row_bytes,
-                                        src_stride=op.src_stride,
-                                        dst_stride=op.dst_stride,
-                                        itemsize=op.itemsize,
-                                    )
-                                )
+                            remapped = pool.get_live_remote_packs(slot)
+                            src_ptrs: dict[str, int] = {}
+                            for op in remapped:
+                                pname = op.src_key
+                                if pname not in src_ptrs:
+                                    t = source_tensors[pname]
+                                    if t.device.type != "cuda" or not t.is_contiguous():
+                                        raise RuntimeError(
+                                            f"Live GPU pack requires contiguous CUDA tensor for {pname}, "
+                                            f"got device={t.device} contiguous={t.is_contiguous()}"
+                                        )
+                                    src_ptrs[pname] = t.data_ptr()
                             groups = group_rects_cpu(remapped, src_ptrs, {"tx_buf": pool.tx_bufs[p].data_ptr()})
                             launch_static_rects(groups, pool.static_meta[p], stream=pack_stream)
                         ev = torch.cuda.Event()
@@ -692,6 +737,10 @@ def run_receiver_slots_gpu(
     assert pool.static_meta is not None
     device = pool.device
     scatter_stream = torch.cuda.Stream(device=device)
+    # Wait for prior caller-stream work (e.g. zero_params or inference forward) before scatter writes.
+    caller_done = torch.cuda.Event()
+    caller_done.record(torch.cuda.current_stream(device))
+    scatter_stream.wait_event(caller_done)
 
     # Refresh live SGLang target data_ptr() ONCE per step (~0.01 ms, 0 ibv_reg_mr!)
     dst_ptrs = {name: tensor.data_ptr() for name, tensor in target_params.items()}

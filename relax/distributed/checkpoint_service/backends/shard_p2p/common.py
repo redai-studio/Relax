@@ -96,8 +96,8 @@ def shard_p2p_admission_reason(
     quantization_config: Any = None,
     accelerator_type: Any = None,
 ) -> str | None:
-    """Return None when Shard P2P colocate weight sync is admitted, else a
-    short rejection reason."""
+    """Return None when Shard P2P weight sync is admitted, else a short
+    rejection reason."""
     if not getattr(args, "use_shard_p2p_weight_sync", False):
         return "disabled"
     if accelerator_type is None:
@@ -107,8 +107,8 @@ def shard_p2p_admission_reason(
     accel_val = getattr(accelerator_type, "value", str(accelerator_type))
     if accel_val != "cuda":
         return f"non-CUDA accelerator ({accel_val})"
-    if not getattr(args, "colocate", False):
-        return "non-colocate mode"
+    if not (getattr(args, "colocate", False) or getattr(args, "fully_async", False) or getattr(args, "hybrid", False)):
+        return "non-colocate/non-async mode"
     if getattr(args, "rollout_external", False):
         return "rollout_external enabled"
     if getattr(args, "megatron_to_hf_mode", None) != "bridge":

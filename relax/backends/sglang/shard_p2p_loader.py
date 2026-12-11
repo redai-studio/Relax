@@ -286,17 +286,26 @@ def _bf16_fused_moe_targets(
     modules: Mapping[str, torch.nn.Module],
     params: Mapping[str, torch.nn.Parameter],
     aliased: set[str],
+    rejected: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract address-free target regions for BF16 `FusedMoE`
     (`UnquantizedFusedMoEMethod`)."""
     if not any(spec.get("dtype") == str(torch.bfloat16) and ".experts." in hf for hf, spec in candidate_specs.items()):
         return []
     layout = static_expert_layout()
-    if layout is None:
-        return []
-    fused_moe, locations = layout
     remap = getattr(model, "remap_weight_name_to_dpsk_hf_format", None)
     mapper = getattr(model, "hf_to_sglang_mapper", None)
+
+    def _reject(hf_name: str) -> None:
+        if rejected is not None:
+            rejected.add(hf_name)
+
+    if layout is None:
+        for hf, spec in sorted(candidate_specs.items()):
+            if spec.get("dtype") == str(torch.bfloat16) and ".experts." in hf:
+                _reject(hf)
+        return []
+    fused_moe, locations = layout
 
     results: list[dict[str, Any]] = []
     for hf, spec in sorted(candidate_specs.items()):
@@ -319,6 +328,8 @@ def _bf16_fused_moe_targets(
         elif module is None and module_name.startswith("language_model."):
             module_name = module_name[len("language_model.") :]
             module = modules.get(module_name)
+        if module is None:
+            continue
         if (
             not isinstance(module, fused_moe)
             or getattr(module, "scheme", None) is not None
@@ -327,14 +338,17 @@ def _bf16_fused_moe_targets(
             or getattr(module, "num_fused_shared_experts", 0) != 0
             or not getattr(getattr(module, "moe_runner_config", None), "is_gated", True)
         ):
+            _reject(hf)
             continue
         method = getattr(module, "quant_method", None)
         if type(method).__name__ != "UnquantizedFusedMoEMethod":
+            _reject(hf)
             continue
 
         projection = _PROJ_MAP.get(match["projection"], match["projection"])
         param_name = f"{module_name}.{'w2' if projection == 'w2' else 'w13'}_weight"
         if param_name in aliased:
+            _reject(hf)
             continue
         param = params.get(param_name)
         if (
@@ -345,32 +359,40 @@ def _bf16_fused_moe_targets(
             or getattr(param, "is_transposed", False)
             or getattr(param, "_sglang_require_global_experts", False)
         ):
+            _reject(hf)
             continue
 
         expert = int(match["expert"])
         num_logical = module._num_global_routed if locations is None else locations.num_logical_experts
         if expert >= num_logical:
+            _reject(hf)
             continue
         physical = (
             (expert,) if locations is None else locations.logical_to_all_physical(module.layer_id, expert, False)
         )
         owned = [local for p in physical if (local := module._map_global_expert_id_to_local_expert_id(p)) >= 0]
+        if not owned:
+            continue
         if len(owned) != 1:
+            _reject(hf)
             continue
         local_expert = owned[0]
 
         source_shape = list(spec["shape"])
         if len(source_shape) != 2:
+            _reject(hf)
             continue
         _, rows, columns = param.shape
         gate_or_up = projection != "w2"
         if local_expert >= param.shape[0] or (gate_or_up and rows % 2):
+            _reject(hf)
             continue
         shape = [rows // 2 if gate_or_up else rows, columns]
         axis = 0 if gate_or_up else 1
         expected = shape.copy()
         expected[axis] *= module.moe_tp_size
         if source_shape != expected:
+            _reject(hf)
             continue
         offset = [0, 0]
         offset[axis] = module.moe_tp_rank * shape[axis]
@@ -394,20 +416,22 @@ def _bf16_fused_moe_targets(
 
 
 @torch.no_grad()
-def describe_target_regions(
+def describe_target_regions_with_rejections(
     model: torch.nn.Module,
     tp_rank: int,
     candidate_specs: Mapping[str, Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    """Resolve address-free target regions for ordinary TP, GDN, Embed/LMHead,
-    and MoE experts."""
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Resolve address-free target regions AND record any logical params owned
+    by this rank that failed direct eligibility so no peer partially syncs
+    them."""
     if not candidate_specs:
-        return []
+        return [], []
     params = dict(model.named_parameters(remove_duplicate=False))
     modules = dict(model.named_modules(remove_duplicate=False))
     aliased = _find_aliased_params(model, params, modules, candidate_specs)
 
     results: list[dict[str, Any]] = []
+    rejected: set[str] = set()
     # 1. Ordinary BF16 TP / GDN / QKV / Merged MLP / VocabParallelEmbedding / ParallelLMHead / Replicated
     for hf, spec in sorted(candidate_specs.items()):
         mapping = target_parameter(model, hf)
@@ -416,22 +440,42 @@ def describe_target_regions(
         name, shard = mapping
         param = params.get(name)
         module = modules.get(name.rpartition(".")[0])
-        if param is None or module is None or name in aliased:
+        if param is None or module is None:
+            continue
+        if name in aliased:
+            rejected.add(hf)
             continue
         kind = _linear_module(module, param, tp_rank)
         if kind is None:
+            rejected.add(hf)
             continue
         nbytes = param.numel() * param.element_size()
         itemsize = param.element_size()
-        for region in _target_regions(name, param, module, kind, shard, hf, dict(spec)):
+        emitted = list(_target_regions(name, param, module, kind, shard, hf, dict(spec)))
+        if not emitted:
+            rejected.add(hf)
+            continue
+        for region in emitted:
             region["itemsize"] = itemsize
             region["nbytes"] = nbytes
             results.append(region)
 
     # 2. BF16 FusedMoE (`UnquantizedFusedMoEMethod`)
-    results.extend(_bf16_fused_moe_targets(model, candidate_specs, modules, params, aliased))
+    results.extend(_bf16_fused_moe_targets(model, candidate_specs, modules, params, aliased, rejected=rejected))
 
-    return results
+    return results, sorted(rejected)
+
+
+@torch.no_grad()
+def describe_target_regions(
+    model: torch.nn.Module,
+    tp_rank: int,
+    candidate_specs: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Resolve address-free target regions for ordinary TP, GDN, Embed/LMHead,
+    and MoE experts."""
+    regions, _ = describe_target_regions_with_rejections(model, tp_rank, candidate_specs)
+    return regions
 
 
 def _get_worker_context() -> tuple[int, int, int, Any | None]:
@@ -494,7 +538,9 @@ def _handle_init_endpoint(
         state.replica_id = int(cmd.get("replica_id", 0))
         state.needs_native_refresh = needs_native_refresh(model)
 
-    target_regions = describe_target_regions(model, tp_rank, candidate_specs) if candidate_specs else []
+    target_regions, rejected_logical_params = (
+        describe_target_regions_with_rejections(model, tp_rank, candidate_specs) if candidate_specs else ([], [])
+    )
     return {
         "rollout_rank": state.rollout_rank,
         "tp_rank": state.tp_rank,
@@ -504,6 +550,7 @@ def _handle_init_endpoint(
         "endpoint": state.pool.endpoint_metadata(),
         "params": _describe_model_params(model),
         "target_regions": target_regions,
+        "rejected_logical_params": rejected_logical_params,
         "needs_native_refresh": state.needs_native_refresh,
     }
 
@@ -511,7 +558,11 @@ def _handle_init_endpoint(
 def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int) -> dict[str, Any]:
     state: _ShardP2PReceiverState = model._relax_shard_p2p_state
     my_key = str(state.rollout_rank)
-    for src_rank_str, ipc_payload in cmd.get("ipc_handles_by_dst", {}).get(my_key, {}).items():
+    ipc_handles = cmd.get("ipc_handles_by_dst", {}).get(my_key, {})
+    active_ipc_srcs = {int(s) for s in ipc_handles}
+    for stale_src in sorted(set(state.pool.imported_ipc_bufs) - active_ipc_srcs):
+        del state.pool.imported_ipc_bufs[stale_src]
+    for src_rank_str, ipc_payload in ipc_handles.items():
         state.pool.import_source_ipc(int(src_rank_str), ipc_payload)
     for ch in state.local_channels.values():
         ch.close()

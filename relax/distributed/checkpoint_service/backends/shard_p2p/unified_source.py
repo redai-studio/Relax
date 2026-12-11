@@ -16,7 +16,7 @@ backup (`weights_backuper.get("actor")`) across ALL DP/CP/EDP replicas:
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -265,6 +265,141 @@ class _FallbackPlanItem:
     info: Any
     owner_ranks: tuple[int, ...]  # ordered by tp_rank / etp_rank (len 1 if replicated)
     is_tp_sharded: bool
+
+
+_TP_ATTR_NAMES = ("tensor_model_parallel", "partition_dim", "partition_stride", "parallel_mode")
+
+
+def collect_direct_local_sources(
+    rank: int,
+    named_weights: Iterable[tuple[str, torch.Tensor]],
+    *,
+    bridge_converter: Any,
+    args: Any,
+    parallel_coords: tuple[int, ...] | None = None,
+) -> tuple[list[SourceRegionSpec], dict[str, set[str]], dict[str, dict[str, Any]], dict[str, torch.Tensor]]:
+    """Collect direct-capable `SourceRegionSpec`s directly from `(global_name,
+    tensor)` pairs using a `BridgeConverter` (no `HfWeightIteratorBridge`
+    required; supports both live GPU weights in `fully_async` and CPU/GPU
+    snapshots in `hybrid`)."""
+    coords = (
+        parallel_coords if parallel_coords is not None else UnifiedMegatronSource._parallel_coords(global_rank=rank)
+    )
+    _pp_r, _ep_r, _dp_r, tp_rank, tp_size, etp_rank, etp_size = coords[:7]
+    bridge_converter.init_tasks()
+    vocab_size = getattr(args, "vocab_size", None)
+    use_fsdp = bool(getattr(args, "use_megatron_fsdp", False))
+    transposes_down = bool(getattr(bridge_converter, "_bridge_expert_transposes_down", False))
+
+    source_regions: list[SourceRegionSpec] = []
+    megatron_to_logical: dict[str, set[str]] = {}
+    candidate_specs: dict[str, dict[str, Any]] = {}
+    source_tensors: dict[str, torch.Tensor] = {}
+
+    if use_fsdp:
+        return source_regions, megatron_to_logical, candidate_specs, source_tensors
+
+    from relax.backends.megatron.weight_update.qwen_ple_filter import QWEN_PLE_TABLE_PATTERN
+
+    try:
+        from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
+    except ImportError as exc:
+        logger.warning("Shard P2P ordinary TP source disabled due to import error: %s", exc)
+        local_tp_regions = None
+
+    def _register_items(info_name: str, tensor: torch.Tensor, items: Sequence[dict[str, Any]]) -> None:
+        valid: list[dict[str, Any]] = []
+        for raw in items:
+            clipped = clip_vocab_region(info_name, raw, vocab_size)
+            if clipped is not None:
+                valid.append(clipped)
+        if not valid:
+            return
+        source_tensors[info_name] = tensor
+        logicals = megatron_to_logical.setdefault(info_name, set())
+        for item in valid:
+            hf = item["hf"]
+            logicals.add(hf)
+            candidate_specs.setdefault(hf, {"shape": list(item["global_shape"]), "dtype": item["dtype"]})
+            source_regions.append(
+                SourceRegionSpec(
+                    source_rank=rank,
+                    source_param=info_name,
+                    logical_param=hf,
+                    region=TensorRegion.from_descriptor(item, itemsize=item["itemsize"]),
+                    dtype=item["dtype"],
+                )
+            )
+
+    for info_name, raw_tensor in named_weights:
+        value = raw_tensor.detach()
+        if value.dtype != torch.bfloat16 or not value.is_contiguous() or value.numel() == 0:
+            continue
+        if ".experts." in info_name:
+            _, task = bridge_converter._lookup_task(_normalize_global_name(info_name))
+            mapping = (
+                task.mapping
+                if task is not None
+                else bridge_converter._lookup_mapping(_normalize_global_name(info_name))[1]
+            )
+            if mapping is None:
+                continue
+            items = extract_bf16_expert_regions(
+                info_name,
+                value,
+                mapping,
+                etp_rank=etp_rank,
+                etp_size=etp_size,
+                transposes_down=transposes_down,
+            )
+            if items:
+                _register_items(info_name, value, items)
+            continue
+
+        if re.search(QWEN_PLE_TABLE_PATTERN, info_name):
+            continue
+        if local_tp_regions is None:
+            continue
+        for attr_name in _TP_ATTR_NAMES:
+            if hasattr(raw_tensor, attr_name):
+                setattr(value, attr_name, getattr(raw_tensor, attr_name))
+        _, task = bridge_converter._lookup_task(_normalize_global_name(info_name))
+        if task is None:
+            continue
+        try:
+            items = local_tp_regions(info_name, value, task, tp_rank, tp_size)
+        except (NotImplementedError, ValueError):
+            items = []
+        if items:
+            _register_items(info_name, value, items)
+
+    return source_regions, megatron_to_logical, candidate_specs, source_tensors
+
+
+def resolve_direct_megatron_params(
+    *,
+    rank: int,
+    world_size: int,
+    gloo_group: Any,
+    local_megatron_to_logical: Mapping[str, set[str]],
+    direct_logical_params: frozenset[str],
+) -> frozenset[str]:
+    """Agree across all Actor ranks on which Megatron parameters are 100%
+    covered by `direct_logical_params` and may be skipped on native
+    fallback."""
+    local_m2l = {k: sorted(v) for k, v in local_megatron_to_logical.items()}
+    if gloo_group is not None and dist.is_initialized() and world_size > 1:
+        gathered: list[Any] = [None] * world_size
+        dist.all_gather_object(gathered, local_m2l, group=gloo_group)
+    else:
+        gathered = [local_m2l]
+    global_m2l: dict[str, set[str]] = {}
+    for part in gathered:
+        for k, vals in part.items():
+            global_m2l.setdefault(k, set()).update(vals)
+    return frozenset(
+        m_name for m_name, logicals in global_m2l.items() if logicals and logicals.issubset(direct_logical_params)
+    )
 
 
 class UnifiedMegatronSource:

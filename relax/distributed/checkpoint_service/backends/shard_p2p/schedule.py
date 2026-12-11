@@ -226,6 +226,7 @@ def build_slot_schedule(
     slot_bytes: int = DEFAULT_SLOT_BYTES,
     all_logical_params: Sequence[str] | None = None,
     enable_replica_allgather: bool = False,
+    rejected_logical_params: Sequence[str] | frozenset[str] = (),
 ) -> SlotSchedule:
     """Build a verified, bounded-slot static transfer schedule.
 
@@ -332,6 +333,7 @@ def build_slot_schedule(
     # 2. If any constituent logical param is missing or incomplete, the entire fused component
     #    drops atomically into `fallback_logical_params` (never partially overwritten).
     max_source_rank = max(actor_by_rank) + 1 if actor_by_rank else 1
+    rejected_set = frozenset(rejected_logical_params)
     direct_logical: set[str] = set()
     verified_writes: list[dict] = []
     visited: set[tuple] = set()
@@ -353,7 +355,7 @@ def build_slot_schedule(
             stack.extend(graph[node] - visited)
         if not comp_logical or not comp_targets:
             continue
-        if any(not sources_by_param.get(lp) for lp in comp_logical):
+        if any(lp in rejected_set or not sources_by_param.get(lp) for lp in comp_logical):
             continue
         ok = True
         comp_writes: list[dict] = []
