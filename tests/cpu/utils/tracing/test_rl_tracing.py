@@ -11,7 +11,7 @@ import sys
 from argparse import Namespace
 from contextlib import contextmanager, nullcontext
 from functools import partial
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from rl_lens import RLTracer, current_stage, iteration_context
@@ -2614,25 +2614,37 @@ def test_native_megatron_step_inherits_rank_local_training_window(run, monkeypat
     provider.shutdown()
 
 
-@pytest.mark.parametrize("missing", ["nemo", "nemo.lens", "lens_dependency"])
-def test_native_megatron_missing_lens_skips_only_absent_package(monkeypatch, missing):
+@pytest.mark.parametrize(
+    ("module", "missing"),
+    [
+        ("nemo.lens", "nemo"),
+        ("nemo.lens", "nemo.lens"),
+        ("nemo.lens", "internal_dependency"),
+        ("megatron.core.telemetry.span_groups", "megatron.core.telemetry"),
+        ("megatron.core.telemetry.span_groups", "megatron.core.telemetry.span_groups"),
+        ("megatron.core.telemetry.span_groups", "MegatronSpanGroup"),
+        ("megatron.core.telemetry.span_groups", "internal_dependency"),
+    ],
+)
+def test_native_megatron_skips_only_missing_telemetry_interfaces(monkeypatch, module, missing):
     import builtins
 
     from relax.backends.megatron import telemetry
 
     monkeypatch.setenv("NEMO_LENS_ENABLED", "1")
     monkeypatch.setattr(telemetry, "_handle", None)
-    monkeypatch.setitem(sys.modules, "megatron.core.telemetry.span_groups", SimpleNamespace(MegatronSpanGroup=object))
-    monkeypatch.setitem(sys.modules, "megatron.training", SimpleNamespace(global_vars=SimpleNamespace()))
+    monkeypatch.setitem(sys.modules, "nemo.lens", SimpleNamespace(NemoLensConfig=object, setup_telemetry=object))
     original_import = builtins.__import__
 
-    def import_without_lens(name, *args, **kwargs):
-        if name == "nemo.lens":
+    def import_without_interface(name, *args, **kwargs):
+        if name == module:
+            if missing == "MegatronSpanGroup":
+                return ModuleType(name)
             raise ModuleNotFoundError(f"No module named '{missing}'", name=missing)
         return original_import(name, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "__import__", import_without_lens)
-    if missing == "lens_dependency":
+    monkeypatch.setattr(builtins, "__import__", import_without_interface)
+    if missing == "internal_dependency":
         with pytest.raises(ModuleNotFoundError) as error:
             telemetry.initialize(Namespace())
         assert error.value.name == missing

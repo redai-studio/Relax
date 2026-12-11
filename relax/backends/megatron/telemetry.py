@@ -41,7 +41,14 @@ def initialize(args: Namespace) -> None:
         )
         return
 
-    from megatron.core.telemetry.span_groups import MegatronSpanGroup
+    try:
+        from megatron.core.telemetry.span_groups import MegatronSpanGroup
+    except ImportError as error:
+        if error.name not in ("megatron.core.telemetry", "megatron.core.telemetry.span_groups"):
+            raise
+        logger.warning("MegatronSpanGroup is unavailable in this Megatron installation; skipping native telemetry.")
+        return
+
     from megatron.training import global_vars
 
     from relax.utils import tracing
