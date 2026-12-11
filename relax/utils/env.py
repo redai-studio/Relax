@@ -213,6 +213,9 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_MODEL_LOADING_TIMEOUT_S = EnvProperty("RELAX_MODEL_LOADING_TIMEOUT_S", int, 0)
     RELAX_FORCE_LOGPROBS_BASE64 = EnvProperty("RELAX_FORCE_LOGPROBS_BASE64", bool, False)
 
+    # Megatron execution settings; recipes must explicitly opt in.
+    RELAX_MEGATRON_SCOPED_ATEN_NO_FILL = EnvProperty("RELAX_MEGATRON_SCOPED_ATEN_NO_FILL", bool, False)
+
     # Qwen model compatibility and optional training kernels.
     RELAX_LOGPROB_FAST_PATH = EnvProperty("RELAX_LOGPROB_FAST_PATH", bool, False)
     RELAX_SFT_RESIDENT_PARAM_OVERLAP = EnvProperty("RELAX_SFT_RESIDENT_PARAM_OVERLAP", bool, False)
@@ -258,6 +261,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QWEN38_QSA_FIXED_POOL = EnvProperty("RELAX_QWEN38_QSA_FIXED_POOL", bool, False)
     RELAX_QWEN38_FLA_CONV_CACHE_REUSE = EnvProperty("RELAX_QWEN38_FLA_CONV_CACHE_REUSE", bool, False)
     RELAX_QWEN38_PLE_STREAMED = EnvProperty("RELAX_QWEN38_PLE_STREAMED", bool, False)
+    RELAX_QWEN38_PLE_SHARDED = EnvProperty("RELAX_QWEN38_PLE_SHARDED", bool, False)
     RELAX_QWEN38_QSA_FUSED_ATTENTION = _QSAFusedAttentionProperty("RELAX_QWEN38_QSA_FUSED_ATTENTION", bool, False)
     RELAX_QWEN38_QSA_COMMUNITY_BACKEND = EnvProperty("RELAX_QWEN38_QSA_COMMUNITY_BACKEND", str, "")
     RELAX_QWEN38_QSA_FLEX_SPARSE_MASK = EnvProperty("RELAX_QWEN38_QSA_FLEX_SPARSE_MASK", bool, True)
