@@ -612,6 +612,30 @@ def test_sc_tensordict_preserves_candidate_bytes_and_dtype(layout):
         assert row.numpy().tobytes() == getattr(sample, field).tobytes()
 
 
+@pytest.mark.parametrize("debug_flags", [{"load_debug_rollout_data": "rollout.pt"}, {"debug_train_only": True}])
+def test_sampling_replay_debug_validates_training_without_a_sampler(debug_flags):
+    from relax.utils.sampling_replay import validate_sampling_replay_args
+
+    args = _args(
+        use_rollout_sampling_replay=True,
+        loss_type="policy_loss",
+        advantage_estimator="grpo",
+        multimodal_keys=None,
+        rollout_function_path=None,
+        rollout_top_k=-1,
+        rollout_top_p=1.0,
+        **debug_flags,
+    )
+    validate_sampling_replay_args(args)
+    for override, error in (
+        ({"rollout_temperature": 0.0}, "rollout_temperature"),
+        ({"advantage_estimator": "score_centering"}, "Score Centering or OPD"),
+        ({"use_opd": True}, "Score Centering or OPD"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            validate_sampling_replay_args(SimpleNamespace(**(vars(args) | override)))
+
+
 def test_sampling_replay_packs_empty_and_generated_rows_without_losing_boundaries():
     import torch
 

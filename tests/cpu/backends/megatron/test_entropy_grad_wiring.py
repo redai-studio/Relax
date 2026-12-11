@@ -329,8 +329,10 @@ def test_actor_sampling_replay_rejects_collect_topk():
         actor.compute_log_prob([], [], collect_topk=True)
 
 
-def test_sampling_replay_conditional_logprob_and_gradient(monkeypatch):
+def test_sampling_replay_dump_preserves_conditional_logprob_and_gradient(monkeypatch, tmp_path):
     from relax.utils.sampling_mask import RolloutSamplingMask
+    from relax.utils.training.train_dump_utils import load_debug_rollout_samples, save_debug_rollout_data
+    from relax.utils.types import Sample
 
     for name, value in (
         ("get_context_parallel_world_size", 1),
@@ -349,17 +351,28 @@ def test_sampling_replay_conditional_logprob_and_gradient(monkeypatch):
         log_probs_chunk_size=-1,
         opd_log_prob_top_k=0,
         sampling_replay_vocab_size=4,
+        use_rollout_sampling_replay=True,
+        save_debug_rollout_data=str(tmp_path / "rollout.pt"),
     )
     rows = [[1, 3], [2]]
-    mask = RolloutSamplingMask.from_rows(rows)
+    sample = Sample(
+        tokens=[0, 3, 2],
+        response_length=2,
+        rollout_sampling_mask=RolloutSamplingMask.from_rows(rows),
+        rollout_log_probs=[-0.7, 0.0],
+    )
+    save_debug_rollout_data(args, [sample], rollout_id=0, evaluation=False)
+    [restored] = load_debug_rollout_samples(args.save_debug_rollout_data, args)
+    assert restored.rollout_log_probs == sample.rollout_log_probs
+    mask = restored.rollout_sampling_mask
     logits = torch.arange(12).reshape(1, 3, 4).float().sin().requires_grad_()
     ref = logits.detach().clone().requires_grad_()
     _, result = loss_module.get_log_probs_and_entropy(
         logits,
         args=args,
-        unconcat_tokens=[torch.tensor([0, 3, 2])],
-        total_lengths=[3],
-        response_lengths=[2],
+        unconcat_tokens=[torch.tensor(restored.tokens)],
+        total_lengths=[len(restored.tokens)],
+        response_lengths=[restored.response_length],
         use_rollout_sampling_replay=True,
         rollout_sampling_mask_ids=[mask.ids],
         rollout_sampling_mask_offsets=[mask.offsets],

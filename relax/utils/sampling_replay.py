@@ -36,17 +36,20 @@ def validate_sampling_replay_args(args: Namespace) -> None:
         "relax.engine.rollout.sglang_rollout.generate_rollout",
     ):
         raise ValueError("sampling replay requires the standard SGLang rollout")
-    if getattr(args, "use_slime_router", False) and "RadixTreeMiddleware" in getattr(
-        args, "slime_router_middleware_paths", []
-    ):
-        raise ValueError("sampling replay does not support radix-tree trajectory rewriting")
+    temperature = float(args.rollout_temperature)
+    if not math.isfinite(temperature) or temperature < 1e-6:
+        raise ValueError("sampling replay requires finite rollout_temperature >= 1e-6")
+
+    is_debug_replay = (
+        bool(getattr(args, "debug_train_only", False)) or getattr(args, "load_debug_rollout_data", None) is not None
+    )
+    if is_debug_replay:
+        return
+
     if getattr(args, "sglang_speculative_algorithm", None):
         raise ValueError("sampling replay does not support speculative decoding")
     if getattr(args, "sglang_sampling_backend", None) != "pytorch":
         raise ValueError("sampling replay requires --sglang-sampling-backend pytorch for native support capture")
-    temperature = float(args.rollout_temperature)
-    if not math.isfinite(temperature) or temperature < 1e-6:
-        raise ValueError("sampling replay requires finite rollout_temperature >= 1e-6")
     if not isinstance(args.rollout_top_k, int) or args.rollout_top_k < 1:
         raise ValueError("sampling replay requires finite positive rollout_top_k (SGLang support capture limit)")
     if not 0 < args.rollout_top_p <= 1:
