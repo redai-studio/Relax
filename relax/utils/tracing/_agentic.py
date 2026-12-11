@@ -10,6 +10,7 @@ from argparse import Namespace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from relax.utils.agentic_obs.records import strip_media
 from relax.utils.agentic_obs.writers import best_effort
 from relax.utils.tracing._runtime import (
     Stage,
@@ -44,21 +45,24 @@ def _timestamps(value: Any) -> Any:
     return result
 
 
-def _request_data(call: dict[str, Any]) -> dict[str, Any]:
+def _request_data(call: dict[str, Any], states: dict[str, dict[str, Any]], *, model: str | None) -> dict[str, Any]:
     fields = (
         "request_id",
-        "model",
         "started_at",
         "finished_at",
         "status",
         "parent_state_hash",
-        "response_state_hash",
         "resp_state_hash",
-        "input_messages",
-        "response_messages",
         "finish_reason",
     )
     request = {key: call[key] for key in fields if key in call}
+    request["model"] = model
+    messages = _state_messages(call.get("parent_state_hash"), states)
+    if messages is not None:
+        request["input_messages"] = strip_media(messages)
+    response = states.get(call.get("resp_state_hash"))
+    if response is not None and response["type"] == "resp":
+        request["response_messages"] = strip_media(response["messages_delta"])
     if (usage := call.get("usage")) is not None:
         request["usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens") if key in usage}
     request["attempts"] = [
@@ -66,6 +70,21 @@ def _request_data(call: dict[str, Any]) -> dict[str, Any]:
         for attempt in call.get("attempts", [])
     ]
     return _timestamps(request)
+
+
+def _state_messages(state_hash: str | None, states: dict[str, dict[str, Any]]) -> list[dict[str, Any]] | None:
+    if state_hash is None:
+        return None
+    path = []
+    seen = set()
+    while state_hash is not None:
+        if state_hash in seen or state_hash not in states:
+            return None
+        seen.add(state_hash)
+        state = states[state_hash]
+        path.append(state["messages_delta"])
+        state_hash = state["parent_hash"]
+    return [message for messages in reversed(path) for message in messages]
 
 
 class SessionTrace:
@@ -86,7 +105,6 @@ class SessionTrace:
         self._spec = spec
         self.sample_span: Stage | None = None
         self.agent_span: Stage | None = None
-        self._failure: tuple[str, str, str] | None = None
 
     @best_effort
     def start(self) -> None:
@@ -140,6 +158,7 @@ class SessionTrace:
         if self.sample_span is None:
             return
         self.input = {
+            "model": getattr(self._args, "hf_checkpoint", None),
             "input_payload": copy.deepcopy(input_payload),
             "sampling_config": copy.deepcopy(sampling_params),
             "label": copy.deepcopy(self._label),
@@ -154,15 +173,6 @@ class SessionTrace:
         if self.agent_span is not None:
             return inject_context(headers, parent=self.agent_span, provided=provided)
         return headers if headers is not None else {}
-
-    @property
-    def failure(self) -> tuple[str, str, str] | None:
-        return self._failure
-
-    @best_effort
-    def record_failure(self, failure: tuple[str, str, str] | None, *, replace: bool = False) -> None:
-        if failure is not None and (replace or self._failure is None):
-            self._failure = failure
 
     @best_effort
     def record_step(self, step: int) -> None:
@@ -241,7 +251,7 @@ class SessionTrace:
         if self.agent_span is None:
             return
         calls = list(observation.calls.values()) if observation is not None else []
-        committed = [call for call in calls if call.get("response_messages") is not None]
+        committed = [call for call in calls if call.get("resp_state_hash")]
         self.agent_span.set("rl.rollout.assignment", "assigned" if self.step is not None else "unassigned")
         if observation is not None:
             self.agent_span.set("rl.session.turn_count", len(committed))
@@ -269,10 +279,11 @@ class SessionTrace:
                 identity = message.get("tool_call_id")
                 if identity:
                     tools.setdefault(identity, {"tool_call_id": identity})["return_message"] = copy.deepcopy(message)
+        states = {state["hash"]: state for state in self.states}
         data = {
             "execution": self.execution,
             "input": self.input,
-            "requests": [_request_data(call) for call in calls],
+            "requests": [_request_data(call, states, model=self.input.get("model")) for call in calls],
             "states": self.states,
             "tools": list(tools.values()),
             "exports": self.exports,
@@ -290,14 +301,15 @@ class SessionTrace:
     ) -> None:
         if self.sample_span is None:
             return
+        failure = observation.failure if observation is not None else None
         if success:
             status = "completed"
-        elif (self.failure and self.failure[1] == "selection") or (self.failure is None and error is None):
+        elif (failure and failure[1] == "selection") or (failure is None and error is None):
             status = "cancelled"
         else:
             status = "failed"
-            if error is None and self._failure is not None:
-                error = RuntimeError(f"{self._failure[0]}: {self._failure[2]}")
+            if error is None and failure is not None:
+                error = RuntimeError(f"{failure[0]}: {failure[2]}")
 
         end_time = self.sample_span.freeze_end()
         if self.agent_span is not None:

@@ -1914,7 +1914,6 @@ class AgenticSessionShard:
         except BaseException as error:
             failure = ("session_prepare_failed", "infra", f"{type(error).__name__}: {error}")
             for session in tuple(group.sessions):
-                session.trace.record_failure(failure, replace=True)
                 if session.observation is not None:
                     session.observation.failure = failure
             await self.drop_group(group_id)
@@ -2650,12 +2649,6 @@ class AgenticSessionShard:
                 session.next_ir_sequence += 1
             if session.observation is not None:
                 session.observation.begin_call(request_id)
-                session.observation.calls[request_id].update(
-                    input_messages=copy.deepcopy(messages),
-                    tools=copy.deepcopy(tools),
-                    sampling_config=copy.deepcopy(sampling_params),
-                    model=self.args.hf_checkpoint,
-                )
                 session.observation.calls[request_id]["parent_state_hash"] = generation_parent.state_hash
             waiter = asyncio.get_running_loop().create_future()
             ir = InflightRequest(
@@ -3132,12 +3125,12 @@ class AgenticSessionShard:
                             post_observation.set(http_observation) if http_observation is not None else None
                         )
                         observation_attempt = (
-                            observation.begin_attempt(ir.request_id, ir.rollout_id) if observation else None
-                        )
-                        if observation_attempt is not None:
-                            observation_attempt.update(
-                                backend_request_id=backend_request_id, step_id=f"iteration:{ir.rollout_id}"
+                            observation.begin_attempt(
+                                ir.request_id, ir.rollout_id, backend_request_id=backend_request_id
                             )
+                            if observation
+                            else None
+                        )
                         try:
                             result = await self._generation_backend.generate(
                                 headers=session.trace.inject_context(provided=ir.trace_headers),
@@ -3172,9 +3165,6 @@ class AgenticSessionShard:
                                 # Count each returned delta before cleanup or a
                                 # superseding generation gate can discard it.
                                 observation.record_backend_timing(observation_attempt, result.meta_info)
-                                observation_attempt.update(
-                                    backend_request_id=backend_request_id, metadata=copy.deepcopy(result.meta_info)
-                                )
                                 observation.generated_tokens += len(result.new_tokens)
                                 observation_attempt.update(
                                     status="aborted" if result.finish_type == "abort" else "completed",
@@ -3374,7 +3364,6 @@ class AgenticSessionShard:
                 call = session.observation.calls.get(ir.request_id)
                 if call is not None:
                     call.update(
-                        resp_state_hash=session.resp_state_hash_by_request_id.get(ir.request_id),
                         response_length=len(ir.pending_token_delta),
                         finish_reason=finish_type,
                     )
@@ -3534,11 +3523,9 @@ class AgenticSessionShard:
         }
         if session.observation is not None:
             session.observation.calls[ir.request_id].update(
-                response_messages=copy.deepcopy(response_messages),
                 usage=payload["usage"],
                 finish_reason=payload["finish_reason"],
-                response_state_hash=response_node.state_hash,
-                milestones=copy.deepcopy(agentic_trace_events(ir.pending_export_metadata_patch)),
+                resp_state_hash=response_node.state_hash,
             )
         response_node.wall_elapsed_s = time.monotonic() - ir.wall_started_at
         return payload
@@ -3845,7 +3832,6 @@ class AgenticSessionShard:
         async with session.lock:
             if session.finish_task is None and session in session.group.sessions:
                 session.phase = SessionPhase.FINALIZING
-                session.trace.record_failure(failure)
                 if session.observation is not None and session.observation.failure is None and failure is not None:
                     session.observation.failure = failure
                 session.finish_task = asyncio.create_task(
@@ -3928,9 +3914,7 @@ class AgenticSessionShard:
             session.cleanup_initialized = True
             session.cleanup_native_outcome = self._native_replay_session_outcome(session, outcome)
             session.cleanup_succeeded = isinstance(outcome, SessionExportTransport)
-            session.cleanup_failure = (
-                session.observation.failure if session.observation is not None else session.trace.failure
-            )
+            session.cleanup_failure = session.observation.failure if session.observation is not None else None
             if not session.cleanup_succeeded and session.cleanup_failure is None:
                 session.cleanup_failure = (
                     ("session_infra_failed", "infra", str(outcome))
@@ -4077,7 +4061,8 @@ class AgenticSessionShard:
                     self._observe_session(session, "rollout", "completed", is_terminal=True)
                 else:
                     failure = session.cleanup_failure
-                    session.trace.record_failure(failure, replace=True)
+                    if session.observation is not None:
+                        session.observation.failure = failure
                     self._observe_session(
                         session,
                         "rollout",

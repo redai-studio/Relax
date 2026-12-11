@@ -2402,7 +2402,12 @@ async def test_score_centering_partial_attempts_commit_aligned_candidates() -> N
 
 @pytest.mark.parametrize("capacity_limit", ["budget", "backend_error", "zero_decode"])
 async def test_agentic_context_exhaustion_preserves_partial_generation(capacity_limit: str) -> None:
+    from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder
+
     shard, _group, session, ir = _router_recovery_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    session.observation = SessionObservation()
+    session.observation.begin_call(ir.request_id)
     shard.args.agentic_reasoning_parser = None
     shard.args.agentic_tool_call_parser = None
     shard._max_context_len = lambda _group: 100
@@ -2460,6 +2465,10 @@ async def test_agentic_context_exhaustion_preserves_partial_generation(capacity_
     assert payload["finish_reason"] == "length"
     assert payload["message"]["content"] == "ab"
     assert payload["usage"]["completion_tokens"] == 2
+    assert (
+        session.observation.calls[ir.request_id]["resp_state_hash"]
+        == session.resp_state_hash_by_request_id[ir.request_id]
+    )
     assert ir not in session.live_irs and not session.queued_irs
     sample = forest.build_sample(
         leaf_state_hash=session.resp_state_hash_by_request_id[ir.request_id], tokenizer=_FakeTokenizer()

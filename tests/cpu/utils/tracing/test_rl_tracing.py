@@ -17,6 +17,7 @@ import pytest
 from rl_lens import RLTracer, current_stage, iteration_context
 from rl_lens import tracing as sdk_tracing
 
+from relax.agentic.observability import SessionObservation
 from relax.utils.tracing import _advantage as advantage_trace
 from relax.utils.tracing import _decorators as decorators
 from relax.utils.tracing import _runtime as tracing
@@ -670,9 +671,9 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(
             "request_id": "request",
             "started_at": "2026-11-09T00:00:00Z",
             "finished_at": "2026-11-09T00:00:01Z",
-            "input_messages": [{"role": "user", "content": "task"}],
+            "parent_state_hash": "root",
             "tools": [{"type": "function", "function": {"name": "search"}}],
-            "response_messages": [{"role": "assistant", "content": "done"}],
+            "resp_state_hash": "c",
             "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
             "attempts": [
                 {"attempt_index": 0, "status": "aborted"},
@@ -686,10 +687,10 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(
             ],
         }
     }
-    node = lambda identity, parent, messages: SimpleNamespace(
+    node = lambda identity, parent, messages, kind="resp": SimpleNamespace(
         state_hash=identity,
         parent_state_hash=parent,
-        kind="resp",
+        kind=kind,
         messages_delta=messages,
         export_metadata_patch={"request_id": "request"},
         tools=[],
@@ -698,9 +699,10 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(
         label="answer",
         static_metadata={},
         nodes_by_hash={
+            "root": node("root", None, [{"role": "user", "content": "task"}], kind="obs"),
             "a": node(
                 "a",
-                None,
+                "root",
                 [
                     {
                         "role": "assistant",
@@ -714,7 +716,7 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(
     )
     session = SimpleNamespace(
         session_id="session",
-        observation=SimpleNamespace(calls=calls),
+        observation=SessionObservation(calls=calls),
         session_sampling_params={"temperature": 0.8},
         forest=forest,
         group=SimpleNamespace(rollout_mode=mode, group_id="group", result_cells={"session": None}),
@@ -806,23 +808,95 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(
     assert "rl.sample.memberships" not in attrs(detail)
     data = artifact(record, "rl.trajectory.data")
     assert "step_memberships" not in data
-    assert len(data["states"]) == 3
+    assert data["input"]["model"] == "models/policy"
+    assert len(data["states"]) == 4
     assert len(data["requests"][0]["attempts"]) == 2
     assert data["tools"][0]["return_message"]["content"] == "final tool result"
     assert data["requests"][0]["start_time"] == 1794182400.0
     request = data["requests"][0]
     assert request == {
         "request_id": "request",
+        "model": "models/policy",
+        "parent_state_hash": "root",
+        "resp_state_hash": "c",
         "start_time": 1794182400.0,
         "end_time": 1794182401.0,
         "input_messages": [{"role": "user", "content": "task"}],
-        "response_messages": [{"role": "assistant", "content": "done"}],
+        "response_messages": [{"role": "assistant", "content": "other branch"}],
         "usage": {"prompt_tokens": 2, "completion_tokens": 3},
         "attempts": [{}, {"backend_request_id": "backend-1"}],
     }
     assert calls["request"]["started_at"] == "2026-11-09T00:00:00Z"
     assert calls["request"]["attempts"][1]["metadata"]["output_token_logprobs"] == [[0.1, 42]]
     assert {item["export_id"] for item in data["exports"]} == {"11", "12"}
+
+
+def test_agent_trace_reconstructs_messages_from_states_without_mutating_calls(run):
+    from relax.agentic.pipeline import SessionSpec
+    from relax.utils.tracing.agentic import SessionTrace
+
+    args, root = run
+    args.agent_command = "agent.py"
+    group = SimpleNamespace(rollout_mode="train", group_id="group", result_cells={})
+    trace = SessionTrace(args, group=group, spec=SessionSpec(session_id="session"))
+    observation = SessionObservation(
+        calls={
+            "first": {
+                "request_id": "first",
+                "parent_state_hash": "prompt",
+                "resp_state_hash": "answer",
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+            "second": {
+                "request_id": "second",
+                "parent_state_hash": "followup",
+                "resp_state_hash": "answer-2",
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+            },
+            "missing": {
+                "request_id": "missing",
+                "parent_state_hash": "orphan",
+                "resp_state_hash": "unavailable",
+                "usage": {"prompt_tokens": 1, "completion_tokens": 3},
+            },
+        },
+    )
+    nodes = {
+        identity: SimpleNamespace(
+            state_hash=identity,
+            parent_state_hash=parent,
+            kind="resp" if role == "assistant" else "obs",
+            messages_delta=[{"role": role, "content": content}],
+            export_metadata_patch={},
+            tools=None,
+        )
+        for identity, parent, role, content in (
+            ("prompt", None, "user", "question"),
+            ("answer", "prompt", "assistant", "answer"),
+            ("followup", "answer", "user", "followup"),
+            ("answer-2", "followup", "assistant", "second answer"),
+            ("branch", "prompt", "user", "other branch"),
+            ("orphan", "unavailable", "user", "partial input"),
+        )
+    }
+    trace.start()
+    trace.record_states(SimpleNamespace(static_metadata={}, nodes_by_hash=nodes))
+    trace.finish(success=True, observation=observation)
+    (agent,) = spans(root, "rl.agent.run")
+    requests = {request["request_id"]: request for request in artifact(agent, "rl.trajectory.data")["requests"]}
+    assert requests["first"]["input_messages"] == [{"role": "user", "content": "question"}]
+    assert requests["second"]["input_messages"] == [
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": "followup"},
+    ]
+    assert "input_messages" not in requests["missing"]
+    assert requests["first"]["response_messages"] == [{"role": "assistant", "content": "answer"}]
+    assert requests["second"]["response_messages"] == [{"role": "assistant", "content": "second answer"}]
+    assert "response_messages" not in requests["missing"]
+    assert attrs(agent)["rl.session.turn_count"] == "3"
+    assert attrs(agent)["rl.session.output_tokens"] == "6"
+    assert all("input_messages" not in call and "response_messages" not in call for call in observation.calls.values())
 
 
 @pytest.mark.parametrize("fails", [False, True])
@@ -2403,7 +2477,7 @@ def test_agent_callback_preserves_its_call_or_falls_back_to_its_session(run):
     async def simulate_session(sid):
         session = SimpleNamespace(
             session_id=sid,
-            observation=SimpleNamespace(calls={}),
+            observation=SessionObservation(),
             session_sampling_params={},
             forest=None,
             group=SimpleNamespace(rollout_mode="train", group_id="prompt", result_cells={"A": None, "B": None}),
@@ -2469,7 +2543,7 @@ def test_prefetched_agent_keeps_first_parent_when_consumed_later(run, batch_pare
         session = SimpleNamespace(
             session_id="prefetched",
             session_sampling_params={},
-            observation=SimpleNamespace(calls={}),
+            observation=SessionObservation(),
             forest=None,
             group=SimpleNamespace(group_id="g", result_cells={}, rollout_mode="train"),
         )

@@ -112,19 +112,15 @@ traced = _decorator
 
 
 class SessionTrace:
-    """Keep Session lifecycle calls inert, including failure recording."""
+    """Keep Session lifecycle calls inert."""
 
     sample_span = agent_span = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         pass
 
-    @property
-    def failure(self) -> None:
-        return None
-
     start = record_config = record_step = record_execution_end = _noop
-    record_failure = record_states = record_exports = finish = _noop
+    record_states = record_exports = finish = _noop
 
     def inject_context(
         self, headers: dict[str, str] | None = None, provided: dict[str, str] | None = None

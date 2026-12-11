@@ -133,12 +133,13 @@ class SessionObservation:
         if call is not None and call["finished_at"] is None:
             call.update(status=status, finished_at=utc_now(), **fields)
 
-    def begin_attempt(self, request_id: str, rollout_id: int) -> dict[str, Any]:
+    def begin_attempt(self, request_id: str, rollout_id: int, *, backend_request_id: str) -> dict[str, Any]:
         self.begin_call(request_id)
         attempts = self.calls[request_id]["attempts"]
         attempt = {
             "attempt_index": len(attempts),
             "rollout_id": rollout_id,
+            "backend_request_id": backend_request_id,
             "started_at": utc_now(),
             "finished_at": None,
             "status": "running",

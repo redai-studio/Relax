@@ -100,7 +100,6 @@ for context in [tracing.stage("custom"),
 session = agentic.SessionTrace(config, group=object(), spec=object())
 session.start()
 session.record_config(input_payload={}, sampling_params={})
-session.record_failure(("failed", "infra", "detail"), replace=True)
 session.record_step(3)
 session.record_execution_end(RuntimeError())
 session.record_states(object())
@@ -108,7 +107,6 @@ session.record_exports(object(), 0)
 session.finish(False, error=RuntimeError(), observation=object())
 assert session.inject_context(headers) is headers
 assert session.inject_context() == {}
-assert session.failure is None
 
 assert not any(name == "rl_lens" or name.startswith("rl_lens.") for name in sys.modules)
 assert "torch" not in sys.modules and "ray" not in sys.modules

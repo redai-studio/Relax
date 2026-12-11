@@ -2062,18 +2062,19 @@ async def _wait_for_session_cleanup(shard, sessions) -> None:
     await asyncio.gather(*(session.cleanup_task for session in sessions))
 
 
-@pytest.mark.parametrize("with_observation", [False, True])
+@pytest.mark.parametrize("dump_observation", [False, True])
 @pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled", "pause_resume"])
 def test_session_lifecycle_exports_one_otel_agent_span(
-    tmp_path, rollout_module, otel_trace, outcome, with_observation
+    tmp_path, rollout_module, otel_trace, outcome, dump_observation
 ):
     from relax.agentic.runner import AgentExecutionError
     from relax.utils.tracing import flush, initialize_run
 
     async def scenario():
-        shard, session = _session_observation_fixture(tmp_path)
-        if not with_observation:
-            session.observation = None
+        shard, session = _session_observation_fixture(
+            tmp_path,
+            args=_obs_args(tmp_path, dump_agentic_obs=str(tmp_path) if dump_observation else None),
+        )
         shard.args.use_agentic_rollout = True
         shard.args.agent_command = "test-agent"
         initialize_run(shard.args)
@@ -2111,8 +2112,7 @@ def test_session_lifecycle_exports_one_otel_agent_span(
             await shard.resume_generation(1)
             assert session.trace.agent_span.context() == original_context
         if outcome == "cancelled":
-            if with_observation:
-                session.observation.begin_call("pending-at-drop")
+            session.observation.begin_call("pending-at-drop")
             await shard.drop_group("g", reason=("oversampling", "selection", "group no longer needed"))
         else:
             finished.set()
@@ -2135,7 +2135,7 @@ def test_session_lifecycle_exports_one_otel_agent_span(
     expected_status = "completed" if outcome == "pause_resume" else outcome
     assert sample_attributes["rl.sample.status"] == expected_status
     assert sample_record.get("status", {}).get("code", 0) == (2 if outcome == "failed" else 0)
-    if with_observation:
+    if dump_observation:
         terminal = [
             row
             for path in tmp_path.rglob("shard_00.jsonl")
@@ -2149,14 +2149,12 @@ def test_session_lifecycle_exports_one_otel_agent_span(
     attributes = {item["key"]: next(iter(item["value"].values())) for item in record["attributes"]}
     assert attributes["rl.session.id"] == "s"
     assert attributes["rl.session.export_count"] == ("0" if outcome in ("failed", "cancelled") else "1")
-    if not with_observation:
-        assert "rl.session.turn_count" not in attributes
-        assert "rl.session.output_tokens" not in attributes
+    assert attributes["rl.session.turn_count"] == "0"
     assert record.get("status", {}).get("code", 0) == 0
     assert attributes["rl.step.id"] == "0"
     assert "rl.trajectory.data_ref" not in attributes
     data = json.loads(attributes["rl.trajectory.data"])
-    if with_observation and outcome == "cancelled":
+    if outcome == "cancelled":
         (pending,) = data["requests"]
         assert pending["request_id"] == "pending-at-drop" and pending["status"] == "cancelled"
         assert pending["end_time"] >= pending["start_time"]
@@ -2266,6 +2264,7 @@ def test_session_attempt_tokens_include_abort_and_cleanup_result(
             await shard._finish_session(session, None)
         if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
+        assert session.observation.failure[:2] == ("group_discarded", "selection")
         await shard._trajectory_recorder.aclose()
 
     asyncio.run(scenario())
@@ -2279,6 +2278,9 @@ def test_session_attempt_tokens_include_abort_and_cleanup_result(
     (call,) = terminal["llm_calls"]
     assert call["request_id"] == "req" and terminal["llm_calls_complete"]
     assert [attempt["rollout_id"] for attempt in call["attempts"]] == ([7] if late_result else [7, 8])
+    assert [attempt["backend_request_id"] for attempt in call["attempts"]] == (
+        ["req:0"] if late_result else ["req:0", "req:1"]
+    )
     assert [attempt["status"] for attempt in call["attempts"]] == (
         ["completed"] if late_result else ["aborted", "completed"]
     )
@@ -2736,6 +2738,7 @@ def test_request_infra_failure_closes_call_as_failed(tmp_path, rollout_module, b
     assert len(call["attempts"]) == (0 if before_backend else 1)
     if not before_backend:
         assert call["attempts"][0]["status"] == "failed"
+        assert call["attempts"][0]["backend_request_id"] == "req:0"
         assert event["generated_tokens"] is None and not event["token_count_complete"]
 
 
@@ -3100,6 +3103,11 @@ def test_real_shard_group_exports_sample_spans_without_rollout(tmp_path, rollout
             finish.set()
             await asyncio.wait_for(_wait_for_session_cleanup(shard, sessions), timeout=5)
             assert not shard._session_records
+            assert all(
+                "input_messages" not in call and "response_messages" not in call and "model" not in call
+                for session in sessions
+                for call in session.observation.calls.values()
+            )
         for process in launched:
             process.terminate_and_join.assert_awaited_once()
         await shard._trajectory_recorder.aclose()
@@ -3129,6 +3137,7 @@ def test_real_shard_group_exports_sample_spans_without_rollout(tmp_path, rollout
             attrs = attributes(agent["attributes"])
             assert int(attrs["rl.session.turn_count"]) == int(attrs["rl.session.output_tokens"]) == 1
             (request,) = json.loads(attrs["rl.trajectory.data"])["requests"]
+            assert request["model"] == "test-model"
             assert request["input_messages"] == messages
             assert request["response_messages"][0]["role"] == "assistant"
             assert request["usage"] == {"prompt_tokens": 2, "completion_tokens": 1}
