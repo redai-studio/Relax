@@ -120,7 +120,6 @@ class SessionTrace:
         self.session_id = spec.session_id
         self.step: int | None = None
         self.exports: list[dict[str, Any]] = []
-        self.version: str | None = None
         self.states: list[dict[str, Any]] = []
         self.external_links: list[Any] = []
         self.execution = {"start_time": time.time()}
@@ -206,33 +205,23 @@ class SessionTrace:
         ]
 
     @best_effort
-    def record_exports(self, prepared: list[Any], start_time: float) -> None:
+    def record_exports(self, prepared: list[tuple[str, dict[str, Any]]], start_time: float) -> None:
         if self.sample_span is None:
             return
         end_time = time.time()
         self.exports = []
-        histories = [payload["sample_payload"].get("weight_versions") for _, payload in prepared]
         versions = list(
             dict.fromkeys(
-                str(version) for history in histories if history for version in history if version not in (None, "")
+                str(version)
+                for _, payload in prepared
+                for version in (payload["sample_payload"].get("weight_versions") or ())
+                if version not in (None, "")
             )
         )
         if versions:
             self.sample_span.set("rl.model.versions", versions)
-        if (
-            histories
-            and all(history and all(v not in (None, "") for v in history) for history in histories)
-            and len(versions) == 1
-        ):
-            self.version = next(iter(versions))
         for state_hash, payload in prepared:
             sample = payload["sample_payload"]
-            metadata = sample.setdefault("metadata", {})
-            if not isinstance(metadata, dict):
-                metadata = sample["metadata"] = {}
-            metadata.update(_rl_sample_id=self.session_id, _rl_source=self.sample_span.context())
-            if self.version is not None:
-                metadata["_rl_session_model_version"] = self.version
             item = {
                 "export_id": str(sample["sample_export_id"]),
                 "name": payload["name"],
