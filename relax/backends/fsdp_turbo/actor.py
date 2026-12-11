@@ -198,10 +198,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if args.global_batch_size % self._dp_size:
             raise ValueError("global_batch_size must be divisible by the Turbo data group size")
         self._build_same_data_group()
-        if self._rank == 0:
-            from .runtime_config import log_runtime_config
-
-            log_runtime_config(self, scheduler_steps, warmup_steps)
 
         self.weight_updater = FSDPTurboUpdateWeight(args, self.turbo)
 
@@ -227,6 +223,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             resumed_rollout_id = load_checkpoint(
                 args, self.turbo, self.optimizer, self.hf_config, self.tokenizer, self.lr_scheduler
             )
+        if self._rank == 0:
+            from .runtime_config import log_runtime_config
+
+            log_runtime_config(self, scheduler_steps, warmup_steps)
 
         logger.info(
             f"[fsdp_turbo] actor initialized: dp={self._dp_size} fsdp={self._fsdp_size} tp={self._tp_size} "
