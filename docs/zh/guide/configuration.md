@@ -201,6 +201,9 @@ driver 与训练 rank 使用不同 UID 时，应在启动前预置共享组可�
 | `--update-weight-buffer-size` | int | 512MB | 权重更新的缓冲区大小（字节）。分块更新权重，对 MoE 模型有用 |
 | `--update-weights-interval` | int | 1 | 权重更新间隔 |
 | `--keep-old-actor` | flag | False | 是否在训练过程中保留 Rollout 模型 |
+| `--use-shard-p2p-weight-sync` | flag | False | 开启 CUDA Megatron Colocate Shard P2P 权重同步（不满足准入条件时自动回退原生路径）。详见 [Shard P2P Colocate 权重同步](./shard-p2p-weight-sync.md) |
+| `--shard-p2p-staging-buffer-size` | int | 128 | Shard P2P 固定双缓冲单槽大小（MiB）；紧显存场景可调小至 `64` 或 `32` |
+| `--check-shard-p2p-weight-consistency` | flag | False | Shard P2P 首轮同步（`v=1`）与原生 Bridge 做全量 64 位逐位校验 |
 
 ### 外部推理引擎
 
