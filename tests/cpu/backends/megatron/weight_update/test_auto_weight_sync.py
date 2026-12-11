@@ -242,7 +242,9 @@ def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, 
     updater._route_experts = False
     updater._ipc_placement = updater._ipc_gather_group = updater._ipc_gather_src = updater._ipc_engine = None
     updater._configure_direct_experts = Mock()
-    updater._hf_weight_iterator = SimpleNamespace(param_filter=WeightSyncFilter(SimpleNamespace(), []))
+    updater._hf_weight_iterator = SimpleNamespace(
+        param_filter=WeightSyncFilter(SimpleNamespace(qwen_ple_skip_frozen_sync=False), [])
+    )
     first, replacement = Mock(), Mock()
     monkeypatch.setattr(sync.ray, "get", lambda refs: [{"node_id": "local"} for _ in refs])
     monkeypatch.setattr(sync.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "local"))
@@ -371,7 +373,8 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
         return [{} for _ in names] if isinstance(refs, list) else {}
 
     updater._hf_weight_iterator = SimpleNamespace(
-        get_hf_weight_chunks=chunks, param_filter=WeightSyncFilter(SimpleNamespace(), [])
+        get_hf_weight_chunks=chunks,
+        param_filter=WeightSyncFilter(SimpleNamespace(qwen_ple_skip_frozen_sync=False), []),
     )
     updater._send_hf_params = send
     monkeypatch.setattr(sync.ray, "get", get)
@@ -405,7 +408,9 @@ def test_auto_async_plan_reads_gdn_config_only_for_sharded_parameters(monkeypatc
         )
     )
     monkeypatch.setattr(bridge, "get_hf_config", config)
-    iterator = HfWeightIteratorBridge(SimpleNamespace(hf_checkpoint="test"), [], "any-model", None)
+    iterator = HfWeightIteratorBridge(
+        SimpleNamespace(hf_checkpoint="test", qwen_ple_skip_frozen_sync=False), [], "any-model", None
+    )
     assert iterator._async_weight_gather
     if kind == "sharded":
         config.assert_called_once_with("test")
@@ -430,5 +435,10 @@ def test_expert_eligibility_uses_full_buffer_instead_of_per_owner_quota(monkeypa
     monkeypatch.setattr(bridge.mpu, "get_expert_model_parallel_world_size", lambda: 16)
     monkeypatch.setattr(bridge.mpu, "get_expert_model_parallel_group", lambda: "ep")
     monkeypatch.setattr(bridge.dist, "get_process_group_ranks", lambda group: list(range(16)))
-    iterator = HfWeightIteratorBridge(SimpleNamespace(update_weight_buffer_size=512 * 1024**2), [], "any-model", None)
+    iterator = HfWeightIteratorBridge(
+        SimpleNamespace(update_weight_buffer_size=512 * 1024**2, qwen_ple_skip_frozen_sync=False),
+        [],
+        "any-model",
+        None,
+    )
     assert (iterator._bf16_expert_buckets is not None) is enabled

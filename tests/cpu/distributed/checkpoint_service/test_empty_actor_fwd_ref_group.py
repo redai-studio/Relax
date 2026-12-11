@@ -61,7 +61,7 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
                 )
             ),
             _model_update_groups_for_actor_fwd_ref=None,
-            param_filter=WeightSyncFilter(SimpleNamespace(), []),
+            param_filter=WeightSyncFilter(SimpleNamespace(qwen_ple_skip_frozen_sync=False), []),
             _raw_sync_world_size=1,
             _skip_empty_actor_fwd_ref_sync=False,
             coordinator_url="http://coordinator",

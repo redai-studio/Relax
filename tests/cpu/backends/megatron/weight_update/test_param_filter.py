@@ -83,6 +83,6 @@ def test_default_filter_needs_no_extra_collectives(monkeypatch):
         pytest.fail("the default synchronization path must not add a collective")
 
     monkeypatch.setattr(torch.distributed, "all_reduce", unexpected)
-    policy = WeightSyncFilter(Namespace(), [])
+    policy = WeightSyncFilter(Namespace(qwen_ple_skip_frozen_sync=False), [])
     policy.begin(("rollout",), object())
     assert not policy.should_skip("anything")
