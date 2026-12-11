@@ -161,19 +161,18 @@ rsync -avP 3rdparty/Megatron-LM/megatron/ /your/path/Megatron-LM/megatron/
 export PYTHONPATH=/your/path/Megatron-LM:$PYTHONPATH
 ```
 
-### Tracing SDKs
+### NeMo Lens
 
-CUDA images built from this repository include RL Lens 0.2.2 and NeMo Lens v0.2.0 for Megatron telemetry. NeMo Lens is built from the same source revision pinned by MCore and supports Python 3.12. Its older PyPI 0.1.0 release requires Python 3.13.
+CUDA images built from this repository include NeMo Lens v0.2.0 for Megatron telemetry. It is built from the same source revision pinned by MCore and supports Python 3.12. Its older PyPI 0.1.0 release requires Python 3.13.
 
-To add these SDKs to a custom Python 3.12 environment, run this command after installing Relax's dependencies:
+To add NeMo Lens to a custom Python 3.12 environment, run this command after installing Relax's dependencies:
 
 ```bash
 python -m pip install \
-  'rl-lens[otel]==0.2.2' \
   'nemo-lens[sdk] @ git+https://github.com/NVIDIA-NeMo/Lens.git@b85578fc2b736a1804705e537001b5f45e9c715d'
 ```
 
-The `sdk` extra installs the OpenTelemetry SDK and HTTP/gRPC exporters. These packages use Relax's OpenTelemetry 1.45 dependency range. Install the same versions in the driver and every Ray worker environment; collection starts when the application enables and initializes tracing.
+The `sdk` extra installs the OpenTelemetry SDK and HTTP/gRPC exporters. Install the same version in the driver and every Ray worker environment; collection starts when the application enables and initializes tracing.
 
 ## Next Steps
 

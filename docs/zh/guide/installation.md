@@ -159,19 +159,18 @@ rsync -avP 3rdparty/Megatron-LM/megatron/ /your/path/Megatron-LM/megatron/
 export PYTHONPATH=/your/path/Megatron-LM:$PYTHONPATH
 ```
 
-### Tracing SDK
+### NeMo Lens
 
-从本仓库构建的 CUDA 镜像预装 RL Lens 0.2.2 和用于 Megatron 遥测的 NeMo Lens v0.2.0。NeMo Lens 从 MCore 固定的同一源码版本构建，支持 Python 3.12；PyPI 上较旧的 0.1.0 发行包要求 Python 3.13。
+从本仓库构建的 CUDA 镜像预装用于 Megatron 遥测的 NeMo Lens v0.2.0。它从 MCore 固定的同一源码版本构建，支持 Python 3.12；PyPI 上较旧的 0.1.0 发行包要求 Python 3.13。
 
 自建 Python 3.12 环境时，在安装 Relax 依赖后执行：
 
 ```bash
 python -m pip install \
-  'rl-lens[otel]==0.2.2' \
   'nemo-lens[sdk] @ git+https://github.com/NVIDIA-NeMo/Lens.git@b85578fc2b736a1804705e537001b5f45e9c715d'
 ```
 
-`sdk` extra 会安装 OpenTelemetry SDK 和 HTTP/gRPC exporter，沿用 Relax 的 OpenTelemetry 1.45 依赖范围。driver 和所有 Ray worker 环境需安装相同版本；应用启用并初始化 tracing 后开始采集。
+`sdk` extra 会安装 OpenTelemetry SDK 和 HTTP/gRPC exporter。driver 和所有 Ray worker 环境需安装相同版本；应用启用并初始化 tracing 后开始采集。
 
 ## 下一步
 
