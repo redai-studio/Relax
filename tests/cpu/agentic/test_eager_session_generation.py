@@ -17,7 +17,7 @@ from relax.agentic.pipeline import GroupInput
 from relax.agentic.pipeline import runtime as runtime_module
 from relax.agentic.pipeline.prepare import PrepareDomain
 from relax.agentic.pipeline.runtime import BackendGenerateResult, EncodedMessages, RuntimeDomain, _SessionShardBinding
-from relax.agentic.runner import AgentExecutionError
+from relax.agentic.runner import AgentExecutionError, SessionOutput
 from relax.agentic.session import service as service_module
 from relax.agentic.session.service import AgenticSessionShard, SessionPhase
 from relax.agentic.startup_metrics import FirstRequestMetrics
@@ -219,13 +219,16 @@ async def test_terminal_eos_is_hidden_only_from_agent_message(tokenizer_ids, tok
         response = await h.chat(session)
         assert response["message"]["content"] == expected
         assert response["usage"]["completion_tokens"] == len(tokens)
-        sample = session.forest.build_sample(
-            leaf_state_hash=session.resp_state_hash_by_request_id[response["request_id"]],
-            tokenizer=backend.tokenizer,
+        history = [{"role": "user", "content": "p"}, response["message"]]
+        replay = service_module._normalized_chat_request({"messages": history})
+        records = SessionOutput.from_payload({"name": "main", "messages": replay["messages"]}).records
+        export = h.shard._build_session_export_transport(
+            session=session, reward=None, metadata={}, output_records=records, finalize_events={}
         )
-        assert sample.tokens[-len(tokens) :] == tokens
-        assert sample.loss_mask == [1] * len(tokens)
-        assert sample.rollout_log_probs == pytest.approx(logprobs)
+        sample = export.exports[0]["sample_payload"]
+        assert sample["tokens"][-len(tokens) :].tolist() == tokens
+        assert sample["loss_mask"].tolist() == [1] * len(tokens)
+        assert sample["rollout_log_probs"] == pytest.approx(logprobs)
 
 
 async def test_unconfirmed_routing_release_keeps_owner_and_retries_without_blocking_exports(monkeypatch):

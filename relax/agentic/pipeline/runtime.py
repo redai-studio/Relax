@@ -306,6 +306,7 @@ class SGLangMessageCompiler:
         chat_template_kwargs: dict[str, Any] | None,
         *,
         previous_message: dict[str, Any] | None = None,
+        previous_token: int | None = None,
     ) -> tuple[str, list[int], int, dict[str, float]]:
         template_kwargs = chat_template_kwargs or {}
         rendered_messages = _messages_for_chat_template(messages, minimax_images=self._is_minimax)
@@ -337,6 +338,12 @@ class SGLangMessageCompiler:
             # results. Only the suffix is new; the response tokens are committed.
             if not formatted_prompt.startswith(dummy_prompt):
                 raise ValueError("MiniMax tool results changed the rendered assistant prefix.")
+            # A tool call can finish exactly at the token limit. The template
+            # still closes the assistant turn. Add only the missing separator
+            # to the observation, never to sampled tokens or their logprobs.
+            eos = self.tokenizer.eos_token
+            if eos and dummy_prompt.endswith(eos) and previous_token != self.tokenizer.eos_token_id:
+                dummy_prompt = dummy_prompt.removesuffix(eos)
             formatted_prompt = formatted_prompt[len(dummy_prompt) :]
             trim_length = 0
         else:
@@ -573,6 +580,7 @@ class SGLangMessageCompiler:
         chat_template_kwargs: dict[str, Any] | None = None,
         multimodal_inputs: dict[str, Any] | None = None,
         previous_message: dict[str, Any] | None = None,
+        previous_token: int | None = None,
     ) -> EncodedMessages:
         prompt_builder = self._build_observation_prompt_sync
         if self._is_minimax and messages_delta and messages_delta[0]["role"] == "tool":
@@ -582,7 +590,7 @@ class SGLangMessageCompiler:
                 or not previous_message.get("tool_calls")
             ):
                 raise ValueError("MiniMax tool results must follow an assistant tool call.")
-            prompt_builder = partial(prompt_builder, previous_message=previous_message)
+            prompt_builder = partial(prompt_builder, previous_message=previous_message, previous_token=previous_token)
         return await self._encode_with_prompt_builder(
             messages_delta,
             tools=tools,

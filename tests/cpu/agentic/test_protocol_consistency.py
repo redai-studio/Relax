@@ -57,14 +57,15 @@ def test_chat_string_image_url_matches_canonical_image_fixture() -> None:
 
 
 @pytest.mark.asyncio
-async def test_minimax_tool_observation_compiles_with_committed_assistant_context() -> None:
+@pytest.mark.parametrize("sampled_eos", [True, False])
+async def test_minimax_tool_observation_compiles_with_committed_assistant_context(sampled_eos: bool) -> None:
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
 
     alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
     backend = Tokenizer(models.BPE(vocab={char: i for i, char in enumerate(alphabet)}, merges=[]))
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="[e~[")
     tokenizer.add_special_tokens(
         {"additional_special_tokens": [IMAGE_TOKEN, "]<]start of image[>[", "]<]end of image[>["]}
     )
@@ -78,7 +79,7 @@ async def test_minimax_tool_observation_compiles_with_committed_assistant_contex
         "{% for message in messages -%}"
         "{% if message.role == 'assistant' and message.tool_calls -%}"
         "{% set state.tool = message.tool_calls[0].function.name -%}"
-        "{{ 'calling ' ~ state.tool ~ '\\n' -}}"
+        "{{ 'calling ' ~ state.tool ~ eos_token ~ '\\n' -}}"
         "{% elif message.role == 'tool' -%}"
         "{% if not state.tool %}{{ raise_exception('tool call missing') }}{% endif -%}"
         "{{ state.tool ~ ': ' ~ content_of(message.content) ~ '\\n' -}}"
@@ -102,10 +103,17 @@ async def test_minimax_tool_observation_compiles_with_committed_assistant_contex
     initial = await compiler.encode_messages([{"role": "user", "content": [image]}], tools=[])
     assert initial.backend_prompt_ids == tokenizer.encode(f"{IMAGE_TOKEN}\nassistant>", add_special_tokens=False)
 
-    encoded = await compiler.encode_observation_delta([result], tools=[], previous_message=call)
+    committed = tokenizer.encode("calling search", add_special_tokens=False)
+    if sampled_eos:
+        committed.append(tokenizer.eos_token_id)
+    encoded = await compiler.encode_observation_delta(
+        [result], tools=[], previous_message=call, previous_token=committed[-1]
+    )
 
-    expected = tokenizer.encode(f"\nsearch: Found one result. {IMAGE_TOKEN}\nassistant>", add_special_tokens=False)
-    assert encoded.backend_prompt_ids == encoded.train_prompt_ids == expected
+    expected = tokenizer.encode(
+        f"calling search[e~[\nsearch: Found one result. {IMAGE_TOKEN}\nassistant>", add_special_tokens=False
+    )
+    assert committed + encoded.backend_prompt_ids == expected
     assert image["type"] == "image_url"
 
 

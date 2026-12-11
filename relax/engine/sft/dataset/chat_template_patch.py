@@ -32,8 +32,6 @@ class TemplatePatchResult:
     kwargs: dict[str, Any]
     patch_name: str | None = None
     changed: bool = False
-    # When set, the template reads this message field to select its generation spans.
-    message_mask_key: str | None = None
 
 
 TemplatePatcher: TypeAlias = Callable[

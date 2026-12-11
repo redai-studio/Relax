@@ -89,7 +89,20 @@ def test_minimax_excluded_turn_remains_in_context(learn_history: bool, last_turn
         ],
         metadata={"source_dataset": "unit-test", "row_index": 0},
     )
-    ids, mask = render_with_loss_mask(sample, tokenizer=tokenizer, last_turn_only=last_turn_only)
+    # An equivalent template may reconstruct the input dictionary, dropping
+    # nonstandard fields, or use a parenthesized reasoning condition.
+    assistant = "{%- if message.role == 'assistant' -%}"
+    override = _MINIMAX_TEMPLATE.replace("if reasoning_content ", "if (reasoning_content) ").replace(
+        assistant,
+        "{%- set message = dict(role=message.role, content=message.content, "
+        "reasoning_content=message.reasoning_content, tool_calls=message.tool_calls) -%}" + assistant,
+    )
+    ids, mask = render_with_loss_mask(
+        sample,
+        tokenizer=tokenizer,
+        last_turn_only=last_turn_only,
+        apply_chat_template_kwargs={"chat_template": override},
+    )
     original_ids = tokenizer.apply_chat_template([vars(message) for message in sample.messages], return_dict=False)
     assert ids.tolist() == original_ids
     assert "Skipped reasoning</mm:think>First reply" in tokenizer.decode(ids)

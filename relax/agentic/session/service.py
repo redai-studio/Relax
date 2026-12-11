@@ -254,7 +254,7 @@ def _decode_response_payload(
     # Keep the sampled EOS for training. Other stop tokens may delimit tool calls.
     message_ids = token_ids[:-1] if token_ids[-1] in _eos_token_ids(tokenizer) else token_ids
     if not message_ids:
-        return [{"role": "assistant", "content": ""}], False
+        return check_messages([{"role": "assistant", "content": ""}]), False
     text = str(tokenizer.decode(message_ids, skip_special_tokens=False))
     if not text:
         raise RuntimeError("Tokenizer decoded non-empty output tokens to empty text")
@@ -2760,6 +2760,7 @@ class AgenticSessionShard:
                 chat_template_kwargs=chat_template_kwargs,
                 multimodal_inputs=_multimodal_inputs_from_messages(messages_delta),
                 previous_message=parent.messages_delta[-1] if parent.messages_delta else None,
+                previous_token=parent.rollout_token_delta[-1] if parent.rollout_token_delta else None,
             )
             abort_count = parent.abort_count
             node_tools = None

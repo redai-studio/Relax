@@ -42,7 +42,7 @@ from relax.engine.sft.dataset.glm_chat_template_patch import (
     is_glm_chat_template,
     try_patch_glm53_chat_template,
 )
-from relax.engine.sft.dataset.minimax_chat_template_patch import try_patch_minimax_chat_template
+from relax.engine.sft.dataset.minimax_chat_template_patch import _ASSISTANT_LEARN, try_patch_minimax_chat_template
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     is_qwen38_chat_template,
     split_qwen38_leading_thinking,
@@ -189,7 +189,6 @@ def _render_with_assistant_mask(
     apply_chat_template_kwargs: dict | None = None,
     normalize_deepseek_reasoning: bool = False,
     normalize_qwen38_reasoning: bool = False,
-    message_mask_key: str | None = None,
     last_turn_only: bool = False,
     mask_reasoning: bool = False,
     ignore_empty_think: bool = False,
@@ -208,10 +207,6 @@ def _render_with_assistant_mask(
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
         mask_reasoning=mask_reasoning,
     )
-    if message_mask_key is not None:
-        last_round = _last_round_learn_indices(sample) if last_turn_only else None
-        for index, message in enumerate(messages):
-            message[message_mask_key] = sample.messages[index].learn and (last_round is None or index in last_round)
     result = tokenizer.apply_chat_template(
         messages,
         tools=sample.tools,
@@ -230,12 +225,10 @@ def _render_with_assistant_mask(
     if masks.dim() == 2:
         masks = masks.squeeze(0)
     masks = masks.long()
-    if message_mask_key is not None and not mask_reasoning:
-        return input_ids.long(), masks
     last_user_index = max((i for i, msg in enumerate(sample.messages) if msg.role == "user"), default=-1)
     # Last-turn masking already excludes all earlier rounds. Only exclusions
     # inside the retained round need additional per-message span projection.
-    needs_message_exclusions = any(
+    needs_message_exclusions = _ASSISTANT_LEARN not in template_kwargs and any(
         not msg.learn and msg.role in _ASSISTANT_MASKED_ROLES and (not last_turn_only or i > last_user_index)
         for i, msg in enumerate(sample.messages)
     )
@@ -1514,7 +1507,6 @@ def render_with_loss_mask(
             apply_chat_template_kwargs=merged,
             normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in merged,
             normalize_qwen38_reasoning=is_qwen38_chat_template(effective_template),
-            message_mask_key=patch_result.message_mask_key,
             last_turn_only=last_turn_only,
             effective_template=effective_template,
             mask_reasoning=mask_reasoning,

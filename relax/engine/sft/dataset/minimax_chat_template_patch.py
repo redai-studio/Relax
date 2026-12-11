@@ -9,8 +9,11 @@ from relax.engine.sft.dataset.chat_template_patch import HAS_GENERATION_MARKER, 
 from relax.engine.sft.dataset.sample import CanonicalSample
 
 
+_ASSISTANT_LEARN = "_relax_minimax_assistant_learn"
+
+
 def try_patch_minimax_chat_template(
-    _sample: CanonicalSample, template: str | None, kwargs: Mapping[str, Any]
+    sample: CanonicalSample, template: str | None, kwargs: Mapping[str, Any]
 ) -> TemplatePatchResult | None:
     if not template or "]<]minimax[>[" not in template or HAS_GENERATION_MARKER(template):
         return None
@@ -19,22 +22,25 @@ def try_patch_minimax_chat_template(
     eos = "{{- eos_token ~ '\\n' }}"
     before, start_marker, conversation = template.partition(assistant)
     block, end_marker, rest = conversation.partition(tool)
-    # Miles' native SFT mask starts after the assistant header. The thinking
-    # block, tool calls and visible text are all part of the generated reply.
-    start = "{%- if reasoning_content -%}" if "{%- if reasoning_content -%}" in block else "{%- if content -%}"
-    if not start_marker or not end_marker or block.count(start) != 1 or block.count(eos) != 1:
-        return None
-    block = block.replace(start, "{%- set reply -%}" + start)
+    # Bound the complete reply by what is emitted, not by the spelling of the
+    # template's reasoning condition. Keep the original assistant header outside.
+    header = "{{- bos_token ~ 'ai' ~ '\\n' }}"
+    if not start_marker or not end_marker or block.count(header) != 1 or block.count(eos) != 1:
+        raise ValueError("Cannot identify MiniMax assistant header and end-of-turn boundaries.")
+    block = block.replace(header, header + "{%- set reply -%}")
+    # The template may strip leading system messages or rebuild each message.
+    # Assistant order stays unchanged, so select by turn rather than message fields.
     block = block.replace(
         eos,
         eos + "{%- endset -%}"
-        "{%- if message.get('step_loss_mask', 1) -%}"
+        "{%- if _relax_minimax_assistant_learn[turn.index] -%}"
         "{%- generation -%}{{ reply }}{%- endgeneration -%}"
-        "{%- else -%}{{ reply }}{%- endif -%}",
+        "{%- else -%}{{ reply }}{%- endif -%}"
+        "{%- set turn.index = turn.index + 1 -%}",
     )
+    learn = [message.learn for message in sample.messages if message.role == "assistant"]
     return TemplatePatchResult(
-        before + start_marker + block + end_marker + rest,
-        dict(kwargs),
+        "{% set turn = namespace(index=0) %}" + before + start_marker + block + end_marker + rest,
+        {**kwargs, _ASSISTANT_LEARN: learn},
         "minimax_m3_assistant",
-        message_mask_key="step_loss_mask",
     )
