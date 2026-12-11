@@ -3125,6 +3125,8 @@ class MegatronTrainRayActor(TrainRayActor):
                     )
 
             self._advance_keep_old_actor_queue()
+        if isinstance(self.weight_updater, UpdateWeightFromTensor):
+            self.weight_updater._report_ipc_memory("after_disable_scope")
         if reconnect_rollout_engines:
             self.sleep()
         elif self.args.offload_train and not self._keep_train_process_groups:
