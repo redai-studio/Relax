@@ -129,6 +129,8 @@ def _target_region(
                 or type(replicas) is not int
                 or replicas <= 0
                 or tp_size % replicas
+                or getattr(module, "kv_tp_rank", tp_rank) != tp_rank
+                or getattr(module, "kv_tp_size", tp_size) != tp_size
                 or target_rows != sum(sizes)
                 or metadata[0] * metadata[2] != sizes[0] * tp_size
                 or metadata[1] * metadata[2] != sizes[1] * (tp_size // replicas)
@@ -178,9 +180,42 @@ def _target_region(
 
 
 def _target_regions(name: str, param: torch.nn.Parameter, module, kind: str, shard, hf: str, spec: dict) -> list[dict]:
+    if kind == "QKVParallelLinear" and shard is None:
+        source_shape = tuple(spec["shape"])
+        metadata = tuple(
+            getattr(module, key, None) for key in ("total_num_heads", "total_num_kv_heads", "head_size", "v_head_size")
+        )
+        if len(source_shape) != 2 or any(type(v) is not int or v <= 0 for v in metadata):
+            return []
+        q_rows = metadata[0] * metadata[2]
+        k_rows = metadata[1] * metadata[2]
+        v_rows = metadata[1] * metadata[3]
+        if source_shape[0] != q_rows + k_rows + v_rows:
+            return []
+        result, start = [], 0
+        for shard_id, shard_rows in (("q", q_rows), ("k", k_rows), ("v", v_rows)):
+            part = dict(spec, shape=[shard_rows, source_shape[1]])
+            region = _target_region(name, param, module, kind, shard_id, hf, part)
+            if region is None:
+                return []
+            region["global_shape"][0] = source_shape[0]
+            region["offset"][0] += start
+            result.append(region)
+            start += shard_rows
+        return result
     if type(shard) is not tuple:
         region = _target_region(name, param, module, kind, shard, hf, spec)
         return [region] if region is not None else []
+    if kind == "QKVParallelLinear":
+        if not shard or len(set(shard)) != len(shard) or any(s not in ("q", "k", "v") for s in shard):
+            return []
+        result = []
+        for shard_id in shard:
+            region = _target_region(name, param, module, kind, shard_id, hf, spec)
+            if region is None:
+                return []
+            result.append(region)
+        return result
     sizes = getattr(module, "output_sizes", ())
     if (
         kind != "MergedColumnParallelLinear"

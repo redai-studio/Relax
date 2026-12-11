@@ -5,9 +5,48 @@ Only layout-preserving local views qualify. Model-specific numerical or packed
 conversions keep the native exporter; the receiver qualifies its own loader.
 """
 
+import re
 from math import prod
 
 import torch
+
+
+_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
+def _gemma4_is_sliding_layer(config, layer_index: int) -> bool | None:
+    """Match Megatron-Bridge's Gemma-4 sliding vs full-attention layer rule.
+
+    Returns ``None`` if neither Dense (``window_size`` /
+    ``window_attn_skip_freq``) nor MoE (``interleaved_attn_pattern``) layer
+    pattern metadata is present.
+    """
+    layer_number = layer_index + 1
+    pattern = getattr(config, "interleaved_attn_pattern", None)
+    if pattern:
+        if isinstance(pattern[0], str):
+            if layer_index < len(pattern):
+                return pattern[layer_index] == "sliding_attention"
+            return None
+        local_count = int(pattern[0])
+        full_count = int(pattern[1])
+        cycle = local_count + full_count
+        if cycle > 0:
+            return layer_index % cycle < local_count
+        return None
+    if not getattr(config, "window_size", None):
+        return None
+    skip_freq = getattr(config, "window_attn_skip_freq", None)
+    if skip_freq is None:
+        return True
+    if isinstance(skip_freq, int) and skip_freq > 0:
+        return layer_number % skip_freq != 0
+    if isinstance(skip_freq, (list, tuple)) and layer_index < len(skip_freq):
+        layer_type = skip_freq[layer_index]
+        if isinstance(layer_type, str):
+            return layer_type == "sliding_attention"
+        return bool(layer_type)
+    return None
 
 
 def _gdn_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size: int) -> list[dict] | None:
@@ -89,6 +128,7 @@ def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
     if qkv_cls is None or not isinstance(mapping, qkv_cls):
         return None
     is_exact_qkv = type(mapping) is qkv_cls
+    is_gemma4_qkv = type(mapping).__name__ in ("_Gemma4QKVMapping", "_Gemma4DenseQKVMapping")
     config = mapping._get_config(task.megatron_module)
     dimensions = tuple(
         getattr(config, field, None)
@@ -101,7 +141,27 @@ def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
     )
     names = mapping.hf_param
     gate = getattr(config, "attention_output_gate", False)
-    if not is_exact_qkv:
+    omit_v = False
+    if is_gemma4_qkv:
+        if gate or getattr(config, "head_wise_attn_gate", False):
+            return None
+        if not isinstance(names, dict) or not isinstance(names.get("q"), str):
+            return None
+        match = _LAYER_INDEX_RE.search(names["q"])
+        if match is None:
+            return None
+        layer_index = int(match.group(1))
+        num_kv_shared = getattr(config, "num_kv_shared_layers", 0) or 0
+        if num_kv_shared > 0:
+            num_layers = getattr(config, "num_layers", 0) or 0
+            if num_layers <= 0 or layer_index >= num_layers - num_kv_shared:
+                return None
+        if getattr(config, "attention_k_eq_v", False):
+            is_sliding = _gemma4_is_sliding_layer(config, layer_index)
+            if is_sliding is None:
+                return None
+            omit_v = not is_sliding
+    elif not is_exact_qkv:
         raw_v_dim = getattr(config, "v_head_dim", None)
         if (
             type(raw_v_dim) is not int
@@ -130,13 +190,14 @@ def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
     ):
         raise NotImplementedError("QKV requires complete plain head-partitioned storage")
     hidden, heads, groups, qk_dim = dimensions
-    v_dim = qk_dim if is_exact_qkv else raw_v_dim
+    v_dim = qk_dim if (is_exact_qkv or is_gemma4_qkv) else raw_v_dim
     full_rows = ((1 + gate) * heads + groups) * qk_dim + groups * v_dim
     if heads % groups or parameter.shape[1] != hidden or parameter.shape[0] * tp_size != full_rows:
         raise NotImplementedError("QKV storage differs from native continuous TP chunks")
     per_group = heads // groups
     group_rows = ((1 + gate) * per_group + 1) * qk_dim + v_dim
     lower, upper = tp_rank * parameter.shape[0], (tp_rank + 1) * parameter.shape[0]
+    active_group = sorted(v for k, v in names.items() if not (omit_v and k == "v"))
     result = []
 
     def add(key: str, packed: int, canonical: int, span: int) -> None:
@@ -152,7 +213,7 @@ def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
                 dict(
                     hf=names[key],
                     source=name,
-                    group=sorted(names.values()),
+                    group=active_group,
                     global_shape=[global_rows, hidden],
                     offset=[canonical + begin - packed, 0],
                     shape=[end - begin, hidden],
@@ -173,7 +234,89 @@ def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
         else:
             add("q", start, group * per_group * qk_dim, per_group * qk_dim)
         add("k", start + (1 + gate) * per_group * qk_dim, group * qk_dim, qk_dim)
-        add("v", start + ((1 + gate) * per_group + 1) * qk_dim, group * v_dim, v_dim)
+        if not omit_v:
+            add("v", start + ((1 + gate) * per_group + 1) * qk_dim, group * v_dim, v_dim)
+    return result
+
+
+def _concat_qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size: int) -> list[dict] | None:
+    """Express Megatron's interleaved ``ConcatenatedQKVMapping`` (e.g. Vision
+    Attention QKV) as canonical ``[Q; K; V]`` matrix rectangles."""
+    mapping = task.mapping
+    if type(mapping).__name__ != "ConcatenatedQKVMapping":
+        return None
+    from megatron.bridge.models.conversion import param_mapping as bridge
+
+    concat_cls = getattr(bridge, "ConcatenatedQKVMapping", None)
+    if concat_cls is None or type(mapping) is not concat_cls:
+        return None
+    if parameter.ndim != 2:
+        return None
+    config = mapping._get_config(task.megatron_module)
+    hidden = getattr(config, "hidden_size", None)
+    heads = getattr(config, "num_attention_heads", None)
+    raw_groups = getattr(config, "num_query_groups", None)
+    groups = heads if raw_groups is None else raw_groups
+    raw_head_dim = getattr(config, "kv_channels", None)
+    head_dim = (
+        raw_head_dim
+        if raw_head_dim is not None
+        else (
+            hidden // heads
+            if type(hidden) is int and type(heads) is int and heads > 0 and hidden % heads == 0
+            else None
+        )
+    )
+    hf_name = mapping.hf_param
+    if (
+        type(parameter) not in (torch.Tensor, torch.nn.Parameter)
+        or bridge._module_uses_fsdp(task.megatron_module)
+        or getattr(config, "attention_output_gate", False)
+        or getattr(config, "head_wise_attn_gate", False)
+        or any(type(size) is not int or size <= 0 for size in (hidden, heads, groups, head_dim))
+        or type(tp_size) is not int
+        or tp_size < 1
+        or type(tp_rank) is not int
+        or not 0 <= tp_rank < tp_size
+        or getattr(parameter, "partition_dim", None) != 0
+        or getattr(parameter, "partition_stride", 1) != 1
+        or not isinstance(hf_name, str)
+        or not hf_name
+        or heads % groups
+    ):
+        raise NotImplementedError("Concatenated QKV requires complete plain head-partitioned storage")
+    q_rows = heads * head_dim
+    kv_rows = groups * head_dim
+    full_rows = q_rows + 2 * kv_rows
+    if parameter.shape[1] != hidden or parameter.shape[0] * tp_size != full_rows:
+        raise NotImplementedError("Concatenated QKV storage differs from native continuous TP chunks")
+    per_group = heads // groups
+    group_rows = (per_group + 2) * head_dim
+    lower, upper = tp_rank * parameter.shape[0], (tp_rank + 1) * parameter.shape[0]
+    result = []
+
+    def add(packed: int, canonical: int, span: int) -> None:
+        begin, end = max(lower, packed), min(upper, packed + span)
+        if begin < end:
+            result.append(
+                dict(
+                    hf=hf_name,
+                    source=name,
+                    global_shape=[full_rows, hidden],
+                    offset=[canonical + begin - packed, 0],
+                    shape=[end - begin, hidden],
+                    storage_offset=(begin - lower) * hidden,
+                    stride=hidden,
+                    dtype=str(parameter.dtype),
+                    itemsize=parameter.element_size(),
+                )
+            )
+
+    for group in range(groups):
+        start = group * group_rows
+        add(start, group * per_group * head_dim, per_group * head_dim)
+        add(start + per_group * head_dim, q_rows + group * head_dim, head_dim)
+        add(start + (per_group + 1) * head_dim, q_rows + kv_rows + group * head_dim, head_dim)
     return result
 
 
@@ -197,6 +340,9 @@ def local_tp_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_
     qkv = _qkv_regions(name, parameter, task, tp_rank, tp_size)
     if qkv is not None:
         return qkv
+    concat_qkv = _concat_qkv_regions(name, parameter, task, tp_rank, tp_size)
+    if concat_qkv is not None:
+        return concat_qkv
     views = mapping.local_hf_params(
         parameter, global_param_name=task.global_param_name, megatron_module=task.megatron_module
     )

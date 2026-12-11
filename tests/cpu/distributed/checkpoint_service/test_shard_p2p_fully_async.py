@@ -843,3 +843,506 @@ def test_host_ipc_relay_export_bind_and_retire_channels() -> None:
     control(leader_model, encode_command("retire"))
     assert not hasattr(leader_model, "_relax_shard_p2p_state")
     assert not hasattr(follower_model, "_relax_shard_p2p_state")
+
+
+def test_vision_concat_qkv_direct_regions_and_bit_exact_sim(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Qwen3.5 Vision Attention QKV (`ConcatenatedQKVMapping` -> SGLang
+    `QKVParallelLinear` fused `shard=None`) transfers bit-exactly across
+    mismatched TP (`actor_tp=4 -> rollout 2xTP2`) with 2x host-IPC relay RDMA
+    deduplication and rejects 1D bias / dummy-head layouts."""
+    import sys
+    import types
+
+    from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
+    from relax.backends.sglang.shard_p2p_loader import (
+        describe_target_regions_with_rejections,
+        deserialize_target_regions,
+    )
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import execute_schedule_cpu_sim
+
+    class ConcatenatedQKVMapping:
+        def __init__(self, hf_param: str, tp_rank: int, tp_size: int) -> None:
+            self.hf_param = hf_param
+            self.tp_rank = tp_rank
+            self.tp_size = tp_size
+            self.is_expert = False
+            self.is_adapter = False
+
+        def _get_config(self, module):
+            return module.config
+
+        def local_hf_params(self, *args, **kwargs):
+            return []
+
+    fake_pm = types.ModuleType("megatron.bridge.models.conversion.param_mapping")
+    fake_pm.ConcatenatedQKVMapping = ConcatenatedQKVMapping
+    fake_pm._module_uses_fsdp = lambda _mod: False
+    for name in ("megatron", "megatron.bridge", "megatron.bridge.models", "megatron.bridge.models.conversion"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "megatron.bridge.models.conversion.param_mapping", fake_pm)
+
+    hidden, heads, head_dim = 16, 8, 2
+    actor_tp, rollout_tp, num_replicas = 4, 2, 2
+    torch.manual_seed(17)
+    gold_q = torch.randn((heads * head_dim, hidden), dtype=torch.bfloat16)
+    gold_k = torch.randn((heads * head_dim, hidden), dtype=torch.bfloat16)
+    gold_v = torch.randn((heads * head_dim, hidden), dtype=torch.bfloat16)
+    # Megatron interleaved order: [q0, k0, v0, q1, k1, v1, ...]
+    packed_full = torch.cat(
+        [
+            torch.cat(
+                [
+                    gold_q[h * head_dim : (h + 1) * head_dim],
+                    gold_k[h * head_dim : (h + 1) * head_dim],
+                    gold_v[h * head_dim : (h + 1) * head_dim],
+                ],
+                dim=0,
+            )
+            for h in range(heads)
+        ],
+        dim=0,
+    ).contiguous()
+
+    hf_name = "model.visual.blocks.0.attn.qkv.weight"
+    src_name = "module.vision_model.decoder.layers.0.self_attention.linear_qkv.weight"
+    cfg = SimpleNamespace(
+        hidden_size=hidden,
+        num_attention_heads=heads,
+        num_query_groups=heads,
+        kv_channels=head_dim,
+        attention_output_gate=False,
+    )
+
+    actor_eps = [
+        EndpointIdentity(rank=r, hostname="n0", boot_id="b0", local_rank=r, tp_rank=r) for r in range(actor_tp)
+    ]
+    source_regions: list[SourceRegionSpec] = []
+    actor_weights: dict[int, dict[str, torch.Tensor]] = {}
+    candidate_specs: dict[str, dict[str, object]] = {}
+    for r in range(actor_tp):
+        shard = packed_full.chunk(actor_tp, dim=0)[r].contiguous()
+        shard.partition_dim = 0
+        shard.partition_stride = 1
+        actor_weights[r] = {src_name: shard}
+        task = SimpleNamespace(
+            mapping=ConcatenatedQKVMapping(hf_name, r, actor_tp),
+            global_param_name=src_name,
+            megatron_module=SimpleNamespace(config=cfg),
+        )
+        items = local_tp_regions(src_name, shard, task, r, actor_tp)
+        assert items
+        for item in items:
+            candidate_specs.setdefault(item["hf"], {"shape": list(item["global_shape"]), "dtype": item["dtype"]})
+            source_regions.append(
+                SourceRegionSpec(
+                    source_rank=r,
+                    source_param=src_name,
+                    logical_param=item["hf"],
+                    region=TensorRegion.from_descriptor(item, itemsize=item["itemsize"]),
+                    dtype=item["dtype"],
+                )
+            )
+
+    # 1D bias must remain on native fallback (local_tp_regions raises NotImplementedError)
+    bias_1d = torch.zeros(packed_full.shape[0] // actor_tp, dtype=torch.bfloat16)
+    bias_1d.partition_dim = 0
+    bias_task = SimpleNamespace(
+        mapping=ConcatenatedQKVMapping("model.visual.blocks.0.attn.qkv.bias", 0, actor_tp),
+        global_param_name="module.vision_model.decoder.layers.0.self_attention.linear_qkv.bias",
+        megatron_module=SimpleNamespace(config=cfg),
+    )
+    with pytest.raises(NotImplementedError):
+        local_tp_regions(
+            "module.vision_model.decoder.layers.0.self_attention.linear_qkv.bias", bias_1d, bias_task, 0, actor_tp
+        )
+
+    class UnquantizedLinearMethod:
+        pass
+
+    class QKVParallelLinear(torch.nn.Module):
+        def __init__(self, tp_rank: int, tp_size: int, total_heads: int = heads) -> None:
+            super().__init__()
+            self.tp_rank = tp_rank
+            self.tp_size = tp_size
+            self.kv_tp_rank = tp_rank
+            self.kv_tp_size = tp_size
+            self.use_presharded_weights = False
+            self.quant_method = UnquantizedLinearMethod()
+            self.total_num_heads = total_heads
+            self.total_num_kv_heads = total_heads
+            self.head_size = head_dim
+            self.v_head_size = head_dim
+            self.num_kv_head_replicas = 1
+            self.q_proj_shard_size = (total_heads // tp_size) * head_dim
+            self.kv_proj_shard_size = (total_heads // tp_size) * head_dim
+            self.v_proj_shard_size = (total_heads // tp_size) * head_dim
+            rows = self.q_proj_shard_size + self.kv_proj_shard_size + self.v_proj_shard_size
+            self.weight = torch.nn.Parameter(torch.zeros((rows, hidden), dtype=torch.bfloat16))
+            self.weight.output_dim = 0
+            self.weight.weight_loader = self.weight_loader
+
+        def weight_loader(self, *_args, **_kwargs) -> None:
+            pass
+
+    QKVParallelLinear.__module__ = "sglang.srt.layers.linear"
+
+    class Qwen3_5ForConditionalGeneration(torch.nn.Module):
+        def __init__(self, tp_rank: int, tp_size: int, total_heads: int = heads) -> None:
+            super().__init__()
+            self.visual = torch.nn.Module()
+            blk = torch.nn.Module()
+            blk.attn = torch.nn.Module()
+            blk.attn.qkv_proj = QKVParallelLinear(tp_rank, tp_size, total_heads=total_heads)
+            self.visual.blocks = torch.nn.ModuleList([blk])
+
+    Qwen3_5ForConditionalGeneration.__module__ = "sglang.srt.models.qwen3_5"
+
+    rollout_models: dict[int, Qwen3_5ForConditionalGeneration] = {}
+    rollout_eps: list[EndpointIdentity] = []
+    replies: list[dict[str, object]] = []
+    for rep in range(num_replicas):
+        for tp in range(rollout_tp):
+            rank = rep * rollout_tp + tp
+            rollout_models[rank] = Qwen3_5ForConditionalGeneration(tp, rollout_tp)
+            rollout_eps.append(
+                EndpointIdentity(rank=rank, hostname="n1", boot_id="b1", local_rank=rank, tp_rank=tp, replica_id=rep)
+            )
+            regs, rej = describe_target_regions_with_rejections(rollout_models[rank], tp, candidate_specs)
+            assert not rej
+            assert len(regs) == 3
+            replies.append({"rollout_rank": rank, "target_regions": regs})
+
+    # Dummy-head padding mismatch must be rejected cleanly
+    bad_model = Qwen3_5ForConditionalGeneration(0, rollout_tp, total_heads=heads + 2)
+    bad_regs, bad_rej = describe_target_regions_with_rejections(bad_model, 0, candidate_specs)
+    assert not bad_regs
+    assert bad_rej == [hf_name]
+
+    sched = build_slot_schedule(
+        actor_eps,
+        rollout_eps,
+        source_regions,
+        deserialize_target_regions(replies),
+        slot_bytes=64 * 1024,
+        all_logical_params=sorted(candidate_specs.keys()),
+        enable_host_ipc_relay=True,
+    )
+    assert sched.direct_logical_params == frozenset({hf_name})
+    assert not sched.fallback_logical_params
+    # Exact 1x RDMA (deduplicated across 2 Rollout replicas on the same host)
+    assert sched.total_remote_bytes == packed_full.numel() * 2
+
+    rollout_weights = {
+        r: {"visual.blocks.0.attn.qkv_proj.weight": m.visual.blocks[0].attn.qkv_proj.weight.data}
+        for r, m in rollout_models.items()
+    }
+    execute_schedule_cpu_sim(sched.slots_by_src, actor_weights, rollout_weights, slot_bytes=64 * 1024)
+
+    q_shard = (heads // rollout_tp) * head_dim
+    for ep in rollout_eps:
+        tp = ep.tp_rank
+        expected = torch.cat(
+            [
+                gold_q[tp * q_shard : (tp + 1) * q_shard],
+                gold_k[tp * q_shard : (tp + 1) * q_shard],
+                gold_v[tp * q_shard : (tp + 1) * q_shard],
+            ],
+            dim=0,
+        )
+        assert torch.equal(rollout_weights[ep.rank]["visual.blocks.0.attn.qkv_proj.weight"], expected)
+
+
+def test_gemma4_qkv_sliding_and_k_eq_v_direct_bit_exact_sim(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gemma-4 heterogeneous sliding (`head_dim=4, kv=16`) + full-attention
+    (`head_dim=8, kv=4 < TP=8, attention_k_eq_v=True`) QKV direct sync:
+
+    - Full-attention layers duplicate updated `k_proj` into BOTH `k` and `v`
+      shards of `qkv_proj` (never copying Megatron's stale `_value` slice).
+    - `num_kv_shared_layers` layers and models lacking `_get_k_eq_v_layers`
+      cleanly stay on native fallback.
+    """
+    import sys
+    import types
+
+    from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
+    from relax.backends.sglang.shard_p2p_loader import (
+        describe_target_regions_with_rejections,
+        deserialize_target_regions,
+    )
+    from relax.backends.sglang.tp_shard_adapters import target_parameter
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import execute_schedule_cpu_sim
+
+    class QKVMapping:
+        def __init__(self, hf_param: dict[str, str], tp_rank: int, tp_size: int) -> None:
+            self.hf_param = hf_param
+            self.tp_rank = tp_rank
+            self.tp_size = tp_size
+            self.is_expert = False
+            self.is_adapter = False
+
+        def _get_config(self, module):
+            return module.config
+
+        def local_hf_params(self, *args, **kwargs):
+            return []
+
+    class _Gemma4DenseQKVMapping(QKVMapping):
+        pass
+
+    fake_pm = types.ModuleType("megatron.bridge.models.conversion.param_mapping")
+    fake_pm.QKVMapping = QKVMapping
+    fake_pm._module_uses_fsdp = lambda _mod: False
+    for name in ("megatron", "megatron.bridge", "megatron.bridge.models", "megatron.bridge.models.conversion"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "megatron.bridge.models.conversion.param_mapping", fake_pm)
+
+    hidden, heads, tp_size = 16, 16, 8
+    layer_types = ["sliding_attention", "full_attention"]
+    layer_specs = [
+        # (layer_idx, groups, head_dim, is_k_eq_v)
+        (0, 16, 4, False),
+        (1, 4, 8, True),  # groups=4 < tp_size=8 AND attention_k_eq_v=True
+    ]
+
+    torch.manual_seed(29)
+    gold: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    packed_by_layer: dict[int, torch.Tensor] = {}
+    for layer_idx, groups, head_dim, is_k_eq_v in layer_specs:
+        q = torch.randn((heads * head_dim, hidden), dtype=torch.bfloat16)
+        k = torch.randn((groups * head_dim, hidden), dtype=torch.bfloat16)
+        # On k_eq_v layer, poison Megatron's unused `_value` slice with sentinel garbage
+        # to prove Rollout's V shard receives updated `k`, NEVER Megatron's stale `_value`.
+        v_megatron = (
+            torch.full((groups * head_dim, hidden), -999.0, dtype=torch.bfloat16)
+            if is_k_eq_v
+            else torch.randn((groups * head_dim, hidden), dtype=torch.bfloat16)
+        )
+        v_expected = k if is_k_eq_v else v_megatron
+        gold[layer_idx] = (q, k, v_expected)
+        per_group = heads // groups
+        packed_by_layer[layer_idx] = torch.cat(
+            [
+                torch.cat(
+                    [
+                        q[g * per_group * head_dim : (g + 1) * per_group * head_dim],
+                        k[g * head_dim : (g + 1) * head_dim],
+                        v_megatron[g * head_dim : (g + 1) * head_dim],
+                    ],
+                    dim=0,
+                )
+                for g in range(groups)
+            ],
+            dim=0,
+        ).contiguous()
+
+    actor_eps = [
+        EndpointIdentity(rank=r, hostname="n0", boot_id="b0", local_rank=r, tp_rank=r) for r in range(tp_size)
+    ]
+    source_regions: list[SourceRegionSpec] = []
+    actor_weights: dict[int, dict[str, torch.Tensor]] = {r: {} for r in range(tp_size)}
+    candidate_specs: dict[str, dict[str, object]] = {}
+
+    for layer_idx, groups, head_dim, is_k_eq_v in layer_specs:
+        src_name = f"module.decoder.layers.{layer_idx}.self_attention.linear_qkv.weight"
+        hf_names = {
+            "q": f"model.language_model.layers.{layer_idx}.self_attn.q_proj.weight",
+            "k": f"model.language_model.layers.{layer_idx}.self_attn.k_proj.weight",
+            "v": f"model.language_model.layers.{layer_idx}.self_attn.v_proj.weight",
+        }
+        cfg = SimpleNamespace(
+            hidden_size=hidden,
+            num_attention_heads=heads,
+            num_query_groups=groups,
+            kv_channels=head_dim,
+            attention_output_gate=False,
+            attention_k_eq_v=True,
+            window_size=(512, 0),
+            window_attn_skip_freq=layer_types,
+            num_layers=2,
+            num_kv_shared_layers=0,
+        )
+        for r in range(tp_size):
+            shard = packed_by_layer[layer_idx].chunk(tp_size, dim=0)[r].contiguous()
+            shard.partition_dim = 0
+            shard.partition_stride = 1
+            actor_weights[r][src_name] = shard
+            task = SimpleNamespace(
+                mapping=_Gemma4DenseQKVMapping(hf_names, r, tp_size),
+                global_param_name=src_name,
+                megatron_module=SimpleNamespace(config=cfg),
+            )
+            items = local_tp_regions(src_name, shard, task, r, tp_size)
+            assert items
+            emitted_hfs = {item["hf"] for item in items}
+            if is_k_eq_v:
+                assert hf_names["v"] not in emitted_hfs
+            for item in items:
+                candidate_specs.setdefault(item["hf"], {"shape": list(item["global_shape"]), "dtype": item["dtype"]})
+                source_regions.append(
+                    SourceRegionSpec(
+                        source_rank=r,
+                        source_param=src_name,
+                        logical_param=item["hf"],
+                        region=TensorRegion.from_descriptor(item, itemsize=item["itemsize"]),
+                        dtype=item["dtype"],
+                    )
+                )
+
+    # Verify kv_shared layer cleanly stays on fallback on source side
+    kv_shared_cfg = SimpleNamespace(
+        hidden_size=hidden,
+        num_attention_heads=heads,
+        num_query_groups=4,
+        kv_channels=8,
+        attention_output_gate=False,
+        attention_k_eq_v=True,
+        window_size=(512, 0),
+        window_attn_skip_freq=["sliding_attention", "full_attention", "full_attention"],
+        num_layers=3,
+        num_kv_shared_layers=1,
+    )
+    kv_shared_task = SimpleNamespace(
+        mapping=_Gemma4DenseQKVMapping(
+            {
+                "q": "model.language_model.layers.2.self_attn.q_proj.weight",
+                "k": "model.language_model.layers.2.self_attn.k_proj.weight",
+                "v": "model.language_model.layers.2.self_attn.v_proj.weight",
+            },
+            0,
+            tp_size,
+        ),
+        global_param_name="module.decoder.layers.2.self_attention.linear_qkv.weight",
+        megatron_module=SimpleNamespace(config=kv_shared_cfg),
+    )
+    with pytest.raises(NotImplementedError):
+        local_tp_regions(
+            "module.decoder.layers.2.self_attention.linear_qkv.weight",
+            actor_weights[0]["module.decoder.layers.1.self_attention.linear_qkv.weight"],
+            kv_shared_task,
+            0,
+            tp_size,
+        )
+
+    class UnquantizedLinearMethod:
+        pass
+
+    class QKVParallelLinear(torch.nn.Module):
+        def __init__(self, tp_rank: int, tp_size_arg: int, groups_arg: int, head_dim_arg: int) -> None:
+            super().__init__()
+            self.tp_rank = tp_rank
+            self.tp_size = tp_size_arg
+            self.kv_tp_rank = tp_rank
+            self.kv_tp_size = tp_size_arg
+            self.use_presharded_weights = False
+            self.quant_method = UnquantizedLinearMethod()
+            self.total_num_heads = heads
+            self.total_num_kv_heads = groups_arg
+            self.head_size = head_dim_arg
+            self.v_head_size = head_dim_arg
+            self.num_kv_head_replicas = max(1, tp_size_arg // groups_arg)
+            kv_heads_local = max(1, groups_arg // tp_size_arg)
+            self.q_proj_shard_size = (heads // tp_size_arg) * head_dim_arg
+            self.kv_proj_shard_size = kv_heads_local * head_dim_arg
+            self.v_proj_shard_size = kv_heads_local * head_dim_arg
+            rows = self.q_proj_shard_size + self.kv_proj_shard_size + self.v_proj_shard_size
+            self.weight = torch.nn.Parameter(torch.zeros((rows, hidden), dtype=torch.bfloat16))
+            self.weight.output_dim = 0
+            self.weight.weight_loader = self.weight_loader
+
+        def weight_loader(self, *_args, **_kwargs) -> None:
+            pass
+
+    QKVParallelLinear.__module__ = "sglang.srt.layers.linear"
+
+    class Gemma4ForCausalLM(torch.nn.Module):
+        packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+
+        def __init__(self, tp_rank: int, tp_size_arg: int) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(
+                attention_k_eq_v=True,
+                layer_types=layer_types,
+                num_hidden_layers=2,
+                num_kv_shared_layers=0,
+            )
+            self.model = torch.nn.Module()
+            layers = []
+            for _idx, groups_arg, head_dim_arg, _is_k_eq_v in layer_specs:
+                layer = torch.nn.Module()
+                layer.self_attn = torch.nn.Module()
+                layer.self_attn.qkv_proj = QKVParallelLinear(tp_rank, tp_size_arg, groups_arg, head_dim_arg)
+                layers.append(layer)
+            self.model.layers = torch.nn.ModuleList(layers)
+
+        def _get_k_eq_v_layers(self) -> set[int]:
+            return {i for i, lt in enumerate(self.config.layer_types) if lt == "full_attention"}
+
+    rollout_models = {r: Gemma4ForCausalLM(r, tp_size) for r in range(tp_size)}
+    rollout_eps = [
+        EndpointIdentity(rank=r, hostname="n1", boot_id="b1", local_rank=r, tp_rank=r) for r in range(tp_size)
+    ]
+
+    # Verify target_parameter emits ("k", "v") for k_eq_v layer 1 and rejects stale v_proj on layer 1
+    assert target_parameter(rollout_models[0], "model.language_model.layers.1.self_attn.k_proj.weight") == (
+        "model.layers.1.self_attn.qkv_proj.weight",
+        ("k", "v"),
+    )
+    assert target_parameter(rollout_models[0], "model.language_model.layers.1.self_attn.v_proj.weight") is None
+
+    replies: list[dict[str, object]] = []
+    for r in range(tp_size):
+        regs, rej = describe_target_regions_with_rejections(rollout_models[r], r, candidate_specs)
+        assert not rej
+        replies.append({"rollout_rank": r, "target_regions": regs})
+
+    sched = build_slot_schedule(
+        actor_eps,
+        rollout_eps,
+        source_regions,
+        deserialize_target_regions(replies),
+        slot_bytes=64 * 1024,
+        all_logical_params=sorted(candidate_specs.keys()),
+        enable_host_ipc_relay=True,
+    )
+    expected_direct = {
+        "model.language_model.layers.0.self_attn.q_proj.weight",
+        "model.language_model.layers.0.self_attn.k_proj.weight",
+        "model.language_model.layers.0.self_attn.v_proj.weight",
+        "model.language_model.layers.1.self_attn.q_proj.weight",
+        "model.language_model.layers.1.self_attn.k_proj.weight",
+    }
+    assert sched.direct_logical_params == frozenset(expected_direct)
+    assert not sched.fallback_logical_params
+    # With host-dedup IPC relay, replicated K on layer 1 is sent ONCE across RDMA (not 2x for replicas or 2x for K/V!)
+    expected_unique_bytes = (
+        sum((gold[0][i].numel() for i in range(3))) * 2 + (gold[1][0].numel() + gold[1][1].numel()) * 2
+    )
+    assert sched.total_remote_bytes == expected_unique_bytes
+
+    rollout_weights = {
+        r: {
+            f"model.layers.{layer_idx}.self_attn.qkv_proj.weight": rollout_models[r]
+            .model.layers[layer_idx]
+            .self_attn.qkv_proj.weight.data
+            for layer_idx, _, _, _ in layer_specs
+        }
+        for r in range(tp_size)
+    }
+    execute_schedule_cpu_sim(sched.slots_by_src, actor_weights, rollout_weights, slot_bytes=64 * 1024)
+
+    for layer_idx, groups, head_dim, _is_k_eq_v in layer_specs:
+        q, k, v_exp = gold[layer_idx]
+        q_rows = (heads // tp_size) * head_dim
+        kv_rows = max(1, groups // tp_size) * head_dim
+        replicas = max(1, tp_size // groups)
+        for r in range(tp_size):
+            kv_idx = r // replicas
+            expected = torch.cat(
+                [
+                    q[r * q_rows : (r + 1) * q_rows],
+                    k[kv_idx * kv_rows : (kv_idx + 1) * kv_rows],
+                    v_exp[kv_idx * kv_rows : (kv_idx + 1) * kv_rows],
+                ],
+                dim=0,
+            )
+            assert torch.equal(rollout_weights[r][f"model.layers.{layer_idx}.self_attn.qkv_proj.weight"], expected)

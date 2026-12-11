@@ -2,7 +2,11 @@
 """Checkpoint names for native copy loaders; conversion stays in adapters."""
 
 import inspect
+import re
 import sys
+
+
+_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
 def full_copy_module(module, param) -> bool:
@@ -75,21 +79,55 @@ def _native_copy_name(model, name: str) -> str:
     return name
 
 
+def _k_eq_v_layers(model) -> set[int] | None:
+    """Return layer indices where K and V share weights, or ``None`` if the
+    model enables ``attention_k_eq_v`` without exposing layer indices."""
+    fn = getattr(model, "_get_k_eq_v_layers", None)
+    if not callable(fn):
+        fn = getattr(getattr(model, "language_model", None), "_get_k_eq_v_layers", None)
+    if callable(fn):
+        return {int(layer_idx) for layer_idx in fn()}
+    config = getattr(model, "config", None)
+    text_config = getattr(config, "text_config", config)
+    if getattr(text_config, "attention_k_eq_v", False):
+        return None
+    return set()
+
+
+def _kv_shared_layers(model) -> set[int] | None:
+    """Return layer indices whose KV cache is shared from an earlier layer (no
+    independent K/V projections), or ``None`` if config is incomplete."""
+    config = getattr(model, "config", None)
+    text_config = getattr(config, "text_config", config)
+    num_kv_shared = getattr(text_config, "num_kv_shared_layers", 0) or 0
+    if num_kv_shared <= 0:
+        return set()
+    num_layers = getattr(text_config, "num_hidden_layers", 0) or 0
+    if type(num_layers) is not int or num_layers <= 0 or num_kv_shared > num_layers:
+        return None
+    return set(range(num_layers - num_kv_shared, num_layers))
+
+
 def _supports_packed_qkv(model, resolved_param_name: str) -> bool:
-    """Qualify generic split q/k/v -> QKVParallelLinear stacking when the model
-    declares no K==V weight-tying or output gate on QKV."""
+    """Qualify generic split q/k/v -> QKVParallelLinear stacking, including
+    Gemma-4 ``attention_k_eq_v`` layers where SGLang declares
+    ``_get_k_eq_v_layers``."""
     if resolved_param_name.startswith(("vision_tower.", "visual.", "vision_model.")):
         return False
     config = getattr(model, "config", None)
     text_config = getattr(config, "text_config", config)
-    if (
-        hasattr(model, "_get_k_eq_v_layers")
-        or hasattr(getattr(model, "language_model", None), "_get_k_eq_v_layers")
-        or getattr(text_config, "attention_k_eq_v", False)
-        or getattr(text_config, "attention_output_gate", False)
-        or getattr(text_config, "head_wise_attn_gate", False)
-    ):
+    if getattr(text_config, "attention_output_gate", False) or getattr(text_config, "head_wise_attn_gate", False):
         return False
+    k_eq_v = _k_eq_v_layers(model)
+    if k_eq_v is None:
+        return False
+    kv_shared = _kv_shared_layers(model)
+    if kv_shared is None:
+        return False
+    if kv_shared:
+        match = _LAYER_INDEX_RE.search(resolved_param_name)
+        if match is None or int(match.group(1)) in kv_shared:
+            return False
     packed = getattr(model, "packed_modules_mapping", None)
     if isinstance(packed, dict) and "qkv_proj" in packed:
         qkv_sources = packed["qkv_proj"]
@@ -97,7 +135,7 @@ def _supports_packed_qkv(model, resolved_param_name: str) -> bool:
     return resolved_param_name.endswith(".self_attn.qkv_proj.weight")
 
 
-def target_parameter(model, hf_name: str) -> tuple[str, str | int | tuple[int, ...] | None] | None:
+def target_parameter(model, hf_name: str) -> tuple[str, str | int | tuple[str, ...] | tuple[int, ...] | None] | None:
     """Return the native parameter name and fused shard selected by
     load_weights."""
     name = hf_name
@@ -159,8 +197,19 @@ def target_parameter(model, hf_name: str) -> tuple[str, str | int | tuple[int, .
     ):
         if original in name:
             resolved = _native_copy_name(model, name.replace(original, fused))
-            if not qwen and shard in ("q", "k", "v") and not _supports_packed_qkv(model, resolved):
-                return None
+            if not qwen and shard in ("q", "k", "v"):
+                if not _supports_packed_qkv(model, resolved):
+                    return None
+                k_eq_v = _k_eq_v_layers(model)
+                if k_eq_v:
+                    match = _LAYER_INDEX_RE.search(resolved)
+                    if match is None:
+                        return None
+                    if int(match.group(1)) in k_eq_v:
+                        if shard == "k":
+                            return resolved, ("k", "v")
+                        if shard == "v":
+                            return None
             return resolved, shard
     return _native_copy_name(model, name), None
 
