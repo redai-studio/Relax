@@ -1,8 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from copy import copy
 from dataclasses import replace
-from types import SimpleNamespace
 
 import torch
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
@@ -47,19 +45,6 @@ if "qwen4_moe" not in CONFIG_MAPPING:
 )
 class Qwen4MoeVLBridge(Qwen4ExpVLBridge):
     """Reuse the shape-driven GDN/QSA, MoE, PLE and vision mappings."""
-
-    def provider_bridge(self, hf_pretrained) -> Qwen4ExpVLMoEModelProvider:
-        config = hf_pretrained.config
-        if "indexed_attention" in config.text_config.layer_types:
-            # Remove this translation once all supported Bridge providers accept indexed_attention.
-            config = copy(config)
-            config.text_config = copy(config.text_config)
-            config.text_config.layer_types = [
-                "qwen_sparse_attention" if kind == "indexed_attention" else kind
-                for kind in config.text_config.layer_types
-            ]
-            hf_pretrained = SimpleNamespace(config=config)
-        return super().provider_bridge(hf_pretrained)
 
     def materialize_adapter_weights(self, adapter_tasks: list[AdapterWeightConversionTask]) -> list[AdapterWeight]:
         adapters = super().materialize_adapter_weights(adapter_tasks)
