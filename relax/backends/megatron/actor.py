@@ -2544,7 +2544,7 @@ class MegatronTrainRayActor(TrainRayActor):
             data_fields=data_fields,
             rollout_id=rollout_id,
             token_budget=token_budget,
-            max_stream_stall_s=getattr(self.args, "streaming_tq_stall_timeout_s", 7200),
+            max_stream_stall_s=self.args.streaming_tq_stall_timeout_s,
             loss_scale=1.0,  # forward-only: __loss_scale__ is unused
             # streaming=True drained predicate; PP=1 here (see _use_streaming_fwd) so
             # all_consumed's PP reduction is harmless.
@@ -3161,7 +3161,7 @@ class MegatronTrainRayActor(TrainRayActor):
         # all GPUs during generate in shared-bundles mode).
         if retain_actor_weights:
             calls = [self.rollout_manager.onload_kv.remote]
-            if self.genrm_manager and not getattr(self.args, "defer_reward_to_post_process", False):
+            if self.genrm_manager and not self.args.defer_reward_to_post_process:
                 calls.extend(manager.onload.remote for manager in self.genrm_manager)
             run_rank0_rpc_calls(calls, get_gloo_group())
         elif self.args.offload_rollout:
@@ -3422,7 +3422,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     data_fields=data_fields,
                     rollout_id=rollout_id,
                     token_budget=token_budget,
-                    max_stream_stall_s=getattr(self.args, "streaming_tq_stall_timeout_s", 7200),
+                    max_stream_stall_s=self.args.streaming_tq_stall_timeout_s,
                     loss_scale=loss_scale,
                     # PP-collective-free PER-WINDOW end-of-stream check: the
                     # streaming PP schedule pulls per-stage at different schedule

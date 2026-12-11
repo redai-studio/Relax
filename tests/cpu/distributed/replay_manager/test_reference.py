@@ -1154,6 +1154,7 @@ def test_r3_forward_uses_each_batch_routes_and_writes_only_real_rows(r3_batches,
         compute_advantages_and_returns=True,
         keep_old_actor=False,
         use_rollout_logprobs=False,
+        streaming_tq_stall_timeout_s=7200,
     )
     monkeypatch.setattr(backend, "replay_data_manager", manager)
     monkeypatch.setattr(backend, "log_perf_data_fwd", lambda *_: None)
