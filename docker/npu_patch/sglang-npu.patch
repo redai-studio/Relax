@@ -41,25 +41,6 @@ index d75ad8891a..c9ac5dd999 100644
  
          if weight_prefix == "w13":
              self._set_moe_dispatch_dtype(layer, "bf16")
-diff --git a/python/sglang/srt/utils/auth.py b/python/sglang/srt/utils/auth.py
-index 937b27b662..c7f41e823c 100644
---- a/python/sglang/srt/utils/auth.py
-+++ b/python/sglang/srt/utils/auth.py
-@@ -159,11 +159,11 @@ def decide_request_auth(
-             return False
-         return secrets.compare_digest(parts[1], expected_token)
- 
--    # Force-auth endpoints: only admin_api_key can unlock them; if admin_api_key is unset,
--    # reject them unconditionally (explicitly "not allowed").
-+    # Force-auth endpoints: only admin_api_key can unlock them. A server started
-+    # without any auth configuration keeps the legacy open behaviour.
-     if auth_level == AuthLevel.ADMIN_FORCE:
-         if not admin_api_key:
--            return AuthDecision(allowed=False, error_status_code=403)
-+            return AuthDecision(allowed=not api_key)
-         if not _check_bearer_token(authorization_header, admin_api_key):
-             return AuthDecision(allowed=False)
-         return AuthDecision(allowed=True)
 diff --git a/python/sglang/srt/utils/torch_memory_saver_adapter.py b/python/sglang/srt/utils/torch_memory_saver_adapter.py
 index 613fd033b8..cabcb01cc1 100644
 --- a/python/sglang/srt/utils/torch_memory_saver_adapter.py

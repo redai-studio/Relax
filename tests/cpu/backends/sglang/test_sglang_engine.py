@@ -1249,3 +1249,28 @@ def test_file_hicache_config_enables_versioned_weight_control(
     assert module.requests.get.call_args.kwargs.get("headers") == (
         {"Authorization": "Bearer shared-test-admin"} if enabled else None
     )
+
+
+@pytest.mark.parametrize("admin_key", [None, "normal-admin-key"])
+def test_normal_engine_reuses_server_admin_key_for_control_requests(monkeypatch, sglang_engine_module, admin_key):
+    module = sglang_engine_module
+    server_args = {"node_rank": 0, "host": "worker", "port": 8000}
+    if admin_key is not None:
+        server_args["admin_api_key"] = admin_key
+    monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
+    args = SimpleNamespace(
+        fully_async=True, rollout_external=True, sglang_router_ip="router", sglang_router_port=30000
+    )
+    engine = module.SGLangEngine(args, 0)
+    engine._init_external = Mock()
+    engine.get_pid_and_node_id = lambda: {}
+    engine.init("worker:8001", 8000, 8002, host="worker", skip_dcs_registration=True)
+
+    expected_headers = {"Authorization": f"Bearer {admin_key}"} if admin_key else None
+    assert engine._admin_request_kwargs.get("headers") == expected_headers
+
+    response = Mock()
+    post = Mock(return_value=response)
+    monkeypatch.setattr(module.requests, "post", post)
+    engine._make_request("begin_weight_update", {})
+    assert post.call_args.kwargs.get("headers") == expected_headers

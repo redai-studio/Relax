@@ -677,7 +677,9 @@ class SGLangEngine(RayActor):
             if server_args_dict.get("admin_api_key") not in (None, admin_key):
                 raise ValueError("Versioned HiCache requires a shared admin API key")
             server_args_dict["admin_api_key"] = admin_key
-            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
+        server_admin_key = server_args_dict.get("admin_api_key")
+        if server_admin_key:
+            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {server_admin_key}"}}
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
