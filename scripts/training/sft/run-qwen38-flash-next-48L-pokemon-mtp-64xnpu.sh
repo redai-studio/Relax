@@ -346,14 +346,19 @@ PREDICT_ARGS=(
 
 # Pipeline layout, keyed off PP_SIZE. One stage puts all 48 decoders with the
 # MTP layer and the loss head on the only rank; two stages split 24/24 as
-# `E+t*24 | t*24+m+L`, so the single MTP layer sits in the last stage and never
-# in PP rank 0, as the validator requires.
+# `E+t*24 | t*24+m+L`, so the MTP layer sits in the last stage and never in PP
+# rank 0, as the validator requires. The layout's `m` must match
+# --mtp-num-layers, including the MTP-disabled (0) recipe.
 #
 # The `*` and `|` are backslash-escaped on purpose -- see the note below.
+MTP_LAYOUT=""
+for _ in $(seq 1 "${MTP_NUM_LAYERS}"); do
+   MTP_LAYOUT+="m"
+done
 if [ "${PP_SIZE:-1}" = "1" ]; then
-   PPL_LAYOUT='Et\*48mL'
+   PPL_LAYOUT="Et\\*48${MTP_LAYOUT}L"
 else
-   PPL_LAYOUT='Et\*24\|t\*24mL'
+   PPL_LAYOUT="Et\\*24\\|t\\*24${MTP_LAYOUT}L"
 fi
 
 PERF_ARGS=(
