@@ -346,6 +346,30 @@ def test_qwen38_flops_partially_frozen_ple_bucket_refuses_estimate(qwen38_config
     assert result == 0.0
 
 
+def test_qwen38_flops_detached_mtp_head_counts_input_gradient_only(qwen38_config):
+    # A detached output head still needs its input gradient but no weight
+    # gradient: exactly the dWeight GEMM of the MTP head rows is saved
+    # relative to joint training.
+    base = {**_HF_QWEN38_POLICY, **_QWEN38_MTP}
+    joint, _ = FlopsCounter(qwen38_config).estimate([512, 1024], delta_time=1.0, **base)
+    detached, _ = FlopsCounter(qwen38_config).estimate(
+        [512, 1024], delta_time=1.0, **{**base, "mtp_detach_paths": ("lm-head",)}
+    )
+    expected_saved = 2 * 2560 * 248320 * (512 + 1024) / 1e12
+    assert joint - detached == pytest.approx(expected_saved)
+
+
+def test_qwen38_flops_disabled_mtp_recipe_scores_no_mtp_layers(qwen38_config):
+    # RL actors reuse MTP-enabled YAMLs without passing MTP labels, so the
+    # MTP head never runs; the disabled recipe must score identically to a
+    # no-MTP baseline instead of charging the MTP layer's forward and
+    # backward work.
+    policy = {**_HF_QWEN38_POLICY, "enable_mtp_training": False, "mtp_num_layers": 1, "mtp_detach_paths": ()}
+    disabled, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **policy)
+    baseline, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **_HF_QWEN38_POLICY)
+    assert disabled == pytest.approx(baseline)
+
+
 def test_qwen38_flops_uncertified_vision_regex_skips_estimate(qwen38_config):
     # Without the resolved post-freeze state, a regex that touches the
     # vision tree cannot be certified as a whole-scope freeze; the estimator

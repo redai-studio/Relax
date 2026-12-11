@@ -28,6 +28,7 @@ from relax.backends.fsdp_turbo.data_parallel import build_microbatches
 from relax.backends.fsdp_turbo.lr_scheduler import MegatronParityWarmupCosineScheduler
 from relax.backends.fsdp_turbo.model_utils import (
     _is_qwen4_exp,
+    _resolved_mtp_estimation_state,
     build_turbo_model,
     compute_rollout_log_probs,
     grpo_microbatch_loss,
@@ -202,14 +203,13 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             # table, which the freeze regexes do not describe.
             self.flops_counter.ple_freeze_state = ple_freeze_state
         # Turbo builds its MTP depth from the YAML alone (mtp_num_layers +
-        # mtp_loss_scaling_factor) and trains it jointly; the shared MFU
-        # logger must score the effective recipe, not the default
-        # Megatron-side args flags.
-        self.flops_counter.mtp_state = {
-            "enable_mtp_training": bool(self._mtp_loss_scaling),
-            "mtp_num_layers": mtp_depth,
-            "mtp_detach_paths": (),
-        }
+        # mtp_loss_scaling_factor); the shared MFU logger must score the
+        # recipe the built model actually applies — MTP only runs when the
+        # SFT forward receives labels, and detach switches live on the built
+        # text config — not the default Megatron-side args flags.
+        self.flops_counter.mtp_state = _resolved_mtp_estimation_state(
+            self.turbo.model, is_sft_mode(args), self._mtp_loss_scaling
+        )
 
         # Initialize the metrics adapter on the primary rank.
         if (not dist.is_initialized()) or dist.get_rank() == 0:

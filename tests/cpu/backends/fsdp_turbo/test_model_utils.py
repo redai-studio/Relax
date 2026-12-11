@@ -1,10 +1,15 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from argparse import Namespace
+from types import SimpleNamespace
 
 import torch
 
-from relax.backends.fsdp_turbo.model_utils import _apply_param_freeze, _resolved_ple_freeze_state
+from relax.backends.fsdp_turbo.model_utils import (
+    _apply_param_freeze,
+    _resolved_mtp_estimation_state,
+    _resolved_ple_freeze_state,
+)
 
 
 class _Ple(torch.nn.Module):
@@ -84,3 +89,40 @@ def test_resolved_ple_freeze_state_preserves_partial_lookup_freeze():
 
 def test_resolved_ple_freeze_state_returns_none_without_ple():
     assert _resolved_ple_freeze_state(torch.nn.Module()) is None
+
+
+class _MtpModel(torch.nn.Module):
+    def __init__(self, text_cfg):
+        super().__init__()
+        self.config = SimpleNamespace(text_config=SimpleNamespace(**text_cfg))
+
+
+def test_resolved_mtp_estimation_state_reads_built_detach_config():
+    # fsdp_turbo forwards turbo_config.model.mtp_detach_* onto the built text
+    # config; the estimator recipe must report the detach the model applies.
+    model = _MtpModel({"mtp_num_layers": 1, "mtp_detach_embedding": True, "mtp_detach_lm_head": True})
+    assert _resolved_mtp_estimation_state(model, sft_mode=True, mtp_loss_scaling=0.2) == {
+        "enable_mtp_training": True,
+        "mtp_num_layers": 1,
+        "mtp_detach_paths": ("embedding", "lm-head"),
+    }
+
+
+def test_resolved_mtp_estimation_state_defaults_without_detach_flags():
+    model = _MtpModel({"mtp_num_layers": 1})
+    assert _resolved_mtp_estimation_state(model, sft_mode=True, mtp_loss_scaling=0.2) == {
+        "enable_mtp_training": True,
+        "mtp_num_layers": 1,
+        "mtp_detach_paths": (),
+    }
+
+
+def test_resolved_mtp_estimation_state_skips_mtp_without_sft_labels():
+    # RL forwards never pass MTP labels, so the MTP head does not run at all;
+    # an RL actor reusing an MTP-enabled YAML must not count the MTP layer.
+    model = _MtpModel({"mtp_num_layers": 1, "mtp_detach_lm_head": True})
+    assert _resolved_mtp_estimation_state(model, sft_mode=False, mtp_loss_scaling=0.2) == {
+        "enable_mtp_training": False,
+        "mtp_num_layers": 0,
+        "mtp_detach_paths": ("lm-head",),
+    }

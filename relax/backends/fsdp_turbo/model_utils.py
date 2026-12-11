@@ -1509,6 +1509,36 @@ def _resolved_ple_freeze_state(model: torch.nn.Module) -> tuple[bool | None, boo
     return (_bucket_freeze_state(lookup_seen, lookup_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
 
 
+def _resolved_mtp_estimation_state(model: torch.nn.Module, sft_mode: bool, mtp_loss_scaling: float | None) -> dict:
+    """Build the MFU estimator's MTP recipe from the actual training mode.
+
+    The MTP loss — and with it the MTP head's forward — only runs when the SFT
+    forward receives labels; the patched qwen4_exp forward returns before the
+    MTP head when labels is None, so an RL actor reusing an MTP-enabled YAML
+    must not count the MTP layer. Detach switches are read from the built text
+    config (fsdp_turbo forwards ``turbo_config.model.mtp_detach_*`` there),
+    matching the detach behavior the built model actually applies.
+    """
+    config = getattr(model, "config", None)
+    text_cfg = getattr(config, "text_config", None) or config
+    depth = int(getattr(text_cfg, "mtp_num_layers", 0) or 0)
+    detach_paths = tuple(
+        path
+        for path, flag in (
+            ("embedding", "mtp_detach_embedding"),
+            ("backbone", "mtp_detach_backbone"),
+            ("lm-head", "mtp_detach_lm_head"),
+        )
+        if getattr(text_cfg, flag, False)
+    )
+    enable = depth > 0 and bool(mtp_loss_scaling) and sft_mode
+    return {
+        "enable_mtp_training": enable,
+        "mtp_num_layers": depth if enable else 0,
+        "mtp_detach_paths": detach_paths,
+    }
+
+
 def _materialize_frozen_visual(model: torch.nn.Module, fsdp_plan: Any, master_dtype: torch.dtype) -> None:
     """Place ignored vision weights on the compute device after checkpoint
     load."""
