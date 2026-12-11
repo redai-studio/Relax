@@ -1337,6 +1337,9 @@ class LinearForLastLayer(torch.nn.Linear):
         bias: bool = True,
     ) -> None:
         super().__init__(in_features=input_size, out_features=output_size, bias=bias)
+        # Megatron uses this flag to describe the output feature dimension.
+        # Task-head features are replicated across TP ranks.
+        self.gather_output = True
         self.sequence_parallel = config.sequence_parallel
         if self.sequence_parallel:
             self.weight.sequence_parallel = True
