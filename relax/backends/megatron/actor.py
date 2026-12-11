@@ -10,7 +10,7 @@ import time
 from argparse import Namespace
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from functools import partial
+from functools import partial, wraps
 from threading import Event
 from typing import Any, List
 
@@ -169,6 +169,20 @@ from .weight_update.update_weight_from_tensor import UpdateWeightFromTensor
 logging.getLogger("megatron").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
+
+# Optional worker-local diagnostics, selected by a custom model init hook.
+_training_step_profile_hook = None
+
+
+def _with_training_step_profile(method):
+    @wraps(method)
+    def profiled(self, rollout_id, *args, **kwargs):
+        hook = _training_step_profile_hook
+        if hook is None:
+            return method(self, rollout_id, *args, **kwargs)
+        return hook(self, rollout_id, lambda: method(self, rollout_id, *args, **kwargs))
+
+    return profiled
 
 
 ROLLOUT_MINI_BATCH_METAS_KEY = "rollout_mini_batch_metas"
@@ -1405,6 +1419,7 @@ class MegatronTrainRayActor(TrainRayActor):
             logger.warning(f"Offline eval/predict at rollout_id {rollout_id} failed: {e}")
             raise
 
+    @_with_training_step_profile
     @manual_gc_training
     def train(self, rollout_id: int) -> None:
         if self.args.offload_rollout and dist.get_rank() == 0:

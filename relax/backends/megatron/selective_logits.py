@@ -8,6 +8,51 @@ import torch
 import torch.nn.functional as F
 
 
+CP_MULTIMODAL_LAYOUT_V1 = "postprocessed-document-zigzag-v1"
+
+
+def supports_multimodal_zigzag_selection(batch: dict, args: Namespace, cp_size: int, *, masks_aligned: bool) -> bool:
+    """Validate provider-declared CP layout against host metadata."""
+    if getattr(args, "sft_selective_cp_mm_layout", None) != CP_MULTIMODAL_LAYOUT_V1:
+        return False
+    if getattr(args, "enable_mtp_training", False) or batch.get("unconcat_pre_shifted_labels") is not None:
+        raise ValueError("Multimodal selective CP layout v1 requires MTP0 and ordinary next-token labels")
+    packed = batch.get("vlm_packed_seq_params")
+    if packed is None or not batch.get("cp_output_is_zigzag", False):
+        raise ValueError("Multimodal selective CP layout requires document-aligned zigzag model outputs")
+    offsets = getattr(packed, "qsa_select_offsets_cpu", None)
+    boundaries = getattr(packed, "cu_seqlens_q_cpu", None)
+    if not isinstance(offsets, (tuple, list)) or not isinstance(boundaries, (tuple, list)):
+        raise ValueError("Multimodal selective CP layout requires host-owned physical document boundaries")
+    if any(not isinstance(value, int) for value in (*offsets, *boundaries)):
+        raise ValueError("Multimodal selective CP boundaries must be host integers")
+    lengths, responses = batch["total_lengths"], batch["response_lengths"]
+    padded = batch.get("padded_total_lengths")
+    masks = batch.get("loss_masks" if masks_aligned else "selective_loss_masks_cpu")
+    if (
+        tuple(offsets) != tuple(boundaries)
+        or len(offsets) != len(lengths) + 1
+        or offsets[0] != 0
+        or padded is None
+        or masks is None
+        or not len(lengths) == len(responses) == len(padded) == len(masks)
+    ):
+        raise ValueError("Multimodal selective CP metadata does not match its expanded documents")
+    for index, (length, response, physical, mask) in enumerate(zip(lengths, responses, padded, masks, strict=True)):
+        if (
+            physical != offsets[index + 1] - offsets[index]
+            or physical < length
+            or physical % (2 * cp_size)
+            or not 0 <= response <= length
+            or not isinstance(mask, torch.Tensor)
+            or mask.device.type != "cpu"
+            or mask.ndim != 1
+            or mask.numel() != response
+        ):
+            raise ValueError("Multimodal selective CP masks must match expanded response lengths and physical padding")
+    return True
+
+
 def supports_selective_head_rows(output_layer: torch.nn.Module) -> bool:
     # Megatron's TE MXFP8 output head requires aligned GEMM dimensions.
     # Compaction can change a valid chunk into an unaligned one.

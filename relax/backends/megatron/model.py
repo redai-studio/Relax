@@ -209,6 +209,8 @@ def _bypass_output_layer(
         raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off in the model config")
 
     original_forward = output_layer.forward
+    had_instance_forward = "forward" in vars(output_layer)
+    original_instance_forward = vars(output_layer).get("forward")
     sp_enabled = bool(getattr(base_head, "sequence_parallel", False))
     tp_group = getattr(base_head, "tp_group", None) or mpu.get_tensor_model_parallel_group()
     remaining_mtp_calls = mtp_output_layer_calls
@@ -338,10 +340,10 @@ def _bypass_output_layer(
                 f"{mtp_output_layer_calls=}, {observed_mtp_calls=}"
             )
     finally:
-        try:
+        if had_instance_forward:
+            output_layer.forward = original_instance_forward
+        elif "forward" in vars(output_layer):
             del output_layer.forward
-        except AttributeError:
-            output_layer.forward = original_forward
 
 
 def _attach_mtp_forward_kwargs(args: Namespace, batch: dict, forward_kwargs: dict) -> None:

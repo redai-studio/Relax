@@ -316,6 +316,7 @@ try:
             problem_mnk: Tuple[int, int, int],
             ignore_index: cutlass.Int64,
             rank: cutlass.Int32,
+            logits_dtype: cutlass.Constexpr,
         ):
             warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
             tidx, _, _ = cute.arch.thread_idx()
@@ -590,6 +591,9 @@ try:
                         )
 
                         for idx in cutlass.range(cute.size(tTMEM_load_rAcc, mode=[0]), unroll_full=True):
+                            # Native BF16 lm_head rounds GEMM output before FP32 CE.
+                            # Use this same rounded value for max, exp and target.
+                            tTMEM_load_rAcc[idx] = tTMEM_load_rAcc[idx].to(logits_dtype).to(cutlass.Float32)
                             local_position: cutlass.Int64 = (
                                 n * self.epi_tile[1] + n_subtile * cute.size(tTMEM_load_rAcc, mode=[0]) + idx
                             )
@@ -767,6 +771,7 @@ try:
                 problem_mnk,
                 ignore_index,
                 rank,
+                a_dtype,
             ).launch(
                 grid=grid,
                 block=[self.threads_per_cta, 1, 1],
@@ -866,6 +871,7 @@ try:
             cluster_layout_vmnk: cute.Layout,
             problem_mnk: Tuple[int, int, int],
             rank: cutlass.Int32,
+            logits_dtype: cutlass.Constexpr,
         ) -> None:
             warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
             tidx, _, _ = cute.arch.thread_idx()
@@ -1153,6 +1159,8 @@ try:
                     )
 
                     for idx in cutlass.range(cute.size(tTMEM_load_rAcc, mode=[0]), unroll_full=True):
+                        # Recompute the same native rounded logits as forward.
+                        tTMEM_load_rAcc[idx] = tTMEM_load_rAcc[idx].to(logits_dtype).to(cutlass.Float32)
                         # exp_logits
                         tTMEM_load_rAcc[idx] = cute.exp(tTMEM_load_rAcc[idx] - tMrMaximum[0])
 
@@ -1310,6 +1318,7 @@ try:
                 self.cluster_layout_vmnk,
                 problem_mnk,
                 rank,
+                a_dtype,
             ).launch(
                 grid=grid,
                 block=[self.threads_per_cta, 1, 1],
@@ -1511,7 +1520,8 @@ try:
         tp_group: typing.Optional[dist.ProcessGroup] = None,
         tp_rank: int = 0,
         tp_world_size: int = 1,
-    ) -> typing.Tuple[torch.Tensor, torch.Tensor]:
+        main_grad: torch.Tensor | None = None,
+    ) -> typing.Tuple[torch.Tensor, torch.Tensor | None]:
         ignore_index = -100
         in_tp_mode = (tp_group is not None) and (tp_world_size > 1)
 
@@ -1527,8 +1537,14 @@ try:
 
         # Allocate d_hidden in float32 for better numerical stability
         d_hidden = torch.empty_like(global_hidden, dtype=torch.float32)
-        d_weight = torch.empty_like(weight)
-        assert d_hidden.is_contiguous() and d_weight.is_contiguous()
+        # Accumulating heads must never round dW to BF16 before main_grad.
+        # Native tiled wgrad accumulates directly into the existing FP32 buffer.
+        d_weight = torch.empty_like(weight) if main_grad is None else None
+        assert d_hidden.is_contiguous() and (d_weight is None or d_weight.is_contiguous())
+        if main_grad is not None:
+            if main_grad.dtype != torch.float32:
+                raise ValueError("Fused linear CE requires an FP32 main_grad buffer")
+            from megatron.core.tensor_parallel.layers import fused_weight_gradient_mlp_cuda
 
         vocab_per_split = _get_bwd_config()._vocab_per_split
         num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
@@ -1599,11 +1615,21 @@ try:
                 d_hidden.copy_(_delta_hidden)
             else:
                 d_hidden.add_(_delta_hidden)
-            torch.matmul(
-                valid_d_logits.T,
-                hidden_view,
-                out=d_weight[split_idx * vocab_per_split : (split_idx + 1) * vocab_per_split, :],
-            )
+            if main_grad is not None:
+                # Match the generic Quack/native head's FP32 wgrad contract.
+                # A narrow tail tile can have a padded row stride; make only
+                # that small BF16 dlogits tile contiguous for the native GEMM.
+                fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
+                    hidden_view,
+                    valid_d_logits.contiguous(),
+                    main_grad[split_idx * vocab_per_split : (split_idx + 1) * vocab_per_split, :],
+                )
+            else:
+                torch.matmul(
+                    valid_d_logits.T,
+                    hidden_view,
+                    out=d_weight[split_idx * vocab_per_split : (split_idx + 1) * vocab_per_split, :],
+                )
 
         if in_tp_mode:
             dist.all_reduce(d_hidden, op=dist.ReduceOp.SUM, group=tp_group)
@@ -1612,6 +1638,8 @@ try:
         d_hidden = d_hidden.type_as(global_hidden)
 
         return d_hidden, d_weight
+
+
 except ImportError as error:
     _KERNEL_IMPORT_ERROR = error
     get_logger(__name__).warning("Blackwell linear CE dependencies are unavailable: %s", error)
@@ -1622,7 +1650,7 @@ class _LinearCrossEntropy(torch.autograd.Function):
     order."""
 
     @staticmethod
-    def forward(ctx, hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor, tp_group):
+    def forward(ctx, hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor, tp_group, accumulate: bool):
         if _KERNEL_IMPORT_ERROR is not None:
             raise ImportError("Blackwell linear CE requires CUDA bindings, CuTe and Triton") from _KERNEL_IMPORT_ERROR
         if not hidden.is_cuda or torch.cuda.get_device_capability(hidden.device)[0] != 10:
@@ -1631,40 +1659,40 @@ class _LinearCrossEntropy(torch.autograd.Function):
             loss, maximum, accu, ctx.tp_rank, ctx.tp_size = _blackwell_forward(hidden, weight, labels, tp_group)
             ctx.save_for_backward(hidden, weight, labels, maximum, accu)
             ctx.tp_group = tp_group
+            # Preserve original Parameter attributes across checkpoint hooks.
+            ctx.weight_ref = weight
+            ctx.accumulate = accumulate
         return loss
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, dloss: torch.Tensor):
         hidden, weight, labels, maximum, accu = ctx.saved_tensors
+        accumulate = ctx.accumulate and ctx.needs_input_grad[1]
         with torch.cuda.nvtx.range("LinearCrossEntropy-backward"):
             dhidden, dweight = _blackwell_backward(
-                dloss, hidden, weight, labels, maximum, accu, ctx.tp_group, ctx.tp_rank, ctx.tp_size
+                dloss.contiguous(),
+                hidden,
+                weight,
+                labels,
+                maximum,
+                accu,
+                ctx.tp_group,
+                ctx.tp_rank,
+                ctx.tp_size,
+                main_grad=ctx.weight_ref.main_grad if accumulate else None,
             )
-        return dhidden, dweight, None, None
-
-
-class _AccumulateWeightGradient(torch.autograd.Function):
-    """Keep the original Parameter's DDP hook and FP32 main_grad contract."""
-
-    @staticmethod
-    def forward(ctx, weight: torch.Tensor) -> torch.Tensor:
-        ctx.set_materialize_grads(False)
-        ctx.weight_ref = weight
-        return weight
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad: torch.Tensor | None) -> torch.Tensor | None:
-        if grad is None:
-            return None
-        weight = ctx.weight_ref
-        # Miles returns a BF16 dWeight; preserve that kernel result and accumulate
-        # it into the existing FP32 buffer, including contributions from MTP.
-        weight.main_grad.add_(grad)
-        if hasattr(weight, "grad_added_to_main_grad"):
-            weight.grad_added_to_main_grad = True
-            return torch.zeros_like(weight) if getattr(weight, "zero_out_wgrad", False) else torch.empty_like(weight)
-        return None
+        if accumulate:
+            parameter = ctx.weight_ref
+            dweight = None
+            if hasattr(parameter, "grad_added_to_main_grad"):
+                parameter.grad_added_to_main_grad = True
+                dweight = (
+                    torch.zeros_like(parameter)
+                    if getattr(parameter, "zero_out_wgrad", False)
+                    else torch.empty_like(parameter)
+                )
+        return dhidden, dweight, None, None, None
 
 
 def linear_cross_entropy(
@@ -1688,8 +1716,9 @@ def linear_cross_entropy(
     ensure_params_ready([weight])
     x = hidden.reshape(-1, hidden.shape[-1]).to(weight.dtype).contiguous()
     labels = labels.reshape(-1).contiguous()
-    kernel_weight = _AccumulateWeightGradient.apply(weight) if accumulate and weight.requires_grad else weight
-    losses = _LinearCrossEntropy.apply(x, kernel_weight, labels, tp_group)
+    # Accumulate FP32 wgrad inside the CE Function before its BF16 input edge
+    # can downcast a returned gradient. The original DDP Parameter is retained.
+    losses = _LinearCrossEntropy.apply(x, weight, labels, tp_group, accumulate)
     # The caller has already gathered SP rows. Miles sums TP dHidden itself.
     logits = None
     if return_logits:

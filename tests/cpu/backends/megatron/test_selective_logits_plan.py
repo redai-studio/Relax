@@ -161,6 +161,81 @@ def test_zigzag_batch_with_multimodal_slots(monkeypatch, has_image):
     assert hasattr(batch["vlm_packed_seq_params"], "relax_sft_selective_mtp_rows") == (not has_image)
 
 
+@pytest.mark.parametrize("cp_size", [4, 8])
+@pytest.mark.parametrize("declared", [False, True])
+def test_native_multimodal_selection_preserves_expanded_next_token_targets(monkeypatch, cp_size, declared):
+    from relax.backends.megatron import data
+    from relax.backends.megatron.loss import get_responses
+    from relax.backends.megatron.selective_logits import CP_MULTIMODAL_LAYOUT_V1
+
+    args = Namespace(
+        loss_type="sft",
+        sft_chunked_logits=True,
+        enable_mtp_training=False,
+        qkv_format="thd",
+        allgather_cp=False,
+        advantage_estimator=None,
+        sft_selective_cp_mm_layout=CP_MULTIMODAL_LAYOUT_V1 if declared else None,
+    )
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", "1")
+    monkeypatch.setattr(data, "get_args", lambda: args)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: cp_size)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(data.mpu, "is_pipeline_last_stage", lambda: False)
+    # Media placeholders have already expanded to these token/mask lengths.
+    tokens = [torch.arange(47) + 100, torch.arange(87) + 200, torch.tensor([300])]
+    masks = [(torch.arange(len(t)) % 7 == 0).long() for t in tokens]
+    masks[0][2:35] = 0
+    masks[1][2:67] = 0
+    incoming = dict(
+        tokens=tokens,
+        loss_masks=masks,
+        total_lengths=[len(t) for t in tokens],
+        response_lengths=[len(t) for t in tokens],
+        multimodal_train_inputs=[{"pixel_values": torch.zeros(1, 3, 2, 2)}, None, None],
+    )
+    for rank in range(cp_size):
+        monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: rank)
+        batch = data.get_batch(
+            data.DataIterator(incoming, micro_batch_size=3), tuple(incoming), pad_multiplier=16, is_vl_model=True
+        )
+        if not declared:
+            assert "selective_logit_rows" not in batch
+            continue
+        physical = batch["padded_total_lengths"]
+        owned, offset = [], 0
+        expected = []
+        for document, mask, width in zip(tokens, masks, physical, strict=True):
+            chunk = width // (2 * cp_size)
+            positions = list(range(rank * chunk, (rank + 1) * chunk))
+            back = 2 * cp_size - rank - 1
+            positions += list(range(back * chunk, (back + 1) * chunk))
+            owned.extend(position + offset for position in positions)
+            predictors = [position for position in positions if position + 1 < len(document)]
+            chosen = [i for i, position in enumerate(predictors) if mask[position + 1] != 0]
+            expected.append((predictors, chosen))
+            offset += width
+        hidden = torch.tensor(owned, dtype=torch.float32)[None, :, None]
+        responses = get_responses(
+            hidden,
+            args=args,
+            unconcat_tokens=tokens,
+            total_lengths=batch["total_lengths"],
+            response_lengths=batch["response_lengths"],
+            padded_total_lengths=physical,
+            apply_temperature=False,
+            dynamic_cp_size=cp_size,
+            dynamic_cp_rank=rank,
+        )
+        for document, (_, target), (count, selected), (predictors, chosen) in zip(
+            tokens, responses, batch["selective_logit_rows"], expected, strict=True
+        ):
+            assert count == len(predictors)
+            assert selected.tolist() == chosen
+            assert target[selected].tolist() == [int(document[predictors[i] + 1]) for i in chosen]
+
+
 @pytest.mark.parametrize("allgather_cp", [False, True])
 @pytest.mark.parametrize(
     "case", ["packed", "response", "dummy", "repeated_dummy", "vl_text_only", "vl_with_images", "vl_images_opt_out"]
