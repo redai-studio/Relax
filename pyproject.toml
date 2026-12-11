@@ -95,9 +95,8 @@ transferqueue = []
 [dependency-groups]
 test = ["pytest", "pytest-asyncio", "pytest-xdist"]
 
-[tool.relax.images.cu12]
 # Install after the native wheels, with constraints from the existing NumPy/CUDA ABI.
-late = [
+cu12 = [
     "numpy==1.26.4",
     "scipy<1.18",
     "pandas<3.1",
@@ -121,13 +120,7 @@ late = [
     "pillow==11.3.0",
 ]
 
-[tool.relax.images.ascend]
-# Both Ascend images apply these after installing the common requirements.
-late = ["ray==2.55.1", "protobuf==6.33.6", "fastokens==0.3.1"]
-
-# Installed in place of the same package in the default or example requirements.
-[tool.relax.images.cu13]
-requirements = [
+cu13 = [
     "clearml==2.3.0",
     "numpy==2.2.6",
     "pyarrow==20.0.0",
@@ -135,16 +128,16 @@ requirements = [
     "librosa==0.11.0",
 ]
 
-[tool.relax.images.rocm]
-# Preserve the versions supplied by the ROCm base image.
-provided = ["numpy", "pyarrow", "huggingface-hub", "av"]
-requirements = [
+rocm = [
     "ray[default,serve]==2.56.1",
     "transformers==5.16.0",
     "tokenizers==0.23.2",
     "onnxscript",  # Transformer Engine 2.18 wheel installed with --no-deps
     "audioread",   # Multimodal audio loading with librosa 1.0
 ]
+
+# Both Ascend images apply these after installing the common requirements.
+ascend = ["ray==2.55.1", "protobuf==6.33.6", "fastokens==0.3.1"]
 
 [tool.hatch.version]
 source = "vcs"
@@ -155,7 +148,7 @@ fallback-version = "0+unknown"
 describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match", "v[0-9]*"]
 
 [tool.hatch.build.targets.sdist]
-only-include = ["relax", "examples", "scripts", "tests", "configs", "README.md", "LICENSE", "pyproject.toml"]
+only-include = ["relax", "examples", "scripts", "tests", "configs", "README.md", "LICENSE", "pyproject.toml", "requirements.txt"]
 
 [tool.hatch.build.targets.wheel]
 include = [

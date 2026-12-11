@@ -162,11 +162,9 @@ FROM train as relax
 
 WORKDIR /root
 
-COPY pyproject.toml docker/scripts/image_requirements.py /opt/relax/
-RUN python /opt/relax/image_requirements.py /opt/relax/pyproject.toml > /tmp/requirements.txt && \
-    pip install -r /tmp/requirements.txt --no-cache-dir && \
-    python /opt/relax/image_requirements.py /opt/relax/pyproject.toml --platform ascend --late > /tmp/ascend-requirements.txt && \
-    pip install --index-url https://pypi.org/simple -r /tmp/ascend-requirements.txt
+COPY requirements.txt pyproject.toml /opt/relax/
+RUN pip install -r /opt/relax/requirements.txt --no-cache-dir && \
+    pip install --index-url https://pypi.org/simple --group /opt/relax/pyproject.toml:ascend
 
 # Clean caches.
 RUN pip cache purge && \
