@@ -30,7 +30,10 @@ class DeepSeekV41Attention(MegatronModule):
         cp_comm_type: str | None = None,
         pg_collection: ProcessGroupCollection | None = None,
         name: str | None = None,
+        is_mtp_layer: bool = False,
     ) -> None:
+        if is_mtp_layer:
+            raise NotImplementedError("DeepSeek V4.1 does not support MTP attention.")
         super().__init__(config=config)
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp"])

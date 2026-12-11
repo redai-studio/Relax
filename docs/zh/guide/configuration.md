@@ -106,6 +106,10 @@ driver 与训练 rank 使用不同 UID 时，应在启动前预置共享组可�
 
 选中原生 Megatron 检查点后，缺失对应 iteration 目录会直接报错，不再回退到 HF 初始化。加载 DCP 前会检查分片文件是否缺失或被截断。续训需要优化器、scheduler 和 RNG 状态；有意重置时，使用 `--no-load-optim` 重置优化器与 scheduler、`--no-load-rng` 重置 RNG，或使用 `--finetune` 从原生模型权重开始新训练。这些选项不会修复损坏的分片。Megatron release 检查点仍按仅加载权重处理。从 HF 权重初始化时，请明确指定 HF 来源。
 
+原生续训仅支持当前训练运行时保存的检查点，要求 Megatron Core 和 Bridge 版本一致，且模型、检查点和优化器配置兼容。如果要保留旧检查点的训练状态，请使用保存它时的 Relax 代码版本和训练镜像续训。
+
+如果要在新版中接着训练这些权重，请先在原运行时[导出标准 Hugging Face 权重](./model-conversion.md)。启动新版训练时，将 `--hf-checkpoint` 和 `--load` 都指向导出的 HF 目录，并指定新的 `--save` 目录。新训练从第 0 步开始，重新初始化优化器、scheduler、随机数状态和数据进度。
+
 ---
 
 ## 数据配置
