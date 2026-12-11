@@ -839,6 +839,8 @@ def test_agent_trace_reconstructs_messages_from_states_without_mutating_calls(ru
     args.agent_command = "agent.py"
     group = SimpleNamespace(rollout_mode="train", group_id="group", result_cells={})
     trace = SessionTrace(args, group=group, spec=SessionSpec(session_id="session"))
+    image_uri = "data:image/png;base64,QUJDRA=="
+    image = {"type": "image_url", "image_url": {"url": image_uri}}
     observation = SessionObservation(
         calls={
             "first": {
@@ -874,16 +876,33 @@ def test_agent_trace_reconstructs_messages_from_states_without_mutating_calls(ru
             ("prompt", None, "user", "question"),
             ("answer", "prompt", "assistant", "answer"),
             ("followup", "answer", "user", "followup"),
-            ("answer-2", "followup", "assistant", "second answer"),
-            ("branch", "prompt", "user", "other branch"),
+            ("answer-2", "followup", "assistant", [image]),
+            ("branch", "prompt", "tool", [image]),
             ("orphan", "unavailable", "user", "partial input"),
         )
     }
+    nodes["branch"].messages_delta[0]["tool_call_id"] = "image-tool"
+    input_payload = {"messages": [{"role": "user", "content": [{"type": "text", "text": "question"}, image]}]}
     trace.start()
+    trace.record_config(input_payload=input_payload, sampling_params={})
     trace.record_states(SimpleNamespace(static_metadata={}, nodes_by_hash=nodes))
+    export = {"name": "answer", "sample_payload": {"sample_export_id": 1, "response_length": 2}}
+    trace.record_exports([("answer-2", export)], 1.0)
     trace.finish(success=True, observation=observation)
     (agent,) = spans(root, "rl.agent.run")
-    requests = {request["request_id"]: request for request in artifact(agent, "rl.trajectory.data")["requests"]}
+    (sample_span,) = spans(root, "rl.rollout.sample")
+    data = artifact(agent, "rl.trajectory.data")
+    messages = artifact(sample_span, "rl.sample.input")
+    text, image_ref = messages[0]["content"]
+    assert text == {"type": "text", "text": "question"}
+    assert image_ref["image_url"]["url"].startswith("<media:sha256:")
+    assert data["input"]["input_payload"]["messages"] == messages
+    assert data["tools"][0]["return_message"]["content"] == [image_ref]
+    assert image_uri not in json.dumps(data)
+    assert artifact(sample_span, "rl.sample.response")[0]["messages"][0]["content"] == [image_ref]
+    assert input_payload["messages"][0]["content"][-1]["image_url"]["url"] == image_uri
+    assert nodes["answer-2"].messages_delta[0]["content"][0]["image_url"]["url"] == image_uri
+    requests = {request["request_id"]: request for request in data["requests"]}
     assert requests["first"]["input_messages"] == [{"role": "user", "content": "question"}]
     assert requests["second"]["input_messages"] == [
         {"role": "user", "content": "question"},
@@ -892,7 +911,7 @@ def test_agent_trace_reconstructs_messages_from_states_without_mutating_calls(ru
     ]
     assert "input_messages" not in requests["missing"]
     assert requests["first"]["response_messages"] == [{"role": "assistant", "content": "answer"}]
-    assert requests["second"]["response_messages"] == [{"role": "assistant", "content": "second answer"}]
+    assert requests["second"]["response_messages"] == [{"role": "assistant", "content": [image_ref]}]
     assert "response_messages" not in requests["missing"]
     assert attrs(agent)["rl.session.turn_count"] == "3"
     assert attrs(agent)["rl.session.output_tokens"] == "6"

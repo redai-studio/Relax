@@ -3111,8 +3111,12 @@ def test_real_shard_group_exports_sample_spans_without_rollout(tmp_path, rollout
         for process in launched:
             process.terminate_and_join.assert_awaited_once()
         await shard._trajectory_recorder.aclose()
+        return {
+            call.kwargs["session_id"]: call.kwargs["request_id"]
+            for call in shard._generation_backend.generate.await_args_list
+        }
 
-    asyncio.run(scenario())
+    backend_request_ids = asyncio.run(scenario())
     flush()
     records = [
         span
@@ -3142,5 +3146,6 @@ def test_real_shard_group_exports_sample_spans_without_rollout(tmp_path, rollout
             assert request["response_messages"][0]["role"] == "assistant"
             assert request["usage"] == {"prompt_tokens": 2, "completion_tokens": 1}
             assert request["status"] == "completed" and request["end_time"] >= request["start_time"]
-            assert request["attempts"][0]["backend_request_id"].startswith(request["request_id"])
+            (attempt,) = request["attempts"]
+            assert attempt["backend_request_id"] == backend_request_ids[attrs["rl.session.id"]]
     assert set(tmp_path.iterdir()) == {otel_trace}

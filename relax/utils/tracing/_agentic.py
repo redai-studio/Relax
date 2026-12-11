@@ -59,10 +59,10 @@ def _request_data(call: dict[str, Any], states: dict[str, dict[str, Any]], *, mo
     request["model"] = model
     messages = _state_messages(call.get("parent_state_hash"), states)
     if messages is not None:
-        request["input_messages"] = strip_media(messages)
+        request["input_messages"] = messages
     response = states.get(call.get("resp_state_hash"))
     if response is not None and response["type"] == "resp":
-        request["response_messages"] = strip_media(response["messages_delta"])
+        request["response_messages"] = response["messages_delta"]
     if (usage := call.get("usage")) is not None:
         request["usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens") if key in usage}
     request["attempts"] = [
@@ -156,15 +156,17 @@ class SessionTrace:
     def record_config(self, *, input_payload: dict[str, Any], sampling_params: dict[str, Any]) -> None:
         if self.sample_span is None:
             return
-        self.input = {
+        config = {
             "model": getattr(self._args, "hf_checkpoint", None),
-            "input_payload": copy.deepcopy(input_payload),
-            "sampling_config": copy.deepcopy(sampling_params),
-            "label": copy.deepcopy(self._label),
-            "tools": copy.deepcopy(input_payload.get("tools", [])),
+            "input_payload": input_payload,
+            "sampling_config": sampling_params,
+            "label": self._label,
         }
-        if input_payload.get("messages") is not None:
-            self.sample_span.data("rl.sample.input", input_payload["messages"])
+        self.input = strip_media([config])[0]
+        payload = self.input["input_payload"]
+        self.input["tools"] = payload.get("tools", [])
+        if payload.get("messages") is not None:
+            self.sample_span.data("rl.sample.input", payload["messages"])
 
     def inject_context(
         self, headers: dict[str, str] | None = None, provided: dict[str, str] | None = None
@@ -197,9 +199,9 @@ class SessionTrace:
                 "hash": node.state_hash,
                 "parent_hash": node.parent_state_hash,
                 "type": node.kind,
-                "messages_delta": copy.deepcopy(node.messages_delta),
+                "messages_delta": strip_media(node.messages_delta),
                 "request_id": node.export_metadata_patch.get("request_id"),
-                "tools": copy.deepcopy(node.tools),
+                "tools": strip_media(node.tools) if node.tools is not None else None,
             }
             for node in forest.nodes_by_hash.values()
         ]
