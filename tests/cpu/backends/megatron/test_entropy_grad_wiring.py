@@ -320,6 +320,15 @@ def test_allgather_cp_empty_response_keeps_graph_and_topk_shape(monkeypatch, tra
         assert origin.grad.shape == origin.shape
 
 
+def test_actor_sampling_replay_rejects_collect_topk():
+    from relax.backends.megatron.actor import MegatronTrainRayActor
+
+    actor = object.__new__(MegatronTrainRayActor)
+    actor.args = Namespace(use_rollout_sampling_replay=True)
+    with pytest.raises(ValueError, match=r"^Sampling Replay cannot be used with collect_topk\.$"):
+        actor.compute_log_prob([], [], collect_topk=True)
+
+
 def test_sampling_replay_conditional_logprob_and_gradient(monkeypatch):
     from relax.utils.sampling_mask import RolloutSamplingMask
 

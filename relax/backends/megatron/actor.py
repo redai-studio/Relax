@@ -1352,9 +1352,12 @@ class MegatronTrainRayActor(TrainRayActor):
             vision = native_vision_forward()
         with timer(f"{store_prefix}log_probs"), vision:
             log_prob_func = get_log_probs_and_entropy
-            if getattr(self.args, "use_rollout_sampling_replay", False) and store_prefix == "":
+            use_sampling_replay = getattr(self.args, "use_rollout_sampling_replay", False) and store_prefix == ""
+            if use_sampling_replay and collect_topk:
+                raise ValueError("Sampling Replay cannot be used with collect_topk.")
+            if use_sampling_replay:
                 log_prob_func = partial(log_prob_func, use_rollout_sampling_replay=True)
-            if collect_topk:
+            elif collect_topk:
                 log_prob_func = partial(log_prob_func, with_topk=True, topk_k=self.args.opd_log_prob_top_k)
             return forward_only(
                 log_prob_func,
