@@ -91,6 +91,47 @@ def agree_actor_weight_retention(requested: bool, statuses: Sequence[tuple[str |
     return enabled
 
 
+def validate_colocate_ipc_completion(
+    actor_nodes: Sequence[str],
+    engine_nodes: Sequence[str],
+    counts: Sequence[int],
+    offsets: Sequence[int],
+    receivers: Sequence[dict],
+    engine_size: int,
+) -> str | None:
+    """Validate completion fences for the actual IPC senders, allowing idle
+    Actor ranks and speculative receivers."""
+    if (
+        not counts
+        or type(engine_size) is not int
+        or engine_size <= 0
+        or not (len(engine_nodes) == len(counts) == len(offsets) == len(receivers))
+    ):
+        return "incomplete IPC receiver placement or capabilities"
+    covered = set()
+    for node, count, offset, receiver in zip(engine_nodes, counts, offsets, receivers, strict=True):
+        if (
+            type(count) is not int
+            or count != engine_size
+            or type(offset) is not int
+            or offset < 0
+            or offset + count > len(actor_nodes)
+        ):
+            return "completion fences require valid engine-sized Actor rank ranges"
+        ranks = set(range(offset, offset + count))
+        if covered & ranks or not node or any(actor_nodes[rank] != node for rank in ranks):
+            return "IPC receiver ranges must be disjoint and on their senders' node"
+        covered.update(ranks)
+        if (
+            receiver.get("is_cuda") is not True
+            or receiver.get("device") != "cuda"
+            or receiver.get("tp_size") != count
+            or NATIVE_SYNC_FENCE_LOADER not in (receiver.get("custom_weight_loader") or [])
+        ):
+            return "receiver lacks the CUDA IPC completion-fence contract"
+    return None
+
+
 def validate_sglang_weight_sync_support(
     actor_nodes, engine_nodes, counts, offsets, receivers, engine_size: int, *, quantization_config: dict | None = None
 ) -> str | None:

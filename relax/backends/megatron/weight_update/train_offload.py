@@ -166,19 +166,29 @@ class _SelectiveOffloadStrategy:
 
     @staticmethod
     def _iter_optimizer_master_params(optimizer) -> Iterator[torch.Tensor]:
+        chunked_offloader = getattr(optimizer, "_optimizer_state_offloader", None)
         for group in getattr(optimizer, "shard_fp32_from_float16_groups", ()) or ():
             params = group if isinstance(group, list) else (group,)
             for param in params:
-                if param is not None:
+                if param is not None and (
+                    chunked_offloader is None or not chunked_offloader.is_param_offloaded(param)
+                ):
                     yield param
 
     @staticmethod
-    def _iter_adam_moments(optimizer) -> Iterator[tuple[dict, str]]:
+    def _iter_optimizer_state(optimizer) -> Iterator[tuple[dict, str]]:
         inner = getattr(optimizer, "optimizer", None)
         if inner is None:
             return
-        for state in inner.state.values():
-            for name in ("exp_avg", "exp_avg_sq"):
+        chunked_offloader = getattr(optimizer, "_optimizer_state_offloader", None)
+        names = ("exp_avg", "exp_avg_sq")
+        if chunked_offloader is not None:
+            # A partial fraction may leave optimizer-owned FP32 masters resident.
+            names += ("master_param",)
+        for param, state in inner.state.items():
+            if chunked_offloader is not None and chunked_offloader.is_param_offloaded(param):
+                continue
+            for name in names:
                 if name in state:
                     yield state, name
 
@@ -286,8 +296,15 @@ class _SelectiveOffloadStrategy:
                     _clear_on(getattr(dispatcher, "_comm_manager", None))
 
     def _offload_training_state(self, *, retain_parameters: bool = False) -> None:
-        """Offload each buffer before the optimizer, optionally retaining GPU
-        parameters for sync."""
+        """Park train state, optionally retaining GPU parameters for sync."""
+        if not self._skip_optimizer:
+            # Complete native D2H before releasing train buffers or giving the
+            # device to rollout. The chunked manager keeps these canonical CPU
+            # bindings through wake-up and restores them during the next update.
+            for opt in self._iter_optimizers():
+                if getattr(opt, "_optimizer_state_offloader", None) is not None:
+                    opt.synchronize_optimizer_state_for_checkpoint()
+
         for buffer in self._iter_ddp_buffers():
             if not retain_parameters:
                 self._copy_parameter_buffer_to_cpu(buffer, non_blocking=False)
@@ -355,9 +372,9 @@ class _SelectiveOffloadStrategy:
                     if param.device.type != "cpu":
                         param.data = param.data.to("cpu", non_blocking=False)
 
-            # 3. Optimizer Adam state (exp_avg, exp_avg_sq) — lazily allocated, not recomputable.
+            # 3. Optimizer tensor state outside the native chunked manager.
             for opt in self._iter_optimizers():
-                for state, name in self._iter_adam_moments(opt):
+                for state, name in self._iter_optimizer_state(opt):
                     state[name] = state[name].to("cpu", non_blocking=False)
 
     def validate_optimizer_storage_aliases(self) -> str | None:
@@ -378,7 +395,7 @@ class _SelectiveOffloadStrategy:
         }
         for opt in self._iter_optimizers():
             tensors = list(self._iter_optimizer_master_params(opt))
-            tensors.extend(state[name] for state, name in self._iter_adam_moments(opt))
+            tensors.extend(state[name] for state, name in self._iter_optimizer_state(opt))
             if any(
                 isinstance(tensor, torch.Tensor)
                 and (tensor.device, tensor.untyped_storage().data_ptr()) in model_storages
@@ -585,9 +602,9 @@ class _SelectiveOffloadStrategy:
                     if param.device.type == "cpu":
                         param.data = param.data.to(device, non_blocking=False)
 
-            # 3. Optimizer Adam state.
+            # 3. Optimizer tensor state outside the native chunked manager.
             for opt in self._iter_optimizers():
-                for state, name in self._iter_adam_moments(opt):
+                for state, name in self._iter_optimizer_state(opt):
                     state[name] = state[name].to(device, non_blocking=False)
 
         gc.collect()

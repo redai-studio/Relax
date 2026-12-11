@@ -321,9 +321,8 @@ class GenRM(Base):
             # Only sampling options from the GenRM client contract belong in the flat chat payload.
             unsupported = sampling.keys() - defaults.keys()
             if unsupported:
-                raise HTTPException(
-                    status_code=422, detail=f"Unsupported image sampling parameters: {sorted(unsupported)}"
-                )
+                # Ray reconstructs exceptions from their positional constructor arguments.
+                raise HTTPException(422, detail=f"Unsupported image sampling parameters: {sorted(unsupported)}")
             # SGLang's chat handler applies the model's multimodal template and processes the images together.
             path = "/v1/chat/completions"
             sampling["max_tokens"] = sampling.pop("max_new_tokens")
@@ -351,7 +350,7 @@ class GenRM(Base):
                 status = int(getattr(getattr(e, "response", None), "status_code", 0) or 0)
                 if 400 <= status < 500:
                     # SGLang validation errors can include the original messages or image data.
-                    raise HTTPException(status_code=status, detail="GenRM engine rejected the request") from e
+                    raise HTTPException(status, detail="GenRM engine rejected the request") from e
                 if (status == 0 or status >= 500) and _attempt < retry_attempts:
                     # A transport error means this engine may be gone and its
                     # replacement will come back on a different port, so drop the
