@@ -311,6 +311,12 @@ class UpdateWeightFromTensor:
         colocate_gpu_offsets = engine_gpu_offsets[:colocate_engine_nums]
         colocate_gpu_counts = engine_gpu_counts[:colocate_engine_nums]
         self._colocate_gpu_counts = tuple(colocate_gpu_counts)
+        prev_sync_pgs = getattr(self, "process_groups_for_update", None)
+        shard_p2p_disabled = False
+        if self.use_distribute and getattr(self, "_shard_p2p_driver", None) is not None:
+            self._shard_p2p_driver.close()
+            self._shard_p2p_driver = None
+            self._shard_p2p_bound_engines = ()
         if getattr(self, "_use_shard_p2p", False) and not self.use_distribute and self.rollout_engines:
             # Query live receiver layouts so YAML --sglang-config overrides enabling
             # speculative decoding / draft runners (which do not write back to Actor args)
@@ -338,10 +344,16 @@ class UpdateWeightFromTensor:
             )
             if sp2p_err is not None or spec_algos or non_cuda_devices or dp_attn_enabled:
                 self._use_shard_p2p = False
+                shard_p2p_disabled = True
                 if self._shard_p2p_driver is not None:
                     self._shard_p2p_driver.close()
                     self._shard_p2p_driver = None
                 self._shard_p2p_bound_engines = ()
+                for pg in getattr(self, "process_groups_for_update", None) or ():
+                    pg._keep_alive_for_weight_sync = False
+                self.process_groups_for_update = None
+                self._sync_groups_configured = False
+                self._shard_p2p_fallback_group_kinds = frozenset()
                 if dist.get_rank(group=group) == 0:
                     if spec_algos:
                         reason = f"speculative decoding active on receiver ({', '.join(spec_algos)})"
@@ -358,7 +370,25 @@ class UpdateWeightFromTensor:
         if self._ipc_placement not in (None, placement):
             raise ValueError("Weight sync cannot reconnect with changed IPC GPU placement")
 
+        if shard_p2p_disabled and getattr(self.args, "offload_train", False):
+            # Reconnect can disable Shard P2P after a prior Shard P2P step destroyed
+            # non-retained Megatron NCCL groups (e.g. EP/ETP); wake them before
+            # recomputing native Bridge's communicator closure and running native sync.
+            reload_process_groups(
+                timeout_minutes=getattr(self.args, "distributed_timeout_minutes", 30),
+                process_groups=None,
+            )
         self._configure_sync_process_groups()
+        if (
+            not shard_p2p_disabled
+            and getattr(self.args, "offload_train", False)
+            and prev_sync_pgs is not None
+            and self.process_groups_for_update is None
+        ):
+            reload_process_groups(
+                timeout_minutes=getattr(self.args, "distributed_timeout_minutes", 30),
+                process_groups=None,
+            )
         if getattr(self, "_auto_route_candidate", False) and explicit_placement and not self.use_distribute:
             self._configure_auto_expert_routing(colocate_gpu_counts, colocate_gpu_offsets)
 
@@ -456,10 +486,12 @@ class UpdateWeightFromTensor:
             ready = False
         agreed = torch.tensor([int(ready)], dtype=torch.int32, device="cpu")
         dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=metadata_group)
-        if agreed.item() and groups:
-            self.process_groups_for_update = retain_process_groups(groups, metadata_group=metadata_group)
+        if agreed.item():
+            self.process_groups_for_update = (
+                retain_process_groups(groups, metadata_group=metadata_group) if groups else ()
+            )
         else:
-            self.process_groups_for_update = ()
+            self.process_groups_for_update = () if not required_group_kinds else None
         self._shard_p2p_fallback_group_kinds = frozenset(required_group_kinds) if agreed.item() else frozenset()
         if dist.get_rank(group=metadata_group) == 0:
             n_pgs = 0 if self.process_groups_for_update is None else len(self.process_groups_for_update)
@@ -477,11 +509,13 @@ class UpdateWeightFromTensor:
             if getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 0:
                 # Keep Megatron NCCL PGs active for v=1 ONLY so `--check-shard-p2p-weight-consistency`
                 # can seed golden native Bridge weights once; switched to minimal TP/PP groups after v=1.
+                for group in getattr(self, "process_groups_for_update", None) or ():
+                    group._keep_alive_for_weight_sync = False
                 self.process_groups_for_update = None
-                self._sync_groups_configured = True
+                self._sync_groups_configured = False
                 return
             self._retain_shard_p2p_fallback_groups()
-            self._sync_groups_configured = True
+            self._sync_groups_configured = False
             return
         if (
             not self.args.offload_train
@@ -499,6 +533,9 @@ class UpdateWeightFromTensor:
             return
         if getattr(self, "_sync_groups_configured", False):
             return
+        for group in getattr(self, "process_groups_for_update", None) or ():
+            group._keep_alive_for_weight_sync = False
+        self.process_groups_for_update = None
         metadata_group = get_gloo_group()
         groups = []
         ready = False

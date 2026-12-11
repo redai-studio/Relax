@@ -1984,37 +1984,42 @@ def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(mon
     ]
 
 
-def test_connect_rollout_engines_disables_shard_p2p_on_dp_attention_layout(monkeypatch) -> None:
-    """`connect_rollout_engines` must disable Shard P2P when any receiver
-    reports `enable_dp_attention=True` in its resolved layout (covering YAML
-    overrides as well as CLI flags)."""
-    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
-    pytest.importorskip(
-        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
-    )
-    from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
-
-    monkeypatch.setattr(uw, "get_gloo_group", lambda: object())
+def _make_connect_rollout_engines_harness(monkeypatch, uw, *, offload_train: bool = False, num_experts: int = 0):
+    """Build a minimal `UpdateWeightFromTensor` instance + patched Ray/dist
+    hooks for exercising `connect_rollout_engines` in CPU tests."""
+    monkeypatch.setattr(uw, "get_gloo_group", lambda: "gloo")
     monkeypatch.setattr(uw.dist, "get_rank", lambda group=None: 0)
     monkeypatch.setattr(uw.dist, "get_world_size", lambda group=None: 1)
-    monkeypatch.setattr(
-        uw, "_query_receiver_layouts", lambda _engines, _group: ([{"enable_dp_attention": True}], None)
-    )
+    monkeypatch.setattr(uw.dist, "all_gather_object", lambda out, obj, group=None: out.__setitem__(0, obj))
+    monkeypatch.setattr(uw.dist, "new_group", lambda ranks, backend=None: object())
+    monkeypatch.setattr(uw.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "node-0"))
+    monkeypatch.setattr(uw.ray, "get", lambda refs: [{"node_id": "node-0"} for _ in refs])
+    monkeypatch.setattr(uw, "agree_actor_weight_retention", lambda *_a, **_k: False)
 
     updater = object.__new__(uw.UpdateWeightFromTensor)
     updater.args = SimpleNamespace(
         colocate=True,
-        offload_train=False,
+        offload_train=offload_train,
         rollout_external=False,
         megatron_to_hf_mode="bridge",
-        num_experts=0,
+        num_experts=num_experts,
+        rollout_num_gpus_per_engine=1,
+        use_direct_gpu_weight_sync=False,
+        distributed_timeout_minutes=30,
     )
+    updater.quantization_config = None
     updater.use_distribute = False
     updater.lora_enabled = False
+    updater.lora_adapter_mode = False
+    updater.actor_weight_retention_requested = False
+    updater.actor_weight_retention_enabled = False
+    updater.actor_weight_retention_fallback_reason = None
     updater._use_shard_p2p = True
     updater._shard_p2p_driver = None
     updater._shard_p2p_bound_engines = ()
+    updater._shard_p2p_fallback_group_kinds = frozenset()
     updater._route_experts = False
+    updater._auto_expert_routing = False
     updater._auto_route_candidate = False
     updater._ipc_placement = None
     updater._ipc_gather_group = None
@@ -2024,7 +2029,119 @@ def test_connect_rollout_engines_disables_shard_p2p_on_dp_attention_layout(monke
     updater._sync_groups_configured = False
     updater._hf_weight_iterator = SimpleNamespace(param_filter=SimpleNamespace(reset=lambda: None))
     updater.rollout_engines = []
-    monkeypatch.setattr(updater, "_configure_sync_process_groups", lambda: None)
+    monkeypatch.setattr(updater, "_configure_direct_experts", lambda *_a, **_k: None)
+    fake_engine = SimpleNamespace(get_pid_and_node_id=SimpleNamespace(remote=lambda: "ref"))
+    return updater, fake_engine
 
-    updater.connect_rollout_engines([object()], object(), engine_gpu_counts=[1], engine_gpu_offsets=[0])
+
+def test_connect_rollout_engines_disables_shard_p2p_on_dp_attention_layout(monkeypatch) -> None:
+    """`connect_rollout_engines` must disable Shard P2P when any receiver
+    reports `enable_dp_attention=True` in its resolved layout (covering YAML
+    overrides as well as CLI flags) and keep it enabled when False."""
+    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
+    pytest.importorskip(
+        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
+    )
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
+
+    for dp_attn, expected_enabled in ((False, True), (True, False)):
+        updater, fake_engine = _make_connect_rollout_engines_harness(monkeypatch, uw)
+        monkeypatch.setattr(
+            uw,
+            "_query_receiver_layouts",
+            lambda _engines, _group, flag=dp_attn: ([{"enable_dp_attention": flag, "device": "cuda"}], None),
+        )
+        monkeypatch.setattr(updater, "_configure_sync_process_groups", lambda: None)
+
+        updater.connect_rollout_engines([fake_engine], object(), engine_gpu_counts=[1], engine_gpu_offsets=[0])
+        assert updater._use_shard_p2p is expected_enabled
+
+
+def test_connect_rollout_engines_restores_native_sync_groups_on_reconnect_fallback(monkeypatch) -> None:
+    """When Shard P2P succeeds on initial connect (retaining only TP/PP) and a
+    later reconnect fails layout query, `connect_rollout_engines` must release
+    the Shard P2P group restriction, reload destroyed Megatron PGs, and install
+    native Bridge's full PP/EP/TP communicator closure."""
+    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
+    pytest.importorskip(
+        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
+    )
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
+
+    class _FakePG:
+        def __init__(self, name: str, world_size: int) -> None:
+            self.name = name
+            self._world_size = world_size
+            self.group: object | None = object()
+            self.group_info = {"ranks": list(range(world_size))}
+            self._keep_alive_for_weight_sync = False
+
+        def size(self) -> int:
+            if self.group is None:
+                raise AttributeError("'NoneType' object has no attribute 'size'")
+            return self._world_size
+
+    tp_pg, pp_pg, ep_pg, etp_pg = _FakePG("tp", 2), _FakePG("pp", 2), _FakePG("ep", 4), _FakePG("etp", 1)
+    monkeypatch.setattr(uw.mpu, "get_tensor_model_parallel_group", lambda: tp_pg)
+    monkeypatch.setattr(uw.mpu, "get_tensor_model_parallel_world_size", tp_pg.size)
+    monkeypatch.setattr(uw.mpu, "get_pipeline_model_parallel_group", lambda: pp_pg)
+    monkeypatch.setattr(uw.mpu, "get_pipeline_model_parallel_world_size", pp_pg.size)
+    monkeypatch.setattr(uw.mpu, "get_expert_model_parallel_group", lambda: ep_pg)
+    monkeypatch.setattr(uw.mpu, "get_expert_model_parallel_world_size", ep_pg.size)
+    monkeypatch.setattr(uw.mpu, "get_expert_tensor_parallel_group", lambda: etp_pg)
+    monkeypatch.setattr(uw.mpu, "get_expert_tensor_parallel_world_size", etp_pg.size)
+    monkeypatch.setattr(uw.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(uw.torch.version, "hip", None)
+    monkeypatch.setattr(uw.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(uw.dist, "get_backend", lambda group=None: "nccl")
+    monkeypatch.setattr(uw.dist, "all_reduce", lambda *_a, **_k: None)
+
+    def _fake_retain(groups, *, metadata_group):
+        for g in groups:
+            g._keep_alive_for_weight_sync = True
+        return tuple(groups)
+
+    monkeypatch.setattr(uw, "retain_process_groups", _fake_retain)
+
+    reloaded_calls: list[object] = []
+
+    def _fake_reload(*, timeout_minutes=30, process_groups=None):
+        reloaded_calls.append(process_groups)
+        for g in (tp_pg, pp_pg, ep_pg, etp_pg):
+            if g.group is None:
+                g.group = object()
+
+    monkeypatch.setattr(uw, "reload_process_groups", _fake_reload)
+
+    updater, fake_engine = _make_connect_rollout_engines_harness(monkeypatch, uw, offload_train=True, num_experts=8)
+    updater._hf_weight_iterator = SimpleNamespace(
+        param_filter=SimpleNamespace(reset=lambda: None),
+        weight_sync_process_groups=lambda: [g for g in (pp_pg, ep_pg, tp_pg, etp_pg) if g.size() > 1],
+    )
+
+    # Initial connect: Shard P2P active -> retains only TP/PP (not EP), leaves native flag False.
+    monkeypatch.setattr(
+        uw,
+        "_query_receiver_layouts",
+        lambda _engines, _group: ([{"enable_dp_attention": False, "device": "cuda"}], None),
+    )
+    updater.connect_rollout_engines([fake_engine], object(), engine_gpu_counts=[1], engine_gpu_offsets=[0])
+    assert updater._use_shard_p2p is True
+    assert updater.process_groups_for_update == (tp_pg, pp_pg)
+    assert updater._sync_groups_configured is False
+    assert ep_pg._keep_alive_for_weight_sync is False
+    assert reloaded_calls == []
+
+    # Simulate end-of-step destroy_process_groups tearing down non-retained EP PG.
+    ep_pg.group = None
+
+    # Reconnect with layout query failure -> disables Shard P2P, reloads destroyed EP PG,
+    # and computes native Bridge's full (PP, EP, TP) communicator closure.
+    monkeypatch.setattr(uw, "_query_receiver_layouts", lambda _engines, _group: (None, "rpc timeout"))
+    updater.connect_rollout_engines([fake_engine], object(), engine_gpu_counts=[1], engine_gpu_offsets=[0])
     assert updater._use_shard_p2p is False
+    assert reloaded_calls == [None]
+    assert ep_pg.group is not None
+    assert updater.process_groups_for_update == (pp_pg, ep_pg, tp_pg)
+    assert updater._sync_groups_configured is True
+    assert all(g._keep_alive_for_weight_sync for g in (pp_pg, ep_pg, tp_pg))
