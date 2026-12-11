@@ -1,8 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from copy import copy
 from dataclasses import replace
-from types import SimpleNamespace
 
 import torch
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
@@ -14,7 +12,7 @@ from transformers import AutoConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 
-# Transformers 5.16 in the training image only registers the experimental schema.
+# Transformers 5.16 and 5.23 only register the experimental schema.
 # Drop these aliases once all supported images register qwen4_moe natively.
 if "qwen4_moe" not in CONFIG_MAPPING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import (
@@ -32,9 +30,7 @@ if "qwen4_moe" not in CONFIG_MAPPING:
     class Qwen4MoeConfig(Qwen4ExpConfig):
         model_type = "qwen4_moe"
         sub_configs = {"text_config": Qwen4MoeTextConfig, "vision_config": Qwen4MoeVisionConfig}
-        if hasattr(Qwen4ExpConfig, "sub_configs_defaults"):
-            # Transformers 5.23 builds nested configs from this newer schema.
-            sub_configs_defaults = sub_configs
+        sub_configs_defaults = sub_configs
 
     AutoConfig.register(Qwen4MoeConfig.model_type, Qwen4MoeConfig)
 
@@ -47,19 +43,6 @@ if "qwen4_moe" not in CONFIG_MAPPING:
 )
 class Qwen4MoeVLBridge(Qwen4ExpVLBridge):
     """Reuse the shape-driven GDN/QSA, MoE, PLE and vision mappings."""
-
-    def provider_bridge(self, hf_pretrained) -> Qwen4ExpVLMoEModelProvider:
-        config = hf_pretrained.config
-        if "indexed_attention" in config.text_config.layer_types:
-            # Remove this translation once all supported Bridge providers accept indexed_attention.
-            config = copy(config)
-            config.text_config = copy(config.text_config)
-            config.text_config.layer_types = [
-                "qwen_sparse_attention" if kind == "indexed_attention" else kind
-                for kind in config.text_config.layer_types
-            ]
-            hf_pretrained = SimpleNamespace(config=config)
-        return super().provider_bridge(hf_pretrained)
 
     def materialize_adapter_weights(self, adapter_tasks: list[AdapterWeightConversionTask]) -> list[AdapterWeight]:
         adapters = super().materialize_adapter_weights(adapter_tasks)
