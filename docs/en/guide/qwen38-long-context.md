@@ -2,7 +2,7 @@
 
 On 32 Blackwell GPUs, Qwen3.8 selects a backend by sequence length for 32K–1M SFT. Qwen4 defaults to MoK BF16/DDP for 32K–1M SFT. The runtime needs the selected MoK backend, HC/head recomputation, PLE chunking and checkpoint-input offload support.
 
-The BF16 MoK profiles support **SM103 only**, matching the supplied MoK wheel. Before submission, the BF16 MoK recipe checks the GPU capability on every live GPU node. `DRY_RUN=1` skips hardware checks. Qwen3.8 also provides a native profile. `RELAX_SKIP_NONFINITE_GRAD=1` is incompatible with MoK/FSDP.
+The BF16 MoK profiles support **SM103 only**, matching the supplied MoK wheel. Before submission, the BF16 MoK recipe checks the GPU capability on every live GPU node. `DRY_RUN=1` skips hardware checks. Qwen3.8 also provides a native profile. `RELAX_SKIP_NONFINITE_GRAD=1` supports validated BF16/DDP paths and is incompatible with FSDP or FP8.
 
 The preflight preserves an explicit GCS or `ray://` address in `RAY_ADDRESS` and checks that it belongs to the Jobs endpoint resolved by Ray. With an HTTP(S) `RAY_ADDRESS`, it discovers an existing local Core connection and verifies that same membership; remote Jobs access alone does not discover a remote Core address. Set an explicit Core/Client address for remote clusters. The full preflight has a 90-second timeout.
 
@@ -124,25 +124,11 @@ To resume an existing PP2/native checkpoint, set `QWEN38_BACKEND_PROFILE=native`
 
 The standalone `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh` example defaults to Muon, MXFP8 and FP8 parameter gather, with MTP enabled. The optimizer and precision variables above override those defaults. Set `MTP_NUM_LAYERS=0` explicitly when resuming a historical MTP0 run.
 
-## December 2026 recipe regression
+## Validation scope
 
-This update restores the five length-specific recipes and includes the previously omitted HC/CuTe memory fixes. The memory changes reduce retained activations and metadata/supersets so the long-context recipes can use their historical offload settings.
+See [PR #1015](https://github.com/redai-studio/Relax/pull/1015) for validation of this recipe and memory update. Historical 32K comparisons use MTP0/Muon/MXFP8; other lengths use MTP1/Adam/BF16. They do not validate the shared entrypoint's new 32K MTP1 default or every configurable GPU combination. Cross-image numerical equality remains unproven, and the 128K comparison has different token counts.
 
-The December 11 nightly (base commit `e392a458`) was tested on 32 Blackwell GPUs with main's [Qwen compatibility fix](https://github.com/redai-studio/Relax/pull/1005) applied through the versioned Megatron patch. The length presets were rebased onto main `42e4a2f`; measured training source was `0ad2672`. The 256K row reuses a completed 20-update window whose active training files are identical. Each length retains its historical weights, data, GBS, layers and MTP setting. The 32K comparison explicitly uses MTP0/Muon/MXFP8/FP8 parameter gather; other lengths use MTP1/Adam/BF16. These results do not validate the new 32K MTP1 default or other parameter combinations.
-
-| Length | Completed updates | TPS/card, steps 2–19 | MFU | NVML peak (GiB) | TPS change vs previous image, same window |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 32K | 20 measured | 5837.82 | 10.9598% | 207.74 | −2.23% |
-| 128K | 20 | 5129.25 | 9.7362% | 213.47 | −6.10% |
-| 256K | 20 measured | 5381.06 | 10.3665% | 241.36 | +0.10% |
-| 512K | 20 | 4817.02 | 9.3891% | 151.34 | −0.97% |
-| 1M | 20 | 5033.20 | 10.0131% | 239.41 | +0.90% |
-
-TPS/card is total actual tokens divided by total complete-step time and 32 GPUs; MFU is weighted by the same complete-step time. Step numbers are zero-based. The 256K–1M comparisons retain historical repeat-filled capacity workloads, so they do not establish natural-data quality or throughput. Historical headline numbers use different windows and sometimes a different estimated FLOPs counter.
-
-All recorded values in completed windows are finite, but cross-image numerical equality has not been established. At 32K the largest relative loss/gradient-norm differences are 1.72%/5.96%. At 128K every persisted data boundary and LR matches, but processed token counts differ by 60–3553 per update; the comparison is not a same-token numerical test. At 512K data boundaries, tokens, supervised-token counts and LR match; maximum absolute LM/MTP raw CE/gradient-norm differences are 0.00007587/0.00031503/0.14429. The gradient-norm difference reaches 38.20%, with its source unresolved. The 256K window matches the earlier run on this image exactly for recorded metrics and data boundaries. At 1M all 20 data boundaries, token and supervised-token counts, and LR match; maximum absolute LM/MTP raw CE/gradient-norm differences are 0.00005147/0.00007260/0.004826, with maximum relative differences of 0.054%/0.056%/1.42%. CPU checks and documentation work ran on the submission node during the 1M run; the complete measurement window is retained.
-
-Historical 32K radix-full/adjacent HC reduction/Muon CUDA Graph work, 128K ragged wgrad/early route release, and the bounded temporary superset workspace remain separate operator work. These presets restore available paths and do not claim all historical peak optimizations are merged.
+Historical radix-full, adjacent HC reduction, Muon CUDA Graph, ragged wgrad/early route release, and bounded temporary superset workspace remain separate operator work. Restoring the recipes does not mean all historical peak optimizations have merged. Revalidate memory, throughput and numerics after changing optimizer, precision or training backend.
 
 ## Earlier GPU validation with `mok-fsdp-bf16`
 

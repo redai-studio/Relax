@@ -2,7 +2,7 @@
 
 在 32 张 Blackwell GPU 上，Qwen3.8 按长度选择后端，支持 32K–1M SFT。Qwen4 默认使用 MoK BF16/DDP，支持 32K–1M SFT。运行环境需包含所选 MoK 后端、HC/head 重计算、PLE 分块和 checkpoint 输入卸载实现。
 
-MoK BF16 recipe都要求 **SM103**，与镜像提供的 MoK wheel 一致。MoK BF16 入口在提交前检查所有存活 GPU 节点的计算能力。`DRY_RUN=1` 会跳过硬件检查。Qwen3.8 另有 native recipe。`RELAX_SKIP_NONFINITE_GRAD=1` 与 MoK/FSDP 不兼容。
+MoK BF16 recipe都要求 **SM103**，与镜像提供的 MoK wheel 一致。MoK BF16 入口在提交前检查所有存活 GPU 节点的计算能力。`DRY_RUN=1` 会跳过硬件检查。Qwen3.8 另有 native recipe。`RELAX_SKIP_NONFINITE_GRAD=1` 支持已验证的 BF16/DDP 路径，与 FSDP 或 FP8 不兼容。
 
 预检查保留 `RAY_ADDRESS` 中显式指定的 GCS 或 `ray://` 地址，并确认它属于 Ray 解析出的 Jobs 目标集群。若 `RAY_ADDRESS` 是 HTTP(S) 地址，则仅发现本地已有 Core 连接，再验证其集群归属；仅有远程 Jobs 地址不会自动发现远程 Core 地址，远程集群请显式设置 Core/Client 地址。整个预检查有 90 秒超时。
 
@@ -124,25 +124,11 @@ RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_S
 
 直接使用 `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh` 时，示例默认 Muon、MXFP8 和 FP8 参数通信；MTP 同样默认开启，以上算法与精度变量均可覆盖。恢复历史 MTP0 任务时需显式设置 `MTP_NUM_LAYERS=0`。
 
-## 2026 年 12 月 32k–1m recipe 回归
+## 验证范围
 
-包含两项工作：修复 32k–1m recipe 的并行度、后端和容量设置；补齐此前漏传的 HC/CuTe 显存修复。后者减少激活及 metadata/superset 的常驻时间，使恢复后的长序列 recipe 能按历史卸载设置运行。
+本轮 recipe 和显存修复的验收详情见 [PR #1015](https://github.com/redai-studio/Relax/pull/1015)。历史 32K 对照采用 MTP0/Muon/MXFP8，其余长度采用 MTP1/Adam/BF16；这些结果不代表统一入口的新默认 32K MTP1 或所有可配置组合均已完成 GPU 验证。跨镜像数值尚未完全对齐，128K 对照的 token 数存在差异。
 
-在 32 张 Blackwell 上使用 12 月 11 日 nightly（基线提交 `e392a458`），通过版本化 Megatron patch 应用 main 已合入的 [Qwen 兼容修复](https://github.com/redai-studio/Relax/pull/1005)。recipe已 rebase 到 main `42e4a2f`，实测训练源码为 `0ad2672`。256K 复用活跃训练文件相同的已完成 20 步窗口。各档保留各自历史权重、数据、GBS、层数和 MTP。32K 使用显式 MTP0/Muon/MXFP8/FP8 参数通信，其余为 MTP1/Adam/BF16；这些结果不代表新默认 32K MTP1 或其他参数组合已经实测。
-
-| 长度 | 完整更新 | TPS/card，step2–19 | MFU | NVML 峰值（GiB） | 相对旧镜像同窗吞吐 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 32K | 统计前 20 步 | 5837.82 | 10.9598% | 207.74 | −2.23% |
-| 128K | 20 | 5129.25 | 9.7362% | 213.47 | −6.10% |
-| 256K | 统计前 20 步 | 5381.06 | 10.3665% | 241.36 | +0.10% |
-| 512K | 20 | 4817.02 | 9.3891% | 151.34 | −0.97% |
-| 1M | 20 | 5033.20 | 10.0131% | 239.41 | +0.90% |
-
-TPS/card 按实际总 token 除以完整步总耗时和 32 卡计算；MFU 使用同一完整步耗时加权。步号从 0 开始。256K–1M 沿用历史重复填长的容量测试负载，不代表自然数据质量或吞吐。历史峰值采用其他统计窗口，部分长度的估算 FLOPs 口径也不同。
-
-已完成窗口的记录值均有限，但尚未证明跨镜像数值完全一致。32K loss/grad norm 最大相对差为 1.72%/5.96%。128K 完整数据状态与 LR 相同，但每步 processed tokens 相差 60–3553，不能当作同 token 数值对照。512K 的数据状态、token、监督 token 计数和 LR 一致，LM/MTP raw CE/grad norm 最大绝对差为 0.00007587/0.00031503/0.14429；grad norm 最大相对差 38.20%，来源未隔离。256K 与本镜像此前运行的已记录指标及数据状态逐项相同。1M 的20步数据状态、token、监督计数和LR一致；LM/MTP raw CE/grad norm最大绝对差为0.00005147/0.00007260/0.004826，最大相对差为0.054%/0.056%/1.42%。1M运行期间提交节点同时进行了CPU检查及文档工作，统计窗完整保留。
-
-历史 32K radix-full、HC 相邻归约、Muon CUDA Graph，128K ragged wgrad/route 提前释放，以及 superset 构造的临时工作区限制仍属独立算子工作。这些recipe恢复现有可用路径，不代表全部历史峰值优化已经合入。
+历史 radix-full、HC 相邻归约、Muon CUDA Graph、ragged wgrad/route 提前释放及 superset 构造的临时工作区优化仍属独立算子工作，恢复 recipe 不代表全部历史峰值优化均已合入。更改优化器、精度或训练后端后，应重新验证显存、吞吐和数值。
 
 ## 旧 `mok-fsdp-bf16` recipe的 GPU 验证
 

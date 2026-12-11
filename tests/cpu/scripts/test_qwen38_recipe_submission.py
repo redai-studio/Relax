@@ -25,6 +25,7 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
         "FP8_PARAM_GATHER",
         "TRAIN_BACKEND",
         "PIPELINE_LAYOUT",
+        "RELAX_SKIP_NONFINITE_GRAD",
         "QWEN_LONG_CONTEXT_MODEL",
         "USE_CLEARML",
         "LOAD_DIR",
@@ -203,3 +204,30 @@ def test_recipe_resume_rejects_changed_training_configuration_before_submission(
     assert capture.read_text().splitlines() == ["submitted", "submitted"]
     assert not (tmp_path / "save/rejected").exists()
     assert manifest.read_bytes() == original
+
+
+@pytest.mark.parametrize("backend,should_submit", [("ddp", True), ("fsdp", False)])
+def test_nonfinite_skip_uses_selected_backend_before_submission(tmp_path, backend, should_submit):
+    executable = tmp_path / "bin/ray"
+    executable.parent.mkdir()
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport os\nfrom pathlib import Path\n"
+        "Path(os.environ['CAPTURE_RAY']).write_text('submitted\\n')\n"
+    )
+    executable.chmod(0o755)
+    capture = tmp_path / "submitted.txt"
+    result = run_recipe(
+        tmp_path,
+        DRY_RUN="0",
+        TRAIN_BACKEND=backend,
+        RELAX_SKIP_NONFINITE_GRAD="1",
+        CAPTURE_RAY=str(capture),
+        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
+    )
+    if should_submit:
+        assert result.returncode == 0, result.stderr
+        assert capture.read_text() == "submitted\n"
+    else:
+        assert result.returncode != 0 and "incompatible with FSDP" in result.stderr
+        assert not capture.exists()
+        assert not (tmp_path / "save").exists()

@@ -74,9 +74,6 @@ case "${QWEN38_BACKEND_PROFILE}" in
         ;;
     *) echo 'QWEN38_BACKEND_PROFILE must be qwen38-length, native, mok-fsdp-bf16 or mok-bf16-ddp' >&2; exit 2 ;;
 esac
-if [[ "${QWEN38_BACKEND_PROFILE}" =~ ^(mok-fsdp-bf16|qwen38-length)$ && "${RELAX_SKIP_NONFINITE_GRAD:-0}" == 1 ]]; then
-    echo 'RELAX_SKIP_NONFINITE_GRAD=1 is incompatible with MoK/FSDP' >&2; exit 2
-fi
 export CONTEXT_LENGTH="${CONTEXT_LENGTH:-512k}"
 case "${CONTEXT_LENGTH}" in
     32k)
@@ -157,6 +154,9 @@ default_train_backend=ddp
 if [[ "${CKPT_FORMAT}" == fsdp_dtensor ]]; then default_train_backend=fsdp; fi
 TRAIN_BACKEND="${TRAIN_BACKEND:-${default_train_backend}}"
 case "${TRAIN_BACKEND}" in ddp|fsdp) ;; *) echo 'TRAIN_BACKEND must be ddp or fsdp' >&2; exit 2 ;; esac
+if [[ "${TRAIN_BACKEND}" == fsdp && "${RELAX_SKIP_NONFINITE_GRAD:-0}" == 1 ]]; then
+    echo 'RELAX_SKIP_NONFINITE_GRAD=1 is incompatible with FSDP' >&2; exit 2
+fi
 if [[ "${QWEN38_BACKEND_PROFILE}" != qwen38-length && "${TRAIN_BACKEND}" != "${default_train_backend}" ]]; then
     echo 'Select qwen38-length to override TRAIN_BACKEND' >&2; exit 2
 fi
