@@ -123,7 +123,8 @@ def build_environment() -> dict[str, str]:
             "TOKENIZERS_PARALLELISM": "false",
         }
     )
-    data_node = os.environ.get("RELAX_SFT_DATA_NODE_IP") or os.environ.get("MASTER_ADDR")
+    runtime_env = json.loads(os.environ.get("RUNTIME_ENV_JSON") or "{}").get("env_vars", {})
+    data_node = os.environ.get("RELAX_SFT_DATA_NODE_IP") or runtime_env.get("MASTER_ADDR") or os.environ.get("MASTER_ADDR")
     if data_node:
         env["RELAX_SFT_DATA_NODE_IP"] = data_node
     elif os.environ.get("DRY_RUN") != "1":

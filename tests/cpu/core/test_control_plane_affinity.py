@@ -327,19 +327,20 @@ def test_router_placement_rejects_missing_explicit_remote_ip(monkeypatch, config
 
 
 @pytest.mark.parametrize("elastic", [False, True])
-def test_gpu_capacity_precheck_allows_elastic_demand(monkeypatch, elastic):
+@pytest.mark.parametrize("accelerator", ["GPU", "CPU"])
+def test_gpu_capacity_precheck_allows_elastic_demand(monkeypatch, elastic, accelerator):
     from types import SimpleNamespace
 
     module = load_controller_with_stubbed_dependencies("_test_elastic_gpu_capacity")
     controller = object.__new__(module.Controller)
     controller.config = SimpleNamespace(_relax_elastic_rollout_enabled=elastic)
-    monkeypatch.setattr(module.ray, "cluster_resources", lambda: {"GPU": 8})
-    monkeypatch.setattr(module.device_utils, "get_ray_accelerator_name", lambda: "GPU")
+    monkeypatch.setattr(module.ray, "cluster_resources", lambda: {"GPU": 8} if accelerator == "GPU" else {"CPU": 16})
+    monkeypatch.setattr(module.device_utils, "get_ray_accelerator_name", lambda: accelerator)
     roles = [("actor", object, 4, None), ("rollout", object, 6, None)]
     if elastic:
         controller._validate_gpu_resources(roles, False, [])
     else:
-        with pytest.raises(RuntimeError, match="10 GPUs required but only 8"):
+        with pytest.raises(RuntimeError, match=f"10 GPUs required but only {8 if accelerator == 'GPU' else 0}"):
             controller._validate_gpu_resources(roles, False, [])
 
 
@@ -539,7 +540,7 @@ def test_ray_job_master_addr_prefers_schedulable_stable_then_baseline_gpu(tmp_pa
             "bash",
             "-c",
             'nvidia-smi() { return 1; }; source "$1"; '
-            'python3 -c \'import json, os; print(json.loads(os.environ["RUNTIME_ENV_JSON"])["env_vars"]["MASTER_ADDR"])\'',
+            'python3 -c \'import json, os; print(json.dumps([os.environ["MASTER_ADDR"], json.loads(os.environ["RUNTIME_ENV_JSON"])["env_vars"]["MASTER_ADDR"]]))\'',
             "test-ray-job",
             str(entrypoint),
         ],
@@ -548,4 +549,4 @@ def test_ray_job_master_addr_prefers_schedulable_stable_then_baseline_gpu(tmp_pa
         check=True,
         timeout=10,
     )
-    assert result.stdout.splitlines()[-1] == expected_ip
+    assert json.loads(result.stdout.splitlines()[-1]) == ["192.0.2.1", expected_ip]

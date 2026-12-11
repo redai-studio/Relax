@@ -120,6 +120,8 @@ def create_placement_group(
     """Create a packed GPU placement group with optional node-group
     affinity."""
     detected_accel = device_utils.get_ray_accelerator_name()
+    if detected_accel == "CPU" and timeout is None:
+        raise RuntimeError(f"Insufficient GPU resources: {num_gpus} GPUs required but no accelerator is available")
     accel_resource = "GPU" if detected_accel == "CPU" else detected_accel
     base_bundle = {accel_resource: 1, "CPU": 1}
     node_group = os.environ.get("RELAX_INITIAL_NODE_GROUP", "").strip()

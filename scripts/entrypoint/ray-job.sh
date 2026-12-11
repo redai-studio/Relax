@@ -197,7 +197,14 @@ set -x
 # NOTE: assignment is split from `export` on purpose — `export VAR=$(...)`
 # always returns 0 (export's own exit code), which would mask failures of
 # the command substitution and defeat `set -eo pipefail` set above.
-MASTER_ADDR=$(ray list nodes --format json | jq -r \
+# Keep the launcher's Jobs endpoint on the head; the driver gets the router address.
+_RAY_JOB_NODES=$(ray list nodes --format json)
+MASTER_ADDR=$(jq -r 'map(select(.state == "ALIVE" and .is_head_node)) | .[0].node_ip' <<< "$_RAY_JOB_NODES")
+if [ -z "$MASTER_ADDR" ] || [ "$MASTER_ADDR" = "null" ]; then
+    echo "ERROR: failed to resolve Ray head address." >&2
+    exit 1
+fi
+_RAY_JOB_ROUTER_ADDR=$(jq -r \
   --arg stable "${RELAX_INITIAL_NODE_GROUP:-stable}_cpu" \
   --arg elastic "${RELAX_ELASTIC_NODE_GROUP:-elastic}_cpu" '
   map(select(.state == "ALIVE")) |
@@ -212,8 +219,8 @@ MASTER_ADDR=$(ray list nodes --format json | jq -r \
     end
   ) |
   .[0].node_ip
-')
-if [ -z "$MASTER_ADDR" ] || [ "$MASTER_ADDR" = "null" ]; then
+' <<< "$_RAY_JOB_NODES")
+if [ -z "$_RAY_JOB_ROUTER_ADDR" ] || [ "$_RAY_JOB_ROUTER_ADDR" = "null" ]; then
     echo "ERROR: failed to resolve MASTER_ADDR (no ALIVE stable, GPU, or Ray head node)." >&2
     exit 1
 fi
@@ -267,7 +274,7 @@ export RUNTIME_ENV_JSON="{
    \"MKL_NUM_THREADS\": \"${MKL_NUM_THREADS:-24}\",
    \"OPENBLAS_NUM_THREADS\": \"${OPENBLAS_NUM_THREADS:-24}\",
    \"NCCL_NVLS_ENABLE\": \"${HAS_NVLINK}\",
-   \"MASTER_ADDR\": \"${MASTER_ADDR}\",
+   \"MASTER_ADDR\": \"${_RAY_JOB_ROUTER_ADDR}\",
    \"RAY_DEBUG\": \"${RAY_DEBUG}\",
    \"RAY_DEBUG_POST_MORTEM\": \"${RAY_DEBUG_POST_MORTEM}\",
    \"SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK\": \"${SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK:-32}\",
@@ -283,14 +290,19 @@ export RUNTIME_ENV_JSON="{
 
 relax_kernel_cache_inject_runtime_env
 
-if [[ -v RELAX_ELASTIC_NODE_GROUP ]]; then
-    RUNTIME_ENV_JSON="$(python3 - "$RELAX_ELASTIC_NODE_GROUP" <<'PY'
+if [[ -v RELAX_INITIAL_NODE_GROUP || -v RELAX_ELASTIC_NODE_GROUP ]]; then
+    for _node_group_var in RELAX_INITIAL_NODE_GROUP RELAX_ELASTIC_NODE_GROUP; do
+        if [[ -v $_node_group_var ]]; then
+            export "$_node_group_var"
+        fi
+    done
+    RUNTIME_ENV_JSON="$(python3 - <<'PY'
 import json
 import os
-import sys
-
 runtime_env = json.loads(os.environ["RUNTIME_ENV_JSON"])
-runtime_env["env_vars"]["RELAX_ELASTIC_NODE_GROUP"] = sys.argv[1]
+for name in ("RELAX_INITIAL_NODE_GROUP", "RELAX_ELASTIC_NODE_GROUP"):
+    if name in os.environ:
+        runtime_env["env_vars"][name] = os.environ[name]
 print(json.dumps(runtime_env))
 PY
 )"

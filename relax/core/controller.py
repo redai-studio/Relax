@@ -1200,6 +1200,8 @@ class Controller:
 
         cluster_resources = ray.cluster_resources()
         accel_resource = device_utils.get_ray_accelerator_name()
+        if accel_resource == "CPU":
+            accel_resource = "GPU"
         total_available = int(cluster_resources.get(accel_resource, 0))
 
         logger.info(

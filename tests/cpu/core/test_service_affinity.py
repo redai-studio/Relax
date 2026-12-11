@@ -400,7 +400,8 @@ def test_service_forwards_elastic_timeout_on_init_and_rebuild(elastic):
     remove.assert_called_once_with(old_pg[0])
 
 
-def test_create_pg_cold_start_without_accelerators_requests_gpu(monkeypatch):
+@pytest.mark.parametrize("timeout", [None, 5])
+def test_create_pg_cold_start_without_accelerators_requests_gpu(monkeypatch, timeout):
     from relax.distributed.ray import placement_group as module
 
     captured = {}
@@ -419,7 +420,13 @@ def test_create_pg_cold_start_without_accelerators_requests_gpu(monkeypatch):
     monkeypatch.setattr(module.ray, "get", MagicMock(side_effect=[None, [("192.0.2.2", 0)]]))
     monkeypatch.setattr(module.ray, "kill", MagicMock())
 
-    result = module.create_placement_group(1, node_group_affinity=False, timeout=5)
+    if timeout is None:
+        with pytest.raises(RuntimeError, match="no accelerator"):
+            module.create_placement_group(1, node_group_affinity=False)
+        assert not captured
+        return
+
+    result = module.create_placement_group(1, node_group_affinity=False, timeout=timeout)
 
     assert result == (pg, [0], [0])
     assert captured["bundles"] == [{"GPU": 1, "CPU": 1}]
