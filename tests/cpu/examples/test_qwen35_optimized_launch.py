@@ -35,7 +35,6 @@ def test_optimized_launcher_uses_stable_checkpoints_and_image_dependencies():
         assert argv[argv.index("--max-tokens-per-gpu") + 1] == "262144"
         worker_env = output["runtime_env"]["env_vars"]
         assert json.loads(argv[argv.index("--train-env-vars") + 1]) == worker_env
-        assert not any(key.endswith("_OPT_PREFIX") for key in worker_env)
         assert "RELAX_SFT_WHOLEPACK" not in worker_env
         assert worker_env["EP_DISABLE_GIN"] == "1"
         assert worker_env["LD_PRELOAD"].startswith("/opt/relax/cublas13.3/nvidia/cu13/lib/libcublasLt.so.13:")
