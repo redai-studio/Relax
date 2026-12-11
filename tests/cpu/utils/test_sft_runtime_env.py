@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import json
 import logging
 from types import SimpleNamespace
 from unittest.mock import Mock
