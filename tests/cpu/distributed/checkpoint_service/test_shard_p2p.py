@@ -949,6 +949,7 @@ def test_colocate_driver_error_coordination_across_ranks(monkeypatch) -> None:
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
     monkeypatch.setattr(dist, "all_gather_object", _fake_all_gather)
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op=None, group=None: None)
 
     driver = ColocateShardP2PDriver(
         rank=0, local_rank=0, world_size=2, gloo_group=object(), slot_bytes=1024, device=torch.device("cpu")
@@ -1895,14 +1896,15 @@ def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(mon
     fake_mpu.get_tensor_model_parallel_world_size = lambda: 2
     if "megatron" not in sys.modules:
         fake_meg = types.ModuleType("megatron")
+        monkeypatch.setitem(sys.modules, "megatron", fake_meg)
+    if "megatron.core" not in sys.modules:
         fake_core = types.ModuleType("megatron.core")
         fake_core.mpu = fake_mpu
-        monkeypatch.setitem(sys.modules, "megatron", fake_meg)
         monkeypatch.setitem(sys.modules, "megatron.core", fake_core)
-        monkeypatch.setitem(sys.modules, "megatron.core.mpu", fake_mpu)
+        monkeypatch.setattr(sys.modules["megatron"], "core", fake_core, raising=False)
     else:
         monkeypatch.setattr(sys.modules["megatron.core"], "mpu", fake_mpu, raising=False)
-        monkeypatch.setitem(sys.modules, "megatron.core.mpu", fake_mpu)
+    monkeypatch.setitem(sys.modules, "megatron.core.mpu", fake_mpu)
 
     pp_seen: list[str] = []
     gather_seen: list[str] = []
@@ -2607,3 +2609,372 @@ def test_resolve_max_inflight_writes_and_ensure_rx_idempotent(monkeypatch) -> No
     pool.ensure_rx_allocated()
     assert pool.rx_bufs[0].data_ptr() == ptr0
     pool.close()
+
+
+def _mux_shm_stress_follower(name: str, src_ranks: list[int], rounds: int) -> None:
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import MultiplexedIpcSignalChannel
+
+    ch = MultiplexedIpcSignalChannel(name, create=False, src_ranks=src_ranks)
+    try:
+        for expected_idx in range(rounds):
+            expected_src = src_ranks[expected_idx % len(src_ranks)]
+            while True:
+                evts = ch.poll_ready()
+                if evts:
+                    assert evts == [(expected_src, 1, expected_idx)], (
+                        f"torn read: {evts} != {(expected_src, 1, expected_idx)}"
+                    )
+                    ch.signal_ack(expected_src, 1, expected_idx)
+                    break
+    finally:
+        ch.close()
+
+
+def test_multiplexed_relay_shm_ring_wrap_and_abort_sentinel() -> None:
+    """`MultiplexedIpcSignalChannel` multiplexes arbitrarily many `src_ranks`
+    over ONE lock-free SPSC ring per `(relay_r, follower_r)` pair, wraps
+    cleanly across >4x capacity, survives concurrent two-process polling
+    without tearing, propagates `ABORT_SLOT_ID`, and unlinks SHM cleanly."""
+    import multiprocessing as mp
+    import uuid
+    from multiprocessing import shared_memory
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
+        ABORT_SLOT_ID,
+        MultiplexedIpcSignalChannel,
+    )
+
+    src_ranks = list(range(0, 32, 2))  # 16 remote sources sharing one local GPU pair
+    name = f"rmux_{uuid.uuid4().hex[:8]}"
+    leader = MultiplexedIpcSignalChannel(name, create=True, src_ranks=src_ranks)
+    follower = MultiplexedIpcSignalChannel(name, create=False, src_ranks=src_ranks)
+    try:
+        assert follower.poll_ready() == []
+        assert leader.poll_ack() == []
+        # Drive >4x ring capacity across multiple versions to exercise phase-bit wraparound
+        total_rounds = (leader._cap * 4) // len(src_ranks) + 2
+        for v in range(1, total_rounds + 1):
+            for idx, s in enumerate(src_ranks):
+                leader.signal_ready(s, version=v, slot_id=idx)
+            got_ready = follower.poll_ready()
+            assert got_ready == [(s, v, idx) for idx, s in enumerate(src_ranks)]
+            assert follower.poll_ready() == []
+            for idx, s in enumerate(reversed(src_ranks)):
+                follower.signal_ack(s, version=v, slot_id=idx)
+            got_ack = leader.poll_ack()
+            assert got_ack == [(s, v, idx) for idx, s in enumerate(reversed(src_ranks))]
+            assert leader.poll_ack() == []
+
+        # Sentinel abort signal round-trip
+        leader.signal_ready(src_ranks[0], version=99, slot_id=ABORT_SLOT_ID)
+        assert follower.poll_ready() == [(src_ranks[0], 99, ABORT_SLOT_ID)]
+        follower.signal_ack(src_ranks[-1], version=99, slot_id=ABORT_SLOT_ID)
+        assert leader.poll_ack() == [(src_ranks[-1], 99, ABORT_SLOT_ID)]
+    finally:
+        follower.close()
+        leader.close()
+
+    with pytest.raises(FileNotFoundError):
+        shared_memory.SharedMemory(name=name, create=False)
+
+    # Concurrent 2-process stress test across >150 wraps (catches struct.pack_into memset(0) tearing)
+    stress_name = f"rmuxs_{uuid.uuid4().hex[:8]}"
+    stress_srcs = [0, 3]
+    stress_rounds = 5000
+    stress_leader = MultiplexedIpcSignalChannel(stress_name, create=True, src_ranks=stress_srcs)
+    ctx = mp.get_context("spawn")
+    proc = ctx.Process(target=_mux_shm_stress_follower, args=(stress_name, stress_srcs, stress_rounds))
+    proc.start()
+    try:
+        for idx in range(stress_rounds):
+            s = stress_srcs[idx % len(stress_srcs)]
+            stress_leader.signal_ready(s, version=1, slot_id=idx)
+            while True:
+                acks = stress_leader.poll_ack()
+                if acks:
+                    assert acks == [(s, 1, idx)]
+                    break
+        proc.join(timeout=15.0)
+        assert proc.exitcode == 0
+    finally:
+        if proc.is_alive():
+            proc.kill()
+            proc.join()
+        stress_leader.close()
+
+
+def test_logical_direct_pct_invariant_across_rollout_tp_and_modes() -> None:
+    """`direct_replica_bytes` and `direct_pct` must measure single-replica
+    logical bytes so TP-replicated 1D norms/routers on Rollout TP2 vs TP4 never
+    skew the reported percentage."""
+    from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import plan_global_writes
+    from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import compute_logical_model_bytes
+
+    actors = [EndpointIdentity(rank=0, hostname="n0", boot_id="b0", local_rank=0)]
+    # 1 direct TP-sharded weight (16x8 BF16 = 256B) + 1 replicated 1D norm (16 BF16 = 32B)
+    w_direct = torch.zeros((16, 8), dtype=torch.bfloat16)
+    w_direct.tensor_model_parallel = False
+    w_norm = torch.zeros((16,), dtype=torch.bfloat16)
+    w_norm.tensor_model_parallel = False
+    logical_total = compute_logical_model_bytes(
+        [("layer.weight", w_direct), ("layer.norm", w_norm)],
+        parallel_coords=(0, 0, 0, 0, 1, 0, 1, 0),
+        gloo_group=None,
+    )
+    assert logical_total == 256 + 32
+
+    srcs = [
+        SourceRegionSpec(
+            source_rank=0,
+            source_param="layer.weight",
+            logical_param="layer.weight",
+            region=TensorRegion(MatrixShard((0, 0), (16, 8)), 8, 2, 0),
+            dtype="torch.bfloat16",
+        )
+    ]
+
+    pcts: list[float] = []
+    for rollout_tp in (2, 4):
+        rollouts = [
+            EndpointIdentity(rank=r, hostname="n0", boot_id="b0", local_rank=r, replica_id=0, tp_rank=r)
+            for r in range(rollout_tp)
+        ]
+        rows_per_tp = 16 // rollout_tp
+        tgts = [
+            TargetRegionSpec(
+                target_rank=r,
+                target_param="layer.weight",
+                logical_param="layer.weight",
+                region=TensorRegion(MatrixShard((r * rows_per_tp, 0), (rows_per_tp, 8)), 8, 2, 0),
+                dtype="torch.bfloat16",
+                nbytes=rows_per_tp * 8 * 2,
+            )
+            for r in range(rollout_tp)
+        ]
+        plan = plan_global_writes(
+            actors,
+            rollouts,
+            srcs,
+            tgts,
+            slot_bytes=4096,
+            all_logical_params=["layer.weight", "layer.norm"],
+            replica_total_bytes=logical_total,
+        )
+        assert plan.direct_replica_bytes == 256
+        assert plan.total_replica_bytes == 288
+        pcts.append(100.0 * plan.direct_replica_bytes / plan.total_replica_bytes)
+
+    assert pcts[0] == pcts[1] == pytest.approx(100.0 * 256 / 288)
+
+
+def test_multi_wave_colocate_coalesces_local_ipc_with_remote_wave() -> None:
+    """When an Actor rank's remote writes for a parameter land in `wave_id=1`,
+    same-host local IPC writes for that parameter must co-locate into
+    `wave_id=1` so Colocate loads the CPU source parameter over H2D ONCE
+    instead of twice."""
+    # 2 Actor ranks on host-a -> 1 same-host Rollout (rank 0) + 1 remote Rollout (rank 1 on host-b).
+    # Force waves=2 on remote rank 1 (slot_bytes=4096, min_lane=3072 -> src 0 in wave 0, src 1 in wave 1).
+    actors = [
+        EndpointIdentity(rank=0, hostname="ha", boot_id="ba", local_rank=0),
+        EndpointIdentity(rank=1, hostname="ha", boot_id="ba", local_rank=1),
+    ]
+    rollouts = [
+        EndpointIdentity(rank=0, hostname="ha", boot_id="ba", local_rank=0, replica_id=0, tp_rank=0),
+        EndpointIdentity(rank=1, hostname="hb", boot_id="bb", local_rank=0, replica_id=1, tp_rank=0),
+    ]
+    srcs = [
+        SourceRegionSpec(
+            source_rank=r,
+            source_param=f"p.{r}",
+            logical_param=f"lp.{r}",
+            region=TensorRegion(MatrixShard((0, 0), (32, 64)), 64, 2, 0),  # 4096 B
+            dtype="torch.bfloat16",
+        )
+        for r in range(2)
+    ]
+    tgts = [
+        TargetRegionSpec(
+            target_rank=dst_r,
+            target_param=f"p.{r}",
+            logical_param=f"lp.{r}",
+            region=TensorRegion(MatrixShard((0, 0), (32, 64)), 64, 2, 0),
+            dtype="torch.bfloat16",
+            nbytes=4096,
+        )
+        for dst_r in range(2)
+        for r in range(2)
+    ]
+    sched = build_slot_schedule(
+        actors,
+        rollouts,
+        srcs,
+        tgts,
+        slot_bytes=4096,
+        enable_host_ipc_relay=False,
+        min_lane_bytes=3072,
+    )
+    assert sched.num_waves == 2
+    # Both actors must pack their local IPC + remote RDMA into a SINGLE slot (1.0x H2D = 4096 B, not 2x = 8192 B!)
+    wave_by_src = {}
+    for r in range(2):
+        slots = sched.slots_by_src[r]
+        assert len(slots) == 1
+        assert slots[0].source_chunk.total_bytes == 4096
+        assert 0 in slots[0].local_ipc_scatters
+        assert len(slots[0].remote_writes) == 1
+        wave_by_src[r] = slots[0].wave_id
+    assert set(wave_by_src.values()) == {0, 1}
+
+    # Verify CPU sim is bit-exact with local IPC co-located in wave 1
+    actor_w = {r: {f"p.{r}": torch.randn((32, 64), dtype=torch.bfloat16)} for r in range(2)}
+    rollout_w = {
+        dst_r: {f"p.{r}": torch.zeros((32, 64), dtype=torch.bfloat16) for r in range(2)} for dst_r in range(2)
+    }
+    execute_schedule_cpu_sim(sched.slots_by_src, actor_w, rollout_w, slot_bytes=4096)
+    for dst_r in range(2):
+        for r in range(2):
+            assert torch.equal(rollout_w[dst_r][f"p.{r}"], actor_w[r][f"p.{r}"])
+
+
+def test_mid_sync_abort_cascade_exits_receiver_immediately_without_timeout(monkeypatch) -> None:
+    """Mid-sync `ABORT_SLOT_ID` from Actor (via NIXL or local IPC) immediately
+    aborts Rollout `run_receiver_slots_gpu` and cascades to relay followers in
+    milliseconds instead of blocking until `timeout_s=60.0`; peer abort also
+    wakes `run_sender_slots_gpu` immediately."""
+    import time
+    import uuid
+    from contextlib import nullcontext
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import SourceChunkSpec, TransferSlot
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
+        ABORT_SLOT_ID,
+        MultiplexedIpcSignalChannel,
+        StagingPool,
+        pack_notif,
+        run_receiver_slots_gpu,
+        run_sender_slots_gpu,
+    )
+
+    class _FakeStream:
+        def __init__(self, device=None) -> None:
+            self.device = device
+
+        def wait_event(self, _ev) -> None:
+            pass
+
+        def synchronize(self) -> None:
+            pass
+
+    class _FakeEvent:
+        def record(self, _stream=None) -> None:
+            pass
+
+        def query(self) -> bool:
+            return True
+
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: _FakeStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s=None: nullcontext())
+
+    class _AbortFakeAgent:
+        def __init__(self, incoming: dict[str, list[bytes]]) -> None:
+            self._incoming = incoming
+            self.sent: list[tuple[str, bytes]] = []
+
+        def get_new_notifs(self) -> dict[str, list[bytes]]:
+            out = self._incoming
+            self._incoming = {}
+            return out
+
+        def send_notif(self, peer: str, msg: bytes) -> None:
+            self.sent.append((peer, msg))
+
+        def remove_remote_agent(self, _peer: str) -> None:
+            pass
+
+    # Build a dummy slot expecting src_rank=0, slot_id=0 on dst_rank=1 (CPU pool with fake static_meta)
+    dummy_slot = TransferSlot(
+        slot_id=0,
+        src_rank=0,
+        source_chunk=SourceChunkSpec(chunk_id=0, param_slices=(), total_bytes=0),
+        local_ipc_scatters={},
+        remote_packs=(),
+        remote_writes=(),
+        remote_scatters={1: ()},
+    )
+    pool = StagingPool(torch.device("cpu"), slot_bytes=1024, allocate_rx=False)
+    pool.static_meta = torch.empty((2, 16, 7), dtype=torch.int64)
+    pool._peer_names[0] = "actor-0"
+    pool.agent = _AbortFakeAgent({"actor-0": [pack_notif(7, ABORT_SLOT_ID)]})
+
+    # Relay SHM channel from leader (dst 1) to follower (dst 2)
+    shm_name = f"rabort_{uuid.uuid4().hex[:8]}"
+    leader_relay_ch = MultiplexedIpcSignalChannel(shm_name, create=True, src_ranks=[0])
+    follower_relay_ch = MultiplexedIpcSignalChannel(shm_name, create=False, src_ranks=[0])
+    aborted_versions: list[int] = []
+
+    def _on_abort(ver: int) -> None:
+        aborted_versions.append(ver)
+        leader_relay_ch.signal_ready(0, ver, ABORT_SLOT_ID)
+
+    # 1. Leader receives ABORT_SLOT_ID from Actor -> exits immediately (<2s vs 60s timeout) and notifies follower
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="aborted at v=7 by sender rank=0"):
+        run_receiver_slots_gpu(
+            pool,
+            [dummy_slot],
+            dst_rank=1,
+            target_params={},
+            version=7,
+            abort_send=_on_abort,
+            timeout_s=60.0,
+        )
+    assert time.monotonic() - t0 < 2.0
+    assert aborted_versions == [7]
+
+    # 2. Follower polling multiplexed relay SHM also aborts immediately (<2s vs 60s timeout)
+    follower_pool = StagingPool(torch.device("cpu"), slot_bytes=1024, allocate_rx=False)
+    follower_pool.static_meta = torch.empty((2, 16, 7), dtype=torch.int64)
+    t1 = time.monotonic()
+    with pytest.raises(RuntimeError, match="aborted at v=7 by relay leader rank=1"):
+        run_receiver_slots_gpu(
+            follower_pool,
+            [dummy_slot],
+            dst_rank=2,
+            target_params={},
+            version=7,
+            relay_in_signal_poll=lambda: [(s, 1, v, sid) for s, v, sid in follower_relay_ch.poll_ready()],
+            timeout_s=60.0,
+        )
+    assert time.monotonic() - t1 < 2.0
+
+    # 3. Actor sender receiving ABORT_SLOT_ID from Rollout exits immediately (<2s vs 60s timeout)
+    sender_slot = TransferSlot(
+        slot_id=0,
+        src_rank=0,
+        source_chunk=SourceChunkSpec(chunk_id=0, param_slices=(), total_bytes=0),
+        local_ipc_scatters={1: ()},
+        remote_packs=(),
+        remote_writes=(),
+        remote_scatters={},
+    )
+    sender_pool = StagingPool(torch.device("cpu"), slot_bytes=1024, allocate_h2d=True)
+    sender_pool.static_meta = torch.empty((2, 16, 7), dtype=torch.int64)
+    t2 = time.monotonic()
+    with pytest.raises(RuntimeError, match="aborted at v=7 by local peer dst_rank=1"):
+        run_sender_slots_gpu(
+            sender_pool,
+            [sender_slot],
+            source_tensors={},
+            version=7,
+            local_ack_poll=lambda: [(1, 7, ABORT_SLOT_ID)],
+            timeout_s=60.0,
+        )
+    assert time.monotonic() - t2 < 2.0
+
+    follower_relay_ch.close()
+    leader_relay_ch.close()
+    pool.close()
+    follower_pool.close()
+    sender_pool.close()

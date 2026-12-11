@@ -1380,6 +1380,7 @@ class DeviceDirectBackend(CommBackend):
         from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import (
             UnifiedMegatronSource,
             collect_direct_local_sources,
+            compute_logical_model_bytes,
             resolve_direct_megatron_params,
         )
 
@@ -1484,6 +1485,12 @@ class DeviceDirectBackend(CommBackend):
             live_gpu_flag = torch.tensor([local_live_gpu], dtype=torch.int32, device="cpu")
             dist.all_reduce(live_gpu_flag, op=dist.ReduceOp.MIN, group=gloo_group)
             source_is_live_gpu = bool(live_gpu_flag.item())
+            logical_total_bytes = compute_logical_model_bytes(
+                local_weights,
+                parallel_coords=self._shard_p2p_parallel_coords,
+                gloo_group=gloo_group,
+                rank=rank,
+            )
 
             schedule = self._shard_p2p_driver.plan_and_bind(
                 rollout_engines=ordered_engines,
@@ -1495,6 +1502,7 @@ class DeviceDirectBackend(CommBackend):
                 rpc_waiter=ray.get,
                 engine_gpu_counts=ordered_gpu_counts,
                 source_is_live_gpu=source_is_live_gpu,
+                replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
             )
             direct_megatron = resolve_direct_megatron_params(
                 rank=rank,

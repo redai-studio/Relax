@@ -35,7 +35,7 @@ from .schedule import (
     pack_source_slots,
     plan_global_writes,
 )
-from .staging import LocalIpcSignalChannel, StagingPool, run_sender_slots_gpu
+from .staging import ABORT_SLOT_ID, LocalIpcSignalChannel, StagingPool, pack_notif, run_sender_slots_gpu
 from .topology import EndpointIdentity
 
 
@@ -184,6 +184,7 @@ class ColocateShardP2PDriver:
         rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]] | None = None,
         engine_gpu_counts: Sequence[int] | None = None,
         source_is_live_gpu: bool = False,
+        replica_total_bytes: int | None = None,
     ) -> SlotSchedule:
         """Initialize Rollout endpoints lazily, compute two-stage static
         SlotSchedule, and bind once.
@@ -296,11 +297,13 @@ class ColocateShardP2PDriver:
         # 2.5 Phase 1 (rank 0): deduplicated geometry matching, coverage proof, host-dedup relay
         #     election, adaptive/grouped wave planning, and fused lazy rx_buf + relay IPC prep.
         t_plan0 = time.monotonic()
+        t_prep0 = t_plan0
         plan_error: str | None = None
         rollout_eps: list[EndpointIdentity] = []
         scatter_payloads: list[tuple[Any, ...]] | None = None
         common_meta: list[Any] = [None]
         relay_link_count = 0
+        active_relay_leaders: set[int] = set()
         relay_ipc_handles_by_dst: dict[str, dict[str, Any]] = {}
         relay_in_signals_by_dst: dict[str, list[dict[str, Any]]] = {}
         if self.rank == 0:
@@ -324,13 +327,18 @@ class ColocateShardP2PDriver:
                 rejected_logical_params = frozenset(
                     lp for r in rollout_replies for lp in (r.get("rejected_logical_params") or ())
                 )
-                rep0_id = min((ep.replica_id for ep in rollout_eps), default=0)
-                rep0_param_bytes = sum(
-                    int(p_meta.get("nbytes", 0))
-                    for r in rollout_replies
-                    if int(r.get("replica_id", 0)) == rep0_id
-                    for p_meta in (r.get("params") or {}).values()
+                eff_replica_total_bytes: int | None = (
+                    int(replica_total_bytes) if replica_total_bytes is not None and replica_total_bytes > 0 else None
                 )
+                if eff_replica_total_bytes is None:
+                    rep0_id = min((ep.replica_id for ep in rollout_eps), default=0)
+                    rep0_param_bytes = sum(
+                        int(p_meta.get("nbytes", 0))
+                        for r in rollout_replies
+                        if int(r.get("replica_id", 0)) == rep0_id
+                        for p_meta in (r.get("params") or {}).values()
+                    )
+                    eff_replica_total_bytes = rep0_param_bytes if rep0_param_bytes > 0 else None
                 use_host_relay = (
                     (self.device.type == "cuda") if enable_host_ipc_relay is None else enable_host_ipc_relay
                 )
@@ -345,14 +353,16 @@ class ColocateShardP2PDriver:
                     enable_host_ipc_relay=use_host_relay,
                     rejected_logical_params=rejected_logical_params,
                     min_lane_bytes=min_lane_bytes,
-                    replica_total_bytes=rep0_param_bytes if rep0_param_bytes > 0 else None,
+                    replica_total_bytes=eff_replica_total_bytes,
                 )
 
                 reply_endpoint_by_rank = {int(r["rollout_rank"]): r["endpoint"] for r in rollout_replies}
                 replica_by_rank = {ep.rank: ep.replica_id for ep in rollout_eps}
 
                 # Lazily allocate rx_buf + NIXL agent ONLY on Rollout ranks that receive cross-host RDMA,
-                # fused with relay leader CUDA-IPC export in one parallel RPC round-trip (0 RPCs on single-node!).
+                # fused with multiplexed per-(relay, follower) SHM + relay leader CUDA-IPC export in one
+                # parallel RPC round-trip (0 RPCs on single-node; <= local_gpus-1 SHM files/GPU at any scale!).
+                t_prep0 = time.monotonic()
                 remote_rx_ranks = {relay_r for lanes in global_plan.peer_rx_lanes_by_src.values() for relay_r in lanes}
                 ranks_needing_rx = {
                     r
@@ -365,14 +375,19 @@ class ColocateShardP2PDriver:
                 reqs_by_replica: dict[int, dict[str, list[dict[str, Any]]]] = {}
                 if relay_links:
                     relay_tag = uuid.uuid4().hex[:6]
+                    relay_srcs_by_pair: dict[tuple[int, int], list[int]] = defaultdict(list)
                     for src_r, relay_r, follower_r in relay_links:
-                        shm_name = f"r{relay_tag}_{src_r}_{relay_r}_{follower_r}"
+                        relay_srcs_by_pair[(relay_r, follower_r)].append(src_r)
+                    for (relay_r, follower_r), srcs in sorted(relay_srcs_by_pair.items()):
+                        sorted_srcs = sorted(set(srcs))
+                        shm_name = f"rm{relay_tag}_{relay_r}_{follower_r}"
                         rep_id = replica_by_rank[relay_r]
+                        active_relay_leaders.add(relay_r)
                         reqs_by_replica.setdefault(rep_id, {}).setdefault(str(relay_r), []).append(
-                            {"src_rank": src_r, "follower": follower_r, "shm_name": shm_name}
+                            {"follower": follower_r, "src_ranks": sorted_srcs, "shm_name": shm_name}
                         )
                         relay_in_signals_by_dst.setdefault(str(follower_r), []).append(
-                            {"src_rank": src_r, "relay_rank": relay_r, "shm_name": shm_name}
+                            {"relay_rank": relay_r, "src_ranks": sorted_srcs, "shm_name": shm_name}
                         )
 
                 engines_to_prepare = sorted({replica_by_rank[r] for r in ranks_needing_rx} | set(reqs_by_replica))
@@ -653,6 +668,7 @@ class ColocateShardP2PDriver:
                         rk: relay_in_signals_by_dst[rk] for rk in eng_ranks if rk in relay_in_signals_by_dst
                     }
                     eng_leaders = {rk: rank_to_leader[int(rk)] for rk in eng_ranks if int(rk) in rank_to_leader}
+                    eng_active_relay_leaders = sorted(int(rk) for rk in eng_ranks if int(rk) in active_relay_leaders)
                     # Inner slots_bin_by_dst entries are already zlib-compressed per dst_rank;
                     # skip outer re-compression so each SGLang worker decompresses only its own slice.
                     bind_cmd = encode_command(
@@ -666,6 +682,7 @@ class ColocateShardP2PDriver:
                             "relay_ipc_handles_by_dst": eng_relay_ipc,
                             "relay_in_signals_by_dst": eng_relay_sig,
                             "clear_relay_out": clear_relay_out,
+                            "active_relay_leaders": eng_active_relay_leaders,
                             "param_table": param_table_list,
                             "slots_bin_by_dst": eng_slots_bin,
                             "rank_to_leader": eng_leaders,
@@ -720,7 +737,7 @@ class ColocateShardP2PDriver:
             logger.info(
                 "Shard P2P bound schedule fp=%s direct=%d fallback=%d direct_gib=%.2f direct_pct=%.2f%% "
                 "local_gib=%.2f remote_gib=%.2f waves=%d relay_links=%d "
-                "(init=%.1fs plan=%.1fs setup=%.1fs bind=%.1fs)",
+                "(init=%.1fs plan=%.1fs prep=%.1fs setup=%.1fs bind=%.1fs)",
                 schedule.topology_fingerprint[:12],
                 len(schedule.direct_logical_params),
                 len(schedule.fallback_logical_params),
@@ -731,7 +748,8 @@ class ColocateShardP2PDriver:
                 num_waves,
                 relay_link_count,
                 t_plan0 - t_init0,
-                t_setup0 - t_plan0,
+                t_prep0 - t_plan0,
+                t_setup0 - t_prep0,
                 t_bind0 - t_setup0,
                 time.monotonic() - t_bind0,
             )
@@ -771,9 +789,11 @@ class ColocateShardP2PDriver:
 
         _raise_if_any_rank_failed(launch_error, self.gloo_group, "Shard P2P execute_sync launch failed")
 
-        # 2. All Actor ranks run their non-blocking Ping-Pong sender loop concurrently
-        #    (single wave has 0 Gloo barriers; multi-wave barriers between waves ensure
-        #    Rollout rx_bufs are completely drained before the next sender wave starts).
+        # 2. All Actor ranks run their non-blocking Ping-Pong sender loop concurrently.
+        #    A fast 1-int CPU Gloo check at wave boundaries (and after single-wave)
+        #    drains Rollout rx_bufs between waves and broadcasts ABORT_SLOT_ID across
+        #    every peer on any mid-sync failure so Rollout exits in <1 ms instead of
+        #    waiting for timeout_s.
         sync_error: str | None = None
         my_slots = self.schedule.slots_by_src.get(self.rank, ())
         num_waves = max(1, getattr(self.schedule, "num_waves", 1))
@@ -790,6 +810,20 @@ class ColocateShardP2PDriver:
                     acks.append((dst_r, ver, slot_id))
             return acks
 
+        def broadcast_actor_abort(ver: int) -> None:
+            if self.pool is not None and self.pool.agent is not None:
+                payload = pack_notif(ver, ABORT_SLOT_ID)
+                for peer_name in list(self.pool._peer_names.values()):
+                    try:
+                        self.pool.agent.send_notif(peer_name, payload)
+                    except Exception:
+                        pass
+            for ch in local_channels.values():
+                try:
+                    ch.signal_ready(ver, ABORT_SLOT_ID)
+                except Exception:
+                    pass
+
         if num_waves <= 1:
             if my_slots and self.device.type == "cuda":
                 try:
@@ -804,6 +838,9 @@ class ColocateShardP2PDriver:
                     )
                 except Exception as exc:
                     sync_error = str(exc) or type(exc).__name__
+                    broadcast_actor_abort(version)
+            if _sync_wave_barrier(sync_error, self.gloo_group):
+                broadcast_actor_abort(version)
         else:
             slots_by_wave: dict[int, list[Any]] = defaultdict(list)
             for s in my_slots:
@@ -823,7 +860,9 @@ class ColocateShardP2PDriver:
                         )
                     except Exception as exc:
                         sync_error = str(exc) or type(exc).__name__
-                if wave_id + 1 < num_waves and _sync_wave_barrier(sync_error, self.gloo_group):
+                        broadcast_actor_abort(version)
+                if _sync_wave_barrier(sync_error, self.gloo_group):
+                    broadcast_actor_abort(version)
                     break
 
         # 3. Wait for every Rollout engine execute_sync RPC individually so sibling refs always drain

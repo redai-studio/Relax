@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import bisect
 import collections
+import ctypes
 import os
 import struct
 import time
@@ -38,6 +39,13 @@ from .schedule import DEFAULT_SLOT_BYTES, RectOp, TransferSlot
 
 _NOTIF_STRUCT = struct.Struct("<II")  # (version: uint32, slot_id: uint32)
 _DEFAULT_MAX_STATIC_RECTS = 16384  # 16384 * 7 * 8B = 917 KiB pre-allocated GPU meta
+ABORT_SLOT_ID = 0x7FFFFF  # Sentinel slot_id (max 23-bit uint) for fast mid-sync peer abort cascade
+_MUX_VER_BITS = 24
+_MUX_VER_MASK = (1 << _MUX_VER_BITS) - 1
+_MUX_SLOT_BITS = 23
+_MUX_SLOT_MASK = (1 << _MUX_SLOT_BITS) - 1
+_MUX_SRC_BITS = 16
+_MUX_SRC_MASK = (1 << _MUX_SRC_BITS) - 1
 
 
 def _tms_disable_ctx() -> AbstractContextManager:
@@ -99,19 +107,22 @@ class LocalIpcSignalChannel:
         self.name = name
         self._owner = create
         self._shm = shared_memory.SharedMemory(name=name, create=create, size=32)
+        self._words: Any = (ctypes.c_uint64 * 4).from_buffer(self._shm.buf)
         if create:
-            struct.pack_into("<QQQQ", self._shm.buf, 0, 0, 0, 0, 0)
+            for i in range(4):
+                self._words[i] = 0
         self._last_ready_seen = [0, 0]
         self._last_ack_seen = [0, 0]
 
     def signal_ready(self, version: int, slot_id: int) -> None:
         p = slot_id & 1
-        struct.pack_into("<Q", self._shm.buf, p * 8, _pack_u64(version, slot_id + 1))
+        self._words[p] = _pack_u64(version, slot_id + 1)
 
     def poll_ready(self) -> list[tuple[int, int]]:
         events: list[tuple[int, int]] = []
+        words = self._words
         for p in (0, 1):
-            val = struct.unpack_from("<Q", self._shm.buf, p * 8)[0]
+            val = int(words[p])
             if val != 0 and val != self._last_ready_seen[p]:
                 self._last_ready_seen[p] = val
                 ver, sid_plus_one = _unpack_u64(val)
@@ -120,12 +131,13 @@ class LocalIpcSignalChannel:
 
     def signal_ack(self, version: int, slot_id: int) -> None:
         p = slot_id & 1
-        struct.pack_into("<Q", self._shm.buf, 16 + p * 8, _pack_u64(version, slot_id + 1))
+        self._words[2 + p] = _pack_u64(version, slot_id + 1)
 
     def poll_ack(self) -> list[tuple[int, int]]:
         events: list[tuple[int, int]] = []
+        words = self._words
         for p in (0, 1):
-            val = struct.unpack_from("<Q", self._shm.buf, 16 + p * 8)[0]
+            val = int(words[2 + p])
             if val != 0 and val != self._last_ack_seen[p]:
                 self._last_ack_seen[p] = val
                 ver, sid_plus_one = _unpack_u64(val)
@@ -133,6 +145,124 @@ class LocalIpcSignalChannel:
         return events
 
     def close(self) -> None:
+        self._words = None
+        self._shm.close()
+        if self._owner:
+            try:
+                self._shm.unlink()
+            except FileNotFoundError:
+                pass
+
+
+class MultiplexedIpcSignalChannel:
+    """Lock-free, O(1)-channel-count POSIX SHM SPSC ring multiplexing all
+    `src_ranks` sharing one same-host `(relay_rank, follower_rank)` GPU pair.
+
+    Keeps open SHM files/fds strictly bounded to `<= (local_gpus - 1)` per GPU
+    (at most 7 on an 8-GPU node regardless of whether the cluster has 16 or
+    1024+ GPUs). Each entry is accessed via an aligned `ctypes.c_uint64` array
+    (single hardware 64-bit store/load with zero `memset` tearing, unlike
+    CPython `struct.pack_into`) carrying a 1-bit wrap phase tag + `(src_idx,
+    slot_id, version_24)`:
+    - bit 63:      wrap phase (`((idx >> cap_shift) & 1) ^ 1`)
+    - bits 47..62: `src_idx` (16-bit index into `src_ranks`, up to 65,536 sources)
+    - bits 24..46: `slot_id` (23-bit slot id; `ABORT_SLOT_ID = 0x7FFFFF` sentinel)
+    - bits 0..23:  `version & 0xFFFFFF`
+
+    Ring capacity `cap >= 4*K + 16` (power of 2) strictly exceeds the `2*K`
+    Ping-Pong in-flight bound.
+    """
+
+    def __init__(self, name: str, *, create: bool, src_ranks: Sequence[int]) -> None:
+        self.name = name
+        self._owner = create
+        ordered_srcs = tuple(sorted({int(r) for r in src_ranks}))
+        if not ordered_srcs:
+            raise ValueError("MultiplexedIpcSignalChannel requires at least one src_rank")
+        if len(ordered_srcs) > _MUX_SRC_MASK + 1:
+            raise ValueError(f"Too many multiplexed src_ranks ({len(ordered_srcs)} > {_MUX_SRC_MASK + 1})")
+        self.src_ranks = ordered_srcs
+        self._src_to_idx: dict[int, int] = {r: i for i, r in enumerate(ordered_srcs)}
+        min_cap = max(16, 4 * len(ordered_srcs) + 16)
+        cap_shift = (min_cap - 1).bit_length()
+        self._cap = 1 << cap_shift
+        self._cap_shift = cap_shift
+        self._mask = self._cap - 1
+        total_words = self._cap * 2
+        total_bytes = total_words * 8
+        self._shm = shared_memory.SharedMemory(name=name, create=create, size=total_bytes)
+        self._words: Any = (ctypes.c_uint64 * total_words).from_buffer(self._shm.buf)
+        if create:
+            for i in range(total_words):
+                self._words[i] = 0
+        self._ready_prod = 0
+        self._ready_cons = 0
+        self._ack_prod = 0
+        self._ack_cons = 0
+
+    def _pack_entry(self, idx: int, src_rank: int, version: int, slot_id: int) -> int:
+        src_idx = self._src_to_idx[src_rank]
+        phase = ((idx >> self._cap_shift) & 1) ^ 1
+        return (
+            (phase << 63)
+            | ((src_idx & _MUX_SRC_MASK) << 47)
+            | ((slot_id & _MUX_SLOT_MASK) << 24)
+            | (version & _MUX_VER_MASK)
+        )
+
+    def signal_ready(self, src_rank: int, version: int, slot_id: int) -> None:
+        idx = self._ready_prod
+        self._words[idx & self._mask] = self._pack_entry(idx, src_rank, version, slot_id)
+        self._ready_prod = idx + 1
+
+    def poll_ready(self) -> list[tuple[int, int, int]]:
+        events: list[tuple[int, int, int]] = []
+        words = self._words
+        cons = self._ready_cons
+        mask = self._mask
+        cap_shift = self._cap_shift
+        src_ranks = self.src_ranks
+        while True:
+            expected_phase = ((cons >> cap_shift) & 1) ^ 1
+            word = int(words[cons & mask])
+            if ((word >> 63) & 1) != expected_phase:
+                break
+            src_idx = (word >> 47) & _MUX_SRC_MASK
+            slot_id = (word >> 24) & _MUX_SLOT_MASK
+            ver = word & _MUX_VER_MASK
+            events.append((src_ranks[src_idx], ver, slot_id))
+            cons += 1
+        self._ready_cons = cons
+        return events
+
+    def signal_ack(self, src_rank: int, version: int, slot_id: int) -> None:
+        idx = self._ack_prod
+        self._words[self._cap + (idx & self._mask)] = self._pack_entry(idx, src_rank, version, slot_id)
+        self._ack_prod = idx + 1
+
+    def poll_ack(self) -> list[tuple[int, int, int]]:
+        events: list[tuple[int, int, int]] = []
+        words = self._words
+        cons = self._ack_cons
+        mask = self._mask
+        cap = self._cap
+        cap_shift = self._cap_shift
+        src_ranks = self.src_ranks
+        while True:
+            expected_phase = ((cons >> cap_shift) & 1) ^ 1
+            word = int(words[cap + (cons & mask)])
+            if ((word >> 63) & 1) != expected_phase:
+                break
+            src_idx = (word >> 47) & _MUX_SRC_MASK
+            slot_id = (word >> 24) & _MUX_SLOT_MASK
+            ver = word & _MUX_VER_MASK
+            events.append((src_ranks[src_idx], ver, slot_id))
+            cons += 1
+        self._ack_cons = cons
+        return events
+
+    def close(self) -> None:
+        self._words = None
         self._shm.close()
         if self._owner:
             try:
@@ -709,7 +839,10 @@ def run_sender_slots_gpu(
     ):
         if time.monotonic() > deadline:
             pending = [s.slot_id for s in slots if remaining_acks[s.slot_id]]
-            raise TimeoutError(f"Shard P2P sender timed out at v={version}, pending_slots={pending[:8]}")
+            missing = {s: sorted(remaining_acks[s])[:8] for s in pending[:3]}
+            raise TimeoutError(
+                f"Shard P2P sender timed out at v={version}, pending_slots={pending[:8]}, missing_dsts={missing}"
+            )
 
         # 1. Drain remote 8B NIXL ACKs
         if pool.agent is not None:
@@ -720,12 +853,18 @@ def run_sender_slots_gpu(
                 for msg in msgs:
                     rver, rslot = unpack_notif(msg)
                     if rver == (version & 0xFFFFFFFF):
+                        if rslot == ABORT_SLOT_ID:
+                            raise RuntimeError(f"Shard P2P sender aborted at v={version} by peer dst_rank={dst_rank}")
                         mark_ack(rslot, dst_rank)
 
         # 2. Drain same-node IPC ACKs
         if local_ack_poll is not None:
             for dst_rank, rver, rslot in local_ack_poll():
-                if rver == version:
+                if rver == (version & 0xFFFFFFFF):
+                    if rslot == ABORT_SLOT_ID:
+                        raise RuntimeError(
+                            f"Shard P2P sender aborted at v={version} by local peer dst_rank={dst_rank}"
+                        )
                     mark_ack(rslot, dst_rank)
 
         # 3. Poll in-flight NIXL RDMA transfers and admit paced pending writes
@@ -829,6 +968,7 @@ def run_receiver_slots_gpu(
     relay_ack_poll: Any | None = None,
     relay_in_signal_poll: Any | None = None,
     relay_in_ack_send: Any | None = None,
+    abort_send: Any | None = None,
     timeout_s: float = 120.0,
     verify: bool = False,
 ) -> None:
@@ -904,82 +1044,115 @@ def run_receiver_slots_gpu(
             ev.record(scatter_stream)
         pending_scatters.append((src_rank, slot_id, kind, relay_rank, ev))
 
-    while len(completed) < expected_count:
-        if time.monotonic() > deadline:
-            raise TimeoutError(
-                f"Shard P2P receiver rank={dst_rank} timed out at v={version}: {len(completed)}/{expected_count}"
-            )
+    ver32 = version & 0xFFFFFFFF
+    ver24 = version & _MUX_VER_MASK
+    try:
+        while len(completed) < expected_count:
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"Shard P2P receiver rank={dst_rank} timed out at v={version}: {len(completed)}/{expected_count}"
+                )
 
-        # 1. Poll finished GPU scatters -> send 8B ACK (or mark leader scatter done) immediately
-        while pending_scatters and pending_scatters[0][4].query():
-            src_rank, slot_id, kind, relay_rank, _ = pending_scatters.popleft()
-            if kind == "local":
-                if local_ack_send is not None:
-                    local_ack_send(src_rank, dst_rank, version, slot_id)
-                completed.add((src_rank, slot_id))
-            elif kind == "relay_in":
-                if relay_in_ack_send is not None:
-                    relay_in_ack_send(src_rank, relay_rank, version, slot_id)
-                completed.add((src_rank, slot_id))
-            else:
-                leader_scatter_done.add((src_rank, slot_id))
-                _maybe_finish_remote_leader(src_rank, slot_id)
+            # 1. Poll finished GPU scatters -> send 8B ACK (or mark leader scatter done) immediately
+            while pending_scatters and pending_scatters[0][4].query():
+                src_rank, slot_id, kind, relay_rank, _ = pending_scatters.popleft()
+                if kind == "local":
+                    if local_ack_send is not None:
+                        local_ack_send(src_rank, dst_rank, version, slot_id)
+                    completed.add((src_rank, slot_id))
+                elif kind == "relay_in":
+                    if relay_in_ack_send is not None:
+                        relay_in_ack_send(src_rank, relay_rank, version, slot_id)
+                    completed.add((src_rank, slot_id))
+                else:
+                    leader_scatter_done.add((src_rank, slot_id))
+                    _maybe_finish_remote_leader(src_rank, slot_id)
 
-        # 2. Poll incoming cross-node 8B NIXL notifs (direct receiver or host relay leader)
-        if pool.agent is not None:
-            for sender_name, msgs in pool.agent.get_new_notifs().items():
-                src_rank = peer_name_to_rank.get(sender_name)
-                if src_rank is None:
-                    continue
-                for msg in msgs:
-                    rver, rslot = unpack_notif(msg)
-                    key = (src_rank, rslot)
-                    if rver == (version & 0xFFFFFFFF) and key in slot_lookup:
-                        slot = slot_lookup[key]
-                        if dst_rank in slot.relay_sources:
+            # 2. Poll incoming cross-node 8B NIXL notifs (direct receiver or host relay leader)
+            if pool.agent is not None:
+                for sender_name, msgs in pool.agent.get_new_notifs().items():
+                    src_rank = peer_name_to_rank.get(sender_name)
+                    if src_rank is None:
+                        continue
+                    for msg in msgs:
+                        rver, rslot = unpack_notif(msg)
+                        if rver != ver32:
                             continue
-                        followers = slot.relay_followers.get(dst_rank, ())
-                        if followers:
-                            pending_relay_acks[key] = set(followers)
-                            if relay_signal_send is None:
-                                raise RuntimeError(
-                                    f"Shard P2P relay leader rank={dst_rank} missing relay_signal_send callback"
-                                )
-                            relay_signal_send(src_rank, version, rslot, followers)
-                        if slot.remote_scatters.get(dst_rank):
-                            launch_slot_scatter(src_rank, rslot, "remote")
-                        else:
-                            leader_scatter_done.add(key)
+                        if rslot == ABORT_SLOT_ID:
+                            raise RuntimeError(
+                                f"Shard P2P receiver rank={dst_rank} aborted at v={version} by sender rank={src_rank}"
+                            )
+                        key = (src_rank, rslot)
+                        if key in slot_lookup:
+                            slot = slot_lookup[key]
+                            if dst_rank in slot.relay_sources:
+                                continue
+                            followers = slot.relay_followers.get(dst_rank, ())
+                            if followers:
+                                pending_relay_acks[key] = set(followers)
+                                if relay_signal_send is None:
+                                    raise RuntimeError(
+                                        f"Shard P2P relay leader rank={dst_rank} missing relay_signal_send callback"
+                                    )
+                                relay_signal_send(src_rank, version, rslot, followers)
+                            if slot.remote_scatters.get(dst_rank):
+                                launch_slot_scatter(src_rank, rslot, "remote")
+                            else:
+                                leader_scatter_done.add(key)
+                                _maybe_finish_remote_leader(src_rank, rslot)
+
+            # 3. Poll same-host relay follower ACKs (leader waits before ACKing remote Actor)
+            if relay_ack_poll is not None:
+                for src_rank, follower_rank, rver, rslot in relay_ack_poll():
+                    if rver == ver24 or rver == ver32:
+                        if rslot == ABORT_SLOT_ID:
+                            raise RuntimeError(
+                                f"Shard P2P receiver rank={dst_rank} aborted at v={version} "
+                                f"by relay follower rank={follower_rank}"
+                            )
+                        key = (src_rank, rslot)
+                        rem = pending_relay_acks.get(key)
+                        if rem is not None:
+                            rem.discard(follower_rank)
                             _maybe_finish_remote_leader(src_rank, rslot)
 
-        # 3. Poll same-host relay follower ACKs (leader waits before ACKing remote Actor)
-        if relay_ack_poll is not None:
-            for src_rank, follower_rank, rver, rslot in relay_ack_poll():
-                if rver == version:
-                    key = (src_rank, rslot)
-                    rem = pending_relay_acks.get(key)
-                    if rem is not None:
-                        rem.discard(follower_rank)
-                        _maybe_finish_remote_leader(src_rank, rslot)
+            # 4. Poll incoming same-host Actor IPC slot signals (colocate)
+            if local_signal_poll is not None:
+                for src_rank, rver, rslot in local_signal_poll():
+                    if rver == ver32:
+                        if rslot == ABORT_SLOT_ID:
+                            raise RuntimeError(
+                                f"Shard P2P receiver rank={dst_rank} aborted at v={version} "
+                                f"by local sender rank={src_rank}"
+                            )
+                        if (src_rank, rslot) in slot_lookup:
+                            launch_slot_scatter(src_rank, rslot, "local")
 
-        # 4. Poll incoming same-host Actor IPC slot signals (colocate)
-        if local_signal_poll is not None:
-            for src_rank, rver, rslot in local_signal_poll():
-                if rver == version and (src_rank, rslot) in slot_lookup:
-                    launch_slot_scatter(src_rank, rslot, "local")
+            # 5. Poll incoming same-host Rollout relay IPC slot signals (follower)
+            if relay_in_signal_poll is not None:
+                for src_rank, relay_rank, rver, rslot in relay_in_signal_poll():
+                    if rver == ver24 or rver == ver32:
+                        if rslot == ABORT_SLOT_ID:
+                            raise RuntimeError(
+                                f"Shard P2P receiver rank={dst_rank} aborted at v={version} "
+                                f"by relay leader rank={relay_rank}"
+                            )
+                        if (src_rank, rslot) in slot_lookup:
+                            launch_slot_scatter(src_rank, rslot, "relay_in", relay_rank=relay_rank)
 
-        # 5. Poll incoming same-host Rollout relay IPC slot signals (follower)
-        if relay_in_signal_poll is not None:
-            for src_rank, relay_rank, rver, rslot in relay_in_signal_poll():
-                if rver == version and (src_rank, rslot) in slot_lookup:
-                    launch_slot_scatter(src_rank, rslot, "relay_in", relay_rank=relay_rank)
-
-    scatter_stream.synchronize()
-    if verify_failures:
-        raise RuntimeError(
-            f"Shard P2P Triton bit-exact consistency check failed on dst_rank={dst_rank} "
-            f"(v={version}, mismatches={len(verify_failures)}): {verify_failures[:15]}"
-        )
+        scatter_stream.synchronize()
+        if verify_failures:
+            raise RuntimeError(
+                f"Shard P2P Triton bit-exact consistency check failed on dst_rank={dst_rank} "
+                f"(v={version}, mismatches={len(verify_failures)}): {verify_failures[:15]}"
+            )
+    except Exception:
+        if abort_send is not None:
+            try:
+                abort_send(version)
+            except Exception:
+                pass
+        raise
 
 
 def execute_schedule_cpu_sim(

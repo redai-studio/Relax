@@ -48,8 +48,11 @@ from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import (
     TransferSlot,
 )
 from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
+    ABORT_SLOT_ID,
     LocalIpcSignalChannel,
+    MultiplexedIpcSignalChannel,
     StagingPool,
+    pack_notif,
     run_receiver_slots_gpu,
 )
 from relax.utils.logging_utils import get_logger
@@ -85,8 +88,8 @@ class _ShardP2PReceiverState:
     allgather_leader_rank: int = -1
     allgather_params: tuple[str, ...] = ()
     local_channels: dict[int, LocalIpcSignalChannel] = field(default_factory=dict)
-    relay_out_channels: dict[tuple[int, int], LocalIpcSignalChannel] = field(default_factory=dict)
-    relay_in_channels: dict[tuple[int, int], LocalIpcSignalChannel] = field(default_factory=dict)
+    relay_out_channels: dict[int, MultiplexedIpcSignalChannel] = field(default_factory=dict)
+    relay_in_channels: dict[int, MultiplexedIpcSignalChannel] = field(default_factory=dict)
 
 
 def encode_command(
@@ -840,10 +843,11 @@ def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any])
 
     unique_followers: set[int] = set()
     for req in reqs:
-        src_r = int(req["src_rank"])
         follower_r = int(req["follower"])
         shm_name = str(req["shm_name"])
-        state.relay_out_channels[(src_r, follower_r)] = LocalIpcSignalChannel(shm_name, create=True)
+        raw_srcs = req.get("src_ranks")
+        src_ranks = [int(s) for s in raw_srcs] if raw_srcs is not None else [int(req["src_rank"])]
+        state.relay_out_channels[follower_r] = MultiplexedIpcSignalChannel(shm_name, create=True, src_ranks=src_ranks)
         unique_followers.add(follower_r)
 
     exports: dict[str, Any] = {}
@@ -877,7 +881,11 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
     for src_rank_str, shm_name in cmd.get("ipc_signal_names_by_dst", {}).get(my_key, {}).items():
         state.local_channels[int(src_rank_str)] = LocalIpcSignalChannel(str(shm_name), create=False)
 
-    if cmd.get("clear_relay_out", False):
+    active_relay_leaders = cmd.get("active_relay_leaders")
+    should_clear_relay_out = bool(cmd.get("clear_relay_out", False)) or (
+        active_relay_leaders is not None and state.rollout_rank not in {int(r) for r in active_relay_leaders}
+    )
+    if should_clear_relay_out:
         for ch in state.relay_out_channels.values():
             ch.close()
         state.relay_out_channels.clear()
@@ -891,8 +899,11 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
         ch.close()
     state.relay_in_channels.clear()
     for item in cmd.get("relay_in_signals_by_dst", {}).get(my_key, ()):
-        state.relay_in_channels[(int(item["src_rank"]), int(item["relay_rank"]))] = LocalIpcSignalChannel(
-            str(item["shm_name"]), create=False
+        relay_r = int(item["relay_rank"])
+        raw_srcs = item.get("src_ranks")
+        src_ranks = [int(s) for s in raw_srcs] if raw_srcs is not None else [int(item["src_rank"])]
+        state.relay_in_channels[relay_r] = MultiplexedIpcSignalChannel(
+            str(item["shm_name"]), create=False, src_ranks=src_ranks
         )
 
     actor_endpoints = cmd.get("actor_endpoints", {})
@@ -949,24 +960,48 @@ def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict
 
         def send_relay_signal(src_r: int, ver: int, slot_id: int, followers: Sequence[int]) -> None:
             for follower_r in followers:
-                relay_out[(src_r, follower_r)].signal_ready(ver, slot_id)
+                relay_out[follower_r].signal_ready(src_r, ver, slot_id)
 
         def poll_relay_acks() -> list[tuple[int, int, int, int]]:
             acks: list[tuple[int, int, int, int]] = []
-            for (src_r, follower_r), ch in relay_out.items():
-                for ver, slot_id in ch.poll_ack():
+            for follower_r, ch in relay_out.items():
+                for src_r, ver, slot_id in ch.poll_ack():
                     acks.append((src_r, follower_r, ver, slot_id))
             return acks
 
         def poll_relay_in_signals() -> list[tuple[int, int, int, int]]:
             events: list[tuple[int, int, int, int]] = []
-            for (src_r, relay_r), ch in relay_in.items():
-                for ver, slot_id in ch.poll_ready():
+            for relay_r, ch in relay_in.items():
+                for src_r, ver, slot_id in ch.poll_ready():
                     events.append((src_r, relay_r, ver, slot_id))
             return events
 
         def send_relay_in_ack(src_r: int, relay_r: int, ver: int, slot_id: int) -> None:
-            relay_in[(src_r, relay_r)].signal_ack(ver, slot_id)
+            relay_in[relay_r].signal_ack(src_r, ver, slot_id)
+
+        def send_abort(ver: int) -> None:
+            if state.pool.agent is not None:
+                payload = pack_notif(ver, ABORT_SLOT_ID)
+                for peer_name in list(state.pool._peer_names.values()):
+                    try:
+                        state.pool.agent.send_notif(peer_name, payload)
+                    except Exception:
+                        pass
+            for ch in local_channels.values():
+                try:
+                    ch.signal_ack(ver, ABORT_SLOT_ID)
+                except Exception:
+                    pass
+            for ch in relay_out.values():
+                try:
+                    ch.signal_ready(ch.src_ranks[0], ver, ABORT_SLOT_ID)
+                except Exception:
+                    pass
+            for ch in relay_in.values():
+                try:
+                    ch.signal_ack(ch.src_ranks[0], ver, ABORT_SLOT_ID)
+                except Exception:
+                    pass
 
         run_receiver_slots_gpu(
             state.pool,
@@ -980,6 +1015,7 @@ def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict
             relay_ack_poll=poll_relay_acks if relay_out else None,
             relay_in_signal_poll=poll_relay_in_signals if relay_in else None,
             relay_in_ack_send=send_relay_in_ack if relay_in else None,
+            abort_send=send_abort,
             timeout_s=timeout_s,
             verify=verify,
         )

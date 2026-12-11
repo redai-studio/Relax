@@ -978,6 +978,9 @@ class UpdateWeightFromTensor:
             source_regions, m2l, candidate_specs, source_tensors = self._shard_p2p_source.collect_local_sources(
                 rank, megatron_local_weights, parallel_coords=self._shard_p2p_parallel_coords
             )
+            logical_total_bytes = self._shard_p2p_source.logical_model_bytes(
+                parallel_coords=self._shard_p2p_parallel_coords, rank=rank
+            )
             schedule = self._shard_p2p_driver.plan_and_bind(
                 rollout_engines=all_engines,
                 source_regions=source_regions,
@@ -987,6 +990,7 @@ class UpdateWeightFromTensor:
                 async_rpc_launcher=_launch_shard_p2p_rpc,
                 rpc_waiter=ray.get,
                 engine_gpu_counts=gpu_counts,
+                replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
             )
             direct_megatron, fallback_bytes = self._shard_p2p_source.finalize_fallback_plan(
                 rank=rank,

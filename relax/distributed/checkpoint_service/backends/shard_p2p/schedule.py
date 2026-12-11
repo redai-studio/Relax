@@ -713,21 +713,23 @@ def plan_global_writes(
     universe = set(all_logical_params) if all_logical_params is not None else seen_logical_targets
     fallback_logical = frozenset(universe - direct_logical)
 
-    # Single-replica direct / total bytes for accurate coverage reporting
+    # Single-replica logical direct / total bytes for consistent coverage reporting
+    # (uses logical shard areas so Rollout TP-replicated 1D norms/routers never skew direct_pct).
     rep0_id = min((ep.replica_id for ep in rollout_endpoints), default=0)
     rep0_ranks = {ep.rank for ep in rollout_endpoints if ep.replica_id == rep0_id}
     direct_replica_bytes = 0
-    for gid in accepted_geoms:
-        nb = geom_target_nbytes[gid]
-        for dst_r in dst_ranks_by_geom[gid]:
-            if dst_r in rep0_ranks:
-                direct_replica_bytes += nb
+    for lp in direct_logical:
+        for sg in shards_by_logical[lp]:
+            r_shape = sg.rep0.region.shard.shape
+            direct_replica_bytes += r_shape[0] * r_shape[1] * sg.rep0.region.itemsize
     if replica_total_bytes is not None:
         total_replica_bytes = int(replica_total_bytes)
     else:
         total_replica_bytes = sum(
             nb for (dst_r, _), (nb, _) in target_meta_by_rank_param.items() if dst_r in rep0_ranks
         )
+    if total_replica_bytes > 0 and direct_replica_bytes > total_replica_bytes:
+        direct_replica_bytes = total_replica_bytes
 
     # 5. Materialize compact per-src_rank int64 write arrays & gather remote topology stats
     dst_param_index: dict[str, int] = {}
@@ -1070,8 +1072,12 @@ def pack_source_slots(
     eff_relay_wave: Mapping[int, int] = relay_wave if relay_wave is not None else {}
     peer_rank_pos: dict[int, int] = {r: i for i, r in enumerate(peer_order)} if peer_order else {}
 
-    # 1. Split oversized writes with independent H2D span & RX lane payload limits and group by (wave, src_p, quant)
+    # 1. Split oversized writes with independent H2D span & RX lane payload limits and group by (wave, src_p, quant).
+    #    Co-locate same-host local IPC writes for `(src_p_idx, q_idx)` into that param's earliest remote wave
+    #    (if any) so multi-wave Colocate avoids loading the same CPU source tensor over H2D twice.
     by_wave_src_param: dict[int, dict[tuple[int, int], list[_WriteRec]]] = defaultdict(lambda: defaultdict(list))
+    local_by_src_param: dict[tuple[int, int], list[_WriteRec]] = defaultdict(list)
+    remote_waves_by_src_param: dict[tuple[int, int], set[int]] = defaultdict(set)
     for i in range(0, n_ints, _WRITE_STRIDE_INTS):
         dst_rank = arr[i]
         src_p_idx = arr[i + 1]
@@ -1085,21 +1091,31 @@ def pack_source_slots(
         itemsize = arr[i + 9]
         q_idx = arr[i + 10]
 
+        rec: _WriteRec = (dst_rank, dst_p_idx, src_off, dst_off, rows, row_bytes, src_stride, dst_stride, itemsize)
+        key = (src_p_idx, q_idx)
         relay_r = eff_dst_to_relay.get(dst_rank)
+        span_bytes = (rows - 1) * src_stride + row_bytes
         if relay_r is not None:
             lane = peer_rx_lane[relay_r]
             max_payload = min(slot_bytes, lane[1])
             wave_id = eff_relay_wave.get(relay_r, 0)
+            remote_waves_by_src_param[key].add(wave_id)
+            bucket = by_wave_src_param[wave_id][key]
+            if span_bytes <= slot_bytes and rows * row_bytes <= max_payload:
+                bucket.append(rec)
+            else:
+                bucket.extend(_split_row_chunks_rec(rec, slot_bytes, max_payload))
         else:
-            max_payload = slot_bytes
-            wave_id = 0
-        rec: _WriteRec = (dst_rank, dst_p_idx, src_off, dst_off, rows, row_bytes, src_stride, dst_stride, itemsize)
-        bucket = by_wave_src_param[wave_id][(src_p_idx, q_idx)]
-        span_bytes = (rows - 1) * src_stride + row_bytes
-        if span_bytes <= slot_bytes and rows * row_bytes <= max_payload:
-            bucket.append(rec)
-        else:
-            bucket.extend(_split_row_chunks_rec(rec, slot_bytes, max_payload))
+            bucket = local_by_src_param[key]
+            if span_bytes <= slot_bytes and rows * row_bytes <= slot_bytes:
+                bucket.append(rec)
+            else:
+                bucket.extend(_split_row_chunks_rec(rec, slot_bytes, slot_bytes))
+
+    for key, local_recs in local_by_src_param.items():
+        rw = remote_waves_by_src_param.get(key)
+        target_wave = min(rw) if rw else 0
+        by_wave_src_param[target_wave][key].extend(local_recs)
 
     # 2. Lane-aware + host-dedup block coalescing & slot bin-packing per wave
     slots: list[TransferSlot] = []

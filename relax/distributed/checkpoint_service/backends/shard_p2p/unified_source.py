@@ -376,6 +376,48 @@ def collect_direct_local_sources(
     return source_regions, megatron_to_logical, candidate_specs, source_tensors
 
 
+def compute_logical_model_bytes(
+    local_weights: Iterable[tuple[str, torch.Tensor]],
+    *,
+    parallel_coords: tuple[int, ...] | None = None,
+    gloo_group: Any = None,
+    rank: int = 0,
+) -> int:
+    """Compute exact single-replica logical model bytes across all Actor ranks
+    using Megatron parallel coordinates (`dp_r == 0` for non-experts with TP
+    deduplication, `edp_r == 0` for experts)."""
+    coords = (
+        parallel_coords if parallel_coords is not None else UnifiedMegatronSource._parallel_coords(global_rank=rank)
+    )
+    _pp_r, _ep_r, dp_r, tp_r, tp_sz, _etp_r, _etp_sz = coords[:7]
+    edp_r = coords[7] if len(coords) > 7 else dp_r
+
+    local_bytes = 0
+    for name, raw_tensor in local_weights:
+        nbytes = raw_tensor.numel() * raw_tensor.element_size()
+        if nbytes <= 0:
+            continue
+        if ".experts." in name:
+            if edp_r == 0:
+                local_bytes += nbytes
+        else:
+            if dp_r != 0:
+                continue
+            is_tp = bool(
+                getattr(raw_tensor, "tensor_model_parallel", False)
+                and getattr(raw_tensor, "parallel_mode", None) != "duplicated"
+                and tp_sz > 1
+            )
+            if is_tp or tp_r == 0:
+                local_bytes += nbytes
+
+    if gloo_group is not None and dist.is_initialized():
+        total_t = torch.tensor([local_bytes], dtype=torch.int64, device="cpu")
+        dist.all_reduce(total_t, op=dist.ReduceOp.SUM, group=gloo_group)
+        return int(total_t.item())
+    return local_bytes
+
+
 def resolve_direct_megatron_params(
     *,
     rank: int,
@@ -486,6 +528,26 @@ class UnifiedMegatronSource:
         else:
             edp_r = dp_r
         return (pp_r, ep_r, dp_r, tp_r, tp_sz, etp_r, etp_sz, edp_r)
+
+    def logical_model_bytes(self, *, parallel_coords: tuple[int, ...] | None = None, rank: int = 0) -> int:
+        """Compute exact single-replica logical model bytes from the Bridge
+        `ParamInfo` inventory (matches `finalize_fallback_plan`'s denominator
+        without extra collectives)."""
+        coords = parallel_coords if parallel_coords is not None else self._parallel_coords(global_rank=rank)
+        tp_sz = coords[4]
+        etp_sz = coords[6]
+        total = 0
+        for bucket in (*self.iterator._non_expert_buckets, *self.iterator._expert_buckets):
+            for info in bucket:
+                is_expert = ".experts." in info.name
+                expected_sz = etp_sz if is_expert else tp_sz
+                is_tp = bool(
+                    info.attrs.get("tensor_model_parallel", False)
+                    and info.attrs.get("parallel_mode") != "duplicated"
+                    and expected_sz > 1
+                )
+                total += info.size * expected_sz if is_tp else info.size
+        return total
 
     def collect_local_sources(
         self,

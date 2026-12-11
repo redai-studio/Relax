@@ -816,12 +816,12 @@ def test_host_ipc_relay_export_bind_and_retire_channels() -> None:
         encode_command("init_endpoint", {"slot_bytes": 4096, "allocate_rx": False, "base_rollout_rank": 1}),
     )
 
-    shm_name = f"rtst_{uuid.uuid4().hex[:8]}_0_0_1"
+    shm_name = f"rtst_{uuid.uuid4().hex[:8]}_0_1"
     control(
         leader_model,
         encode_command(
             "export_relay_ipc",
-            {"relay_requests_by_rank": {"0": [{"src_rank": 0, "follower": 1, "shm_name": shm_name}]}},
+            {"relay_requests_by_rank": {"0": [{"follower": 1, "src_ranks": [0, 7], "shm_name": shm_name}]}},
         ),
     )
     control(
@@ -832,20 +832,42 @@ def test_host_ipc_relay_export_bind_and_retire_channels() -> None:
                 "topology_fingerprint": "fp-relay",
                 "actor_endpoints": {},
                 "remote_srcs_by_dst": {"1": []},
-                "relay_in_signals_by_dst": {"1": [{"src_rank": 0, "relay_rank": 0, "shm_name": shm_name}]},
+                "relay_in_signals_by_dst": {"1": [{"relay_rank": 0, "src_ranks": [0, 7], "shm_name": shm_name}]},
+                "active_relay_leaders": [],
                 "param_table": [],
                 "slots_by_dst": {"1": []},
             },
         ),
     )
 
-    # Verify live SHM ready -> poll -> ack -> poll handshake between leader and follower
-    leader_ch = leader_model._relax_shard_p2p_state.relay_out_channels[(0, 1)]
-    follower_ch = follower_model._relax_shard_p2p_state.relay_in_channels[(0, 0)]
-    leader_ch.signal_ready(version=3, slot_id=2)
-    assert follower_ch.poll_ready() == [(3, 2)]
-    follower_ch.signal_ack(version=3, slot_id=2)
-    assert leader_ch.poll_ack() == [(3, 2)]
+    # Verify live multiplexed SHM ready -> poll -> ack -> poll handshake across multiple src_ranks
+    leader_ch = leader_model._relax_shard_p2p_state.relay_out_channels[1]
+    follower_ch = follower_model._relax_shard_p2p_state.relay_in_channels[0]
+    leader_ch.signal_ready(src_rank=0, version=3, slot_id=2)
+    leader_ch.signal_ready(src_rank=7, version=3, slot_id=5)
+    assert follower_ch.poll_ready() == [(0, 3, 2), (7, 3, 5)]
+    follower_ch.signal_ack(src_rank=7, version=3, slot_id=5)
+    follower_ch.signal_ack(src_rank=0, version=3, slot_id=2)
+    assert leader_ch.poll_ack() == [(7, 3, 5), (0, 3, 2)]
+
+    # Partial-engine rebind: leader_model is no longer in active_relay_leaders even when
+    # global clear_relay_out=False (other engines still relay) -> stale relay_out_channels MUST close & unlink!
+    control(
+        leader_model,
+        encode_command(
+            "bind_schedule",
+            {
+                "topology_fingerprint": "fp-rebind-no-leader",
+                "actor_endpoints": {},
+                "remote_srcs_by_dst": {"0": []},
+                "clear_relay_out": False,
+                "active_relay_leaders": [],
+                "param_table": [],
+                "slots_by_dst": {"0": []},
+            },
+        ),
+    )
+    assert leader_model._relax_shard_p2p_state.relay_out_channels == {}
 
     # Retire cleanly closes and unlinks SHM
     control(follower_model, encode_command("retire"))
