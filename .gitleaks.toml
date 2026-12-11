@@ -110,8 +110,6 @@ tags = ["internal", "ip", "private"]
   ]
 
 # Blackwell-series and H100 model names use memory + architecture profiles.
-# For reviewed compatibility keys, synthetic fixtures or upstream references, use
-# an inline gitleaks:allow comment with the reason nearby (suppresses the whole line).
 [[rules]]
 id = "nvidia-gpu-model"
 description = "Use GPU memory and architecture instead of Blackwell-series and H100 model names"
