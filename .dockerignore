@@ -44,7 +44,6 @@ htmlcov
 .ruff.toml
 
 # Documentation
-LICENSE
 AGENTS.md
 
 # Development files (note: docker/patch/* is needed by Dockerfile)
@@ -75,8 +74,7 @@ docker/README.md
 .travis.yml
 
 # Note: The following files are NOT excluded and will be included:
-# - pyproject.toml, setup.py (needed for pip install -e .)
-# - requirements.txt (dependency installation)
+# - pyproject.toml (package metadata and image dependencies)
 # - relax/, slime/, slime_plugins/, transfer_queue/ (core packages)
 # - examples/, scripts/, configs/ (runtime files)
 

@@ -6,7 +6,7 @@ HealthStatus supplies stable fault identities and completion receipts through it
 
 ## Enable the query endpoint
 
-The HTTP endpoint requires Uvicorn 0.36.0 or newer, as declared in `requirements.txt`. Earlier versions cannot load the custom event loop used for connection deadlines.
+The HTTP endpoint requires Uvicorn 0.36.0 or newer, as declared in `pyproject.toml`. Earlier versions cannot load the custom event loop used for connection deadlines.
 
 Add `--use-health-check --fault-events-enabled` to your existing training command. Both flags are required. The feature is off by default; requesting fault history without health checks prints a fixed warning and leaves collection disabled.
 

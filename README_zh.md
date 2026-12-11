@@ -157,7 +157,7 @@ docker run -it --gpus all --ipc=host --network=host \
 
 # 容器内克隆仓库并安装
 git clone https://github.com/redai-studio/Relax.git /root/Relax
-cd /root/Relax && pip install -e .
+cd /root/Relax && python -m pip install --no-deps -e .
 ```
 
 > 📖 关于 GPU 驱动要求、多节点部署与持久化存储挂载，请参阅 [安装指南](docs/zh/guide/installation.md)。

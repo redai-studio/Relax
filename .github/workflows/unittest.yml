@@ -68,7 +68,7 @@ jobs:
           dockerfile: docker/Dockerfile.cu13
           build-args: GPU_ARCH=hopper
           # Include patch targets as well as the symlinks under patch/latest.
-          hash-key: ${{ hashFiles('docker/Dockerfile.cu13', '.dockerignore', 'requirements.txt', 'docker/patch/**', 'docker/scripts/**', 'relax/backends/megatron/kernels/int4_qat/**', '.github/actions/prepare-image/action.yml') }}
+          hash-key: ${{ hashFiles('docker/Dockerfile.cu13', '.dockerignore', 'pyproject.toml', 'docker/patch/**', 'docker/scripts/**', 'relax/backends/megatron/kernels/int4_qat/**', '.github/actions/prepare-image/action.yml') }}
 
       - name: Acquire test devices
         if: matrix.gpus > 0
@@ -126,6 +126,9 @@ jobs:
 
       - name: Prepare workspace
         run: docker exec "$CI_CONTAINER_NAME" cp -a --no-preserve=ownership /source/. /workspace/Relax/
+
+      - name: Install test dependencies
+        run: docker exec "$CI_CONTAINER_NAME" python -m pip install --group test
 
       - name: Show GPUs
         if: matrix.gpus > 0

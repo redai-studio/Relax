@@ -57,7 +57,7 @@ python -m relax.entrypoints.visualize <save>/rollout_result --port 8080
 python -m relax.entrypoints.visualize <save>/rollout_result --tui
 ```
 
-依赖额外的 `textual` 和 `rich` 包（`pip install textual rich`），没有写进 `requirements.txt`，只用 Web 的同学不会被影响。
+依赖额外的 `textual` 和 `rich` 包（`pip install textual rich`），没有写进 `pyproject.toml`，只用 Web 的同学不会被影响。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|

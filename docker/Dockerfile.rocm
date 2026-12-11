@@ -118,7 +118,7 @@ RUN pip install --no-cache-dir --no-deps --target=/tmp/mc "mooncake-transfer-eng
 # Relax's SGLang patch (shared with Dockerfile.cu13), then the ROCm fix: disable the aiter fused
 # qk-norm+mrope decode path, which breaks Qwen3-VL.
 # The base's editable install already used its ROCm pyproject.toml; Relax's Transformers and
-# tokenizers pins in that file are applied from rocm-runtime-requirements.txt instead.
+# tokenizers pins in that file are applied from the ROCm image requirements in pyproject.toml instead.
 COPY docker/patch/sglang/v0.5.21.patch /tmp/sglang.patch
 COPY docker/patch/rocm/sglang-v0.5.21-rocm.patch /tmp/sglang-rocm.patch
 RUN cd /sgl-workspace/sglang && \
@@ -177,17 +177,13 @@ RUN wget -q https://github.com/apptainer/apptainer/releases/download/v1.4.1/appt
     rm apptainer_1.4.1_amd64.deb && \
     rm -rf /var/lib/apt/lists/*
 
-# Pin the base's ROCm builds so Relax dependencies cannot replace them; the base's
-# PIP_CONSTRAINT only covers torch, torchaudio and torchvision. requirements.txt's NumPy 1,
-# PyArrow, huggingface_hub and av pins would downgrade the base's NumPy 2 stack, so the base
-# versions are kept, as Dockerfile.cu13 rewrites the same pins for its CUDA 13 base.
-COPY requirements.txt /tmp/requirements.txt
-COPY docker/rocm-runtime-requirements.txt /opt/relax/rocm-runtime-requirements.txt
+# Preserve the ROCm base ABI when installing Relax and example dependencies.
+COPY pyproject.toml docker/scripts/image_requirements.py /opt/relax/
 RUN --mount=type=bind,source=docker/patch/transferqueue/9784ad0-assignment-transform.patch,target=/tmp/tq-assignment.patch \
     python -c 'import importlib.metadata as m; keep = ("torch", "torchvision", "torchaudio", "triton", "numpy", "sglang", "sglang-router", "transformer-engine", "apex", "flash-attn", "aiter"); print("\n".join("{}=={}".format(d.metadata["Name"], d.version) for d in m.distributions() if d.metadata["Name"].lower().replace("_", "-") in keep))' > /tmp/rocm-constraints.txt && \
-    sed -i -e '/^numpy</d' -e '/^pyarrow==/d' -e '/^huggingface_hub==/d' -e '/^av==/d' /tmp/requirements.txt && \
+    python /opt/relax/image_requirements.py /opt/relax/pyproject.toml --platform rocm > /tmp/requirements.txt && \
     pip install --no-cache-dir -c "$PIP_CONSTRAINT" -c /tmp/rocm-constraints.txt \
-        -r /tmp/requirements.txt -r /opt/relax/rocm-runtime-requirements.txt && \
+        -r /tmp/requirements.txt && \
     rm /tmp/requirements.txt && \
     pip install --no-cache-dir --no-deps tensordict==0.10.0 pyvers==0.1.0 && \
     pip install --no-cache-dir --no-deps "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@9784ad0d8a5f0db93ff8326379ab2a6d06e640a0" && \

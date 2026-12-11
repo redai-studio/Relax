@@ -75,7 +75,7 @@ FlowGRPO 的数学部分（`flow_sde_transition_moments`、`flow_sde_log_prob`�
 
 ### Docker 镜像
 
-生成式路径运行在标准 Relax 训练镜像里。该镜像以 `lmsysorg/sglang:v0.5.15.post1-cu129` 为基线，应用 `docker/patch/sglang/v0.5.15.post1.patch`，并从 `requirements.txt` 安装 diffusion 运行时依赖。
+生成式路径运行在标准 Relax 训练镜像里。该镜像以 `lmsysorg/sglang:v0.5.15.post1-cu129` 为基线，应用 `docker/patch/sglang/v0.5.15.post1.patch`，并从 `pyproject.toml` 安装 diffusion 运行时依赖。
 
 ```bash
 docker build -f docker/Dockerfile -t relax:latest .

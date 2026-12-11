@@ -6,7 +6,7 @@ HealthStatus 通过既有健康查询提供稳定故障身份和完成回执，C
 
 ## 启用查询
 
-HTTP 端点要求 Uvicorn 0.36.0 或更新版本，已在 `requirements.txt` 声明。更早版本无法加载用于连接期限控制的自定义事件循环。
+HTTP 端点要求 Uvicorn 0.36.0 或更新版本，已在 `pyproject.toml` 声明。更早版本无法加载用于连接期限控制的自定义事件循环。
 
 在已有训练命令中增加 `--use-health-check --fault-events-enabled`。功能默认关闭；只开启故障历史而未开启健康检查时，记录固定提示并保持采集关闭。
 

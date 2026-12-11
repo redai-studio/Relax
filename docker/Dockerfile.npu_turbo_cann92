@@ -176,10 +176,12 @@ FROM train AS relax
 
 WORKDIR /root
 
-COPY requirements.txt /tmp/requirements.txt
+COPY pyproject.toml docker/scripts/image_requirements.py /opt/relax/
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
+    python /opt/relax/image_requirements.py /opt/relax/pyproject.toml > /tmp/requirements.txt && \
     pip install -r /tmp/requirements.txt --no-cache-dir && \
-    pip_install ray==2.55.1 protobuf==6.33.6 fastokens==0.3.1
+    python /opt/relax/image_requirements.py /opt/relax/pyproject.toml --platform ascend --late > /tmp/ascend-requirements.txt && \
+    pip_install -r /tmp/ascend-requirements.txt
 
 COPY docker/npu_patch/fsdpturbo.patch /root/Relax/docker/npu_patch/
 

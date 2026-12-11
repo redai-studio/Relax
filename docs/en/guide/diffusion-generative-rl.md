@@ -75,7 +75,7 @@ The FlowGRPO math (`flow_sde_transition_moments`, `flow_sde_log_prob`, `replay_t
 
 ### Docker image
 
-The generative path runs in the standard Relax training image. That image starts from `lmsysorg/sglang:v0.5.15.post1-cu129`, applies `docker/patch/sglang/v0.5.15.post1.patch`, and installs the diffusion runtime dependencies from `requirements.txt`.
+The generative path runs in the standard Relax training image. That image starts from `lmsysorg/sglang:v0.5.15.post1-cu129`, applies `docker/patch/sglang/v0.5.15.post1.patch`, and installs the diffusion runtime dependencies from `pyproject.toml`.
 
 ```bash
 docker build -f docker/Dockerfile -t relax:latest .

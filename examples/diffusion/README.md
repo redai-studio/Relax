@@ -65,7 +65,7 @@ The diffusion-specific delta in the combined patch covers:
   DiT to LoRA layers.
 
 The standard Relax image installs the diffusion/LoRA runtime dependencies from
-`requirements.txt`, including `diffusers>=0.37.0`, `imageio[ffmpeg]`,
+`pyproject.toml`, including `diffusers>=0.37.0`, `imageio[ffmpeg]`,
 `soundfile`, and `peft>=0.20.0,<0.21.0`. A fresh node should use this image
 instead of installing these packages locally.
 

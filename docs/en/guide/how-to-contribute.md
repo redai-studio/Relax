@@ -40,15 +40,13 @@ See the [installation guide](./installation.md) for environment requirements.
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
 
-# Install dependencies
-pip install -r requirements.txt
+# Install the example and test dependencies (pip 25.1+)
+python -m pip install 'pip>=25.1'
+python -m pip install -e '.[examples]' --group test
 
 # Install pre-commit and register Git hooks
 pip install pre-commit
 pre-commit install
-
-# Install Relax in development mode
-pip install -e .
 ```
 
 ### 3. Run an Example Experiment
