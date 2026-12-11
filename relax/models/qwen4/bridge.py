@@ -12,7 +12,7 @@ from transformers import AutoConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 
-# Transformers 5.16 in the training image only registers the experimental schema.
+# Transformers 5.16 and 5.23 only register the experimental schema.
 # Drop these aliases once all supported images register qwen4_moe natively.
 if "qwen4_moe" not in CONFIG_MAPPING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import (
@@ -30,9 +30,8 @@ if "qwen4_moe" not in CONFIG_MAPPING:
     class Qwen4MoeConfig(Qwen4ExpConfig):
         model_type = "qwen4_moe"
         sub_configs = {"text_config": Qwen4MoeTextConfig, "vision_config": Qwen4MoeVisionConfig}
-        if hasattr(Qwen4ExpConfig, "sub_configs_defaults"):
-            # Transformers 5.23 builds nested configs from this newer schema.
-            sub_configs_defaults = sub_configs
+        # Transformers 5.16 reads sub_configs directly, while 5.23 resolves sub_configs_defaults.
+        sub_configs_defaults = sub_configs
 
     AutoConfig.register(Qwen4MoeConfig.model_type, Qwen4MoeConfig)
 
