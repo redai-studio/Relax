@@ -25,5 +25,5 @@ Start at the import or executable that needs the package. Check the training pro
 ## Verify at the consuming entry point
 
 - In the matching base image, exercise the affected Docker target with its actual constraints. For a quick check of a platform group alone, use e.g. `pip install --dry-run --group cu13` from the checkout. An import or a training smoke test in the built image checks native ABI compatibility.
-- For example changes, run the named recipe's smallest real import or data preparation step. For test tooling, exercise `pip install --group test` and the affected pytest suite.
+- When moving a dependency to `examples`, test the affected framework path with a wheel installed without extras. The runtime images install both dependency sets. For example changes, run the named recipe's smallest real import or data preparation step. For test tooling, exercise `pip install --group test` and the affected pytest suite.
 - For packaging changes, build an sdist and a wheel from that sdist, install the wheel and an editable checkout in separate environments, and check the distribution version, extras and affected package data. Repeat from a release tag when changing the VCS version configuration.

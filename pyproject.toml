@@ -33,6 +33,7 @@ dependencies = [
     "opentelemetry-exporter-otlp>=1.45.0,<1.46",
     "apprise",
     "clearml==2.1.3",
+    "pandas",  # ClearML metrics and examples/on_policy_distillation/{eopd,mopd} parquet data.
     "numpy<2",
     "requests",
     "pydantic",
@@ -62,6 +63,7 @@ dependencies = [
     "loguru",
     "av==17.0.0",
     "transformers",
+    "jinja2",  # GLM SFT chat templates and examples/retool_agentic/protocol.py.
     "huggingface-hub==1.7.2",
     "blessed==1.38.0",
     "gpustat",
@@ -80,9 +82,7 @@ Repository = "https://github.com/redai-studio/Relax"
 [project.optional-dependencies]
 examples = [
     "datasets",  # examples/algorithms/score-centering and examples/retool data preparation
-    "jinja2",    # examples/retool_agentic/protocol.py renders the tool protocol
     "openai",    # examples/deepeyes_agentic and examples/search_r1 call the rollout API
-    "pandas",    # examples/on_policy_distillation/{eopd,mopd} prepare parquet data
 ]
 
 [dependency-groups]
