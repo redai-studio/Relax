@@ -9,7 +9,7 @@ description: 修改或审查 Relax 的 Dockerfile、镜像构建脚本及依赖�
 
 ## CUDA 驱动库
 
-- 公开镜像保留基础镜像自带的 CUDA forward compatibility 包，默认使用宿主机提供的驱动库。构建时移除基础镜像预设的 compat 搜索路径，启动脚本沿用运行环境提供的库路径。
+- 公开镜像默认使用宿主机提供的驱动库。不要在公开镜像中把 CUDA compat 目录加入镜像默认的 `LD_LIBRARY_PATH` 或系统动态库搜索路径。
 - 无 GPU 的 CPU 测试导入 CUDA 扩展时，可以仅在测试进程中加入 `${CUDA_HOME}/compat`。
 
 ## 把高频变更放在后面
