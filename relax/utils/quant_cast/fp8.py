@@ -46,6 +46,17 @@ def block_fp8(weight: torch.Tensor, block_size: list[int]) -> tuple[torch.Tensor
     return qweight, scale
 
 
+def dequantize_block_fp8(weight: torch.Tensor, scale: torch.Tensor, block_size: int = 128) -> torch.Tensor:
+    """Dequantize a validated block-scaled matrix to contiguous BF16."""
+    rows, cols = weight.shape
+    grid_rows, grid_cols = scale.shape
+    padded_rows, padded_cols = grid_rows * block_size, grid_cols * block_size
+    values = F.pad(weight.float(), (0, padded_cols - cols, 0, padded_rows - rows))
+    values = values.view(grid_rows, block_size, grid_cols, block_size)
+    values.mul_(scale.float()[:, None, :, None])
+    return values.view(padded_rows, padded_cols)[:rows, :cols].to(torch.bfloat16).contiguous()
+
+
 def channel_fp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     channel_max = torch.max(weight.abs(), dim=-1, keepdim=True)[0]
     scale = channel_max.to(torch.float32).clamp(min=1e-12) / FP8_MAX
