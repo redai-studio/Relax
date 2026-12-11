@@ -963,35 +963,93 @@ class UpdateWeightFromTensor:
                 )
 
         if self._shard_p2p_driver is None or self._shard_p2p_bound_engines != tuple(all_engines):
-            if self._shard_p2p_driver is not None:
-                self._shard_p2p_driver.close()
             slot_bytes = max(1, int(getattr(self.args, "shard_p2p_staging_buffer_size", 128))) * 1024 * 1024
+            if self._shard_p2p_driver is None or self._shard_p2p_driver.slot_bytes != slot_bytes:
+                if self._shard_p2p_driver is not None:
+                    self._shard_p2p_driver.close()
+                self._shard_p2p_driver = ColocateShardP2PDriver(
+                    rank=rank,
+                    local_rank=cur_device.index or 0,
+                    world_size=world_size,
+                    gloo_group=gloo_group,
+                    slot_bytes=slot_bytes,
+                    device=cur_device,
+                )
             self._shard_p2p_source = UnifiedMegatronSource(self._hf_weight_iterator, self.args)
-            self._shard_p2p_driver = ColocateShardP2PDriver(
-                rank=rank,
-                local_rank=cur_device.index or 0,
-                world_size=world_size,
-                gloo_group=gloo_group,
-                slot_bytes=slot_bytes,
-                device=cur_device,
-            )
             source_regions, m2l, candidate_specs, source_tensors = self._shard_p2p_source.collect_local_sources(
                 rank, megatron_local_weights, parallel_coords=self._shard_p2p_parallel_coords
             )
             logical_total_bytes = self._shard_p2p_source.logical_model_bytes(
                 parallel_coords=self._shard_p2p_parallel_coords, rank=rank
             )
-            schedule = self._shard_p2p_driver.plan_and_bind(
-                rollout_engines=all_engines,
-                source_regions=source_regions,
-                all_logical_params=sorted(candidate_specs.keys()),
-                rpc_caller=_call_shard_p2p_rpc,
-                candidate_specs=candidate_specs,
-                async_rpc_launcher=_launch_shard_p2p_rpc,
-                rpc_waiter=ray.get,
-                engine_gpu_counts=gpu_counts,
-                replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
-            )
+            try:
+                schedule = self._shard_p2p_driver.plan_and_bind(
+                    rollout_engines=all_engines,
+                    source_regions=source_regions,
+                    all_logical_params=sorted(candidate_specs.keys()),
+                    rpc_caller=_call_shard_p2p_rpc,
+                    candidate_specs=candidate_specs,
+                    async_rpc_launcher=_launch_shard_p2p_rpc,
+                    rpc_waiter=ray.get,
+                    engine_gpu_counts=gpu_counts,
+                    replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
+                )
+            except Exception as exc:
+                # Planning/binding failed BEFORE touching any Rollout weights:
+                # best-effort retire partially initialized Rollout state (rx_buf / SHM),
+                # disable Shard P2P cleanly across all Actor ranks, restore native NCCL PGs,
+                # and finish this step via native colocated HF chunk streaming.
+                if rank == 0:
+                    logger.warning(
+                        "[Shard P2P] plan_and_bind failed (%s); retiring Rollout Shard P2P state and falling back to native",
+                        exc,
+                    )
+                    if all_engines:
+                        from relax.backends.sglang.shard_p2p_loader import encode_command
+
+                        retire_cmd = encode_command("retire")
+                        retire_refs: list[ObjectRef] = []
+                        for eng in all_engines:
+                            try:
+                                retire_refs.append(_launch_shard_p2p_rpc(eng, retire_cmd))
+                            except Exception:
+                                pass
+                        if retire_refs:
+                            drain_ipc_refs(retire_refs)
+                dist.barrier(group=gloo_group)
+                self._use_shard_p2p = False
+                if self._shard_p2p_driver is not None:
+                    self._shard_p2p_driver.close()
+                    self._shard_p2p_driver = None
+                self._shard_p2p_source = None
+                self._shard_p2p_bound_engines = ()
+                for pg in getattr(self, "process_groups_for_update", None) or ():
+                    pg._keep_alive_for_weight_sync = False
+                self.process_groups_for_update = None
+                self._sync_groups_configured = False
+                self._shard_p2p_fallback_group_kinds = frozenset()
+                if cur_device.type == "cuda":
+                    clear_memory()
+                if getattr(self.args, "offload_train", False):
+                    reload_process_groups(
+                        timeout_minutes=getattr(self.args, "distributed_timeout_minutes", 30),
+                        process_groups=None,
+                    )
+                self._configure_sync_process_groups()
+                self._send_hf_chunk_stream(self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights))
+                dist.barrier(group=gloo_group)
+                defer_generation = (
+                    getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid
+                )
+                self._call_engines_and_wait(all_engines, "end_weight_update")
+                self._call_engines_and_wait(
+                    all_engines, "update_weight_version", weight_version=str(self.weight_version)
+                )
+                if not defer_generation:
+                    self._call_engines_and_wait(all_engines, "continue_generation")
+                dist.barrier(group=gloo_group)
+                self._hf_weight_iterator.param_filter.complete(("rollout",))
+                return
             direct_megatron, fallback_bytes = self._shard_p2p_source.finalize_fallback_plan(
                 rank=rank,
                 world_size=world_size,

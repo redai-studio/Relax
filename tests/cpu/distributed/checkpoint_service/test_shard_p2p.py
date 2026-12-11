@@ -3232,3 +3232,188 @@ def test_device_direct_plan_and_bind_failure_gracefully_falls_back_to_native(mon
     assert len(native_calls) == 1
     assert native_calls[0]["rollout_only"] is True
     assert native_calls[0]["actor_fwd_only"] is False
+
+
+def test_colocate_driver_reuse_on_rebind_and_plan_and_bind_fallback(monkeypatch) -> None:
+    """Colocate `_update_weights_shard_p2p` reuses the existing driver across
+    rollout engine replacement when `slot_bytes` is unchanged, and falls back
+    cleanly to native HF chunk sync (retiring Rollout and reloading NCCL PGs)
+    if `plan_and_bind` fails."""
+    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
+    pytest.importorskip(
+        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
+    )
+    import torch.distributed as dist
+
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
+    from relax.backends.sglang.shard_p2p_loader import decode_command
+    from relax.distributed.checkpoint_service.backends.shard_p2p import colocate_driver as cd_mod
+    from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as us_mod
+    from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import SlotSchedule
+
+    monkeypatch.setattr(uw, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(uw, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(dist, "barrier", lambda group=None: None)
+    monkeypatch.setattr(
+        uw.MultiprocessingSerializer, "serialize", staticmethod(lambda payload, output_str=True: payload)
+    )
+    monkeypatch.setattr(uw, "drain_ipc_refs", lambda refs: [r() for r in refs if not _swallow_call(r)])
+
+    def _swallow_call(fn):
+        try:
+            fn()
+        except Exception:
+            return True
+        return False
+
+    monkeypatch.setattr(
+        us_mod.UnifiedMegatronSource, "collect_local_sources", lambda self, *_a, **_k: ([], {}, {}, {})
+    )
+    monkeypatch.setattr(us_mod.UnifiedMegatronSource, "logical_model_bytes", lambda self, *_a, **_k: 0)
+    monkeypatch.setattr(
+        us_mod.UnifiedMegatronSource, "finalize_fallback_plan", lambda self, *_a, **_k: (frozenset(), 0)
+    )
+    monkeypatch.setattr(us_mod.UnifiedMegatronSource, "iter_fallback_hf_chunks", lambda self, *_a, **_k: iter(()))
+
+    reloaded_pgs: list[object] = []
+    monkeypatch.setattr(uw, "reload_process_groups", lambda **kw: reloaded_pgs.append(kw))
+
+    driver_closes: list[int] = []
+    orig_close = cd_mod.ColocateShardP2PDriver.close
+
+    def _track_close(self) -> None:
+        driver_closes.append(id(self))
+        orig_close(self)
+
+    monkeypatch.setattr(cd_mod.ColocateShardP2PDriver, "close", _track_close)
+
+    # Phase 1: Rebind after Rollout engine replacement reuses existing driver when slot_bytes matches
+    dummy_schedule = SlotSchedule(
+        topology_fingerprint="fp-rebind-test",
+        slot_bytes=128 * 1024 * 1024,
+        slots_by_src={},
+        slots_by_dst={},
+        direct_logical_params=frozenset(),
+        fallback_logical_params=frozenset(),
+        host_allgather_groups=(),
+        rank_to_leader={},
+        total_local_bytes=0,
+        total_remote_bytes=0,
+    )
+    plan_calls = [0]
+
+    def _ok_plan_and_bind(self, **_kwargs):
+        plan_calls[0] += 1
+        self.schedule = dummy_schedule
+        return dummy_schedule
+
+    monkeypatch.setattr(cd_mod.ColocateShardP2PDriver, "plan_and_bind", _ok_plan_and_bind)
+    monkeypatch.setattr(cd_mod.ColocateShardP2PDriver, "sync_direct_weights", lambda self, **_k: None)
+
+    retire_ops: list[str] = []
+
+    class _FakeColocateEngine:
+        def __init__(self, fail_retire: bool = False) -> None:
+            self.fail_retire = fail_retire
+            self.update_weights_from_tensor = SimpleNamespace(remote=self._remote)
+
+        def _remote(self, **body):
+            cmd = decode_command(body["serialized_named_tensors"][0])
+            retire_ops.append(str(cmd["op"]))
+
+            def _resolve():
+                if self.fail_retire:
+                    raise RuntimeError("engine dead during retire")
+                return {"success": True, "message": '{"op":"retire","replies":[]}'}
+
+            return _resolve
+
+    engine_calls: list[str] = []
+    sent_streams: list[list[object]] = []
+    completed_filters: list[tuple[str, ...]] = []
+    configured_pg_calls = [0]
+
+    updater = object.__new__(uw.UpdateWeightFromTensor)
+    updater.args = SimpleNamespace(
+        shard_p2p_staging_buffer_size=128,
+        check_shard_p2p_weight_consistency=False,
+        rollout_num_gpus_per_engine=1,
+        update_weight_buffer_size=128 * 1024 * 1024,
+        offload_train=True,
+        colocate=True,
+        hybrid=False,
+        inference_recovery=False,
+        distributed_timeout_minutes=30,
+    )
+    updater.weight_version = 0
+    updater._use_shard_p2p = True
+    updater._colocate_gpu_counts = (1, 1)
+    updater.rollout_engines = [_FakeColocateEngine(), _FakeColocateEngine()]
+    updater.weights_getter = lambda: {}
+    updater._shard_p2p_driver = None
+    updater._shard_p2p_source = None
+    updater._shard_p2p_bound_engines = ()
+    updater._shard_p2p_parallel_coords = (0, 0, 0, 0, 1, 0, 1, 0)
+    updater._shard_p2p_sync_seq = 0
+    updater._shard_p2p_fallback_group_kinds = frozenset()
+    fake_pg = SimpleNamespace(_keep_alive_for_weight_sync=True)
+    updater.process_groups_for_update = (fake_pg,)
+    updater._sync_groups_configured = False
+    updater._hf_weight_iterator = SimpleNamespace(
+        _vanilla_key_map={},
+        param_filter=SimpleNamespace(
+            begin=lambda *_a, **_k: None,
+            complete=lambda consumers: completed_filters.append(tuple(consumers)),
+        ),
+        get_hf_weight_chunks=lambda _w: iter([[("fallback.w", torch.ones(2))]]),
+    )
+    updater._call_engines_and_wait = lambda _engines, method, **_kw: engine_calls.append(method)
+    updater._send_hf_chunk_stream = lambda it: sent_streams.append(list(it))
+    updater._retain_shard_p2p_fallback_groups = lambda **_kw: None
+    updater._configure_sync_process_groups = lambda: configured_pg_calls.__setitem__(0, configured_pg_calls[0] + 1)
+
+    updater._update_weights_shard_p2p()
+    first_driver = updater._shard_p2p_driver
+    assert first_driver is not None
+    assert plan_calls[0] == 1
+    assert driver_closes == []
+
+    # Simulate Rollout engine replacement -> triggers rebind while REUSING the same driver!
+    updater.rollout_engines = [updater.rollout_engines[0], _FakeColocateEngine(fail_retire=True)]
+    updater._update_weights_shard_p2p()
+    assert updater._shard_p2p_driver is first_driver
+    assert plan_calls[0] == 2
+    assert driver_closes == []
+
+    # Phase 2: plan_and_bind fails on a subsequent rebind -> retires Rollout, reloads PGs, falls back to native
+    def _boom_plan_and_bind(self, **_kwargs):
+        raise RuntimeError("UCX transport init failed")
+
+    monkeypatch.setattr(cd_mod.ColocateShardP2PDriver, "plan_and_bind", _boom_plan_and_bind)
+    updater._shard_p2p_bound_engines = ()
+    engine_calls.clear()
+    sent_streams.clear()
+    completed_filters.clear()
+
+    updater._update_weights_shard_p2p()
+    assert retire_ops == ["retire", "retire"]
+    assert updater._use_shard_p2p is False
+    assert updater._shard_p2p_driver is None
+    assert updater._shard_p2p_source is None
+    assert id(first_driver) in driver_closes
+    assert fake_pg._keep_alive_for_weight_sync is False
+    assert len(reloaded_pgs) == 1
+    assert reloaded_pgs[0]["process_groups"] is None
+    assert configured_pg_calls[0] == 1
+    assert len(sent_streams) == 1 and len(sent_streams[0]) == 1
+    assert engine_calls == [
+        "pause_generation",
+        "flush_cache",
+        "begin_weight_update",
+        "end_weight_update",
+        "update_weight_version",
+        "continue_generation",
+    ]
+    assert completed_filters == [("rollout",)]
