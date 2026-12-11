@@ -217,7 +217,7 @@ ARG ENABLE_SGLANG_PATCH=1
 ARG HYBRID_EP_COMMIT
 ENV RELAX_HYBRID_EP_COMMIT=${HYBRID_EP_COMMIT}
 
-ARG MEGATRON_BRIDGE_COMMIT=6862ee170a2569607e8ebc5dde91f119779093ca
+ARG MEGATRON_BRIDGE_COMMIT=137121984ab50b00c7ee5ba38af9086b0ed2faab
 ENV MEGATRON_BRIDGE_COMMIT=${MEGATRON_BRIDGE_COMMIT} \
     PYTHONPATH=/root/Megatron-LM/
 
@@ -229,7 +229,12 @@ RUN rm -rf /root/Megatron-LM && git clone https://github.com/NVIDIA-NeMo/Megatro
     rsync -avP /root/Megatron-Bridge/3rdparty/Megatron-LM/megatron/ /root/Megatron-LM/megatron/ && \
     rm -rf /root/Megatron-Bridge
 
-RUN wget -q https://github.com/apptainer/apptainer/releases/download/v1.4.1/apptainer_1.4.1_amd64.deb \
+# Use HTTPS for the stock Ubuntu archives behind build proxies.
+RUN for sources in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do \
+        [ -f "$sources" ] || continue; \
+        sed -i 's#http://\(archive\|security\)\.ubuntu\.com/#https://\1.ubuntu.com/#g' "$sources" || exit 1; \
+    done \
+    && wget -q https://github.com/apptainer/apptainer/releases/download/v1.4.1/apptainer_1.4.1_amd64.deb \
     && apt-get update \
     && apt-get install -y --no-install-recommends ./apptainer_1.4.1_amd64.deb \
     && rm apptainer_1.4.1_amd64.deb \
@@ -243,7 +248,7 @@ RUN --mount=type=bind,from=transferqueue_builder,source=/opt/tq-wheels,target=/t
     pip install -r /tmp/requirements.txt --no-cache-dir && \
     pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
     python -m pip install --no-index --no-deps --force-reinstall \
-        /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready3-py3-none-any.whl
+        /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4-py3-none-any.whl
 
 # MCore's pinned revision requires the NVRx 0.6 async checkpoint API.
 # Build the fixed v0.6.0 source for bases older than the wheel's glibc 2.39.
@@ -275,8 +280,10 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router
 # The complete CUDA patch retains its provenance in the final image.
 COPY docker/patch/${PATCH_VERSION}/megatron.patch /root/Megatron-LM/megatron.patch
 RUN cd /root/Megatron-LM && \
-    sed -n '/^# BEGIN common$/,/^# END common$/p' megatron.patch | git apply --check - && \
-    sed -n '/^# BEGIN common$/,/^# END common$/p' megatron.patch | git apply - && \
+    for profile in common cu13; do \
+        sed -n "/^# BEGIN $profile\$/,/^# END $profile\$/p" megatron.patch | git apply --check - && \
+        sed -n "/^# BEGIN $profile\$/,/^# END $profile\$/p" megatron.patch | git apply - || exit 1; \
+    done && \
     sha256sum megatron.patch > /etc/relax-megatron-patch.sha256 && \
     python -m compileall -q megatron && \
     apt update && apt install -y jq
@@ -322,10 +329,10 @@ RUN python -c 'import importlib.metadata as m; print("\n".join("{}=={}".format(d
     pip install --no-cache-dir setuptools-scm==9.2.2 && \
     SGLANG_BUILD_RUST_EXTS=none SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=0.5.21 \
         pip install --no-cache-dir --no-deps --no-build-isolation -e /sgl-workspace/sglang/python && \
-    pip install --no-cache-dir -c /tmp/cu12-abi-constraints.txt transformers==5.16.0 tokenizers==0.23.2 && \
+    pip install --no-cache-dir -c /tmp/cu12-abi-constraints.txt transformers==5.23.0 tokenizers==0.23.2 && \
     pip uninstall -y nvidia-cuda-nvcc && \
     python -c 'from importlib.metadata import version; \
-        assert version("transformers") == "5.16.0"; assert version("tokenizers") == "0.23.2"; \
+        assert version("transformers") == "5.23.0"; assert version("tokenizers") == "0.23.2"; \
         assert version("sglang") == "0.5.21"; \
         from transformers.models.auto.configuration_auto import CONFIG_MAPPING; \
         assert CONFIG_MAPPING["qwen4_exp"].model_type == "qwen4_exp"; \

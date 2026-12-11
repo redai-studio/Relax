@@ -535,7 +535,7 @@ class BoundedApptainerEnvironment(SingularityEnvironment):
                 pass
             try:
                 await asyncio.wait_for(
-                    self._server_process.wait(), timeout=11.0 if _resource_release_termination_profile() else 3.0
+                    self._server_process.wait(), timeout=25.0 if _resource_release_termination_profile() else 3.0
                 )
             except asyncio.TimeoutError:
                 cleanup["term_timeout"] = True
