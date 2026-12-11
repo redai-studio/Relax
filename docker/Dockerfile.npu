@@ -320,14 +320,14 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router
 
 COPY requirements.txt /tmp/requirements.txt
 # Keep the final resolver consistent with the pinned NPU stack. grpcio's
-# reflection/health packages require protobuf >=7.35.1; datasets with the
-# shared PyArrow 14 pin requires an older fsspec; Energon requires s3fs; pin the
-# s3fs/aiobotocore/boto set together; triton-ascend pins psutil; pyvers caps
-# packaging; profiler/FLA imports need their runtime deps.
+# reflection/health packages require protobuf >=7.35.1; datasets 2.21 raises
+# the shared PyArrow baseline to 15 and needs fsspec 2024.3.1; Energon requires
+# s3fs; pin the s3fs/aiobotocore/boto set together; triton-ascend pins psutil;
+# pyvers caps packaging; profiler/FLA imports need their runtime deps.
 RUN pip install -r /tmp/requirements.txt --no-cache-dir --constraint /tmp/constraint.txt && \
     pip install ray==2.55.1 protobuf==7.35.1 fastokens==0.3.1 transformers==5.16.1 tokenizers==0.23.3 \
         pyarrow==15.0.0 datasets==2.21.0 fsspec==2024.3.1 s3fs==2024.3.1 aiobotocore==2.7.0 \
-        boto3==1.31.64 botocore==1.31.64 packaging==25.0 psutil==6.0.0 \
+        boto3==1.28.64 botocore==1.31.64 packaging==25.0 psutil==6.0.0 \
         plotly matplotlib expecttest msguard && \
     python -m pip check
 
