@@ -179,10 +179,10 @@ WORKDIR /root
 COPY pyproject.toml docker/scripts/print_runtime_requirements.py /opt/relax/
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
     python /opt/relax/print_runtime_requirements.py /opt/relax/pyproject.toml > /tmp/relax-deps.txt && \
-    pip install --no-cache-dir -r /tmp/relax-deps.txt && \
-    rm /tmp/relax-deps.txt && \
     pip_install --no-cache-dir 'pip>=25.1' && \
-    pip_install --group /opt/relax/pyproject.toml:ascend
+    pip_install --no-cache-dir -r /tmp/relax-deps.txt --group /opt/relax/pyproject.toml:ascend \
+        transformers==5.19.0 huggingface-hub==1.33.0 && \
+    rm /tmp/relax-deps.txt
 
 COPY docker/npu_patch/fsdpturbo.patch /root/Relax/docker/npu_patch/
 
@@ -195,9 +195,6 @@ RUN git clone https://gitcode.com/Ascend/FSDPTurbo.git /root/FSDPTurbo && \
     pip install -e . --no-deps --no-build-isolation
 
 RUN python -m pip install --no-cache-dir --no-deps \
-        transformers==5.19.0 \
-        huggingface-hub==1.33.0 \
-        protobuf==6.33.6 \
         grpcio-health-checking==1.76.0 \
         grpcio-reflection==1.76.0
 

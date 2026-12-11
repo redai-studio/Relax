@@ -163,10 +163,10 @@ FROM train as relax
 WORKDIR /root
 
 COPY pyproject.toml docker/scripts/print_runtime_requirements.py /opt/relax/
-RUN python /opt/relax/print_runtime_requirements.py /opt/relax/pyproject.toml > /tmp/relax-deps.txt && \
-    pip install --no-cache-dir -r /tmp/relax-deps.txt && \
-    rm /tmp/relax-deps.txt && \
-    pip install --index-url https://pypi.org/simple --group /opt/relax/pyproject.toml:ascend
+RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
+    python /opt/relax/print_runtime_requirements.py /opt/relax/pyproject.toml > /tmp/relax-deps.txt && \
+    pip_install --no-cache-dir -r /tmp/relax-deps.txt --group /opt/relax/pyproject.toml:ascend huggingface-hub==1.7.2 && \
+    rm /tmp/relax-deps.txt
 
 # Clean caches.
 RUN pip cache purge && \

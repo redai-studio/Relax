@@ -329,7 +329,6 @@ RUN --mount=type=bind,source=docker/patch/sglang/v0.5.21.patch,target=/tmp/sglan
     pip install --no-cache-dir setuptools-scm==9.2.2 && \
     SGLANG_BUILD_RUST_EXTS=none SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=0.5.21 \
         pip install --no-cache-dir --no-deps --no-build-isolation -e ./python && \
-    pip install --no-cache-dir transformers==5.23.0 tokenizers==0.23.2 && \
     cd /root && python /tmp/build_sglang_tree_core.py install /tmp/relax-tree-core
 
 # Install runtime requirements and the router without retaining temporary inputs.
@@ -339,7 +338,6 @@ RUN --mount=type=bind,from=transferqueue_builder,source=/opt/tq-wheels,target=/t
     --mount=type=bind,from=router_builder,source=/opt/router-wheels,target=/tmp/router-wheels \
     --mount=type=bind,source=docker/scripts/nvcc-without-preload.sh,target=/tmp/nvcc-without-preload.sh \
     python /tmp/print_runtime_requirements.py /tmp/pyproject.toml > /tmp/relax-deps.txt && \
-    sed -i -E '/^(clearml|numpy|pyarrow|huggingface[-_.]+hub)([^[:alnum:]_.-]|$)/Id' /tmp/relax-deps.txt && \
     pip install --no-cache-dir 'pip>=25.1' && \
     pip install --no-cache-dir --ignore-installed 'PyJWT>=2.10.1,<3' && \
     pip install --no-cache-dir -r /tmp/relax-deps.txt --group /tmp/pyproject.toml:cu13 && \
