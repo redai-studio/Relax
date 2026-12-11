@@ -147,7 +147,7 @@ class _FakeCommBackend:
 
 
 @pytest.fixture
-def resume_lifecycle():
+def resume_lifecycle(monkeypatch):
     source = os.environ.get("SGLANG_SOURCE_DIR")
     if not source:
         pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
@@ -162,6 +162,9 @@ def resume_lifecycle():
     if manager_file is None or checkout_python not in Path(manager_file).resolve().parents:
         pytest.fail(f"SGLang came from {manager_file}, not from the configured checkout {checkout_python}")
 
+    from sglang.srt.managers.scheduler_components import weight_updater as updater_module
+
+    monkeypatch.setattr(updater_module, "control_request_all_gather_object", lambda value: [value])
     events = []
     backend = _FakeCommBackend()
 
