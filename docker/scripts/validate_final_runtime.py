@@ -4,6 +4,7 @@ override."""
 
 import argparse
 import hashlib
+import importlib
 import importlib.metadata as md
 import json
 import os
@@ -19,13 +20,28 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=("cu12", "cu13"), default="cu13")
     args = parser.parse_args()
-    expected = {"ray": "2.56.1", "numpy": "2.2.6", "nvidia-nccl-cu13": "2.30.7", "fla-core": "0.5.2"}
+    expected = {
+        "ray": "2.56.1",
+        "numpy": "2.2.6",
+        "nvidia-nccl-cu13": "2.30.7",
+        "fla-core": "0.5.2",
+        "nemo-lens": "0.2.0+b85578f",
+        "rl-lens": "0.2.2",
+    }
     if args.profile == "cu12":
         expected.pop("numpy")
         expected.pop("nvidia-nccl-cu13")
     for package, version in expected.items():
         if md.version(package) != version:
             raise ValueError(f"{package}: expected {version}, got {md.version(package)}")
+    for module in (
+        "nemo.lens",
+        "rl_lens",
+        "opentelemetry.exporter.otlp.proto.http.trace_exporter",
+        "opentelemetry.exporter.otlp.proto.grpc.trace_exporter",
+    ):
+        importlib.import_module(module)
+    expected["opentelemetry-sdk"] = md.version("opentelemetry-sdk")
     import torch
     from flash_mla import flash_mla_sparse_fwd
 
