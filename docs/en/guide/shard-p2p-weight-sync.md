@@ -57,7 +57,7 @@ Same hardware and training recipe, toggling only `--use-shard-p2p-weight-sync`, 
 
 ### Multi-Hundred-GPU H800 Production Cluster Steady-State Results
 
-Steady-state **pure weight-sync medians** (native `[Bridge Fast]` vs Shard P2P, excluding ~`10–13 s` of outer framework fixed overhead; additional multi-hundred-GPU cold-start planning optimizations are tracked separately as follow-up work):
+Steady-state **pure weight-sync medians** (native `[Bridge Fast]` vs Shard P2P, excluding ~`10–13 s` of outer framework fixed overhead):
 
 | Model & Scale | Topology (Actor → Rollout) | Native Baseline | Shard P2P | Sync Speedup | End-to-End Step Speedup | Direct Volume & Bandwidth | Memory During Sync |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
