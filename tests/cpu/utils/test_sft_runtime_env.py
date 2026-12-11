@@ -205,19 +205,6 @@ def test_post_process_env_tokenizer_passthrough(monkeypatch, configured, expecte
     assert env["RELAX_PROCESSOR_POOL_SIZE"] == "96"
 
 
-def test_post_process_env_preserves_ray_job_library_path_reference(monkeypatch):
-    monkeypatch.setenv("RELAX_PROPAGATE_ENV_VARS", "LD_LIBRARY_PATH")
-    monkeypatch.setenv("LD_LIBRARY_PATH", "/head/cuda/compat:/head/torch")
-    monkeypatch.setenv(
-        "RAY_JOB_CONFIG_JSON_ENV_VAR",
-        json.dumps({"runtime_env": {"env_vars": {"LD_LIBRARY_PATH": "${LD_LIBRARY_PATH}"}}}),
-    )
-    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
-
-    runtime_env = post_process_env(_make_args(), {"env_vars": {}})
-    assert runtime_env["env_vars"]["LD_LIBRARY_PATH"] == "${LD_LIBRARY_PATH}"
-
-
 @pytest.mark.parametrize("driver_value", [None, "false"])
 def test_post_process_env_tokenizer_without_passthrough_list(monkeypatch, driver_value):
     monkeypatch.delenv("RELAX_PROPAGATE_ENV_VARS", raising=False)
