@@ -486,8 +486,10 @@ def get_batch(
         batch, _ = next(data_iterator)
 
     from relax.utils.agentic_obs.train_hooks import capture_training_input
+    from relax.utils.tracing.train import record_samples
 
     capture_training_input(batch)
+    record_samples(batch)
     if isinstance(batch, PrepackedBatch):
         return batch
 

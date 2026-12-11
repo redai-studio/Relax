@@ -14,8 +14,10 @@ from relax.components.base import Base
 from relax.distributed.coordination import RolloutOffloadBarrier
 from relax.distributed.ray.placement_group import allocate_train_group
 from relax.engine.sft.runtime import sft_partition_id
+from relax.utils import tracing
 from relax.utils.async_utils import run
 from relax.utils.tq.lifecycle import attach_tq_client, clear_training_partition
+from relax.utils.tracing.service import trace_service_init
 
 
 @serve.deployment(
@@ -30,6 +32,7 @@ class Critic(Base):
     non-"ppo" ``advantage_estimator`` and skip that gate.
     """
 
+    @trace_service_init
     def __init__(
         self, healthy: Any, pgs: Optional[Any], num_gpus: int, config: Namespace, role: str, runtime_env: dict = None
     ) -> None:
@@ -113,9 +116,12 @@ class Critic(Base):
             # past the current round before waking up, so block on training
             # completion here. Non-PPO critic is not on any live service graph
             # and keeps the historical fire-and-forget.
-            train_ref = self.critic_model.async_train(self.step)
-            if has_critic:
-                ray.get(train_ref)
+            with tracing.stages.train_step("critic", step=self.step, active=has_critic) as span:
+                headers = span.headers()
+                trace_options = {"trace_headers": headers} if headers else {}
+                train_refs = self.critic_model.async_train(self.step, **trace_options)
+                if has_critic:
+                    ray.get(train_refs)
             # Note: save_model runs inside ``train_critic`` (backend) while the
             # model is still awake, so no explicit save call here.
 

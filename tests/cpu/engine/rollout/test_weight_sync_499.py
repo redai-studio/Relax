@@ -964,3 +964,51 @@ async def test_eval_keeps_original_complete_prompt_groups(monkeypatch, group_rm,
     assert out["group_size"] == 2
     assert out["num_prompts"] == 2 and out["num_valid_prompts"] == 1
     assert compute_pass_rate(out["rewards"], out["group_size"]) == {"pass@1": 0.5, "pass@2": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_standard_generation_retry_preserves_parent_and_routing(monkeypatch, tmp_path):
+    from rl_lens import tracing as sdk_tracing
+
+    from relax.utils import tracing as tracing
+
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    monkeypatch.setenv("RL_LENS_RUN_ID", "retry-parent")
+    monkeypatch.setenv("OTEL_EXPORTER_FILE_DIR", str(tmp_path))
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PID", None)
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    args = _router_args(fully_async=True)
+    parent = tracing.stage("rl.rollout.sample")
+    calls = []
+
+    async def post(url, payload, headers=None, **kwargs):
+        calls.append(dict(headers))
+        if len(calls) == 1:
+            raise _status_error(503, body={"error": {"code": "no_available_workers"}})
+        return {"ok": True}
+
+    async def timeout(*args, **kwargs):
+        args[0].close()
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(sglang_rollout, "post", post)
+    monkeypatch.setattr(sglang_rollout.asyncio, "wait_for", timeout)
+    try:
+        with parent as span:
+            assert await _post_generation(
+                args,
+                SimpleNamespace(abort_event=asyncio.Event()),
+                "http://test/generate",
+                {},
+                {"X-SMG-Routing-Key": "group"},
+                False,
+            ) == {"ok": True}
+        assert tracing.inject_context() == {}
+        assert len(calls) == 2 and calls[0] == calls[1]
+        context = span.context()
+        assert calls[0]["traceparent"] == f"00-{context['trace_id']}-{context['span_id']}-{context['trace_flags']:02x}"
+        assert calls[0]["X-SMG-Routing-Key"] == "group"
+    finally:
+        if sdk_tracing._TRACER_PROVIDER is not None:
+            sdk_tracing._TRACER_PROVIDER.shutdown()

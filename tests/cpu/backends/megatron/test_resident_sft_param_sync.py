@@ -4,6 +4,7 @@
 Megatron."""
 
 import ast
+import sys
 from argparse import Namespace
 from contextlib import nullcontext
 from pathlib import Path
@@ -12,6 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from relax.backends.megatron.telemetry import observe_step
 from relax.distributed.replay_manager import ReplayManager, rollout_kinds
 from relax.distributed.replay_manager.backend.megatron import reference_execution
 from relax.engine.sft.runtime import (
@@ -24,6 +26,7 @@ from relax.engine.sft.runtime import (
 )
 from relax.utils.env import Envs
 from relax.utils.timer import Timer
+from relax.utils.tracing.train import trace_model_train
 
 
 _ROOT = Path(__file__).resolve().parents[4]
@@ -118,7 +121,10 @@ def test_resident_sft_preserves_hooks_across_single_step_calls(monkeypatch, enab
         chunk.current_parameters = False
         return {}, 0.0
 
+    monkeypatch.setitem(sys.modules, "megatron.training", SimpleNamespace(get_args=lambda: args))
     namespace = dict(
+        trace_model_train=trace_model_train,
+        observe_step=observe_step,
         Envs=Envs,
         Timer=Timer,
         get_args=lambda: args,

@@ -40,11 +40,11 @@ from relax.backends.megatron.async_checkpoint import (
     wait_for_checkpoint_copy,
 )
 from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
+from relax.backends.megatron.telemetry import observe_step, span
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
 from relax.models.common.lora import finalize_lora_models
 from relax.utils import tracking_utils
-from relax.utils.agentic_obs import agentic_obs_enabled
-from relax.utils.agentic_obs.records import OBSERVATION_DATA_FIELDS
+from relax.utils.agentic_obs import observation_data_fields
 from relax.utils.data.stream_dataloader import MicroBatchListIterator, StreamingTQIterator
 from relax.utils.device import device_module
 from relax.utils.env import Envs
@@ -56,6 +56,8 @@ from relax.utils.opd.opd_utils import consume_opd_train_data
 from relax.utils.replay import capture_hooks
 from relax.utils.straggler import note_microbatch_tokens, straggler_timers
 from relax.utils.timer import Timer, timer
+from relax.utils.tracing.train import record_optimizer_result as record_rl_optimizer_result
+from relax.utils.tracing.train import trace_model_train
 from relax.utils.training.metadata_metrics import (
     METADATA_GROUP_FIELD,
     align_metadata_step_metrics,
@@ -1563,8 +1565,9 @@ def train_one_step(
                     "rollout_topk_support_complete",
                     "max_seq_lens",
                     "sample_index_mask_sums",
+                    "sample_indices",
                     "pre_shifted_labels",
-                    *(OBSERVATION_DATA_FIELDS if agentic_obs_enabled(args) else ()),
+                    *observation_data_fields(args),
                     *_opd_keys,
                 ],
                 args.data_pad_size_multiplier,
@@ -1757,7 +1760,7 @@ def train_one_step(
         get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
-    with packing_metrics.collect_head_rows():
+    with packing_metrics.collect_head_rows(), span("forward_backward", "relax.train.forward_backward"):
         losses_reduced = forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=data_iterator,
@@ -1819,9 +1822,13 @@ def train_one_step(
         grad_norm = 0.0
         num_zeros_in_grad = None
         record_optimizer_result(False)
+        record_rl_optimizer_result(False, "zero_effective_tokens")
     else:
         try:
-            update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+            with span("optimizer", "relax.optimizer.step") as optimizer_span:
+                update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+                if optimizer_span is not None:
+                    optimizer_span.set_attribute("relax.optimizer.update_successful", bool(update_successful))
         except NonFiniteGradientNormError as exc:
             # Only the synchronized pre-update norm guard can take this path: it runs before
             # clipping or *any* child optimizer update. Do not swallow unrelated
@@ -1844,6 +1851,12 @@ def train_one_step(
                 exc_info=True,
             )
         record_optimizer_result(bool(update_successful))
+        record_rl_optimizer_result(
+            bool(update_successful),
+            "nonfinite_gradient_norm"
+            if skipped_nonfinite_grad
+            else ("gradient_overflow" if not update_successful and grad_norm is None else None),
+        )
 
         if not getattr(args, "check_for_nan_in_loss_and_grad", True):
             # fp16 with dynamic loss scaling auto-disables this flag (see Megatron arguments.py).
@@ -1951,6 +1964,7 @@ def should_disable_forward_pre_hook(args: Namespace) -> bool:
     )
 
 
+@trace_model_train(step_arg="rollout_id", model_arg="model")
 def train(
     rollout_id: int,
     model: Sequence[DDP],
@@ -2128,12 +2142,15 @@ def train(
         step_data_iterator = [data_iterator[step_id]] if use_step_iterators else data_iterator
         step_num_microbatches = num_microbatches[step_id]
         from relax.utils.agentic_obs.train_hooks import observe_train_step
+        from relax.utils.tracing.train import record_update as record_rl_update
 
         # Cover all micro-batches, the optimizer, and post-step parameter gather.
         with log_step_peak_memory(rollout_id, rollout_id * num_steps_per_rollout + step_id, memory_ranks, memory_role):
             with (
                 timer(f"train_micro_batch_{step_id}", keep=False),
                 observe_train_step(args, rollout_id, step_id, role=getattr(model[0], "role", "actor")),
+                record_rl_update(args, rollout_id, step_id, role=getattr(model[0], "role", "actor")),
+                observe_step(rollout_id, step_id, role=getattr(model[0], "role", "actor")),
             ):
                 loss_dict, grad_norm = train_one_step(
                     args,

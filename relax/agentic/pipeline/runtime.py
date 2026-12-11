@@ -42,6 +42,7 @@ from relax.agentic.startup_metrics import aggregate_first_request_metrics
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import post_generation_request
 from relax.engine.rollout import on_policy_distillation as opd
+from relax.utils import tracing
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.async_utils import finish_before_cancellation
 from relax.utils.http_utils import (
@@ -636,6 +637,7 @@ class SGLangBackendAdapter:
         fail_fast_no_workers: bool = False,
         lora_path: str | None = None,
         engine_url: str | None = None,
+        headers: dict[str, str] | None = None,
     ) -> BackendGenerateResult:
         if (lora_path is None) != (engine_url is None):
             raise ValueError("managed generation requires both a version and an engine endpoint")
@@ -661,15 +663,16 @@ class SGLangBackendAdapter:
             payload["video_data"] = video_data
         if lora_path is not None:
             payload["lora_path"] = lora_path
-        headers = None
         if session_id and any(
             policy in ("consistent_hashing", "manual", "session_least_load")
             for policy in router_routing_policies(self._args)
         ):
-            headers = {"X-SMG-Routing-Key": session_id}
+            headers = {**(headers or {}), "X-SMG-Routing-Key": session_id}
         recorder = getattr(self, "_native_replay", None)
         capture_seq = (
-            recorder.record_request(payload, session_id=session_id, routing_key=session_id if headers else None)
+            recorder.record_request(
+                payload, session_id=session_id, routing_key=(headers or {}).get("X-SMG-Routing-Key")
+            )
             if recorder is not None
             else None
         )
@@ -1361,7 +1364,9 @@ class RuntimeDomain:
             self._inventory.preparation_failed(group_id, session_ids, error, started_at=prepare_started_at)
             raise
         self._inventory.record_group(group_id, group_input.samples, session_ids, started_at=prepare_started_at_utc)
+        trace_headers = tracing.current_headers()
         for spec in session_specs:
+            spec.trace_headers = trace_headers
             spec.observation_stage_id = f"session:{spec.session_id}:rollout"
             spec.observation_started_at = prepare_started_at_utc
         shard.group_streams[group_id] = stream

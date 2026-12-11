@@ -60,7 +60,7 @@ from relax.engine.sft.runtime import (
 )
 from relax.models import load_training_hf_config
 from relax.utils import device as device_utils
-from relax.utils import tracking_utils
+from relax.utils import tracing, tracking_utils
 from relax.utils.agentic_obs.run_hooks import annotate_failure_stage
 from relax.utils.async_utils import run
 from relax.utils.data.data import get_minimum_num_micro_batch_size
@@ -103,6 +103,7 @@ from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.score_centering import SCORE_CENTERING_TRAIN_FIELDS
 from relax.utils.timer import Timer, inverse_timer, timer, with_defer
 from relax.utils.tq.lifecycle import attach_tq_client, detach_tq_client
+from relax.utils.tracing.train import set_megatron_process_attributes, trace_log_probs, trace_train_rank
 from relax.utils.tracking_utils import init_tracking
 from relax.utils.training import train_dump_utils
 from relax.utils.training.data_fields import base_rollout_fields, build_async_train_data_fields, build_data_fields
@@ -119,6 +120,7 @@ from relax.utils.utils import (
 from ...utils.profile_utils import TrainProfiler
 from ...utils.straggler import install_straggler_profiler
 from ...utils.training.tensor_backuper import TensorBackuper
+from . import telemetry
 from .async_checkpoint import is_installed as checkpoint_snapshot_installed
 from .checkpoint import _checkpoint_iteration_dir, is_megatron_checkpoint, load_checkpoint
 from .collective_utils import _agree_drained
@@ -463,6 +465,8 @@ class MegatronTrainRayActor(TrainRayActor):
         if repatch is not None:
             repatch(args)
         init(args)
+        set_megatron_process_attributes(self._rank, self._world_size)
+        telemetry.initialize(args)
         self.data_system_client = attach_tq_client(
             args.tq_config,
             role=role,
@@ -908,6 +912,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self.weights_backuper.backup("actor", on_device=getattr(self, "_weights_backup_on_device", False))
 
     @timer
+    @tracing.traced("relax.actor.offload")
     def sleep(self, keep_process_groups: bool = False) -> None:
         assert self.args.offload_train
         if getattr(self, "_actor_weights_pending_sync", False):
@@ -948,6 +953,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self._training_state_parked = True
 
     @timer
+    @tracing.traced("relax.actor.onload")
     def wake_up(self) -> None:
         assert self.args.offload_train
         print_memory("before wake_up model")
@@ -1352,6 +1358,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         del rollout_data["rollout_indexer_topk"]
 
+    @trace_log_probs(prefix_arg="store_prefix")
     def compute_log_prob(
         self,
         data_iterator: list[DataIterator],
@@ -1405,8 +1412,10 @@ class MegatronTrainRayActor(TrainRayActor):
             logger.warning(f"Offline eval/predict at rollout_id {rollout_id} failed: {e}")
             raise
 
+    @tracing.trace_iteration
+    @trace_train_rank
     @manual_gc_training
-    def train(self, rollout_id: int) -> None:
+    def train(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> None:
         if self.args.offload_rollout and dist.get_rank() == 0:
             pre_train_offload_handles = []
             if self.genrm_manager is not None:
@@ -2332,6 +2341,7 @@ class MegatronTrainRayActor(TrainRayActor):
         ):
             self.sleep(keep_process_groups=self._keep_train_process_groups)
 
+    @tracing.trace_iteration
     def compute_ref_log_prob(self, rollout_id: int) -> None:
         if self.args.use_routing_replay:
             os.environ["ROUTING_REPLAY_STAGE"] = "fallthrough"
@@ -2344,6 +2354,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self._compute_log_probs_from_queue(rollout_id, "ref_log_probs", "ref_", data_fields)
         self.prof.step(rollout_id=rollout_id)
 
+    @tracing.trace_iteration
     @reference_execution
     def compute_actor_log_prob(self, rollout_id: int) -> None:
         if self.args.use_routing_replay:
@@ -2563,9 +2574,11 @@ class MegatronTrainRayActor(TrainRayActor):
             if routing_replay:
                 RoutingReplay.clear_all()
 
+    @tracing.trace_iteration
+    @trace_train_rank
     @manual_gc_training
     @reference_execution
-    def train_hybrid(self, rollout_id) -> None:
+    def train_hybrid(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> None:
         """Hybrid mode: actor internally handles ref/actor_fwd/advantages
         computation via _switch_model, then trains, while using the async data
         pipeline (transfer queue with max-staleness).
@@ -2753,9 +2766,11 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.args.offload_train:
             self.sleep()
 
+    @tracing.trace_iteration
+    @trace_train_rank
     @manual_gc_training
     @reference_execution
-    def train_async(self, rollout_id) -> None:
+    def train_async(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> None:
         if self.args.use_routing_replay:
             os.environ["ROUTING_REPLAY_STAGE"] = "replay_backward"
 
@@ -2986,7 +3001,8 @@ class MegatronTrainRayActor(TrainRayActor):
             destroy_process_groups()
 
     @timer
-    def update_weights(self) -> None:
+    @tracing.traced(tracing.stages.weight_sync, step="trace_step", parent_headers="trace_headers")
+    def update_weights(self, *, trace_step: int | None = None, trace_headers: dict[str, str] | None = None) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
         self._flush_resident_sft_parameters()
@@ -3174,12 +3190,17 @@ class MegatronTrainRayActor(TrainRayActor):
             ray.get(handles)
 
     @timer
+    @tracing.traced(
+        partial(tracing.stages.weight_sync, collapse_same_name=True), step="rollout_id", parent_headers="trace_headers"
+    )
     def update_weights_fully_async(
         self,
         rollout_id,
         rollout_only=False,
         actor_fwd_only=False,
         expected_rollout_actor_ids: list[str] | None = None,
+        *,
+        trace_headers: dict[str, str] | None = None,
     ) -> None:
         """Fully async version of update_weights, which will be called by actor
         train engine after it train update.

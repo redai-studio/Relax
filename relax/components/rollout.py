@@ -19,9 +19,11 @@ from relax.components.recovery import RecoveryGate
 from relax.distributed.coordination import PeerStepBarrier
 from relax.distributed.ray.placement_group import create_rollout_manager
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
+from relax.utils import tracing
 from relax.utils.env import Envs
 from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.tq.lifecycle import attach_tq_client, training_partition_steps
+from relax.utils.tracing.service import trace_service_init
 
 
 app = FastAPI()
@@ -321,6 +323,7 @@ ROLLOUT_SERVE_MAX_ONGOING_REQUESTS = Envs.ROLLOUT_SERVE_MAX_ONGOING_REQUESTS
 class Rollout(Base):
     """The class to run rollout and convert rollout data to training data."""
 
+    @trace_service_init
     def __init__(
         self,
         healthy: Any,
@@ -501,96 +504,101 @@ class Rollout(Base):
                 local_step = await asyncio.to_thread(self._recovery_gate.admit, local_step)
                 self.step = local_step
                 generation = self._recovery_gate.generation
-                self._logger.info(f"Start rollout {local_step}/{self.config.num_rollout}")
-                try:
-                    # Actor may clear a completed partition before our next poll.
-                    partition_complete = await self.rollout_manager.generate.remote(rollout_id=local_step)
-                    if self.config.offload_rollout:
-                        await self.rollout_manager.offload.remote()
-                except Exception as e:
-                    error_msg = f"Rollout generation failed at step {local_step}: {type(e).__name__}: {str(e)}"
-                    self._logger.exception(error_msg)
-                    self._recovery_gate.fail(e)
-                    self.healthy.report_error.remote("rollout", error_msg)
-                    if getattr(self.config, "inference_recovery", False) or not getattr(
-                        self.config, "use_health_check", False
-                    ):
-                        raise
-                    break
-                finally:
-                    self._recovery_gate.leave()
-                self._logger.info(f"Finish rollout {local_step}/{self.config.num_rollout}")
-
-                try:
-                    self.healthy.update_heartbeat.remote("rollout", local_step + 1)
-                except Exception:
-                    pass
-
-                wait_count = 0
-                restart_window = False
-                while True:
-                    if self._recovery_gate.state is not None:
-                        status = await self._recovery_gate.state.snapshot.remote()
-                        if status["paused"] or status["generation"] != generation:
-                            restart_window = True
-                            break
-                    if self._stop_event.is_set():
-                        self._logger.info("Rollout loop stopping during staleness wait")
-                        return
-                    partition_list = await self.data_system_client.async_get_partition_list()
-                    rollout_done = local_step + 1 >= self.config.num_rollout
-                    should_continue = rollout_done or satisfy_staleness(
-                        partition_list, local_step, self.config.max_staleness
-                    )
-                    # Colocate barrier: don't start round N+1 until every
-                    # sharing peer (actor / critic / ...) has advanced its step
-                    # past `local_step` — their step increments after
-                    # ``async_train`` returns (which includes the post-train
-                    # sleep), guaranteeing the GPU is released before SGLang
-                    # tries to resume.
-                    if (
-                        should_continue
-                        and not rollout_done
-                        and self._peer_barrier is not None
-                        and not self._peer_barrier.is_empty()
-                    ):
-                        pending = await self._peer_barrier.list_pending_async(local_step)
-                        if pending:
-                            should_continue = False
-                            if wait_count % 30 == 0:
-                                desc = ", ".join(f"{r}(step={s})" for r, s in pending)
-                                self._logger.info(
-                                    f"Rollout {local_step}: waiting for peers to finish round {local_step}: {desc}"
-                                )
-                    if not should_continue:
-                        should_log = (wait_count >= 1200 and wait_count % 30 == 0) or (
-                            600 <= wait_count < 1200 and wait_count % 60 == 0
+                with tracing.stages.rollout_step(step=local_step) as span:
+                    self._logger.info(f"Start rollout {local_step}/{self.config.num_rollout}")
+                    try:
+                        # Actor may clear a completed partition before our next poll.
+                        partition_complete = await self.rollout_manager.generate.remote(
+                            rollout_id=local_step, trace_headers=tracing.current_headers()
                         )
-                        if should_log:
-                            self._logger.warning(
-                                f"Rollout {local_step}: still waiting for data system to catch up "
-                                f"after {wait_count}s, possibly hang. Current partitions: {partition_list}"
-                            )
-                        wait_count += 1
-                        await asyncio.sleep(1)
-                        continue
-                    else:
-                        if wait_count > 0:
-                            self._logger.info(f"Rollout {local_step}: data system caught up after {wait_count}s")
+                        if self.config.offload_rollout:
+                            await self.rollout_manager.offload.remote(trace_headers=tracing.current_headers())
+                    except Exception as e:
+                        span.mark_error(e)
+                        error_msg = f"Rollout generation failed at step {local_step}: {type(e).__name__}: {str(e)}"
+                        self._logger.exception(error_msg)
+                        self._recovery_gate.fail(e)
+                        self.healthy.report_error.remote("rollout", error_msg)
+                        if getattr(self.config, "inference_recovery", False) or not getattr(
+                            self.config, "use_health_check", False
+                        ):
+                            raise
                         break
+                    finally:
+                        self._recovery_gate.leave()
+                    self._logger.info(f"Finish rollout {local_step}/{self.config.num_rollout}")
 
-                if restart_window:
-                    continue
-                await self._maybe_save_data(local_step)
-                self.step += 1
-                if is_final_backfill_step:
-                    final_partition_id = f"train_{self.config.num_rollout - 1}"
-                    if partition_complete is not True and not await self._async_check_partition_production_complete(
-                        final_partition_id
-                    ):
-                        raise RuntimeError(f"Final rollout partition {final_partition_id} is still incomplete")
-                    self._logger.info("All rollouts finished")
-                    break
+                    try:
+                        self.healthy.update_heartbeat.remote("rollout", local_step + 1)
+                    except Exception:
+                        pass
+
+                    wait_count = 0
+                    restart_window = False
+                    while True:
+                        if self._recovery_gate.state is not None:
+                            status = await self._recovery_gate.state.snapshot.remote()
+                            if status["paused"] or status["generation"] != generation:
+                                restart_window = True
+                                break
+                        if self._stop_event.is_set():
+                            self._logger.info("Rollout loop stopping during staleness wait")
+                            return
+                        partition_list = await self.data_system_client.async_get_partition_list()
+                        rollout_done = local_step + 1 >= self.config.num_rollout
+                        should_continue = rollout_done or satisfy_staleness(
+                            partition_list, local_step, self.config.max_staleness
+                        )
+                        # Colocate barrier: don't start round N+1 until every
+                        # sharing peer (actor / critic / ...) has advanced its step
+                        # past `local_step` — their step increments after
+                        # ``async_train`` returns (which includes the post-train
+                        # sleep), guaranteeing the GPU is released before SGLang
+                        # tries to resume.
+                        if (
+                            should_continue
+                            and not rollout_done
+                            and self._peer_barrier is not None
+                            and not self._peer_barrier.is_empty()
+                        ):
+                            pending = await self._peer_barrier.list_pending_async(local_step)
+                            if pending:
+                                should_continue = False
+                                if wait_count % 30 == 0:
+                                    desc = ", ".join(f"{r}(step={s})" for r, s in pending)
+                                    self._logger.info(
+                                        f"Rollout {local_step}: waiting for peers to finish round {local_step}: {desc}"
+                                    )
+                        if not should_continue:
+                            should_log = (wait_count >= 1200 and wait_count % 30 == 0) or (
+                                600 <= wait_count < 1200 and wait_count % 60 == 0
+                            )
+                            if should_log:
+                                self._logger.warning(
+                                    f"Rollout {local_step}: still waiting for data system to catch up "
+                                    f"after {wait_count}s, possibly hang. Current partitions: {partition_list}"
+                                )
+                            wait_count += 1
+                            await asyncio.sleep(1)
+                            continue
+                        else:
+                            if wait_count > 0:
+                                self._logger.info(f"Rollout {local_step}: data system caught up after {wait_count}s")
+                            break
+
+                    if restart_window:
+                        continue
+                    await self._maybe_save_data(local_step)
+                    self.step += 1
+                    if is_final_backfill_step:
+                        final_partition_id = f"train_{self.config.num_rollout - 1}"
+                        if (
+                            partition_complete is not True
+                            and not await self._async_check_partition_production_complete(final_partition_id)
+                        ):
+                            raise RuntimeError(f"Final rollout partition {final_partition_id} is still incomplete")
+                        self._logger.info("All rollouts finished")
+                        break
         except Exception as e:
             if isinstance(e, EvalJudgeError) and getattr(self.config, "inference_recovery", False):
                 raise

@@ -22,6 +22,7 @@ try_import_telemetry_hook()
 from relax.core.controller import Controller  # noqa: E402
 from relax.core.node_group_affinity import maybe_pin_baseline_to_stable  # noqa: E402
 from relax.distributed.replay_manager import configure_training_replay  # noqa: E402
+from relax.utils import tracing  # noqa: E402
 from relax.utils.agentic_obs.run_hooks import RunRecorder  # noqa: E402
 from relax.utils.arguments import parse_args  # noqa: E402
 from relax.utils.logging_utils import get_logger  # noqa: E402
@@ -46,6 +47,7 @@ _NORMAL_SHUTDOWN_TIMEOUT_SEC = 1800
 
 def _hard_exit(code: int):
     """Exit without running Python/native extension destructors."""
+    tracing.flush()
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
@@ -164,6 +166,7 @@ def main(args):
     signal.signal(signal.SIGINT, _graceful_shutdown)
     atexit.register(_graceful_shutdown)
 
+    tracing.initialize_run(args)
     _run_recorder = RunRecorder(args)
     _run_recorder.start()
     try:

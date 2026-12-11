@@ -16,7 +16,7 @@ from ray.actor import ActorHandle
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 from relax.utils import device as device_utils
-from relax.utils import megatron_bridge_utils
+from relax.utils import megatron_bridge_utils, tracing
 from relax.utils.device import make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.logging_utils import get_logger
@@ -506,6 +506,7 @@ class UpdateWeightFromTensor:
             )
 
     @torch.no_grad()
+    @tracing.traced(tracing.stages.actor_publish_weights)
     def update_weights(
         self, *, live_weights: dict[str, torch.Tensor] | None = None, backup_done: torch.cuda.Event | None = None
     ) -> None:

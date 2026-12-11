@@ -75,6 +75,7 @@ class SessionSpec:
     observation_stage_id: str | None = None
     observation_started_at: str | None = None
     require_resource_release: bool = False
+    trace_headers: dict[str, str] | None = None
 
 
 @dataclass

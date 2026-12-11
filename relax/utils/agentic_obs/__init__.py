@@ -14,13 +14,15 @@ Trajectories are written shard-side rather than shipped to the driver because
 their payload is the full message history, including inlined base64 media, and
 ``TrainingFieldArtifact`` exists precisely to keep that weight off the Ray hop.
 
-Everything is disabled unless ``--dump-agentic-obs`` names a directory.
+These files are written only when ``--dump-agentic-obs`` names a directory.
 """
 
 from relax.utils.agentic_obs.config import (
     AgenticObsConfig,
     agentic_obs_enabled,
     build_manifest,
+    collect_agentic_observations,
+    observation_data_fields,
     resolve_agentic_obs_config,
 )
 from relax.utils.agentic_obs.merge import merge_train_updates
@@ -58,6 +60,8 @@ __all__ = [
     "TrainRecord",
     "agentic_obs_enabled",
     "build_manifest",
+    "collect_agentic_observations",
+    "observation_data_fields",
     "pack_sample_export_id",
     "merge_train_updates",
     "resolve_agentic_obs_config",

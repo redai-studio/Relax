@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import threading
 from argparse import Namespace
@@ -40,7 +41,7 @@ from relax.agentic.stage_recorder import (
     STATUS_QUEUED,
     StageRecorder,
 )
-from relax.utils.agentic_obs import agentic_obs_enabled, merge_train_updates, resolve_agentic_obs_config
+from relax.utils.agentic_obs import merge_train_updates, resolve_agentic_obs_config
 from relax.utils.agentic_obs.writers import close_observation_writers
 from relax.utils.training.data_fields import build_data_fields
 from relax.utils.types import Sample
@@ -326,10 +327,25 @@ def test_sample_reward_fields_handles_every_reward_shape() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_export_id_column_is_gated_on_the_flag(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("agentic", "trace", "dump", "expected"),
+    [
+        (True, False, False, set()),
+        (True, True, False, {"sample_export_ids"}),
+        (True, False, True, {"sample_export_ids", "agentic_group_ids"}),
+        (True, True, True, {"sample_export_ids", "agentic_group_ids"}),
+        (False, True, False, set()),
+    ],
+)
+def test_export_id_columns_match_transfer_readers(tmp_path, monkeypatch, agentic, trace, dump, expected) -> None:
     # Producer and consumer must agree exactly: a column the whitelist requests
     # but nothing writes makes async_get_meta wait forever.
+    from relax.components.advantages import Advantages
+    from relax.utils import tracing
+    from relax.utils.training.data_fields import build_async_train_data_fields
     from relax.utils.utils import convert_samples_to_train_data, dict_to_tensordict
+
+    monkeypatch.setattr(tracing, "enabled", lambda: trace)
 
     base = {
         "custom_convert_samples_to_train_data_path": None,
@@ -360,25 +376,32 @@ def test_export_id_column_is_gated_on_the_flag(tmp_path) -> None:
         for i, export_id in enumerate(export_ids)
     ]
 
-    off = Namespace(**base, dump_agentic_obs=None, train_backend="megatron")
-    assert agentic_obs_enabled(off) is False
-    assert "sample_export_ids" not in convert_samples_to_train_data(off, samples)
-    assert "sample_export_ids" not in build_data_fields(off)
-    recorder = StageRecorder(off)
-    assert not recorder.enabled
-    asyncio.run(recorder.record_group_dropped(_group("off", export_ids=[1]), rollout_id=0, stage=STAGE_FILTER))
-    recorder.close()
-    _emit_update(off, 8, _rollout_data([5]))
-    assert not list(tmp_path.iterdir())
-
-    on = Namespace(**base, dump_agentic_obs=str(tmp_path), train_backend="megatron")
-    assert agentic_obs_enabled(on) is True
-    converted = convert_samples_to_train_data(on, samples)
-    assert converted["sample_export_ids"] == export_ids
-    assert "sample_export_ids" in build_data_fields(on)
-    batch = dict_to_tensordict({"sample_export_ids": converted["sample_export_ids"]}, len(samples))
-    assert batch["sample_export_ids"].dtype == torch.int64
-    assert batch["sample_export_ids"].tolist() == export_ids
+    args = Namespace(
+        **base,
+        dump_agentic_obs=str(tmp_path) if dump else None,
+        train_backend="megatron",
+        use_agentic_rollout=agentic,
+        use_kl_loss=False,
+    )
+    columns = {"sample_export_ids", "agentic_group_ids"}
+    converted = convert_samples_to_train_data(args, samples)
+    assert columns.intersection(converted) == expected
+    assert columns.intersection(build_data_fields(args)) == expected
+    assert columns.intersection(build_async_train_data_fields(args)) == expected
+    advantage_fields = Advantages.func_or_class._advantage_fields(SimpleNamespace(config=args))
+    assert ("sample_export_ids" in advantage_fields) == (agentic and trace)
+    assert ("sample_indices" in advantage_fields) == (not agentic and trace)
+    if expected:
+        batch = dict_to_tensordict({"sample_export_ids": converted["sample_export_ids"]}, len(samples))
+        assert batch["sample_export_ids"].dtype == torch.int64
+        assert batch["sample_export_ids"].tolist() == export_ids
+    if not dump:
+        recorder = StageRecorder(args)
+        assert not recorder.enabled
+        asyncio.run(recorder.record_group_dropped(_group("off", export_ids=[1]), rollout_id=0, stage=STAGE_FILTER))
+        recorder.close()
+        _emit_update(args, 8, _rollout_data([5]))
+        assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("missing_value", ["absent", None])
@@ -399,10 +422,17 @@ def test_custom_converter_missing_ids_preserves_rows_with_unknown_identity(tmp_p
 
 
 @pytest.mark.parametrize("as_tensordict", [False, True])
-def test_custom_converter_preserves_output_export_order(tmp_path, monkeypatch, as_tensordict):
-    from relax.utils import utils
+@pytest.mark.parametrize("dump", [False, True])
+def test_custom_converter_preserves_output_export_order(tmp_path, monkeypatch, as_tensordict, dump):
+    from relax.utils import tracing, utils
 
-    args = _obs_args(tmp_path, custom_convert_samples_to_train_data_path="custom.convert")
+    monkeypatch.setattr(tracing, "enabled", lambda: True)
+    args = _obs_args(
+        tmp_path,
+        custom_convert_samples_to_train_data_path="custom.convert",
+        use_agentic_rollout=True,
+        dump_agentic_obs=str(tmp_path) if dump else None,
+    )
     export_ids = [(15 << 56) | 1, (15 << 56) | 2]
     # A custom converter can reorder and expand rows: it owns the output mapping.
     expected_ids = [export_ids[1], export_ids[0], export_ids[1]]
@@ -413,6 +443,7 @@ def test_custom_converter_preserves_output_export_order(tmp_path, monkeypatch, a
     result = utils.convert_samples_to_train_data(args, [Sample(sample_export_id=value) for value in export_ids])
     assert result is converted
     assert [int(value) for value in result["sample_export_ids"]] == expected_ids
+    assert ("agentic_group_ids" in result.keys()) == dump
 
 
 class _FakeMpu:
@@ -655,6 +686,86 @@ def rollout_module(monkeypatch):
     module = importlib.import_module("relax.agentic.rollout")
     yield module
     sys.modules.pop("relax.agentic.rollout", None)
+
+
+def test_resident_task_keeps_call_context_across_steps_and_failure(tmp_path, rollout_module, monkeypatch, otel_trace):
+    from relax.engine.filters.base_types import call_dynamic_filter
+    from relax.utils.tracing import flush, initialize_run, stages
+    from relax.utils.tracing.decorators import trace_filter_function
+    from tests.cpu.utils.tracing._otlp import attributes
+
+    args = _obs_args(tmp_path, use_agentic_rollout=True, dynamic_sampling_filter_path="custom.filter")
+    initialize_run(args)
+    pipeline = _obs_pipeline(rollout_module, args)
+    args.fully_async = False
+    args.debug_rollout_only = False
+    pipeline.prepare_domain.open_step = lambda **kwargs: None
+    pipeline.runtime_domain.teacher_routing_enabled = False
+    pipeline.runtime_domain.resident_group_count = 0
+    pipeline.runtime_domain.interrupted_group_ids = ()
+    pipeline.runtime_domain.collect_first_request_metrics = AsyncMock(return_value={})
+    pipeline.transfer_domain.total_debt = 0
+    pipeline.reward_domain = SimpleNamespace(collect_metrics=lambda: {})
+    pipeline._finish_step_progress = lambda context: None
+    monkeypatch.setattr(rollout_module, "start_sglang_profile", AsyncMock())
+    monkeypatch.setattr(rollout_module, "stop_sglang_profile", AsyncMock())
+
+    @trace_filter_function
+    def accept(args, values):
+        return True
+
+    def group_filter(values):
+        return accept(args, values)
+
+    async def scenario():
+        resume, filtered, after_failure = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def group():
+            for release in (resume, after_failure):
+                await release.wait()
+                call_dynamic_filter(group_filter, [])
+                filtered.set()
+
+        task = None
+
+        async def body(context):
+            nonlocal task
+            if context.rollout_id == 0:
+                task = asyncio.create_task(group())
+                return SimpleNamespace(samples=[], metrics={})
+            resume.set()
+            await filtered.wait()
+            raise RuntimeError("step failed")
+
+        monkeypatch.setattr(pipeline, "_run_rollout_step", body)
+        with stages.rollout_generate(step=0):
+            await pipeline.run_step(0)
+        with (
+            pytest.raises(RuntimeError, match="step failed"),
+            stages.rollout_generate(step=1),
+        ):
+            await pipeline.run_step(1)
+        after_failure.set()
+        await task
+
+    asyncio.run(scenario())
+    pipeline._stage_recorder.close()
+    flush()
+    records = [
+        span
+        for path in otel_trace.rglob("*.jsonl")
+        for payload in _read_jsonl(path)
+        for resource in payload["resourceSpans"]
+        for scope in resource["scopeSpans"]
+        for span in scope["spans"]
+    ]
+    first = next(
+        s for s in records if s["name"] == "rl.rollout.generate" and attributes(s["attributes"])["rl.step.id"] == "0"
+    )
+    filters = [s for s in records if s["name"] == "rl.data.filter"]
+    assert len(filters) == 2
+    assert all((s["traceId"], s["parentSpanId"]) == (first["traceId"], first["spanId"]) for s in filters)
+    assert all(attributes(s["attributes"])["rl.step.id"] == "0" for s in filters)
 
 
 def _obs_pipeline(module, args):
@@ -963,6 +1074,7 @@ def test_partial_step_close_keeps_resident_tail(tmp_path, rollout_module):
 @pytest.mark.parametrize("rollout_mode", ["train", "eval"])
 def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollout_mode):
     from relax.agentic.session.service import AgenticSessionShard
+    from relax.utils.tracing.agentic import SessionTrace
 
     args = _obs_args(tmp_path)
     forest, _ = _two_turn_forest()
@@ -973,7 +1085,10 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
     group_id = f"{rollout_mode}:dataset_a:7:prepare_group_0"
     session = SimpleNamespace(
-        forest=forest, group=SimpleNamespace(group_id=group_id, rollout_mode=rollout_mode), observation=None
+        forest=forest,
+        group=SimpleNamespace(group_id=group_id, rollout_mode=rollout_mode),
+        observation=None,
+        trace=SessionTrace(),
     )
 
     async def scenario():
@@ -1375,25 +1490,50 @@ def test_controlled_sibling_failure_retires_existing_exports(tmp_path, rollout_m
     assert all(row["reason_code"] == "group_member_failed" and row["is_terminal"] for row in rows)
 
 
-def test_completed_group_rewards_are_observed(tmp_path, rollout_module, monkeypatch):
-    from relax.agentic.pipeline import reward as reward_module
+@pytest.mark.parametrize("dump", [False, True])
+def test_completed_group_rewards_are_observed(tmp_path, rollout_module, monkeypatch, otel_trace, dump):
+    from rl_lens import iteration_attributes
 
-    args = _obs_args(tmp_path, group_rm=True, agentic_custom_advantage_path=None)
-    monkeypatch.setattr(reward_module, "batched_async_rm", AsyncMock(return_value=[1.0, 2.0]))
+    from relax.agentic.pipeline import reward as reward_module
+    from relax.utils import tracing
+
+    args = _obs_args(
+        tmp_path,
+        group_rm=True,
+        agentic_custom_advantage_path=None,
+        use_agentic_rollout=True,
+        dump_agentic_obs=str(tmp_path / "dump") if dump else None,
+    )
+    tracing.initialize_run(args)
+
+    async def score(*args, **kwargs):
+        assert iteration_attributes()["rl.step.id"] == 7
+        return [1.0, 2.0]
+
+    monkeypatch.setattr(reward_module, "batched_async_rm", score)
 
     async def scenario():
+        pipeline = _obs_pipeline(rollout_module, args)
         group = _group("g", export_ids=[7, 8], reward=None)
-        recorder = StageRecorder(args)
-
-        def observed(samples):
-            return recorder.observe(samples, rollout_id=7, group_id="g", stage="reward", operation="rm")
-
-        await reward_module.RewardDomain(args, "train", None).score_group(group, observe_reward=observed)
+        stream = SimpleNamespace(group_id="g", session_results=())
+        task = await _lease_observed_group(
+            pipeline,
+            rollout_module,
+            stream,
+            reward_module.RewardDomain(args, "train", None),
+            AsyncMock(return_value=group),
+        )
+        assert await task is group
         assert [sample.reward for sample in group.samples] == [1.0, 2.0]
-        recorder.close()
+        pipeline._stage_recorder.close()
 
     asyncio.run(scenario())
-    rows = _read_stage_ends(resolve_agentic_obs_config(args).stage_path(7))
+    if not dump:
+        assert not (tmp_path / "dump").exists()
+        return
+    rows = [
+        row for row in _read_stage_ends(resolve_agentic_obs_config(args).stage_path(7)) if row["stage"] == "reward"
+    ]
     assert [row["reward_value"] for row in rows] == [1.0, 2.0]
     assert all(row["stage"] == "reward" and not row["is_terminal"] for row in rows)
 
@@ -1859,12 +1999,33 @@ def test_runtime_sample_messages_validates_each_prompt(prompt, expected):
         assert _sample_messages(Sample(prompt=prompt)) == expected
 
 
-def _session_observation_fixture(tmp_path):
+@pytest.fixture
+def otel_trace(tmp_path, monkeypatch):
+    from rl_lens import tracing as sdk_tracing
+
+    for name in list(os.environ):
+        if name.startswith(("RL_LENS_", "OTEL_")):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    monkeypatch.setenv("OTEL_EXPORTER_FILE_DIR", str(tmp_path / "otel"))
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PID", None)
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PROVIDER", None)
+    monkeypatch.setattr(sdk_tracing, "_TRACER", None)
+    monkeypatch.setattr(sdk_tracing, "_TRACER_INITIALIZATION_FAILED", False)
+    yield tmp_path / "otel"
+    if sdk_tracing._TRACER_PROVIDER is not None:
+        sdk_tracing._TRACER_PROVIDER.shutdown()
+
+
+def _session_observation_fixture(tmp_path, *, args=None):
     from relax.agentic.observability import SessionObservation
+    from relax.agentic.pipeline import SessionSpec
     from relax.agentic.session import service
+    from relax.utils.tracing.agentic import SessionTrace
 
     shard = object.__new__(service.AgenticSessionShard.__ray_metadata__.modified_class)
-    shard.args = _obs_args(
+    shard.args = args or _obs_args(
         tmp_path,
         partial_rollout=True,
         partial_rollout_max_aborted_count=3,
@@ -1872,18 +2033,135 @@ def _session_observation_fixture(tmp_path):
     )
     shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
     shard._generation_backend = SimpleNamespace(abort_request=AsyncMock(), tokenizer=_FakeTokenizer())
-    shard._notify_state_change = lambda group=None: None
+    shard._state_revision = 0
+    shard._state_changed = asyncio.Event()
     shard._train_generation_open = True
     shard._generation_gate_lock = asyncio.Lock()
     shard._agent_cleanup_tasks = set()
     shard._pending_backend_cleanups = {}
     cell = service._SessionResultCell()
     group = service.ResidentGroup("train", "g", {"s": cell}, [], ownership=service.GroupOwnership.RUNTIME)
-    session = service._SessionRecord(group, "s", {}, cell, observation=SessionObservation())
+    session = service._SessionRecord(
+        group,
+        "s",
+        {},
+        cell,
+        observation=SessionObservation(),
+        trace=SessionTrace(shard.args, group=group, spec=SessionSpec(session_id="s", label="gold")),
+    )
     group.sessions.append(session)
     shard._session_records = {"s": session}
     shard._groups = {"g": group}
     return shard, session
+
+
+async def _wait_for_session_cleanup(shard, sessions) -> None:
+    # Results are published before physical cleanup finishes writing the spans.
+    while not all(session.result_cell.terminal for session in sessions):
+        await shard.wait_for_state_change(shard._state_revision)
+    await asyncio.gather(*(session.cleanup_task for session in sessions))
+
+
+@pytest.mark.parametrize("with_observation", [False, True])
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled", "pause_resume"])
+def test_session_lifecycle_exports_one_otel_agent_span(
+    tmp_path, rollout_module, otel_trace, outcome, with_observation
+):
+    from relax.agentic.runner import AgentExecutionError
+    from relax.utils.tracing import flush, initialize_run
+
+    async def scenario():
+        shard, session = _session_observation_fixture(tmp_path)
+        if not with_observation:
+            session.observation = None
+        shard.args.use_agentic_rollout = True
+        shard.args.agent_command = "test-agent"
+        initialize_run(shard.args)
+        session.forest, _ = _two_turn_forest()
+        session.first_ir_ready.set()
+        finished = asyncio.Event()
+
+        async def wait():
+            await finished.wait()
+            if outcome == "failed":
+                raise AgentExecutionError("test failure", reason_code="agent_exit_nonzero")
+
+        process = SimpleNamespace(
+            wait=wait,
+            configure_observability=lambda path: None,
+            terminate_and_join=AsyncMock(),
+            set_timeout_active=AsyncMock(),
+            output=SimpleNamespace(reward=1.0, metadata={}, records=()),
+        )
+        shard._agent_launcher = SimpleNamespace(start_agent=lambda payload: process)
+        from relax.agentic.runner import SessionInput
+
+        shard._start_session(
+            session,
+            SessionInput(
+                session.session_id, "train", session.group.group_id, {"messages": [{"role": "user", "content": "hi"}]}
+            ),
+        )
+        await shard.resume_generation(0)
+        original_context = session.trace.agent_span.context()
+        if outcome == "pause_resume":
+            await shard.pause_generation()
+            assert session.trace.sample_span.span.is_recording()
+            assert session.trace.agent_span.span.is_recording()
+            await shard.resume_generation(1)
+            assert session.trace.agent_span.context() == original_context
+        if outcome == "cancelled":
+            if with_observation:
+                session.observation.begin_call("pending-at-drop")
+            await shard.drop_group("g", reason=("oversampling", "selection", "group no longer needed"))
+        else:
+            finished.set()
+        await asyncio.wait_for(_wait_for_session_cleanup(shard, [session]), timeout=5)
+        assert session.result_cell.terminal and not shard._session_records
+        process.terminate_and_join.assert_awaited_once()
+        await shard._trajectory_recorder.aclose()
+
+    asyncio.run(scenario())
+    flush()
+    records = []
+    for path in otel_trace.rglob("*.jsonl"):
+        for payload in _read_jsonl(path):
+            for resource in payload["resourceSpans"]:
+                for scope in resource["scopeSpans"]:
+                    records.extend(scope["spans"])
+    (record,) = [span for span in records if span["name"] == "rl.agent.run"]
+    (sample_record,) = [span for span in records if span["name"] == "rl.rollout.sample"]
+    sample_attributes = {item["key"]: next(iter(item["value"].values())) for item in sample_record["attributes"]}
+    expected_status = "completed" if outcome == "pause_resume" else outcome
+    assert sample_attributes["rl.sample.status"] == expected_status
+    assert sample_record.get("status", {}).get("code", 0) == (2 if outcome == "failed" else 0)
+    if with_observation:
+        terminal = [
+            row
+            for path in tmp_path.rglob("shard_00.jsonl")
+            if path.parent.name == "stages"
+            for row in _read_jsonl(path)
+            if row.get("scope") == "session" and row.get("is_terminal")
+        ]
+        assert len(terminal) == 1
+        assert sample_attributes["rl.sample.status"] == terminal[0]["status"]
+    assert {span["name"] for span in records} == {"rl.agent.run", "rl.rollout.sample"}
+    attributes = {item["key"]: next(iter(item["value"].values())) for item in record["attributes"]}
+    assert attributes["rl.session.id"] == "s"
+    assert attributes["rl.session.export_count"] == ("0" if outcome in ("failed", "cancelled") else "1")
+    if not with_observation:
+        assert "rl.session.turn_count" not in attributes
+        assert "rl.session.output_tokens" not in attributes
+    assert record.get("status", {}).get("code", 0) == 0
+    assert attributes["rl.step.id"] == "0"
+    assert "rl.trajectory.data_ref" not in attributes
+    data = json.loads(attributes["rl.trajectory.data"])
+    if with_observation and outcome == "cancelled":
+        (pending,) = data["requests"]
+        assert pending["request_id"] == "pending-at-drop" and pending["status"] == "cancelled"
+        assert pending["end_time"] >= pending["start_time"]
+    if outcome != "cancelled":
+        assert data["execution"]["result"] == ("failed" if outcome == "failed" else "completed")
 
 
 @pytest.mark.parametrize("failure_code", ["agent_timeout", "agent_exit_nonzero", "agent_output_invalid"])
@@ -2738,3 +3016,122 @@ def test_backend_timing_omits_missing_invalid_and_unrelated_fields():
         },
     )
     assert attempt["backend_timing"] == {"queue_time": 0.0, "forward_entry_time": 10.0}
+
+
+@pytest.mark.parametrize("startup_failure", [False, True])
+def test_real_shard_group_exports_sample_spans_without_rollout(tmp_path, rollout_module, otel_trace, startup_failure):
+    from contextlib import nullcontext
+
+    from relax.agentic.pipeline import SessionSpec
+    from relax.agentic.pipeline.runtime import BackendGenerateResult, EncodedMessages
+    from relax.utils.tracing import flush, initialize_run
+    from tests.cpu.utils.tracing._otlp import attributes
+
+    messages = [{"role": "user", "content": "hi"}]
+    args = _obs_args(
+        tmp_path,
+        use_agentic_rollout=True,
+        dump_agentic_obs=None,
+        agent_command="test-agent",
+        hf_checkpoint="test-model",
+        fully_async=False,
+        partial_rollout=False,
+        rollout_max_context_len=None,
+        agentic_tool_call_parser=None,
+        agentic_reasoning_parser=None,
+    )
+    initialize_run(args)
+    assert args.dump_agentic_obs is None
+
+    async def scenario():
+        shard, _ = _session_observation_fixture(tmp_path, args=args)
+        shard._groups.clear()
+        shard._session_records.clear()
+        shard._generation_backend.compiler = SimpleNamespace(
+            apply_chat_template_kwargs={}, encode_messages=AsyncMock(return_value=EncodedMessages([1, 2], [1, 2]))
+        )
+        shard._generation_backend.generate = AsyncMock(
+            return_value=BackendGenerateResult(_chars("a"), [-0.1], "stop", {"prompt_tokens": 2}, 0.01)
+        )
+        shard._admission_lease = lambda *args: nullcontext()
+        shard._sglang_request_permit = nullcontext
+        finish = asyncio.Event()
+        launched = []
+
+        async def wait():
+            await finish.wait()
+
+        def start(payload):
+            if startup_failure and launched:
+                raise RuntimeError("second launcher failed")
+            process = SimpleNamespace(
+                wait=wait,
+                terminate_and_join=AsyncMock(),
+                set_timeout_active=AsyncMock(),
+                output=SimpleNamespace(reward=1.0, metadata={}, records=()),
+            )
+            launched.append(process)
+            return process
+
+        shard._agent_launcher = SimpleNamespace(start_agent=start)
+        count = 3 if startup_failure else 2
+        specs = tuple(SessionSpec(session_id=f"s{i}", input_payload={"messages": messages}) for i in range(count))
+        if startup_failure:
+            with pytest.raises(RuntimeError, match="second launcher failed"):
+                await shard.start_group("train", "g", specs)
+            assert not shard._groups and not shard._session_records
+        else:
+            await shard.start_group("train", "g", specs)
+            sessions = list(shard._session_records.values())
+            await shard.lease_group("g", 0)
+            for session in sessions:
+                await asyncio.wait_for(
+                    shard.chat(
+                        session_id=session.session_id,
+                        messages=messages,
+                        tools=[],
+                        chat_template_kwargs={},
+                        max_completion_tokens=4,
+                        stop=None,
+                        seed=None,
+                    ),
+                    5,
+                )
+            finish.set()
+            await asyncio.wait_for(_wait_for_session_cleanup(shard, sessions), timeout=5)
+            assert not shard._session_records
+        for process in launched:
+            process.terminate_and_join.assert_awaited_once()
+        await shard._trajectory_recorder.aclose()
+
+    asyncio.run(scenario())
+    flush()
+    records = [
+        span
+        for path in otel_trace.rglob("*.jsonl")
+        for payload in _read_jsonl(path)
+        for resource in payload["resourceSpans"]
+        for scope in resource["scopeSpans"]
+        for span in scope["spans"]
+    ]
+    assert not [span for span in records if span["name"] == "rl.rollout.generate"]
+    samples = [span for span in records if span["name"] == "rl.rollout.sample"]
+    agents = [span for span in records if span["name"] == "rl.agent.run"]
+    assert len(samples) == len(agents) == 2
+    assert all(not s.get("parentSpanId") for s in samples)
+    assert {a["parentSpanId"] for a in agents} == {s["spanId"] for s in samples}
+    sample_traces = {sample["spanId"]: sample["traceId"] for sample in samples}
+    assert all(a["traceId"] == sample_traces[a["parentSpanId"]] for a in agents)
+    assert all(a.get("status", {}).get("code", 0) == 0 for a in agents)
+    assert all(s.get("status", {}).get("code", 0) == (2 if startup_failure else 0) for s in samples)
+    if not startup_failure:
+        for agent in agents:
+            attrs = attributes(agent["attributes"])
+            assert int(attrs["rl.session.turn_count"]) == int(attrs["rl.session.output_tokens"]) == 1
+            (request,) = json.loads(attrs["rl.trajectory.data"])["requests"]
+            assert request["input_messages"] == messages
+            assert request["response_messages"][0]["role"] == "assistant"
+            assert request["usage"] == {"prompt_tokens": 2, "completion_tokens": 1}
+            assert request["status"] == "completed" and request["end_time"] >= request["start_time"]
+            assert request["attempts"][0]["backend_request_id"].startswith(request["request_id"])
+    assert set(tmp_path.iterdir()) == {otel_trace}

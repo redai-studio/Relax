@@ -292,6 +292,9 @@ class Envs(metaclass=_EnvsMeta):
 
     # ------------- Telemetry / Log -------------
     RELAX_TELEMETRY_HOOK = EnvProperty("RELAX_TELEMETRY_HOOK", str, None)
+    RELAX_TRACING_ENABLED = EnvProperty("RELAX_TRACING_ENABLED", bool, False)
+    RELAX_TRACING_ENDPOINT = EnvProperty("RELAX_TRACING_ENDPOINT", str, None)
+    RELAX_TRACING_BACKENDS = EnvProperty("RELAX_TRACING_BACKENDS", str, "sglang,megatron")
     LOG_LEVEL = EnvProperty("LOG_LEVEL", str, "INFO")
     # Ray's own knob; it accepts "1" and "legacy", so it stays a string rather
     # than a bool to avoid rejecting a value Ray itself considers valid.

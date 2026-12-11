@@ -373,7 +373,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     # Training
     # ------------------------------------------------------------------
 
-    def train(self, rollout_id: int) -> None:
+    def train(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> None:
         if self.args.debug_train_only:
             logger.info(f"[fsdp_turbo] debug train only: rollout_id={rollout_id}")
             rollout_data = get_debug_data(

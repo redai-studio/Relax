@@ -13,12 +13,15 @@ from tensordict import TensorDict
 from relax.algorithms.advantages import compute_advantages_and_returns
 from relax.components.base import Base
 from relax.components.recovery import RecoveryGate
+from relax.utils import tracing
 from relax.utils.async_utils import run as run_
 from relax.utils.opd.opd_utils import (
     apply_opd_to_advantages,
     consume_opd_advantage_data,
 )
 from relax.utils.tq.lifecycle import attach_tq_client
+from relax.utils.tracing.advantage import record_cpu_advantage_results
+from relax.utils.tracing.service import trace_service_init
 from relax.utils.training.ppo_utils import compute_approx_kl
 
 
@@ -26,6 +29,7 @@ from relax.utils.training.ppo_utils import compute_approx_kl
 class Advantages(Base):
     """Service for computing advantages and returns from rollout data."""
 
+    @trace_service_init
     def __init__(
         self, healthy: Any, pgs: Any, num_gpus: int, config: Namespace, role: str, runtime_env: dict | None = None
     ) -> None:
@@ -59,6 +63,10 @@ class Advantages(Base):
         if self.config.kl_coef != 0 or self.config.use_kl_loss:
             fields.append("ref_log_probs")
         consume_opd_advantage_data(fields, self.config)
+        if tracing.enabled():
+            fields.append(
+                "sample_export_ids" if getattr(self.config, "use_agentic_rollout", False) else "sample_indices"
+            )
         return fields
 
     def _run_blocking(self) -> None:
@@ -119,7 +127,11 @@ class Advantages(Base):
                 time.sleep(0.05)
                 continue
             rollout_data = run_(self.data_system_client.async_get_data(batch_meta))
-            advantages_and_returns = self.compute_advantages_and_returns(rollout_data)
+            with tracing.stages.advantage_compute(step=step, estimator=self.config.advantage_estimator) as span:
+                advantages_and_returns = self.compute_advantages_and_returns(rollout_data)
+                span.freeze_end()
+                if tracing.enabled() and advantages_and_returns is not None:
+                    record_cpu_advantage_results(span, rollout_data, advantages_and_returns)
             advantages_and_returns = TensorDict(advantages_and_returns, batch_size=[len(batch_meta.samples)])
             # Actor can delete the partition as soon as the final advantages become readable.
             partition_drained = getattr(self.config, "fully_async", False) and run_(

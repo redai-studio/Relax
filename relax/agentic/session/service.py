@@ -77,10 +77,13 @@ from relax.distributed import replay_manager
 from relax.distributed.replay_manager.producer import prepare_replay_export
 from relax.engine.lora_versions.identity import VersionIdentity
 from relax.engine.lora_versions.manager import SessionKey
+from relax.utils import tracing
+from relax.utils.agentic_obs import collect_agentic_observations
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.agentic_obs.writers import best_effort
 from relax.utils.http_utils import is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
+from relax.utils.tracing.agentic import SessionTrace
 from relax.utils.types import get_spec_token_counts
 
 
@@ -1531,6 +1534,7 @@ class _SessionRecord:
     observation: SessionObservation | None = None
     first_ir_ready: asyncio.Event = field(default_factory=asyncio.Event)
     replay: ReplayHoldings = field(default_factory=ReplayHoldings)
+    trace: SessionTrace = field(default_factory=SessionTrace)
 
     @property
     def interrupted(self) -> bool:
@@ -1559,6 +1563,7 @@ class AgenticSessionShard:
         args: Namespace,
         admission_coordinator: Any,
     ) -> None:
+        tracing.set_process_role("agentic_session_shard", group="rollout")
         self.args = args
         self._groups: Dict[str, ResidentGroup] = {}
         self._resource_release_receipts: Dict[str, Tuple[str, ...]] = {}
@@ -1823,6 +1828,7 @@ class AgenticSessionShard:
             eager_session_generation=standalone_eager_session_generation,
             startup_metrics_scope=startup_metrics_scope,
         )
+        collect_observations = collect_agentic_observations(self.args)
         for sample_position, session_spec in enumerate(session_specs):
             session_id = session_spec.session_id
             group.sessions.append(
@@ -1831,12 +1837,13 @@ class AgenticSessionShard:
                     session_id=session_id,
                     session_sampling_params={},
                     result_cell=result_cells[session_id],
+                    trace=SessionTrace(args=self.args, group=group, spec=session_spec),
                     observation=(
                         SessionObservation(
                             stage_id=session_spec.observation_stage_id or f"session:{session_id}:rollout",
                             started_at_utc=session_spec.observation_started_at or utc_now(),
                         )
-                        if self._trajectory_recorder.enabled
+                        if collect_observations
                         else None
                     ),
                 )
@@ -1905,13 +1912,11 @@ class AgenticSessionShard:
                     require_resource_release=session_spec.require_resource_release,
                 )
         except BaseException as error:
+            failure = ("session_prepare_failed", "infra", f"{type(error).__name__}: {error}")
             for session in tuple(group.sessions):
+                session.trace.record_failure(failure, replace=True)
                 if session.observation is not None:
-                    session.observation.failure = (
-                        "session_prepare_failed",
-                        "infra",
-                        f"{type(error).__name__}: {error}",
-                    )
+                    session.observation.failure = failure
             await self.drop_group(group_id)
             raise
 
@@ -1981,6 +1986,7 @@ class AgenticSessionShard:
                 for session in tuple(group.sessions):
                     async with session.lock:
                         session.rollout_id = rollout_id
+                        session.trace.record_step(rollout_id)
                 group.leased_rollout_id = rollout_id
                 group.ownership = GroupOwnership.RUNTIME
             await self._open_group(group)
@@ -1991,6 +1997,7 @@ class AgenticSessionShard:
         # Commit every Session ID and Runtime ownership before a drop can interleave at an await.
         for session in group.sessions:
             session.rollout_id = rollout_id
+            session.trace.record_step(rollout_id)
         group.ownership = GroupOwnership.RUNTIME
         self._mark_group_timing(group, "group_runtime_leased_at")
         await self._open_group(group)
@@ -2175,6 +2182,7 @@ class AgenticSessionShard:
                         async with session.lock:
                             if session.phase is SessionPhase.ACTIVE:
                                 session.rollout_id = rollout_id
+                                session.trace.record_step(rollout_id)
                                 if session.protection_pending_until_resume:
                                     session.protection_pending_until_resume = False
                                     session.protected_until_finalize = True
@@ -2310,6 +2318,7 @@ class AgenticSessionShard:
         stop: Optional[list[str] | str],
         seed: Optional[int],
         logprobs: bool = False,
+        trace_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Resolve one HTTP route token to the actor-local Session ref."""
 
@@ -2325,6 +2334,7 @@ class AgenticSessionShard:
                     session.observation.begin_call(request_id)
             return await self._chat(
                 session=session,
+                trace_headers=trace_headers,
                 request_id=request_id,
                 messages=messages,
                 tools=tools,
@@ -2573,6 +2583,7 @@ class AgenticSessionShard:
         seed: Optional[int],
         logprobs: bool,
         request_id: str | None = None,
+        trace_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Commit one full OpenAI request to the Forest before scheduling
         it."""
@@ -2639,10 +2650,17 @@ class AgenticSessionShard:
                 session.next_ir_sequence += 1
             if session.observation is not None:
                 session.observation.begin_call(request_id)
+                session.observation.calls[request_id].update(
+                    input_messages=copy.deepcopy(messages),
+                    tools=copy.deepcopy(tools),
+                    sampling_config=copy.deepcopy(sampling_params),
+                    model=self.args.hf_checkpoint,
+                )
                 session.observation.calls[request_id]["parent_state_hash"] = generation_parent.state_hash
             waiter = asyncio.get_running_loop().create_future()
             ir = InflightRequest(
                 request_id=request_id,
+                trace_headers=trace_headers,
                 parent_state_hash=generation_parent.state_hash,
                 rollout_id=session.rollout_id,
                 kind=kind,
@@ -2799,6 +2817,13 @@ class AgenticSessionShard:
     ) -> None:
         """Attach a record-owned process to one Session."""
 
+        session.trace.start()
+        session.trace.record_config(
+            input_payload=session_input.input_payload,
+            sampling_params=session.session_sampling_params,
+        )
+        if session.group.eager_session_generation or session.group.ownership is GroupOwnership.RUNTIME:
+            session.trace.record_step(session.rollout_id)
         session.process_launch_attempted = True
         process = (
             self._agent_launcher.start_agent(session_input, require_resource_release=True)
@@ -3109,8 +3134,13 @@ class AgenticSessionShard:
                         observation_attempt = (
                             observation.begin_attempt(ir.request_id, ir.rollout_id) if observation else None
                         )
+                        if observation_attempt is not None:
+                            observation_attempt.update(
+                                backend_request_id=backend_request_id, step_id=f"iteration:{ir.rollout_id}"
+                            )
                         try:
                             result = await self._generation_backend.generate(
+                                headers=session.trace.inject_context(provided=ir.trace_headers),
                                 input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
                                 sampling_params={**ir.sampling_params, "max_new_tokens": remaining_tokens},
                                 session_id=session.session_id,
@@ -3142,6 +3172,9 @@ class AgenticSessionShard:
                                 # Count each returned delta before cleanup or a
                                 # superseding generation gate can discard it.
                                 observation.record_backend_timing(observation_attempt, result.meta_info)
+                                observation_attempt.update(
+                                    backend_request_id=backend_request_id, metadata=copy.deepcopy(result.meta_info)
+                                )
                                 observation.generated_tokens += len(result.new_tokens)
                                 observation_attempt.update(
                                     status="aborted" if result.finish_type == "abort" else "completed",
@@ -3499,6 +3532,14 @@ class AgenticSessionShard:
                 "total_tokens": prompt_tokens + completion_tokens,
             },
         }
+        if session.observation is not None:
+            session.observation.calls[ir.request_id].update(
+                response_messages=copy.deepcopy(response_messages),
+                usage=payload["usage"],
+                finish_reason=payload["finish_reason"],
+                response_state_hash=response_node.state_hash,
+                milestones=copy.deepcopy(agentic_trace_events(ir.pending_export_metadata_patch)),
+            )
         response_node.wall_elapsed_s = time.monotonic() - ir.wall_started_at
         return payload
 
@@ -3550,6 +3591,7 @@ class AgenticSessionShard:
             process_error = AgentExecutionError(
                 "agent exited before its first request", reason_code="agent_no_request"
             )
+        session.trace.record_execution_end(process_error)
 
         group = session.group
         if isinstance(process_error, AgentExecutionError):
@@ -3661,6 +3703,7 @@ class AgenticSessionShard:
         finalize_events: dict[str, float],
     ) -> SessionExportTransport:
         forest = cast(SessionForest, session.forest)
+        export_started_at = time.time()
         prepared: list[tuple[str, dict[str, Any]]] = []
         if output_records:
             for output_record in output_records:
@@ -3721,6 +3764,7 @@ class AgenticSessionShard:
                     raise _NonFinalizableExportError(
                         f"R3 export routed-experts shape {actual_shape} does not match expected {expected_shape}"
                     )
+        session.trace.record_exports(prepared, export_started_at)
         # Publish trajectories only after every export has passed validation.
         for state_hash, export_payload in prepared:
             sample_payload = export_payload["sample_payload"]
@@ -3801,6 +3845,7 @@ class AgenticSessionShard:
         async with session.lock:
             if session.finish_task is None and session in session.group.sessions:
                 session.phase = SessionPhase.FINALIZING
+                session.trace.record_failure(failure)
                 if session.observation is not None and session.observation.failure is None and failure is not None:
                     session.observation.failure = failure
                 session.finish_task = asyncio.create_task(
@@ -3883,7 +3928,9 @@ class AgenticSessionShard:
             session.cleanup_initialized = True
             session.cleanup_native_outcome = self._native_replay_session_outcome(session, outcome)
             session.cleanup_succeeded = isinstance(outcome, SessionExportTransport)
-            session.cleanup_failure = session.observation.failure if session.observation is not None else None
+            session.cleanup_failure = (
+                session.observation.failure if session.observation is not None else session.trace.failure
+            )
             if not session.cleanup_succeeded and session.cleanup_failure is None:
                 session.cleanup_failure = (
                     ("session_infra_failed", "infra", str(outcome))
@@ -4016,6 +4063,8 @@ class AgenticSessionShard:
                     recorder = getattr(self._generation_backend, "_native_replay", None)
                     if recorder is not None:
                         recorder.record_gap(error)
+            if session.forest is not None:
+                session.trace.record_states(session.forest)
             session.forest = None
             session.resp_state_hash_by_request_id.clear()
             session.resources = None
@@ -4028,6 +4077,7 @@ class AgenticSessionShard:
                     self._observe_session(session, "rollout", "completed", is_terminal=True)
                 else:
                     failure = session.cleanup_failure
+                    session.trace.record_failure(failure, replace=True)
                     self._observe_session(
                         session,
                         "rollout",
@@ -4037,6 +4087,7 @@ class AgenticSessionShard:
                         category=failure[1],
                         reason=failure[2],
                     )
+                session.trace.finish(success=session.cleanup_succeeded, observation=session.observation)
 
     async def _drop_group(self, group: ResidentGroup) -> None:
         """Discard a group and release every Session owner."""
@@ -4143,6 +4194,7 @@ class AgenticChatAPIService:
         shard: Any,
         session_id: str,
         normalized: dict[str, Any],
+        trace_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         try:
             response = await shard.chat.remote(
@@ -4154,6 +4206,7 @@ class AgenticChatAPIService:
                 stop=normalized["stop"],
                 seed=normalized["seed"],
                 logprobs=normalized["logprobs"],
+                **({"trace_headers": trace_headers} if trace_headers else {}),
             )
         except (ray.exceptions.RayTaskError, ray.exceptions.TaskCancelledError) as error:
             if not _is_ray_task_cancelled(error):
@@ -4231,6 +4284,9 @@ class AgenticChatAPIService:
                     shard=shard,
                     session_id=session_id,
                     normalized=normalized,
+                    trace_headers={
+                        k: request.headers[k] for k in ("traceparent", "tracestate") if k in request.headers
+                    },
                 )
             except Exception as error:
                 logger.warning("Agentic completion failed: %s", error, exc_info=True)
