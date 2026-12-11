@@ -885,7 +885,7 @@ index 6ef213e..f449721 100755
          # First create simple 1:1 parameter mappings using a dictionary for readability
 diff --git a/megatron/bridge/models/qwen/qwen4_exp_bridge.py b/megatron/bridge/models/qwen/qwen4_exp_bridge.py
 new file mode 100644
-index 0000000..b603271
+index 0000000..83a1587
 --- /dev/null
 +++ b/megatron/bridge/models/qwen/qwen4_exp_bridge.py
 @@ -0,0 +1,699 @@
@@ -952,15 +952,15 @@ index 0000000..b603271
 +from megatron.bridge.models.qwen.qwen35_bridge import _moe_routed_expert_mappings
 +
 +
-+_LAYER_TYPE_TO_LINEAR = {"linear_attention": 1, "full_attention": 0, "qwen_sparse_attention": 0}
++_LAYER_TYPE_TO_LINEAR = {"linear_attention": 1, "full_attention": 0, "qwen_sparse_attention": 0, "indexed_attention": 0}
 +_PLE_SHARD_RE = re.compile(r"\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
 +
 +
 +def linear_attention_pattern_from_hf(text_config) -> list[int]:
 +    """Per-layer pattern (1 = Gated DeltaNet, 0 = (sparse) softmax attention).
 +
-+    ``Qwen4ExpTextConfig.__post_init__`` rewrites the checkpoint's ``full_attention`` entries to
-+    ``qwen_sparse_attention``, which the generic Qwen3-Next helper does not know about.
++    Transformers rewrites ``full_attention`` to ``qwen_sparse_attention`` (5.16) or
++    ``indexed_attention`` (5.23). Both denote sparse softmax attention.
 +    """
 +    layer_types = getattr(text_config, "layer_types", None)
 +    if isinstance(layer_types, list) and layer_types:

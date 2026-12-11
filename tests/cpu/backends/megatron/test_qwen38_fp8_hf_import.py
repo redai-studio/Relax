@@ -168,6 +168,18 @@ def api(monkeypatch, patched_source):
     return SimpleNamespace(state=state, mapping=mapping, bridge=bridge, qwen=qwen, qwen_vl=qwen_vl, parallel=parallel)
 
 
+@pytest.fixture(scope="module")
+def qwen38_text_config():
+    # Load the real Transformers config before the Bridge fixture isolates model construction.
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+
+    return Qwen4ExpTextConfig(num_hidden_layers=2, layer_types=["linear_attention", "full_attention"])
+
+
+def test_qwen38_bridge_preserves_sparse_attention_from_hf(qwen38_text_config, api):
+    assert api.qwen.linear_attention_pattern_from_hf(qwen38_text_config) == [1, 0]
+
+
 def _bridge(api):
     bridge = api.qwen.Qwen4ExpBridge()
     bridge.hf_pretrained = SimpleNamespace(
