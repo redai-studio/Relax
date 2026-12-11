@@ -18601,3 +18601,75 @@ diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qw
 +
      @staticmethod
      def shared_experts_fusion_disable_reason(hf_config, quant_config):
+diff --git a/python/sglang/srt/managers/mm_schedule.py b/python/sglang/srt/managers/mm_schedule.py
+--- a/python/sglang/srt/managers/mm_schedule.py
++++ b/python/sglang/srt/managers/mm_schedule.py
+@@ -25,6 +25,11 @@
+ def init_mm_embedding_cache(max_size: int = 0):
+     global embedding_cache
+     embedding_cache = MultiModalStaticCache(max_size)
++
++
++def clear_mm_embedding_cache() -> None:
++    if embedding_cache is not None:
++        embedding_cache.clear()
+
+
+ def get_embedding_chunk(
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -5724,6 +5724,7 @@
+
+     def continue_generation(self, recv_req: ContinueGenerationReqInput):
+         self.weight_updater.finalize_pending_bf16_weights()
++        self.weight_updater.clear_mm_embedding_cache_after_update()
+         if recv_req.torch_empty_cache:
+             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
+             torch.cuda.empty_cache()
+diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -101,6 +101,7 @@
+     stashed_model_static_state: Any = None
+     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
+     _session: Optional[_WeightUpdateSession] = None
++    _mm_embedding_cache_dirty: bool = False
+
+     @contextmanager
+     def _observe_weight_load(self, source: str) -> Iterator[None]:
+@@ -118,11 +119,23 @@
+                 )
+
+     def flush_cache_after_weight_update(self, recv_req) -> None:
++        # Buckets can arrive with flush_cache=False while generation is paused.
++        # Defer invalidation until the complete update is published or resumed.
++        self._mm_embedding_cache_dirty = True
+         if recv_req.flush_cache:
+             flush_cache_success = self.flush_cache(
+                 empty_cache=recv_req.torch_empty_cache
+             )
+             assert flush_cache_success, "Cache flush failed after updating weights"
++        if self._session is None and not self.scheduler._engine_paused:
++            self.clear_mm_embedding_cache_after_update()
++
++    def clear_mm_embedding_cache_after_update(self) -> None:
++        if self._mm_embedding_cache_dirty:
++            from sglang.srt.managers.mm_schedule import clear_mm_embedding_cache
++
++            clear_mm_embedding_cache()
++            self._mm_embedding_cache_dirty = False
+
+     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
+         self.scheduler.record_weight_version_change(new_version=weight_version)
+@@ -323,7 +336,10 @@
+             for _, runner in self._select_runners(self._session.selector):
+                 runner.weight_updater.end_weight_update(run_post_load=run_post_load)
+         self._session = None
++        # P2P/RDMA may write parameters without passing through a bucket loader.
++        self._mm_embedding_cache_dirty = True
++        self.clear_mm_embedding_cache_after_update()
+         torch.distributed.barrier(group=self.tp_cpu_group)
+         return EndWeightUpdateReqOutput(success=True, message="Success")
+
+     def post_process_weights(self, recv_req: PostProcessWeightsReqInput):
