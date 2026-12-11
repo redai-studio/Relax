@@ -126,7 +126,6 @@ if [ "$MASTER_ADDR" = "$POD_NAME" ]; then
     echo "=== Launching training script: $RUN_SCRIPT ==="
     export RELAX_ENTRYPOINT_MODE="spmd-multinode"
 
-    # Runtime env for multi-node (includes MASTER_ADDR)
     NVSHMEM_LIB_PATH="${NVSHMEM_LIB_PATH:-/usr/local/lib/python3.12/dist-packages/nvidia/nvshmem/lib}"
     CURRENT_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${NVSHMEM_LIB_PATH}"
 
