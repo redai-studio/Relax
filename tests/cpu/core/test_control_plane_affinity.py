@@ -432,10 +432,27 @@ def test_gpu_capacity_precheck_allows_elastic_demand(monkeypatch, elastic):
                     "state": "ALIVE",
                     "is_head_node": False,
                     "node_ip": "192.0.2.2",
-                    "resources_total": {"CPU": 160, "GPU": 8, "stable_cpu": 160},
+                    "resources_total": {"CPU": 1, "GPU": 1, "stable_cpu": 1},
                 },
             ],
-            "192.0.2.2",
+            "192.0.2.1",
+        ),
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 8, "GPU": 0},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.2",
+                    "resources_total": {"CPU": 1, "GPU": 1},
+                },
+            ],
+            "192.0.2.1",
         ),
         (
             [
@@ -490,9 +507,9 @@ def test_gpu_capacity_precheck_allows_elastic_demand(monkeypatch, elastic):
         ),
     ],
 )
-def test_ray_job_master_addr_prefers_schedulable_stable_then_baseline_gpu(nodes, expected_ip):
+def test_ray_job_master_addr_prefers_schedulable_stable_then_baseline_gpu(tmp_path, monkeypatch, nodes, expected_ip):
     import json
-    import re
+    import os
     import shutil
     import subprocess
     from pathlib import Path
@@ -500,14 +517,35 @@ def test_ray_job_master_addr_prefers_schedulable_stable_then_baseline_gpu(nodes,
     if shutil.which("jq") is None:
         pytest.skip("jq is required to test ray-job.sh MASTER_ADDR selection")
 
-    script = (Path(__file__).resolve().parents[3] / "scripts/entrypoint/ray-job.sh").read_text()
-    match = re.search(r"MASTER_ADDR=\$\(ray list nodes --format json \| jq -r[\s\S]*?'([^']+)'\)", script)
-    assert match is not None
+    entrypoint = Path(__file__).resolve().parents[3] / "scripts/entrypoint/ray-job.sh"
+    ray = tmp_path / "ray"
+    ray.write_text('#!/bin/bash\ncat "$TEST_RAY_NODES"\n')
+    ray.chmod(0o755)
+    node_file = tmp_path / "nodes.json"
+    node_file.write_text(json.dumps(nodes))
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("TEST_RAY_NODES", str(node_file))
+    monkeypatch.setenv("RELAX_SKIP_CLUSTER_CLEANUP", "1")
+    for name in (
+        "RELAX_ENTRYPOINT_MODE",
+        "RELAX_KERNEL_CACHE_DIR",
+        "RELAX_INITIAL_NODE_GROUP",
+        "RELAX_ELASTIC_NODE_GROUP",
+        "_RAY_JOB_RUN_SCRIPT",
+    ):
+        monkeypatch.delenv(name, raising=False)
     result = subprocess.run(
-        ["jq", "-r", "--arg", "stable", "stable_cpu", "--arg", "elastic", "elastic_cpu", match.group(1)],
-        input=json.dumps(nodes),
+        [
+            "bash",
+            "-c",
+            'nvidia-smi() { return 1; }; source "$1"; '
+            'python3 -c \'import json, os; print(json.loads(os.environ["RUNTIME_ENV_JSON"])["env_vars"]["MASTER_ADDR"])\'',
+            "test-ray-job",
+            str(entrypoint),
+        ],
         text=True,
         capture_output=True,
         check=True,
+        timeout=10,
     )
-    assert result.stdout.strip() == expected_ip
+    assert result.stdout.splitlines()[-1] == expected_ip
