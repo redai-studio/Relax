@@ -119,7 +119,7 @@ class MiniMaxM3Indexer(MegatronModule):
 
     @torch.no_grad()
     def select_flags(
-        self, q: Tensor, k: Tensor, layout: PackedBlockLayout, bounds: list[int], *, cp_size: int = 1, cp_rank: int = 0
+        self, q: Tensor, k: Tensor, layout: PackedBlockLayout, bounds: list[int], *, cp_size: int, cp_rank: int
     ) -> Tensor:
         """Return selected blocks as packed flags of shape ``[H, T, N]``."""
         positions = layout.positions

@@ -4,7 +4,6 @@ import os
 import socket
 from argparse import Namespace
 from collections.abc import Callable
-from math import prod
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -58,17 +57,11 @@ def _extract_image_grids(multimodal_train_inputs) -> list[tuple[int, int, int]]:
     lengths loses this information. Called on rollout metadata, before the
     training batch moves tensors to the accelerator.
     """
-    return [grid for sample in _extract_image_grids_by_sample(multimodal_train_inputs) for grid in sample]
-
-
-def _extract_image_grids_by_sample(multimodal_train_inputs) -> list[list[tuple[int, int, int]]]:
-    """Group host media grids by the sample whose patches attend together."""
     inputs = [multimodal_train_inputs] if isinstance(multimodal_train_inputs, dict) else multimodal_train_inputs
-    sample_grids: list[list[tuple[int, int, int]]] = []
+    grids: list[tuple[int, int, int]] = []
     for mm_input in inputs:
         if mm_input is None:
             continue
-        grids: list[tuple[int, int, int]] = []
         image_grid, _ = get_image_metric_inputs(mm_input)
         for grid in (image_grid, mm_input.get("video_grid_thw")):
             if grid is None:
@@ -76,9 +69,7 @@ def _extract_image_grids_by_sample(multimodal_train_inputs) -> list[list[tuple[i
             if isinstance(grid, torch.Tensor):
                 grid = grid.tolist()
             grids.extend((int(t), int(h), int(w)) for t, h, w in grid)
-        if grids:
-            sample_grids.append(grids)
-    return sample_grids
+    return grids
 
 
 def _extract_images_seqlens(multimodal_train_inputs) -> list[int]:
@@ -141,7 +132,7 @@ def record_batch_perf_metadata(
         rollout_data["total_lengths"],
         response_lens,
         _has_image_inputs(mm_inputs),
-        _extract_image_grids_by_sample(mm_inputs),
+        _extract_image_grids(mm_inputs),
         _extract_audio_seqlens(mm_inputs),
     )
     # Text-only ranks also participate when another DP shard contains images.
@@ -152,9 +143,7 @@ def record_batch_perf_metadata(
     timer.seq_lens = [length for shard in lengths for length in shard]
     timer.response_lens = [length for shard in responses for length in shard]
     timer.has_image_inputs = any(has_images)
-    sample_grids = [sample for shard in grids for sample in shard]
-    timer.image_grid_thw = [grid for sample in sample_grids for grid in sample]
-    timer.image_patch_counts = [sum(prod(grid) for grid in sample) for sample in sample_grids]
+    timer.image_grid_thw = [grid for shard in grids for grid in shard]
     timer.images_seqlens = [h * w for t, h, w in timer.image_grid_thw for _ in range(t)]
     timer.audio_seqlens = [length for shard in audio for length in shard]
 

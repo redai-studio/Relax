@@ -12,7 +12,7 @@ from relax.models.minimax_m31.bridge import MiniMaxM31ModelProvider  # noqa: E40
 from relax.models.minimax_m31.vlm import MiniMaxM31VLModel  # noqa: E402
 
 
-def test_minimax_packed_vision_keeps_media_from_each_sample_together():
+def test_minimax_packed_vision_isolates_images():
     config = SimpleNamespace(
         hidden_size=24,
         num_attention_heads=2,
@@ -29,13 +29,24 @@ def test_minimax_packed_vision_keeps_media_from_each_sample_together():
     model.patch_merge_mlp = bridge_vision.MiniMaxM3ProjectorMLP(96, 32, 24, bias=True)
     model.eval()
     pixels = torch.randn(20, 24, generator=torch.Generator().manual_seed(42))
-    grids = [[[1, 2, 2], [1, 2, 4]], [[1, 2, 4]]]
-
+    grids = [[1, 2, 2], [1, 2, 4], [1, 2, 4]]
+    model.pre_process = True
+    model.config._pg_collection = SimpleNamespace(cp=SimpleNamespace(size=lambda: 1))
+    model.config.sequence_parallel = False
+    model.config.image_token_id, model.config.video_token_id = 7, 8
+    model.language_model = lambda *, decoder_input, **kwargs: decoder_input
     with torch.no_grad():
-        packed = model._project_vision(pixels, grids)
-        first = bridge_vision.MiniMaxM3VLModel._project_vision(model, pixels[:12], torch.tensor(grids[0]))
-        second = bridge_vision.MiniMaxM3VLModel._project_vision(model, pixels[12:], torch.tensor(grids[1]))
-        torch.testing.assert_close(packed, torch.cat([first, second]), rtol=0, atol=0)
+        packed = model(
+            input_ids=torch.full((1, 5), 7),
+            inputs_embeds=torch.zeros(1, 5, 24),
+            pixel_values=pixels,
+            grid_thws=torch.tensor(grids),
+        )
+        separate = [
+            model.get_image_features(patches, torch.tensor([grid]))
+            for patches, grid in zip(pixels.split([4, 8, 8]), grids, strict=True)
+        ]
+        torch.testing.assert_close(packed[:, 0], torch.cat(separate), rtol=1e-5, atol=1e-6)
 
 
 def test_minimax_forward_returns_tensor_when_labels_are_absent():
@@ -87,7 +98,9 @@ def test_minimax_forward_returns_tensor_when_labels_are_absent():
 def test_minimax_runtime_checks_training_mode_and_trainable_vision(
     loss_type, multimodal_keys, lora_rank, lora_scope, merge_mode, frozen_vision, error
 ):
-    provider = SimpleNamespace(freeze_vision_model=frozen_vision, freeze_vision_projection=frozen_vision)
+    provider = SimpleNamespace(
+        freeze_language_model=False, freeze_vision_model=frozen_vision, freeze_vision_projection=frozen_vision
+    )
     args = SimpleNamespace(
         loss_type=loss_type,
         lora_merge_mode=merge_mode,
@@ -101,7 +114,7 @@ def test_minimax_runtime_checks_training_mode_and_trainable_vision(
         qkv_format="thd",
         allgather_cp=False,
         tensor_model_parallel_size=2,
-        make_vocab_size_divisible_by=64,
+        cp_partition_mode="zigzag",
         apply_rope_fusion=False,
     )
     if error is None:
@@ -113,7 +126,7 @@ def test_minimax_runtime_checks_training_mode_and_trainable_vision(
 
 @pytest.mark.parametrize("enable_mtp_training", [False, True])
 def test_minimax_full_image_custom_loss_runs_with_cp8_without_mtp(enable_mtp_training):
-    provider = SimpleNamespace(freeze_vision_model=True, freeze_vision_projection=True)
+    provider = SimpleNamespace(freeze_language_model=False, freeze_vision_model=True, freeze_vision_projection=True)
     args = SimpleNamespace(
         loss_type="custom_loss",
         lora_rank=0,
@@ -125,7 +138,7 @@ def test_minimax_full_image_custom_loss_runs_with_cp8_without_mtp(enable_mtp_tra
         qkv_format="thd",
         allgather_cp=False,
         tensor_model_parallel_size=2,
-        make_vocab_size_divisible_by=64,
+        cp_partition_mode="zigzag",
         apply_rope_fusion=False,
     )
     if enable_mtp_training:
@@ -133,4 +146,8 @@ def test_minimax_full_image_custom_loss_runs_with_cp8_without_mtp(enable_mtp_tra
             MiniMaxM31ModelProvider.configure_runtime(provider, args)
     else:
         MiniMaxM31ModelProvider.configure_runtime(provider, args)
-        assert args.multimodal_host_grid_keys == ("image_grid_thw",)
+        assert args.multimodal_input_key_map["image_grid_thw"] == "grid_thws"
+        assert args.global_packed_thd_cp
+        provider.freeze_language_model = True
+        with pytest.raises(ValueError, match="language model trainable"):
+            MiniMaxM31ModelProvider.configure_runtime(provider, args)

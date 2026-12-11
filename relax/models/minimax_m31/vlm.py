@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from math import prod
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -16,7 +14,7 @@ if TYPE_CHECKING:
 
 
 class MiniMaxM31VLModel(MiniMaxM3VLModel):
-    """Run the pretrained vision tower separately for each packed sample."""
+    """Adapt Relax packed batches and external loss to the Bridge model."""
 
     def forward(
         self,
@@ -26,8 +24,8 @@ class MiniMaxM31VLModel(MiniMaxM3VLModel):
         inputs_embeds: torch.Tensor | None = None,
         pixel_values: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
-        image_grid_thw: torch.Tensor | Sequence[Sequence[Sequence[int]]] | None = None,
-        video_grid_thw: torch.Tensor | Sequence[Sequence[Sequence[int]]] | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        video_grid_thw: torch.Tensor | None = None,
         mm_token_type_ids: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
         inference_context: BaseInferenceContext | None = None,
@@ -37,25 +35,25 @@ class MiniMaxM31VLModel(MiniMaxM3VLModel):
         *,
         inference_params: BaseInferenceContext | None = None,
         loss_mask: torch.Tensor | None = None,
+        grid_thws: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if pixel_values_videos is not None or video_grid_thw is not None:
             raise ValueError("MiniMax-M3.1-Flash SFT supports text and image inputs.")
-        if self.config._pg_collection.cp.size() > 1:
-            # Bridge injects image features into a single packed stream before
-            # slicing for CP and SP. Relax stages the unsplit data as one
-            # padded row per document.
-            assert packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+        # Bridge segments attention by image and reads grid dimensions on the host.
+        if grid_thws is not None:
+            image_grid_thw = grid_thws
+        if image_grid_thw is not None and image_grid_thw.device.type != "cpu":
+            raise ValueError("MiniMax requires the host image grid for vision encoding.")
+        if not self.pre_process and self.config._pg_collection.cp.size() > 1:
+            # Bridge needs a full-length reference on stages without embeddings.
+            # THD RoPE derives positions from cu_seqlens.
+            assert input_ids is not None and packed_seq_params is not None
             bounds = packed_seq_params.cu_seqlens_q_cpu
-            lengths = [end - start for start, end in zip(bounds[:-1], bounds[1:], strict=True)]
-            assert input_ids is not None and input_ids.size(0) == len(lengths)
-            input_ids = torch.cat([row[:length] for row, length in zip(input_ids, lengths, strict=True)]).unsqueeze(0)
-            # Bridge needs a full-length reference tensor to slice even on
-            # pipeline stages that have no embeddings. THD RoPE itself uses cu_seqlens.
-            if not self.pre_process:
-                positions = torch.arange(max(lengths), device=input_ids.device)
-                position_ids = torch.cat([positions[:length] for length in lengths]).unsqueeze(0)
-            attention_mask = None
+            positions = torch.arange(packed_seq_params.max_seqlen_q, device=input_ids.device)
+            position_ids = torch.cat(
+                [positions[: end - start] for start, end in zip(bounds[:-1], bounds[1:], strict=True)]
+            ).unsqueeze(0)
         if labels is None:
             # Relax SFT consumes the batch mask when computing its external loss.
             loss_mask = None
@@ -76,26 +74,6 @@ class MiniMaxM31VLModel(MiniMaxM3VLModel):
             loss_mask=loss_mask,
             **kwargs,
         )
-
-    def _project_vision(
-        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor | Sequence[Sequence[Sequence[int]]]
-    ) -> torch.Tensor:
-        if isinstance(grid_thw, torch.Tensor):
-            if grid_thw.device.type != "cpu":
-                raise ValueError("MiniMax media grids must stay on CPU.")
-            grids = [grid_thw]
-        else:
-            grids = [torch.tensor(sample_grids, dtype=torch.long) for sample_grids in grid_thw]
-        patch_counts = [sum(prod(grid) for grid in sample_grids.tolist()) for sample_grids in grids]
-        if not patch_counts or any(count <= 0 for count in patch_counts) or sum(patch_counts) != pixel_values.shape[0]:
-            raise ValueError("MiniMax media grids do not match the processor's flattened patches.")
-        # Bridge's vision attention spans every patch in a call. Preserve that
-        # behavior within each sample and prevent attention across packed samples.
-        project = super()._project_vision
-        features = [
-            project(patches, grid) for patches, grid in zip(pixel_values.split(patch_counts), grids, strict=True)
-        ]
-        return torch.cat(features, dim=0)
 
     @staticmethod
     def _scatter_features(

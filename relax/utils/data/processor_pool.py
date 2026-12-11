@@ -32,8 +32,8 @@ from relax.utils.data.image_refs import SFT_HF_IMAGE_REBUILD_SUPPORTED
 from relax.utils.data.kimi_k3 import KIMI_K3_SFT_REQUEST, process_kimi_k3_sft_images
 from relax.utils.data.processing_utils import (
     adapt_processor_kwargs,
-    cast_encoder_input_for_transport,
     expand_kimi_k25_placeholders,
+    image_pixels_for_ipc,
     load_processor,
     remap_mm_train_inputs,
 )
@@ -44,6 +44,10 @@ from relax.utils.multimodal.image_utils import fetch_image, resize_qwen_vl_extre
 
 
 logger = get_logger(__name__)
+
+# Large encoder inputs eligible for BF16 transport; image precision depends on
+# the model. Small FP32 metadata such as video_second_per_grid stays FP32.
+_BF16_DOWNCAST_KEYS = frozenset({"pixel_values", "pixel_values_videos", "input_features"})
 
 # Worker-local processor instance, initialized once per worker via pool initializer.
 _worker_processor = None
@@ -315,7 +319,10 @@ def process_sample_in_worker(
             if isinstance(v, np.ndarray):
                 v = torch.from_numpy(v)
             if isinstance(v, torch.Tensor):
-                v = cast_encoder_input_for_transport(_worker_processor, k, v)
+                if k == "pixel_values":
+                    v = image_pixels_for_ipc(_worker_processor, v)
+                elif k in _BF16_DOWNCAST_KEYS and v.dtype == torch.float32:
+                    v = v.to(torch.bfloat16)
                 # Place in shared memory for zero-copy return via fd-based IPC.
                 # contiguous() is required: share_memory_() does not support non-contiguous storage.
                 mm_train_inputs[k] = v.contiguous().share_memory_()

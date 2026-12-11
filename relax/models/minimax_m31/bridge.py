@@ -7,7 +7,7 @@ from typing import Any
 
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import ColumnParallelMapping, ReplicatedMapping
+from megatron.bridge.models.conversion.param_mapping import ReplicatedMapping
 from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.minimax_m3.minimax_m3_bridge import (
     MiniMaxM3Bridge,
@@ -18,10 +18,7 @@ from megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl import MiniMaxM3VL
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
-from torch import Tensor
-from torch.distributed.tensor import DTensor
 from torch.nn import Module
-from torch.nn import functional as F
 
 from relax.utils.megatron_peft_utils import is_lora_enabled, is_lora_merge_mode
 
@@ -53,19 +50,28 @@ class MiniMaxM31ModelProvider(MiniMaxM3VLModelProvider):
         lora = is_lora_enabled(args)
         language_lora = lora and args.lora_scope == "language"
         frozen_vision = self.freeze_vision_model and self.freeze_vision_projection
-        full_policy = not lora and frozen_vision and args.loss_type in ("policy_loss", "custom_loss")
+        full_policy = (
+            not lora
+            and frozen_vision
+            and not self.freeze_language_model
+            and args.loss_type in ("policy_loss", "custom_loss")
+        )
         lora_policy = args.loss_type == "policy_loss" and language_lora and is_lora_merge_mode(args)
         if args.loss_type != "sft" and not (full_policy or lora_policy):
             raise ValueError(
                 "MiniMax-M3.1-Flash supports SFT, policy training with merged language LoRA, "
-                "or full-parameter policy training with the vision tower and projection frozen."
+                "or full-parameter policy training with the vision tower and projection frozen and language model trainable."
             )
         if set(args.multimodal_keys or ()) - {"image"}:
             raise ValueError("MiniMax-M3.1-Flash supports text and image inputs.")
         if args.overlap_grad_reduce and not frozen_vision and not language_lora:
             raise ValueError("MiniMax SFT with trainable vision parameters requires overlap-grad-reduce off.")
-        self.make_vocab_size_divisible_by = args.make_vocab_size_divisible_by
-        args.multimodal_host_grid_keys = ("image_grid_thw",)
+        args.multimodal_input_key_map = {"image_grid_thw": "grid_thws"}
+        if args.context_parallel_size > 1:
+            if args.cp_partition_mode != "zigzag":
+                raise ValueError("MiniMax-M3.1-Flash requires per-document zigzag context parallelism.")
+            args.global_packed_thd_cp = True
+            args.uses_unsplit_forward = True
         if args.dynamic_context_parallel:
             raise ValueError("MiniMax-M3.1-Flash requires static context parallelism.")
         if args.context_parallel_size > 1 and (
@@ -100,14 +106,19 @@ class MiniMaxM31ModelProvider(MiniMaxM3VLModelProvider):
 
 
 def minimax_m31_block_spec(
-    config: MiniMaxM31ModelProvider, use_transformer_engine: bool = True, **kwargs: Any
+    config: MiniMaxM31ModelProvider,
+    use_transformer_engine: bool = True,
+    vp_stage: int | None = None,
+    pp_rank: int | None = None,
 ) -> TransformerBlockSubmodules:
     from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm
 
     from .attention import MiniMaxM31Attention, MiniMaxRMSNorm
 
     # Miles keeps gate weights in the model dtype and computes routing scores in FP32.
-    spec = get_gpt_decoder_block_spec(config, use_transformer_engine=use_transformer_engine, **kwargs)
+    spec = get_gpt_decoder_block_spec(
+        config, use_transformer_engine=use_transformer_engine, vp_stage=vp_stage, pp_rank=pp_rank
+    )
     for layer_id, original in enumerate(spec.layer_specs):
         layer = deepcopy(original)
         attention = layer.submodules.self_attention
@@ -120,19 +131,6 @@ def minimax_m31_block_spec(
         )
         spec.layer_specs[layer_id] = layer
     return spec
-
-
-class _MiniMaxVocabMapping(ColumnParallelMapping):
-    """Zero-pad the language embedding or head before splitting HF weights
-    across TP."""
-
-    def hf_to_megatron(self, hf_weights: Tensor | None, megatron_module: Module) -> Tensor:
-        if self.tp_rank == 0 and hf_weights is not None:
-            weight = megatron_module.weight
-            rows = weight.shape[0] if isinstance(weight, DTensor) else weight.shape[0] * self.tp_size
-            if rows > hf_weights.shape[0]:
-                hf_weights = F.pad(hf_weights, (0, 0, 0, rows - hf_weights.shape[0]))
-        return super().hf_to_megatron(hf_weights, megatron_module)
 
 
 @MegatronModelBridge.register_bridge(
@@ -165,7 +163,8 @@ class MiniMaxM31Bridge(MiniMaxM3Bridge):
         provider_values = {f.name: getattr(provider, f.name) for f in fields(MiniMaxM3VLModelProvider) if f.init}
         provider_values["lightning_indexer_layers"] = []
         provider_values["transformer_layer_spec"] = minimax_m31_block_spec
-        provider_values["should_pad_vocab"] = True
+        # The native 200064 rows divide evenly across TP 1/2/4. Extra rows change the policy softmax.
+        provider_values["should_pad_vocab"] = False
         return MiniMaxM31ModelProvider(**provider_values, msa_config=dict(sparse))
 
     def mapping_registry(self) -> MegatronMappingRegistry:
@@ -175,10 +174,6 @@ class MiniMaxM31Bridge(MiniMaxM3Bridge):
         mappings = [
             mapping for mapping in upstream.mappings if not mapping.megatron_param.startswith("lightning_indexers.")
         ]
-        vocab_params = {"language_model.embedding.word_embeddings.weight", "language_model.output_layer.weight"}
-        for index, mapping in enumerate(mappings):
-            if mapping.megatron_param in vocab_params:
-                mappings[index] = _MiniMaxVocabMapping(mapping.megatron_param, mapping.hf_param)
         for megatron_name, hf_name in (
             ("index_q_proj.weight", "index_q_proj.weight"),
             ("index_k_proj.weight", "index_k_proj.weight"),

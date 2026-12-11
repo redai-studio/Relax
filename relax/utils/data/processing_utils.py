@@ -26,19 +26,6 @@ from relax.utils.model_assets import get_local_model_assets
 
 logger = get_logger(__name__)
 
-# These large inputs are recast to the encoder weight dtype downstream.
-# Precision-sensitive metadata, such as video_second_per_grid, stays FP32.
-_BF16_DOWNCAST_KEYS = frozenset({"pixel_values", "pixel_values_videos", "input_features"})
-
-
-def cast_encoder_input_for_transport(processor: object, key: str, value: torch.Tensor) -> torch.Tensor:
-    if key == "pixel_values":
-        return image_pixels_for_ipc(processor, value)
-    if key in _BF16_DOWNCAST_KEYS and value.dtype == torch.float32:
-        return value.to(torch.bfloat16)
-    return value
-
-
 # Shared thread pool for offloading CPU-intensive media encoding from the asyncio event loop.
 # PNG compression (libpng), H.264 encoding (libx264), and base64 encoding are all C-level
 # operations that release the GIL, so a thread pool achieves true parallelism without the

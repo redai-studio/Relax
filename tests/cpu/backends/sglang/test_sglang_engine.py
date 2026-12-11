@@ -24,7 +24,7 @@ pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
     ("loss_type", "lora_rank", "merged", "expected"),
     [("policy_loss", 0, False, "0"), ("policy_loss", 8, True, "0"), ("policy_loss", 8, False, None)],
 )
-def test_minimax_policy_reload_preserves_unfused_weights(
+def test_minimax_policy_passes_fusion_override_at_launch(
     monkeypatch, sglang_engine_module, loss_type, lora_rank, merged, expected
 ):
     module = sglang_engine_module

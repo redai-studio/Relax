@@ -18,7 +18,7 @@ from relax.utils import device as device_utils
 from relax.utils.distributed_utils import get_gloo_group, init_process_group
 from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.logging_utils import get_logger
-from relax.utils.megatron_peft_utils import is_lora_enabled
+from relax.utils.megatron_peft_utils import is_lora_enabled, is_lora_merge_mode
 
 from ..weight_conversion import convert_to_hf
 from .common import all_gather_param, named_params_and_buffers
@@ -57,7 +57,7 @@ class UpdateWeightFromDistributed:
         self.weights_getter = weights_getter
         self._bridge_iterator = (
             HfWeightIteratorBase.create(args, model, model_name=model_name, quantization_config=quantization_config)
-            if args.megatron_to_hf_mode == "bridge" and not is_lora_enabled(args)
+            if args.megatron_to_hf_mode == "bridge" and (not is_lora_enabled(args) or is_lora_merge_mode(args))
             else None
         )
         self.weight_version = 0

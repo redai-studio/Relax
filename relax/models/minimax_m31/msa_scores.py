@@ -63,7 +63,7 @@ def _block_max_scores_kernel(
 
 
 def msa_block_max_scores(
-    q: Tensor, k: Tensor, bounds: Sequence[int], block_size: int, scale: float, *, cp_size: int = 1, cp_rank: int = 0
+    q: Tensor, k: Tensor, bounds: Sequence[int], block_size: int, scale: float, *, cp_size: int, cp_rank: int
 ) -> Tensor:
     """``q`` [T, H, D], ``k`` [S, D] -> ``[H, T, NB]`` fp32 block scores,
     ``-inf`` where no key is causal.
