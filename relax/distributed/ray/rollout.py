@@ -5333,7 +5333,13 @@ def _start_router(
     process.start()
     _LAUNCHED_ROUTER_PROCESSES.append(process)
     time.sleep(3)
-    assert process.is_alive()
+    if not process.is_alive():
+        process.join()
+        _LAUNCHED_ROUTER_PROCESSES.remove(process)
+        raise RuntimeError(
+            f"Router failed to start: bind={bind_ip}:{router_port}, connect={router_ip}:{router_port}, "
+            f"pid={process.pid}, exitcode={process.exitcode}"
+        )
     if initial_pd_workers is not None and not force_new:
         args._relax_managed_pd_router_endpoint = (router_ip, router_port)
     logger.info(f"Router launched locally at {bind_ip}:{router_port} (connection address: {router_ip})")

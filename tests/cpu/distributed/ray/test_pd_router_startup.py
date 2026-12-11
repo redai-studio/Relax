@@ -558,3 +558,21 @@ def test_owner_signals_all_monitors_before_bounded_join(monkeypatch, rollout_mod
     assert events[:5] == [("eviction", 0.0)] + [(f"health-{i}", 0.0) for i in range(4)]
     assert rollout_module.time.now == 5.0
     assert events[-2:] == [("engines", None), ("routers", None)]
+
+
+def test_router_process_failure_reports_endpoint_and_exitcode(monkeypatch, rollout_module):
+    from sglang_router.launch_router import RouterArgs
+
+    monkeypatch.setattr(rollout_module, "get_host_info", lambda: ("host", "127.0.0.1"))
+    monkeypatch.setattr(rollout_module, "Envs", SimpleNamespace(SLIME_HOST_IP=None))
+    monkeypatch.setattr(rollout_module, "find_available_port", lambda port: port)
+    process = Mock(pid=123, exitcode=7)
+    process.is_alive.return_value = False
+    monkeypatch.setattr(rollout_module.multiprocessing, "Process", Mock(return_value=process))
+    monkeypatch.setattr(RouterArgs, "from_cli_args", lambda *a, **k: SimpleNamespace())
+
+    with pytest.raises(RuntimeError, match=r"bind=127.0.0.1:3000.*pid=123, exitcode=7"):
+        rollout_module._start_router(_router_args())
+
+    process.join.assert_called_once_with()
+    assert rollout_module._LAUNCHED_ROUTER_PROCESSES == []

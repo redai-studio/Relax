@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import torch
 import torch.distributed as dist
 
-from relax.core.node_group_affinity import with_control_plane_affinity
+from relax.core.node_group_affinity import elastic_rollout_enabled, with_control_plane_affinity
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.rollout_metrics import compute_mopd_metrics  # noqa: F401 - keep the existing import path
 
@@ -224,6 +224,7 @@ def maybe_start_managed_opd_teacher(args: Any, *, runtime_env: dict | None = Non
     shared_pg_enabled = is_managed_opd_teacher_colocate(args)
     if shared_pg_enabled:
         from relax.core.service import create_placement_group
+        from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S
 
         actor_gpus = args.resource["actor"][1]
         logger.info(
@@ -233,6 +234,7 @@ def maybe_start_managed_opd_teacher(args: Any, *, runtime_env: dict | None = Non
         shared_pg = create_placement_group(
             num_gpus=actor_gpus,
             node_group_affinity=args.enable_affinity,
+            timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(args) else None,
         )
 
     # args.resource["teacher"] = [num_cpus, num_gpus]. The teacher replica layout
@@ -410,6 +412,7 @@ def _start_managed_multi_teacher(
     # check above has had a chance to short-circuit first.
     from relax.core.service import create_placement_group
     from relax.distributed.ray.multi_instance_orchestrator import start_multi_instance_managers
+    from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S
     from relax.distributed.ray.teacher_manager import TeacherManager
 
     actor_gpus = args.resource["actor"][1]
@@ -426,6 +429,7 @@ def _start_managed_multi_teacher(
     shared_pg = create_placement_group(
         num_gpus=actor_gpus,
         node_group_affinity=args.enable_affinity,
+        timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(args) else None,
     )
     if delta_dir:
         return _start_shared_teacher(args, routes, shared_pg, runtime_env, route_ids, initial)

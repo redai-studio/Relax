@@ -128,8 +128,10 @@ def test_rollout_data_source_requests_stable_cpu(monkeypatch, tmp_path):
     assert captured["config"] is args
 
 
-@pytest.mark.parametrize("loss_type", ["sft", "dpo", "rm"])
-def test_rollout_manager_keeps_node_affinity_and_requests_matching_marker(monkeypatch, tmp_path, loss_type):
+@pytest.mark.parametrize("loss_type,logical_cpus", [("sft", 0), ("sft", 8), ("dpo", 8), ("rm", 8)])
+def test_rollout_manager_keeps_node_affinity_and_requests_matching_marker(
+    monkeypatch, tmp_path, loss_type, logical_cpus
+):
     captured = {}
     node_id = "a" * 56
     rollout_module = ModuleType("relax.distributed.ray.rollout")
@@ -146,7 +148,13 @@ def test_rollout_manager_keeps_node_affinity_and_requests_matching_marker(monkey
     monkeypatch.setattr(
         placement_group_module.ray,
         "nodes",
-        lambda: [{"NodeID": node_id, "Alive": True, "Resources": {"stable_cpu": 8}}],
+        lambda: [
+            {
+                "NodeID": node_id,
+                "Alive": True,
+                "Resources": {"stable_cpu": 8, **({"CPU": logical_cpus} if logical_cpus else {})},
+            }
+        ],
     )
     args = _elastic_args(
         tmp_path,
@@ -159,7 +167,7 @@ def test_rollout_manager_keeps_node_affinity_and_requests_matching_marker(monkey
     placement_group_module.create_rollout_manager(args, "pg", runtime_env={"env_vars": {"A": "B"}})
 
     assert captured["options"]["resources"] == {"stable_cpu": 1}
-    assert captured["options"]["num_cpus"] == 1
+    assert captured["options"]["num_cpus"] == min(1, logical_cpus)
     assert captured["options"]["runtime_env"] == {"env_vars": {"A": "B"}}
     assert captured["options"]["scheduling_strategy"].node_id == node_id
 
@@ -202,6 +210,11 @@ def test_rollout_manager_records_startup_after_resolving_epoch_cap(
     rollout_module.RolloutManager = type("FakeRolloutManager", (_FakeActorClass,), {})
     monkeypatch.setitem(sys.modules, "relax.distributed.ray.rollout", rollout_module)
     monkeypatch.setattr(placement_group_module, "_get_head_node_id", lambda: "a" * 56)
+    monkeypatch.setattr(
+        placement_group_module.ray,
+        "nodes",
+        lambda: [{"NodeID": "a" * 56, "Alive": True, "Resources": {"CPU": 1}}],
+    )
     monkeypatch.setattr(placement_group_module.ray, "get", lambda ref: 7)
     args = Namespace(
         num_epoch=num_epoch,
@@ -295,3 +308,245 @@ def test_dcs_proxy_requests_stable_cpu(monkeypatch, tmp_path):
     backend._create_rollout_engines({0: {"ip": "127.0.0.1", "port": 8000}})
 
     assert captured["options"] == {"resources": {"stable_cpu": 1}}
+
+
+@pytest.mark.parametrize("configured_ip", ["192.0.2.99", "127.0.0.1"])
+def test_router_placement_rejects_missing_explicit_remote_ip(monkeypatch, configured_ip):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(placement_group_module, "Envs", SimpleNamespace(SLIME_HOST_IP=configured_ip))
+    monkeypatch.setattr(placement_group_module.ray, "nodes", lambda: [])
+    monkeypatch.setattr(
+        placement_group_module.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "local")
+    )
+    if configured_ip == "127.0.0.1":
+        assert placement_group_module._get_head_node_id() == "local"
+    else:
+        with pytest.raises(RuntimeError, match=configured_ip):
+            placement_group_module._get_head_node_id()
+
+
+@pytest.mark.parametrize("elastic", [False, True])
+@pytest.mark.parametrize("accelerator", ["GPU", "CPU"])
+def test_gpu_capacity_precheck_allows_elastic_demand(monkeypatch, elastic, accelerator):
+    from types import SimpleNamespace
+
+    module = load_controller_with_stubbed_dependencies("_test_elastic_gpu_capacity")
+    controller = object.__new__(module.Controller)
+    controller.config = SimpleNamespace(_relax_elastic_rollout_enabled=elastic)
+    monkeypatch.setattr(module.ray, "cluster_resources", lambda: {"GPU": 8} if accelerator == "GPU" else {"CPU": 16})
+    monkeypatch.setattr(module.device_utils, "get_ray_accelerator_name", lambda: accelerator)
+    roles = [("actor", object, 4, None), ("rollout", object, 6, None)]
+    if elastic:
+        controller._validate_gpu_resources(roles, False, [])
+    else:
+        with pytest.raises(RuntimeError, match=f"10 GPUs required but only {8 if accelerator == 'GPU' else 0}"):
+            controller._validate_gpu_resources(roles, False, [])
+
+
+@pytest.mark.parametrize(
+    "nodes,expected_ip",
+    [
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 0, "GPU": 0, "stable_cpu": 8},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.2",
+                    "resources_total": {"CPU": 160, "GPU": 8, "stable_cpu": 160},
+                },
+            ],
+            "192.0.2.2",
+        ),
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 0, "GPU": 0, "stable_cpu": 8},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.2",
+                    "resources_total": {"CPU": 40, "GPU": 2, "elastic_cpu": 40},
+                },
+            ],
+            "192.0.2.1",
+        ),
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 0, "GPU": 0},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.3",
+                    "resources_total": {"CPU": 40, "GPU": 2, "elastic_cpu": 40},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.2",
+                    "resources_total": {"CPU": 160, "GPU": 8, "elastic_cpu": 160},
+                },
+            ],
+            "192.0.2.2",
+        ),
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.2",
+                    "resources_total": {"CPU": 160, "GPU": 8},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 160, "GPU": 8},
+                },
+            ],
+            "192.0.2.1",
+        ),
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 8, "GPU": 0, "stable_cpu": 8},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.2",
+                    "resources_total": {"CPU": 1, "GPU": 1, "stable_cpu": 1},
+                },
+            ],
+            "192.0.2.1",
+        ),
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 8, "GPU": 0},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.2",
+                    "resources_total": {"CPU": 1, "GPU": 1},
+                },
+            ],
+            "192.0.2.1",
+        ),
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 0, "GPU": 0},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.10",
+                    "resources_total": {"CPU": 160, "GPU": 8, "elastic_cpu": 160},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.20",
+                    "resources_total": {"CPU": 160, "GPU": 8},
+                },
+            ],
+            "192.0.2.20",
+        ),
+        (
+            [
+                {
+                    "state": "DEAD",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.99",
+                    "resources_total": {"CPU": 160, "GPU": 8, "stable_cpu": 160},
+                },
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 0, "GPU": 0},
+                },
+            ],
+            "192.0.2.1",
+        ),
+        (
+            [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": True,
+                    "node_ip": "192.0.2.1",
+                    "resources_total": {"CPU": 0, "GPU": 0},
+                },
+            ],
+            "192.0.2.1",
+        ),
+    ],
+)
+def test_ray_job_master_addr_prefers_schedulable_stable_then_baseline_gpu(tmp_path, monkeypatch, nodes, expected_ip):
+    import json
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    if shutil.which("jq") is None:
+        pytest.skip("jq is required to test ray-job.sh MASTER_ADDR selection")
+
+    entrypoint = Path(__file__).resolve().parents[3] / "scripts/entrypoint/ray-job.sh"
+    ray = tmp_path / "ray"
+    ray.write_text('#!/bin/bash\ncat "$TEST_RAY_NODES"\n')
+    ray.chmod(0o755)
+    node_file = tmp_path / "nodes.json"
+    node_file.write_text(json.dumps(nodes))
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("TEST_RAY_NODES", str(node_file))
+    monkeypatch.setenv("RELAX_SKIP_CLUSTER_CLEANUP", "1")
+    for name in (
+        "RELAX_ENTRYPOINT_MODE",
+        "RELAX_KERNEL_CACHE_DIR",
+        "RELAX_INITIAL_NODE_GROUP",
+        "RELAX_ELASTIC_NODE_GROUP",
+        "_RAY_JOB_RUN_SCRIPT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'nvidia-smi() { return 1; }; source "$1"; '
+            'python3 -c \'import json, os; print(json.dumps([os.environ["MASTER_ADDR"], json.loads(os.environ["RUNTIME_ENV_JSON"])["env_vars"]["MASTER_ADDR"]]))\'',
+            "test-ray-job",
+            str(entrypoint),
+        ],
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=10,
+    )
+    assert json.loads(result.stdout.splitlines()[-1]) == ["192.0.2.1", expected_ip]

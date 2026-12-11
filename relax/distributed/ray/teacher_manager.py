@@ -11,8 +11,9 @@ import aiohttp
 import ray
 
 from relax.backends.sglang.sglang_engine import SGLangEngine
+from relax.core.node_group_affinity import elastic_rollout_enabled
 from relax.distributed.ray.multi_engine_manager import MultiEngineManager
-from relax.distributed.ray.placement_group import create_placement_group
+from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S, create_placement_group
 from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from relax.utils.env import Envs
@@ -168,6 +169,7 @@ class TeacherManager(MultiEngineManager):
             pg_tuple = create_placement_group(
                 num_gpus=self.gpus_per_replica,
                 node_group_affinity=getattr(self.args, "enable_affinity", True),
+                timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(self.args) else None,
             )
         else:
             pg_tuple = self._engine_placements[replica * self.nodes_per_engine][0]
