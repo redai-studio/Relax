@@ -761,6 +761,11 @@ class Rollout(Base):
             raise HTTPException(
                 status_code=409, detail="The Controller owns recovery while component recovery is enabled."
             )
+        if state_name := getattr(self.config, "_genrm_rollout_state_name", None):
+            from relax.utils.rollout_judge import get_judge_weight_state
+
+            state = get_judge_weight_state(state_name)
+            await asyncio.wait_for(state.begin_update.remote(), timeout=self.config.rollout_http_timeout)
         self._logger.info("Recovering rollout engines")
         await self.rollout_manager.recover_rollout_engines.remote()
         return {"status": "ok"}

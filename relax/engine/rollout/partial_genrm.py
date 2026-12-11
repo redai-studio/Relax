@@ -14,6 +14,7 @@ import httpx
 import ray
 
 from relax.backends.sglang.admin_auth import get_engine_admin_headers
+from relax.utils.genrm_metrics import observe_genrm_invocation
 from relax.utils.http_utils import _post, is_expected_sglang_499
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
@@ -216,7 +217,11 @@ class PartialGenRM:
             try:
                 # Judge traffic must not consume the policy HTTP pool or the
                 # distributed poster actors' execution slots.
-                output = await _post(self._client, f"{url}/generate", payload, max_retries=1)
+                # Count each dispatched chunk; replayed checkpoints perform no request.
+                with observe_genrm_invocation() as invocation:
+                    if invocation is not None:
+                        invocation.attempts += 1
+                    output = await _post(self._client, f"{url}/generate", payload, max_retries=1)
             except httpx.HTTPStatusError as error:
                 if is_expected_sglang_499(error):
                     raise PartialGenRMAborted from error

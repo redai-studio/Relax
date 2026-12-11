@@ -586,17 +586,37 @@ These flags configure reward computation for generated rollout samples. Use `--l
 | `--custom-reward-post-process-path` | str | None | Custom reward postprocessing function path. Default is GRPO normalization |
 | `--custom-convert-samples-to-train-data-path` | str | None | Custom function to convert samples to training data. Signature: `def convert_samples_to_train_data(args, samples) -> dict` |
 
+For an agent-backed group reward, set `--group-rm --custom-rm-path package.module.score_group`.
+The async hook receives the sample list. Build a `GroupRequest` in that order with a unique candidate ID for each row. Return
+`await runtime.evaluate(request)` from a `relax.engine.judges.BridgeRuntime`. The hook owns its
+providers, aggregation policy and runtime lifetime. Each accepted candidate payload must have
+a numeric `reward` field, or the configured `--reward-key` (preserving the payload as a dict).
+A rejected group raises `RewardExecutionError` unless the hook handles that outcome explicitly.
+
 ---
 
 ## GenRM (Generative Reward Model)
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
+| `--genrm-backend` | str | `model` | Use a dedicated model or reuse the managed Rollout engine with `rollout` |
 | `--genrm-model-path` | str | None | GenRM model path. Enables GenRM when set |
 | `--genrm-num-gpus` | int | 1 | Total GPUs for GenRM |
 | `--genrm-num-gpus-per-engine` | int | 1 | GPUs per GenRM engine instance |
 | `--genrm-engine-config` | json | None | GenRM engine initialization parameters. Example: `'{"dp_size": 1, "pp_size": 1, "max_total_tokens": 8192}'` |
 | `--genrm-sampling-config` | json | None | GenRM sampling parameters. Available keys: `temperature` (default 0.1), `top_p` (default 1.0), `top_k` (default -1), `max_response_len` (default 4096) |
+
+Set `--genrm-backend rollout` for a fully asynchronous Megatron job with a managed Rollout service.
+Include the GenRM role as `"genrm": [1, 0]` in `--resource` and leave dedicated model and engine settings
+unset. This mode serves generation through `/generate` and non-streaming `/v1/chat/completions` using the
+Rollout model, including image messages supported by that model. Shared scoring resumes after successful
+weight publication. This supports full-weight updates and merged LoRA.
+
+Training rollout reports `perf/genrm_calls/sum`, `perf/genrm_attempts/sum`, and
+`perf/genrm_time/{sum,mean,max}` for the standard GenRM client and Partial GenRM.
+Times are in seconds and include retry and backoff latency. The attempts metric counts HTTP attempts by the
+client in the rollout process. Use `GenRMClient.chat_completions()` to include OpenAI-style Judge requests.
+A Partial GenRM chunk counts when dispatched.
 
 ---
 

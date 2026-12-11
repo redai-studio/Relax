@@ -16,9 +16,13 @@ def register_genrm(config: Namespace, algo: dict) -> list[str]:
     Triggered by the normalized ``_genrm_instances_resolved`` (populated at
     arg-parse time from either --genrm-instances or the legacy
     --genrm-model-path), not directly by --genrm-model-path, so both single-
-    and multi-instance configs go through the same gate.
+    and multi-instance configs go through the same gate. The rollout backend
+    needs only a CPU GenRM gateway and registers without instances.
     """
-    if not getattr(config, "_genrm_instances_resolved", None):
+    if (
+        not getattr(config, "_genrm_instances_resolved", None)
+        and getattr(config, "genrm_backend", "model") != "rollout"
+    ):
         return []
 
     from relax.components.genrm import GenRM

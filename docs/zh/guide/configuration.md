@@ -586,17 +586,34 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 | `--custom-reward-post-process-path` | str | None | 自定义 reward 后处理函数路径。默认是 GRPO 的归一化处理 |
 | `--custom-convert-samples-to-train-data-path` | str | None | 自定义样本到训练数据的转换函数。签名：`def convert_samples_to_train_data(args, samples) -> dict` |
 
+Agent Judge 可通过 `--group-rm --custom-rm-path package.module.score_group` 接入训练。
+异步回调按收到的样本顺序构建 `GroupRequest`，为每条记录分配唯一的候选 ID，并返回 `relax.engine.judges.BridgeRuntime`
+的 `await runtime.evaluate(request)`。回调负责配置 provider、聚合策略并在结束时关闭 runtime。
+有效结果的每条候选 payload 须提供数值 `reward`；配置 `--reward-key` 时，使用指定字段并保留整个
+payload 字典。回调未显式处理被拒绝的组时，训练奖励入口会抛出 `RewardExecutionError`。
+
 ---
 
 ## GenRM（生成式奖励模型）
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
+| `--genrm-backend` | str | `model` | 使用独立模型，或设为 `rollout` 复用框架管理的 Rollout 引擎 |
 | `--genrm-model-path` | str | None | GenRM 模型路径。设置后启用 GenRM |
 | `--genrm-num-gpus` | int | 1 | GenRM 使用的总 GPU 数 |
 | `--genrm-num-gpus-per-engine` | int | 1 | 每个 GenRM 引擎实例的 GPU 数 |
 | `--genrm-engine-config` | json | None | GenRM 引擎初始化参数。示例：`'{"dp_size": 1, "pp_size": 1, "max_total_tokens": 8192}'` |
 | `--genrm-sampling-config` | json | None | GenRM 采样参数。可用 key：`temperature`（默认 0.1）、`top_p`（默认 1.0）、`top_k`（默认 -1）、`max_response_len`（默认 4096） |
+
+使用框架管理的 Rollout 时，可以在 Megatron 全异步训练中设置 `--genrm-backend rollout`。
+在 `--resource` 中配置 `"genrm": [1, 0]`，专用 GenRM 模型和引擎配置留空。
+该模式使用 Rollout 模型提供 `/generate` 和非流式 `/v1/chat/completions`，图片输入能力取决于模型。
+权重发布成功后开放评分，支持全量权重和合并后的 LoRA 更新。
+
+训练 rollout 为标准 GenRM 客户端和 Partial GenRM 记录 `perf/genrm_calls/sum`、
+`perf/genrm_attempts/sum` 和 `perf/genrm_time/{sum,mean,max}`。耗时单位为秒，包含重试和退避。
+尝试次数以 rollout 进程中的客户端 HTTP 请求为准。OpenAI 格式的评分请求可通过
+`GenRMClient.chat_completions()` 纳入统计。Partial GenRM 按实际发出的分段请求计数。
 
 ---
 
