@@ -363,7 +363,7 @@ With CP16, GDN can have three local V heads. The CUDA13 image applies a FlashQLA
 
 ## Sharded PLE training with TP4 and static CP
 
-Set `RELAX_QWEN38_PLE_SHARDED=1` in the training worker environment to run the PLE projections, gate and convolution on local token rows. Use BF16, TP4 with sequence parallelism, static CP, and per-document zigzag THD packing. The CP size is not restricted to 2. Physical document lengths must be divisible by `2 * CP`, and the complete physical pack length by `TP * CP`. Use the Megatron patch shipped with this revision. Keep `QWEN38_PLE_INPUT_HALO_CP` and `RELAX_QWEN38_PLE_STREAMED` disabled. The option defaults to `0`.
+Set `RELAX_QWEN38_PLE_SHARDED=1` in the training worker environment to run the PLE projections, gate and convolution on local token rows. Use BF16, TP4 with sequence parallelism, static CP, and THD packing. The CP size is not restricted to 2. With CP greater than 1, use per-document zigzag packing and physical document lengths divisible by `2 * CP`. CP1 preserves the original token order and allows odd document lengths. The complete physical pack length must be divisible by `TP * CP` in both cases. Use the Megatron patch shipped with this revision. Keep `QWEN38_PLE_INPUT_HALO_CP` and `RELAX_QWEN38_PLE_STREAMED` disabled. The option defaults to `0`.
 
 Each convolution exchanges its boundary activations. The projections, normalization weights and convolution remain trainable. Sharding changes the order of floating-point gradient accumulation, so the backward pass can differ at the bit level.
 

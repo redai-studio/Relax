@@ -132,7 +132,9 @@ def _worker(rank: int, rendezvous: str, cp_size: int = 2, local_rank: int | None
         gpt = SimpleNamespace(config=config, decoder=SimpleNamespace(layers=[block.layer]))
         batches = []
         expected_tokens = 0
-        for i, lengths in enumerate(((32, 80, 16, 48), (16, 32, 64))):
+        # CP1 pads only the complete pack, so individual documents can be odd.
+        second_lengths = (255, 257) if cp_size == 1 else (16, 32, 64)
+        for i, lengths in enumerate(((32, 80, 16, 48), second_lengths)):
             bounds = tuple(accumulate(lengths, initial=0))
             total = bounds[-1]
             cu = torch.tensor(bounds, device="cuda", dtype=torch.int32)

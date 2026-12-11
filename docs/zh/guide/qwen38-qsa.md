@@ -301,7 +301,7 @@ CP16 将 GDN 的 48 个 V heads 分到 16 张卡，每卡只有 3 个 heads。Fl
 
 ## TP4 与静态 CP 下的 PLE 分片训练
 
-在训练 worker 环境设置 `RELAX_QWEN38_PLE_SHARDED=1`，即可在本卡的 token 上计算 PLE 投影、门控和卷积。使用本版本附带的 Megatron 补丁、BF16、TP4 序列并行、静态 CP，以及按文档做 zigzag 切分的 THD 打包。CP 卡数不再限定为 2；每个文档的物理长度须能被 `2 * CP` 整除，完整物理 pack 长度须能被 `TP * CP` 整除。关闭 `QWEN38_PLE_INPUT_HALO_CP` 和 `RELAX_QWEN38_PLE_STREAMED`。该选项默认为 `0`。
+在训练 worker 环境设置 `RELAX_QWEN38_PLE_SHARDED=1`，即可在本卡的 token 上计算 PLE 投影、门控和卷积。使用本版本附带的 Megatron 补丁、BF16、TP4 序列并行、静态 CP 和 THD 打包。CP 卡数不再限定为 2；CP 大于 1 时按文档做 zigzag 切分，每个文档的物理长度须能被 `2 * CP` 整除。CP1 保留原始 token 顺序，允许奇数长度的文档。两种情况下，完整物理 pack 长度都须能被 `TP * CP` 整除。关闭 `QWEN38_PLE_INPUT_HALO_CP` 和 `RELAX_QWEN38_PLE_STREAMED`。该选项默认为 `0`。
 
 卷积仅交换边界激活，投影、归一化和卷积权重均可训练。分片会改变浮点梯度的累加顺序，反向结果可能存在逐位差异。
 

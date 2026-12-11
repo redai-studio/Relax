@@ -59,21 +59,25 @@ def _build_route(
         or cu[-1] <= 0
         or cu[-1] % len(coords)
         or np.any(lengths < 0)
-        or np.any(lengths % (2 * cp_size))
+        or (cp_size > 1 and np.any(lengths % (2 * cp_size)))
         or kernel < 1
         or dilation < 1
     ):
         raise ValueError("Invalid physical THD layout or PLE convolution geometry")
 
-    # Each document is divided into 2*CP pieces. CP rank c owns c and its mirror;
-    # SP splits that concatenated per-CP stream into TP equally sized chunks.
     global_rows = np.arange(cu[-1])
     docs = np.searchsorted(cu[1:], global_rows, side="right")
     start = cu[docs]
-    width = lengths[docs] // (2 * cp_size)
-    piece, offset = np.divmod(global_rows - start, width)
-    cp = np.minimum(piece, 2 * cp_size - piece - 1)
-    cp_offset = start // cp_size + (piece >= cp_size) * width + offset
+    if cp_size == 1:
+        # CP1 preserves document order; only the complete pack is TP-aligned.
+        cp = np.zeros_like(global_rows)
+        cp_offset = global_rows
+    else:
+        # CP rank c owns piece c and its mirror; SP then splits the CP stream.
+        width = lengths[docs] // (2 * cp_size)
+        piece, offset = np.divmod(global_rows - start, width)
+        cp = np.minimum(piece, 2 * cp_size - piece - 1)
+        cp_offset = start // cp_size + (piece >= cp_size) * width + offset
     local_size = len(global_rows) // len(coords)
     tp, local_offset = np.divmod(cp_offset, local_size)
     ranks = np.empty((cp_size, tp_size), dtype=np.int64)

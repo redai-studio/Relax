@@ -11,8 +11,19 @@ import torch.nn.functional as F
 from relax.models.qwen3_8.ops.ple_sharded import _build_route, _convolve
 
 
-@pytest.mark.parametrize("lengths,kernel", [((16, 0, 32), 4), ((16, 32), 1)])
-@pytest.mark.parametrize("cp_size", [1, 2, 4])
+@pytest.mark.parametrize(
+    "lengths,kernel,cp_size",
+    [
+        ((16, 0, 32), 4, 1),
+        ((16, 0, 32), 4, 2),
+        ((16, 0, 32), 4, 4),
+        ((16, 32), 1, 1),
+        ((16, 32), 1, 2),
+        ((16, 32), 1, 4),
+        ((255, 257), 4, 1),
+        ((1, 3, 0, 4), 4, 1),
+    ],
+)
 def test_sharded_taps_match_document_convolution_and_gradients(lengths, kernel, cp_size):
     torch.manual_seed(315)
     dilation = 3
@@ -21,10 +32,14 @@ def test_sharded_taps_match_document_convolution_and_gradients(lengths, kernel, 
     coords = coords[::2] + coords[1::2]
     bounds = (0, *itertools.accumulate(lengths))
     docs = [torch.arange(begin, end) for begin, end in zip(bounds, bounds[1:], strict=False) if begin != end]
-    cp_rows = [
-        torch.cat([doc.chunk(2 * cp_size)[i] for doc in docs for i in (cp, 2 * cp_size - cp - 1)])
-        for cp in range(cp_size)
-    ]
+    if cp_size == 1:
+        # The CP1 producer keeps document order and pads only the complete pack.
+        cp_rows = [torch.arange(bounds[-1])]
+    else:
+        cp_rows = [
+            torch.cat([doc.chunk(2 * cp_size)[i] for doc in docs for i in (cp, 2 * cp_size - cp - 1)])
+            for cp in range(cp_size)
+        ]
     local_rows = [cp_rows[cp].chunk(4)[tp] for cp, tp in coords]
     n, channels = bounds[-1], 5
     activation = torch.randn(n, 1, channels, requires_grad=True)
@@ -62,6 +77,12 @@ def test_sharded_taps_match_document_convolution_and_gradients(lengths, kernel, 
         torch.testing.assert_close(normed[r].grad, expected_grads[0][rows])
         torch.testing.assert_close(residual[r].grad, expected_grads[1][rows])
     torch.testing.assert_close(sum(w.grad for w in weights), expected_grads[2])
+
+
+def test_sharded_route_rejects_odd_documents_with_zigzag_cp():
+    coords = tuple(itertools.product(range(2), range(4)))
+    with pytest.raises(ValueError, match="Invalid physical THD layout"):
+        _build_route((0, 255, 512), coords, 0, kernel=4, dilation=3)
 
 
 def test_long_packed_documents_bound_halo_size():
