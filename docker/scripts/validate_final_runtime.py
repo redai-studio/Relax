@@ -20,6 +20,7 @@ def main() -> None:
     parser.add_argument("--profile", choices=("cu12", "cu13"), default="cu13")
     args = parser.parse_args()
     expected = {"ray": "2.56.1", "numpy": "2.2.6", "nvidia-nccl-cu13": "2.30.7", "fla-core": "0.5.2"}
+    expected.update({"sglang": "0.5.21", "transformers": "5.16.0"})
     if args.profile == "cu12":
         expected.pop("numpy")
         expected.pop("nvidia-nccl-cu13")
@@ -32,7 +33,7 @@ def main() -> None:
     if not callable(flash_mla_sparse_fwd):
         raise ValueError("FlashMLA is missing the sparse forward API required by cuDNN DSA")
 
-    if not torch.version.cuda or not torch.version.cuda.startswith("12." if args.profile == "cu12" else "13."):
+    if torch.version.cuda != ("12.9" if args.profile == "cu12" else "13.0"):
         raise ValueError(f"CUDA runtime does not match {args.profile}: {torch.version.cuda}")
     expected["torch"] = md.version("torch")
     expected["transformer-engine"] = md.version("transformer-engine")

@@ -241,6 +241,7 @@ relax_kernel_cache_configure "${_RAY_JOB_RUN_SCRIPT}" "$@"
 relax_kernel_cache_start_agents cluster
 
 # Cap OMP/MKL/OpenBLAS threads (default 24) to avoid CPU oversubscription when colocating multiple Ray actors per node.
+# Let the driver finish its 60-second shutdown before Ray force-kills the job.
 export RUNTIME_ENV_JSON="{
 \"worker_process_setup_hook\": \"relax.utils.logging_utils.install_asyncio_noise_filter\",
 \"env_vars\": {
@@ -249,6 +250,7 @@ export RUNTIME_ENV_JSON="{
    \"PYTHONPATH\": \"${PYTHONPATH}\",
    \"CUDA_DEVICE_MAX_CONNECTIONS\": \"1\",
    \"RAY_OVERRIDE_JOB_RUNTIME_ENV\": \"1\",
+   \"RAY_JOB_STOP_WAIT_TIME_S\": \"${RAY_JOB_STOP_WAIT_TIME_S:-65}\",
    \"OMP_NUM_THREADS\": \"${OMP_NUM_THREADS:-24}\",
    \"MKL_NUM_THREADS\": \"${MKL_NUM_THREADS:-24}\",
    \"OPENBLAS_NUM_THREADS\": \"${OPENBLAS_NUM_THREADS:-24}\",

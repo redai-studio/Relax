@@ -243,6 +243,8 @@ def test_train_cleans_up_if_tracking_fails_before_controller(monkeypatch):
 
     assert exc.value.code == 1
     assert events == ["serve", "ray", ("exit", 1)]
+    ns["init_tracking"].assert_called_once()
+    ns["Controller"].assert_not_called()
 
 
 @pytest.mark.parametrize("failure_stage", [None, "startup", "training", "checkpoint"])

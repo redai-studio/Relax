@@ -41,7 +41,11 @@ def main():
         license="Apache-2.0",
         url="https://github.com/redai-studio/Relax",
         package_dir={"": "."},
-        package_data={"": ["*.yaml"], "relax.models.qwen3_8.ops.qsa_cute": ["ordinal_rank.cu"]},
+        package_data={
+            "": ["*.yaml"],
+            "relax.models.qwen3_8.ops.qsa_cute": ["ordinal_rank.cu"],
+            "examples.specforge": ["configs/*.json", "configs/draft_models/*.json", "configs/recipes/*.yaml"],
+        },
         packages=find_packages(),
         python_requires=">=3.10.0",
         install_requires=get_requires(),

@@ -40,27 +40,28 @@ docker run -it --gpus all -v $(pwd)/Relax:/root/Relax ghcr.io/redai-studio/relax
 cd Relax
 export REGISTRY=registry.example.com/team
 
-# 构建并推送 CUDA 12、CUDA 13 Blackwell 和 CUDA 13 Hopper 的 train 镜像。
+# 构建并推送 Hopper 和 Blackwell 的 CUDA 12.9、CUDA 13.0 train 镜像。
 make docker-train
 
-# 构建并推送三个 dev 镜像，缺少对应的 train 镜像时先自动构建。
+# 构建并推送四个 dev 镜像，缺少对应的 train 镜像时先自动构建。
 make docker-dev
 
 # 仅在本地构建 Blackwell dev 镜像。
 DO_PUSH=0 make docker-dev-cu13-blackwell
 ```
 
-`make train` 是 `make docker-train` 的别名。三个变体分别检查各自的镜像标签，cu12 已存在时仍会继续检查并构建缺少的 cu13 镜像。
+`make train` 是 `make docker-train` 的别名。四个变体分别检查各自的镜像标签，cu12 已存在时仍会继续检查并构建缺少的 cu13 镜像。
 
 `train` 镜像包含 `train` 阶段；`dev` 镜像构建最终的 `relax` 阶段，包含其余依赖和补丁。可以使用以下目标单独构建一个变体：
 
 | 变体 | Dockerfile | Train 目标 | Dev 目标 |
 | --- | --- | --- | --- |
-| CUDA 12.9 | `docker/Dockerfile` | `docker-train-cu12` | `docker-dev-cu12` |
+| CUDA 12.9 Hopper | `docker/Dockerfile` | `docker-train-cu12-hopper` | `docker-dev-cu12-hopper` |
+| CUDA 12.9 Blackwell | `docker/Dockerfile` | `docker-train-cu12-blackwell` | `docker-dev-cu12-blackwell` |
 | CUDA 13.0 Blackwell | `docker/Dockerfile.cu13` | `docker-train-cu13-blackwell` | `docker-dev-cu13-blackwell` |
 | CUDA 13.0 Hopper | `docker/Dockerfile.cu13` | `docker-train-cu13-hopper` | `docker-dev-cu13-hopper` |
 
-Blackwell 使用 `GPU_ARCH=blackwell`，Hopper 使用 `GPU_ARCH=hopper`。镜像标签的后缀分别为 `cu12`、`cu13-blackwell` 和 `cu13-hopper`。默认镜像名为 `<REGISTRY>/<IMAGE_REPOSITORY>:train-YYYYMMDD-<hash8>-<suffix>` 和 `<REGISTRY>/<IMAGE_REPOSITORY>:dev-YYYYMMDD-<hash8>-<suffix>`，其中日期为构建日期，`hash8` 为当前 Git commit 的前八位。
+Blackwell 使用 `GPU_ARCH=blackwell`，Hopper 使用 `GPU_ARCH=hopper`。镜像标签的后缀分别为 `cu12`、`cu12-blackwell`、`cu13-blackwell` 和 `cu13-hopper`。默认镜像名为 `<REGISTRY>/<IMAGE_REPOSITORY>:train-YYYYMMDD-<hash8>-<suffix>` 和 `<REGISTRY>/<IMAGE_REPOSITORY>:dev-YYYYMMDD-<hash8>-<suffix>`，其中日期为构建日期，`hash8` 为当前 Git commit 的前八位。
 
 默认 `DO_PUSH=1`：远端已存在的镜像会跳过，新构建的镜像会推送。设置 `DO_PUSH=0` 时检查并跳过本地已存在的镜像，不执行推送。两种模式均需设置 `REGISTRY`。
 
@@ -68,7 +69,8 @@ Makefile 从环境变量或 Make 命令行赋值中读取以下覆盖项：
 
 | 变体 | 基础镜像覆盖项 | Train 镜像覆盖项 |
 | --- | --- | --- |
-| CUDA 12 | `BASE_IMAGE` | `TRAIN_IMAGE` |
+| CUDA 12 Hopper | `BASE_IMAGE` | `TRAIN_IMAGE` |
+| CUDA 12 Blackwell | `BASE_IMAGE` | `CU12_BLACKWELL_TRAIN_IMAGE` |
 | CUDA 13 Blackwell | `CU13_BASE_IMAGE` | `CU13_BLACKWELL_TRAIN_IMAGE` |
 | CUDA 13 Hopper | `CU13_BASE_IMAGE` | `CU13_HOPPER_TRAIN_IMAGE` |
 

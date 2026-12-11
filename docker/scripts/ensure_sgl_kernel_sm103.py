@@ -35,18 +35,32 @@ def common_ops() -> list[Path]:
     return libs
 
 
-def has_sm103(libs: list[Path]) -> bool:
-    # CUDA family-specific sm_100f cubins also cover SM103, unlike sm_100a.
-    # Keep exact SM103 support for packages built before the family target.
-    # --list-elf can label sm_100f as sm_100; inspect ELF headers instead.
-    # Restrict matching to ELF sections, never treat PTX alone as a native cubin.
-    return bool(libs) and all(
-        re.search(
-            r"Fatbin elf code:\s*=+\s*arch = sm_(?:103[af]?|100f)(?=\s|$)",
-            subprocess.check_output(["/usr/local/cuda/bin/cuobjdump", "--dump-resource-usage", str(lib)], text=True),
+def has_blackwell_cubins(libs: list[Path]) -> bool:
+    # --list-elf can label sm_100f as sm_100. Read ELF headers and exclude PTX.
+    for lib in libs:
+        output = subprocess.check_output(
+            ["/usr/local/cuda/bin/cuobjdump", "--dump-resource-usage", str(lib)], text=True
         )
-        for lib in libs
-    )
+        arches = set(re.findall(r"Fatbin elf code:\s*=+\s*arch = sm_(\w+)(?=\s|$)", output))
+        if "100f" in arches:
+            continue
+        if not (arches & {"100", "100a"} and arches & {"103", "103a", "103f"}):
+            return False
+    return bool(libs)
+
+
+def check_cu129_blackwell() -> None:
+    # External train images bypass the builder. Check the selected runtime binaries too.
+    kernel = md.distribution("sglang-kernel")
+    ep = md.distribution("sgl-deep-ep")
+    groups = {
+        "SGLang common_ops": common_ops(),
+        "SGLang FlashMLA": [kernel.locate_file(f) for f in kernel.files or () if f.match("*/flashmla_ops*.so")],
+        "DeepEP": [ep.locate_file(f) for f in ep.files or () if f.suffix == ".so"],
+    }
+    for name, libs in groups.items():
+        if not has_blackwell_cubins(libs):
+            raise RuntimeError(f"{name} lacks SM100/SM103 cubins in the CUDA 12.9 Blackwell image")
 
 
 def kernel_source(root: Path, version: str) -> Path:
@@ -75,8 +89,8 @@ def main() -> None:
     with Path(os.environ["PIP_CONSTRAINT"]).open("a") as constraints:
         constraints.write(f"sglang-kernel=={md.version('sglang-kernel')}\n")
 
-    if has_sm103(common_ops()):
-        sys.stdout.write("sglang-kernel carries SM103-compatible cubins (SM103/SM100f); keeping base build\n")
+    if has_blackwell_cubins(common_ops()):
+        sys.stdout.write("sglang-kernel carries cubins for SM100 and SM103; keeping base build\n")
     else:
         before = md.version("sglang-kernel")
         source = kernel_source(SGLANG_SOURCE, before)
@@ -109,8 +123,11 @@ def main() -> None:
             check=True,
         )
         assert md.version("sglang-kernel") == before, "Unexpected sgl-kernel version change"
-        assert has_sm103(common_ops()), "Rebuilt sgl-kernel still lacks SM103"
+        assert has_blackwell_cubins(common_ops()), "Rebuilt sgl-kernel lacks SM100/SM103 coverage"
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--check-cu129-blackwell"]:
+        check_cu129_blackwell()
+    else:
+        main()

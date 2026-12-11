@@ -150,7 +150,7 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
 
     multiprocessing.set_start_method.assert_called_once_with("spawn", force=True)
     multiprocessing.Process.assert_called_once_with(
-        target=module._launch_server_with_patches, args=(server_args, 123, False)
+        target=module._launch_server_with_patches, args=(server_args, 123, False, None)
     )
     process.start.assert_called_once_with()
     if node_rank == 0:
@@ -413,7 +413,8 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
     process = SimpleNamespace(pid=123, is_alive=lambda: False)
 
-    def launch(server_args, *, reference_publication=False):
+    def launch(server_args, *, reference_publication=False, on_started, **kwargs):
+        on_started(process)
         module._launch_server_with_patches(server_args, module.os.getppid(), reference_publication)
         return process
 
@@ -1194,7 +1195,8 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
         else:
             engine._init_external(expected, ["model_path"])
     assert secret not in caplog.text and actual_secret not in caplog.text
-    assert health.call_args.kwargs["api_key"] == secret
+    assert health.call_args.kwargs["api_key"] is None
+    assert health.call_args.kwargs["admin_api_key"] == secret
     assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {secret}"}
 
 

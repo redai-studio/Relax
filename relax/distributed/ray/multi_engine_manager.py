@@ -85,11 +85,13 @@ class MultiEngineManager:
         engine_actor_cls: type,
         skip_init: bool = False,
         log_prefix: str = "",
+        engine_shutdown_timeout: float = _ENGINE_SHUTDOWN_TIMEOUT_S,
     ) -> None:
         self.args = args
         self.engine_actor_cls = engine_actor_cls
         self.nodes_per_engine = max(1, nodes_per_engine)
         self._log_prefix = log_prefix
+        self._engine_shutdown_timeout = engine_shutdown_timeout
 
         self.all_engines: list[Any] = [None] * num_slots
         # Per-slot (pg_tuple, owns_pg) so shutdown()/_retire_engines() only
@@ -176,12 +178,16 @@ class MultiEngineManager:
 
         EngineActor = ray.remote(self.engine_actor_cls)
         new_engines: list[tuple[int, Any]] = []
+        acquired_ranks: list[int] = []
         try:
             for rank in ranks:
+                if self.all_engines[rank] is not None:
+                    continue
+
                 pg_tuple, owns_pg, gpu_index = self._resolve_placement(rank)
-                # Record ownership before actor creation, which can fail after
-                # the placement group has already reserved resources.
+                # Record ownership before actor construction or GPU mapping can fail.
                 self._engine_placements[rank] = (pg_tuple, owns_pg)
+                acquired_ranks.append(rank)
                 pg, reordered_bundle_indices, reordered_gpu_ids = pg_tuple
                 base_gpu_id = int(reordered_gpu_ids[gpu_index])
                 scheduling_strategy = PlacementGroupSchedulingStrategy(
@@ -199,11 +205,15 @@ class MultiEngineManager:
                     rank=rank,
                     worker_type="regular",
                     base_gpu_id=base_gpu_id,
-                    **self._build_engine_ctor_kwargs(rank),
+                    # Pool callers bound the engine's health wait as well as
+                    # ray.get; standalone managers can supply their own budget.
+                    **{"startup_timeout": _ENGINE_REBUILD_TIMEOUT_S, **self._build_engine_ctor_kwargs(rank)},
                 )
                 new_engines.append((rank, engine))
                 self.all_engines[rank] = engine
 
+            if not new_engines:
+                return 0
             addr_and_ports = self._allocate_engine_addr_and_ports(new_engines=new_engines)
             for rank, _ in new_engines:
                 self._engine_addr_and_ports[rank] = addr_and_ports[rank]
@@ -212,14 +222,43 @@ class MultiEngineManager:
                 engine.init.remote(**self._build_engine_init_kwargs(rank, addr_and_ports[rank]))
                 for rank, engine in new_engines
             ]
-            # Bounded: a bundle on a dead node never schedules, and an unbounded
-            # ray.get would block the training step forever.
-            ray.get(init_handles, timeout=_ENGINE_REBUILD_TIMEOUT_S)
-        except Exception:
-            self._retire_engines(ranks)
+            self._wait_for_initialization(init_handles)
+        except BaseException:
+            self._shutdown_slots(acquired_ranks)
             raise
-
         return len(new_engines)
+
+    def _wait_for_initialization(self, handles: list[Any]) -> None:
+        """Bound initialization; standalone callers may also support
+        cancellation."""
+        ray.get(handles, timeout=_ENGINE_REBUILD_TIMEOUT_S)
+
+    def _shutdown_slots(self, ranks: list[int]) -> None:
+        # Submit every shutdown before waiting: TP peers may need to exit together.
+        handles = {}
+        for rank in ranks:
+            engine = self.all_engines[rank]
+            if engine is not None:
+                try:
+                    handles[rank] = engine.shutdown.remote()
+                except Exception as exc:
+                    logger.warning(f"{self._log_prefix} engine rank={rank} shutdown submission failed: {exc}")
+        for rank in ranks:
+            engine = self.all_engines[rank]
+            if engine is not None:
+                try:
+                    if rank in handles:
+                        ray.get(handles[rank], timeout=self._engine_shutdown_timeout)
+                except Exception as exc:
+                    logger.warning(f"{self._log_prefix} engine rank={rank} shutdown failed (killing anyway): {exc}")
+                try:
+                    ray.kill(engine)
+                except Exception as exc:
+                    logger.warning(f"{self._log_prefix} engine rank={rank} ray.kill failed: {exc}")
+                self.all_engines[rank] = None
+        # Followers can share the head placement group. Stop all actors first.
+        for rank in ranks:
+            self._remove_owned_pg(rank)
 
     def _remove_owned_pg(self, rank: int) -> None:
         placement = self._engine_placements.pop(rank, None)
@@ -325,28 +364,8 @@ class MultiEngineManager:
     def _retire_engines(self, ranks: list[int]) -> None:
         """Retire the whole logical engine containing each given slot."""
         heads = sorted({rank // self.nodes_per_engine * self.nodes_per_engine for rank in ranks})
-        for rank in heads:
-            for i in range(rank, rank + self.nodes_per_engine):
-                engine = self.all_engines[i]
-                if engine is None:
-                    continue
-                try:
-                    # shutdown() kill_process_tree's the SGLang server. Must run
-                    # before ray.kill or the scheduler subprocesses are orphaned
-                    # and keep holding GPU memory, so the rebuild can't fit.
-                    ray.get(engine.shutdown.remote(), timeout=_ENGINE_SHUTDOWN_TIMEOUT_S)
-                except Exception as exc:
-                    logger.warning(f"{self._log_prefix} engine rank={i} shutdown failed (killing anyway): {exc}")
-                try:
-                    ray.kill(engine)
-                except Exception as exc:
-                    logger.warning(f"{self._log_prefix} engine rank={i} ray.kill failed: {exc}")
-                self.all_engines[i] = None
-                logger.info(f"{self._log_prefix} engine rank={i} retired")
-            # Followers share the head's owned PG. Stop every local process
-            # before releasing it, even if one actor was never created.
-            for i in range(rank, rank + self.nodes_per_engine):
-                self._remove_owned_pg(i)
+        slots = [slot for head in heads for slot in range(head, head + self.nodes_per_engine)]
+        self._shutdown_slots(slots)
 
     def recover(self) -> set:
         """Rebuild engines with missing slots. Returns all slot ranks rebuilt.
@@ -384,5 +403,5 @@ class MultiEngineManager:
     def shutdown(self) -> None:
         """Tear down every engine and remove any placement group this manager
         created for it."""
-        self._retire_engines(list(range(0, len(self.all_engines), self.nodes_per_engine)))
+        self._shutdown_slots(list(range(len(self.all_engines))))
         logger.info(f"{self._log_prefix} shutdown complete.")
