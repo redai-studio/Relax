@@ -57,9 +57,9 @@ ______________________________________________________________________
 | 📣 更新                                                                                                                                                                                    |
 | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **\[12/09/2026\]** 🚀 新增 **Qwen4-35B-A3B** 支持（文本和图像）。                                                                                                                          |
-| **\[11/30/2026\]** 🎉 [Relax v0.2.0](https://github.com/redai-studio/Relax/releases/tag/v0.2.0) 新增 Agentic RL 训练能力，支持更大规模模型的后训练，并提供序列长度达 1M token 的训练配方。 |
-| **\[08/20/2026\]** 🧠 新增 **M2PO**、**RLOO** 与两种 **REINFORCE++** 算法；提供 RLOO 与 REINFORCE++ 可运行配方，并在[算法参考](docs/zh/examples/algorithms.md)中涵盖以上四种算法。         |
-| **\[08/19/2026\]** 🤖 新增支持多上下文轨迹导出的 multi-agent 训练，并提供 [Search-R1 参考配方](examples/search_r1/)。                                                                      |
+| **\[11/30/2026\]** 🎉 [Relax v0.2.0](https://github.com/redai-studio/Relax/releases/tag/v0.2.0) 新增 Agentic RL 训练能力，支持更大规模模型的后训练，并提供适用于 1M token 序列的 recipe。  |
+| **\[08/20/2026\]** 🧠 新增 **M2PO**、**RLOO** 与两种 **REINFORCE++** 算法；提供可直接运行的 RLOO 与 REINFORCE++ recipe，并在[算法参考](docs/zh/examples/algorithms.md)中涵盖以上四种算法。 |
+| **\[08/19/2026\]** 🤖 新增支持多上下文轨迹导出的 multi-agent 训练，并提供 [Search-R1 参考 recipe](examples/search_r1/)。                                                                   |
 | **\[08/18/2026\]** 🪶 LoRA RL 现已支持 MoE 模型的 adapter 与 merge 两种工作流，详见 [LoRA 训练指南](docs/zh/guide/low-rank-adaptation-training.md)。                                       |
 | **\[05/26/2026\]** 🔁 新增 **Hybrid** 执行模式 —— 流式数据 + 进程内 ref/actor_fwd，支持 `--balance-data`，详见 [Hybrid 训练指南](docs/zh/guide/hybrid-training.md)。                       |
 | **\[05/11/2026\]** 🚀 支持 Qwen3.6 系列模型（纯文本+多模）！                                                                                                                               |
@@ -109,7 +109,7 @@ ______________________________________________________________________
 | **CISPO**                  | 策略优化     | Clipped Importance-ratio Soft Policy Optimization |
 | **On-Policy Distillation** | 知识迁移     | 基于 KL 惩罚的师生蒸馏                            |
 
-> 📖 各算法的目标函数、训练脚本与执行模式限制请参阅[算法参考](docs/zh/examples/algorithms.md)。
+> 📖 各算法的目标函数、recipe 与执行模式限制请参阅[算法参考](docs/zh/examples/algorithms.md)。
 
 ______________________________________________________________________
 
@@ -273,11 +273,11 @@ ______________________________________________________________________
 
 | 示例                                                         | 描述                                    |
 | :----------------------------------------------------------- | :-------------------------------------- |
-| [算法配方](./examples/algorithms/)                           | RLOO、REINFORCE++、CISPO 等策略优化算法 |
+| [算法 recipe](./examples/algorithms/)                        | RLOO、REINFORCE++、CISPO 等策略优化算法 |
 | [DeepEyes](./examples/deepeyes/)                             | 基于 Qwen3-VL 的多模态视觉语言 RL       |
 | [Search-R1](./examples/search_r1/)                           | 搜索增强的单智能体与 multi-agent RL     |
 | [Mini-SWE-Agent](./examples/mini_swe_agent/)                 | 面向软件工程任务的 Agentic RL           |
-| [NeMo Gym Agentic](./examples/nemo_gym_agentic/)             | Agentic 环境集成与可运行配方            |
+| [NeMo Gym Agentic](./examples/nemo_gym_agentic/)             | Agentic 环境集成与可运行的 recipe       |
 | [On-Policy Distillation](./examples/on_policy_distillation/) | 基于 KL 惩罚的师生知识蒸馏              |
 
 ______________________________________________________________________
