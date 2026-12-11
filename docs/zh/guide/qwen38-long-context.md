@@ -2,7 +2,7 @@
 
 在 32 张 Blackwell GPU 上，Qwen3.8 按长度选择后端，支持 32K–1M SFT。Qwen4 默认使用 MoK BF16/DDP，支持 32K–1M SFT。运行环境需包含所选 MoK 后端、HC/head 重计算、PLE 分块和 checkpoint 输入卸载实现。
 
-MoK BF16 配方都要求 **SM103**，与镜像提供的 MoK wheel 一致。MoK BF16 入口在提交前检查所有存活 GPU 节点的计算能力。`DRY_RUN=1` 会跳过硬件检查。Qwen3.8 另有 native 配方。`RELAX_SKIP_NONFINITE_GRAD=1` 与 MoK/FSDP 不兼容。
+MoK BF16 recipe都要求 **SM103**，与镜像提供的 MoK wheel 一致。MoK BF16 入口在提交前检查所有存活 GPU 节点的计算能力。`DRY_RUN=1` 会跳过硬件检查。Qwen3.8 另有 native recipe。`RELAX_SKIP_NONFINITE_GRAD=1` 与 MoK/FSDP 不兼容。
 
 预检查保留 `RAY_ADDRESS` 中显式指定的 GCS 或 `ray://` 地址，并确认它属于 Ray 解析出的 Jobs 目标集群。若 `RAY_ADDRESS` 是 HTTP(S) 地址，则仅发现本地已有 Core 连接，再验证其集群归属；仅有远程 Jobs 地址不会自动发现远程 Core 地址，远程集群请显式设置 Core/Client 地址。整个预检查有 90 秒超时。
 
@@ -76,7 +76,7 @@ CONTEXT_LENGTH=1m EXP_NAME=qwen4-1m \
   bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-若要使用旧版 Qwen4 FSDP 配方，设置 `QWEN38_BACKEND_PROFILE=mok-fsdp-bf16`。128K/256K/512K/1M 分别使用 CP1/2/4/8，默认 GBS32，每卡 packing 预算均为 128K，512K 和 1M 启用 checkpoint 输入卸载，checkpoint 格式为 `fsdp_dtensor`。设置 `RESUME=1` 且未显式指定配方时，入口从源 `recipe-config.json` 读取后端，续训需沿用原任务的训练配置。
+若要使用旧版 Qwen4 FSDP recipe，设置 `QWEN38_BACKEND_PROFILE=mok-fsdp-bf16`。128K/256K/512K/1M 分别使用 CP1/2/4/8，默认 GBS32，每卡 packing 预算均为 128K，512K 和 1M 启用 checkpoint 输入卸载，checkpoint 格式为 `fsdp_dtensor`。设置 `RESUME=1` 且未显式指定recipe时，入口从源 `recipe-config.json` 读取后端，续训需沿用原任务的训练配置。
 
 两个模型入口默认均不启用 ClearML。如需使用，请配置运行环境的 ClearML，并显式设置 `USE_CLEARML=1`。默认项目为 `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`，可用 `PROJECT_NAME` 覆盖，`EXP_NAME` 作为运行名称。保存与续训遵循下文同一契约，包括模型选择和训练总步数保持一致。
 
@@ -98,13 +98,15 @@ RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_S
 
 ## 旧 checkpoint
 
-旧 PP2/native 配方的 checkpoint 续训需显式设置 `QWEN38_BACKEND_PROFILE=native`，并沿用原 `EXP_NAME` 和训练配置。该选项保留 512K 的 CP8/DP2、1M 的 CP16/DP1，以及原 HybridEP 和 optimizer offload 设置，要求镜像提供 `RELAX_HYBRID_EP_COMMIT`。旧 native checkpoint 不转换为默认的 FSDP checkpoint。
+旧 PP2/native recipe的 checkpoint 续训需显式设置 `QWEN38_BACKEND_PROFILE=native`，并沿用原 `EXP_NAME` 和训练配置。该选项保留 512K 的 CP8/DP2、1M 的 CP16/DP1，以及原 HybridEP 和 optimizer offload 设置，要求镜像提供 `RELAX_HYBRID_EP_COMMIT`。旧 native checkpoint 不转换为默认的 FSDP checkpoint。
 
 32K MXFP8/Muon 继续使用 `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh`。
 
-## 2026 年 12 月五档配方回归
+## 2026 年 12 月五档recipe回归
 
-在 32 张 Blackwell 上使用 12 月 11 日 nightly（基线提交 `e392a458`），通过版本化 Megatron patch 应用 main 已合入的 [Qwen 兼容修复](https://github.com/redai-studio/Relax/pull/1005)。配方已 rebase 到 main `42e4a2f`，实测训练源码为 `0ad2672`。256K 复用活跃训练文件相同的已完成 20 步窗口。各档保留各自历史权重、数据、GBS、层数和 MTP。
+本次聚合两项工作：修复五档 recipe 的并行度、后端和容量设置；补齐此前漏传的 HC/CuTe 显存修复。后者减少激活及 metadata/superset 的常驻时间，使恢复后的长序列 recipe 能按历史卸载设置运行。
+
+在 32 张 Blackwell 上使用 12 月 11 日 nightly（基线提交 `e392a458`），通过版本化 Megatron patch 应用 main 已合入的 [Qwen 兼容修复](https://github.com/redai-studio/Relax/pull/1005)。recipe已 rebase 到 main `42e4a2f`，实测训练源码为 `0ad2672`。256K 复用活跃训练文件相同的已完成 20 步窗口。各档保留各自历史权重、数据、GBS、层数和 MTP。
 
 | 长度 | 完整更新 | TPS/card，step2–19 | MFU | NVML 峰值（GiB） | 相对旧镜像同窗吞吐 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -118,11 +120,11 @@ TPS/card 按实际总 token 除以完整步总耗时和 32 卡计算；MFU 使�
 
 已完成窗口的记录值均有限，但尚未证明跨镜像数值完全一致。32K loss/grad norm 最大相对差为 1.72%/5.96%。128K 完整数据状态与 LR 相同，但每步 processed tokens 相差 60–3553，不能当作同 token 数值对照。512K 的数据状态、token、监督 token 计数和 LR 一致，LM/MTP raw CE/grad norm 最大绝对差为 0.00007587/0.00031503/0.14429；grad norm 最大相对差 38.20%，来源未隔离。256K 与本镜像此前运行的已记录指标及数据状态逐项相同。
 
-历史 32K radix-full、HC 相邻归约、Muon CUDA Graph，128K ragged wgrad/route 提前释放，以及 superset 构造的临时工作区限制仍属独立算子工作。这些配方恢复现有可用路径，不代表全部历史峰值优化已经合入。
+历史 32K radix-full、HC 相邻归约、Muon CUDA Graph，128K ragged wgrad/route 提前释放，以及 superset 构造的临时工作区限制仍属独立算子工作。这些recipe恢复现有可用路径，不代表全部历史峰值优化已经合入。
 
-## 旧 `mok-fsdp-bf16` 配方的 GPU 验证
+## 旧 `mok-fsdp-bf16` recipe的 GPU 验证
 
-下表来自旧 CP8 配方 `mok-fsdp-bf16` 在 32 张 Blackwell 上的实跑。MFU 和 TPS/card 使用完整训练步耗时。
+下表来自旧 CP8 recipe `mok-fsdp-bf16` 在 32 张 Blackwell 上的实跑。MFU 和 TPS/card 使用完整训练步耗时。
 
 | 长度 | 完成步数 | 统计窗口 | TPS/card | MFU |
 | --- | ---: | --- | ---: | ---: |

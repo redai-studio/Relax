@@ -102,7 +102,9 @@ To resume an existing PP2/native checkpoint, set `QWEN38_BACKEND_PROFILE=native`
 
 The 32K MXFP8/Muon entrypoint remains `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh`.
 
-## December 2026 length-preset regression
+## December 2026 recipe regression
+
+This update restores the five length-specific recipes and includes the previously omitted HC/CuTe memory fixes. The memory changes reduce retained activations and metadata/supersets so the long-context recipes can use their historical offload settings.
 
 The December 11 nightly (base commit `e392a458`) was tested on 32 Blackwell GPUs with main's [Qwen compatibility fix](https://github.com/redai-studio/Relax/pull/1005) applied through the versioned Megatron patch. The length presets were rebased onto main `42e4a2f`; measured training source was `0ad2672`. The 256K row reuses a completed 20-update window whose active training files are identical. Each length retains its historical weights, data, GBS, layers and MTP setting.
 
