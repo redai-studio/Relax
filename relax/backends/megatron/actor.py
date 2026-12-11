@@ -691,6 +691,13 @@ class MegatronTrainRayActor(TrainRayActor):
             ),
             single_tag=None if args.enable_weights_backuper else "actor",
             shared_cpu_buffers=shared_cpu_buffers,
+            pack_host_tags=(
+                ("actor",)
+                if getattr(args, "use_shard_p2p_weight_sync", False)
+                and args.colocate
+                and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA
+                else ()
+            ),
         )
         self._active_model_tag: str | None = "actor"
         # Only the DCS actor snapshot may stay on device; other roles stay on host.
@@ -940,7 +947,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     if isinstance(module, MoKMegakernel):
                         module.invalidate_storage_cache()
         if not keep_process_groups:
-            if getattr(self.args, "use_shard_p2p_weight_sync", False) and self.args.colocate:
+            if getattr(getattr(self, "weight_updater", None), "_use_shard_p2p", False):
                 destroy_process_groups(defer_delay=True)
             else:
                 destroy_process_groups()
@@ -3131,7 +3138,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if reconnect_rollout_engines:
             self.sleep()
         elif self.args.offload_train and not self._keep_train_process_groups:
-            if getattr(self.args, "use_shard_p2p_weight_sync", False) and self.args.colocate:
+            if getattr(getattr(self, "weight_updater", None), "_use_shard_p2p", False):
                 destroy_process_groups(defer_delay=True)
             else:
                 destroy_process_groups()

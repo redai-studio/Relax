@@ -409,14 +409,15 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
             _run_scheduler_with_model_loading_timeout,
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
         )
-    from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
-
     custom_loaders = getattr(server_args, "custom_weight_loader", None) or ()
-    if SHARD_P2P_LOADER in custom_loaders:
-        launch_kwargs["run_scheduler_process_func"] = functools.partial(
-            _run_scheduler_with_shard_p2p,
-            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
-        )
+    if any(isinstance(loader, str) and loader.endswith("shard_p2p_loader.control") for loader in custom_loaders):
+        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+
+        if SHARD_P2P_LOADER in custom_loaders:
+            launch_kwargs["run_scheduler_process_func"] = functools.partial(
+                _run_scheduler_with_shard_p2p,
+                scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+            )
     launch_server(server_args, **launch_kwargs)
 
 
@@ -2474,7 +2475,6 @@ def _compute_server_args(
         kwargs["disable_shared_experts_fusion"] = True
 
     if "custom_weight_loader" in server_arg_field_names:
-        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
         from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 
         # Register alongside user loaders. The sender negotiates this exact
@@ -2484,8 +2484,11 @@ def _compute_server_args(
             loaders.append(EXPERT_SLICE_LOADER)
         if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
-        if getattr(args, "use_shard_p2p_weight_sync", False) and SHARD_P2P_LOADER not in loaders:
-            loaders.append(SHARD_P2P_LOADER)
+        if getattr(args, "use_shard_p2p_weight_sync", False):
+            from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+
+            if SHARD_P2P_LOADER not in loaders:
+                loaders.append(SHARD_P2P_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names

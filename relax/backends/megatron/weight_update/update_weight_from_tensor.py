@@ -87,17 +87,22 @@ class UpdateWeightFromTensor:
         self.lora_merge_mode = is_lora_merge_mode(args) if self.lora_enabled else False
         self.lora_adapter_mode = is_lora_adapter_mode(args) if self.lora_enabled else False
 
-        self._use_shard_p2p = bool(
-            getattr(args, "use_shard_p2p_weight_sync", False)
-            and args.colocate
-            and not self.lora_enabled
-            and not args.rollout_external
-            and args.megatron_to_hf_mode == "bridge"
-            and not quantization_config
-            and not getattr(args, "use_megatron_fsdp", False)
-            and not getattr(args, "sglang_speculative_algorithm", None)
-            and not args.enable_mtp_training
-        )
+        shard_p2p_reject_reason: str | None = "disabled"
+        if getattr(args, "use_shard_p2p_weight_sync", False):
+            from relax.distributed.checkpoint_service.backends.shard_p2p.common import shard_p2p_admission_reason
+
+            shard_p2p_reject_reason = shard_p2p_admission_reason(
+                args,
+                lora_enabled=self.lora_enabled,
+                quantization_config=quantization_config,
+            )
+        self._use_shard_p2p = shard_p2p_reject_reason is None
+        if getattr(args, "use_shard_p2p_weight_sync", False) and shard_p2p_reject_reason is not None:
+            if not dist.is_initialized() or dist.get_rank() == 0:
+                logger.warning(
+                    "Shard P2P disabled by admission check (%s); falling back to native weight sync",
+                    shard_p2p_reject_reason,
+                )
         self._shard_p2p_driver: Any = None
         self._shard_p2p_source: Any = None
         self._shard_p2p_bound_engines: tuple[Any, ...] = ()
@@ -323,18 +328,24 @@ class UpdateWeightFromTensor:
                 if sp2p_err is None
                 else []
             )
-            if sp2p_err is not None or spec_algos:
+            non_cuda_devices = (
+                sorted({str(cfg.get("device")) for cfg in sp2p_layouts if cfg.get("device") not in (None, "cuda")})
+                if sp2p_err is None
+                else []
+            )
+            if sp2p_err is not None or spec_algos or non_cuda_devices:
                 self._use_shard_p2p = False
                 if self._shard_p2p_driver is not None:
                     self._shard_p2p_driver.close()
                     self._shard_p2p_driver = None
                 self._shard_p2p_bound_engines = ()
                 if dist.get_rank(group=group) == 0:
-                    reason = (
-                        f"speculative decoding active on receiver ({', '.join(spec_algos)})"
-                        if spec_algos
-                        else f"receiver layout query failed ({sp2p_err})"
-                    )
+                    if spec_algos:
+                        reason = f"speculative decoding active on receiver ({', '.join(spec_algos)})"
+                    elif non_cuda_devices:
+                        reason = f"non-CUDA receiver device ({', '.join(non_cuda_devices)})"
+                    else:
+                        reason = f"receiver layout query failed ({sp2p_err})"
                     logger.warning("Shard P2P disabled: %s; falling back to native weight sync", reason)
             elif tuple(self.rollout_engines) != self._shard_p2p_bound_engines:
                 self._shard_p2p_bound_engines = ()

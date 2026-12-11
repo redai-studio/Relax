@@ -372,18 +372,113 @@ def test_tensor_backuper_packs_cpu_snapshots_contiguously(monkeypatch) -> None:
     t2 = torch.arange(32, dtype=torch.bfloat16).view(4, 8)
     t3 = torch.arange(8, dtype=torch.float32)
 
-    allocated = {
+    # 1. Default path (pack_host_snapshots=False) keeps per-tensor allocations unchanged.
+    default_alloc = {
         name: snap for name, _, snap in _allocate_snapshots([("a", t1), ("b", t2), ("c", t3)], on_device=False)
+    }
+    assert default_alloc["a"].untyped_storage().data_ptr() != default_alloc["b"].untyped_storage().data_ptr()
+    assert default_alloc["a"].untyped_storage().nbytes() == 16 * 2
+    assert default_alloc["b"].untyped_storage().nbytes() == 32 * 2
+
+    # 2. Opt-in packed host snapshots pack same-dtype tensors into bounded slabs.
+    allocated = {
+        name: snap
+        for name, _, snap in _allocate_snapshots(
+            [("a", t1), ("b", t2), ("c", t3)], on_device=False, pack_host_snapshots=True
+        )
     }
     assert allocated["a"].device.type == "cpu"
     assert allocated["b"].device.type == "cpu"
     assert allocated["a"].shape == (4, 4)
     assert allocated["b"].shape == (4, 8)
-    # Same-dtype CPU snapshots share one contiguous underlying host allocation!
     assert allocated["a"].untyped_storage().data_ptr() == allocated["b"].untyped_storage().data_ptr()
     assert allocated["a"].untyped_storage().nbytes() == (16 + 32) * 2
     assert allocated["c"].dtype == torch.float32
     assert allocated["c"].untyped_storage().nbytes() == 8 * 4
+
+    # 3. Slab byte cap splits large snapshots and keeps oversized single tensors standalone.
+    big = torch.arange(64, dtype=torch.bfloat16).view(8, 8)  # 128 B > 96 B cap
+    slabbed = {
+        name: snap
+        for name, _, snap in _allocate_snapshots(
+            [("a", t1), ("big", big), ("b", t2)],
+            on_device=False,
+            pack_host_snapshots=True,
+            host_pack_slab_bytes=96,
+        )
+    }
+    assert slabbed["big"].untyped_storage().nbytes() == 128
+    assert slabbed["a"].untyped_storage().data_ptr() == slabbed["b"].untyped_storage().data_ptr()
+    assert slabbed["a"].untyped_storage().nbytes() == 96
+    assert slabbed["big"].untyped_storage().data_ptr() != slabbed["a"].untyped_storage().data_ptr()
+
+    # 4. Two slabs are created when tensors exceed slab cap together.
+    split = {
+        name: snap
+        for name, _, snap in _allocate_snapshots(
+            [("a", t1), ("b", t2)],
+            on_device=False,
+            pack_host_snapshots=True,
+            host_pack_slab_bytes=72,
+        )
+    }
+    assert split["a"].untyped_storage().data_ptr() != split["b"].untyped_storage().data_ptr()
+    assert split["a"].untyped_storage().nbytes() == 32
+    assert split["b"].untyped_storage().nbytes() == 64
+
+    # 5. TensorBackuper.create packs only tags in pack_host_tags (empty by default).
+    import sys
+    import types
+
+    monkeypatch.setattr(tensor_backuper, "_NON_BLOCKING", False)
+    monkeypatch.setattr(tensor_backuper, "device_module", torch.cpu)
+    if "megatron.core.tensor_parallel" not in sys.modules:
+        meg = types.ModuleType("megatron")
+        meg_core = types.ModuleType("megatron.core")
+        meg_tp = types.ModuleType("megatron.core.tensor_parallel")
+        meg_tp.copy_tensor_model_parallel_attributes = lambda *_a, **_k: None
+        meg_tp.set_defaults_if_not_set_tensor_model_parallel_attributes = lambda *_a, **_k: None
+        monkeypatch.setitem(sys.modules, "megatron", meg)
+        monkeypatch.setitem(sys.modules, "megatron.core", meg_core)
+        monkeypatch.setitem(sys.modules, "megatron.core.tensor_parallel", meg_tp)
+
+    src_fn = lambda: [("a", t1), ("b", t2)]  # noqa: E731
+    unpacked_bk = tensor_backuper.TensorBackuper.create(src_fn, single_tag=None)
+    unpacked_bk.backup("actor")
+    assert unpacked_bk.get("actor")["a"].untyped_storage().data_ptr() != (
+        unpacked_bk.get("actor")["b"].untyped_storage().data_ptr()
+    )
+
+    actor_packed_bk = tensor_backuper.TensorBackuper.create(src_fn, single_tag=None, pack_host_tags=("actor",))
+    actor_packed_bk.backup("actor")
+    actor_packed_bk.backup("ref")
+    assert actor_packed_bk.get("actor")["a"].untyped_storage().data_ptr() == (
+        actor_packed_bk.get("actor")["b"].untyped_storage().data_ptr()
+    )
+    assert actor_packed_bk.get("ref")["a"].untyped_storage().data_ptr() != (
+        actor_packed_bk.get("ref")["b"].untyped_storage().data_ptr()
+    )
+
+
+def test_shard_p2p_admission_checks_cuda_device() -> None:
+    from relax.distributed.checkpoint_service.backends.shard_p2p.common import shard_p2p_admission_reason
+    from relax.utils.device import AcceleratorType
+
+    base = SimpleNamespace(
+        use_shard_p2p_weight_sync=True,
+        colocate=True,
+        rollout_external=False,
+        megatron_to_hf_mode="bridge",
+        use_megatron_fsdp=False,
+        sglang_speculative_algorithm=None,
+        enable_mtp_training=False,
+    )
+    assert shard_p2p_admission_reason(base, accelerator_type=AcceleratorType.CUDA) is None
+    for non_cuda in (AcceleratorType.NPU, AcceleratorType.ROCM, AcceleratorType.KLX, AcceleratorType.CPU):
+        reason = shard_p2p_admission_reason(base, accelerator_type=non_cuda)
+        assert reason is not None and "non-CUDA" in reason
+    off = SimpleNamespace(**{**base.__dict__, "use_shard_p2p_weight_sync": False})
+    assert shard_p2p_admission_reason(off, accelerator_type=AcceleratorType.CUDA) == "disabled"
 
 
 def test_fused_target_connected_component_no_duplicate_writes_and_atomic_fallback() -> None:
@@ -491,6 +586,7 @@ def test_vocab_padding_clip_and_bf16_expert_extraction_with_flat_storage(monkeyp
         for name, _, snap in _allocate_snapshots(
             [("pad", torch.zeros(32, dtype=torch.bfloat16)), ("fc1", raw_fc1), ("fc2", raw_fc2)],
             on_device=False,
+            pack_host_snapshots=True,
         )
     }
     packed["fc1"].copy_(raw_fc1)

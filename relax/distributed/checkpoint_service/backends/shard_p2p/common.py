@@ -3,6 +3,7 @@ import hashlib
 import os
 import socket
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import torch
@@ -86,3 +87,40 @@ def endpoint_identity_dict(device: torch.device, generation: str = "shard-p2p") 
 
 
 IPC_DTYPES = {str(dtype): dtype for dtype in (torch.bfloat16, torch.uint8, torch.float8_e4m3fn, torch.float32)}
+
+
+def shard_p2p_admission_reason(
+    args: Any,
+    *,
+    lora_enabled: bool = False,
+    quantization_config: Any = None,
+    accelerator_type: Any = None,
+) -> str | None:
+    """Return None when Shard P2P colocate weight sync is admitted, else a
+    short rejection reason."""
+    if not getattr(args, "use_shard_p2p_weight_sync", False):
+        return "disabled"
+    if accelerator_type is None:
+        from relax.utils import device as device_utils
+
+        accelerator_type = device_utils.get_accelerator_type()
+    accel_val = getattr(accelerator_type, "value", str(accelerator_type))
+    if accel_val != "cuda":
+        return f"non-CUDA accelerator ({accel_val})"
+    if not getattr(args, "colocate", False):
+        return "non-colocate mode"
+    if getattr(args, "rollout_external", False):
+        return "rollout_external enabled"
+    if getattr(args, "megatron_to_hf_mode", None) != "bridge":
+        return f"megatron_to_hf_mode={getattr(args, 'megatron_to_hf_mode', None)!r}"
+    if lora_enabled:
+        return "LoRA enabled"
+    if quantization_config:
+        return "quantized weight sync enabled"
+    if getattr(args, "use_megatron_fsdp", False):
+        return "Megatron FSDP enabled"
+    if getattr(args, "sglang_speculative_algorithm", None):
+        return "speculative decoding enabled"
+    if getattr(args, "enable_mtp_training", False):
+        return "MTP training enabled"
+    return None
