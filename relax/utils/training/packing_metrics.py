@@ -95,3 +95,8 @@ def record_head_rows(head: Literal["lm", "mtp"], rows: int) -> None:
     metrics = _head_metrics.get()
     if metrics is not None:
         metrics.head_rows[head] = metrics.head_rows.get(head, 0) + rows
+
+
+def causal_pairs(length: int, window: int | None = None) -> int:
+    width = min(length, window) if window is not None else length
+    return width * length - width * (width - 1) // 2

@@ -1,14 +1,14 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from argparse import Namespace
-from math import prod
+from math import isnan
 from types import SimpleNamespace
 
 import pytest
 
 from relax.utils.training import train_metric_utils
 from relax.utils.training.flops_counter import FlopsCounter
-from relax.utils.utils import _extract_image_grids_by_sample
+from relax.utils.utils import _extract_image_grids
 
 
 def _config() -> SimpleNamespace:
@@ -63,7 +63,7 @@ def test_minimax_m3_flops_counts_sparse_text_and_a_frozen_indexer():
 
 
 def test_minimax_m3_flops_reports_frozen_vision_in_training_and_reference_mfu(monkeypatch):
-    grouped_grids = _extract_image_grids_by_sample(
+    grids = _extract_image_grids(
         [
             {"image_grid_thw": [(1, 2, 2), (1, 2, 2)]},
             {"image_grid_thw": [(1, 2, 2)]},
@@ -72,10 +72,8 @@ def test_minimax_m3_flops_reports_frozen_vision_in_training_and_reference_mfu(mo
     timer = train_metric_utils.Timer()
     monkeypatch.setattr(timer, "timers", {"actor_train": 2.0, "ref_log_probs": 1.0})
     monkeypatch.setattr(timer, "seq_lens", [9, 2], raising=False)
-    monkeypatch.setattr(timer, "image_grid_thw", [(1, 2, 2)] * 3, raising=False)
-    monkeypatch.setattr(
-        timer, "image_patch_counts", [sum(prod(grid) for grid in row) for row in grouped_grids], raising=False
-    )
+    monkeypatch.setattr(timer, "image_grid_thw", grids, raising=False)
+    monkeypatch.setattr(timer, "head_projection_tokens", {"lm_head_tokens": 5}, raising=False)
     monkeypatch.setattr("relax.utils.training.flops_counter.get_device_peak_flops", lambda **_: 100.0)
     logged = {}
     monkeypatch.setattr(
@@ -98,8 +96,19 @@ def test_minimax_m3_flops_reports_frozen_vision_in_training_and_reference_mfu(mo
         world_size=2,
     )
 
-    # Frozen vision adds 2,304 patch + 2,688 encoder linear + 1,280 attention
-    # (8² + 4² pairs) + 3,168 projector FLOPs to both passes.
-    assert logged["perf/actor_train_tflops"] * 1e12 == pytest.approx(109_440 / 4)
-    assert logged["perf/mfu/actor_train"] * 1e14 == pytest.approx(109_440 / 4)
-    assert logged["perf/ref_log_probs_tflops"] * 1e12 == pytest.approx(43_968 / 2)
+    # Frozen vision adds 2,304 patch + 2,688 encoder linear + 768 attention
+    # (3 × 4² pairs) + 3,168 projector FLOPs to both passes.
+    # Training omits six LM-head rows (6 × 8 × 16 × 6 FLOPs). Reference uses all rows.
+    assert logged["perf/actor_train_tflops"] * 1e12 == pytest.approx(104_320 / 4)
+    assert logged["perf/mfu/actor_train"] * 1e14 == pytest.approx(104_320 / 4)
+    assert logged["perf/ref_log_probs_tflops"] * 1e12 == pytest.approx(43_456 / 2)
+
+
+def test_minimax_lora_counts_only_vision_forward_for_language_targets():
+    counter = FlopsCounter(_config())
+    options = dict(lora_rank=8, lora_scope="all", image_grid_thw=[(1, 2, 2)])
+    train, _ = counter.estimate([9, 2], 1, **options, lora_target_modules=["linear_qkv", "linear_proj"])
+    # One image adds 768 patch + 896 linear + 256 attention + 1056 projector, forward only.
+    assert train * 1e12 == pytest.approx(71_488 + 2_976)
+    unknown, _ = counter.estimate([9, 2], 1, **options, lora_target_modules=["q_proj"])
+    assert isnan(unknown)
