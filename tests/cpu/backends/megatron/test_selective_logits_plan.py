@@ -42,12 +42,12 @@ def test_mtp_plan_respects_document_and_physical_padding():
     assert [x.tolist() for x in mapped.relax_sft_selective_mtp_rows] == [[0, 1, 5, 6], [0, 4, 5]]
 
 
-@pytest.mark.parametrize("double", [False, True])
+@pytest.mark.parametrize("quad", [False, True])
 @pytest.mark.parametrize("rank", range(4))
 @pytest.mark.parametrize("bridge", [False, True])
 @pytest.mark.parametrize("masks_aligned", [False, True])
-def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge, masks_aligned, double, monkeypatch):
-    monkeypatch.setenv("RELAX_QWEN38_CP_DOUBLE_ZIGZAG", str(int(double)))
+def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge, masks_aligned, quad, monkeypatch):
+    monkeypatch.setenv("RELAX_QWEN38_CP_QUAD_ZIGZAG", str(int(quad)))
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.transformer.multi_token_prediction import roll_tensor
 
@@ -91,12 +91,11 @@ def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge,
     def local_view(full):
         local_parts = []
         for start, stop in zip(offsets[:-1], offsets[1:], strict=True):
-            seam = start + (stop - start) // (4 * cp_size) * (2 * cp_size)
-            spans = ((start, seam), (seam, stop)) if double else ((start, stop),)
-            for lo, hi in spans:
-                if lo < hi:
-                    chunks = full[lo:hi].chunk(2 * cp_size)
-                    local_parts.extend((chunks[rank], chunks[-rank - 1]))
+            # These short documents fit at most three mirrored CP groups, one per nonempty quarter.
+            parts = full[start:stop].split(2 * cp_size) if quad else (full[start:stop],)
+            for part in parts:
+                chunks = part.chunk(2 * cp_size)
+                local_parts.extend((chunks[rank], chunks[-rank - 1]))
         return torch.cat(local_parts)
 
     dense_masks = torch.zeros(offsets[-1])

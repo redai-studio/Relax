@@ -400,22 +400,22 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         save_path = args.save or "/tmp/relax"
         _dump_provider_config(provider, save_path)
 
-    if Envs.RELAX_QWEN38_CP_DOUBLE_ZIGZAG and provider.context_parallel_size > 1:
+    if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG and provider.context_parallel_size > 1:
         if (
             not _is_qwen38_provider(provider)
             or getattr(args, "qkv_format", "thd") != "thd"
             or getattr(args, "allgather_cp", False)
             or getattr(args, "dynamic_context_parallel", False)
         ):
-            raise ValueError("Double zigzag requires a Qwen packed THD provider with static per-document CP")
+            raise ValueError("Quad zigzag requires a Qwen packed THD provider with static per-document CP")
     if _is_qwen38_provider(provider) and provider.context_parallel_size > 1:
         from relax.models.qwen3_8.gdn_cp import install as install_gdn_cp
 
         install_gdn_cp()
-        if Envs.RELAX_QWEN38_CP_DOUBLE_ZIGZAG:
-            from relax.models.qwen3_8.double_zigzag import install as install_double_zigzag
+        if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG:
+            from relax.models.qwen3_8.quad_zigzag import install as install_quad_zigzag
 
-            install_double_zigzag()
+            install_quad_zigzag()
     return provider
 
 

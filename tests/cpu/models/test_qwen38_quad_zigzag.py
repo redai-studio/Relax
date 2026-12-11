@@ -10,9 +10,9 @@ import torch.distributed as dist
 
 def _oracle(width, size, rank):
     # Enumerate natural chunks then select owners; independent of inverse-index arithmetic.
-    widths = [width // (4 * size)] * (2 * size)
-    widths += [(width - sum(widths)) // (2 * size)] * (2 * size)
-    owner = [*range(size), *reversed(range(size))] * 2
+    cuts = torch.linspace(0, width // (2 * size), 5, dtype=torch.float64).long()
+    widths = cuts.diff().repeat_interleave(2 * size).tolist()
+    owner = [*range(size), *reversed(range(size))] * 4
     offset = 0
     rows = []
     for n, peer in zip(widths, owner, strict=True):
@@ -24,11 +24,11 @@ def _oracle(width, size, rank):
 
 @pytest.mark.parametrize("size", [2, 4, 8])
 def test_packed_positions_and_bridge(monkeypatch, size):
-    from relax.models.qwen3_8.double_zigzag import _preprocess
     from relax.models.qwen3_8.ops.qsa_cute.triton_qsa_select import qsa_cp_layout_static
+    from relax.models.qwen3_8.quad_zigzag import _preprocess
 
-    monkeypatch.setenv("RELAX_QWEN38_CP_DOUBLE_ZIGZAG", "1")
-    widths = [2 * size, 4 * size, 10 * size]
+    monkeypatch.setenv("RELAX_QWEN38_CP_QUAD_ZIGZAG", "1")
+    widths = [2 * size, 4 * size, 34 * size]
     bounds = [0, widths[0], sum(widths[:2]), sum(widths)]
     cu = torch.tensor(bounds, dtype=torch.int32)
     full = torch.arange(sum(widths))
@@ -57,7 +57,7 @@ def test_packed_positions_and_bridge(monkeypatch, size):
 def test_1m_ordinal_causal_width(monkeypatch):
     from relax.models.qwen3_8.ops.qsa_cute.cp_ordinal import _batches
 
-    monkeypatch.setenv("RELAX_QWEN38_CP_DOUBLE_ZIGZAG", "1")
+    monkeypatch.setenv("RELAX_QWEN38_CP_QUAD_ZIGZAG", "1")
     for width in (1048576, 1048576 - 16):
         for rank in range(8):
             oracle = _oracle(width, 8, rank)
@@ -72,16 +72,16 @@ def _worker(rank, size, store):
     from megatron.core.ssm.gated_delta_net import common
     from megatron.core.transformer import multi_token_prediction as mtp
 
-    from relax.models.qwen3_8 import double_zigzag
+    from relax.models.qwen3_8 import quad_zigzag
     from relax.models.qwen3_8.ops.qsa_cute.collectives import gather_sequence
     from relax.models.qwen3_8.ops.qsa_cute.triton_qsa_select import qsa_cp_layout_static
 
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=store, world_size=size, rank=rank, timeout=timedelta(seconds=75))
     try:
-        double_zigzag.install()
+        quad_zigzag.install()
         group = dist.group.WORLD
-        widths = [2 * size, 6 * size, 16 * size]
+        widths = [2 * size, 6 * size, 38 * size]
         cu = torch.tensor([0, widths[0], sum(widths[:2]), sum(widths)], dtype=torch.int32)
         parts = [_oracle(w, size, rank) + a for w, a in zip(widths, cu.tolist(), strict=False)]
         rows = torch.cat(parts)
@@ -115,7 +115,7 @@ def _worker(rank, size, store):
         sequential = rank_major[idx]
         assert torch.equal(sequential, full)
         assert torch.equal(inv, torch.cat(all_rows))
-        # A causal scan must retain state across the artificial middle of each document.
+        # A causal scan must retain state across all internal quarter boundaries.
         y = torch.cat([part.cumsum(0) for part in sequential.split(widths)])
         y.sum().backward()
         expected_grad = torch.cat([torch.arange(n, 0, -1) for n in widths])
@@ -131,7 +131,7 @@ def _worker(rank, size, store):
 
         halo = 3
         h = full[rows].double().unsqueeze(1).requires_grad_()
-        x, ids, positions, keep = double_zigzag._halo_inputs(h, widths, group, halo, "halo", None)
+        x, ids, positions, keep = quad_zigzag._halo_inputs(h, widths, group, halo, "halo", None)
         assert torch.equal(x[:, 0], full[ids])
         assert torch.equal(ids[keep], rows)
 
@@ -151,7 +151,7 @@ def _worker(rank, size, store):
 
 @pytest.mark.parametrize("size", [2, 4, 8])
 def test_gloo_gdn_mtp_and_ple(size, tmp_path, monkeypatch):
-    monkeypatch.setenv("RELAX_QWEN38_CP_DOUBLE_ZIGZAG", "1")
+    monkeypatch.setenv("RELAX_QWEN38_CP_QUAD_ZIGZAG", "1")
     torch.multiprocessing.start_processes(
         _worker, (size, (tmp_path / "store").as_uri()), nprocs=size, start_method="fork"
     )

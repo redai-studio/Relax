@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Four-piece CP adapters for the packed Qwen long-context recipe."""
+"""Four-way Zigzag CP adapters for the packed Qwen long-context recipe."""
 
 from functools import wraps
 from itertools import accumulate
@@ -68,9 +68,11 @@ def _mtp_roll(native):
         out = native(tensor, shifts, dims, bounds, cp_group, fill_value)
         # The two sides of each artificial seam both belong to rank zero.
         if cp_group.rank() == 0:
-            mids = bounds[1::2]
-            valid = (mids > cu_seqlens[:-1]) & (mids < cu_seqlens[1:])
-            indices = (mids[valid] // size).to(device=tensor.device, dtype=torch.long)
+            # Short documents can have empty quarters. Repair each internal boundary only once.
+            seams = bounds[:-1].view(-1, zigzag.REPEATS)[:, 1:]
+            ends = bounds[1:].view(-1, zigzag.REPEATS)[:, 1:]
+            valid = (seams > cu_seqlens[:-1, None]) & (seams < ends)
+            indices = (seams[valid] // size).to(device=tensor.device, dtype=torch.long)
             out.index_copy_(dims, indices - 1, tensor.index_select(dims, indices))
         return out
 
@@ -234,10 +236,8 @@ def install():
         if cp_partition_mode == "zigzag":
             partitions = [cu[0]]
             for lo, hi in zip(cu, cu[1:]):
-                mid = lo + zigzag.midpoint(hi - lo, cp_size)
-                if mid != lo:
-                    partitions.append(mid)
-                partitions.append(hi)
+                cuts = zigzag.boundaries(hi - lo, cp_size)
+                partitions.extend(lo + b for a, b in zip(cuts, cuts[1:], strict=False) if b > a)
             cu = partitions
         return build_segments(cu, cp_size, cp_rank, cp_partition_mode)
 
