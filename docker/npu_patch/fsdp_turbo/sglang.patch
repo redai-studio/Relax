@@ -249,7 +249,7 @@ new file mode 100644
 index 0000000000..b178b4d2de
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/npu/sleep_comm.py
-@@ -0,0 +1,708 @@
+@@ -0,0 +1,716 @@
 +"""NPU ``comm`` memory tag: release/resume of the device HCCL communication
 +domains.
 +
@@ -818,8 +818,16 @@ index 0000000000..b178b4d2de
 +        for name, pg, backend, group_cpu_group in groups:
 +            _assert_group_members_agree(pg, group_cpu_group)
 +            # Vote over the group's own ranks so they destroy the comm together.
-+            has_comm = _all_ranks_ok(_has_live_comm(backend, rank), group_cpu_group)
-+            if not has_comm:
++            local_live = _has_live_comm(backend, rank)
++            all_live = _all_ranks_ok(local_live, group_cpu_group)
++            all_absent = _all_ranks_ok(not local_live, group_cpu_group)
++            if not all_live and not all_absent:
++                failure = failure or RuntimeError(
++                    f"[sleep-comm] group '{name}' has mixed live handles across ranks; "
++                    "resume the partial release before retrying."
++                )
++                continue
++            if all_absent:
 +                logger.info(
 +                    "[sleep-comm] group '%s' has no comm yet; leaving it lazy", name
 +                )
@@ -1171,7 +1179,7 @@ index 75602c090e..6b207cdea9 100644
  
          if GPU_MEMORY_TYPE_WEIGHTS in tags:
              self._assert_weight_cache_inactive("release_memory_occupation")
-@@ -554,57 +623,197 @@ class SchedulerWeightUpdaterManager:
+@@ -554,57 +623,201 @@ class SchedulerWeightUpdaterManager:
              )
              control_request_barrier()
              self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
@@ -1248,7 +1256,11 @@ index 75602c090e..6b207cdea9 100644
 +            else:
 +                tags = resolve_release_tags(recv_req.tags)
 +
-+            comm_released = backend_tag is not None and backend_tag in self.offload_tags
++            # Dependency decisions must agree even after a partial local restore.
++            released = self.offload_tags
++            if backend is not None:
++                released = set().union(*control_request_all_gather_object(set(released)))
++            comm_released = backend_tag is not None and backend_tag in released
 +            if backend_tag is not None and (backend_tag in tags or comm_released):
 +                reason = backend.unsupported_reason()
 +                if reason is not None:
@@ -1263,7 +1275,7 @@ index 75602c090e..6b207cdea9 100644
 +            # rebuild waits for a request that brings them back.
 +            pending = (
 +                sorted(
-+                    (self.offload_tags & set(backend.resume_requires))
++                    (released & set(backend.resume_requires))
 +                    - set(requested)
 +                )
 +                if (comm_released and backend is not None)
