@@ -1492,18 +1492,35 @@ class DeviceDirectBackend(CommBackend):
                 rank=rank,
             )
 
-            schedule = self._shard_p2p_driver.plan_and_bind(
-                rollout_engines=ordered_engines,
-                source_regions=source_regions,
-                all_logical_params=sorted(candidate_specs.keys()),
-                rpc_caller=_call_shard_p2p_rpc,
-                candidate_specs=candidate_specs,
-                async_rpc_launcher=_launch_shard_p2p_rpc,
-                rpc_waiter=ray.get,
-                engine_gpu_counts=ordered_gpu_counts,
-                source_is_live_gpu=source_is_live_gpu,
-                replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
-            )
+            try:
+                schedule = self._shard_p2p_driver.plan_and_bind(
+                    rollout_engines=ordered_engines,
+                    source_regions=source_regions,
+                    all_logical_params=sorted(candidate_specs.keys()),
+                    rpc_caller=_call_shard_p2p_rpc,
+                    candidate_specs=candidate_specs,
+                    async_rpc_launcher=_launch_shard_p2p_rpc,
+                    rpc_waiter=ray.get,
+                    engine_gpu_counts=ordered_gpu_counts,
+                    source_is_live_gpu=source_is_live_gpu,
+                    replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
+                )
+            except Exception as exc:
+                # Planning/binding failed BEFORE touching any Rollout weights:
+                # disable Shard P2P cleanly across all Actor ranks and fall back to native sync.
+                if rank == 0:
+                    logger.warning(
+                        "[Shard P2P async] plan_and_bind failed (%s); disabling Shard P2P and falling back to native",
+                        exc,
+                    )
+                self._use_shard_p2p = False
+                self._close_shard_p2p()
+                self._run_distributed_weight_passes(
+                    rollout_only=rollout_only,
+                    actor_fwd_only=False,
+                    pbar=pbar,
+                )
+                return
             direct_megatron = resolve_direct_megatron_params(
                 rank=rank,
                 world_size=world_size,
@@ -1568,13 +1585,18 @@ class DeviceDirectBackend(CommBackend):
 
         t_direct0 = time.monotonic()
         self._shard_p2p_sync_seq += 1
-        self._shard_p2p_driver.sync_direct_weights(
-            version=self._shard_p2p_sync_seq,
-            source_tensors=source_tensors,
-            rollout_engines=ordered_engines,
-            async_rpc_launcher=_launch_shard_p2p_rpc,
-            rpc_waiter=ray.get,
-        )
+        try:
+            self._shard_p2p_driver.sync_direct_weights(
+                version=self._shard_p2p_sync_seq,
+                source_tensors=source_tensors,
+                rollout_engines=ordered_engines,
+                async_rpc_launcher=_launch_shard_p2p_rpc,
+                rpc_waiter=ray.get,
+            )
+        except Exception:
+            # Force clean rebind on the next recovery step after any mid-sync failure.
+            self._shard_p2p_bound_signature = None
+            raise
         t_direct = time.monotonic() - t_direct0
 
         t_fb0 = time.monotonic()

@@ -16,14 +16,18 @@ Hard invariants:
 
 from __future__ import annotations
 
+import atexit
 import base64
 import bisect
 import collections
 import ctypes
+import glob
 import os
+import re
 import struct
 import time
 import uuid
+import weakref
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -46,6 +50,58 @@ _MUX_SLOT_BITS = 23
 _MUX_SLOT_MASK = (1 << _MUX_SLOT_BITS) - 1
 _MUX_SRC_BITS = 16
 _MUX_SRC_MASK = (1 << _MUX_SRC_BITS) - 1
+_ACTIVE_OWNED_SHM_CHANNELS: set[weakref.ref[Any]] = set()
+_DEAD_SHM_PID_RE = re.compile(r"^(?:rm[0-9a-f]+|rsp_[0-9a-f]+)_p(\d+)_")
+
+
+def _register_owned_shm(ch: Any) -> None:
+    _ACTIVE_OWNED_SHM_CHANNELS.add(weakref.ref(ch))
+
+
+def _cleanup_owned_shm_channels() -> None:
+    for ref in list(_ACTIVE_OWNED_SHM_CHANNELS):
+        ch = ref()
+        if ch is not None:
+            try:
+                ch.close()
+            except Exception:
+                pass
+    _ACTIVE_OWNED_SHM_CHANNELS.clear()
+
+
+atexit.register(_cleanup_owned_shm_channels)
+
+
+def reap_dead_pid_shm_files(shm_dir: str = "/dev/shm") -> int:
+    """Opportunistically unlink stale Shard P2P POSIX SHM files in `shm_dir`
+    whose owning PID no longer exists (`ProcessLookupError`), preventing inode
+    accumulation after SIGKILL/SIGQUIT crashes without ever touching live
+    processes."""
+    if not os.path.isdir(shm_dir):
+        return 0
+    reaped = 0
+    for pattern in ("rm*_p*_*", "rsp_*_p*_*"):
+        for path in glob.glob(os.path.join(shm_dir, pattern)):
+            base = os.path.basename(path)
+            m = _DEAD_SHM_PID_RE.match(base)
+            if m is None:
+                continue
+            pid = int(m.group(1))
+            if pid <= 0 or pid == os.getpid():
+                continue
+            try:
+                os.kill(pid, 0)
+                continue
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                continue
+            try:
+                os.unlink(path)
+                reaped += 1
+            except OSError:
+                pass
+    return reaped
 
 
 def _tms_disable_ctx() -> AbstractContextManager:
@@ -106,11 +162,14 @@ class LocalIpcSignalChannel:
     def __init__(self, name: str, *, create: bool) -> None:
         self.name = name
         self._owner = create
+        self._closed = False
+        self._words: Any = None
         self._shm = shared_memory.SharedMemory(name=name, create=create, size=32)
-        self._words: Any = (ctypes.c_uint64 * 4).from_buffer(self._shm.buf)
+        self._words = (ctypes.c_uint64 * 4).from_buffer(self._shm.buf)
         if create:
             for i in range(4):
                 self._words[i] = 0
+            _register_owned_shm(self)
         self._last_ready_seen = [0, 0]
         self._last_ack_seen = [0, 0]
 
@@ -145,13 +204,26 @@ class LocalIpcSignalChannel:
         return events
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         self._words = None
-        self._shm.close()
-        if self._owner:
+        if getattr(self, "_shm", None) is not None:
             try:
-                self._shm.unlink()
-            except FileNotFoundError:
+                self._shm.close()
+            except Exception:
                 pass
+            if self._owner:
+                try:
+                    self._shm.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 class MultiplexedIpcSignalChannel:
@@ -176,6 +248,8 @@ class MultiplexedIpcSignalChannel:
     def __init__(self, name: str, *, create: bool, src_ranks: Sequence[int]) -> None:
         self.name = name
         self._owner = create
+        self._closed = False
+        self._words: Any = None
         ordered_srcs = tuple(sorted({int(r) for r in src_ranks}))
         if not ordered_srcs:
             raise ValueError("MultiplexedIpcSignalChannel requires at least one src_rank")
@@ -191,10 +265,11 @@ class MultiplexedIpcSignalChannel:
         total_words = self._cap * 2
         total_bytes = total_words * 8
         self._shm = shared_memory.SharedMemory(name=name, create=create, size=total_bytes)
-        self._words: Any = (ctypes.c_uint64 * total_words).from_buffer(self._shm.buf)
+        self._words = (ctypes.c_uint64 * total_words).from_buffer(self._shm.buf)
         if create:
             for i in range(total_words):
                 self._words[i] = 0
+            _register_owned_shm(self)
         self._ready_prod = 0
         self._ready_cons = 0
         self._ack_prod = 0
@@ -262,13 +337,26 @@ class MultiplexedIpcSignalChannel:
         return events
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         self._words = None
-        self._shm.close()
-        if self._owner:
+        if getattr(self, "_shm", None) is not None:
             try:
-                self._shm.unlink()
-            except FileNotFoundError:
+                self._shm.close()
+            except Exception:
                 pass
+            if self._owner:
+                try:
+                    self._shm.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def export_ipc_buffer(tensor: torch.Tensor) -> dict[str, Any]:
@@ -303,7 +391,29 @@ def export_ipc_buffer(tensor: torch.Tensor) -> dict[str, Any]:
         "ref_offset": args[12],
         "event": base64.b64encode(args[13]).decode(),
         "event_sync": args[14],
+        "source_pid": os.getpid(),
+        "source_device": int(tensor.device.index if tensor.device.index is not None else 0),
+        "source_ptr": int(tensor.data_ptr()),
     }
+
+
+def _ipc_identity_key(payload: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Stable identity for a CUDA IPC staging buffer mapping so rebinds skip
+    redundant `cudaIpcOpenMemHandle` when the backing allocation is
+    unchanged."""
+    if "source_ptr" in payload and "source_pid" in payload:
+        return (
+            int(payload["source_pid"]),
+            int(payload.get("source_device", -1)),
+            int(payload["source_ptr"]),
+            int(payload.get("storage_size", 0)),
+            int(payload.get("storage_offset", 0)),
+        )
+    return (
+        str(payload.get("handle", "")),
+        int(payload.get("storage_size", 0)),
+        int(payload.get("storage_offset", 0)),
+    )
 
 
 def import_ipc_buffer(payload: Mapping[str, Any], device_index: int) -> torch.Tensor:
@@ -531,7 +641,9 @@ class StagingPool:
         self._reusable_handles: dict[tuple[int, int, int, int, int], Any] = {}
         self._handle_reuse_ok: bool | None = None
         self.imported_ipc_bufs: dict[int, torch.Tensor] = {}  # same-host src_rank -> mapped (2, slot_bytes)
+        self._imported_ipc_keys: dict[int, tuple[Any, ...]] = {}
         self.imported_relay_ipc_bufs: dict[int, torch.Tensor] = {}  # same-host relay_rank -> mapped (2, slot_bytes)
+        self._imported_relay_ipc_keys: dict[int, tuple[Any, ...]] = {}
         self._live_pack_cache: dict[int, tuple[RectOp, ...]] = {}
 
         with _tms_disable_ctx():
@@ -603,12 +715,51 @@ class StagingPool:
     def import_source_ipc(self, src_rank: int, payload: Mapping[str, Any]) -> None:
         if self.device.type != "cuda":
             raise RuntimeError("CUDA IPC import requires a CUDA StagingPool")
+        key = _ipc_identity_key(payload)
+        if src_rank in self.imported_ipc_bufs and self._imported_ipc_keys.get(src_rank) == key:
+            return
+        self.imported_ipc_bufs.pop(src_rank, None)
+        self._imported_ipc_keys.pop(src_rank, None)
         self.imported_ipc_bufs[src_rank] = import_ipc_buffer(payload, self.device.index)
+        self._imported_ipc_keys[src_rank] = key
+
+    def release_source_ipc(self, src_rank: int) -> None:
+        self.imported_ipc_bufs.pop(src_rank, None)
+        self._imported_ipc_keys.pop(src_rank, None)
 
     def import_relay_ipc(self, relay_rank: int, payload: Mapping[str, Any]) -> None:
         if self.device.type != "cuda":
             raise RuntimeError("CUDA IPC import requires a CUDA StagingPool")
+        key = _ipc_identity_key(payload)
+        if relay_rank in self.imported_relay_ipc_bufs and self._imported_relay_ipc_keys.get(relay_rank) == key:
+            return
+        self.imported_relay_ipc_bufs.pop(relay_rank, None)
+        self._imported_relay_ipc_keys.pop(relay_rank, None)
         self.imported_relay_ipc_bufs[relay_rank] = import_ipc_buffer(payload, self.device.index)
+        self._imported_relay_ipc_keys[relay_rank] = key
+
+    def release_relay_ipc(self, relay_rank: int) -> None:
+        self.imported_relay_ipc_bufs.pop(relay_rank, None)
+        self._imported_relay_ipc_keys.pop(relay_rank, None)
+
+    def sync_peers(self, desired_peers: Mapping[int, Mapping[str, Any]]) -> None:
+        """Synchronize remote NIXL peer table safely across failover rank
+        permutations: disconnect ALL removed or changed ranks BEFORE connecting
+        any new/shifted rank so NIXL never sees duplicate agent metadata."""
+        desired_keys = set(desired_peers.keys())
+        for stale_rank in sorted(set(self._peer_names) - desired_keys):
+            self.disconnect_peer(stale_rank)
+        for peer_rank in sorted(desired_keys):
+            if peer_rank not in self._peer_names:
+                continue
+            meta = desired_peers[peer_rank]
+            meta_b64 = meta.get("agent_metadata") or ""
+            rx_ptrs = meta.get("rx_ptrs") or []
+            new_rx = (int(rx_ptrs[0]), int(rx_ptrs[1]), int(meta["device_index"])) if len(rx_ptrs) == 2 else None
+            if self._peer_meta_b64.get(peer_rank) != meta_b64 or self._peer_rx_ptrs.get(peer_rank) != new_rx:
+                self.disconnect_peer(peer_rank)
+        for peer_rank in sorted(desired_keys):
+            self.connect_peer(peer_rank, desired_peers[peer_rank])
 
     def _peer_name_lookup(self) -> dict[Any, int]:
         """Map both `str` and `bytes` forms of NIXL agent names to peer rank.
@@ -725,7 +876,9 @@ class StagingPool:
                 self.agent.deregister_memory(reg)
         self._registrations.clear()
         self.imported_ipc_bufs.clear()
+        self._imported_ipc_keys.clear()
         self.imported_relay_ipc_bufs.clear()
+        self._imported_relay_ipc_keys.clear()
 
 
 def load_source_chunk_into_buffer(

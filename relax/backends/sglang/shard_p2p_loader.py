@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import struct
 import sys
@@ -53,6 +54,7 @@ from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
     MultiplexedIpcSignalChannel,
     StagingPool,
     pack_notif,
+    reap_dead_pid_shm_files,
     run_receiver_slots_gpu,
 )
 from relax.utils.logging_utils import get_logger
@@ -841,13 +843,24 @@ def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any])
             ch.close()
         state.relay_out_channels.clear()
 
+    if reqs:
+        reap_dead_pid_shm_files()
+
     unique_followers: set[int] = set()
+    relay_shm_names: dict[str, str] = {}
+    my_pid = os.getpid()
     for req in reqs:
         follower_r = int(req["follower"])
-        shm_name = str(req["shm_name"])
+        raw_shm = req.get("shm_name")
+        if raw_shm:
+            shm_name = str(raw_shm)
+        else:
+            relay_tag = str(req.get("relay_tag", "rly"))
+            shm_name = f"rm{relay_tag}_p{my_pid}_{state.rollout_rank}_{follower_r}"
         raw_srcs = req.get("src_ranks")
         src_ranks = [int(s) for s in raw_srcs] if raw_srcs is not None else [int(req["src_rank"])]
         state.relay_out_channels[follower_r] = MultiplexedIpcSignalChannel(shm_name, create=True, src_ranks=src_ranks)
+        relay_shm_names[str(follower_r)] = shm_name
         unique_followers.add(follower_r)
 
     exports: dict[str, Any] = {}
@@ -858,6 +871,7 @@ def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any])
         "rollout_rank": state.rollout_rank,
         "endpoint": state.pool.endpoint_metadata(),
         "relay_ipc_exports": exports,
+        "relay_shm_names": relay_shm_names,
     }
 
 
@@ -872,7 +886,7 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
     ipc_handles = cmd.get("ipc_handles_by_dst", {}).get(my_key, {})
     active_ipc_srcs = {int(s) for s in ipc_handles}
     for stale_src in sorted(set(state.pool.imported_ipc_bufs) - active_ipc_srcs):
-        del state.pool.imported_ipc_bufs[stale_src]
+        state.pool.release_source_ipc(stale_src)
     for src_rank_str, ipc_payload in ipc_handles.items():
         state.pool.import_source_ipc(int(src_rank_str), ipc_payload)
     for ch in state.local_channels.values():
@@ -892,7 +906,7 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
     relay_ipc_handles = cmd.get("relay_ipc_handles_by_dst", {}).get(my_key, {})
     active_relay_srcs = {int(r) for r in relay_ipc_handles}
     for stale_relay in sorted(set(state.pool.imported_relay_ipc_bufs) - active_relay_srcs):
-        del state.pool.imported_relay_ipc_bufs[stale_relay]
+        state.pool.release_relay_ipc(stale_relay)
     for relay_rank_str, ipc_payload in relay_ipc_handles.items():
         state.pool.import_relay_ipc(int(relay_rank_str), ipc_payload)
     for ch in state.relay_in_channels.values():
@@ -911,11 +925,7 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
     if remote_srcs_by_dst is not None:
         needed_srcs = {str(s) for s in remote_srcs_by_dst.get(my_key, ())}
         actor_endpoints = {k: v for k, v in actor_endpoints.items() if k in needed_srcs}
-    active_actor_ranks = {int(src_rank_str) for src_rank_str in actor_endpoints}
-    for stale_peer in sorted(set(state.pool._peer_names) - active_actor_ranks):
-        state.pool.disconnect_peer(stale_peer)
-    for src_rank_str, peer_meta in actor_endpoints.items():
-        state.pool.connect_peer(int(src_rank_str), peer_meta)
+    state.pool.sync_peers({int(src_rank_str): peer_meta for src_rank_str, peer_meta in actor_endpoints.items()})
     slots_bin_by_dst = cmd.get("slots_bin_by_dst")
     param_table = cmd.get("param_table")
     if slots_bin_by_dst is not None and param_table is not None:

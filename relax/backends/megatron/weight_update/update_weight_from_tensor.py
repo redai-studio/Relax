@@ -1051,13 +1051,17 @@ class UpdateWeightFromTensor:
 
         t_direct0 = monotonic()
         self._shard_p2p_sync_seq += 1
-        self._shard_p2p_driver.sync_direct_weights(
-            version=self._shard_p2p_sync_seq,
-            source_tensors=source_tensors,
-            rollout_engines=all_engines,
-            async_rpc_launcher=_launch_shard_p2p_rpc,
-            rpc_waiter=ray.get,
-        )
+        try:
+            self._shard_p2p_driver.sync_direct_weights(
+                version=self._shard_p2p_sync_seq,
+                source_tensors=source_tensors,
+                rollout_engines=all_engines,
+                async_rpc_launcher=_launch_shard_p2p_rpc,
+                rpc_waiter=ray.get,
+            )
+        except Exception:
+            self._shard_p2p_bound_engines = ()
+            raise
         t_direct = monotonic() - t_direct0
 
         # Stream fallback params via native GPU Bridge collectives (waking EP/ETP

@@ -80,6 +80,16 @@ def _resolve_min_lane_bytes(slot_bytes: int, min_lane_bytes: int | None) -> int:
     return 0
 
 
+def _resolve_wave_strategy(wave_strategy: str | None) -> str:
+    """Resolve multi-wave assignment strategy (`auto`, `latin`,
+    `sender_grouped`)."""
+    raw = wave_strategy if wave_strategy is not None else os.environ.get("RELAX_SHARD_P2P_WAVE_STRATEGY", "auto")
+    val = (raw or "auto").strip().lower()
+    if val not in ("auto", "latin", "sender_grouped"):
+        raise ValueError(f"Unsupported RELAX_SHARD_P2P_WAVE_STRATEGY={raw!r}; expected auto|latin|sender_grouped")
+    return val
+
+
 def _allocate_adaptive_rx_lanes(
     senders: Sequence[int],
     demands: Mapping[int, int],
@@ -469,6 +479,8 @@ def plan_global_writes(
     rejected_logical_params: Sequence[str] | frozenset[str] = (),
     min_lane_bytes: int | None = None,
     replica_total_bytes: int | None = None,
+    source_is_live_gpu: bool = False,
+    wave_strategy: str | None = None,
 ) -> GlobalWritePlan:
     """Phase 1 (runs once on rank 0): deduplicated geometry matching, exact
     coverage proof, topology-aware owner assignment, host-level relay election,
@@ -551,9 +563,12 @@ def plan_global_writes(
         if tr not in leader_ranks:
             continue
         rp = (tr, tgt.target_param)
-        targets_by_rank_param[rp].append(tgt)
-        target_meta_by_rank_param[rp] = (tgt.nbytes, tgt.dtype)
-        seen_logical_targets.add(tgt.logical_param)
+        lst = targets_by_rank_param.get(rp)
+        if lst is None:
+            targets_by_rank_param[rp] = [tgt]
+            target_meta_by_rank_param[rp] = (tgt.nbytes, tgt.dtype)
+        else:
+            lst.append(tgt)
 
     # 3. Deduplicated template geometry matching & validate_coverage (1x per unique target layout)
     quant_index: dict[str | None, int] = {None: 0}
@@ -632,6 +647,7 @@ def plan_global_writes(
         tmpl_entries: list[tuple] = []
         idx = 0
         for t in iter_tgts:
+            seen_logical_targets.add(t.logical_param)
             l_node = ("logical", t.logical_param)
             g_adj.add(l_node)
             graph[l_node].add(g_node)
@@ -731,15 +747,19 @@ def plan_global_writes(
     if total_replica_bytes > 0 and direct_replica_bytes > total_replica_bytes:
         direct_replica_bytes = total_replica_bytes
 
-    # 5. Materialize compact per-src_rank int64 write arrays & gather remote topology stats
+    # 5. Materialize compact per-src_rank int64 write arrays & gather remote topology stats.
+    #    Group target ranks by destination host so cross-host relay planning resolves owner
+    #    hashes and deduplicated RDMA demand ONCE per (geom, host) instead of per replica rank.
     dst_param_index: dict[str, int] = {}
     dst_param_table: list[str] = []
-    src_write_arrays: dict[int, array] = {r: array("q") for r in sorted_actor_ranks}
+    src_write_lists: dict[int, list[int]] = {r: [] for r in sorted_actor_ranks}
+    src_local_bytes_est: dict[int, int] = defaultdict(int)
     remote_dsts_by_src_host: dict[tuple[int, tuple[str, str]], set[int]] = defaultdict(set)
     # Per-(src_r, dst_host_key) deduplicated demand (when relay on) or per-(src_r, dst_rank) demand (relay off)
     remote_demand_keyed: dict[tuple[int, Any], int] = defaultdict(int)
     remote_min_unit_keyed: dict[tuple[int, Any], int] = defaultdict(int)
 
+    host_groups_cache: dict[tuple[int, ...], tuple[tuple[str, str, tuple[str, str], tuple[int, ...]], ...]] = {}
     blake2b = hashlib.blake2b
     for gid in accepted_geoms:
         target_param = geom_target_param[gid]
@@ -749,71 +769,194 @@ def plan_global_writes(
             dst_param_index[target_param] = dst_p_idx
             dst_param_table.append(target_param)
 
+        raw_dsts = dst_ranks_by_geom[gid]
+        dsts_key = tuple(sorted(raw_dsts))
+        host_groups = host_groups_cache.get(dsts_key)
+        if host_groups is None:
+            by_host: dict[tuple[str, str, tuple[str, str]], list[int]] = {}
+            for dr in dsts_key:
+                hk_trip = (rollout_boot_by_rank[dr], rollout_host_scope_by_rank[dr], rollout_host_key_by_rank[dr])
+                by_host.setdefault(hk_trip, []).append(dr)
+            host_groups = tuple((*k, tuple(v)) for k, v in by_host.items())
+            host_groups_cache[dsts_key] = host_groups
+
         tmpl_entries = geom_templates[gid]
-        # Per-gid dedup set stays O(replicas_per_host) while giving exact deduplicated host RDMA demand.
-        seen_gid_remote: set[tuple[int, Any, int, int, int, int, int, int]] = set()
-        for dst_rank in sorted(dst_ranks_by_geom[gid]):
-            dst_boot = rollout_boot_by_rank[dst_rank]
-            dst_scope = rollout_host_scope_by_rank[dst_rank]
-            dst_hkey = rollout_host_key_by_rank[dst_rank]
+        has_dup_sg = len(tmpl_entries) > 1 and len({id(e[0]) for e in tmpl_entries}) < len(tmpl_entries)
+        seen_gid_remote: set[tuple[int, Any, int, int, int, int, int, int]] | None = set() if has_dup_sg else None
+
+        for dst_boot, dst_scope, dst_hkey, host_dsts in host_groups:
             for sg, t_spec, src_off, src_stride, dst_off, dst_stride, rows, row_bytes, itemsize, q_idx in tmpl_entries:
                 local_pool = sg.by_boot.get(dst_boot) if dst_boot else None
                 is_local_pool = bool(local_pool)
                 pool = local_pool if is_local_pool else sg.ordered_entries
-                if len(pool) == 1:
-                    chosen, src_p_idx = pool[0]
-                else:
-                    scope = dst_scope if (enable_host_ipc_relay and not is_local_pool) else str(dst_rank)
-                    digest = blake2b(f"{sg.key_str}:{scope}".encode(), digest_size=8).digest()
-                    chosen, src_p_idx = pool[int.from_bytes(digest, "little") % len(pool)]
+                pool_len = len(pool)
 
-                if not sg.uniform_region and chosen.region != sg.rep0.region:
-                    w = region_write(chosen.region, t_spec.region)
-                    if w is None:
-                        continue
-                    c_src_off = w["src_offset"]
-                    c_src_stride = w["src_stride"]
-                    c_dst_off = w["dst_offset"]
-                    c_dst_stride = w["dst_stride"]
-                    c_rows = w["rows"]
-                    c_row_bytes = w["row_bytes"]
-                else:
-                    c_src_off = src_off
-                    c_src_stride = src_stride
-                    c_dst_off = dst_off
-                    c_dst_stride = dst_stride
-                    c_rows = rows
-                    c_row_bytes = row_bytes
+                # Fast host-batched path: all replicas on this host share one source owner
+                if pool_len == 1 or (enable_host_ipc_relay and not is_local_pool):
+                    if pool_len == 1:
+                        chosen, src_p_idx = pool[0]
+                    else:
+                        digest = blake2b(f"{sg.key_str}:{dst_scope}".encode(), digest_size=8).digest()
+                        chosen, src_p_idx = pool[int.from_bytes(digest, "little") % pool_len]
 
-                src_r = chosen.source_rank
-                is_same_host = bool(dst_boot) and actor_boot_by_rank[src_r] == dst_boot
-                if not is_same_host:
-                    remote_dsts_by_src_host[(src_r, dst_hkey)].add(dst_rank)
-                    d_target: Any = dst_hkey if enable_host_ipc_relay else dst_rank
-                    d_rect = (src_r, d_target, src_p_idx, c_src_off, c_rows, c_row_bytes, c_src_stride, itemsize)
-                    if d_rect not in seen_gid_remote:
-                        seen_gid_remote.add(d_rect)
-                        remote_demand_keyed[(src_r, d_target)] += c_rows * c_row_bytes
-                    # Largest indivisible unit: itemsize for 1D contiguous, single row_bytes for 2D strided
-                    unit = itemsize if (c_rows == 1 and c_src_stride == c_row_bytes == c_dst_stride) else c_row_bytes
-                    if unit > remote_min_unit_keyed[(src_r, d_target)]:
-                        remote_min_unit_keyed[(src_r, d_target)] = unit
+                    if not sg.uniform_region and chosen.region != sg.rep0.region:
+                        w = region_write(chosen.region, t_spec.region)
+                        if w is None:
+                            continue
+                        c_src_off = w["src_offset"]
+                        c_src_stride = w["src_stride"]
+                        c_dst_off = w["dst_offset"]
+                        c_dst_stride = w["dst_stride"]
+                        c_rows = w["rows"]
+                        c_row_bytes = w["row_bytes"]
+                    else:
+                        c_src_off = src_off
+                        c_src_stride = src_stride
+                        c_dst_off = dst_off
+                        c_dst_stride = dst_stride
+                        c_rows = rows
+                        c_row_bytes = row_bytes
 
-                src_write_arrays[src_r].extend(
-                    (
-                        dst_rank,
-                        src_p_idx,
-                        dst_p_idx,
-                        c_src_off,
-                        c_dst_off,
-                        c_rows,
-                        c_row_bytes,
-                        c_src_stride,
-                        c_dst_stride,
-                        itemsize,
-                        q_idx,
+                    src_r = chosen.source_rank
+                    is_same_host = bool(dst_boot) and actor_boot_by_rank[src_r] == dst_boot
+                    nbytes = c_rows * c_row_bytes
+                    if not is_same_host:
+                        remote_dsts_by_src_host[(src_r, dst_hkey)].update(host_dsts)
+                        unit = (
+                            itemsize if (c_rows == 1 and c_src_stride == c_row_bytes == c_dst_stride) else c_row_bytes
+                        )
+                        if enable_host_ipc_relay:
+                            if seen_gid_remote is None:
+                                remote_demand_keyed[(src_r, dst_hkey)] += nbytes
+                            else:
+                                d_rect = (
+                                    src_r,
+                                    dst_hkey,
+                                    src_p_idx,
+                                    c_src_off,
+                                    c_rows,
+                                    c_row_bytes,
+                                    c_src_stride,
+                                    itemsize,
+                                )
+                                if d_rect not in seen_gid_remote:
+                                    seen_gid_remote.add(d_rect)
+                                    remote_demand_keyed[(src_r, dst_hkey)] += nbytes
+                            if unit > remote_min_unit_keyed[(src_r, dst_hkey)]:
+                                remote_min_unit_keyed[(src_r, dst_hkey)] = unit
+                        else:
+                            for dst_rank in host_dsts:
+                                if seen_gid_remote is None:
+                                    remote_demand_keyed[(src_r, dst_rank)] += nbytes
+                                else:
+                                    d_rect = (
+                                        src_r,
+                                        dst_rank,
+                                        src_p_idx,
+                                        c_src_off,
+                                        c_rows,
+                                        c_row_bytes,
+                                        c_src_stride,
+                                        itemsize,
+                                    )
+                                    if d_rect not in seen_gid_remote:
+                                        seen_gid_remote.add(d_rect)
+                                        remote_demand_keyed[(src_r, dst_rank)] += nbytes
+                                if unit > remote_min_unit_keyed[(src_r, dst_rank)]:
+                                    remote_min_unit_keyed[(src_r, dst_rank)] = unit
+                    else:
+                        src_local_bytes_est[src_r] += nbytes
+
+                    w_list = src_write_lists[src_r]
+                    for dst_rank in host_dsts:
+                        w_list.extend(
+                            (
+                                dst_rank,
+                                src_p_idx,
+                                dst_p_idx,
+                                c_src_off,
+                                c_dst_off,
+                                c_rows,
+                                c_row_bytes,
+                                c_src_stride,
+                                c_dst_stride,
+                                itemsize,
+                                q_idx,
+                            )
+                        )
+                    continue
+
+                # Per-dst_rank owner selection (same-host DP load balancing or relay disabled with multi-owner pool)
+                for dst_rank in host_dsts:
+                    digest = blake2b(f"{sg.key_str}:{dst_rank}".encode(), digest_size=8).digest()
+                    chosen, src_p_idx = pool[int.from_bytes(digest, "little") % pool_len]
+
+                    if not sg.uniform_region and chosen.region != sg.rep0.region:
+                        w = region_write(chosen.region, t_spec.region)
+                        if w is None:
+                            continue
+                        c_src_off = w["src_offset"]
+                        c_src_stride = w["src_stride"]
+                        c_dst_off = w["dst_offset"]
+                        c_dst_stride = w["dst_stride"]
+                        c_rows = w["rows"]
+                        c_row_bytes = w["row_bytes"]
+                    else:
+                        c_src_off = src_off
+                        c_src_stride = src_stride
+                        c_dst_off = dst_off
+                        c_dst_stride = dst_stride
+                        c_rows = rows
+                        c_row_bytes = row_bytes
+
+                    src_r = chosen.source_rank
+                    is_same_host = bool(dst_boot) and actor_boot_by_rank[src_r] == dst_boot
+                    nbytes = c_rows * c_row_bytes
+                    if not is_same_host:
+                        remote_dsts_by_src_host[(src_r, dst_hkey)].add(dst_rank)
+                        d_target: Any = dst_hkey if enable_host_ipc_relay else dst_rank
+                        if seen_gid_remote is None:
+                            remote_demand_keyed[(src_r, d_target)] += nbytes
+                        else:
+                            d_rect = (
+                                src_r,
+                                d_target,
+                                src_p_idx,
+                                c_src_off,
+                                c_rows,
+                                c_row_bytes,
+                                c_src_stride,
+                                itemsize,
+                            )
+                            if d_rect not in seen_gid_remote:
+                                seen_gid_remote.add(d_rect)
+                                remote_demand_keyed[(src_r, d_target)] += nbytes
+                        unit = (
+                            itemsize if (c_rows == 1 and c_src_stride == c_row_bytes == c_dst_stride) else c_row_bytes
+                        )
+                        if unit > remote_min_unit_keyed[(src_r, d_target)]:
+                            remote_min_unit_keyed[(src_r, d_target)] = unit
+                    else:
+                        src_local_bytes_est[src_r] += nbytes
+
+                    src_write_lists[src_r].extend(
+                        (
+                            dst_rank,
+                            src_p_idx,
+                            dst_p_idx,
+                            c_src_off,
+                            c_dst_off,
+                            c_rows,
+                            c_row_bytes,
+                            c_src_stride,
+                            c_dst_stride,
+                            itemsize,
+                            q_idx,
+                        )
                     )
-                )
+
+    src_write_arrays: dict[int, array] = {r: array("q", src_write_lists[r]) for r in sorted_actor_ranks}
+    del src_write_lists
 
     # 6. Optional host-level cross-node RDMA deduplication + balanced 1-to-1 relay election
     remote_relay_for: dict[tuple[int, tuple[str, str]], int] = {}
@@ -904,12 +1047,30 @@ def plan_global_writes(
                     wave_buf[(w, relay_r)] += min(eff_min_lane, max(unit_floor, demand_by_src_relay[(s, relay_r)]))
             return max(wave_buf.values(), default=0)
 
-        # Prefer host-level Latin square so 100% of host NICs stay active in every wave;
-        # if host or modular-parity placement leaves any receiver wave overloaded (e.g.
-        # strided TP/EP senders `{0,4} -> dst0` sharing the same rank%W parity), greedily
-        # color senders across waves to minimize per-(wave, relay) demand load.
-        src_grp = _assign_groups(active_remote_srcs, actor_by_rank, src_host_idx_map, by_host=True)
-        dst_grp = _assign_groups(active_remote_relays, rollout_by_rank, dst_host_idx_map, by_host=True)
+        # Choose wave placement strategy:
+        # - `latin`: host-level Latin square keeps 100% of host NICs active in every wave (optimal for
+        #   fully_async live GPU sources and RDMA-bound multi-host MoE transfers).
+        # - `sender_grouped`: uniform dst_grp=0 so each Actor rank sends in exactly ONE wave (1.0x H2D,
+        #   eliminating cross-wave CPU->GPU reloads in H2D-bound Colocate topologies).
+        # - `auto`: selects `sender_grouped` only when CPU-offloaded H2D dominates remote RDMA TX;
+        #   otherwise prefers `latin` with greedy load-balanced fallback if any wave overflows slot_bytes.
+        eff_wave_strategy = _resolve_wave_strategy(wave_strategy)
+        use_sender_grouped = eff_wave_strategy == "sender_grouped"
+        if eff_wave_strategy == "auto" and not source_is_live_gpu and len(dst_hosts) >= num_waves:
+            remote_tx_by_src: dict[int, int] = defaultdict(int)
+            for (s, _rr), dem in demand_by_src_relay.items():
+                remote_tx_by_src[s] += dem
+            max_remote_tx = max(remote_tx_by_src.values(), default=0)
+            max_local_h2d = max(src_local_bytes_est.values(), default=0)
+            if max_local_h2d > max_remote_tx > 0:
+                use_sender_grouped = True
+
+        if use_sender_grouped:
+            dst_grp = {r: 0 for r in active_remote_relays}
+            src_grp = _assign_groups(active_remote_srcs, actor_by_rank, src_host_idx_map, by_host=False)
+        else:
+            src_grp = _assign_groups(active_remote_srcs, actor_by_rank, src_host_idx_map, by_host=True)
+            dst_grp = _assign_groups(active_remote_relays, rollout_by_rank, dst_host_idx_map, by_host=True)
         if _max_wave_needed(src_grp, dst_grp) > slot_bytes:
             relays_by_src: dict[int, list[int]] = defaultdict(list)
             for relay_r, senders in remote_senders_by_relay.items():
@@ -1355,6 +1516,8 @@ def build_slot_schedule(
     rejected_logical_params: Sequence[str] | frozenset[str] = (),
     min_lane_bytes: int | None = None,
     replica_total_bytes: int | None = None,
+    source_is_live_gpu: bool = False,
+    wave_strategy: str | None = None,
 ) -> SlotSchedule:
     """Build a verified, bounded-slot static transfer schedule in-process.
 
@@ -1374,6 +1537,8 @@ def build_slot_schedule(
         rejected_logical_params=rejected_logical_params,
         min_lane_bytes=min_lane_bytes,
         replica_total_bytes=replica_total_bytes,
+        source_is_live_gpu=source_is_live_gpu,
+        wave_strategy=wave_strategy,
     )
     slots_by_src: dict[int, tuple[TransferSlot, ...]] = {}
     slots_by_dst_lists: dict[int, list[TransferSlot]] = {

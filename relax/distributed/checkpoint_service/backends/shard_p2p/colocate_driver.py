@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import time
 import uuid
 import zlib
@@ -35,7 +36,14 @@ from .schedule import (
     pack_source_slots,
     plan_global_writes,
 )
-from .staging import ABORT_SLOT_ID, LocalIpcSignalChannel, StagingPool, pack_notif, run_sender_slots_gpu
+from .staging import (
+    ABORT_SLOT_ID,
+    LocalIpcSignalChannel,
+    StagingPool,
+    pack_notif,
+    reap_dead_pid_shm_files,
+    run_sender_slots_gpu,
+)
 from .topology import EndpointIdentity
 
 
@@ -339,9 +347,14 @@ class ColocateShardP2PDriver:
                         for p_meta in (r.get("params") or {}).values()
                     )
                     eff_replica_total_bytes = rep0_param_bytes if rep0_param_bytes > 0 else None
-                use_host_relay = (
-                    (self.device.type == "cuda") if enable_host_ipc_relay is None else enable_host_ipc_relay
-                )
+                if enable_host_ipc_relay is None:
+                    env_relay = os.environ.get("RELAX_SHARD_P2P_HOST_IPC_RELAY")
+                    if env_relay is not None and env_relay.strip() != "":
+                        use_host_relay = env_relay.strip().lower() not in ("0", "false", "no", "off")
+                    else:
+                        use_host_relay = self.device.type == "cuda"
+                else:
+                    use_host_relay = enable_host_ipc_relay
                 global_plan = plan_global_writes(
                     actor_eps,
                     rollout_eps,
@@ -354,6 +367,7 @@ class ColocateShardP2PDriver:
                     rejected_logical_params=rejected_logical_params,
                     min_lane_bytes=min_lane_bytes,
                     replica_total_bytes=eff_replica_total_bytes,
+                    source_is_live_gpu=source_is_live_gpu,
                 )
 
                 reply_endpoint_by_rank = {int(r["rollout_rank"]): r["endpoint"] for r in rollout_replies}
@@ -373,21 +387,17 @@ class ColocateShardP2PDriver:
                 relay_links = global_plan.relay_links
                 relay_link_count = len(relay_links)
                 reqs_by_replica: dict[int, dict[str, list[dict[str, Any]]]] = {}
+                relay_srcs_by_pair: dict[tuple[int, int], list[int]] = defaultdict(list)
                 if relay_links:
                     relay_tag = uuid.uuid4().hex[:6]
-                    relay_srcs_by_pair: dict[tuple[int, int], list[int]] = defaultdict(list)
                     for src_r, relay_r, follower_r in relay_links:
                         relay_srcs_by_pair[(relay_r, follower_r)].append(src_r)
                     for (relay_r, follower_r), srcs in sorted(relay_srcs_by_pair.items()):
                         sorted_srcs = sorted(set(srcs))
-                        shm_name = f"rm{relay_tag}_{relay_r}_{follower_r}"
                         rep_id = replica_by_rank[relay_r]
                         active_relay_leaders.add(relay_r)
                         reqs_by_replica.setdefault(rep_id, {}).setdefault(str(relay_r), []).append(
-                            {"follower": follower_r, "src_ranks": sorted_srcs, "shm_name": shm_name}
-                        )
-                        relay_in_signals_by_dst.setdefault(str(follower_r), []).append(
-                            {"relay_rank": relay_r, "src_ranks": sorted_srcs, "shm_name": shm_name}
+                            {"follower": follower_r, "src_ranks": sorted_srcs, "relay_tag": relay_tag}
                         )
 
                 engines_to_prepare = sorted({replica_by_rank[r] for r in ranks_needing_rx} | set(reqs_by_replica))
@@ -429,6 +439,12 @@ class ColocateShardP2PDriver:
                         relay_r_str = str(rk_int)
                         for follower_str, handle in (rep.get("relay_ipc_exports") or {}).items():
                             relay_ipc_handles_by_dst.setdefault(follower_str, {})[relay_r_str] = handle
+                        for follower_str, shm_name in (rep.get("relay_shm_names") or {}).items():
+                            follower_r = int(follower_str)
+                            sorted_srcs = sorted(set(relay_srcs_by_pair[(rk_int, follower_r)]))
+                            relay_in_signals_by_dst.setdefault(follower_str, []).append(
+                                {"relay_rank": rk_int, "src_ranks": sorted_srcs, "shm_name": str(shm_name)}
+                            )
 
                 scatter_payloads = []
                 for src_r in range(self.world_size):
@@ -542,16 +558,13 @@ class ColocateShardP2PDriver:
             pool = self.ensure_pool(need_h2d=need_h2d, need_tx=need_tx)
             pool.clear_live_pack_cache()
 
-            # Connect remote Rollout peers (direct receivers / relay leaders only) on Actor's NIXL agent
+            # Connect remote Rollout peers (direct receivers / relay leaders only) safely across failover rank shifts
             my_remote_dsts_set = {pw.dst_rank for slot in my_slots for pw in slot.remote_writes}
             my_remote_dsts = tuple(sorted(my_remote_dsts_set))
-            for stale_peer in sorted(set(pool._peer_names) - my_remote_dsts_set):
-                pool.disconnect_peer(stale_peer)
-            for dst_rank in my_remote_dsts:
-                pool.connect_peer(dst_rank, my_peer_endpoints[dst_rank])
+            pool.sync_peers({dst_rank: my_peer_endpoints[dst_rank] for dst_rank in my_remote_dsts})
 
             # Export 1 fresh CUDA IPC handle + 32B POSIX shm signal ring per same-host Rollout consumer
-            self._session_tag = uuid.uuid4().hex[:8]
+            self._session_tag = uuid.uuid4().hex[:6]
             for ch in self._local_channels.values():
                 ch.close()
             self._local_channels.clear()
@@ -562,10 +575,13 @@ class ColocateShardP2PDriver:
                 else {}
             )
             my_signal_names: dict[str, str] = {}
-            for dst_rank in my_local_dsts:
-                shm_name = f"rlxsp2p_{self._session_tag}_{self.rank}_{dst_rank}"
-                self._local_channels[dst_rank] = LocalIpcSignalChannel(shm_name, create=True)
-                my_signal_names[str(dst_rank)] = shm_name
+            if my_local_dsts:
+                reap_dead_pid_shm_files()
+                my_pid = os.getpid()
+                for dst_rank in my_local_dsts:
+                    shm_name = f"rsp_{self._session_tag}_p{my_pid}_{self.rank}_{dst_rank}"
+                    self._local_channels[dst_rank] = LocalIpcSignalChannel(shm_name, create=True)
+                    my_signal_names[str(dst_rank)] = shm_name
 
             dst_param_index = {name: i for i, name in enumerate(dst_param_table)}
             my_dst_chunks_z = pack_rank_dst_chunks(encode_src_dst_scatters_binary(my_slots, dst_param_index))
