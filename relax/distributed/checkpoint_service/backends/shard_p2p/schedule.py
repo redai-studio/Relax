@@ -892,25 +892,58 @@ def plan_global_writes(
                 return {r: host_idx_map[ep_by_rank[r].host_key] % num_waves for r in ranks}
             return {r: idx % num_waves for idx, r in enumerate(ranks)}
 
-        # Prefer host-level Latin square so 100% of host NICs stay active in every wave;
-        # fall back to rank-interleaved grouping if host placement leaves any receiver wave overloaded.
-        src_grp = _assign_groups(active_remote_srcs, actor_by_rank, src_host_idx_map, by_host=True)
-        dst_grp = _assign_groups(active_remote_relays, rollout_by_rank, dst_host_idx_map, by_host=True)
-
-        def _max_wave_fanin(sg: Mapping[int, int], dg: Mapping[int, int]) -> int:
-            counts: dict[tuple[int, int], int] = defaultdict(int)
+        def _max_wave_needed(sg: Mapping[int, int], dg: Mapping[int, int]) -> int:
+            wave_buf: dict[tuple[int, int], int] = defaultdict(int)
+            unit_floor = 65536 if slot_bytes >= 65536 else 1
             for relay_r, senders in remote_senders_by_relay.items():
                 d = dg[relay_r]
                 for s in senders:
                     w = (d - sg[s]) % num_waves
-                    counts[(w, relay_r)] += 1
-            return max(counts.values(), default=0)
+                    wave_buf[(w, relay_r)] += min(eff_min_lane, max(unit_floor, demand_by_src_relay[(s, relay_r)]))
+            return max(wave_buf.values(), default=0)
 
-        max_fan_in = max((len(senders) for senders in remote_senders_by_relay.values()), default=0)
-        ideal_wave_fan = math.ceil(max_fan_in / num_waves)
-        if _max_wave_fanin(src_grp, dst_grp) > ideal_wave_fan + 1:
-            src_grp = _assign_groups(active_remote_srcs, actor_by_rank, src_host_idx_map, by_host=False)
-            dst_grp = _assign_groups(active_remote_relays, rollout_by_rank, dst_host_idx_map, by_host=False)
+        # Prefer host-level Latin square so 100% of host NICs stay active in every wave;
+        # if host or modular-parity placement leaves any receiver wave overloaded (e.g.
+        # strided TP/EP senders `{0,4} -> dst0` sharing the same rank%W parity), greedily
+        # color senders across waves to minimize per-(wave, relay) demand load.
+        src_grp = _assign_groups(active_remote_srcs, actor_by_rank, src_host_idx_map, by_host=True)
+        dst_grp = _assign_groups(active_remote_relays, rollout_by_rank, dst_host_idx_map, by_host=True)
+        if _max_wave_needed(src_grp, dst_grp) > slot_bytes:
+            relays_by_src: dict[int, list[int]] = defaultdict(list)
+            for relay_r, senders in remote_senders_by_relay.items():
+                for s in senders:
+                    relays_by_src[s].append(relay_r)
+            unit_floor = 65536 if slot_bytes >= 65536 else 1
+            wave_relay_load: dict[tuple[int, int], int] = defaultdict(int)
+            grp_count: list[int] = [0] * num_waves
+            src_grp = {}
+            ordered_srcs = sorted(
+                active_remote_srcs,
+                key=lambda s: (-sum(demand_by_src_relay[(s, rr)] for rr in relays_by_src[s]), s),
+            )
+            for s in ordered_srcs:
+                s_relays = relays_by_src[s]
+                best_g = 0
+                best_score: tuple[int, int, int, int] | None = None
+                for g in range(num_waves):
+                    worst_load = 0
+                    sum_load = 0
+                    for rr in s_relays:
+                        w = (dst_grp[rr] - g) % num_waves
+                        inc = min(eff_min_lane, max(unit_floor, demand_by_src_relay[(s, rr)]))
+                        ld = wave_relay_load[(w, rr)] + inc
+                        if ld > worst_load:
+                            worst_load = ld
+                        sum_load += ld
+                    score = (worst_load, sum_load, grp_count[g], g)
+                    if best_score is None or score < best_score:
+                        best_score = score
+                        best_g = g
+                src_grp[s] = best_g
+                grp_count[best_g] += 1
+                for rr in s_relays:
+                    w = (dst_grp[rr] - best_g) % num_waves
+                    wave_relay_load[(w, rr)] += min(eff_min_lane, max(unit_floor, demand_by_src_relay[(s, rr)]))
 
         used_waves: set[int] = set()
         raw_wave: dict[tuple[int, int], int] = {}

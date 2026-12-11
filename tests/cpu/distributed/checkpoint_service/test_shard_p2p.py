@@ -2538,6 +2538,49 @@ def test_adaptive_demand_weighted_rx_lanes_and_grouped_waves_incast_rotation() -
     for r in range(4):
         assert torch.equal(rollout_w[r]["w_all"], full_w)
 
+    # 3. Strided TP-parity regression: 8 Actors on 1 host -> 4 Rollout GPUs on 1 remote host where
+    #    senders {0, 4} feed dst 0, {1, 5} feed dst 1, {2, 6} feed dst 2, {3, 7} feed dst 3.
+    #    Naive `rank % 2` would collide {0, 4} into the same wave; greedy wave coloring must split into 2 waves!
+    actors_1n = [EndpointIdentity(rank=r, hostname="a0", boot_id="ab0", local_rank=r) for r in range(8)]
+    rollouts_1n = [
+        EndpointIdentity(rank=r, hostname="r0", boot_id="rb0", local_rank=r, replica_id=0, tp_rank=r) for r in range(4)
+    ]
+    strided_srcs = [
+        SourceRegionSpec(
+            source_rank=r,
+            source_param=f"sp.{r}",
+            logical_param=f"lp.{r}",
+            region=TensorRegion(MatrixShard((0, 0), (64, 64)), 64, 2, 0),
+            dtype="torch.bfloat16",
+        )
+        for r in range(8)
+    ]
+    strided_tgts = [
+        TargetRegionSpec(
+            target_rank=r % 4,
+            target_param=f"tp.{r}",
+            logical_param=f"lp.{r}",
+            region=TensorRegion(MatrixShard((0, 0), (64, 64)), 64, 2, 0),
+            dtype="torch.bfloat16",
+            nbytes=64 * 64 * 2,
+        )
+        for r in range(8)
+    ]
+    strided_plan = plan_global_writes(
+        actors_1n,
+        rollouts_1n,
+        strided_srcs,
+        strided_tgts,
+        slot_bytes=8192,
+        enable_host_ipc_relay=False,
+        min_lane_bytes=6144,
+    )
+    assert strided_plan.num_waves == 2
+    for r in range(4):
+        assert strided_plan.relay_wave_by_src[r][r] != strided_plan.relay_wave_by_src[r + 4][r]
+        assert strided_plan.peer_rx_lanes_by_src[r][r] == (0, 8192)
+        assert strided_plan.peer_rx_lanes_by_src[r + 4][r] == (0, 8192)
+
 
 def test_resolve_max_inflight_writes_and_ensure_rx_idempotent(monkeypatch) -> None:
     """Verify Incast pacing env override and lazy `ensure_rx_allocated`
