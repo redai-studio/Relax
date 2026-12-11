@@ -87,3 +87,31 @@ def test_vl_packing_matches_independent_samples_logits_and_gradients(monkeypatch
     torch.testing.assert_close(packed_loss, separate_loss, atol=1e-12, rtol=1e-12)
     for packed_grad, separate_grad in zip(packed_grads, separate_grads):
         torch.testing.assert_close(packed_grad, separate_grad, atol=1e-12, rtol=1e-12)
+
+
+def test_cp_image_rows_match_each_packed_document(monkeypatch):
+    data = _load_data_module(monkeypatch)
+    # Rank 0 owns the outer chunks and rank 1 the inner chunks of each document.
+    # The first image crosses ranks; the second document needs padding.
+    tokens = [torch.tensor([1, 7, 7, 7, 7, 7, 7, 2]), torch.tensor([7, 7, 7, 2, 2])]
+    monkeypatch.setattr(data, "get_args", lambda: Namespace(mimo_local_image_cp=True, mimo_image_token_id=7))
+    monkeypatch.setattr(data, "PackedSeqParams", SimpleNamespace)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 2, raising=False)
+    for rank, expected in enumerate(([0, 5, 6, 7], [1, 2, 3, 4, 8])):
+        monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: rank, raising=False)
+        raw = dict(
+            tokens=tokens,
+            total_lengths=[8, 5],
+            response_lengths=[8, 5],
+            loss_masks=[torch.ones_like(t) for t in tokens],
+            multimodal_train_inputs=[{"pixel_values": torch.ones(6, 2)}, {"pixel_values": torch.ones(3, 2)}],
+            mimo_cp_image_rows=[data.mimo_cp_image_rows(t, 7, 2, rank) for t in tokens],
+        )
+        it = data.DataIterator(raw, micro_batch_indices=[[0, 1]])
+        batch = data.get_batch(
+            it, ["tokens", "total_lengths", "response_lengths", "loss_masks", "multimodal_train_inputs"]
+        )
+        mm = batch["multimodal_train_inputs"]
+        assert mm["image_feature_indices"].tolist() == expected
+        assert mm["image_slot_count"] == 9

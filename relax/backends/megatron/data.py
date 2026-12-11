@@ -212,11 +212,11 @@ def _round_up_to_microbatch_group(num_microbatches: torch.Tensor, microbatch_gro
 
 
 def _get_micro_batch_token_capacity(args: Namespace, max_tokens: int, cp_size: int) -> int:
-    if args.allgather_cp:
+    if args.allgather_cp or getattr(args, "mimo_local_image_cp", False):
         pad_size = mpu.get_tensor_model_parallel_world_size() * args.data_pad_size_multiplier
         if pad_size <= 0 or max_tokens < pad_size:
             raise ValueError(
-                "allgather CP padding must fit within max_tokens_per_gpu: "
+                "CP padding must fit within max_tokens_per_gpu: "
                 f"max_tokens_per_gpu={max_tokens}, local_pad_size={pad_size}"
             )
         return cp_size * (max_tokens // pad_size) * pad_size
@@ -425,6 +425,17 @@ def _build_allgather_thd_metadata(
     return real_cu_seqlens, padded_cu_seqlens, max_seqlen, padding_mask
 
 
+def mimo_cp_image_rows(tokens, image_token_id, cp_size, cp_rank):
+    """Return local feature rows and the full slot count for one CPU
+    document."""
+    tokens = torch.as_tensor(tokens, device="cpu")
+    slots = torch.where(tokens == image_token_id)[0]
+    chunk_size_tokens = max(1, (tokens.numel() + 2 * cp_size - 1) // (2 * cp_size))
+    chunk_indices = slots // chunk_size_tokens
+    rows = torch.where((chunk_indices == cp_rank) | (chunk_indices == 2 * cp_size - 1 - cp_rank))[0]
+    return rows, slots.numel()
+
+
 def get_batch(
     data_iterator: "DataIterator",
     keys: Sequence[str],
@@ -465,6 +476,8 @@ def get_batch(
             if replay_mm and "rollout_replay_refs" not in keys:
                 keys = (*keys, "rollout_replay_refs")
         extra_keys = []
+        if "mimo_cp_image_rows" in data_iterator.rollout_data:
+            extra_keys.append("mimo_cp_image_rows")
         if Envs.RELAX_SFT_SELECTIVE_LOGITS:
             extra_keys.append("selective_loss_masks_cpu")
         if "embedding_positions" in data_iterator.rollout_data:
@@ -910,6 +923,15 @@ def get_batch(
                     multimodal_data[key] = torch.cat(tensor_list, dim=0)
                 multimodal_num_items[key] = [t.size(0) for t in tensor_list]
 
+        if getattr(get_args(), "mimo_local_image_cp", False) and "pixel_values" in multimodal_data:
+            image_rows = batch.pop("mimo_cp_image_rows")
+            full_count = 0
+            local_rows = []
+            for rows, count in image_rows:
+                local_rows.append(rows + full_count)
+                full_count += count
+            multimodal_data["image_feature_indices"] = torch.cat(local_rows).to(batch_device, non_blocking=True)
+            multimodal_data["image_slot_count"] = full_count
         batch["multimodal_train_inputs"] = multimodal_data
         batch["multimodal_num_items"] = multimodal_num_items
 
@@ -1497,6 +1519,8 @@ def get_data_iterator(
         if args.qkv_format == "thd" and cp_size > 1 and needs_unsplit_input:
             alignment = vl_cp_document_alignment(args, mpu.get_tensor_model_parallel_world_size(), cp_size)
             samples = [padded_document_length(length, alignment) for length in samples]
+        elif getattr(args, "mimo_local_image_cp", False):
+            samples = [padded_document_length(length, 2 * cp_size) for length in samples]
         num_microbatches = []
         step_offsets = np.cumsum([0, *step_local_sample_counts]).tolist()
         for i in range(num_steps_per_rollout):

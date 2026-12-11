@@ -641,3 +641,38 @@ def test_vl_cp_mxfp8_planning_accounts_for_physical_padding(monkeypatch, enabled
     # documents fit by raw lengths but exceed this 64-row physical budget.
     if enabled:
         assert all(len(batch) * 32 <= 64 for batch in batches)
+
+
+@pytest.mark.parametrize("cp,budget", [(2, 65536), (4, 32768), (2, 65537)])
+def test_mimo_cp_planning_includes_document_and_local_tail_padding(monkeypatch, cp, budget):
+    data = _load_data_module(monkeypatch)
+    for method, value in (
+        ("get_data_parallel_world_size", 1),
+        ("get_data_parallel_group", None),
+        ("get_virtual_pipeline_model_parallel_world_size", None),
+        ("get_context_parallel_world_size", cp),
+        ("get_tensor_model_parallel_world_size", 2),
+    ):
+        monkeypatch.setattr(data.mpu, method, lambda value=value, **kwargs: value, raising=False)
+    monkeypatch.setattr(data.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(data.dist, "all_reduce", lambda tensor, op=None, group=None: None)
+    lengths = [4095, 4097] + [4096] * 30
+    args = Namespace(
+        balance_data=False,
+        global_batch_size=len(lengths),
+        use_dynamic_batch_size=True,
+        partial_rollout=False,
+        max_tokens_per_gpu=budget,
+        allgather_cp=False,
+        data_pad_size_multiplier=128,
+        sft_packing_strategy="binpack",
+        qkv_format="thd",
+        mimo_local_image_cp=True,
+    )
+    assert data._get_micro_batch_token_capacity(args, budget, cp) == cp * (budget // 256) * 256
+    it, counts = data.get_data_iterator(args, [], {"total_lengths": lengths})
+    assert counts == [2]
+    for _ in range(counts[0]):
+        docs = it[0].get_next(["total_lengths"])["total_lengths"]
+        local = sum(2 * ((n + 2 * cp - 1) // (2 * cp)) for n in docs)
+        assert (local + 255) // 256 * 256 <= budget
