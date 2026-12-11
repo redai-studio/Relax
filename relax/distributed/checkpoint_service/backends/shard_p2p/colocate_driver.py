@@ -158,6 +158,7 @@ class ColocateShardP2PDriver:
         target_builder: Callable[[list[dict[str, Any]]], list[TargetRegionSpec]] | None = None,
         candidate_specs: Mapping[str, Mapping[str, Any]] | None = None,
         enable_replica_allgather: bool = False,
+        enable_host_ipc_relay: bool | None = None,
         async_rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any] | None = None,
         rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]] | None = None,
         engine_gpu_counts: Sequence[int] | None = None,
@@ -295,6 +296,9 @@ class ColocateShardP2PDriver:
                 rejected_logical_params = frozenset(
                     lp for r in rollout_replies for lp in (r.get("rejected_logical_params") or ())
                 )
+                use_host_relay = (
+                    (self.device.type == "cuda") if enable_host_ipc_relay is None else enable_host_ipc_relay
+                )
                 full_schedule = build_slot_schedule(
                     actor_eps,
                     rollout_eps,
@@ -303,6 +307,7 @@ class ColocateShardP2PDriver:
                     slot_bytes=self.slot_bytes,
                     all_logical_params=sorted(set(all_logical_params) | set(merged_specs.keys())),
                     enable_replica_allgather=enable_replica_allgather,
+                    enable_host_ipc_relay=use_host_relay,
                     rejected_logical_params=rejected_logical_params,
                 )
                 reply_endpoint_by_rank = {int(r["rollout_rank"]): r["endpoint"] for r in rollout_replies}
@@ -374,7 +379,8 @@ class ColocateShardP2PDriver:
             for dst_rank in sorted(my_remote_dsts):
                 pool.connect_peer(dst_rank, my_peer_endpoints[dst_rank])
 
-            # Export 1 fresh CUDA IPC handle + 16B POSIX shm signal ring per same-host Rollout consumer
+            # Export 1 fresh CUDA IPC handle + 32B POSIX shm signal ring per same-host Rollout consumer
+            self._session_tag = uuid.uuid4().hex[:8]
             for ch in self._local_channels.values():
                 ch.close()
             self._local_channels.clear()
@@ -401,9 +407,11 @@ class ColocateShardP2PDriver:
         else:
             all_contribs = [my_bind_contrib]
 
-        # 4. Rank 0 pushes static SlotSchedule + IPC handles + Actor NIXL metadata concurrently to all Rollout engines
+        # 4. Rank 0 exports same-host Rollout rx_buf IPC handles (when relay links exist) and pushes
+        # static SlotSchedule + IPC handles + Actor NIXL metadata concurrently to all Rollout engines
         t_bind0 = time.monotonic()
         bind_error: str | None = None
+        relay_link_count = 0
         if self.rank == 0:
             try:
                 assert all_contribs is not None
@@ -418,8 +426,66 @@ class ColocateShardP2PDriver:
 
                 # Group rollout ranks by replica_id so each engine only receives & parses its own slots
                 ranks_by_replica: dict[int, list[int]] = {}
+                replica_by_rank: dict[int, int] = {}
                 for ep in rollout_eps:
                     ranks_by_replica.setdefault(ep.replica_id, []).append(ep.rank)
+                    replica_by_rank[ep.rank] = ep.replica_id
+
+                # Collect unique same-host relay links (src_rank, relay_rank, follower_rank)
+                relay_links: set[tuple[int, int, int]] = set()
+                for src_slots in schedule.slots_by_src.values():
+                    for s in src_slots:
+                        for relay_r, followers in s.relay_followers.items():
+                            for f in followers:
+                                relay_links.add((s.src_rank, relay_r, f))
+                relay_link_count = len(relay_links)
+
+                relay_ipc_handles_by_dst: dict[str, dict[str, Any]] = {}
+                relay_in_signals_by_dst: dict[str, list[dict[str, Any]]] = {}
+                if relay_links:
+                    relay_tag = uuid.uuid4().hex[:6]
+                    reqs_by_replica: dict[int, dict[str, list[dict[str, Any]]]] = {}
+                    for src_r, relay_r, follower_r in sorted(relay_links):
+                        shm_name = f"r{relay_tag}_{src_r}_{relay_r}_{follower_r}"
+                        rep_id = replica_by_rank[relay_r]
+                        reqs_by_replica.setdefault(rep_id, {}).setdefault(str(relay_r), []).append(
+                            {"src_rank": src_r, "follower": follower_r, "shm_name": shm_name}
+                        )
+                        relay_in_signals_by_dst.setdefault(str(follower_r), []).append(
+                            {"src_rank": src_r, "relay_rank": relay_r, "shm_name": shm_name}
+                        )
+
+                    export_cmds = [
+                        (
+                            rollout_engines[rep_id],
+                            encode_command("export_relay_ipc", {"relay_requests_by_rank": reqs_by_rank}),
+                        )
+                        for rep_id, reqs_by_rank in sorted(reqs_by_replica.items())
+                    ]
+                    export_replies: list[dict[str, Any]] = []
+                    if async_rpc_launcher is not None and rpc_waiter is not None:
+                        exp_futures: list[Any] = []
+                        try:
+                            for engine, cmd in export_cmds:
+                                exp_futures.append(async_rpc_launcher(engine, cmd))
+                        except Exception as exc:
+                            bind_error = str(exc) or type(exc).__name__
+                            _wait_all_futures(exp_futures, rpc_waiter, parse_replies=False)
+                            exp_futures = []
+                        if bind_error is None:
+                            per_eng, bind_error = _wait_all_futures(exp_futures, rpc_waiter, parse_replies=True)
+                            if bind_error is None:
+                                for rep_list in per_eng:
+                                    export_replies.extend(rep_list)
+                    else:
+                        for engine, cmd in export_cmds:
+                            export_replies.extend(_parse_control_reply(rpc_caller(engine, cmd)))
+                    if bind_error is not None:
+                        raise RuntimeError(f"export_relay_ipc failed: {bind_error}")
+                    for rep in export_replies:
+                        relay_r_str = str(rep["rollout_rank"])
+                        for follower_str, handle in (rep.get("relay_ipc_exports") or {}).items():
+                            relay_ipc_handles_by_dst.setdefault(follower_str, {})[relay_r_str] = handle
 
                 bind_cmds: list[tuple[Any, list[tuple[str, torch.Tensor]]]] = []
                 for replica_id, engine in enumerate(rollout_engines):
@@ -435,7 +501,14 @@ class ColocateShardP2PDriver:
                         eng_slots[rk] = [
                             serialize_slot_for_dst(s, rk_int, param_index, param_table) for s in dst_slots
                         ]
-                        remote_srcs = sorted({s.src_rank for s in dst_slots if s.remote_scatters.get(rk_int)})
+                        remote_srcs = sorted(
+                            {
+                                s.src_rank
+                                for s in dst_slots
+                                if rk_int not in s.relay_sources
+                                and (s.remote_scatters.get(rk_int) or s.relay_followers.get(rk_int))
+                            }
+                        )
                         eng_remote_srcs[rk] = remote_srcs
                         for src_r in remote_srcs:
                             eng_needed_actor_keys.add(str(src_r))
@@ -444,6 +517,12 @@ class ColocateShardP2PDriver:
                     }
                     eng_ipc = {rk: ipc_handles_by_dst[rk] for rk in eng_ranks if rk in ipc_handles_by_dst}
                     eng_sig = {rk: ipc_signal_names_by_dst[rk] for rk in eng_ranks if rk in ipc_signal_names_by_dst}
+                    eng_relay_ipc = {
+                        rk: relay_ipc_handles_by_dst[rk] for rk in eng_ranks if rk in relay_ipc_handles_by_dst
+                    }
+                    eng_relay_sig = {
+                        rk: relay_in_signals_by_dst[rk] for rk in eng_ranks if rk in relay_in_signals_by_dst
+                    }
                     eng_leaders = {
                         rk: schedule.rank_to_leader[int(rk)] for rk in eng_ranks if int(rk) in schedule.rank_to_leader
                     }
@@ -455,6 +534,9 @@ class ColocateShardP2PDriver:
                             "remote_srcs_by_dst": eng_remote_srcs,
                             "ipc_handles_by_dst": eng_ipc,
                             "ipc_signal_names_by_dst": eng_sig,
+                            "relay_ipc_handles_by_dst": eng_relay_ipc,
+                            "relay_in_signals_by_dst": eng_relay_sig,
+                            "clear_relay_out": not relay_links,
                             "param_table": param_table,
                             "slots_by_dst": eng_slots,
                             "rank_to_leader": eng_leaders,
@@ -485,12 +567,13 @@ class ColocateShardP2PDriver:
         if self.rank == 0:
             logger.info(
                 "Shard P2P bound schedule fp=%s direct=%d fallback=%d local_gib=%.2f remote_gib=%.2f "
-                "(init=%.1fs plan=%.1fs setup=%.1fs bind=%.1fs)",
+                "relay_links=%d (init=%.1fs plan=%.1fs setup=%.1fs bind=%.1fs)",
                 schedule.topology_fingerprint[:12],
                 len(schedule.direct_logical_params),
                 len(schedule.fallback_logical_params),
                 schedule.total_local_bytes / 1024**3,
                 schedule.total_remote_bytes / 1024**3,
+                relay_link_count,
                 t_plan0 - t_init0,
                 t_setup0 - t_plan0,
                 t_bind0 - t_setup0,

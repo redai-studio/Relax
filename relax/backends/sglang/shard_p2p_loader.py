@@ -82,6 +82,8 @@ class _ShardP2PReceiverState:
     allgather_leader_rank: int = -1
     allgather_params: tuple[str, ...] = ()
     local_channels: dict[int, LocalIpcSignalChannel] = field(default_factory=dict)
+    relay_out_channels: dict[tuple[int, int], LocalIpcSignalChannel] = field(default_factory=dict)
+    relay_in_channels: dict[tuple[int, int], LocalIpcSignalChannel] = field(default_factory=dict)
 
 
 def encode_command(op: str, payload: Mapping[str, Any] | None = None) -> list[tuple[str, torch.Tensor]]:
@@ -131,15 +133,22 @@ def _pack_rect_compact(op: RectOp, param_index: dict[str, int], param_table: lis
 def serialize_slot_for_dst(
     slot: TransferSlot, dst_rank: int, param_index: dict[str, int], param_table: list[str]
 ) -> list[Any]:
-    """Serialize only the receiver-side scatters for `dst_rank` in compact
-    interned tuple form (~250x smaller than raw full-slot JSON)."""
+    """Serialize only the receiver-side scatters and relay metadata for
+    `dst_rank` in compact interned tuple form (~250x smaller than raw full-slot
+    JSON)."""
     local_ops = [_pack_rect_compact(op, param_index, param_table) for op in slot.local_ipc_scatters.get(dst_rank, ())]
     remote_ops = [_pack_rect_compact(op, param_index, param_table) for op in slot.remote_scatters.get(dst_rank, ())]
+    followers = list(slot.relay_followers.get(dst_rank, ()))
+    relay_src = slot.relay_sources.get(dst_rank, -1)
+    if followers or relay_src >= 0:
+        return [slot.slot_id, slot.src_rank, local_ops, remote_ops, followers, relay_src]
     return [slot.slot_id, slot.src_rank, local_ops, remote_ops]
 
 
 def deserialize_compact_slot(raw: Sequence[Any], dst_rank: int, param_table: Sequence[str]) -> TransferSlot:
-    slot_id, src_rank, local_raw, remote_raw = raw
+    slot_id, src_rank, local_raw, remote_raw = raw[:4]
+    followers_raw = raw[4] if len(raw) > 4 else ()
+    relay_src_raw = int(raw[5]) if len(raw) > 5 else -1
 
     def _unpack(items: Sequence[Sequence[Any]]) -> tuple[RectOp, ...]:
         return tuple(
@@ -159,6 +168,8 @@ def deserialize_compact_slot(raw: Sequence[Any], dst_rank: int, param_table: Seq
 
     local_scatters = {dst_rank: _unpack(local_raw)} if local_raw else {}
     remote_scatters = {dst_rank: _unpack(remote_raw)} if remote_raw else {}
+    relay_followers = {dst_rank: tuple(int(f) for f in followers_raw)} if followers_raw else {}
+    relay_sources = {dst_rank: relay_src_raw} if relay_src_raw >= 0 else {}
     return TransferSlot(
         slot_id=int(slot_id),
         src_rank=int(src_rank),
@@ -167,6 +178,8 @@ def deserialize_compact_slot(raw: Sequence[Any], dst_rank: int, param_table: Seq
         remote_packs=(),
         remote_writes=(),
         remote_scatters=remote_scatters,
+        relay_followers=relay_followers,
+        relay_sources=relay_sources,
     )
 
 
@@ -184,6 +197,8 @@ def serialize_slot(slot: TransferSlot) -> dict[str, Any]:
         "remote_packs": [op.__dict__ for op in slot.remote_packs],
         "remote_writes": [pw.__dict__ for pw in slot.remote_writes],
         "remote_scatters": {str(r): [op.__dict__ for op in ops] for r, ops in slot.remote_scatters.items()},
+        "relay_followers": {str(r): list(fs) for r, fs in slot.relay_followers.items()},
+        "relay_sources": {str(r): int(src) for r, src in slot.relay_sources.items()},
     }
 
 
@@ -206,6 +221,8 @@ def deserialize_slot(raw: Mapping[str, Any]) -> TransferSlot:
         remote_scatters={
             int(r): tuple(RectOp(**op) for op in ops) for r, ops in raw.get("remote_scatters", {}).items()
         },
+        relay_followers={int(r): tuple(int(f) for f in fs) for r, fs in raw.get("relay_followers", {}).items()},
+        relay_sources={int(r): int(src) for r, src in raw.get("relay_sources", {}).items()},
     )
 
 
@@ -555,6 +572,34 @@ def _handle_init_endpoint(
     }
 
 
+def _handle_export_relay_ipc(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict[str, Any]:
+    """Create POSIX SHM signal rings and export fresh per-follower CUDA IPC
+    handles for this relay leader's fixed `rx_buf` storage (0 extra VRAM)."""
+    state: _ShardP2PReceiverState = model._relax_shard_p2p_state
+    my_key = str(state.rollout_rank)
+    for ch in state.relay_out_channels.values():
+        ch.close()
+    state.relay_out_channels.clear()
+
+    reqs = cmd.get("relay_requests_by_rank", {}).get(my_key, [])
+    unique_followers: set[int] = set()
+    for req in reqs:
+        src_r = int(req["src_rank"])
+        follower_r = int(req["follower"])
+        shm_name = str(req["shm_name"])
+        state.relay_out_channels[(src_r, follower_r)] = LocalIpcSignalChannel(shm_name, create=True)
+        unique_followers.add(follower_r)
+
+    exports: dict[str, Any] = {}
+    if state.pool.device.type == "cuda":
+        for follower_r in sorted(unique_followers):
+            exports[str(follower_r)] = state.pool.export_rx_ipc()
+    return {
+        "rollout_rank": state.rollout_rank,
+        "relay_ipc_exports": exports,
+    }
+
+
 def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int) -> dict[str, Any]:
     state: _ShardP2PReceiverState = model._relax_shard_p2p_state
     my_key = str(state.rollout_rank)
@@ -569,6 +614,25 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
     state.local_channels.clear()
     for src_rank_str, shm_name in cmd.get("ipc_signal_names_by_dst", {}).get(my_key, {}).items():
         state.local_channels[int(src_rank_str)] = LocalIpcSignalChannel(str(shm_name), create=False)
+
+    if cmd.get("clear_relay_out", False):
+        for ch in state.relay_out_channels.values():
+            ch.close()
+        state.relay_out_channels.clear()
+    relay_ipc_handles = cmd.get("relay_ipc_handles_by_dst", {}).get(my_key, {})
+    active_relay_srcs = {int(r) for r in relay_ipc_handles}
+    for stale_relay in sorted(set(state.pool.imported_relay_ipc_bufs) - active_relay_srcs):
+        del state.pool.imported_relay_ipc_bufs[stale_relay]
+    for relay_rank_str, ipc_payload in relay_ipc_handles.items():
+        state.pool.import_relay_ipc(int(relay_rank_str), ipc_payload)
+    for ch in state.relay_in_channels.values():
+        ch.close()
+    state.relay_in_channels.clear()
+    for item in cmd.get("relay_in_signals_by_dst", {}).get(my_key, ()):
+        state.relay_in_channels[(int(item["src_rank"]), int(item["relay_rank"]))] = LocalIpcSignalChannel(
+            str(item["shm_name"]), create=False
+        )
+
     actor_endpoints = cmd.get("actor_endpoints", {})
     remote_srcs_by_dst = cmd.get("remote_srcs_by_dst")
     if remote_srcs_by_dst is not None:
@@ -604,6 +668,8 @@ def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict
     live_params = {name: p.detach() for name, p in model.named_parameters()}
     if state.slots:
         local_channels = state.local_channels
+        relay_out = state.relay_out_channels
+        relay_in = state.relay_in_channels
 
         def poll_local_signals() -> list[tuple[int, int, int]]:
             events: list[tuple[int, int, int]] = []
@@ -615,6 +681,27 @@ def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict
         def send_local_ack(src_r: int, _dst_r: int, ver: int, slot_id: int) -> None:
             local_channels[src_r].signal_ack(ver, slot_id)
 
+        def send_relay_signal(src_r: int, ver: int, slot_id: int, followers: Sequence[int]) -> None:
+            for follower_r in followers:
+                relay_out[(src_r, follower_r)].signal_ready(ver, slot_id)
+
+        def poll_relay_acks() -> list[tuple[int, int, int, int]]:
+            acks: list[tuple[int, int, int, int]] = []
+            for (src_r, follower_r), ch in relay_out.items():
+                for ver, slot_id in ch.poll_ack():
+                    acks.append((src_r, follower_r, ver, slot_id))
+            return acks
+
+        def poll_relay_in_signals() -> list[tuple[int, int, int, int]]:
+            events: list[tuple[int, int, int, int]] = []
+            for (src_r, relay_r), ch in relay_in.items():
+                for ver, slot_id in ch.poll_ready():
+                    events.append((src_r, relay_r, ver, slot_id))
+            return events
+
+        def send_relay_in_ack(src_r: int, relay_r: int, ver: int, slot_id: int) -> None:
+            relay_in[(src_r, relay_r)].signal_ack(ver, slot_id)
+
         run_receiver_slots_gpu(
             state.pool,
             state.slots,
@@ -623,6 +710,10 @@ def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict
             version=version,
             local_signal_poll=poll_local_signals if local_channels else None,
             local_ack_send=send_local_ack if local_channels else None,
+            relay_signal_send=send_relay_signal if relay_out else None,
+            relay_ack_poll=poll_relay_acks if relay_out else None,
+            relay_in_signal_poll=poll_relay_in_signals if relay_in else None,
+            relay_in_ack_send=send_relay_in_ack if relay_in else None,
             timeout_s=timeout_s,
             verify=verify,
         )
@@ -710,6 +801,8 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
         op = str(cmd["op"])
         if op == "init_endpoint":
             reply = _handle_init_endpoint(model, cmd, tp_rank, pp_rank, local_rank)
+        elif op == "export_relay_ipc":
+            reply = _handle_export_relay_ipc(model, cmd)
         elif op == "bind_schedule":
             reply = _handle_bind_schedule(model, cmd, tp_rank)
         elif op == "execute_sync":
@@ -726,6 +819,12 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
                 for ch in state.local_channels.values():
                     ch.close()
                 state.local_channels.clear()
+                for ch in state.relay_out_channels.values():
+                    ch.close()
+                state.relay_out_channels.clear()
+                for ch in state.relay_in_channels.values():
+                    ch.close()
+                state.relay_in_channels.clear()
                 state.pool.close()
             reply = {"rollout_rank": local_rank, "retired": True}
         else:

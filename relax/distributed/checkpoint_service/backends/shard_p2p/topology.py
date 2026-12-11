@@ -59,6 +59,8 @@ def select_source_owner(
     candidates: Sequence[EndpointIdentity],
     dst: EndpointIdentity,
     shard_key: str,
+    *,
+    group_remote_by_host: bool = False,
 ) -> EndpointIdentity:
     """Pick the optimal Actor replica to feed ``dst`` for logical shard
     ``shard_key``.
@@ -67,8 +69,11 @@ def select_source_owner(
     1. Prefer Actor replicas on the **same physical host** (`boot_id` match) so
        colocated DP/CP shards stay on zero-RDMA intra-node CUDA IPC.
     2. Among tied candidates (same-host or cross-node), pick deterministically by
-       BLAKE2b hash of ``(shard_key, dst.rank)`` so cross-node fan-out load-balances
-       evenly across all DP / CP / EDP replicas instead of saturating DP0 / EDP0.
+       BLAKE2b hash of ``(shard_key, dst.rank)`` (or ``(shard_key, dst.host_key)``
+       for cross-host targets when ``group_remote_by_host=True`` so all Rollout
+       ranks sharing a destination host pick the same Actor DP/CP replica and
+       deduplicate cross-node RDMA to strictly 1x per host while still balancing
+       across parameters/layers).
     """
     if not candidates:
         raise ValueError(f"No source candidates available for {shard_key}")
@@ -77,7 +82,8 @@ def select_source_owner(
     pool = local if local else ordered
     if len(pool) == 1:
         return pool[0]
-    digest = hashlib.blake2b(f"{shard_key}:{dst.rank}".encode(), digest_size=8).digest()
+    scope = f"{dst.hostname}:{dst.boot_id}" if (group_remote_by_host and not local) else str(dst.rank)
+    digest = hashlib.blake2b(f"{shard_key}:{scope}".encode(), digest_size=8).digest()
     index = int.from_bytes(digest, "little") % len(pool)
     return pool[index]
 

@@ -461,7 +461,7 @@ def test_device_direct_shard_p2p_rollout_only_and_actor_fwd_decoupling(monkeypat
         }
     )
     backend.rollout_engines = {0: eng}
-    backend.rollout_topology = {"0": {"ip": "10.0.0.2", "port": 30000, "metadata": {"num_gpus_per_engine": 1}}}
+    backend.rollout_topology = {"0": {"ip": "192.0.2.2", "port": 30000, "metadata": {"num_gpus_per_engine": 1}}}
     sig = DeviceDirectBackend._rollout_topology_signature_of(backend.rollout_topology)
     backend._rollout_topology_signature = sig
     backend._use_shard_p2p = True
@@ -583,7 +583,7 @@ def test_device_direct_shard_p2p_receiver_admission_and_reset(monkeypatch) -> No
         {"enable_dp_attention": True, "device": "cuda", "custom_weight_loader": [SHARD_P2P_LOADER]}
     )
     backend.rollout_engines = {0: eng}
-    backend.rollout_topology = {"0": {"ip": "10.0.0.2", "port": 30000, "metadata": {"num_gpus_per_engine": 2}}}
+    backend.rollout_topology = {"0": {"ip": "192.0.2.2", "port": 30000, "metadata": {"num_gpus_per_engine": 2}}}
 
     monkeypatch.setattr(device_direct.dist, "get_rank", lambda group=None: 0)
     monkeypatch.setattr(device_direct.dist, "broadcast_object_list", lambda *_a, **_k: None)
@@ -604,3 +604,242 @@ def test_device_direct_shard_p2p_receiver_admission_and_reset(monkeypatch) -> No
     driver2.close.assert_called_once()
     assert backend._shard_p2p_driver is None
     assert backend._shard_p2p_bound_signature is None
+
+
+def test_host_ipc_relay_4x_rdma_dedup_and_bit_exact_sim() -> None:
+    """Verify host-level RDMA deduplication + same-host rx_buf relay on a
+    2-node 8+8 disaggregated topology (`Actor TP4·DP2·EP8` -> `Rollout 4×TP2`).
+
+    Covers both dense (TP4·DP2 -> 4×TP2) and MoE (EP8·ETP1 -> 4×TP2 row + col
+    sharded) weights, proving:
+    1. Exact 4.0× reduction in cross-host RDMA bytes vs non-relay schedule.
+    2. 1-to-1 bijection across all 8 Rollout GPUs (no single-GPU bottleneck).
+    3. 100% bit-exact reconstruction across all 8 Rollout GPUs via CPU sim.
+    4. Compact slot serialization round-trips relay_followers / relay_sources.
+    """
+    from relax.backends.sglang.shard_p2p_loader import deserialize_compact_slot, serialize_slot_for_dst
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import execute_schedule_cpu_sim
+
+    torch.manual_seed(1234)
+    actor_eps = [EndpointIdentity(rank=r, hostname="actor-node", boot_id="boot-actor", local_rank=r) for r in range(8)]
+    rollout_eps = [
+        EndpointIdentity(
+            rank=eng * 2 + tp,
+            hostname="rollout-node",
+            boot_id="boot-rollout",
+            local_rank=eng * 2 + tp,
+            replica_id=eng,
+            tp_rank=tp,
+            pp_rank=0,
+        )
+        for eng in range(4)
+        for tp in range(2)
+    ]
+
+    # 1. Dense weight [64, 32]: Actor TP4·DP2 (rows sharded /4, 2 DP copies) -> Rollout 4×TP2 (rows /2)
+    dense_full = torch.randn((64, 32), dtype=torch.bfloat16)
+    # 2. MoE 8 experts (EP8, 1 expert per Actor rank): w1 [32, 16] (row TP2) + w2 [16, 32] (col TP2)
+    exp_w1 = [torch.randn((32, 16), dtype=torch.bfloat16) for _ in range(8)]
+    exp_w2 = [torch.randn((16, 32), dtype=torch.bfloat16) for _ in range(8)]
+
+    source_regions: list[SourceRegionSpec] = []
+    actor_weights: dict[int, dict[str, torch.Tensor]] = {r: {} for r in range(8)}
+    for r in range(8):
+        tp = r % 4
+        dense_slice = dense_full[tp * 16 : (tp + 1) * 16, :].contiguous()
+        actor_weights[r]["dense.w"] = dense_slice
+        source_regions.append(
+            SourceRegionSpec(
+                source_rank=r,
+                source_param="dense.w",
+                logical_param="model.dense.weight",
+                region=TensorRegion(
+                    shard=MatrixShard(offset=(tp * 16, 0), shape=(16, 32)),
+                    storage_offset=0,
+                    row_stride=32,
+                    itemsize=2,
+                ),
+                dtype="torch.bfloat16",
+            )
+        )
+        # Expert r owned uniquely by Actor rank r
+        actor_weights[r][f"exp.{r}.w1"] = exp_w1[r]
+        actor_weights[r][f"exp.{r}.w2"] = exp_w2[r]
+        source_regions.append(
+            SourceRegionSpec(
+                source_rank=r,
+                source_param=f"exp.{r}.w1",
+                logical_param=f"model.experts.{r}.w1.weight",
+                region=TensorRegion(
+                    shard=MatrixShard(offset=(0, 0), shape=(32, 16)),
+                    storage_offset=0,
+                    row_stride=16,
+                    itemsize=2,
+                ),
+                dtype="torch.bfloat16",
+            )
+        )
+        source_regions.append(
+            SourceRegionSpec(
+                source_rank=r,
+                source_param=f"exp.{r}.w2",
+                logical_param=f"model.experts.{r}.w2.weight",
+                region=TensorRegion(
+                    shard=MatrixShard(offset=(0, 0), shape=(16, 32)),
+                    storage_offset=0,
+                    row_stride=32,
+                    itemsize=2,
+                ),
+                dtype="torch.bfloat16",
+            )
+        )
+
+    target_regions: list[TargetRegionSpec] = []
+    rollout_weights: dict[int, dict[str, torch.Tensor]] = {}
+    for ep in rollout_eps:
+        tp = ep.tp_rank
+        rollout_weights[ep.rank] = {
+            "dense.w": torch.zeros((32, 32), dtype=torch.bfloat16),
+            "moe.w1": torch.zeros((8, 16, 16), dtype=torch.bfloat16),
+            "moe.w2": torch.zeros((8, 16, 16), dtype=torch.bfloat16),
+        }
+        target_regions.append(
+            TargetRegionSpec(
+                target_rank=ep.rank,
+                target_param="dense.w",
+                logical_param="model.dense.weight",
+                region=TensorRegion(
+                    shard=MatrixShard(offset=(tp * 32, 0), shape=(32, 32)),
+                    storage_offset=0,
+                    row_stride=32,
+                    itemsize=2,
+                ),
+                dtype="torch.bfloat16",
+                nbytes=32 * 32 * 2,
+            )
+        )
+        for e in range(8):
+            target_regions.append(
+                TargetRegionSpec(
+                    target_rank=ep.rank,
+                    target_param="moe.w1",
+                    logical_param=f"model.experts.{e}.w1.weight",
+                    region=TensorRegion(
+                        shard=MatrixShard(offset=(tp * 16, 0), shape=(16, 16)),
+                        storage_offset=e * 16 * 16,
+                        row_stride=16,
+                        itemsize=2,
+                    ),
+                    dtype="torch.bfloat16",
+                    nbytes=8 * 16 * 16 * 2,
+                )
+            )
+            target_regions.append(
+                TargetRegionSpec(
+                    target_rank=ep.rank,
+                    target_param="moe.w2",
+                    logical_param=f"model.experts.{e}.w2.weight",
+                    region=TensorRegion(
+                        shard=MatrixShard(offset=(0, tp * 16), shape=(16, 16)),
+                        storage_offset=e * 16 * 16,
+                        row_stride=16,
+                        itemsize=2,
+                    ),
+                    dtype="torch.bfloat16",
+                    nbytes=8 * 16 * 16 * 2,
+                )
+            )
+
+    sched_no_relay = build_slot_schedule(
+        actor_eps, rollout_eps, source_regions, target_regions, slot_bytes=64 * 1024, enable_host_ipc_relay=False
+    )
+    sched_relay = build_slot_schedule(
+        actor_eps, rollout_eps, source_regions, target_regions, slot_bytes=64 * 1024, enable_host_ipc_relay=True
+    )
+
+    one_copy_bytes = (64 * 32 + 8 * 32 * 16 + 8 * 16 * 32) * 2
+    assert sched_no_relay.total_remote_bytes == 4 * one_copy_bytes
+    assert sched_relay.total_remote_bytes == one_copy_bytes  # Exact 4.0× RDMA reduction!
+
+    # Verify balanced 1-to-1 bijection: every Actor rank writes to 1 unique Rollout relay GPU
+    relays_used = {pw.dst_rank for slots in sched_relay.slots_by_src.values() for s in slots for pw in s.remote_writes}
+    assert relays_used == set(range(8))
+    for src_r, slots in sched_relay.slots_by_src.items():
+        dsts = {pw.dst_rank for s in slots for pw in s.remote_writes}
+        assert len(dsts) == 1, f"Actor rank {src_r} expected 1 relay dst, got {dsts}"
+
+    # Verify compact serialization round-trip preserves relay metadata
+    for dst_r, dst_slots in sched_relay.slots_by_dst.items():
+        pidx: dict[str, int] = {}
+        ptab: list[str] = []
+        for s in dst_slots:
+            packed = serialize_slot_for_dst(s, dst_r, pidx, ptab)
+            unpacked = deserialize_compact_slot(packed, dst_r, ptab)
+            assert unpacked.relay_followers == (
+                {dst_r: s.relay_followers[dst_r]} if dst_r in s.relay_followers else {}
+            )
+            assert unpacked.relay_sources == ({dst_r: s.relay_sources[dst_r]} if dst_r in s.relay_sources else {})
+
+    # Verify 100% bit-exact weight reconstruction across all 8 Rollout GPUs
+    execute_schedule_cpu_sim(sched_relay.slots_by_src, actor_weights, rollout_weights, slot_bytes=64 * 1024)
+    for ep in rollout_eps:
+        tp = ep.tp_rank
+        assert torch.equal(rollout_weights[ep.rank]["dense.w"], dense_full[tp * 32 : (tp + 1) * 32, :])
+        for e in range(8):
+            assert torch.equal(rollout_weights[ep.rank]["moe.w1"][e], exp_w1[e][tp * 16 : (tp + 1) * 16, :])
+            assert torch.equal(rollout_weights[ep.rank]["moe.w2"][e], exp_w2[e][:, tp * 16 : (tp + 1) * 16])
+
+
+def test_host_ipc_relay_export_bind_and_retire_channels() -> None:
+    """Verify `export_relay_ipc`, `bind_schedule`, SHM ready/ack handshake, and
+    clean SHM unlink on `retire`."""
+    import uuid
+
+    leader_model = torch.nn.Linear(4, 4, bias=False).to(torch.bfloat16)
+    follower_model = torch.nn.Linear(4, 4, bias=False).to(torch.bfloat16)
+
+    control(
+        leader_model,
+        encode_command("init_endpoint", {"slot_bytes": 4096, "allocate_rx": False, "base_rollout_rank": 0}),
+    )
+    control(
+        follower_model,
+        encode_command("init_endpoint", {"slot_bytes": 4096, "allocate_rx": False, "base_rollout_rank": 1}),
+    )
+
+    shm_name = f"rtst_{uuid.uuid4().hex[:8]}_0_0_1"
+    control(
+        leader_model,
+        encode_command(
+            "export_relay_ipc",
+            {"relay_requests_by_rank": {"0": [{"src_rank": 0, "follower": 1, "shm_name": shm_name}]}},
+        ),
+    )
+    control(
+        follower_model,
+        encode_command(
+            "bind_schedule",
+            {
+                "topology_fingerprint": "fp-relay",
+                "actor_endpoints": {},
+                "remote_srcs_by_dst": {"1": []},
+                "relay_in_signals_by_dst": {"1": [{"src_rank": 0, "relay_rank": 0, "shm_name": shm_name}]},
+                "param_table": [],
+                "slots_by_dst": {"1": []},
+            },
+        ),
+    )
+
+    # Verify live SHM ready -> poll -> ack -> poll handshake between leader and follower
+    leader_ch = leader_model._relax_shard_p2p_state.relay_out_channels[(0, 1)]
+    follower_ch = follower_model._relax_shard_p2p_state.relay_in_channels[(0, 0)]
+    leader_ch.signal_ready(version=3, slot_id=2)
+    assert follower_ch.poll_ready() == [(3, 2)]
+    follower_ch.signal_ack(version=3, slot_id=2)
+    assert leader_ch.poll_ack() == [(3, 2)]
+
+    # Retire cleanly closes and unlinks SHM
+    control(follower_model, encode_command("retire"))
+    control(leader_model, encode_command("retire"))
+    assert not hasattr(leader_model, "_relax_shard_p2p_state")
+    assert not hasattr(follower_model, "_relax_shard_p2p_state")

@@ -30,7 +30,7 @@ from multiprocessing import shared_memory
 from typing import Any
 
 import torch
-from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
+import torch.multiprocessing.reductions as _torch_reductions
 
 from .common import IPC_DTYPES
 from .schedule import DEFAULT_SLOT_BYTES, RectOp, TransferSlot
@@ -146,9 +146,21 @@ def export_ipc_buffer(tensor: torch.Tensor) -> dict[str, Any]:
     buffer."""
     if not tensor.is_cuda or not tensor.is_contiguous() or tensor.ndim != 2:
         raise ValueError("Staging IPC export requires a contiguous 2D CUDA tensor")
-    rebuild, args = reduce_tensor(tensor.detach())
-    if rebuild is not rebuild_cuda_tensor or len(args) != 15 or args[10]:
-        raise RuntimeError("Unsupported PyTorch CUDA IPC reduction protocol")
+    reduce_fn = getattr(_torch_reductions, "_reduce_tensor_original", _torch_reductions.reduce_tensor)
+    rebuild, args = reduce_fn(tensor.detach())
+    valid_rebuilds = tuple(
+        fn
+        for fn in (
+            getattr(_torch_reductions, "rebuild_cuda_tensor", None),
+            getattr(_torch_reductions, "_rebuild_cuda_tensor_original", None),
+        )
+        if fn is not None
+    )
+    if rebuild not in valid_rebuilds or len(args) != 15 or args[10]:
+        raise RuntimeError(
+            "Unsupported PyTorch CUDA IPC reduction protocol: "
+            f"rebuild={rebuild!r}, nargs={len(args)}, requires_grad={args[10] if len(args) > 10 else None}"
+        )
     return {
         "shape": list(args[1]),
         "stride": list(args[2]),
@@ -168,7 +180,8 @@ def import_ipc_buffer(payload: Mapping[str, Any], device_index: int) -> torch.Te
     """Map an Actor's permanent staging buffer directly into the consumer GPU
     context."""
     dtype = IPC_DTYPES[payload["dtype"]]
-    return rebuild_cuda_tensor(
+    rebuild_fn = getattr(_torch_reductions, "_rebuild_cuda_tensor_original", _torch_reductions.rebuild_cuda_tensor)
+    return rebuild_fn(
         torch.Tensor,
         tuple(payload["shape"]),
         tuple(payload["stride"]),
@@ -361,6 +374,7 @@ class StagingPool:
         self.slot_bytes = slot_bytes
         self.h2d_buf: torch.Tensor | None = None
         self.tx_bufs: list[torch.Tensor] = []
+        self._rx_storage: torch.Tensor | None = None
         self.rx_bufs: list[torch.Tensor] = []
         self.static_meta: torch.Tensor | None = None
         self.agent: Any = None
@@ -371,6 +385,7 @@ class StagingPool:
         self._reusable_handles: dict[tuple[int, int, int, int, int], Any] = {}
         self._handle_reuse_ok: bool | None = None
         self.imported_ipc_bufs: dict[int, torch.Tensor] = {}  # same-host src_rank -> mapped (2, slot_bytes)
+        self.imported_relay_ipc_bufs: dict[int, torch.Tensor] = {}  # same-host relay_rank -> mapped (2, slot_bytes)
         self._live_pack_cache: dict[int, tuple[RectOp, ...]] = {}
 
         with _tms_disable_ctx():
@@ -382,7 +397,8 @@ class StagingPool:
             if allocate_tx:
                 self.tx_bufs = [torch.empty(slot_bytes, dtype=torch.uint8, device=device) for _ in range(2)]
             if allocate_rx:
-                self.rx_bufs = [torch.empty(slot_bytes, dtype=torch.uint8, device=device) for _ in range(2)]
+                self._rx_storage = torch.empty((2, slot_bytes), dtype=torch.uint8, device=device)
+                self.rx_bufs = [self._rx_storage[0], self._rx_storage[1]]
             if (allocate_tx or allocate_rx) and device.type == "cuda":
                 self.agent = create_nixl_agent(agent_prefix)
                 for buf in self.tx_bufs:
@@ -409,10 +425,22 @@ class StagingPool:
             raise RuntimeError("StagingPool has no h2d_buf to export")
         return export_ipc_buffer(self.h2d_buf)
 
+    def export_rx_ipc(self) -> dict[str, Any]:
+        """Export one fresh CUDA IPC handle for `_rx_storage` (call once per
+        same-host relay follower)."""
+        if self._rx_storage is None:
+            raise RuntimeError("StagingPool has no rx_buf storage to export")
+        return export_ipc_buffer(self._rx_storage)
+
     def import_source_ipc(self, src_rank: int, payload: Mapping[str, Any]) -> None:
         if self.device.type != "cuda":
             raise RuntimeError("CUDA IPC import requires a CUDA StagingPool")
         self.imported_ipc_bufs[src_rank] = import_ipc_buffer(payload, self.device.index)
+
+    def import_relay_ipc(self, relay_rank: int, payload: Mapping[str, Any]) -> None:
+        if self.device.type != "cuda":
+            raise RuntimeError("CUDA IPC import requires a CUDA StagingPool")
+        self.imported_relay_ipc_bufs[relay_rank] = import_ipc_buffer(payload, self.device.index)
 
     def _peer_name_lookup(self) -> dict[Any, int]:
         """Map both `str` and `bytes` forms of NIXL agent names to peer rank.
@@ -529,6 +557,7 @@ class StagingPool:
                 self.agent.deregister_memory(reg)
         self._registrations.clear()
         self.imported_ipc_bufs.clear()
+        self.imported_relay_ipc_bufs.clear()
 
 
 def load_source_chunk_into_buffer(
@@ -721,6 +750,10 @@ def run_receiver_slots_gpu(
     version: int,
     local_signal_poll: Any | None = None,
     local_ack_send: Any | None = None,
+    relay_signal_send: Any | None = None,
+    relay_ack_poll: Any | None = None,
+    relay_in_signal_poll: Any | None = None,
+    relay_in_ack_send: Any | None = None,
     timeout_s: float = 120.0,
     verify: bool = False,
 ) -> None:
@@ -728,9 +761,10 @@ def run_receiver_slots_gpu(
     allocs).
 
     Refreshes current SGLang parameter `data_ptr()` map once (~0.01 ms),
-    receives same-node IPC signals and cross-node 8B NIXL notifs, scatters via
-    pre-allocated `static_meta`, and returns 8B ACKs upon CUDA event
-    completion.
+    receives same-node IPC signals, cross-node 8B NIXL notifs (with optional
+    zero-memory same-host `rx_buf` CUDA-IPC relay fan-out to peer Rollout
+    ranks), scatters via pre-allocated `static_meta`, and returns 8B ACKs upon
+    CUDA event completion.
     """
     if not slots:
         return
@@ -749,16 +783,32 @@ def run_receiver_slots_gpu(
 
     expected_count = len(slots)
     completed: set[tuple[int, int]] = set()
-    pending_scatters: collections.deque[tuple[int, int, bool, torch.cuda.Event]] = collections.deque()
+    # (src_rank, slot_id, kind, relay_rank, ev) where kind in {"local", "remote", "relay_in"}
+    pending_scatters: collections.deque[tuple[int, int, str, int, torch.cuda.Event]] = collections.deque()
+    leader_scatter_done: set[tuple[int, int]] = set()
+    pending_relay_acks: dict[tuple[int, int], set[int]] = {}
     verify_failures: list[str] = []
     deadline = time.monotonic() + timeout_s
 
-    def launch_slot_scatter(src_rank: int, slot_id: int, is_local: bool) -> None:
+    def _maybe_finish_remote_leader(src_rank: int, slot_id: int) -> None:
+        key = (src_rank, slot_id)
+        if key in completed or key not in leader_scatter_done:
+            return
+        if pending_relay_acks.get(key):
+            return
+        pending_relay_acks.pop(key, None)
+        pool.agent.send_notif(pool._peer_names[src_rank], pack_notif(version, slot_id))
+        completed.add(key)
+
+    def launch_slot_scatter(src_rank: int, slot_id: int, kind: str, relay_rank: int = -1) -> None:
         slot = slot_lookup[(src_rank, slot_id)]
         p = slot_id & 1
-        if is_local:
+        if kind == "local":
             rects = slot.local_ipc_scatters[dst_rank]
             src_ptrs = {"h2d_buf": pool.imported_ipc_bufs[src_rank][p].data_ptr()}
+        elif kind == "relay_in":
+            rects = slot.remote_scatters[dst_rank]
+            src_ptrs = {"rx_buf": pool.imported_relay_ipc_bufs[relay_rank][p].data_ptr()}
         else:
             rects = slot.remote_scatters[dst_rank]
             src_ptrs = {"rx_buf": pool.rx_bufs[p].data_ptr()}
@@ -777,7 +827,7 @@ def run_receiver_slots_gpu(
                 verify_failures.extend(bad[: 32 - len(verify_failures)])
             ev = torch.cuda.Event()
             ev.record(scatter_stream)
-        pending_scatters.append((src_rank, slot_id, is_local, ev))
+        pending_scatters.append((src_rank, slot_id, kind, relay_rank, ev))
 
     while len(completed) < expected_count:
         if time.monotonic() > deadline:
@@ -785,17 +835,22 @@ def run_receiver_slots_gpu(
                 f"Shard P2P receiver rank={dst_rank} timed out at v={version}: {len(completed)}/{expected_count}"
             )
 
-        # 1. Poll finished GPU scatters -> send 8B ACK immediately
-        while pending_scatters and pending_scatters[0][3].query():
-            src_rank, slot_id, is_local, _ = pending_scatters.popleft()
-            if is_local:
+        # 1. Poll finished GPU scatters -> send 8B ACK (or mark leader scatter done) immediately
+        while pending_scatters and pending_scatters[0][4].query():
+            src_rank, slot_id, kind, relay_rank, _ = pending_scatters.popleft()
+            if kind == "local":
                 if local_ack_send is not None:
                     local_ack_send(src_rank, dst_rank, version, slot_id)
+                completed.add((src_rank, slot_id))
+            elif kind == "relay_in":
+                if relay_in_ack_send is not None:
+                    relay_in_ack_send(src_rank, relay_rank, version, slot_id)
+                completed.add((src_rank, slot_id))
             else:
-                pool.agent.send_notif(pool._peer_names[src_rank], pack_notif(version, slot_id))
-            completed.add((src_rank, slot_id))
+                leader_scatter_done.add((src_rank, slot_id))
+                _maybe_finish_remote_leader(src_rank, slot_id)
 
-        # 2. Poll incoming cross-node 8B NIXL notifs
+        # 2. Poll incoming cross-node 8B NIXL notifs (direct receiver or host relay leader)
         if pool.agent is not None:
             for sender_name, msgs in pool.agent.get_new_notifs().items():
                 src_rank = peer_name_to_rank.get(sender_name)
@@ -803,14 +858,46 @@ def run_receiver_slots_gpu(
                     continue
                 for msg in msgs:
                     rver, rslot = unpack_notif(msg)
-                    if rver == (version & 0xFFFFFFFF) and (src_rank, rslot) in slot_lookup:
-                        launch_slot_scatter(src_rank, rslot, is_local=False)
+                    key = (src_rank, rslot)
+                    if rver == (version & 0xFFFFFFFF) and key in slot_lookup:
+                        slot = slot_lookup[key]
+                        if dst_rank in slot.relay_sources:
+                            continue
+                        followers = slot.relay_followers.get(dst_rank, ())
+                        if followers:
+                            pending_relay_acks[key] = set(followers)
+                            if relay_signal_send is None:
+                                raise RuntimeError(
+                                    f"Shard P2P relay leader rank={dst_rank} missing relay_signal_send callback"
+                                )
+                            relay_signal_send(src_rank, version, rslot, followers)
+                        if slot.remote_scatters.get(dst_rank):
+                            launch_slot_scatter(src_rank, rslot, "remote")
+                        else:
+                            leader_scatter_done.add(key)
+                            _maybe_finish_remote_leader(src_rank, rslot)
 
-        # 3. Poll incoming same-node IPC slot signals
+        # 3. Poll same-host relay follower ACKs (leader waits before ACKing remote Actor)
+        if relay_ack_poll is not None:
+            for src_rank, follower_rank, rver, rslot in relay_ack_poll():
+                if rver == version:
+                    key = (src_rank, rslot)
+                    rem = pending_relay_acks.get(key)
+                    if rem is not None:
+                        rem.discard(follower_rank)
+                        _maybe_finish_remote_leader(src_rank, rslot)
+
+        # 4. Poll incoming same-host Actor IPC slot signals (colocate)
         if local_signal_poll is not None:
             for src_rank, rver, rslot in local_signal_poll():
                 if rver == version and (src_rank, rslot) in slot_lookup:
-                    launch_slot_scatter(src_rank, rslot, is_local=True)
+                    launch_slot_scatter(src_rank, rslot, "local")
+
+        # 5. Poll incoming same-host Rollout relay IPC slot signals (follower)
+        if relay_in_signal_poll is not None:
+            for src_rank, relay_rank, rver, rslot in relay_in_signal_poll():
+                if rver == version and (src_rank, rslot) in slot_lookup:
+                    launch_slot_scatter(src_rank, rslot, "relay_in", relay_rank=relay_rank)
 
     scatter_stream.synchronize()
     if verify_failures:
@@ -862,9 +949,10 @@ def execute_schedule_cpu_sim(
                 dst_rx[p][pw.rx_offset : pw.rx_offset + pw.nbytes].copy_(
                     tx_bufs[src_rank][p][pw.tx_offset : pw.tx_offset + pw.nbytes]
                 )
-        # Phase B: ALL receivers scatter both same-host IPC and shared-rx_buf remote lanes
+        # Phase B: ALL receivers scatter both same-host IPC and shared/relayed rx_buf remote lanes
         for slot in active_slots:
             for dst_rank, rects in slot.local_ipc_scatters.items():
                 apply_rects_cpu(rects, {"h2d_buf": h2d_bufs[slot.src_rank][p]}, rollout_weights[dst_rank])
             for dst_rank, rects in slot.remote_scatters.items():
-                apply_rects_cpu(rects, {"rx_buf": rx_bufs[dst_rank][p]}, rollout_weights[dst_rank])
+                buf_owner = slot.relay_sources.get(dst_rank, dst_rank)
+                apply_rects_cpu(rects, {"rx_buf": rx_bufs[buf_owner][p]}, rollout_weights[dst_rank])

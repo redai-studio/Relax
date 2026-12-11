@@ -1079,15 +1079,18 @@ class DeviceDirectBackend(CommBackend):
                 logger.info("Pausing generation on all rollout nodes...")
                 ray.get(self._batch_request("/pause_generation"))
 
-                # Flush cache on all rollout nodes
+                # Flush cache concurrently on all rollout nodes
                 logger.info("Flushing cache on all rollout nodes...")
+                topology = getattr(self, "rollout_topology", {})
+                flush_refs = []
                 for rank, engine in self.rollout_engines.items():
-                    topology = getattr(self, "rollout_topology", {})
                     info = topology.get(rank, topology.get(str(rank), {}))
                     kwargs = {}
                     if (info.get("metadata") or {}).get("weight_versioned_hicache"):
                         kwargs["weight_version"] = str(self.weight_version)
-                    ray.get(engine.flush_cache.remote(**kwargs))
+                    flush_refs.append(engine.flush_cache.remote(**kwargs))
+                if flush_refs:
+                    ray.get(flush_refs)
 
             if managed:
                 run_on_training_rank_zero(pause_and_flush, phase="initial LoRA base pause")
@@ -1118,6 +1121,7 @@ class DeviceDirectBackend(CommBackend):
             and not managed
         )
         if use_shard_p2p_step:
+            self._rollout_version_updated_by_bucket = False
             self._update_weights_via_shard_p2p(rollout_only=rollout_only, pbar=pbar)
         else:
             buffer_size = 0
@@ -1232,13 +1236,23 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
-            if self.param_filter.active or use_shard_p2p_step:
+            needs_explicit_version = self.param_filter.active
+            if use_shard_p2p_step and not needs_explicit_version:
+                updated_local = int(getattr(self, "_rollout_version_updated_by_bucket", False))
+                if dist.is_initialized():
+                    flag_ver = torch.tensor([updated_local], dtype=torch.int32)
+                    dist.all_reduce(flag_ver, op=dist.ReduceOp.MAX, group=get_gloo_group())
+                    updated_any = bool(flag_ver.item())
+                else:
+                    updated_any = bool(updated_local)
+                needs_explicit_version = not updated_any
+            if needs_explicit_version:
                 self._rollout_control_request(
                     "/update_weight_version", {"new_version": str(self.weight_version), "abort_all_requests": False}
                 )
             self._rollout_control_request("/continue_generation")
-            dist.barrier(group=get_gloo_group())
-            # NOTE: rollout proxy actors are intentionally kept alive across weight
+            # NOTE: _rollout_control_request already completes a full Gloo broadcast across
+            # all ranks; rollout proxy actors are intentionally kept alive across weight
             # updates so init_process_group_for_rollout can reuse them (and the NCCL
             # group) when the topology is unchanged. They are torn down only when the
             # topology actually changes (inside init_process_group_for_rollout's
@@ -1936,6 +1950,7 @@ class DeviceDirectBackend(CommBackend):
             for handle in handles:
                 handle.wait()
             ray.get(futures)  # Ensure remote update completes
+            self._rollout_version_updated_by_bucket = True
             completed = True
         finally:
             try:
