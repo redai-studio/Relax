@@ -1907,6 +1907,97 @@ def test_multimodal_tool_call_null_content_normalizes_before_media_resolution(tm
     assert sample.messages[1].tool_calls[0]["function"]["arguments"] == {}
 
 
+def test_glm_streaming_sft_keeps_images_with_reordered_tool_results(tmp_path, monkeypatch):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    markers = ("<|user|>", "<|assistant|>", "<|observation|>", "<think>", "</think>", "<|image|>", "<|endoftext|>")
+    backend = Tokenizer(WordLevel({word: i for i, word in enumerate(("[UNK]", *markers))}, unk_token="[UNK]"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    backend.add_special_tokens(list(markers))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|endoftext|>")
+    tokenizer.chat_template = """
+        {%- set effective_reasoning_effort = 'max' -%}
+        {%- macro emit_image() -%}<|image|>{%- endmacro -%}
+        {%- macro visible(content) -%}
+            {%- for item in content -%}
+                {%- if item.type == 'image' -%}{{- emit_image() -}}
+                {%- else -%}{{- item.text -}}{%- endif -%}
+            {%- endfor -%}
+        {%- endmacro -%}
+        <|user|>{{ visible(messages[0].content) }}
+        <|assistant|><think></think><tool_call>lookup</tool_call><|observation|>
+        {%- for call in messages[1].tool_calls -%}
+            {%- for result in messages[2:-1] if result.tool_call_id == call.id -%}
+                <tool_response>{{ visible(result.content) }}</tool_response>
+            {%- endfor -%}
+        {%- endfor -%}
+        {%- set clear_thinking = false -%}{%- set ns = namespace(last_user_index=0) -%}
+        {%- for message in messages[-1:] -%}
+            <|assistant|>
+            {%- set reasoning_content = message.reasoning_content -%}
+            {%- if (not clear_thinking or loop.index0 > ns.last_user_index) and reasoning_content is defined -%}
+                {{ '<think>' + reasoning_content + '</think>' }}
+            {%- else -%}<think></think>{%- endif -%}
+            {{- visible(message.content) -}}
+        {%- endfor -%}
+        {%- if add_generation_prompt -%}<|assistant|>{{- '<think>' -}}{%- endif -%}
+    """
+    first = {"role": "tool", "tool_call_id": "z", "content": "first<image>"}
+    second = {
+        "role": "tool",
+        "tool_call_id": "a",
+        "content": [{"type": "text", "text": "second"}, {"type": "image", "image": "/blue.png"}],
+    }
+    assistant = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": id_, "type": "function", "function": {"name": "lookup", "arguments": {}}} for id_ in ("z", "a")
+        ],
+    }
+    path = tmp_path / "tool-images.jsonl"
+    _write_jsonl(
+        path,
+        [
+            {
+                "messages": [
+                    {"role": "user", "content": "query<image>"},
+                    assistant,
+                    *replies,
+                    {"role": "assistant", "content": "answer"},
+                ],
+                "images": ["/green.png", "/red.png"],
+            }
+            for replies in ((first, second), (second, first))
+        ],
+    )
+    processor_inputs = []
+
+    def preprocess(sample, *, processor_pool, rendered_text):
+        processor_inputs.append((rendered_text, sample.images))
+        return None, None
+
+    monkeypatch.setattr(streaming_module, "preprocess_multimodal", preprocess)
+    dataset = SFTStreamingDataset(
+        str(path),
+        tokenizer=tokenizer,
+        prompt_key="messages",
+        multimodal_keys={"image": "images"},
+        prefetch_max_cached=0,
+    )
+    ordered, reversed_ = dataset.get_batch_by_indices([0, 1])
+
+    assert processor_inputs[0] == processor_inputs[1]
+    rendered, paths = processor_inputs[1]
+    assert "first<|image|></tool_response><tool_response>second<|image|>" in rendered
+    assert paths == ["/green.png", "/red.png", "/blue.png"]
+    assert torch.equal(ordered.tokens, reversed_.tokens)
+    assert torch.equal(ordered.loss_mask, reversed_.loss_mask)
+
+
 def test_expand_loss_mask_alignment_multiple_pad_kinds():
     img, aud = 99, 88
     short = torch.tensor([1, img, 2, aud, 3], dtype=torch.long)

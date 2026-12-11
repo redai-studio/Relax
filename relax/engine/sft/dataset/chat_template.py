@@ -32,7 +32,11 @@ from relax.engine.sft.dataset.gemma4_chat_template_patch import (
     GEMMA4_SFT_TOOL_TURN_BOUNDARY_SENTINEL,
     try_patch_gemma4_thinking,
 )
-from relax.engine.sft.dataset.glm_chat_template_patch import is_glm_chat_template, try_patch_glm53_chat_template
+from relax.engine.sft.dataset.glm_chat_template_patch import (
+    align_glm_tool_media,
+    is_glm_chat_template,
+    try_patch_glm53_chat_template,
+)
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     is_qwen38_chat_template,
     split_qwen38_leading_thinking,
@@ -1552,4 +1556,28 @@ def render_to_text(
         tools=sample.tools,
         tokenize=False,
         **template_kwargs,
+    )
+
+
+def align_glm_sft_media(
+    sample: CanonicalSample,
+    *,
+    tokenizer: Any,
+    apply_chat_template_kwargs: dict | None,
+    last_turn_only: bool,
+    rendered_text: str,
+) -> CanonicalSample:
+    # Reordering cannot change the input of a media type represented only once.
+    if max(len(sample.images or []), len(sample.videos or []), len(sample.audios or [])) < 2:
+        return sample
+    if sum(message.role == "tool" and message.tool_call_id is not None for message in sample.messages) < 2:
+        return sample
+    patch = _resolve_sft_template_kwargs(
+        sample, tokenizer=tokenizer, apply_chat_template_kwargs=apply_chat_template_kwargs
+    )
+    if not is_glm_chat_template(patch.template):
+        return sample
+    messages, template_kwargs = _prepare_chat_messages(sample, patch.kwargs, last_turn_only=last_turn_only)
+    return align_glm_tool_media(
+        sample, messages, tokenizer=tokenizer, template_kwargs=template_kwargs, rendered_text=rendered_text
     )

@@ -16,6 +16,7 @@ import torch
 
 from relax.engine.sft.dataset.chat_template import (
     _merge_per_sample_kwargs,
+    align_glm_sft_media,
     qwen4_chat_messages,
     render_text_chat_batch,
     render_to_text,
@@ -1245,6 +1246,14 @@ class SFTStreamingDataset:
                     apply_chat_template_kwargs=self.apply_chat_template_kwargs,
                     last_turn_only=self.loss_last_turn_only,
                 )
+                if self.training_mode == "sft":
+                    sample = align_glm_sft_media(
+                        sample,
+                        tokenizer=self.tokenizer,
+                        apply_chat_template_kwargs=self.apply_chat_template_kwargs,
+                        last_turn_only=self.loss_last_turn_only,
+                        rendered_text=rendered_text,
+                    )
                 if _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids):
                     # Packed image groups are rebuilt from input IDs on the
                     # actor. Per-row [1, T] token types cannot be concatenated
