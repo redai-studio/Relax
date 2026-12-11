@@ -185,7 +185,7 @@ def glm_flash_eval_config(monkeypatch, tmp_path):
         "override": {
             "chat_template_kwargs": {"enable_thinking": False},
             "apply_chat_template_kwargs": {
-                "enable_thinking": True,
+                "thinking_mode": "thinking",
                 "add_generation_prompt": False,
                 "continue_final_message": True,
             },
