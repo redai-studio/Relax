@@ -5,17 +5,29 @@
 Plans once per topology change and caches forever across steady-state steps:
 - Unifies ordinary TP, PP head/tail (`embed_tokens`/`lm_head`), BF16 experts, and
   quantized FP8/MXFP4 experts under one `TensorRegion` geometry abstraction.
-- Routes same-host targets to permanent 1-handle CUDA IPC and cross-host targets to
-  contiguous packed `slot_bytes` (default 128 MiB) NIXL RDMA writes.
-- Proves 100% coverage of every directly synced parameter via `validate_coverage`;
-  any unmapped/partially-covered parameter drops cleanly into `fallback_params`.
+- Deduplicates homogeneous Rollout replica layouts so geometric intersection and
+  `validate_coverage` run once per unique target layout rather than once per replica.
+- Separates global write planning (`plan_global_writes`, compact int64 arrays on
+  rank 0) from per-source bin-packing (`pack_source_slots`, parallel across all
+  Actor ranks) so large clusters avoid rank-0 CPU/memory bottlenecks.
+- Supports host-level RDMA deduplication + same-host CUDA-IPC `rx_buf` relay
+  (0 extra VRAM), demand-weighted adaptive RX lane sizing, deadlock-free
+  Latin-square grouped sender waves for high fan-in clusters, and host/rank-rotated
+  remote write ordering to avoid lockstep Incast.
 """
 
 from __future__ import annotations
 
+import hashlib
+import math
+import os
+import sys
+import zlib
+from array import array
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from .layout import TensorRegion
 from .plan import fingerprint, region_write, validate_coverage
@@ -23,15 +35,132 @@ from .topology import (
     EndpointIdentity,
     HostAllGatherGroup,
     build_host_allgather_groups,
-    same_host,
-    select_source_owner,
 )
 
 
 DEFAULT_SLOT_BYTES = 128 * 1024 * 1024  # Locked in by Phase 0 16xH20 microbench
+DEFAULT_MIN_LANE_BYTES = 8 * 1024 * 1024  # Target minimum adaptive RX lane size before grouping waves
+_WRITE_STRIDE_INTS = 11  # (dst_rank, src_p, dst_p, src_off, dst_off, rows, row_b, src_s, dst_s, itemsize, quant)
 
 
-@dataclass(frozen=True)
+def _array_to_le_bytes(arr: array) -> bytes:
+    if sys.byteorder != "little":
+        arr = array("q", arr)
+        arr.byteswap()
+    return arr.tobytes()
+
+
+def _le_bytes_to_array(raw: bytes) -> array:
+    arr = array("q")
+    if raw:
+        arr.frombytes(raw)
+        if sys.byteorder != "little":
+            arr.byteswap()
+    return arr
+
+
+def _resolve_min_lane_bytes(slot_bytes: int, min_lane_bytes: int | None) -> int:
+    """Resolve minimum adaptive RX lane target for grouped wave planning.
+
+    Returns `0` to keep all senders in a single wave (no wave barriers).
+    """
+    if min_lane_bytes is not None:
+        return max(0, min(slot_bytes, int(min_lane_bytes)))
+    env_mib = os.environ.get("RELAX_SHARD_P2P_MIN_LANE_MIB")
+    if env_mib is not None and env_mib.strip() != "":
+        val = int(env_mib)
+        if val <= 0:
+            return 0
+        return min(slot_bytes, val * 1024 * 1024)
+    if slot_bytes >= 32 * 1024 * 1024:
+        return min(DEFAULT_MIN_LANE_BYTES, slot_bytes // 4)
+    if slot_bytes >= 1024 * 1024:
+        return slot_bytes // 4
+    # Tiny buffers used in synthetic unit tests stay single-wave unless explicitly requested.
+    return 0
+
+
+def _allocate_adaptive_rx_lanes(
+    senders: Sequence[int],
+    demands: Mapping[int, int],
+    min_units: Mapping[int, int],
+    slot_bytes: int,
+) -> dict[int, tuple[int, int]]:
+    """Allocate non-overlapping RX lanes inside `slot_bytes` proportional to
+    each sender's deduplicated remote byte demand (water-filling).
+
+    Guarantees:
+    - Sum of lane capacities <= `slot_bytes` with 0 overlap.
+    - No sender receives more than its aligned total demand when other senders
+      still need room (eliminating wasted idle RX space from light senders).
+    - Every sender receives at least `min_units[s]` (its largest single-row
+      requirement) whenever `sum(min_units) <= slot_bytes`.
+    - 64 KiB alignment whenever `slot_bytes >= len(senders) * 65536`.
+    """
+    ordered = sorted(senders)
+    n = len(ordered)
+    if n == 0:
+        return {}
+    if n == 1:
+        return {ordered[0]: (0, slot_bytes)}
+
+    align = 65536 if slot_bytes >= n * 65536 else 1
+    total_units = slot_bytes // align
+
+    req_min: dict[int, int] = {}
+    req_max: dict[int, int] = {}
+    for s in ordered:
+        d = max(1, int(demands.get(s, 1)))
+        m = max(1, int(min_units.get(s, 1)))
+        mn_u = max(1, (m + align - 1) // align)
+        mx_u = max(mn_u, (d + align - 1) // align)
+        req_min[s] = mn_u
+        req_max[s] = mx_u
+
+    if sum(req_min.values()) > total_units:
+        # Uniform fallback if oversized row minimums exceed slot_bytes combined
+        raw_lane = slot_bytes // n
+        lane_cap = max(4096, (raw_lane // 65536) * 65536) if raw_lane >= 65536 else max(1, raw_lane)
+        return {s: (idx * lane_cap, lane_cap) for idx, s in enumerate(ordered)}
+
+    alloc = dict(req_min)
+    remaining = total_units - sum(alloc.values())
+    while remaining > 0:
+        uncapped = [s for s in ordered if alloc[s] < req_max[s]]
+        if not uncapped:
+            break
+        total_weight = sum(max(1, int(demands.get(s, 1))) for s in uncapped)
+        progressed = 0
+        for s in uncapped:
+            w = max(1, int(demands.get(s, 1)))
+            share = (remaining * w) // total_weight
+            add = min(req_max[s] - alloc[s], share)
+            if add > 0:
+                alloc[s] += add
+                progressed += add
+        remaining -= progressed
+        if progressed == 0:
+            # Fewer units left than uncapped senders: hand 1 unit each to highest demand/alloc ratio
+            ranked = sorted(
+                uncapped,
+                key=lambda s: (int(demands.get(s, 1)) / max(1, alloc[s]), int(demands.get(s, 1)), -s),
+                reverse=True,
+            )
+            for s in ranked[:remaining]:
+                alloc[s] += 1
+            remaining = 0
+            break
+
+    lanes: dict[int, tuple[int, int]] = {}
+    cursor = 0
+    for s in ordered:
+        cap = alloc[s] * align
+        lanes[s] = (cursor, cap)
+        cursor += cap
+    return lanes
+
+
+@dataclass(frozen=True, slots=True)
 class SourceRegionSpec:
     """One logical matrix region owned by an Actor rank (address-free)."""
 
@@ -43,7 +172,7 @@ class SourceRegionSpec:
     quant_mode: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TargetRegionSpec:
     """One logical matrix region owned by a Rollout rank (address-free)."""
 
@@ -55,7 +184,7 @@ class TargetRegionSpec:
     nbytes: int  # Full target parameter byte capacity
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SourceChunkSpec:
     """Contiguous group of source parameters loaded into Actor's h2d_buf per
     slot."""
@@ -66,7 +195,7 @@ class SourceChunkSpec:
     quant_mode: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RectOp:
     """2D strided rectangle copy descriptor (feeds `rectangle_kernel.py`
     directly).
@@ -86,7 +215,7 @@ class RectOp:
     itemsize: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PeerWriteOp:
     """One contiguous cross-node NIXL RDMA write within a slot."""
 
@@ -97,7 +226,7 @@ class PeerWriteOp:
     nbytes: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TransferSlot:
     """One bounded (<= slot_bytes) step in the Ping-Pong staging pipeline."""
 
@@ -114,9 +243,10 @@ class TransferSlot:
     relay_sources: dict[int, int] = field(
         default_factory=dict
     )  # follower dst_rank -> same-host relay_rank whose rx_buf holds this slot's bytes
+    wave_id: int = 0  # Grouped RX wave index (0 when single-wave; Actor barriers between waves)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SlotSchedule:
     """Cached static transfer schedule for all ranks (0 physical addresses
     embedded)."""
@@ -131,104 +261,202 @@ class SlotSchedule:
     rank_to_leader: dict[int, int]
     total_local_bytes: int
     total_remote_bytes: int
+    num_waves: int = 1
+    direct_replica_bytes: int = 0
+    total_replica_bytes: int = 0
 
 
-def _split_row_chunks(write: dict, max_bytes: int) -> list[dict]:
-    """Split an oversized 1D contiguous or 2D strided write so every piece fits
-    in <= max_bytes."""
-    step_bytes = max(write["row_bytes"], write["src_stride"])
-    span_bytes = (write["rows"] - 1) * write["src_stride"] + write["row_bytes"]
-    if span_bytes <= max_bytes and write["rows"] * write["row_bytes"] <= max_bytes:
-        return [write]
+@dataclass(frozen=True, slots=True)
+class GlobalWritePlan:
+    """Compact rank-0 output of Phase 1 before parallel per-Actor bin-packing.
 
-    # Contiguous 1D write (coalesced by plan._contiguous_write, e.g. 1.75 GiB embed_tokens/lm_head):
-    # slice cleanly along bytes aligned to itemsize.
-    if write["rows"] == 1 and write["src_stride"] == write["row_bytes"] == write["dst_stride"]:
-        itemsize = write.get("itemsize", 2)
-        chunk_bytes = (max_bytes // itemsize) * itemsize
+    Stores verified writes as flat little-endian int64 arrays partitioned by
+    `src_rank` (avoiding millions of Python dicts/RectOps on rank 0).
+    """
+
+    topology_fingerprint: str
+    slot_bytes: int
+    direct_logical_params: frozenset[str]
+    fallback_logical_params: frozenset[str]
+    host_allgather_groups: tuple[HostAllGatherGroup, ...]
+    rank_to_leader: dict[int, int]
+    dst_param_table: tuple[str, ...]
+    quant_table: tuple[str | None, ...]
+    actor_boot_by_rank: dict[int, str]
+    rollout_boot_by_rank: dict[int, str]
+    src_param_tables: dict[int, tuple[str, ...]]
+    src_write_arrays: dict[int, array]
+    peer_rx_lanes_by_src: dict[int, dict[int, tuple[int, int]]]
+    dst_to_relay_by_src: dict[int, dict[int, int]]
+    relay_wave_by_src: dict[int, dict[int, int]]
+    peer_order_by_src: dict[int, tuple[int, ...]]
+    relay_links: tuple[tuple[int, int, int], ...]  # unique (src_rank, relay_rank, follower_rank)
+    num_waves: int
+    direct_replica_bytes: int
+    total_replica_bytes: int
+
+    def encode_src_payload(
+        self, src_rank: int
+    ) -> tuple[tuple[str, ...], bytes, dict[int, tuple[int, int]], dict[int, int], dict[int, int], tuple[int, ...]]:
+        """Serialize one Actor rank's Phase-1 write slice as zlib-compressed
+        int64 bytes for fast Gloo scatter."""
+        raw = _array_to_le_bytes(self.src_write_arrays[src_rank])
+        compressed = zlib.compress(raw, level=1) if raw else b""
+        return (
+            self.src_param_tables[src_rank],
+            compressed,
+            self.peer_rx_lanes_by_src[src_rank],
+            self.dst_to_relay_by_src[src_rank],
+            self.relay_wave_by_src[src_rank],
+            self.peer_order_by_src[src_rank],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _ShardReplicaGroup:
+    ordered_entries: tuple[tuple[SourceRegionSpec, int], ...]  # (spec, src_param_idx)
+    by_boot: dict[str, tuple[tuple[SourceRegionSpec, int], ...]]
+    key_str: str
+    rep0: SourceRegionSpec
+    uniform_region: bool
+
+
+# Compact unpacked write record for Phase-2 per-source bin-packing:
+# (dst_rank, dst_param_idx, src_offset, dst_offset, rows, row_bytes, src_stride, dst_stride, itemsize)
+_WriteRec = tuple[int, int, int, int, int, int, int, int, int]
+
+
+def _split_row_chunks_rec(
+    rec: _WriteRec,
+    max_span_bytes: int,
+    max_payload_bytes: int,
+) -> list[_WriteRec]:
+    """Split an oversized 1D contiguous or 2D strided write respecting separate
+    H2D span (`max_span_bytes`) and packed TX/RX lane payload
+    (`max_payload_bytes`) limits."""
+    dst_rank, dst_p_idx, src_off, dst_off, rows, row_bytes, src_stride, dst_stride, itemsize = rec
+    span_bytes = (rows - 1) * src_stride + row_bytes
+    payload_bytes = rows * row_bytes
+    if span_bytes <= max_span_bytes and payload_bytes <= max_payload_bytes:
+        return [rec]
+
+    # Contiguous 1D write (e.g. oversized embed_tokens/lm_head): slice along bytes aligned to itemsize.
+    if rows == 1 and src_stride == row_bytes == dst_stride:
+        eff_max = min(max_span_bytes, max_payload_bytes)
+        chunk_bytes = (eff_max // itemsize) * itemsize
         if chunk_bytes <= 0:
-            raise ValueError(f"slot_bytes ({max_bytes} B) smaller than itemsize ({itemsize} B)")
-        parts: list[dict] = []
+            raise ValueError(f"slot_bytes ({eff_max} B) smaller than itemsize ({itemsize} B)")
+        parts: list[_WriteRec] = []
         off = 0
-        piece_idx = 0
-        total = write["row_bytes"]
-        while off < total:
-            take = min(chunk_bytes, total - off)
-            part = dict(write)
-            part["id"] = f"{write['id']}#c{piece_idx}"
-            part["src_offset"] = write["src_offset"] + off
-            part["dst_offset"] = write["dst_offset"] + off
-            part["rows"] = 1
-            part["row_bytes"] = take
-            part["src_stride"] = take
-            part["dst_stride"] = take
-            parts.append(part)
+        while off < row_bytes:
+            take = min(chunk_bytes, row_bytes - off)
+            parts.append((dst_rank, dst_p_idx, src_off + off, dst_off + off, 1, take, take, take, itemsize))
             off += take
-            piece_idx += 1
         return parts
 
-    if step_bytes > max_bytes:
-        raise ValueError(f"Single row stride ({step_bytes} B) exceeds slot_bytes ({max_bytes} B) for {write['param']}")
-    rows_per_chunk = max(1, max_bytes // step_bytes)
+    # 2D strided write:
+    #   H2D source span:    (r - 1) * src_stride + row_bytes <= max_span_bytes
+    #   Packed TX/RX lane:  r * row_bytes <= max_payload_bytes
+    if row_bytes > max_span_bytes or row_bytes > max_payload_bytes:
+        raise ValueError(
+            f"Single row width ({row_bytes} B) exceeds staging limit "
+            f"(span={max_span_bytes} B, payload={max_payload_bytes} B)"
+        )
+    max_rows_span = 1 + (max_span_bytes - row_bytes) // src_stride if src_stride > 0 else rows
+    max_rows_payload = max_payload_bytes // row_bytes
+    rows_per_chunk = max(1, min(max_rows_span, max_rows_payload))
     parts = []
     row_start = 0
-    piece_idx = 0
-    while row_start < write["rows"]:
-        take = min(rows_per_chunk, write["rows"] - row_start)
-        part = dict(write)
-        part["id"] = f"{write['id']}#r{piece_idx}"
-        part["src_offset"] = write["src_offset"] + row_start * write["src_stride"]
-        part["dst_offset"] = write["dst_offset"] + row_start * write["dst_stride"]
-        part["rows"] = take
-        parts.append(part)
+    while row_start < rows:
+        take = min(rows_per_chunk, rows - row_start)
+        parts.append(
+            (
+                dst_rank,
+                dst_p_idx,
+                src_off + row_start * src_stride,
+                dst_off + row_start * dst_stride,
+                take,
+                row_bytes,
+                src_stride,
+                dst_stride,
+                itemsize,
+            )
+        )
         row_start += take
-        piece_idx += 1
     return parts
 
 
-def _group_source_blocks(writes: list[dict], max_bytes: int) -> list[tuple[int, int, list[dict]]]:
-    """Coalesce overlapping/adjacent writes on the same source param into <=
-    max_bytes blocks.
+def _group_source_blocks(
+    writes: list[_WriteRec],
+    max_bytes: int,
+    peer_rx_lane: Mapping[int, tuple[int, int]],
+    dst_to_relay: Mapping[int, int],
+) -> list[tuple[int, int, list[_WriteRec]]]:
+    """Coalesce writes on the same source param into H2D blocks that respect
+    `slot_bytes`, TX staging capacity, host-deduped RDMA payload, and every
+    remote relay peer's `lane_cap`.
 
-    Ensures a column-sharded matrix (e.g. W2 sliced across 4 or 8 rollout TP
-    ranks) is H2D'd ONCE as one contiguous block instead of once per target TP
-    rank.
+    Sorting by `(lo, hi, dst_rank, dst_param_idx)` places identical source
+    slices destined for different Rollout replicas adjacent so each slice H2Ds
+    ONCE and deduplicates into 1x cross-host RDMA per host relay leader.
     """
-    annotated = []
+    annotated: list[tuple[int, int, _WriteRec]] = []
     for w in writes:
-        lo = w["src_offset"]
-        hi = w["src_offset"] + (w["rows"] - 1) * w["src_stride"] + w["row_bytes"]
+        lo = w[2]
+        hi = lo + (w[4] - 1) * w[6] + w[5]
         annotated.append((lo, hi, w))
-    annotated.sort(key=lambda item: (item[0], item[1], item[2]["target_rank"], item[2]["param"]))
+    annotated.sort(key=lambda item: (item[0], item[1], item[2][0], item[2][1]))
 
-    blocks: list[tuple[int, int, list[dict]]] = []
+    blocks: list[tuple[int, int, list[_WriteRec]]] = []
     cur_lo = -1
     cur_hi = -1
-    cur_ws: list[dict] = []
+    cur_ws: list[_WriteRec] = []
     cur_remote_bytes = 0
-    cur_seen_rects: set[tuple[int, int, int, int, int]] = set()
+    cur_peer_rx: dict[int, int] = {}
+    cur_seen_relay_rects: set[tuple[int, int, int, int, int, int]] = set()
+
     for lo, hi, w in annotated:
         if hi - lo > max_bytes:
             raise ValueError(f"Source write span ({hi - lo} B) exceeds slot_bytes ({max_bytes} B)")
-        rect_key = (w["src_offset"], w["rows"], w["row_bytes"], w["src_stride"], w.get("itemsize", 2))
-        payload = 0 if rect_key in cur_seen_rects else w["rows"] * w["row_bytes"]
-        if cur_ws and max(cur_hi, hi) - cur_lo <= max_bytes and cur_remote_bytes + payload <= max_bytes:
-            cur_hi = max(cur_hi, hi)
-            cur_ws.append(w)
-            cur_remote_bytes += payload
-            cur_seen_rects.add(rect_key)
+        dst_rank = w[0]
+        relay_r = dst_to_relay.get(dst_rank)
+        is_remote = relay_r is not None
+        payload = w[4] * w[5]
+        rect_key = (relay_r, w[2], w[4], w[5], w[6], w[8]) if is_remote else None
+        if cur_ws:
+            eff_payload = 0 if (not is_remote or rect_key in cur_seen_relay_rects) else payload
+            fits_h2d = max(cur_hi, hi) - cur_lo <= max_bytes
+            fits_tx = (not is_remote) or (cur_remote_bytes + eff_payload <= max_bytes)
+            fits_lane = (not is_remote) or (cur_peer_rx.get(relay_r, 0) + eff_payload <= peer_rx_lane[relay_r][1])
+            if fits_h2d and fits_tx and fits_lane:
+                if hi > cur_hi:
+                    cur_hi = hi
+                cur_ws.append(w)
+                if is_remote and eff_payload > 0:
+                    assert rect_key is not None and relay_r is not None
+                    cur_seen_relay_rects.add(rect_key)
+                    cur_remote_bytes += eff_payload
+                    cur_peer_rx[relay_r] = cur_peer_rx.get(relay_r, 0) + eff_payload
+                continue
+            blocks.append((cur_lo, cur_hi, cur_ws))
+        cur_lo = lo
+        cur_hi = hi
+        cur_ws = [w]
+        if is_remote:
+            assert rect_key is not None and relay_r is not None
+            cur_remote_bytes = payload
+            cur_peer_rx = {relay_r: payload}
+            cur_seen_relay_rects = {rect_key}
         else:
-            if cur_ws:
-                blocks.append((cur_lo, cur_hi, cur_ws))
-            cur_lo, cur_hi, cur_ws = lo, hi, [w]
-            cur_remote_bytes = w["rows"] * w["row_bytes"]
-            cur_seen_rects = {rect_key}
+            cur_remote_bytes = 0
+            cur_peer_rx = {}
+            cur_seen_relay_rects = set()
     if cur_ws:
         blocks.append((cur_lo, cur_hi, cur_ws))
     return blocks
 
 
-def build_slot_schedule(
+def plan_global_writes(
     actor_endpoints: Sequence[EndpointIdentity],
     rollout_endpoints: Sequence[EndpointIdentity],
     source_regions: Sequence[SourceRegionSpec],
@@ -239,18 +467,13 @@ def build_slot_schedule(
     enable_replica_allgather: bool = False,
     enable_host_ipc_relay: bool = True,
     rejected_logical_params: Sequence[str] | frozenset[str] = (),
-) -> SlotSchedule:
-    """Build a verified, bounded-slot static transfer schedule.
-
-    1. Optionally groups Rollout replicas per physical host (`boot_id`) so only host
-       leaders receive cross-host writes while followers synchronize via intra-host NVLink.
-    2. Intersects every active target region against candidate Actor source regions,
-       selecting same-host Actor replicas first and hash-balancing cross-host ones.
-    3. Verifies 100% coverage per connected component of `(logical_param <-> target_param)`
-       via `validate_coverage`; any incomplete component drops cleanly to
-       `fallback_logical_params` with zero duplicate writes for fused params.
-    4. Packs each Actor rank's writes into Ping-Pong `TransferSlot`s of <= `slot_bytes`.
-    """
+    min_lane_bytes: int | None = None,
+    replica_total_bytes: int | None = None,
+) -> GlobalWritePlan:
+    """Phase 1 (runs once on rank 0): deduplicated geometry matching, exact
+    coverage proof, topology-aware owner assignment, host-level relay election,
+    grouped wave + adaptive RX lane planning, and compact int64 partitioning by
+    `src_rank`."""
     if slot_bytes <= 0:
         raise ValueError("slot_bytes must be positive")
 
@@ -266,96 +489,207 @@ def build_slot_schedule(
         ag_groups = []
     leader_ranks = set(rank_to_leader.values())
 
-    # Index sources by logical_param
-    sources_by_param: dict[str, list[SourceRegionSpec]] = defaultdict(list)
+    actor_boot_by_rank = {ep.rank: ep.boot_id for ep in actor_endpoints}
+    rollout_boot_by_rank = {ep.rank: ep.boot_id for ep in rollout_endpoints}
+    rollout_host_scope_by_rank = {ep.rank: f"{ep.hostname}:{ep.boot_id}" for ep in rollout_endpoints}
+    rollout_host_key_by_rank = {ep.rank: ep.host_key for ep in rollout_endpoints}
+
+    # 1. Index Actor sources by logical_param, pre-intern per-rank src_param_idx, and pre-group replicas
+    sorted_actor_ranks = sorted(actor_by_rank)
+    src_param_indices: dict[int, dict[str, int]] = {r: {} for r in sorted_actor_ranks}
+    src_param_tables: dict[int, list[str]] = {r: [] for r in sorted_actor_ranks}
+    sources_by_param: dict[str, list[tuple[SourceRegionSpec, int]]] = defaultdict(list)
     for src in source_regions:
-        if src.source_rank not in actor_by_rank:
-            raise ValueError(f"Unknown source rank {src.source_rank}")
-        sources_by_param[src.logical_param].append(src)
+        src_r = src.source_rank
+        if src_r not in actor_by_rank:
+            raise ValueError(f"Unknown source rank {src_r}")
+        sp_map = src_param_indices[src_r]
+        sp_name = src.source_param
+        sp_idx = sp_map.get(sp_name)
+        if sp_idx is None:
+            sp_list = src_param_tables[src_r]
+            sp_idx = len(sp_list)
+            sp_map[sp_name] = sp_idx
+            sp_list.append(sp_name)
+        sources_by_param[src.logical_param].append((src, sp_idx))
 
-    # Index leader targets by (target_rank, target_param) and logical_param
-    targets_by_logical: dict[str, list[TargetRegionSpec]] = defaultdict(list)
-    target_layouts_by_rank: dict[int, dict[str, dict]] = defaultdict(dict)
-    for tgt in target_regions:
-        if tgt.target_rank not in rollout_by_rank:
-            raise ValueError(f"Unknown target rank {tgt.target_rank}")
-        if tgt.target_rank not in leader_ranks:
-            continue
-        targets_by_logical[tgt.logical_param].append(tgt)
-        target_layouts_by_rank[tgt.target_rank][tgt.target_param] = {"nbytes": tgt.nbytes, "dtype": tgt.dtype}
-
-    # Resolve intersections & topology-aware owner selection per logical parameter,
-    # while recording the bipartite graph `(logical_param) <-> (dst_rank, target_param)`.
-    writes_by_rank_param: dict[tuple[int, str], list[dict]] = defaultdict(list)
-    graph: dict[tuple, set[tuple]] = defaultdict(set)
-    candidate_logical_params = sorted(targets_by_logical.keys())
-
-    write_counter = 0
-    for logical_param in candidate_logical_params:
-        l_node = ("logical", logical_param)
-        for tgt in targets_by_logical[logical_param]:
-            t_node = ("target", tgt.target_rank, tgt.target_param)
-            graph[l_node].add(t_node)
-            graph[t_node].add(l_node)
-
-        src_list = sources_by_param.get(logical_param, ())
-        if not src_list:
-            continue
-        # Group identical logical source shards across DP/CP/EDP replicas
-        replicas_by_shard: dict[tuple, list[SourceRegionSpec]] = defaultdict(list)
-        for src in src_list:
+    shards_by_logical: dict[str, tuple[_ShardReplicaGroup, ...]] = {}
+    for logical_param, src_list in sources_by_param.items():
+        replicas_by_shard: dict[tuple, list[tuple[SourceRegionSpec, int]]] = defaultdict(list)
+        for src, sp_idx in src_list:
             key = (src.region.shard.offset, src.region.shard.shape, src.dtype, src.quant_mode)
-            replicas_by_shard[key].append(src)
-
-        for tgt in targets_by_logical[logical_param]:
-            dst_ep = rollout_by_rank[tgt.target_rank]
-            for shard_key, replica_specs in sorted(replicas_by_shard.items()):
-                rep_spec0 = replica_specs[0]
-                if rep_spec0.dtype != tgt.dtype:
-                    continue
-                # Quick geometric intersection test on representative replica
-                probe = region_write(rep_spec0.region, tgt.region, id="probe")
-                if probe is None:
-                    continue
-                owner_ep = select_source_owner(
-                    [actor_by_rank[s.source_rank] for s in replica_specs],
-                    dst_ep,
-                    f"{logical_param}:{shard_key[0]}:{shard_key[1]}",
-                    group_remote_by_host=enable_host_ipc_relay,
+            replicas_by_shard[key].append((src, sp_idx))
+        groups: list[_ShardReplicaGroup] = []
+        for shard_key, entries in sorted(replicas_by_shard.items()):
+            ordered = tuple(sorted(entries, key=lambda item: item[0].source_rank))
+            by_boot_lists: dict[str, list[tuple[SourceRegionSpec, int]]] = defaultdict(list)
+            for item in ordered:
+                b = actor_boot_by_rank[item[0].source_rank]
+                if b:
+                    by_boot_lists[b].append(item)
+            rep0 = ordered[0][0]
+            groups.append(
+                _ShardReplicaGroup(
+                    ordered_entries=ordered,
+                    by_boot={b: tuple(v) for b, v in by_boot_lists.items()},
+                    key_str=f"{logical_param}:{shard_key[0]}:{shard_key[1]}",
+                    rep0=rep0,
+                    uniform_region=all(s.region == rep0.region for s, _ in ordered),
                 )
-                chosen = next(s for s in replica_specs if s.source_rank == owner_ep.rank)
-                w = region_write(
-                    chosen.region,
-                    tgt.region,
-                    id=f"w{write_counter}",
-                    source_rank=chosen.source_rank,
-                    source_param=chosen.source_param,
-                    target_rank=tgt.target_rank,
-                    param=tgt.target_param,
-                    logical_param=logical_param,
-                    itemsize=chosen.region.itemsize,
-                    quant_mode=chosen.quant_mode,
-                )
-                if w is not None:
-                    write_counter += 1
-                    writes_by_rank_param[(tgt.target_rank, tgt.target_param)].append(w)
+            )
+        shards_by_logical[logical_param] = tuple(groups)
 
-    # Prove 100% coverage per connected component of `(logical_param <-> (dst_rank, target_param))`.
-    # Guarantees:
-    # 1. Fused SGLang params (`qkv_proj`, `gate_up_proj`, `w13_weight`) emit each write ONCE.
-    # 2. If any constituent logical param is missing or incomplete, the entire fused component
-    #    drops atomically into `fallback_logical_params` (never partially overwritten).
-    max_source_rank = max(actor_by_rank) + 1 if actor_by_rank else 1
+    # 2. Group leader target regions by (dst_rank, target_param)
+    targets_by_rank_param: dict[tuple[int, str], list[TargetRegionSpec]] = defaultdict(list)
+    target_meta_by_rank_param: dict[tuple[int, str], tuple[int, str]] = {}
+    seen_logical_targets: set[str] = set()
+
+    for tgt in target_regions:
+        tr = tgt.target_rank
+        if tr not in rollout_by_rank:
+            raise ValueError(f"Unknown target rank {tr}")
+        if tr not in leader_ranks:
+            continue
+        rp = (tr, tgt.target_param)
+        targets_by_rank_param[rp].append(tgt)
+        target_meta_by_rank_param[rp] = (tgt.nbytes, tgt.dtype)
+        seen_logical_targets.add(tgt.logical_param)
+
+    # 3. Deduplicated template geometry matching & validate_coverage (1x per unique target layout)
+    quant_index: dict[str | None, int] = {None: 0}
+    quant_table: list[str | None] = [None]
+
+    geom_id_by_key: dict[tuple, int] = {}
+    geom_target_param: list[str] = []
+    geom_target_nbytes: list[int] = []
+    geom_covered: list[bool] = []
+    geom_templates: list[tuple] = []
+    dst_ranks_by_geom: list[list[int]] = []
+    graph: dict[tuple, set[tuple]] = defaultdict(set)
+
+    for (dst_rank, target_param), tgts in targets_by_rank_param.items():
+        nbytes, dtype = target_meta_by_rank_param[(dst_rank, target_param)]
+        if len(tgts) == 1:
+            t0 = tgts[0]
+            r0 = t0.region
+            s0 = r0.shard
+            keys_tuple = (
+                (
+                    t0.logical_param,
+                    s0.offset,
+                    s0.shape,
+                    s0.storage_offset,
+                    r0.row_stride,
+                    r0.itemsize,
+                    r0.storage_offset,
+                ),
+            )
+            ordered_tgts: list[TargetRegionSpec] | None = None
+        else:
+            key_list = [
+                (
+                    t.logical_param,
+                    t.region.shard.offset,
+                    t.region.shard.shape,
+                    t.region.shard.storage_offset,
+                    t.region.row_stride,
+                    t.region.itemsize,
+                    t.region.storage_offset,
+                )
+                for t in tgts
+            ]
+            is_sorted = True
+            prev_k = key_list[0]
+            for k in key_list[1:]:
+                if k < prev_k:
+                    is_sorted = False
+                    break
+                prev_k = k
+            if is_sorted:
+                keys_tuple = tuple(key_list)
+                ordered_tgts = None
+            else:
+                paired = sorted(zip(key_list, range(len(tgts)), strict=True))
+                keys_tuple = tuple(k for k, _ in paired)
+                ordered_tgts = [tgts[i] for _, i in paired]
+
+        geom_key = (target_param, nbytes, dtype, keys_tuple)
+        gid = geom_id_by_key.get(geom_key)
+        if gid is not None:
+            dst_ranks_by_geom[gid].append(dst_rank)
+            continue
+
+        gid = len(geom_target_param)
+        geom_id_by_key[geom_key] = gid
+        geom_target_param.append(target_param)
+        geom_target_nbytes.append(nbytes)
+        dst_ranks_by_geom.append([dst_rank])
+
+        g_node = ("geom", gid)
+        g_adj = graph[g_node]
+        iter_tgts = tgts if ordered_tgts is None else ordered_tgts
+        probe_writes: list[dict] = []
+        tmpl_entries: list[tuple] = []
+        idx = 0
+        for t in iter_tgts:
+            l_node = ("logical", t.logical_param)
+            g_adj.add(l_node)
+            graph[l_node].add(g_node)
+            shard_groups = shards_by_logical.get(t.logical_param)
+            if not shard_groups:
+                continue
+            for sg in shard_groups:
+                if sg.rep0.dtype != t.dtype:
+                    continue
+                w = region_write(sg.rep0.region, t.region, id=f"t{idx}", source_rank=0, param=target_param)
+                if w is None:
+                    continue
+                idx += 1
+                probe_writes.append(w)
+                q_mode = sg.rep0.quant_mode
+                q_idx = quant_index.get(q_mode)
+                if q_idx is None:
+                    q_idx = len(quant_table)
+                    quant_index[q_mode] = q_idx
+                    quant_table.append(q_mode)
+                tmpl_entries.append(
+                    (
+                        sg,
+                        t,
+                        w["src_offset"],
+                        w["src_stride"],
+                        w["dst_offset"],
+                        w["dst_stride"],
+                        w["rows"],
+                        w["row_bytes"],
+                        sg.rep0.region.itemsize,
+                        q_idx,
+                    )
+                )
+
+        is_covered = False
+        if probe_writes:
+            layout = {target_param: {"nbytes": nbytes, "dtype": dtype}}
+            try:
+                covered = validate_coverage(probe_writes, layout, source_world_size=1)
+                is_covered = target_param in covered
+            except ValueError:
+                is_covered = False
+        geom_covered.append(is_covered)
+        geom_templates.append(tuple(tmpl_entries) if is_covered else ())
+
+    # 4. Connected-component atomic fallback check over `(logical_param <-> geom_id)`
     rejected_set = frozenset(rejected_logical_params)
     direct_logical: set[str] = set()
-    verified_writes: list[dict] = []
+    accepted_geoms: list[int] = []
     visited: set[tuple] = set()
+
     for start_node in sorted(graph):
         if start_node in visited:
             continue
         stack = [start_node]
         comp_logical: list[str] = []
-        comp_targets: list[tuple[int, str]] = []
+        comp_geoms: list[int] = []
         while stack:
             node = stack.pop()
             if node in visited:
@@ -364,52 +698,125 @@ def build_slot_schedule(
             if node[0] == "logical":
                 comp_logical.append(node[1])
             else:
-                comp_targets.append((node[1], node[2]))
-            stack.extend(graph[node] - visited)
-        if not comp_logical or not comp_targets:
+                comp_geoms.append(node[1])
+            for nb in graph[node]:
+                if nb not in visited:
+                    stack.append(nb)
+        if not comp_logical or not comp_geoms:
             continue
-        if any(lp in rejected_set or not sources_by_param.get(lp) for lp in comp_logical):
+        if any(lp in rejected_set or lp not in shards_by_logical for lp in comp_logical):
             continue
-        ok = True
-        comp_writes: list[dict] = []
-        for dst_rank, target_param in sorted(comp_targets):
-            ws = writes_by_rank_param.get((dst_rank, target_param), [])
-            if not ws:
-                ok = False
-                break
-            layout = {target_param: target_layouts_by_rank[dst_rank][target_param]}
-            try:
-                covered = validate_coverage(ws, layout, source_world_size=max_source_rank)
-                if target_param not in covered:
-                    ok = False
-                    break
-            except ValueError:
-                ok = False
-                break
-            comp_writes.extend(ws)
-        if ok:
+        if all(geom_covered[gid] for gid in comp_geoms):
             direct_logical.update(comp_logical)
-            verified_writes.extend(comp_writes)
+            accepted_geoms.extend(sorted(comp_geoms))
 
-    universe = set(all_logical_params) if all_logical_params is not None else set(targets_by_logical.keys())
+    universe = set(all_logical_params) if all_logical_params is not None else seen_logical_targets
     fallback_logical = frozenset(universe - direct_logical)
 
-    # Optional host-level cross-node RDMA deduplication + same-host CUDA-IPC rx_buf relay:
-    # When multiple Rollout ranks on the same destination host need bytes from `src_rank`,
-    # elect one balanced `relay_rank` on that host per `(src_rank, dst_host_key)` so `src_rank`
-    # sends each unique source slice ONCE over RDMA into `relay_rank.rx_buf[ping]` and same-host
-    # followers scatter directly from `relay_rank.rx_buf[ping]` over NVLink (0 extra GPU VRAM).
-    remote_dsts_by_src_host: dict[tuple[int, str], set[int]] = defaultdict(set)
-    for w in verified_writes:
-        src_r, dst_r = w["source_rank"], w["target_rank"]
-        if not same_host(actor_by_rank[src_r], rollout_by_rank[dst_r]):
-            remote_dsts_by_src_host[(src_r, rollout_by_rank[dst_r].host_key)].add(dst_r)
+    # Single-replica direct / total bytes for accurate coverage reporting
+    rep0_id = min((ep.replica_id for ep in rollout_endpoints), default=0)
+    rep0_ranks = {ep.rank for ep in rollout_endpoints if ep.replica_id == rep0_id}
+    direct_replica_bytes = 0
+    for gid in accepted_geoms:
+        nb = geom_target_nbytes[gid]
+        for dst_r in dst_ranks_by_geom[gid]:
+            if dst_r in rep0_ranks:
+                direct_replica_bytes += nb
+    if replica_total_bytes is not None:
+        total_replica_bytes = int(replica_total_bytes)
+    else:
+        total_replica_bytes = sum(
+            nb for (dst_r, _), (nb, _) in target_meta_by_rank_param.items() if dst_r in rep0_ranks
+        )
 
-    remote_relay_for: dict[tuple[int, str], int] = {}
+    # 5. Materialize compact per-src_rank int64 write arrays & gather remote topology stats
+    dst_param_index: dict[str, int] = {}
+    dst_param_table: list[str] = []
+    src_write_arrays: dict[int, array] = {r: array("q") for r in sorted_actor_ranks}
+    remote_dsts_by_src_host: dict[tuple[int, tuple[str, str]], set[int]] = defaultdict(set)
+    # Per-(src_r, dst_host_key) deduplicated demand (when relay on) or per-(src_r, dst_rank) demand (relay off)
+    remote_demand_keyed: dict[tuple[int, Any], int] = defaultdict(int)
+    remote_min_unit_keyed: dict[tuple[int, Any], int] = defaultdict(int)
+
+    blake2b = hashlib.blake2b
+    for gid in accepted_geoms:
+        target_param = geom_target_param[gid]
+        dst_p_idx = dst_param_index.get(target_param)
+        if dst_p_idx is None:
+            dst_p_idx = len(dst_param_table)
+            dst_param_index[target_param] = dst_p_idx
+            dst_param_table.append(target_param)
+
+        tmpl_entries = geom_templates[gid]
+        # Per-gid dedup set stays O(replicas_per_host) while giving exact deduplicated host RDMA demand.
+        seen_gid_remote: set[tuple[int, Any, int, int, int, int, int, int]] = set()
+        for dst_rank in sorted(dst_ranks_by_geom[gid]):
+            dst_boot = rollout_boot_by_rank[dst_rank]
+            dst_scope = rollout_host_scope_by_rank[dst_rank]
+            dst_hkey = rollout_host_key_by_rank[dst_rank]
+            for sg, t_spec, src_off, src_stride, dst_off, dst_stride, rows, row_bytes, itemsize, q_idx in tmpl_entries:
+                local_pool = sg.by_boot.get(dst_boot) if dst_boot else None
+                is_local_pool = bool(local_pool)
+                pool = local_pool if is_local_pool else sg.ordered_entries
+                if len(pool) == 1:
+                    chosen, src_p_idx = pool[0]
+                else:
+                    scope = dst_scope if (enable_host_ipc_relay and not is_local_pool) else str(dst_rank)
+                    digest = blake2b(f"{sg.key_str}:{scope}".encode(), digest_size=8).digest()
+                    chosen, src_p_idx = pool[int.from_bytes(digest, "little") % len(pool)]
+
+                if not sg.uniform_region and chosen.region != sg.rep0.region:
+                    w = region_write(chosen.region, t_spec.region)
+                    if w is None:
+                        continue
+                    c_src_off = w["src_offset"]
+                    c_src_stride = w["src_stride"]
+                    c_dst_off = w["dst_offset"]
+                    c_dst_stride = w["dst_stride"]
+                    c_rows = w["rows"]
+                    c_row_bytes = w["row_bytes"]
+                else:
+                    c_src_off = src_off
+                    c_src_stride = src_stride
+                    c_dst_off = dst_off
+                    c_dst_stride = dst_stride
+                    c_rows = rows
+                    c_row_bytes = row_bytes
+
+                src_r = chosen.source_rank
+                is_same_host = bool(dst_boot) and actor_boot_by_rank[src_r] == dst_boot
+                if not is_same_host:
+                    remote_dsts_by_src_host[(src_r, dst_hkey)].add(dst_rank)
+                    d_target: Any = dst_hkey if enable_host_ipc_relay else dst_rank
+                    d_rect = (src_r, d_target, src_p_idx, c_src_off, c_rows, c_row_bytes, c_src_stride, itemsize)
+                    if d_rect not in seen_gid_remote:
+                        seen_gid_remote.add(d_rect)
+                        remote_demand_keyed[(src_r, d_target)] += c_rows * c_row_bytes
+                    # Largest indivisible unit: itemsize for 1D contiguous, single row_bytes for 2D strided
+                    unit = itemsize if (c_rows == 1 and c_src_stride == c_row_bytes == c_dst_stride) else c_row_bytes
+                    if unit > remote_min_unit_keyed[(src_r, d_target)]:
+                        remote_min_unit_keyed[(src_r, d_target)] = unit
+
+                src_write_arrays[src_r].extend(
+                    (
+                        dst_rank,
+                        src_p_idx,
+                        dst_p_idx,
+                        c_src_off,
+                        c_dst_off,
+                        c_rows,
+                        c_row_bytes,
+                        c_src_stride,
+                        c_dst_stride,
+                        itemsize,
+                        q_idx,
+                    )
+                )
+
+    # 6. Optional host-level cross-node RDMA deduplication + balanced 1-to-1 relay election
+    remote_relay_for: dict[tuple[int, tuple[str, str]], int] = {}
     if enable_host_ipc_relay:
         relay_load: dict[int, int] = defaultdict(int)
-        # Assign more constrained (smaller consumer set) pairs first to achieve 1-to-1 bijection
-        # across GPUs on the destination host (e.g. TP0/TP1 groups before all-GPU MoE groups).
         ordered_pairs = sorted(
             remote_dsts_by_src_host.items(),
             key=lambda item: (len(item[1]), item[0][1], item[0][0]),
@@ -419,97 +826,306 @@ def build_slot_schedule(
             relay_load[chosen_relay] += 1
             remote_relay_for[(src_r, host_key)] = chosen_relay
 
-    def _effective_remote_dst(src_r: int, dst_r: int) -> int:
+    dst_to_relay_by_src: dict[int, dict[int, int]] = {r: {} for r in sorted_actor_ranks}
+    remote_senders_by_relay: dict[int, set[int]] = defaultdict(set)
+    demand_by_src_relay: dict[tuple[int, int], int] = {}
+    min_unit_by_src_relay: dict[tuple[int, int], int] = {}
+    relay_links_set: set[tuple[int, int, int]] = set()
+
+    for (src_r, host_key), dsts in remote_dsts_by_src_host.items():
         if enable_host_ipc_relay:
-            return remote_relay_for[(src_r, rollout_by_rank[dst_r].host_key)]
-        return dst_r
+            relay_r = remote_relay_for[(src_r, host_key)]
+            remote_senders_by_relay[relay_r].add(src_r)
+            demand_by_src_relay[(src_r, relay_r)] = remote_demand_keyed[(src_r, host_key)]
+            min_unit_by_src_relay[(src_r, relay_r)] = remote_min_unit_keyed[(src_r, host_key)]
+            for dst_r in dsts:
+                dst_to_relay_by_src[src_r][dst_r] = relay_r
+                if dst_r != relay_r:
+                    relay_links_set.add((src_r, relay_r, dst_r))
+        else:
+            for dst_r in dsts:
+                dst_to_relay_by_src[src_r][dst_r] = dst_r
+                remote_senders_by_relay[dst_r].add(src_r)
+                demand_by_src_relay[(src_r, dst_r)] = remote_demand_keyed[(src_r, dst_r)]
+                min_unit_by_src_relay[(src_r, dst_r)] = remote_min_unit_keyed[(src_r, dst_r)]
 
-    # Compute per-(src, relay_dst) non-overlapping RX lanes inside each relay_dst's fixed rx_buf[ping]
-    # so K concurrent cross-host senders never overwrite each other in rx_buf[ping].
-    remote_senders_by_dst: dict[int, set[int]] = defaultdict(set)
-    for w in verified_writes:
-        src_r, dst_r = w["source_rank"], w["target_rank"]
-        if not same_host(actor_by_rank[src_r], rollout_by_rank[dst_r]):
-            remote_senders_by_dst[_effective_remote_dst(src_r, dst_r)].add(src_r)
+    # 7. Grouped sender waves (Latin square across hosts/ranks) + Demand-weighted adaptive RX lanes
+    eff_min_lane = _resolve_min_lane_bytes(slot_bytes, min_lane_bytes)
+    num_waves = 1
+    if eff_min_lane > 0 and remote_senders_by_relay:
+        max_needed_waves = 1
+        for relay_r, senders in remote_senders_by_relay.items():
+            if len(senders) <= 1:
+                continue
+            needed_buf = sum(
+                min(eff_min_lane, max(65536 if slot_bytes >= 65536 else 1, demand_by_src_relay[(s, relay_r)]))
+                for s in senders
+            )
+            w_req = max(1, math.ceil(needed_buf / slot_bytes))
+            w_req = min(w_req, len(senders))
+            if w_req > max_needed_waves:
+                max_needed_waves = w_req
+        num_waves = max_needed_waves
 
-    # (src_rank, relay_dst_rank) -> (rx_lane_offset, rx_lane_capacity)
-    peer_rx_lane: dict[tuple[int, int], tuple[int, int]] = {}
-    for relay_dst, senders in remote_senders_by_dst.items():
-        ordered_senders = sorted(senders)
-        n_senders = len(ordered_senders)
-        # Align each lane to 64 KiB boundary while staying strictly inside slot_bytes
-        raw_lane = slot_bytes // n_senders
-        lane_cap = max(4096, (raw_lane // 65536) * 65536) if raw_lane >= 65536 else max(1, raw_lane)
-        for idx, s_rank in enumerate(ordered_senders):
-            peer_rx_lane[(s_rank, relay_dst)] = (idx * lane_cap, lane_cap)
+    active_remote_srcs = sorted({s for senders in remote_senders_by_relay.values() for s in senders})
+    active_remote_relays = sorted(remote_senders_by_relay.keys())
+    src_hosts = sorted({actor_by_rank[r].host_key for r in active_remote_srcs})
+    dst_hosts = sorted({rollout_by_rank[r].host_key for r in active_remote_relays})
+    src_host_idx_map = {hk: i for i, hk in enumerate(src_hosts)}
+    dst_host_idx_map = {hk: i for i, hk in enumerate(dst_hosts)}
 
-    # Bin-pack verified writes per Actor source_rank into TransferSlots <= slot_bytes
-    writes_by_src: dict[int, list[dict]] = defaultdict(list)
-    for w in verified_writes:
-        src_r, dst_r = w["source_rank"], w["target_rank"]
-        eff_max = slot_bytes
-        if not same_host(actor_by_rank[src_r], rollout_by_rank[dst_r]):
-            eff_dst = _effective_remote_dst(src_r, dst_r)
-            eff_max = min(eff_max, peer_rx_lane[(src_r, eff_dst)][1])
-        for piece in _split_row_chunks(w, eff_max):
-            writes_by_src[piece["source_rank"]].append(piece)
+    relay_wave_by_src: dict[int, dict[int, int]] = {r: {} for r in sorted_actor_ranks}
+    if num_waves <= 1:
+        num_waves = 1
+        for relay_r, senders in remote_senders_by_relay.items():
+            for s in senders:
+                relay_wave_by_src[s][relay_r] = 0
+    else:
 
-    slots_by_src: dict[int, list[TransferSlot]] = {r: [] for r in sorted(actor_by_rank)}
-    slots_by_dst: dict[int, list[TransferSlot]] = {r: [] for r in sorted(rollout_by_rank)}
+        def _assign_groups(
+            ranks: Sequence[int],
+            ep_by_rank: Mapping[int, EndpointIdentity],
+            host_idx_map: Mapping[tuple[str, str], int],
+            by_host: bool,
+        ) -> dict[int, int]:
+            if by_host and len(host_idx_map) >= num_waves:
+                return {r: host_idx_map[ep_by_rank[r].host_key] % num_waves for r in ranks}
+            return {r: idx % num_waves for idx, r in enumerate(ranks)}
+
+        # Prefer host-level Latin square so 100% of host NICs stay active in every wave;
+        # fall back to rank-interleaved grouping if host placement leaves any receiver wave overloaded.
+        src_grp = _assign_groups(active_remote_srcs, actor_by_rank, src_host_idx_map, by_host=True)
+        dst_grp = _assign_groups(active_remote_relays, rollout_by_rank, dst_host_idx_map, by_host=True)
+
+        def _max_wave_fanin(sg: Mapping[int, int], dg: Mapping[int, int]) -> int:
+            counts: dict[tuple[int, int], int] = defaultdict(int)
+            for relay_r, senders in remote_senders_by_relay.items():
+                d = dg[relay_r]
+                for s in senders:
+                    w = (d - sg[s]) % num_waves
+                    counts[(w, relay_r)] += 1
+            return max(counts.values(), default=0)
+
+        max_fan_in = max((len(senders) for senders in remote_senders_by_relay.values()), default=0)
+        ideal_wave_fan = math.ceil(max_fan_in / num_waves)
+        if _max_wave_fanin(src_grp, dst_grp) > ideal_wave_fan + 1:
+            src_grp = _assign_groups(active_remote_srcs, actor_by_rank, src_host_idx_map, by_host=False)
+            dst_grp = _assign_groups(active_remote_relays, rollout_by_rank, dst_host_idx_map, by_host=False)
+
+        used_waves: set[int] = set()
+        raw_wave: dict[tuple[int, int], int] = {}
+        for relay_r, senders in remote_senders_by_relay.items():
+            d = dst_grp[relay_r]
+            for s in senders:
+                w = (d - src_grp[s]) % num_waves
+                raw_wave[(s, relay_r)] = w
+                used_waves.add(w)
+        wave_remap = {old_w: new_w for new_w, old_w in enumerate(sorted(used_waves))}
+        num_waves = max(1, len(wave_remap))
+        for (s, relay_r), old_w in raw_wave.items():
+            relay_wave_by_src[s][relay_r] = wave_remap[old_w]
+
+    # Allocate demand-weighted adaptive RX lanes independently per (wave_id, relay_r)
+    senders_by_wave_relay: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for relay_r, senders in remote_senders_by_relay.items():
+        for s in senders:
+            w = relay_wave_by_src[s][relay_r]
+            senders_by_wave_relay[(w, relay_r)].append(s)
+
+    peer_rx_lanes_by_src: dict[int, dict[int, tuple[int, int]]] = {r: {} for r in sorted_actor_ranks}
+    for (_w, relay_r), wave_senders in senders_by_wave_relay.items():
+        w_demands = {s: demand_by_src_relay[(s, relay_r)] for s in wave_senders}
+        w_mins = {s: min_unit_by_src_relay[(s, relay_r)] for s in wave_senders}
+        lanes = _allocate_adaptive_rx_lanes(wave_senders, w_demands, w_mins, slot_bytes)
+        for s, lane in lanes.items():
+            peer_rx_lanes_by_src[s][relay_r] = lane
+
+    # 8. Host- and rank-rotated peer write ordering per Actor rank to eliminate lockstep all-to-one Incast
+    n_dst_hosts = max(1, len(dst_hosts))
+    n_rollout_ranks = max(1, (max(rollout_by_rank) + 1) if rollout_by_rank else 1)
+    peer_order_by_src: dict[int, tuple[int, ...]] = {}
+    for src_r in sorted_actor_ranks:
+        my_relays = sorted(peer_rx_lanes_by_src[src_r].keys())
+        if len(my_relays) <= 1:
+            peer_order_by_src[src_r] = tuple(my_relays)
+            continue
+        src_h_idx = src_host_idx_map.get(actor_by_rank[src_r].host_key, src_r)
+        peer_order_by_src[src_r] = tuple(
+            sorted(
+                my_relays,
+                key=lambda rr: (
+                    (dst_host_idx_map[rollout_by_rank[rr].host_key] - src_h_idx) % n_dst_hosts,
+                    (rr - src_r) % n_rollout_ranks,
+                    rr,
+                ),
+            )
+        )
+
+    fp = fingerprint(
+        {
+            "slot_bytes": slot_bytes,
+            "enable_host_ipc_relay": enable_host_ipc_relay,
+            "num_waves": num_waves,
+            "actors": [(ep.rank, ep.host_key, ep.local_rank) for ep in sorted(actor_endpoints, key=lambda e: e.rank)],
+            "rollouts": [
+                (ep.rank, ep.host_key, ep.local_rank, ep.replica_id, ep.pp_rank, ep.tp_rank)
+                for ep in sorted(rollout_endpoints, key=lambda e: e.rank)
+            ],
+            "direct": sorted(direct_logical),
+            "fallback": sorted(fallback_logical),
+        }
+    )
+
+    return GlobalWritePlan(
+        topology_fingerprint=fp,
+        slot_bytes=slot_bytes,
+        direct_logical_params=frozenset(direct_logical),
+        fallback_logical_params=fallback_logical,
+        host_allgather_groups=tuple(ag_groups),
+        rank_to_leader=rank_to_leader,
+        dst_param_table=tuple(dst_param_table),
+        quant_table=tuple(quant_table),
+        actor_boot_by_rank=actor_boot_by_rank,
+        rollout_boot_by_rank=rollout_boot_by_rank,
+        src_param_tables={r: tuple(t) for r, t in src_param_tables.items()},
+        src_write_arrays=src_write_arrays,
+        peer_rx_lanes_by_src=peer_rx_lanes_by_src,
+        dst_to_relay_by_src=dst_to_relay_by_src,
+        relay_wave_by_src=relay_wave_by_src,
+        peer_order_by_src=peer_order_by_src,
+        relay_links=tuple(sorted(relay_links_set)),
+        num_waves=num_waves,
+        direct_replica_bytes=direct_replica_bytes,
+        total_replica_bytes=total_replica_bytes,
+    )
+
+
+def pack_source_slots(
+    src_rank: int,
+    *,
+    slot_bytes: int,
+    src_param_table: Sequence[str],
+    dst_param_table: Sequence[str],
+    quant_table: Sequence[str | None],
+    writes_data: array | bytes,
+    peer_rx_lane: Mapping[int, tuple[int, int]],
+    dst_to_relay: Mapping[int, int] | None = None,
+    relay_wave: Mapping[int, int] | None = None,
+    peer_order: Sequence[int] | None = None,
+) -> tuple[tuple[TransferSlot, ...], int, int]:
+    """Phase 2 (runs independently in parallel on every Actor rank): split and
+    lane-aware + host-dedup bin-pack this rank's verified writes into
+    `<= slot_bytes` Ping-Pong `TransferSlot`s, partitioned by wave and ordered
+    by Incast-avoiding peer rotation.
+
+    Returns `(slots, total_local_bytes, total_remote_bytes)`.
+    """
+    if isinstance(writes_data, (bytes, bytearray, memoryview)):
+        raw = zlib.decompress(writes_data) if writes_data else b""
+        arr = _le_bytes_to_array(raw)
+    else:
+        arr = writes_data
+
+    n_ints = len(arr)
+    if n_ints == 0:
+        return (), 0, 0
+    if n_ints % _WRITE_STRIDE_INTS != 0:
+        raise ValueError(f"Corrupted write array length {n_ints} for src_rank={src_rank}")
+
+    # Backward-compatible default: when dst_to_relay is omitted, remote dst_ranks map to themselves
+    eff_dst_to_relay: Mapping[int, int] = dst_to_relay if dst_to_relay is not None else {r: r for r in peer_rx_lane}
+    eff_relay_wave: Mapping[int, int] = relay_wave if relay_wave is not None else {}
+    peer_rank_pos: dict[int, int] = {r: i for i, r in enumerate(peer_order)} if peer_order else {}
+
+    # 1. Split oversized writes with independent H2D span & RX lane payload limits and group by (wave, src_p, quant)
+    by_wave_src_param: dict[int, dict[tuple[int, int], list[_WriteRec]]] = defaultdict(lambda: defaultdict(list))
+    for i in range(0, n_ints, _WRITE_STRIDE_INTS):
+        dst_rank = arr[i]
+        src_p_idx = arr[i + 1]
+        dst_p_idx = arr[i + 2]
+        src_off = arr[i + 3]
+        dst_off = arr[i + 4]
+        rows = arr[i + 5]
+        row_bytes = arr[i + 6]
+        src_stride = arr[i + 7]
+        dst_stride = arr[i + 8]
+        itemsize = arr[i + 9]
+        q_idx = arr[i + 10]
+
+        relay_r = eff_dst_to_relay.get(dst_rank)
+        if relay_r is not None:
+            lane = peer_rx_lane[relay_r]
+            max_payload = min(slot_bytes, lane[1])
+            wave_id = eff_relay_wave.get(relay_r, 0)
+        else:
+            max_payload = slot_bytes
+            wave_id = 0
+        rec: _WriteRec = (dst_rank, dst_p_idx, src_off, dst_off, rows, row_bytes, src_stride, dst_stride, itemsize)
+        bucket = by_wave_src_param[wave_id][(src_p_idx, q_idx)]
+        span_bytes = (rows - 1) * src_stride + row_bytes
+        if span_bytes <= slot_bytes and rows * row_bytes <= max_payload:
+            bucket.append(rec)
+        else:
+            bucket.extend(_split_row_chunks_rec(rec, slot_bytes, max_payload))
+
+    # 2. Lane-aware + host-dedup block coalescing & slot bin-packing per wave
+    slots: list[TransferSlot] = []
     total_local_bytes = 0
     total_remote_bytes = 0
+    slot_id = 0
 
-    for src_rank in sorted(actor_by_rank):
-        src_ep = actor_by_rank[src_rank]
-        # Group writes by (source_param, quant_mode) so each contiguous source chunk H2Ds once
-        by_src_param: dict[tuple[str, str | None], list[dict]] = defaultdict(list)
-        for w in writes_by_src.get(src_rank, ()):
-            by_src_param[(w["source_param"], w["quant_mode"])].append(w)
-
-        slot_id = 0
-        # Open accumulator for current slot
-        cur_chunks: list[tuple[str, int, int, int]] = []  # (source_param, param_byte_off, buf_byte_off, nbytes)
+    for wave_id in sorted(by_wave_src_param):
+        by_src_param = by_wave_src_param[wave_id]
+        cur_chunks: list[tuple[str, int, int, int]] = []
         cur_h2d_used = 0
         cur_tx_used = 0
-        cur_peer_rx_used: dict[int, int] = defaultdict(int)
+        cur_peer_rx_used: dict[int, int] = {}
         cur_quant: str | None = None
         cur_local: dict[int, list[RectOp]] = defaultdict(list)
-        # relay_rank -> list of deduplicated (pack_op, nbytes)
-        cur_remote_packs_by_relay: dict[int, list[tuple[RectOp, int]]] = defaultdict(list)
-        # relay_rank -> {dst_rank -> list of (scat_op_with_rel_src_offset)}
-        cur_remote_scatters_by_relay: dict[int, dict[int, list[RectOp]]] = defaultdict(lambda: defaultdict(list))
+        # relay_rank -> list of deduplicated (rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes)
+        cur_remote_packs_by_relay: dict[int, list[tuple[int, int, int, int, int, int]]] = defaultdict(list)
+        # relay_rank -> {dst_rank -> list of (dst_param, rx_rel_off, dst_off, rows, row_bytes, dst_stride, itemsize)}
+        cur_remote_scatters_by_relay: dict[int, dict[int, list[tuple[str, int, int, int, int, int, int]]]] = (
+            defaultdict(lambda: defaultdict(list))
+        )
         # relay_rank -> {(source_param, src_off, rows, row_bytes, src_stride, itemsize): rx_rel_off}
         cur_relay_dedup: dict[int, dict[tuple[str, int, int, int, int, int], int]] = defaultdict(dict)
 
-        def flush_slot() -> None:
+        def flush_slot(cur_wave: int = wave_id) -> None:
             nonlocal slot_id, cur_chunks, cur_h2d_used, cur_tx_used, cur_peer_rx_used, cur_quant
             nonlocal cur_local, cur_remote_packs_by_relay, cur_remote_scatters_by_relay, cur_relay_dedup
             nonlocal total_local_bytes, total_remote_bytes
             if not cur_local and not cur_remote_packs_by_relay:
                 return
+
             remote_packs: list[RectOp] = []
             remote_writes: list[PeerWriteOp] = []
             remote_scatters: dict[int, tuple[RectOp, ...]] = {}
             relay_followers: dict[int, tuple[int, ...]] = {}
             relay_sources: dict[int, int] = {}
             tx_cursor = 0
-            for relay_rank in sorted(cur_remote_packs_by_relay):
+
+            ordered_relays = sorted(
+                cur_remote_packs_by_relay.keys(),
+                key=lambda rr: (peer_rank_pos.get(rr, len(peer_rank_pos)), rr),
+            )
+            for relay_rank in ordered_relays:
                 pack_items = cur_remote_packs_by_relay[relay_rank]
                 peer_start = tx_cursor
-                lane_base, lane_cap = peer_rx_lane[(src_rank, relay_rank)]
+                lane_base, lane_cap = peer_rx_lane[relay_rank]
                 rx_cursor = 0
-                for pack_op, nbytes in pack_items:
+                for rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes in pack_items:
                     remote_packs.append(
                         RectOp(
-                            src_key=pack_op.src_key,
+                            src_key="h2d_buf",
                             dst_key="tx_buf",
-                            src_offset=pack_op.src_offset,
+                            src_offset=rel_src_off,
                             dst_offset=tx_cursor,
-                            rows=pack_op.rows,
-                            row_bytes=pack_op.row_bytes,
-                            src_stride=pack_op.src_stride,
-                            dst_stride=pack_op.row_bytes,
-                            itemsize=pack_op.itemsize,
+                            rows=rows,
+                            row_bytes=row_bytes,
+                            src_stride=src_stride,
+                            dst_stride=row_bytes,
+                            itemsize=itemsize,
                         )
                     )
                     tx_cursor += nbytes
@@ -531,16 +1147,18 @@ def build_slot_schedule(
                     shifted = tuple(
                         RectOp(
                             src_key="rx_buf",
-                            dst_key=op.dst_key,
-                            src_offset=lane_base + op.src_offset,
-                            dst_offset=op.dst_offset,
-                            rows=op.rows,
-                            row_bytes=op.row_bytes,
-                            src_stride=op.row_bytes,
-                            dst_stride=op.dst_stride,
-                            itemsize=op.itemsize,
+                            dst_key=dst_param,
+                            src_offset=lane_base + rx_rel_off,
+                            dst_offset=dst_off,
+                            rows=rows,
+                            row_bytes=row_bytes,
+                            src_stride=row_bytes,
+                            dst_stride=dst_stride,
+                            itemsize=itemsize,
                         )
-                        for op in consumers[dst_rank]
+                        for dst_param, rx_rel_off, dst_off, rows, row_bytes, dst_stride, itemsize in consumers[
+                            dst_rank
+                        ]
                     )
                     remote_scatters[dst_rank] = shifted
                     if dst_rank != relay_rank:
@@ -550,222 +1168,205 @@ def build_slot_schedule(
                     relay_followers[relay_rank] = tuple(followers)
                 total_remote_bytes += rx_cursor
 
-            for dst_rank, ops in cur_local.items():
+            for ops in cur_local.values():
                 for op in ops:
                     total_local_bytes += op.rows * op.row_bytes
 
-            slot = TransferSlot(
-                slot_id=slot_id,
-                src_rank=src_rank,
-                source_chunk=SourceChunkSpec(
-                    chunk_id=slot_id,
-                    param_slices=tuple(cur_chunks),
-                    total_bytes=cur_h2d_used,
-                    quant_mode=cur_quant,
-                ),
-                local_ipc_scatters={r: tuple(ops) for r, ops in sorted(cur_local.items())},
-                remote_packs=tuple(remote_packs),
-                remote_writes=tuple(remote_writes),
-                remote_scatters=remote_scatters,
-                relay_followers=relay_followers,
-                relay_sources=relay_sources,
+            slots.append(
+                TransferSlot(
+                    slot_id=slot_id,
+                    src_rank=src_rank,
+                    source_chunk=SourceChunkSpec(
+                        chunk_id=slot_id,
+                        param_slices=tuple(cur_chunks),
+                        total_bytes=cur_h2d_used,
+                        quant_mode=cur_quant,
+                    ),
+                    local_ipc_scatters={r: tuple(ops) for r, ops in sorted(cur_local.items())},
+                    remote_packs=tuple(remote_packs),
+                    remote_writes=tuple(remote_writes),
+                    remote_scatters=remote_scatters,
+                    relay_followers=relay_followers,
+                    relay_sources=relay_sources,
+                    wave_id=cur_wave,
+                )
             )
-            slots_by_src[src_rank].append(slot)
-            for dst_rank in sorted(
-                set(slot.local_ipc_scatters) | set(slot.remote_scatters) | set(slot.relay_followers)
-            ):
-                slots_by_dst[dst_rank].append(slot)
-
             slot_id += 1
             cur_chunks = []
             cur_h2d_used = 0
             cur_tx_used = 0
-            cur_peer_rx_used = defaultdict(int)
+            cur_peer_rx_used = {}
             cur_quant = None
             cur_local = defaultdict(list)
             cur_remote_packs_by_relay = defaultdict(list)
             cur_remote_scatters_by_relay = defaultdict(lambda: defaultdict(list))
             cur_relay_dedup = defaultdict(dict)
 
-        for (source_param, quant_mode), group_writes in sorted(by_src_param.items()):
-            for block_lo, block_hi, block_writes in _group_source_blocks(group_writes, slot_bytes):
-                need_peer_rx: dict[int, int] = defaultdict(int)
-                seen_block_keys: set[tuple[int, str, int, int, int, int, int]] = set()
-                for w in block_writes:
-                    if not same_host(src_ep, rollout_by_rank[w["target_rank"]]):
-                        relay_r = _effective_remote_dst(src_rank, w["target_rank"])
-                        dkey = (
-                            relay_r,
-                            source_param,
-                            w["src_offset"],
-                            w["rows"],
-                            w["row_bytes"],
-                            w["src_stride"],
-                            w["itemsize"],
-                        )
-                        if dkey not in seen_block_keys:
-                            seen_block_keys.add(dkey)
-                            need_peer_rx[relay_r] += w["rows"] * w["row_bytes"]
+        ordered_groups = sorted(
+            by_src_param.items(),
+            key=lambda kv: (src_param_table[kv[0][0]], "" if quant_table[kv[0][1]] is None else quant_table[kv[0][1]]),
+        )
 
-                # Check if any single block exceeds a relay peer's RX lane or total tx_buf; if so,
-                # split by unique source rectangle so identical same-host replicas stay together and dedup!
-                block_fits_lanes = (
-                    all(need <= peer_rx_lane[(src_rank, rr)][1] for rr, need in need_peer_rx.items())
-                    and sum(need_peer_rx.values()) <= slot_bytes
+        for (src_p_idx, q_idx), group_writes in ordered_groups:
+            source_param = src_param_table[src_p_idx]
+            quant_mode = quant_table[q_idx]
+            for block_lo, block_hi, block_ws in _group_source_blocks(
+                group_writes, slot_bytes, peer_rx_lane, eff_dst_to_relay
+            ):
+                block_bytes = block_hi - block_lo
+                block_peer_rx: dict[int, int] = {}
+                block_tx = 0
+                block_seen: set[tuple[int, str, int, int, int, int, int]] = set()
+                for w in block_ws:
+                    relay_r = eff_dst_to_relay.get(w[0])
+                    if relay_r is not None:
+                        rkey = (source_param, w[2], w[4], w[5], w[6], w[8])
+                        full_k = (relay_r, *rkey)
+                        if rkey not in cur_relay_dedup[relay_r] and full_k not in block_seen:
+                            block_seen.add(full_k)
+                            nbytes = w[4] * w[5]
+                            block_tx += nbytes
+                            block_peer_rx[relay_r] = block_peer_rx.get(relay_r, 0) + nbytes
+
+                lane_overflow = any(
+                    cur_peer_rx_used.get(rr, 0) + need > peer_rx_lane[rr][1] for rr, need in block_peer_rx.items()
                 )
-                if block_fits_lanes:
-                    sub_blocks = [(block_lo, block_hi, block_writes)]
-                else:
-                    grouped_rect: dict[tuple[int, int, int, int, int], list[dict]] = defaultdict(list)
-                    for w in block_writes:
-                        rkey = (w["src_offset"], w["rows"], w["row_bytes"], w["src_stride"], w["itemsize"])
-                        grouped_rect[rkey].append(w)
-                    sub_blocks = []
-                    for rkey, ws in sorted(grouped_rect.items()):
-                        r_lo = rkey[0]
-                        r_hi = rkey[0] + (rkey[1] - 1) * rkey[3] + rkey[2]
-                        r_payload = rkey[1] * rkey[2]
-                        remote_relays = {
-                            _effective_remote_dst(src_rank, w["target_rank"])
-                            for w in ws
-                            if not same_host(src_ep, rollout_by_rank[w["target_rank"]])
-                        }
-                        if len(remote_relays) * r_payload <= slot_bytes:
-                            sub_blocks.append((r_lo, r_hi, ws))
-                        else:
-                            by_relay: dict[int | None, list[dict]] = defaultdict(list)
-                            for w in ws:
-                                rr = (
-                                    None
-                                    if same_host(src_ep, rollout_by_rank[w["target_rank"]])
-                                    else _effective_remote_dst(src_rank, w["target_rank"])
-                                )
-                                by_relay[rr].append(w)
-                            for rr_key in sorted(by_relay, key=lambda x: -1 if x is None else x):
-                                sub_blocks.append((r_lo, r_hi, by_relay[rr_key]))
+                if (cur_local or cur_remote_packs_by_relay) and (
+                    cur_quant != quant_mode
+                    or cur_h2d_used + block_bytes > slot_bytes
+                    or cur_tx_used + block_tx > slot_bytes
+                    or lane_overflow
+                ):
+                    flush_slot()
 
-                for sub_lo, sub_hi, sub_ws in sub_blocks:
-                    sub_bytes = sub_hi - sub_lo
-                    sub_peer_rx: dict[int, int] = defaultdict(int)
-                    sub_tx = 0
-                    sub_seen: set[tuple[int, str, int, int, int, int, int]] = set()
-                    for w in sub_ws:
-                        if not same_host(src_ep, rollout_by_rank[w["target_rank"]]):
-                            relay_r = _effective_remote_dst(src_rank, w["target_rank"])
-                            rkey_full = (
-                                source_param,
-                                w["src_offset"],
-                                w["rows"],
-                                w["row_bytes"],
-                                w["src_stride"],
-                                w["itemsize"],
-                            )
-                            full_k = (relay_r, *rkey_full)
-                            if rkey_full not in cur_relay_dedup[relay_r] and full_k not in sub_seen:
-                                sub_seen.add(full_k)
-                                nbytes = w["rows"] * w["row_bytes"]
-                                sub_tx += nbytes
-                                sub_peer_rx[relay_r] += nbytes
-                    lane_overflow = any(
-                        cur_peer_rx_used[rr] + need > peer_rx_lane[(src_rank, rr)][1]
-                        for rr, need in sub_peer_rx.items()
-                    )
-                    if (cur_local or cur_remote_packs_by_relay) and (
-                        cur_quant != quant_mode
-                        or cur_h2d_used + sub_bytes > slot_bytes
-                        or cur_tx_used + sub_tx > slot_bytes
-                        or lane_overflow
-                    ):
-                        flush_slot()
+                cur_quant = quant_mode
+                buf_off = cur_h2d_used
+                cur_chunks.append((source_param, block_lo, buf_off, block_bytes))
+                cur_h2d_used += block_bytes
 
-                    cur_quant = quant_mode
-                    buf_off = cur_h2d_used
-                    cur_chunks.append((source_param, sub_lo, buf_off, sub_bytes))
-                    cur_h2d_used += sub_bytes
-
-                    for w in sub_ws:
-                        rel_src_off = buf_off + (w["src_offset"] - sub_lo)
-                        payload_bytes = w["rows"] * w["row_bytes"]
-                        is_local = same_host(src_ep, rollout_by_rank[w["target_rank"]])
-                        if is_local:
-                            cur_local[w["target_rank"]].append(
-                                RectOp(
-                                    src_key="h2d_buf",
-                                    dst_key=w["param"],
-                                    src_offset=rel_src_off,
-                                    dst_offset=w["dst_offset"],
-                                    rows=w["rows"],
-                                    row_bytes=w["row_bytes"],
-                                    src_stride=w["src_stride"],
-                                    dst_stride=w["dst_stride"],
-                                    itemsize=w["itemsize"],
-                                )
+                for (
+                    dst_rank,
+                    dst_p_idx,
+                    src_off,
+                    dst_off,
+                    rows,
+                    row_bytes,
+                    src_stride,
+                    dst_stride,
+                    itemsize,
+                ) in block_ws:
+                    rel_src_off = buf_off + (src_off - block_lo)
+                    dst_param = dst_param_table[dst_p_idx]
+                    relay_r = eff_dst_to_relay.get(dst_rank)
+                    if relay_r is None:
+                        cur_local[dst_rank].append(
+                            RectOp(
+                                src_key="h2d_buf",
+                                dst_key=dst_param,
+                                src_offset=rel_src_off,
+                                dst_offset=dst_off,
+                                rows=rows,
+                                row_bytes=row_bytes,
+                                src_stride=src_stride,
+                                dst_stride=dst_stride,
+                                itemsize=itemsize,
                             )
-                        else:
-                            relay_r = _effective_remote_dst(src_rank, w["target_rank"])
-                            dedup_k = (
-                                source_param,
-                                w["src_offset"],
-                                w["rows"],
-                                w["row_bytes"],
-                                w["src_stride"],
-                                w["itemsize"],
+                        )
+                    else:
+                        dedup_k = (source_param, src_off, rows, row_bytes, src_stride, itemsize)
+                        rx_rel_off = cur_relay_dedup[relay_r].get(dedup_k)
+                        if rx_rel_off is None:
+                            rx_rel_off = cur_peer_rx_used.get(relay_r, 0)
+                            cur_relay_dedup[relay_r][dedup_k] = rx_rel_off
+                            nbytes = rows * row_bytes
+                            cur_remote_packs_by_relay[relay_r].append(
+                                (rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes)
                             )
-                            rx_rel_off = cur_relay_dedup[relay_r].get(dedup_k)
-                            if rx_rel_off is None:
-                                rx_rel_off = cur_peer_rx_used[relay_r]
-                                cur_relay_dedup[relay_r][dedup_k] = rx_rel_off
-                                pack_op = RectOp(
-                                    src_key="h2d_buf",
-                                    dst_key="tx_buf",
-                                    src_offset=rel_src_off,
-                                    dst_offset=0,
-                                    rows=w["rows"],
-                                    row_bytes=w["row_bytes"],
-                                    src_stride=w["src_stride"],
-                                    dst_stride=w["row_bytes"],
-                                    itemsize=w["itemsize"],
-                                )
-                                cur_remote_packs_by_relay[relay_r].append((pack_op, payload_bytes))
-                                cur_tx_used += payload_bytes
-                                cur_peer_rx_used[relay_r] += payload_bytes
-                            scat_op = RectOp(
-                                src_key="rx_buf",
-                                dst_key=w["param"],
-                                src_offset=rx_rel_off,
-                                dst_offset=w["dst_offset"],
-                                rows=w["rows"],
-                                row_bytes=w["row_bytes"],
-                                src_stride=w["row_bytes"],
-                                dst_stride=w["dst_stride"],
-                                itemsize=w["itemsize"],
-                            )
-                            cur_remote_scatters_by_relay[relay_r][w["target_rank"]].append(scat_op)
+                            cur_tx_used += nbytes
+                            cur_peer_rx_used[relay_r] = rx_rel_off + nbytes
+                        cur_remote_scatters_by_relay[relay_r][dst_rank].append(
+                            (dst_param, rx_rel_off, dst_off, rows, row_bytes, dst_stride, itemsize)
+                        )
 
         flush_slot()
 
-    fp = fingerprint(
-        {
-            "slot_bytes": slot_bytes,
-            "enable_host_ipc_relay": enable_host_ipc_relay,
-            "actors": [(ep.rank, ep.host_key, ep.local_rank) for ep in sorted(actor_endpoints, key=lambda e: e.rank)],
-            "rollouts": [
-                (ep.rank, ep.host_key, ep.local_rank, ep.replica_id, ep.pp_rank, ep.tp_rank)
-                for ep in sorted(rollout_endpoints, key=lambda e: e.rank)
-            ],
-            "direct": sorted(direct_logical),
-            "fallback": sorted(fallback_logical),
-        }
-    )
-    return SlotSchedule(
-        topology_fingerprint=fp,
+    return tuple(slots), total_local_bytes, total_remote_bytes
+
+
+def build_slot_schedule(
+    actor_endpoints: Sequence[EndpointIdentity],
+    rollout_endpoints: Sequence[EndpointIdentity],
+    source_regions: Sequence[SourceRegionSpec],
+    target_regions: Sequence[TargetRegionSpec],
+    *,
+    slot_bytes: int = DEFAULT_SLOT_BYTES,
+    all_logical_params: Sequence[str] | None = None,
+    enable_replica_allgather: bool = False,
+    enable_host_ipc_relay: bool = True,
+    rejected_logical_params: Sequence[str] | frozenset[str] = (),
+    min_lane_bytes: int | None = None,
+    replica_total_bytes: int | None = None,
+) -> SlotSchedule:
+    """Build a verified, bounded-slot static transfer schedule in-process.
+
+    Composes `plan_global_writes` (Phase 1) and `pack_source_slots` (Phase 2).
+    Distributed Colocate / Async runs Phase 1 on rank 0 and Phase 2 in parallel
+    across all Actor ranks.
+    """
+    global_plan = plan_global_writes(
+        actor_endpoints,
+        rollout_endpoints,
+        source_regions,
+        target_regions,
         slot_bytes=slot_bytes,
-        slots_by_src={r: tuple(slots) for r, slots in slots_by_src.items()},
-        slots_by_dst={r: tuple(slots) for r, slots in slots_by_dst.items()},
-        direct_logical_params=frozenset(direct_logical),
-        fallback_logical_params=fallback_logical,
-        host_allgather_groups=tuple(ag_groups),
-        rank_to_leader=rank_to_leader,
+        all_logical_params=all_logical_params,
+        enable_replica_allgather=enable_replica_allgather,
+        enable_host_ipc_relay=enable_host_ipc_relay,
+        rejected_logical_params=rejected_logical_params,
+        min_lane_bytes=min_lane_bytes,
+        replica_total_bytes=replica_total_bytes,
+    )
+    slots_by_src: dict[int, tuple[TransferSlot, ...]] = {}
+    slots_by_dst_lists: dict[int, list[TransferSlot]] = {
+        ep.rank: [] for ep in sorted(rollout_endpoints, key=lambda e: e.rank)
+    }
+    total_local_bytes = 0
+    total_remote_bytes = 0
+
+    for src_rank in sorted(global_plan.src_write_arrays):
+        src_slots, local_b, remote_b = pack_source_slots(
+            src_rank,
+            slot_bytes=slot_bytes,
+            src_param_table=global_plan.src_param_tables[src_rank],
+            dst_param_table=global_plan.dst_param_table,
+            quant_table=global_plan.quant_table,
+            writes_data=global_plan.src_write_arrays[src_rank],
+            peer_rx_lane=global_plan.peer_rx_lanes_by_src[src_rank],
+            dst_to_relay=global_plan.dst_to_relay_by_src[src_rank],
+            relay_wave=global_plan.relay_wave_by_src[src_rank],
+            peer_order=global_plan.peer_order_by_src[src_rank],
+        )
+        slots_by_src[src_rank] = src_slots
+        total_local_bytes += local_b
+        total_remote_bytes += remote_b
+        for slot in src_slots:
+            for dst_rank in sorted(
+                set(slot.local_ipc_scatters) | set(slot.remote_scatters) | set(slot.relay_followers)
+            ):
+                slots_by_dst_lists[dst_rank].append(slot)
+
+    return SlotSchedule(
+        topology_fingerprint=global_plan.topology_fingerprint,
+        slot_bytes=slot_bytes,
+        slots_by_src=slots_by_src,
+        slots_by_dst={r: tuple(slots) for r, slots in slots_by_dst_lists.items()},
+        direct_logical_params=global_plan.direct_logical_params,
+        fallback_logical_params=global_plan.fallback_logical_params,
+        host_allgather_groups=global_plan.host_allgather_groups,
+        rank_to_leader=global_plan.rank_to_leader,
         total_local_bytes=total_local_bytes,
         total_remote_bytes=total_remote_bytes,
+        num_waves=global_plan.num_waves,
+        direct_replica_bytes=global_plan.direct_replica_bytes,
+        total_replica_bytes=global_plan.total_replica_bytes,
     )

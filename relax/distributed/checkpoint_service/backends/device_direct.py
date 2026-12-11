@@ -1516,18 +1516,27 @@ class DeviceDirectBackend(CommBackend):
             self._shard_p2p_has_fallback_experts = bool(fb_flags[1].item())
             self._shard_p2p_bound_signature = self._shard_p2p_active_topology_signature
             if rank == 0:
+                direct_pct = (
+                    100.0 * schedule.direct_replica_bytes / schedule.total_replica_bytes
+                    if schedule.total_replica_bytes > 0
+                    else 0.0
+                )
                 logger.info(
                     "[Shard P2P async] bound fp=%s direct_hf=%d direct_megatron=%d fallback_hf=%d "
-                    "fb_non_exp=%s fb_exp=%s live_gpu=%s local_gib=%.2f remote_gib=%.2f",
+                    "direct_gib=%.2f direct_pct=%.2f%% fb_non_exp=%s fb_exp=%s live_gpu=%s "
+                    "local_gib=%.2f remote_gib=%.2f waves=%d",
                     schedule.topology_fingerprint[:12],
                     len(schedule.direct_logical_params),
                     len(direct_megatron),
                     len(schedule.fallback_logical_params),
+                    schedule.direct_replica_bytes / 1024**3,
+                    direct_pct,
                     self._shard_p2p_has_fallback_non_experts,
                     self._shard_p2p_has_fallback_experts,
                     source_is_live_gpu,
                     schedule.total_local_bytes / 1024**3,
                     schedule.total_remote_bytes / 1024**3,
+                    schedule.num_waves,
                 )
         else:
             assert self._shard_p2p_driver is not None and self._shard_p2p_driver.schedule is not None

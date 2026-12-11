@@ -4,10 +4,14 @@ groups."""
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 import uuid
+import zlib
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import torch
@@ -16,7 +20,9 @@ import torch.distributed as dist
 from relax.backends.sglang.shard_p2p_loader import (
     deserialize_target_regions,
     encode_command,
-    serialize_slot_for_dst,
+    encode_src_dst_scatters_binary,
+    pack_rank_dst_chunks,
+    unpack_rank_dst_chunks,
 )
 from relax.utils.logging_utils import get_logger
 
@@ -26,7 +32,8 @@ from .schedule import (
     SlotSchedule,
     SourceRegionSpec,
     TargetRegionSpec,
-    build_slot_schedule,
+    pack_source_slots,
+    plan_global_writes,
 )
 from .staging import LocalIpcSignalChannel, StagingPool, run_sender_slots_gpu
 from .topology import EndpointIdentity
@@ -47,6 +54,16 @@ def _raise_if_any_rank_failed(error: str | None, group: Any, context: str) -> No
     failures = [f"rank {rank}: {msg}" for rank, msg in enumerate(gathered) if msg is not None]
     if failures:
         raise RuntimeError(f"{context}: {'; '.join(failures)}")
+
+
+def _sync_wave_barrier(error: str | None, group: Any) -> bool:
+    """Synchronize all Actor ranks between grouped RX waves and return True if
+    any rank hit an error (so callers can abort remaining waves cleanly)."""
+    if group is None or not dist.is_initialized():
+        return error is not None
+    flag = torch.tensor([1 if error is not None else 0], dtype=torch.int32, device="cpu")
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
+    return bool(flag.item())
 
 
 def _wait_all_futures(
@@ -83,7 +100,7 @@ def _parse_control_reply(response: Mapping[str, Any] | None) -> list[dict[str, A
 
 
 class ColocateShardP2PDriver:
-    """Actor-side Colocate driver for Shard P2P.
+    """Actor-side Colocate / Async driver for Shard P2P.
 
     Hard invariants:
     1. Native TMS stays 100% enabled on both Actor and Rollout.
@@ -91,8 +108,11 @@ class ColocateShardP2PDriver:
        and `destroy_process_groups()` during weight sync (0 Megatron NCCL groups woken).
     3. StagingPool (`2 x slot_bytes`) + `static_meta` are allocated ONCE inside
        `TMS.disable()` and reused across all steps with 0 per-step `ibv_reg_mr`.
+       Rollout `rx_buf` + NIXL agents are allocated lazily ONLY on ranks that
+       actually receive cross-host RDMA (saving 256 MiB/GPU on single-node ranks
+       and multi-node relay followers).
     4. Reads directly from `weights_backuper.get("actor")` (flat pinned CPU tensors)
-       after Actor has released 100% of its GPU weights.
+       or live GPU tensors (async mode) after Actor has released GPU weights.
     """
 
     def __init__(
@@ -159,13 +179,14 @@ class ColocateShardP2PDriver:
         candidate_specs: Mapping[str, Mapping[str, Any]] | None = None,
         enable_replica_allgather: bool = False,
         enable_host_ipc_relay: bool | None = None,
+        min_lane_bytes: int | None = None,
         async_rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any] | None = None,
         rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]] | None = None,
         engine_gpu_counts: Sequence[int] | None = None,
         source_is_live_gpu: bool = False,
     ) -> SlotSchedule:
-        """Initialize Rollout StagingPools, compute static SlotSchedule, and
-        bind once.
+        """Initialize Rollout endpoints lazily, compute two-stage static
+        SlotSchedule, and bind once.
 
         Called on first sync or whenever Rollout topology changes; subsequent
         steps reuse `self.schedule` with zero control-plane re-planning.
@@ -202,7 +223,9 @@ class ColocateShardP2PDriver:
             all_source_regions = list(source_regions)
             merged_specs = local_specs
 
-        # 2. Rank 0 queries all Rollout engines concurrently for fixed endpoint metadata & target regions
+        # 2. Rank 0 queries all Rollout engines concurrently for target regions & identities
+        #    (`allocate_rx=False` defers 256 MiB rx_buf + NIXL agent allocation until Phase 1
+        #    proves which Rollout ranks actually receive cross-host RDMA writes).
         t_init0 = time.monotonic()
         rollout_replies: list[dict[str, Any]] = []
         init_error: str | None = None
@@ -226,6 +249,7 @@ class ColocateShardP2PDriver:
                                 "init_endpoint",
                                 {
                                     "slot_bytes": self.slot_bytes,
+                                    "allocate_rx": False,
                                     "base_rollout_rank": base_rank,
                                     "replica_id": replica_id,
                                     "candidate_specs": merged_specs,
@@ -255,6 +279,7 @@ class ColocateShardP2PDriver:
                             "init_endpoint",
                             {
                                 "slot_bytes": self.slot_bytes,
+                                "allocate_rx": False,
                                 "base_rollout_rank": base_rank,
                                 "replica_id": replica_id,
                                 "candidate_specs": merged_specs,
@@ -268,13 +293,16 @@ class ColocateShardP2PDriver:
 
         _raise_if_any_rank_failed(init_error, self.gloo_group, "Shard P2P init_endpoint failed")
 
-        # 2.5 Compute static SlotSchedule ONCE on rank 0 and scatter compact per-rank slices
+        # 2.5 Phase 1 (rank 0): deduplicated geometry matching, coverage proof, host-dedup relay
+        #     election, adaptive/grouped wave planning, and fused lazy rx_buf + relay IPC prep.
         t_plan0 = time.monotonic()
         plan_error: str | None = None
-        full_schedule: SlotSchedule | None = None
         rollout_eps: list[EndpointIdentity] = []
-        scatter_payloads: list[tuple[tuple[Any, ...], dict[int, Any]]] | None = None
+        scatter_payloads: list[tuple[Any, ...]] | None = None
         common_meta: list[Any] = [None]
+        relay_link_count = 0
+        relay_ipc_handles_by_dst: dict[str, dict[str, Any]] = {}
+        relay_in_signals_by_dst: dict[str, list[dict[str, Any]]] = {}
         if self.rank == 0:
             try:
                 rollout_eps = [
@@ -296,10 +324,17 @@ class ColocateShardP2PDriver:
                 rejected_logical_params = frozenset(
                     lp for r in rollout_replies for lp in (r.get("rejected_logical_params") or ())
                 )
+                rep0_id = min((ep.replica_id for ep in rollout_eps), default=0)
+                rep0_param_bytes = sum(
+                    int(p_meta.get("nbytes", 0))
+                    for r in rollout_replies
+                    if int(r.get("replica_id", 0)) == rep0_id
+                    for p_meta in (r.get("params") or {}).values()
+                )
                 use_host_relay = (
                     (self.device.type == "cuda") if enable_host_ipc_relay is None else enable_host_ipc_relay
                 )
-                full_schedule = build_slot_schedule(
+                global_plan = plan_global_writes(
                     actor_eps,
                     rollout_eps,
                     all_source_regions,
@@ -309,21 +344,112 @@ class ColocateShardP2PDriver:
                     enable_replica_allgather=enable_replica_allgather,
                     enable_host_ipc_relay=use_host_relay,
                     rejected_logical_params=rejected_logical_params,
+                    min_lane_bytes=min_lane_bytes,
+                    replica_total_bytes=rep0_param_bytes if rep0_param_bytes > 0 else None,
                 )
+
                 reply_endpoint_by_rank = {int(r["rollout_rank"]): r["endpoint"] for r in rollout_replies}
+                replica_by_rank = {ep.rank: ep.replica_id for ep in rollout_eps}
+
+                # Lazily allocate rx_buf + NIXL agent ONLY on Rollout ranks that receive cross-host RDMA,
+                # fused with relay leader CUDA-IPC export in one parallel RPC round-trip (0 RPCs on single-node!).
+                remote_rx_ranks = {relay_r for lanes in global_plan.peer_rx_lanes_by_src.values() for relay_r in lanes}
+                ranks_needing_rx = {
+                    r
+                    for r in remote_rx_ranks
+                    if len(reply_endpoint_by_rank[r].get("rx_ptrs") or ()) < 2
+                    or (self.device.type == "cuda" and not reply_endpoint_by_rank[r].get("agent_metadata"))
+                }
+                relay_links = global_plan.relay_links
+                relay_link_count = len(relay_links)
+                reqs_by_replica: dict[int, dict[str, list[dict[str, Any]]]] = {}
+                if relay_links:
+                    relay_tag = uuid.uuid4().hex[:6]
+                    for src_r, relay_r, follower_r in relay_links:
+                        shm_name = f"r{relay_tag}_{src_r}_{relay_r}_{follower_r}"
+                        rep_id = replica_by_rank[relay_r]
+                        reqs_by_replica.setdefault(rep_id, {}).setdefault(str(relay_r), []).append(
+                            {"src_rank": src_r, "follower": follower_r, "shm_name": shm_name}
+                        )
+                        relay_in_signals_by_dst.setdefault(str(follower_r), []).append(
+                            {"src_rank": src_r, "relay_rank": relay_r, "shm_name": shm_name}
+                        )
+
+                engines_to_prepare = sorted({replica_by_rank[r] for r in ranks_needing_rx} | set(reqs_by_replica))
+                if engines_to_prepare:
+                    prep_cmds: list[tuple[Any, list[tuple[str, torch.Tensor]]]] = []
+                    for rep_id in engines_to_prepare:
+                        payload: dict[str, Any] = {
+                            "ensure_rx_ranks": sorted(r for r in ranks_needing_rx if replica_by_rank[r] == rep_id),
+                        }
+                        if rep_id in reqs_by_replica:
+                            payload["relay_requests_by_rank"] = reqs_by_replica[rep_id]
+                        prep_cmds.append((rollout_engines[rep_id], encode_command("prepare_rx_and_relay", payload)))
+
+                    prep_replies: list[dict[str, Any]] = []
+                    prep_err: str | None = None
+                    if async_rpc_launcher is not None and rpc_waiter is not None:
+                        prep_futures: list[Any] = []
+                        try:
+                            for engine, cmd in prep_cmds:
+                                prep_futures.append(async_rpc_launcher(engine, cmd))
+                        except Exception as exc:
+                            prep_err = str(exc) or type(exc).__name__
+                            _wait_all_futures(prep_futures, rpc_waiter, parse_replies=False)
+                            prep_futures = []
+                        if prep_err is None:
+                            per_eng, prep_err = _wait_all_futures(prep_futures, rpc_waiter, parse_replies=True)
+                            if prep_err is None:
+                                for rep_list in per_eng:
+                                    prep_replies.extend(rep_list)
+                    else:
+                        for engine, cmd in prep_cmds:
+                            prep_replies.extend(_parse_control_reply(rpc_caller(engine, cmd)))
+                    if prep_err is not None:
+                        raise RuntimeError(f"prepare_rx_and_relay failed: {prep_err}")
+                    for rep in prep_replies:
+                        rk_int = int(rep["rollout_rank"])
+                        if "endpoint" in rep:
+                            reply_endpoint_by_rank[rk_int] = rep["endpoint"]
+                        relay_r_str = str(rk_int)
+                        for follower_str, handle in (rep.get("relay_ipc_exports") or {}).items():
+                            relay_ipc_handles_by_dst.setdefault(follower_str, {})[relay_r_str] = handle
+
                 scatter_payloads = []
                 for src_r in range(self.world_size):
-                    r_slots = full_schedule.slots_by_src.get(src_r, ())
-                    r_remote_dsts = sorted({pw.dst_rank for slot in r_slots for pw in slot.remote_writes})
-                    r_peer_endpoints = {dst_r: reply_endpoint_by_rank[dst_r] for dst_r in r_remote_dsts}
-                    scatter_payloads.append((r_slots, r_peer_endpoints))
+                    (
+                        src_param_table,
+                        writes_z,
+                        my_rx_lanes,
+                        my_dst_to_relay,
+                        my_relay_wave,
+                        my_peer_order,
+                    ) = global_plan.encode_src_payload(src_r)
+                    r_peer_endpoints = {dst_r: reply_endpoint_by_rank[dst_r] for dst_r in sorted(my_rx_lanes)}
+                    scatter_payloads.append(
+                        (
+                            src_param_table,
+                            writes_z,
+                            my_rx_lanes,
+                            my_dst_to_relay,
+                            my_relay_wave,
+                            my_peer_order,
+                            r_peer_endpoints,
+                        )
+                    )
                 common_meta[0] = (
-                    full_schedule.topology_fingerprint,
-                    full_schedule.direct_logical_params,
-                    full_schedule.fallback_logical_params,
-                    full_schedule.total_local_bytes,
-                    full_schedule.total_remote_bytes,
+                    global_plan.topology_fingerprint,
+                    global_plan.direct_logical_params,
+                    global_plan.fallback_logical_params,
+                    global_plan.dst_param_table,
+                    global_plan.quant_table,
+                    global_plan.host_allgather_groups,
+                    global_plan.rank_to_leader,
+                    global_plan.num_waves,
+                    global_plan.direct_replica_bytes,
+                    global_plan.total_replica_bytes,
                 )
+                del global_plan
             except Exception as exc:
                 plan_error = str(exc) or type(exc).__name__
 
@@ -338,45 +464,75 @@ class ColocateShardP2PDriver:
                 src=0,
                 group=self.gloo_group,
             )
-            my_slots, my_peer_endpoints = my_scatter_box[0]
+            (
+                my_src_param_table,
+                my_writes_z,
+                my_peer_rx_lane,
+                my_dst_to_relay,
+                my_relay_wave,
+                my_peer_order,
+                my_peer_endpoints,
+            ) = my_scatter_box[0]
+            scatter_payloads = None
         else:
             assert scatter_payloads is not None
-            my_slots, my_peer_endpoints = scatter_payloads[0]
+            (
+                my_src_param_table,
+                my_writes_z,
+                my_peer_rx_lane,
+                my_dst_to_relay,
+                my_relay_wave,
+                my_peer_order,
+                my_peer_endpoints,
+            ) = scatter_payloads[0]
+            scatter_payloads = None
 
-        if self.rank == 0:
-            assert full_schedule is not None
-            schedule = full_schedule
-        else:
-            fp, direct_logical, fallback_logical, total_local, total_remote = common_meta[0]
-            schedule = SlotSchedule(
-                topology_fingerprint=fp,
-                slot_bytes=self.slot_bytes,
-                slots_by_src={self.rank: my_slots} if my_slots else {},
-                slots_by_dst={},
-                direct_logical_params=direct_logical,
-                fallback_logical_params=fallback_logical,
-                host_allgather_groups=(),
-                rank_to_leader={},
-                total_local_bytes=total_local,
-                total_remote_bytes=total_remote,
-            )
+        (
+            fp,
+            direct_logical,
+            fallback_logical,
+            dst_param_table,
+            quant_table,
+            ag_groups,
+            rank_to_leader,
+            num_waves,
+            direct_replica_bytes,
+            total_replica_bytes,
+        ) = common_meta[0]
 
-        # 3. Allocate Actor StagingPool only on ranks that actually emit direct slots
+        # 3. Phase 2 + Local setup (parallel across ALL Actor ranks):
+        #    lane-aware + host-dedup bin-pack my_slots, setup NIXL/IPC, and binary-encode receiver slices.
         t_setup0 = time.monotonic()
         setup_error: str | None = None
-        my_bind_contrib: tuple[int, dict[str, Any], dict[str, Any], dict[str, str]] = (self.rank, {}, {}, {})
+        my_slots: tuple[Any, ...] = ()
+        my_local_bytes = 0
+        my_remote_bytes = 0
+        my_bind_contrib: tuple[Any, ...] = (self.rank, {}, {}, {}, b"", (), 0, 0)
         try:
+            my_slots, my_local_bytes, my_remote_bytes = pack_source_slots(
+                self.rank,
+                slot_bytes=self.slot_bytes,
+                src_param_table=my_src_param_table,
+                dst_param_table=dst_param_table,
+                quant_table=quant_table,
+                writes_data=my_writes_z,
+                peer_rx_lane=my_peer_rx_lane,
+                dst_to_relay=my_dst_to_relay,
+                relay_wave=my_relay_wave,
+                peer_order=my_peer_order,
+            )
             has_local_ipc = any(bool(slot.local_ipc_scatters) for slot in my_slots)
             need_h2d = bool(my_slots) and (not source_is_live_gpu or has_local_ipc)
             need_tx = any(bool(slot.remote_writes) for slot in my_slots)
             pool = self.ensure_pool(need_h2d=need_h2d, need_tx=need_tx)
             pool.clear_live_pack_cache()
 
-            # Connect remote Rollout peers on Actor's NIXL agent
-            my_remote_dsts = {pw.dst_rank for slot in my_slots for pw in slot.remote_writes}
-            for stale_peer in sorted(set(pool._peer_names) - my_remote_dsts):
+            # Connect remote Rollout peers (direct receivers / relay leaders only) on Actor's NIXL agent
+            my_remote_dsts_set = {pw.dst_rank for slot in my_slots for pw in slot.remote_writes}
+            my_remote_dsts = tuple(sorted(my_remote_dsts_set))
+            for stale_peer in sorted(set(pool._peer_names) - my_remote_dsts_set):
                 pool.disconnect_peer(stale_peer)
-            for dst_rank in sorted(my_remote_dsts):
+            for dst_rank in my_remote_dsts:
                 pool.connect_peer(dst_rank, my_peer_endpoints[dst_rank])
 
             # Export 1 fresh CUDA IPC handle + 32B POSIX shm signal ring per same-host Rollout consumer
@@ -395,7 +551,19 @@ class ColocateShardP2PDriver:
                 shm_name = f"rlxsp2p_{self._session_tag}_{self.rank}_{dst_rank}"
                 self._local_channels[dst_rank] = LocalIpcSignalChannel(shm_name, create=True)
                 my_signal_names[str(dst_rank)] = shm_name
-            my_bind_contrib = (self.rank, pool.endpoint_metadata(), my_ipc_exports, my_signal_names)
+
+            dst_param_index = {name: i for i, name in enumerate(dst_param_table)}
+            my_dst_chunks_z = pack_rank_dst_chunks(encode_src_dst_scatters_binary(my_slots, dst_param_index))
+            my_bind_contrib = (
+                self.rank,
+                pool.endpoint_metadata(),
+                my_ipc_exports,
+                my_signal_names,
+                my_dst_chunks_z,
+                my_remote_dsts,
+                my_local_bytes,
+                my_remote_bytes,
+            )
         except Exception as exc:
             setup_error = str(exc) or type(exc).__name__
 
@@ -407,110 +575,71 @@ class ColocateShardP2PDriver:
         else:
             all_contribs = [my_bind_contrib]
 
-        # 4. Rank 0 exports same-host Rollout rx_buf IPC handles (when relay links exist) and pushes
-        # static SlotSchedule + IPC handles + Actor NIXL metadata concurrently to all Rollout engines
+        # 4. Rank 0 merges pre-packed binary scatter buffers per engine in parallel and pushes bind_schedule RPCs
         t_bind0 = time.monotonic()
         bind_error: str | None = None
-        relay_link_count = 0
+        total_local_bytes = my_local_bytes
+        total_remote_bytes = my_remote_bytes
         if self.rank == 0:
             try:
                 assert all_contribs is not None
-                actor_endpoints_meta = {str(r): meta for r, meta, _, _ in all_contribs if meta.get("agent_metadata")}
+                actor_endpoints_meta: dict[str, Any] = {}
                 ipc_handles_by_dst: dict[str, dict[str, Any]] = {}
                 ipc_signal_names_by_dst: dict[str, dict[str, str]] = {}
-                for src_r, _, exports, sig_names in all_contribs:
+                remote_srcs_by_dst: dict[int, list[int]] = defaultdict(list)
+                chunks_by_dst: dict[int, list[bytes]] = defaultdict(list)
+                total_local_bytes = 0
+                total_remote_bytes = 0
+
+                compressed_rank_blobs: list[bytes] = []
+                for src_r, meta, exports, sig_names, dst_chunks_z, remote_dsts, loc_b, rem_b in all_contribs:
+                    if meta.get("agent_metadata"):
+                        actor_endpoints_meta[str(src_r)] = meta
                     for dst_key, handle in exports.items():
                         ipc_handles_by_dst.setdefault(dst_key, {})[str(src_r)] = handle
                     for dst_key, shm_name in sig_names.items():
                         ipc_signal_names_by_dst.setdefault(dst_key, {})[str(src_r)] = shm_name
+                    for dst_r in remote_dsts:
+                        remote_srcs_by_dst[dst_r].append(src_r)
+                    if dst_chunks_z:
+                        compressed_rank_blobs.append(dst_chunks_z)
+                    total_local_bytes += int(loc_b)
+                    total_remote_bytes += int(rem_b)
 
-                # Group rollout ranks by replica_id so each engine only receives & parses its own slots
+                max_workers = min(8, max(1, len(rollout_engines)))
+                if len(compressed_rank_blobs) > 1 and max_workers > 1:
+                    with ThreadPoolExecutor(max_workers=max_workers) as pool_exec:
+                        unpacked_lists = list(pool_exec.map(unpack_rank_dst_chunks, compressed_rank_blobs))
+                else:
+                    unpacked_lists = [unpack_rank_dst_chunks(b) for b in compressed_rank_blobs]
+                for items in unpacked_lists:
+                    for dst_r, raw_chunk in items:
+                        chunks_by_dst[dst_r].append(raw_chunk)
+
+                # Group rollout ranks by replica_id so each engine only receives its own slots
                 ranks_by_replica: dict[int, list[int]] = {}
-                replica_by_rank: dict[int, int] = {}
                 for ep in rollout_eps:
                     ranks_by_replica.setdefault(ep.replica_id, []).append(ep.rank)
-                    replica_by_rank[ep.rank] = ep.replica_id
+                param_table_list = list(dst_param_table)
+                clear_relay_out = relay_link_count == 0
 
-                # Collect unique same-host relay links (src_rank, relay_rank, follower_rank)
-                relay_links: set[tuple[int, int, int]] = set()
-                for src_slots in schedule.slots_by_src.values():
-                    for s in src_slots:
-                        for relay_r, followers in s.relay_followers.items():
-                            for f in followers:
-                                relay_links.add((s.src_rank, relay_r, f))
-                relay_link_count = len(relay_links)
-
-                relay_ipc_handles_by_dst: dict[str, dict[str, Any]] = {}
-                relay_in_signals_by_dst: dict[str, list[dict[str, Any]]] = {}
-                if relay_links:
-                    relay_tag = uuid.uuid4().hex[:6]
-                    reqs_by_replica: dict[int, dict[str, list[dict[str, Any]]]] = {}
-                    for src_r, relay_r, follower_r in sorted(relay_links):
-                        shm_name = f"r{relay_tag}_{src_r}_{relay_r}_{follower_r}"
-                        rep_id = replica_by_rank[relay_r]
-                        reqs_by_replica.setdefault(rep_id, {}).setdefault(str(relay_r), []).append(
-                            {"src_rank": src_r, "follower": follower_r, "shm_name": shm_name}
-                        )
-                        relay_in_signals_by_dst.setdefault(str(follower_r), []).append(
-                            {"src_rank": src_r, "relay_rank": relay_r, "shm_name": shm_name}
-                        )
-
-                    export_cmds = [
-                        (
-                            rollout_engines[rep_id],
-                            encode_command("export_relay_ipc", {"relay_requests_by_rank": reqs_by_rank}),
-                        )
-                        for rep_id, reqs_by_rank in sorted(reqs_by_replica.items())
-                    ]
-                    export_replies: list[dict[str, Any]] = []
-                    if async_rpc_launcher is not None and rpc_waiter is not None:
-                        exp_futures: list[Any] = []
-                        try:
-                            for engine, cmd in export_cmds:
-                                exp_futures.append(async_rpc_launcher(engine, cmd))
-                        except Exception as exc:
-                            bind_error = str(exc) or type(exc).__name__
-                            _wait_all_futures(exp_futures, rpc_waiter, parse_replies=False)
-                            exp_futures = []
-                        if bind_error is None:
-                            per_eng, bind_error = _wait_all_futures(exp_futures, rpc_waiter, parse_replies=True)
-                            if bind_error is None:
-                                for rep_list in per_eng:
-                                    export_replies.extend(rep_list)
-                    else:
-                        for engine, cmd in export_cmds:
-                            export_replies.extend(_parse_control_reply(rpc_caller(engine, cmd)))
-                    if bind_error is not None:
-                        raise RuntimeError(f"export_relay_ipc failed: {bind_error}")
-                    for rep in export_replies:
-                        relay_r_str = str(rep["rollout_rank"])
-                        for follower_str, handle in (rep.get("relay_ipc_exports") or {}).items():
-                            relay_ipc_handles_by_dst.setdefault(follower_str, {})[relay_r_str] = handle
-
-                bind_cmds: list[tuple[Any, list[tuple[str, torch.Tensor]]]] = []
-                for replica_id, engine in enumerate(rollout_engines):
+                def _build_engine_bind_cmd(replica_id: int) -> tuple[Any, list[tuple[str, torch.Tensor]]]:
+                    engine = rollout_engines[replica_id]
                     eng_ranks = [str(r) for r in ranks_by_replica.get(replica_id, ())]
-                    param_index: dict[str, int] = {}
-                    param_table: list[str] = []
-                    eng_slots: dict[str, list[dict[str, Any]]] = {}
+                    eng_slots_bin: dict[str, str] = {}
                     eng_remote_srcs: dict[str, list[int]] = {}
                     eng_needed_actor_keys: set[str] = set()
                     for rk in eng_ranks:
                         rk_int = int(rk)
-                        dst_slots = schedule.slots_by_dst.get(rk_int, ())
-                        eng_slots[rk] = [
-                            serialize_slot_for_dst(s, rk_int, param_index, param_table) for s in dst_slots
-                        ]
-                        remote_srcs = sorted(
-                            {
-                                s.src_rank
-                                for s in dst_slots
-                                if rk_int not in s.relay_sources
-                                and (s.remote_scatters.get(rk_int) or s.relay_followers.get(rk_int))
-                            }
-                        )
-                        eng_remote_srcs[rk] = remote_srcs
-                        for src_r in remote_srcs:
+                        raw_parts = chunks_by_dst.get(rk_int)
+                        if raw_parts:
+                            merged = b"".join(raw_parts)
+                            eng_slots_bin[rk] = base64.b64encode(zlib.compress(merged, level=1)).decode("ascii")
+                        else:
+                            eng_slots_bin[rk] = ""
+                        r_srcs = sorted(remote_srcs_by_dst.get(rk_int, ()))
+                        eng_remote_srcs[rk] = r_srcs
+                        for src_r in r_srcs:
                             eng_needed_actor_keys.add(str(src_r))
                     eng_actor_endpoints = {
                         k: actor_endpoints_meta[k] for k in sorted(eng_needed_actor_keys) if k in actor_endpoints_meta
@@ -523,26 +652,33 @@ class ColocateShardP2PDriver:
                     eng_relay_sig = {
                         rk: relay_in_signals_by_dst[rk] for rk in eng_ranks if rk in relay_in_signals_by_dst
                     }
-                    eng_leaders = {
-                        rk: schedule.rank_to_leader[int(rk)] for rk in eng_ranks if int(rk) in schedule.rank_to_leader
-                    }
+                    eng_leaders = {rk: rank_to_leader[int(rk)] for rk in eng_ranks if int(rk) in rank_to_leader}
+                    # Inner slots_bin_by_dst entries are already zlib-compressed per dst_rank;
+                    # skip outer re-compression so each SGLang worker decompresses only its own slice.
                     bind_cmd = encode_command(
                         "bind_schedule",
                         {
-                            "topology_fingerprint": schedule.topology_fingerprint,
+                            "topology_fingerprint": fp,
                             "actor_endpoints": eng_actor_endpoints,
                             "remote_srcs_by_dst": eng_remote_srcs,
                             "ipc_handles_by_dst": eng_ipc,
                             "ipc_signal_names_by_dst": eng_sig,
                             "relay_ipc_handles_by_dst": eng_relay_ipc,
                             "relay_in_signals_by_dst": eng_relay_sig,
-                            "clear_relay_out": not relay_links,
-                            "param_table": param_table,
-                            "slots_by_dst": eng_slots,
+                            "clear_relay_out": clear_relay_out,
+                            "param_table": param_table_list,
+                            "slots_bin_by_dst": eng_slots_bin,
                             "rank_to_leader": eng_leaders,
                         },
+                        compress=False,
                     )
-                    bind_cmds.append((engine, bind_cmd))
+                    return (engine, bind_cmd)
+
+                if len(rollout_engines) > 1 and max_workers > 1:
+                    with ThreadPoolExecutor(max_workers=max_workers) as pool_exec:
+                        bind_cmds = list(pool_exec.map(_build_engine_bind_cmd, range(len(rollout_engines))))
+                else:
+                    bind_cmds = [_build_engine_bind_cmd(i) for i in range(len(rollout_engines))]
 
                 if async_rpc_launcher is not None and rpc_waiter is not None:
                     bind_futures: list[Any] = []
@@ -563,16 +699,36 @@ class ColocateShardP2PDriver:
 
         _raise_if_any_rank_failed(bind_error, self.gloo_group, "Shard P2P bind_schedule failed")
 
+        schedule = SlotSchedule(
+            topology_fingerprint=fp,
+            slot_bytes=self.slot_bytes,
+            slots_by_src={self.rank: my_slots} if my_slots else {},
+            slots_by_dst={},
+            direct_logical_params=direct_logical,
+            fallback_logical_params=fallback_logical,
+            host_allgather_groups=ag_groups,
+            rank_to_leader=rank_to_leader,
+            total_local_bytes=total_local_bytes,
+            total_remote_bytes=total_remote_bytes,
+            num_waves=num_waves,
+            direct_replica_bytes=direct_replica_bytes,
+            total_replica_bytes=total_replica_bytes,
+        )
         self.schedule = schedule
         if self.rank == 0:
+            direct_pct = (100.0 * direct_replica_bytes / total_replica_bytes) if total_replica_bytes > 0 else 0.0
             logger.info(
-                "Shard P2P bound schedule fp=%s direct=%d fallback=%d local_gib=%.2f remote_gib=%.2f "
-                "relay_links=%d (init=%.1fs plan=%.1fs setup=%.1fs bind=%.1fs)",
+                "Shard P2P bound schedule fp=%s direct=%d fallback=%d direct_gib=%.2f direct_pct=%.2f%% "
+                "local_gib=%.2f remote_gib=%.2f waves=%d relay_links=%d "
+                "(init=%.1fs plan=%.1fs setup=%.1fs bind=%.1fs)",
                 schedule.topology_fingerprint[:12],
                 len(schedule.direct_logical_params),
                 len(schedule.fallback_logical_params),
+                direct_replica_bytes / 1024**3,
+                direct_pct,
                 schedule.total_local_bytes / 1024**3,
                 schedule.total_remote_bytes / 1024**3,
+                num_waves,
                 relay_link_count,
                 t_plan0 - t_init0,
                 t_setup0 - t_plan0,
@@ -616,34 +772,59 @@ class ColocateShardP2PDriver:
         _raise_if_any_rank_failed(launch_error, self.gloo_group, "Shard P2P execute_sync launch failed")
 
         # 2. All Actor ranks run their non-blocking Ping-Pong sender loop concurrently
+        #    (single wave has 0 Gloo barriers; multi-wave barriers between waves ensure
+        #    Rollout rx_bufs are completely drained before the next sender wave starts).
         sync_error: str | None = None
         my_slots = self.schedule.slots_by_src.get(self.rank, ())
-        if my_slots and self.device.type == "cuda":
-            local_channels = self._local_channels
+        num_waves = max(1, getattr(self.schedule, "num_waves", 1))
+        local_channels = self._local_channels
 
-            def send_local_signal(ver: int, slot_id: int, dst_ranks: Sequence[int]) -> None:
-                for dst_r in dst_ranks:
-                    local_channels[dst_r].signal_ready(ver, slot_id)
+        def send_local_signal(ver: int, slot_id: int, dst_ranks: Sequence[int]) -> None:
+            for dst_r in dst_ranks:
+                local_channels[dst_r].signal_ready(ver, slot_id)
 
-            def poll_local_acks() -> list[tuple[int, int, int]]:
-                acks: list[tuple[int, int, int]] = []
-                for dst_r, ch in local_channels.items():
-                    for ver, slot_id in ch.poll_ack():
-                        acks.append((dst_r, ver, slot_id))
-                return acks
+        def poll_local_acks() -> list[tuple[int, int, int]]:
+            acks: list[tuple[int, int, int]] = []
+            for dst_r, ch in local_channels.items():
+                for ver, slot_id in ch.poll_ack():
+                    acks.append((dst_r, ver, slot_id))
+            return acks
 
-            try:
-                run_sender_slots_gpu(
-                    self.pool,
-                    my_slots,
-                    source_tensors,
-                    version=version,
-                    local_signal_send=send_local_signal if local_channels else None,
-                    local_ack_poll=poll_local_acks if local_channels else None,
-                    timeout_s=timeout_s,
-                )
-            except Exception as exc:
-                sync_error = str(exc) or type(exc).__name__
+        if num_waves <= 1:
+            if my_slots and self.device.type == "cuda":
+                try:
+                    run_sender_slots_gpu(
+                        self.pool,
+                        my_slots,
+                        source_tensors,
+                        version=version,
+                        local_signal_send=send_local_signal if local_channels else None,
+                        local_ack_poll=poll_local_acks if local_channels else None,
+                        timeout_s=timeout_s,
+                    )
+                except Exception as exc:
+                    sync_error = str(exc) or type(exc).__name__
+        else:
+            slots_by_wave: dict[int, list[Any]] = defaultdict(list)
+            for s in my_slots:
+                slots_by_wave[getattr(s, "wave_id", 0)].append(s)
+            for wave_id in range(num_waves):
+                wave_slots = slots_by_wave.get(wave_id)
+                if sync_error is None and wave_slots and self.device.type == "cuda":
+                    try:
+                        run_sender_slots_gpu(
+                            self.pool,
+                            wave_slots,
+                            source_tensors,
+                            version=version,
+                            local_signal_send=send_local_signal if local_channels else None,
+                            local_ack_poll=poll_local_acks if local_channels else None,
+                            timeout_s=timeout_s,
+                        )
+                    except Exception as exc:
+                        sync_error = str(exc) or type(exc).__name__
+                if wave_id + 1 < num_waves and _sync_wave_barrier(sync_error, self.gloo_group):
+                    break
 
         # 3. Wait for every Rollout engine execute_sync RPC individually so sibling refs always drain
         if self.rank == 0 and futures:

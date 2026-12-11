@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EndpointIdentity:
     """Static physical placement of one Actor or Rollout worker rank."""
 
@@ -28,7 +28,7 @@ class EndpointIdentity:
         return (self.hostname, self.boot_id)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HostAllGatherGroup:
     """Intra-host NVLink AllGather group for rollout replicas sharing one
     physical host.

@@ -1001,15 +1001,24 @@ class UpdateWeightFromTensor:
             if required_pg_kinds != self._shard_p2p_fallback_group_kinds:
                 self._retain_shard_p2p_fallback_groups(required_group_kinds=required_pg_kinds)
             if rank == 0:
+                total_model_bytes = getattr(self._shard_p2p_source, "last_total_model_bytes", 0)
+                if total_model_bytes > 0:
+                    direct_pct = 100.0 * max(0, total_model_bytes - fallback_bytes) / total_model_bytes
+                elif schedule.total_replica_bytes > 0:
+                    direct_pct = 100.0 * schedule.direct_replica_bytes / schedule.total_replica_bytes
+                else:
+                    direct_pct = 0.0
                 logger.info(
-                    "[Shard P2P] bound fp=%s direct_hf=%d direct_megatron=%d fallback_mib=%.2f "
-                    "local_gib=%.2f remote_gib=%.2f fallback_pg_kinds=%s fallback_pgs=%d",
+                    "[Shard P2P] bound fp=%s direct_hf=%d direct_megatron=%d direct_pct=%.2f%% "
+                    "fallback_mib=%.2f local_gib=%.2f remote_gib=%.2f waves=%d fallback_pg_kinds=%s fallback_pgs=%d",
                     schedule.topology_fingerprint[:12],
                     len(schedule.direct_logical_params),
                     len(direct_megatron),
+                    direct_pct,
                     fallback_bytes / 1024**2,
                     schedule.total_local_bytes / 1024**3,
                     schedule.total_remote_bytes / 1024**3,
+                    schedule.num_waves,
                     "/".join(sorted(required_pg_kinds)) or "none",
                     len(self.process_groups_for_update or ()),
                 )

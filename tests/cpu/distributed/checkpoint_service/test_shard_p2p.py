@@ -1721,6 +1721,10 @@ def test_plan_and_bind_parallel_launch_and_partial_failure_drain() -> None:
         "launch:init_endpoint:1",
         "wait:init_endpoint:0",
         "wait:init_endpoint:1",
+        "launch:prepare_rx_and_relay:0",
+        "launch:prepare_rx_and_relay:1",
+        "wait:prepare_rx_and_relay:0",
+        "wait:prepare_rx_and_relay:1",
         "launch:bind_schedule:0",
         "launch:bind_schedule:1",
         "wait:bind_schedule:0",
@@ -1729,8 +1733,8 @@ def test_plan_and_bind_parallel_launch_and_partial_failure_drain() -> None:
     assert [cmd["remote_srcs_by_dst"] for cmd in bind_cmds] == [{"0": [0]}, {"1": [0]}]
     driver.close()
 
-    # 2. Partial launch failure during init_endpoint and bind_schedule must drain launched futures.
-    for fail_op in ("init_endpoint", "bind_schedule"):
+    # 2. Partial launch failure during init_endpoint, prepare_rx_and_relay, and bind_schedule must drain launched futures.
+    for fail_op in ("init_endpoint", "prepare_rx_and_relay", "bind_schedule"):
         drained: list[tuple[str, int]] = []
         d = ColocateShardP2PDriver(
             rank=0, local_rank=0, world_size=1, gloo_group=None, slot_bytes=4096, device=torch.device("cpu")
@@ -1749,7 +1753,7 @@ def test_plan_and_bind_parallel_launch_and_partial_failure_drain() -> None:
                 if cmd["op"] == "init_endpoint":
                     out.append(_init_reply(engine_idx, cmd))
                 else:
-                    out.append({"success": True, "message": json.dumps({"op": "bind_schedule", "replies": []})})
+                    out.append({"success": True, "message": json.dumps({"op": cmd["op"], "replies": []})})
             return out
 
         with pytest.raises(RuntimeError, match=f"{fail_op} launch boom"):
@@ -2145,3 +2149,418 @@ def test_connect_rollout_engines_restores_native_sync_groups_on_reconnect_fallba
     assert updater.process_groups_for_update == (pp_pg, ep_pg, tp_pg)
     assert updater._sync_groups_configured is True
     assert all(g._keep_alive_for_weight_sync for g in (pp_pg, ep_pg, tp_pg))
+
+
+def test_lane_aware_strided_packing_and_binary_scatter_codec_with_relay() -> None:
+    """Lane-aware coalescing shares one H2D across multi-replica chunks without
+    over-splitting strided writes whose payload fits lane_cap, and `<11q`
+    binary scatter codecs round-trip local, direct remote, relay leader
+    (including leader-only relay slots), and relay follower metadata
+    identically."""
+    import base64
+    import zlib
+
+    from relax.backends.sglang.shard_p2p_loader import (
+        decode_dst_scatters_binary,
+        encode_src_dst_scatters_binary,
+        pack_rank_dst_chunks,
+        unpack_rank_dst_chunks,
+    )
+    from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import (
+        RectOp,
+        SourceChunkSpec,
+        TransferSlot,
+        pack_source_slots,
+        plan_global_writes,
+    )
+
+    # 1. Multi-replica cold-start coalescing (relay disabled): 4 senders -> 2 TP2 replicas on 2 hosts
+    actors = [EndpointIdentity(rank=r, hostname="n0", boot_id="b0", local_rank=r) for r in range(4)]
+    rollouts = [
+        EndpointIdentity(rank=0, hostname="n1", boot_id="b1", local_rank=0, replica_id=0, tp_rank=0),
+        EndpointIdentity(rank=1, hostname="n1", boot_id="b1", local_rank=1, replica_id=0, tp_rank=1),
+        EndpointIdentity(rank=2, hostname="n2", boot_id="b2", local_rank=0, replica_id=1, tp_rank=0),
+        EndpointIdentity(rank=3, hostname="n2", boot_id="b2", local_rank=1, replica_id=1, tp_rank=1),
+    ]
+    torch.manual_seed(17)
+    full_w2 = torch.randint(0, 65000, (4, 32, 64), dtype=torch.int32).to(torch.uint16)
+    src_regions = [
+        SourceRegionSpec(
+            source_rank=e,
+            source_param=f"meg.w2.{e}",
+            logical_param=f"layers.0.experts.{e}.w2",
+            region=TensorRegion(MatrixShard((0, 0), (32, 64)), 64, 2, 0),
+            dtype="torch.bfloat16",
+        )
+        for e in range(4)
+    ]
+    tgt_regions = [
+        TargetRegionSpec(
+            target_rank=r,
+            target_param="sgl.w2",
+            logical_param=f"layers.0.experts.{e}.w2",
+            region=TensorRegion(MatrixShard((0, (r % 2) * 32), (32, 32)), 32, 2, e * 32 * 32),
+            dtype="torch.bfloat16",
+            nbytes=4 * 32 * 32 * 2,
+        )
+        for r in range(4)
+        for e in range(4)
+    ]
+
+    slot_bytes = 8192
+    for use_relay in (False, True):
+        # Put both TP2 replicas on SAME destination host when testing relay dedup!
+        cur_rollouts = (
+            [
+                EndpointIdentity(rank=r, hostname="n1", boot_id="b1", local_rank=r, replica_id=r // 2, tp_rank=r % 2)
+                for r in range(4)
+            ]
+            if use_relay
+            else rollouts
+        )
+        gplan = plan_global_writes(
+            actors, cur_rollouts, src_regions, tgt_regions, slot_bytes=slot_bytes, enable_host_ipc_relay=use_relay
+        )
+        dst_index = {name: idx for idx, name in enumerate(gplan.dst_param_table)}
+        slots_by_src = {}
+        chunks_by_dst: dict[int, list[bytes]] = {r: [] for r in range(4)}
+        for r in range(4):
+            src_ptab, writes_z, rx_lanes, dst_to_relay, relay_wave, peer_order = gplan.encode_src_payload(r)
+            slots, loc_b, rem_b = pack_source_slots(
+                r,
+                slot_bytes=slot_bytes,
+                src_param_table=src_ptab,
+                dst_param_table=gplan.dst_param_table,
+                quant_table=gplan.quant_table,
+                writes_data=writes_z,
+                peer_rx_lane=rx_lanes,
+                dst_to_relay=dst_to_relay,
+                relay_wave=relay_wave,
+                peer_order=peer_order,
+            )
+            assert loc_b == 0
+            # With relay on same host, 2 replicas share 1 RDMA write per TP slice (2 * 2048 = 4096 B vs 8192 B)!
+            assert rem_b == (4096 if use_relay else 8192)
+            assert len(slots) == 1
+            assert slots[0].source_chunk.total_bytes == 4096
+            slots_by_src[r] = slots
+            packed = pack_rank_dst_chunks(encode_src_dst_scatters_binary(slots, dst_index))
+            for dst_r, raw_chunk in unpack_rank_dst_chunks(packed):
+                chunks_by_dst[dst_r].append(raw_chunk)
+
+        ref = build_slot_schedule(
+            actors, cur_rollouts, src_regions, tgt_regions, slot_bytes=slot_bytes, enable_host_ipc_relay=use_relay
+        )
+        for dst_r in range(4):
+            b64 = base64.b64encode(zlib.compress(b"".join(chunks_by_dst[dst_r]), level=1)).decode("ascii")
+            decoded = decode_dst_scatters_binary(b64, dst_r, gplan.dst_param_table)
+            expected = [
+                (
+                    s.src_rank,
+                    s.slot_id,
+                    s.remote_scatters.get(dst_r, ()),
+                    s.relay_followers.get(dst_r, ()),
+                    s.relay_sources.get(dst_r),
+                )
+                for s in ref.slots_by_dst[dst_r]
+            ]
+            actual = [
+                (
+                    s.src_rank,
+                    s.slot_id,
+                    s.remote_scatters.get(dst_r, ()),
+                    s.relay_followers.get(dst_r, ()),
+                    s.relay_sources.get(dst_r),
+                )
+                for s in decoded
+            ]
+            assert actual == expected
+
+        actor_w = {e: {f"meg.w2.{e}": full_w2[e].contiguous()} for e in range(4)}
+        rollout_w = {r: {"sgl.w2": torch.zeros((4, 32, 32), dtype=torch.uint16)} for r in range(4)}
+        execute_schedule_cpu_sim(slots_by_src, actor_w, rollout_w, slot_bytes)
+        for r in range(4):
+            tp = r % 2
+            assert torch.equal(rollout_w[r]["sgl.w2"], full_w2[:, :, tp * 32 : (tp + 1) * 32])
+
+    # 2. Leader-only relay slot (relay leader has 0 own remote_scatters, only relay_followers) must round-trip!
+    leader_only_slot = TransferSlot(
+        slot_id=7,
+        src_rank=3,
+        source_chunk=SourceChunkSpec(chunk_id=7, param_slices=(), total_bytes=0),
+        local_ipc_scatters={},
+        remote_packs=(),
+        remote_writes=(),
+        remote_scatters={5: (RectOp("rx_buf", "p0", 0, 0, 2, 8, 8, 8, 2),)},
+        relay_followers={2: (5,)},
+        relay_sources={5: 2},
+    )
+    blobs = encode_src_dst_scatters_binary([leader_only_slot], {"p0": 0})
+    assert 2 in blobs and 5 in blobs
+    dec_leader = decode_dst_scatters_binary(
+        base64.b64encode(zlib.compress(blobs[2], level=1)).decode("ascii"), 2, ["p0"]
+    )
+    assert len(dec_leader) == 1
+    assert dec_leader[0].slot_id == 7 and dec_leader[0].src_rank == 3
+    assert dec_leader[0].remote_scatters == {}
+    assert dec_leader[0].relay_followers == {2: (5,)}
+    dec_follower = decode_dst_scatters_binary(
+        base64.b64encode(zlib.compress(blobs[5], level=1)).decode("ascii"), 5, ["p0"]
+    )
+    assert len(dec_follower) == 1
+    assert dec_follower[0].relay_sources == {5: 2}
+    assert len(dec_follower[0].remote_scatters[5]) == 1
+
+
+def test_lazy_rx_allocation_skips_single_node_and_relay_followers(monkeypatch) -> None:
+    """Rollout ranks with zero direct cross-host RDMA (single-node ranks and
+    multi-node host-relay followers) must NOT allocate `rx_buf` or NIXL agents,
+    saving 256 MiB/GPU while still binding and reporting accurate
+    `direct_pct`."""
+    from relax.backends.sglang import shard_p2p_loader as loader
+    from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import ColocateShardP2PDriver
+
+    class _ToyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w_direct = torch.nn.Parameter(torch.zeros((8, 8), dtype=torch.bfloat16))
+            self.norm_fb = torch.nn.Parameter(torch.zeros((8,), dtype=torch.bfloat16))
+
+    def _run_bind_case(
+        actor_boot: str, rollout_boots: list[str], use_relay: bool
+    ) -> tuple[list[_ToyModel], list[str], object]:
+        models = [_ToyModel() for _ in rollout_boots]
+        ops_seen: list[str] = []
+
+        def _fake_describe(model, tp_rank, candidate_specs):
+            return (
+                [
+                    {
+                        "target_rank": tp_rank,
+                        "param": "w_direct",
+                        "hf": "w_direct",
+                        "offset": [0, 0],
+                        "shape": [8, 8],
+                        "stride": 8,
+                        "itemsize": 2,
+                        "storage_offset": 0,
+                        "dtype": "torch.bfloat16",
+                        "nbytes": 128,
+                    }
+                ],
+                [],
+            )
+
+        monkeypatch.setattr(loader, "describe_target_regions_with_rejections", _fake_describe)
+        monkeypatch.setattr(loader, "_get_worker_context", lambda: (0, 0, 0, None))
+
+        def _rpc(engine_idx: int, payload):
+            cmd = loader.decode_command(payload)
+            ops_seen.append(cmd["op"])
+            monkeypatch.setattr(
+                loader,
+                "endpoint_identity_dict",
+                lambda _dev, b=rollout_boots[engine_idx], idx=engine_idx: {
+                    "hostname": f"host-{b}",
+                    "boot_id": b,
+                    "device_index": idx,
+                    "gpu_uuid": f"gpu-{b}-{idx}",
+                },
+            )
+            # Patch target_rank in returned regions to match rollout_rank
+            orig_desc = loader.describe_target_regions_with_rejections
+            if cmd["op"] == "init_endpoint":
+                rr = int(cmd.get("base_rollout_rank", 0))
+                monkeypatch.setattr(
+                    loader,
+                    "describe_target_regions_with_rejections",
+                    lambda m, tp, cs, _rr=rr: (
+                        [{**r, "target_rank": _rr} for r in orig_desc(m, tp, cs)[0]],
+                        [],
+                    ),
+                )
+            loader.control(models[engine_idx], payload)
+            monkeypatch.setattr(loader, "describe_target_regions_with_rejections", orig_desc)
+            return {"success": True, "message": models[engine_idx].__dict__.pop("_relax_shard_p2p_reply", "")}
+
+        driver = ColocateShardP2PDriver(
+            rank=0, local_rank=0, world_size=1, gloo_group=None, slot_bytes=4096, device=torch.device("cpu")
+        )
+        driver._actor_identity = {
+            "hostname": f"host-{actor_boot}",
+            "boot_id": actor_boot,
+            "device_index": 0,
+            "gpu_uuid": "gpu-actor-0",
+        }
+        src_regions = [
+            SourceRegionSpec(
+                source_rank=0,
+                source_param="w_direct",
+                logical_param="w_direct",
+                region=TensorRegion(MatrixShard((0, 0), (8, 8)), 8, 2, 0),
+                dtype="torch.bfloat16",
+            )
+        ]
+        sched = driver.plan_and_bind(
+            rollout_engines=list(range(len(models))),
+            source_regions=src_regions,
+            all_logical_params=["w_direct", "norm_fb"],
+            rpc_caller=_rpc,
+            candidate_specs={"w_direct": {"shape": [8, 8], "dtype": "torch.bfloat16"}},
+            enable_host_ipc_relay=use_relay,
+        )
+        driver.close()
+        return models, ops_seen, sched
+
+    # Case A: Single-node (same boot_id) -> 0 prepare_rx_and_relay RPCs, 0 rx_bufs allocated on ANY Rollout rank!
+    single_models, single_ops, single_sched = _run_bind_case("boot-same", ["boot-same", "boot-same"], use_relay=True)
+    assert "prepare_rx_and_relay" not in single_ops
+    for m in single_models:
+        st = m._relax_shard_p2p_state
+        assert st.pool.rx_bufs == []
+        assert st.pool.agent is None
+        st.pool.close()
+    # Direct = 128 B (w_direct), Total = 128 + 16 = 144 B (w_direct + norm_fb)
+    assert single_sched.direct_replica_bytes == 128
+    assert single_sched.total_replica_bytes == 144
+
+    # Case B: Multi-node 1 Actor -> 2 Rollout replicas sharing remote host with relay ON:
+    # ONLY elected Relay Leader (rank 0) allocates rx_bufs; Follower (rank 1) allocates 0 rx_bufs!
+    multi_models, multi_ops, _ = _run_bind_case("boot-actor", ["boot-remote", "boot-remote"], use_relay=True)
+    assert "prepare_rx_and_relay" in multi_ops
+    st0 = multi_models[0]._relax_shard_p2p_state
+    st1 = multi_models[1]._relax_shard_p2p_state
+    assert len(st0.pool.rx_bufs) == 2
+    assert st1.pool.rx_bufs == []
+    assert st0.slots[0].relay_followers == {0: (1,)}
+    assert st1.slots[0].relay_sources == {1: 0}
+    st0.pool.close()
+    st1.pool.close()
+
+
+def test_adaptive_demand_weighted_rx_lanes_and_grouped_waves_incast_rotation() -> None:
+    """Verify:
+    1. Demand-weighted adaptive RX lanes cap light senders at their actual demand
+       and allocate the reclaimed RX buffer space to heavy senders.
+    2. High fan-in triggers deadlock-free Latin-square grouped waves (`num_waves > 1`),
+       multiplying per-sender lane size while maintaining bit-exact CPU simulation
+       with zero intra-wave RX collisions.
+    3. Host/rank-rotated `remote_writes` prevents all senders from targeting rank 0
+       first in lockstep."""
+    from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import (
+        _allocate_adaptive_rx_lanes,
+        plan_global_writes,
+    )
+
+    # 1. Demand-weighted water-filling:
+    #    (a) Over-subscribed (2 heavy @ 400 MiB + 6 light @ 4 MiB inside 128 MiB):
+    #        proportional allocation gives each heavy sender ~62 MiB (nearly 4x uniform 16 MiB!),
+    #        minimizing bottleneck rounds ceil(sum(d) / slot_bytes) = 7.
+    slot_128m = 128 * 1024 * 1024
+    demands = {0: 400 * 1024**2, 1: 400 * 1024**2, **{r: 4 * 1024**2 for r in range(2, 8)}}
+    mins = {r: 4096 for r in range(8)}
+    lanes = _allocate_adaptive_rx_lanes(list(range(8)), demands, mins, slot_128m)
+    assert sum(cap for _, cap in lanes.values()) <= slot_128m
+    assert lanes[0][1] >= 60 * 1024**2 and lanes[1][1] >= 60 * 1024**2
+    for r in range(2, 8):
+        assert lanes[r][1] <= 4 * 1024**2
+    # Strictly non-overlapping
+    ordered_spans = sorted((off, off + cap) for off, cap in lanes.values())
+    for (lo1, hi1), (lo2, _hi2) in zip(ordered_spans, ordered_spans[1:], strict=False):
+        assert hi1 <= lo2
+
+    #    (b) Capped regime (2 heavy @ 60 MiB + 4 light @ 2 MiB = 128 MiB): every sender gets exact demand (1 slot!)
+    demands_fit = {0: 60 * 1024**2, 1: 60 * 1024**2, **{r: 2 * 1024**2 for r in range(2, 6)}}
+    lanes_fit = _allocate_adaptive_rx_lanes(list(range(6)), demands_fit, {r: 4096 for r in range(6)}, slot_128m)
+    assert lanes_fit[0][1] == 60 * 1024**2 and lanes_fit[1][1] == 60 * 1024**2
+    for r in range(2, 6):
+        assert lanes_fit[r][1] == 2 * 1024**2
+
+    # 2. Grouped Latin-square waves + rotated peer write order + bit-exact CPU simulation:
+    # 8 Actor ranks on 4 hosts -> 4 Rollout ranks on 4 other hosts; every Rollout rank receives
+    # from all 8 Actor ranks (64B x 64B = 8 KiB each). With slot_bytes=16384 and min_lane_bytes=4096,
+    # 8 * 4096 = 32768 > 16384 -> forces num_waves = 2 (each wave has 4 senders getting 4096B lanes!).
+    actors = [
+        EndpointIdentity(rank=r, hostname=f"a{r // 2}", boot_id=f"ab{r // 2}", local_rank=r % 2) for r in range(8)
+    ]
+    rollouts = [
+        EndpointIdentity(rank=r, hostname=f"r{r}", boot_id=f"rb{r}", local_rank=0, replica_id=r, tp_rank=0)
+        for r in range(4)
+    ]
+    torch.manual_seed(29)
+    full_w = torch.randint(0, 65000, (8, 32, 64), dtype=torch.int32).to(torch.uint16)
+    src_regions = [
+        SourceRegionSpec(
+            source_rank=e,
+            source_param=f"p.{e}",
+            logical_param=f"layers.0.exp.{e}",
+            region=TensorRegion(MatrixShard((0, 0), (32, 64)), 64, 2, 0),
+            dtype="torch.bfloat16",
+        )
+        for e in range(8)
+    ]
+    tgt_regions = [
+        TargetRegionSpec(
+            target_rank=r,
+            target_param="w_all",
+            logical_param=f"layers.0.exp.{e}",
+            region=TensorRegion(MatrixShard((0, 0), (32, 64)), 64, 2, e * 32 * 64),
+            dtype="torch.bfloat16",
+            nbytes=8 * 32 * 64 * 2,
+        )
+        for r in range(4)
+        for e in range(8)
+    ]
+
+    slot_bytes = 16384
+    gplan = plan_global_writes(actors, rollouts, src_regions, tgt_regions, slot_bytes=slot_bytes, min_lane_bytes=4096)
+    assert gplan.num_waves == 2
+    # Every per-wave lane gets >= 4096 B (2x larger than single-wave 16384 / 8 = 2048 B!)
+    for src_r in range(8):
+        for _dst_r, (_off, cap) in gplan.peer_rx_lanes_by_src[src_r].items():
+            assert cap == 4096
+
+    # Verify rotated peer order spreads first target across hosts/ranks instead of all hitting dst 0 first
+    first_targets = {gplan.peer_order_by_src[src_r][0] for src_r in range(8)}
+    assert len(first_targets) == 4
+
+    # Build full schedule and run wave-aware bit-exact CPU simulation (asserts zero intra-wave RX overlap)
+    sched = build_slot_schedule(actors, rollouts, src_regions, tgt_regions, slot_bytes=slot_bytes, min_lane_bytes=4096)
+    assert sched.num_waves == 2
+    for src_r, slots in sched.slots_by_src.items():
+        # Slot IDs strictly consecutive 0..N-1 per sender across all waves
+        assert [s.slot_id for s in slots] == list(range(len(slots)))
+        assert {s.wave_id for s in slots} == {0, 1}
+
+    actor_w = {e: {f"p.{e}": full_w[e].contiguous()} for e in range(8)}
+    rollout_w = {r: {"w_all": torch.zeros((8, 32, 64), dtype=torch.uint16)} for r in range(4)}
+    execute_schedule_cpu_sim(sched.slots_by_src, actor_w, rollout_w, slot_bytes)
+    for r in range(4):
+        assert torch.equal(rollout_w[r]["w_all"], full_w)
+
+
+def test_resolve_max_inflight_writes_and_ensure_rx_idempotent(monkeypatch) -> None:
+    """Verify Incast pacing env override and lazy `ensure_rx_allocated`
+    idempotency."""
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
+        DEFAULT_MAX_INFLIGHT_RDMA_WRITES,
+        StagingPool,
+        _resolve_max_inflight_writes,
+    )
+
+    monkeypatch.delenv("RELAX_SHARD_P2P_MAX_INFLIGHT_WRITES", raising=False)
+    assert _resolve_max_inflight_writes(None) == DEFAULT_MAX_INFLIGHT_RDMA_WRITES
+    assert _resolve_max_inflight_writes(2) == 2
+    monkeypatch.setenv("RELAX_SHARD_P2P_MAX_INFLIGHT_WRITES", "0")
+    assert _resolve_max_inflight_writes(None) == 0
+    monkeypatch.setenv("RELAX_SHARD_P2P_MAX_INFLIGHT_WRITES", "6")
+    assert _resolve_max_inflight_writes(None) == 6
+
+    pool = StagingPool(torch.device("cpu"), slot_bytes=1024, allocate_rx=False, allocate_static_meta=True)
+    assert pool.rx_bufs == []
+    pool.ensure_rx_allocated()
+    assert len(pool.rx_bufs) == 2
+    ptr0 = pool.rx_bufs[0].data_ptr()
+    pool.ensure_rx_allocated()
+    assert pool.rx_bufs[0].data_ptr() == ptr0
+    pool.close()

@@ -146,21 +146,30 @@ def test_control_error_synchronizes_all_ranks_before_raising(monkeypatch) -> Non
     def _fake_all_gather(out, obj, group=None):
         gathered_payloads.append(obj)
         out[0] = obj
-        out[1] = {"_error": "rank 1: RuntimeError: peer boom"}
+        out[1] = {
+            "ok": False,
+            "op": "zero_params",
+            "local_rank": 1,
+            "tp_rank": 1,
+            "pp_rank": 0,
+            "error": "peer boom",
+        }
 
     monkeypatch.setattr(shard_p2p_loader.dist, "all_gather_object", _fake_all_gather)
 
     # Case 1: local rank succeeds, peer rank fails -> local rank still raises with peer error.
-    with pytest.raises(RuntimeError, match="rank 1: RuntimeError: peer boom"):
+    with pytest.raises(RuntimeError, match="peer boom"):
         control(model, encode_command("zero_params"))
     assert len(gathered_payloads) == 1
-    assert gathered_payloads[0]["zeroed"] == 1
+    assert gathered_payloads[0]["ok"] is True
+    assert gathered_payloads[0]["reply"]["zeroed"] == 1
 
     # Case 2: local rank fails -> still enters all_gather_object and reports both errors.
     with pytest.raises(RuntimeError, match="Unsupported Shard P2P control op"):
         control(model, encode_command("bad_op"))
     assert len(gathered_payloads) == 2
-    assert "_error" in gathered_payloads[1]
+    assert gathered_payloads[1]["ok"] is False
+    assert "Unsupported Shard P2P control op" in gathered_payloads[1]["error"]
 
 
 def test_remap_remote_packs_to_live_params_bisect_and_bounds() -> None:

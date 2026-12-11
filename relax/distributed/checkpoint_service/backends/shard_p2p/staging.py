@@ -349,6 +349,19 @@ def apply_rects_cpu(
             dst_u8[d0 : d0 + op.row_bytes].copy_(src_u8[s0 : s0 + op.row_bytes])
 
 
+DEFAULT_MAX_INFLIGHT_RDMA_WRITES = 4  # Bounds instantaneous RDMA fan-out burst while saturating 400Gb/s NIC BDP
+
+
+def _resolve_max_inflight_writes(max_inflight_writes: int | None) -> int:
+    """Resolve per-buffer in-flight RDMA write cap (`0` = unlimited)."""
+    if max_inflight_writes is not None:
+        return max(0, int(max_inflight_writes))
+    env_val = os.environ.get("RELAX_SHARD_P2P_MAX_INFLIGHT_WRITES")
+    if env_val is not None and env_val.strip() != "":
+        return max(0, int(env_val))
+    return DEFAULT_MAX_INFLIGHT_RDMA_WRITES
+
+
 class StagingPool:
     """Persistent bounded double-buffered GPU staging memory for one Actor or
     Rollout rank.
@@ -367,11 +380,14 @@ class StagingPool:
         allocate_h2d: bool = False,
         allocate_tx: bool = False,
         allocate_rx: bool = False,
+        allocate_static_meta: bool = False,
         max_static_rects: int = _DEFAULT_MAX_STATIC_RECTS,
         agent_prefix: str = "relax-sp2p",
     ) -> None:
         self.device = device
         self.slot_bytes = slot_bytes
+        self._max_static_rects = max_static_rects
+        self._agent_prefix = agent_prefix
         self.h2d_buf: torch.Tensor | None = None
         self.tx_bufs: list[torch.Tensor] = []
         self._rx_storage: torch.Tensor | None = None
@@ -389,7 +405,7 @@ class StagingPool:
         self._live_pack_cache: dict[int, tuple[RectOp, ...]] = {}
 
         with _tms_disable_ctx():
-            if device.type == "cuda" and (allocate_h2d or allocate_tx or allocate_rx):
+            if device.type == "cuda" and (allocate_h2d or allocate_tx or allocate_rx or allocate_static_meta):
                 torch.cuda.set_device(device)
                 self.static_meta = torch.empty((2, max_static_rects, 7), dtype=torch.int64, device=device)
             if allocate_h2d:
@@ -403,6 +419,28 @@ class StagingPool:
                 self.agent = create_nixl_agent(agent_prefix)
                 for buf in self.tx_bufs:
                     self._registrations.append(self.agent.register_memory(buf))
+                for buf in self.rx_bufs:
+                    self._registrations.append(self.agent.register_memory(buf))
+
+    def ensure_rx_allocated(self, *, agent_prefix: str | None = None) -> None:
+        """Lazily allocate `2 x slot_bytes` `rx_buf` storage and NIXL agent
+        only on ranks that actually receive cross-host RDMA writes (saves 256
+        MiB/GPU on single-node ranks and multi-node relay followers)."""
+        if self.rx_bufs:
+            return
+        prefix = agent_prefix or self._agent_prefix
+        with _tms_disable_ctx():
+            if self.device.type == "cuda":
+                torch.cuda.set_device(self.device)
+                if self.static_meta is None:
+                    self.static_meta = torch.empty(
+                        (2, self._max_static_rects, 7), dtype=torch.int64, device=self.device
+                    )
+            self._rx_storage = torch.empty((2, self.slot_bytes), dtype=torch.uint8, device=self.device)
+            self.rx_bufs = [self._rx_storage[0], self._rx_storage[1]]
+            if self.device.type == "cuda":
+                if self.agent is None:
+                    self.agent = create_nixl_agent(prefix)
                 for buf in self.rx_bufs:
                     self._registrations.append(self.agent.register_memory(buf))
 
@@ -566,16 +604,22 @@ def load_source_chunk_into_buffer(
     h2d_view: torch.Tensor,
     *,
     stream: torch.cuda.Stream | None = None,
+    flat_u8_cache: dict[str, torch.Tensor] | None = None,
 ) -> None:
     """Copy a slot's contiguous source slices from CPU pinned (or GPU) into
     `h2d_view`."""
     ctx = torch.cuda.stream(stream) if stream is not None else nullcontext()
     with ctx:
+        is_cuda_dst = h2d_view.is_cuda
         for param_name, param_off, buf_off, nbytes in slot.source_chunk.param_slices:
-            src_u8 = source_tensors[param_name].contiguous().reshape(-1).view(torch.uint8)
+            src_u8 = flat_u8_cache.get(param_name) if flat_u8_cache is not None else None
+            if src_u8 is None:
+                src_u8 = source_tensors[param_name].contiguous().reshape(-1).view(torch.uint8)
+                if flat_u8_cache is not None:
+                    flat_u8_cache[param_name] = src_u8
             h2d_view[buf_off : buf_off + nbytes].copy_(
                 src_u8[param_off : param_off + nbytes],
-                non_blocking=(h2d_view.is_cuda and src_u8.device.type == "cpu"),
+                non_blocking=(is_cuda_dst and src_u8.device.type == "cpu"),
             )
 
 
@@ -588,12 +632,15 @@ def run_sender_slots_gpu(
     local_signal_send: Any | None = None,
     local_ack_poll: Any | None = None,
     timeout_s: float = 120.0,
+    max_inflight_writes: int | None = None,
 ) -> None:
     """Single-thread non-blocking Ping-Pong sender loop (Colocate CPU or Async
     GPU).
 
     Maintains strict 2-slot backpressure: slot `s` waits until all local + remote
     receivers of slot `s - 2` have returned their 8-byte `(version, s - 2)` ACK.
+    Applies bounded per-buffer in-flight RDMA write pacing (`max_inflight_writes`)
+    over host/rank-rotated `slot.remote_writes` to prevent switch Incast bursts.
     """
     if not slots:
         return
@@ -609,26 +656,59 @@ def run_sender_slots_gpu(
     pack_stream.wait_event(caller_done)
     h2d_done = [torch.cuda.Event() for _ in range(2)]
 
-    # Expected ACKs per slot_id = set of dst_ranks receiving that slot (local + remote)
-    expected_acks: dict[int, set[int]] = {
+    # Remaining ACKs per slot_id = set of dst_ranks not yet ACKed (local + remote)
+    remaining_acks: dict[int, set[int]] = {
         slot.slot_id: set(slot.local_ipc_scatters.keys()) | {w.dst_rank for w in slot.remote_writes} for slot in slots
     }
-    received_acks: dict[int, set[int]] = defaultdict(set)
+    unacked_slots = sum(1 for req in remaining_acks.values() if req)
     # Reverse map peer_name -> dst_rank for decoding NIXL ack notifications (handles bytes & str keys)
     peer_name_to_rank = pool._peer_name_lookup()
+    flat_u8_cache: dict[str, torch.Tensor] = {}
+    inflight_cap = _resolve_max_inflight_writes(max_inflight_writes)
 
     inflight_xfers: list[list[tuple[Any, bool]]] = [[], []]
+    pending_writes: list[collections.deque[tuple[int, Any]]] = [collections.deque(), collections.deque()]
     packing: list[tuple[TransferSlot, torch.cuda.Event] | None] = [None, None]
     next_idx = 0
     total_slots = len(slots)
     deadline = time.monotonic() + timeout_s
 
-    def slot_fully_acked(slot_id: int) -> bool:
-        return expected_acks[slot_id].issubset(received_acks[slot_id])
+    def mark_ack(slot_id: int, dst_rank: int) -> None:
+        nonlocal unacked_slots
+        req = remaining_acks.get(slot_id)
+        if req:
+            req.discard(dst_rank)
+            if not req:
+                unacked_slots -= 1
 
-    while any(not slot_fully_acked(s.slot_id) for s in slots) or any(inflight_xfers[0] or inflight_xfers[1]):
+    def _drain_pending_writes(p: int) -> None:
+        q = pending_writes[p]
+        while q and (inflight_cap == 0 or len(inflight_xfers[p]) < inflight_cap):
+            sid, pw = q.popleft()
+            hdl, owned = pool.post_rdma_write(
+                pw.dst_rank,
+                p,
+                pw.tx_offset,
+                pw.rx_offset,
+                pw.nbytes,
+                version=version,
+                slot_id=sid,
+            )
+            if hdl is not None:
+                inflight_xfers[p].append((hdl, owned))
+
+    while (
+        unacked_slots > 0
+        or next_idx < total_slots
+        or packing[0] is not None
+        or packing[1] is not None
+        or bool(inflight_xfers[0])
+        or bool(inflight_xfers[1])
+        or bool(pending_writes[0])
+        or bool(pending_writes[1])
+    ):
         if time.monotonic() > deadline:
-            pending = [s.slot_id for s in slots if not slot_fully_acked(s.slot_id)]
+            pending = [s.slot_id for s in slots if remaining_acks[s.slot_id]]
             raise TimeoutError(f"Shard P2P sender timed out at v={version}, pending_slots={pending[:8]}")
 
         # 1. Drain remote 8B NIXL ACKs
@@ -640,57 +720,50 @@ def run_sender_slots_gpu(
                 for msg in msgs:
                     rver, rslot = unpack_notif(msg)
                     if rver == (version & 0xFFFFFFFF):
-                        received_acks[rslot].add(dst_rank)
+                        mark_ack(rslot, dst_rank)
 
         # 2. Drain same-node IPC ACKs
         if local_ack_poll is not None:
             for dst_rank, rver, rslot in local_ack_poll():
                 if rver == version:
-                    received_acks[rslot].add(dst_rank)
+                    mark_ack(rslot, dst_rank)
 
-        # 3. Poll in-flight NIXL RDMA transfers
+        # 3. Poll in-flight NIXL RDMA transfers and admit paced pending writes
         for p in (0, 1):
-            if not inflight_xfers[p]:
-                continue
-            still_running = []
-            for hdl, owned in inflight_xfers[p]:
-                st = pool.agent.check_xfer_state(hdl)
-                if st == "DONE":
-                    if owned:
-                        pool.agent.release_xfer_handle(hdl)
-                elif st == "PROC":
-                    still_running.append((hdl, owned))
-                else:
-                    raise RuntimeError(f"NIXL transfer failed with state={st}")
-            inflight_xfers[p] = still_running
+            if inflight_xfers[p]:
+                still_running = []
+                for hdl, owned in inflight_xfers[p]:
+                    st = pool.agent.check_xfer_state(hdl)
+                    if st == "DONE":
+                        if owned:
+                            pool.agent.release_xfer_handle(hdl)
+                    elif st == "PROC":
+                        still_running.append((hdl, owned))
+                    else:
+                        raise RuntimeError(f"NIXL transfer failed with state={st}")
+                inflight_xfers[p] = still_running
+            if pending_writes[p]:
+                _drain_pending_writes(p)
 
-        # 4. If a GPU H2D/Pack finished -> fire local IPC signal + remote NIXL writes
+        # 4. If a GPU H2D/Pack finished -> fire local IPC signal + enqueue paced remote NIXL writes
         for p in (0, 1):
-            if packing[p] is not None and not inflight_xfers[p]:
+            if packing[p] is not None and not inflight_xfers[p] and not pending_writes[p]:
                 slot, ev = packing[p]
                 if ev.query():
                     packing[p] = None
                     if slot.local_ipc_scatters and local_signal_send is not None:
                         local_signal_send(version, slot.slot_id, sorted(slot.local_ipc_scatters.keys()))
-                    for pw in slot.remote_writes:
-                        hdl, owned = pool.post_rdma_write(
-                            pw.dst_rank,
-                            p,
-                            pw.tx_offset,
-                            pw.rx_offset,
-                            pw.nbytes,
-                            version=version,
-                            slot_id=slot.slot_id,
-                        )
-                        if hdl is not None:
-                            inflight_xfers[p].append((hdl, owned))
+                    if slot.remote_writes:
+                        for pw in slot.remote_writes:
+                            pending_writes[p].append((slot.slot_id, pw))
+                        _drain_pending_writes(p)
 
         # 5. Launch next slot H2D + Triton 2D Pack when buffer p is free & (s - 2) acked
         if next_idx < total_slots:
             slot = slots[next_idx]
             p = slot.slot_id & 1
-            prev_ready = next_idx < 2 or slot_fully_acked(slots[next_idx - 2].slot_id)
-            if prev_ready and not inflight_xfers[p] and packing[p] is None:
+            prev_ready = next_idx < 2 or not remaining_acks[slots[next_idx - 2].slot_id]
+            if prev_ready and not inflight_xfers[p] and not pending_writes[p] and packing[p] is None:
                 next_idx += 1
                 # Determine if any source param in this chunk lives on CPU (Colocate/Hybrid) or uses local IPC
                 has_cpu_source = any(
@@ -705,7 +778,9 @@ def run_sender_slots_gpu(
                     )
                 uses_h2d = pool.h2d_buf is not None and need_h2d_for_slot
                 if uses_h2d:
-                    load_source_chunk_into_buffer(slot, source_tensors, pool.h2d_buf[p], stream=h2d_stream)
+                    load_source_chunk_into_buffer(
+                        slot, source_tensors, pool.h2d_buf[p], stream=h2d_stream, flat_u8_cache=flat_u8_cache
+                    )
                     h2d_done[p].record(h2d_stream)
                     with torch.cuda.stream(pack_stream):
                         pack_stream.wait_event(h2d_done[p])
@@ -917,42 +992,63 @@ def execute_schedule_cpu_sim(
     unit tests).
 
     Exercises concurrent multi-sender fan-in into each dst's SHARED `2 * slot_bytes`
-    `rx_buf` ring: all senders write their slot `k` into their exclusive RX lane in
-    `rx_buf[dst][k % 2]` BEFORE receivers scatter slot `k`, directly verifying zero
-    write-write lane collisions across concurrent senders.
+    `rx_buf` ring wave by wave (mirroring runtime Actor wave barriers): within each
+    wave, all active senders write their slot into their exclusive RX lane in
+    `rx_buf[dst][p]` BEFORE receivers scatter, directly verifying zero write-write
+    lane collisions across concurrent senders.
     """
-    max_slots = max((len(slots) for slots in schedule_slots_by_src.values()), default=0)
     h2d_bufs = {src: [torch.zeros(slot_bytes, dtype=torch.uint8) for _ in range(2)] for src in schedule_slots_by_src}
     tx_bufs = {src: [torch.zeros(slot_bytes, dtype=torch.uint8) for _ in range(2)] for src in schedule_slots_by_src}
     rx_bufs: dict[int, list[torch.Tensor]] = {}
 
-    for step in range(max_slots):
-        p = step & 1
-        # Phase A: ALL senders concurrently H2D, Pack, and RDMA-write step `step` into shared rx_buf[dst][p]
-        active_slots: list[TransferSlot] = []
-        for src_rank, slots in sorted(schedule_slots_by_src.items()):
-            if step >= len(slots):
-                continue
-            slot = slots[step]
-            active_slots.append(slot)
-            h2d_bufs[src_rank][p].zero_()
-            tx_bufs[src_rank][p].zero_()
-            load_source_chunk_into_buffer(slot, actor_weights[src_rank], h2d_bufs[src_rank][p])
-            if slot.remote_packs:
-                apply_rects_cpu(
-                    slot.remote_packs, {"h2d_buf": h2d_bufs[src_rank][p]}, {"tx_buf": tx_bufs[src_rank][p]}
-                )
-            for pw in slot.remote_writes:
-                dst_rx = rx_bufs.setdefault(
-                    pw.dst_rank, [torch.zeros(slot_bytes, dtype=torch.uint8) for _ in range(2)]
-                )
-                dst_rx[p][pw.rx_offset : pw.rx_offset + pw.nbytes].copy_(
-                    tx_bufs[src_rank][p][pw.tx_offset : pw.tx_offset + pw.nbytes]
-                )
-        # Phase B: ALL receivers scatter both same-host IPC and shared/relayed rx_buf remote lanes
-        for slot in active_slots:
-            for dst_rank, rects in slot.local_ipc_scatters.items():
-                apply_rects_cpu(rects, {"h2d_buf": h2d_bufs[slot.src_rank][p]}, rollout_weights[dst_rank])
-            for dst_rank, rects in slot.remote_scatters.items():
-                buf_owner = slot.relay_sources.get(dst_rank, dst_rank)
-                apply_rects_cpu(rects, {"rx_buf": rx_bufs[buf_owner][p]}, rollout_weights[dst_rank])
+    waves_by_src: dict[int, dict[int, list[TransferSlot]]] = {}
+    all_waves: set[int] = set()
+    for src_rank, slots in schedule_slots_by_src.items():
+        wmap: dict[int, list[TransferSlot]] = defaultdict(list)
+        for slot in slots:
+            w = getattr(slot, "wave_id", 0)
+            wmap[w].append(slot)
+            all_waves.add(w)
+        waves_by_src[src_rank] = wmap
+
+    for wave_id in sorted(all_waves):
+        max_steps = max((len(wmap.get(wave_id, ())) for wmap in waves_by_src.values()), default=0)
+        for step in range(max_steps):
+            # Phase A: ALL senders concurrently H2D, Pack, and RDMA-write step `step` of `wave_id`
+            active_slots: list[TransferSlot] = []
+            written_ranges: dict[tuple[int, int], list[tuple[int, int, int]]] = defaultdict(list)
+            for src_rank in sorted(schedule_slots_by_src):
+                wslots = waves_by_src[src_rank].get(wave_id)
+                if not wslots or step >= len(wslots):
+                    continue
+                slot = wslots[step]
+                p = slot.slot_id & 1
+                active_slots.append(slot)
+                h2d_bufs[src_rank][p].zero_()
+                tx_bufs[src_rank][p].zero_()
+                load_source_chunk_into_buffer(slot, actor_weights[src_rank], h2d_bufs[src_rank][p])
+                if slot.remote_packs:
+                    apply_rects_cpu(
+                        slot.remote_packs, {"h2d_buf": h2d_bufs[src_rank][p]}, {"tx_buf": tx_bufs[src_rank][p]}
+                    )
+                for pw in slot.remote_writes:
+                    lo, hi = pw.rx_offset, pw.rx_offset + pw.nbytes
+                    for prev_lo, prev_hi, prev_src in written_ranges[(pw.dst_rank, p)]:
+                        if lo < prev_hi and prev_lo < hi:
+                            raise AssertionError(
+                                f"RX lane overlap in wave={wave_id} dst={pw.dst_rank} p={p}: "
+                                f"src={src_rank}[{lo}:{hi}] vs src={prev_src}[{prev_lo}:{prev_hi}]"
+                            )
+                    written_ranges[(pw.dst_rank, p)].append((lo, hi, src_rank))
+                    dst_rx = rx_bufs.setdefault(
+                        pw.dst_rank, [torch.zeros(slot_bytes, dtype=torch.uint8) for _ in range(2)]
+                    )
+                    dst_rx[p][lo:hi].copy_(tx_bufs[src_rank][p][pw.tx_offset : pw.tx_offset + pw.nbytes])
+            # Phase B: ALL receivers scatter both same-host IPC and shared/relayed rx_buf remote lanes
+            for slot in active_slots:
+                p = slot.slot_id & 1
+                for dst_rank, rects in slot.local_ipc_scatters.items():
+                    apply_rects_cpu(rects, {"h2d_buf": h2d_bufs[slot.src_rank][p]}, rollout_weights[dst_rank])
+                for dst_rank, rects in slot.remote_scatters.items():
+                    buf_owner = slot.relay_sources.get(dst_rank, dst_rank)
+                    apply_rects_cpu(rects, {"rx_buf": rx_bufs[buf_owner][p]}, rollout_weights[dst_rank])

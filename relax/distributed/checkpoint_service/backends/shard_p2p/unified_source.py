@@ -642,9 +642,8 @@ class UnifiedMegatronSource:
         ]
         plan: list[_FallbackPlanItem] = []
         fallback_bytes = 0
+        total_model_bytes = 0
         for info in all_infos:
-            if info.name in direct_megatron:
-                continue
             candidates = owners_by_param.get(info.name, [])
             if not candidates:
                 continue
@@ -655,6 +654,10 @@ class UnifiedMegatronSource:
                 and info.attrs.get("parallel_mode") != "duplicated"
                 and expected_sz > 1
             )
+            full_param_bytes = info.size * expected_sz if is_tp else info.size
+            total_model_bytes += full_param_bytes
+            if info.name in direct_megatron:
+                continue
             if not is_tp:
                 ordered = sorted(r for r, _ in candidates)
                 chosen_rank = ordered[len(plan) % len(ordered)]
@@ -689,6 +692,8 @@ class UnifiedMegatronSource:
 
         self._fallback_plan = plan
         self._expert_fb_phase_caches = []
+        self.last_total_model_bytes = total_model_bytes
+        self.last_fallback_bytes = fallback_bytes
         if rank == 0 and plan:
             top = sorted(plan, key=lambda it: it.info.size * len(it.owner_ranks), reverse=True)[:8]
             summary = ", ".join(
