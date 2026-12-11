@@ -160,7 +160,7 @@ bash scripts/entrypoint/ray-job.sh \
 
 设置 `SAVE_DIR` 后，脚本在固定的 `${SAVE_DIR}/${EXP_NAME}` 目录保存和加载 checkpoint；不设置则不保存。OpenR1-MM 和 OneVision 默认**仅保存模型权重**，不保留 optimizer 和 scheduler 状态。设置 `SAVE_OPTIMIZER=1` 可保存完整状态，但会明显增加主机内存和存储需求。仅模型 checkpoint 不能精确恢复训练状态。
 
-SFT 脚本的默认实验名现已使用架构和显存配置命名。升级后继续旧实验时，请保持 `SAVE_DIR` 不变，并显式设置 `EXP_NAME` 为原实验名。直接使用新的默认值会改变 checkpoint 目录，可能从 HF 权重重新开始训练，无法接续原 checkpoint。
+Blackwell SFT 脚本的默认实验名包含 GPU 架构和卡数。升级后继续旧实验时，请保持 `SAVE_DIR` 不变，并显式设置 `EXP_NAME` 为原实验名。直接使用新的默认值会改变 checkpoint 目录，可能从 HF 权重重新开始训练，无法接续原 checkpoint。
 
 OpenR1-MM 和 OneVision 默认冻结视觉模型；设置 `FREEZE_VISION_TOWER=0` 可联合训练视觉模型，并需重新验证内存。脚本默认向训练 actor 传递 `FLA_TILELANG=0`，支持通过环境变量显式覆盖。ClearML 使用已有运行环境配置。Ray 默认等待任务结束并跟随日志；设置 `RAY_NO_WAIT=1` 可后台提交，此时提交成功不等于训练成功。
 
