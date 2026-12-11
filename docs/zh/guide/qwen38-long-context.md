@@ -102,6 +102,24 @@ RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_S
 
 32K MXFP8/Muon 继续使用 `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh`。
 
+## 2026 年 12 月五档配方回归
+
+在 32 张 Blackwell 上使用 12 月 11 日 nightly（基线提交 `e392a458`），通过版本化 Megatron patch 应用 main 已合入的 [Qwen 兼容修复](https://github.com/redai-studio/Relax/pull/1005)。配方已 rebase 到 main `42e4a2f`，实测训练源码为 `0ad2672`。256K 复用活跃训练文件相同的已完成 20 步窗口。各档保留各自历史权重、数据、GBS、层数和 MTP。
+
+| 长度 | 完整更新 | TPS/card，step2–19 | MFU | NVML 峰值（GiB） | 相对旧镜像同窗吞吐 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32K | 统计前 20 步 | 5837.82 | 10.9598% | 207.74 | −2.23% |
+| 128K | 20 | 5129.25 | 9.7362% | 213.47 | −6.10% |
+| 256K | 统计前 20 步 | 5381.06 | 10.3665% | 241.36 | +0.10% |
+| 512K | 20 | 4817.02 | 9.3891% | 151.34 | −0.97% |
+| 1M | 运行中，目标 20 步 | — | — | — | — |
+
+TPS/card 按实际总 token 除以完整步总耗时和 32 卡计算；MFU 使用同一完整步耗时加权。步号从 0 开始。256K–1M 沿用历史重复填长的容量测试负载，不代表自然数据质量或吞吐。历史峰值采用其他统计窗口，部分长度的估算 FLOPs 口径也不同。
+
+已完成窗口的记录值均有限，但尚未证明跨镜像数值完全一致。32K loss/grad norm 最大相对差为 1.72%/5.96%。128K 完整数据状态与 LR 相同，但每步 processed tokens 相差 60–3553，不能当作同 token 数值对照。512K 的数据状态、token、监督 token 计数和 LR 一致，LM/MTP raw CE/grad norm 最大绝对差为 0.00007587/0.00031503/0.14429；grad norm 最大相对差 38.20%，来源未隔离。256K 与本镜像此前运行的已记录指标及数据状态逐项相同。
+
+历史 32K radix-full、HC 相邻归约、Muon CUDA Graph，128K ragged wgrad/route 提前释放，以及 superset 构造的临时工作区限制仍属独立算子工作。这些配方恢复现有可用路径，不代表全部历史峰值优化已经合入。
+
 ## 旧 `mok-fsdp-bf16` 配方的 GPU 验证
 
 下表来自旧 CP8 配方 `mok-fsdp-bf16` 在 32 张 Blackwell 上的实跑。MFU 和 TPS/card 使用完整训练步耗时。

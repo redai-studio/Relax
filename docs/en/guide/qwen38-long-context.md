@@ -102,6 +102,24 @@ To resume an existing PP2/native checkpoint, set `QWEN38_BACKEND_PROFILE=native`
 
 The 32K MXFP8/Muon entrypoint remains `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh`.
 
+## December 2026 length-preset regression
+
+The December 11 nightly (base commit `e392a458`) was tested on 32 Blackwell GPUs with main's [Qwen compatibility fix](https://github.com/redai-studio/Relax/pull/1005) applied through the versioned Megatron patch. The length presets were rebased onto main `42e4a2f`; measured training source was `0ad2672`. The 256K row reuses a completed 20-update window whose active training files are identical. Each length retains its historical weights, data, GBS, layers and MTP setting.
+
+| Length | Completed updates | TPS/card, steps 2–19 | MFU | NVML peak (GiB) | TPS change vs previous image, same window |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32K | 20 measured | 5837.82 | 10.9598% | 207.74 | −2.23% |
+| 128K | 20 | 5129.25 | 9.7362% | 213.47 | −6.10% |
+| 256K | 20 measured | 5381.06 | 10.3665% | 241.36 | +0.10% |
+| 512K | 20 | 4817.02 | 9.3891% | 151.34 | −0.97% |
+| 1M | In progress; target 20 | — | — | — | — |
+
+TPS/card is total actual tokens divided by total complete-step time and 32 GPUs; MFU is weighted by the same complete-step time. Step numbers are zero-based. The 256K–1M comparisons retain historical repeat-filled capacity workloads, so they do not establish natural-data quality or throughput. Historical headline numbers use different windows and sometimes a different estimated FLOPs counter.
+
+All recorded values in completed windows are finite, but cross-image numerical equality has not been established. At 32K the largest relative loss/gradient-norm differences are 1.72%/5.96%. At 128K every persisted data boundary and LR matches, but processed token counts differ by 60–3553 per update; the comparison is not a same-token numerical test. At 512K data boundaries, tokens, supervised-token counts and LR match; maximum absolute LM/MTP raw CE/gradient-norm differences are 0.00007587/0.00031503/0.14429. The gradient-norm difference reaches 38.20%, with its source unresolved. The 256K window matches the earlier run on this image exactly for recorded metrics and data boundaries.
+
+Historical 32K radix-full/adjacent HC reduction/Muon CUDA Graph work, 128K ragged wgrad/early route release, and the bounded temporary superset workspace remain separate operator work. These presets restore available paths and do not claim all historical peak optimizations are merged.
+
 ## Earlier GPU validation with `mok-fsdp-bf16`
 
 The following measurements used the earlier CP8 `mok-fsdp-bf16` profile on 32 Blackwell GPUs. MFU and TPS/card use complete training-step time.
