@@ -2654,7 +2654,7 @@ index e9a5b93..bb74ab8 100644
  
          if _shadow_embedding:
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
-index 7ecba79..c30b49a 100644
+index 7ecba79..b7e0c27 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 @@ -30,6 +30,7 @@ from megatron.core.fp8_utils import get_fp8_context
@@ -2795,7 +2795,7 @@ index 7ecba79..c30b49a 100644
              """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
              if self.config.fp8:
                  return te_checkpoint(
-@@ -590,6 +642,17 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -590,6 +642,21 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                      *deepstack_visual_embeds_tuple,
                  )
 
@@ -2804,6 +2804,10 @@ index 7ecba79..c30b49a 100644
 +        prefetch_state = CheckpointPrefetchState()
 +
 +        def checkpoint_handler(forward_func):
++            if getattr(self.config, "moe_enable_ultraep", False):
++                from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
++
++                forward_func = with_checkpoint_placements(forward_func)
 +            with checkpoint_offload_context(
 +                self, hidden_states, prefetch_state,
 +                has_visual_inputs=visual_pos_masks is not None or bool(deepstack_visual_embeds),
@@ -2813,7 +2817,7 @@ index 7ecba79..c30b49a 100644
          if self.config.recompute_method == "uniform":
              # Uniformly divide the total number of Transformer layers and checkpoint
              # the input activation of each divided chunk.
-@@ -613,7 +676,9 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -613,7 +680,9 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                  if self.config.fp8 and not hidden_states.requires_grad:
                      recompute_skip_num_layers += 1
                  if (
@@ -2824,7 +2828,7 @@ index 7ecba79..c30b49a 100644
                      and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
                  ):
                      hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
-@@ -714,6 +779,13 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -714,6 +783,13 @@ class Qwen3VLTransformerBlock(TransformerBlock):
          #   is called here to be future-proof and corner-case-proof.
          hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
 
@@ -2838,7 +2842,7 @@ index 7ecba79..c30b49a 100644
          if self.config.sequence_parallel:
              rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
          else:
-@@ -786,6 +858,11 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -786,6 +862,11 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                      ):
                          hidden_states = self.group_prefetch_offload_commit_async(hidden_states)
 

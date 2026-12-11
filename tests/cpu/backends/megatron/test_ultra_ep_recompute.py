@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from collections import Counter
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -152,7 +152,8 @@ def test_flex_shared_expert_overlap_preserves_ultra_ep_restore_backward():
     assert restores == [(7, False)]
 
 
-def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monkeypatch):
+@pytest.mark.parametrize("bridge", [False, True], ids=["mcore", "native-vl-bridge"])
+def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monkeypatch, bridge):
     ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
     from megatron.core.tensor_parallel import random as tp_random
     from megatron.core.transformer.transformer_block import TransformerBlock
@@ -174,15 +175,44 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
             distribute_saved_activations=False,
             recompute_granularity="full",
             recompute_method="uniform",
-            recompute_num_layers=2,
+            recompute_num_layers=1 if bridge else 2,
         ),
         layers=[first, second],
         pg_collection=SimpleNamespace(tp=None),
         num_layers_per_pipeline_rank=2,
     )
 
+    if bridge:
+        from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import Qwen3VLTransformerBlock
+
+        def bridge_layer(layer):
+            def forward(hidden_states, *, context=None, **kwargs):
+                return layer(hidden_states=hidden_states, **kwargs), context
+
+            return forward
+
+        block.layers = [bridge_layer(first), bridge_layer(second)]
+        block._get_layer = block.layers.__getitem__
+        block.pre_process = False
+        block._relax_native_checkpointed_forward = MethodType(
+            Qwen3VLTransformerBlock._relax_native_checkpointed_forward, block
+        )
+
     def run(value):
-        return TransformerBlock._checkpointed_forward(block, value, None, None, None, None, None, None, False)
+        if not bridge:
+            return TransformerBlock._checkpointed_forward(block, value, None, None, None, None, None, None, False)
+        return Qwen3VLTransformerBlock._checkpointed_forward(
+            block,
+            hidden_states=value,
+            attention_mask=None,
+            context=None,
+            context_mask=None,
+            rotary_pos_emb=None,
+            attention_bias=None,
+            packed_seq_params=None,
+            padding_mask=None,
+            use_inner_fp8_context=False,
+        )
 
     inputs = [torch.tensor([value], requires_grad=True) for value in (2.0, -3.0, 4.0)]
     first_output, second_output = (run(value) for value in inputs[:2])
