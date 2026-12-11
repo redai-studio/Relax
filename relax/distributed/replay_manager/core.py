@@ -5,6 +5,7 @@ state."""
 
 import importlib
 import json
+import math
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, MutableMapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -449,7 +450,7 @@ class ReplayManager:
             raise RuntimeError("Replay manager is closed")
 
     def build_tq_fields(
-        self, samples: Sequence[Any], *, required_fields: frozenset[str] = frozenset()
+        self, samples: Sequence[Any], *, required_fields: frozenset[str] = frozenset(), model_args: Any = None
     ) -> dict[str, Any]:
         self._ensure_open()
         if self.uses_references:
@@ -470,10 +471,38 @@ class ReplayManager:
         unknown = required_fields - frozenset((FIELDS["moe"],))
         if unknown:
             raise KeyError(f"Unsupported replay fields: {sorted(unknown)}")
-        fields = {}
-        if samples[0].rollout_routed_experts is not None:
-            fields["rollout_routed_experts"] = [sample.rollout_routed_experts for sample in samples]
-        return fields
+        field = FIELDS["moe"]
+        if field not in required_fields and all(sample.rollout_routed_experts is None for sample in samples):
+            return {}
+
+        import numpy as np
+
+        layer_shape = (model_args.num_layers, model_args.moe_router_topk) if model_args is not None else None
+        wire_limit = 1 << 31
+        num_experts = getattr(model_args, "num_experts", None)
+        limit = min(num_experts, wire_limit) if num_experts is not None else wire_limit
+        values = []
+        for row, sample in enumerate(samples):
+            routes = sample.rollout_routed_experts
+            context = (
+                f"{field} at row {row} (index={getattr(sample, 'index', None)}, "
+                f"session_id={getattr(sample, 'session_id', None)!r})"
+            )
+            if routes is None:
+                raise RuntimeError(f"Missing {context}")
+            if not isinstance(routes, np.ndarray) or routes.dtype.kind not in "iu":
+                raise TypeError(f"{context} must be an integer numpy array")
+            if routes.ndim != 3:
+                raise ValueError(f"{context} must have token, layer and top-k dimensions, got {routes.shape}")
+            if layer_shape is None:
+                layer_shape = routes.shape[1:]
+            expected = (len(sample.tokens) - 1, *layer_shape)
+            if routes.shape != expected:
+                raise ValueError(f"{context} has shape {routes.shape}, expected {expected}")
+            if routes.size and (routes.min() < 0 or routes.max() >= limit):
+                raise ValueError(f"{context} contains expert IDs outside [0, {limit})")
+            values.append(np.ascontiguousarray(routes, dtype=np.int32))
+        return {field: values}
 
     def handles(self, field: str) -> bool:
         return field in ({REFERENCE_FIELD} if self.uses_references else FIELDS.values())
@@ -499,7 +528,9 @@ class ReplayManager:
         # Preserve the original CPU/int32 jagged wire format, including when
         # other TensorDict fields are being packed onto a requested device.
         tensors = [
-            torch.from_numpy(np.ascontiguousarray(value.reshape(value.shape[0], -1))).to(torch.int32)
+            torch.from_numpy(np.ascontiguousarray(value))
+            .reshape(value.shape[0], math.prod(value.shape[1:]))
+            .to(torch.int32)
             for value in values
         ]
         return torch.nested.as_nested_tensor(tensors, layout=torch.jagged)

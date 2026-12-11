@@ -63,7 +63,6 @@ TRAIN_ARGS=(
     --allgather-cp
     --cp-partition-mode contiguous
     --calculate-per-token-loss
-    --empty-unused-memory-level 1
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 1

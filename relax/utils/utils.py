@@ -322,7 +322,7 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         ]
 
     producer = replay_data_manager.register_producer(rollout_kinds(args))
-    train_data.update(producer.build_tq_fields(samples))
+    train_data.update(producer.build_tq_fields(samples, model_args=args))
 
     if args.use_rollout_indexer_replay:
         indexer_topk = [getattr(sample, "rollout_indexer_topk", None) for sample in samples]

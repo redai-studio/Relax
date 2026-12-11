@@ -207,7 +207,9 @@ class PartialGenRM:
         self._check_abort()
         if self._client is None:
             concurrency = self.args.reward_max_concurrency or 64
-            self._client = httpx.AsyncClient(limits=httpx.Limits(max_connections=concurrency), timeout=None)
+            self._client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=concurrency), timeout=None, trust_env=False
+            )
         self.active[url] = self.active.get(url, 0) + 1
         try:
             try:
@@ -271,7 +273,7 @@ class PartialGenRM:
         # Repeat until drained: abort_all may reach a worker before an in-flight
         # HTTP generate has reached its scheduler. No new training requests can
         # enter after the rollout abort event is set.
-        async with httpx.AsyncClient(timeout=10) as control_client:
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as control_client:
             while self.active:
                 urls = list(self.active)
                 results = await asyncio.gather(

@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -116,6 +116,70 @@ def test_actor_early_stop_is_not_success_or_health_failure(monkeypatch, health):
         asyncio.run(actor.run())
     assert not reported.is_set()
     actor._execute_training.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,health,report_fails", [("write", True, False), ("reset", False, False), ("write", True, True)]
+)
+async def test_advantages_reports_worker_failure_before_recovery(monkeypatch, failure, health, report_fails):
+    import torch
+
+    from relax.components import advantages
+
+    error = TimeoutError("TransferQueue acknowledgement lost")
+    client = Mock()
+    client.reset_consumption.side_effect = error if failure == "reset" else None
+    client.async_check_consumption_status = AsyncMock(side_effect=[False, True])
+    client.async_get_meta = AsyncMock(return_value=SimpleNamespace(size=1, samples=[0]))
+    client.async_get_data = AsyncMock(return_value={})
+    client.async_put = AsyncMock(side_effect=error)
+    monkeypatch.setattr(advantages, "attach_tq_client", lambda *a, **kw: client)
+    monkeypatch.setattr(advantages, "run_", asyncio.run)
+
+    reported = asyncio.Event()
+
+    async def report(role, message):
+        reported.set()
+        if report_fails:
+            raise RuntimeError("health service unavailable")
+
+    health_rpc = AsyncMock(side_effect=report)
+    config = SimpleNamespace(
+        tq_config={},
+        use_health_check=health,
+        num_rollout=2,
+        global_batch_size=1,
+        num_iters_per_train_update=1,
+        kl_coef=0,
+        use_kl_loss=False,
+        use_opd=False,
+    )
+    cls = next(c for c in advantages.Advantages.func_or_class.__mro__ if "_run_blocking" in c.__dict__)
+    worker = cls(SimpleNamespace(report_error=SimpleNamespace(remote=health_rpc)), None, 0, config, "advantages")
+    worker.set_step(1)
+    worker.compute_advantages_and_returns = Mock(return_value={"advantages": torch.tensor([1.0])})
+    task = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(reported.wait(), timeout=3)
+        if health and not report_fails:
+            done, _ = await asyncio.wait({task}, timeout=0.05)
+            assert not done
+        else:
+            with pytest.raises(TimeoutError) as caught:
+                await asyncio.wait_for(task, timeout=3)
+            assert caught.value.args == error.args
+            if report_fails:
+                assert isinstance(caught.value.__cause__, RuntimeError)
+        health_rpc.assert_awaited_once_with(
+            worker.role, f"Advantage computation failed at step 1: TimeoutError: {error}"
+        )
+        assert client.async_put.await_count == (failure == "write")
+        assert worker.step == 1
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        worker.data_system_client = None
 
 
 def controller_fixture():
@@ -450,14 +514,13 @@ def test_recovery_dispatch_signals_only_after_work_finishes(role, global_restart
 
     monkeypatch.setattr(registry, "resolve_algorithm", lambda config: {role: object})
     ctrl = controller_fixture()
-    roles = SimpleNamespace(**{name: name for name in ("actor", "rollout", "actor_fwd", "critic", "reference")})
     ns = dict(
         threading=threading,
         logger=logging.getLogger(__name__),
         resolve_sft_algo_key=lambda config: "sft",
         ALGOS={"sft": {role: object}},
         register_extra_roles=lambda config, algo: None,
-        ROLES=roles,
+        ROLES=registry.ROLES,
         GENRM_ROLE="genrm",
     )
     cls = load_methods("relax/core/controller.py", "Controller", {"_restart_serve"}, ns)

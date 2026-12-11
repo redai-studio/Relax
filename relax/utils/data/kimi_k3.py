@@ -9,6 +9,8 @@ the slow TikToken tokenizer also cannot supply character offset mappings.
 
 from typing import TYPE_CHECKING, Any, Callable
 
+from relax.utils.chat_template import merge_chat_template_kwargs
+
 
 if TYPE_CHECKING:
     from relax.engine.sft.dataset.sample import CanonicalSample
@@ -69,10 +71,9 @@ def make_kimi_k3_sft_request(
     """Make a small, pickleable request shared by text and image SFT paths."""
     if sample.videos or sample.audios:
         raise ValueError("Kimi K3 SFT currently supports images only; video and audio inputs are unsupported.")
-    kwargs = {
-        **(apply_chat_template_kwargs or {}),
-        **(sample.metadata.get("apply_chat_template_kwargs") or {}),
-    }
+    kwargs = merge_chat_template_kwargs(
+        apply_chat_template_kwargs, sample.metadata.get("apply_chat_template_kwargs"), thinking_key="thinking"
+    )
     if kwargs.get("chat_template") or kwargs.pop("add_non_thinking_prefix", False):
         raise ValueError("Kimi K3 uses its Python XTML encoder; Jinja overrides and ChatML prefixes are unsupported.")
     kwargs.pop("chat_template", None)

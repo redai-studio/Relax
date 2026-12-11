@@ -50,7 +50,20 @@ class Advantages(Base):
         # compute; running them inline blocks the event loop for the full tq
         # wait (20s+ under data imbalance), starving Serve's event-loop health
         # probe and triggering a false-positive "event loop unresponsive" kill.
-        await asyncio.to_thread(self._run_blocking)
+        try:
+            await asyncio.to_thread(self._run_blocking)
+        except Exception as exc:
+            message = f"Advantage computation failed at step {self.step}: {type(exc).__name__}: {exc}"
+            self._logger.exception(message)
+            try:
+                await asyncio.wait_for(self.healthy.report_error.remote(self.role, message), timeout=30)
+            except Exception as report_error:
+                self._logger.exception("Failed to report advantage computation failure")
+                raise exc from report_error
+            if getattr(self.config, "use_health_check", False):
+                # The write may have committed. Wait for Controller to cancel this replica during recovery.
+                await asyncio.Future()
+            raise
 
     def _advantage_fields(self) -> list[str]:
         fields = ["tokens", "total_lengths", "response_lengths", "loss_masks", "rollout_log_probs", "rewards"]
@@ -66,26 +79,19 @@ class Advantages(Base):
             partition_id=f"train_{self.step}", task_name="compute_advantages_and_returns"
         )
         fields = self._advantage_fields()
-        try:
-            while self.step < self.config.num_rollout:
-                step = self._recovery.admit(self.step, self.data_system_client, fields)
-                if step is None:
-                    break
-                self.step = step
-                try:
-                    self._compute_partition(step, fields)
-                    self.step = step + 1
-                except Exception as exc:
-                    self._recovery.fail(exc)
-                    raise
-                finally:
-                    self._recovery.leave()
-        except Exception as e:
-            error_msg = f"Advantage computation failed at step {self.step}: {type(e).__name__}: {str(e)}"
-            self._logger.exception(error_msg)
-            self.healthy.report_error.remote("advantage", error_msg)
-            if self._recovery.state is not None or not getattr(self.config, "use_health_check", False):
+        while self.step < self.config.num_rollout:
+            step = self._recovery.admit(self.step, self.data_system_client, fields)
+            if step is None:
+                break
+            self.step = step
+            try:
+                self._compute_partition(step, fields)
+                self.step = step + 1
+            except Exception as exc:
+                self._recovery.fail(exc)
                 raise
+            finally:
+                self._recovery.leave()
 
     def _compute_partition(self, step: int, fields: list[str]) -> None:
         self._logger.info(f"Getting rollout_id: {step} data for compute advantages and returns.")

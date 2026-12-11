@@ -79,6 +79,7 @@ from relax.engine.lora_versions.identity import VersionIdentity
 from relax.engine.lora_versions.manager import SessionKey
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.agentic_obs.writers import best_effort
+from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.http_utils import is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
 from relax.utils.types import get_spec_token_counts
@@ -240,6 +241,8 @@ def _decode_response_payload(
     *,
     args: Namespace,
     tokenizer: Any,
+    generation_prompt: str | None,
+    chat_template_kwargs: dict[str, Any],
     token_ids: list[int],
     tools: list[dict[str, Any]],
     parent_state_hash: str,
@@ -250,14 +253,22 @@ def _decode_response_payload(
     if not text:
         raise RuntimeError("Tokenizer decoded non-empty output tokens to empty text")
     reasoning_text: Optional[str] = None
-    reasoning_parser_name = args.agentic_reasoning_parser
-    if reasoning_parser_name:
+    if args.agentic_reasoning_parser:
         from sglang.srt.parser.reasoning_parser import ReasoningParser
 
-        parsed_reasoning, parsed_text = ReasoningParser(
-            model_type=str(reasoning_parser_name),
-            stream_reasoning=False,
-        ).parse_non_stream(text)
+        if hasattr(ReasoningParser, "for_generation"):
+            parser = ReasoningParser.for_generation(
+                str(args.agentic_reasoning_parser),
+                tokenizer=tokenizer,
+                generation_prompt=generation_prompt,
+                output_text=text,
+                chat_template_kwargs=chat_template_kwargs,
+                tools=tools,
+                tool_call_parser_active=bool(args.agentic_tool_call_parser and tools),
+            )
+        else:
+            parser = ReasoningParser(model_type=str(args.agentic_reasoning_parser), stream_reasoning=False)
+        parsed_reasoning, parsed_text = parser.parse_non_stream(text)
         reasoning_text = parsed_reasoning if isinstance(parsed_reasoning, str) and parsed_reasoning else None
         text = parsed_text if isinstance(parsed_text, str) else ""
 
@@ -514,6 +525,7 @@ def _normalized_generation_request(
     stop: Optional[list[str] | str],
     seed: Optional[int],
     logprobs: bool,
+    reasoning: tuple[bool, str | None] | None = None,
 ) -> dict[str, Any]:
     try:
         messages = check_messages(messages)
@@ -526,10 +538,14 @@ def _normalized_generation_request(
             f"{messages_param} projected to zero supported messages",
             param=messages_param,
         )
+    if reasoning is not None:
+        # The default template convention also serves callers without a configured reasoning parser.
+        chat_template_kwargs["enable_thinking"] = reasoning[0]
     return {
         "messages": messages,
         "tools": tools,
         "chat_template_kwargs": chat_template_kwargs,
+        "reasoning": reasoning,
         "logprobs": logprobs,
         "max_completion_tokens": max_completion_tokens,
         "stop": stop,
@@ -938,15 +954,14 @@ def _normalized_responses_request(payload: dict[str, Any]) -> dict[str, Any]:
     max_output_tokens = _positive_integer(payload.get("max_output_tokens"), field="max_output_tokens")
     reasoning = payload.get("reasoning")
     effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
-    chat_template_kwargs = (
-        {"enable_thinking": effort != "none"}
-        if effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
-        else {}
+    reasoning = (
+        (effort != "none", effort) if effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max"} else None
     )
     return _normalized_generation_request(
         messages=messages,
         tools=_project_function_tools(payload.get("tools"), protocol="responses"),
-        chat_template_kwargs=chat_template_kwargs,
+        chat_template_kwargs=None,
+        reasoning=reasoning,
         messages_param="input",
         max_completion_tokens=max_output_tokens,
         stop=None,
@@ -960,11 +975,7 @@ def _normalized_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
     max_tokens = _positive_integer(payload.get("max_tokens"), field="max_tokens", required=True)
     thinking = payload.get("thinking")
     thinking_type = thinking.get("type") if isinstance(thinking, dict) else None
-    chat_template_kwargs = (
-        {"enable_thinking": thinking_type != "disabled"}
-        if thinking_type in {"disabled", "enabled", "adaptive"}
-        else {}
-    )
+    reasoning = (thinking_type != "disabled", None) if thinking_type in {"disabled", "enabled", "adaptive"} else None
     stop_sequences = payload.get("stop_sequences")
     if stop_sequences is not None and (
         not isinstance(stop_sequences, list) or any(not isinstance(item, str) for item in stop_sequences)
@@ -973,7 +984,8 @@ def _normalized_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
     return _normalized_generation_request(
         messages=messages,
         tools=_project_function_tools(payload.get("tools"), protocol="anthropic"),
-        chat_template_kwargs=chat_template_kwargs,
+        chat_template_kwargs=None,
+        reasoning=reasoning,
         messages_param="messages",
         max_completion_tokens=max_tokens,
         stop=stop_sequences,
@@ -2310,6 +2322,7 @@ class AgenticSessionShard:
         stop: Optional[list[str] | str],
         seed: Optional[int],
         logprobs: bool = False,
+        reasoning: tuple[bool, str | None] | None = None,
     ) -> dict[str, Any]:
         """Resolve one HTTP route token to the actor-local Session ref."""
 
@@ -2333,6 +2346,7 @@ class AgenticSessionShard:
                 stop=stop,
                 seed=seed,
                 logprobs=logprobs,
+                reasoning=reasoning,
             )
         except asyncio.CancelledError:
             # A disconnected caller does not cancel a shielded live IR. Only
@@ -2561,6 +2575,53 @@ class AgenticSessionShard:
         if unconfirmed_cleanup:
             raise RuntimeGroupError("Backend cleanup is unconfirmed; retain request and version ownership")
 
+    def _resolve_chat_template_kwargs(
+        self,
+        forest: SessionForest,
+        request_kwargs: dict[str, Any],
+        tools: list[dict[str, Any]],
+        reasoning: tuple[bool, str | None] | None = None,
+    ) -> dict[str, Any]:
+        backend = self._generation_backend
+        defaults = backend.compiler.apply_chat_template_kwargs
+        sample_kwargs = forest.static_metadata.get("apply_chat_template_kwargs")
+        if isinstance(sample_kwargs, dict) and not any(request_kwargs.get(key) is not None for key in THINKING_KEYS):
+            # An agent owns its request template and tools. Inherit only the sample's
+            # thinking intent and resolve its spelling against the template actually used.
+            request_kwargs = {**request_kwargs, **{k: sample_kwargs[k] for k in THINKING_KEYS if k in sample_kwargs}}
+        if reasoning is not None and self.args.agentic_reasoning_parser:
+            from sglang.srt.parser import reasoning_parser
+
+            if hasattr(reasoning_parser, "reasoning_template_kwargs"):
+                enabled, effort = reasoning
+                # Protocol intent replaces all prior switches. Let the parser choose the
+                # native setting, including models controlled by reasoning_effort alone.
+                options = merge_chat_template_kwargs(defaults, request_kwargs)
+                options = {k: v for k, v in options.items() if k not in THINKING_KEYS}
+                try:
+                    request_kwargs = reasoning_parser.reasoning_template_kwargs(
+                        self.args.agentic_reasoning_parser,
+                        tokenizer=backend.tokenizer,
+                        chat_template_kwargs=options,
+                        enabled=enabled,
+                        reasoning_effort=effort,
+                        tools=tools,
+                    )
+                except ValueError as error:
+                    raise AgenticChatRequestError(
+                        str(error), param="reasoning.effort" if effort else "thinking"
+                    ) from error
+                # All ordinary settings already went through the protocol translator.
+                # Keep only the enum spelling hint for templates with opaque native modes.
+                defaults = (
+                    {"thinking_mode": defaults["thinking_mode"]}
+                    if "thinking_mode" in defaults and any(key in request_kwargs for key in THINKING_KEYS)
+                    else {}
+                )
+        return normalize_template_kwargs(
+            merge_chat_template_kwargs(defaults, request_kwargs, tokenizer=backend.tokenizer, tools=tools)
+        )
+
     async def _chat(
         self,
         *,
@@ -2573,6 +2634,7 @@ class AgenticSessionShard:
         seed: Optional[int],
         logprobs: bool,
         request_id: str | None = None,
+        reasoning: tuple[bool, str | None] | None = None,
     ) -> dict[str, Any]:
         """Commit one full OpenAI request to the Forest before scheduling
         it."""
@@ -2580,17 +2642,17 @@ class AgenticSessionShard:
         chat_request_arrive_at = time.time()
         wall_started_at = time.monotonic()
         group = session.group
-        chat_template_kwargs = normalize_template_kwargs(
-            {
-                **self._generation_backend.compiler.apply_chat_template_kwargs,
-                **chat_template_kwargs,
-            }
-        )
         async with session.lock:
             chat_lock_acquired_at = time.time()
             if session.phase is not SessionPhase.ACTIVE:
                 raise _session_discarded_error(session.session_id)
             forest = cast(SessionForest, session.forest)
+            try:
+                chat_template_kwargs = self._resolve_chat_template_kwargs(
+                    forest, chat_template_kwargs, tools, reasoning
+                )
+            except ValueError as error:
+                raise AgenticChatRequestError(str(error), param="chat_template_kwargs") from error
             sampling_params = copy.deepcopy(session.session_sampling_params)
             if max_completion_tokens is not None:
                 sampling_params["max_new_tokens"] = int(max_completion_tokens)
@@ -2767,6 +2829,7 @@ class AgenticSessionShard:
             messages_delta=messages_delta,
             train_token_delta=encoded.train_prompt_ids,
             rollout_token_delta=encoded.backend_prompt_ids,
+            generation_prompt=encoded.generation_prompt,
             multimodal_train_inputs_delta=encoded.multimodal_train_inputs,
             backend_image_data_delta=encoded.backend_image_data,
             backend_audio_data_delta=encoded.backend_audio_data,
@@ -3381,12 +3444,23 @@ class AgenticSessionShard:
             if session is not None and session.group.rollout_mode == "train":
                 session.replay.apply_response(self.args, ir, result)
             return
+        rollout_routing_replay = getattr(self.args, "use_rollout_routing_replay", False)
+        if (
+            rollout_routing_replay
+            and not result.new_tokens
+            and session is not None
+            and session.group.rollout_mode == "train"
+            and self.args.fully_async
+            and not self.args.hybrid
+        ):
+            # A retry can use newer weights. Only an attempt that accepts tokens owns the new route rows.
+            return
         routed_experts = _decode_routed_experts(
             args=self.args,
             meta_info=result.meta_info,
             token_count=len(ir.history_train_token_prefix) + len(ir.pending_token_delta),
         )
-        if getattr(self.args, "use_rollout_routing_replay", False) and result.new_tokens and routed_experts is None:
+        if rollout_routing_replay and result.new_tokens and routed_experts is None:
             raise ValueError("Backend omitted routed experts for newly accepted tokens")
         ir.pending_routed_experts = merge_routed_experts(
             ir.pending_routed_experts,
@@ -3447,6 +3521,10 @@ class AgenticSessionShard:
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
+            generation_prompt=forest.nodes_by_hash[ir.parent_state_hash].generation_prompt,
+            chat_template_kwargs=(
+                forest.subtree_chat_template_kwargs(ir.parent_state_hash) if self.args.agentic_reasoning_parser else {}
+            ),
             token_ids=ir.pending_token_delta,
             tools=forest.subtree_tools(ir.parent_state_hash),
             parent_state_hash=ir.parent_state_hash,
@@ -3666,15 +3744,19 @@ class AgenticSessionShard:
             for output_record in output_records:
                 unit_metadata = copy.deepcopy(metadata)
                 _merge_export_metadata(unit_metadata, output_record["metadata"])
+                tools = output_record.get("tools", [])
+                try:
+                    template_kwargs = self._resolve_chat_template_kwargs(
+                        forest, output_record.get("chat_template_kwargs", {}), tools
+                    )
+                except ValueError as error:
+                    raise _NonFinalizableExportError(
+                        f"invalid explicit export chat_template_kwargs: {error}"
+                    ) from error
                 state_hash = _messages_tools_template_state_hash(
                     output_record["messages"],
-                    output_record.get("tools", []),
-                    normalize_template_kwargs(
-                        {
-                            **self._generation_backend.compiler.apply_chat_template_kwargs,
-                            **output_record.get("chat_template_kwargs", {}),
-                        }
-                    ),
+                    tools,
+                    template_kwargs,
                 )
                 if state_hash not in forest.nodes_by_hash:
                     raise _NonFinalizableExportError("explicit export does not match a committed Forest state")
@@ -4154,6 +4236,7 @@ class AgenticChatAPIService:
                 stop=normalized["stop"],
                 seed=normalized["seed"],
                 logprobs=normalized["logprobs"],
+                reasoning=normalized.get("reasoning"),
             )
         except (ray.exceptions.RayTaskError, ray.exceptions.TaskCancelledError) as error:
             if not _is_ray_task_cancelled(error):

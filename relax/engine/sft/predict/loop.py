@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from relax.engine.sft.dataset.sample import CanonicalSample
 from relax.engine.sft.runtime import resolve_sft_split_indices
+from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.logging_utils import get_logger
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.training.eval_config import build_named_prompt_data_configs
@@ -30,6 +31,12 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+
+
+def _predict_thinking_kwargs(template_kwargs: dict | None) -> dict:
+    # Predict uses the checkpoint's generation template, independent of SFT-only rendering options.
+    keys = (*THINKING_KEYS, "reasoning_effort", "thinking_effort")
+    return {key: value for key, value in (template_kwargs or {}).items() if key in keys}
 
 
 def _build_multimodal_inputs(sample: CanonicalSample) -> dict | None:
@@ -163,6 +170,7 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
         return []
 
     out: list[tuple[str, str, dict | None]] = []
+    thinking_defaults = _predict_thinking_kwargs(getattr(config, "apply_chat_template_kwargs", None))
     for idx in eval_indices:
         try:
             sample = dataset.get_canonical_sample(idx)
@@ -176,6 +184,12 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
                 tools=sample.tools,
                 tokenize=False,
                 add_generation_prompt=True,
+                **merge_chat_template_kwargs(
+                    thinking_defaults,
+                    _predict_thinking_kwargs(sample.metadata.get("apply_chat_template_kwargs")),
+                    tokenizer=tokenizer,
+                    tools=sample.tools,
+                ),
             )
         except Exception:
             logger.exception(f"render_eval_prompts: chat_template failed for idx={idx}; skipping.")

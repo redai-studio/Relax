@@ -16,6 +16,8 @@ from threading import Lock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from relax.utils.chat_template import merge_chat_template_kwargs
+
 
 if TYPE_CHECKING:
     import torch
@@ -205,10 +207,14 @@ class DeepSeekV41SFTAdapter:
                 mask_reasoning=mask_reasoning,
             )
         else:
-            options = {
-                **(apply_chat_template_kwargs or {}),
-                **(sample.metadata.get("apply_chat_template_kwargs") or {}),
-            }
+            # The native encoder uses the checkpoint's format even when a Jinja override is supplied.
+            sample_kwargs = sample.metadata.get("apply_chat_template_kwargs") or {}
+            options = merge_chat_template_kwargs(
+                apply_chat_template_kwargs,
+                {**sample_kwargs, "chat_template": None},
+                tokenizer=tokenizer,
+                tools=sample.tools,
+            )
             last_user = max((i for i, msg in enumerate(sample.messages) if msg.role == "user"), default=-1)
             messages = [
                 {**vars(msg), "learn": msg.learn and (not last_turn_only or i > last_user)}

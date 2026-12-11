@@ -24,6 +24,7 @@ from relax.agentic.pipeline import (
     RuntimeGroupError,
     SampleExport,
     SessionExport,
+    TrainingFieldArtifact,
 )
 from relax.agentic.pipeline import runtime as runtime_mod
 from relax.agentic.pipeline.prepare import PrepareDomain
@@ -2360,6 +2361,171 @@ async def test_score_centering_reserved_tokens_survive_partial_resume_and_export
     np.testing.assert_array_equal(sample.rollout_topk_support_complete, [False] * 4)
 
 
+async def _run_reasoning_request(parser, template, normalized, chunks, *, defaults=None, sample_kwargs=None):
+    pytest.importorskip("sglang.srt.parser.reasoning_parser")
+    from jinja2 import Template
+
+    from tests.cpu.agentic.test_eager_session_generation import harness
+
+    tokenizer = _FakeTokenizer()
+    tokenizer.chat_template = template
+    jinja = Template(template)
+    tokenizer.apply_chat_template = lambda messages, **kwargs: jinja.render(messages=messages, **kwargs)
+    sent_prompts = []
+
+    async def generate(*, input_ids, **kwargs):
+        chunk = chunks[len(sent_prompts)]
+        sent_prompts.append(tokenizer.decode(input_ids))
+        finish = "length" if len(sent_prompts) == len(chunks) else "abort"
+        return BackendGenerateResult(_chars(chunk), [-0.5] * len(chunk), finish, {}, 0.01)
+
+    async with harness(agentic_reasoning_parser=parser, rollout_max_response_len=32) as h:
+        backend = h.shard._generation_backend
+        backend.tokenizer = tokenizer
+        backend.compiler = runtime_mod.SGLangMessageCompiler(
+            tokenizer=tokenizer,
+            processor=None,
+            apply_chat_template_kwargs=defaults,
+            reasoning_parser=parser,
+            cpu_executor=None,
+        )
+        backend.generate = generate
+        samples = [
+            Sample(prompt="p", index=i, metadata={"apply_chat_template_kwargs": sample_kwargs or {}}) for i in range(2)
+        ]
+        stream = await h.runtime.prepare_group(GroupInput("g", samples))
+        session = h.shard._groups[stream.group_id].sessions[0]
+        await h.runtime.resume_generation(0)
+        await h.runtime.lease_group(stream, 0)
+        response = await asyncio.wait_for(
+            service_mod.AgenticChatAPIService.func_or_class._complete_generation(
+                SimpleNamespace(),
+                shard=h.runtime._shards[0].handle,
+                session_id=session.session_id,
+                normalized=normalized,
+            ),
+            timeout=5,
+        )
+        records = ()
+        if normalized["reasoning"] is None:
+            # An agent reuses its original request arguments to export a Chat Completions branch.
+            records = (
+                {
+                    "name": "answer",
+                    "messages": [*normalized["messages"], response["message"]],
+                    "tools": normalized["tools"],
+                    "chat_template_kwargs": normalized["chat_template_kwargs"],
+                    "metadata": {},
+                },
+            )
+        transport = h.shard._build_session_export_transport(
+            session=session, reward=1.0, metadata={}, output_records=records, finalize_events={}
+        )
+        sample = TrainingFieldArtifact(transport.exports[0]["sample_payload"]).to_sample()
+        return sent_prompts, response["message"], sample
+
+
+# The original hybrid Qwen3 template only prefills an empty reasoning block when disabled.
+_QWEN_HYBRID_TEMPLATE = (
+    "{{ messages[-1].content }}{% if add_generation_prompt %}<|im_start|>assistant\n"
+    "{% if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}{% endif %}"
+)
+
+
+@pytest.mark.parametrize(
+    "parser, template, user, kwargs, expected",
+    [
+        ("qwen3", _QWEN_HYBRID_TEMPLATE, "p", {}, {"content": "42"}),
+        ("qwen3-thinking", _QWEN_HYBRID_TEMPLATE, "p", {}, {"content": "", "reasoning_content": "42"}),
+        ("qwen3-thinking", _QWEN_HYBRID_TEMPLATE, "p", {"enable_thinking": False}, {"content": "42"}),
+        ("qwen3", "{{ messages[-1].content }}", "explain <think>", {"enable_thinking": False}, {"content": "42"}),
+        (
+            "qwen3",
+            "{{ messages[-1].content }}{% if add_generation_prompt %}<think>\n{% endif %}",
+            "p",
+            {},
+            {"content": "", "reasoning_content": "42"},
+        ),
+    ],
+)
+async def test_agentic_qwen_response_uses_assistant_generation_prompt(parser, template, user, kwargs, expected):
+    normalized = _normalized_chat_request(
+        {"messages": [{"role": "user", "content": user}], "chat_template_kwargs": kwargs}
+    )
+    _, message, _ = await _run_reasoning_request(parser, template, normalized, ["42"])
+    assert message == {"role": "assistant", **expected}
+
+
+@pytest.mark.parametrize("protocol", ["messages", "chat"])
+async def test_agentic_minimax_disables_thinking_with_native_mode(protocol):
+    # MiniMax-M3 prefills a closer for disabled, an opener for enabled and neither for adaptive.
+    template = (
+        "{{ messages[-1].content }}{% if add_generation_prompt %}"
+        "{% if thinking_mode == 'enabled' %}<mm:think>{% elif thinking_mode == 'disabled' %}</mm:think>{% endif %}"
+        "{% endif %}"
+    )
+    messages = [{"role": "user", "content": "p"}]
+    if protocol == "messages":
+        normalized = service_mod._normalized_anthropic_request(
+            {"messages": messages, "max_tokens": 2, "thinking": {"type": "disabled"}}
+        )
+        defaults, sample_kwargs = {"thinking_mode": "enabled"}, {}
+    else:
+        normalized = _normalized_chat_request({"messages": messages})
+        defaults, sample_kwargs = {"thinking_mode": "adaptive"}, {"thinking": False}
+    sent, message, sample = await _run_reasoning_request(
+        "minimax-m3", template, normalized, ["42"], defaults=defaults, sample_kwargs=sample_kwargs
+    )
+    assert sent == ["p</mm:think>"] and message == {"role": "assistant", "content": "42"}
+    assert sample.tokens == _chars("p</mm:think>42")
+
+
+@pytest.mark.parametrize("protocol", ["responses", "messages", "chat", "chat_with_override"])
+async def test_agentic_reasoning_request_controls_generation_and_resumed_response(protocol):
+    # The template reads thinking_mode first; neither branch prefills a <think> marker.
+    template = (
+        "{{ messages[-1].content }}{% if add_generation_prompt %}{{ separator }}"
+        "{% if thinking_mode is defined %}{{ 'reason' if thinking_mode == 'thinking' else 'answer' }}"
+        "{% elif thinking %}reason{% else %}answer{% endif %}{% endif %}"
+    )
+    sample_kwargs = {}
+    if protocol == "responses":
+        normalized = service_mod._normalized_responses_request({"input": "p", "reasoning": {"effort": "high"}})
+    elif protocol == "messages":
+        normalized = service_mod._normalized_anthropic_request(
+            {"messages": [{"role": "user", "content": "p"}], "max_tokens": 2, "thinking": {"type": "disabled"}}
+        )
+    else:
+        request = {"messages": [{"role": "user", "content": "p"}]}
+        if protocol == "chat_with_override":
+            request["chat_template_kwargs"] = {"thinking": False}
+            sample_kwargs = {"thinking_mode": "thinking"}
+        else:
+            sample_kwargs = {"thinking": True}
+        normalized = _normalized_chat_request(request)
+
+    thinking = protocol in {"responses", "chat"}
+    if thinking:
+        prompt, chunks = "p:reason", ["why", "</think>42"]
+        expected = {"content": "42", "reasoning_content": "why"}
+    else:
+        prompt, chunks, expected = "p:answer", ["4", "2"], {"content": "42"}
+
+    sent_prompts, message, sample = await _run_reasoning_request(
+        "deepseek-v3",
+        template,
+        normalized,
+        chunks,
+        defaults={"thinking_mode": "chat" if thinking else "thinking", "separator": ":"},
+        sample_kwargs=sample_kwargs,
+    )
+    assert sent_prompts == [prompt, prompt + chunks[0]]
+    assert message == {"role": "assistant", **expected}
+    output = "".join(chunks)
+    assert sample.tokens == _chars(prompt + output)
+    assert sample.rollout_log_probs == [-0.5] * len(output)
+
+
 async def test_score_centering_partial_attempts_commit_aligned_candidates() -> None:
     shard, _group, session, ir = _router_recovery_shard()
     shard.args.agentic_reasoning_parser = None
@@ -3331,24 +3497,27 @@ async def test_pause_abort_propagates_ordinary_error_after_finalization() -> Non
 async def test_routing_replay_preserves_routes_across_partial_attempts():
     import base64
 
-    shard, _group, _session, ir = _router_recovery_shard()
+    shard, _group, session, ir = _router_recovery_shard()
     shard.args.use_rollout_routing_replay = True
+    shard.args.hybrid = False
     shard.args.num_layers, shard.args.moe_router_topk = 2, 2
     ir.history_train_token_prefix = [1, 2, 3]
     ir.pending_token_delta = []
     first = np.full((4, 2, 2), 10, dtype=np.int32)
     second = np.full((6, 2, 2), 99, dtype=np.int32)
     second[4:] = 20
-    for routes in (first, second):
+    stale_prefill = np.full((2, 2, 2), 77, dtype=np.int32)
+    for tokens, routes in (([], stale_prefill), ([4, 5], first), ([6, 7], second)):
         shard._apply_generate_result(
             ir,
             BackendGenerateResult(
-                new_tokens=[4, 5],
-                new_log_probs=[-0.1, -0.2],
+                new_tokens=tokens,
+                new_log_probs=[-0.1] * len(tokens),
                 finish_type="abort",
                 meta_info={"routed_experts": base64.b64encode(routes.tobytes()).decode()},
                 elapsed=0.1,
             ),
+            session=session,
         )
     np.testing.assert_array_equal(ir.pending_routed_experts[:4], first)
     np.testing.assert_array_equal(ir.pending_routed_experts[4:], second[4:])
