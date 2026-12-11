@@ -114,12 +114,8 @@ MODEL_ARGS=(
     # model_provider.py's bridge_keys loop assigns args values unconditionally,
     # so provider.dsa_indexer_loss_coeff ends up None regardless.
     #
-    # Device names below identify upstream recipes, not runs of this project.
-    # 0.0 is what every upstream H100 recipe uses (bridge/recipes/deepseek/h100/  # gitleaks:allow
-    # deepseek_v4.py:94,174,246,331,401); only the GB200/GB300 *pretrain* recipes  # gitleaks:allow
-    # use 0.01. The indexer KL loss is the sole gradient path into the Lightning
-    # Indexer, so 0.0 freezes the indexer at its pretrained state -- which is what
-    # we want for RL post-training.
+    # The indexer KL loss is the only gradient path into the Lightning Indexer.
+    # A coefficient of 0.0 keeps its pretrained weights frozen during RL.
     #
     # Caveat: 0.0 does NOT skip the work. mcore has no coeff==0 short-circuit --
     # FusedDSAIndexerLoss.apply is called unconditionally (csa.py:2006) and
@@ -140,9 +136,8 @@ MODEL_ARGS=(
     # -> "Tensor data pointer is not aligned to 16 bytes" on the first b % 4 != 0
     # that misses the JIT compile cache. The sparse branch never touches
     # q_causal_offsets, and its `if loss_coeff > 0` skips the backward kernel
-    # entirely at coeff 0. Every upstream recipe with fusion on (gb200/gb300 perf)  # gitleaks:allow
-    # sets this True; the h100 recipes leave it False only because they also force  # gitleaks:allow
-    # fusion off.
+    # entirely at coeff 0. Upstream recipes with kernel fusion enabled also
+    # select the sparse loss path.
     --dsa-indexer-use-sparse-loss
 
     # DSv4 hybrid attention + mHC + Hash-MoE all live behind mcore's

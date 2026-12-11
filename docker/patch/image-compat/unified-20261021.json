@@ -1,5 +1,5 @@
 {
-  "description": "Incremental source compatibility for the validated qs-20261021 image; unknown hashes must be rejected.",
+  "description": "Incremental source compatibility for the validated 2026-10-21 image; unknown hashes must be rejected.",
   "files": [
     {
       "component": "megatron",

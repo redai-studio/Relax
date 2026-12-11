@@ -54,14 +54,16 @@ ______________________________________________________________________
 
 ## 📢 News
 
-| 📣 Updates                                                                                                                                                                                                    |
-| :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **\[08/20/2026\]** 🧠 Added **M2PO**, **RLOO**, and two **REINFORCE++** variants, with runnable RLOO and REINFORCE++ recipes plus an [Algorithm Reference](docs/en/examples/algorithms.md) covering all four. |
-| **\[08/19/2026\]** 🤖 Added multi-agent training with multi-context trajectory export and a [Search-R1 reference recipe](examples/search_r1/).                                                                |
-| **\[08/18/2026\]** 🪶 LoRA RL now supports MoE models in both adapter and merge workflows. See the [LoRA Training Guide](docs/en/guide/low-rank-adaptation-training.md).                                      |
-| **\[05/26/2026\]** 🔁 New **Hybrid** execution mode — streaming data + in-process ref/actor_fwd, with `--balance-data` support. See the [Hybrid Training Guide](docs/en/guide/hybrid-training.md).            |
-| **\[05/11/2026\]** 🚀 Support for Qwen3.6 series models (text + VLM)!                                                                                                                                         |
-| **\[04/15/2026\]** 🎉 Relax is now open-source!                                                                                                                                                               |
+| 📣 Updates                                                                                                                                                                                                       |
+| :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **\[12/09/2026\]** 🚀 Added support for **Qwen4-35B-A3B** (text and vision).                                                                                                                                     |
+| **\[11/30/2026\]** 🎉 [Relax v0.2.0](https://github.com/redai-studio/Relax/releases/tag/v0.2.0) adds new Agentic RL capabilities and scales post-training to larger models, with recipes for 1M-token sequences. |
+| **\[08/20/2026\]** 🧠 Added **M2PO**, **RLOO**, and two **REINFORCE++** variants, with runnable RLOO and REINFORCE++ recipes plus an [Algorithm Reference](docs/en/examples/algorithms.md) covering all four.    |
+| **\[08/19/2026\]** 🤖 Added multi-agent training with multi-context trajectory export and a [Search-R1 reference recipe](examples/search_r1/).                                                                   |
+| **\[08/18/2026\]** 🪶 LoRA RL now supports MoE models in both adapter and merge workflows. See the [LoRA Training Guide](docs/en/guide/low-rank-adaptation-training.md).                                         |
+| **\[05/26/2026\]** 🔁 New **Hybrid** execution mode — streaming data + in-process ref/actor_fwd, with `--balance-data` support. See the [Hybrid Training Guide](docs/en/guide/hybrid-training.md).               |
+| **\[05/11/2026\]** 🚀 Support for Qwen3.6 series models (text + VLM)!                                                                                                                                            |
+| **\[04/15/2026\]** 🎉 Relax is now open-source!                                                                                                                                                                  |
 
 ______________________________________________________________________
 
@@ -115,18 +117,26 @@ ______________________________________________________________________
 
 Relax is designed for **omni-modal RL training** — text, vision, and audio in one unified framework. Multimodal data is configured via the `--multimodal-keys` flag, with complete image/video/audio processing pipelines under `relax/utils/multimodal/` for fine-grained control over image token counts, video frame sampling, and audio sample rates.
 
-| Model Family                                                    | Sizes                                      | Modality              | Typical Tasks                                        | Backend  |
-| :-------------------------------------------------------------- | :----------------------------------------- | :-------------------- | :--------------------------------------------------- | :------- |
-| **Qwen3**                                                       | 4B, 30B-A3B (MoE)                          | Text                  | Math reasoning, code, multi-turn dialogue, tool use  | Megatron |
-| **Qwen3-VL**                                                    | 4B, 30B-A3B                                | Vision + Language     | Visual QA, image understanding, multimodal reasoning | Megatron |
-| **Qwen3.5**                                                     | 4B, 9B, 27B, 35B-A3B, 122B-A10B, 397B-A17B | Text + Vision         | Reasoning, SFT, visual QA, multimodal reasoning      | Megatron |
-| **Qwen3-Omni**                                                  | 30B-A3B                                    | Text + Vision + Audio | Audio-visual QA, omni-modal understanding            | Megatron |
-| **Qwen3.6**                                                     | 27B, 35B-A3B                               | Text + Vision         | Reasoning, visual QA, multimodal reasoning           | Megatron |
-| **Qwen3.8**                                                     | 27B                                        | Text + Vision         | Reasoning, SFT, visual QA, multimodal reasoning      | Megatron |
-| **GLM5**                                                        | 744B-A40B (MoE)                            | Text                  | Math reasoning, code, multi-turn dialogue            | Megatron |
-| **Kimi K2.6**                                                   | ~1T-A32B (MoE)                             | Vision + Language     | Visual QA, multimodal reasoning; INT4 QAT training   | Megatron |
-| **[Kimi K3](./examples/models/kimi-k3/)**                       | ~2.78T (MoE)                               | Vision + Language     | Full-parameter / LoRA SFT, GRPO, HF export           | Megatron |
-| **[dots.mocr](https://huggingface.co/rednote-hilab/dots.mocr)** | 3B                                         | Vision + Language     | OCR, document understanding, multimodal reasoning    | Megatron |
+| Model Family                                                            | Sizes                                      | Modality              | Typical Tasks                                                                                                      | Backend  |
+| :---------------------------------------------------------------------- | :----------------------------------------- | :-------------------- | :----------------------------------------------------------------------------------------------------------------- | :------- |
+| **Qwen3**                                                               | 4B, 30B-A3B (MoE)                          | Text                  | Math reasoning, code, multi-turn dialogue, tool use                                                                | Megatron |
+| **Qwen3-VL**                                                            | 4B, 30B-A3B                                | Vision + Language     | Visual QA, image understanding, multimodal reasoning                                                               | Megatron |
+| **Qwen3.5**                                                             | 4B, 9B, 27B, 35B-A3B, 122B-A10B, 397B-A17B | Text + Vision         | Reasoning, visual QA, multimodal reasoning                                                                         | Megatron |
+| **Qwen3-Omni**                                                          | 30B-A3B                                    | Text + Vision + Audio | Audio-visual QA, omni-modal understanding                                                                          | Megatron |
+| **Qwen3.6**                                                             | 27B, 35B-A3B                               | Text + Vision         | Reasoning, visual QA, multimodal reasoning                                                                         | Megatron |
+| **Qwen3.8**                                                             | 27B                                        | Text + Vision         | Reasoning, visual QA, multimodal reasoning                                                                         | Megatron |
+| **[Qwen3.8-Flash-Next](docs/en/guide/qwen38-long-context.md)**          | —                                          | Text + Vision         | Long-context instruction following, math reasoning, visual reasoning                                               | Megatron |
+| **Qwen4**                                                               | 35B-A3B (MoE)                              | Text + Image          | [Long-context instruction following](docs/en/guide/qwen38-long-context.md#qwen4), math reasoning, visual reasoning | Megatron |
+| **GLM5**                                                                | 744B-A40B (MoE)                            | Text                  | Math reasoning, code, multi-turn dialogue                                                                          | Megatron |
+| **DeepSeek-V4-Flash-0731**                                              | MoE                                        | Text                  | Math reasoning                                                                                                     | Megatron |
+| **DeepSeek-V4.1-Flash-1017**                                            | MoE                                        | Text + Image          | Visual QA, multimodal reasoning                                                                                    | Megatron |
+| **Gemma 4**                                                             | 26B-A4B (MoE)                              | Text                  | Math reasoning                                                                                                     | Megatron |
+| **[Gemma 4](docs/en/guide/sft-training.md#gemma4-31b-text-sft-at-64k)** | 31B                                        | Text + Image          | Multi-turn dialogue, [visual QA](docs/en/guide/sft-training.md#gemma4-31b-packed-image-sft)                        | Megatron |
+| **Keye-VL 2.0**                                                         | 30B-A3B (MoE)                              | Text + Image          | Math reasoning, visual reasoning                                                                                   | Megatron |
+| **Kimi K2.6**                                                           | ~1T-A32B (MoE)                             | Vision + Language     | Visual QA, multimodal reasoning                                                                                    | Megatron |
+| **Kimi K3**                                                             | ~2.78T (MoE)                               | Vision + Language     | Commonsense reasoning, image captioning, visual reasoning                                                          | Megatron |
+| **Kimi K3.1 Pro**                                                       | —                                          | Text + Image          | Visual QA                                                                                                          | Megatron |
+| **[dots.mocr](https://huggingface.co/rednote-hilab/dots.mocr)**         | 3B                                         | Vision + Language     | OCR, document understanding, multimodal reasoning                                                                  | Megatron |
 
 > 📖 New architectures are integrated through Megatron Bridge; see the [External Model Integration Guide](docs/en/guide/external-model-integration.md) for the rollout, training, and weight-conversion hooks.
 
@@ -278,31 +288,13 @@ ______________________________________________________________________
 | :------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [HyperEyes](https://github.com/DeepExperience/HyperEyes) | A parallel multimodal search agent that uses Relax for efficient RL training, combining visual grounding and retrieval to search across multiple entities concurrently. |
 | [Iris](https://github.com/AllSpark-Research/Iris)        | An open-weight search agent family post-trained with Relax from Qwen3.5/3.6, designed for long-horizon search, iterative evidence gathering, and context management.    |
+| [CUE-MT](https://arxiv.org/pdf/2611.02009)               | Social media translation models trained with GRPO in Relax. A retrieval-enhanced judge rewards translations that preserve cultural meaning.                             |
 
 ______________________________________________________________________
 
 ## 🤝 Contributing
 
 We welcome contributions of all kinds! Please read our [Contributing Guide](docs/en/guide/how-to-contribute.md) to get started.
-
-______________________________________________________________________
-
-## 🛠️ AI Coding Skills
-
-Relax ships a set of [Claude Code](https://claude.ai/code) slash-command skills under `skills/` to accelerate development and operations. Invoke them in Claude Code with `/skill-name`.
-
-| Skill                | Description                                                                                     |
-| :------------------- | :---------------------------------------------------------------------------------------------- |
-| `/code-review`       | Expert review of git changes — SOLID violations, security risks, ML/distributed training issues |
-| `/debug-hang`        | Automatically diagnose Ray distributed training hangs — collects call stacks and actor states   |
-| `/dev`               | Develop and debug Relax code; submit and monitor jobs on a remote Ray cluster                   |
-| `/doc-writer`        | Write and maintain bilingual (English + Chinese) VitePress documentation                        |
-| `/git-commit`        | Create Conventional Commits with rich markdown body and auto-run pre-commit hooks               |
-| `/model-integration` | Step-by-step guide for integrating new model architectures into the training pipeline           |
-| `/perf-doctor`       | Audit training launch scripts for performance and GPU memory misconfiguration                   |
-| `/ssh-ray-cluster`   | SSH into a remote Ray cluster head node to inspect status, logs, and debug jobs                 |
-| `/verl-to-relax`     | Migrate RL recipes from verl to Relax (rewards, tool envs, launch scripts)                      |
-| `/creating-skills`   | Guide for authoring new Claude Code skills following Anthropic best practices                   |
 
 ______________________________________________________________________
 

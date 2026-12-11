@@ -152,6 +152,8 @@ def _opd_args() -> SimpleNamespace:
         eval_interval=None,
         eval_size=None,
         custom_dataset_class_path=None,
+        custom_megatron_init_path=None,
+        ref_ckpt_step=None,
         sampling_config=None,
         dump_agentic_obs_media=False,
         apply_chat_template_kwargs={},

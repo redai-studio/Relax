@@ -44,6 +44,7 @@ def _worker(rank, rendezvous):
             moe_ffn_hidden_size=256,
             moe_router_topk=2,
             gated_linear_unit=True,
+            add_bias_linear=False,
             activation_func=F.silu,
             params_dtype=torch.bfloat16,
             bf16=True,

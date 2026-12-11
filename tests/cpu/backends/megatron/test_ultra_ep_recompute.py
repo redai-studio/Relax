@@ -112,13 +112,13 @@ def _layer(expert_balance, manager, layer_number, weights):
     experts = SimpleNamespace(linear_fc1=linears[0], linear_fc2=linears[1])
     balance = expert_balance(manager, experts, layer_number)
 
-    def forward(*, hidden_states, context, **kwargs):
+    def forward(*, hidden_states, **kwargs):
         hidden, slot = balance.begin(hidden_states)
         route = torch.stack((hidden[0] >= 0, hidden[0] < 0)).unsqueeze(0)
         probs, _ = balance.reroute(slot, route.float(), route)
         hidden, _ = balance.before_dispatch(slot, hidden, probs)
         output = _ReplicaLinear.apply(hidden, linears[0].weight2, linears[1].weight2)
-        return balance.finish(slot, output), context
+        return balance.finish(slot, output)
 
     return forward, linears
 
@@ -134,6 +134,7 @@ def test_flex_shared_expert_overlap_preserves_ultra_ep_restore_backward():
     shared = torch.tensor([[3.0]], requires_grad=True)
     dispatcher = SimpleNamespace(
         config=SimpleNamespace(moe_enable_ultraep=True),
+        _comm_manager=SimpleNamespace(release_router_probs=lambda: None),
         shared_experts=SimpleNamespace(
             linear_fc2_forward=lambda _: None,
             post_forward_comm=lambda: None,
@@ -167,6 +168,7 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
     block = SimpleNamespace(
         config=SimpleNamespace(
             moe_enable_ultraep=True,
+            enable_mhc_connections=False,
             fp8=None,
             fp4=None,
             distribute_saved_activations=False,
@@ -174,7 +176,8 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
             recompute_method="uniform",
             recompute_num_layers=2,
         ),
-        _get_layer=(first, second).__getitem__,
+        layers=[first, second],
+        pg_collection=SimpleNamespace(tp=None),
         num_layers_per_pipeline_rank=2,
     )
 
@@ -199,3 +202,32 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
         for linear, expected in zip(linears, expected_layer, strict=True):
             grads = torch.cat((linear.weight0.main_grad, linear.weight1.main_grad))
             torch.testing.assert_close(grads, torch.tensor(expected, dtype=torch.float32))
+
+
+def test_ultraep_mtp_requires_a_dense_predictor():
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    class DenseMTPConfig(TransformerConfig):
+        mtp_uses_dense_ffn = True
+
+    options = dict(
+        num_layers=2,
+        hidden_size=16,
+        num_attention_heads=2,
+        mtp_num_layers=1,
+        num_moe_experts=4,
+        moe_ffn_hidden_size=32,
+        moe_grouped_gemm=True,
+        expert_model_parallel_size=2,
+        expert_tensor_parallel_size=1,
+        moe_token_dispatcher_type="alltoall",
+        moe_enable_ultraep=True,
+        moe_num_redundant_experts_per_rank=1,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        bf16=True,
+        gradient_accumulation_fusion=True,
+    )
+    with pytest.raises(ValueError, match="MTP"):
+        TransformerConfig(**options)
+    DenseMTPConfig(**options)
