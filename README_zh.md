@@ -54,16 +54,16 @@ ______________________________________________________________________
 
 ## 📢 最新动态
 
-| 📣 更新                                                                                                                                                                                 |
-| :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **\[12/09/2026\]** 🚀 **Qwen4-35B-A3B** 现已支持多模态 SFT、[最高 1M token 的 SFT](docs/zh/guide/qwen38-long-context.md#qwen4)、DAPO Math 文本 GRPO 和 OpenR1MM 多模态 LoRA GRPO。      |
-| **\[11/30/2026\]** [Relax v0.2.0](https://github.com/redai-studio/Relax/releases/tag/v0.2.0) 新增 Agentic RL 训练能力，支持更大规模模型的后训练，并提供序列长度达 1M token 的训练配方。 |
-| **\[08/20/2026\]** 🧠 新增 **M2PO**、**RLOO** 与两种 **REINFORCE++** 算法；提供 RLOO 与 REINFORCE++ 可运行配方，并在[算法参考](docs/zh/examples/algorithms.md)中涵盖以上四种算法。      |
-| **\[08/19/2026\]** 🤖 新增支持多上下文轨迹导出的 multi-agent 训练，并提供 [Search-R1 参考配方](examples/search_r1/)。                                                                   |
-| **\[08/18/2026\]** 🪶 LoRA RL 现已支持 MoE 模型的 adapter 与 merge 两种工作流，详见 [LoRA 训练指南](docs/zh/guide/low-rank-adaptation-training.md)。                                    |
-| **\[05/26/2026\]** 🔁 新增 **Hybrid** 执行模式 —— 流式数据 + 进程内 ref/actor_fwd，支持 `--balance-data`，详见 [Hybrid 训练指南](docs/zh/guide/hybrid-training.md)。                    |
-| **\[05/11/2026\]** 🚀 支持 Qwen3.6 系列模型（纯文本+多模）！                                                                                                                            |
-| **\[04/15/2026\]** 🎉 Relax 正式开源！                                                                                                                                                  |
+| 📣 更新                                                                                                                                                                                    |
+| :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **\[12/09/2026\]** 🚀 **Qwen4-35B-A3B** 现已支持多模态 SFT、[最高 1M token 的 SFT](docs/zh/guide/qwen38-long-context.md#qwen4)、DAPO Math 文本 GRPO 和 OpenR1MM 多模态 LoRA GRPO。         |
+| **\[11/30/2026\]** 🎉 [Relax v0.2.0](https://github.com/redai-studio/Relax/releases/tag/v0.2.0) 新增 Agentic RL 训练能力，支持更大规模模型的后训练，并提供序列长度达 1M token 的训练配方。 |
+| **\[08/20/2026\]** 🧠 新增 **M2PO**、**RLOO** 与两种 **REINFORCE++** 算法；提供 RLOO 与 REINFORCE++ 可运行配方，并在[算法参考](docs/zh/examples/algorithms.md)中涵盖以上四种算法。         |
+| **\[08/19/2026\]** 🤖 新增支持多上下文轨迹导出的 multi-agent 训练，并提供 [Search-R1 参考配方](examples/search_r1/)。                                                                      |
+| **\[08/18/2026\]** 🪶 LoRA RL 现已支持 MoE 模型的 adapter 与 merge 两种工作流，详见 [LoRA 训练指南](docs/zh/guide/low-rank-adaptation-training.md)。                                       |
+| **\[05/26/2026\]** 🔁 新增 **Hybrid** 执行模式 —— 流式数据 + 进程内 ref/actor_fwd，支持 `--balance-data`，详见 [Hybrid 训练指南](docs/zh/guide/hybrid-training.md)。                       |
+| **\[05/11/2026\]** 🚀 支持 Qwen3.6 系列模型（纯文本+多模）！                                                                                                                               |
+| **\[04/15/2026\]** 🎉 Relax 正式开源！                                                                                                                                                     |
 
 ______________________________________________________________________
 
