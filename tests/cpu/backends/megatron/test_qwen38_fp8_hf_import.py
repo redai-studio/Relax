@@ -169,7 +169,7 @@ def api(monkeypatch, patched_source):
 
 
 @pytest.fixture(scope="module")
-def qwen38_text_config():
+def qwen38_text_config(patched_source):
     # Load the real Transformers config before the Bridge fixture isolates model construction.
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
