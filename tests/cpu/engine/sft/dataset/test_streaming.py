@@ -8,7 +8,7 @@ import sys
 from concurrent.futures import Future
 from copy import deepcopy
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -184,6 +184,169 @@ def test_get_batch_by_indices_preserves_requested_physical_order(tmp_path):
     samples = dataset.get_batch_by_indices((4, 1, 5))
 
     assert [sample.source_idx for sample in samples] == [4, 1, 5]
+
+
+@pytest.mark.parametrize(
+    ("template_suffix", "expected_stop", "generation_stops"),
+    [("", 4, [5, 4]), (" [TURN_END]", 5, [5, 4]), (" [EOS]", 3, None), ("", None, [5, 4])],
+)
+def test_streaming_sft_completion_stop_is_glm_specific(tmp_path, template_suffix, expected_stop, generation_stops):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    from relax.utils.sft_utils import align_loss_mask_for_sft, compute_sft_response_chunk
+
+    vocabulary = {
+        "[UNK]": 0,
+        "Q": 1,
+        "A": 2,
+        "[EOS]": 3,
+        "[MSG_END]": 4,
+        "[TURN_END]": 5,
+        "<|user|>": 6,
+        "<|assistant|>": 7,
+    }
+    backend = Tokenizer(WordLevel(vocabulary, unk_token="[UNK]"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    backend.add_special_tokens(["<|user|>", "<|assistant|>"])
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="[EOS]")
+    tokenizer.name_or_path = str(tmp_path)
+    tokenizer.chat_template = "{{ messages[0].content }} {% generation %}{{ messages[1].content }}{% endgeneration %}"
+    if expected_stop is not None:
+        tokenizer.chat_template = "<|user|>" + tokenizer.chat_template.replace(
+            "{% generation %}", "<|assistant|>{% generation %}"
+        )
+        tokenizer.chat_template += template_suffix
+    (tmp_path / "config.json").write_text('{"eos_token_id": 4}')
+    if generation_stops is not None:
+        (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": generation_stops}))
+    path = tmp_path / "rows.jsonl"
+    _write_jsonl(path, [{"messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]}])
+    dataset = SFTStreamingDataset(str(path), tokenizer=tokenizer, prompt_key="messages", prefetch_max_cached=0)
+
+    [sample] = dataset.get_batch_by_indices([0])
+
+    assert sample.tokens.tolist() == ([1, 2] if expected_stop is None else [6, 1, 7, 2, expected_stop])
+    _, labels = compute_sft_response_chunk(
+        torch.zeros((sample.total_length, 1)), sample.tokens, 0, sample.total_length
+    )
+    expected_labels = [2] if expected_stop is None else [2, expected_stop]
+    assert labels[align_loss_mask_for_sft(sample.loss_mask).bool()].tolist() == expected_labels
+
+
+@pytest.mark.parametrize(
+    ("generation_marker", "template_kwargs", "expected_tokens", "expected_mask"),
+    [
+        (True, {"truncation": True, "max_length": 3}, [4, 1, 3], [0, 0, 0]),
+        (True, {"truncation": True, "max_length": 5}, [4, 1, 3, 5, 2], [0, 0, 0, 0, 1]),
+        (True, {"truncation": True, "max_length": 7}, [4, 1, 3, 5, 2, 2, 3], [0, 0, 0, 0, 1, 1, 1]),
+        (True, {"truncation": None, "max_length": 3}, [4, 1, 3], [0, 0, 0]),
+        (True, {"max_length": 3}, [4, 1, 3, 5, 2, 2, 3], [0, 0, 0, 0, 1, 1, 1]),
+        (False, {"truncation": True, "max_length": 5}, [4, 1, 3, 5, 2], [0, 0, 0, 0, 1]),
+    ],
+)
+def test_streaming_sft_preserves_native_truncated_completion(
+    tmp_path, generation_marker, template_kwargs, expected_tokens, expected_mask
+):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    vocabulary = {"[UNK]": 0, "Q": 1, "A": 2, "[EOS]": 3, "<|user|>": 4, "<|assistant|>": 5}
+    backend = Tokenizer(WordLevel(vocabulary, unk_token="[UNK]"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    backend.add_special_tokens(["<|user|>", "<|assistant|>"])
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="[EOS]")
+    answer = "{{ messages[1].content }}"
+    if generation_marker:
+        answer = "{% generation %}" + answer + "{% endgeneration %}"
+    tokenizer.chat_template = "<|user|>{{ messages[0].content }} [EOS] <|assistant|>" + answer + " [EOS]"
+    path = tmp_path / "rows.jsonl"
+    _write_jsonl(path, [{"messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A A"}]}])
+    dataset = SFTStreamingDataset(
+        str(path),
+        tokenizer=tokenizer,
+        prompt_key="messages",
+        prefetch_max_cached=0,
+        apply_chat_template_kwargs=template_kwargs,
+    )
+    [sample] = dataset.get_batch_by_indices([0])
+    assert sample.tokens.tolist() == expected_tokens
+    assert sample.loss_mask.tolist() == expected_mask
+
+
+@pytest.mark.parametrize(
+    ("native_handoff", "declares_handoff"),
+    [(False, True), (True, True), (False, False)],
+)
+def test_streaming_sft_supervises_terminal_glm_tool_group_handoff(tmp_path, native_handoff, declares_handoff):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    from relax.utils.sft_utils import align_loss_mask_for_sft, compute_sft_response_chunk
+
+    markers = [
+        "<|endoftext|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|observation|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+    ]
+    vocabulary = {text: i for i, text in enumerate(("[UNK]", "Q", "alpha", "beta", *markers))}
+    backend = Tokenizer(WordLevel(vocabulary, unk_token="[UNK]"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    backend.add_special_tokens(markers)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|endoftext|>")
+    tokenizer.name_or_path = str(tmp_path)
+    tokenizer.chat_template = """
+        {{- '<|user|>' + messages[0].content + '<|assistant|><think></think>' -}}
+        {%- for call in messages[1].tool_calls -%}
+            {{- '<tool_call>' + call.function.name + '</tool_call>' -}}
+        {%- endfor -%}
+    """
+    if native_handoff:
+        tokenizer.chat_template += "{{- '<|observation|>' -}}"
+    eos_ids = [vocabulary["<|endoftext|>"], vocabulary["<|user|>"]]
+    if declares_handoff:
+        eos_ids.append(vocabulary["<|observation|>"])
+    (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": eos_ids}))
+    path = tmp_path / "rows.jsonl"
+    tool_calls = [{"type": "function", "function": {"name": name, "arguments": {}}} for name in ("alpha", "beta")]
+    _write_jsonl(
+        path,
+        [
+            {
+                "messages": [
+                    {"role": "user", "content": "Q"},
+                    {"role": "assistant", "content": "", "tool_calls": tool_calls},
+                ]
+            }
+        ],
+    )
+    dataset = SFTStreamingDataset(str(path), tokenizer=tokenizer, prompt_key="messages", prefetch_max_cached=0)
+
+    [sample] = dataset.get_batch_by_indices([0])
+
+    expected = ["</think>", "<tool_call>", "alpha", "</tool_call>", "<tool_call>", "beta", "</tool_call>"]
+    if declares_handoff:
+        expected.append("<|observation|>")
+    assert sample.tokens.tolist() == [
+        vocabulary[token] for token in ("<|user|>", "Q", "<|assistant|>", "<think>", *expected)
+    ]
+    _, labels = compute_sft_response_chunk(
+        torch.zeros((sample.total_length, 1)), sample.tokens, 0, sample.total_length
+    )
+    assert labels[align_loss_mask_for_sft(sample.loss_mask).bool()].tolist() == [
+        vocabulary[token] for token in expected
+    ]
 
 
 def test_yaml_sft_source_ids_survive_reordering_and_tq(tmp_path):
@@ -1808,6 +1971,124 @@ def test_multimodal_tool_call_null_content_normalizes_before_media_resolution(tm
     sample = dataset.get_canonical_sample(0)
     assert sample.messages[1].content == []
     assert sample.messages[1].tool_calls[0]["function"]["arguments"] == {}
+
+
+def test_glm_sft_training_and_predict_keep_images_with_reordered_tool_results(tmp_path, monkeypatch):
+    from PIL import Image
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    from relax.engine.sft.predict.loop import render_eval_prompts
+
+    markers = ("<|user|>", "<|assistant|>", "<|observation|>", "<think>", "</think>", "<|image|>", "<|endoftext|>")
+    backend = Tokenizer(WordLevel({word: i for i, word in enumerate(("[UNK]", *markers))}, unk_token="[UNK]"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    backend.add_special_tokens(list(markers))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|endoftext|>")
+    tokenizer.chat_template = """
+        {%- set effective_reasoning_effort = 'max' -%}
+        {%- macro emit_image() -%}<|image|>{%- endmacro -%}
+        {%- macro visible(content) -%}
+            {%- for item in content -%}
+                {%- if item.type == 'image' -%}{{- emit_image() -}}
+                {%- else -%}{{- item.text -}}{%- endif -%}
+            {%- endfor -%}
+        {%- endmacro -%}
+        <|user|>{{ visible(messages[0].content) }}
+        <|assistant|><think></think><tool_call>lookup</tool_call><|observation|>
+        {%- for call in messages[1].tool_calls -%}
+            {%- for result in messages[2:] if result.tool_call_id == call.id -%}
+                <tool_response>{{ visible(result.content) }}</tool_response>
+            {%- endfor -%}
+        {%- endfor -%}
+        {%- set clear_thinking = false -%}{%- set ns = namespace(last_user_index=0) -%}
+        {%- for message in messages[-1:] if message.role == 'assistant' -%}
+            <|assistant|>
+            {%- set reasoning_content = message.reasoning_content -%}
+            {%- if (not clear_thinking or loop.index0 > ns.last_user_index) and reasoning_content is defined -%}
+                {{ '<think>' + reasoning_content + '</think>' }}
+            {%- else -%}<think></think>{%- endif -%}
+            {{- visible(message.content) -}}
+        {%- endfor -%}
+        {%- if add_generation_prompt -%}<|assistant|>{{- '<think>' -}}{%- endif -%}
+    """
+    image_paths = {}
+    for color in ("green", "red", "blue", "white"):
+        path = tmp_path / f"{color}.png"
+        Image.new("RGB", (4, 4), color).save(path)
+        image_paths[color] = str(path)
+    first = {"role": "tool", "tool_call_id": "z", "content": "first<image>"}
+    second = {
+        "role": "tool",
+        "tool_call_id": "a",
+        "content": [{"type": "text", "text": "second"}, {"type": "image", "image": image_paths["blue"]}],
+    }
+    assistant = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": id_, "type": "function", "function": {"name": "lookup", "arguments": {}}} for id_ in ("z", "a")
+        ],
+    }
+    path = tmp_path / "tool-images.jsonl"
+    _write_jsonl(
+        path,
+        [
+            {
+                "messages": [
+                    {"role": "user", "content": "query<image>"},
+                    assistant,
+                    *replies,
+                    {"role": "assistant", "content": "answer<image>"},
+                ],
+                "images": [image_paths["green"], image_paths["red"], image_paths["white"]],
+            }
+            for replies in ((first, second), (second, first))
+        ],
+    )
+    processor_inputs = []
+
+    def preprocess(sample, *, processor_pool, rendered_text):
+        processor_inputs.append((rendered_text, sample.images))
+        return None, None
+
+    monkeypatch.setattr(streaming_module, "preprocess_multimodal", preprocess)
+    dataset = SFTStreamingDataset(
+        str(path),
+        tokenizer=tokenizer,
+        prompt_key="messages",
+        multimodal_keys={"image": "images"},
+        prefetch_max_cached=0,
+    )
+    ordered, reversed_ = dataset.get_batch_by_indices([0, 1])
+
+    assert processor_inputs[0] == processor_inputs[1]
+    rendered, paths = processor_inputs[1]
+    assert "first<|image|></tool_response><tool_response>second<|image|>" in rendered
+    assert paths == [image_paths[color] for color in ("green", "red", "blue", "white")]
+    assert torch.equal(ordered.tokens, reversed_.tokens)
+    assert torch.equal(ordered.loss_mask, reversed_.loss_mask)
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: tokenizer)
+    config = SimpleNamespace(
+        hf_checkpoint=str(tmp_path),
+        max_tokens_per_gpu=128,
+        eval_prompt_data=["eval", str(path)],
+        input_key="messages",
+        label_key=None,
+        multimodal_keys={"image": "images"},
+        metadata_key="metadata",
+        tool_key=None,
+        system_prompt=None,
+    )
+    predictions = render_eval_prompts(config)
+    assert len(predictions) == 2
+    for prompt, reference, media in predictions:
+        assert "first<|image|></tool_response><tool_response>second<|image|>" in prompt
+        assert image_paths["white"] in reference
+        assert [image.getpixel((0, 0)) for image in media["images"]] == [(0, 128, 0), (255, 0, 0), (0, 0, 255)]
 
 
 def test_expand_loss_mask_alignment_multiple_pad_kinds():

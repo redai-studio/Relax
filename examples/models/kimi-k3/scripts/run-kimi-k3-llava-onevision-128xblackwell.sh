@@ -33,7 +33,7 @@ LLAVA_DATA_DIR="${LLAVA_DATA_DIR:-${DATA_DIR:-}}"
 : "${LLAVA_DATA_DIR:?Set DATA_DIR or LLAVA_DATA_DIR to the prepared dataset directory}"
 PROMPT_DATA="${PROMPT_DATA:-${LLAVA_DATA_DIR}/train}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/kimi-k3-llava-onevision}"
-EXP_NAME="${EXP_NAME:-kimi-k3-full-sft-llava-onevision-1m-blackwell-280g-gpu128-chat}"
+EXP_NAME="${EXP_NAME:-kimi-k3-full-sft-llava-onevision-1m-blackwell-gpu128-chat}"
 if [ "${DRY_RUN:-0}" != 1 ] && [ ! -f "${LLAVA_DATA_DIR}/READY.json" ]; then
     echo "Data preparation is incomplete: ${LLAVA_DATA_DIR}/READY.json is missing." >&2
     exit 1

@@ -150,7 +150,7 @@ def _find_lm_output_layer(model: torch.nn.Module) -> torch.nn.Module | None:
 def _native_mtp_output_calls(args: Namespace, model: torch.nn.Module) -> int:
     from relax.models.common.chunked_mtp_loss import should_chunk_mtp_loss
 
-    if not getattr(args, "enable_mtp_training", False):
+    if not args.enable_mtp_training:
         return 0
     owner = _find_lm_output_layer_owner(model)
     if owner is None:
@@ -162,7 +162,7 @@ def _native_mtp_output_calls(args: Namespace, model: torch.nn.Module) -> int:
         return 0
 
     config = get_model_config(owner)
-    depth = int(getattr(config, "mtp_num_layers", getattr(args, "mtp_num_layers", 0)) or 0)
+    depth = int(getattr(config, "mtp_num_layers", args.mtp_num_layers) or 0)
     if not depth:
         return 0
     if getattr(config, "mtp_loss_type", "ce") == "e2e_tv":
@@ -408,10 +408,8 @@ def _mtp_metric_scales(args: Namespace, num_microbatches: int, *, token_tracker:
     already averages tokens across microbatches. Legacy trackers expose sums of
     microbatch means and do not have a uniform loss-scaling contract.
     """
-    objective_scale = (
-        1.0 if token_tracker and getattr(args, "calculate_per_token_loss", False) else 1 / num_microbatches
-    )
-    factor = getattr(args, "mtp_loss_scaling_factor", 0.0)
+    objective_scale = 1.0 if token_tracker and args.calculate_per_token_loss else 1 / num_microbatches
+    factor = args.mtp_loss_scaling_factor
     raw_scale = objective_scale * args.mtp_num_layers / factor if token_tracker and factor else None
     return objective_scale, raw_scale
 
@@ -1071,7 +1069,7 @@ def _use_score_centering_response_head(args: Namespace) -> bool:
     ):
         if getattr(args, option, None):
             raise ValueError(f"Score Centering response-only LM head requires {option} off")
-    if not args.recompute_loss_function or not getattr(args, "recompute_loss_function_use_reentrant", True):
+    if not args.recompute_loss_function or not args.recompute_loss_function_use_reentrant:
         raise ValueError("Score Centering response-only LM head requires reentrant loss recomputation")
     return True
 
@@ -1179,12 +1177,10 @@ def forward_only(
             forward_input_ids = tokens
             forward_packed_seq_params = packed_seq_params
 
-        # thd bridge+CP: bridge needs per-sample attention_mask + matching thd
-        # packed_seq_params (align_size = tp*cp*2).  loss_mask is None because
-        # labels=None means GPTModel won't run internal loss; Relax's loss is
-        # computed externally from full_loss_masks.
+        # The Bridge takes global THD boundaries. Only bridges that pack dense
+        # input rows need a keep mask. Relax computes the loss from local logits.
         if needs_unsplit and "vlm_packed_seq_params" in batch:
-            forward_attention_mask = batch["unsplit_attention_mask"]
+            forward_attention_mask = batch.get("unsplit_attention_mask")
             forward_packed_seq_params = batch["vlm_packed_seq_params"]
             forward_loss_mask = None
         else:
@@ -1399,7 +1395,7 @@ def _prepare_mtp_training_window(
     size."""
     if not (
         args.enable_mtp_training
-        and not getattr(args, "calculate_per_token_loss", False)
+        and not args.calculate_per_token_loss
         and isinstance(data_iterator[0], StreamingTQIterator)
     ):
         return data_iterator, num_microbatches
@@ -1626,12 +1622,10 @@ def train_one_step(
             if batch.get("padding_mask") is not None:
                 forward_kwargs["padding_mask"] = batch["padding_mask"]
 
-            # thd VL+CP: bridge needs per-sample attention_mask + matching thd
-            # packed_seq_params (align_size = tp*cp*2).  loss_mask is None
-            # because labels=None means GPTModel won't run internal loss;
-            # Relax's loss is computed externally from full_loss_masks.
+            # The Bridge takes global THD boundaries. Its loss mask would
+            # also be global, while Relax uses its rank-local mask externally.
             if needs_unsplit and "vlm_packed_seq_params" in batch:
-                forward_kwargs["attention_mask"] = batch["unsplit_attention_mask"]
+                forward_kwargs["attention_mask"] = batch.get("unsplit_attention_mask")
                 forward_kwargs["packed_seq_params"] = batch["vlm_packed_seq_params"]
                 forward_kwargs["loss_mask"] = None
 
@@ -2596,20 +2590,22 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         if should_log:
             logger.info(f"Saving model in HuggingFace format to {path}")
 
-        from relax.models.qwen3_8.precision import get_bf16_reference_loader, is_qwen_fp8_source
-        from relax.utils.hf_export import write_bf16_export_config
+        from relax.models.qwen3_8.precision import is_qwen_fp8_source
+        from relax.utils.hf_export import bf16_export_reference_loader, write_bf16_export_config
 
         export_reference = _hf_export_reference(args)
         bridge = AutoBridge.from_hf_pretrained(export_reference, trust_remote_code=True)
         save_fp8 = args.save_hf_dtype == "fp8"
-        bf16_reference = None if save_fp8 else get_bf16_reference_loader(bridge)
+        bf16_reference = None if save_fp8 else bf16_export_reference_loader(bridge)
         bf16_artifacts = bf16_reference is not None
+        # GLM drops source scales via its Bridge declaration and preserves each exported tensor's dtype.
+        cast_weights_to_bf16 = bf16_artifacts and is_qwen_fp8_source(bridge)
         if export_reference != args.hf_checkpoint:
             # Only shard keys come from ref_load; tokenizer, processor and templates
             # must retain the actor checkpoint's semantics. Both bridges load lazily.
             actor_bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
             bridge.hf_pretrained.save_artifacts = actor_bridge.hf_pretrained.save_artifacts
-            bf16_artifacts = is_qwen_fp8_source(actor_bridge)
+            bf16_artifacts = bf16_export_reference_loader(actor_bridge) is not None
 
         path.mkdir(parents=True, exist_ok=True)
 
@@ -2625,7 +2621,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
             reference_expects_vision,
         )
 
-        model_has_mtp = bool(getattr(args, "mtp_num_layers", 0))
+        model_has_mtp = bool(args.mtp_num_layers)
         allow_missing_mtp_keys = reference_expects_mtp(export_reference) and not model_has_mtp
         # Short-circuits: a reference without vision weights can never be missing them.
         vision_absent_from_model = reference_expects_vision(export_reference) and not hasattr(
@@ -2652,15 +2648,25 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         allow_missing_vision_keys = vision_absent_from_model and not supplementing_vision
         strict = not (allow_missing_mtp_keys or allow_missing_vision_keys)
 
+        restore_draft_supplement = None
         try:
+            hf_config = getattr(getattr(bridge, "hf_pretrained", None), "config", None)
+            if getattr(hf_config, "model_type", None) == "glm5_next" and args.loss_type == "sft":
+                from relax.models.glm53_flash import supplement_draft_weights
+
+                restore_draft_supplement = supplement_draft_weights(
+                    bridge, bf16_export_reference_loader(bridge) if save_fp8 else bf16_reference
+                )
             with patch_megatron_model(model):
                 bridge.save_hf_pretrained(
                     model,
                     path=path,
                     strict=strict,
-                    **({"weight_dtype": torch.bfloat16} if bf16_reference is not None else {}),
+                    **({"weight_dtype": torch.bfloat16} if cast_weights_to_bf16 else {}),
                 )
         finally:
+            if restore_draft_supplement is not None:
+                restore_draft_supplement()
             if restore_save_generator is not None:
                 restore_save_generator()
 

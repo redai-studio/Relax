@@ -489,9 +489,12 @@ def _estimate_fallback_flops(config, tokens_sum, batch_seqlens, delta_time):
     """Fallback for unknown model types using standard dense transformer
     formula."""
     text_config = config.text_config if hasattr(config, "text_config") else config
-    # Heterogeneous configs reject global attention dimensions. A dense
-    # estimate would also misrepresent their per-layer attention/MoE costs.
-    if getattr(text_config, "per_layer_config", None) is not None:
+    # A dense estimate would misrepresent heterogeneous per-layer attention
+    # or the GLM Flash KDA/DSA decoder.
+    if getattr(text_config, "per_layer_config", None) is not None or getattr(config, "model_type", None) in (
+        "glm5_next",
+        "glm5_next_text",
+    ):
         return float("nan")
     required = ("hidden_size", "vocab_size", "num_hidden_layers", "num_attention_heads", "intermediate_size")
     if not all(hasattr(text_config, attr) for attr in required):
@@ -598,7 +601,7 @@ class FlopsCounter:
         if hasattr(config, "model_type") and config.model_type not in _ESTIMATE_FUNC:
             logger.warning(
                 "Unsupported model_type '%s' for FLOPS estimation — falling back to dense transformer formula. "
-                "Heterogeneous per-layer configs omit FLOPS/MFU. Supported: %s.",
+                "Heterogeneous per-layer configs and GLM Flash omit FLOPS/MFU. Supported: %s.",
                 config.model_type,
                 list(_ESTIMATE_FUNC.keys()),
             )

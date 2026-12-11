@@ -96,11 +96,12 @@ def prepare_selective_logits_zigzag(
 
     from .cp_utils import _slice_loss_mask_with_cp
 
-    packed = batch.get("vlm_packed_seq_params", batch["packed_seq_params"])
-    offsets = packed.qsa_select_offsets_cpu
     masks = batch["loss_masks"] if masks_aligned else batch["selective_loss_masks_cpu"]
     padded_lengths = batch.get("padded_total_lengths", [None] * len(masks))
     mtp_depth = args.mtp_num_layers if args.enable_mtp_training else 0
+    if mtp_depth:
+        packed = batch.get("vlm_packed_seq_params", batch["packed_seq_params"])
+        offsets = packed.qsa_select_offsets_cpu
     main_rows = []
     mtp_masks = [[] for _ in range(mtp_depth)]
     for i, (mask, total, response, padded) in enumerate(

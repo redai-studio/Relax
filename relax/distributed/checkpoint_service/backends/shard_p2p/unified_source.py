@@ -1,0 +1,834 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+"""Unified Megatron source descriptor and zero-NCCL CPU-Gloo fallback for Shard
+P2P.
+
+Extracts address-free `SourceRegionSpec`s directly from each Actor rank's flat pinned CPU
+backup (`weights_backuper.get("actor")`) across ALL DP/CP/EDP replicas:
+- Ordinary BF16 TP / GDN / QKV / Merged MLP / VocabParallelEmbedding / ParallelLMHead
+  (with automatic Megatron vocab-padding clipping).
+- BF16 Routed MoE experts (`linear_fc1` -> `gate_proj` + `up_proj`, `linear_fc2` -> `down_proj`)
+  across arbitrary `(PP, EP, ETP, CP, DP)` topologies.
+- `<1%` remaining parameters (LayerNorms, routers, biases, conv1d, scalars, MTP, etc.)
+  exported purely over CPU Gloo (`get_gloo_group()`) so ZERO Megatron NCCL process groups
+  are woken during Colocate weight sync.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.distributed as dist
+
+from relax.backends.megatron.misc_utils import strip_param_name_prefix
+from relax.utils.logging_utils import get_logger
+
+from .common import IPC_DTYPES
+from .layout import TensorRegion
+from .schedule import SourceRegionSpec
+
+
+def _gloo_gather_named_tensors(
+    local_items: Sequence[tuple[str, torch.Tensor]],
+    *,
+    rank: int,
+    world_size: int,
+    gloo_group: Any,
+) -> list[tuple[str, torch.Tensor]]:
+    """Gather CPU named tensors across all Actor ranks using zero-pickle flat
+    `uint8` `dist.broadcast` (10-20x faster than pickling tensors in
+    `all_gather_object`)."""
+    if gloo_group is None or not dist.is_initialized() or world_size <= 1:
+        return list(local_items)
+
+    meta: list[tuple[str, tuple[int, ...], str, int, int]] = []
+    byte_views: list[torch.Tensor] = []
+    offset = 0
+    for name, tensor in local_items:
+        t_cpu = tensor.detach().contiguous()
+        if t_cpu.device.type != "cpu":
+            t_cpu = t_cpu.cpu()
+        raw = t_cpu.reshape(-1).view(torch.uint8)
+        nbytes = int(raw.numel())
+        meta.append((name, tuple(t_cpu.shape), str(t_cpu.dtype), offset, nbytes))
+        if nbytes > 0:
+            byte_views.append(raw)
+        offset += nbytes
+
+    local_flat = torch.cat(byte_views, dim=0) if byte_views else torch.empty(0, dtype=torch.uint8)
+    all_meta: list[Any] = [None] * world_size
+    dist.all_gather_object(all_meta, (offset, meta), group=gloo_group)
+
+    gathered: list[tuple[str, torch.Tensor]] = []
+    for src_r in range(world_size):
+        total_bytes, src_meta = all_meta[src_r]
+        if not src_meta:
+            continue
+        if total_bytes > 0:
+            buf = local_flat if rank == src_r else torch.empty(total_bytes, dtype=torch.uint8)
+            dist.broadcast(buf, src=src_r, group=gloo_group)
+        else:
+            buf = torch.empty(0, dtype=torch.uint8)
+        for name, shape, dtype_str, off, nbytes in src_meta:
+            dtype = IPC_DTYPES.get(dtype_str) or getattr(torch, dtype_str.removeprefix("torch."))
+            if nbytes == 0:
+                gathered.append((name, torch.empty(shape, dtype=dtype)))
+            else:
+                gathered.append((name, buf[off : off + nbytes].view(dtype).reshape(shape)))
+    return gathered
+
+
+def _normalize_global_name(name: str) -> str:
+    global_name = strip_param_name_prefix(name)
+    if global_name.startswith("vp_stages."):
+        parts = global_name.split(".", 2)
+        if len(parts) >= 3:
+            global_name = parts[2]
+    return global_name
+
+
+logger = get_logger(__name__)
+
+_EXPERT_WEIGHT_RE = re.compile(r"\.experts\.linear_fc([12])\.weight(\d+)$")
+_MTP_RE = re.compile(r"(?:^|\.)(?:mtp\w*|nextn\w*|multi_token_prediction)(?:\.|$)")
+_VOCAB_PARAM_NAMES = frozenset(
+    {
+        "embedding.word_embeddings.weight",
+        "output_layer.weight",
+        "language_model.embedding.word_embeddings.weight",
+        "language_model.output_layer.weight",
+        "model.language_model.embedding.word_embeddings.weight",
+        "model.language_model.output_layer.weight",
+    }
+)
+
+
+def clip_vocab_region(info_name: str, item: dict[str, Any], vocab_size: int | None) -> dict[str, Any] | None:
+    """Clip Megatron vocab padding rows so `global_shape[0]` matches SGLang
+    `org_vocab_size`."""
+    if not vocab_size or vocab_size <= 0:
+        return item
+    stripped = _normalize_global_name(info_name)
+    if stripped not in _VOCAB_PARAM_NAMES:
+        return item
+    global_rows, global_cols = item["global_shape"]
+    if global_rows <= vocab_size:
+        return item
+    row_start, col_start = item["offset"]
+    rows, cols = item["shape"]
+    if row_start >= vocab_size:
+        return None
+    valid_rows = min(row_start + rows, vocab_size) - row_start
+    clipped = dict(item)
+    clipped["global_shape"] = [vocab_size, global_cols]
+    clipped["offset"] = [row_start, col_start]
+    clipped["shape"] = [valid_rows, cols]
+    return clipped
+
+
+def extract_bf16_expert_regions(
+    info_name: str,
+    parameter: torch.Tensor,
+    mapping: Any,
+    *,
+    etp_rank: int,
+    etp_size: int,
+    transposes_down: bool,
+) -> list[dict[str, Any]]:
+    """Express one Megatron BF16 routed expert param as canonical HF matrix
+    regions."""
+    global_name = _normalize_global_name(info_name)
+    match = _EXPERT_WEIGHT_RE.search(global_name)
+    if match is None or _MTP_RE.search(global_name) is not None:
+        return []
+    if (
+        parameter.dtype != torch.bfloat16
+        or parameter.ndim != 2
+        or not parameter.is_contiguous()
+        or getattr(mapping, "transpose_on_export", False)
+    ):
+        return []
+    fc_id, expert_id = match.group(1), match.group(2)
+    hf_param = getattr(mapping, "hf_param", None)
+    if hf_param is None:
+        return []
+
+    itemsize = parameter.element_size()
+    dtype_str = str(parameter.dtype)
+    if fc_id == "1":
+        if parameter.shape[0] % 2 != 0:
+            return []
+        local_inter = parameter.shape[0] // 2
+        hidden = parameter.shape[1]
+        gate_hf: str | None = None
+        up_hf: str | None = None
+        if isinstance(hf_param, str) and hf_param.endswith(".experts.gate_up_proj"):
+            base = hf_param[: -len(".gate_up_proj")]
+            gate_hf = f"{base}.{expert_id}.gate_proj.weight"
+            up_hf = f"{base}.{expert_id}.up_proj.weight"
+        elif isinstance(hf_param, Mapping):
+            for key, val in hf_param.items():
+                if not isinstance(val, str):
+                    continue
+                if key in ("gate", "w1") or val.endswith((".gate_proj.weight", ".w1.weight")):
+                    gate_hf = val
+                elif key in ("up", "w3") or val.endswith((".up_proj.weight", ".w3.weight")):
+                    up_hf = val
+        if not gate_hf or not up_hf or gate_hf == up_hf:
+            return []
+        global_inter = local_inter * etp_size
+        return [
+            {
+                "hf": gate_hf,
+                "source": info_name,
+                "global_shape": [global_inter, hidden],
+                "offset": [etp_rank * local_inter, 0],
+                "shape": [local_inter, hidden],
+                "storage_offset": 0,
+                "stride": hidden,
+                "dtype": dtype_str,
+                "itemsize": itemsize,
+            },
+            {
+                "hf": up_hf,
+                "source": info_name,
+                "global_shape": [global_inter, hidden],
+                "offset": [etp_rank * local_inter, 0],
+                "shape": [local_inter, hidden],
+                "storage_offset": local_inter * hidden,
+                "stride": hidden,
+                "dtype": dtype_str,
+                "itemsize": itemsize,
+            },
+        ]
+
+    # linear_fc2 -> down_proj / w2
+    if transposes_down:
+        return []
+    hidden, local_inter = parameter.shape
+    down_hf: str | None = None
+    if isinstance(hf_param, str):
+        if hf_param.endswith(".experts.down_proj"):
+            base = hf_param[: -len(".down_proj")]
+            down_hf = f"{base}.{expert_id}.down_proj.weight"
+        elif hf_param.endswith((".down_proj.weight", ".w2.weight")):
+            down_hf = hf_param
+    elif isinstance(hf_param, Mapping) and len(hf_param) == 1:
+        val = next(iter(hf_param.values()))
+        if isinstance(val, str) and val.endswith((".down_proj.weight", ".w2.weight")):
+            down_hf = val
+    if not down_hf:
+        return []
+    return [
+        {
+            "hf": down_hf,
+            "source": info_name,
+            "global_shape": [hidden, local_inter * etp_size],
+            "offset": [0, etp_rank * local_inter],
+            "shape": [hidden, local_inter],
+            "storage_offset": 0,
+            "stride": local_inter,
+            "dtype": dtype_str,
+            "itemsize": itemsize,
+        }
+    ]
+
+
+_MISSING = object()
+
+
+def _group_rank_and_size(
+    group: Any,
+    *,
+    rank_fn: Callable[[], int],
+    size_fn: Callable[[], int] | None = None,
+    global_rank: int | None = None,
+) -> tuple[int, int]:
+    """Read `(rank, size)` from a Megatron process group even when its inner
+    NCCL communicator has been released by `ReloadableProcessGroup`."""
+    if group is not None and getattr(group, "group", _MISSING) is None:
+        info = group.group_info
+        ranks = info.get("ranks") if isinstance(info, Mapping) else None
+        if ranks:
+            g_rank = int(global_rank) if global_rank is not None else int(dist.get_rank())
+            return list(ranks).index(g_rank), len(ranks)
+    r = int(rank_fn())
+    s = int(size_fn()) if size_fn is not None else 1
+    return r, s
+
+
+@dataclass(frozen=True)
+class _FallbackPlanItem:
+    info: Any
+    owner_ranks: tuple[int, ...]  # ordered by tp_rank / etp_rank (len 1 if replicated)
+    is_tp_sharded: bool
+
+
+class UnifiedMegatronSource:
+    """Extracts direct `SourceRegionSpec`s and exports fallback params via
+    native GPU Bridge collectives (or CPU Gloo when NCCL is unavailable)."""
+
+    def __init__(self, iterator: Any, args: Any) -> None:
+        self.iterator = iterator
+        self.args = args
+        self._fallback_plan: list[_FallbackPlanItem] = []
+        self._expert_fb_phase_caches: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        self._direct_megatron_params: frozenset[str] = frozenset()
+        self._rank = 0
+        self._world_size = 1
+
+    @property
+    def required_fallback_group_kinds(self) -> frozenset[str]:
+        """Exact Megatron NCCL group kinds (`tp`, `pp`, `ep`, `etp`) needed by
+        `_fallback_plan` under native GPU Bridge export."""
+        if not self._fallback_plan:
+            return frozenset()
+        kinds: set[str] = {"pp"}
+        for item in self._fallback_plan:
+            name = item.info.name
+            is_expert = ".experts." in name
+            is_sharded = bool(
+                (
+                    item.info.attrs.get("tensor_model_parallel")
+                    and item.info.attrs.get("parallel_mode") != "duplicated"
+                    and "expert_bias" not in name
+                )
+                or name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight")
+            )
+            if is_expert:
+                kinds.add("ep")
+                if is_sharded:
+                    kinds.add("etp")
+            elif is_sharded:
+                kinds.add("tp")
+        return frozenset(kinds)
+
+    @staticmethod
+    def _parallel_coords(global_rank: int | None = None) -> tuple[int, int, int, int, int, int, int, int]:
+        from megatron.core import mpu
+
+        def _get_group(fn_name: str, **kwargs: Any) -> Any:
+            fn = getattr(mpu, fn_name, None)
+            return fn(**kwargs) if callable(fn) else None
+
+        pp_r, _ = _group_rank_and_size(
+            _get_group("get_pipeline_model_parallel_group"),
+            rank_fn=mpu.get_pipeline_model_parallel_rank,
+            global_rank=global_rank,
+        )
+        ep_r, _ = _group_rank_and_size(
+            _get_group("get_expert_model_parallel_group"),
+            rank_fn=mpu.get_expert_model_parallel_rank,
+            global_rank=global_rank,
+        )
+        dp_r, _ = _group_rank_and_size(
+            _get_group("get_data_parallel_group", with_context_parallel=True),
+            rank_fn=lambda: mpu.get_data_parallel_rank(with_context_parallel=True),
+            global_rank=global_rank,
+        )
+        tp_r, tp_sz = _group_rank_and_size(
+            _get_group("get_tensor_model_parallel_group"),
+            rank_fn=mpu.get_tensor_model_parallel_rank,
+            size_fn=mpu.get_tensor_model_parallel_world_size,
+            global_rank=global_rank,
+        )
+        etp_r, etp_sz = _group_rank_and_size(
+            _get_group("get_expert_tensor_parallel_group"),
+            rank_fn=mpu.get_expert_tensor_parallel_rank,
+            size_fn=mpu.get_expert_tensor_parallel_world_size,
+            global_rank=global_rank,
+        )
+        edp_fn = getattr(mpu, "get_expert_data_parallel_rank", None)
+        if callable(edp_fn):
+            edp_r, _ = _group_rank_and_size(
+                _get_group("get_expert_data_parallel_group"),
+                rank_fn=edp_fn,
+                global_rank=global_rank,
+            )
+        else:
+            edp_r = dp_r
+        return (pp_r, ep_r, dp_r, tp_r, tp_sz, etp_r, etp_sz, edp_r)
+
+    def collect_local_sources(
+        self,
+        rank: int,
+        weights: Mapping[str, torch.Tensor],
+        *,
+        parallel_coords: tuple[int, ...] | None = None,
+    ) -> tuple[list[SourceRegionSpec], dict[str, set[str]], dict[str, dict[str, Any]], dict[str, torch.Tensor]]:
+        """Collect all direct-capable `SourceRegionSpec`s owned locally by this
+        Actor rank."""
+        coords = parallel_coords if parallel_coords is not None else self._parallel_coords(global_rank=rank)
+        _pp_r, _ep_r, _dp_r, tp_rank, tp_size, etp_rank, etp_size = coords[:7]
+        converter = self.iterator._bridge_converter
+        converter.init_tasks()
+        vocab_size = getattr(self.args, "vocab_size", None)
+        use_fsdp = bool(getattr(self.args, "use_megatron_fsdp", False))
+        transposes_down = bool(getattr(converter, "_bridge_expert_transposes_down", False))
+
+        source_regions: list[SourceRegionSpec] = []
+        megatron_to_logical: dict[str, set[str]] = {}
+        candidate_specs: dict[str, dict[str, Any]] = {}
+        source_tensors: dict[str, torch.Tensor] = {}
+
+        def _register_items(info_name: str, tensor: torch.Tensor, items: Sequence[dict[str, Any]]) -> None:
+            valid: list[dict[str, Any]] = []
+            for raw in items:
+                clipped = clip_vocab_region(info_name, raw, vocab_size)
+                if clipped is not None:
+                    valid.append(clipped)
+            if not valid:
+                return
+            source_tensors[info_name] = tensor
+            logicals = megatron_to_logical.setdefault(info_name, set())
+            for item in valid:
+                hf = item["hf"]
+                logicals.add(hf)
+                candidate_specs.setdefault(hf, {"shape": list(item["global_shape"]), "dtype": item["dtype"]})
+                source_regions.append(
+                    SourceRegionSpec(
+                        source_rank=rank,
+                        source_param=info_name,
+                        logical_param=hf,
+                        region=TensorRegion.from_descriptor(item, itemsize=item["itemsize"]),
+                        dtype=item["dtype"],
+                    )
+                )
+
+        if not use_fsdp:
+            # 1. Non-expert ordinary TP / GDN / QKV / Embed / LMHead
+            if any(bucket for bucket in self.iterator._non_expert_buckets):
+                from relax.backends.megatron.weight_update.qwen_ple_filter import QWEN_PLE_TABLE_PATTERN
+
+                try:
+                    from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
+                except ImportError as exc:
+                    logger.warning("Shard P2P ordinary TP source disabled due to import error: %s", exc)
+                    local_tp_regions = None
+
+                for bucket in self.iterator._non_expert_buckets:
+                    for info in bucket:
+                        vanilla_key = self.iterator._vanilla_key_map.get(info.name)
+                        if vanilla_key is None or vanilla_key not in weights:
+                            continue
+                        raw_tensor = weights[vanilla_key]
+                        if re.search(QWEN_PLE_TABLE_PATTERN, info.name):
+                            continue
+                        value = raw_tensor.detach()
+                        if value.dtype != torch.bfloat16 or not value.is_contiguous() or value.numel() == 0:
+                            continue
+                        if tuple(value.shape) != tuple(info.shape):
+                            continue
+                        for attr_name, attr in info.attrs.items():
+                            setattr(value, attr_name, attr)
+                        _, task = converter._lookup_task(_normalize_global_name(info.name))
+                        if task is None or local_tp_regions is None:
+                            continue
+                        try:
+                            items = local_tp_regions(info.name, value, task, tp_rank, tp_size)
+                        except (NotImplementedError, ValueError):
+                            items = []
+                        if items:
+                            _register_items(info.name, value, items)
+
+            # 2. BF16 Routed MoE experts (arbitrary PP / EP / ETP / CP / DP)
+            for bucket in self.iterator._expert_buckets:
+                for info in bucket:
+                    vanilla_key = self.iterator._vanilla_key_map.get(info.name)
+                    if vanilla_key is None or vanilla_key not in weights:
+                        continue
+                    value = weights[vanilla_key].detach()
+                    if value.dtype != torch.bfloat16 or not value.is_contiguous() or value.numel() == 0:
+                        continue
+                    _, task = converter._lookup_task(_normalize_global_name(info.name))
+                    mapping = (
+                        task.mapping
+                        if task is not None
+                        else converter._lookup_mapping(_normalize_global_name(info.name))[1]
+                    )
+                    if mapping is None:
+                        continue
+                    items = extract_bf16_expert_regions(
+                        info.name,
+                        value,
+                        mapping,
+                        etp_rank=etp_rank,
+                        etp_size=etp_size,
+                        transposes_down=transposes_down,
+                    )
+                    if items:
+                        _register_items(info.name, value, items)
+
+        return source_regions, megatron_to_logical, candidate_specs, source_tensors
+
+    def finalize_fallback_plan(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        gloo_group: Any,
+        local_megatron_to_logical: Mapping[str, set[str]],
+        direct_logical_params: frozenset[str],
+        parallel_coords: tuple[int, ...] | None = None,
+    ) -> tuple[frozenset[str], int]:
+        """Compute deterministic CPU-Gloo ownership for every `<1%` fallback
+        Megatron param."""
+        self._rank = rank
+        self._world_size = world_size
+        coords = parallel_coords if parallel_coords is not None else self._parallel_coords(global_rank=rank)
+        local_owned = sorted(self.iterator._vanilla_key_map.keys())
+        local_m2l = {k: sorted(v) for k, v in local_megatron_to_logical.items()}
+        my_entry = (rank, coords, local_owned, local_m2l)
+
+        if gloo_group is not None and dist.is_initialized():
+            gathered = [None] * world_size
+            dist.all_gather_object(gathered, my_entry, group=gloo_group)
+        else:
+            gathered = [my_entry]
+
+        global_m2l: dict[str, set[str]] = {}
+        owners_by_param: dict[str, list[tuple[int, tuple[int, ...]]]] = {}
+        for r, r_coords, owned_names, r_m2l in gathered:
+            for k, vals in r_m2l.items():
+                global_m2l.setdefault(k, set()).update(vals)
+            for name in owned_names:
+                owners_by_param.setdefault(name, []).append((r, r_coords))
+
+        direct_megatron = frozenset(
+            m_name for m_name, logicals in global_m2l.items() if logicals and logicals.issubset(direct_logical_params)
+        )
+        self._direct_megatron_params = direct_megatron
+
+        all_infos = [info for bucket in self.iterator._non_expert_buckets for info in bucket] + [
+            info for bucket in self.iterator._expert_buckets for info in bucket
+        ]
+        plan: list[_FallbackPlanItem] = []
+        fallback_bytes = 0
+        for info in all_infos:
+            if info.name in direct_megatron:
+                continue
+            candidates = owners_by_param.get(info.name, [])
+            if not candidates:
+                continue
+            is_expert = ".experts." in info.name
+            expected_sz = candidates[0][1][6] if is_expert else candidates[0][1][4]
+            is_tp = bool(
+                info.attrs.get("tensor_model_parallel", False)
+                and info.attrs.get("parallel_mode") != "duplicated"
+                and expected_sz > 1
+            )
+            if not is_tp:
+                ordered = sorted(r for r, _ in candidates)
+                chosen_rank = ordered[len(plan) % len(ordered)]
+                plan.append(_FallbackPlanItem(info=info, owner_ranks=(chosen_rank,), is_tp_sharded=False))
+                fallback_bytes += info.size
+                continue
+            # Non-expert TP groups share `(pp_r, dp_with_cp_r)` — NOT `ep_r`, which varies
+            # across TP ranks whenever `EP > 1` (e.g. Qwen3.5-35B TP=2, EP=8).
+            # Expert ETP groups share `(pp_r, ep_r, edp_r)`.
+            by_replica: dict[tuple[int, ...], list[tuple[int, int]]] = {}
+            for r, r_coords in candidates:
+                pp_r, ep_r, dp_r, tp_r, _tp_sz, etp_r, _etp_sz = r_coords[:7]
+                edp_r = r_coords[7] if len(r_coords) > 7 else dp_r
+                shard_idx = etp_r if is_expert else tp_r
+                rep_key = (pp_r, ep_r, edp_r) if is_expert else (pp_r, dp_r)
+                by_replica.setdefault(rep_key, []).append((shard_idx, r))
+            complete_groups: list[tuple[int, ...]] = []
+            for _rep_key, pairs in sorted(by_replica.items()):
+                dedup = dict(sorted(pairs))
+                if len(dedup) == expected_sz and all(i in dedup for i in range(expected_sz)):
+                    complete_groups.append(tuple(dedup[i] for i in range(expected_sz)))
+            if not complete_groups:
+                raise RuntimeError(
+                    f"Shard P2P fallback could not assemble complete {'ETP' if is_expert else 'TP'} group "
+                    f"for {info.name}: expected={expected_sz}, groups={by_replica}"
+                )
+            # Round-robin across complete DP replicas so CPU conversion & Gloo broadcasts
+            # run balanced across all ranks instead of bottlenecking on rank 0.
+            chosen_owners = complete_groups[len(plan) % len(complete_groups)]
+            plan.append(_FallbackPlanItem(info=info, owner_ranks=chosen_owners, is_tp_sharded=True))
+            fallback_bytes += info.size * len(chosen_owners)
+
+        self._fallback_plan = plan
+        self._expert_fb_phase_caches = []
+        if rank == 0 and plan:
+            top = sorted(plan, key=lambda it: it.info.size * len(it.owner_ranks), reverse=True)[:8]
+            summary = ", ".join(
+                f"{it.info.name}({it.info.size * len(it.owner_ranks) / 1024**2:.1f}MiB,tp={it.is_tp_sharded})"
+                for it in top
+            )
+            logger.info("[Shard P2P] fallback_params=%d top8=[%s]", len(plan), summary)
+        return direct_megatron, fallback_bytes
+
+    def iter_fallback_hf_chunks(
+        self,
+        weights: Mapping[str, torch.Tensor],
+        *,
+        gloo_group: Any,
+        chunk_bytes: int,
+        device: torch.device | None = None,
+    ) -> Iterator[list[tuple[str, torch.Tensor]]]:
+        """Yield converted HF fallback chunks purely via CPU Gloo (ZERO
+        Megatron NCCL groups)."""
+        if not self._fallback_plan:
+            return
+        try:
+            from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import _chunk_with_mla_pairing
+        except ImportError:
+            _chunk_with_mla_pairing = None
+
+        converter = self.iterator._bridge_converter
+        split_sizes_map = getattr(self.iterator, "_gdn_split_sizes", {}) or {}
+        param_filter = getattr(self.iterator, "param_filter", None)
+        active_items = [
+            item
+            for item in self._fallback_plan
+            if param_filter is None or not param_filter.should_skip(item.info.name)
+        ]
+        if not active_items:
+            return
+
+        def _convert_one(info_name: str, tensor: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
+            try:
+                converted = converter.convert(info_name, tensor)
+            except RuntimeError:
+                if device is not None and device.type == "cuda" and tensor.device.type != "cuda":
+                    gpu_t = tensor.to(device=device)
+                    converted = [(k, v.detach().cpu()) for k, v in converter.convert(info_name, gpu_t)]
+                    del gpu_t
+                else:
+                    raise
+            return [(k, v.detach().cpu().clone()) for k, v in converted]
+
+        def _iter_converted() -> Iterator[tuple[str, torch.Tensor]]:
+            # Process in bounded raw-byte batches so peak host & Gloo memory stays bounded
+            batch: list[_FallbackPlanItem] = []
+            batch_bytes = 0
+
+            def _flush_batch(cur_batch: list[_FallbackPlanItem]) -> list[tuple[str, torch.Tensor]]:
+                # Phase 1: gather TP-sharded fallback shards via zero-pickle flat uint8 Gloo broadcast
+                tp_local_pairs: list[tuple[str, torch.Tensor]] = []
+                for item in cur_batch:
+                    if item.is_tp_sharded and self._rank in item.owner_ranks:
+                        shard_idx = item.owner_ranks.index(self._rank)
+                        vkey = self.iterator._vanilla_key_map[item.info.name]
+                        tp_local_pairs.append((f"{shard_idx}\x00{item.info.name}", weights[vkey].detach()))
+
+                shards_by_name: dict[str, dict[int, torch.Tensor]] = {}
+                if any(item.is_tp_sharded for item in cur_batch):
+                    gathered_tp = _gloo_gather_named_tensors(
+                        tp_local_pairs,
+                        rank=self._rank,
+                        world_size=self._world_size,
+                        gloo_group=gloo_group,
+                    )
+                    for key, tensor in gathered_tp:
+                        sidx_str, pname = key.split("\x00", 1)
+                        shards_by_name.setdefault(pname, {})[int(sidx_str)] = tensor
+
+                # Phase 2: owner_ranks[0] converts each param locally (balanced across replicas, 0 NCCL!)
+                local_hf: list[tuple[str, torch.Tensor]] = []
+                for item in cur_batch:
+                    if self._rank != item.owner_ranks[0]:
+                        continue
+                    info = item.info
+                    if item.is_tp_sharded:
+                        from relax.backends.megatron.weight_update.common import _restore_tp_weight
+
+                        shard_dict = shards_by_name[info.name]
+                        partitions = [shard_dict[i] for i in range(len(item.owner_ranks))]
+                        norm_name = info.name.replace(".to_wrap.", ".")
+                        pdim = info.attrs.get("partition_dim", 0)
+                        restored = _restore_tp_weight(norm_name, partitions, pdim, split_sizes_map.get(norm_name))
+                        local_hf.extend(_convert_one(info.name, restored))
+                    else:
+                        vkey = self.iterator._vanilla_key_map[info.name]
+                        tensor = weights[vkey].detach().cpu().clone()
+                        local_hf.extend(_convert_one(info.name, tensor))
+
+                # Phase 3: share converted tiny HF tensors across Actor ranks via zero-pickle flat Gloo broadcast
+                return _gloo_gather_named_tensors(
+                    local_hf,
+                    rank=self._rank,
+                    world_size=self._world_size,
+                    gloo_group=gloo_group,
+                )
+
+            for item in active_items:
+                item_bytes = item.info.size * len(item.owner_ranks)
+                if batch and batch_bytes + item_bytes > chunk_bytes:
+                    yield from _flush_batch(batch)
+                    batch = []
+                    batch_bytes = 0
+                batch.append(item)
+                batch_bytes += item_bytes
+            if batch:
+                yield from _flush_batch(batch)
+
+        fusion_groups = getattr(self.iterator, "_hf_weight_fusion_groups", ())
+        if _chunk_with_mla_pairing is not None:
+            yield from _chunk_with_mla_pairing(_iter_converted(), chunk_bytes, extra_fused_groups=fusion_groups)
+            return
+        cur_chunk: list[tuple[str, torch.Tensor]] = []
+        cur_bytes = 0
+        for name, tensor in _iter_converted():
+            nbytes = tensor.numel() * tensor.element_size()
+            if cur_chunk and cur_bytes + nbytes > chunk_bytes:
+                yield cur_chunk
+                cur_chunk = []
+                cur_bytes = 0
+            cur_chunk.append((name, tensor))
+            cur_bytes += nbytes
+        if cur_chunk:
+            yield cur_chunk
+
+    def iter_fallback_hf_chunks_gpu(
+        self,
+        weights: Mapping[str, torch.Tensor],
+        *,
+        chunk_bytes: int,
+        device: torch.device,
+    ) -> Iterator[list[tuple[str, torch.Tensor]]]:
+        """Export fallback params via native Bridge GPU collectives (`tp_group`
+
+        + `pp_group` for non-experts, plus `ep_group` / `etp_group` on demand
+        only when `.experts.` parameters actually fall back).
+        """
+        if not self._fallback_plan:
+            return
+        from megatron.core import mpu
+
+        from relax.backends.megatron.weight_update.common import all_gather_param, all_gather_params_async
+        from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
+            _QWEN4EXP_PLE_TABLE_SUFFIX,
+            _broadcast_converted_bucket,
+            _chunk_with_mla_pairing,
+            _load_to_gpu,
+            _pp_broadcast,
+        )
+
+        converter = self.iterator._bridge_converter
+        converter.broadcast_and_apply_configs()
+        split_sizes_map = getattr(self.iterator, "_gdn_split_sizes", {}) or {}
+        param_filter = getattr(self.iterator, "param_filter", None)
+        active_items = [
+            item
+            for item in self._fallback_plan
+            if param_filter is None or not param_filter.should_skip(item.info.name)
+        ]
+        if not active_items:
+            return
+
+        non_expert_infos = [item.info for item in active_items if ".experts." not in item.info.name]
+        expert_infos = [item.info for item in active_items if ".experts." in item.info.name]
+
+        def _safe_group_size(group_fn: Any, size_fn: Any) -> int:
+            if not mpu.model_parallel_is_initialized():
+                return 1
+            _, size = _group_rank_and_size(group_fn(), rank_fn=lambda: 0, size_fn=size_fn)
+            return max(1, size)
+
+        tp_size = _safe_group_size(mpu.get_tensor_model_parallel_group, mpu.get_tensor_model_parallel_world_size)
+
+        def _iter_expert_gpu() -> Iterator[tuple[str, torch.Tensor]]:
+            etp_size = _safe_group_size(
+                mpu.get_expert_tensor_parallel_group, mpu.get_expert_tensor_parallel_world_size
+            )
+            rank = dist.get_rank()
+            expert_buckets: list[list[Any]] = []
+            cur_bucket: list[Any] = []
+            cur_bytes = 0
+            for info in expert_infos:
+                est_bytes = info.size * etp_size
+                if cur_bucket and cur_bytes + est_bytes > chunk_bytes:
+                    expert_buckets.append(cur_bucket)
+                    cur_bucket = []
+                    cur_bytes = 0
+                cur_bucket.append(info)
+                cur_bytes += est_bytes
+            if cur_bucket:
+                expert_buckets.append(cur_bucket)
+
+            while len(self._expert_fb_phase_caches) < len(expert_buckets):
+                self._expert_fb_phase_caches.append(({}, {}))
+
+            for bucket_infos, phase_caches in zip(expert_buckets, self._expert_fb_phase_caches):
+                params = _load_to_gpu(bucket_infos, weights, self.iterator._vanilla_key_map, device, rank)
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                all_converted: list[list[tuple[str, torch.Tensor]] | None] = []
+                for info, param in zip(bucket_infos, params, strict=True):
+                    gathered = all_gather_param(self.args, info.name, param)
+                    if rank == info.src_rank:
+                        all_converted.append(converter.convert(info.name, gathered))
+                    else:
+                        all_converted.append(None)
+                    del gathered
+                del params
+                results = _broadcast_converted_bucket(bucket_infos, all_converted, device, phase_caches=phase_caches)
+                yield from results
+                del all_converted, results
+
+        def _iter_non_expert_gpu() -> Iterator[tuple[str, torch.Tensor]]:
+            batch: list[Any] = []
+            batch_bytes = 0
+
+            def _flush(cur_infos: list[Any]) -> Iterator[tuple[str, torch.Tensor]]:
+                params: list[torch.Tensor] = []
+                for info in cur_infos:
+                    vkey = self.iterator._vanilla_key_map.get(info.name)
+                    if self._rank == info.src_rank and vkey is not None and vkey in weights:
+                        tensor = weights[vkey].detach().to(device=device, non_blocking=True)
+                    else:
+                        tensor = torch.empty(info.shape, dtype=info.dtype, device=device)
+                    for attr_name, attr_val in info.attrs.items():
+                        setattr(tensor, attr_name, attr_val)
+                    params.append(tensor)
+                _pp_broadcast(cur_infos, params)
+                non_ple_pairs = [
+                    (info, param)
+                    for info, param in zip(cur_infos, params, strict=True)
+                    if not info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX)
+                ]
+                gathered_iter = (
+                    iter(all_gather_params_async(non_ple_pairs, gdn_split_sizes=split_sizes_map))
+                    if non_ple_pairs
+                    else iter(())
+                )
+                for info, param in zip(cur_infos, params, strict=True):
+                    if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX):
+                        # Mirror native Bridge: assemble one HF PLE shard per TP
+                        # collective instead of materializing the full n-gram table.
+                        for converted in converter.iter_ple_shards(info.name, param):
+                            yield converted
+                            del converted
+                        del param
+                        continue
+                    gathered = next(gathered_iter)
+                    converted = converter.convert(info.name, gathered)
+                    yield from converted
+                    del gathered, converted
+                del params, non_ple_pairs, gathered_iter
+
+            for info in non_expert_infos:
+                est_bytes = info.size if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX) else info.size * tp_size
+                if batch and batch_bytes + est_bytes > chunk_bytes:
+                    yield from _flush(batch)
+                    batch = []
+                    batch_bytes = 0
+                batch.append(info)
+                batch_bytes += est_bytes
+            if batch:
+                yield from _flush(batch)
+
+        def _iter_all_gpu() -> Iterator[tuple[str, torch.Tensor]]:
+            if expert_infos:
+                yield from _iter_expert_gpu()
+            if non_expert_infos:
+                yield from _iter_non_expert_gpu()
+
+        fusion_groups = getattr(self.iterator, "_hf_weight_fusion_groups", ())
+        yield from _chunk_with_mla_pairing(_iter_all_gpu(), chunk_bytes, extra_fused_groups=fusion_groups)

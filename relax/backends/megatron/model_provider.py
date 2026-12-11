@@ -37,6 +37,7 @@ from relax.utils.megatron_peft_utils import (
     build_lora_peft,
     count_adapter_parameters,
     exclude_frozen_lora_target_modules,
+    fix_shared_expert_lora_overlap,
     inherit_lora_tp_grad_sync,
     install_gdn_gate_mask_hooks,
     is_lora_adapter_mode,
@@ -146,7 +147,7 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
         ensure_backend(args)
 
     provider = None
-    if not getattr(args, "custom_model_provider_path", None) and args.megatron_to_hf_mode == "bridge":
+    if not args.custom_model_provider_path and args.megatron_to_hf_mode == "bridge":
         from megatron.bridge import AutoBridge
 
         from relax.models import _MINIMAX_IMPORT_ERROR
@@ -157,7 +158,7 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
         provider = bridge.to_megatron_provider(load_weights=False)
     # Resolve once, after provider selection and before model/data setup. A VL
     # checkpoint can produce a text-only provider despite its processor files.
-    args.is_vl_model = resolve_is_vl_model(provider, getattr(args, "hf_checkpoint", None))
+    args.is_vl_model = resolve_is_vl_model(provider, args.hf_checkpoint)
     args.multimodal_input_packer_path = getattr(provider, "relax_multimodal_input_packer_path", None)
     args.first_stage_only_mm_fields = getattr(provider, "relax_first_stage_only_mm_fields", ())
     return provider
@@ -207,6 +208,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     is_kimi_k3 = hasattr(provider, "kimi_kda_layers")
     is_dsv4 = getattr(provider, "experimental_attention_variant", None) == "dsv4_hybrid"
     is_split_dsv4 = is_dsv4 and bool(getattr(provider, "hybrid_layer_pattern", None))
+    is_glm53_flash = type(provider).__name__ == "GLM53FlashModelProvider"
     if is_split_dsv4 and args.num_layers is not None:
         from megatron.core.models.hybrid.hybrid_layer_allocation import get_hybrid_total_layer_count
 
@@ -344,9 +346,9 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         if attr in args_dict and attr in bridge_keys:
             if attr in architecture_keys:
                 continue
-            # A DSv4 Hybrid provider counts physical layers. The CLI and rollout
-            # tensors still count one logical layer per attention/MoE pair.
-            if is_split_dsv4 and attr in {"num_layers", "moe_layer_freq"}:
+            # Both providers split each logical HF block into physical layers.
+            # The CLI and rollout still use the logical count and MoE frequency.
+            if (is_glm53_flash or is_split_dsv4) and attr in {"num_layers", "moe_layer_freq"}:
                 continue
             old_val = getattr(provider, attr)
             new_val = args_dict[attr]
@@ -382,7 +384,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     # CLI predates that Bridge rename and exposes ``vision_dp_when_tp``.
     # Without this compatibility mapping the parsed flag is silently
     # ignored, so every CP rank repeats the full vision forward.
-    if getattr(args, "vision_dp_when_tp", False) and hasattr(provider, "vision_dp_when_cp"):
+    if args.vision_dp_when_tp and hasattr(provider, "vision_dp_when_cp"):
         if not provider.vision_dp_when_cp:
             logger.info("Mapping --vision-dp-when-tp to provider.vision_dp_when_cp for Qwen3.5-VL vision sharding.")
         provider.vision_dp_when_cp = True
@@ -480,8 +482,19 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
             )
             provider.apply_dsa_kernel_fusion = want_fusion
 
+    if is_glm53_flash:
+        from relax.models.glm53_flash import configure_runtime as configure_flash_runtime
+
+        configure_flash_runtime(provider, args)
+        if Envs.RELAX_GLM53_DSA_SELECTION_REUSE and (args.loss_type != "sft" or not is_lora_enabled(args)):
+            raise ValueError("GLM Flash DSA selection reuse requires LoRA SFT")
+
     provider.finalize()
     _validate_linear_cp_mode(args, provider)
+    if is_glm53_flash:
+        # MCore records the source architecture in checkpoint args. Bridge
+        # owns the physical layout, so the CLI never sees this pattern.
+        args.hybrid_layer_pattern = provider.hybrid_layer_pattern
 
     # Pickle provider for offline inspection / reproducibility (only on rank 0)
     if not dist.is_initialized() or dist.get_rank(group=dist.group.WORLD) == 0:
@@ -787,6 +800,7 @@ def get_model_provider_func(
 
     if args.megatron_to_hf_mode == "bridge":
         provider = _configure_bridge_provider(args, provider)
+        is_glm53_flash = type(provider).__name__ == "GLM53FlashModelProvider"
         original_provide = provider.provide
 
         def provide_with_cp_probe(*p_args, **p_kwargs):
@@ -807,6 +821,18 @@ def get_model_provider_func(
 
         if is_lora_enabled(args):
             provide_with_cp_probe = wrap_model_provider_with_lora(provide_with_cp_probe, args)
+
+        if is_glm53_flash and Envs.RELAX_GLM53_DSA_SELECTION_REUSE:
+            from relax.models.glm53_flash import configure_dsa_selection_reuse
+
+            provide_with_lora = provide_with_cp_probe
+
+            def provide_with_selection_reuse(*p_args, **p_kwargs):
+                model = provide_with_lora(*p_args, **p_kwargs)
+                configure_dsa_selection_reuse(model)
+                return model
+
+            return provide_with_selection_reuse
 
         return provide_with_cp_probe
 
@@ -998,6 +1024,7 @@ def wrap_model_provider_with_lora(original_provider, args):
                     model, list(peft.target_modules), args.freeze_params_name_list
                 )
             model = peft(model, training=True)
+            fix_shared_expert_lora_overlap(model)
             inherit_lora_tp_grad_sync(model)
             ensure_sequence_classification_head_trainable(model, args, "actor", post_process)
             mask_gdn_gates = (
@@ -1059,7 +1086,7 @@ def get_bridge_distributed_model(
 ) -> list[torch.nn.Module]:
     if args.megatron_to_hf_mode != "bridge":
         raise ValueError("Megatron-FSDP is only supported with --megatron-to-hf-mode bridge")
-    if getattr(args, "custom_model_provider_path", None):
+    if args.custom_model_provider_path:
         raise ValueError("Megatron-FSDP does not support --custom-model-provider-path; use the Bridge provider")
     if is_lora_enabled(args):
         raise ValueError("Megatron-FSDP does not support Relax LoRA yet; use ordinary Megatron DDP for LoRA training")
@@ -1099,9 +1126,9 @@ def get_bridge_distributed_model(
     ddp_config = get_megatron_ddp_config(args) if wrap_with_ddp else None
     if (
         ddp_config is not None
-        and getattr(args, "loss_type", None) == "sft"
+        and args.loss_type == "sft"
         and args.sft_chunked_logits
-        and getattr(args, "recompute_loss_function", False)
+        and args.recompute_loss_function
         and (
             ddp_config.overlap_grad_reduce
             # MegatronFSDP forces overlap on when gradients are sharded.

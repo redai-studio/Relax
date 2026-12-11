@@ -26,6 +26,7 @@ validate_deepseek_v41_1017_base "${HF_CKPT}"
 CKPT_ARGS=(
     --hf-checkpoint "${HF_CKPT}"
     --megatron-to-hf-mode bridge
+    --trust-remote-code
 )
 if [[ ${SAVE_INTERVAL} -gt 0 ]]; then
     CKPT_ARGS+=(
@@ -60,7 +61,7 @@ ROLLOUT_ARGS=(
     --balance-data
     --use-rollout-routing-replay
 )
-ACTOR_ARGS=(
+PERF_ARGS=(
     --qkv-format thd
     --use-dynamic-batch-size
     --cp-partition-mode contiguous
@@ -90,6 +91,13 @@ ACTOR_ARGS=(
     --attention-backend flash
     --attention-dropout 0
     --hidden-dropout 0
+    --offload-train
+    --offload-rollout
+    --selective-offload
+    --train-memory-margin-bytes 1073741824
+)
+
+GRPO_ARGS=(
     --advantage-estimator grpo
     --eps-clip 0.2
     --eps-clip-high 0.28
@@ -97,7 +105,9 @@ ACTOR_ARGS=(
     --kl-coef 0
     --kl-loss-coef 0
     --entropy-coef 0
+)
 
+OPTIMIZER_ARGS=(
     --optimizer adam
     --lr 1e-6
     --lr-decay-style constant
@@ -111,6 +121,7 @@ ACTOR_ARGS=(
     --use-precision-aware-optimizer
     --no-pin-cpu-grads
     --no-pin-cpu-params
+    --optimizer-offload-fraction 1.0
 )
 SGL_ARGS=(
     --rollout-num-gpus-per-engine 32
@@ -129,36 +140,52 @@ SGL_ARGS=(
     --sglang-mem-fraction-static 0.8
     --sglang-watchdog-timeout 3600
 )
-TRAIN_ARGS=(
+RESOURCE_ARGS=(
     --resource '{"actor":[1,128],"rollout":[1,128]}'
     --num-gpus-per-node 8
     --num-data-storage-units 16
     --max-staleness 0
     --colocate
-    --offload-train
-    --offload-rollout
-    --selective-offload
-    --train-env-vars '{"PYTORCH_ALLOC_CONF":"expandable_segments:True"}'
-    --disable-weights-backuper
-    --optimizer-offload-fraction 1.0
-    "${MODEL_ARGS[@]}"
-    "${CKPT_ARGS[@]}"
-    "${ROLLOUT_ARGS[@]}"
-    "${ACTOR_ARGS[@]}"
-    "${SGL_ARGS[@]}"
-    --seed 1234
-    --trust-remote-code
-    --log-interval 1
-    --update-weight-buffer-size 1073741824
-    --train-memory-margin-bytes 1073741824
-    --use-clearml
-    --use-metrics-service
-    --tb-project-name "${PROJECT_NAME:-Relax/rl/openr1mm}"
-    --tb-experiment-name "${EXP_NAME}-$(date +%Y%m%d-%H%M%S)"
+)
+
+EVAL_ARGS=(
     --eval-prompt-data openr1_holdout "${EVAL_DATA:-${split_dir}/eval.parquet}"
     --eval-interval 10
     --n-samples-per-eval-prompt 1
     --eval-temperature 0
+)
+
+WEIGHT_SYNC_ARGS=(
+    --update-weight-buffer-size 1073741824
+)
+
+TRACKING_ARGS=(
+    --log-interval 1
+    --use-clearml
+    --use-metrics-service
+    --tb-project-name "${PROJECT_NAME:-Relax/rl/openr1mm}"
+    --tb-experiment-name "${EXP_NAME}-$(date +%Y%m%d-%H%M%S)"
+)
+
+MISC_ARGS=(
+    --train-env-vars '{"PYTORCH_ALLOC_CONF":"expandable_segments:True"}'
+    --disable-weights-backuper
+    --seed 1234
+)
+
+TRAIN_ARGS=(
+    "${RESOURCE_ARGS[@]}"
+    "${MODEL_ARGS[@]}"
+    "${CKPT_ARGS[@]}"
+    "${ROLLOUT_ARGS[@]}"
+    "${PERF_ARGS[@]}"
+    "${GRPO_ARGS[@]}"
+    "${OPTIMIZER_ARGS[@]}"
+    "${SGL_ARGS[@]}"
+    "${EVAL_ARGS[@]}"
+    "${WEIGHT_SYNC_ARGS[@]}"
+    "${TRACKING_ARGS[@]}"
+    "${MISC_ARGS[@]}"
     "$@"
 )
 if [[ ${DRY_RUN:-0} == 1 ]]; then

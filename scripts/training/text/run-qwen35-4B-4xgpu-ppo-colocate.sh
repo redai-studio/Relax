@@ -193,6 +193,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://${HOST_IP}:8265" \
    --max-staleness 0 \
    --num-data-storage-units 1 \
    --colocate \
+   --use-shard-p2p-weight-sync \
    --offload-rollout \
    --use-health-check \
     "${MODEL_ARGS[@]}" \

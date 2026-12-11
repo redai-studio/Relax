@@ -1,0 +1,749 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Minimal SGLang custom weight loader for Shard P2P.
+
+Replaces V1's 1,500+ line loader/lease/guard/poison stack with 3 stateless-address ops:
+1. `init_endpoint`: allocate fixed 2x128 MiB StagingPool + static_meta ONCE under
+   `TMS.disable()`, register ONLY `rx_buf[2]` with NIXL, and return address-free
+   `TargetRegionSpec` geometry (ordinary TP/GDN/QKV/Embed/LMHead + BF16/FP8/MXFP4 MoE).
+2. `bind_schedule`: open 1 permanent CUDA IPC handle per same-host Actor, add remote
+   Actor NIXL peers, and cache the address-free `SlotSchedule` for this worker rank.
+3. `execute_sync`: refresh live SGLang `data_ptr()` (~0.01 ms, 0 `ibv_reg_mr`), run the
+   non-blocking receiver loop, and trigger Qwen3.5 LazyValue refresh when needed.
+
+Native SGLang TMS (`release_memory_occupation` / `resume_memory_occupation`) is NEVER
+intercepted, leased, or poisoned.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import zlib
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from functools import wraps
+from typing import Any
+
+import torch
+import torch.distributed as dist
+from torch.multiprocessing.reductions import StorageWeakRef
+
+from relax.distributed.checkpoint_service.backends.shard_p2p.common import (
+    IPC_DTYPES,
+    endpoint_identity_dict,
+)
+from relax.distributed.checkpoint_service.backends.shard_p2p.layout import TensorRegion
+from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import (
+    DEFAULT_SLOT_BYTES,
+    PeerWriteOp,
+    RectOp,
+    SourceChunkSpec,
+    TargetRegionSpec,
+    TransferSlot,
+)
+from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
+    LocalIpcSignalChannel,
+    StagingPool,
+    run_receiver_slots_gpu,
+)
+from relax.utils.logging_utils import get_logger
+
+from .native_expert_layout import static_expert_layout
+from .tp_shard_adapters import full_copy_module, needs_native_refresh, target_parameter
+from .tp_shard_layout import _linear_module, _target_regions
+
+
+logger = get_logger(__name__)
+
+SHARD_P2P_LOADER = "relax.backends.sglang.shard_p2p_loader.control"
+_CMD_PREFIX = "relax.shard_p2p:"
+_BF16_EXPERT_RE = re.compile(
+    r"(?P<module>.*\.experts)\.(?P<expert>\d+)\."
+    r"(?P<projection>w[123]|gate_proj|down_proj|up_proj)\.weight"
+)
+_PROJ_MAP = {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"}
+
+
+@dataclass
+class _ShardP2PReceiverState:
+    pool: StagingPool
+    rollout_rank: int
+    tp_rank: int
+    pp_rank: int
+    replica_id: int
+    identity: dict[str, Any]
+    needs_native_refresh: bool = False
+    topology_fingerprint: str = ""
+    slots: tuple[TransferSlot, ...] = ()
+    allgather_group: Any = None
+    allgather_leader_rank: int = -1
+    allgather_params: tuple[str, ...] = ()
+    local_channels: dict[int, LocalIpcSignalChannel] = field(default_factory=dict)
+
+
+def encode_command(op: str, payload: Mapping[str, Any] | None = None) -> list[tuple[str, torch.Tensor]]:
+    """Encode a control RPC into SGLang's `(name, empty_tensor)` convention.
+
+    Payloads > 64 KiB (e.g. cold `bind_schedule`) are fast zlib-compressed and
+    base64-encoded inside the command string so the wire payload stays ~1 MiB
+    (instead of hundreds of MiB of raw JSON) while keeping the tensor empty
+    (avoiding cross-process CPU storage FD sharing over HTTP).
+    """
+    body = json.dumps({"op": op, **(dict(payload) if payload else {})}, separators=(",", ":"))
+    if len(body) > 65536:
+        b64 = base64.b64encode(zlib.compress(body.encode("utf-8"), level=1)).decode("ascii")
+        return [(_CMD_PREFIX + "z:" + b64, torch.empty(0, dtype=torch.uint8))]
+    return [(_CMD_PREFIX + body, torch.empty(0, dtype=torch.uint8))]
+
+
+def decode_command(weights: Sequence[tuple[str, torch.Tensor]]) -> dict[str, Any]:
+    if len(weights) != 1 or not weights[0][0].startswith(_CMD_PREFIX):
+        raise ValueError("Invalid Shard P2P control command payload")
+    payload = weights[0][0][len(_CMD_PREFIX) :]
+    if payload.startswith("z:"):
+        raw = zlib.decompress(base64.b64decode(payload[2:]))
+        return json.loads(raw.decode("utf-8"))
+    return json.loads(payload)
+
+
+def _pack_rect_compact(op: RectOp, param_index: dict[str, int], param_table: list[str]) -> list[Any]:
+    dst_idx = param_index.get(op.dst_key)
+    if dst_idx is None:
+        dst_idx = len(param_table)
+        param_index[op.dst_key] = dst_idx
+        param_table.append(op.dst_key)
+    return [
+        op.src_key,
+        dst_idx,
+        op.src_offset,
+        op.dst_offset,
+        op.rows,
+        op.row_bytes,
+        op.src_stride,
+        op.dst_stride,
+        op.itemsize,
+    ]
+
+
+def serialize_slot_for_dst(
+    slot: TransferSlot, dst_rank: int, param_index: dict[str, int], param_table: list[str]
+) -> list[Any]:
+    """Serialize only the receiver-side scatters for `dst_rank` in compact
+    interned tuple form (~250x smaller than raw full-slot JSON)."""
+    local_ops = [_pack_rect_compact(op, param_index, param_table) for op in slot.local_ipc_scatters.get(dst_rank, ())]
+    remote_ops = [_pack_rect_compact(op, param_index, param_table) for op in slot.remote_scatters.get(dst_rank, ())]
+    return [slot.slot_id, slot.src_rank, local_ops, remote_ops]
+
+
+def deserialize_compact_slot(raw: Sequence[Any], dst_rank: int, param_table: Sequence[str]) -> TransferSlot:
+    slot_id, src_rank, local_raw, remote_raw = raw
+
+    def _unpack(items: Sequence[Sequence[Any]]) -> tuple[RectOp, ...]:
+        return tuple(
+            RectOp(
+                src_key=str(it[0]),
+                dst_key=param_table[int(it[1])],
+                src_offset=int(it[2]),
+                dst_offset=int(it[3]),
+                rows=int(it[4]),
+                row_bytes=int(it[5]),
+                src_stride=int(it[6]),
+                dst_stride=int(it[7]),
+                itemsize=int(it[8]),
+            )
+            for it in items
+        )
+
+    local_scatters = {dst_rank: _unpack(local_raw)} if local_raw else {}
+    remote_scatters = {dst_rank: _unpack(remote_raw)} if remote_raw else {}
+    return TransferSlot(
+        slot_id=int(slot_id),
+        src_rank=int(src_rank),
+        source_chunk=SourceChunkSpec(chunk_id=int(slot_id), param_slices=(), total_bytes=0),
+        local_ipc_scatters=local_scatters,
+        remote_packs=(),
+        remote_writes=(),
+        remote_scatters=remote_scatters,
+    )
+
+
+def serialize_slot(slot: TransferSlot) -> dict[str, Any]:
+    return {
+        "slot_id": slot.slot_id,
+        "src_rank": slot.src_rank,
+        "source_chunk": {
+            "chunk_id": slot.source_chunk.chunk_id,
+            "param_slices": [list(item) for item in slot.source_chunk.param_slices],
+            "total_bytes": slot.source_chunk.total_bytes,
+            "quant_mode": slot.source_chunk.quant_mode,
+        },
+        "local_ipc_scatters": {str(r): [op.__dict__ for op in ops] for r, ops in slot.local_ipc_scatters.items()},
+        "remote_packs": [op.__dict__ for op in slot.remote_packs],
+        "remote_writes": [pw.__dict__ for pw in slot.remote_writes],
+        "remote_scatters": {str(r): [op.__dict__ for op in ops] for r, ops in slot.remote_scatters.items()},
+    }
+
+
+def deserialize_slot(raw: Mapping[str, Any]) -> TransferSlot:
+    sc = raw["source_chunk"]
+    return TransferSlot(
+        slot_id=int(raw["slot_id"]),
+        src_rank=int(raw["src_rank"]),
+        source_chunk=SourceChunkSpec(
+            chunk_id=int(sc["chunk_id"]),
+            param_slices=tuple(tuple(item) for item in sc["param_slices"]),
+            total_bytes=int(sc["total_bytes"]),
+            quant_mode=sc.get("quant_mode"),
+        ),
+        local_ipc_scatters={
+            int(r): tuple(RectOp(**op) for op in ops) for r, ops in raw.get("local_ipc_scatters", {}).items()
+        },
+        remote_packs=tuple(RectOp(**op) for op in raw.get("remote_packs", ())),
+        remote_writes=tuple(PeerWriteOp(**pw) for pw in raw.get("remote_writes", ())),
+        remote_scatters={
+            int(r): tuple(RectOp(**op) for op in ops) for r, ops in raw.get("remote_scatters", {}).items()
+        },
+    )
+
+
+def deserialize_target_regions(rollout_replies: Sequence[Mapping[str, Any]]) -> list[TargetRegionSpec]:
+    """Convert `target_regions` payloads returned by `init_endpoint` into
+    `TargetRegionSpec`s."""
+    specs: list[TargetRegionSpec] = []
+    for reply in rollout_replies:
+        rank = int(reply["rollout_rank"])
+        for raw in reply.get("target_regions", ()):
+            itemsize = int(raw.get("itemsize") or IPC_DTYPES[raw["dtype"]].itemsize)
+            specs.append(
+                TargetRegionSpec(
+                    target_rank=rank,
+                    target_param=raw["param"],
+                    logical_param=raw["hf"],
+                    region=TensorRegion.from_descriptor(raw, itemsize=itemsize),
+                    dtype=raw["dtype"],
+                    nbytes=int(raw["nbytes"]),
+                )
+            )
+    return specs
+
+
+def _describe_model_params(model: torch.nn.Module) -> dict[str, dict[str, Any]]:
+    """Return address-free shape/dtype/nbytes inventory for every contiguous
+    parameter."""
+    specs: dict[str, dict[str, Any]] = {}
+    for name, param in model.named_parameters():
+        tensor = param.detach()
+        if not tensor.is_contiguous() or tensor.numel() == 0:
+            continue
+        specs[name] = {
+            "shape": list(tensor.shape),
+            "dtype": str(tensor.dtype),
+            "itemsize": tensor.element_size(),
+            "nbytes": tensor.numel() * tensor.element_size(),
+        }
+    return specs
+
+
+def _find_aliased_params(
+    model: torch.nn.Module,
+    params: Mapping[str, torch.nn.Parameter],
+    modules: Mapping[str, torch.nn.Module],
+    candidate_specs: Mapping[str, Mapping[str, Any]],
+) -> set[str]:
+    shared: dict[Any, set[tuple[str, str]]] = defaultdict(set)
+    for name, value in params.items():
+        shared[StorageWeakRef(value.untyped_storage())].add(("param", name))
+    for name, value in model.named_buffers(remove_duplicate=False):
+        shared[StorageWeakRef(value.untyped_storage())].add(("buffer", name))
+    aliased = {name for owners in shared.values() if len(owners) > 1 for kind, name in owners if kind == "param"}
+    native_mappings = None
+    for owners in shared.values():
+        if len(owners) < 2 or any(kind != "param" for kind, _ in owners):
+            continue
+        names = {name for _, name in owners}
+        aliases = [modules.get(name.rpartition(".")[0]) for name in names]
+        if any(module is not aliases[0] for module in aliases) or aliases[0] is None:
+            continue
+        parameter = next(iter(names))
+        if not full_copy_module(aliases[0], params[parameter]) or any(
+            params[name] is not params[parameter] for name in names
+        ):
+            continue
+        if native_mappings is None:
+            native_mappings = [target_parameter(model, hf) for hf in candidate_specs]
+        selected = [mapping for mapping in native_mappings if mapping is not None and mapping[0] in names]
+        if len(selected) == 1 and selected[0][1] is None:
+            aliased.discard(selected[0][0])
+    return aliased
+
+
+def _bf16_fused_moe_targets(
+    model: torch.nn.Module,
+    candidate_specs: Mapping[str, Mapping[str, Any]],
+    modules: Mapping[str, torch.nn.Module],
+    params: Mapping[str, torch.nn.Parameter],
+    aliased: set[str],
+) -> list[dict[str, Any]]:
+    """Extract address-free target regions for BF16 `FusedMoE`
+    (`UnquantizedFusedMoEMethod`)."""
+    if not any(spec.get("dtype") == str(torch.bfloat16) and ".experts." in hf for hf, spec in candidate_specs.items()):
+        return []
+    layout = static_expert_layout()
+    if layout is None:
+        return []
+    fused_moe, locations = layout
+    remap = getattr(model, "remap_weight_name_to_dpsk_hf_format", None)
+    mapper = getattr(model, "hf_to_sglang_mapper", None)
+
+    results: list[dict[str, Any]] = []
+    for hf, spec in sorted(candidate_specs.items()):
+        if spec.get("dtype") != str(torch.bfloat16) or ".experts." not in hf:
+            continue
+        name = remap(hf) if remap is not None else hf
+        if mapper is not None:
+            mapped = mapper.apply_list([name])
+            if not mapped:
+                continue
+            name = mapped[0]
+        match = _BF16_EXPERT_RE.fullmatch(name)
+        if match is None:
+            continue
+        module_name = match["module"]
+        module = modules.get(module_name)
+        if module is None and module_name.startswith("model.language_model."):
+            module_name = "model." + module_name[len("model.language_model.") :]
+            module = modules.get(module_name)
+        elif module is None and module_name.startswith("language_model."):
+            module_name = module_name[len("language_model.") :]
+            module = modules.get(module_name)
+        if (
+            not isinstance(module, fused_moe)
+            or getattr(module, "scheme", None) is not None
+            or getattr(module, "use_triton_kernels", False)
+            or getattr(module, "use_presharded_weights", False)
+            or getattr(module, "num_fused_shared_experts", 0) != 0
+            or not getattr(getattr(module, "moe_runner_config", None), "is_gated", True)
+        ):
+            continue
+        method = getattr(module, "quant_method", None)
+        if type(method).__name__ != "UnquantizedFusedMoEMethod":
+            continue
+
+        projection = _PROJ_MAP.get(match["projection"], match["projection"])
+        param_name = f"{module_name}.{'w2' if projection == 'w2' else 'w13'}_weight"
+        if param_name in aliased:
+            continue
+        param = params.get(param_name)
+        if (
+            param is None
+            or param.dtype != torch.bfloat16
+            or param.ndim != 3
+            or not param.is_contiguous()
+            or getattr(param, "is_transposed", False)
+            or getattr(param, "_sglang_require_global_experts", False)
+        ):
+            continue
+
+        expert = int(match["expert"])
+        num_logical = module._num_global_routed if locations is None else locations.num_logical_experts
+        if expert >= num_logical:
+            continue
+        physical = (
+            (expert,) if locations is None else locations.logical_to_all_physical(module.layer_id, expert, False)
+        )
+        owned = [local for p in physical if (local := module._map_global_expert_id_to_local_expert_id(p)) >= 0]
+        if len(owned) != 1:
+            continue
+        local_expert = owned[0]
+
+        source_shape = list(spec["shape"])
+        if len(source_shape) != 2:
+            continue
+        _, rows, columns = param.shape
+        gate_or_up = projection != "w2"
+        if local_expert >= param.shape[0] or (gate_or_up and rows % 2):
+            continue
+        shape = [rows // 2 if gate_or_up else rows, columns]
+        axis = 0 if gate_or_up else 1
+        expected = shape.copy()
+        expected[axis] *= module.moe_tp_size
+        if source_shape != expected:
+            continue
+        offset = [0, 0]
+        offset[axis] = module.moe_tp_rank * shape[axis]
+        swap = bool(getattr(method, "load_up_proj_weight_first", False))
+        dest_row = (projection == ("w1" if swap else "w3")) * shape[0] if gate_or_up else 0
+        results.append(
+            {
+                "hf": hf,
+                "param": param_name,
+                "global_shape": source_shape,
+                "offset": offset,
+                "shape": shape,
+                "storage_offset": local_expert * rows * columns + dest_row * columns,
+                "stride": columns,
+                "dtype": str(param.dtype),
+                "itemsize": param.element_size(),
+                "nbytes": param.numel() * param.element_size(),
+            }
+        )
+    return results
+
+
+@torch.no_grad()
+def describe_target_regions(
+    model: torch.nn.Module,
+    tp_rank: int,
+    candidate_specs: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Resolve address-free target regions for ordinary TP, GDN, Embed/LMHead,
+    and MoE experts."""
+    if not candidate_specs:
+        return []
+    params = dict(model.named_parameters(remove_duplicate=False))
+    modules = dict(model.named_modules(remove_duplicate=False))
+    aliased = _find_aliased_params(model, params, modules, candidate_specs)
+
+    results: list[dict[str, Any]] = []
+    # 1. Ordinary BF16 TP / GDN / QKV / Merged MLP / VocabParallelEmbedding / ParallelLMHead / Replicated
+    for hf, spec in sorted(candidate_specs.items()):
+        mapping = target_parameter(model, hf)
+        if mapping is None:
+            continue
+        name, shard = mapping
+        param = params.get(name)
+        module = modules.get(name.rpartition(".")[0])
+        if param is None or module is None or name in aliased:
+            continue
+        kind = _linear_module(module, param, tp_rank)
+        if kind is None:
+            continue
+        nbytes = param.numel() * param.element_size()
+        itemsize = param.element_size()
+        for region in _target_regions(name, param, module, kind, shard, hf, dict(spec)):
+            region["itemsize"] = itemsize
+            region["nbytes"] = nbytes
+            results.append(region)
+
+    # 2. BF16 FusedMoE (`UnquantizedFusedMoEMethod`)
+    results.extend(_bf16_fused_moe_targets(model, candidate_specs, modules, params, aliased))
+
+    return results
+
+
+def _get_worker_context() -> tuple[int, int, int, Any | None]:
+    """Return `(tp_rank, pp_rank, engine_local_rank, engine_cpu_group)` across
+    arbitrary SGLang TP × PP layouts."""
+    try:
+        from sglang.srt.distributed.parallel_state import get_pp_group, get_tp_group, get_world_group
+
+        tp_group = get_tp_group()
+        tp_rank = int(tp_group.rank_in_group)
+        try:
+            pp_group = get_pp_group()
+            pp_rank = int(pp_group.rank_in_group)
+            pp_size = int(pp_group.world_size)
+        except Exception:
+            pp_rank, pp_size = 0, 1
+        if pp_size > 1:
+            world_group = get_world_group()
+            return tp_rank, pp_rank, int(world_group.rank_in_group), world_group.cpu_group
+        return tp_rank, pp_rank, tp_rank, tp_group.cpu_group
+    except Exception:
+        return 0, 0, 0, None
+
+
+def _handle_init_endpoint(
+    model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int, pp_rank: int, local_rank: int
+) -> dict[str, Any]:
+    slot_bytes = int(cmd.get("slot_bytes", DEFAULT_SLOT_BYTES))
+    allocate_rx = bool(cmd.get("allocate_rx", True))
+    candidate_specs = cmd.get("candidate_specs") or {}
+    device = next(model.parameters()).device
+    state: _ShardP2PReceiverState | None = getattr(model, "_relax_shard_p2p_state", None)
+    rollout_rank = int(cmd.get("base_rollout_rank", 0)) + local_rank
+    if state is None or state.pool.slot_bytes != slot_bytes:
+        if state is not None:
+            state.pool.close()
+        pool = StagingPool(
+            device,
+            slot_bytes=slot_bytes,
+            allocate_h2d=False,
+            allocate_tx=False,
+            allocate_rx=allocate_rx,
+            agent_prefix=f"rollout-sp2p-p{pp_rank}-t{tp_rank}",
+        )
+        ident = endpoint_identity_dict(device)
+        state = _ShardP2PReceiverState(
+            pool=pool,
+            rollout_rank=rollout_rank,
+            tp_rank=tp_rank,
+            pp_rank=pp_rank,
+            replica_id=int(cmd.get("replica_id", 0)),
+            identity=ident,
+            needs_native_refresh=needs_native_refresh(model),
+        )
+        model._relax_shard_p2p_state = state
+    else:
+        state.rollout_rank = rollout_rank
+        state.tp_rank = tp_rank
+        state.pp_rank = pp_rank
+        state.replica_id = int(cmd.get("replica_id", 0))
+        state.needs_native_refresh = needs_native_refresh(model)
+
+    target_regions = describe_target_regions(model, tp_rank, candidate_specs) if candidate_specs else []
+    return {
+        "rollout_rank": state.rollout_rank,
+        "tp_rank": state.tp_rank,
+        "pp_rank": state.pp_rank,
+        "replica_id": state.replica_id,
+        "identity": state.identity,
+        "endpoint": state.pool.endpoint_metadata(),
+        "params": _describe_model_params(model),
+        "target_regions": target_regions,
+        "needs_native_refresh": state.needs_native_refresh,
+    }
+
+
+def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int) -> dict[str, Any]:
+    state: _ShardP2PReceiverState = model._relax_shard_p2p_state
+    my_key = str(state.rollout_rank)
+    for src_rank_str, ipc_payload in cmd.get("ipc_handles_by_dst", {}).get(my_key, {}).items():
+        state.pool.import_source_ipc(int(src_rank_str), ipc_payload)
+    for ch in state.local_channels.values():
+        ch.close()
+    state.local_channels.clear()
+    for src_rank_str, shm_name in cmd.get("ipc_signal_names_by_dst", {}).get(my_key, {}).items():
+        state.local_channels[int(src_rank_str)] = LocalIpcSignalChannel(str(shm_name), create=False)
+    actor_endpoints = cmd.get("actor_endpoints", {})
+    remote_srcs_by_dst = cmd.get("remote_srcs_by_dst")
+    if remote_srcs_by_dst is not None:
+        needed_srcs = {str(s) for s in remote_srcs_by_dst.get(my_key, ())}
+        actor_endpoints = {k: v for k, v in actor_endpoints.items() if k in needed_srcs}
+    active_actor_ranks = {int(src_rank_str) for src_rank_str in actor_endpoints}
+    for stale_peer in sorted(set(state.pool._peer_names) - active_actor_ranks):
+        state.pool.disconnect_peer(stale_peer)
+    for src_rank_str, peer_meta in actor_endpoints.items():
+        state.pool.connect_peer(int(src_rank_str), peer_meta)
+    raw_slots = cmd.get("slots_by_dst", {}).get(my_key, [])
+    param_table = cmd.get("param_table")
+    if param_table is not None:
+        state.slots = tuple(deserialize_compact_slot(item, state.rollout_rank, param_table) for item in raw_slots)
+    else:
+        state.slots = tuple(deserialize_slot(item) for item in raw_slots)
+    state.topology_fingerprint = str(cmd.get("topology_fingerprint", ""))
+    state.allgather_leader_rank = int(cmd.get("rank_to_leader", {}).get(my_key, state.rollout_rank))
+    state.allgather_params = tuple(cmd.get("allgather_params", ()))
+    return {
+        "rollout_rank": state.rollout_rank,
+        "bound_slots": len(state.slots),
+        "topology_fingerprint": state.topology_fingerprint,
+    }
+
+
+def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict[str, Any]:
+    state: _ShardP2PReceiverState = model._relax_shard_p2p_state
+    version = int(cmd["version"])
+    timeout_s = float(cmd.get("timeout_s", 120.0))
+    verify = bool(cmd.get("verify", False))
+    # Refresh live parameter data_ptr() ONCE (~0.01 ms, 0 ibv_reg_mr, 0 dynamic GPU allocs!)
+    live_params = {name: p.detach() for name, p in model.named_parameters()}
+    if state.slots:
+        local_channels = state.local_channels
+
+        def poll_local_signals() -> list[tuple[int, int, int]]:
+            events: list[tuple[int, int, int]] = []
+            for src_r, ch in local_channels.items():
+                for ver, slot_id in ch.poll_ready():
+                    events.append((src_r, ver, slot_id))
+            return events
+
+        def send_local_ack(src_r: int, _dst_r: int, ver: int, slot_id: int) -> None:
+            local_channels[src_r].signal_ack(ver, slot_id)
+
+        run_receiver_slots_gpu(
+            state.pool,
+            state.slots,
+            state.rollout_rank,
+            live_params,
+            version=version,
+            local_signal_poll=poll_local_signals if local_channels else None,
+            local_ack_send=send_local_ack if local_channels else None,
+            timeout_s=timeout_s,
+            verify=verify,
+        )
+    if state.needs_native_refresh and hasattr(model, "load_weights"):
+        model.load_weights([])
+    return {
+        "rollout_rank": state.rollout_rank,
+        "version": version,
+        "slots_applied": len(state.slots),
+        "verified": verify,
+    }
+
+
+_FP_WORD_CHUNK = 4 * 1024 * 1024  # 16 MiB of int32 words -> <= 64 MiB temporary GPU peak
+
+
+def tensor_bitwise_fingerprint(tensor: torch.Tensor) -> list[int]:
+    """Compute a fast, order-sensitive, bit-exact GPU/CPU fingerprint with zero
+    D2H bulk copy.
+
+    Returns ``[nbytes, sum_u32, pos_weighted_hash, sum_sq_mix, tail_val]``
+    where every raw byte (including IEEE-754 NaN/Inf/sign-bit patterns)
+    contributes.
+    """
+    t = tensor.detach().contiguous()
+    u8 = t.reshape(-1).view(torch.uint8)
+    nbytes = int(u8.numel())
+    if nbytes == 0:
+        return [0, 0, 0, 0, 0]
+    rem = nbytes & 3
+    tail_val = 0
+    if rem:
+        tail_bytes = u8[nbytes - rem :].to(torch.int64).tolist()
+        for shift, b in enumerate(tail_bytes):
+            tail_val |= b << (8 * shift)
+    nwords = nbytes >> 2
+    if nwords == 0:
+        return [nbytes, 0, 0, 0, tail_val]
+    words = u8[: nwords << 2].view(torch.int32)
+    mask32 = 0xFFFFFFFF
+    s0 = 0
+    s1 = 0
+    s2 = 0
+    device = words.device
+    for start in range(0, nwords, _FP_WORD_CHUNK):
+        end = min(nwords, start + _FP_WORD_CHUNK)
+        w = words[start:end].to(torch.int64) & mask32
+        idx = torch.arange(start + 1, end + 1, dtype=torch.int64, device=device)
+        s0 = (s0 + int(w.sum(dtype=torch.int64).item())) & 0xFFFFFFFFFFFFFFFF
+        s1 = (s1 + int((((w ^ 0x9E3779B9) * idx) & 0xFFFFFFFFFFFF).sum(dtype=torch.int64).item())) & 0xFFFFFFFFFFFFFFFF
+        s2 = (s2 + int((((w * w) ^ (w >> 13)) & 0xFFFFFFFFFFFF).sum(dtype=torch.int64).item())) & 0xFFFFFFFFFFFFFFFF
+    return [nbytes, s0, s1, s2, tail_val]
+
+
+def _handle_fingerprints(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
+    """Return fast GPU-native bitwise fingerprints for all parameters (~0.15s,
+    0 CPU copies)."""
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    fps: dict[str, list[int]] = {}
+    for name, param in model.named_parameters():
+        fps[name] = tensor_bitwise_fingerprint(param)
+    return {"tp_rank": tp_rank, "fingerprints": fps}
+
+
+def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
+    """Zero all model parameters in-place on GPU before Shard P2P consistency-
+    check pass."""
+    count = 0
+    for _, param in model.named_parameters():
+        param.detach().zero_()
+        count += 1
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    return {"tp_rank": tp_rank, "zeroed": count}
+
+
+@torch.no_grad()
+def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]]) -> None:
+    """SGLang custom_weight_loader entry point for Shard P2P."""
+    tp_rank, pp_rank, local_rank, engine_cpu_group = _get_worker_context()
+    op = "unknown"
+    try:
+        cmd = decode_command(weights)
+        op = str(cmd["op"])
+        if op == "init_endpoint":
+            reply = _handle_init_endpoint(model, cmd, tp_rank, pp_rank, local_rank)
+        elif op == "bind_schedule":
+            reply = _handle_bind_schedule(model, cmd, tp_rank)
+        elif op == "execute_sync":
+            reply = _handle_execute_sync(model, cmd)
+        elif op == "fingerprints":
+            reply = _handle_fingerprints(model, tp_rank)
+            reply["pp_rank"] = pp_rank
+            reply["local_rank"] = local_rank
+        elif op == "zero_params":
+            reply = _handle_zero_params(model, tp_rank)
+        elif op == "retire":
+            state = model.__dict__.pop("_relax_shard_p2p_state", None)
+            if state is not None:
+                for ch in state.local_channels.values():
+                    ch.close()
+                state.local_channels.clear()
+                state.pool.close()
+            reply = {"rollout_rank": local_rank, "retired": True}
+        else:
+            raise ValueError(f"Unsupported Shard P2P control op: {op}")
+        entry: dict[str, Any] = {"ok": True, "reply": reply}
+    except Exception as exc:
+        entry = {
+            "ok": False,
+            "op": op,
+            "tp_rank": tp_rank,
+            "pp_rank": pp_rank,
+            "local_rank": local_rank,
+            "error": str(exc) or type(exc).__name__,
+        }
+
+    if engine_cpu_group is not None and dist.is_initialized() and dist.get_world_size(engine_cpu_group) > 1:
+        entries: list[dict[str, Any] | None] = [None] * dist.get_world_size(engine_cpu_group)
+        dist.all_gather_object(entries, entry, group=engine_cpu_group)
+    else:
+        entries = [entry]
+
+    errors = [item for item in entries if item is not None and not item.get("ok", False)]
+    if errors:
+        detail = "; ".join(
+            f"rank(local={item.get('local_rank')},tp={item.get('tp_rank')},pp={item.get('pp_rank')}) "
+            f"op={item.get('op', op)}: {item.get('error')}"
+            for item in errors
+        )
+        raise RuntimeError(f"Shard P2P receiver control failed: {detail}")
+
+    replies = [item["reply"] for item in entries if item is not None]
+    model._relax_shard_p2p_reply = json.dumps({"op": op, "replies": replies}, separators=(",", ":"))
+
+
+def _resolve_manager_models(manager: Any) -> tuple[Any, ...]:
+    selector = getattr(manager, "_select_runners", None)
+    if callable(selector):
+        return tuple(runner.weight_updater.get_model() for _, runner in selector("all"))
+    models = []
+    if hasattr(manager, "tp_worker") and hasattr(manager.tp_worker, "model_runner"):
+        models.append(manager.tp_worker.model_runner.model)
+    return tuple(models)
+
+
+def install_reply_forwarder(manager_type: type | None = None) -> None:
+    """Attach a minimal reply forwarder on `update_weights_from_tensor` (no
+    leases, no TMS hooks)."""
+    if manager_type is None:
+        from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
+
+        manager_type = SchedulerWeightUpdaterManager
+    original = getattr(manager_type, "update_weights_from_tensor", None)
+    if original is None or getattr(original, "_relax_shard_p2p_reply_forwarder", False):
+        return
+
+    @wraps(original)
+    def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        models = _resolve_manager_models(self)
+        for model in models:
+            model.__dict__.pop("_relax_shard_p2p_reply", None)
+        try:
+            result = original(self, *args, **kwargs)
+            replies = [r for model in models if (r := model.__dict__.pop("_relax_shard_p2p_reply", None)) is not None]
+            if replies and getattr(result, "success", True) is True:
+                result.message = replies[0]
+            return result
+        finally:
+            for model in models:
+                model.__dict__.pop("_relax_shard_p2p_reply", None)
+
+    wrapped._relax_shard_p2p_reply_forwarder = True
+    setattr(manager_type, "update_weights_from_tensor", wrapped)

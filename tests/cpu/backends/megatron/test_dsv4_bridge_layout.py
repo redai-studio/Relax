@@ -64,6 +64,7 @@ def _dsv4_configs(tmp_path, logical_layers, logical_layout, mtp_layers, pp_size)
         moe_router_load_balancing_type="none",
         moe_shared_expert_overlap=False,
         apply_rope_fusion=False,
+        vision_dp_when_tp=False,
         save=str(tmp_path),
     )
 

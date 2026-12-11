@@ -878,11 +878,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
             resume_kwargs["validate_rank_local_model_state"] = validate_rank_local_model_state
 
         _alias_renamed_transfer_queue_enum()
-        if (
-            load_optimizer
-            and getattr(args, "use_precision_aware_optimizer", False)
-            and patch_te_optimizer_remainder_initialization()
-        ):
+        if load_optimizer and args.use_precision_aware_optimizer and patch_te_optimizer_remainder_initialization():
             logger.info("Applied dtype-aware TE optimizer remainder initialization for checkpoint load")
         if (
             optimizer is not None
@@ -1040,7 +1036,7 @@ def _format_opt_param_scheduler_error(args, original: AssertionError) -> str:
         f"    --num-rollout            {args.num_rollout}\n"
         f"    --rollout-batch-size     {args.rollout_batch_size}\n"
         f"    --n-samples-per-prompt   {args.n_samples_per_prompt}\n"
-        f"    --global-batch-size      {getattr(args, 'global_batch_size', None)}\n"
+        f"    --global-batch-size      {args.global_batch_size}\n"
         f"    --lr-decay-iters         {getattr(args, 'lr_decay_iters', None)}\n"
         f"    --lr-warmup-iters        {getattr(args, 'lr_warmup_iters', None)}\n"
         f"    --lr-warmup-fraction     {getattr(args, 'lr_warmup_fraction', None)}\n\n"

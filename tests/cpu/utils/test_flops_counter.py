@@ -372,17 +372,24 @@ def test_unknown_model_type_missing_fields_returns_zero():
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_heterogeneous_fallback_does_not_read_global_dimensions(nested):
+@pytest.mark.parametrize("model_type", ["custom_heterogeneous", "glm5_next"])
+def test_heterogeneous_fallback_does_not_read_global_dimensions(nested, model_type):
     class HeterogeneousConfig:
-        model_type = "custom_heterogeneous_text"
-        per_layer_config = {"full_attention": {}, "sliding_attention": {}}
+        hidden_size = 64
+        vocab_size = 128
+        num_hidden_layers = 2
+        intermediate_size = 128
 
         @property
         def num_attention_heads(self):
             raise ValueError("Attention heads must be read per layer")
 
-    config = HeterogeneousConfig()
+    text_config = HeterogeneousConfig()
+    text_config.model_type = f"{model_type}_text"
+    if model_type == "custom_heterogeneous":
+        text_config.per_layer_config = {"full_attention": {}, "sliding_attention": {}}
+    config = text_config
     if nested:
-        config = types.SimpleNamespace(model_type="custom_heterogeneous", text_config=config)
+        config = types.SimpleNamespace(model_type=model_type, text_config=text_config)
     estimated, _ = FlopsCounter(config).estimate([128, 256], delta_time=1.0)
     assert math.isnan(estimated)

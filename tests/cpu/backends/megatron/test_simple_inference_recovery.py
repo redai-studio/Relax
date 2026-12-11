@@ -170,7 +170,7 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
     getter = Mock(return_value=weights)
     updater = Mock(spec=backend.UpdateWeightFromTensor)
     updater.weights_getter = getter
-    updater.args = SimpleNamespace(offload_rollout=True)
+    updater.args = SimpleNamespace(offload_rollout=True, qwen_ple_skip_frozen_sync=False)
     updater._hf_weight_iterator = SimpleNamespace(param_filter=WeightSyncFilter(updater.args, []))
     updater.prepare_for_recovery.side_effect = lambda *topology: backend.UpdateWeightFromTensor.prepare_for_recovery(
         updater, *topology
