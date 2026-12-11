@@ -288,6 +288,7 @@ ______________________________________________________________________
 | :------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [HyperEyes](https://github.com/DeepExperience/HyperEyes) | A parallel multimodal search agent that uses Relax for efficient RL training, combining visual grounding and retrieval to search across multiple entities concurrently. |
 | [Iris](https://github.com/AllSpark-Research/Iris)        | An open-weight search agent family post-trained with Relax from Qwen3.5/3.6, designed for long-horizon search, iterative evidence gathering, and context management.    |
+| [CUE-MT](https://arxiv.org/pdf/2611.02009)               | Social media translation models trained with GRPO in Relax. A retrieval-enhanced judge rewards translations that preserve cultural meaning.                             |
 
 ______________________________________________________________________
 
