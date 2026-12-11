@@ -30,7 +30,9 @@ from ..ref_data import (
     decode_refs,
     encode_refs,
     iter_refs,
+    moe_route_manifest,
     moe_route_spans,
+    token_digest,
     validate_mm_envelope,
     validate_sample,
 )
@@ -147,6 +149,8 @@ def _response_references(value: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """
     if "replay_manifest" in value:
         return decode_refs(pybase64.b64decode(value["replay_manifest"], validate=True))
+    if "spans" in value:
+        return {"moe": value}
     ref = ReplayRef.from_dict(value)
     return {ref.kind: value}
 
@@ -251,6 +255,13 @@ class SGLangProducer(Producer):
         for kind in self.kinds.intersection(_CAPTURE_FIELDS):
             field = _CAPTURE_FIELDS[kind]
             value = meta[field]
+            if isinstance(value, dict) and "replay_pd" in value:
+                from .pd_sglang import PDManifest
+
+                value = PDManifest.from_dict(value).routes(capture)
+                if value is None:
+                    continue
+                meta[field] = value
             if isinstance(value, dict) and "replay_manifest" in value:
                 decoded = _response_references(value)
                 if set(decoded) != {kind}:
@@ -269,9 +280,21 @@ class SGLangProducer(Producer):
                 meta[field] = value
             if capture != tokens:
                 validate_sample({kind: value}, capture)
-                from ..ref_data import token_digest
-
-                value = {**value, "training_tokens": token_digest(tokens)}
+                if "spans" in value:
+                    value = moe_route_manifest(
+                        tuple(
+                            MoERouteSpan(
+                                span.ref,
+                                span.start,
+                                span.stop,
+                                token_digest(tokens[span.stop - span.ref.rows : span.stop + 1]),
+                            )
+                            for span in moe_route_spans(value)
+                        ),
+                        tokens,
+                    )
+                else:
+                    value = {**value, "training_tokens": token_digest(tokens)}
             refs[kind] = value
         if refs:
             validate_sample(refs, tokens)
@@ -300,35 +323,50 @@ class SGLangProducer(Producer):
             yield self.response_refs(meta), envelope["media"] if envelope is not None else []
 
     @contextmanager
-    def response_route_span(
+    def response_route_spans(
         self, meta: dict, args: Any, tokens: list[int], captured_tokens: list[int], start: int, *, required: bool
-    ) -> Iterator[MoERouteSpan | None]:
-        """Guard the route publication through validation and merge into the
-        accepted lineage."""
+    ) -> Iterator[tuple[MoERouteSpan, ...]]:
+        """Guard all P/D segments through validation and lineage acceptance."""
         if meta.get("routed_experts") is None:
             if required:
                 raise ValueError("Backend omitted routed experts for newly accepted tokens")
-            yield None
+            yield ()
             return
-
-        # The receiver already holds the media leases. A failed route merge
-        # must clean up only the route (including inline ingress publication).
         routes = self if self.kinds == {"moe"} else self.manager.register_producer({"moe"})
         with routes.response(meta):
             refs = routes.accept_route_refs(meta, args, tokens[start:], captured_tokens[start:])
-            (span,) = moe_route_spans(refs["moe"])
-            if (span.ref.layers, span.ref.topk) != (args.num_layers, args.moe_router_topk):
+            spans = moe_route_spans(refs["moe"]) if refs else ()
+            if any((span.ref.layers, span.ref.topk) != (args.num_layers, args.moe_router_topk) for span in spans):
                 raise ValueError("Agentic MoE replay shape does not match the model")
-            yield MoERouteSpan(span.ref, start, len(tokens) - 1, span.training_tokens)
+            yield tuple(
+                MoERouteSpan(span.ref, start + span.start, start + span.stop, span.training_tokens) for span in spans
+            )
+
+    @contextmanager
+    def response_route_span(
+        self, meta: dict, args: Any, tokens: list[int], captured_tokens: list[int], start: int, *, required: bool
+    ) -> Iterator[MoERouteSpan | None]:
+        """Compatibility adapter for callers expecting one monolithic
+        record."""
+        with self.response_route_spans(meta, args, tokens, captured_tokens, start, required=required) as spans:
+            if len(spans) > 1:
+                raise ValueError("A P/D response requires response_route_spans")
+            yield spans[0] if spans else None
 
     @staticmethod
     def response_refs(meta: dict) -> list[ReplayRef]:
-        return [
-            ReplayRef.from_dict(ref)
-            for field in _CAPTURE_FIELDS.values()
-            if isinstance(value := meta.get(field), dict)
-            for ref in _response_references(value).values()
-        ]
+        from .pd_sglang import PDManifest
+
+        refs = []
+        for field in _CAPTURE_FIELDS.values():
+            value = meta.get(field)
+            if not isinstance(value, dict):
+                continue
+            if "replay_pd" in value:
+                refs.extend(span.ref for span in PDManifest.from_dict(value).segments)
+            else:
+                refs.extend(iter_refs(_response_references(value)))
+        return refs
 
     async def adopt_native_response(self, sample: Any, args: Any, meta: dict) -> None:
         # Custom generators may fan one response out to independently queued samples.
@@ -389,10 +427,7 @@ class SGLangProducer(Producer):
             value = meta.get(field)
             if isinstance(value, dict):
                 try:
-                    refs = _response_references(value)
-                    self.manager.store().invoke(
-                        "discard", [ReplayRef.from_dict(ref) for ref in refs.values()], unadopted=True
-                    )
+                    self.manager.store().invoke("discard", self.response_refs({field: value}), unadopted=True)
                 except Exception as cleanup:
                     errors.append(cleanup)
         if errors:
@@ -446,6 +481,7 @@ async def post_generation_request(
         payload = {**payload, "rid": rid}
     store = manager.store()
     meta = {}
+    pd_response, pd_owned = False, False
     try:
         await finish_before_cancellation(store.open_response_attempt(rid), "open-replay-attempt")
         attempts = MAX_RETRIES if rid.startswith(ROUTE_ATTEMPT_PREFIX) else 1
@@ -462,6 +498,21 @@ async def post_generation_request(
                 await asyncio.sleep(1)
         meta = output["meta_info"]
         accepted = [entry["lease"] for entry in meta.get(META_FIELD, ())]
+        value = meta.get("routed_experts")
+        pd_response = isinstance(value, dict) and "replay_pd" in value
+        if pd_response:
+            from .pd_sglang import PDManifest
+
+            manifest = PDManifest.from_dict(value)
+            if manifest.phase != "merged" or manifest.rid != rid:
+                raise ValueError("P/D replay response belongs to a different request")
+            # Validate ownership before releasing the attempt. A malformed/foreign
+            # response must never authorize deleting another request's records.
+            await finish_before_cancellation(
+                store.invoke_async("validate_response_attempt", rid, SGLangProducer.response_refs(meta)),
+                "validate-pd-replay-response",
+            )
+            pd_owned = True
         accepted.extend(ref.record for ref in SGLangProducer.response_refs(meta))
         await finish_before_cancellation(
             store.invoke_async("finish_response_attempt", rid, accepted), "accept-replay-response"
@@ -473,7 +524,7 @@ async def post_generation_request(
         except (Exception, asyncio.CancelledError) as cleanup:
             error.add_note(f"Replay attempt {rid} cleanup failed: {cleanup!r}")
         # Acceptance may have committed just before its waiter was cancelled.
-        if meta:
+        if meta and (not pd_response or pd_owned):
             try:
                 manager.register_producer({"mm_embedding"}).discard_response(meta)
             except Exception as cleanup:
@@ -588,6 +639,18 @@ def _install_abort_patch() -> None:
         requests = list(self.waiting_queue)
         if getattr(self, "chunked_req", None) is not None:
             requests.append(self.chunked_req)
+        # P/D requests can leave the ordinary queues while KV transfer is in
+        # flight. These queues hold both bare Req and DecodeReq wrappers.
+        for name in (
+            "disagg_prefill_bootstrap_queue",
+            "disagg_prefill_inflight_queue",
+            "disagg_decode_prealloc_queue",
+            "disagg_decode_transfer_queue",
+        ):
+            queue = getattr(self, name, None)
+            if queue is not None:
+                requests.extend(getattr(item, "req", item) for item in getattr(queue, "queue", queue))
+                requests.extend(getattr(item, "req", item) for item in getattr(queue, "retracted_queue", ()))
         inactive = {id(req) for req in requests}
         for name in ("running_batch", "last_batch"):
             batch = getattr(self, name, None)
@@ -674,6 +737,7 @@ def _advance_publication(
     final: bool,
     asynchronous: bool = False,
     engine_publisher: tuple[int, str] | None = None,
+    prefill_slots: tuple[int, np.ndarray] | None = None,
 ) -> dict:
     """Publish newly stable whole chunks; seal the remaining tail only at
     finish."""
@@ -687,6 +751,30 @@ def _advance_publication(
     agentic_r3 = getattr(req, "rid", "").startswith(AGENTIC_R3_REQUEST_PREFIX)
     moe_start = getattr(req, "routed_experts_start_len", 0) if agentic_r3 else 0
     try:
+        from .pd_sglang import PDPublication, disaggregation_phase
+
+        phase = disaggregation_phase(processor)
+        if phase is not None and getattr(req, "return_routed_experts", False):
+            if set(capturers) != {"moe"}:
+                raise ValueError("P/D publication currently supports only MoE replay")
+            if "moe" not in streams:
+                streams["moe"] = PDPublication(phase, req)
+            capturer = capturers["moe"]()
+            if capturer is None:
+                raise RuntimeError("SGLang moe capturer is unavailable")
+            future = streams["moe"].advance(
+                processor,
+                req,
+                target,
+                capturer,
+                replay_data_manager,
+                final=final,
+                engine_publisher=engine_publisher,
+                prefill_slots=prefill_slots,
+            )
+            if not final:
+                return {}
+            return {"moe": future if asynchronous else future.result().to_dict()}
         for kind, getter in capturers.items():
             field = _CAPTURE_FIELDS[kind]
             if not getattr(req, "return_" + field, False):
@@ -809,7 +897,11 @@ def install_scheduler_patch(
     }
     collectors = {kind: getattr(cls, prefix + "maybe_collect_" + _CAPTURE_FIELDS[kind]) for kind in capturers}
 
-    def native_request(req):
+    def native_request(self, req):
+        from .pd_sglang import disaggregation_phase
+
+        if disaggregation_phase(self) is not None:
+            return False
         # Keep upstream's partial-range and old speculative-stop semantics.
         # These requests use its collector and are published at rollout ingress.
         return (
@@ -861,7 +953,7 @@ def install_scheduler_patch(
             for kind in kinds:
                 setattr(req, _CAPTURE_FIELDS[kind], None)
             return
-        if native_request(req):
+        if native_request(self, req):
             _abort_request_publication(req)
             for kind in kinds:
                 collectors[kind](self, req)
@@ -885,7 +977,7 @@ def install_scheduler_patch(
         req._relax_replay_streams = {}
         req._relax_replay_published = True
 
-    def wrap_result(original):
+    def wrap_result(original, *, pd_prefill: bool = False):
         @wraps(original)
         def process(self, batch, result, *args, **kwargs):
             if not owner(self):
@@ -895,6 +987,33 @@ def install_scheduler_patch(
                 # moved before publication. Clear holders so upstream won't redo.
                 if getattr(result, "copy_done", None) is not None:
                     result.copy_done.synchronize()
+                prefill_slots = None
+                if pd_prefill:
+                    capture = getattr(result, "routed_experts_output", None)
+                    slots = getattr(capture, "out_cache_loc", None)
+                    prefixes = getattr(batch, "prefix_lens", None)
+                    lengths = getattr(batch, "extend_lens", None)
+                    if (
+                        slots is not None
+                        and slots.device.type == "cpu"
+                        and prefixes is not None
+                        and lengths is not None
+                    ):
+                        if (
+                            len(prefixes) == len(batch.reqs)
+                            and len(lengths) == len(batch.reqs)
+                            and slots.ndim == 1
+                            and sum(lengths) == len(slots)
+                        ):
+                            # Already copied on the native result-copy stream.
+                            # Unsupported layouts retain terminal publication.
+                            host_slots = slots.numpy()
+                            if np.issubdtype(host_slots.dtype, np.integer):
+                                offset = 0
+                                prefill_slots = []
+                                for start, count in zip(prefixes, lengths, strict=True):
+                                    prefill_slots.append((start, host_slots[offset : offset + count]))
+                                    offset += count
                 for field in ("routed_experts_output",):
                     capture = getattr(result, field, None)
                     if capture is not None:
@@ -904,13 +1023,21 @@ def install_scheduler_patch(
                     if _request_aborted(req):
                         if not _keep_aborted_response(req):
                             _abort_request_publication(req)
-                    elif not req.finished() and not req.is_retracted and not native_request(req):
+                    elif not req.finished() and not req.is_retracted and not native_request(self, req):
+                        if pd_prefill and prefill_slots is None:
+                            continue  # Older capture APIs keep terminal publication.
                         # Only the already accepted prefix is stable. A verify
                         # batch may also contain speculative tokens not accepted yet.
                         accepted = len(req.origin_input_ids) + len(req.output_ids)
                         target = min(int(batch.seq_lens_cpu[i]), accepted) - 1
                         _advance_publication(
-                            self, req, max(0, target), capturers, final=False, engine_publisher=engine_publisher
+                            self,
+                            req,
+                            max(0, target),
+                            capturers,
+                            final=False,
+                            engine_publisher=engine_publisher,
+                            prefill_slots=prefill_slots[i] if pd_prefill else None,
                         )
                 return original(self, batch, result, *args, **kwargs)
             except BaseException as primary:
@@ -928,6 +1055,14 @@ def install_scheduler_patch(
     if capturers:
         for method in ("process_batch_result_prefill", "process_batch_result_decode"):
             setattr(cls, method, wrap_result(getattr(cls, method)))
+        from sglang.srt.managers.scheduler import Scheduler
+
+        # Disaggregated prefill bypasses the ordinary prefill result processor.
+        # Snapshot stable chunks before its completion path can recycle KV slots,
+        # rather than publishing the entire prompt when the KV transfer finishes.
+        method = "process_batch_result_disagg_prefill"
+        if hasattr(Scheduler, method):
+            setattr(Scheduler, method, wrap_result(getattr(Scheduler, method), pd_prefill=True))
     from sglang.srt.managers.schedule_batch import Req
 
     _install_abort_patch()
@@ -1130,7 +1265,11 @@ def _install_response_patch(owner: Callable) -> bool:
     return True
 
 
-def _wire_ref(value: dict) -> dict[str, str]:
+def _wire_ref(value: dict) -> dict:
+    if "replay_pd" in value:
+        from .pd_sglang import PDManifest
+
+        return PDManifest.from_dict(value).to_dict()
     ref = ReplayRef.from_dict(value)
     return {"replay_manifest": pybase64.b64encode(encode_refs({ref.kind: value})).decode("ascii")}
 
@@ -1140,9 +1279,6 @@ def _encode_responses(values: Any, encode: Any) -> Any:
     order."""
     if values is None or not any(isinstance(value, dict) for value in values):
         return encode(values)
-    for value in values:
-        if isinstance(value, dict):
-            ReplayRef.from_dict(value)
     native = [value for value in values if not isinstance(value, dict)]
     if not native:
         return [_wire_ref(value) for value in values]
@@ -1197,7 +1333,7 @@ def configure_engine_publication(args: Any, server_args: dict, rank: int, *, ext
     kinds = rollout_kinds(args)
     if not kinds:
         return False
-    local = not external and server_args.get("disaggregation_mode") in (None, "null")
+    local = not external
     validate_configuration(args, server_args, local_publication=local)
     if local or "sampling" in kinds:
         replay_data_manager.initialize(kinds=kinds, connection=args.tq_config)
@@ -1213,8 +1349,9 @@ def configure_engine_publication(args: Any, server_args: dict, rank: int, *, ext
 
     # Spawned scheduler processes construct their own clients from this registration.
     context = ray.get_runtime_context()
-    os.environ["RELAX_REPLAY_REGISTRATION"] = json.dumps(replay_data_manager.export_registration())
-    os.environ["RELAX_REPLAY_RAY_ADDRESS"] = context.gcs_address
+    registration = replay_data_manager.export_registration()
+    registration["metadata_endpoint"] = replay_data_manager.store().scheduler_endpoint()
+    os.environ["RELAX_REPLAY_REGISTRATION"] = json.dumps(registration)
     publisher = (rank, context.get_actor_id())
     replay_data_manager.store().invoke("register_engine_publisher", *publisher)
     os.environ["RELAX_REPLAY_ENGINE_PUBLISHER"] = json.dumps(publisher)
@@ -1228,23 +1365,25 @@ def run_reference_scheduler(*args, **kwargs):
         from relax.backends.sglang.routing_replay_patch import apply_patch
 
         apply_patch()
-    import ray
+    from .._scheduler_rpc import SchedulerMetadataClient
+    from ..storage import TQReplayStorage
 
-    if not ray.is_initialized():
-        if not Envs.RELAX_REPLAY_RAY_ADDRESS:
-            raise RuntimeError("Scheduler needs its parent replay Ray address; refusing automatic cluster discovery")
-        ray.init(address=Envs.RELAX_REPLAY_RAY_ADDRESS, namespace="relax-replay", log_to_driver=False)
     registration = os.environ.get("RELAX_REPLAY_REGISTRATION")
     if registration is None:
         raise RuntimeError("Scheduler requires its parent's replay registration")
     if "RELAX_REPLAY_ENGINE_PUBLISHER" not in os.environ:
         raise RuntimeError("Scheduler requires its replay publisher generation")
     definitions = json.loads(registration)
-    _install_tq_topology_cache()
-    replay_data_manager.initialize_worker(definitions, engine="sglang")
-    from sglang.srt.managers.scheduler import run_scheduler_process
+    client = SchedulerMetadataClient(definitions["metadata_endpoint"], replay_data_manager.config.run_id)
+    replay_data_manager.register_storage(lambda: TQReplayStorage(replay_data_manager.config, metadata_client=client))
+    try:
+        _install_tq_topology_cache()
+        replay_data_manager.initialize_worker(definitions, engine="sglang")
+        from sglang.srt.managers.scheduler import run_scheduler_process
 
-    return run_scheduler_process(*args, **kwargs)
+        return run_scheduler_process(*args, **kwargs)
+    finally:
+        client.close()
 
 
 def run_reference_detokenizer(*args, **kwargs):
@@ -1258,6 +1397,8 @@ def validate_configuration(args: Any, server_args: dict, *, local_publication: b
     from ..config import rollout_kinds
 
     kinds = rollout_kinds(args)
+    if "mm_embedding" in kinds and server_args.get("disaggregation_mode") not in (None, "null"):
+        raise ValueError("MM embedding replay requires local SGLang capture without Prefill/Decode disaggregation")
     if not local_publication:
         if "mm_embedding" in kinds:
             raise ValueError("MM embedding replay requires local SGLang capture without Prefill/Decode disaggregation")

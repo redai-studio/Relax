@@ -400,7 +400,7 @@ class ConsumerLayerReader(ConsumerSource):
         cache: ConsumerTensorCache | None = None,
     ) -> None:
         refs = reader.refs
-        if kind != "moe" or any(ref.codec not in {"int32", "uint8"} for ref in refs):
+        if kind != "moe" or any(ref.codec not in {"int32", "uint8", "int16"} for ref in refs):
             raise ValueError("The built-in layer consumer handles integer MoE routes only")
         if not refs or any(m.kind != kind or m.topk != refs[0].topk or not 0 <= layer < m.layers for m in refs):
             raise ValueError("Incompatible replay manifests for a layer")

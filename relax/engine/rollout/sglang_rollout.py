@@ -256,7 +256,7 @@ class GenerateState(metaclass=SingletonMeta):
 
 
 async def _run_image_processor(
-    state: GenerateState, args: Namespace, prompt: str | list[dict[str, str]], multimodal_inputs: dict
+    state: GenerateState, args: Namespace, prompt: str | list[dict[str, str]] | None, multimodal_inputs: dict
 ) -> tuple[list[int], dict | None, float]:
     """Run HF processor and return (prompt_ids, mm_train_inputs,
     elapsed_seconds)."""
@@ -423,7 +423,7 @@ async def _generate(
     if args.ci_test:
         assert isinstance(sample.prompt, str)
 
-    preencoded_prompt_ids = get_preencoded_text_prompt_ids(sample)
+    preencoded_prompt_ids = None if sample.prompt_token_ids is not None else get_preencoded_text_prompt_ids(sample)
     state = GenerateState(args)
     sr_enabled = getattr(args, "use_rollout_sampling_replay", False) and not evaluation
     if sr_enabled and getattr(state, "partial_genrm", None) is not None:
@@ -453,7 +453,9 @@ async def _generate(
         image_inputs(sample.multimodal_inputs)
     from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
 
-    if preencoded_prompt_ids is not None:
+    if sample.prompt_token_ids is not None:
+        tokenizer_prompt_ids = sample.prompt_token_ids.copy()
+    elif preencoded_prompt_ids is not None:
         tokenizer_prompt_ids = preencoded_prompt_ids
     elif is_kimi_k3_tokenizer(state.tokenizer):
         tokenizer_prompt_ids = encode_kimi_k3_rollout_prompt(
@@ -462,8 +464,11 @@ async def _generate(
     else:
         tokenizer_prompt_ids = state.tokenizer.encode(sample.prompt, add_special_tokens=False)
     if state.processor and _has_media:
+        text, inputs = sample.prompt, sample.multimodal_inputs
+        if sample.prompt_token_ids is not None:
+            text, inputs = None, {**inputs, "input_ids": sample.prompt_token_ids}
         processor_prompt_ids, sample.multimodal_train_inputs, _t_image_processor = await _run_image_processor(
-            state, args, sample.prompt, sample.multimodal_inputs
+            state, args, text, inputs
         )
     else:
         processor_prompt_ids = tokenizer_prompt_ids

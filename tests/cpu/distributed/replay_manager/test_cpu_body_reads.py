@@ -61,3 +61,44 @@ def test_encoded_unknown_manager_uses_existing_generic_get_data():
         assert len(calls) == 1
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize("failure", ["metadata", "delete_ack"])
+def test_body_delete_bounds_metadata_work_and_retries_partial_deletion(failure):
+    keys = [f"owned:{i}" for i in range(8195)]
+    remaining = set(keys) | {"unrelated"}
+    requests = []
+    fail_once = True
+
+    def metadata(*, keys, **kwargs):
+        nonlocal fail_once
+        # Model a metadata service that cannot admit an unbounded request.
+        if len(keys) > 4096:
+            raise TimeoutError("metadata request monopolized the service")
+        requests.append(list(keys))
+        if failure == "metadata" and len(requests) == 2 and fail_once:
+            fail_once = False
+            raise TimeoutError("injected metadata timeout")
+        present = remaining.intersection(keys)
+        return SimpleNamespace(size=len(present), keys=present)
+
+    def clear(meta):
+        nonlocal fail_once
+        remaining.difference_update(meta.keys)
+        if failure == "delete_ack" and len(requests) == 2 and fail_once:
+            fail_once = False
+            raise TimeoutError("injected lost delete acknowledgement")
+
+    client = SimpleNamespace(kv_retrieve_meta=metadata, clear_samples=clear, close=lambda: None)
+    backend = TQBodyBackend("bounded-delete", lambda: client)
+    try:
+        with pytest.raises(TimeoutError):
+            backend.delete(keys)
+        assert 0 < len(remaining - {"unrelated"}) < len(keys)
+        backend.delete(keys)
+        assert remaining == {"unrelated"}
+        assert {key for batch in requests for key in batch} == set(keys)
+        backend.delete(keys)  # Reconciliation remains idempotent after lost ACKs.
+        assert remaining == {"unrelated"}
+    finally:
+        backend.close()
