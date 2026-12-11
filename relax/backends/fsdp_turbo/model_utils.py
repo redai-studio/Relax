@@ -163,7 +163,8 @@ def _gather_fragments(local_flat: torch.Tensor, sizes_per_rank: list[list[int]],
     totals = [sum(sizes) for sizes in sizes_per_rank]
     max_size = max(totals)
     if max_size == 0:
-        return [torch.empty(0, dtype=local_flat.dtype, device=local_flat.device) for _ in range(world_size)]
+        # All ranks can skip the empty gather while keeping local backward attached.
+        return [local_flat] * world_size
     padded = local_flat
     if local_flat.numel() < max_size:
         padded = torch.nn.functional.pad(local_flat, (0, max_size - local_flat.numel()))

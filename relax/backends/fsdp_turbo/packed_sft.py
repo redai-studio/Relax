@@ -8,6 +8,8 @@ from itertools import accumulate
 import torch
 import torch.nn.functional as F
 
+from relax.utils.data.document_packing import padded_length
+
 
 @dataclass(frozen=True)
 class DocumentLayout:
@@ -28,10 +30,7 @@ class DocumentLayout:
 
     @property
     def padded_lengths(self):
-        multiple = self.cp_size * self.compress_ratio
-        return tuple(
-            (length + multiple - 1) // multiple * multiple if self.cp_size > 1 else length for length in self.lengths
-        )
+        return tuple(padded_length(length, self.cp_size, self.compress_ratio) for length in self.lengths)
 
     @property
     def local_lengths(self):
@@ -79,10 +78,31 @@ def document_weighted_mean(nll, targets, weights, layout, cp_group=None):
     return (means * weights).sum() / weights.sum().clamp_min(1)
 
 
+def _document_positions(model, data, index: int, length: int) -> torch.Tensor:
+    """Construct the positions of one document before packing."""
+    from .model_utils import _ensure_mm_token_type_ids
+
+    multimodal = data.get("multimodal_train_inputs")
+    grid = (
+        {}
+        if multimodal is None
+        else {
+            key: torch.as_tensor(value).cpu()
+            for key, value in (multimodal[index] or {}).items()
+            if key in ("image_grid_thw", "video_grid_thw")
+        }
+    )
+    if grid:
+        doc = data["tokens"][index][:length].reshape(1, -1).cpu()
+        _ensure_mm_token_type_ids(model, doc, grid)
+        position_ids, _ = model.model.model.get_rope_index(input_ids=doc, **grid)
+        return position_ids
+    return torch.arange(length).view(1, 1, -1).expand(3, 1, -1)
+
+
 def packed_sft_loss(model, data, indices, device, mtp_scaling, per_token_loss, step_count):
     from .model_utils import (
         _collate_multimodal_inputs,
-        _ensure_mm_token_type_ids,
         _forward_token_nll,
         _supervised_mask,
         _take_mtp_loss,
@@ -110,22 +130,7 @@ def packed_sft_loss(model, data, indices, device, mtp_scaling, per_token_loss, s
         mask[:, start : start + length - 1] = supervised
         targets[:, start : start + length - 1] = ids[:, start + 1 : start + length].masked_fill(supervised == 0, -100)
         mtp_mask[:, start : start + length - 1] = data["loss_masks"][i][1:length].to(device, dtype=torch.bool)
-        grid = (
-            {}
-            if multimodal is None
-            else {
-                k: torch.as_tensor(v).cpu()
-                for k, v in (multimodal[i] or {}).items()
-                if k in ("image_grid_thw", "video_grid_thw")
-            }
-        )
-        if grid:
-            doc = data["tokens"][i][:length].reshape(1, -1).cpu()
-            _ensure_mm_token_type_ids(model, doc, grid)
-            pos, _ = model.model.model.get_rope_index(input_ids=doc, **grid)
-        else:
-            pos = torch.arange(length).view(1, 1, -1).expand(3, 1, -1)
-        positions.append(pos)
+        positions.append(_document_positions(model, data, i, length))
     weights = torch.stack([doc.sum() for doc in layout.documents(mask)])
     mm = _collate_multimodal_inputs(multimodal, indices, device)
     nll = _forward_token_nll(
