@@ -8,15 +8,37 @@ MoK BF16 recipe都要求 **SM103**，与镜像提供的 MoK wheel 一致。MoK B
 
 ## 配置与数据
 
-Qwen3.8 五档均使用四节点各八卡、48 层、EP8、ETP1、MBS1。32K 使用 MTP0、FP8 参数通信和 radix selector。其余四档使用 MTP1、Adam 和 DoSA boundary selector。TP2 时开启 sequence parallel。
+Qwen3.8 五档均使用四节点各八卡、48 层、EP8、ETP1、MBS1。统一入口默认 MTP1、Adam、BF16，不随长度变化。32K 使用 radix selector，其余使用 DoSA boundary selector。TP2 时开启 sequence parallel。
 
 | 长度 | TP/PP/CP/DP | GBS | 后端 | packing 预算 | MoK 每卡容量 |
 | --- | --- | --- | --- | --- | --- |
-| 32K | 1/1/1/32 | 128 | Muon DDP, MoK MXFP8 | 32K | 32K |
+| 32K | 1/1/1/32 | 128 | DDP, MoK | 32K | 32K |
 | 128K | 2/2/1/8 | 1024 | FSDP, DeepEPv2 | 128K | — |
-| 256K | 2/1/1/16 | 32 | FSDP, MoK BF16 | 256K | 128K |
-| 512K | 1/1/8/4 | 32 | FSDP, MoK BF16 | 64K | 64K |
-| 1M | 1/1/8/4 | 32 | FSDP, MoK BF16 | 64K | 128K |
+| 256K | 2/1/1/16 | 32 | FSDP, MoK | 256K | 128K |
+| 512K | 1/1/8/4 | 32 | FSDP, MoK | 64K | 64K |
+| 1M | 1/1/8/4 | 32 | FSDP, MoK | 64K | 128K |
+
+训练算法和精度可独立覆盖：
+
+| 参数 | 统一入口默认值 | 作用 |
+| --- | --- | --- |
+| `MTP_NUM_LAYERS` | `1` | `0` 关闭 MTP，默认 pipeline layout 同步移除 MTP 层 |
+| `OPTIMIZER` | `adam` | 可选 `adam`、`muon` |
+| `USE_MXFP8` | `0` | `1` 启用 MXFP8 计算 |
+| `FP8_PARAM_GATHER` | `0` | `1` 启用 MXFP8 参数存储及通信，要求 `USE_MXFP8=1` |
+| `TRAIN_BACKEND` | 32K 为 `ddp`，128K–1M 为 `fsdp` | `qwen38-length` 的长序列也可选择 `ddp` |
+
+当前 Muon 不支持 FSDP，MoK/FSDP 只支持 BF16；这两类组合需显式选择 DDP。FSDP 不支持本模型的 FP8 参数通信。Adam 使用 FP8 参数通信时，入口关闭参数 gather overlap；Muon 的 FP8 参数通信要求 MoK。改变后端会改变显存需求，尚未实测的组合不作为性能结论。自定义 `PIPELINE_LAYOUT` 需与 MTP 层数一致。
+
+```bash
+# 任意长度可单独关闭 MTP。
+CONTEXT_LENGTH=512k MTP_NUM_LAYERS=0 \
+  bash scripts/training/sft/run-qwen38-long-context.sh
+
+# 复现历史 32K 的算法和精度设置。
+CONTEXT_LENGTH=32k MTP_NUM_LAYERS=0 OPTIMIZER=muon USE_MXFP8=1 FP8_PARAM_GATHER=1 \
+  bash scripts/training/sft/run-qwen38-long-context.sh
+```
 
 K=1024，M=1024²。512K 使用 32768 行 PLE checkpoint 和 checkpoint 输入异步卸载、预取。256K 和 1M 按历史设置关闭 checkpoint 输入卸载，1M 使用 adaptive halo。128K–1M 使用编译版 HC residual mix。历史 128K 的 ragged wgrad 和 1M 构造 superset 时限制临时工作区的优化仍需单独移植。可通过 `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`、`RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`、`RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` 和 `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH` 覆盖对应开关。
 
@@ -100,13 +122,13 @@ RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_S
 
 旧 PP2/native recipe的 checkpoint 续训需显式设置 `QWEN38_BACKEND_PROFILE=native`，并沿用原 `EXP_NAME` 和训练配置。该选项保留 512K 的 CP8/DP2、1M 的 CP16/DP1，以及原 HybridEP 和 optimizer offload 设置，要求镜像提供 `RELAX_HYBRID_EP_COMMIT`。旧 native checkpoint 不转换为默认的 FSDP checkpoint。
 
-32K MXFP8/Muon 继续使用 `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh`。
+直接使用 `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh` 时，示例默认 Muon、MXFP8 和 FP8 参数通信；MTP 同样默认开启，以上算法与精度变量均可覆盖。恢复历史 MTP0 任务时需显式设置 `MTP_NUM_LAYERS=0`。
 
 ## 2026 年 12 月五档recipe回归
 
-本次聚合两项工作：修复五档 recipe 的并行度、后端和容量设置；补齐此前漏传的 HC/CuTe 显存修复。后者减少激活及 metadata/superset 的常驻时间，使恢复后的长序列 recipe 能按历史卸载设置运行。
+包含两项工作：修复 32k–1m recipe 的并行度、后端和容量设置；补齐此前漏传的 HC/CuTe 显存修复。后者减少激活及 metadata/superset 的常驻时间，使恢复后的长序列 recipe 能按历史卸载设置运行。
 
-在 32 张 Blackwell 上使用 12 月 11 日 nightly（基线提交 `e392a458`），通过版本化 Megatron patch 应用 main 已合入的 [Qwen 兼容修复](https://github.com/redai-studio/Relax/pull/1005)。recipe已 rebase 到 main `42e4a2f`，实测训练源码为 `0ad2672`。256K 复用活跃训练文件相同的已完成 20 步窗口。各档保留各自历史权重、数据、GBS、层数和 MTP。
+在 32 张 Blackwell 上使用 12 月 11 日 nightly（基线提交 `e392a458`），通过版本化 Megatron patch 应用 main 已合入的 [Qwen 兼容修复](https://github.com/redai-studio/Relax/pull/1005)。recipe已 rebase 到 main `42e4a2f`，实测训练源码为 `0ad2672`。256K 复用活跃训练文件相同的已完成 20 步窗口。各档保留各自历史权重、数据、GBS、层数和 MTP。32K 使用显式 MTP0/Muon/MXFP8/FP8 参数通信，其余为 MTP1/Adam/BF16；这些结果不代表新默认 32K MTP1 或其他参数组合已经实测。
 
 | 长度 | 完整更新 | TPS/card，step2–19 | MFU | NVML 峰值（GiB） | 相对旧镜像同窗吞吐 |
 | --- | ---: | ---: | ---: | ---: | ---: |

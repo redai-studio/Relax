@@ -8,6 +8,17 @@ set -eo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
 export RELAX="${RELAX_ROOT}"
+# Training choices are independent of the sequence-length preset.
+export MTP_NUM_LAYERS="${MTP_NUM_LAYERS:-1}"
+export OPTIMIZER="${OPTIMIZER:-adam}"
+export USE_MXFP8="${USE_MXFP8:-0}"
+export FP8_PARAM_GATHER="${FP8_PARAM_GATHER:-0}"
+case "${MTP_NUM_LAYERS}" in 0|1) ;; *) echo 'MTP_NUM_LAYERS must be 0 or 1' >&2; exit 2 ;; esac
+case "${OPTIMIZER}" in adam|muon) ;; *) echo 'OPTIMIZER must be adam or muon' >&2; exit 2 ;; esac
+case "${USE_MXFP8}:${FP8_PARAM_GATHER}" in
+    0:0|1:0|1:1) ;;
+    *) echo 'USE_MXFP8 and FP8_PARAM_GATHER must be 0 or 1; FP8 gather requires MXFP8' >&2; exit 2 ;;
+esac
 export QWEN_LONG_CONTEXT_MODEL="${QWEN_LONG_CONTEXT_MODEL:-qwen38}"
 case "${QWEN_LONG_CONTEXT_MODEL}" in
     qwen38) source "${RELAX_ROOT}/scripts/models/qwen38-flash-next.sh" ;;
@@ -43,8 +54,11 @@ case "${QWEN38_BACKEND_PROFILE}" in
     qwen38-length)
         [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen38 ]] || { echo 'qwen38-length requires Qwen3.8' >&2; exit 2; }
         if [[ "${CONTEXT_LENGTH:-}" == 32k ]]; then
+            if [[ "${TRAIN_BACKEND:-ddp}" != ddp ]]; then
+                echo 'The 32k entry uses TRAIN_BACKEND=ddp' >&2; exit 2
+            fi
             if [[ "${RESUME:-0}" == 1 || -n "${LOAD_DIR:-}" ]]; then
-                echo '32k Muon uses its original SAVE_DIR/EXP_NAME checkpoint directory' >&2; exit 2
+                echo 'The 32k entry uses its original SAVE_DIR/EXP_NAME checkpoint directory' >&2; exit 2
             fi
             export RELAX_QWEN38_QSA_SELECTOR_BACKEND="${RELAX_QWEN38_QSA_SELECTOR_BACKEND:-radix}"
             export RELAX_QWEN38_RECORD_FUNCTION_TAGS="${RELAX_QWEN38_RECORD_FUNCTION_TAGS:-1}"
@@ -138,6 +152,27 @@ if [[ "${QWEN38_BACKEND_PROFILE}" == qwen38-length ]]; then
     esac
     export QWEN38_DOSA_INTERVAL_CONFIG="${QWEN38_DOSA_INTERVAL_CONFIG:-${dosa_interval_default}}"
 fi
+# Backend compatibility is separate from length/packing selection.
+default_train_backend=ddp
+if [[ "${CKPT_FORMAT}" == fsdp_dtensor ]]; then default_train_backend=fsdp; fi
+TRAIN_BACKEND="${TRAIN_BACKEND:-${default_train_backend}}"
+case "${TRAIN_BACKEND}" in ddp|fsdp) ;; *) echo 'TRAIN_BACKEND must be ddp or fsdp' >&2; exit 2 ;; esac
+if [[ "${QWEN38_BACKEND_PROFILE}" != qwen38-length && "${TRAIN_BACKEND}" != "${default_train_backend}" ]]; then
+    echo 'Select qwen38-length to override TRAIN_BACKEND' >&2; exit 2
+fi
+if [[ "${TRAIN_BACKEND}" == fsdp ]]; then
+    if [[ "${OPTIMIZER}" == muon || "${FP8_PARAM_GATHER}" == 1 ||
+          ( "${USE_MXFP8}" == 1 && "${TOKEN_DISPATCHER}" != flex ) ]]; then
+        echo 'Muon and MoK MXFP8/FP8 parameter gather require TRAIN_BACKEND=ddp' >&2; exit 2
+    fi
+    CKPT_FORMAT=fsdp_dtensor
+else
+    CKPT_FORMAT=torch_dist
+fi
+if [[ "${FP8_PARAM_GATHER}" == 1 && "${OPTIMIZER}" == muon && "${TOKEN_DISPATCHER}" == flex ]]; then
+    echo 'Muon FP8 parameter gather requires the MoK backend' >&2; exit 2
+fi
+if [[ "${MTP_NUM_LAYERS}" == 0 ]]; then DEFAULT_LAYOUT="${DEFAULT_LAYOUT//m/}"; fi
 export SEQ_LENGTH CP_SIZE
 MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-${budget}}"
 GBS="${GBS:-${default_gbs}}"
@@ -401,7 +436,7 @@ PARALLEL_ARGS=(
 if (( TP_SIZE > 1 )); then PARALLEL_ARGS+=(--sequence-parallel); fi
 if [[ "${QWEN38_BACKEND_PROFILE}" == native ]]; then
     PARALLEL_ARGS+=(--moe-flex-dispatcher-backend hybridep)
-elif [[ "${QWEN38_BACKEND_PROFILE}" != mok-bf16-ddp ]]; then
+elif [[ "${TRAIN_BACKEND}" == fsdp ]]; then
     MOK_CONFIG="{\"fsdp_bf16\":true,\"shared_expert_mode\":\"native\",\"fixed_num_local_tokens\":$((SEQ_LENGTH / CP_SIZE / TP_SIZE)),\"macrobatch_size\":${mok_macro},\"fwd_num_comm_sms\":48,\"bwd_num_comm_sms\":56}"
     PARALLEL_ARGS+=(
         --use-megatron-fsdp --data-parallel-sharding-strategy optim_grads_params
@@ -418,8 +453,13 @@ elif [[ "${QWEN38_BACKEND_PROFILE}" != mok-bf16-ddp ]]; then
         PARALLEL_ARGS+=(--moe-megakernel-backend mok --moe-megakernel-backend-config "${MOK_CONFIG}")
     fi
     PARALLEL_ARGS+=(--custom-megatron-init-path relax.backends.megatron.fused_linear_ce.enable_mfsdp_persistent_head)
+elif [[ "${TOKEN_DISPATCHER}" == flex ]]; then
+    PARALLEL_ARGS+=(--moe-flex-dispatcher-backend deepepv2 --moe-flex-dispatcher-num-sms 80
+        --moe-hybridep-pad-variable-tokens --moe-router-fusion --moe-shared-expert-overlap)
 else
-    MOK_CONFIG="{\"shared_expert_mode\":\"native\",\"fixed_num_local_tokens\":$((SEQ_LENGTH / CP_SIZE)),\"macrobatch_size\":131072,\"fwd_num_comm_sms\":64,\"bwd_num_comm_sms\":56}"
+    mok_fwd_sms=48
+    if [[ "${QWEN38_BACKEND_PROFILE}" == mok-bf16-ddp ]]; then mok_fwd_sms=64; fi
+    MOK_CONFIG="{\"shared_expert_mode\":\"native\",\"fixed_num_local_tokens\":$((SEQ_LENGTH / CP_SIZE / TP_SIZE)),\"macrobatch_size\":${mok_macro},\"fwd_num_comm_sms\":${mok_fwd_sms},\"bwd_num_comm_sms\":56}"
     PARALLEL_ARGS+=(--moe-router-fusion --moe-megakernel-backend mok --moe-megakernel-backend-config "${MOK_CONFIG}")
 fi
 
@@ -469,6 +509,15 @@ else
         --sft-image-preprocess-on-rank
     )
 fi
+MTP_ARGS=(--mtp-num-layers "${MTP_NUM_LAYERS}")
+if [[ "${MTP_NUM_LAYERS}" == 1 ]]; then
+    MTP_ARGS=(
+        --enable-mtp-training
+        --mtp-num-layers "${MTP_NUM_LAYERS}"
+        --mtp-loss-scaling-factor 0.1
+        --mtp-detach-paths none
+    )
+fi
 SFT_ARGS=(
     --loss-type sft
     --prompt-data "${DATA_DIR}"
@@ -495,15 +544,31 @@ SFT_ARGS=(
     --freeze-vision-model
     --freeze-vision-projection
     --freeze-params-name-list '(^|\.)per_layer_embedding\.|self_attention\.indexer\.'
-    --enable-mtp-training
-    --mtp-num-layers 1
-    --mtp-loss-scaling-factor 0.1
-    --mtp-detach-paths none
+    "${MTP_ARGS[@]}"
     "${media_args[@]}"
 )
 
+
+if [[ "${OPTIMIZER}" == muon ]]; then
+    OPTIMIZER_OPTIONS=(
+        --muon-momentum 0.95
+        --muon-nesterov
+        --muon-coefficient-type polar_express
+        --muon-num-ns-steps 8
+        --muon-scale-mode spectral
+        --muon-extra-scale-factor 0.2
+        --muon-tp-mode duplicated
+        --no-use-precision-aware-optimizer
+    )
+else
+    OPTIMIZER_OPTIONS=(
+        --use-precision-aware-optimizer
+        --no-store-param-remainders
+    )
+fi
+
 OPTIMIZER_ARGS=(
-    --optimizer adam
+    --optimizer "${OPTIMIZER}"
     --lr "${LR:-2e-5}"
     --lr-decay-style cosine
     --lr-decay-iters "${lr_decay_iters}"
@@ -516,8 +581,7 @@ OPTIMIZER_ARGS=(
     --adam-eps 1e-8
     --clip-grad 1.0
     --use-distributed-optimizer
-    --use-precision-aware-optimizer
-    --no-store-param-remainders
+    "${OPTIMIZER_OPTIONS[@]}"
     --moe-aux-loss-coeff 0
     --moe-router-load-balancing-type "${router_balance}"
 )
@@ -534,8 +598,24 @@ MISC_ARGS=(
     --max-global-restart 0
     --train-env-vars "${TRAIN_ENV_JSON}"
     --overlap-grad-reduce
-    --overlap-param-gather
 )
+
+if [[ "${USE_MXFP8}" == 1 ]]; then
+    MISC_ARGS+=(
+        --fp8-format e4m3
+        --fp8-recipe mxfp8
+    )
+fi
+if [[ "${FP8_PARAM_GATHER}" == 1 ]]; then
+    MISC_ARGS+=(
+        --fp8-param-gather
+        --reuse-grad-buf-for-mxfp8-param-ag
+    )
+fi
+# Primary FP8 Adam weights require synchronous parameter gathering.
+if [[ "${FP8_PARAM_GATHER}" == 0 || "${OPTIMIZER}" == muon ]]; then
+    MISC_ARGS+=(--overlap-param-gather)
+fi
 
 if [[ "${QWEN38_BACKEND_PROFILE}" == native ]]; then
     OPTIMIZER_ARGS+=(--chunked-optimizer-state-offload --optimizer-state-offload-fraction 1.0 --optimizer-state-offload-chunk-size-mb 0)
@@ -572,7 +652,8 @@ TRAIN_ARGS=(
 # MoK profiles record their semantic argv and selected feature flags.
 # Output locations and the requested checkpoint step may differ on resume.
 export QWEN38_PROFILE_IDENTITY_JSON='{}'
-if [[ "${QWEN38_BACKEND_PROFILE}" != native ]]; then
+if [[ "${QWEN38_BACKEND_PROFILE}" != native || "${MTP_NUM_LAYERS}" != 1 ||
+      "${OPTIMIZER}" != adam || "${USE_MXFP8}" != 0 || "${FP8_PARAM_GATHER}" != 0 ]]; then
     QWEN38_PROFILE_IDENTITY_JSON=$(python3 - "${TRAIN_ENV_JSON}" "${TRAIN_ARGS[@]}" <<'PYPROFILE'
 import json
 import os

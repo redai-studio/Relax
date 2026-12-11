@@ -8,15 +8,37 @@ The preflight preserves an explicit GCS or `ray://` address in `RAY_ADDRESS` and
 
 ## Configuration and data
 
-Qwen3.8 uses 48 layers, EP8, ETP1 and MBS1 on four 8-GPU nodes. The 32K preset uses MTP0, FP8 parameter gather and radix selection. Longer presets use MTP1, Adam and the DoSA boundary selector. Sequence parallelism is enabled at TP2.
+Qwen3.8 uses 48 layers, EP8, ETP1 and MBS1 on four 8-GPU nodes. The shared entrypoint defaults to MTP1, Adam and BF16 at every length. The 32K preset uses radix selection; longer presets use the DoSA boundary selector. Sequence parallelism is enabled at TP2.
 
 | Length | TP/PP/CP/DP | GBS | Backend | Packing budget | MoK local capacity |
 | --- | --- | --- | --- | --- | --- |
-| 32K | 1/1/1/32 | 128 | Muon DDP, MoK MXFP8 | 32K | 32K |
+| 32K | 1/1/1/32 | 128 | DDP, MoK | 32K | 32K |
 | 128K | 2/2/1/8 | 1024 | FSDP, DeepEPv2 | 128K | — |
-| 256K | 2/1/1/16 | 32 | FSDP, MoK BF16 | 256K | 128K |
-| 512K | 1/1/8/4 | 32 | FSDP, MoK BF16 | 64K | 64K |
-| 1M | 1/1/8/4 | 32 | FSDP, MoK BF16 | 64K | 128K |
+| 256K | 2/1/1/16 | 32 | FSDP, MoK | 256K | 128K |
+| 512K | 1/1/8/4 | 32 | FSDP, MoK | 64K | 64K |
+| 1M | 1/1/8/4 | 32 | FSDP, MoK | 64K | 128K |
+
+Training choices can be overridden independently:
+
+| Variable | Shared entrypoint default | Effect |
+| --- | --- | --- |
+| `MTP_NUM_LAYERS` | `1` | `0` disables MTP and removes it from the default pipeline layout |
+| `OPTIMIZER` | `adam` | Select `adam` or `muon` |
+| `USE_MXFP8` | `0` | `1` enables MXFP8 computation |
+| `FP8_PARAM_GATHER` | `0` | `1` enables MXFP8 parameter storage/gather; requires `USE_MXFP8=1` |
+| `TRAIN_BACKEND` | `ddp` at 32K, `fsdp` at 128K–1M | Longer `qwen38-length` presets can also select `ddp` |
+
+Muon does not support FSDP, and MoK/FSDP requires BF16. Select DDP explicitly for these combinations. This model's FP8 parameter gather is unsupported with FSDP. FP8 parameter gather with Adam disables parameter-gather overlap; with Muon it requires MoK. Changing the backend changes memory requirements; untested combinations are not performance claims. A custom `PIPELINE_LAYOUT` must match the MTP layer count.
+
+```bash
+# Disable MTP independently of sequence length.
+CONTEXT_LENGTH=512k MTP_NUM_LAYERS=0 \
+  bash scripts/training/sft/run-qwen38-long-context.sh
+
+# Reproduce the historical 32K optimizer and precision settings.
+CONTEXT_LENGTH=32k MTP_NUM_LAYERS=0 OPTIMIZER=muon USE_MXFP8=1 FP8_PARAM_GATHER=1 \
+  bash scripts/training/sft/run-qwen38-long-context.sh
+```
 
 K=1024 and M=1024². The 512K preset uses 32768-row PLE checkpointing and asynchronous checkpoint-input offload/prefetch. The 256K and 1M presets keep checkpoint-input offload disabled as in the historical runs, and 1M uses adaptive halo transport. The 128K–1M presets use the compiled HC residual mix. The historical 128K ragged wgrad and 1M bounded superset workspace are separate operator optimizations. Override individual features with `RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS`, `RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD`, `RELAX_QWEN38_CHECKPOINT_ASYNC_D2H` and `RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH`.
 
@@ -100,13 +122,13 @@ Resume enables `--use-checkpoint-opt_param-scheduler` and uses native checkpoint
 
 To resume an existing PP2/native checkpoint, set `QWEN38_BACKEND_PROFILE=native` and retain the original `EXP_NAME` and training configuration. This preserves CP8/DP2 for 512K, CP16/DP1 for 1M, HybridEP and optimizer offload. The image must supply `RELAX_HYBRID_EP_COMMIT`. Legacy native checkpoints are not converted to the default FSDP format.
 
-The 32K MXFP8/Muon entrypoint remains `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh`.
+The standalone `examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh` example defaults to Muon, MXFP8 and FP8 parameter gather, with MTP enabled. The optimizer and precision variables above override those defaults. Set `MTP_NUM_LAYERS=0` explicitly when resuming a historical MTP0 run.
 
 ## December 2026 recipe regression
 
 This update restores the five length-specific recipes and includes the previously omitted HC/CuTe memory fixes. The memory changes reduce retained activations and metadata/supersets so the long-context recipes can use their historical offload settings.
 
-The December 11 nightly (base commit `e392a458`) was tested on 32 Blackwell GPUs with main's [Qwen compatibility fix](https://github.com/redai-studio/Relax/pull/1005) applied through the versioned Megatron patch. The length presets were rebased onto main `42e4a2f`; measured training source was `0ad2672`. The 256K row reuses a completed 20-update window whose active training files are identical. Each length retains its historical weights, data, GBS, layers and MTP setting.
+The December 11 nightly (base commit `e392a458`) was tested on 32 Blackwell GPUs with main's [Qwen compatibility fix](https://github.com/redai-studio/Relax/pull/1005) applied through the versioned Megatron patch. The length presets were rebased onto main `42e4a2f`; measured training source was `0ad2672`. The 256K row reuses a completed 20-update window whose active training files are identical. Each length retains its historical weights, data, GBS, layers and MTP setting. The 32K comparison explicitly uses MTP0/Muon/MXFP8/FP8 parameter gather; other lengths use MTP1/Adam/BF16. These results do not validate the new 32K MTP1 default or other parameter combinations.
 
 | Length | Completed updates | TPS/card, steps 2–19 | MFU | NVML peak (GiB) | TPS change vs previous image, same window |
 | --- | ---: | ---: | ---: | ---: | ---: |

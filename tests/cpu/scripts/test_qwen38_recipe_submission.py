@@ -19,6 +19,12 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
     for name in (
         "CONTEXT_LENGTH",
         "QWEN38_BACKEND_PROFILE",
+        "MTP_NUM_LAYERS",
+        "OPTIMIZER",
+        "USE_MXFP8",
+        "FP8_PARAM_GATHER",
+        "TRAIN_BACKEND",
+        "PIPELINE_LAYOUT",
         "QWEN_LONG_CONTEXT_MODEL",
         "USE_CLEARML",
         "LOAD_DIR",
@@ -155,7 +161,15 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address,
     assert json.loads(probe_capture.read_text())["address"] == core_address
 
 
-def test_recipe_resume_rejects_changed_horizon_before_submission(tmp_path):
+@pytest.mark.parametrize(
+    "profile,changed_settings",
+    [
+        ("qwen38-length", {"NUM_STEPS": "210"}),
+        ("native", {"OPTIMIZER": "muon"}),
+        ("native", {"USE_MXFP8": "1"}),
+    ],
+)
+def test_recipe_resume_rejects_changed_training_configuration_before_submission(tmp_path, profile, changed_settings):
     executable = tmp_path / "bin/ray"
     executable.parent.mkdir()
     executable.write_text(
@@ -166,6 +180,7 @@ def test_recipe_resume_rejects_changed_horizon_before_submission(tmp_path):
     capture = tmp_path / "submitted.txt"
     settings = dict(
         DRY_RUN="0",
+        QWEN38_BACKEND_PROFILE=profile,
         NUM_STEPS="200",
         SAVE_INTERVAL="100",
         CAPTURE_RAY=str(capture),
@@ -182,7 +197,7 @@ def test_recipe_resume_rejects_changed_horizon_before_submission(tmp_path):
     assert resumed.returncode == 0, resumed.stderr
     assert capture.read_text().splitlines() == ["submitted", "submitted"]
     changed = run_recipe(
-        tmp_path, RESUME="1", LOAD_DIR=str(source), EXP_NAME="rejected", **dict(settings, NUM_STEPS="210")
+        tmp_path, RESUME="1", LOAD_DIR=str(source), EXP_NAME="rejected", **dict(settings, **changed_settings)
     )
     assert changed.returncode != 0 and "differs from the saved" in changed.stderr
     assert capture.read_text().splitlines() == ["submitted", "submitted"]
