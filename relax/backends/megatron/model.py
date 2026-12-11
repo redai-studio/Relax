@@ -1058,24 +1058,6 @@ def _restore_micro_batch_output_order(values: list, micro_batch_indices: list[li
     return origin_values
 
 
-def _use_score_centering_response_head(args: Namespace) -> bool:
-    if not Envs.RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD or args.advantage_estimator != "score_centering":
-        return False
-    for option in (
-        "overlap_grad_reduce",
-        "defer_embedding_wgrad_compute",
-        "overlap_moe_expert_parallel_comm",
-        "enable_mtp_training",
-        "fp8",
-        "fp4",
-    ):
-        if getattr(args, option, None):
-            raise ValueError(f"Score Centering response-only LM head requires {option} off")
-    if not args.recompute_loss_function or not getattr(args, "recompute_loss_function_use_reentrant", True):
-        raise ValueError("Score Centering response-only LM head requires reentrant loss recomputation")
-    return True
-
-
 @torch.no_grad()
 def forward_only(
     f: Callable[..., dict[str, list[torch.Tensor]]],
@@ -1217,7 +1199,7 @@ def forward_only(
         }
         if batch.get("padding_mask") is not None:
             forward_kwargs["padding_mask"] = batch["padding_mask"]
-        response_head = f is get_log_probs_and_entropy and _use_score_centering_response_head(args)
+        response_head = f is get_log_probs_and_entropy and getattr(args, "response_only_lm_head", False)
         score = f
         if response_head:
             if args.bf16 or args.fp16:
@@ -1457,8 +1439,7 @@ def train_one_step(
         and gradient norm for logging.
     """
     args = get_args()
-    # Validate before combined-1F1B can bypass the ordinary model forward.
-    response_head = _use_score_centering_response_head(args)
+    response_head = getattr(args, "response_only_lm_head", False) and args.loss_type == "policy_loss"
     from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
     from relax.distributed.replay_manager.backend.megatron import RoutingReplay
 
@@ -1641,11 +1622,11 @@ def train_one_step(
             if is_vl_model and mm_inputs:
                 forward_kwargs.update(mm_inputs)
 
-            # Score Centering upcasts response blocks internally.
+            # Score Centering and deferred policy heads upcast only the scoring blocks.
             if (
                 args.loss_type == "policy_loss"
-                and args.advantage_estimator == "score_centering"
                 and (args.bf16 or args.fp16)
+                and (response_head or args.advantage_estimator == "score_centering")
             ):
                 forward_kwargs["fp32_output"] = False
 
@@ -1666,7 +1647,7 @@ def train_one_step(
             # bypasses that main head entirely while preserving the preceding
             # MTP head calls that build the auxiliary-loss autograd graph.
             if response_head:
-                with _bypass_output_layer(model, recompute_chunks=True) as lm_head_forward:
+                with _bypass_output_layer(model, recompute_chunks=args.recompute_loss_function) as lm_head_forward:
                     if use_indexer_replay:
                         with IndexerReplay.forward_stage():
                             output_tensor = model(**forward_kwargs)

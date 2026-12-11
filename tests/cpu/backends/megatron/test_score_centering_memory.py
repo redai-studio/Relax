@@ -20,7 +20,7 @@ from tests.cpu.backends.megatron.test_score_centering_loss import _args, _backen
 )
 def test_response_head_matches_dense_values_and_all_gradients(monkeypatch, dtype, entropy_coef, frozen_trunk):
     loss, _ = _backend(monkeypatch)
-    args = _args(log_probs_chunk_size=2, entropy_coef=entropy_coef)
+    args = _args(response_only_lm_head=True, log_probs_chunk_size=2, entropy_coef=entropy_coef)
     _, tokens, ids = _score_inputs()
     torch.manual_seed(817)
     hidden = torch.randn(1, 8, 4, dtype=dtype).requires_grad_(not frozen_trunk)
@@ -72,6 +72,7 @@ def test_response_head_policy_loss_keeps_host_batch_and_current_metrics(monkeypa
     monkeypatch.setattr(loss, "compute_policy_opd_loss", lambda **kwargs: (None, {}))
     _, tokens, ids = _score_inputs()
     args = _args(
+        response_only_lm_head=True,
         entropy_coef=entropy_coef,
         log_probs_chunk_size=2,
         recompute_loss_function=True,
@@ -123,7 +124,7 @@ def test_response_head_policy_loss_keeps_host_batch_and_current_metrics(monkeypa
 
 def test_empty_cp_response_preserves_decoder_graph_without_projection(monkeypatch):
     loss, cp = _backend(monkeypatch, rank=1, cp_size=2)
-    args = _args(log_probs_chunk_size=2)
+    args = _args(response_only_lm_head=True, log_probs_chunk_size=2)
     hidden = torch.randn(1, 4, 4, requires_grad=True)
     tokens = torch.arange(8) % 5
     _, result = loss.get_log_probs_and_entropy(
@@ -160,7 +161,9 @@ def _response_head_distributed_worker(rank, rendezvous):
                 )
                 contiguous = kind.startswith("cp_contiguous_empty")
                 frozen = kind.endswith("_frozen")
-                args = _args(log_probs_chunk_size=2, entropy_coef=0.1, allgather_cp=contiguous)
+                args = _args(
+                    response_only_lm_head=True, log_probs_chunk_size=2, entropy_coef=0.1, allgather_cp=contiguous
+                )
                 _, tokens, ids = _score_inputs()
                 total_response = 1 if kind == "cp_empty" else (2 if contiguous else 6)
                 ids = ids[-total_response:]
