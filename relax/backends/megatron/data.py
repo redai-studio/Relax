@@ -92,7 +92,7 @@ def build_rollout_minibatch_plan(args: Namespace, dp_size: int) -> RolloutMiniBa
 
     num_rollout_minis = args.num_steps_per_rollout
     if num_rollout_minis is None:
-        global_batch_size = getattr(args, "global_batch_size", None)
+        global_batch_size = args.global_batch_size
         if global_batch_size is None:
             raise ValueError("global_batch_size is required when num_steps_per_rollout is not set")
         total_samples = rollout_batch_size * n_samples_per_prompt
@@ -125,7 +125,7 @@ def build_rollout_minibatch_plan(args: Namespace, dp_size: int) -> RolloutMiniBa
             f"got mini_global_samples={mini_global_samples}, dp_size={dp_size}"
         )
 
-    global_batch_size = getattr(args, "global_batch_size", None)
+    global_batch_size = args.global_batch_size
     if global_batch_size is not None and int(global_batch_size) != mini_global_samples:
         raise ValueError(
             "global_batch_size must match the fixed-n_samples rollout mini size in phase 1, "

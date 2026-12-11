@@ -150,6 +150,7 @@ def test_checkpoint_chained_optimizer_resumes_adam_and_scheduler(
             no_load_rng=True,
             finetune=False,
             megatron_to_hf_mode="raw",
+            use_precision_aware_optimizer=False,
         )
         assert checkpoint_metadata._checkpoint_has_optimizer_state(path, args)
         (tmp_path / "latest_checkpointed_iteration.txt").write_text("3")
