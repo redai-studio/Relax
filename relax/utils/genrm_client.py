@@ -91,7 +91,8 @@ class GenRMClient:
         return self._ray_handle
 
     async def _generate_via_ray(self, payload: dict) -> str:
-        from ray.exceptions import RayError
+        from fastapi import HTTPException
+        from ray.exceptions import RayError, RayTaskError
 
         from relax.components.genrm import GenerateRequest
 
@@ -109,11 +110,21 @@ class GenRMClient:
                     response = self._get_ray_handle().remote(request)
                     try:
                         result = await asyncio.wait_for(response, timeout=self._ray_timeout)
-                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                    except asyncio.CancelledError:
+                        try:
+                            response.cancel()
+                        except Exception as error:
+                            logger.warning("GenRM Ray cancellation cleanup failed (%s)", type(error).__name__)
+                        raise
+                    except asyncio.TimeoutError:
                         response.cancel()
                         raise
                 return result.response
             except (asyncio.TimeoutError, RayError) as error:
+                if isinstance(error, RayTaskError) and isinstance(error.cause, HTTPException):
+                    status_code = error.cause.status_code
+                    if 400 <= status_code < 500:
+                        raise HTTPException(status_code, detail="GenRM request rejected") from None
                 error_type = type(error).__name__
                 if attempt == _GENRM_MAX_ATTEMPTS:
                     raise RuntimeError(f"GenRM Ray request failed after {attempt} attempts ({error_type})") from None

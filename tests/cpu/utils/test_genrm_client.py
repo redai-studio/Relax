@@ -3,12 +3,16 @@
 import asyncio
 import importlib.util
 import sys
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import ray
+from fastapi import HTTPException
+from ray.exceptions import RayError, RaySystemError, RayTaskError
 
 
 @pytest.fixture
@@ -100,7 +104,8 @@ def test_genrm_client_ray_reuses_typed_generate_handle(ray_transport):
     asyncio.run(check())
 
 
-def test_genrm_client_ray_times_out_cancels_and_retries(monkeypatch, ray_transport):
+@pytest.mark.parametrize("transport_error", [False, True], ids=["timeout", "ray_error"])
+def test_genrm_client_ray_retries_transient_failure(monkeypatch, ray_transport, transport_error):
     monkeypatch.setenv("GENRM_RAY_REQUEST_TIMEOUT_S", "0.01")
     monkeypatch.setenv("GENRM_RAY_MAX_CONCURRENCY", "1")
 
@@ -112,18 +117,44 @@ def test_genrm_client_ray_times_out_cancels_and_retries(monkeypatch, ray_transpo
             replies.append(response)
             if len(replies) >= 2:
                 response.result.set_result(SimpleNamespace(response="retry result"))
+            elif transport_error:
+                response.result.set_exception(RaySystemError("disconnected"))
             return response
 
         client, calls, lookups = ray_transport(respond)
         assert await asyncio.wait_for(client.generate([]), timeout=3) == "retry result"
-        assert replies[0].result.cancelled()
+        assert replies[0].result.cancelled() == (not transport_error)
         assert len(calls) == 2
         assert len(lookups) == 1
 
     asyncio.run(check())
 
 
-def test_genrm_client_ray_releases_slot_on_caller_cancellation(monkeypatch, ray_transport):
+def test_genrm_client_ray_rejects_remote_4xx_without_retry(ray_transport):
+    async def check():
+        private_detail = "private request detail"
+
+        def respond():
+            response = _DeploymentResponse()
+            error = RayTaskError(
+                "generate", private_detail, HTTPException(422, detail=private_detail), ip="test-worker"
+            )
+            response.result.set_exception(RayError.from_bytes(error.to_bytes()).as_instanceof_cause())
+            return response
+
+        client, calls, _ = ray_transport(respond)
+        with pytest.raises(HTTPException) as error:
+            await client.generate([])
+
+        assert error.value.status_code == 422
+        assert private_detail not in "".join(traceback.format_exception(error.value))
+        assert len(calls) == 1
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True], ids=["cancel_succeeds", "cancel_disconnects"])
+def test_genrm_client_ray_releases_slot_on_caller_cancellation(monkeypatch, ray_transport, cleanup_fails):
     monkeypatch.setenv("GENRM_RAY_MAX_CONCURRENCY", "1")
 
     async def check():
@@ -134,6 +165,8 @@ def test_genrm_client_ray_releases_slot_on_caller_cancellation(monkeypatch, ray_
             response = _DeploymentResponse()
             replies.append(response)
             if len(replies) == 1:
+                if cleanup_fails:
+                    response.cancel = Mock(side_effect=RaySystemError("disconnected"))
                 first_sent.set()
             else:
                 response.result.set_result(SimpleNamespace(response="other request"))
@@ -149,7 +182,11 @@ def test_genrm_client_ray_releases_slot_on_caller_cancellation(monkeypatch, ray_
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first
-        assert replies[0].result.cancelled()
+        assert first.cancelled()
+        if cleanup_fails:
+            replies[0].cancel.assert_called_once_with()
+        else:
+            assert replies[0].result.cancelled()
         assert await asyncio.wait_for(second, timeout=1) == "other request"
         assert len(calls) == 2
 
