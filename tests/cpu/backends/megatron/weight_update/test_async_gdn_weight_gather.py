@@ -159,6 +159,8 @@ def test_restore_fc1_tp_row_order(name, expected_rows):
     shards = [torch.tensor([[0], [1]]), torch.tensor([[2], [3]])]
     actual = _restore_tp_weight(name, shards, partition_dim=0)
     torch.testing.assert_close(actual, torch.tensor(expected_rows).unsqueeze(1))
+
+
 def test_gather_restores_flash_kda_components(monkeypatch):
     from relax.backends.megatron.weight_update import common
 
