@@ -118,3 +118,38 @@ def test_failed_trace_export_preserves_local_evidence(monkeypatch, tmp_path):
     assert len(retained) == 1
     assert retained[0].read_text() == '{"traceEvents": ['
     assert not list(output.iterdir())
+
+
+def test_sglang_profile_control_requests_use_admin_headers(monkeypatch, tmp_path):
+    import asyncio
+
+    calls = []
+
+    async def fake_post(url, payload, **kwargs):
+        calls.append((url, kwargs.get("headers")))
+        return {}
+
+    async def fake_urls(_args):
+        return ["http://worker:8000"]
+
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "profile-admin")
+    monkeypatch.setattr(profile_utils, "_should_profile_sglang", lambda *_args: True)
+    monkeypatch.setattr(profile_utils, "_get_sglang_worker_urls", fake_urls)
+    monkeypatch.setattr(profile_utils, "_get_sglang_trace_dir", lambda _args: str(tmp_path))
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    args = Namespace(
+        sglang_profile_num_steps=-1,
+        sglang_profile_activities=["CPU"],
+        sglang_profile_by_stage=False,
+        sglang_profile_with_stack=False,
+        sglang_profile_record_shapes=False,
+    )
+
+    asyncio.run(profile_utils.start_sglang_profile(args, 0))
+    asyncio.run(profile_utils.stop_sglang_profile(args, 0))
+
+    assert [url for url, _ in calls] == ["http://worker:8000/start_profile", "http://worker:8000/stop_profile"]
+    assert [headers for _, headers in calls] == [
+        {"Authorization": "Bearer profile-admin"},
+        {"Authorization": "Bearer profile-admin"},
+    ]

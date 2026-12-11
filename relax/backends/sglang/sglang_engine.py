@@ -44,7 +44,7 @@ from relax.utils import device as device_utils
 from relax.utils import scale_utils
 from relax.utils.async_utils import run
 from relax.utils.env import Envs
-from relax.utils.http_utils import get_host_info, router_worker_base_url
+from relax.utils.http_utils import get_host_info, router_worker_base_url, sglang_admin_headers
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import convert_megatron_to_sglang_target_modules, is_lora_enabled
 from relax.utils.model_source import ModelSource, SGLangLoadPlan
@@ -573,6 +573,11 @@ class SGLangEngine(RayActor):
         if register_sigterm_handler:
             self._register_sigterm_handler()
 
+    def _configure_admin_request_kwargs(self, server_args_dict: dict) -> None:
+        """Mirror SGLang's admin-key resolution for control requests."""
+        headers = sglang_admin_headers(server_args_dict.get("admin_api_key"))
+        self._admin_request_kwargs = {"headers": headers} if headers else {}
+
     def _register_sigterm_handler(self):
         """Register SIGTERM handler for platform-initiated pod eviction.
 
@@ -693,7 +698,6 @@ class SGLangEngine(RayActor):
                 # Mooncake converts this field with str(), including YAML/TOML dates.
                 normalized_cache_config["extra_backend_tag"] = str(normalized_cache_config["extra_backend_tag"])
             server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
-        self._admin_request_kwargs = {}
         if self._weight_versioned_hicache:
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
@@ -701,9 +705,7 @@ class SGLangEngine(RayActor):
             if server_args_dict.get("admin_api_key") not in (None, admin_key):
                 raise ValueError("Versioned HiCache requires a shared admin API key")
             server_args_dict["admin_api_key"] = admin_key
-        server_admin_key = server_args_dict.get("admin_api_key")
-        if server_admin_key:
-            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {server_admin_key}"}}
+        self._configure_admin_request_kwargs(server_args_dict)
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
@@ -2017,6 +2019,7 @@ class GenRMEngine(SGLangEngine):
             disaggregation_bootstrap_port,
             base_gpu_id=self.base_gpu_id,
         )
+        self._configure_admin_request_kwargs(server_args_dict)
 
         self.node_rank = server_args_dict["node_rank"]
         self.server_host = server_args_dict["host"]  # with [] if ipv6

@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import json
 import multiprocessing
+import os
 import random
 import re
 import socket
@@ -33,6 +34,20 @@ except ImportError:  # pragma: no cover - orjson is normally available via sglan
 logger = get_logger(__name__)
 
 MAX_RETRIES = 6
+
+
+def sglang_admin_headers(admin_api_key: str | None = None) -> dict[str, str]:
+    """Return bearer headers for SGLang admin endpoints.
+
+    SGLang resolves ``--admin-api-key`` first and otherwise reads
+    ``SGLANG_ADMIN_API_KEY`` when constructing ``ServerArgs``. Control clients
+    must use the same priority so they authenticate against the actual worker
+    configuration.
+    """
+    key = admin_api_key if admin_api_key is not None else os.environ.get("SGLANG_ADMIN_API_KEY")
+    if not key:
+        return {}
+    return {"Authorization": f"Bearer {key}"}
 
 
 @dataclass

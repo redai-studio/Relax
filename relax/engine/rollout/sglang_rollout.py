@@ -64,6 +64,7 @@ from relax.utils.http_utils import (
     is_router_no_available_workers,
     post,
     router_routing_policies,
+    sglang_admin_headers,
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
@@ -1002,7 +1003,8 @@ async def abort(args: Namespace, rollout_id: int) -> tuple[list[list[Sample]], l
 
     urls = await get_router_worker_urls(f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
     logger.info(f"Abort request for {urls}")
-    abort_tasks = [post(f"{url}/abort_request", {"abort_all": True}) for url in urls]
+    abort_headers = sglang_admin_headers(getattr(args, "sglang_admin_api_key", None))
+    abort_tasks = [post(f"{url}/abort_request", {"abort_all": True}, headers=abort_headers) for url in urls]
     partial_genrm = getattr(state, "partial_genrm", None)
     if partial_genrm is not None:
         abort_tasks.append(asyncio.wait_for(partial_genrm.abort_engines(), timeout=60))

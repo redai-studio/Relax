@@ -28,6 +28,14 @@ set -o pipefail
 
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
 
+# SGLang admin endpoints (weight control, cache flush, profiling, abort) require
+# an admin key. Generate one per run when the caller did not provide it; the
+# same variable is forwarded to every worker and consumed by the control clients.
+# Keep the key out of xtrace, like the runtime environment below.
+{ set +x; } 2>/dev/null
+export SGLANG_ADMIN_API_KEY="${SGLANG_ADMIN_API_KEY:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
+{ set -x; } 2>/dev/null
+
 ulimit -n 65535
 
 now=$(date "+%Y-%m-%d_%H:%M:%S")

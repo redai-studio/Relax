@@ -78,12 +78,19 @@ if [ "$MASTER_ADDR" = "$POD_NAME" ]; then
     # ── set entrypoint mode ────────────────────────────────────────────────────
     export RELAX_ENTRYPOINT_MODE="npu-multinode"
 
+    # SGLang admin endpoints require an admin key. Generate one per run when
+    # the caller did not provide it; it is forwarded to every worker below.
+    { set +x; } 2>/dev/null
+    export SGLANG_ADMIN_API_KEY="${SGLANG_ADMIN_API_KEY:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
+    { set -x; } 2>/dev/null
+
     # Runtime env for multi-node
     export RUNTIME_ENV_JSON="{
     \"env_vars\": {
         \"PYTHONUNBUFFERED\": \"1\",
         \"PYTHONPATH\": \"${PYTHONPATH}\",
         \"CUDA_DEVICE_MAX_CONNECTIONS\": \"1\",
+        \"SGLANG_ADMIN_API_KEY\": \"${SGLANG_ADMIN_API_KEY}\",
         \"RAY_OVERRIDE_JOB_RUNTIME_ENV\": \"1\",
         \"MASTER_ADDR\": \"${HOST_IP}\",
         \"RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES\": \"1\"

@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 import ray
 
-from relax.utils.http_utils import _post, is_expected_sglang_499
+from relax.utils.http_utils import _post, is_expected_sglang_499, sglang_admin_headers
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
 from relax.utils.types import Sample
@@ -274,9 +274,16 @@ class PartialGenRM:
         async with httpx.AsyncClient(timeout=10) as control_client:
             while self.active:
                 urls = list(self.active)
+                headers = sglang_admin_headers(getattr(self.args, "sglang_admin_api_key", None))
                 results = await asyncio.gather(
                     *(
-                        _post(control_client, f"{url}/abort_request", {"abort_all": True}, max_retries=1)
+                        _post(
+                            control_client,
+                            f"{url}/abort_request",
+                            {"abort_all": True},
+                            max_retries=1,
+                            headers=headers,
+                        )
                         for url in urls
                     ),
                     return_exceptions=True,

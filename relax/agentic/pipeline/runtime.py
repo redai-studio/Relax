@@ -52,6 +52,7 @@ from relax.utils.http_utils import (
     post,
     router_routing_policies,
     router_worker_base_urls,
+    sglang_admin_headers,
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.multimodal.config import MultimodalConfig
@@ -826,7 +827,8 @@ class SGLangBackendAdapter:
 
     async def _abort_control_headers(self, targets: set[str]) -> dict[str, dict[str, str]]:
         if not os.environ.get("RELAX_HICACHE_ADMIN_KEY_FILE"):
-            return {}
+            headers = sglang_admin_headers(getattr(self._args, "sglang_admin_api_key", None))
+            return {url: headers for url in targets} if headers else {}
 
         # The admin credential is only for confirmed P control endpoints. The
         # legacy URL-only discovery cannot establish a worker's role.

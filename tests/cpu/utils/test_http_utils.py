@@ -16,6 +16,7 @@ from relax.utils.http_utils import (
     is_router_no_available_workers,
     router_worker_base_url,
     router_worker_base_urls,
+    sglang_admin_headers,
 )
 
 
@@ -310,3 +311,19 @@ def test_post_does_fall_back_to_local_on_remote_transport_error(monkeypatch, max
 
     assert result == {"ok": True}
     assert local.calls == 1  # transport fault -> local fallback
+
+
+@pytest.mark.parametrize(
+    "explicit_key,env_key,expected",
+    [
+        (None, None, {}),
+        (None, "env-admin", {"Authorization": "Bearer env-admin"}),
+        ("explicit-admin", "env-admin", {"Authorization": "Bearer explicit-admin"}),
+    ],
+)
+def test_sglang_admin_headers_prefers_explicit_key_then_env(monkeypatch, explicit_key, env_key, expected):
+    if env_key is None:
+        monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", env_key)
+    assert sglang_admin_headers(explicit_key) == expected

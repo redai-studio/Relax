@@ -390,6 +390,35 @@ def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_mod
     assert "SGLANG_DSV4_FP4_EXPERTS" not in os.environ
 
 
+@pytest.mark.parametrize("server_key,env_key", [("genrm-admin", None), (None, "genrm-env")])
+def test_genrm_engine_configures_admin_requests(monkeypatch, sglang_engine_module, server_key, env_key):
+    module = sglang_engine_module
+    server_args = {"node_rank": 0, "host": "127.0.0.1", "port": 5000}
+    if server_key is not None:
+        server_args["admin_api_key"] = server_key
+    if env_key is not None:
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", env_key)
+    else:
+        monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    monkeypatch.setattr(module, "_compute_genrm_server_args", lambda *_args, **_kwargs: (server_args, []))
+    engine = module.GenRMEngine(
+        SimpleNamespace(
+            rollout_external=False,
+            genrm_engine_config={},
+            optimize_routing_replay=False,
+            sglang_external_model_package=None,
+            warm_hf_checkpoint_page_cache=False,
+        ),
+        rank=0,
+    )
+    engine._init_normal = Mock()
+    engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
+    expected_key = server_key or env_key
+    assert engine._admin_request_kwargs.get("headers") == (
+        {"Authorization": f"Bearer {expected_key}"} if expected_key else None
+    )
+
+
 def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module):
     module = sglang_engine_module
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)
@@ -1251,12 +1280,21 @@ def test_file_hicache_config_enables_versioned_weight_control(
     )
 
 
-@pytest.mark.parametrize("admin_key", [None, "normal-admin-key"])
-def test_normal_engine_reuses_server_admin_key_for_control_requests(monkeypatch, sglang_engine_module, admin_key):
+@pytest.mark.parametrize(
+    "admin_key,env_key",
+    [(None, None), ("normal-admin-key", None), (None, "env-admin-key")],
+)
+def test_normal_engine_reuses_server_admin_key_for_control_requests(
+    monkeypatch, sglang_engine_module, admin_key, env_key
+):
     module = sglang_engine_module
     server_args = {"node_rank": 0, "host": "worker", "port": 8000}
     if admin_key is not None:
         server_args["admin_api_key"] = admin_key
+    if env_key is not None:
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", env_key)
+    else:
+        monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
     monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
     args = SimpleNamespace(
         fully_async=True, rollout_external=True, sglang_router_ip="router", sglang_router_port=30000
@@ -1266,7 +1304,8 @@ def test_normal_engine_reuses_server_admin_key_for_control_requests(monkeypatch,
     engine.get_pid_and_node_id = lambda: {}
     engine.init("worker:8001", 8000, 8002, host="worker", skip_dcs_registration=True)
 
-    expected_headers = {"Authorization": f"Bearer {admin_key}"} if admin_key else None
+    expected_key = admin_key or env_key
+    expected_headers = {"Authorization": f"Bearer {expected_key}"} if expected_key else None
     assert engine._admin_request_kwargs.get("headers") == expected_headers
 
     response = Mock()

@@ -15,7 +15,7 @@ import torch
 
 from relax.utils import device as device_utils
 from relax.utils.env import Envs
-from relax.utils.http_utils import get_router_worker_urls
+from relax.utils.http_utils import get_router_worker_urls, sglang_admin_headers
 from relax.utils.logging_utils import get_logger
 from relax.utils.memory_utils import print_memory
 
@@ -381,10 +381,11 @@ async def start_sglang_profile(args, rollout_id: int) -> None:
         f"Starting SGLang profiling on {len(urls)} engines for rollout step {rollout_id}, "
         f"output_dir={step_dir}, num_steps={num_steps}"
     )
+    headers = sglang_admin_headers(getattr(args, "sglang_admin_api_key", None))
     tasks = []
     for i, url in enumerate(urls):
         payload = {**base_payload, "profile_prefix": f"engine{i}"}
-        tasks.append(post(f"{url}/start_profile", payload))
+        tasks.append(post(f"{url}/start_profile", payload, headers=headers))
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for url, result in zip(urls, results, strict=False):
         if isinstance(result, BaseException):
@@ -407,7 +408,8 @@ async def stop_sglang_profile(args, rollout_id: int) -> None:
 
     urls = await _get_sglang_worker_urls(args)
     logger.info(f"Stopping SGLang profiling on {len(urls)} engines for rollout step {rollout_id}")
-    tasks = [post(f"{url}/stop_profile", {}) for url in urls]
+    headers = sglang_admin_headers(getattr(args, "sglang_admin_api_key", None))
+    tasks = [post(f"{url}/stop_profile", {}, headers=headers) for url in urls]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for url, result in zip(urls, results, strict=False):
         if isinstance(result, BaseException):

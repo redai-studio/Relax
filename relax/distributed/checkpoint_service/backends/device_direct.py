@@ -41,7 +41,7 @@ from relax.distributed.checkpoint_service.config import BackendType, RoleInfo
 from relax.utils.device import device_module
 from relax.utils.distributed_utils import get_gloo_group, init_process_group
 from relax.utils.env import Envs
-from relax.utils.http_utils import _wrap_ipv6
+from relax.utils.http_utils import _wrap_ipv6, sglang_admin_headers
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     LORA_ADAPTER_NAME,
@@ -404,7 +404,9 @@ class DeviceDirectBackend(CommBackend):
         """
         logger.info(f"Creating {len(rollout_topology)} RolloutEngine actors...")
         for rank, node_info in rollout_topology.items():
-            actor = RolloutEngine.options(**with_control_plane_affinity(self.args)).remote(int(rank), node_info)
+            actor = RolloutEngine.options(**with_control_plane_affinity(self.args)).remote(
+                int(rank), node_info, getattr(self.args, "sglang_admin_api_key", None)
+            )
             self.rollout_engines[int(rank)] = actor
             logger.info(f"Created RolloutEngine actor for rank {rank}")
 
@@ -1732,24 +1734,27 @@ class RolloutEngine:
     Encapsulates HTTP communication with a specific rollout endpoint.
     """
 
-    def __init__(self, rank: int, node_info: Dict[str, Any]):
+    def __init__(self, rank: int, node_info: Dict[str, Any], admin_api_key: str | None = None):
         """Initialize RolloutEngine actor.
 
         Args:
             rank: Rank/index of this rollout node
             node_info: Dict with 'ip' and 'port' keys
+            admin_api_key: Explicit SGLang admin key, if configured
         """
         self.rank = rank
         self.node_info = node_info
         self.base_url = f"http://{node_info['ip']}:{node_info['port']}"
         self._hicache_weight_namespace = None
-        self._admin_request_kwargs = {}
-        if node_info.get("metadata", {}).get("weight_versioned_hicache"):
+        explicit_admin_key = admin_api_key or (node_info.get("metadata") or {}).get("admin_api_key")
+        if (node_info.get("metadata") or {}).get("weight_versioned_hicache"):
             from relax.backends.sglang.hicache_weight_namespace import HiCacheWeightNamespace, load_hicache_admin_key
 
             admin_key = load_hicache_admin_key()
-            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
+            explicit_admin_key = admin_key
             self._hicache_weight_namespace = HiCacheWeightNamespace(self.base_url, admin_api_key=admin_key)
+        admin_headers = sglang_admin_headers(explicit_admin_key)
+        self._admin_request_kwargs = {"headers": admin_headers} if admin_headers else {}
         logger.info(f"RolloutEngine #{self.rank} initialized for {self.base_url}")
 
     def health(self, timeout: float = 5.0, generate: bool = True) -> bool:
