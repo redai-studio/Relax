@@ -1,0 +1,7 @@
+sft_updates:
+  directory: update-control
+  poll_every: 1
+  capture_model_inputs: true
+  trusted_artifact_inbox: artifacts
+  runtime_swiglu_levels: [3, 4]
+  rollback_depth: 2

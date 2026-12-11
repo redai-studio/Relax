@@ -51,6 +51,7 @@ def update_block(guard):
         errors = []
         context = dict(
             optimizer=optimizer,
+            observation=None,
             opt_param_scheduler=scheduler,
             model=chunks,
             args=SimpleNamespace(check_for_nan_in_loss_and_grad=False),
@@ -321,7 +322,20 @@ def test_real_mcore_chain_guard_survives_checkpoint_and_skips_all_children(tmp_p
         method = chain.get_grad_norm
         for child in children:
             child.param.grad = torch.tensor([0.1, -0.2])
-        assert chain.step()[0]
+        from relax.hot_tune.sft.megatron.trial_step import StepObservation
+        from relax.hot_tune.sft.trial import SFTTrialRejected
+
+        group = torch.distributed.group.WORLD
+        losses = [{"keys": ["loss"], "values": torch.tensor([4.0, 8.0])}]
+        trial = {"policy": {"loss_bounds": [0.0, 1.0], "grad_norm_bounds": [0.0, 10.0]}}
+        with pytest.raises(SFTTrialRejected):
+            StepObservation(group, trial).optimizer_step(chain, losses, group)
+        assert all(not child.optimizer.state for child in children)
+        assert chain.get_grad_norm is method
+        baseline = StepObservation(group, None)
+        assert baseline.optimizer_step(chain, losses, group)[0]
+        assert baseline.result.optimizer_updated and baseline.result.loss == 2.0
+        assert baseline.result.grad_norm == pytest.approx((2 * (0.1**2 + 0.2**2)) ** 0.5)
         state = copy.deepcopy(chain.state_dict())
         chain.load_state_dict(state)
         install_nonfinite_guard(chain, model, process_group=torch.distributed.group.WORLD)

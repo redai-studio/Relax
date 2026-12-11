@@ -263,6 +263,9 @@ def sft_task_name(args: Namespace, *, component: str = "actor") -> str:
     when consuming). Both use ``sft_train`` for offline training.
     """
     if is_offline_mode(args):
+        generation = getattr(args, "_sft_executor_generation", None)
+        if generation is not None:
+            return f"sft_train:executor{generation}:dp{args.data_parallel_size}"
         return "sft_train"
     if component == "actor":
         return "train_actor"

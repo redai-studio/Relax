@@ -150,16 +150,17 @@ def complete_inference_step(
     has_rollout: bool,
     managed: bool,
     settle: Callable[[list], list] = wait_all,
-) -> None:
-    """Coordinate the same post-training stages with or without recovery."""
+) -> bool:
+    """Coordinate post-training stages and report whether rollout received
+    weights."""
     if is_offline_mode(config):
         if not overlaps_sft_step_tail(config):
             settle(train_group.async_inference_call("finish_training_metrics", step))
             settle(train_group.async_inference_call("evaluate_after_training", step))
-        return
+        return False
     if not has_rollout or config.debug_train_only or config.debug_rollout_only:
         settle(train_group.async_inference_call("finish_training_metrics", step))
-        return
+        return False
     asynchronous = config.fully_async or config.hybrid
     if asynchronous:
         wait_for_previous_eval()
@@ -169,7 +170,7 @@ def complete_inference_step(
         if config.hybrid and actor_fwd_only:
             _end_rollout_update(config, step, managed=managed)
             settle(train_group.async_inference_call("finish_training_metrics", step))
-            return
+            return False
     if config.fully_async and not config.hybrid:
         refs = train_group.async_update_weights_fully_async(
             step, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only
@@ -185,3 +186,4 @@ def complete_inference_step(
         wait_for_previous_eval()
     if asynchronous:
         settle(train_group.async_inference_call("finish_training_metrics", step))
+    return not asynchronous or not actor_fwd_only

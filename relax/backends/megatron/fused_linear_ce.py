@@ -40,9 +40,17 @@ def _hopper_runtime_available() -> bool:
 
 
 def supported(
-    layer: Any, hidden: torch.Tensor, weight: torch.Tensor | None, gather_output: bool | None = None
+    layer: Any,
+    hidden: torch.Tensor,
+    weight: torch.Tensor | None,
+    gather_output: bool | None = None,
+    *,
+    enabled: bool | None = None,
+    check_backend: bool = True,
 ) -> bool:
-    if not Envs.RELAX_SFT_FUSED_LINEAR_CE or not hidden.is_cuda or weight is None:
+    if enabled is None:
+        enabled = Envs.RELAX_SFT_FUSED_LINEAR_CE
+    if not enabled or not hidden.is_cuda or weight is None:
         return False
     from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 
@@ -83,9 +91,10 @@ def supported(
             return False
     if getattr(layer.config, "defer_embedding_wgrad_compute", False):
         return False
-    architecture = torch.cuda.get_device_capability(hidden.device)[0]
-    if architecture not in (9, 10) or (architecture == 9 and not _hopper_runtime_available()):
-        return False
+    if check_backend:
+        architecture = torch.cuda.get_device_capability(hidden.device)[0]
+        if architecture not in (9, 10) or (architecture == 9 and not _hopper_runtime_available()):
+            return False
     return (
         hidden.device == weight.device
         and weight.dtype == torch.bfloat16

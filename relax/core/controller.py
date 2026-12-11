@@ -443,12 +443,16 @@ class Controller:
                     tp_size=self.config.tensor_model_parallel_size,
                     global_batch_size=self.config.global_batch_size,
                 )
+            elif (getattr(self.config, "sft_updates", None) or {}).get("parallel_topology"):
+                from relax.hot_tune.sft.topology_sampler import SFTTopologySampler
+
+                sampler = SFTTopologySampler(self.config.n_samples_per_prompt, dp_size)
             else:
                 sampler = SeqlenBalancedSampler(
                     n_samples_per_prompt=self.config.n_samples_per_prompt,
                     dp_size=dp_size,
                 )
-            logger.info(f"Using SeqlenBalancedSampler with dp_size={dp_size}")
+            logger.info("Using %s with dp_size=%s", type(sampler).__name__, dp_size)
         elif getattr(self.config, "balance_data", False):
             sampler = IdentityWindowSampler(dp_size=dp_size, placement="balanced")
             logger.info(f"Using IdentityWindowSampler with balanced row placement, dp_size={dp_size}")

@@ -49,6 +49,7 @@ def make_args(**overrides):
         ({"multimodal_keys": {"image": "images"}}, False, True, True),
         ({"pipeline_model_parallel_size": 2}, False, True, False),
         ({"context_parallel_size": 2}, False, True, False),
+        ({"sft_updates": {"parallel_topology": {"timeout": 300}}}, False, True, False),
         ({"virtual_pipeline_model_parallel_size": 2}, False, True, False),
         ({"dynamic_context_parallel": True}, False, True, False),
         ({"distributed_backend": "hccl"}, False, True, False),

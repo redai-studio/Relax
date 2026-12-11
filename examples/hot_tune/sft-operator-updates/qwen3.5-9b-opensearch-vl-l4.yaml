@@ -1,0 +1,6 @@
+sft_updates:
+  directory: update-control
+  poll_every: 1
+  target_factory: sft_hot_experiments.targets.register
+sft_operator_experiment:
+  level: 4

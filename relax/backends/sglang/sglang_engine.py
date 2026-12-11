@@ -364,7 +364,13 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
-def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
+def _launch_server_with_patches(
+    server_args: ServerArgs,
+    parent_pid: int,
+    reference_publication: bool = False,
+    running_limit: int | None = None,
+    gdn_operator_update: bool = False,
+):
     """Launch the server with the capture hooks configured by its engine."""
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
@@ -385,6 +391,21 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
         }
     elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
         launch_kwargs["run_scheduler_process_func"] = _patched_run_scheduler_process
+    if running_limit is not None:
+        from relax.hot_tune.rollout.sglang_limits import run_scheduler_with_running_limit
+
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            run_scheduler_with_running_limit,
+            initial=running_limit,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
+    if gdn_operator_update:
+        from relax.hot_tune.rollout.sglang_gdn import run_scheduler_with_operator_update
+
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            run_scheduler_with_operator_update,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
     if Envs.RELAX_MODEL_LOADING_TIMEOUT_S > 0:
         launch_kwargs["run_scheduler_process_func"] = functools.partial(
             _run_scheduler_with_model_loading_timeout,
@@ -422,7 +443,13 @@ def _resolve_external_model_arch(package_name):
     return None
 
 
-def launch_server_process(server_args: ServerArgs, *, reference_publication: bool = False) -> multiprocessing.Process:
+def launch_server_process(
+    server_args: ServerArgs,
+    *,
+    reference_publication: bool = False,
+    running_limit: int | None = None,
+    gdn_operator_update: bool = False,
+) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
     # Each SGLang patch is controlled by its own env flag and applied
@@ -437,9 +464,10 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
         f"routing_replay={optimize}, per_pos_token_ids={per_pos}"
     )
 
-    p = multiprocessing.Process(
-        target=_launch_server_with_patches, args=(server_args, os.getpid(), reference_publication)
-    )
+    target = _launch_server_with_patches
+    if running_limit is not None or gdn_operator_update:
+        target = functools.partial(target, running_limit=running_limit, gdn_operator_update=gdn_operator_update)
+    p = multiprocessing.Process(target=target, args=(server_args, os.getpid(), reference_publication))
     p.start()
 
     if server_args.node_rank != 0:
@@ -763,12 +791,22 @@ class SGLangEngine(RayActor):
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
+        rollout_updates = getattr(self.args, "_rollout_update_pool", False)
+        running_limit = None
+        if rollout_updates and Envs.RELAX_ROLLOUT_RUNNING_CAPACITY:
+            running_limit = server_args_dict["max_running_requests"]
+            server_args_dict["max_running_requests"] = max(running_limit, Envs.RELAX_ROLLOUT_RUNNING_CAPACITY)
         server_args = ServerArgs(**server_args_dict)
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        self.process = launch_server_process(server_args, reference_publication=reference_publication)
+        launch_options = {"reference_publication": reference_publication}
+        if running_limit is not None:
+            launch_options["running_limit"] = running_limit
+        if rollout_updates and Envs.RELAX_ROLLOUT_GDN_UPDATE:
+            launch_options["gdn_operator_update"] = True
+        self.process = launch_server_process(server_args, **launch_options)
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False
@@ -1153,6 +1191,11 @@ class SGLangEngine(RayActor):
         _, alive = psutil.wait_procs(processes, timeout=timeout)
         if alive:
             raise RuntimeError(f"SGLang server processes did not exit: {[child.pid for child in alive]}")
+
+    def shutdown_for_rollout_update(self) -> None:
+        process = getattr(self, "process", None)
+        if process is not None and process.is_alive():
+            self.shutdown_for_recovery()
 
     def __del__(self):
         """Safety net: kill SGLang child processes when the actor is garbage-

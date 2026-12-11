@@ -148,6 +148,9 @@ class SFTImagePrefetch:
                 module = getattr(module, "module", None)
         return False
 
+    def prestart(self) -> list[Future]:
+        return self._ensure_pool().prestart()
+
     def _ensure_pool(self) -> "ProcessorPool":
         """Pool of rebuild workers for the vision ranks; each loads the
         processor once."""

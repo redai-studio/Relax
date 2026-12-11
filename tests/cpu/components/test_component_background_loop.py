@@ -4,6 +4,8 @@ import asyncio
 import importlib
 import threading
 from argparse import Namespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
@@ -102,6 +104,21 @@ async def test_component_success_preserves_step_heartbeat_and_reset(component):
             partition_id="train_0", task_name="train_actor" if component.role == "actor" else "actor_log_probs"
         )
     assert await component._loop_runner.join(1)
+
+
+@pytest.mark.parametrize("component", [("actor", "Actor")], indirect=True)
+async def test_actor_discards_session_shard_cache_when_training_finishes(component, tmp_path: Path) -> None:
+    cache = TemporaryDirectory(dir=tmp_path)
+    shard = Path(cache.name) / "tp-0.pt"
+    shard.write_bytes(b"trial weight shard")
+    component._sft_weight_cache = cache
+    component._execute_training = Mock(return_value=False)
+
+    await component.run()
+
+    assert component.step == component.config.num_rollout
+    assert not shard.exists()
+    assert component._sft_weight_cache is None
 
 
 @pytest.mark.parametrize("component", [("actor", "Actor")], indirect=True)

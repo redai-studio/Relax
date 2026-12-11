@@ -13,10 +13,10 @@ def skip_nonfinite_enabled() -> bool:
     return os.environ.get("RELAX_SKIP_NONFINITE_GRAD", "0") == "1"
 
 
-def configure_nonfinite_guard(args: object) -> bool:
+def configure_nonfinite_guard(args: object, *, enabled: bool = False) -> bool:
     """Select step-level handling before DDP constructs its gradient
     buckets."""
-    if not skip_nonfinite_enabled() or getattr(args, "only_load_weight", False):
+    if not (enabled or skip_nonfinite_enabled()) or getattr(args, "only_load_weight", False):
         return False
     if not getattr(args, "bf16", False) or getattr(args, "fp16", False):
         raise ValueError("Nonfinite step skipping currently requires BF16 (no dynamic loss scaler)")

@@ -389,6 +389,55 @@ def test_get_data_iterator_balance_data_without_boundaries_uses_regular_steps(mo
     assert num_microbatches == [2, 2]
 
 
+def test_get_data_iterator_resident_cp_subgroups_consume_disjoint_samples(monkeypatch):
+    data_module = _load_data_module(monkeypatch)
+    physical_dp = object()
+    dp_cp = object()
+    monkeypatch.setattr(data_module.mpu, "get_data_parallel_world_size", lambda **kwargs: 2, raising=False)
+    monkeypatch.setattr(
+        data_module.mpu,
+        "get_data_parallel_group",
+        lambda with_context_parallel=False: dp_cp if with_context_parallel else physical_dp,
+        raising=False,
+    )
+    monkeypatch.setattr(data_module.mpu, "get_virtual_pipeline_model_parallel_world_size", lambda: None, raising=False)
+    monkeypatch.setattr(data_module.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(data_module.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    reduction_groups = []
+    monkeypatch.setattr(
+        data_module.dist, "all_reduce", lambda tensor, op=None, group=None: reduction_groups.append(group)
+    )
+
+    args = Namespace(
+        balance_data=True,
+        global_batch_size=8,
+        use_dynamic_batch_size=True,
+        partial_rollout=False,
+        qkv_format="thd",
+        allgather_cp=False,
+        max_tokens_per_gpu=64,
+        sft_packing_strategy="binpack",
+        dynamic_context_parallel=True,
+        _sft_resident_cp_size=1,
+    )
+    batch = {
+        "total_lengths": [8, 1, 17, 6, 7, 15, 5, 2],
+        "sample_ids": list(range(8)),
+        data_module.ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY: [4, 4],
+        data_module.ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY: [8, 8],
+    }
+    rows_by_rank = []
+    for rank in range(2):
+        monkeypatch.setattr(data_module.mpu, "get_context_parallel_rank", lambda: rank, raising=False)
+        iterators, counts = data_module.get_data_iterator(args, object(), batch)
+        assert counts == [1, 1]
+        rows_by_rank.append([iterators[0].get_next(["sample_ids"])["sample_ids"] for _ in counts])
+
+    for step in range(2):
+        assert sorted(rows_by_rank[0][step] + rows_by_rank[1][step]) == list(range(4 * step, 4 * (step + 1)))
+    assert reduction_groups == [physical_dp, dp_cp, physical_dp, dp_cp]
+
+
 @pytest.mark.parametrize("cp_size", [1, 8])
 @pytest.mark.parametrize("text_only", [False, True])
 def test_sft_multimodal_metrics_include_text_samples(monkeypatch, cp_size, text_only):

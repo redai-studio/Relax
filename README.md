@@ -56,6 +56,7 @@ ______________________________________________________________________
 
 | 📣 Updates                                                                                                                                                                                                    |
 | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **\[12/11/2026\]** 🔥 With [Hot-Tuning](docs/en/guide/hot-tuning.md), Relax can swap SFT operators and change rollout tensor parallelism without restarting the job!                                          |
 | **\[08/20/2026\]** 🧠 Added **M2PO**, **RLOO**, and two **REINFORCE++** variants, with runnable RLOO and REINFORCE++ recipes plus an [Algorithm Reference](docs/en/examples/algorithms.md) covering all four. |
 | **\[08/19/2026\]** 🤖 Added multi-agent training with multi-context trajectory export and a [Search-R1 reference recipe](examples/search_r1/).                                                                |
 | **\[08/18/2026\]** 🪶 LoRA RL now supports MoE models in both adapter and merge workflows. See the [LoRA Training Guide](docs/en/guide/low-rank-adaptation-training.md).                                      |

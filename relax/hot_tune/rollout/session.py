@@ -1,0 +1,270 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+import time
+from pathlib import Path
+from typing import Any
+
+from relax.hot_tune.state import JobUpdateState, publish_json, read_json, request_file
+
+from .parallelism import RolloutParallelism
+from .targets import (
+    CONCURRENCY_TARGET,
+    ENGINE_FIELDS,
+    ENGINE_TARGET,
+    GDN_TARGET,
+    REFILL_TARGET,
+    ROUTER_TARGET,
+    SYNC_TARGET,
+    TP_TARGET,
+    TP_WIDTHS,
+    validate_candidate,
+)
+
+
+class RolloutUpdateSession:
+    """Consume decisions at the rollout weight-sync boundary."""
+
+    def __init__(self, directory: Path, parallelism: RolloutParallelism) -> None:
+        self.directory = directory
+        self.state = JobUpdateState(directory)
+        self.parallelism = parallelism
+        self.request: dict[str, Any] | None = None
+        self.decision: dict | None = None
+        self.args = parallelism.manager.args
+        self.refill = self.args.over_sampling_batch_size
+        self.sync_interval = 1
+        self.last_synced_step: int | None = None
+        self.state.initialize()
+
+    def targets(self) -> dict:
+        targets = {CONCURRENCY_TARGET: {"request_concurrency": self.parallelism.concurrency}}
+        if self.parallelism.router_canary is not None:
+            targets[ROUTER_TARGET] = {"policy": "power_of_two", "percent": self.parallelism.router_canary.percent}
+        elif self.parallelism.operator_digest is not None:
+            from .sglang_gdn import IMPLEMENTATIONS
+
+            targets[GDN_TARGET] = {
+                "operator_digest": list(IMPLEMENTATIONS),
+                "active": self.parallelism.operator_digest,
+            }
+        else:
+            targets[ENGINE_TARGET] = list(ENGINE_FIELDS)
+            if not self.parallelism.running_capacity:
+                targets[TP_TARGET] = {"tp": list(TP_WIDTHS)}
+        if self.args.hybrid:
+            targets[REFILL_TARGET] = {"over_sampling_batch_size": self.refill}
+            targets[SYNC_TARGET] = {"update_weights_interval": self.sync_interval}
+        return targets
+
+    def _read(self, identifier: str, kind: str) -> dict | None:
+        return read_json(request_file(self.directory, identifier, kind))
+
+    def _write(self, receipt: dict) -> None:
+        publish_json(request_file(self.directory, receipt["id"], "receipt"), receipt)
+
+    def snapshot(self) -> dict:
+        return {
+            **self.state.read(),
+            "targets": self.targets(),
+            "layout": self.parallelism.layout(),
+        }
+
+    def plan(self, identifier: str) -> None:
+        with self.state.locked():
+            if self._read(identifier, "receipt") is not None:
+                return
+            request = self._read(identifier, "request")
+            if request is None or request["action"] != "plan":
+                raise ValueError("Unknown rollout plan")
+            candidate = request["candidate"]
+            revision = self.state.read()["active_revision"]
+            receipt = {"id": identifier, "active_revision": revision, "phase": "refused"}
+            try:
+                if request["expected_revision"] != revision:
+                    raise ValueError("Active revision changed")
+                target = request["target"]
+                if target not in self.targets():
+                    raise ValueError(f"Rollout target {target} is unavailable for this job")
+                validate_candidate(target, candidate)
+                if target == TP_TARGET:
+                    previous = {"tp": self.parallelism.source}
+                elif target == CONCURRENCY_TARGET:
+                    previous = {"request_concurrency": self.parallelism.concurrency}
+                elif target == GDN_TARGET:
+                    previous = {"operator_digest": self.parallelism.operator_digest}
+                elif target == ROUTER_TARGET:
+                    previous = {"percent": self.parallelism.router_canary.percent}
+                elif target == REFILL_TARGET:
+                    if candidate["over_sampling_batch_size"] < self.args.rollout_batch_size:
+                        raise ValueError("Refill size must cover one rollout batch")
+                    previous = {"over_sampling_batch_size": self.refill}
+                elif target == SYNC_TARGET:
+                    if candidate["update_weights_interval"] > max(1, self.args.max_staleness):
+                        raise ValueError("Weight sync interval exceeds this job's staleness limit")
+                    previous = {"update_weights_interval": self.sync_interval}
+                else:
+                    previous = self.parallelism.engine_settings(candidate)
+                if candidate == previous:
+                    raise ValueError("Candidate is already active")
+                receipt.update(
+                    phase="planned",
+                    target=target,
+                    previous=previous,
+                    candidate=candidate,
+                    boundary="weight_sync",
+                )
+            except ValueError as error:
+                receipt["error"] = str(error)
+            self._write(receipt)
+
+    def _admit(self, *, cadence_boundary: bool = False) -> None:
+        with self.state.locked():
+            if self.request is not None:
+                return
+            state = self.state.read()
+            request = read_json(self.directory / "pending.json")
+            if (
+                state["closed"]
+                or request is None
+                or request["action"] == "plan"
+                or self._read(request["id"], "receipt") is not None
+            ):
+                return
+            if request["action"] == "rollback":
+                receipt = self._read(request["update_id"], "receipt")
+                previous, candidate = receipt["candidate"], receipt["previous"]
+            else:
+                receipt = self._read(request["plan_id"], "receipt")
+                previous, candidate = receipt["previous"], receipt["candidate"]
+            target = receipt["target"]
+            if (target == SYNC_TARGET) != cadence_boundary:
+                return
+            next_revision = state["active_revision"] + 1
+            if target == TP_TARGET:
+                self.parallelism.schedule(candidate["tp"], revision=next_revision)
+            elif target == ENGINE_TARGET and not self.parallelism.can_update_running_limit(candidate):
+                self.parallelism.schedule(self.parallelism.source, revision=next_revision, engine_settings=candidate)
+            self.decision = {"target": target, "candidate": candidate, "previous": previous}
+            self.request = request
+            self.state.begin_switch(state)
+            self._write({"id": request["id"], "phase": "switching", "active_revision": state["active_revision"]})
+
+    async def prepare(self) -> bool:
+        if not self.parallelism.manager.training_weight_updating:
+            return False
+        self._admit()
+        if self.request is None or self.decision["target"] == SYNC_TARGET:
+            return False
+        if self.decision["target"] == CONCURRENCY_TARGET:
+            await self.parallelism.resize_dispatch(self.decision["candidate"]["request_concurrency"])
+            self._finish("applied")
+            return False
+        if self.decision["target"] == GDN_TARGET:
+            receipts, error = await self.parallelism.update_gdn(self.decision["candidate"]["operator_digest"])
+            if error is None:
+                self._finish("applied", receipts=receipts)
+            else:
+                self._finish("recovered", receipts=receipts, error=error)
+            return False
+        if self.decision["target"] == ENGINE_TARGET and self.parallelism.can_update_running_limit(
+            self.decision["candidate"]
+        ):
+            limit = self.decision["candidate"]["max_running_requests"]
+            receipts, error = await self.parallelism.update_running_limit(limit)
+            if error is None:
+                self._finish("applied", receipts=receipts)
+            else:
+                self._finish("recovered", receipts=receipts, error=error)
+            return False
+        if self.decision["target"] == ROUTER_TARGET:
+            canary = self.parallelism.router_canary
+            percent = self.decision["candidate"]["percent"]
+            try:
+                if percent:
+                    await canary.validate(self.parallelism.router_url, timeout=5)
+            except TimeoutError as error:
+                self._finish("refused", error=str(error))
+            else:
+                canary.percent = percent
+                self._finish("applied", policy="power_of_two")
+            return False
+        if self.decision["target"] == REFILL_TARGET:
+            self.refill = self.decision["candidate"]["over_sampling_batch_size"]
+            self._finish("applied")
+            return False
+        prepared = await self.parallelism.prepare()
+        self._finish_if_ready()
+        return prepared
+
+    def weight_sync_due(self, step: int) -> bool:
+        self._admit(cadence_boundary=True)
+        pending = read_json(self.directory / "pending.json")
+        return (
+            self.request is not None
+            or bool(pending and pending["action"] != "plan" and not self._read(pending["id"], "receipt"))
+            or self.last_synced_step is None
+            or step + 1 >= self.args.num_rollout
+            or step - self.last_synced_step >= self.sync_interval
+        )
+
+    def report_weight_sync(self, step: int) -> None:
+        self.last_synced_step = step
+        if self.decision is not None and self.decision["target"] == SYNC_TARGET:
+            self.sync_interval = self.decision["candidate"]["update_weights_interval"]
+            self._finish("applied", weight_sync_step=step)
+
+    async def publish(self, weight: str, recipients: list[str]) -> bool:
+        published = await self.parallelism.publish(weight, recipients)
+        self._finish_if_ready()
+        return published
+
+    def _finish_if_ready(self) -> None:
+        parallelism = self.parallelism
+        if parallelism.status == "succeeded":
+            self._finish("applied", receipts=parallelism.receipts, timings=parallelism.timings)
+        elif parallelism.status == "failed":
+            self._finish(
+                "recovered" if parallelism.receipts else "refused",
+                receipts=parallelism.receipts,
+                timings=parallelism.timings,
+                error=parallelism.error,
+            )
+
+    def _finish(self, phase: str, **evidence: Any) -> None:
+        request = self.request
+        rollback_of = request.get("update_id") if phase == "applied" else None
+        receipt = {
+            "id": request["id"],
+            "phase": "rolled_back" if rollback_of else phase,
+            **self.decision,
+            "layout": self.parallelism.layout(),
+            "elapsed_seconds": (time.time_ns() - request["submitted_ns"]) / 1e9,
+            **evidence,
+        }
+        self.state.commit(
+            request["expected_revision"],
+            receipt,
+            topology=True,
+            rollback_of=rollback_of,
+            recovered=phase != "applied",
+        )
+        self.request = None
+        self.decision = None
+
+    async def sync_failed(self, error: str) -> None:
+        await self.parallelism.sync_failed()
+        self.close(error)
+
+    def close(self, error: str = "Job ended before the rollout update completed") -> None:
+        if self.request is not None:
+            self._write(
+                {
+                    "id": self.request["id"],
+                    "phase": "failed",
+                    "active_revision": self.request["expected_revision"],
+                    "error": error,
+                    "timings": self.parallelism.timings,
+                }
+            )
+        state = self.state.read()
+        self.state.close(state["active_revision"], switching=bool(state.get("switching")))

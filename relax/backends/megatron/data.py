@@ -508,7 +508,12 @@ def get_batch(
         # estimate CP (fewer DP subdivisions) and lose forward-only throughput. Falls back to
         # args.max_tokens_per_gpu when the iterator didn't record one.
         mt = getattr(data_iterator, "max_tokens_per_gpu", None) or get_args().max_tokens_per_gpu
-        cp_size = dynamic_cp_split_data(batch, mt)
+        fixed_cp_size = getattr(data_iterator, "fixed_context_parallel_size", None)
+        if fixed_cp_size is None:
+            cp_size = dynamic_cp_split_data(batch, mt)
+        else:
+            cp_size = fixed_cp_size
+            get_args()._sft_resident_cp_microbatches += 1
         batch["dynamic_cp_size"] = cp_size
         cp_group = mpu.get_dynamic_data_context_parallel_groups(group_size=cp_size)
         cp_rank = dist.get_rank(cp_group)
@@ -1059,6 +1064,7 @@ class DataIterator:
         micro_batch_indices: list[list[int]] | None = None,
         max_tokens_per_gpu: int | None = None,
         dummy_micro_batch_offsets: set[int] | None = None,
+        fixed_context_parallel_size: int | None = None,
     ) -> None:
         """Initialize an iterator over `rollout_data`.
 
@@ -1079,6 +1085,7 @@ class DataIterator:
         self.micro_batch_indices = micro_batch_indices
         self.max_tokens_per_gpu = max_tokens_per_gpu
         self.dummy_micro_batch_offsets = dummy_micro_batch_offsets or set()
+        self.fixed_context_parallel_size = fixed_context_parallel_size
         assert micro_batch_size is None or micro_batch_indices is None
         self.offset = 0
 
@@ -1277,6 +1284,8 @@ def get_data_iterator(
     model: torch.nn.Module | Sequence[torch.nn.Module],
     rollout_data: RolloutBatch,
     max_tokens_per_gpu: int | None = None,
+    *,
+    packing_strategy: str | None = None,
 ) -> tuple[list[DataIterator], list[int]]:
     """Create iterators and a micro-batch schedule for a rollout step.
 
@@ -1369,6 +1378,39 @@ def get_data_iterator(
     if step_local_sample_counts is None:
         step_local_sample_counts = [num_local_gbs for _ in range(num_steps_per_rollout)]
 
+    fixed_cp_size = getattr(args, "_sft_resident_cp_size", None)
+    if fixed_cp_size is not None:
+        subdivisions = cp_size // fixed_cp_size
+        if any(count % subdivisions for count in step_local_sample_counts):
+            raise ValueError("Resident CP requires each physical DP batch to divide evenly among its active CP groups")
+        if subdivisions > 1:
+            subgroup = mpu.get_context_parallel_rank() // fixed_cp_size
+            selected = []
+            start = 0
+            for count in step_local_sample_counts:
+                lengths = rollout_data["total_lengths"][start : start + count]
+                partitions = get_seqlen_balanced_partitions(lengths, subdivisions, equal_size=True)
+                selected.extend(start + index for index in partitions[subgroup])
+                start += count
+            sample_count_keys = {
+                ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY,
+                ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY,
+                ROLLOUT_MINI_PROMPT_GROUP_COUNTS_KEY,
+            }
+            rollout_data = {
+                key: [value[index] for index in selected]
+                if key not in sample_count_keys
+                and isinstance(value, (list, tuple))
+                and len(value) == num_local_samples
+                else value
+                for key, value in rollout_data.items()
+            }
+            step_local_sample_counts = [count // subdivisions for count in step_local_sample_counts]
+            rollout_data[ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY] = step_local_sample_counts
+            num_local_samples = len(selected)
+        dp_group = mpu.get_data_parallel_group(with_context_parallel=True)
+        cp_size = fixed_cp_size
+
     if step_global_sample_counts is None and global_batch_size != args.global_batch_size:
         step_global_sample_counts = [global_batch_size for _ in range(num_steps_per_rollout)]
     if step_global_sample_counts is not None:
@@ -1396,6 +1438,7 @@ def get_data_iterator(
                     micro_batch_indices,
                     max_tokens_per_gpu=max_tokens_per_gpu,
                     dummy_micro_batch_offsets=dummy_micro_batch_offsets,
+                    fixed_context_parallel_size=fixed_cp_size,
                 )
             )
         return data_iterator
@@ -1429,7 +1472,7 @@ def get_data_iterator(
         micro_batch_token_capacity = _get_micro_batch_token_capacity(args, _max_tokens, cp_size)
         # calculate the number of mirobatches for each step
         samples = rollout_data["total_lengths"]
-        packing_strategy = args.sft_packing_strategy
+        packing_strategy = packing_strategy or args.sft_packing_strategy
         assert len(samples) == num_local_samples
         # Bridge pads each THD document before CP splitting, including text-only
         # batches of VL models. Plan with those physical lengths as well.

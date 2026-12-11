@@ -45,14 +45,18 @@ class TrainRayActor(RayActor):
                 start_port=random.randint(20000, 21000)
             )
 
-        os.environ["MASTER_ADDR"] = self.master_addr
-        os.environ["MASTER_PORT"] = str(self.master_port)
+        self.set_group_rendezvous(self.master_addr, self.master_port)
         os.environ["WORLD_SIZE"] = str(self._world_size)
         os.environ["RANK"] = str(self._rank)
         # TODO: currently this doesn't work as ray has already set torch.cuda.device_count().
         # os.environ.pop("CUDA_VISIBLE_DEVICES", None)
         # os.environ["LOCAL_RANK"] = str(ray.get_gpu_ids()[0])
         os.environ["LOCAL_RANK"] = str(get_local_gpu_id())
+
+    def set_group_rendezvous(self, address: str, port: int) -> None:
+        self.master_addr, self.master_port = address, port
+        os.environ["MASTER_ADDR"] = address
+        os.environ["MASTER_PORT"] = str(port)
 
     def init(self, args, role, with_ref=False, with_opd_teacher=False):
         self.args = args

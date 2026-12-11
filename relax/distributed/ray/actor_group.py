@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import os
+import time
 from typing import Any
 
 import ray
@@ -35,6 +36,11 @@ def _resolve_train_actor_class(args):
     return MegatronTrainRayActor
 
 
+class TrainGroupCleanupError(RuntimeError):
+    """A replacement group cannot start until all old workers are confirmed
+    dead."""
+
+
 class RayTrainGroup:
     """A group of ray actors Functions start with 'async' should return list of
     object refs.
@@ -61,15 +67,23 @@ class RayTrainGroup:
         num_gpus_per_actor: float = 1,
         role: str = "actor",
         runtime_env: dict = None,
+        *,
+        rendezvous_timeout: float | None = None,
     ) -> None:
         self.args = args
         self._num_gpus = num_gpus
         self.role = role
         self.runtime_env = runtime_env
         # Allocate the GPUs for actors w/o instantiating them
-        self._allocate_gpus_for_actor(pg, num_gpus_per_actor)
+        self._actor_handlers = []
+        self._actor_lock = None
+        try:
+            self._allocate_gpus_for_actor(pg, num_gpus_per_actor, rendezvous_timeout)
+        except Exception:
+            self.terminate()
+            raise
 
-    def _allocate_gpus_for_actor(self, pg, num_gpus_per_actor):
+    def _allocate_gpus_for_actor(self, pg, num_gpus_per_actor, rendezvous_timeout):
         world_size = self._num_gpus
 
         # Use placement group to lock resources for models of same type
@@ -129,8 +143,9 @@ class RayTrainGroup:
         lock = Lock.options(**with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})).remote()
         self._actor_lock = lock
 
-        # Create worker actors
-        self._actor_handlers = []
+        # Replacement workers can import in parallel and receive the rank-zero address before init.
+        parallel_start = rendezvous_timeout is not None
+        started = time.monotonic()
         master_addr, master_port = None, None
         accelerator_kwargs = get_ray_accelerator_kwargs(num_gpus_per_actor)
         for rank in range(world_size):
@@ -142,9 +157,13 @@ class RayTrainGroup:
                 ),
                 **accelerator_kwargs,
             ).remote(world_size, rank, master_addr, master_port, lock)
-            if rank == 0:
-                master_addr, master_port = ray.get(actor.get_master_addr_and_port.remote())
             self._actor_handlers.append(actor)
+            if rank == 0 and not parallel_start:
+                master_addr, master_port = ray.get(actor.get_master_addr_and_port.remote())
+        if parallel_start:
+            master = ray.get(self._actor_handlers[0].get_master_addr_and_port.remote(), timeout=rendezvous_timeout)
+            updates = [actor.set_group_rendezvous.remote(*master) for actor in self._actor_handlers[1:]]
+            ray.get(updates, timeout=max(0.0, rendezvous_timeout - (time.monotonic() - started)))
 
     def async_init(self, args, role, with_ref=False, with_opd_teacher=False):
         """Allocate GPU resourced and initialize model, optimzier, local ckpt,
@@ -162,6 +181,8 @@ class RayTrainGroup:
         role: str,
         with_ref: bool = False,
         with_opd_teacher: bool = False,
+        *,
+        timeout: float | None = None,
     ) -> list[Any]:
         """Initialize every train actor, destroying the group on any failure.
 
@@ -172,6 +193,7 @@ class RayTrainGroup:
         safely, so all actor processes are force-killed and confirmed terminal
         before the initialization error is propagated.
         """
+        deadline = None if timeout is None else time.monotonic() + timeout
         try:
             # Submission itself can fail after one or more actor calls were
             # already queued.  Keep it inside the same cleanup boundary as
@@ -184,19 +206,20 @@ class RayTrainGroup:
             # failure. A rank blocked in native initialization would then
             # prevent cleanup forever, so consume whichever ref finishes first.
             while pending:
-                ready, pending = ray.wait(pending, num_returns=1)
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                ready, pending = ray.wait(pending, num_returns=1, timeout=remaining)
                 if not ready:
-                    raise RuntimeError("Ray returned no completed train-actor initialization task")
+                    raise TimeoutError("Timed out waiting for train actor initialization")
                 ref = ready[0]
                 results[ref] = ray.get(ref)
             return [results[ref] for ref in refs]
         except Exception:
-            self._terminate_failed_init()
+            self.terminate()
             raise
 
-    def _terminate_failed_init(self, timeout: float = 10.0) -> None:
-        """Force-kill a failed train group and confirm its actor tasks
-        ended."""
+    def terminate(self, timeout: float = 10.0) -> None:
+        """Stop the group and confirm worker exit while retaining its
+        placement."""
         probe_refs = []
         control_errors: list[str] = []
 
@@ -247,9 +270,15 @@ class RayTrainGroup:
             if pending:
                 detail = f"{detail}, " if detail else ""
                 detail += f"{len(pending)} task(s) remained pending"
-            raise RuntimeError(f"Failed to confirm train actor cleanup after initialization error: {detail}") from None
+            raise TrainGroupCleanupError(f"Failed to confirm train actor cleanup: {detail}") from None
 
-        self._actor_handlers = []
+        self._actor_handlers.clear()
+        if self._actor_lock is not None:
+            try:
+                ray.kill(self._actor_lock, no_restart=True)
+            except ray.exceptions.RayActorError:
+                pass
+            self._actor_lock = None
 
     def async_train(self, rollout_id):
         """Do one rollout training."""

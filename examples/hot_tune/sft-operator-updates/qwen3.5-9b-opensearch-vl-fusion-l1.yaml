@@ -1,0 +1,6 @@
+sft_updates:
+  directory: update-control
+  poll_every: 1
+  capture_model_inputs: true
+  megatron_fusions: true
+  unfused_bda_baseline: true

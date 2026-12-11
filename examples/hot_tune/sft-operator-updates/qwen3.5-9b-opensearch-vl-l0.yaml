@@ -1,0 +1,6 @@
+sft_updates:
+  directory: update-control
+  poll_every: 1
+  initial_packing:
+    max_tokens_per_gpu: 24576
+    packing_strategy: balanced

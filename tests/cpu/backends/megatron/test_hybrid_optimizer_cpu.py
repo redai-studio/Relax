@@ -23,13 +23,50 @@ hybrid_module = pytest.importorskip("megatron.core.optimizer.cpu_offloading.hybr
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer  # noqa: E402
 
 from relax.backends.megatron.compat import (  # noqa: E402
+    _allocate_pinned_hdo_masters,
     _patch_hdo_group_steps,
     patch_hybrid_optimizer_native_fp32_checkpoint_load,
     preserve_hdo_dp_reshardable_steps_on_load,
+    skip_unsharded_hdo_init,
 )
 
 
 HybridDeviceOptimizer = hybrid_module.HybridDeviceOptimizer
+
+
+def test_pooled_hdo_masters_reuse_disjoint_views(monkeypatch: pytest.MonkeyPatch) -> None:
+    reusable = torch.full((8,), -1.0)
+    params = [torch.empty(2, 2), torch.empty(4)]
+
+    def unexpected_allocation(*args, **kwargs):
+        raise AssertionError("An exact available master buffer should be reused")
+
+    monkeypatch.setattr(torch, "empty", unexpected_allocation)
+    masters, reused = _allocate_pinned_hdo_masters(params, [reusable])
+    assert reused == 1
+    masters[params[0]].fill_(2)
+    masters[params[1]].fill_(4)
+    assert reusable.tolist() == [2, 2, 2, 2, 4, 4, 4, 4]
+
+
+def test_skip_unsharded_hdo_bootstrap_restores_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    import megatron.core.optimizer as factory
+    from megatron.core.optimizer import distrib_optimizer
+
+    calls = []
+    monkeypatch.setattr(HybridDeviceOptimizer, "_init_sub_optimizers", lambda self: calls.append(self))
+    param = torch.nn.Parameter(torch.ones(2))
+    with pytest.raises(RuntimeError, match="abort"):
+        with skip_unsharded_hdo_init(True):
+            bootstrap = factory.HybridDeviceOptimizer([param], lr=0.25)
+            assert bootstrap.param_groups[0]["params"][0] is param
+            assert bootstrap.defaults["lr"] == 0.25
+            assert isinstance(bootstrap, distrib_optimizer.HybridDeviceOptimizer)
+            assert calls == []
+            shard_optimizer = distrib_optimizer.HybridDeviceOptimizer([param], **bootstrap.defaults)
+            assert calls == [shard_optimizer]
+            raise RuntimeError("abort")
+    assert factory.HybridDeviceOptimizer is HybridDeviceOptimizer
 
 
 @pytest.fixture(autouse=True)

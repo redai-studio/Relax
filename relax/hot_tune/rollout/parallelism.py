@@ -1,0 +1,639 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Change the width of a fixed SGLang rollout pool at weight-update
+boundaries."""
+
+import asyncio
+import math
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from importlib.metadata import version
+from typing import TYPE_CHECKING, Any
+
+import httpx
+import ray
+import sglang_router
+from packaging.version import parse
+from ray.util.placement_group import placement_group_table
+
+from relax.core.node_group_affinity import elastic_rollout_enabled
+from relax.distributed.settlement import UnsafeInferenceError, wait_all
+from relax.engine.rollout.dispatch import RolloutDispatchGate
+from relax.utils.async_utils import get_async_loop
+from relax.utils.env import Envs
+from relax.utils.http_utils import _wrap_ipv6
+from relax.utils.logging_utils import get_logger
+
+from .targets import ENGINE_FIELDS, TP_WIDTHS, effective_engine_value
+
+
+if TYPE_CHECKING:
+    from relax.distributed.ray.rollout import EngineGroup, RolloutManager
+    from relax.engine.rollout.router_canary import RouterCanary
+
+logger = get_logger(__name__)
+_MAX_PROBE_PROBABILITY_DELTA = 0.03
+_MAX_PROBE_LOGPROB_DELTA = 0.25
+_PROBE_NEAR_TIE = 0.05
+
+
+def validate_parallelism(args: Any, pg: tuple) -> None:
+    incompatible = (
+        "offload_rollout",
+        "offload_train",
+        "debug_train_only",
+        "debug_rollout_only",
+        "inference_recovery",
+        "use_fault_tolerance",
+        "use_agentic_rollout",
+        "use_opd",
+        "use_critic",
+        "use_distributed_post",
+        "custom_generate_function_path",
+        "sglang_config",
+        "prefill_num_servers",
+        "rollout_external",
+        "rollout_engine_class_path",
+        "sglang_router_ip",
+        "router_dp_aware",
+        "sglang_speculative_algorithm",
+        "sglang_enable_dp_attention",
+        "sglang_api_key",
+    )
+    if (
+        not (args.fully_async or args.hybrid)
+        or (getattr(args, "colocate", False) and not args.hybrid)
+        or args.train_backend != "megatron"
+        or args.rollout_num_gpus != 4
+        or args.rollout_num_gpus_per_engine not in TP_WIDTHS
+        or args.num_gpus_per_node < 4
+        or not args.rollout_global_dataset
+        or args.lora_rank > 0
+        or args.eval_interval is not None
+        or args.rollout_function_path != "relax.engine.rollout.sglang_rollout.generate_rollout"
+        or any(getattr(args, f"sglang_{axis}_size", 1) != 1 for axis in ("pp", "dp", "ep"))
+        or any(getattr(args, field, None) for field in incompatible)
+        or elastic_rollout_enabled(args)
+        or parse(sglang_router.__version__) < parse("0.3.0")
+    ):
+        raise ValueError("Rollout updates require asynchronous Megatron and four fixed SGLang GPUs")
+    placement, bundles, physical = pg
+    nodes = placement_group_table(placement)["bundles_to_node_id"]
+    gpu_ids = [int(gpu) for gpu in physical[:4]]
+    if len(gpu_ids) != 4 or gpu_ids != list(range(gpu_ids[0], gpu_ids[0] + 4)):
+        raise ValueError("TP switching requires four consecutive physical rollout GPUs")
+    if len({nodes[bundle] for bundle in bundles[:4]}) != 1:
+        raise ValueError("TP switching requires all four rollout GPUs on one node")
+    if Envs.RELAX_ROLLOUT_RUNNING_CAPACITY and (
+        args.rollout_num_gpus_per_engine != 1
+        or version("sglang") != "0.5.21"
+        or not 0 < (args.sglang_max_running_requests or 0) <= Envs.RELAX_ROLLOUT_RUNNING_CAPACITY
+        or Envs.RELAX_ROLLOUT_GDN_UPDATE
+        or Envs.RELAX_ROLLOUT_ROUTER_CANARY
+    ):
+        raise ValueError("Preallocated running limits require SGLang 0.5.21, TP1 and a positive initial limit")
+    if Envs.RELAX_ROLLOUT_ROUTER_CANARY and (
+        args.hybrid
+        or args.sglang_router_policy != "cache_aware"
+        or args.rollout_num_gpus_per_engine == 4
+        or args.partial_rollout
+        or Envs.RELAX_ROLLOUT_GDN_UPDATE
+    ):
+        raise ValueError("Router canary requires fully async cache_aware rollout with at least two fixed replicas")
+    if Envs.RELAX_ROLLOUT_GDN_UPDATE:
+        if (
+            args.rollout_num_gpus_per_engine != 1
+            or version("sglang") != "0.5.21"
+            or args.sglang_cuda_graph_backend_prefill != "disabled"
+            or args.sglang_disable_decode_cuda_graph
+        ):
+            raise ValueError("Rollout GDN updates require TP1, SGLang 0.5.21, eager prefill and decode CUDA Graphs")
+        from transformers import AutoConfig
+
+        config = AutoConfig.from_pretrained(args.sglang_hf_checkpoint or args.hf_checkpoint, trust_remote_code=True)
+        if config.model_type not in {"qwen3_5", "qwen3_5_moe"}:
+            raise ValueError("Rollout GDN updates require a Qwen3.5 model")
+
+
+async def _settled(refs: list, timeout: float) -> list:
+    results = await asyncio.wait_for(asyncio.gather(*refs, return_exceptions=True), timeout)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return results
+
+
+def _probe_scores_match(before: float, after: float) -> bool:
+    return (
+        abs(before - after) <= _MAX_PROBE_LOGPROB_DELTA
+        and abs(math.exp(before) - math.exp(after)) <= _MAX_PROBE_PROBABILITY_DELTA
+    )
+
+
+def compare_probes(reference: dict, candidate: dict) -> float:
+    """Check the same fixed tokens, including when greedy tokens are tied."""
+    fixed_deltas = [abs(before - after) for before, after in zip(reference["input"], candidate["input"], strict=True)]
+    if any(
+        not _probe_scores_match(before, after)
+        for before, after in zip(reference["input"], candidate["input"], strict=True)
+    ):
+        raise ValueError(f"Fixed-token logprobs diverged (max delta={max(fixed_deltas):.4f})")
+
+    for position, ((before, old_id), (after, new_id)) in enumerate(
+        zip(reference["output"], candidate["output"], strict=True)
+    ):
+        if old_id == new_id and _probe_scores_match(before, after):
+            continue
+        if old_id != new_id:
+            old_top, new_top = reference["top"][position], candidate["top"][position]
+            if (
+                new_id in old_top
+                and old_id in new_top
+                and 0 <= before - old_top[new_id] <= _PROBE_NEAR_TIE
+                and 0 <= after - new_top[old_id] <= _PROBE_NEAR_TIE
+            ):
+                # Subsequent tokens now have different contexts.
+                break
+        raise ValueError(
+            f"Decode probe diverged at position {position} ({old_id}/{new_id}, logp {before:.4f}/{after:.4f})"
+        )
+    return max(fixed_deltas)
+
+
+class RolloutParallelism:
+    """Own the requested layout and the set of workers awaiting publication."""
+
+    def __init__(self, manager: "RolloutManager", shadow: list[int]) -> None:
+        self.manager = manager
+        server = manager.server
+        if server is None or not server.router_ip or not server.router_port:
+            raise RuntimeError("TP switching requires a managed SGLang router")
+        self.server = server
+        self.router_url = f"http://{_wrap_ipv6(server.router_ip)}:{server.router_port}"
+        self.overrides = dict(self.server.engine_groups[0].sglang_overrides)
+        self.next_overrides = self.overrides
+        self.shadow = shadow
+        self.concurrency = manager.args.sglang_server_concurrency
+        self.dispatch = RolloutDispatchGate(self.concurrency * len(self.server.engines))
+        self.generation_loop = get_async_loop().loop
+        self.revision = 0
+        self.status = "idle"
+        self.source = manager.args.rollout_num_gpus_per_engine
+        self.target = self.source
+        self.error: str | None = None
+        self.receipts: list[dict] = []
+        self.timings: list[dict] = []
+        self.dispatch_closed_at: float | None = None
+        self.sync_started_at: float | None = None
+        self.staged: list["EngineGroup"] = []
+        self.port_cursors: dict[str, int] = {}
+        self.pending_routes: set[str] = set()
+        self.restoring = False
+        self.drain_timeout = 300.0
+        self.router_canary: RouterCanary | None = None
+        self.running_capacity = Envs.RELAX_ROLLOUT_RUNNING_CAPACITY
+        self.operator_digest: str | None = None
+        if Envs.RELAX_ROLLOUT_GDN_UPDATE:
+            from .sglang_gdn import BASELINE_DIGEST
+
+            self.operator_digest = BASELINE_DIGEST
+
+    def layout(self) -> list[dict]:
+        return [
+            {"gpu_offset": group.gpu_offset, "tp": group.num_gpus_per_engine, "replicas": len(group.engines)}
+            for group in self.server.engine_groups
+            if group not in self.staged
+        ]
+
+    def engine_settings(self, fields: dict) -> dict:
+        return {
+            field: self.overrides.get(field, getattr(self.manager.args, f"sglang_{field}", None)) for field in fields
+        }
+
+    async def resize_dispatch(self, concurrency: int) -> None:
+        self.concurrency = concurrency
+        await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(
+                self.dispatch.resize(concurrency * len(self.server.engines)), self.generation_loop
+            )
+        )
+
+    def schedule(self, target: int, *, revision: int, engine_settings: dict | None = None) -> None:
+        if self.status in ("pending", "switching", "restoring", "unsafe"):
+            raise ValueError("TP layout change is already in progress or unsafe")
+        if target != self.source or engine_settings is not None:
+            self.target = target
+            self.next_overrides = self.overrides | (engine_settings or {})
+            self.next_overrides = {name: value for name, value in self.next_overrides.items() if value is not None}
+            self.revision = revision
+            self.status = "pending"
+            self.error = None
+            self.receipts = []
+            self.timings = []
+
+    def _record_timing(self, phase: str, started: float, *, completed: bool = True) -> None:
+        record = {
+            "phase": phase,
+            "seconds": time.monotonic() - started,
+            "completed": completed,
+            "restoring": self.restoring,
+        }
+        self.timings.append(record)
+        logger.info("Rollout TP timing revision=%d %s", self.revision, record)
+
+    @contextmanager
+    def _timed(self, phase: str) -> Iterator[None]:
+        started = time.monotonic()
+        completed = False
+        try:
+            yield
+            completed = True
+        finally:
+            self._record_timing(phase, started, completed=completed)
+
+    async def _pause(self) -> None:
+        if self.dispatch_closed_at is None:
+            self.dispatch_closed_at = time.monotonic()
+        with self._timed("drain"):
+            await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(self.dispatch.pause(self.drain_timeout), self.generation_loop)
+            )
+
+    async def _resume(self) -> None:
+        await self.resize_dispatch(self.concurrency)
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(self.dispatch.resume(), self.generation_loop))
+        if self.dispatch_closed_at is not None:
+            self._record_timing("dispatch_closed", self.dispatch_closed_at)
+            self.dispatch_closed_at = None
+
+    async def _router_workers(self, client: httpx.AsyncClient) -> dict:
+        response = await client.get(f"{self.router_url}/workers")
+        response.raise_for_status()
+        return {worker["url"].rstrip("/"): worker for worker in response.json()["workers"]}
+
+    def can_update_running_limit(self, settings: dict) -> bool:
+        return (
+            self.running_capacity > 0
+            and set(settings) == {"max_running_requests"}
+            and type(settings["max_running_requests"]) is int
+            and 0 < settings["max_running_requests"] <= self.running_capacity
+        )
+
+    async def update_running_limit(self, limit: int) -> tuple[list[dict], str | None]:
+        from .sglang_limits import set_running_limit
+
+        try:
+            await self._pause()
+        except TimeoutError as error:
+            await self._resume()
+            return [], f"Could not drain rollout for running limit update: {error}"
+
+        evidence = []
+        touched = []
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+
+            async def read(endpoint: str) -> dict:
+                response = await client.get(f"{endpoint}/server_info")
+                response.raise_for_status()
+                (scheduler,) = response.json()["internal_states"]
+                return {
+                    "capacity": scheduler["relax_autotune_running_capacity"],
+                    "capture_batches": scheduler["relax_autotune_capture_bs"],
+                    "limit": scheduler["effective_max_running_requests_per_dp"],
+                }
+
+            try:
+                for engine in self.server.engines:
+                    endpoint = await asyncio.wait_for(engine.get_url.remote(), 5)
+                    prior = await read(endpoint)
+                    if limit > prior["capacity"]:
+                        raise ValueError("The effective scheduler request pool is smaller than the candidate limit")
+                    touched.append((endpoint, prior))
+                    await set_running_limit(client, endpoint, limit)
+                    current = await read(endpoint)
+                    if current != {**prior, "limit": limit}:
+                        raise ValueError("Scheduler reported a different limit, request pool or graph coverage")
+                    evidence.append(current)
+            except Exception as error:
+                for endpoint, prior in reversed(touched):
+                    await set_running_limit(client, endpoint, prior["limit"])
+                    if await read(endpoint) != prior:
+                        raise UnsafeInferenceError("Unable to verify restored scheduler limit") from error
+                await self._resume()
+                return evidence, f"{type(error).__name__}: {error}"
+
+        self.overrides["max_running_requests"] = limit
+        for group in self.server.engine_groups:
+            group.sglang_overrides["max_running_requests"] = limit
+        await self._resume()
+        return evidence, None
+
+    async def update_gdn(self, digest: str) -> tuple[list[dict], str | None]:
+        from .sglang_gdn import read_operator, set_operator
+
+        try:
+            await self._pause()
+        except TimeoutError as error:
+            await self._resume()
+            return [], f"Could not drain rollout for GDN update: {error}"
+
+        evidence = []
+        touched = []
+        async with httpx.AsyncClient(timeout=90, trust_env=False) as client:
+
+            async def read(endpoint: str) -> dict:
+                response = await client.get(f"{endpoint}/server_info")
+                response.raise_for_status()
+                return read_operator(response.json())
+
+            try:
+                for group in self.server.engine_groups:
+                    for engine in group.engines:
+                        weight = str(await asyncio.wait_for(engine.get_weight_version.remote(), 5))
+                        endpoint, baseline = await self._probe(client, engine, group, weight)
+                        prior = await read(endpoint)
+                        if prior["digest"] != self.operator_digest:
+                            raise UnsafeInferenceError("GDN scheduler drifted from the active rollout revision")
+                        touched.append((endpoint, prior))
+                        await set_operator(client, endpoint, digest)
+                        current = await read(endpoint)
+                        if (
+                            current["digest"] != digest
+                            or current["pid"] != prior["pid"]
+                            or current["epoch"] != prior["epoch"] + 1
+                            or current["decode_graph_batches"] != prior["decode_graph_batches"]
+                        ):
+                            raise ValueError("GDN scheduler did not recapture the expected graphs in place")
+                        _, candidate = await self._probe(client, engine, group, weight)
+                        evidence.append(
+                            {
+                                "weight": weight,
+                                "before": prior,
+                                "after": current,
+                                "delta": compare_probes(baseline, candidate),
+                            }
+                        )
+            except UnsafeInferenceError:
+                raise
+            except Exception as error:
+                for endpoint, prior in reversed(touched):
+                    await set_operator(client, endpoint, prior["digest"])
+                    restored = await read(endpoint)
+                    if any(restored[field] != prior[field] for field in ("digest", "pid", "decode_graph_batches")):
+                        raise UnsafeInferenceError(
+                            "GDN rollback could not verify the original scheduler binding"
+                        ) from error
+                await self._resume()
+                return evidence, f"{type(error).__name__}: {error}"
+
+        self.operator_digest = digest
+        await self._resume()
+        return evidence, None
+
+    async def _retire(self, groups: list["EngineGroup"]) -> None:
+        workers = [(group, slot, engine) for group in groups for slot, engine in enumerate(group.engines) if engine]
+        async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+            routes = await self._router_workers(client)
+        ready = []
+        for group, slot, engine in workers:
+            record = group.engine_init_records.get(slot)
+            if record is not None and (record.router_url in routes or engine._actor_id.hex() in self.pending_routes):
+                ready.append(engine)
+        removed = await asyncio.to_thread(
+            wait_all, [engine.unregister_from_router.remote(wait_for_removal=True, timeout=15) for engine in ready], 35
+        )
+        if not all(removed):
+            raise RuntimeError("Router removal was not confirmed")
+        await asyncio.to_thread(wait_all, [engine.flush_cache.remote(timeout_s=20) for engine in ready], 35)
+        for group, slot, _engine in workers:
+            record = group.engine_init_records.get(slot)
+            if record is not None and not record.dcs_unregistered:
+                if not await asyncio.to_thread(group.unregister_elastic_dcs, slot, record):
+                    raise RuntimeError("DCS removal was not confirmed")
+        await asyncio.to_thread(
+            wait_all, [engine.shutdown_for_rollout_update.remote() for _, _, engine in workers], 35
+        )
+        for _, _, engine in workers:
+            ray.kill(engine)
+            self.pending_routes.discard(engine._actor_id.hex())
+        self.server.engine_groups = [group for group in self.server.engine_groups if group not in groups]
+        self.staged = []
+
+    async def _start(self, width: int, offsets: list[int], overrides: dict) -> None:
+        from relax.distributed.ray.rollout import EngineGroup
+
+        group_gpus = 4 if width == 4 else 2
+        try:
+            for offset in offsets:
+                count = group_gpus // width
+                group = EngineGroup(
+                    args=self.manager.args,
+                    pg=self.manager.pg,
+                    all_engines=[None] * count,
+                    num_gpus_per_engine=width,
+                    num_new_engines=0,
+                    gpu_offset=offset,
+                    rank_offset=self.manager._reserve_engine_ranks(count),
+                    router_ip=self.server.router_ip,
+                    router_port=self.server.router_port,
+                    sglang_overrides=overrides,
+                    skip_router_registration=True,
+                )
+                self.staged.append(group)
+                self.server.engine_groups = sorted(
+                    [*self.server.engine_groups, group], key=lambda value: value.gpu_offset
+                )
+                _, self.port_cursors = await asyncio.to_thread(group.start_engines, self.port_cursors)
+        finally:
+            # A partially submitted start can still register in DCS. Settle all
+            # started actors before the caller can reclaim their slots.
+            refs = [
+                record.value
+                for group in self.staged
+                for record in group.engine_init_records.values()
+                if isinstance(record.value, ray.ObjectRef)
+            ]
+            timeout = self.manager.args.rollout_engine_init_timeout
+            await asyncio.to_thread(wait_all, refs, timeout + 30)
+
+    async def _restore(self, error: Exception) -> None:
+        self.error = f"{type(error).__name__}: {error}"
+        self.status = "restoring"
+        self.restoring = True
+        logger.warning("Restoring rollout TP%d after switch failure: %s", self.source, self.error)
+        await self._pause()
+        with self._timed("retire"):
+            await self._retire(list(self.server.engine_groups))
+        with self._timed("engine_start"):
+            await self._start(self.source, [0] if self.source == 4 else [0, 2], self.overrides)
+        self.sync_started_at = time.monotonic()
+
+    async def prepare(self) -> bool:
+        if self.status not in ("pending", "switching") or not self.manager.training_weight_updating:
+            return False
+        groups = list(self.server.engine_groups)
+        full = self.source == self.target or self.source == 4 or self.target == 4
+        retiring = groups if full else [next(group for group in groups if group.num_gpus_per_engine != self.target)]
+        offsets = ([0] if self.target == 4 else [0, 2]) if full else [retiring[0].gpu_offset]
+        try:
+            await self._pause()
+        except TimeoutError as error:
+            if self.receipts:
+                await self._restore(error)
+                return True
+            self.error, self.status = "Timeout waiting for inference requests to finish", "failed"
+            await self._resume()
+            return False
+
+        self.status = "switching"
+        try:
+            with self._timed("retire"):
+                await self._retire(retiring)
+            if self.server.engine_groups:
+                await self._resume()
+            with self._timed("engine_start"):
+                await self._start(self.target, offsets, self.next_overrides)
+            await self._pause()
+        except UnsafeInferenceError:
+            raise
+        except Exception as error:
+            await self._restore(error)
+        self.sync_started_at = time.monotonic()
+        return True
+
+    def validate_engine_info(self, info: dict, width: int) -> None:
+        if info["tp_size"] != width:
+            raise RuntimeError(f"Rollout engine did not start with TP{width}")
+
+    async def _probe(self, client: httpx.AsyncClient, engine: Any, group: "EngineGroup", weight: str) -> tuple:
+        endpoint = await asyncio.wait_for(engine.get_url.remote(), 5)
+        info = await client.get(f"{endpoint}/get_server_info")
+        info.raise_for_status()
+        server_info = info.json()
+        self.validate_engine_info(server_info, group.num_gpus_per_engine)
+        requested = {
+            field: group.sglang_overrides[field] for field in ENGINE_FIELDS if field in group.sglang_overrides
+        }
+        effective = {field: effective_engine_value(server_info, field) for field in requested}
+        if effective != requested:
+            raise ValueError(f"Engine settings {effective} differ from requested {requested}")
+        response = await client.post(
+            f"{endpoint}/generate",
+            json={
+                "input_ids": self.shadow,
+                "sampling_params": {"temperature": 0, "min_new_tokens": 2, "max_new_tokens": 2},
+                "return_logprob": True,
+                "logprob_start_len": 0,
+                "top_logprobs_num": 5,
+            },
+        )
+        response.raise_for_status()
+        meta = response.json()["meta_info"]
+        if str(meta["weight_version"]) != weight:
+            raise RuntimeError(f"{endpoint} generated with weight {meta['weight_version']!r}, expected {weight!r}")
+        rows = meta["output_token_logprobs"]
+        fixed = meta["input_token_logprobs"][1:]
+        top = meta["output_top_logprobs"]
+        if (
+            len(rows) != 2
+            or len(top) != len(rows)
+            or [row[1] for row in fixed] != self.shadow[1:]
+            or not all(math.isfinite(row[0]) and row[0] <= 0 for row in [*rows, *fixed])
+        ):
+            raise RuntimeError(
+                f"{endpoint} returned invalid probe logprobs, finish_reason={meta.get('finish_reason')}"
+            )
+        return endpoint, {
+            "input": [row[0] for row in fixed],
+            "output": [(value, token) for value, token, *_ in rows],
+            "top": [{token: value for value, token, *_ in options} for options in top],
+            "engine_settings": effective,
+        }
+
+    async def publish(self, weight: str, recipients: list[str]) -> bool:
+        if self.sync_started_at is not None:
+            self._record_timing("weight_sync", self.sync_started_at)
+            self.sync_started_at = None
+        groups = [(group, engine) for group in self.server.engine_groups for engine in group.engines]
+        ids = {engine._actor_id.hex() for _, engine in groups}
+        try:
+            if set(recipients) != ids:
+                raise RuntimeError("Not every rollout actor received all stages of the new weights")
+            async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
+                with self._timed("probe"):
+                    results = await _settled(
+                        [self._probe(client, engine, group, weight) for group, engine in groups],
+                        35,
+                    )
+                    reference = results[0][1]
+                    probe_delta = max(compare_probes(reference, probe) for _, probe in results)
+                pending = [
+                    (engine, endpoint)
+                    for (group, engine), (endpoint, _) in zip(groups, results, strict=True)
+                    if group in self.staged
+                ]
+                with self._timed("router_publish"):
+                    self.pending_routes.update(engine._actor_id.hex() for engine, _ in pending)
+                    registered = await asyncio.to_thread(
+                        wait_all, [engine.register_to_router.remote() for engine, _ in pending], 35
+                    )
+                    if not all(registered):
+                        raise RuntimeError("Router rejected a new TP replica")
+                    deadline = time.monotonic() + 30
+                    while True:
+                        routes = await self._router_workers(client)
+                        if all(routes.get(endpoint, {}).get("is_healthy") is True for _, endpoint in pending):
+                            break
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("New TP replicas did not become healthy in the Router")
+                        await asyncio.sleep(0.25)
+        except UnsafeInferenceError:
+            raise
+        except Exception as error:
+            if self.restoring:
+                raise RuntimeError("Restored TP pool failed verification") from error
+            await self._restore(error)
+            return False
+
+        self.receipts = [
+            *self.receipts,
+            {
+                "weight": weight,
+                "max_fixed_logprob_delta": probe_delta,
+                "replicas": [
+                    {
+                        "actor_id": engine._actor_id.hex(),
+                        "gpu_offset": group.gpu_offset,
+                        "tp": group.num_gpus_per_engine,
+                        "url": endpoint,
+                        "engine_settings": probe["engine_settings"],
+                    }
+                    for (group, engine), (endpoint, probe) in zip(groups, results, strict=True)
+                ],
+            },
+        ]
+        logger.info(
+            "Published rollout TP layout revision=%d weight=%s widths=%s",
+            self.revision,
+            weight,
+            [group.num_gpus_per_engine for group, _ in groups],
+        )
+        self.staged = []
+        await self._resume()
+        if self.restoring:
+            self.restoring = False
+            self.status = "failed"
+        elif all(group.num_gpus_per_engine == self.target for group, _ in groups):
+            self.source = self.target
+            self.overrides = self.next_overrides
+            self.status = "succeeded"
+        return True
+
+    async def sync_failed(self) -> None:
+        if self.status in ("switching", "restoring"):
+            if self.sync_started_at is not None:
+                self._record_timing("weight_sync", self.sync_started_at, completed=False)
+                self.sync_started_at = None
+            self.status = "unsafe"
+            self.error = "Weight synchronization did not complete"

@@ -365,9 +365,17 @@ def _chunked_sft_log_probs(
     chunk_size: int,
     unfused_wgrad: bool,
 ) -> torch.Tensor:
+    head = getattr(lm_head_forward, "_relax_output_layer", None)
+    runtime_ce = getattr(head, "_sft_runtime_ce", None)
+
     def project_and_score(hidden: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         chunk_logits, _ = lm_head_forward(hidden)
-        if ce_implementation("LOGPROB") == "te":
+        if runtime_ce is not None:
+            return -runtime_ce(chunk_logits, targets, tp_group)
+        backend = getattr(args, "_sft_live_logprob_ce", None) or ce_implementation("LOGPROB")
+        if backend == "te":
+            if hasattr(args, "_sft_live_ce_calls"):
+                args._sft_live_ce_calls += 1
             if args.rollout_temperature != 1.0:
                 raise ValueError("TE logprob CE requires rollout_temperature=1")
             return -te_cross_entropy(chunk_logits, targets.unsqueeze(1), tp_group).squeeze(1)
@@ -382,15 +390,23 @@ def _chunked_sft_log_probs(
     if hidden_states.size(0) == 0:
         return hidden_states.float().sum(dim=-1)
 
+    runtime_linear_ce = getattr(head, "_sft_runtime_linear_ce", None)
+    chunk_size = getattr(runtime_linear_ce, "_relax_chunk_rows", chunk_size)
     log_probs = []
     for start in range(0, hidden_states.size(0), chunk_size):
         stop = min(start + chunk_size, hidden_states.size(0))
         hidden = hidden_states[start:stop].unsqueeze(1)
 
         fused_ce = getattr(lm_head_forward, "_relax_fused_linear_ce", None)
-        if fused_ce is not None and Envs.RELAX_SFT_FUSED_LINEAR_CE:
+        live_linear_ce = getattr(args, "_sft_live_linear_ce", None)
+        if fused_ce is not None and (
+            runtime_linear_ce is not None
+            or (runtime_ce is None and (Envs.RELAX_SFT_FUSED_LINEAR_CE if live_linear_ce is None else live_linear_ce))
+        ):
             fused_losses = fused_ce(hidden, targets[start:stop], args.rollout_temperature)
             if fused_losses is not None:
+                if hasattr(args, "_sft_live_ce_calls"):
+                    args._sft_live_ce_calls += 1
                 # The fused Function retains no vocab activations and already
                 # recomputes GEMM in backward. An outer checkpoint would
                 # redundantly run another projection before that backward.

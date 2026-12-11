@@ -59,9 +59,13 @@ def test_checkpoint_initialization_preserves_fp32_masters_with_bf16_remainders(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Optimizer DMA and TE Adam require CUDA")
-@pytest.mark.parametrize("chunk_size_bytes", [0, 1024 * 1024], ids=["full_window", "multiple_chunks"])
+@pytest.mark.parametrize(
+    ("chunk_size_bytes", "offload_fraction"),
+    [(0, 1.0), (1024 * 1024, 0.5)],
+    ids=["full_window", "multiple_chunks_partial_offload"],
+)
 def test_forward_offload_preserves_adam_updates_and_releases_master_memory(
-    monkeypatch: pytest.MonkeyPatch, record_property, chunk_size_bytes: int
+    monkeypatch: pytest.MonkeyPatch, record_property, chunk_size_bytes: int, offload_fraction: float
 ) -> None:
     offload_module = pytest.importorskip(
         "megatron.core.optimizer.cpu_offloading.chunked_optimizer_state_offload", exc_type=ImportError
@@ -70,10 +74,11 @@ def test_forward_offload_preserves_adam_updates_and_releases_master_memory(
     from megatron.core.optimizer.optimizer import MegatronOptimizer
 
     from relax.backends.megatron import model as module
+    from relax.hot_tune.sft.megatron.operators.optimizer import _storage
 
     parameters = [
         torch.nn.Parameter(torch.linspace(-0.75, 0.75, count, device="cuda", dtype=torch.bfloat16))
-        for count in (2**20, 2**18)
+        for count in (2**18, 2**20, 2**18)
     ]
     reference_parameters = [torch.nn.Parameter(parameter.detach().clone()) for parameter in parameters]
     identity = [(id(parameter), parameter.data_ptr()) for parameter in parameters]
@@ -95,10 +100,13 @@ def test_forward_offload_preserves_adam_updates_and_releases_master_memory(
         optimizer=inner,
         master_params=[],
         chunk_size_bytes=chunk_size_bytes,
-        offload_fraction=1.0,
+        offload_fraction=offload_fraction,
         state_dtypes=(torch.float32, torch.float32),
         optimizer_owned_master_dtypes={parameter: torch.float32 for parameter in parameters},
     )
+    if chunk_size_bytes:
+        assert len(offloader.chunks) > 1
+        assert len(offloader.selected_params) < len(parameters)
     args = Namespace(
         empty_unused_memory_level=0,
         custom_megatron_before_train_step_hook_path=None,
@@ -119,6 +127,18 @@ def test_forward_offload_preserves_adam_updates_and_releases_master_memory(
     released_master_bytes = []
     iteration = 0
     forward_count = 0
+    persistent_storage = None
+
+    def check_storage() -> None:
+        nonlocal persistent_storage
+        current = _storage(wrapped)
+        if persistent_storage is not None:
+            assert current[0] == persistent_storage[0]
+            # Masters first offload at the next forward, after moments exist.
+            assert set(persistent_storage[1]) <= set(current[1])
+            if iteration >= 2:
+                assert current == persistent_storage
+        persistent_storage = current
 
     def offload(*, offload_master: bool) -> None:
         assert offload_master
@@ -142,12 +162,15 @@ def test_forward_offload_preserves_adam_updates_and_releases_master_memory(
         forward_count += 1
         for index, (parameter, expected) in enumerate(zip(parameters, reference_parameters, strict=True)):
             assert parameter.is_cuda
-            if iteration:
+            if iteration and offloader.is_param_offloaded(parameter):
                 state = inner.state[parameter]
                 assert state["master_param"].device.type == "cpu"
                 assert state["master_param"].is_pinned()
                 assert state["exp_avg"].device.type == "cpu"
                 assert state["exp_avg_sq"].device.type == "cpu"
+        if iteration:
+            check_storage()
+        for index, (parameter, expected) in enumerate(zip(parameters, reference_parameters, strict=True)):
             # Changing gradients, LR and weight decay make stale state or an
             # extra/missing optimizer update visible across several iterations.
             parameter.decoupled_grad = parameter.detach().float() * (iteration + 1) + 0.125 * (index + 1)
@@ -162,8 +185,13 @@ def test_forward_offload_preserves_adam_updates_and_releases_master_memory(
         inner.param_groups[0]["lr"] *= 0.9
 
     wrapped = SimpleNamespace(
-        config=SimpleNamespace(chunked_optimizer_state_offload=True, optimizer_state_offload_fraction=1.0),
+        config=SimpleNamespace(
+            chunked_optimizer_state_offload=True,
+            optimizer_state_offload_fraction=offload_fraction,
+            mtp_only_training=False,
+        ),
         _optimizer_state_offloader=offloader,
+        optimizer=inner,
         offload_optimizer_state_for_forward=offload,
         optimizer_state_offload_requires_pre_forward_param_sync=lambda: False,
         zero_grad=inner.zero_grad,
@@ -179,6 +207,7 @@ def test_forward_offload_preserves_adam_updates_and_releases_master_memory(
         reference.step()
         reference.param_groups[0]["lr"] *= 0.9
         torch.cuda.synchronize()
+        check_storage()
         for parameter, expected in zip(parameters, reference_parameters, strict=True):
             torch.testing.assert_close(parameter, expected, rtol=0, atol=0)
             for key in ("master_param", "exp_avg", "exp_avg_sq"):
@@ -192,9 +221,33 @@ def test_forward_offload_preserves_adam_updates_and_releases_master_memory(
         assert inner.param_groups[0]["lr"] == reference.param_groups[0]["lr"]
         assert [(id(parameter), parameter.data_ptr()) for parameter in parameters] == identity
 
-    expected_master_bytes = sum(parameter.numel() * torch.float32.itemsize for parameter in parameters)
+    expected_master_bytes = sum(parameter.numel() * torch.float32.itemsize for parameter in offloader.selected_params)
     assert forward_count == 4
     assert len(released_master_bytes) == 1
     assert min(released_master_bytes) >= expected_master_bytes * 0.95
+    parameter = parameters[0]
+    canonical = offloader._cpu_state[parameter]["exp_avg"]
+    working = inner.state[parameter]["exp_avg"]
+    try:
+        # CPU aliases are legal bindings; a new CPU destination loses residency.
+        inner.state[parameter]["exp_avg"] = canonical.view_as(canonical)
+        check_storage()
+        inner.state[parameter]["exp_avg"] = canonical.clone()
+        assert _storage(wrapped) != persistent_storage
+        inner.state[parameter]["exp_avg"] = working
+        offloader._cpu_state[parameter]["exp_avg"] = canonical.clone()
+        assert _storage(wrapped) != persistent_storage
+    finally:
+        inner.state[parameter]["exp_avg"] = working
+        offloader._cpu_state[parameter]["exp_avg"] = canonical
+    for parameter in parameters:
+        if offloader.is_param_offloaded(parameter):
+            continue
+        resident = inner.state[parameter]["exp_avg"]
+        try:
+            inner.state[parameter]["exp_avg"] = resident.clone()
+            assert _storage(wrapped) != persistent_storage
+        finally:
+            inner.state[parameter]["exp_avg"] = resident
     record_property("expected_master_bytes", expected_master_bytes)
     record_property("minimum_released_allocated_bytes", min(released_master_bytes))

@@ -34,6 +34,8 @@ def configure_sft_data_pipeline(args: Namespace) -> None:
             and args.context_parallel_size == 1
             and (getattr(args, "virtual_pipeline_model_parallel_size", None) or 1) == 1
             and not getattr(args, "dynamic_context_parallel", False)
+            # The trial can change CP without rebuilding the producer or sampler.
+            and not (getattr(args, "sft_updates", None) or {}).get("parallel_topology")
             and not args.use_routing_replay
             and not args.use_rollout_routing_replay
             and not getattr(args, "use_rollout_indexer_replay", False)

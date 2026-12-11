@@ -7,7 +7,7 @@ import inspect
 import uuid
 from argparse import Namespace
 from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager
+from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager, nullcontext
 from itertools import groupby
 from time import monotonic
 from typing import Any
@@ -36,8 +36,10 @@ from relax.engine.rewards.async_eval import (
 )
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, request_slots
+from relax.engine.rollout.dispatch import rollout_dispatch_gate
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
+from relax.engine.rollout.router_canary import rollout_group_router, rollout_router_canary
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
 from relax.utils.async_utils import run
 from relax.utils.data.data import Dataset
@@ -229,15 +231,20 @@ class GenerateState(metaclass=SingletonMeta):
 
     def submit_generate_tasks(self, samples: list[list[Sample]]) -> None:
         max_aborted_count = self.args.partial_rollout_max_aborted_count
+        canary = rollout_router_canary.get()
         for group in samples:
-            task = asyncio.create_task(
-                generate_and_rm_group(
-                    self.args,
-                    group,
-                    sampling_params=self.sampling_params.copy(),
-                    evaluation=False,
+            token = rollout_group_router.set(canary.select(group[0].group_index) if canary else None)
+            try:
+                task = asyncio.create_task(
+                    generate_and_rm_group(
+                        self.args,
+                        group,
+                        sampling_params=self.sampling_params.copy(),
+                        evaluation=False,
+                    )
                 )
-            )
+            finally:
+                rollout_group_router.reset(token)
             # If any sample in the group has been aborted >= partial_rollout_max_aborted_count,
             # mark this task as protected so it won't be aborted again.
             if max_aborted_count is not None and any(sample.abort_count >= max_aborted_count for sample in group):
@@ -369,19 +376,26 @@ async def _post_generation(
     args: Namespace, state: "GenerateState", url: str, payload: dict, headers: dict | None, evaluation: bool
 ) -> Any:
     router_recovery_enabled = not evaluation and args.fully_async
+    gate = rollout_dispatch_gate.get()
     for attempt in range(2):
         if attempt and state.abort_event.is_set():
             raise GenerationAborted
         try:
-            return await post_generation_request(
-                replay_data_manager,
-                post,
-                url,
-                payload,
-                headers=headers,
-                fail_fast_no_workers=router_recovery_enabled,
-                retry_after_no_workers=bool(attempt),
-            )
+            if gate is not None and not await gate.acquire(state.abort_event):
+                raise GenerationAborted
+            try:
+                return await post_generation_request(
+                    replay_data_manager,
+                    post,
+                    url,
+                    payload,
+                    headers=headers,
+                    fail_fast_no_workers=router_recovery_enabled,
+                    retry_after_no_workers=bool(attempt),
+                )
+            finally:
+                if gate is not None:
+                    gate.release()
         except httpx.HTTPStatusError as error:
             if not evaluation and is_expected_sglang_499(error):
                 raise GenerationAborted from error
@@ -417,7 +431,9 @@ async def _generate(
 
     state = GenerateState(args)
     opd_enabled = opd.is_opd_enabled(args, evaluation=evaluation)
-    url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
+
+    router = rollout_group_router.get() or f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+    url = f"{router}/generate"
 
     assert sample.status == Sample.Status.PENDING or sample.status == Sample.Status.ABORTED, (
         f"Sample status is {sample.status}"
@@ -712,7 +728,7 @@ async def _dispatch_generate(
     # Three-argument custom generators can delegate to generate() without passing evaluation.
     mode_token = _dispatch_evaluation.set(evaluation)
     try:
-        if manages_permit:
+        if manages_permit or (custom_generate_func is None and rollout_dispatch_gate.get() is not None):
             return await _run()
         async with state.semaphore:
             token = _holding_session_lock.set(True)
@@ -984,13 +1000,17 @@ async def abort(args: Namespace, rollout_id: int) -> tuple[list[list[Sample]], l
     state.aborted = True
     state.abort_event.set()
 
-    urls = await get_router_worker_urls(f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
-    logger.info(f"Abort request for {urls}")
-    abort_tasks = [post(f"{url}/abort_request", {"abort_all": True}) for url in urls]
     partial_genrm = getattr(state, "partial_genrm", None)
-    if partial_genrm is not None:
-        abort_tasks.append(asyncio.wait_for(partial_genrm.abort_engines(), timeout=60))
-    abort_results = await asyncio.gather(*abort_tasks, return_exceptions=True)
+    gate = rollout_dispatch_gate.get()
+    # The update executor probes workers directly once native requests drain.
+    # Wait to read the worker list and send abort_all until that probe has settled.
+    async with gate.worker_abort_lock if gate is not None else nullcontext():
+        urls = await get_router_worker_urls(f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
+        logger.info(f"Abort request for {urls}")
+        abort_tasks = [post(f"{url}/abort_request", {"abort_all": True}) for url in urls]
+        if partial_genrm is not None:
+            abort_tasks.append(asyncio.wait_for(partial_genrm.abort_engines(), timeout=60))
+        abort_results = await asyncio.gather(*abort_tasks, return_exceptions=True)
     for url, result in zip(urls, abort_results, strict=False):
         if isinstance(result, BaseException):
             logger.warning(f"Failed to abort worker at {url}: {result}")
