@@ -91,7 +91,7 @@ install:
 	pip install -r requirements.txt
 
 test:
-	pip install -e '.[test]'
+	pip install --group test
 	pytest tests/
 
 lint:
