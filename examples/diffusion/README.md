@@ -47,13 +47,9 @@ Set `ADAPTER_MODE=0` only when validating merge-mode sync itself.
 
 ## SGLang Patch Layout
 
-Relax uses one SGLang baseline and one combined SGLang patch:
-
-- `docker/Dockerfile` starts from `lmsysorg/sglang:v0.5.17-cu129`.
-- `docker/patch/latest/sglang.patch` points to the canonical patch for that image
-  (`docker/patch/sglang/v0.5.17.patch`).
-- The same patch carries the standard text-RL SRT changes and the
-  `multimodal_gen` diffusion deltas.
+The CUDA 12 [Dockerfile](../../docker/Dockerfile) selects the SGLang base image.
+Its [default patch](../../docker/patch/latest/sglang.patch) combines the text-RL
+SRT changes and the `multimodal_gen` diffusion changes.
 
 The diffusion-specific delta in the combined patch covers:
 
@@ -64,15 +60,15 @@ The diffusion-specific delta in the combined patch covers:
 - A guard that rejects full-weight tensor sync after SGLang has converted the
   DiT to LoRA layers.
 
-The standard Relax image installs the diffusion/LoRA runtime dependencies from
-`pyproject.toml`, including `diffusers>=0.37.0`, `imageio[ffmpeg]`,
-`soundfile`, and `peft>=0.20.0,<0.21.0`. A fresh node should use this image
-instead of installing these packages locally.
+The standard Relax image installs `diffusers`, `imageio[ffmpeg]`, `soundfile`,
+and `peft` from [pyproject.toml](../../pyproject.toml). Use this image on a fresh node.
 
-Current combined patch hash:
+From the Relax repository root, check the patch version and compare its digest
+with the one recorded in the image at `/etc/relax-sglang-patch.sha256`.
 
-```text
-v0.5.17.patch  a1826903f452c2ac51243742edd208c28080fe8707be87bea8d976e5eefcf48d
+```bash
+readlink docker/patch/latest/sglang.patch
+sha256sum docker/patch/latest/sglang.patch
 ```
 
 Build the Relax image:
@@ -87,9 +83,11 @@ For manual node debugging against a source SGLang checkout:
 export RELAX=/path/to/Relax
 export SGLANG_SRC=/sgl-workspace/sglang
 
+patch="${RELAX}/docker/patch/latest/sglang.patch"
 cd "${SGLANG_SRC}"
-git checkout v0.5.17
-git apply "${RELAX}/docker/patch/latest/sglang.patch"
+git checkout "$(basename "$(readlink "$patch")" .patch)"
+git apply --check "$patch"
+git apply "$patch"
 ```
 
 Verify the patched source tree:
@@ -101,7 +99,7 @@ grep -q "class SetLoraFromTensorReqInput" \
 grep -q 'router.post("/set_lora_from_tensor")' \
   "${SGLANG_DIFFUSION_RUNTIME}/entrypoints/post_training/weights_api.py"
 grep -q "def set_lora_from_tensors" \
-  "${SGLANG_DIFFUSION_RUNTIME}/pipelines_core/lora_pipeline.py"
+  "${SGLANG_DIFFUSION_RUNTIME}/pipelines_core/lora/pipeline.py"
 ```
 
 ## Environment

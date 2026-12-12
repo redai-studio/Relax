@@ -25,12 +25,11 @@ dependencies = [
     "ray[default,serve]",
     "fastapi==0.139.1",  # 0.139.2 makes Ray Serve ingress unpickleable (#74).
     "uvicorn>=0.36.0",
-    # The owned fault exporter sanitizes SDK 1.45 transport diagnostics per client.
-    "opentelemetry-sdk>=1.45.0,<1.46",
-    "opentelemetry-exporter-otlp-proto-http>=1.45.0,<1.46",
-    # Fault export uses HTTP only. The umbrella keeps any preinstalled gRPC exporter
-    # (e.g. in base images) on the same release as the SDK.
-    "opentelemetry-exporter-otlp>=1.45.0,<1.46",
+    # The OTLP package keeps both exporters and the SDK on the minor release
+    # whose per-client transport diagnostics the fault exporter can sanitize.
+    "opentelemetry-exporter-otlp~=1.45.0",
+    "opentelemetry-sdk",
+    "opentelemetry-exporter-otlp-proto-http",
     "apprise",
     "clearml>=2.3.0",  # Multiple experiment tags fail on 2.1.4 (#858).
     "pandas",  # ClearML metrics and examples/on_policy_distillation/{eopd,mopd} parquet data.
@@ -60,7 +59,7 @@ dependencies = [
     "imageio[ffmpeg]",
     # Upper-bounded on purpose: relax/backends/fsdp/lora.py imports
     # `peft.tuners.lora.LoraLayer`, a PEFT internal with no stability guarantee.
-    "peft>=0.20.0,<0.21.0",
+    "peft~=0.20.0",
     "soundfile",
     "colorlog",
     "loguru",

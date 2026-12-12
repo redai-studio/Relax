@@ -85,22 +85,23 @@ RUN git clone https://gitcode.com/ascend/MindSpeed.git /root/MindSpeed && \
 
 COPY docker/npu_patch/mindspeed.patch /root/Relax/docker/npu_patch/
 
-RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
-    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
     source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
+    git -C /root/MindSpeed-Bridge checkout v0.3.1 && \
     cd /root/MindSpeed && git checkout e4772499 && \
     git apply --check /root/Relax/docker/npu_patch/mindspeed.patch && \
     git apply /root/Relax/docker/npu_patch/mindspeed.patch && \
-    pip install pybind11 ninja wheel six regex decorator attrs psutil pyyaml protobuf \
-        einops scipy sentencepiece pytest pytest-mock 'transformers>=4.43.2' \
+    pip install -c /root/MindSpeed-Bridge/requirements.txt \
+        pybind11 ninja wheel six regex decorator attrs psutil pyyaml protobuf \
+        einops scipy sentencepiece pytest pytest-mock transformers \
         gpytorch pandas scikit-learn SQLAlchemy pydantic && \
     pip install -e . --no-deps && \
     cd /root/Megatron-LM && git checkout core_v0.16.1 && pip install -e . --no-build-isolation && \
     cd /root/Megatron-Bridge && git checkout v0.3.1 && \
     cd /root/MindSpeed-Ops && git checkout 7ccec74448e07a36e137cf4173efa042ca235637 && pip install -e . --no-build-isolation --no-deps && \
-    cd /root/MindSpeed-Bridge && git checkout v0.3.1 && \
-    pip install megatron-energon transformers==5.3.0 qwen_vl_utils tensorboard omegaconf \
+    cd /root/MindSpeed-Bridge && \
+    pip install megatron-energon qwen_vl_utils tensorboard omegaconf \
         flash-linear-attention setuptools hydra-core coverage nvidia-modelopt \
         nvidia-resiliency-ext accelerate datasets && \
     pip install -e . --no-deps
