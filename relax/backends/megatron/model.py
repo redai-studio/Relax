@@ -633,6 +633,12 @@ def setup_model_and_optimizer(
     """
     assert not args.moe_use_upcycling
     assert args.load is not None or args.pretrained_checkpoint is not None
+    if getattr(args, "moe_enable_ultraep", False):
+        if role in ("reference", "actor_fwd"):
+            # Forward-only workers inherit the actor's settings but have no DDP main_grad.
+            args.moe_enable_ultraep = False
+        elif args.offload_train or args.use_megatron_fsdp:
+            raise ValueError("UltraEP requires resident parameters with Megatron DDP")
     skip_nonfinite = configure_nonfinite_guard(args)
 
     if getattr(args, "use_megatron_fsdp", False):

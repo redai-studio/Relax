@@ -239,6 +239,8 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "_relax_qwen35_optimized",
         "moe_aux_loss_coeff",
         "moe_token_dispatcher_type",
+        "moe_enable_ultraep",
+        "moe_num_redundant_experts_per_rank",
         "moe_megakernel_backend",
         "moe_megakernel_backend_config",
         "moe_shared_expert_overlap",
