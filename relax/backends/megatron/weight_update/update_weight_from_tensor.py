@@ -889,6 +889,7 @@ class UpdateWeightFromTensor:
         from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER, compare_weight_fingerprints
         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
             ColocateShardP2PDriver,
+            _raise_if_any_rank_failed,
             retire_rollout_engines,
         )
         from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import (
@@ -1018,7 +1019,7 @@ class UpdateWeightFromTensor:
                     )
                 except Exception as exc:
                     prep_err = str(exc) or type(exc).__name__
-                raise_if_any_rank_failed(prep_err, gloo_group, "Shard P2P local source preparation failed")
+                _raise_if_any_rank_failed(prep_err, gloo_group, "Shard P2P local source preparation failed")
 
                 logical_total_bytes = self._shard_p2p_source.logical_model_bytes(
                     parallel_coords=self._shard_p2p_parallel_coords, rank=rank
