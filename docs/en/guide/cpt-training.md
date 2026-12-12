@@ -73,6 +73,18 @@ Use `--input-key messages --tool-key tools --multimodal-keys '{"image":"images"}
 
 The existing reader also accepts `tools` as a JSON string and canonical assistant `tool_calls` / `tool` messages. Qwen4 uses its checkpoint-native encoder and passes token IDs directly to its processor, preserving literal control-token strings in ordinary text.
 
+For Qwen4 image/text CPT, one optional JSON argument controls supervision:
+
+```bash
+--sft-cpt-loss-mask '{"system":1,"tools":1,"user":1,"assistant":1,"tool_call":1,"tool_response":1,"image":1}'
+```
+
+- Each key accepts `0` or `1`. Omitted text roles default to `1`; `image` defaults to `0`. Omitting the argument preserves the existing full-text mask.
+- `tools` controls the injected tool definitions and instructions; `tool_call` controls calls, and `tool_response` controls replies. `assistant` includes reasoning and answers across all assistant turns. There are no per-turn overrides.
+- Images require both their message role and `image` to be enabled. `image=1` supervises expanded image placeholder and boundary tokens with next-token cross entropy; it does not reconstruct pixels or unfreeze the vision model.
+- Masking changes targets, not input context. Padding and positions without a next-token target remain excluded. Training and validation use the same configuration; changing it changes the loss denominator, so losses with different masks are not directly comparable.
+- Configurable masks require `cpt + multimodal` and the native Qwen4 encoder. They currently support text and images, not video or audio expansion.
+
 ## Relationship to the ms-swift Baseline
 
 The implementation follows `PretrainArguments` and the generation template in the adjacent ms-swift repository: CPT disables the chat template. Qwen3.5 argument initialization also changes `all` to `all+ignore_empty_think` automatically. Select the `qwen3_5` template to match this default behavior. The Relax training runtime does not require ms-swift to be installed.
@@ -87,7 +99,7 @@ Current implementation boundaries:
 | Oversized documents | Supports the existing `keep`, `skip`, `truncate_left`, and `truncate_right` strategies |
 | ms-swift `truncation_strategy=split` | Not implemented; split long documents offline, with one segment per row |
 | ms-swift `cached_dataset` export format | Not read directly; use JSONL or Parquet supported by Relax |
-| Multimodal CPT | Chat/processor layout with full-text supervision |
+| Multimodal CPT | Chat/processor layout with full-text supervision; configurable Qwen4 image/text masks |
 
 `capacity = max_tokens_per_gpu × context_parallel_size`. The example uses right truncation, so an oversized document loses its tail and may also lose its final EOS. To preserve the complete corpus, split documents offline and reserve space for EOS. `keep` can exceed dynamic-batching capacity; `skip` changes the number of rows actually consumed and may cause some data to be reread or skipped after checkpoint recovery. For stable continued training, use pre-split data with one training sample per row.
 

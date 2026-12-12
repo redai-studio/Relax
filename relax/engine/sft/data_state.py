@@ -47,6 +47,8 @@ def _signature(config: Any, size: int) -> str:
     # Preserve legacy checkpoint signatures when the new opt-in is disabled.
     if getattr(config, "sft_mask_reasoning", False):
         value["sft_mask_reasoning"] = True
+    if getattr(config, "sft_cpt_loss_mask", None) is not None:
+        value["sft_cpt_loss_mask"] = config.sft_cpt_loss_mask
     value["train_size"] = size
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 

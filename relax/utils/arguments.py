@@ -823,6 +823,17 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--sft-cpt-loss-mask",
+                type=json.loads,
+                default=None,
+                help=(
+                    "Qwen4 image/text CPT 0/1 masks as JSON: system, tools, user, assistant, "
+                    "tool_call, tool_response, image. Requires CPT with the multimodal template. Text defaults to 1 and image to 0. "
+                    "Image supervision also requires its message role to be enabled and predicts "
+                    "image placeholder/boundary tokens, not pixels."
+                ),
+            )
+            parser.add_argument(
                 "--sft-oversize-strategy",
                 type=str,
                 default="keep",
@@ -3566,6 +3577,10 @@ def _validate_sft_mask_reasoning_args(args) -> None:
 
 
 def _validate_cpt_args(args) -> None:
+    if getattr(args, "sft_cpt_loss_mask", None) is not None and (
+        args.sft_training_mode != "cpt" or args.sft_cpt_template != "multimodal"
+    ):
+        raise ValueError("--sft-cpt-loss-mask requires --sft-training-mode cpt --sft-cpt-template multimodal.")
     if args.sft_training_mode != "cpt":
         if args.sft_cpt_template != "raw":
             raise ValueError("--sft-cpt-template requires --sft-training-mode cpt.")
