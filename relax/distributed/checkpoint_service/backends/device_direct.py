@@ -720,6 +720,9 @@ class DeviceDirectBackend(CommBackend):
             return
 
         self.param_filter.reset()
+        delta_on_rebuild = getattr(self, "delta_exporter", None)
+        if delta_on_rebuild is not None:
+            delta_on_rebuild.on_topology_changed()
         # SGLang schedulers see each PP's destroy/init in the same order. The
         # completion/error broadcast also keeps non-source training ranks aligned.
         for source in sources:
@@ -730,7 +733,7 @@ class DeviceDirectBackend(CommBackend):
                     self._cleanup_rollout_engines()
                     self._rollout_topology_signature = None
                     self._create_rollout_engines(self.rollout_topology)
-                    if getattr(self, "delta_exporter", None) is not None:
+                    if delta_on_rebuild is not None and not delta_on_rebuild.needs_native_rollout_group:
                         self._rollout_topology_signature = self._rollout_topology_signature_of(self.rollout_topology)
                     else:
                         self._rebuild_rollout_process_group()
@@ -775,7 +778,7 @@ class DeviceDirectBackend(CommBackend):
         sources = sorted((item for item in states if item["source"]), key=lambda item: item["pp_rank"])
         for source in sources:
             outcome = [None]
-            if training_rank == source["rank"]:
+            if training_rank == source["rank"] and self._model_update_groups is None:
                 try:
                     self._rollout_topology_signature = None
                     self._rebuild_rollout_process_group()
@@ -1066,85 +1069,124 @@ class DeviceDirectBackend(CommBackend):
                 )
 
         delta_synced = False
+        delta_captured_native = False
         delta = getattr(self, "delta_exporter", None)
+
+        def _delta_weights_getter() -> Mapping[str, torch.Tensor]:
+            if self._weights_getter is not None:
+                return self._weights_getter()
+            return dict(
+                self._megatron.named_params_and_buffers(
+                    self.args, self.model, convert_to_global_name=False, include_persistent_buffers=True
+                )
+            )
+
         if not actor_fwd_only and not managed and delta is not None:
             from relax.distributed.delta_weight_sync.driver import NativeFullFallback
 
             gloo_group = get_gloo_group()
             delta_endpoints = self._build_delta_endpoints() if dist.get_rank(group=gloo_group) == 0 else []
 
-            def _delta_weights_getter() -> Mapping[str, torch.Tensor]:
-                if self._weights_getter is not None:
-                    return self._weights_getter()
-                return dict(
-                    self._megatron.named_params_and_buffers(
-                        self.args, self.model, convert_to_global_name=False, include_persistent_buffers=True
-                    )
-                )
-
-            try:
-                delta.synchronize(
-                    _delta_weights_getter,
-                    endpoints=delta_endpoints,
-                    version=str(self.weight_version),
-                    group=gloo_group,
-                )
-                delta_synced = True
-            except NativeFullFallback as exc:
-                if dist.get_rank(group=gloo_group) == 0:
-                    logger.warning("Delta weight sync falling back permanently to native FULL: %s", exc)
-                delta.disconnect(group=gloo_group)
+            if delta.pending_retire:
+                delta.retire_in_pause_window(delta_endpoints, group=gloo_group)
                 self.delta_exporter = None
-                self._rebuild_native_rollout_groups_for_fallback()
+                delta = None
+            elif not delta.should_run_native_full():
+                try:
+                    delta.synchronize(
+                        _delta_weights_getter,
+                        endpoints=delta_endpoints,
+                        version=str(self.weight_version),
+                        group=gloo_group,
+                    )
+                    delta_synced = True
+                except NativeFullFallback as exc:
+                    if dist.get_rank(group=gloo_group) == 0:
+                        logger.warning("Delta weight sync falling back permanently to native FULL: %s", exc)
+                    delta.disconnect(group=gloo_group)
+                    self.delta_exporter = None
+                    delta = None
+                    self._rebuild_native_rollout_groups_for_fallback()
 
         if not (delta_synced and rollout_only):
             native_actor_fwd_only = actor_fwd_only or delta_synced
+            guard_native = delta is not None and not delta_synced and not native_actor_fwd_only
+            if guard_native:
+                self._native_rollout_sync_error: Exception | None = None
+                self._guard_native_rollout_sync = True
             buffer_size = 0
             converted_named_tensors = []
             origin_named_tensors = []
             # non expert params
             pbar = tqdm(desc=f"[{self._group_name}] Update weights") if self._is_pp_src_rank else None
 
-            for name, param in self._named_params_and_buffers(name_filter=lambda n: ".experts." not in n):
-                if not self._should_sync_tensor(name, param):
-                    continue
-                buffer_size = self._update_weight_from_distributed(
-                    name,
-                    param,
-                    converted_named_tensors,
-                    origin_named_tensors,
-                    buffer_size,
-                    rollout_only,
-                    native_actor_fwd_only,
-                    pbar=pbar,
-                )
+            try:
+                pass1_err: Exception | None = None
+                try:
+                    for name, param in self._named_params_and_buffers(name_filter=lambda n: ".experts." not in n):
+                        if not self._should_sync_tensor(name, param):
+                            continue
+                        buffer_size = self._update_weight_from_distributed(
+                            name,
+                            param,
+                            converted_named_tensors,
+                            origin_named_tensors,
+                            buffer_size,
+                            rollout_only,
+                            native_actor_fwd_only,
+                            pbar=pbar,
+                        )
 
-            if converted_named_tensors or origin_named_tensors:
-                if not rollout_only:
-                    self._update_bucket_weights_from_distributed_for_actor_fwd_ref(origin_named_tensors)
-                if converted_named_tensors and not native_actor_fwd_only:
-                    if self._rollout_bucket_splitter is not None:
-                        self._rollout_bucket_splitter(converted_named_tensors, require_complete=True)
-                    self._update_bucket_weights_from_distributed(converted_named_tensors, pbar=pbar)
-                    converted_named_tensors.clear()
-                origin_named_tensors.clear()
-            dist.barrier(group=get_gloo_group())
+                    if converted_named_tensors or origin_named_tensors:
+                        if not rollout_only:
+                            self._update_bucket_weights_from_distributed_for_actor_fwd_ref(origin_named_tensors)
+                        if converted_named_tensors and not native_actor_fwd_only:
+                            if self._rollout_bucket_splitter is not None:
+                                self._rollout_bucket_splitter(converted_named_tensors, require_complete=True)
+                            self._update_bucket_weights_from_distributed(converted_named_tensors, pbar=pbar)
+                            converted_named_tensors.clear()
+                        origin_named_tensors.clear()
+                except Exception as exc:
+                    if not guard_native:
+                        raise
+                    pass1_err = exc
+                if guard_native:
+                    err1 = pass1_err or getattr(self, "_native_rollout_sync_error", None)
+                    self._native_rollout_sync_error = None
+                    delta._sync_group_error(get_gloo_group(), dist.get_rank(get_gloo_group()), err1)
+                dist.barrier(group=get_gloo_group())
 
-            if self._lora_adapter_mode and getattr(self.args, "num_experts", 0):
-                # Adapter mode + MoE: the expert delta reaches the rollout as a pure adapter via the
-                # /update_lora_from_distributed push, so the expert base is converted for rollout only on
-                # the first sync (base is frozen in LoRA training). actor_fwd/reference has no adapter
-                # transport of its own, so every sync it receives the current expert adapter folded
-                # into the base weight{N} (its own expert adapters are zeroed at init). Two passes,
-                # each with the specialized rollout_only/actor_fwd_only flag, express the pure-vs-folded
-                # divergence without changing the expert-bucket arity (merge/dense stay single-pass).
-                if not native_actor_fwd_only and not self._lora_skip_rollout_base:
-                    self._run_expert_pass(rollout_only=True, actor_fwd_only=False, pbar=pbar)
-                if not rollout_only:
-                    self._run_expert_pass(rollout_only=False, actor_fwd_only=True, pbar=pbar)
-            else:
-                self._run_expert_pass(rollout_only=rollout_only, actor_fwd_only=native_actor_fwd_only, pbar=pbar)
-            dist.barrier(group=get_gloo_group())
+                pass2_err: Exception | None = None
+                try:
+                    if self._lora_adapter_mode and getattr(self.args, "num_experts", 0):
+                        # Adapter mode + MoE: the expert delta reaches the rollout as a pure adapter via the
+                        # /update_lora_from_distributed push, so the expert base is converted for rollout only on
+                        # the first sync (base is frozen in LoRA training). actor_fwd/reference has no adapter
+                        # transport of its own, so every sync it receives the current expert adapter folded
+                        # into the base weight{N} (its own expert adapters are zeroed at init). Two passes,
+                        # each with the specialized rollout_only/actor_fwd_only flag, express the pure-vs-folded
+                        # divergence without changing the expert-bucket arity (merge/dense stay single-pass).
+                        if not native_actor_fwd_only and not self._lora_skip_rollout_base:
+                            self._run_expert_pass(rollout_only=True, actor_fwd_only=False, pbar=pbar)
+                        if not rollout_only:
+                            self._run_expert_pass(rollout_only=False, actor_fwd_only=True, pbar=pbar)
+                    else:
+                        self._run_expert_pass(
+                            rollout_only=rollout_only, actor_fwd_only=native_actor_fwd_only, pbar=pbar
+                        )
+                except Exception as exc:
+                    if not guard_native:
+                        raise
+                    pass2_err = exc
+                if guard_native:
+                    err2 = pass2_err or getattr(self, "_native_rollout_sync_error", None)
+                    self._native_rollout_sync_error = None
+                    delta._sync_group_error(get_gloo_group(), dist.get_rank(get_gloo_group()), err2)
+                dist.barrier(group=get_gloo_group())
+            finally:
+                if guard_native:
+                    self._guard_native_rollout_sync = False
+                    self._native_rollout_sync_error = None
             if not rollout_only:
                 self._finish_actor_fwd_ref_sync()
 
@@ -1200,13 +1242,20 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
+            if not delta_synced and delta is not None and delta.should_capture_baseline():
+                delta.capture_native_baseline(
+                    _delta_weights_getter,
+                    version=str(self.weight_version),
+                    group=get_gloo_group(),
+                )
+                delta_captured_native = True
             if self.param_filter.active and not delta_synced:
                 self._rollout_control_request(
                     "/update_weight_version", {"new_version": str(self.weight_version), "abort_all_requests": False}
                 )
             self._rollout_control_request("/continue_generation")
             delta_after = getattr(self, "delta_exporter", None)
-            if delta_synced and delta_after is not None:
+            if (delta_synced or delta_captured_native) and delta_after is not None:
                 delta_after.finish_delivery()
             dist.barrier(group=get_gloo_group())
             # NOTE: rollout proxy actors are intentionally kept alive across weight
@@ -1590,10 +1639,15 @@ class DeviceDirectBackend(CommBackend):
         updates complete.
         """
 
-        while not ray.get(self.lock.acquire.remote()):
-            time.sleep(0.1)
+        guard = bool(getattr(self, "_guard_native_rollout_sync", False))
+        if guard and getattr(self, "_native_rollout_sync_error", None) is not None:
+            return
+        lock_acquired = False
         completed = False
         try:
+            while not ray.get(self.lock.acquire.remote()):
+                time.sleep(0.1)
+            lock_acquired = True
             # Prepare payload for weight update
             weight_payload = {
                 "names": [name for name, _ in converted_named_tensors],
@@ -1610,6 +1664,9 @@ class DeviceDirectBackend(CommBackend):
                 for rank, info in self.rollout_topology.items()
             }
             futures = self._batch_request("/update_weights_from_distributed", weight_payloads, get_rank=True)
+            delta_rec = getattr(self, "delta_exporter", None)
+            if delta_rec is not None and delta_rec.should_record_native_catalog():
+                delta_rec.record_native_catalog(converted_named_tensors)
 
             # Broadcast weights via PyTorch distributed
             handles = []
@@ -1619,15 +1676,26 @@ class DeviceDirectBackend(CommBackend):
                 handle.wait()
             ray.get(futures)  # Ensure remote update completes
             completed = True
+        except Exception as exc:
+            if not guard:
+                raise
+            self._native_rollout_sync_error = exc
         finally:
-            try:
-                ray.get(self.lock.release.remote())
-            except Exception:
-                if completed:
-                    raise
-                # Preserve the original sync error if cluster teardown also
-                # makes releasing the lock fail.
-                logger.exception("Failed to release the DCS weight-update lock after a sync error")
+            if lock_acquired:
+                try:
+                    ray.get(self.lock.release.remote())
+                except Exception as exc:
+                    if completed:
+                        if guard:
+                            self._native_rollout_sync_error = exc
+                        else:
+                            raise
+                    else:
+                        # Preserve the original sync error if cluster teardown also
+                        # makes releasing the lock fail.
+                        logger.exception("Failed to release the DCS weight-update lock after a sync error")
+        if getattr(self, "_native_rollout_sync_error", None) is not None:
+            return
         if pbar is not None:
             pbar.update(1)
 

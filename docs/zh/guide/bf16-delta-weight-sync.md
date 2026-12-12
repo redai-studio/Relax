@@ -31,6 +31,7 @@ memory_weight_sync_config:
   sender_pipeline: true
   coalesce_delta_frames: true
   verify_every: 0
+  auto_select: true
 ```
 
 `memory_weight_sync_config` 也可以配置为指向包含相同字段的 JSON 文件路径。
@@ -52,6 +53,7 @@ memory_weight_sync_config:
 | `sender_pipeline` | `true` | 开启发送端打包与 NCCL 广播流水重叠。 |
 | `coalesce_delta_frames` | `true` | 将小分片增量合并为打包帧 `WireBucket` 发送。 |
 | `verify_every` | `0` | 逐字节校验间隔：大于 `0` 时每 N 步与原生全量重载结果做全推理卡逐字节比对，发现任何差异立即报错。 |
+| `auto_select` | `true` | 开启四步外层发布耗时自动校准选路（首轮原生全量播种 → 第 1 步测原生全量并提交快照 → 第 2 步基于该快照测增量 → 择快锁定；耗时相等选原生全量，立即释放训练端快照并在下一暂停窗口安全退休释放接收端通信组）。配置 `full_only: true` 或 `verify_every > 0` 时自动跳过选路。 |
 
 ## 适用范围与验收建议
 
