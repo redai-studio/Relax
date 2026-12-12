@@ -119,11 +119,8 @@ For more details on Docker releases, see [Docker README](https://github.com/reda
 git clone https://github.com/redai-studio/Relax.git
 cd Relax
 
-# Install dependencies
-pip install -r requirements.txt
-
-# Install Relax in development mode
-pip install -e .
+# Install Relax and the dependencies used by the examples
+pip install -e '.[examples]'
 
 # Set environment variable for example scripts
 export RELAX="your relax path"
@@ -131,13 +128,15 @@ export RELAX="your relax path"
 export PYTHONPATH=your_relax_path:$PYTHONPATH
 ```
 
+For the framework alone, use `pip install -e .`. The official runtime images install both the default and example dependencies with platform-specific versions. Inside a matching image, register your checkout with `pip install --no-deps -e .`.
+
 Fully async training currently requires a training image built with
 [Relax's TransferQueue patch](https://github.com/redai-studio/Relax/blob/main/docker/patch/transferqueue/README.md).
 Use that image as the environment for this source checkout. The patch is
 distributed through Relax's image build; upstreaming it and removing the local
 patch are planned as separate follow-up changes.
 
-For rollout routing replay (`--use-rollout-routing-replay`), also build and install the R3-capable native router using the [shared CUDA-image build script](https://github.com/redai-studio/Relax/blob/main/docker/patch/sglang-router/README.md#build-an-isolated-wheel). Run this after installing `requirements.txt`, using the Python environment that will launch the router. The supported build is `0.3.2+slime.dpaware` with its packaged build record; stock PyPI routers can discard replay request fields. Install the wheel on the driver and every host that launches a managed router. External routers have the same capability requirement, but their installation is the operator's responsibility.
+For rollout routing replay (`--use-rollout-routing-replay`), also build and install the R3-capable native router using the [shared CUDA-image build script](https://github.com/redai-studio/Relax/blob/main/docker/patch/sglang-router/README.md#build-an-isolated-wheel). Run this after installing Relax's dependencies, using the Python environment that will launch the router. The supported build is `0.3.2+slime.dpaware` with its packaged build record; stock PyPI routers can discard replay request fields. Install the wheel on the driver and every host that launches a managed router. External routers have the same capability requirement, but their installation is the operator's responsibility.
 
 Note that Relax depends on sglang and megatron. You need to install them from their official websites:
 

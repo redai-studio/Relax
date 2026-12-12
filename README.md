@@ -157,7 +157,7 @@ docker run -it --gpus all --ipc=host --network=host \
 
 # Inside the container
 git clone https://github.com/redai-studio/Relax.git /root/Relax
-cd /root/Relax && pip install -e .
+cd /root/Relax && pip install --no-deps -e .
 ```
 
 > 📖 For GPU driver requirements, multi-node setup, and persistent storage mounts, see the [Installation Guide](docs/en/guide/installation.md).

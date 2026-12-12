@@ -75,18 +75,18 @@ The FlowGRPO math (`flow_sde_transition_moments`, `flow_sde_log_prob`, `replay_t
 
 ### Docker image
 
-The generative path runs in the standard Relax training image. That image starts from `lmsysorg/sglang:v0.5.15.post1-cu129`, applies `docker/patch/sglang/v0.5.15.post1.patch`, and installs the diffusion runtime dependencies from `requirements.txt`.
+The standard Relax training image includes the diffusion runtime. For CUDA 12, `docker/Dockerfile` selects the SGLang base image and applies `docker/patch/latest/sglang.patch` by default.
 
 ```bash
 docker build -f docker/Dockerfile -t relax:latest .
 ```
 
-The image includes `diffusers>=0.37.0`, `imageio[ffmpeg]`, `soundfile`, and `peft>=0.20.0,<0.21.0`; no separate overlay image is required.
+The image installs `diffusers`, `imageio[ffmpeg]`, `soundfile`, and `peft` from `pyproject.toml`. You do not need a separate overlay image.
 
 ::: tip What the patch adds
 Rollout itself is upstream: SGLang's diffusion server already exposes `POST /rollout/generate` returning the trajectory, per-step log-probs and frozen conditions. The combined Relax SGLang patch adds the **in-memory diffusion weight-update path** (`/update_weights_from_tensor`), the LoRA adapter endpoint (`/set_lora_from_tensor`), and a guard that rejects a full-weight tensor sync after SGLang has converted the DiT to LoRA layers. The patch also wires the driver's sigmas, per-step seeds and `x_T` recipe through the SGLang request path, and includes the Qwen-Image text truncation window plus the `rollout_sde_type="dance"` log-prob path. Without the weight-update path the only option is a disk reload per step; without the consistency pieces replay log-probs will not match the rollout trajectory. See `examples/diffusion/README.md` for the patch layout, hash and verification commands.
 
-`SGLangNativeGenerationEngine` now performs a read-only static contract check before launching the server to confirm that `docker/patch/sglang/v0.5.15.post1.patch` has been applied; it no longer installs monkey patches inside worker processes.
+Before launching the server, `SGLangNativeGenerationEngine` checks the patched SGLang source without modifying the worker process.
 :::
 
 ### Models
@@ -249,7 +249,7 @@ The generative rollout replaces four pluggable hooks. Three of them are the fram
 | `--rollout-num-gpus-per-engine` | int | `1` | GPUs per diffusion server. Must be ≥ 1, and the actor world size must be divisible by it — each engine's GPUs must tile the FSDP ranks for the CUDA-IPC weight sync. |
 
 ::: tip SGLang static patch check
-`SGLangNativeGenerationEngine` checks the current SGLang source before launching the diffusion server: driver sampling fields must survive the request path, driver sigmas must not be shifted a second time, Qwen-Image must use the 512-token text window, per-step seeds / rollout variance noise / driver `x_T` support must exist, and `rollout_sde_type="dance"` must be accepted. A silent miss would train on log-probs that do not match the recorded trajectory, so a failed check aborts startup and points back to `docker/patch/sglang/v0.5.15.post1.patch`.
+`SGLangNativeGenerationEngine` checks the current SGLang source before launching the diffusion server: driver sampling fields must survive the request path, driver sigmas must not be shifted a second time, Qwen-Image must use the 512-token text window, per-step seeds / rollout variance noise / driver `x_T` support must exist, and `rollout_sde_type="dance"` must be accepted. A silent miss would train on log-probs that do not match the recorded trajectory, so a failed check aborts startup. Apply the patch linked by `docker/patch/latest/sglang.patch` to the matching SGLang checkout.
 :::
 
 ### Artifacts
@@ -594,8 +594,8 @@ bash scripts/training/diffusion/run-qwen-image-t2i-lora-8xgpu.sh
 
 | Mode | Flag | Sync per step | SGLang requirement |
 |---|---|---|---|
-| Adapter | `--lora-adapter-mode` (script default) | Adapter only — 1440 tensors, ~377 MB for the validated rank-64 run | `docker/patch/sglang/v0.5.15.post1.patch` |
-| Merge | `--lora-merge-mode` (`ADAPTER_MODE=0`) | Full transformer, with `B @ A` folded into each base weight | `docker/patch/sglang/v0.5.15.post1.patch` |
+| Adapter | `--lora-adapter-mode` (script default) | Adapter only — 1440 tensors, ~377 MB for the validated rank-64 run | `docker/patch/latest/sglang.patch` |
+| Merge | `--lora-merge-mode` (`ADAPTER_MODE=0`) | Full transformer, with `B @ A` folded into each base weight | `docker/patch/latest/sglang.patch` |
 
 The two must never be mixed on one engine. Once SGLang's LoRA conversion runs, the DiT parameters are renamed to `*.base_layer.weight`, and its weight loader skips names it does not recognize with a bare `continue` **while still reporting success** — a full-weight sync into a LoRA-converted engine silently drops every tensor. Adapter mode therefore never performs a full sync at all (LoRA training does not change the base), and the patch turns the mixed case into an explicit error.
 

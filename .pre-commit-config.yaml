@@ -63,10 +63,6 @@ repos:
         language: python
         language_version: python3
         types: [text]
-        exclude: |
-            (?x)^(
-                versioneer\.py
-            )$
       - id: format-ascii-boxes
         name: format-ascii-boxes
         entry: python .pre-commit-hooks/format_ascii_boxes.py

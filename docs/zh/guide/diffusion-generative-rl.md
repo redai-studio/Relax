@@ -75,18 +75,18 @@ FlowGRPO 的数学部分（`flow_sde_transition_moments`、`flow_sde_log_prob`�
 
 ### Docker 镜像
 
-生成式路径运行在标准 Relax 训练镜像里。该镜像以 `lmsysorg/sglang:v0.5.15.post1-cu129` 为基线，应用 `docker/patch/sglang/v0.5.15.post1.patch`，并从 `requirements.txt` 安装 diffusion 运行时依赖。
+标准 Relax 训练镜像已包含生成式训练所需的运行环境。构建 CUDA 12 镜像时，`docker/Dockerfile` 指定 SGLang 基础镜像，并默认应用 `docker/patch/latest/sglang.patch`。
 
 ```bash
 docker build -f docker/Dockerfile -t relax:latest .
 ```
 
-镜像包含 `diffusers>=0.37.0`、`imageio[ffmpeg]`、`soundfile` 和 `peft>=0.20.0,<0.21.0`；不需要单独的 overlay 镜像。
+镜像根据 `pyproject.toml` 安装 `diffusers`、`imageio[ffmpeg]`、`soundfile` 和 `peft`，无需额外构建 overlay 镜像。
 
 ::: tip 补丁提供了什么
 Rollout 本身是上游能力：SGLang 的 diffusion server 已经提供 `POST /rollout/generate`，返回轨迹、逐步 log-prob 与冻结条件。Relax 合并版 SGLang 补丁额外提供**内存态 diffusion 权重更新路径**（`/update_weights_from_tensor`）、LoRA adapter 端点（`/set_lora_from_tensor`），以及一个在 SGLang 已把 DiT 转成 LoRA layer 之后拒绝全量张量同步的保护。补丁还把 driver 的 sigma、逐步 seed 与 `x_T` 配方接入 SGLang 请求链路，并包含 Qwen-Image 文本截断窗口和 `rollout_sde_type="dance"` 的 log-prob 实现。没有权重更新路径就只能每步从磁盘重载；缺一致性补丁则 replay log-prob 会和 rollout 轨迹不匹配。补丁布局、hash 与校验命令见 `examples/diffusion/README.md`。
 
-`SGLangNativeGenerationEngine` 启动 server 前只做静态契约检查，确认当前 SGLang 源码已经应用 `docker/patch/sglang/v0.5.15.post1.patch`；不再在 worker 进程内安装 monkey patch。
+`SGLangNativeGenerationEngine` 启动服务前会检查打过补丁的 SGLang 源码，不会在 worker 进程中修改代码。
 :::
 
 ### 模型
@@ -249,7 +249,7 @@ bash scripts/training/diffusion/run-qwen-image-t2i-lora-8xgpu.sh
 | `--rollout-num-gpus-per-engine` | int | `1` | 每个 diffusion server 占用的 GPU 数。必须 ≥ 1，且 actor world size 必须能被它整除 —— 每个 engine 的 GPU 必须能整齐铺满 FSDP rank，CUDA-IPC 权重同步才成立。 |
 
 ::: tip SGLang 静态补丁自检
-`SGLangNativeGenerationEngine` 在启动 diffusion server 前检查当前 SGLang 源码是否满足静态 patch 契约：driver sampling 字段可穿过请求链路、driver sigmas 不被二次 shift、Qwen-Image 文本窗口为 512、逐步 seed / rollout variance noise / driver `x_T` 路径存在，并且 `rollout_sde_type="dance"` 可用。静默漏掉任何一项都会让训练用上与记录轨迹不匹配的 log-prob，所以检查失败会直接拒绝启动，并提示重新应用 `docker/patch/sglang/v0.5.15.post1.patch`。
+`SGLangNativeGenerationEngine` 在启动 diffusion server 前检查当前 SGLang 源码是否满足静态 patch 契约：driver sampling 字段可穿过请求链路、driver sigmas 不被二次 shift、Qwen-Image 文本窗口为 512、逐步 seed / rollout variance noise / driver `x_T` 路径存在，并且 `rollout_sde_type="dance"` 可用。静默漏掉任何一项都会让训练用上与记录轨迹不匹配的 log-prob，所以检查失败会阻止启动。此时请对匹配的 SGLang 版本应用 `docker/patch/latest/sglang.patch` 指向的补丁。
 :::
 
 ### Artifacts
@@ -593,8 +593,8 @@ bash scripts/training/diffusion/run-qwen-image-t2i-lora-8xgpu.sh
 
 | 模式 | 参数 | 每步同步量 | SGLang 要求 |
 |---|---|---|---|
-| Adapter | `--lora-adapter-mode`（脚本默认） | 只传 adapter —— 已验证的 rank-64 运行为 1440 个张量、约 377 MB | `docker/patch/sglang/v0.5.15.post1.patch` |
-| Merge | `--lora-merge-mode`（`ADAPTER_MODE=0`） | 完整 transformer，`B @ A` 折进每个 base 权重 | `docker/patch/sglang/v0.5.15.post1.patch` |
+| Adapter | `--lora-adapter-mode`（脚本默认） | 只传 adapter —— 已验证的 rank-64 运行为 1440 个张量、约 377 MB | `docker/patch/latest/sglang.patch` |
+| Merge | `--lora-merge-mode`（`ADAPTER_MODE=0`） | 完整 transformer，`B @ A` 折进每个 base 权重 | `docker/patch/latest/sglang.patch` |
 
 同一个 engine 上绝不能混用这两种模式。一旦 SGLang 完成 LoRA 转换，DiT 参数会被改名为 `*.base_layer.weight`，而它的权重加载器对不认识的名字用一句裸 `continue` 跳过、**却仍然报告成功** —— 向已 LoRA 化的 engine 做全量同步会静默丢弃每一个张量。因此 adapter 模式压根不做全量同步（LoRA 训练不改 base），补丁也把混用情形变成显式报错。
 

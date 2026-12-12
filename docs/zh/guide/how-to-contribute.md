@@ -40,15 +40,13 @@ git pull upstream main
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
 
-# 安装依赖
-pip install -r requirements.txt
+# 安装示例和测试依赖（pip 25.1+）
+pip install 'pip>=25.1'
+pip install -e '.[examples]' --group test
 
 # 安装并启用 pre-commit 钩子
 pip install pre-commit
 pre-commit install
-
-# 以开发模式安装 Relax
-pip install -e .
 ```
 
 ### 3. 运行示例实验

@@ -96,7 +96,7 @@ After building the wheel, choose one of the following installation methods.
 
 ### Install into the active training environment
 
-Install the wheel after `requirements.txt`, using the Python environment that
+Install the wheel after installing the Relax runtime dependencies, using the Python environment that
 will launch the router. If switching from an isolated installation, first
 remove its directory from `PYTHONPATH` so it cannot shadow this environment.
 

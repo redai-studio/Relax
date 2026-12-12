@@ -11,7 +11,7 @@ description: Upgrade the sglang version used by Relax's training Docker image. U
 
 ## 0. 先搞清楚版本是怎么定的(关键前提)
 
-sglang 版本 **不在 `requirements.txt` / `pyproject.toml` 固定**,完全由 Docker 构建决定:
+sglang 版本 **不在 `pyproject.toml` 固定**,完全由 Docker 构建决定:
 
 - `docker/Dockerfile:4` 的 `ARG BASE_IMAGE=lmsysorg/sglang:<tag>` —— **版本由此唯一确定**。
 - 历史上可能有 `git clone -b <branch> ... && rsync` 的**源码 overlay**(例如曾用 `update-transformers-v5` 给老镜像 backport transformers 5.x)。新镜像原生支持后应**删除 overlay**。
@@ -117,8 +117,8 @@ cp /tmp/relax_new.patch /root/data/Relax/docker/patch/latest/sglang.patch
 - `torch_memory_saver`:跟进 slime 的 `TMS_CUDA_MAJOR` **自动探测**写法 `$(python -c 'import torch; print(torch.version.cuda.split(".")[0])')`;commit 取 redai-studio fork 的 HEAD(先确认比 slime 用的新,别降级)。
 - `docker/Dockerfile.npu` 的 `git clone -b <tag>` 同步。
 
-`requirements.txt`(属 AGENTS.md "Ask First",改前确认):
-- `transformers`:**不固定版本**(与 slime 一致),由基线镜像提供;否则 `pip install -r` 会把镜像自带的版本降级造成冲突。
+复核 `pyproject.toml` 中的依赖：
+- `transformers`:**不固定版本**(与 slime 一致),由基线镜像提供;否则 安装 Relax 依赖时会把镜像自带的版本降级造成冲突。
 - 复核 `sglang-router`、`huggingface_hub` 与新版兼容。
 - `pip install --ignore-installed PyJWT`:slime 加的防御行(规避 distutils 装的 PyJWT 无法卸载报错)。**先不加,构建真撞到再补**。
 
