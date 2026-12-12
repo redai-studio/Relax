@@ -517,7 +517,11 @@ def test_device_direct_shard_p2p_rollout_only_and_actor_fwd_decoupling(monkeypat
     all_gather_calls.clear()
     rollout_bcast.clear()
     backend.update_weights_for_rollout(rollout_only=True, actor_fwd_only=False)
-    assert _init_count() == 1 and all_gather_calls == ["decoder.layers.0.input_layernorm.weight"]
+    assert (
+        _init_count() == 1
+        and all_gather_calls == ["decoder.layers.0.input_layernorm.weight"]
+        and rollout_bcast == [["hf.decoder.layers.0.input_layernorm.weight"]]
+    )
 
     all_gather_calls.clear()
     rollout_bcast.clear()

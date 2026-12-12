@@ -40,6 +40,7 @@ from .staging import (
     ABORT_SLOT_ID,
     LocalIpcSignalChannel,
     StagingPool,
+    make_shm_name,
     pack_notif,
     reap_dead_pid_shm_files,
     run_sender_slots_gpu,
@@ -79,12 +80,26 @@ def _wait_all_futures(
     rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]],
     *,
     parse_replies: bool = True,
+    timeout_s: float | None = None,
 ) -> tuple[list[list[dict[str, Any]]], str | None]:
     """Await every submitted future individually so one failure never leaves
-    sibling receivers un-awaited, preserving the first error."""
+    sibling receivers un-awaited, preserving the first error and enforcing an
+    optional bounded deadline for Ray ObjectRefs."""
+    pending = list(futures)
     replies: list[list[dict[str, Any]]] = []
     first_error: str | None = None
-    for fut in futures:
+    if timeout_s is not None and pending:
+        try:
+            import ray
+
+            if all(isinstance(fut, ray.ObjectRef) for fut in pending):
+                ready, timed_out = ray.wait(pending, num_returns=len(pending), timeout=max(0.0, float(timeout_s)))
+                pending = list(ready)
+                if timed_out:
+                    first_error = f"Timed out waiting for {len(timed_out)}/{len(futures)} Shard P2P control RPC(s) after {timeout_s:.1f}s"
+        except Exception:
+            pass
+    for fut in pending:
         try:
             res = rpc_waiter([fut])
             if parse_replies:
@@ -102,6 +117,7 @@ def _dispatch_control_rpcs(
     rpc_caller: Callable[[Any, list[tuple[str, torch.Tensor]]], Mapping[str, Any]],
     async_rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any] | None,
     rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]] | None,
+    timeout_s: float | None = 300.0,
 ) -> tuple[list[list[dict[str, Any]]], str | None]:
     """Dispatch `(engine, cmd)` control RPCs concurrently (draining partial
     futures on launch error) or sequentially when no async launcher is
@@ -112,9 +128,9 @@ def _dispatch_control_rpcs(
             for engine, cmd in cmds:
                 futures.append(async_rpc_launcher(engine, cmd))
         except Exception as exc:
-            _wait_all_futures(futures, rpc_waiter, parse_replies=False)
+            _wait_all_futures(futures, rpc_waiter, parse_replies=False, timeout_s=min(15.0, timeout_s or 15.0))
             return [], str(exc) or type(exc).__name__
-        return _wait_all_futures(futures, rpc_waiter, parse_replies=True)
+        return _wait_all_futures(futures, rpc_waiter, parse_replies=True, timeout_s=timeout_s)
     return [_parse_control_reply(rpc_caller(engine, cmd)) for engine, cmd in cmds], None
 
 
@@ -122,9 +138,12 @@ def retire_rollout_engines(
     engines: Sequence[Any],
     rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any],
     rpc_waiter: Callable[[Sequence[Any]], Any],
+    *,
+    timeout_s: float = 15.0,
 ) -> None:
-    """Best-effort `retire` fan-out releasing Rollout `rx_buf`/SHM before
-    native fallback (never raises)."""
+    """Best-effort bounded-timeout `retire` fan-out releasing Rollout
+    `rx_buf`/SHM before native fallback (never raises or hangs
+    indefinitely)."""
     if not engines:
         return
     retire_cmd = encode_command("retire")
@@ -134,7 +153,25 @@ def retire_rollout_engines(
             refs.append(rpc_launcher(eng, retire_cmd))
         except Exception:
             pass
-    for ref in refs:
+    if not refs:
+        return
+    ready_refs: list[Any] = refs
+    try:
+        import ray
+
+        if all(isinstance(r, ray.ObjectRef) for r in refs):
+            ready, timed_out = ray.wait(refs, num_returns=len(refs), timeout=max(0.0, float(timeout_s)))
+            ready_refs = list(ready)
+            if timed_out:
+                logger.warning(
+                    "Shard P2P retire timed out on %d/%d Rollout engine(s) after %.1fs; abandoning hung refs",
+                    len(timed_out),
+                    len(refs),
+                    timeout_s,
+                )
+    except Exception:
+        pass
+    for ref in ready_refs:
         try:
             rpc_waiter([ref])
         except Exception:
@@ -205,7 +242,7 @@ class ColocateShardP2PDriver:
         if self.pool is not None:
             has_h2d = self.pool.h2d_buf is not None
             has_tx = bool(self.pool.tx_bufs)
-            if (not need_h2d or has_h2d) and (not need_tx or has_tx):
+            if not self.pool.tainted and (not need_h2d or has_h2d) and (not need_tx or has_tx):
                 return self.pool
             need_h2d = need_h2d or has_h2d
             need_tx = need_tx or has_tx
@@ -583,9 +620,8 @@ class ColocateShardP2PDriver:
             reap_dead_pid_shm_files()
             my_signal_names: dict[str, str] = {}
             if my_local_dsts:
-                my_pid = os.getpid()
                 for dst_rank in my_local_dsts:
-                    shm_name = f"rsp_{self._session_tag}_p{my_pid}_{self.rank}_{dst_rank}"
+                    shm_name = make_shm_name("rsp_", self._session_tag, self.rank, dst_rank)
                     self._local_channels[dst_rank] = LocalIpcSignalChannel(shm_name, create=True)
                     my_signal_names[str(dst_rank)] = shm_name
 
@@ -784,45 +820,10 @@ class ColocateShardP2PDriver:
         allocs, 0 NCCL PG reloads)."""
         if self.schedule is None or self.pool is None:
             raise RuntimeError("ColocateShardP2PDriver must call plan_and_bind() before sync_direct_weights()")
+        if self.pool.tainted:
+            raise RuntimeError("StagingPool is tainted after prior aborted RDMA transfer; rebind required")
 
-        # 1. Rank 0 fires non-blocking `execute_sync` RPC to all Rollout engines concurrently
-        futures: list[Any] = []
-        launch_error: str | None = None
-        if self.rank == 0:
-            try:
-                exec_cmd = encode_command(
-                    "execute_sync", {"version": version, "timeout_s": timeout_s, "verify": verify}
-                )
-                for engine in rollout_engines:
-                    futures.append(async_rpc_launcher(engine, exec_cmd))
-            except Exception as exc:
-                launch_error = str(exc) or type(exc).__name__
-                if futures:
-                    _wait_all_futures(futures, rpc_waiter, parse_replies=False)
-                    futures = []
-
-        _raise_if_any_rank_failed(launch_error, self.gloo_group, "Shard P2P execute_sync launch failed")
-
-        # 2. All Actor ranks run their non-blocking Ping-Pong sender loop concurrently.
-        #    A fast 1-int CPU Gloo check at wave boundaries (and after single-wave)
-        #    drains Rollout rx_bufs between waves and broadcasts ABORT_SLOT_ID across
-        #    every peer on any mid-sync failure so Rollout exits in <1 ms instead of
-        #    waiting for timeout_s.
-        sync_error: str | None = None
-        my_slots = self.schedule.slots_by_src.get(self.rank, ())
-        num_waves = max(1, getattr(self.schedule, "num_waves", 1))
         local_channels = self._local_channels
-
-        def send_local_signal(ver: int, slot_id: int, dst_ranks: Sequence[int]) -> None:
-            for dst_r in dst_ranks:
-                local_channels[dst_r].signal_ready(ver, slot_id)
-
-        def poll_local_acks() -> list[tuple[int, int, int]]:
-            acks: list[tuple[int, int, int]] = []
-            for dst_r, ch in local_channels.items():
-                for ver, slot_id in ch.poll_ack():
-                    acks.append((dst_r, ver, slot_id))
-            return acks
 
         def broadcast_actor_abort(ver: int) -> None:
             if self.pool is not None and self.pool.agent is not None:
@@ -838,6 +839,49 @@ class ColocateShardP2PDriver:
                 except Exception:
                     pass
 
+        # 1. Rank 0 fires non-blocking `execute_sync` RPC to all Rollout engines concurrently.
+        #    If launch fails partway through, coordinate ABORT across ALL Actor ranks BEFORE
+        #    draining already-launched futures so started receivers exit in <1 ms instead of
+        #    waiting for timeout_s.
+        futures: list[Any] = []
+        launch_error: str | None = None
+        if self.rank == 0:
+            try:
+                exec_cmd = encode_command(
+                    "execute_sync", {"version": version, "timeout_s": timeout_s, "verify": verify}
+                )
+                for engine in rollout_engines:
+                    futures.append(async_rpc_launcher(engine, exec_cmd))
+            except Exception as exc:
+                launch_error = str(exc) or type(exc).__name__
+
+        if _sync_wave_barrier(launch_error, self.gloo_group):
+            broadcast_actor_abort(version)
+            if self.rank == 0 and futures:
+                _wait_all_futures(futures, rpc_waiter, parse_replies=False, timeout_s=min(15.0, timeout_s))
+                futures = []
+            _raise_if_any_rank_failed(launch_error, self.gloo_group, "Shard P2P execute_sync launch failed")
+
+        # 2. All Actor ranks run their non-blocking Ping-Pong sender loop concurrently.
+        #    A fast 1-int CPU Gloo check at wave boundaries (and after single-wave)
+        #    drains Rollout rx_bufs between waves and broadcasts ABORT_SLOT_ID across
+        #    every peer on any mid-sync failure so Rollout exits in <1 ms instead of
+        #    waiting for timeout_s.
+        sync_error: str | None = None
+        my_slots = self.schedule.slots_by_src.get(self.rank, ())
+        num_waves = max(1, getattr(self.schedule, "num_waves", 1))
+
+        def send_local_signal(ver: int, slot_id: int, dst_ranks: Sequence[int]) -> None:
+            for dst_r in dst_ranks:
+                local_channels[dst_r].signal_ready(ver, slot_id)
+
+        def poll_local_acks() -> list[tuple[int, int, int]]:
+            acks: list[tuple[int, int, int]] = []
+            for dst_r, ch in local_channels.items():
+                for ver, slot_id in ch.poll_ack():
+                    acks.append((dst_r, ver, slot_id))
+            return acks
+
         if num_waves <= 1:
             if my_slots and self.device.type == "cuda":
                 try:
@@ -848,6 +892,7 @@ class ColocateShardP2PDriver:
                         version=version,
                         local_signal_send=send_local_signal if local_channels else None,
                         local_ack_poll=poll_local_acks if local_channels else None,
+                        abort_send=broadcast_actor_abort,
                         timeout_s=timeout_s,
                     )
                 except Exception as exc:
@@ -870,6 +915,7 @@ class ColocateShardP2PDriver:
                             version=version,
                             local_signal_send=send_local_signal if local_channels else None,
                             local_ack_poll=poll_local_acks if local_channels else None,
+                            abort_send=broadcast_actor_abort,
                             timeout_s=timeout_s,
                         )
                     except Exception as exc:
@@ -881,7 +927,8 @@ class ColocateShardP2PDriver:
 
         # 3. Wait for every Rollout engine execute_sync RPC individually so sibling refs always drain
         if self.rank == 0 and futures:
-            _, wait_err = _wait_all_futures(futures, rpc_waiter, parse_replies=True)
+            rpc_timeout = min(30.0, timeout_s) if sync_error is not None else max(300.0, timeout_s * num_waves + 60.0)
+            _, wait_err = _wait_all_futures(futures, rpc_waiter, parse_replies=True, timeout_s=rpc_timeout)
             if wait_err is not None:
                 sync_error = f"{sync_error}; {wait_err}" if sync_error else wait_err
 
@@ -905,10 +952,16 @@ class ColocateShardP2PDriver:
         return merged
 
     def close(self) -> None:
-        for ch in self._local_channels.values():
-            ch.close()
+        for ch in list(self._local_channels.values()):
+            try:
+                ch.close()
+            except Exception:
+                pass
         self._local_channels.clear()
         if self.pool is not None:
-            self.pool.close()
+            try:
+                self.pool.close()
+            except Exception:
+                pass
             self.pool = None
         self.schedule = None

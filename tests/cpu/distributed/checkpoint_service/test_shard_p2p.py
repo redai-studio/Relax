@@ -976,10 +976,9 @@ def test_colocate_driver_error_coordination_across_ranks(monkeypatch) -> None:
             async_rpc_launcher=lambda eng, _cmd: f"fut-{0 if eng == 'eng0' else 1}",
             rpc_waiter=_wait_one,
         )
-    # Launch stage saw None, sync stage saw the captured error, and BOTH futures were drained individually.
+    # Sync stage saw the captured error via all_gather_object, and BOTH futures were drained individually.
     assert awaited_futs == ["fut-0", "fut-1"]
-    assert collected[0] is None
-    assert collected[1] is not None and "receiver exploded" in collected[1]
+    assert len(collected) == 1 and collected[0] is not None and "receiver exploded" in collected[0]
 
     # 2. Launch failure on engine 1 drains already-submitted fut-0 individually before propagating launch error
     collected.clear()
@@ -2431,6 +2430,7 @@ def test_adaptive_demand_weighted_rx_lanes_and_grouped_waves_incast_rotation() -
     assert (
         sum(c for _, c in lanes.values()) <= slot_128m
         and lanes[0][1] >= 60 << 20
+        and lanes[1][1] >= 60 << 20
         and all(lanes[r][1] <= 4 << 20 for r in range(2, 8))
     )
     spans = sorted((o, o + c) for o, c in lanes.values())
@@ -2532,6 +2532,7 @@ def test_multiplexed_relay_shm_ring_wrap_and_abort_sentinel() -> None:
     survives concurrent 2-process polling without tearing, propagates
     `ABORT_SLOT_ID`, and unlinks cleanly."""
     import multiprocessing as mp
+    import time
     import uuid
     from multiprocessing import shared_memory
 
@@ -2574,11 +2575,15 @@ def test_multiplexed_relay_shm_ring_wrap_and_abort_sentinel() -> None:
     proc = mp.get_context("spawn").Process(target=_mux_shm_stress_follower, args=(s_name, s_srcs, s_rounds))
     proc.start()
     try:
+        deadline = time.monotonic() + 15.0
         for idx in range(s_rounds):
             s = s_srcs[idx % len(s_srcs)]
             s_leader.signal_ready(s, 1, idx)
             while not (acks := s_leader.poll_ack()):
-                pass
+                if not proc.is_alive() and proc.exitcode not in (None, 0):
+                    raise AssertionError(f"follower exited early with code={proc.exitcode}")
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"timed out waiting for follower ack at idx={idx}")
             assert acks == [(s, 1, idx)]
         proc.join(timeout=15.0)
         assert proc.exitcode == 0
@@ -2798,16 +2803,23 @@ def test_shm_channel_gc_no_buffer_error_and_dead_pid_reaper(tmp_path) -> None:
         with pytest.raises(FileNotFoundError):
             shared_memory.SharedMemory(name=n, create=False)
 
-    dead_rm, dead_rsp, live_rm, other = (
+    dead_rm, dead_rly, dead_rsp, live_rm, other = (
         tmp_path / "rmab12cd_p99999999_0_1",
+        tmp_path / "rmrly_p99999999_0_2",
         tmp_path / "rsp_ab12cd_p99999999_0_1",
         tmp_path / f"rmab12cd_p{os.getpid()}_0_1",
         tmp_path / "unrelated_file",
     )
-    for p in (dead_rm, dead_rsp, live_rm, other):
+    for p in (dead_rm, dead_rly, dead_rsp, live_rm, other):
         p.write_bytes(b"x")
-    assert reap_dead_pid_shm_files(str(tmp_path)) == 2
-    assert not dead_rm.exists() and not dead_rsp.exists() and live_rm.exists() and other.exists()
+    assert reap_dead_pid_shm_files(str(tmp_path)) == 3
+    assert (
+        not dead_rm.exists()
+        and not dead_rly.exists()
+        and not dead_rsp.exists()
+        and live_rm.exists()
+        and other.exists()
+    )
 
 
 def test_staging_pool_ipc_rebind_dedup_and_failover_sync_peers(monkeypatch) -> None:
@@ -2816,12 +2828,18 @@ def test_staging_pool_ipc_rebind_dedup_and_failover_sync_peers(monkeypatch) -> N
     from relax.distributed.checkpoint_service.backends.shard_p2p import staging as staging_mod
     from relax.distributed.checkpoint_service.backends.shard_p2p.staging import StagingPool
 
-    imports: list[tuple[int, int]] = []
-    monkeypatch.setattr(
-        staging_mod, "import_ipc_buffer", lambda p, d: (imports.append((int(p["source_ptr"]), d)), torch.zeros(4))[1]
-    )
+    imports: list[tuple[int, int, bool]] = []
     pool = StagingPool(torch.device("cpu"), slot_bytes=1024)
     pool.device = torch.device("cuda", 0)
+
+    def _fake_import(payload, dev_idx):
+        # Prior tensor must still be alive in bufs during rebind so PyTorch's
+        # shared_cache hits AND calls _release_ipc_counter on the new ref handle.
+        had_prev = (0 in pool.imported_ipc_bufs) or (3 in pool.imported_relay_ipc_bufs)
+        imports.append((int(payload["source_ptr"]), dev_idx, had_prev))
+        return torch.zeros(4)
+
+    monkeypatch.setattr(staging_mod, "import_ipc_buffer", _fake_import)
     p1 = {"source_pid": 123, "source_device": 0, "source_ptr": 0x1000, "storage_size": 2048, "storage_offset": 0}
     p2 = {**p1, "source_ptr": 0x2000}
     pool.import_source_ipc(0, p1)
@@ -2829,7 +2847,7 @@ def test_staging_pool_ipc_rebind_dedup_and_failover_sync_peers(monkeypatch) -> N
     pool.import_source_ipc(0, p2)
     pool.import_relay_ipc(3, p1)
     pool.import_relay_ipc(3, p1)
-    assert len(imports) == 3
+    assert len(imports) == 5 and imports[1][2] is True and imports[4][2] is True
 
     events, active = [], set()
 
@@ -3023,7 +3041,12 @@ def test_colocate_driver_reuse_on_rebind_and_plan_and_bind_fallback(monkeypatch)
     sent_streams.clear()
     completed.clear()
     updater._update_weights_shard_p2p()
-    assert retire_ops == ["retire", "retire"] and updater._use_shard_p2p is False and updater._shard_p2p_driver is None
+    assert (
+        retire_ops == ["retire", "retire"]
+        and updater._use_shard_p2p is False
+        and updater._shard_p2p_driver is None
+        and updater._shard_p2p_source is None
+    )
     assert id(first_driver) in driver_closes and fake_pg._keep_alive_for_weight_sync is False
     assert (
         len(reloaded_pgs) == 1
@@ -3040,3 +3063,234 @@ def test_colocate_driver_reuse_on_rebind_and_plan_and_bind_fallback(monkeypatch)
         "continue_generation",
     ]
     assert completed == [("rollout",)]
+
+
+def test_adaptive_rx_lanes_alignment_and_group_rects_validation() -> None:
+    """Adaptive RX lanes never produce unaligned odd byte offsets under small
+    `slot_bytes`, and `group_rects_cpu` rejects misaligned descriptors."""
+    from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import (
+        RectOp,
+        _allocate_adaptive_rx_lanes,
+    )
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import group_rects_cpu
+
+    for n_senders in (24, 127):
+        lanes = _allocate_adaptive_rx_lanes(
+            list(range(n_senders)),
+            {s: 65536 for s in range(n_senders)},
+            {s: 4096 for s in range(n_senders)},
+            1 << 20,
+        )
+        for base, cap in lanes.values():
+            assert base % 16 == 0 and cap % 16 == 0 and cap >= 16
+        ops = [RectOp("rx_buf", "w", base, 0, 1, 16, 16, 16, 2) for base, _ in lanes.values()]
+        groups = group_rects_cpu(ops, {"rx_buf": 0x1000}, {"w": 0x2000})
+        row_offs = groups[(8, 8, 2)][:, 2].tolist()
+        assert [o * 2 for o in row_offs] == [base for base, _ in lanes.values()]
+
+    with pytest.raises(ValueError, match="Misaligned RectOp"):
+        group_rects_cpu([RectOp("rx_buf", "w", 8257, 0, 1, 16, 16, 16, 2)], {"rx_buf": 0}, {"w": 0})
+
+
+def test_review_fixes_replica_coverage_auto_wave_incast_abort_and_worker_ctx(monkeypatch) -> None:
+    """Verify per-replica coverage completeness, `auto` wave selection with few
+    dst hosts, cross-slot Incast rotation, fingerprint validation, abort NIXL
+    drain + pool tainting, partial launch ABORT, and `_get_worker_context`."""
+    import sys
+    import types
+    from contextlib import nullcontext
+
+    import torch.distributed as dist
+
+    from relax.backends.sglang import shard_p2p_loader as loader_mod
+    from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import (
+        plan_global_writes,
+    )
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
+        ABORT_SLOT_ID,
+        StagingPool,
+        run_sender_slots_gpu,
+    )
+
+    # 1. Heterogeneous replica missing a target forces global fallback for that logical param
+    het_plan = plan_global_writes(
+        [_ep(0, "a0")],
+        [_ep(0, "r0", rep=0), _ep(1, "r1", rep=1)],
+        [_src_spec(0, "p.ok", "lp.ok", (4, 8)), _src_spec(0, "p.miss", "lp.miss", (4, 8))],
+        [
+            _tgt_spec(0, "p.ok", "lp.ok", (4, 8)),
+            _tgt_spec(1, "p.ok", "lp.ok", (4, 8)),
+            _tgt_spec(0, "p.miss", "lp.miss", (4, 8)),
+        ],
+        slot_bytes=4096,
+    )
+    assert "lp.ok" in het_plan.direct_logical_params and "lp.miss" in het_plan.fallback_logical_params
+
+    # 2. `auto` wave strategy picks sender_grouped for CPU sources even when dst_hosts < num_waves
+    auto_sched = build_slot_schedule(
+        [_ep(r, "ha", r) for r in range(4)],
+        [_ep(0, "ha", 0, rep=0), _ep(1, "hb", 0, rep=1)],
+        [_src_spec(r, f"p.{r}", f"lp.{r}", (32, 64)) for r in range(4)],
+        [_tgt_spec(d, f"p.{r}", f"lp.{r}", (32, 64)) for d in range(2) for r in range(4)],
+        slot_bytes=8192,
+        enable_host_ipc_relay=False,
+        min_lane_bytes=4096,
+        source_is_live_gpu=False,
+        wave_strategy="auto",
+    )
+    assert auto_sched.num_waves == 2
+    assert all(len({s.wave_id for s in auto_sched.slots_by_src[r]}) == 1 for r in range(4))
+
+    # 3. Cross-slot Incast rotation: when each remote relay fills its own slot, senders start on distinct hosts
+    rot_sched = build_slot_schedule(
+        [_ep(r, f"a{r}", 0) for r in range(3)],
+        [_ep(d, f"r{d}", 0, rep=d) for d in range(3)],
+        [_src_spec(r, f"p.{r}", f"lp.{r}", (32, 64)) for r in range(3)],
+        [_tgt_spec(d, f"p.{r}", f"lp.{r}", (32, 64)) for d in range(3) for r in range(3)],
+        slot_bytes=4096,
+        enable_host_ipc_relay=False,
+        min_lane_bytes=128,
+    )
+    first_dsts = {rot_sched.slots_by_src[r][0].remote_writes[0].dst_rank for r in range(3)}
+    assert len(first_dsts) == 3
+
+    # 4. compare_weight_fingerprints rejects empty replies and reports MISSING/EXTRA keys
+    with pytest.raises(ValueError):
+        loader_mod.compare_weight_fingerprints([[]], [[]])
+    fp_a = [[{"tp_rank": 0, "fingerprints": {"w0": [8, 1, 2, 3, 0]}}]]
+    fp_b = [[{"tp_rank": 0, "fingerprints": {"w1": [8, 1, 2, 3, 0]}}]]
+    checked, mm = loader_mod.compare_weight_fingerprints(fp_a, fp_b)
+    assert checked == 2 and any("MISSING" in m for m in mm) and any("EXTRA" in m for m in mm)
+
+    # 5. _get_worker_context prefers sglang.srt.runtime_context.get_parallel and raises in multi-rank failure
+    fake_tp = SimpleNamespace(rank_in_group=1, world_size=2, cpu_group="tp_cpu")
+    fake_pp = SimpleNamespace(rank_in_group=1, world_size=2)
+    fake_world = SimpleNamespace(rank_in_group=3, cpu_group="world_cpu")
+    fake_rc = types.ModuleType("sglang.srt.runtime_context")
+    fake_rc.get_parallel = lambda: SimpleNamespace(tp_group=fake_tp, pp_group=fake_pp, world_group=fake_world)
+    fake_ps = types.ModuleType("sglang.srt.distributed.parallel_state")
+    fake_ps.get_tp_group = lambda: (_ for _ in ()).throw(AssertionError("should not fall back to get_tp_group"))
+    fake_dist_mod = types.ModuleType("sglang.srt.distributed")
+    fake_dist_mod.parallel_state = fake_ps
+    for mod_name, mod_obj in (
+        ("sglang", types.ModuleType("sglang")),
+        ("sglang.srt", types.ModuleType("sglang.srt")),
+        ("sglang.srt.distributed", fake_dist_mod),
+        ("sglang.srt.distributed.parallel_state", fake_ps),
+        ("sglang.srt.runtime_context", fake_rc),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+    assert loader_mod._get_worker_context() == (1, 1, 3, "world_cpu")
+
+    fake_rc.get_parallel = lambda: (_ for _ in ()).throw(RuntimeError("broken ctx"))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda *_a, **_k: 4)
+    with pytest.raises(RuntimeError, match="Failed to resolve SGLang parallel context"):
+        loader_mod._get_worker_context()
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+
+    # 6. Sender abort drains/releases completed NIXL handles, syncs streams, and taints pool if a handle stays PROC
+    class _FakeStream:
+        def __init__(self, device=None):
+            self.synced = 0
+
+        def wait_event(self, _ev):
+            pass
+
+        def synchronize(self):
+            self.synced += 1
+
+    class _FakeEvent:
+        def record(self, _st=None):
+            pass
+
+        def query(self):
+            return True
+
+    class _StuckAgent:
+        def __init__(self):
+            self.released: list[str] = []
+            self.notifs = 0
+
+        def get_new_notifs(self):
+            self.notifs += 1
+            return {"peer1": [pack_notif(1, ABORT_SLOT_ID)]} if self.notifs >= 3 else {}
+
+        def check_xfer_state(self, hdl):
+            return "PROC" if hdl == "stuck" else "DONE"
+
+        def release_xfer_handle(self, hdl):
+            self.released.append(hdl)
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p import staging as staging_mod
+
+    streams: list[_FakeStream] = []
+    monkeypatch.setattr(
+        torch.cuda, "Stream", lambda device=None: (streams.append(_FakeStream(device)), streams[-1])[1]
+    )
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: _FakeStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
+    monkeypatch.setattr(staging_mod, "launch_static_rects", lambda *_a, **_k: [])
+    pool = StagingPool(torch.device("cpu"), slot_bytes=1024, allocate_h2d=True, allocate_tx=True)
+    pool.static_meta = torch.zeros((2, 4, 7), dtype=torch.int64)
+    pool.agent = _StuckAgent()
+    pool._peer_names = {1: "peer1", 2: "peer2"}
+    post_iter = iter([("done_h", True), ("stuck", True)])
+    pool.post_rdma_write = lambda *_a, **_k: next(post_iter)
+    aborted: list[int] = []
+    sched_one = build_slot_schedule(
+        [_ep(0, "a0")],
+        [_ep(1, "r1", rep=0), _ep(2, "r2", rep=1)],
+        [_src_spec(0, "p0", "lp0", (2, 4))],
+        [_tgt_spec(1, "p0", "lp0", (2, 4)), _tgt_spec(2, "p0", "lp0", (2, 4))],
+        slot_bytes=1024,
+        enable_host_ipc_relay=False,
+    )
+    with pytest.raises(RuntimeError, match="aborted"):
+        run_sender_slots_gpu(
+            pool,
+            sched_one.slots_by_src[0],
+            {"p0": torch.zeros((2, 4), dtype=torch.bfloat16)},
+            version=1,
+            abort_send=aborted.append,
+            timeout_s=0.05,
+        )
+    assert aborted == [1] and "done_h" in pool.agent.released and pool.tainted is True
+    assert all(s.synced >= 1 for s in streams)
+
+    drv = ColocateShardP2PDriver(
+        rank=0, local_rank=0, world_size=1, gloo_group=None, slot_bytes=1024, device=torch.device("cpu")
+    )
+    drv.pool = pool
+    fresh = drv.ensure_pool(need_h2d=False, need_tx=False)
+    assert fresh is not pool and fresh.tainted is False
+    drv.close()
+
+    # 7. Partial execute_sync launch failure broadcasts ABORT before draining already-launched futures
+    events_ord: list[str] = []
+    drv2 = ColocateShardP2PDriver(
+        rank=0, local_rank=0, world_size=1, gloo_group=None, slot_bytes=1024, device=torch.device("cpu")
+    )
+    drv2.pool = StagingPool(torch.device("cpu"), slot_bytes=1024)
+    drv2.pool.agent = SimpleNamespace(send_notif=lambda *_a: events_ord.append("abort"))
+    drv2.pool._peer_names = {0: "p0"}
+    drv2.schedule = sched_one
+    calls = [0]
+
+    def _flaky_launch(_eng, _cmd):
+        calls[0] += 1
+        if calls[0] == 2:
+            raise RuntimeError("engine 2 dead")
+        return "fut1"
+
+    with pytest.raises(RuntimeError, match="execute_sync launch failed"):
+        drv2.sync_direct_weights(
+            version=7,
+            source_tensors={},
+            rollout_engines=[object(), object()],
+            async_rpc_launcher=_flaky_launch,
+            rpc_waiter=lambda _refs: (events_ord.append("wait"), [{"success": True}])[1],
+        )
+    assert events_ord == ["abort", "wait"]
+    drv2.close()

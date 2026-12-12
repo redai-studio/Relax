@@ -144,22 +144,22 @@ def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
     omit_v = False
     if is_gemma4_qkv:
         if gate or getattr(config, "head_wise_attn_gate", False):
-            return None
+            raise NotImplementedError("Gemma-4 gated QKV is not supported for direct sync")
         if not isinstance(names, dict) or not isinstance(names.get("q"), str):
-            return None
+            raise NotImplementedError("Gemma-4 QKV requires dict hf_param with 'q' entry")
         match = _LAYER_INDEX_RE.search(names["q"])
         if match is None:
-            return None
+            raise NotImplementedError("Gemma-4 QKV requires layer index in hf_param['q']")
         layer_index = int(match.group(1))
         num_kv_shared = getattr(config, "num_kv_shared_layers", 0) or 0
         if num_kv_shared > 0:
             num_layers = getattr(config, "num_layers", 0) or 0
             if num_layers <= 0 or layer_index >= num_layers - num_kv_shared:
-                return None
+                raise NotImplementedError("Gemma-4 kv_shared QKV layers stay on native fallback")
         if getattr(config, "attention_k_eq_v", False):
             is_sliding = _gemma4_is_sliding_layer(config, layer_index)
             if is_sliding is None:
-                return None
+                raise NotImplementedError("Gemma-4 attention_k_eq_v requires resolvable sliding/full layer type")
             omit_v = not is_sliding
     elif not is_exact_qkv:
         raw_v_dim = getattr(config, "v_head_dim", None)
@@ -170,7 +170,7 @@ def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
             or gate
             or getattr(config, "head_wise_attn_gate", False)
         ):
-            return None
+            raise NotImplementedError("Unsupported QKVMapping subclass layout")
     if (
         type(parameter) not in (torch.Tensor, torch.nn.Parameter)
         or bridge._module_uses_fsdp(task.megatron_module)
@@ -251,7 +251,7 @@ def _concat_qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, 
     if concat_cls is None or type(mapping) is not concat_cls:
         return None
     if parameter.ndim != 2:
-        return None
+        raise NotImplementedError("Concatenated QKV requires 2D weight tensor")
     config = mapping._get_config(task.megatron_module)
     hidden = getattr(config, "hidden_size", None)
     heads = getattr(config, "num_attention_heads", None)

@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 import re
 import struct
 import sys
@@ -53,6 +52,7 @@ from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
     LocalIpcSignalChannel,
     MultiplexedIpcSignalChannel,
     StagingPool,
+    make_shm_name,
     pack_notif,
     reap_dead_pid_shm_files,
     run_receiver_slots_gpu,
@@ -688,23 +688,45 @@ def describe_target_regions(
 def _get_worker_context() -> tuple[int, int, int, Any | None]:
     """Return `(tp_rank, pp_rank, engine_local_rank, engine_cpu_group)` across
     arbitrary SGLang TP × PP layouts."""
+    multi_rank = dist.is_initialized() and dist.get_world_size() > 1
     try:
         from sglang.srt.distributed import parallel_state
 
-        get_parallel = getattr(parallel_state, "get_parallel", None)
-        parallel = get_parallel() if callable(get_parallel) else None
-        tp_group = parallel.tp_group if parallel is not None else parallel_state.get_tp_group()
-        tp_rank = int(tp_group.rank_in_group)
+        parallel = None
         try:
-            pp_group = parallel.pp_group if parallel is not None else parallel_state.get_pp_group()
-            pp_rank, pp_size = int(pp_group.rank_in_group), int(pp_group.world_size)
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
         except Exception:
-            pp_rank, pp_size = 0, 1
+            get_parallel_ps = getattr(parallel_state, "get_parallel", None)
+            if callable(get_parallel_ps):
+                parallel = get_parallel_ps()
+
+        tp_group = getattr(parallel, "tp_group", None) if parallel is not None else None
+        if tp_group is None:
+            tp_group = parallel_state.get_tp_group()
+        tp_rank = int(tp_group.rank_in_group)
+
+        pp_group = getattr(parallel, "pp_group", None) if parallel is not None else None
+        if pp_group is None:
+            try:
+                pp_group = parallel_state.get_pp_group()
+            except Exception:
+                if multi_rank and int(tp_group.world_size) < dist.get_world_size():
+                    raise
+                pp_group = None
+        pp_rank = int(pp_group.rank_in_group) if pp_group is not None else 0
+        pp_size = int(pp_group.world_size) if pp_group is not None else 1
+
         if pp_size > 1:
-            world_group = parallel.world_group if parallel is not None else parallel_state.get_world_group()
+            world_group = getattr(parallel, "world_group", None) if parallel is not None else None
+            if world_group is None:
+                world_group = parallel_state.get_world_group()
             return tp_rank, pp_rank, int(world_group.rank_in_group), world_group.cpu_group
         return tp_rank, pp_rank, tp_rank, tp_group.cpu_group
-    except Exception:
+    except Exception as exc:
+        if multi_rank:
+            raise RuntimeError(f"Failed to resolve SGLang parallel context in multi-rank worker: {exc}") from exc
         return 0, 0, 0, None
 
 
@@ -718,7 +740,7 @@ def _handle_init_endpoint(
     device = next(model.parameters()).device
     state: _ShardP2PReceiverState | None = getattr(model, "_relax_shard_p2p_state", None)
     rollout_rank = int(cmd.get("base_rollout_rank", 0)) + local_rank
-    if state is None or state.pool.slot_bytes != slot_bytes:
+    if state is None or state.pool.slot_bytes != slot_bytes or state.pool.tainted:
         if state is not None:
             state.pool.close()
         pool = StagingPool(
@@ -787,7 +809,6 @@ def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any])
 
     unique_followers: set[int] = set()
     relay_shm_names: dict[str, str] = {}
-    my_pid = os.getpid()
     for req in reqs:
         follower_r = int(req["follower"])
         raw_shm = req.get("shm_name")
@@ -795,7 +816,7 @@ def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any])
             shm_name = str(raw_shm)
         else:
             relay_tag = str(req.get("relay_tag", "rly"))
-            shm_name = f"rm{relay_tag}_p{my_pid}_{state.rollout_rank}_{follower_r}"
+            shm_name = make_shm_name("rm", relay_tag, state.rollout_rank, follower_r)
         raw_srcs = req.get("src_ranks")
         src_ranks = [int(s) for s in raw_srcs] if raw_srcs is not None else [int(req["src_rank"])]
         state.relay_out_channels[follower_r] = MultiplexedIpcSignalChannel(shm_name, create=True, src_ranks=src_ranks)
@@ -882,6 +903,8 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
 
 def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict[str, Any]:
     state: _ShardP2PReceiverState = model._relax_shard_p2p_state
+    if state.pool.tainted:
+        raise RuntimeError("Rollout StagingPool is tainted after prior aborted RDMA transfer; rebind required")
     version = int(cmd["version"])
     timeout_s = float(cmd.get("timeout_s", 120.0))
     verify = bool(cmd.get("verify", False))
@@ -1019,19 +1042,49 @@ def compare_weight_fingerprints(
     p2p_fps: Sequence[Sequence[Mapping[str, Any]]],
 ) -> tuple[int, list[str]]:
     """Compare native vs Shard P2P bitwise fingerprints across all engines and
-    TP ranks, returning `(checked_count, mismatch_descriptions)`."""
+    workers, returning `(checked_count, mismatch_descriptions)`."""
+    if not native_fps or len(native_fps) != len(p2p_fps):
+        raise ValueError(f"Invalid fingerprint engine counts: native={len(native_fps)} p2p={len(p2p_fps)}")
     checked = 0
     mismatches: list[str] = []
     for eng_idx, (nat_eng, p2p_eng) in enumerate(zip(native_fps, p2p_fps, strict=True)):
-        for nat_tp, p2p_tp in zip(nat_eng, p2p_eng, strict=True):
-            tp_r = nat_tp["tp_rank"]
-            for pname, nat_fp in sorted(nat_tp["fingerprints"].items()):
+        if not nat_eng or len(nat_eng) != len(p2p_eng):
+            raise ValueError(
+                f"Engine {eng_idx} worker fingerprint reply count mismatch: native={len(nat_eng)} p2p={len(p2p_eng)}"
+            )
+
+        def _worker_key(entry: Mapping[str, Any]) -> tuple[int, int, int]:
+            tp_r = int(entry["tp_rank"])
+            return (int(entry.get("pp_rank", 0)), tp_r, int(entry.get("local_rank", tp_r)))
+
+        nat_by_worker = {_worker_key(e): e for e in nat_eng}
+        p2p_by_worker = {_worker_key(e): e for e in p2p_eng}
+        if len(nat_by_worker) != len(nat_eng) or set(nat_by_worker) != set(p2p_by_worker):
+            raise ValueError(
+                f"Engine {eng_idx} worker identity mismatch: native={sorted(nat_by_worker)} p2p={sorted(p2p_by_worker)}"
+            )
+        for wkey in sorted(nat_by_worker):
+            pp_r, tp_r, _ = wkey
+            nat_map = nat_by_worker[wkey]["fingerprints"]
+            p2p_map = p2p_by_worker[wkey]["fingerprints"]
+            for pname in sorted(set(nat_map) | set(p2p_map)):
                 checked += 1
-                cur_fp = p2p_tp["fingerprints"].get(pname)
+                nat_fp = nat_map.get(pname)
+                cur_fp = p2p_map.get(pname)
                 if cur_fp != nat_fp:
-                    is_zero = cur_fp is not None and cur_fp[1] == 0 and cur_fp[3] == 0 and cur_fp[4] == 0
-                    tag = "ZERO" if is_zero else "DIFF"
-                    mismatches.append(f"{tag}:eng{eng_idx}.tp{tp_r}.{pname}(bytes={nat_fp[0]})")
+                    if nat_fp is None:
+                        tag = "EXTRA"
+                        nbytes = cur_fp[0] if cur_fp else 0
+                    elif cur_fp is None:
+                        tag = "MISSING"
+                        nbytes = nat_fp[0]
+                    else:
+                        is_zero = cur_fp[1] == 0 and cur_fp[3] == 0 and cur_fp[4] == 0
+                        tag = "ZERO" if is_zero else "DIFF"
+                        nbytes = nat_fp[0]
+                    mismatches.append(f"{tag}:eng{eng_idx}.pp{pp_r}.tp{tp_r}.{pname}(bytes={nbytes})")
+    if checked == 0:
+        raise ValueError("Empty fingerprint comparison (checked=0)")
     return checked, mismatches
 
 

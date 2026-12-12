@@ -784,6 +784,25 @@ class DeviceDirectBackend(CommBackend):
                 reject[0] = f"receiver server_info query failed ({type(exc).__name__}: {exc})"
         dist.broadcast_object_list(reject, src=health_source, group=group)
         if reject[0] is not None:
+            if self._shard_p2p_driver is not None and training_rank == 0 and self.rollout_engines:
+                from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
+                    retire_rollout_engines,
+                )
+
+                ordered_engines, ordered_gpu_counts = self._shard_p2p_ordered_engines()
+                cnt_by_eng = {id(eng): cnt for eng, cnt in zip(ordered_engines, ordered_gpu_counts, strict=True)}
+                retire_rollout_engines(
+                    ordered_engines,
+                    lambda eng, payload: eng.make_request.remote(
+                        "/update_weights_from_tensor",
+                        {
+                            "serialized_named_tensors": [_serialize_shard_p2p_payload(payload)] * cnt_by_eng[id(eng)],
+                            "load_format": SHARD_P2P_LOADER,
+                            "flush_cache": False,
+                        },
+                    ),
+                    ray.get,
+                )
             self._use_shard_p2p = False
             self._close_shard_p2p()
             if training_rank == 0:
@@ -1312,7 +1331,12 @@ class DeviceDirectBackend(CommBackend):
             buffer_size = 0
             converted_named_tensors: list[tuple[str, torch.Tensor]] = []
             origin_named_tensors: list[tuple[str, torch.Tensor]] = []
-            for name, param in self._named_params_and_buffers(name_filter=lambda n: ".experts." not in n):
+            non_exp_filter = (
+                (lambda n: ".experts." not in n and n not in skip_rollout_names)
+                if (rollout_only and skip_rollout_names)
+                else (lambda n: ".experts." not in n)
+            )
+            for name, param in self._named_params_and_buffers(name_filter=non_exp_filter):
                 if not self._should_sync_tensor(name, param):
                     continue
                 skip_rollout = name in skip_rollout_names
@@ -1466,38 +1490,48 @@ class DeviceDirectBackend(CommBackend):
         )
         if need_bind:
             slot_bytes = max(1, int(getattr(self.args, "shard_p2p_staging_buffer_size", 128))) * 1024 * 1024
-            if self._shard_p2p_driver is None or self._shard_p2p_driver.slot_bytes != slot_bytes:
-                if self._shard_p2p_driver is not None:
-                    self._shard_p2p_driver.close()
-                self._shard_p2p_driver = ColocateShardP2PDriver(
-                    rank=rank,
-                    local_rank=cur_device.index or 0,
-                    world_size=world_size,
+            try:
+                prep_err: str | None = None
+                local_weights: list[tuple[str, torch.Tensor]] = []
+                source_regions: list[Any] = []
+                m2l: dict[str, set[str]] = {}
+                candidate_specs: dict[str, dict[str, Any]] = {}
+                source_tensors: dict[str, torch.Tensor] = {}
+                try:
+                    if self._shard_p2p_driver is None or self._shard_p2p_driver.slot_bytes != slot_bytes:
+                        if self._shard_p2p_driver is not None:
+                            self._shard_p2p_driver.close()
+                        self._shard_p2p_driver = ColocateShardP2PDriver(
+                            rank=rank,
+                            local_rank=cur_device.index or 0,
+                            world_size=world_size,
+                            gloo_group=gloo_group,
+                            slot_bytes=slot_bytes,
+                            device=cur_device,
+                        )
+                    local_weights = list(self._iter_shard_p2p_local_weights())
+                    source_regions, m2l, candidate_specs, source_tensors = collect_direct_local_sources(
+                        rank,
+                        local_weights,
+                        bridge_converter=self._bridge_converter,
+                        args=self.args,
+                        parallel_coords=self._shard_p2p_parallel_coords,
+                    )
+                except Exception as exc:
+                    prep_err = str(exc) or type(exc).__name__
+                _raise_if_any_rank_failed(prep_err, gloo_group, "Shard P2P async local source preparation failed")
+
+                local_live_gpu = int(all(t.device.type == "cuda" for t in source_tensors.values()))
+                live_gpu_flag = torch.tensor([local_live_gpu], dtype=torch.int32, device="cpu")
+                dist.all_reduce(live_gpu_flag, op=dist.ReduceOp.MIN, group=gloo_group)
+                source_is_live_gpu = bool(live_gpu_flag.item())
+                logical_total_bytes = compute_logical_model_bytes(
+                    local_weights,
+                    parallel_coords=self._shard_p2p_parallel_coords,
                     gloo_group=gloo_group,
-                    slot_bytes=slot_bytes,
-                    device=cur_device,
+                    rank=rank,
                 )
 
-            local_weights = list(self._iter_shard_p2p_local_weights())
-            source_regions, m2l, candidate_specs, source_tensors = collect_direct_local_sources(
-                rank,
-                local_weights,
-                bridge_converter=self._bridge_converter,
-                args=self.args,
-                parallel_coords=self._shard_p2p_parallel_coords,
-            )
-            local_live_gpu = int(all(t.device.type == "cuda" for t in source_tensors.values()))
-            live_gpu_flag = torch.tensor([local_live_gpu], dtype=torch.int32, device="cpu")
-            dist.all_reduce(live_gpu_flag, op=dist.ReduceOp.MIN, group=gloo_group)
-            source_is_live_gpu = bool(live_gpu_flag.item())
-            logical_total_bytes = compute_logical_model_bytes(
-                local_weights,
-                parallel_coords=self._shard_p2p_parallel_coords,
-                gloo_group=gloo_group,
-                rank=rank,
-            )
-
-            try:
                 schedule = self._shard_p2p_driver.plan_and_bind(
                     rollout_engines=ordered_engines,
                     source_regions=source_regions,
@@ -1523,7 +1557,10 @@ class DeviceDirectBackend(CommBackend):
                 if dist.is_initialized() and gloo_group is not None:
                     dist.barrier(group=gloo_group)
                 self._use_shard_p2p = False
-                self._close_shard_p2p()
+                try:
+                    self._close_shard_p2p()
+                except Exception:
+                    pass
                 self._run_distributed_weight_passes(
                     rollout_only=rollout_only,
                     actor_fwd_only=False,
@@ -1582,14 +1619,18 @@ class DeviceDirectBackend(CommBackend):
 
         if run_consistency_audit:
             self._shard_p2p_sync_seq += 1
-            self._shard_p2p_driver.sync_direct_weights(
-                version=self._shard_p2p_sync_seq,
-                source_tensors=source_tensors,
-                rollout_engines=ordered_engines,
-                async_rpc_launcher=_launch_shard_p2p_rpc,
-                rpc_waiter=ray.get,
-                verify=True,
-            )
+            try:
+                self._shard_p2p_driver.sync_direct_weights(
+                    version=self._shard_p2p_sync_seq,
+                    source_tensors=source_tensors,
+                    rollout_engines=ordered_engines,
+                    async_rpc_launcher=_launch_shard_p2p_rpc,
+                    rpc_waiter=ray.get,
+                    verify=True,
+                )
+            except Exception:
+                self._shard_p2p_bound_signature = None
+                raise
             _call_shard_p2p_control_all(zero_cmd, "Shard P2P async consistency audit pre-p2p zero_params failed")
 
         t_direct0 = time.monotonic()
@@ -2334,19 +2375,23 @@ class RolloutEngine:
         response.raise_for_status()
         return response.json()
 
-    def make_request(self, endpoint: str, payload: Optional[Dict] = None) -> Any:
+    def make_request(self, endpoint: str, payload: Optional[Dict] = None, timeout: float | None = 300.0) -> Any:
         """Send a synchronous HTTP POST to the rollout node and return JSON.
 
         Args:
             endpoint: Path on the node (e.g. '/init_weights_update_group').
             payload: Optional JSON payload.
+            timeout: Optional HTTP request timeout in seconds (defaults to 300s).
 
         Returns:
             Parsed JSON response from the remote node.
         """
         endpoint = endpoint.lstrip("/")
         url = f"{self.base_url}/{endpoint}"
-        response = requests.post(url, json=payload or {}, **getattr(self, "_admin_request_kwargs", {}))
+        kwargs = dict(getattr(self, "_admin_request_kwargs", {}))
+        if timeout is not None:
+            kwargs.setdefault("timeout", timeout)
+        response = requests.post(url, json=payload or {}, **kwargs)
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:

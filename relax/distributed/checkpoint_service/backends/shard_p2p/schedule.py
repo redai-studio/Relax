@@ -114,7 +114,15 @@ def _allocate_adaptive_rx_lanes(
     if n == 1:
         return {ordered[0]: (0, slot_bytes)}
 
-    align = 65536 if slot_bytes >= n * 65536 else 1
+    align = 16
+    for cand in (65536, 4096, 256, 16):
+        if slot_bytes >= n * cand:
+            align = cand
+            break
+    else:
+        raise ValueError(
+            f"slot_bytes ({slot_bytes} B) is too small to allocate {n} aligned RX lanes (minimum {n * 16} B)"
+        )
     total_units = slot_bytes // align
 
     req_min: dict[int, int] = {}
@@ -128,9 +136,11 @@ def _allocate_adaptive_rx_lanes(
         req_max[s] = mx_u
 
     if sum(req_min.values()) > total_units:
-        # Uniform fallback if oversized row minimums exceed slot_bytes combined
-        raw_lane = slot_bytes // n
-        lane_cap = max(4096, (raw_lane // 65536) * 65536) if raw_lane >= 65536 else max(1, raw_lane)
+        # Uniform fallback if oversized row minimums exceed slot_bytes combined;
+        # always preserve `align`-byte lane bases and capacities so Triton element
+        # offsets (`offset // itemsize`) can never truncate silently.
+        lane_units = max(1, total_units // n)
+        lane_cap = lane_units * align
         return {s: (idx * lane_cap, lane_cap) for idx, s in enumerate(ordered)}
 
     alloc = dict(req_min)
@@ -401,21 +411,35 @@ def _group_source_blocks(
     max_bytes: int,
     peer_rx_lane: Mapping[int, tuple[int, int]],
     dst_to_relay: Mapping[int, int],
+    peer_rank_pos: Mapping[int, int] | None = None,
 ) -> list[tuple[int, int, list[_WriteRec]]]:
     """Coalesce writes on the same source param into H2D blocks that respect
     `slot_bytes`, TX staging capacity, host-deduped RDMA payload, and every
     remote relay peer's `lane_cap`.
 
-    Sorting by `(lo, hi, dst_rank, dst_param_idx)` places identical source
-    slices destined for different Rollout replicas adjacent so each slice H2Ds
-    ONCE and deduplicates into 1x cross-host RDMA per host relay leader.
+    Sorting by `(lo, hi, rotated_relay_pos, dst_rank, dst_param_idx)` places
+    identical source slices destined for different Rollout replicas adjacent
+    while rotating remote relay order across slots per Actor to avoid lockstep
+    all-to-one Incast even when each remote relay fills a full slot.
     """
     annotated: list[tuple[int, int, _WriteRec]] = []
     for w in writes:
         lo = w[2]
         hi = lo + (w[4] - 1) * w[6] + w[5]
         annotated.append((lo, hi, w))
-    annotated.sort(key=lambda item: (item[0], item[1], item[2][0], item[2][1]))
+    if peer_rank_pos:
+        n_pos = len(peer_rank_pos)
+        annotated.sort(
+            key=lambda item: (
+                item[0],
+                item[1],
+                -1 if item[2][0] not in dst_to_relay else peer_rank_pos.get(dst_to_relay[item[2][0]], n_pos),
+                item[2][0],
+                item[2][1],
+            )
+        )
+    else:
+        annotated.sort(key=lambda item: (item[0], item[1], item[2][0], item[2][1]))
 
     blocks: list[tuple[int, int, list[_WriteRec]]] = []
     cur_lo = -1
@@ -696,6 +720,8 @@ def plan_global_writes(
 
     # 4. Connected-component atomic fallback check over `(logical_param <-> geom_id)`
     rejected_set = frozenset(rejected_logical_params)
+    all_replica_ids = {rollout_by_rank[r].replica_id for r in leader_ranks}
+    geom_replicas: list[set[int]] = [{rollout_by_rank[r].replica_id for r in ranks} for ranks in dst_ranks_by_geom]
     direct_logical: set[str] = set()
     accepted_geoms: list[int] = []
     visited: set[tuple] = set()
@@ -722,9 +748,21 @@ def plan_global_writes(
             continue
         if any(lp in rejected_set or lp not in shards_by_logical for lp in comp_logical):
             continue
-        if all(geom_covered[gid] for gid in comp_geoms):
-            direct_logical.update(comp_logical)
-            accepted_geoms.extend(sorted(comp_geoms))
+        if not all(geom_covered[gid] for gid in comp_geoms):
+            continue
+        if len(all_replica_ids) > 1:
+            missing_replica = False
+            for lp in comp_logical:
+                covered_reps: set[int] = set()
+                for nb in graph[("logical", lp)]:
+                    covered_reps.update(geom_replicas[nb[1]])
+                if covered_reps != all_replica_ids:
+                    missing_replica = True
+                    break
+            if missing_replica:
+                continue
+        direct_logical.update(comp_logical)
+        accepted_geoms.extend(sorted(comp_geoms))
 
     universe = set(all_logical_params) if all_logical_params is not None else seen_logical_targets
     fallback_logical = frozenset(universe - direct_logical)
@@ -976,7 +1014,7 @@ def plan_global_writes(
         #   otherwise prefers `latin` with greedy load-balanced fallback if any wave overflows slot_bytes.
         eff_wave_strategy = _resolve_wave_strategy(wave_strategy)
         use_sender_grouped = eff_wave_strategy == "sender_grouped"
-        if eff_wave_strategy == "auto" and not source_is_live_gpu and len(dst_hosts) >= num_waves:
+        if eff_wave_strategy == "auto" and not source_is_live_gpu:
             remote_tx_by_src: dict[int, int] = defaultdict(int)
             for (s, _rr), dem in demand_by_src_relay.items():
                 remote_tx_by_src[s] += dem
@@ -1341,9 +1379,11 @@ def pack_source_slots(
             source_param = src_param_table[src_p_idx]
             quant_mode = quant_table[q_idx]
             for block_lo, block_hi, block_ws in _group_source_blocks(
-                group_writes, slot_bytes, peer_rx_lane, eff_dst_to_relay
+                group_writes, slot_bytes, peer_rx_lane, eff_dst_to_relay, peer_rank_pos=peer_rank_pos
             ):
                 block_bytes = block_hi - block_lo
+                block_align = max((w[8] for w in block_ws), default=1)
+                aligned_h2d = ((cur_h2d_used + block_align - 1) // block_align) * block_align
                 block_peer_rx: dict[int, int] = {}
                 block_tx = 0
                 block_seen: set[tuple[int, str, int, int, int, int, int]] = set()
@@ -1363,16 +1403,17 @@ def pack_source_slots(
                 )
                 if (cur_local or cur_remote_packs_by_relay) and (
                     cur_quant != quant_mode
-                    or cur_h2d_used + block_bytes > slot_bytes
+                    or aligned_h2d + block_bytes > slot_bytes
                     or cur_tx_used + block_tx > slot_bytes
                     or lane_overflow
                 ):
                     flush_slot()
+                    aligned_h2d = 0
 
                 cur_quant = quant_mode
-                buf_off = cur_h2d_used
+                buf_off = aligned_h2d
                 cur_chunks.append((source_param, block_lo, buf_off, block_bytes))
-                cur_h2d_used += block_bytes
+                cur_h2d_used = buf_off + block_bytes
 
                 for (
                     dst_rank,
