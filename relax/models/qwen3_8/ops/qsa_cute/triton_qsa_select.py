@@ -16,6 +16,7 @@ import functools
 import torch
 
 from relax.models.qwen3_8.ops.qsa_cute.layout import build_zigzag_cp_local_positions
+from relax.utils.env import Envs
 
 
 def _per_document_positions(cu: torch.Tensor, s_local: int, cp_size: int, cp_rank: int):
@@ -426,6 +427,7 @@ def _qsa_meta_scatter_kernel(
     CH: tl.constexpr,
     DO_SS: tl.constexpr,
     DO_KV: tl.constexpr,
+    KV_PACK: tl.constexpr = 1,
 ):
     pid = tl.program_id(0)
     bi = pid // n_tiles
@@ -445,7 +447,13 @@ def _qsa_meta_scatter_kernel(
             tl.debug_barrier()
         if DO_KV:
             kt = (bi * NT + ids // KB).to(tl.int64)
-            tl.atomic_add(P + kt * s + t, (1 << (ids % KB)).to(tl.int32), mask=m, sem="relaxed")
+            if KV_PACK == 1:
+                tl.atomic_add(P + kt * s + t, (1 << (ids % KB)).to(tl.int32), mask=m, sem="relaxed")
+            else:
+                stride = tl.cdiv(s, KV_PACK)
+                bit = ids % KB + (t % KV_PACK) * (32 // KV_PACK)
+                val = (1 << bit).to(tl.int32)
+                tl.atomic_or(P + kt * stride + t // KV_PACK, val, mask=m, sem="relaxed")
     if DO_SS:
         acc = tl.zeros([CH], dtype=tl.int32)
         for c0 in range(0, ncols, CH):
@@ -513,6 +521,45 @@ def _qsa_kv_compact_kernel(P, tile_offsets, entry_query, entry_bits, s, CH: tl.c
         tl.store(entry_query + pos, c, mask=nz)
         tl.store(entry_bits + pos, v, mask=nz)
         run += tl.sum(nz_i, axis=0).to(tl.int64)
+
+
+@triton.jit
+def _qsa_packed_kv_row_count_kernel(P, counts, ld, CH: tl.constexpr, PACK: tl.constexpr):
+    row = tl.program_id(0)
+    base = P + row.to(tl.int64) * ld
+    acc = tl.full((CH,), 0, tl.int32)
+    unit: tl.constexpr = 32 // PACK
+    mask: tl.constexpr = (1 << unit) - 1
+    for c0 in range(0, ld, CH):
+        c = c0 + tl.arange(0, CH)
+        x = tl.load(base + c, c < ld, 0).to(tl.uint32, bitcast=True)
+        for n in tl.static_range(PACK):
+            acc += (((x >> (unit * n)) & mask) != 0).to(tl.int32)
+    tl.store(counts + row, tl.sum(acc, 0).to(tl.int64))
+
+
+@triton.jit
+def _qsa_packed_kv_compact_kernel(
+    P, tile_offsets, entry_query, entry_bits, s, ld, CH: tl.constexpr, PACK: tl.constexpr
+):
+    row = tl.program_id(0)
+    base = P + row.to(tl.int64) * ld
+    off = tl.load(tile_offsets + row)
+    run = off * 0
+    slots = tl.arange(0, PACK)
+    unit: tl.constexpr = 32 // PACK
+    mask: tl.constexpr = (1 << unit) - 1
+    for c0 in range(0, s, CH):
+        c = c0 + tl.arange(0, CH)
+        words = c0 // PACK + tl.arange(0, CH // PACK)
+        packed = tl.load(base + words, words < ld, 0).to(tl.uint32, bitcast=True)
+        v = tl.reshape((packed[:, None] >> (unit * slots[None, :])) & mask, (CH,)).to(tl.int32)
+        nz = (v != 0) & (c < s)
+        nz_i = nz.to(tl.int32)
+        pos = off + run + (tl.cumsum(nz_i, 0) - nz_i).to(tl.int64)
+        tl.store(entry_query + pos, c, nz)
+        tl.store(entry_bits + pos, v, nz)
+        run += tl.sum(nz_i, 0).to(tl.int64)
 
 
 def _offsets(counts: torch.Tensor) -> torch.Tensor:
@@ -596,7 +643,9 @@ def qsa_build_kv_tile_csr_fused(block_indices, block_counts, num_blocks, tile_bl
     device = block_indices.device
     NT = max(1, (num_blocks + tile_blocks - 1) // tile_blocks)
     n = b * s * S
-    P = torch.zeros(b * NT, max(s, 1), dtype=torch.int32, device=device)
+    pack = 32 // tile_blocks if Envs.RELAX_QSA_PACKED_KV_META and tile_blocks in (8, 16) else 1
+    stride = max(1, triton.cdiv(s, pack))
+    P = torch.zeros(b * NT, stride, dtype=torch.int32, device=device)
     BQ = 4
     n_qt = (s + BQ - 1) // BQ
     if b * n_qt > 0:
@@ -618,12 +667,29 @@ def qsa_build_kv_tile_csr_fused(block_indices, block_counts, num_blocks, tile_bl
             CH=_META_CH,
             DO_SS=False,
             DO_KV=True,
+            KV_PACK=pack,
             num_warps=4,
         )
     counts = torch.empty(b * NT, dtype=torch.long, device=device)
-    _qsa_row_count_kernel[(b * NT,)](P, counts, s, max(s, 1), CH=_META_CH, num_warps=4)
+    if pack == 1:
+        _qsa_row_count_kernel[(b * NT,)](P, counts, s, stride, CH=_META_CH, num_warps=4)
+    else:
+        _qsa_packed_kv_row_count_kernel[(b * NT,)](P, counts, stride, CH=_META_CH, PACK=pack, num_warps=4)
     tile_offsets = _offsets(counts)
     entry_query = torch.zeros(n, dtype=torch.int32, device=device)
     entry_bits = torch.zeros(n, dtype=torch.int32, device=device)
-    _qsa_kv_compact_kernel[(b * NT,)](P, tile_offsets, entry_query, entry_bits, s, CH=_META_CH, num_warps=4)
+    if pack == 1:
+        _qsa_kv_compact_kernel[(b * NT,)](P, tile_offsets, entry_query, entry_bits, s, CH=_META_CH, num_warps=4)
+    else:
+        _qsa_packed_kv_compact_kernel[(b * NT,)](
+            P,
+            tile_offsets,
+            entry_query,
+            entry_bits,
+            s,
+            stride,
+            CH=_META_CH,
+            PACK=pack,
+            num_warps=4,
+        )
     return tile_offsets, entry_query, entry_bits, NT

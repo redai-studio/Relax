@@ -711,7 +711,7 @@ def _copy_row_seg(gcopy, mX, off, col0, tXsX, m):
         src = cute.make_tensor(
             cute.make_ptr(
                 mX.element_type,
-                (mX.iterator + off + col0 + k * 64).toint(),
+                (mX.iterator + off + col0 + k * (128 // (mX.element_type.width // 8))).toint(),
                 cute.AddressSpace.gmem,
                 assumed_align=16,
             ),
@@ -1322,24 +1322,35 @@ class QSADkvSm100:
     shared memory leave no room for a second Q/dO stage at head dim 256).
     """
 
-    def __init__(self, head_dim: int, group: int, tile_blocks: int = 16):
+    def __init__(
+        self,
+        head_dim: int,
+        group: int,
+        tile_blocks: int = 16,
+        *,
+        tile_group: int,
+        double_buffer: bool,
+        fp8: bool,
+    ):
         assert head_dim in (128, 256)
-        assert tile_blocks * 4 == 64
+        assert tile_blocks in (8, 16)
         self.D = head_dim
         self.ND = head_dim // 128
         self.G = group
         self.KB = tile_blocks
-        self.RT = 64  # KV rows per tile
-        self.CQ = 128  # columns per chunk
+        self.tile_group = tile_group
+        self.RT = tile_blocks * 4
+        self.CQ = 64 if double_buffer and not fp8 else 128
+        self.q_stages = 2 if double_buffer or fp8 else 1
         self.compute_warps = (0, 1, 2, 3)
         self.mma_warp = 4
         self.load_warps = (8, 9, 10, 11)
         self.num_threads = 32 * 12
         self.tmem_s = 0
-        self.tmem_dp = 64
-        self.tmem_dv = 128
-        self.tmem_dk = 128 + 64 * self.ND
-        self.tmem_cols = 512
+        self.tmem_dp = self.RT
+        self.tmem_dv = 2 * self.RT
+        self.tmem_dk = (2 + self.ND) * self.RT
+        self.tmem_cols = 1 << (((2 + 2 * self.ND) * self.RT - 1).bit_length())
         self.regs_compute = 216
         self.regs_load = 144
         self.regs_other = 144
@@ -1364,6 +1375,7 @@ class QSADkvSm100:
         scale: Float32,
         NT: Int32,
         stream,
+        mQuant=None,
     ):
         self.dtype = mQ.element_type
         dt = self.dtype
@@ -1377,16 +1389,16 @@ class QSADkvSm100:
         mma_dk = sm100_utils.make_trivial_tiled_mma(dt, dt, MN_MAJ, MN_MAJ, Float32, one, (128, RT))
         t_s = (CQ, RT, D)
         t_acc = (128, RT, CQ)
-        sQ_l = sm100_utils.make_smem_layout_a(mma_s, t_s, dt, 1)
+        sQ_l = sm100_utils.make_smem_layout_a(mma_s, t_s, dt, self.q_stages)
         sK_l = sm100_utils.make_smem_layout_b(mma_s, t_s, dt, 1)
-        sQt_l = sm100_utils.make_smem_layout_a(mma_dk, t_acc, dt, self.ND)
+        sQt_l = sm100_utils.make_smem_layout_a(mma_dk, t_acc, dt, self.ND * self.q_stages)
         sP_l = sm100_utils.make_smem_layout_b(mma_dv, t_acc, dt, 1)
 
         @cute.struct
         class SharedStorage:  # pylint: disable=missing-class-docstring
             mbar_kv: cute.struct.MemRange[Int64, 2]
-            mbar_q: cute.struct.MemRange[Int64, 2]
-            mbar_do: cute.struct.MemRange[Int64, 2]
+            mbar_q: cute.struct.MemRange[Int64, 2 * self.q_stages]
+            mbar_do: cute.struct.MemRange[Int64, 2 * self.q_stages]
             mbar_s: cute.struct.MemRange[Int64, 2]
             mbar_p: cute.struct.MemRange[Int64, 2]
             mbar_ds: cute.struct.MemRange[Int64, 2]
@@ -1427,6 +1439,7 @@ class QSADkvSm100:
             sK_l,
             sQt_l,
             sP_l,
+            mQuant,
         ).launch(grid=grid, block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
 
     @cute.kernel
@@ -1456,14 +1469,24 @@ class QSADkvSm100:
         sK_l: cute.ComposedLayout,
         sQt_l: cute.ComposedLayout,
         sP_l: cute.ComposedLayout,
+        mQuant,
     ):
         D, G, RT, CQ, KB, ND = self.D, self.G, self.RT, self.CQ, self.KB, self.ND
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
         bx, h_kv, split = cute.arch.block_idx()
         nsplit = cute.arch.grid_dim()[2]
-        _n_bt = cute.arch.grid_dim()[0]
+        n_bt = cute.arch.grid_dim()[0]
         bt = bx
+        if const_expr(self.tile_group > 0):
+            heads = cute.arch.grid_dim()[1]
+            group = self.tile_group
+            linear = bx + h_kv * n_bt
+            first = (linear // (group * heads)) * group
+            width = cutlass.min(group, n_bt - first)
+            inner = linear - first * heads
+            bt = first + inner % width
+            h_kv = inner // width
         b = bt // NT
         tile = bt - b * NT
         TQ = mQ.shape[1]
@@ -1489,6 +1512,7 @@ class QSADkvSm100:
         mma_grp = Thr(Agent.Thread, 1)
         load_grp = Thr(Agent.Thread, 128)
         cmp_grp = Thr(Agent.Thread, 128)
+        score_grp = cmp_grp
         pipe_kv = pipeline.PipelineAsyncUmma.create(
             barrier_storage=storage.mbar_kv.data_ptr(),
             num_stages=1,
@@ -1498,14 +1522,14 @@ class QSADkvSm100:
         )
         pipe_q = pipeline.PipelineAsyncUmma.create(
             barrier_storage=storage.mbar_q.data_ptr(),
-            num_stages=1,
+            num_stages=self.q_stages,
             producer_group=load_grp,
             consumer_group=mma_grp,
             defer_sync=True,
         )
         pipe_do = pipeline.PipelineAsyncUmma.create(
             barrier_storage=storage.mbar_do.data_ptr(),
-            num_stages=1,
+            num_stages=self.q_stages,
             producer_group=load_grp,
             consumer_group=mma_grp,
             defer_sync=True,
@@ -1514,20 +1538,20 @@ class QSADkvSm100:
             barrier_storage=storage.mbar_s.data_ptr(),
             num_stages=1,
             producer_group=mma_grp,
-            consumer_group=cmp_grp,
+            consumer_group=score_grp,
             defer_sync=True,
         )
         pipe_p = pipeline.PipelineAsyncUmma.create(
             barrier_storage=storage.mbar_p.data_ptr(),
             num_stages=1,
-            producer_group=cmp_grp,
+            producer_group=score_grp,
             consumer_group=mma_grp,
             defer_sync=True,
         )
         pipe_ds = pipeline.PipelineAsyncUmma.create(
             barrier_storage=storage.mbar_ds.data_ptr(),
             num_stages=1,
-            producer_group=cmp_grp,
+            producer_group=score_grp,
             consumer_group=mma_grp,
             defer_sync=True,
         )
@@ -1595,8 +1619,8 @@ class QSADkvSm100:
             rpp = 128 // tpr
             col0 = (ltid % tpr) * celems
             kv_prod = pipeline.make_pipeline_state(Prod, 1)
-            q_prod = pipeline.make_pipeline_state(Prod, 1)
-            do_prod = pipeline.make_pipeline_state(Prod, 1)
+            q_prod = pipeline.make_pipeline_state(Prod, self.q_stages)
+            do_prod = pipeline.make_pipeline_state(Prod, self.q_stages)
             if n_chunks > 0:
                 # ---- K / V tile rows ----
                 pipe_kv.producer_acquire(kv_prod)
@@ -1629,12 +1653,12 @@ class QSADkvSm100:
                         qrows[m] = off
                     # dO first: it is released by the dV MMA, before Q (released by dK)
                     pipe_do.producer_acquire(do_prod)
-                    _load_rows(gthr, gcopy, mdO, sdO[None, None, None, 0], qrows, col0, CQ, D)
+                    _load_rows(gthr, gcopy, mdO, sdO[None, None, None, do_prod.index], qrows, col0, CQ, D)
                     cute.arch.cp_async_commit_group()
                     pipe_do.sync_object_full.arrive_cp_async_mbarrier(do_prod.index)
                     do_prod.advance()
                     pipe_q.producer_acquire(q_prod)
-                    _load_rows(gthr, gcopy, mQ, sQ[None, None, None, 0], qrows, col0, CQ, D)
+                    _load_rows(gthr, gcopy, mQ, sQ[None, None, None, q_prod.index], qrows, col0, CQ, D)
                     cute.arch.cp_async_commit_group()
                     pipe_q.sync_object_full.arrive_cp_async_mbarrier(q_prod.index)
                     q_prod.advance()
@@ -1648,8 +1672,8 @@ class QSADkvSm100:
         if warp_idx == self.mma_warp:
             cute.arch.warpgroup_reg_dealloc(self.regs_other)
             kv_cons = pipeline.make_pipeline_state(Cons, 1)
-            q_cons = pipeline.make_pipeline_state(Cons, 1)
-            do_cons = pipeline.make_pipeline_state(Cons, 1)
+            q_cons = pipeline.make_pipeline_state(Cons, self.q_stages)
+            do_cons = pipeline.make_pipeline_state(Cons, self.q_stages)
             s_prod = pipeline.make_pipeline_state(Prod, 1)
             p_cons = pipeline.make_pipeline_state(Cons, 1)
             ds_cons = pipeline.make_pipeline_state(Cons, 1)
@@ -1659,9 +1683,11 @@ class QSADkvSm100:
                 for jc in cutlass.range(n_chunks, unroll=1):
                     pipe_s.producer_acquire(s_prod)
                     pipe_do.consumer_wait(do_cons)
-                    mma_dp = _gemm_k(mma_dp, tStdP, tSrdO[None, None, None, 0], tSrV[None, None, None, 0], True)
+                    mma_dp = _gemm_k(
+                        mma_dp, tStdP, tSrdO[None, None, None, do_cons.index], tSrV[None, None, None, 0], True
+                    )
                     pipe_q.consumer_wait(q_cons)
-                    mma_s = _gemm_k(mma_s, tStS, tSrQ[None, None, None, 0], tSrK[None, None, None, 0], True)
+                    mma_s = _gemm_k(mma_s, tStS, tSrQ[None, None, None, q_cons.index], tSrK[None, None, None, 0], True)
                     pipe_s.producer_commit(s_prod)
                     s_prod.advance()
                     # dV^T += dO^T P, then dO can be refilled
@@ -1670,7 +1696,7 @@ class QSADkvSm100:
                         mma_dv = _gemm_k(
                             mma_dv,
                             tAtdV[None, None, None, hh],
-                            tArdOt[None, None, None, hh],
+                            tArdOt[None, None, None, hh + do_cons.index * ND],
                             tArP[None, None, None, 0],
                             jc == 0,
                         )
@@ -1684,7 +1710,7 @@ class QSADkvSm100:
                         mma_dk = _gemm_k(
                             mma_dk,
                             tAtdK[None, None, None, hh],
-                            tArQt[None, None, None, hh],
+                            tArQt[None, None, None, hh + q_cons.index * ND],
                             tArdS[None, None, None, 0],
                             jc == 0,
                         )
@@ -1716,66 +1742,139 @@ class QSADkvSm100:
             p_prod = pipeline.make_pipeline_state(Prod, 1)
             ds_prod = pipeline.make_pipeline_state(Prod, 1)
             acc_cons = pipeline.make_pipeline_state(Cons, 1)
-            ld_atom = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(32)), Float32)
+            score_load = (
+                tcgen05.Ld16x32bx2Op(tcgen05.Repetition(16))
+                if const_expr(CQ == 64)
+                else tcgen05.Ld32x32bOp(tcgen05.Repetition(RT // 2))
+            )
+            ld_atom = cute.make_copy_atom(score_load, Float32)
             tiled_ld = tcgen05.make_tmem_copy(ld_atom, tStS[(None, None), 0, 0])
             thr_ld = tiled_ld.get_slice(c)
             tSc = thr_ld.partition_D(tScS)
             rS = cute.make_rmem_tensor(tSc.shape, Float32)
             rdP = cute.make_rmem_tensor(tSc.shape, Float32)
-            rPb = cute.make_rmem_tensor((RT,), self.dtype)
-            rdSb = cute.make_rmem_tensor((RT,), self.dtype)
+            reg_shape = tSc.shape if const_expr(CQ == 64) else (RT,)
+            rPb = cute.make_rmem_tensor(reg_shape, self.dtype)
+            rdSb = cute.make_rmem_tensor(reg_shape, self.dtype)
             sP_nd = cute.composition(sP[None, None, None, 0], cute.make_ordered_layout((RT, CQ), order=(0, 1)))
             sdS_nd = cute.composition(sdS[None, None, None, 0], cute.make_ordered_layout((RT, CQ), order=(0, 1)))
             scale_log2 = scale * LOG2E
-            for jc in cutlass.range(n_chunks, unroll=1):
-                cg = cs0 + jc * CQ + c
-                valid = cg < cs1
-                bits = Int32(0)
-                qpos = Int64(-1)
-                lse = Float32(0.0)
-                dlt = Float32(0.0)
-                if valid:
-                    e = cg // G
-                    g = cg - e * G
-                    t = mEQ[e]
-                    bits = mEBits[e]
-                    qpos = Int64(mQpos[t])
-                    lse = mLSE[b, t, h_kv * G + g]
-                    dlt = mDelta[b, t, h_kv * G + g]
-                pipe_s.consumer_wait(s_cons)
-                cute.copy(tiled_ld, thr_ld.partition_S(tStS[(None, None), 0, 0]), rS)
-                cute.copy(tiled_ld, thr_ld.partition_S(tStdP[(None, None), 0, 0]), rdP)
-                cute.arch.fence_view_async_tmem_load()
-                pipe_s.consumer_release(s_cons)
-                s_cons.advance()
-                for r in cutlass.range_constexpr(RT):
-                    tk = sTok[r]
-                    ok = ((bits >> (r // 4)) & 1) != 0
-                    ok = ok and (tk >= 0) and (Int64(tk) <= qpos)
-                    p = Float32(0.0)
-                    if ok:
-                        p = cute.math.exp2(rS[r] * scale_log2 - lse, fastmath=True)
-                    rS[r] = p
-                rPb.store(rS.load().to(self.dtype))
-                pipe_p.producer_acquire(p_prod)
-                cute.autovec_copy(rPb, sP_nd[None, c])
-                cute.arch.fence_view_async_shared()
-                pipe_p.producer_commit(p_prod)
-                p_prod.advance()
-                for r in cutlass.range_constexpr(RT):
-                    rdP[r] = rS[r] * (rdP[r] - dlt)
-                rdSb.store(rdP.load().to(self.dtype))
-                pipe_ds.producer_acquire(ds_prod)
-                cute.autovec_copy(rdSb, sdS_nd[None, c])
-                cute.arch.fence_view_async_shared()
-                pipe_ds.producer_commit(ds_prod)
-                ds_prod.advance()
+            if const_expr(mQuant is not None):
+                scale_log2 *= mQuant[0]
+                dp_scale = mQuant[1]
+                ds_inv = mQuant[2]
+                ds_k_scale = mQuant[3]
+                p_v_scale = mQuant[4]
+            if const_expr(CQ == 64):
+                # The 16x32bx2 load gives each lane one query and two
+                # 16-value KV spans separated by 32 columns.
+                cq, kr0 = tSc[0]
+                rPv = cute.make_tensor(rPb.iterator, cute.make_ordered_layout((16, RT // 32), order=(0, 1)))
+                rDsv = cute.make_tensor(rdSb.iterator, cute.make_ordered_layout((16, RT // 32), order=(0, 1)))
+                for jc in cutlass.range(n_chunks, unroll=1):
+                    cg = cs0 + jc * CQ + cq
+                    qpos = Int64(-1)
+                    bits = Int32(0)
+                    lse = Float32(0)
+                    dlt = Float32(0)
+                    if cg < cs1:
+                        e = cg // G
+                        t = mEQ[e]
+                        h = h_kv * G + cg - e * G
+                        qpos = mQpos[t]
+                        bits = mEBits[e]
+                        lse = mLSE[b, t, h]
+                        dlt = mDelta[b, t, h]
+                    pipe_s.consumer_wait(s_cons)
+                    cute.copy(tiled_ld, thr_ld.partition_S(tStS[(None, None), 0, 0]), rS)
+                    cute.copy(tiled_ld, thr_ld.partition_S(tStdP[(None, None), 0, 0]), rdP)
+                    cute.arch.fence_view_async_tmem_load()
+                    pipe_s.consumer_release(s_cons)
+                    s_cons.advance()
+                    for r in cutlass.range_constexpr(cute.size(tSc)):
+                        kr = kr0 + (r // 16) * 32 + r % 16
+                        tok = sTok[kr]
+                        p = Float32(0)
+                        if ((bits >> (kr // 4)) & 1) != 0 and tok >= 0 and Int64(tok) <= qpos:
+                            p = cute.math.exp2(rS[r] * scale_log2 - lse, fastmath=True)
+                        rS[r] = p
+                        rdP[r] = p * (rdP[r] - dlt)
+                    rPb.store(rS.load().to(self.dtype))
+                    rdSb.store(rdP.load().to(self.dtype))
+                    pipe_p.producer_acquire(p_prod)
+                    for span in cutlass.range_constexpr(RT // 32):
+                        dst = cute.local_tile(sP_nd[None, cq], (16,), (kr0 // 16 + 2 * span,))
+                        cute.autovec_copy(rPv[None, span], dst)
+                    cute.arch.fence_view_async_shared()
+                    pipe_p.producer_commit(p_prod)
+                    p_prod.advance()
+                    pipe_ds.producer_acquire(ds_prod)
+                    for span in cutlass.range_constexpr(RT // 32):
+                        dst = cute.local_tile(sdS_nd[None, cq], (16,), (kr0 // 16 + 2 * span,))
+                        cute.autovec_copy(rDsv[None, span], dst)
+                    cute.arch.fence_view_async_shared()
+                    pipe_ds.producer_commit(ds_prod)
+                    ds_prod.advance()
+            else:
+                for jc in cutlass.range(n_chunks, unroll=1):
+                    cg = cs0 + jc * CQ + c
+                    valid = cg < cs1
+                    bits = Int32(0)
+                    qpos = Int64(-1)
+                    lse = Float32(0.0)
+                    dlt = Float32(0.0)
+                    if valid:
+                        e = cg // G
+                        g = cg - e * G
+                        t = mEQ[e]
+                        bits = mEBits[e]
+                        qpos = Int64(mQpos[t])
+                        lse = mLSE[b, t, h_kv * G + g]
+                        dlt = mDelta[b, t, h_kv * G + g]
+                    pipe_s.consumer_wait(s_cons)
+                    cute.copy(tiled_ld, thr_ld.partition_S(tStS[(None, None), 0, 0]), rS)
+                    cute.copy(tiled_ld, thr_ld.partition_S(tStdP[(None, None), 0, 0]), rdP)
+                    cute.arch.fence_view_async_tmem_load()
+                    pipe_s.consumer_release(s_cons)
+                    s_cons.advance()
+                    for r in cutlass.range_constexpr(RT):
+                        tk = sTok[r]
+                        ok = ((bits >> (r // 4)) & 1) != 0
+                        ok = ok and (tk >= 0) and (Int64(tk) <= qpos)
+                        p = Float32(0.0)
+                        if ok:
+                            p = cute.math.exp2(rS[r] * scale_log2 - lse, fastmath=True)
+                        rS[r] = p
+                    if const_expr(mQuant is not None):
+                        for r in cutlass.range_constexpr(RT):
+                            rPb[r] = self.dtype(cutlass.min(rS[r] * 256.0, 448.0))
+                    else:
+                        rPb.store(rS.load().to(self.dtype))
+                    pipe_p.producer_acquire(p_prod)
+                    cute.autovec_copy(rPb, sP_nd[None, c])
+                    cute.arch.fence_view_async_shared()
+                    pipe_p.producer_commit(p_prod)
+                    p_prod.advance()
+                    if const_expr(mQuant is not None):
+                        for r in cutlass.range_constexpr(RT):
+                            ds = rS[r] * (rdP[r] * dp_scale - dlt) * ds_inv
+                            rdSb[r] = self.dtype(cutlass.min(cutlass.max(ds, -448.0), 448.0))
+                    else:
+                        for r in cutlass.range_constexpr(RT):
+                            rdP[r] = rS[r] * (rdP[r] - dlt)
+                        rdSb.store(rdP.load().to(self.dtype))
+                    pipe_ds.producer_acquire(ds_prod)
+                    cute.autovec_copy(rdSb, sdS_nd[None, c])
+                    cute.arch.fence_view_async_shared()
+                    pipe_ds.producer_commit(ds_prod)
+                    ds_prod.advance()
 
             # ---- epilogue: TMEM lane = d within a 128-row half, columns = KV rows ----
             if n_chunks > 0:
                 pipe_acc.consumer_wait(acc_cons)
             tAt0 = tAtdV[(None, None), 0, 0, 0]
-            ld_acc = tcgen05.make_tmem_copy(ld_atom, tAt0)
+            ld_acc_atom = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(RT // 2)), Float32)
+            ld_acc = tcgen05.make_tmem_copy(ld_acc_atom, tAt0)
             thr_lda = ld_acc.get_slice(c)
             tAc = thr_lda.partition_D(tAcA)
             rA = cute.make_rmem_tensor(tAc.shape, Float32)
@@ -1789,6 +1888,9 @@ class QSADkvSm100:
                     if const_expr(which == 1):
                         for r in cutlass.range_constexpr(RT):
                             rA[r] = rA[r] * scale
+                    if const_expr(mQuant is not None):
+                        for r in cutlass.range_constexpr(RT):
+                            rA[r] *= p_v_scale if const_expr(which == 0) else ds_k_scale
                     dst = mdV if const_expr(which == 0) else mdK
                     d = hh * 128 + c
                     for r in cutlass.range_constexpr(RT):
