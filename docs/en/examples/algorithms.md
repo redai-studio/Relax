@@ -1,6 +1,6 @@
 # Algorithm Reference
 
-Relax supports multiple policy gradient algorithms, all selected via the `--advantage-estimator` flag. This document covers PPO and the primary GRPO-family algorithms (for On-Policy Distillation, see the [dedicated page](./on-policy-distillation.md)).
+Select the policy gradient algorithm with `--advantage-estimator`. To score Actor tokens on the recorded sampling support, also enable `--use-rollout-sampling-replay` on a GRPO or PPO recipe. This document covers PPO and the primary GRPO-family algorithms (for On-Policy Distillation, see the [dedicated page](./on-policy-distillation.md)).
 
 GRPO, Score Centering, RLOO, CISPO, GSPO, SAPO, and M2PO share the same actor/rollout service topology, although RLOO is synchronous-only and enforces fixed batch invariants. PPO additionally requires a Critic model and an Advantages service; start from the [PPO training recipe](../guide/ppo-training.md) instead of only replacing `GRPO_ARGS`.
 
@@ -114,6 +114,46 @@ bash scripts/entrypoint/ray-job.sh \
 `RAY_ADDRESS` is the Ray Jobs HTTP address. `USE_SC=1 USE_TIS=0` selects SC; set `USE_TIS=1` for SC with internal TIS. Setting `USE_SC=0` selects native RLOO, with optional native TIS controlled by the same switch. The script defaults to `USE_SC=0 USE_TIS=0`, so explicitly set both switches when selecting an experiment.
 
 This recipe uses a BF16 trainer, an FP8 sampler, SGD with learning rate 0.01, and 400 updates. These are experiment settings; SC does not require SGD. Online evaluation uses the FP8 sampler. Use a new `EXP_NAME` for each independent run; full SGD optimizer resume is currently limited as described in the setup instructions.
+
+---
+
+## Sampling Replay
+
+Sampling Replay follows the *Keep Sampling Mask* approach from [DeepSeek-V3.2](https://arxiv.org/abs/2512.02556). SGLang records the vocabulary IDs that survive top-k/top-p filtering at each generated token. Megatron normalizes the Actor's logits over those same IDs when it scores the sampled token. A single surviving ID has conditional log-probability zero. GRPO and PPO keep their usual advantage estimator and clipped policy loss.
+
+### Configuration
+
+Enable `--use-rollout-sampling-replay` on a Megatron `policy_loss` recipe. Use the standard SGLang rollout with text or image prompts. For images, Relax checks the expanded prompt against the training processor so the first support row lines up with the first response token.
+
+| Parameter | Required setting |
+|-----------|------------------|
+| `--sglang-sampling-backend` | `pytorch`; SGLang must return the kept IDs and their behavior log-probabilities |
+| `--rollout-top-k` | Positive integer; the default `-1` disables top-k and cannot be used for replay |
+| `--rollout-top-p` | Greater than 0 and at most 1 (default `1.0`) |
+| `--rollout-temperature` | Finite and at least `1e-6` (default `1.0`) |
+
+Keep these sampling settings fixed across requests. Sampling Replay supports neither Score Centering nor OPD in the same run. Agentic rollout, custom generation or data conversion, external rollout engines and speculative decoding are outside the supported path.
+
+### Diagnostics
+
+`train/train_rollout_logprob_abs_diff` compares Actor and rollout log-probabilities for the sampled tokens. The OpenR1MM R3 recipe enables `--use-tis`, whose built-in implementation also reports `train/mismatch_k3_kl`. If you enable `--get-mismatch-metrics` with Sampling Replay, supply `--custom-tis-function-path`. Both sides use the recorded support with Sampling Replay; Score Centering's Actor log-probabilities use the full vocabulary, so the two mismatch values have different denominators.
+
+### Quick Start
+
+The [OpenR1MM training script](../../../scripts/training/multimodal/run-qwen35-35B-A3B-8xgpu-openr1mm-r3.sh) runs GRPO with R3 on eight GPUs. Add these two lines immediately before its `ray job submit` command:
+
+```bash
+ROLLOUT_ARGS+=(--use-rollout-sampling-replay --rollout-top-k 64)
+SGLANG_ARGS+=(--sglang-sampling-backend pytorch)
+```
+
+Run the recipe from the repository root:
+
+```bash
+bash scripts/training/multimodal/run-qwen35-35B-A3B-8xgpu-openr1mm-r3.sh
+```
+
+This uses top-k alone. To also apply nucleus sampling, add `--rollout-top-p 0.95` to `ROLLOUT_ARGS`. See [Replay Manager](../guide/replay-manager.md) for reference and direct delivery.
 
 ---
 
@@ -440,7 +480,8 @@ M2PO_ARGS=(
 |-----------|----------------------|-------------|---------------|
 | **PPO** | Critic values + GAE | PPO-Clip (hard clip) | Disabled in the current synchronous topology |
 | **GRPO** | Group-relative reward | PPO-Clip (hard clip) | Optional KL loss |
-| **Score Centering** | Group-mean-centered reward, without group-standard-deviation scaling | Centered score with optional internal TIS/MIS | Reward-side KL disabled; optional direct KL loss |
+| **Score Centering** (including untruncated sampling) | Group-mean-centered reward, without group-standard-deviation scaling | Centered score with optional internal TIS/MIS | Reward-side KL disabled; optional direct KL loss |
+| **Sampling Replay** (truncated sampling) | Inherits GRPO or PPO | PPO-Clip on support-conditioned Actor log-probabilities | Inherits the base recipe |
 | **REINFORCE++** | Token KL-to-go return + global token normalization | PPO-Clip (hard clip) | k1 KL in shaped reward |
 | **REINFORCE++-baseline** | Inclusive group mean + global token normalization | PPO-Clip (hard clip) | Separate k2 KL loss |
 | **CISPO** | Group-relative reward | Stop-gradient coefficient | Recommended KL loss |
@@ -448,6 +489,8 @@ M2PO_ARGS=(
 | **SAPO** | Group-relative reward | Sigmoid gate | Temperature-controlled |
 | **M2PO** | Raw sample reward broadcast to tokens | Adaptive second-moment clip | Optional KL loss (favor for large-staleness / off-policy) |
 | **RLOO** | Leave-one-out baseline | Unclipped REINFORCE | Optional KL loss (same as GRPO) |
+
+For truncated GRPO/PPO sampling, use Sampling Replay to score the exact rollout support. For untruncated full-vocabulary sampling (`--rollout-top-p 1.0 --rollout-top-k -1`), use Score Centering when you need a score correction. Either can be paired with R3 to replay MoE expert routes.
 
 ## Next Steps
 

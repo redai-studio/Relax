@@ -417,7 +417,8 @@ PPO currently supports synchronous colocate mode and requires `critic` and `adva
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `--use-routing-replay` | flag | False | Enable Routing Replay ([paper](https://arxiv.org/abs/2507.18071)) |
-| `--use-rollout-routing-replay` | flag | False | Enable Rollout Routing Replay ([paper](https://arxiv.org/abs/2510.11370)). Automatically enables `--use-routing-replay` |
+| `--use-rollout-routing-replay` | flag | False | Replay the MoE expert routes selected during rollout ([paper](https://arxiv.org/abs/2510.11370)). Automatically enables `--use-routing-replay` |
+| `--use-rollout-sampling-replay` | flag | False | Replay the truncated vocabulary support when scoring Actor tokens. Requires Megatron `policy_loss`, standard SGLang rollout, a positive `--rollout-top-k` and `--sglang-sampling-backend pytorch`. Eligible runs use references by default; `RELAX_REPLAY_REFERENCES=0` sends the CSR fields directly. See [Sampling Replay](../examples/algorithms.md#sampling-replay) and [Replay Manager](./replay-manager.md). |
 | `--use-opsm` | flag | False | Enable Off-Policy Sequence Masking (OPSM) |
 | `--opsm-delta` | float | 1e-4 | OPSM threshold |
 

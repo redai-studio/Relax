@@ -417,7 +417,8 @@ PPO 当前支持同步 colocate 模式，并要求在 `--resource` 中包含 `cr
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `--use-routing-replay` | flag | False | 启用 Routing Replay（[论文](https://arxiv.org/abs/2507.18071)） |
-| `--use-rollout-routing-replay` | flag | False | 启用 Rollout Routing Replay（[论文](https://arxiv.org/abs/2510.11370)）。启用后会自动开启 `--use-routing-replay` |
+| `--use-rollout-routing-replay` | flag | False | 重放 rollout 时选中的 MoE 专家路由（[论文](https://arxiv.org/abs/2510.11370)）。启用后会自动开启 `--use-routing-replay` |
+| `--use-rollout-sampling-replay` | flag | False | Actor 计算采样 token 的 logprob 时，使用 rollout 截断后记录的词表支持集。要求 Megatron `policy_loss`、标准 SGLang rollout、正整数 `--rollout-top-k` 和 `--sglang-sampling-backend pytorch`。符合条件时默认传引用，设置 `RELAX_REPLAY_REFERENCES=0` 可直传 CSR 字段。见 [Sampling Replay](../examples/algorithms.md#sampling-replay) 和 [Replay Manager](./replay-manager.md)。 |
 | `--use-opsm` | flag | False | 启用 Off-Policy Sequence Masking (OPSM) |
 | `--opsm-delta` | float | 1e-4 | OPSM 阈值 |
 
