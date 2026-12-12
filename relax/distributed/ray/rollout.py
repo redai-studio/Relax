@@ -1080,6 +1080,13 @@ class RolloutManager(ReloadableMixin):
 
             init_agentic_resident_pipeline(self.args, self.data_source, self.data_system_client)
 
+        # DCS publication and scale-out copy share the seed's NCCL stack.
+        # Start their mutex alongside the rollout servers so its worker can
+        # initialize before the first publication tries to acquire it.
+        self._weight_sync_lock = Lock.options(
+            **with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})
+        ).remote()
+
         if self.args.debug_train_only:
             self.servers: dict[str, RolloutServer] = {}
         else:
@@ -1135,13 +1142,6 @@ class RolloutManager(ReloadableMixin):
         self._scale_in_requests: dict[str, ScaleInRequest] = {}
         self._training_weight_updating: bool = False
         self._scale_out_weight_updating: bool = False
-        # Distributed mutex shared with the Actor process to ensure DCS weight
-        # sync (update_weights_fully_async) and sglang remote instance weight sync
-        # (_sync_weights_from_seed_engine) never run concurrently.
-        # Both paths use the seed engine's NCCL stack and cannot overlap.
-        self._weight_sync_lock = Lock.options(
-            **with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})
-        ).remote()
 
         # GC config: max terminal requests to keep per dict
         self._max_terminal_requests = 100

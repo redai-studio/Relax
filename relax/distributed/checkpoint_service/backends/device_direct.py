@@ -22,9 +22,9 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import timedelta
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import httpx
 import ray
@@ -50,6 +50,10 @@ from relax.utils.megatron_peft_utils import (
     is_lora_enabled,
     is_lora_merge_mode,
 )
+
+
+if TYPE_CHECKING:
+    from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
 
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -131,6 +135,32 @@ def bucket_tensor_counts(sizes: Sequence[int], max_bytes: int) -> list[int]:
     return counts
 
 
+def _raw_group_status(
+    group: dist.ProcessGroup, device: torch.device | int, failed: bool, *, wait: bool = True
+) -> bool:
+    """Exchange four-byte control status on an existing raw group.
+
+    Waiting reads only this completion flag, never a model payload. Ready on a
+    receiver defers its host wait to Release; the source waits before clear.
+    """
+    status = torch.tensor([int(failed)], dtype=torch.int32, device=device)
+    dist.all_reduce(status, group=group)
+    return bool(status.cpu().item()) if wait else failed
+
+
+def _complete_raw_group(group: dist.ProcessGroup, device: torch.device | int, *, wait: bool = True) -> str | None:
+    """Fence prior device work before advertising successful stop
+    consumption."""
+    error = None
+    try:
+        if torch.device(device).type != "cpu":
+            device_module.synchronize(device)
+    except Exception as exc:
+        error = str(exc)
+    failed = _raw_group_status(group, device, error is not None, wait=wait)
+    return error or ("A raw recipient rejected device completion" if failed else None)
+
+
 class DeviceDirectBackend(CommBackend):
     """PyTorch distributed communication backend using NCCL (GPU) or GLOO
     (CPU).
@@ -174,7 +204,16 @@ class DeviceDirectBackend(CommBackend):
             weights_getter: Optional snapshot source; defaults to the live model.
         """
         super().__init__(backend_type, role_info)
-        self._megatron = _load_megatron_dependencies()
+        self._lora_enabled = is_lora_enabled(args)
+        registration_only = (
+            role_info is not None
+            and role_info.role_name == "rollout"
+            and model is None
+            and weights_getter is None
+            and not self._lora_enabled
+        )
+        if not registration_only:
+            self._megatron = _load_megatron_dependencies()
         self.args = args
         self.model = model
         self.model_name = model_name
@@ -188,6 +227,7 @@ class DeviceDirectBackend(CommBackend):
         self.timeout_seconds = timeout_seconds
         self._weights_getter = weights_getter
         self.device = next(model[0].parameters()).device if model else device_module.current_device()
+        device_module.set_device(self.device)
 
         self._comm_stream: Optional[Any] = None  # CUDA stream
         self._thread_pool = ThreadPoolExecutor(max_workers=4)
@@ -209,22 +249,21 @@ class DeviceDirectBackend(CommBackend):
         # proxy actors are reused across weight updates instead of being torn down
         # and rebuilt every step. None forces a (re)build on the next update.
         self._rollout_topology_signature: Optional[frozenset] = None
-        device_module.set_device(self.device)
 
         # Bridge-based HF weight converter (lazy-initialized on first use)
-        self._use_bridge = args.megatron_to_hf_mode == "bridge"
-        self._rollout_bucket_splitter = self._megatron.get_dcs_bucket_splitter(
-            model_name, use_bridge=self._use_bridge, has_model=bool(model)
-        )
-        if self._use_bridge:
-            from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
-
-            self._bridge_converter = BridgeConverter(args=args, model=model, quantization_config=quantization_config)
+        self._use_bridge = getattr(args, "megatron_to_hf_mode", None) == "bridge"
+        # Model-less rollout clients register HTTP endpoints. Their native scheduler owns the weights.
+        self._rollout_bucket_splitter = None
+        if not registration_only:
+            self._rollout_bucket_splitter = self._megatron.get_dcs_bucket_splitter(
+                model_name, use_bridge=self._use_bridge, has_model=bool(model)
+            )
+            if self._use_bridge:
+                _ = self._bridge_converter
 
         # LoRA weight-sync state. Mirrors the colocate UpdateWeightFromTensor fields so the
         # fully-async path supports both merge mode (fold adapter into base, reuse the NCCL
         # broadcast) and adapter mode (base synced once, adapter pushed to SGLang each step).
-        self._lora_enabled = is_lora_enabled(args)
         self._lora_merge_mode = is_lora_merge_mode(args) if self._lora_enabled else False
         self._lora_adapter_mode = is_lora_adapter_mode(args) if self._lora_enabled else False
         # Cross-call state (the backend instance is long-lived across update_weights_for_rollout).
@@ -259,6 +298,18 @@ class DeviceDirectBackend(CommBackend):
                 for (_, v_param), (g_name, _) in zip(vanilla_items, global_items, strict=True)
                 if isinstance(v_param, torch.nn.Parameter)
             )
+
+    @cached_property
+    def _megatron(self) -> SimpleNamespace:
+        return _load_megatron_dependencies()
+
+    @cached_property
+    def _bridge_converter(self) -> "BridgeConverter":
+        if not self._use_bridge:
+            raise AttributeError("Bridge conversion is disabled")
+        from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+
+        return BridgeConverter(args=self.args, model=self.model, quantization_config=self.quantization_config)
 
     @property
     def managed_lora_publication_enabled(self) -> bool:
@@ -990,29 +1041,8 @@ class DeviceDirectBackend(CommBackend):
         else:
             self._run_expert_pass(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, pbar=pbar)
         dist.barrier(group=get_gloo_group())
-        if not rollout_only and not self._skip_empty_actor_fwd_ref_sync:
-
-            def finish_actor_fwd_sync() -> None:
-                payload = {
-                    "names": [
-                        "weight_updated_stop",
-                    ],
-                    "dtypes": [],
-                    "shapes": [],
-                    "group_name": "end",
-                }
-                logger.info("start post end send_weight_meta to actor fwd nodes...")
-                response = self.http_client.post(
-                    f"{self.coordinator_url}/send_weight_meta",
-                    json=payload,
-                )
-                response.raise_for_status()
-
-            if managed:
-                run_on_training_rank_zero(finish_actor_fwd_sync, phase="actor_fwd weight completion")
-            elif dist.get_rank() == 0:
-                finish_actor_fwd_sync()
-            dist.barrier(group=get_gloo_group())
+        if not rollout_only:
+            self._finish_actor_fwd_ref_sync()
 
         # Adapter mode: (re)register the trained LoRA adapter on every rollout engine. The base
         # was already broadcast above on the first sync; the adapter itself is broadcast over the
@@ -1090,6 +1120,67 @@ class DeviceDirectBackend(CommBackend):
         self.param_filter.complete(consumers)
         if not rollout_only:
             self._raw_sync_world_size = max(self._raw_sync_world_size, self._raw_target_world_size)
+
+    def _finish_actor_fwd_ref_sync(self) -> None:
+        """Keep stop metadata until every participating role has consumed
+        it."""
+        training_group = get_gloo_group()
+        root = dist.get_process_group_ranks(training_group)[0]
+
+        def coordinator_call(request: Callable[[], httpx.Response], phase: str) -> None:
+            error = [None]
+            if dist.get_rank(group=training_group) == 0:
+                try:
+                    request().raise_for_status()
+                except Exception as exc:
+                    error[0] = str(exc)
+            dist.broadcast_object_list(error, src=root, group=training_group)
+            if error[0] is not None:
+                raise RuntimeError(f"Actor_fwd/reference metadata {phase} failed: {error[0]}")
+
+        coordinator_call(
+            lambda: self.http_client.post(
+                f"{self.coordinator_url}/send_weight_meta",
+                json=dict(names=["weight_updated_stop"], dtypes=[], shapes=[], group_name="end"),
+            ),
+            "stop",
+        )
+        error = None
+        if self._is_pp_src_rank:
+            try:
+                if self._model_update_groups_for_actor_fwd_ref is None:
+                    raise RuntimeError("Actor_fwd/reference completion group is not initialized")
+                error = _complete_raw_group(self._model_update_groups_for_actor_fwd_ref, self.device)
+            except Exception as exc:
+                error = str(exc)
+        errors = [None] * dist.get_world_size(group=training_group)
+        # This is also the original training-side completion rendezvous. Every
+        # PP source shares an ACK/fence failure before anyone clears or commits.
+        dist.all_gather_object(errors, error, group=training_group)
+        failed = any(error is not None for error in errors)
+        clear_error = None
+        if not failed:
+            try:
+                coordinator_call(
+                    lambda: self.http_client.get(f"{self.coordinator_url}/clear_weight_meta"),
+                    "clear",
+                )
+            except Exception as exc:
+                clear_error = str(exc)
+                failed = True
+        error = None
+        if self._is_pp_src_rank:
+            try:
+                if _raw_group_status(self._model_update_groups_for_actor_fwd_ref, self.device, failed):
+                    error = "A raw recipient rejected release"
+            except Exception as exc:
+                error = str(exc)
+        release_errors = [None] * dist.get_world_size(group=training_group)
+        dist.all_gather_object(release_errors, error, group=training_group)
+        if failed or any(error is not None for error in release_errors):
+            raise RuntimeError(
+                f"Actor_fwd/reference completion failed: ready={errors}, clear={clear_error}, release={release_errors}"
+            )
 
     def _rollout_control_request(self, endpoint: str, payload: Optional[Dict] = None) -> None:
         """Await receiver lifecycle operations and share failures with every
@@ -1230,7 +1321,7 @@ class DeviceDirectBackend(CommBackend):
             # Bridge streams TP-local rows. Undo only DP sharding, once for both consumers.
             local_rows = self._megatron.fsdp_gather_local_param(local_rows, name)
 
-        if not rollout_only:
+        if not rollout_only and not self.param_filter.should_skip(name):
             # actor_fwd/ref still consume full Megatron weights. Do not retain
             # that separate payload while streaming the HF shards to rollout.
             gathered = self._megatron.all_gather_param(self.args, name, local_rows)
@@ -1500,9 +1591,27 @@ class DeviceDirectBackend(CommBackend):
                 # termination marker
                 if names and names[0] == "weight_updated_stop":
                     dist.barrier(get_gloo_group())
-                    if dist.get_rank() == 0:
-                        response = self.http_client.get(f"{self.coordinator_url}/clear_weight_meta")
-                        response.raise_for_status()
+                    errors = []
+                    groups = self._model_update_groups_for_actor_fwd_ref
+                    for group_name in sorted(groups):
+                        try:
+                            error = _complete_raw_group(groups[group_name], self.device, wait=False)
+                            if error is not None:
+                                errors.append(error)
+                        except Exception as exc:
+                            errors.append(str(exc))
+                    failed = bool(errors)
+                    # Do not return into the next partition while the previous
+                    # directory/stop remains visible. Failure still traverses
+                    # every PP Release so one role cannot strand other peers.
+                    for group_name in sorted(groups):
+                        try:
+                            failed = _raw_group_status(groups[group_name], self.device, failed) or failed
+                        except Exception as exc:
+                            errors.append(str(exc))
+                            failed = True
+                    if failed:
+                        raise RuntimeError(f"Actor_fwd/reference completion failed: {errors}")
 
                     logger.info("Received final weight update marker for actor_fwd nodes")
                     return

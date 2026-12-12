@@ -2,11 +2,13 @@
 
 """PP weight conversion must not serialize live training state."""
 
+import json
 import pickle
 from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 
 pytest.importorskip("megatron.core")
@@ -88,3 +90,89 @@ def test_config_broadcast_failure_does_not_mark_complete(monkeypatch):
     with pytest.raises(RuntimeError, match="collective failed"):
         converter.broadcast_and_apply_configs()
     assert not converter._configs_broadcast_done
+
+
+def test_native_full_gemma4_bridge_filters_synthetic_v_and_preserves_bits(tmp_path):
+    from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource, StateDict
+    from safetensors.torch import save_file
+
+    from relax.models.gemma4.gemma4_bridge import Gemma4DenseBridge
+
+    names = [f"model.language_model.layers.5.self_attn.{projection}_proj.weight" for projection in "qkv"]
+    weights = [torch.tensor([1.0, -0.0], dtype=torch.bfloat16) for _ in names]
+    save_file(dict(zip(names[:2], weights[:2], strict=True)), tmp_path / "weights.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(names[:2], "weights.safetensors")})
+    )
+    state = StateDict(SafeTensorsStateSource(tmp_path))
+    model_bridge = Gemma4DenseBridge()
+    args = SimpleNamespace(fully_async=True, hybrid=False, bf16=True)
+    converter = bridge_converter.BridgeConverter(args, [], None)
+    converter._bridge_task_map = {"decoder.weight": object()}
+    converter._bind_model_export_hook(
+        SimpleNamespace(_model_bridge=model_bridge, hf_pretrained=SimpleNamespace(state=state))
+    )
+    result = converter.postprocess_hf_outputs("decoder.weight", dict(zip(names, weights, strict=True)))
+    assert [name for name, _ in result] == names[:2]
+    expected = torch.tensor([0x3F80, -32768], dtype=torch.int16)
+    for (_, output), original in zip(result, weights[:2], strict=True):
+        assert output is original
+        assert output.dtype == torch.bfloat16
+        assert output.shape == (2,)
+        assert torch.equal(output.view(torch.int16), expected)
+
+
+def test_remote_gemma4_qkv_conversion_uses_owner_layer_geometry(monkeypatch):
+    from megatron.bridge import AutoBridge
+    from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
+    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+    from megatron.bridge.models.gemma.gemma4_bridge import _Gemma4QKVMapping
+
+    local_name = "decoder.layers.0.self_attention.linear_qkv.weight"
+    remote_name = "decoder.layers.5.self_attention.linear_qkv.weight"
+    sliding = SimpleNamespace(hidden_size=2, num_attention_heads=2, num_query_groups=1, kv_channels=1)
+    full = SimpleNamespace(hidden_size=2, num_attention_heads=2, num_query_groups=1, kv_channels=2)
+    # Two Q heads, one K head and one V head. Full attention doubles head width.
+    local_weight = torch.arange(8, dtype=torch.bfloat16).reshape(4, 2)
+    remote_weight = torch.arange(16, dtype=torch.bfloat16).reshape(8, 2)
+
+    def task(name, config, weight):
+        return WeightConversionTask(
+            param_name=name,
+            global_param_name=name,
+            mapping=_Gemma4QKVMapping(megatron_param=name, q="q", k="k", v="v"),
+            megatron_module=SimpleNamespace(config=config, tensor_model_parallel=True, partition_dim=0),
+            param_weight=weight,
+        )
+
+    local_task = task(local_name, sliding, local_weight)
+    remote_task = task(remote_name, full, remote_weight)
+    registry = MegatronMappingRegistry(local_task.mapping, remote_task.mapping)
+    tasks = [remote_task]
+    bridge = SimpleNamespace(
+        hf_pretrained=SimpleNamespace(state={}),
+        _model_bridge=SimpleNamespace(mapping_registry=lambda: registry),
+        get_conversion_tasks=lambda _: tasks,
+    )
+    monkeypatch.setattr(AutoBridge, "from_hf_pretrained", lambda *args, **kwargs: bridge)
+    monkeypatch.setattr(bridge_converter, "named_params_and_buffers", lambda *args, **kwargs: [])
+    args = SimpleNamespace(hf_checkpoint="unused", vocab_size=2)
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(share_embeddings_and_output_weights=False)
+    owner = bridge_converter.BridgeConverter(args, [model], None)
+    owner.init_tasks()
+    tasks = [local_task]
+    receiver = bridge_converter.BridgeConverter(args, [model], None)
+    receiver.init_tasks()
+    monkeypatch.setattr(bridge_converter.mpu, "get_pipeline_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(bridge_converter.mpu, "get_pipeline_model_parallel_group", lambda: object())
+
+    def gather(*, obj, object_list, group):
+        object_list[:] = [obj, pickle.loads(pickle.dumps(owner._config_map))]
+
+    monkeypatch.setattr(bridge_converter.dist, "all_gather_object", gather)
+    receiver.broadcast_and_apply_configs()
+    converted = dict(receiver.convert(remote_name, remote_weight))
+    for name, expected in (("q", remote_weight[:4]), ("k", remote_weight[4:6]), ("v", remote_weight[6:])):
+        assert torch.equal(converted[name].view(torch.int16), expected.view(torch.int16))
+    assert receiver._bridge_task_map[local_name].megatron_module.config is sliding

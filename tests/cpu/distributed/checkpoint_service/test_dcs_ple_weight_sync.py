@@ -352,6 +352,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                 [] for _ in range(8)
             )
             group_creations = []
+            raw_completion = []
             fail_send = False
 
             def gather(args, name, param):
@@ -395,6 +396,16 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                 metadata.append(json)
                 return SimpleNamespace(raise_for_status=lambda: None)
 
+            def clear_raw(url):
+                assert rank == 0 and expect_raw and url.endswith("/clear_weight_meta")
+                raw_completion.append("clear")
+                return SimpleNamespace(raise_for_status=lambda: None)
+
+            def raw_status(group, device, failed, *, wait=True):
+                assert rank == 0 and expect_raw and group is backend._model_update_groups_for_actor_fwd_ref
+                raw_completion.append("status")
+                return failed
+
             def create_raw_group(**kwargs):
                 assert rank == 0 and kwargs["rank"] == 0
                 group_creations.append(kwargs["world_size"])
@@ -424,7 +435,8 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
             backend.rollout_engines = {}
             backend._group_name = "cpu-ple-topology"
             backend._batch_request = request
-            backend.http_client = SimpleNamespace(post=post)
+            backend.device = torch.device("cpu")
+            backend.http_client = SimpleNamespace(post=post, get=clear_raw)
             backend.coordinator_url = "http://receiver.invalid"
             backend.args.rollout_num_gpus_per_engine = 1
             backend._model_update_groups = None
@@ -442,6 +454,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
 
             with (
                 patch.object(device_direct, "init_process_group", create_raw_group),
+                patch.object(device_direct, "_raw_group_status", raw_status),
                 patch.object(device_direct, "get_gloo_group", lambda: dist.group.WORLD),
                 patch.object(device_direct.ray, "get", lambda value: value),
                 patch.object(device_direct.ray, "kill", lambda actor: None),
@@ -493,6 +506,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                         exported,
                         requests,
                         metadata,
+                        raw_completion,
                         converter_calls,
                         cache_releases,
                     )
@@ -534,6 +548,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     if skipped and expected_requests:
                         expected_requests.insert(1, "/update_weight_version")
                     assert requests == expected_requests
+                    assert raw_completion == (["status", "clear", "status"] if rank == 0 and expect_raw else [])
                     if expect_raw or expect_hf:
                         assert converter_calls == ["init", "configs"]
                         assert cache_releases == [True]

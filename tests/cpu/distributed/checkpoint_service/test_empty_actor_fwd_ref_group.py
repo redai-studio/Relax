@@ -186,6 +186,7 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
                 return response(list(metadata[params["index"] :]))
             self.assertTrue(url.endswith("/clear_weight_meta"))
             self.assertEqual(pending_tensors, [], "Receiver stopped before consuming all tensor broadcasts")
+            self.assertEqual([item["names"] for item in metadata], [["weight"], ["weight_updated_stop"]])
             metadata.clear()
             return response()
 
@@ -205,14 +206,24 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
                 empty=lambda shape, **kwargs: CpuTensor([None] * shape[0]),
                 distributed=SimpleNamespace(broadcast=broadcast),
             ),
-            dist=SimpleNamespace(broadcast=broadcast, barrier=barrier, get_rank=lambda: 0),
+            dist=SimpleNamespace(
+                broadcast=broadcast,
+                barrier=barrier,
+                get_rank=lambda **kwargs: 0,
+                get_process_group_ranks=lambda group: [0],
+                get_world_size=lambda **kwargs: 1,
+                broadcast_object_list=lambda *args, **kwargs: None,
+                all_gather_object=lambda values, value, **kwargs: values.__setitem__(0, value),
+            ),
             httpx=SimpleNamespace(Timeout=lambda **kwargs: None, ReadTimeout=TimeoutError),
             get_gloo_group=lambda: "training-gloo",
             tqdm=lambda **kwargs: SimpleNamespace(update=lambda *args: None),
             device_module=SimpleNamespace(empty_cache=lambda: None),
         )
         actor = self.state()
-        actor.http_client = SimpleNamespace(post=post)
+        actor.http_client = SimpleNamespace(post=post, get=get)
+        actor.device = "cpu"
+        actor._finish_actor_fwd_ref_sync = Mock()
         actor.args = SimpleNamespace(num_experts=0)
         actor.model = []
         actor.quantization_config = None
@@ -244,9 +255,12 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
             [(name, list(value.values)) for name, value in weights]
         )
 
+        self.methods["_complete_raw_group"] = lambda group, device, **kwargs: None
+        self.methods["_raw_group_status"] = lambda *args, **kwargs: False
         for size in (1, 2, 1, 2):
             self.initialize(actor, self.topology(size))
             barrier.reset_mock()
+            actor._finish_actor_fwd_ref_sync.reset_mock()
             # Exercise the complete sender method and real bucket/stop emission;
             # omit unrelated SGLang rollout transport from this protocol test.
             self.methods["update_weights_for_rollout"](actor, rollout_only=False, actor_fwd_only=True)
@@ -254,12 +268,15 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
                 self.assertEqual(metadata, [], "Empty sync must emit neither tensor metadata nor stop")
                 self.assertEqual(pending_tensors, [])
                 barrier.assert_not_called()  # A raw-only update has no work without a receiver.
+                actor._finish_actor_fwd_ref_sync.assert_not_called()
             else:
-                self.assertEqual([item["names"] for item in metadata], [["weight"], ["weight_updated_stop"]])
-                self.assertEqual(barrier.call_count, 3)
+                # Multi-rank stop-clear consensus itself is exercised in test_raw_recipient_completion.py.
+                actor._finish_actor_fwd_ref_sync.assert_called_once_with()
+                self.assertEqual([item["names"] for item in metadata], [["weight"]])
+                metadata.append({"names": ["weight_updated_stop"], "dtypes": [], "shapes": [], "group_name": "end"})
                 self.initialize(reference, self.topology(size, global_rank=1))
                 self.methods["recv_weight"](reference)
-                self.assertEqual(metadata, [])
+                metadata.clear()
                 self.assertEqual(pending_tensors, [])
         self.assertEqual(loaded, [[("weight", [1.25, -3.5])], [("weight", [1.25, -3.5])]])
         self.assertEqual(self.new_group.call_count, 2)  # One source and one receiver group, both reused.

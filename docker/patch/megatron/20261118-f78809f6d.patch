@@ -12186,6 +12186,65 @@ index 24d2db1..72263ab 100644
      diagnostics[:, RouterDiagnosticChannel.AUX_ACTUAL_OVERLAP, 0] = overlap
      diagnostics[:, RouterDiagnosticChannel.VALID_TOKEN_COUNT, 0] = valid_token_count
      diagnostics[:, RouterDiagnosticChannel.TOPK_BOUNDARY_RELATIVE_MARGIN, 0] = (
+diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+--- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
++++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+@@ -4,6 +4,46 @@
+ from typing import Callable, Dict
+
+ import torch
++
++
++# Nonblocking H2D copy_ converts on CUDA, which otherwise stages the entire CPU
++# master in its original dtype. Reuse one tile on the caller's H2D stream.
++_COPY_BACK_STAGING_BYTES = 64 << 20
++
++
++def _copy_cast_tiles(dst: torch.Tensor, src: torch.Tensor, staging: torch.Tensor) -> None:
++    if src.numel() <= staging.numel():
++        tile = staging.narrow(0, 0, src.numel()).view(src.shape)
++        tile.copy_(src, non_blocking=True)
++        dst.copy_(tile, non_blocking=True)
++        return
++
++    # Narrow basic views; flattening a strided parameter could copy it and lose writes.
++    dim = next(i for i, size in enumerate(src.shape) if size > 1)
++    width = max(1, staging.numel() // (src.numel() // src.size(dim)))
++    for start in range(0, src.size(dim), width):
++        length = min(width, src.size(dim) - start)
++        _copy_cast_tiles(dst.narrow(dim, start, length), src.narrow(dim, start, length), staging)
++
++
++def _copy_cpu_master_to_gpu(dst: torch.Tensor, src: torch.Tensor) -> None:
++    if (
++        dst.dtype == src.dtype
++        or src.numel() * src.element_size() <= _COPY_BACK_STAGING_BYTES
++        or not dst.is_cuda
++        or src.device.type != "cpu"
++        or src.shape != dst.shape
++        or dst.layout != torch.strided
++        or src.layout != torch.strided
++    ):
++        dst.copy_(src, non_blocking=True)
++        return
++
++    staging = torch.empty(
++        _COPY_BACK_STAGING_BYTES // src.element_size(), dtype=src.dtype, device=dst.device
++    )
++    _copy_cast_tiles(dst, src, staging)
++
+
+
+ def _param_generator(cpu_optimizer):
+@@ -134,7 +174,7 @@
+                         gpu_param = self.cpu_copys_map_gpu_param[param]
+                         callback = self._param_copy_back_gpu_callbacks.get(gpu_param)
+                         if callback is None:
+-                            gpu_param.data.copy_(param.data, non_blocking=True)
++                            _copy_cpu_master_to_gpu(gpu_param.data, param.data)
+                         else:
+                             callback(gpu_param, param)
+                 self._h2d_stream.record_event().wait(torch.cuda.current_stream())
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
