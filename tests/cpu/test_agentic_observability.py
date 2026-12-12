@@ -108,6 +108,8 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "kl_coef": 0.0,
         "true_on_policy_mode": False,
         "use_rollout_logprobs": False,
+        "use_dynamic_batch_size": False,
+        "custom_reward_post_process_path": None,
     }
     args.update(overrides)
     return Namespace(**args)
