@@ -12,7 +12,9 @@ import os
 import re
 import types
 from argparse import Namespace
-from typing import Any, Callable, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import replace
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import torch
 import torch.distributed as dist
@@ -1670,6 +1672,62 @@ def _restore_qwen4_exp_nonpersistent_buffers(model: torch.nn.Module, device: str
     logger.info(f"[qwen4_exp] restored non-persistent rotary buffers on {len(restored)} modules")
 
 
+@contextmanager
+def _qwen4_exp_fsdp_order(model: torch.nn.Module, distributed: Any) -> Iterator[None]:
+    """Shard children first, then install Qwen's forward order without touching
+    backward prefetch."""
+    from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as fsp
+
+    get_modules = fsp.get_fsdp_modules
+    dense: dict[torch.nn.Module, dict] = {}
+
+    def _post_order(root: torch.nn.Module, fsdp_plan: Any, ignored_modules: set[str]) -> dict:
+        modules = get_modules(root, fsdp_plan, ignored_modules)
+        if root is not model:
+            return modules
+        # Turbo needs the original parent-first order to find each expert's nearest enclosing layer.
+        dense.update(modules)
+        return {unit: modules[unit] for _, unit in fsp._post_order_traverse(root) if unit in modules}
+
+    set_prefetch = fsp.set_modules_to_prefetch
+
+    def _configure(root, modules, plan, experts, moe_blocks):
+        if root is not model or not plan.num_to_forward_prefetch:
+            return set_prefetch(root, modules, plan, experts, moe_blocks)
+
+        if plan.num_to_backward_prefetch:
+            set_prefetch(root, modules, replace(plan, num_to_forward_prefetch=0), experts, moe_blocks)
+
+        # Turbo registers A2A waits from these same mappings immediately after this call.
+        if distributed.ep_plan is not None and distributed.ep_plan.apply_efsdp_modules:
+            owners, _ = fsp.get_layer_expert_units(root, distributed.ep_plan, dense)
+            experts.clear()
+            experts.update(owners)
+
+        forward = replace(plan, num_to_backward_prefetch=0)
+        modules.clear()
+        if plan.prefetch_modules is None:
+            # Vision is optional. Only prefetch its blocks once the tower actually runs.
+            visual = getattr(model.model, "visual", None)
+            if visual is not None:
+                vision = {unit: dense.pop(unit) for unit in visual.modules() if unit in dense}
+                if vision:
+                    set_prefetch(root, vision, forward, experts)
+            for unit in (model.model, model.model.get_input_embeddings()):
+                if unit in dense:
+                    modules[unit] = dense[unit]
+        modules.update(dense)
+        set_prefetch(root, modules, forward, experts)
+
+    fsp.get_fsdp_modules = _post_order
+    fsp.set_modules_to_prefetch = _configure
+    try:
+        yield
+    finally:
+        fsp.get_fsdp_modules = get_modules
+        fsp.set_modules_to_prefetch = set_prefetch
+
+
 def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     """Build and wrap Qwen3.8-Flash-Next with fsdp_turbo's consolidated
     modeling.
@@ -1766,30 +1824,13 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
 
     Singleton._instances.pop(ParallelState, None)
 
-    from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as _fsp
+    if vp_enabled:
+        # Materialize the trainable table before VP shards its local slice onto the accelerator.
+        from fsdp_turbo.models.qwen.modeling_qwen4_exp import materialize_ngram_embedding_on_cpu
 
-    _orig_get_fsdp_modules = _fsp.get_fsdp_modules
-
-    def _get_fsdp_modules_post_order(model, fsdp_plan, ignored_modules):
-        fsdp_modules = {}
-        for name, module in _fsp._post_order_traverse(model):
-            for pattern, plan in fsdp_plan.apply_modules.items():
-                if _fsp.module_name_match(pattern, name) and name not in ignored_modules:
-                    fsdp_modules.setdefault(module, {}).update(plan)
-        if not fsdp_modules:
-            raise RuntimeError(f"[FSDP2] No module named {list(fsdp_plan.apply_modules.keys())}.")
-        return fsdp_modules
-
-    _fsp.get_fsdp_modules = _get_fsdp_modules_post_order
-    try:
-        if vp_enabled:
-            # Materialize the trainable table before VP shards its local slice onto the accelerator.
-            from fsdp_turbo.models.qwen.modeling_qwen4_exp import materialize_ngram_embedding_on_cpu
-
-            materialize_ngram_embedding_on_cpu(model, dtype=torch.bfloat16, hf_dir=model_path, freeze=False)
+        materialize_ngram_embedding_on_cpu(model, dtype=torch.bfloat16, hf_dir=model_path, freeze=False)
+    with _qwen4_exp_fsdp_order(model, turbo_config.distributed):
         turbo = FSDPTurbo(config=turbo_config, model=model)
-    finally:
-        _fsp.get_fsdp_modules = _orig_get_fsdp_modules
 
     # Materialize meta shards without replacing the already loaded VP table.
     # Restore non-persistent buffers separately because checkpoints omit them.
