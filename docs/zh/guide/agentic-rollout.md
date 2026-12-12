@@ -537,6 +537,44 @@ sampled Group 处理 reward；它是否执行不由 `--normalize-advantages` 控
 值。Sibling context 不设置 reward。Custom advantage 需要的 outcome 可以保存在各 context 的 metadata 中。
 Multi-context training 中，reward 用于上报任务结果，custom advantage 决定每个 export 的 advantage。
 
+#### 投机解码指标
+
+Agentic rollout 会导出本批次样本所覆盖的已提交生成节点及其投机解码计数。同一个共享生成节点可能出现在多条导出轨迹中，因此生成节点级指标会在一次rollout 指标批次内使用 `(session_id, generation_id)` 去重。
+
+生成节点级指标如下：
+
+| 指标 | 口径 |
+| --- | --- |
+| `spec/accept_rate` | 对同时提供 accepted 和 proposed 的唯一已提交生成节点，计算 `sum(accepted) / sum(proposed)`。 |
+| `spec/tokens_per_verify` | 对同时提供 completion 和 verify 的唯一已提交生成节点，计算 `sum(completion) / sum(verify)`。 |
+| `spec/accepted_total` | 接受率统计范围内的 accepted 总数。 |
+| `spec/proposed_total` | 接受率统计范围内的 proposed 总数。 |
+| `spec/completion_total` | 每次 verify 产出统计范围内的 completion token 总数。 |
+| `spec/verify_total` | 每次 verify 产出统计范围内的 verify 总数。 |
+| `spec/accept_count_coverage` | 同时提供 accepted 和 proposed 的唯一生成节点比例。 |
+| `spec/verify_count_coverage` | 同时提供 completion 和 verify 的唯一生成节点比例。 |
+| `spec/unique_generation_count` | 本批次覆盖的唯一已提交生成节点数。 |
+| `spec/record_occurrence_count` | 批次去重前生成记录出现的总次数。 |
+| `spec/legacy_sample_count` | 无法恢复生成身份或计数可用性的旧版样本数。 |
+| `spec/conflicting_generation_count` | 同一生成身份携带冲突记录的数量。 |
+| `spec/invalid_record_count` | 格式无效的生成记录数量。 |
+
+覆盖情况还会通过 `*_covered_count` 和 `*_uncovered_count` 报告。后端明确返回的零值表示该计数可用；缺失字段表示不可用。当汇总分母为零时，不输出相应比率，而不会伪造 `0`。当分子为零且分母大于零时，则输出有效的零比率。
+兼容性指标 `spec_accept_rate` 和 `spec_accept_length` 取各样本比率的算术平均。批次需要包含同一类样本，且每个样本都具备对应的完整计数和正分母，才会上报该兼容性指标。缺少新版计数的旧 JSON 样本仍可读取，日志将其计入 `spec/legacy_sample_count`。
+`spec/sample/` 前缀下的指标用于携带可用性感知计数的普通非 Agentic 样本，不会与按生成节点去重的 Agentic 指标混合。
+这些指标只统计本次 rollout 指标批次导出样本所覆盖的已提交生成节点，不统计被丢弃分支，也不能单独用于证明投机解码获得了实际加速。
+
+两个样本分别接受了 2 个草稿 token 中的 1 个和 10 个草稿 token 中的 9 个。先汇总计数得到接受率 `(1 + 9) / (2 + 10) = 10/12 ≈ 83.33%`。按样本取算术平均得到兼容性指标 `(1/2 + 9/10) / 2 = 70%`。
+
+同一 Session 导出 `A → B` 和 `A → C` 两条轨迹。按 `(accepted, proposed, verify, completion)` 记数，三个节点分别为 `A = (1, 2, 1, 2)`、`B = (9, 10, 2, 11)`、`C = (2, 4, 1, 3)`。
+
+| 统计范围 | 记录数 | accepted | proposed | verify | completion | 接受率 | 每次 verify 的 token 数 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 去重前，A + B + A + C | 4 | 13 | 18 | 5 | 18 | 13/18 ≈ 72.22% | 18/5 = 3.6 |
+| 去重后，A + B + C | 3 | 12 | 16 | 4 | 16 | 12/16 = 75% | 16/4 = 4 |
+
+该批会上报 `spec/record_occurrence_count = 4`、`spec/unique_generation_count = 3`、`spec/accept_rate = 0.75` 和 `spec/tokens_per_verify = 4`。
+
 ### 后台 Eval Judge
 
 内置 Agentic 和标准 SGLang eval 支持在轨迹生成完成后，将耗时的 judge 评分交给后台执行。异步评分默认开启，

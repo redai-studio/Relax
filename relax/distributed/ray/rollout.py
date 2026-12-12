@@ -5798,11 +5798,11 @@ def _log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_
         return
 
     log_dict = {**(rollout_extra_metrics or {})}
+    log_dict |= dict_add_prefix(
+        compute_metrics_from_samples(args, samples, rollout_id=rollout_id),
+        "rollout/",
+    )
     if samples:
-        log_dict |= dict_add_prefix(
-            compute_metrics_from_samples(args, samples, rollout_id=rollout_id),
-            "rollout/",
-        )
         log_dict |= dict_add_prefix(compute_perf_metrics_from_samples(args, samples, rollout_time), "perf/")
     rollout_log_dict = {key: value for key, value in log_dict.items() if not key.startswith(("perf/", "perf_detail/"))}
     perf_log_dict = {key: value for key, value in log_dict.items() if key.startswith(("perf/", "perf_detail/"))}
