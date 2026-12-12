@@ -30,42 +30,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts/docs-preview.mjs
+          sparse-checkout: .github/actions/cloudflare-pages-preview
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/cloudflare-pages-preview
         with:
-          github-token: ${{ github.token }}
-          run-id: ${{ github.event.workflow_run.id }}
-          name: docs-preview-${{ github.event.workflow_run.run_attempt }}
-          path: ${{ runner.temp }}/site
-      - name: Check the site and match the open PR
-        id: pr
-        uses: actions/github-script@v8
-        with:
-          script: |
-            const { prepare } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/docs-preview.mjs`)
-            await prepare({ github, context, core })
-      - name: Deploy preview
-        id: deploy
-        if: steps.pr.outputs.number
-        uses: cloudflare/wrangler-action@v4
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          wranglerVersion: '4.173.1'
-          command: >-
-            pages deploy ${{ runner.temp }}/site
-            --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT }}
-            --branch=pr-${{ steps.pr.outputs.number }}
-            --commit-hash=${{ github.event.workflow_run.head_sha }}
-      - name: Update preview link
-        if: steps.deploy.outputs.pages-environment == 'preview'
-        uses: actions/github-script@v8
-        env:
-          NUMBER: ${{ steps.pr.outputs.number }}
-          PREVIEW_ALIAS: ${{ steps.deploy.outputs.pages-deployment-alias-url }}
-          PREVIEW_URL: ${{ steps.deploy.outputs.deployment-url }}
-        with:
-          script: |
-            const { comment } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/docs-preview.mjs`)
-            await comment({ github, context, number: Number(process.env.NUMBER) })
+          artifact-name: docs-preview-${{ github.event.workflow_run.run_attempt }}
+          project-name: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+          account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
