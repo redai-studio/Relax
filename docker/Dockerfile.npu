@@ -67,7 +67,7 @@ ENV SOC_VERSION=${SOC_VERSION}
 WORKDIR /root
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
     pip_install --upgrade pip packaging setuptools==80.10.2 && \
-    pip_install torch==2.9.0 && \
+    pip_install torch==2.9.0 tensordict && \
     pip_install numpy==1.26.0
 # Build torch_npu.
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
@@ -80,8 +80,6 @@ RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org
     pip install dist/torch_npu*.whl
 RUN pip install triton-ascend==3.2.1 --extra-index-url=https://triton-ascend.osinfra.cn/pypi/simple && \
     cd /root && rm -rf /root/pytorch
-RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
-    pip_install tensordict==0.10.0 pyvers==0.1.0 --no-deps
 RUN git clone https://github.com/redai-studio/TransferQueue.git /root/TransferQueue && \
     cd /root/TransferQueue && \
     git checkout 9784ad0d8a5f0db93ff8326379ab2a6d06e640a0 && \
@@ -162,11 +160,9 @@ FROM train as relax
 
 WORKDIR /root
 
-COPY pyproject.toml docker/scripts/print_runtime_requirements.py /opt/relax/
-RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
-    python /opt/relax/print_runtime_requirements.py /opt/relax/pyproject.toml > /tmp/relax-deps.txt && \
-    pip_install --no-cache-dir -r /tmp/relax-deps.txt --group /opt/relax/pyproject.toml:ascend huggingface-hub==1.7.2 && \
-    rm /tmp/relax-deps.txt
+COPY pyproject.toml docker/scripts/runtime_requirements.py /opt/relax/
+RUN python /opt/relax/runtime_requirements.py ascend || \
+    python /opt/relax/runtime_requirements.py ascend --index-url https://pypi.org/simple
 
 # Clean caches.
 RUN pip cache purge && \

@@ -200,12 +200,14 @@ for own, other in ((a,b), (b,a)):
         subprocess.run([sys.executable, "-c", code, *order], cwd=tmp_path, check=True, capture_output=True)
 
 
-def test_final_check_rejects_platform_ray_override(monkeypatch):
+def test_final_check_rejects_platform_ray_override(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(ROOT / "docker/scripts"))
     validator = load_script("validate_final_runtime")
-    monkeypatch.setattr(sys, "argv", ["validate_final_runtime.py"])
-    monkeypatch.setattr(validator.md, "version", lambda package: "2.56.1.2")
-    with pytest.raises(ValueError, match="ray: expected 2.56.1"):
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text('[dependency-groups]\ngpu = ["ray==2.48.0"]\ncu13 = [{include-group = "gpu"}]\n')
+    monkeypatch.setattr(sys, "argv", ["validate_final_runtime.py", "--pyproject", str(pyproject)])
+    monkeypatch.setattr(validator.md, "version", lambda package: "2.48.0.2")
+    with pytest.raises(ValueError, match="ray: expected 2.48.0"):
         validator.main()
 
 

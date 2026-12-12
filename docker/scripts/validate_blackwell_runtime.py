@@ -93,10 +93,13 @@ def check_hybridep(package: Path) -> None:
 
 
 def main() -> None:
+    from audioread.ffdec import FFmpegAudioFile
+
+    if not callable(FFmpegAudioFile):
+        raise ValueError("Missing FFmpeg audio decoder for URL inputs")
     expected = {
         "fla-core": "0.5.2",
         "flash-linear-attention": "0.5.2",
-        "audioread": "3.1.0",
         "nvidia-nvshmem-cu13": "3.4.5",
         "pynvml": "13.0.1",
     }

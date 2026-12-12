@@ -63,15 +63,13 @@ RUN pip install --upgrade packaging setuptools==80.10.2 && \
     pip install numpy==1.26.4 && \
     pip install --index-url https://download.pytorch.org/whl/cpu \
         --extra-index-url "${PIP_INDEX_URL}" \
-        torch==2.10.0+cpu torchvision==0.25.0+cpu torchaudio==2.10.0+cpu && \
+        torch==2.10.0+cpu torchvision==0.25.0+cpu torchaudio==2.10.0+cpu tensordict && \
     pip install --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/ \
         torch-npu==2.10.0.post7
 ARG PIP_DEPENDENCY_INDEX_URL=${PIP_INDEX_URL}
 ENV PIP_INDEX_URL=${PIP_DEPENDENCY_INDEX_URL}
 RUN pip config set global.index-url "${PIP_INDEX_URL}"
 RUN pip install triton-ascend==3.6.0 --extra-index-url=https://triton-ascend.osinfra.cn/pypi/simple
-RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
-    pip_install tensordict==0.10.0 pyvers==0.1.0 --no-deps
 RUN git clone https://github.com/redai-studio/TransferQueue.git /root/TransferQueue && \
     cd /root/TransferQueue && \
     git checkout 9784ad0d8a5f0db93ff8326379ab2a6d06e640a0 && \
@@ -176,13 +174,11 @@ FROM train AS relax
 
 WORKDIR /root
 
-COPY pyproject.toml docker/scripts/print_runtime_requirements.py /opt/relax/
+COPY pyproject.toml docker/scripts/runtime_requirements.py /opt/relax/
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
-    python /opt/relax/print_runtime_requirements.py /opt/relax/pyproject.toml > /tmp/relax-deps.txt && \
     pip_install --no-cache-dir 'pip>=25.1' && \
-    pip_install --no-cache-dir -r /tmp/relax-deps.txt --group /opt/relax/pyproject.toml:ascend \
-        transformers==5.19.0 huggingface-hub==1.33.0 && \
-    rm /tmp/relax-deps.txt
+    (python /opt/relax/runtime_requirements.py ascend || \
+     python /opt/relax/runtime_requirements.py ascend --index-url https://pypi.org/simple)
 
 COPY docker/npu_patch/fsdpturbo.patch /root/Relax/docker/npu_patch/
 
@@ -203,7 +199,7 @@ RUN python -m pip install --no-cache-dir --no-deps \
         torch==2.10.0+cpu torchvision==0.25.0+cpu torchaudio==2.10.0+cpu && \
     python -m pip install --no-cache-dir --no-deps \
         --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/ \
-        torch-npu==2.10.0.post7 triton==3.6.0 numpy==1.26.4 && \
+        torch-npu==2.10.0.post7 triton==3.6.0 && \
     python -m pip install --no-cache-dir --no-deps \
         --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple triton-ascend==3.6.0
 

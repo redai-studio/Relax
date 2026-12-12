@@ -23,7 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "ray[default,serve]",
-    "fastapi==0.139.1",
+    "fastapi==0.139.1",  # 0.139.2 makes Ray Serve ingress unpickleable (#74).
     "uvicorn>=0.36.0",
     # The owned fault exporter sanitizes SDK 1.45 transport diagnostics per client.
     "opentelemetry-sdk>=1.45.0,<1.46",
@@ -32,9 +32,10 @@ dependencies = [
     # (e.g. in base images) on the same release as the SDK.
     "opentelemetry-exporter-otlp>=1.45.0,<1.46",
     "apprise",
-    "clearml>=2.1.3",
+    "clearml>=2.3.0",  # Multiple experiment tags fail on 2.1.4 (#858).
     "pandas",  # ClearML metrics and examples/on_policy_distillation/{eopd,mopd} parquet data.
-    "numpy>=1.26",
+    "numpy",
+    "tensordict>=0.10.0",  # Shared by Relax and the image's TransferQueue revision.
     "requests",
     "pydantic",
     "blobfile",
@@ -49,10 +50,12 @@ dependencies = [
     # R3 additionally requires the raw-JSON build in docker/patch/sglang-router/README.md.
     "sglang-router>=0.2.3",
     "tensorboard",
+    "protobuf>=6.33.6",  # TensorBoard event.proto needs this runtime (#975).
     "wandb",
-    "debugpy==1.8.0",
-    "math_verify==0.8.0",
-    "librosa",
+    "debugpy",
+    "math_verify==0.8.0",  # Answer parsing affects reward scores.
+    "librosa<1",  # URL audio passes an audioread decoder to librosa.load().
+    "audioread",
     "diffusers>=0.37.0",
     "imageio[ffmpeg]",
     # Upper-bounded on purpose: relax/backends/fsdp/lora.py imports
@@ -61,18 +64,18 @@ dependencies = [
     "soundfile",
     "colorlog",
     "loguru",
-    "av>=17.0.0",
+    "av",
     "transformers",
     "jinja2",  # GLM SFT chat templates and examples/retool_agentic/protocol.py.
-    "huggingface-hub>=1.7.2",
-    "blessed==1.38.0",
+    "huggingface-hub",
+    "blessed",
     "gpustat",
     "dool",
     "pystack",
     "py-spy",
     "ipdb",
-    "mathruler==0.1.0",
-    "pyarrow>=14.0.2",
+    "mathruler",
+    "pyarrow",
     "boto3",  # s3:// -> /dev/shm model downloader (relax/utils/s3_model_loader.py)
 ]
 
@@ -88,76 +91,51 @@ examples = [
 [dependency-groups]
 test = ["pytest", "pytest-asyncio", "pytest-xdist"]
 
-# Image pins must resolve together with the default dependencies and examples.
+# CUDA and ROCm share Ray and Tokenizers but use different Transformers.
+gpu = ["ray==2.56.1", "tokenizers==0.23.2"]
+cuda = [
+    { include-group = "gpu" },
+    "transformers==5.23.0",  # Qwen3.8 support in the patched SGLang runtime.
+    "hydra-core",
+    "protobuf<7",  # CUTLASS DSL and the gRPC clients must agree on Protobuf 6.
+    "grpcio-tools",
+    "grpcio-health-checking",
+    "grpcio-reflection",
+    "cuda-pathfinder",
+    "setuptools-scm>=8",  # SGLang is built without build isolation.
+]
+
 cu12 = [
-    "av==17.0.0",
-    "clearml==2.1.3",
-    "numpy==1.26.4",
-    "pyarrow==14.0.2",
-    "scipy<1.18",
-    "pandas<3.1",
-    "ml-dtypes<0.6",
-    "hydra-core==1.3.2",
-    "nixl==1.3.2",
-    "nixl-cu12==1.3.2",
-    "nixl-cu13==1.3.2",
-    "packaging==25.0",
-    "virtualenv==20.35.3",
-    "setuptools-scm==9.2.2",
-    "vcs-versioning==2.1.2",
-    "cuda-pathfinder==1.5.4",
-    "protobuf==6.33.6",
-    "grpcio-tools==1.81.1",
-    "grpcio-health-checking==1.81.1",
-    "grpcio-reflection==1.81.1",
-    "cupy-cuda12x==13.6.0",
-    "tifffile==2024.8.30",
-    "huggingface-hub==1.31.0",
-    "transformers==5.23.0",
-    "tokenizers==0.23.2",
-    "ray[default,serve]==2.56.1",
-    "pillow==11.3.0",
+    { include-group = "cuda" },
+    "numpy<2",  # Keep the compiled NumPy 1 stack.
+    "scipy",
+    "ml-dtypes",
+    "nixl==1.3.2",  # Installs both matching CUDA backend wheels.
+    "cupy-cuda12x",
+    "tifffile",
 ]
-
 cu13 = [
-    "av==17.0.0",
-    "clearml==2.3.0",
-    "numpy==2.2.6",
-    "pyarrow==20.0.0",
-    "huggingface-hub==1.31.0",
-    "transformers==5.23.0",
-    "tokenizers==0.23.2",
-    "ray[default,serve]==2.56.1",
-    "librosa==0.11.0",
+    { include-group = "cuda" },
+    "numpy==2.2.6",  # Match the train image and its compiled extensions.
 ]
-
 rocm = [
-    "clearml==2.1.3",
-    "ray[default,serve]==2.56.1",
+    { include-group = "gpu" },
     "transformers==5.16.0",
-    "tokenizers==0.23.2",
     "onnxscript",  # Transformer Engine 2.18 wheel installed with --no-deps
-    "audioread",   # Multimodal audio loading with librosa 1.0
 ]
-
-ascend = [
-    "av==17.0.0",
-    "clearml==2.1.3",
-    "numpy<2",
-    "pyarrow==14.0.2",
-    "ray==2.55.1",
-    "protobuf==6.33.6",
-    "fastokens==0.3.1",
-]
+ascend = ["numpy<2", "ray==2.55.1", "protobuf<7", "fastokens==0.3.1"]
 
 [tool.uv]
-# Each image selects exactly one platform. Local installs can omit all four.
+# uv also resolves each included group independently.
 conflicts = [
     [{ group = "cu12" }, { group = "cu13" }, { group = "rocm" }, { group = "ascend" }],
+    [{ group = "cuda" }, { group = "rocm" }],
+    [{ group = "gpu" }, { group = "ascend" }],
 ]
 
-# Transformers 5.23 requires Python 3.11 in the CUDA images.
+# The CUDA Transformers release requires Python 3.11.
 [tool.uv.dependency-groups]
+cuda = { requires-python = ">=3.11" }
 cu12 = { requires-python = ">=3.11" }
 cu13 = { requires-python = ">=3.11" }
 
