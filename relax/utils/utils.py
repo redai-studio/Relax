@@ -681,7 +681,9 @@ def merge_dict_list(dict_list):
     return merged
 
 
-def get_debug_data(args, rollout_id: int, batch_size, dp_rank: int) -> Dict[str, Any]:
+def get_debug_data(
+    args, rollout_id: int, batch_size, dp_rank: int, *, rl_packing=None, dp_size=None
+) -> Dict[str, Any]:
     """Fetch debug data for a given rollout_id from the data system.
 
     Parameters:
@@ -717,6 +719,37 @@ def get_debug_data(args, rollout_id: int, batch_size, dp_rank: int) -> Dict[str,
     for sample in data:
         rows_by_sample_index.setdefault(sample.index, []).append(sample)
     sample_indices = list(rows_by_sample_index)
+    if rl_packing is not None:
+        from relax.utils.data.packed_length_rounds import PLAN_KEY, packed_assignments
+
+        # Preserve the original debug shards for reward conversion. Reorder complete
+        # rows only after rewards and per-identity weights have been computed.
+        shards = []
+        locations = []
+        lengths = {}
+        for rank in range(dp_size):
+            identities = sample_indices[rank * batch_size : (rank + 1) * batch_size]
+            rows = [row for identity in identities for row in rows_by_sample_index[identity]]
+            if rows:
+                shard = convert_samples_to_train_data(args, rows)
+                for j, length in enumerate(shard["total_lengths"]):
+                    lengths[len(locations)] = int(length)
+                    locations.append((len(shards), j))
+                shards.append(shard)
+        assignments, updates = packed_assignments(
+            lengths, dp_size=dp_size, **rl_packing, greedy=True, sort_rounds=True
+        )
+        ids = assignments[dp_rank]
+        columns = set().union(*(shard.keys() for shard in shards))
+        result = {key: [] for key in columns}
+        for i in ids:
+            source, j = locations[i]
+            for key in columns:
+                column = shards[source].get(key)
+                result[key].append(None if column is None else column[j])
+        result[PLAN_KEY] = [{"ids": ids, "metadata": [updates[i] for i in ids]}]
+        return result
+
     selected_sample_indices = sample_indices[dp_rank * batch_size : (dp_rank + 1) * batch_size]
     selected_rows = [
         sample for sample_index in selected_sample_indices for sample in rows_by_sample_index[sample_index]
