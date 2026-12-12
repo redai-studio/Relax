@@ -808,7 +808,6 @@ class SGLangEngine(RayActor):
             reload_policy = (
                 self.is_policy_engine
                 and not self.args.debug_rollout_only
-                and self.args.loss_type in ("policy_loss", "custom_loss", "sft")
                 and (not is_lora_enabled(self.args) or is_lora_merge_mode(self.args))
             )
             if reload_policy or ADTS_LOADER in (server_args_dict.get("custom_weight_loader") or ()):
