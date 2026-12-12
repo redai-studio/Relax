@@ -16,7 +16,11 @@ from megatron.core import mpu
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.megatron.weight_conversion.processors import quantize_params, remove_padding
-from relax.backends.megatron.weight_update.common import match_expert_index, named_params_and_buffers
+from relax.backends.megatron.weight_update.common import (
+    is_host_ple_table,
+    match_expert_index,
+    named_params_and_buffers,
+)
 from relax.backends.megatron.weight_update.expert_routing import bf16_expert_projection
 from relax.utils import device as device_utils
 from relax.utils.logging_utils import get_logger
@@ -237,7 +241,9 @@ class BridgeConverter:
         ):
             return
         model_bridge = bridge._model_bridge
-        if not getattr(model_bridge, "hf_export_preserves_tensors", False):
+        if not getattr(self._args, "memory_weight_sync_config", None) and not getattr(
+            model_bridge, "hf_export_preserves_tensors", False
+        ):
             return
         from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
 
@@ -247,6 +253,27 @@ class BridgeConverter:
             return
         self._model_export_hook = getattr(model_bridge, method)
         self._model_export_state = getattr(bridge.hf_pretrained, "state", {})
+
+    @property
+    def postprocess_preserves_bits(self) -> bool:
+        return self._model_export_hook is None
+
+    def local_hf_postprocess_preserves_bits(self, global_name: str, hf_names: frozenset[str]) -> bool:
+        """Use the native hook's explicit per-parameter tensor identity
+        contract."""
+        if self.postprocess_preserves_bits:
+            return True
+        model_bridge = self._model_export_hook.__self__
+        capability = "hf_export_preserves_tensor_bits"
+        for cls in type(model_bridge).__mro__:
+            if capability in vars(cls):
+                break
+            if "maybe_modify_converted_hf_weight" in vars(cls):
+                return False
+        else:
+            return False
+        _, task = self._lookup_task(_normalize_global_name(global_name))
+        return task is not None and getattr(model_bridge, capability)(task, tuple(hf_names), self._model_export_state)
 
     def init_tasks(self) -> None:
         """Build the bridge task map on first use.
@@ -660,7 +687,9 @@ class BridgeConverter:
                 named_tensors.append((hf_name + "_packed", tensor.view(torch.uint8)))
         return named_tensors
 
-    def iter_ple_shards(self, name: str, local_rows: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
+    def iter_ple_shards(
+        self, name: str, local_rows: torch.Tensor | None, *, all_pp_stages: bool = False
+    ) -> Iterator[tuple[str, torch.Tensor]]:
         """Export a TP-sharded Qwen4Exp PLE table one HF shard at a time.
 
         The Bridge mapping owns the TP all-reduce for each shard. All TP ranks
@@ -679,10 +708,12 @@ class BridgeConverter:
         if not isinstance(mapping, PLENGramEmbeddingMapping):
             raise ValueError(f"No Qwen4Exp PLE shard mapping for {global_name}")
 
-        # Relax has already broadcast this TP-local tensor over PP/EP. Preserve
-        # Bridge's TP group so _PLEShardExport.gather_shard can all-reduce rows.
+        # The host mapping broadcasts bounded row windows from the PP owner.
+        # Stage-local DCS and pre-broadcast device inputs already have their TP rows.
+        host = is_host_ple_table(name)
         pp_group = mapping.pp_group
-        mapping.pp_group = None
+        if not (host and all_pp_stages):
+            mapping.pp_group = None
         try:
             shards = mapping.megatron_to_hf(local_rows, task.megatron_module if task is not None else None)
             for hf_name, shard in shards.items():

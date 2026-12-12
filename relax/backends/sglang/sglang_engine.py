@@ -383,6 +383,21 @@ def _run_scheduler_with_shard_p2p(
     return scheduler_entrypoint(*args, **kwargs)
 
 
+def _run_scheduler_with_delta(
+    *args: Any, scheduler_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
+) -> Any:
+    """Install the lightweight delta weight-sync reply forwarder inside the
+    scheduler subprocess."""
+    from relax.backends.sglang.delta_weight_sync.delta_loader import install_reply_forwarder
+
+    install_reply_forwarder()
+    if scheduler_entrypoint is None:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        scheduler_entrypoint = run_scheduler_process
+    return scheduler_entrypoint(*args, **kwargs)
+
+
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
     """Launch the server with the capture hooks configured by its engine."""
     from sglang.srt.entrypoints.http_server import launch_server
@@ -416,6 +431,14 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
         if SHARD_P2P_LOADER in custom_loaders:
             launch_kwargs["run_scheduler_process_func"] = functools.partial(
                 _run_scheduler_with_shard_p2p,
+                scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+            )
+    if any(isinstance(loader, str) and loader.endswith("delta_loader.control") for loader in custom_loaders):
+        from relax.backends.sglang.delta_weight_sync.delta_loader import DELTA_LOADER
+
+        if DELTA_LOADER in custom_loaders:
+            launch_kwargs["run_scheduler_process_func"] = functools.partial(
+                _run_scheduler_with_delta,
                 scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
             )
     launch_server(server_args, **launch_kwargs)
@@ -846,6 +869,13 @@ class SGLangEngine(RayActor):
             from relax.utils.hf_page_cache import warm_hf_checkpoint_page_cache
 
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
+
+        if self.is_policy_engine and getattr(self.args, "memory_weight_sync_config", None):
+            # Align NCCL_CUMEM_ENABLE with Actor training workers before spawning SGLang.
+            os.environ.setdefault(
+                "NCCL_CUMEM_ENABLE",
+                str(getattr(self.args, "train_env_vars", {}).get("NCCL_CUMEM_ENABLE", Envs.NCCL_CUMEM_ENABLE)),
+            )
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
         server_args = ServerArgs(**server_args_dict)
@@ -2490,6 +2520,17 @@ def _compute_server_args(
 
             if SHARD_P2P_LOADER not in loaders:
                 loaders.append(SHARD_P2P_LOADER)
+        if (
+            is_policy_engine
+            and getattr(args, "memory_weight_sync_config", None)
+            and getattr(args, "fully_async", False)
+            and not getattr(args, "hybrid", False)
+            and getattr(args, "bf16", False)
+        ):
+            from relax.backends.sglang.delta_weight_sync.delta_loader import DELTA_LOADER
+
+            if DELTA_LOADER not in loaders:
+                loaders.append(DELTA_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names

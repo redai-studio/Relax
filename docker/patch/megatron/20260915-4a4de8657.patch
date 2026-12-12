@@ -11769,6 +11769,39 @@ diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/tran
 
          # Final layer norm.
          if self.final_layernorm is not None:
+diff --git a/megatron/bridge/models/deepseek/deepseek_v4_bridge.py b/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
+--- a/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
++++ b/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
+@@ -976,6 +976,28 @@
+     # Export: restore HF quantized weight/scale pairs
+     # ------------------------------------------------------------------
+
++    def hf_export_preserves_tensor_bits(
++        self,
++        task: WeightConversionTask,
++        hf_names: tuple[str, ...],
++        hf_state_dict: Mapping[str, torch.Tensor],
++    ) -> bool:
++        """Declare identity for outputs that the export hook will not requantize.
++
++        This describes tensor values only; callers must still validate the final
++        names and shapes after omitted biases and legacy scorer-key rewrites.
++        """
++        if task.weight_dtype is not None:
++            return True
++        for name in hf_names:
++            if ".indexer.scorer.weights_proj." in name and name not in hf_state_dict:
++                legacy_name = name.replace(".indexer.scorer.weights_proj.", ".indexer.weights_proj.")
++                if legacy_name in hf_state_dict:
++                    name = legacy_name
++            if name.endswith(".weight") and name[: -len(".weight")] + ".scale" in hf_state_dict:
++                return False
++        return True
++
+     def maybe_modify_converted_hf_weight(
+         self,
+         task: WeightConversionTask,
+
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py
