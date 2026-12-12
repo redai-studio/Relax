@@ -201,6 +201,9 @@ To carry the model weights forward to the current runtime, [export standard Hugg
 | `--update-weight-buffer-size` | int | 512MB | Buffer size for weight updates in bytes. Updates weights in chunks, useful for MoE models |
 | `--update-weights-interval` | int | 1 | Weight update interval |
 | `--keep-old-actor` | flag | False | Whether to keep Rollout model during training |
+| `--use-shard-p2p-weight-sync` | flag | False | Enable CUDA Megatron Colocate Shard P2P weight sync (falls back to native sync if admission checks fail). See [Shard P2P Colocate Weight Sync](./shard-p2p-weight-sync.md) |
+| `--shard-p2p-staging-buffer-size` | int | 128 | Per-slot fixed double-buffer size in MiB for Shard P2P (try `64` or `32` on memory-tight jobs) |
+| `--check-shard-p2p-weight-consistency` | flag | False | Run a full 64-bit bitwise audit against native Bridge on initial Shard P2P sync (`v=1`) |
 
 ### External Inference Engine
 

@@ -150,7 +150,7 @@ def _find_lm_output_layer(model: torch.nn.Module) -> torch.nn.Module | None:
 def _native_mtp_output_calls(args: Namespace, model: torch.nn.Module) -> int:
     from relax.models.common.chunked_mtp_loss import should_chunk_mtp_loss
 
-    if not getattr(args, "enable_mtp_training", False):
+    if not args.enable_mtp_training:
         return 0
     owner = _find_lm_output_layer_owner(model)
     if owner is None:
@@ -162,7 +162,7 @@ def _native_mtp_output_calls(args: Namespace, model: torch.nn.Module) -> int:
         return 0
 
     config = get_model_config(owner)
-    depth = int(getattr(config, "mtp_num_layers", getattr(args, "mtp_num_layers", 0)) or 0)
+    depth = int(getattr(config, "mtp_num_layers", args.mtp_num_layers) or 0)
     if not depth:
         return 0
     if getattr(config, "mtp_loss_type", "ce") == "e2e_tv":
@@ -442,10 +442,8 @@ def _mtp_metric_scales(args: Namespace, num_microbatches: int, *, token_tracker:
     already averages tokens across microbatches. Legacy trackers expose sums of
     microbatch means and do not have a uniform loss-scaling contract.
     """
-    objective_scale = (
-        1.0 if token_tracker and getattr(args, "calculate_per_token_loss", False) else 1 / num_microbatches
-    )
-    factor = getattr(args, "mtp_loss_scaling_factor", 0.0)
+    objective_scale = 1.0 if token_tracker and args.calculate_per_token_loss else 1 / num_microbatches
+    factor = args.mtp_loss_scaling_factor
     raw_scale = objective_scale * args.mtp_num_layers / factor if token_tracker and factor else None
     return objective_scale, raw_scale
 
@@ -1115,7 +1113,7 @@ def _use_score_centering_response_head(args: Namespace) -> bool:
     ):
         if getattr(args, option, None):
             raise ValueError(f"Score Centering response-only LM head requires {option} off")
-    if not args.recompute_loss_function or not getattr(args, "recompute_loss_function_use_reentrant", True):
+    if not args.recompute_loss_function or not args.recompute_loss_function_use_reentrant:
         raise ValueError("Score Centering response-only LM head requires reentrant loss recomputation")
     return True
 
@@ -1480,7 +1478,7 @@ def _prepare_mtp_training_window(
     size."""
     if not (
         args.enable_mtp_training
-        and not getattr(args, "calculate_per_token_loss", False)
+        and not args.calculate_per_token_loss
         and isinstance(data_iterator[0], StreamingTQIterator)
     ):
         return data_iterator, num_microbatches
@@ -2753,7 +2751,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
             reference_expects_vision,
         )
 
-        model_has_mtp = bool(getattr(args, "mtp_num_layers", 0))
+        model_has_mtp = bool(args.mtp_num_layers)
         allow_missing_mtp_keys = reference_expects_mtp(export_reference) and not model_has_mtp
         # Short-circuits: a reference without vision weights can never be missing them.
         vision_absent_from_model = reference_expects_vision(export_reference) and not hasattr(
@@ -2783,7 +2781,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         restore_draft_supplement = None
         try:
             hf_config = getattr(getattr(bridge, "hf_pretrained", None), "config", None)
-            if getattr(hf_config, "model_type", None) == "glm5_next" and getattr(args, "loss_type", None) == "sft":
+            if getattr(hf_config, "model_type", None) == "glm5_next" and args.loss_type == "sft":
                 from relax.models.glm53_flash import supplement_draft_weights
 
                 restore_draft_supplement = supplement_draft_weights(

@@ -231,6 +231,8 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://${HOST_IP}:8265" \
    -- python3 -m relax.entrypoints.train \
    --resource '{"actor": [1, 16], "rollout": [1, 16], "genrm": [1, 16]}' \
    --colocate \
+   --use-shard-p2p-weight-sync \
+   --shard-p2p-staging-buffer-size 64 \
    --max-staleness 0 \
    --rollout-num-gpus 16 \
    "${MODEL_ARGS[@]}" \
