@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
 import re
 import string
 from collections.abc import Iterable
@@ -6,18 +8,26 @@ from collections.abc import Iterable
 DEFAULT_VALID_LETTERS = list(string.ascii_uppercase[:8])
 
 
-def _strip_chain_of_thought(text: str) -> str:
-    if not text:
-        return ""
-
-    if "</think>" in text:
-        return text.rsplit("</think>", 1)[-1]
-
-    return text
+def _answer_text(response: str) -> str:
+    text = response.rsplit("</think>", 1)[-1]
+    # Both letter and text matching must ignore choices discussed before the last final answer.
+    return re.split(r"\bfinal\s+(?=(?:answer|option|choice)\b)", text, flags=re.IGNORECASE)[-1].strip()
 
 
 def _normalize_text(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+    # Keep the sign and decimal point attached to the number they qualify.
+    tokens = re.findall(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?|[a-z0-9]+", text.lower().replace("−", "-"))
+    return " ".join(tokens)
+
+
+def _match_choice(label: str, options: dict[str, str]) -> str | None:
+    matches = [letter for letter, choice in options.items() if choice == label]
+    if not matches:
+        target = _normalize_text(label)
+        if target:
+            matches = [letter for letter, choice in options.items() if _normalize_text(choice) == target]
+    # Normalization can collapse distinct choices. Never break a tie by list order.
+    return matches[0] if len(matches) == 1 else None
 
 
 def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -> str | None:
@@ -26,27 +36,22 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
     if not response:
         return None
 
-    text = _strip_chain_of_thought(response)
     patterns = [
-        r"(?:answer|option|choice)\s*(?:is|:)?\s*([A-Z])",
-        r"([A-Z])\s*(?:is\s*(?:the)?\s*correct)",
-        r"final\s*(?:answer|option)\s*(?:is|:)?\s*([A-Z])",
+        r"\b(?:answer|option|choice|choose|select|pick)\b(?:\s+is\b)?[\s:*]*[(\[]?([A-Z])\b",
+        r"\b([A-Z])\s+is\s+(?:the\s+)?correct\b",
+        r"^\s*[(\[]?([A-Z])[.)\]](?:\s|$)",
+        r"\b([A-Z])\b[\s.)\]}*$!]*(?:</answer>)?\s*$",
     ]
 
     valid_letters = {letter.upper() for letter in valid_letters}
     for pattern in patterns:
-        match = re.search(pattern, text, flags=re.IGNORECASE)
-        if match:
+        for match in re.finditer(pattern, response, flags=re.IGNORECASE):
+            # In "the answer is a mystery", the lowercase "a" is an article.
+            if match.group(1) == "a" and re.match(r"\s+\w", response[match.end() :]):
+                continue
             letter = match.group(1).upper()
             if letter in valid_letters:
                 return letter
-
-    # Fallback: last standalone capital letter that is valid.
-    candidates = re.findall(r"\b([A-Z])\b", text)
-    for letter in reversed(candidates):
-        letter = letter.upper()
-        if letter in valid_letters:
-            return letter
 
     return None
 
@@ -88,26 +93,20 @@ def compute_gpqa_reward(response: str, label, metadata: dict | None = None) -> f
         if 0 <= idx < len(valid_letters):
             correct_letter = valid_letters[idx]
 
-    if not correct_letter and choices and label_text:
-        normalized_label = _normalize_text(label_text)
-        for idx, choice in enumerate(choices):
-            if _normalize_text(str(choice)) == normalized_label:
-                correct_letter = valid_letters[idx]
-                metadata.setdefault("correct_answer", choice)
-                break
+    options = {letter: str(choice).strip() for letter, choice in zip(valid_letters, choices or [], strict=False)}
+    if not correct_letter and options and label_text:
+        correct_letter = _match_choice(label_text, options)
 
-    extracted_letter = _extract_letter_from_response(response, valid_letters)
+    answer = _answer_text(response)
+    extracted_letter = _extract_letter_from_response(answer, valid_letters)
     if extracted_letter and correct_letter:
         return 1.0 if extracted_letter == correct_letter else 0.0
 
     candidate_answers = []
-    if correct_letter and choices:
-        try:
-            idx = valid_letters.index(correct_letter)
-        except ValueError:
-            idx = None
-        if idx is not None and idx < len(choices):
-            candidate_answers.append(str(choices[idx]))
+    if correct_letter and correct_letter in options:
+        if answer and answer in options.values():
+            return float(answer == options[correct_letter])
+        candidate_answers.append(options[correct_letter])
 
     for key in ("correct_answer", "answer_text"):
         value = metadata.get(key)
@@ -117,13 +116,7 @@ def compute_gpqa_reward(response: str, label, metadata: dict | None = None) -> f
     if label_text:
         candidate_answers.append(label_text)
 
-    normalized_targets = {_normalize_text(text) for text in candidate_answers if text}
-    normalized_response = _normalize_text(_strip_chain_of_thought(response))
-    for target in normalized_targets:
-        if target and target in normalized_response:
-            return 1.0
-
-    if extracted_letter and not correct_letter and label_text:
-        return 1.0 if extracted_letter == label_text.strip().upper() else 0.0
-
-    return 0.0
+    # An option identifier is only meaningful as a selected letter, never as prose.
+    targets = {_normalize_text(text) for text in candidate_answers if text.strip().upper() not in valid_letters}
+    normalized_response = f" {_normalize_text(answer)} "
+    return float(any(target and f" {target} " in normalized_response for target in targets))
