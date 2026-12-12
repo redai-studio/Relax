@@ -3,8 +3,12 @@ import { fileURLToPath } from 'node:url'
 import { withMermaid } from 'vitepress-plugin-mermaid'
 import sourceLinks from './plugins/source-links'
 
-// Cloudflare Pages serves each deployment at its own domain root.
-const base = process.env.CF_PAGES === '1' ? '/' : '/Relax/'
+const base = process.env.DOCS_BASE || '/Relax/'
+if (!base.startsWith('/') || base.startsWith('//') || !base.endsWith('/')) {
+  throw new Error(
+    'DOCS_BASE must be a site path starting and ending with "/", such as "/" or "/docs/".'
+  )
+}
 
 // https://vitepress.dev/reference/site-config
 export default withMermaid({
