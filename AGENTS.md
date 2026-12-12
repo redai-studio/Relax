@@ -125,6 +125,14 @@ make docs-dev                       # 启动 VitePress 文档开发服务器
 - 默认仅创建本地 commit；用户授权 push 或创建 PR 时，遵循 `relax-github-workflow` skill
 - 测试要求与执行入口统一见下方 Testing。
 
+每次创建 PR 或修改标题、正文前，先确认文案适合公开，再在仓库根目录用 Gitleaks 检查最终标题（`$title`）和正文文件（`$body_file`）。检查通过后才能发布，文案改动后须重新检查。
+
+```bash
+set -euo pipefail
+{ printf '%s\n' "$title"; cat "$body_file"; } |
+  uvx --from nogoo9-gitleaks==8.30.1 gitleaks stdin --config .gitleaks.toml --redact --ignore-gitleaks-allow
+```
+
 ## Testing
 
 新增、修改或审查测试前，必须应用本节和 [测试质量准则](skills/code-review/references/test-quality-checklist.md)。以下要求同时适用于人工和 coding agent。
