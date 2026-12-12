@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -17,12 +19,30 @@ _SPEC_TOKEN_COUNT_KEYS = (
 )
 
 
-def get_spec_token_counts(meta_info: dict[str, Any]) -> tuple[int, int]:
-    """Extract speculative decoding counts across SGLang metadata versions."""
-    for accept_key, draft_key in _SPEC_TOKEN_COUNT_KEYS:
-        if accept_key in meta_info and draft_key in meta_info:
-            return int(meta_info.get(accept_key, 0) or 0), int(meta_info.get(draft_key, 0) or 0)
-    return 0, 0
+_SPEC_FIELDS = ("spec_accept_token_num", "spec_draft_token_num", "spec_verify_ct", "completion_token_num")
+
+
+class _SpecCoverage(Enum):
+    EMPTY = "empty"
+
+
+def get_spec_counts(meta_info: dict[str, Any]) -> dict[str, int | None]:
+    """Read counters without confusing missing observations with zero."""
+    accept_key, draft_key = _SPEC_TOKEN_COUNT_KEYS[0]
+    for keys in _SPEC_TOKEN_COUNT_KEYS:
+        if any(key in meta_info for key in keys):
+            accept_key, draft_key = keys
+            break
+    values = (
+        meta_info.get(accept_key),
+        meta_info.get(draft_key),
+        meta_info.get("spec_verify_ct"),
+        meta_info.get("completion_tokens"),
+    )
+    return {
+        key: value if type(value) is int and value >= 0 else None
+        for key, value in zip(_SPEC_FIELDS, values, strict=True)
+    }
 
 
 @dataclass
@@ -118,40 +138,75 @@ class Sample:
         spec_draft_token_num: int = 0
         spec_verify_ct: int = 0
         completion_token_num: int = 0
+        # None means a legacy dump with unknown coverage. EMPTY has no attempts yet.
+        missing_fields: list[str] | _SpecCoverage | None = _SpecCoverage.EMPTY
 
         @property
-        def spec_accept_rate(self) -> float:
-            return self.spec_accept_token_num / self.spec_draft_token_num if self.spec_draft_token_num > 0 else 0.0
+        def is_empty(self) -> bool:
+            """Whether no backend attempt has contributed to this
+            accumulator."""
+            return self.missing_fields is _SpecCoverage.EMPTY
 
-        @property
-        def spec_accept_length(self) -> float:
-            return self.completion_token_num / self.spec_verify_ct if self.spec_verify_ct > 0 else 0.0
+        def _missing_counter_names(self) -> list[str] | tuple[str, ...]:
+            if self.missing_fields is None:
+                return _SPEC_FIELDS
+            if self.missing_fields is _SpecCoverage.EMPTY:
+                return ()
+            return self.missing_fields
 
-        def add(self, meta_info: dict):
-            spec_accept_token_num, spec_draft_token_num = get_spec_token_counts(meta_info)
-            self.spec_accept_token_num += spec_accept_token_num
-            self.spec_draft_token_num += spec_draft_token_num
-            self.spec_verify_ct += meta_info.get("spec_verify_ct", 0)
-            self.completion_token_num += meta_info.get("completion_tokens", 0)
+        def add(self, meta_info: dict) -> None:
+            """Accumulate one backend attempt, retaining incomplete fields."""
+            counts = get_spec_counts(meta_info)
+            missing = set(self._missing_counter_names())
+            for key, value in counts.items():
+                if value is None:
+                    missing.add(key)
+                else:
+                    setattr(self, key, getattr(self, key) + value)
+            self.missing_fields = sorted(missing)
 
-        def to_dict(self):
-            return {
-                "spec_accept_token_num": self.spec_accept_token_num,
-                "spec_draft_token_num": self.spec_draft_token_num,
-                "spec_verify_ct": self.spec_verify_ct,
-                "completion_token_num": self.completion_token_num,
-            }
+        def merge(self, other: Sample.SpecInfo) -> None:
+            """Merge accumulated counts without promoting partial sums to
+            observations."""
+            if other.missing_fields is _SpecCoverage.EMPTY:
+                return
+            missing = set(self._missing_counter_names()).union(other._missing_counter_names())
+            for key in _SPEC_FIELDS:
+                setattr(self, key, getattr(self, key) + getattr(other, key))
+            self.missing_fields = sorted(missing)
+
+        def observed_counts(self) -> dict[str, int | None]:
+            """Return complete counters; None denotes unknown or partial
+            values."""
+            missing = self.missing_fields if isinstance(self.missing_fields, list) else _SPEC_FIELDS
+            return {key: None if key in missing else getattr(self, key) for key in _SPEC_FIELDS}
+
+        def to_dict(self) -> dict[str, Any]:
+            data = {key: getattr(self, key) for key in _SPEC_FIELDS}
+            if self.missing_fields is _SpecCoverage.EMPTY:
+                data["missing_fields"] = None
+            elif self.missing_fields is not None:
+                data["missing_fields"] = list(self.missing_fields)
+            return data
 
         @staticmethod
-        def from_dict(data: dict):
+        def from_dict(data: dict) -> Sample.SpecInfo:
             info = Sample.SpecInfo()
-            info.spec_accept_token_num = data.get("spec_accept_token_num", 0)
-            info.spec_draft_token_num = data.get("spec_draft_token_num", 0)
-            info.spec_verify_ct = data.get("spec_verify_ct", 0)
-            info.completion_token_num = data.get("completion_token_num", 0)
+            missing = data.get("missing_fields")
+            for key in _SPEC_FIELDS:
+                value = data.get(key)
+                if type(value) is int and value >= 0:
+                    setattr(info, key, value)
+                elif missing is not None:
+                    missing = [*missing, key]
+            if "missing_fields" not in data:
+                info.missing_fields = None
+            elif missing is not None:
+                info.missing_fields = sorted(set(missing))
             return info
 
     spec_info: SpecInfo = field(default_factory=SpecInfo)
+    spec_generations: list[dict[str, Any]] | None = None
 
     @dataclass
     class PrefixCacheInfo:
