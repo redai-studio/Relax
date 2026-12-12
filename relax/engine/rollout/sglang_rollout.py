@@ -436,7 +436,7 @@ async def _generate(
         sample.multimodal_inputs.get(k) for k in ("images", "videos", "audio")
     )
     image_sc = _has_media and not evaluation and score_centering_enabled(args)
-    if image_sc and (not getattr(args, "multimodal_keys", None) or state.processor is None):
+    if image_sc and (not args.multimodal_keys or state.processor is None):
         raise ValueError("Image Score Centering requires image keys and a training processor")
     verify_image_prefix = (opd_enabled and _has_media) or image_sc
     if verify_image_prefix:

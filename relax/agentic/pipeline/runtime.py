@@ -1216,7 +1216,7 @@ class RuntimeDomain:
         shard_entries, admission_coordinator = await service.runtime_resources.remote()
         node_ids = await asyncio.wait_for(
             asyncio.gather(*(handle.runtime_node_id.remote() for _name, handle in shard_entries)),
-            timeout=getattr(args, "rollout_engine_init_timeout", 3600.0),
+            timeout=args.rollout_engine_init_timeout,
         )
         if not shard_entries or any(not isinstance(node_id, str) or not node_id for node_id in node_ids):
             raise RuntimeGroupError("SessionShard node identity is required before starting groups")

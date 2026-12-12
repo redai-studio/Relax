@@ -302,6 +302,7 @@ class _Harness:
             agentic_runtime_groups=None,
             agentic_native_replay_dir=None,
             agentic_program_admission=False,
+            custom_reward_post_process_path=None,
         )
         self.sink = _Sink(self)
         self.manager = SimpleNamespace(training_weight_updating=False)

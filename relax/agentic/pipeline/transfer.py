@@ -95,11 +95,7 @@ class TransferDomain:
                 "Agentic dynamic global batch size requires partial rollout and over-sampling "
                 "(over_sampling_batch_size > rollout_batch_size), and is incompatible with fully-async mode."
             )
-        if (
-            args.fully_async
-            and getattr(args, "use_dynamic_batch_size", False)
-            and not getattr(args, "custom_reward_post_process_path", None)
-        ):
+        if args.fully_async and args.use_dynamic_batch_size and not args.custom_reward_post_process_path:
             # The training iterator owns the update quota. Publish each complete
             # Group as soon as it is ready, unless a custom reward hook needs the
             # original complete update batch for cross-Group processing.
