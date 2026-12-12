@@ -19,6 +19,7 @@ import ray
 import torch
 from tqdm import tqdm
 
+from relax.backends.sglang.admin_auth import get_engine_admin_headers
 from relax.distributed.ray.rollout import _log_rollout_data
 from relax.distributed.replay_manager import references_enabled, replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import (
@@ -1002,7 +1003,9 @@ async def abort(args: Namespace, rollout_id: int) -> tuple[list[list[Sample]], l
 
     urls = await get_router_worker_urls(f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
     logger.info(f"Abort request for {urls}")
-    abort_tasks = [post(f"{url}/abort_request", {"abort_all": True}) for url in urls]
+    # SGLang requires the admin key on /abort_request once the engine has one.
+    abort_headers = get_engine_admin_headers(args)
+    abort_tasks = [post(f"{url}/abort_request", {"abort_all": True}, headers=abort_headers) for url in urls]
     partial_genrm = getattr(state, "partial_genrm", None)
     if partial_genrm is not None:
         abort_tasks.append(asyncio.wait_for(partial_genrm.abort_engines(), timeout=60))

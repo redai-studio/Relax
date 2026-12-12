@@ -345,6 +345,7 @@ async def start_sglang_profile(args, rollout_id: int) -> None:
     if not _should_profile_sglang(args, rollout_id):
         return
 
+    from relax.backends.sglang.admin_auth import get_engine_admin_headers
     from relax.utils.http_utils import post
 
     # Build per-step output directory:  <base>/rollout_<id>
@@ -373,7 +374,7 @@ async def start_sglang_profile(args, rollout_id: int) -> None:
     tasks = []
     for i, url in enumerate(urls):
         payload = {**base_payload, "profile_prefix": f"engine{i}"}
-        tasks.append(post(f"{url}/start_profile", payload))
+        tasks.append(post(f"{url}/start_profile", payload, headers=get_engine_admin_headers(args)))
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for url, result in zip(urls, results, strict=False):
         if isinstance(result, BaseException):
@@ -392,11 +393,12 @@ async def stop_sglang_profile(args, rollout_id: int) -> None:
     if args.sglang_profile_num_steps > 0:
         return
 
+    from relax.backends.sglang.admin_auth import get_engine_admin_headers
     from relax.utils.http_utils import post
 
     urls = await _get_sglang_worker_urls(args)
     logger.info(f"Stopping SGLang profiling on {len(urls)} engines for rollout step {rollout_id}")
-    tasks = [post(f"{url}/stop_profile", {}) for url in urls]
+    tasks = [post(f"{url}/stop_profile", {}, headers=get_engine_admin_headers(args)) for url in urls]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for url, result in zip(urls, results, strict=False):
         if isinstance(result, BaseException):

@@ -4,6 +4,19 @@ title = "Custom Gitleaks Configuration for Relax"
 [extend]
 useDefault = true
 
+# QSA compares public GBSA tiling enum identifiers; these are not API keys.
+# Keep the built-in detector and suppress only this value grammar in this patch.
+[[rules]]
+id = "generic-api-key"
+  [[rules.allowlists]]
+  description = "Public GBSA tiling constants in the QSA dependency patch"
+  condition = "AND"
+  paths = ['''^docker/npu_patch/fsdp_turbo/fused_ops/QSA\.patch$''']
+  regexTarget = "secret"
+  regexes = [
+    '''^GBSA_(?:FP16|BF16)_TND_(?:TND|PA_BBND)_(?:HALFSM_)?(?:NOMASK_)?TILING(?:_RESIDUAL)?(?:_LSE_OUT)?$''',
+  ]
+
 # Custom rule: Internal domain - xiaohongshu.com
 [[rules]]
 id = "internal-domain-xiaohongshu"
