@@ -61,6 +61,21 @@ The Turbo YAML/JSON `optimizer` section controls optimizer and LR settings; Mega
 
 Ulysses CP is currently SFT-only. Qwen4 Exp SFT supports CP with `memory.chunk_loss: true`; `memory.chunk_loss_size` sets the chunk row count. This requires TP=1, MTP disabled, and `memory.chunk_batch: false`. `chunk_batch` and `chunk_loss` are separate settings and are not interchangeable.
 
+Additional Qwen4-Exp SFT optimizations are opt-in under `relax_performance`:
+
+| Field | Choices / default | Purpose |
+| --- | --- | --- |
+| `rmsnorm_implementation` | `native` / `triton`; default `native` | Ordinary RMSNorm |
+| `moe_implementation` | `native` / `megamoe`; default `native` | Execute experts through the installed hyper-multicore package |
+| `gdn_grouped_qk` | Boolean; default `false` | Avoid expanding Q/K heads for AscendC GDN; requires `gdn_implementation=ascendc` and the matching FSDPTurbo patch |
+| `token_chunk_size` | Nonnegative integer; default `0` | Globally aligned chunks for narrow projections, QHC, routing and shared experts; `4096` selects the reference numerical strategy |
+| `vision_frame_chunk_size` | Nonnegative integer; default `0` | Frame-local SDPA, merger and chunked patch projection |
+| `vision_load_balance` | Boolean; default `false` | Redistribute image/video frames within the existing FSDP group and return features to their original samples |
+
+MegaMoE uses FSDPTurbo's existing custom dispatcher and preserves parameter/checkpoint keys. Vision balancing requires TP=1, Ulysses CP, and an FSDP group containing complete CP groups; enabling it defaults to the frame-local path with 4096-patch chunks. Vision weights remain trainable; gradients with respect to pixel inputs require CP=1. These additional vision, token-chunk and MegaMoE options currently support SFT only. Chunking is a numerical strategy and does not guarantee a speedup.
+
+Explicit AscendC indexer and NPU attention backends also support Ulysses CP with the matching FSDPTurbo patch. Routing uses the full original sequence; communication padding is removed before attention and restored before the return exchange. KV-AllGather/KCP and KV cache are unsupported on this path. Full-sequence routing materializes a dense mask, so its memory and speed should be measured for the target sequence length.
+
 The full-layer 128-NPU SFT recipe is `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`, using `configs/turbo_config/qwen3_8_flash_next.yaml`. Set `HF_CHECKPOINT` to the model directory and `DATA_DIR` to the directory containing training parquet files. Use `LOAD_PATH` to resume and `SAVE_INTERVAL` to override the default checkpoint interval of 5000. Per-token loss is always enabled.
 
 For the eight-node recipe, set `MASTER_ADDR` to the head node name, `POD_NAME` to the local node name, and `HOST_IP` to the local communication IP on each node.

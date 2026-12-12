@@ -1,12 +1,31 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Opt-in AdamW execution options; model fusion adapters are independent."""
+"""Validated, opt-in Qwen4-Exp performance options owned by Relax."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 
 @dataclass(frozen=True)
 class PerformanceConfig:
+    rmsnorm_implementation: str = "native"
+    rmsnormgated_implementation: str = "native"
+    grouped_rmsnorm_implementation: str = "native"
+    qhc_implementation: str = "native"
+    gdn_implementation: str = "auto"
+    gdn_grouped_qk: bool = False
+    causal_conv1d_implementation: str = "auto"
+    qsa_indexer_implementation: str = "triton"
+    qsa_id2mask_implementation: str = "eager"
+    attention_implementation: str = "native"
+    skip_flash_attn_recompute: bool = False
+    skip_gdn_recompute: bool = True
+    qsa_triton_validate_prefix_mask: bool = True
+    qsa_triton_query_chunk_size: int = 0
     adamw_fused: bool = False
+    adamw_foreach: bool | None = None
+    moe_implementation: str = "native"
+    token_chunk_size: int = 0
+    vision_frame_chunk_size: int = 0
+    vision_load_balance: bool = False
 
     @classmethod
     def from_dict(cls, payload):
@@ -14,21 +33,67 @@ class PerformanceConfig:
             return cls()
         if not isinstance(payload, dict):
             raise ValueError("relax_performance must be a mapping")
-        unknown = set(payload) - {"adamw_fused"}
+        unknown = set(payload) - {field.name for field in fields(cls)}
         if unknown:
             raise ValueError(f"Unknown relax_performance options: {sorted(unknown)}")
         options = cls(**payload)
-        if type(options.adamw_fused) is not bool:
-            raise ValueError("adamw_fused must be a boolean")
+        choices = {
+            "rmsnorm_implementation": ("native", "triton"),
+            "moe_implementation": ("native", "megamoe"),
+            "rmsnormgated_implementation": ("native", "triton"),
+            "grouped_rmsnorm_implementation": ("native", "triton"),
+            "qhc_implementation": ("native", "triton", "ascendc"),
+            "gdn_implementation": ("auto", "triton", "ascendc"),
+            "causal_conv1d_implementation": ("auto", "triton", "ascendc"),
+            "qsa_indexer_implementation": ("triton", "ascendc"),
+            "qsa_id2mask_implementation": ("eager", "triton"),
+            "attention_implementation": ("native", "npu", "ascendc_grouped"),
+        }
+        for name, values in choices.items():
+            if getattr(options, name) not in values:
+                raise ValueError(f"{name} must be one of {values}")
+        for name in (
+            "skip_flash_attn_recompute",
+            "skip_gdn_recompute",
+            "qsa_triton_validate_prefix_mask",
+            "adamw_fused",
+            "vision_load_balance",
+            "gdn_grouped_qk",
+        ):
+            if type(getattr(options, name)) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+        if options.adamw_foreach is not None and type(options.adamw_foreach) is not bool:
+            raise ValueError("adamw_foreach must be null or a boolean")
+        for name in ("qsa_triton_query_chunk_size", "token_chunk_size", "vision_frame_chunk_size"):
+            if type(getattr(options, name)) is not int or getattr(options, name) < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if options.qsa_id2mask_implementation == "triton" and options.qsa_indexer_implementation != "ascendc":
+            raise ValueError("Triton id2mask requires the AscendC LightningIndexer")
+        if options.skip_flash_attn_recompute and options.attention_implementation != "npu":
+            raise ValueError("skip_flash_attn_recompute requires attention_implementation=npu")
+        if options.adamw_fused and options.adamw_foreach:
+            raise ValueError("AdamW fused and foreach cannot both be enabled")
+        if options.gdn_grouped_qk and options.gdn_implementation != "ascendc":
+            raise ValueError("gdn_grouped_qk requires gdn_implementation=ascendc")
+        if options.qhc_implementation in ("triton", "ascendc") and options.grouped_rmsnorm_implementation == "triton":
+            raise ValueError(
+                "The selected QHC implementation includes grouped RMSNorm; select either QHC or standalone grouped RMSNorm"
+            )
+        if options.attention_implementation == "ascendc_grouped":
+            if options.qsa_indexer_implementation != "ascendc" or options.skip_flash_attn_recompute:
+                raise ValueError("Grouped QSA requires AscendC indexer and normal attention recomputation")
         return options
 
 
 def optimizer_options(config):
-    options = config.relax_performance
-    if not options.adamw_fused:
-        return {}
-    if config.optimizer.optimizer_type.lower() != "adamw":
-        raise ValueError("relax_performance optimizer options require AdamW")
-    # Torch 2.10 supports fused AdamW on CPU as well as accelerator devices.
-    # Keep this opt-in: the old Torch 2.9 NPU environment is not validated.
-    return {"fused": True}
+    options = getattr(config, "relax_performance", PerformanceConfig())
+    result = {}
+    if options.adamw_fused or options.adamw_foreach is not None:
+        if config.optimizer.optimizer_type.lower() != "adamw":
+            raise ValueError("relax_performance optimizer options require AdamW")
+        # Torch 2.10 also provides fused AdamW on CPU. With FSDP offload,
+        # optimizer parameters remain on CPU and select that kernel directly.
+        result["fused"] = options.adamw_fused
+        if options.adamw_foreach is not None:
+            result["foreach"] = options.adamw_foreach
+    return result
