@@ -33,7 +33,8 @@ import os
 
 env = {"QWEN38_PLE_CPU_OFFLOAD": "1", "MCORE_QSA_SPARSE_BACKEND": "flex", "INDEXER_ROPE_NEOX_STYLE": "0"}
 for name in ("NCCL_IB_DISABLE", "NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME",
-             "RELAX_LORA_SHARE_EXPERT_ADAPTERS", "RELAX_LORA_EXCLUDE_FROZEN_MODULES"):
+             "RELAX_LORA_SHARE_EXPERT_ADAPTERS", "RELAX_LORA_EXCLUDE_FROZEN_MODULES",
+             "RELAX_CHECKPOINT_OFFLOAD_MAX_MIB"):
     if name in os.environ:
         env[name] = os.environ[name]
 print(json.dumps(env))
