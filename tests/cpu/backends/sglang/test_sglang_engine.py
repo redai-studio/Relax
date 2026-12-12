@@ -21,16 +21,17 @@ pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
 
 
 @pytest.mark.parametrize(
-    ("loss_type", "lora_rank", "merged", "expected"),
-    [("policy_loss", 0, False, "0"), ("policy_loss", 8, True, "0"), ("policy_loss", 8, False, None)],
+    ("rollout_only", "lora_rank", "merged", "expected"),
+    [(False, 0, False, "0"), (False, 8, True, "0"), (False, 8, False, None), (True, 0, False, "1")],
 )
 def test_minimax_policy_passes_fusion_override_at_launch(
-    monkeypatch, sglang_engine_module, loss_type, lora_rank, merged, expected
+    monkeypatch, sglang_engine_module, rollout_only, lora_rank, merged, expected
 ):
     module = sglang_engine_module
     engine = object.__new__(module.SGLangEngine)
     engine.args = SimpleNamespace(
-        loss_type=loss_type,
+        loss_type="policy_loss",
+        debug_rollout_only=rollout_only,
         lora_rank=lora_rank,
         lora_merge_mode=merged,
         train_backend="megatron",
@@ -43,7 +44,10 @@ def test_minimax_policy_passes_fusion_override_at_launch(
     engine._is_scaled_out = False
     engine._skip_router_registration = True
     engine.worker_type = "regular"
-    monkeypatch.delenv("SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX", raising=False)
+    if rollout_only:
+        monkeypatch.setenv("SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX", "1")
+    else:
+        monkeypatch.delenv("SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX", raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
     inherited = []

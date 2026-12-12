@@ -44,7 +44,7 @@ from relax.distributed.replay_manager.backend.sglang import post_generation_requ
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.async_utils import finish_before_cancellation
-from relax.utils.data.minimax import minimax_image_token_id
+from relax.utils.data.minimax import minimax_image_token_wrappers
 from relax.utils.http_utils import (
     get,
     init_http_client,
@@ -263,7 +263,7 @@ class SGLangMessageCompiler:
     ) -> None:
         self.tokenizer = tokenizer
         self.processor = processor
-        self._is_minimax = minimax_image_token_id(tokenizer) is not None
+        self._is_minimax = bool(minimax_image_token_wrappers(tokenizer))
         self.processor_pool = processor_pool
         self.apply_chat_template_kwargs = apply_chat_template_kwargs or {}
         self.use_audio_in_video = use_audio_in_video

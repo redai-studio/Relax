@@ -158,7 +158,7 @@ class MiniMaxM3SparseCoreAttention(MegatronModule):
         block_form = self._owner._msa_block_form
         assert block_form is not None, "MiniMax-M3 core attention ran without a published block selection"
         assert query.dim() == 3, f"MiniMax-M3 sparse attention expects thd inputs, got {tuple(query.shape)}"
-        flags, lo, hi, blk_base, tok_base, block_first, block_last, block_size = block_form
+        flags, lo, hi, blk_base, block_first, block_last, block_size = block_form
         query, key = query.to(value.dtype), key.to(value.dtype)
         cp_group = None
         if packed_seq_params is not None and self.config.context_parallel_size > 1:
@@ -178,7 +178,6 @@ class MiniMaxM3SparseCoreAttention(MegatronModule):
                     lo,
                     hi,
                     blk_base,
-                    tok_base,
                     block_first,
                     block_last,
                     self.softmax_scale,
@@ -241,13 +240,11 @@ class MiniMaxM31Attention(SelfAttention):
             if cp_size > 1:
                 k = gather_from_sequence_parallel_region(k, tensor_parallel_output_grad=False, group=cp_group)
                 k = _undo_attention_load_balancing(k, cp_size, packed)
-            token_start = layout.token_start.to(torch.int32)
             self._msa_block_form = (
                 self.indexer.select_flags(q, k, layout, bounds, cp_size=cp_size, cp_rank=cp_rank),
-                token_start,
+                layout.token_start.to(torch.int32),
                 layout.query_ids.to(torch.int32),
                 layout.token_block_start.to(torch.int32),
-                token_start,
                 layout.block_first_token.to(torch.int32),
                 layout.block_last_token.to(torch.int32),
                 self.indexer.block_size,

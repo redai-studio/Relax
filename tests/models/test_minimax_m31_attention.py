@@ -48,13 +48,11 @@ def test_packed_minimax_msa_matches_dense_masked_attention_and_gradients(cp_size
         flags = MiniMaxM3Indexer.select_flags(
             indexer, index_q[query_ids], index_k, layout, bounds, cp_size=cp_size, cp_rank=cp_rank
         )
-        token_start = layout.token_start.int()
         form = (
             flags,
-            token_start,
+            layout.token_start.int(),
             query_ids.int(),
             layout.token_block_start.int(),
-            token_start,
             layout.block_first_token.int(),
             layout.block_last_token.int(),
             block_size,

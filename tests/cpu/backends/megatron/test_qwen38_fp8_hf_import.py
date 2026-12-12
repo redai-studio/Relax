@@ -568,13 +568,7 @@ def _load_isolated_checkpoint(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
         return module
 
-    class CheckpointingException(Exception):
-        pass
-
     stub("megatron")
-    stub("megatron.core")
-    stub("megatron.core.dist_checkpointing")
-    stub("megatron.core.dist_checkpointing.core", CheckpointingException=CheckpointingException)
     stub("megatron.training")
     stub("megatron.training.checkpointing", load_checkpoint=lambda: None, save_checkpoint=lambda: None)
     stub("megatron.training.global_vars", get_args=lambda: None)

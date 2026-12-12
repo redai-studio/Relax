@@ -1801,14 +1801,18 @@ def test_gemma4_dataset_aligns_image_wrappers_and_disables_row_token_types(tmp_p
         dataset.stop()
 
 
-@pytest.mark.parametrize(("prefix", "response"), [("Compare", "Answer."), ("Cafe\u0301", "Re\u0301ponse.")])
-def test_minimax_dataset_masks_wrapped_images(tmp_path, monkeypatch, prefix, response):
+@pytest.mark.parametrize(
+    ("prefix", "response", "wrapped"),
+    [("Compare", "Answer.", True), ("Cafe\u0301", "Re\u0301ponse.", True), ("Compare", "Answer.", False)],
+)
+def test_minimax_dataset_masks_wrapped_images(tmp_path, monkeypatch, prefix, response, wrapped):
     from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
     from transformers import PreTrainedTokenizerFast
 
     image, start, end = "]<]image[>[", "]<]start of image[>[", "]<]end of image[>["
     short_text = f"{prefix} {image} with {image}. {response}"
-    expanded_text = f"{prefix} {start}{image * 2}{end} with {start}{image * 3}{end}. {response}"
+    second_image = f"{start}{image * 3}{end}" if wrapped else image * 3
+    expanded_text = f"{prefix} {start}{image * 2}{end} with {second_image}. {response}"
     backend = Tokenizer(models.BPE())
     backend.normalizer = normalizers.NFC()
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
@@ -1859,6 +1863,10 @@ def test_minimax_dataset_masks_wrapped_images(tmp_path, monkeypatch, prefix, res
         prefetch_max_cached=0,
     )
     try:
+        if not wrapped:
+            with pytest.raises(ValueError, match="image"):
+                dataset.get_batch_in_order(0, 1)
+            return
         processed = dataset.get_batch_in_order(0, 1)[0]
         assert processed.tokens.tolist() == expanded
         assert torch.equal(processed.tokens[processed.loss_mask.bool()], short_ids[mask.bool()])

@@ -47,7 +47,6 @@ def _cp_worker(rank: int, init_method: str) -> None:
                 layout.token_start.int(),
                 layout.query_ids.int(),
                 layout.token_block_start.int(),
-                layout.token_start.int(),
                 layout.block_first_token.int(),
                 layout.block_last_token.int(),
                 128**-0.5,

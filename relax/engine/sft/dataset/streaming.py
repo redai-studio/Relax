@@ -48,7 +48,7 @@ from relax.utils.data.kimi_k3 import (
     is_kimi_k3_tokenizer,
     make_kimi_k3_sft_request,
 )
-from relax.utils.data.minimax import align_minimax_loss_mask, minimax_image_token_id
+from relax.utils.data.minimax import minimax_image_token_wrappers
 from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.data.streaming_dataset import CompositeStreamingReader, IndexManager, PrefetchBuffer, StreamingReader
 from relax.utils.env import Envs
@@ -659,12 +659,10 @@ class SFTStreamingDataset:
         self.system_prompt = system_prompt
         self.source_name = source_name
         self.require_response = require_response and training_mode != "cpt"
-        self._pad_token_ids: frozenset[int] = frozenset(pad_token_ids or ())
-        self._minimax_image_token_id = (
-            minimax_image_token_id(tokenizer) if "image" in (multimodal_keys or {}) else None
+        self._minimax_image_wrappers = (
+            minimax_image_token_wrappers(tokenizer) if "image" in (multimodal_keys or {}) else {}
         )
-        if self._minimax_image_token_id is not None:
-            self._pad_token_ids |= {self._minimax_image_token_id}
+        self._pad_token_ids = frozenset(pad_token_ids or ()).union(self._minimax_image_wrappers)
         # Forwarded into tokenizer.apply_chat_template() via render_with_loss_mask
         # / render_to_text. Lets callers (and per-sample metadata) override the
         # tokenizer's bound chat_template — needed for models whose native
@@ -1376,21 +1374,15 @@ class SFTStreamingDataset:
             loss_mask = _to_long_tensor(precomputed_mask)
             if loss_mask.shape != tokens.shape:
                 raise ValueError("Kimi K3 processor loss mask must match the expanded token sequence.")
-        elif self._minimax_image_token_id is not None and rendered.sample.images and not rendered.sample.videos:
-            loss_mask = align_minimax_loss_mask(
-                tokenizer=self.tokenizer,
-                text=rendered.rendered_text or "",
-                short_ids=rendered.short_ids,
-                short_mask=rendered.short_mask,
-                expanded_ids=tokens,
-            )
         else:
             loss_mask = _expand_loss_mask_via_alignment(
                 short_ids=rendered.short_ids,
                 short_mask=rendered.short_mask,
                 expanded_ids=tokens,
                 pad_token_ids=self._pad_token_ids,
-                media_token_wrappers=_gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids),
+                media_token_wrappers=self._minimax_image_wrappers
+                or _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids),
+                require_media_wrappers=bool(self._minimax_image_wrappers),
             )
         if self.require_response and self.task_type == "causal_lm" and not raw_text_concat_enabled():
             template_kwargs = _merge_per_sample_kwargs(rendered.sample, self.apply_chat_template_kwargs)
@@ -1558,6 +1550,7 @@ def _expand_loss_mask_via_alignment(
     expanded_ids: torch.Tensor,
     pad_token_ids: frozenset[int],
     media_token_wrappers: dict[int, tuple[int, int]] | None = None,
+    require_media_wrappers: bool = False,
 ) -> torch.Tensor:
     if short_ids.dim() != 1 or short_mask.dim() != 1 or expanded_ids.dim() != 1:
         raise ValueError("Inputs must be 1D tensors")
@@ -1585,6 +1578,8 @@ def _expand_loss_mask_via_alignment(
             j += 1
             i += 1
             continue
+        if wrapper is not None and require_media_wrappers:
+            raise ValueError("SFT media alignment requires an image start token")
         if s_tok == e_tok and s_tok not in pad_token_ids:
             out[j] = m[i]
             i += 1

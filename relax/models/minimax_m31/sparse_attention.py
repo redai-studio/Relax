@@ -40,7 +40,6 @@ def _qsa_bs_fwd_kernel(
     LO,
     HI,
     BLKBASE,
-    TOKBASE,
     KLIST,
     KCNT,
     OUT,
@@ -81,7 +80,6 @@ def _qsa_bs_fwd_kernel(
     lo = tl.load(LO + offs_q, mask=q_mask, other=0)
     hi = tl.load(HI + offs_q, mask=q_mask, other=-1)
     blk_base = tl.load(BLKBASE + offs_q, mask=q_mask, other=0)
-    tok_base = tl.load(TOKBASE + offs_q, mask=q_mask, other=0)
 
     m_i = tl.full((BQ,), float("-inf"), tl.float32)
     l_i = tl.zeros((BQ,), tl.float32)
@@ -96,7 +94,7 @@ def _qsa_bs_fwd_kernel(
 
         # per-token block lookup: a packed sequence's blocks start at its own first token,
         # which need not be a multiple of BLK
-        blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
+        blk = blk_base[:, None] + (offs_k[None, :] - lo[:, None]) // BLK
         sel = tl.load(
             SEL + offs_q[:, None] * stride_st + blk,
             mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
@@ -148,7 +146,6 @@ def _qsa_bs_dq_kernel(
     LO,
     HI,
     BLKBASE,
-    TOKBASE,
     KLIST,
     KCNT,
     LSE,
@@ -195,7 +192,6 @@ def _qsa_bs_dq_kernel(
     lo = tl.load(LO + offs_q, mask=q_mask, other=0)
     hi = tl.load(HI + offs_q, mask=q_mask, other=-1)
     blk_base = tl.load(BLKBASE + offs_q, mask=q_mask, other=0)
-    tok_base = tl.load(TOKBASE + offs_q, mask=q_mask, other=0)
 
     dq = tl.zeros((BQ, D), tl.float32)
     n_tiles = tl.load(KCNT + pid_t)
@@ -205,7 +201,7 @@ def _qsa_bs_dq_kernel(
         k_in = offs_k < S
 
         # per-token block lookup, as in the forward kernel
-        blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
+        blk = blk_base[:, None] + (offs_k[None, :] - lo[:, None]) // BLK
         sel = tl.load(
             SEL + offs_q[:, None] * stride_st + blk,
             mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
@@ -247,7 +243,6 @@ def _qsa_bs_dkdv_kernel(
     LO,
     HI,
     BLKBASE,
-    TOKBASE,
     QLIST,
     QCNT,
     LSE,
@@ -308,9 +303,8 @@ def _qsa_bs_dkdv_kernel(
         lo = tl.load(LO + offs_q, mask=q_mask, other=0)
         hi = tl.load(HI + offs_q, mask=q_mask, other=-1)
         blk_base = tl.load(BLKBASE + offs_q, mask=q_mask, other=0)
-        tok_base = tl.load(TOKBASE + offs_q, mask=q_mask, other=0)
 
-        blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
+        blk = blk_base[:, None] + (offs_k[None, :] - lo[:, None]) // BLK
         sel = tl.load(
             SEL + offs_q[:, None] * stride_st + blk,
             mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
@@ -441,9 +435,7 @@ _WIDE_BLOCK = (_LaunchConfig(64, 128, 4, 1), _LaunchConfig(64, 128, 8, 2, dkdv_s
 
 class _QSABlockSparseAttn(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx, q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size, cp_group, packed
-    ):
+    def forward(ctx, q, k, v, sel, lo, hi, blk_base, block_first, block_last, scale, block_size, cp_group, packed):
         ctx.cp_group = cp_group
         ctx.packed = packed
         if cp_group is not None:
@@ -471,7 +463,6 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             lo,
             hi,
             blk_base,
-            tok_base,
             klist,
             kcnt,
             o,
@@ -498,7 +489,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
         )
-        ctx.save_for_backward(qc, kc, vc, selc, lo, hi, blk_base, tok_base, block_first, block_last, o, lse)
+        ctx.save_for_backward(qc, kc, vc, selc, lo, hi, blk_base, block_first, block_last, o, lse)
         ctx.scale = scale
         ctx.group = group
         ctx.block_size = block_size
@@ -506,7 +497,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        qc, kc, vc, selc, lo, hi, blk_base, tok_base, block_first, block_last, o, lse = ctx.saved_tensors
+        qc, kc, vc, selc, lo, hi, blk_base, block_first, block_last, o, lse = ctx.saved_tensors
         T, Hq, D = qc.shape
         S = kc.shape[0]
         do = grad_out.contiguous().to(qc.dtype)
@@ -539,7 +530,6 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             lo,
             hi,
             blk_base,
-            tok_base,
             klist,
             kcnt,
             lse,
@@ -570,7 +560,6 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             lo,
             hi,
             blk_base,
-            tok_base,
             qlist,
             qcnt,
             lse,
@@ -604,7 +593,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             dkv = _redo_attention_load_balancing(torch.cat((dk, dv), dim=1), dist.get_world_size(cp_group), ctx.packed)
             dkv = reduce_scatter_to_sequence_parallel_region(dkv, group=cp_group)
             dk, dv = dkv.chunk(2, dim=1)
-        return dq.to(qc.dtype), dk.to(kc.dtype), dv.to(vc.dtype), *(None,) * 11
+        return dq.to(qc.dtype), dk.to(kc.dtype), dv.to(vc.dtype), *(None,) * 10
 
 
 def qsa_block_sparse_attention(
@@ -615,7 +604,6 @@ def qsa_block_sparse_attention(
     lo: Tensor,
     hi: Tensor,
     blk_base: Tensor,
-    tok_base: Tensor,
     block_first: Tensor,
     block_last: Tensor,
     scale: float,
@@ -626,10 +614,9 @@ def qsa_block_sparse_attention(
 ) -> Tensor:
     """``q`` [T, Hq, D], ``k``/``v`` [S, Hkv, D], ``sel_blocks`` [T, NB] uint8.
 
-    ``lo``/``hi`` are the inclusive key range per query;
-    ``blk_base``/``tok_base`` place the query's sequence in the packed block
-    grid (both zero for a single sequence); ``block_first``/``block_last`` [NB]
-    are each block's inclusive token span.
+    ``lo``/``hi`` are the inclusive key range per query; ``lo`` is also the
+    sequence's first token, and ``blk_base`` its first block.
+    ``block_first``/``block_last`` [NB] are each block's inclusive token span.
     """
     return _QSABlockSparseAttn.apply(
         q,
@@ -639,7 +626,6 @@ def qsa_block_sparse_attention(
         lo,
         hi,
         blk_base,
-        tok_base,
         block_first,
         block_last,
         scale,
