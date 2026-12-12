@@ -76,7 +76,7 @@ def configure_gdn_a_log_fp32(model: torch.nn.Module) -> None:
         mark_keep_in_fp32(module.A_log)
 
 
-def configure_model_fp32(model: torch.nn.Module, provider: Any = None) -> None:
+def configure_model_fp32(model: torch.nn.Module) -> None:
     """Make Bridge precision declarations visible to MCore's Float16Module."""
     try:
         from megatron.core.transformer.module import mark_keep_in_fp32
@@ -84,10 +84,6 @@ def configure_model_fp32(model: torch.nn.Module, provider: Any = None) -> None:
         # Older MCore builds still use the HF loader's expert-bias restoration.
         # Remove this fallback once all supported Float16Module wrappers honor FP32 marks.
         return
-
-    declare_fp32_tensors = getattr(provider, "declare_fp32_tensors", None)
-    if callable(declare_fp32_tensors):
-        declare_fp32_tensors(model)
 
     for module in model.modules():
         parameter_names = vars(module).get("_keep_in_float32_parameter_names", ())
@@ -525,7 +521,7 @@ def _configure_bridge_model(
             from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
 
             configure_ple_row_grad(model, args)
-    configure_model_fp32(model, provider)
+    configure_model_fp32(model)
     configure_gdn_a_log_fp32(model)
     configure_mtp_detach_paths(args, model)
     install_critic_value_head_in_provider(model, role, post_process, stash_lm_head=True)
@@ -781,7 +777,6 @@ def get_model_provider_func(
             for module in model.modules():
                 if getattr(module, "config", None) is not None:
                     _validate_linear_cp_mode(args, module.config)
-            configure_model_fp32(model)
             configure_gdn_a_log_fp32(model)
             configure_mtp_detach_paths(args, model)
             # Apply critic output layer if needed
@@ -948,7 +943,6 @@ def get_model_provider_func(
         with build_model_context(**build_model_context_args):
             model = GPTModel(**kwargs)
 
-        configure_model_fp32(model)
         configure_gdn_a_log_fp32(model)
         configure_mtp_detach_paths(args, model)
         install_critic_value_head_in_provider(model, role, post_process)

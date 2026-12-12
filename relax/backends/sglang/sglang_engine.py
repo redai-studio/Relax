@@ -35,6 +35,7 @@ except ImportError:
     _SGLANG_LOAD_FORMAT_CHOICES = None
 
 from relax.backends.sglang import model_launch_adapters
+from relax.backends.sglang.adts import LOADER as ADTS_LOADER
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
@@ -804,16 +805,13 @@ class SGLangEngine(RayActor):
         self, server_args_dict, *, apply_policy_load_plan: bool = True, reference_publication: bool = False
     ):
         if apply_policy_load_plan:
-            if (
+            reload_policy = (
                 self.is_policy_engine
                 and not self.args.debug_rollout_only
-                and (
-                    is_lora_merge_mode(self.args)
-                    or (
-                        self.args.loss_type in ("policy_loss", "custom_loss", "sft") and not is_lora_enabled(self.args)
-                    )
-                )
-            ):
+                and self.args.loss_type in ("policy_loss", "custom_loss", "sft")
+                and (not is_lora_enabled(self.args) or is_lora_merge_mode(self.args))
+            )
+            if reload_policy or ADTS_LOADER in (server_args_dict.get("custom_weight_loader") or ()):
                 # Fusing drops the original MiniMax QKV and indexer parameters needed by full-weight reloads.
                 os.environ["SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX"] = "0"
             if self._is_scaled_out:

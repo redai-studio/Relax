@@ -3,7 +3,7 @@
 from argparse import Namespace
 from copy import deepcopy
 from dataclasses import dataclass, field, fields
-from typing import Any
+from typing import Any, ClassVar
 
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
@@ -18,7 +18,6 @@ from megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl import MiniMaxM3VL
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
-from torch.nn import Module
 
 from relax.utils.megatron_peft_utils import is_lora_enabled, is_lora_merge_mode
 
@@ -31,19 +30,31 @@ def _get_msa_config(config: Any) -> dict[str, Any] | None:
         sparse = text_config.get("sparse_attention_config")
     else:
         sparse = getattr(text_config, "sparse_attention_config", None)
-    # MiniMax-M3 has three dense attention layers. Preserve its upstream provider
-    # and its frozen checkpoint-only indexer mappings.
+    # Mixed-attention M3 keeps its upstream block spec and checkpoint-only indexers.
     if not sparse or not sparse.get("sparse_attention_freq") or not all(sparse["sparse_attention_freq"]):
         return None
     return sparse
 
 
-def _declare_router_precision(model: Module) -> None:
-    _promote_router_weights_to_float32([model])
+class _MiniMaxM3Provider(MiniMaxM3VLModelProvider):
+    relax_architecture_keys: ClassVar[set[str]] = {"moe_router_dtype"}
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        # DDP calls provide() directly. Apply M3's promotion there so the
+        # distributed wrapper cannot also promote M3.1's BF16 gates.
+        self._pre_wrap_hooks.remove(_promote_router_weights_to_float32)
+
+    def provide(
+        self, pre_process: bool | None = None, post_process: bool | None = None, vp_stage: int | None = None
+    ) -> MiniMaxM3VLModel:
+        model = super().provide(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
+        _promote_router_weights_to_float32([model])
+        return model
 
 
 @dataclass
-class MiniMaxM31ModelProvider(MiniMaxM3VLModelProvider):
+class MiniMaxM31ModelProvider(_MiniMaxM3Provider):
     msa_config: dict[str, Any] = field(default_factory=dict)
 
     def configure_runtime(self, args: Namespace) -> None:
@@ -113,7 +124,6 @@ def minimax_m31_block_spec(
 
     from .attention import MiniMaxM31Attention, MiniMaxRMSNorm
 
-    # Miles keeps gate weights in the model dtype and computes routing scores in FP32.
     spec = get_gpt_decoder_block_spec(
         config, use_transformer_engine=use_transformer_engine, vp_stage=vp_stage, pp_rank=pp_rank
     )
@@ -134,7 +144,7 @@ def minimax_m31_block_spec(
 @MegatronModelBridge.register_bridge(
     source="MiniMaxM3SparseForConditionalGeneration",
     target=MiniMaxM3VLModel,
-    provider=MiniMaxM3VLModelProvider,
+    provider=_MiniMaxM3Provider,
     model_type="minimax_m3_vl",
 )
 class MiniMaxM31Bridge(MiniMaxM3Bridge):
@@ -145,7 +155,6 @@ class MiniMaxM31Bridge(MiniMaxM3Bridge):
         sparse = _get_msa_config(hf_config)
         provider = super().provider_bridge(hf_pretrained)
         if sparse is None:
-            provider.declare_fp32_tensors = _declare_router_precision
             return provider
         if getattr(hf_config, "quantization_config", None):
             raise ValueError(

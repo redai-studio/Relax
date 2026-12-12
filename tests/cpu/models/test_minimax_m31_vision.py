@@ -8,8 +8,51 @@ import torch
 
 bridge_vision = pytest.importorskip("megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl")
 
-from relax.models.minimax_m31.bridge import MiniMaxM31ModelProvider  # noqa: E402
+from relax.models.minimax_m31.bridge import MiniMaxM31Bridge, MiniMaxM31ModelProvider  # noqa: E402
 from relax.models.minimax_m31.vlm import MiniMaxM31VLModel  # noqa: E402
+
+
+@pytest.mark.parametrize(("sparse", "gate_dtype"), [(False, torch.float32), (True, torch.bfloat16)])
+def test_minimax_router_precision_survives_bridge_pre_wrap(monkeypatch, sparse, gate_dtype):
+    from megatron.core.transformer.module import Float16Module
+    from megatron.core.transformer.moe.router import TopKRouter
+
+    from relax.backends.megatron.model_provider import configure_model_fp32
+
+    text = SimpleNamespace(
+        torch_dtype=torch.bfloat16,
+        num_hidden_layers=1,
+        hidden_size=4,
+        intermediate_size=8,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        num_local_experts=2,
+        sparse_attention_config={
+            "sparse_attention_freq": [sparse],
+            "use_sparse_attention": True,
+            "sparse_score_type": "max",
+            "sparse_disable_index_value": [True],
+            "sparse_num_index_heads": 1,
+        },
+    )
+    provider = MiniMaxM31Bridge().provider_bridge(SimpleNamespace(config=SimpleNamespace(text_config=text)))
+    # Exercise Core's router without constructing a full decoder or its CUDA-only bias buffer.
+    provider.moe_router_enable_expert_bias = False
+    provider.perform_initialization = False
+    groups = SimpleNamespace(tp=None, expt_tp=None, cp=None, tp_cp=None, tp_dp_cp=None)
+    router = TopKRouter(provider, pg_collection=groups)
+    router.share_embeddings_and_output_weights = False
+    router.shared_embedding_or_output_weight = None
+    monkeypatch.setattr(provider, "provide_language_model", lambda **kwargs: router)
+
+    model = provider.provide(pre_process=False, post_process=False)
+    assert provider.moe_router_dtype == "fp32"
+    assert router.weight.dtype == gate_dtype
+    if provider.pre_wrap_hook is not None:
+        (model,) = provider.pre_wrap_hook([model])
+    configure_model_fp32(model)
+    wrapped = Float16Module(provider, model)
+    assert wrapped.module.language_model.weight.dtype == gate_dtype
 
 
 def test_minimax_packed_vision_isolates_images():

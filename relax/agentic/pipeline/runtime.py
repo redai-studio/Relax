@@ -44,7 +44,7 @@ from relax.distributed.replay_manager.backend.sglang import post_generation_requ
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.async_utils import finish_before_cancellation
-from relax.utils.data.minimax import minimax_image_token_wrappers
+from relax.utils.data import minimax
 from relax.utils.http_utils import (
     get,
     init_http_client,
@@ -135,13 +135,8 @@ def _messages_for_chat_template(
             rendered_message = dict(message)
             rendered_message["tool_calls"] = rendered_tool_calls
             rendered_messages[message_index] = rendered_message
-        content = message.get("content")
-        if minimax_images and isinstance(content, list) and any(part.get("type") == "image_url" for part in content):
-            # The MiniMax template renders image slots only for type=image.
-            rendered_messages[message_index] = {
-                **rendered_messages[message_index],
-                "content": [{"type": "image"} if part.get("type") == "image_url" else part for part in content],
-            }
+        if minimax_images:
+            rendered_messages[message_index] = minimax.render_image_slots(rendered_messages[message_index])
     return rendered_messages
 
 
@@ -263,7 +258,7 @@ class SGLangMessageCompiler:
     ) -> None:
         self.tokenizer = tokenizer
         self.processor = processor
-        self._is_minimax = bool(minimax_image_token_wrappers(tokenizer))
+        self._is_minimax = bool(minimax.minimax_image_token_wrappers(tokenizer))
         self.processor_pool = processor_pool
         self.apply_chat_template_kwargs = apply_chat_template_kwargs or {}
         self.use_audio_in_video = use_audio_in_video
@@ -334,17 +329,9 @@ class SGLangMessageCompiler:
 
         tokenize_started_at = time.monotonic()
         if previous_message is not None:
-            # MiniMax's tool template needs the assistant call to render its
-            # results. Only the suffix is new; the response tokens are committed.
-            if not formatted_prompt.startswith(dummy_prompt):
-                raise ValueError("MiniMax tool results changed the rendered assistant prefix.")
-            # A tool call can finish exactly at the token limit. The template
-            # still closes the assistant turn. Add only the missing separator
-            # to the observation, never to sampled tokens or their logprobs.
-            eos = self.tokenizer.eos_token
-            if eos and dummy_prompt.endswith(eos) and previous_token != self.tokenizer.eos_token_id:
-                dummy_prompt = dummy_prompt.removesuffix(eos)
-            formatted_prompt = formatted_prompt[len(dummy_prompt) :]
+            formatted_prompt = minimax.tool_result_suffix(
+                self.tokenizer, dummy_prompt, formatted_prompt, previous_token
+            )
             trim_length = 0
         else:
             trim_length = len(self.tokenizer.encode(dummy_prompt, add_special_tokens=False))
@@ -583,13 +570,8 @@ class SGLangMessageCompiler:
         previous_token: int | None = None,
     ) -> EncodedMessages:
         prompt_builder = self._build_observation_prompt_sync
-        if self._is_minimax and messages_delta and messages_delta[0]["role"] == "tool":
-            if (
-                previous_message is None
-                or previous_message["role"] != "assistant"
-                or not previous_message.get("tool_calls")
-            ):
-                raise ValueError("MiniMax tool results must follow an assistant tool call.")
+        if self._is_minimax:
+            previous_message = minimax.tool_call_for_observation(messages_delta, previous_message)
             prompt_builder = partial(prompt_builder, previous_message=previous_message, previous_token=previous_token)
         return await self._encode_with_prompt_builder(
             messages_delta,
