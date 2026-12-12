@@ -302,20 +302,17 @@ def _bypass_output_layer(
         # Bridge adapters own a second parallel projection. Replay the original
         # head on sequence-local chunks so both branches keep their TP dgrad
         # reductions. Reading LoRALinear.weight would merge the full vocabulary.
-        def _adapter_chunk(input_, weight=None, runtime_gather_output=None):
-            call_weight = weight if weight is not None else deferred_weight
-            dtype = (base_head.weight if call_weight is None else call_weight).dtype
-            hidden = input_.to(dtype=dtype)
-            rows = hidden.size(0)
-            if sp_enabled:
-                from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
+        from relax.models.common.lora_head import project_adapter_rows
 
-                padding = -rows % tp_group.size()
-                if padding:
-                    hidden = torch.cat((hidden, hidden.new_zeros((padding, *hidden.shape[1:]))))
-                hidden = scatter_to_sequence_parallel_region(hidden, group=tp_group)
-            logits, bias = original_forward(hidden, weight=call_weight, runtime_gather_output=runtime_gather_output)
-            return logits[:rows], bias
+        def _adapter_chunk(input_, weight=None, runtime_gather_output=None):
+            return project_adapter_rows(
+                original_forward,
+                input_,
+                base_head,
+                tp_group,
+                weight if weight is not None else deferred_weight,
+                runtime_gather_output,
+            )
 
         _chunked_call = _adapter_chunk
         _chunked_call._relax_supports_fused_head = False
@@ -655,11 +652,11 @@ def setup_model_and_optimizer(
         )
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
-    if args.enable_mtp_training and args.sft_chunked_logits:
+    if args.enable_mtp_training and args.sft_chunked_logits and "lm-head" in args.mtp_detach_paths:
         for chunk in model:
             head = _find_lm_output_layer(chunk)
             if getattr(getattr(head, "to_wrap", None), "sequence_parallel", False):
-                raise ValueError("Chunked MTP with sequence parallelism requires an output head without LoRA")
+                raise ValueError("Chunked MTP with a sequence-parallel LoRA head requires an attached output head")
     validate_mtp_only_trainable_params(args, model)
     _configure_chunked_head_grad_sync(args, model)
     for model_chunk in model:
