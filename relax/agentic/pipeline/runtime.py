@@ -44,6 +44,7 @@ from relax.distributed.replay_manager.backend.sglang import post_generation_requ
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.async_utils import finish_before_cancellation
+from relax.utils.data import minimax
 from relax.utils.http_utils import (
     get,
     init_http_client,
@@ -106,7 +107,9 @@ _DUMMY_MESSAGES = [
 # OpenAI stores historical function.arguments as JSON text, while current
 # Hugging Face tool-use templates such as Qwen3.5 expect a mapping. Match
 # SGLang serving_chat by decoding arguments only in this rendering copy.
-def _messages_for_chat_template(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _messages_for_chat_template(
+    messages: list[dict[str, Any]], *, minimax_images: bool = False
+) -> list[dict[str, Any]]:
     rendered_messages = list(messages)
     for message_index, message in enumerate(messages):
         tool_calls = message.get("tool_calls") or ()
@@ -132,6 +135,8 @@ def _messages_for_chat_template(messages: list[dict[str, Any]]) -> list[dict[str
             rendered_message = dict(message)
             rendered_message["tool_calls"] = rendered_tool_calls
             rendered_messages[message_index] = rendered_message
+        if minimax_images:
+            rendered_messages[message_index] = minimax.render_image_slots(rendered_messages[message_index])
     return rendered_messages
 
 
@@ -253,6 +258,7 @@ class SGLangMessageCompiler:
     ) -> None:
         self.tokenizer = tokenizer
         self.processor = processor
+        self._is_minimax = bool(minimax.minimax_image_token_wrappers(tokenizer))
         self.processor_pool = processor_pool
         self.apply_chat_template_kwargs = apply_chat_template_kwargs or {}
         self.use_audio_in_video = use_audio_in_video
@@ -267,7 +273,7 @@ class SGLangMessageCompiler:
     ) -> tuple[str, list[int], int, dict[str, float]]:
         template_started_at = time.monotonic()
         prompt_text = self.tokenizer.apply_chat_template(
-            _messages_for_chat_template(messages),
+            _messages_for_chat_template(messages, minimax_images=self._is_minimax),
             tools=tools,
             tokenize=False,
             add_generation_prompt=True,
@@ -293,19 +299,27 @@ class SGLangMessageCompiler:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None,
+        *,
+        previous_message: dict[str, Any] | None = None,
+        previous_token: int | None = None,
     ) -> tuple[str, list[int], int, dict[str, float]]:
         template_kwargs = chat_template_kwargs or {}
-        rendered_messages = _messages_for_chat_template(messages)
+        rendered_messages = _messages_for_chat_template(messages, minimax_images=self._is_minimax)
+        prefix_messages = _DUMMY_MESSAGES
+        if previous_message is not None:
+            prefix_messages = _DUMMY_MESSAGES + _messages_for_chat_template(
+                [previous_message], minimax_images=self._is_minimax
+            )
         template_started_at = time.monotonic()
         dummy_prompt = self.tokenizer.apply_chat_template(
-            _DUMMY_MESSAGES,
+            prefix_messages,
             tools=tools,
             tokenize=False,
             add_generation_prompt=False,
             **template_kwargs,
         ).rstrip("\n")
         formatted_prompt = self.tokenizer.apply_chat_template(
-            _DUMMY_MESSAGES + rendered_messages,
+            prefix_messages + rendered_messages,
             tools=tools,
             tokenize=False,
             add_generation_prompt=True,
@@ -314,7 +328,13 @@ class SGLangMessageCompiler:
         template_elapsed_s = time.monotonic() - template_started_at
 
         tokenize_started_at = time.monotonic()
-        trim_length = len(self.tokenizer.encode(dummy_prompt, add_special_tokens=False))
+        if previous_message is not None:
+            formatted_prompt = minimax.tool_result_suffix(
+                self.tokenizer, dummy_prompt, formatted_prompt, previous_token
+            )
+            trim_length = 0
+        else:
+            trim_length = len(self.tokenizer.encode(dummy_prompt, add_special_tokens=False))
         backend_prompt_ids = list(self.tokenizer.encode(formatted_prompt, add_special_tokens=False))
         tokenize_elapsed_s = time.monotonic() - tokenize_started_at
         if trim_length:
@@ -546,13 +566,19 @@ class SGLangMessageCompiler:
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None = None,
         multimodal_inputs: dict[str, Any] | None = None,
+        previous_message: dict[str, Any] | None = None,
+        previous_token: int | None = None,
     ) -> EncodedMessages:
+        prompt_builder = self._build_observation_prompt_sync
+        if self._is_minimax:
+            previous_message = minimax.tool_call_for_observation(messages_delta, previous_message)
+            prompt_builder = partial(prompt_builder, previous_message=previous_message, previous_token=previous_token)
         return await self._encode_with_prompt_builder(
             messages_delta,
             tools=tools,
             chat_template_kwargs=chat_template_kwargs,
             multimodal_inputs=multimodal_inputs,
-            prompt_builder=self._build_observation_prompt_sync,
+            prompt_builder=prompt_builder,
         )
 
 

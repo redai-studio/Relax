@@ -205,6 +205,23 @@ def test_mask_composes_with_step_exclusion_and_last_round(native, last_only):
     assert "OLD_REASON" in tokenizer.decode(ids) and "EXCLUDED" in tokenizer.decode(ids)
 
 
+@pytest.mark.parametrize("reasoning", ["", "</think> hidden"])
+def test_chatml_disabled_thinking_preserves_answer_whitespace(reasoning):
+    tokenizer = _tokenizer()
+    tokenizer.chat_template = (
+        "{% for m in messages %}<|im_start|>assistant\n"
+        "<think>{{ m.reasoning_content }}</think>{{ m.content }}<|im_end|>{% endfor %}"
+    )
+    sample = _sample([{"role": "assistant", "content": "\nANSWER", "reasoning_content": reasoning}])
+    ids, mask = render_with_loss_mask(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs={"enable_thinking": False},
+        mask_reasoning=bool(reasoning),
+    )
+    assert tokenizer.decode(ids[mask.bool()]) == "\nANSWER<|im_end|>"
+
+
 @pytest.mark.parametrize("ignore_empty", [False, True])
 def test_empty_thinking_option_still_controls_trailing_whitespace(ignore_empty):
     tokenizer = _tokenizer(native=True)

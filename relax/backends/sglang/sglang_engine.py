@@ -35,6 +35,7 @@ except ImportError:
     _SGLANG_LOAD_FORMAT_CHOICES = None
 
 from relax.backends.sglang import model_launch_adapters
+from relax.backends.sglang.adts import LOADER as ADTS_LOADER
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
@@ -44,7 +45,11 @@ from relax.utils.async_utils import run
 from relax.utils.env import Envs
 from relax.utils.http_utils import get_host_info, router_worker_base_url
 from relax.utils.logging_utils import get_logger
-from relax.utils.megatron_peft_utils import convert_megatron_to_sglang_target_modules, is_lora_enabled
+from relax.utils.megatron_peft_utils import (
+    convert_megatron_to_sglang_target_modules,
+    is_lora_enabled,
+    is_lora_merge_mode,
+)
 from relax.utils.model_source import ModelSource, SGLangLoadPlan
 from relax.utils.s3_model_loader import (
     get_s3_model_cached_path,
@@ -800,6 +805,14 @@ class SGLangEngine(RayActor):
         self, server_args_dict, *, apply_policy_load_plan: bool = True, reference_publication: bool = False
     ):
         if apply_policy_load_plan:
+            reload_policy = (
+                self.is_policy_engine
+                and not self.args.debug_rollout_only
+                and (not is_lora_enabled(self.args) or is_lora_merge_mode(self.args))
+            )
+            if reload_policy or ADTS_LOADER in (server_args_dict.get("custom_weight_loader") or ()):
+                # Fusing drops the original MiniMax QKV and indexer parameters needed by full-weight reloads.
+                os.environ["SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX"] = "0"
             if self._is_scaled_out:
                 server_args_dict = _materialize_scaled_out_s3_model(server_args_dict, self.args)
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)

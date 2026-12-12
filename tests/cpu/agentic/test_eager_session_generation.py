@@ -17,7 +17,7 @@ from relax.agentic.pipeline import GroupInput
 from relax.agentic.pipeline import runtime as runtime_module
 from relax.agentic.pipeline.prepare import PrepareDomain
 from relax.agentic.pipeline.runtime import BackendGenerateResult, EncodedMessages, RuntimeDomain, _SessionShardBinding
-from relax.agentic.runner import AgentExecutionError
+from relax.agentic.runner import AgentExecutionError, SessionOutput
 from relax.agentic.session import service as service_module
 from relax.agentic.session.service import AgenticSessionShard, SessionPhase
 from relax.agentic.startup_metrics import FirstRequestMetrics
@@ -189,6 +189,51 @@ async def harness(*, mode="train", **overrides):
         while shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
         await shard._trajectory_recorder.aclose()
+
+
+@pytest.mark.parametrize(
+    ("tokenizer_ids", "tokens", "expected"),
+    [
+        ({"eos_token": "[e~[", "eos_token_id": 200020}, [97, 200020], "a"),
+        ({"eos_token_id": 1, "eos_token_ids": [1, 2]}, [1, 97, 2], "<eos>a"),
+        ({"eos_token_id": 1}, [1], ""),
+        ({"eos_token_id": 1, "additional_stop_token_ids": [3]}, [97, 3], "a</tool_call>"),
+    ],
+)
+async def test_terminal_eos_is_hidden_only_from_agent_message(tokenizer_ids, tokens, expected):
+    async with harness(rollout_stop_token_ids=[3]) as h:
+        backend = h.shard._generation_backend
+        pieces = {1: "<eos>", 2: "<end>", 3: "</tool_call>", 97: "a", 112: "p", 200020: "[e~["}
+        backend.tokenizer = SimpleNamespace(
+            **tokenizer_ids,
+            decode=lambda ids, **kwargs: "".join(pieces[i] for i in ids),
+        )
+        logprobs = [-0.1, -0.2, -0.3][: len(tokens)]
+        backend.generate = AsyncMock(
+            return_value=BackendGenerateResult(tokens.copy(), logprobs.copy(), "stop", {"prompt_tokens": 1}, 0.01)
+        )
+        stream = await h.prepare()
+        session = next(iter(h.shard._groups[stream.group_id].sessions))
+        await h.runtime.resume_generation(0)
+        await h.runtime.lease_group(stream, 0)
+        response = await h.chat(session)
+        assert response["message"]["content"] == expected
+        assert response["usage"]["completion_tokens"] == len(tokens)
+        history = [{"role": "user", "content": "p"}, response["message"]]
+        replay = service_module._normalized_chat_request({"messages": history})
+        output = service_module._responses_response_payload(response, {})["output"]
+        continued = service_module._normalized_responses_request(
+            {"input": [history[0], *output, {"role": "user", "content": "next"}]}
+        )
+        assert continued["messages"][:-1] == replay["messages"]
+        records = SessionOutput.from_payload({"name": "main", "messages": replay["messages"]}).records
+        export = h.shard._build_session_export_transport(
+            session=session, reward=None, metadata={}, output_records=records, finalize_events={}
+        )
+        sample = export.exports[0]["sample_payload"]
+        assert sample["tokens"][-len(tokens) :].tolist() == tokens
+        assert sample["loss_mask"].tolist() == [1] * len(tokens)
+        assert sample["rollout_log_probs"] == pytest.approx(logprobs)
 
 
 async def test_unconfirmed_routing_release_keeps_owner_and_retries_without_blocking_exports(monkeypatch):

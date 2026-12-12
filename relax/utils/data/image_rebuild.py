@@ -93,11 +93,11 @@ def build_image_features_in_worker(descriptor: dict) -> tuple[dict[str, torch.Te
     reads the referenced image files from shared storage and applies the pixel
     pipeline named by the descriptor's ``kind``, so the rebuild input matches
     the producer exactly (same numpy normalization, same resize limits, same
-    BF16 rule). The producer's ``pixel_values`` are never shipped in this mode,
+    dtype rule). The producer's ``pixel_values`` are never shipped in this mode,
     so both sides must normalize identically.
 
     Returns:
-        (features, timings) where features holds ``pixel_values`` (bf16, shared
+        (features, timings) where features holds ``pixel_values`` (shared
         memory) and ``image_grid_thw``, and timings splits file read from
         processor work for the ``sft_rank_image_*`` metrics.
 

@@ -76,6 +76,38 @@ def configure_gdn_a_log_fp32(model: torch.nn.Module) -> None:
         mark_keep_in_fp32(module.A_log)
 
 
+def configure_model_fp32(model: torch.nn.Module) -> None:
+    """Make Bridge precision declarations visible to MCore's Float16Module."""
+    try:
+        from megatron.core.transformer.module import mark_keep_in_fp32
+    except ImportError:
+        # Older MCore builds still use the HF loader's expert-bias restoration.
+        # Remove this fallback once all supported Float16Module wrappers honor FP32 marks.
+        return
+
+    for module in model.modules():
+        parameter_names = vars(module).get("_keep_in_float32_parameter_names", ())
+        if not isinstance(parameter_names, (list, tuple)):
+            raise TypeError("_keep_in_float32_parameter_names must be a list or tuple")
+        for name in parameter_names:
+            parameter = getattr(module, name, None)
+            if not isinstance(parameter, torch.nn.Parameter):
+                raise TypeError(f"{type(module).__name__}.{name} must be a Parameter to remain in FP32")
+            parameter.data = parameter.data.float()
+            mark_keep_in_fp32(parameter)
+
+        keep_router_buffers = getattr(module, "_maintain_float32_expert_bias", None)
+        if callable(keep_router_buffers):
+            keep_router_buffers()
+            # Core creates these buffers on the current device, so the mark
+            # survives get_model's device placement before Float16Module.
+            for name in ("expert_bias", "qb_bin_bounds"):
+                buffer = getattr(module, name, None)
+                if buffer is None:
+                    continue
+                mark_keep_in_fp32(buffer)
+
+
 def configure_mtp_detach_paths(args: argparse.Namespace, model: torch.nn.Module) -> None:
     """Propagate MTP detach-path settings to every Megatron model config."""
     detach_paths = frozenset(args.mtp_detach_paths)
@@ -114,7 +146,11 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
     if not args.custom_model_provider_path and args.megatron_to_hf_mode == "bridge":
         from megatron.bridge import AutoBridge
 
+        from relax.models import _MINIMAX_IMPORT_ERROR
+
         bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
+        if _MINIMAX_IMPORT_ERROR is not None and bridge.hf_pretrained.config.model_type == "minimax_m3_vl":
+            raise ImportError("Failed to register the Relax MiniMax Bridge.") from _MINIMAX_IMPORT_ERROR
         provider = bridge.to_megatron_provider(load_weights=False)
     # Resolve once, after provider selection and before model/data setup. A VL
     # checkpoint can produce a text-only provider despite its processor files.
@@ -256,6 +292,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "vision_dp_when_tp",
         "vision_dp_when_cp",
         "calculate_per_token_loss",
+        "deterministic_mode",
         "cross_entropy_loss_fusion",
         "cross_entropy_fusion_impl",
         "mtp_num_layers",
@@ -484,6 +521,7 @@ def _configure_bridge_model(
             from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
 
             configure_ple_row_grad(model, args)
+    configure_model_fp32(model)
     configure_gdn_a_log_fp32(model)
     configure_mtp_detach_paths(args, model)
     install_critic_value_head_in_provider(model, role, post_process, stash_lm_head=True)

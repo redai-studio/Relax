@@ -21,7 +21,11 @@ from typing import Any, Protocol
 
 import torch
 
-from relax.engine.sft.dataset.chat_template_patch import TemplatePatchResult, apply_chat_template_patchers
+from relax.engine.sft.dataset.chat_template_patch import (
+    HAS_GENERATION_MARKER,
+    TemplatePatchResult,
+    apply_chat_template_patchers,
+)
 from relax.engine.sft.dataset.deepseek_chat_template_patch import (
     _EMBEDDED_THINK_INDICES_KEY,
     split_embedded_thinking,
@@ -38,6 +42,7 @@ from relax.engine.sft.dataset.glm_chat_template_patch import (
     is_glm_chat_template,
     try_patch_glm53_chat_template,
 )
+from relax.engine.sft.dataset.minimax_chat_template_patch import _ASSISTANT_LEARN, try_patch_minimax_chat_template
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     is_qwen38_chat_template,
     split_qwen38_leading_thinking,
@@ -52,27 +57,16 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-# `-?` accepts the dashed-whitespace-control variants `{%- generation -%}` and
-# `{%-generation-%}` that Jinja allows. The dashes only suppress surrounding
-# whitespace and are semantically identical to the plain `{% generation %}`
-# form for the purpose of marking assistant-token spans, so they should be
-# recognised as the same marker.
-_GENERATION_MARKER_RE = re.compile(r"{%-?\s*generation\s*-?%}")
 _CHAT_TEMPLATE_PATCHERS = (
     try_patch_qwen_chat_template,
     try_patch_deepseek_chat_template,
     try_patch_gemma4_thinking,
     try_patch_glm53_chat_template,
+    try_patch_minimax_chat_template,
 )
 _FALLBACK_WARNED: set[int] = set()  # tokenizer id → warned once
 _EMPTY_THINK_UNSUPPORTED_WARNED: set[int] = set()  # tokenizer id → warned once
 _TEMPLATE_LOGGED: set[tuple[int, int, str]] = set()  # tokenizer id + template hash + preserve mode
-
-
-def HAS_GENERATION_MARKER(template_str: str | None) -> bool:  # noqa: N802
-    if not template_str:
-        return False
-    return bool(_GENERATION_MARKER_RE.search(template_str))
 
 
 def _to_chat_messages(
@@ -234,7 +228,7 @@ def _render_with_assistant_mask(
     last_user_index = max((i for i, msg in enumerate(sample.messages) if msg.role == "user"), default=-1)
     # Last-turn masking already excludes all earlier rounds. Only exclusions
     # inside the retained round need additional per-message span projection.
-    needs_message_exclusions = any(
+    needs_message_exclusions = _ASSISTANT_LEARN not in template_kwargs and any(
         not msg.learn and msg.role in _ASSISTANT_MASKED_ROLES and (not last_turn_only or i > last_user_index)
         for i, msg in enumerate(sample.messages)
     )
@@ -773,6 +767,11 @@ def _prepare_chat_messages(
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
         mask_reasoning=mask_reasoning,
     )
+    if _ASSISTANT_LEARN in template_kwargs:
+        # MiniMax renders only assistant turns, including legacy function calls.
+        for message in messages:
+            if message["role"] == "function_call":
+                message["role"] = "assistant"
     if not add_non_thinking_prefix or normalize_qwen38_reasoning:
         # Qwen3.8's native template renders one think scaffold per assistant
         # under its preserve gate; inserting another prefix duplicates it.
@@ -1048,13 +1047,16 @@ def _render_per_message_fallback(
         if msg.role == "assistant" and not message_selection_only:
             reasoning = msgs[msg_idx].get("reasoning_content")
             # A literal closing tag at the start of structured reasoning can look like an empty block.
-            think_end = (
-                _empty_think_region_end(rendered_text, content_start, span_end)
-                if ignore_empty_think
-                and dialect is _CHATML
-                and not (mask_reasoning and reasoning and reasoning.strip())
-                else -1
-            )
+            think_end = -1
+            if dialect is _CHATML and not (mask_reasoning and reasoning and reasoning.strip()):
+                if ignore_empty_think:
+                    think_end = _empty_think_region_end(rendered_text, content_start, span_end)
+                elif extra_kwargs.get("enable_thinking") is False:
+                    # Preserve whitespace belonging to the answer after the exact prefill.
+                    for prefix in (_NON_THINKING_PREFIX, "<think></think>"):
+                        if rendered_text.startswith(prefix, content_start):
+                            think_end = content_start + len(prefix)
+                            break
             if think_end >= 0:
                 # empty `<think>…</think>` region (plus trailing whitespace)
                 # stays out of the loss.
@@ -1540,6 +1542,28 @@ def render_with_loss_mask(
     )
 
 
+def _prepare_sft_chat(
+    sample: CanonicalSample,
+    *,
+    tokenizer: Any,
+    apply_chat_template_kwargs: dict | None,
+    last_turn_only: bool,
+) -> tuple[list[dict[str, Any]], dict]:
+    """Prepare SFT history and template options for training or prediction."""
+    patch_result = _resolve_sft_template_kwargs(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+    )
+    return _prepare_chat_messages(
+        sample,
+        patch_result.kwargs,
+        last_turn_only=last_turn_only,
+        normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
+        normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
+    )
+
+
 def render_to_text(
     sample: CanonicalSample,
     *,
@@ -1559,17 +1583,11 @@ def render_to_text(
         return tokenizer.apply_chat_template(
             request["messages"], tools=request["tools"], tokenize=False, **request["kwargs"]
         )
-    patch_result = _resolve_sft_template_kwargs(
+    messages, template_kwargs = _prepare_sft_chat(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
-    )
-    messages, template_kwargs = _prepare_chat_messages(
-        sample,
-        patch_result.kwargs,
         last_turn_only=last_turn_only,
-        normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
-        normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
     )
     return tokenizer.apply_chat_template(
         messages,

@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any
 
-from relax.engine.sft.dataset.chat_template_patch import TemplatePatchResult
+from relax.engine.sft.dataset.chat_template_patch import HAS_GENERATION_MARKER, TemplatePatchResult
 from relax.engine.sft.dataset.sample import CanonicalSample
 
 
@@ -37,6 +37,13 @@ _QWEN_ASSISTANT_RENDER_BLOCK = "\n".join(
         "        {%- endif %}",
     )
 )
+# In non-thinking mode the generation prompt already contains the empty
+# block. Keep real reasoning and the answer (including whitespace) intact.
+_QWEN_GENERATION_START = (
+    "        {%- set relax_prefill = relax_has_visible_thinking and enable_thinking is false and not reasoning_content %}"
+    "{%- if relax_prefill %}{{- '\\n</think>\\n\\n' }}{%- endif %}"
+    "{%- generation %}"
+)
 _QWEN_ASSISTANT_GENERATION_RENDER_BLOCK = "\n".join(
     (
         f"        {_QWEN_VISIBLE_THINKING_SET}",
@@ -45,9 +52,9 @@ _QWEN_ASSISTANT_GENERATION_RENDER_BLOCK = "\n".join(
         "        {%- else %}",
         "            {{- '<|im_start|>' + message.role + '\\n' }}",
         "        {%- endif %}",
-        "        {%- generation %}",
+        _QWEN_GENERATION_START,
         "        {%- if relax_has_visible_thinking %}",
-        "            {{- reasoning_content + '\\n</think>\\n\\n' + content }}",
+        "            {{- ('' if relax_prefill else reasoning_content + '\\n</think>\\n\\n') + content }}",
         "        {%- else %}",
         "            {{- content }}",
         "        {%- endif %}",
@@ -81,15 +88,14 @@ _QWEN_COMPACT_ASSISTANT_GENERATION_RENDER_BLOCK = "\n".join(
         "        {%- else %}",
         "            {{- '<|im_start|>' + message.role + '\\n' }}",
         "        {%- endif %}",
-        "        {%- generation %}",
+        _QWEN_GENERATION_START,
         "        {%- if relax_has_visible_thinking %}",
-        "            {{- reasoning_content.strip('\\n') + '\\n</think>\\n\\n' + content.lstrip('\\n') }}",
+        "            {{- ('' if relax_prefill else reasoning_content.strip('\\n') + '\\n</think>\\n\\n') + content.lstrip('\\n') }}",
         "        {%- else %}",
         "            {{- content }}",
         "        {%- endif %}",
     )
 )
-_GENERATION_MARKER_RE = re.compile(r"{%-?\s*generation\s*-?%}")
 _QWEN_UNCONDITIONAL_REASONING_GATE = "{%- if reasoning_content %}"
 _QWEN_PRESERVE_REASONING_GATE = (
     "{%- if reasoning_content and ((preserve_thinking is defined and preserve_thinking is true) "
@@ -325,7 +331,7 @@ def _patch_qwen_tool_call_content(template: str) -> tuple[str, bool]:
 @lru_cache(maxsize=32)
 def _patch_qwen_generation_markers(template: str) -> tuple[str, bool]:
     """Add HF generation markers around Qwen assistant output when safe."""
-    if _GENERATION_MARKER_RE.search(template):
+    if HAS_GENERATION_MARKER(template):
         return template, False
 
     render_blocks = (

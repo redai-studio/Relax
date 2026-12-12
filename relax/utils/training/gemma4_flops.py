@@ -14,6 +14,8 @@ from collections.abc import Mapping, Sequence
 from numbers import Integral, Real
 from typing import Any
 
+from relax.utils.training.packing_metrics import causal_pairs as _causal_pairs
+
 
 def _get(config: Any, name: str, default: Any = None) -> Any:
     return config.get(name, default) if isinstance(config, Mapping) else getattr(config, name, default)
@@ -83,11 +85,6 @@ def gemma4_active_weights(config: Any) -> int:
             raise ValueError("Missing or invalid Gemma4 MoE shapes")
         weights += layers * hidden * (3 * width * top_k + experts)
     return weights
-
-
-def _causal_pairs(length: int, window: int | None = None) -> int:
-    width = min(length, window) if window is not None else length
-    return width * length - width * (width - 1) // 2
 
 
 def _has_inputs(value: Any) -> bool:

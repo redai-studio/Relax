@@ -12,7 +12,12 @@ import threading
 import pytest
 import torch
 
-from relax.engine.sft.dataset.chat_template import _to_chat_messages, render_to_text, render_with_loss_mask
+from relax.engine.sft.dataset.chat_template import (
+    _to_chat_messages,
+    render_text_chat_batch,
+    render_to_text,
+    render_with_loss_mask,
+)
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     _QWEN38_PRESERVE_HISTORY_GATE,
     _QWEN_ASSISTANT_TOOL_CALL,
@@ -1035,3 +1040,28 @@ def test_qwen_legacy_tool_call_content_requires_boolean():
     template = "\n".join(("reasoning_content", _QWEN_HISTORY_GATE))
     with pytest.raises(ValueError, match="legacy_tool_call_content"):
         try_patch_qwen_chat_template(_make_sample(), template, {"legacy_tool_call_content": "true"})
+
+
+def test_qwen_disabled_thinking_excludes_only_prefill_in_mixed_batch():
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(models.BPE(vocab={chr(i): i for i in range(128)}, merges=[]))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, chat_template=_QWEN35_RENDER_TEMPLATE)
+    samples = [
+        CanonicalSample(
+            messages=[CanonicalMessage("user", "Q", False), CanonicalMessage("assistant", "A<|im_end|>B", True)],
+            metadata={
+                "source_dataset": "mixed",
+                "row_index": i,
+                "apply_chat_template_kwargs": {"enable_thinking": enabled},
+            },
+        )
+        for i, enabled in enumerate((False, True, False, True))
+    ]
+    results = render_text_chat_batch(
+        samples, tokenizer=tokenizer, apply_chat_template_kwargs={"preserve_thinking": True, "enable_thinking": True}
+    )
+    answer = "A<|im_end|>B<|im_end|>\n"
+    learned = [_learned_text(*result) for result in results]
+    assert learned == [answer, "\n</think>\n\n" + answer] * 2

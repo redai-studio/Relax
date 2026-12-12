@@ -19,6 +19,7 @@ import soundfile as sf
 import torch
 from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerBase, ProcessorMixin
 
+from relax.utils.data.minimax import is_minimax_processor
 from relax.utils.logging_utils import get_logger
 from relax.utils.model_assets import get_local_model_assets
 
@@ -168,7 +169,9 @@ def image_pixels_for_ipc(processor: object, pixels: torch.Tensor) -> torch.Tenso
     Processors with FP32 image stems opt in with
     ``_relax_keep_fp32_image_pixels = True``. Others retain BF16 transport.
     """
-    if pixels.dtype == torch.float32 and not getattr(processor, "_relax_keep_fp32_image_pixels", False):
+    # MiniMax's pretrained patch projection remains FP32 in BF16 training.
+    keep_fp32 = is_minimax_processor(processor) or getattr(processor, "_relax_keep_fp32_image_pixels", False)
+    if pixels.dtype == torch.float32 and not keep_fp32:
         return pixels.to(torch.bfloat16)
     return pixels
 

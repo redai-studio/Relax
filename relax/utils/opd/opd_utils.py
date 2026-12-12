@@ -163,6 +163,7 @@ def build_teacher_overrides(args: Any, colocate_sync: bool = False) -> dict[str,
 
 def build_teacher_engine_args(args: Any, overrides: dict[str, object]) -> Any:
     teacher_args = copy.copy(args)
+    teacher_args._fsdp_turbo_policy_engine = False
     if "model_path" in overrides:
         teacher_args.hf_checkpoint = overrides["model_path"]
     # Only policy generations contribute replay data to the training batch.

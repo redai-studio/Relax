@@ -187,6 +187,13 @@ def _extend_token_ids(target: set[int], value: Any) -> None:
         target.update(int(item) for item in value)
 
 
+def _eos_token_ids(tokenizer: Any) -> set[int]:
+    eos_ids: set[int] = set()
+    _extend_token_ids(eos_ids, getattr(tokenizer, "eos_token_id", None))
+    _extend_token_ids(eos_ids, getattr(tokenizer, "eos_token_ids", None))
+    return eos_ids
+
+
 def _last_token_is_stop_token(
     *,
     token_ids: list[int],
@@ -195,9 +202,7 @@ def _last_token_is_stop_token(
 ) -> bool:
     if not token_ids:
         return False
-    stop_token_ids: set[int] = set()
-    _extend_token_ids(stop_token_ids, getattr(tokenizer, "eos_token_id", None))
-    _extend_token_ids(stop_token_ids, getattr(tokenizer, "eos_token_ids", None))
+    stop_token_ids = _eos_token_ids(tokenizer)
     _extend_token_ids(stop_token_ids, getattr(tokenizer, "additional_stop_token_ids", None))
     _extend_token_ids(stop_token_ids, sampling_params.get("stop_token_ids"))
     return token_ids[-1] in stop_token_ids
@@ -246,7 +251,11 @@ def _decode_response_payload(
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
-    text = str(tokenizer.decode(token_ids, skip_special_tokens=False))
+    # Keep the sampled EOS for training. Other stop tokens may delimit tool calls.
+    message_ids = token_ids[:-1] if token_ids[-1] in _eos_token_ids(tokenizer) else token_ids
+    if not message_ids:
+        return check_messages([{"role": "assistant", "content": ""}]), False
+    text = str(tokenizer.decode(message_ids, skip_special_tokens=False))
     if not text:
         raise RuntimeError("Tokenizer decoded non-empty output tokens to empty text")
     reasoning_text: Optional[str] = None
@@ -616,7 +625,7 @@ def _responses_input_messages(request_input: Any, instructions: Any) -> list[dic
                 canonical_parts.append(image_block(part, field=part_field))
                 has_image = True
         if not canonical_parts:
-            return ""
+            return None if role == "assistant" else ""
         if not has_image:
             separator = "\n\n" if role == "system" else ""
             return separator.join(cast(str, part["text"]) for part in canonical_parts)
@@ -690,7 +699,7 @@ def _responses_input_messages(request_input: Any, instructions: Any) -> list[dic
             )
             if canonical_role == "assistant":
                 pending_assistant_field = field
-                if content:
+                if content is not None:
                     pending_text.append(cast(str, content))
             else:
                 messages.append({"role": canonical_role, "content": content})
@@ -1088,7 +1097,9 @@ def _responses_output_items(result: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
     content = message.get("content")
-    if content:
+    tool_calls = message.get("tool_calls")
+    # An EOS-only turn still needs a message for full-history replay.
+    if content or (content == "" and not reasoning_content and not tool_calls):
         text_part: dict[str, Any] = {
             "type": "output_text",
             "text": content,
@@ -1103,7 +1114,6 @@ def _responses_output_items(result: dict[str, Any]) -> list[dict[str, Any]]:
                 "content": [text_part],
             }
         )
-    tool_calls = message.get("tool_calls")
     if tool_calls:
         for tool_call in tool_calls:
             function = cast(dict[str, Any], tool_call["function"])
@@ -2750,6 +2760,8 @@ class AgenticSessionShard:
                 tools=tools,
                 chat_template_kwargs=chat_template_kwargs,
                 multimodal_inputs=_multimodal_inputs_from_messages(messages_delta),
+                previous_message=parent.messages_delta[-1] if parent.messages_delta else None,
+                previous_token=parent.rollout_token_delta[-1] if parent.rollout_token_delta else None,
             )
             abort_count = parent.abort_count
             node_tools = None

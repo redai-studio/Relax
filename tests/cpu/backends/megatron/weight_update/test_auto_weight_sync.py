@@ -11,6 +11,7 @@ pytest.importorskip("megatron.core", reason="Weight sync tests require Megatron 
 pytest.importorskip("megatron.bridge", reason="Weight sync tests require Megatron Bridge", exc_type=ImportError)
 pytest.importorskip("sglang.srt.utils", reason="Weight sync tests require SGLang serialization", exc_type=ImportError)
 
+from relax.backends.megatron.weight_update import update_weight_from_distributed as distributed_sync  # noqa: E402
 from relax.backends.megatron.weight_update import update_weight_from_tensor as sync  # noqa: E402
 from relax.backends.megatron.weight_update.expert_layout import DirectExpertLayout  # noqa: E402
 from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import HfWeightIteratorBridge  # noqa: E402
@@ -442,3 +443,66 @@ def test_expert_eligibility_uses_full_buffer_instead_of_per_owner_quota(monkeypa
         None,
     )
     assert (iterator._bf16_expert_buckets is not None) is enabled
+
+
+@pytest.mark.parametrize("rank,lora_rank", [(0, 0), (1, 0), (0, 8)])
+def test_separate_bridge_weight_sync_drains_export_on_all_ranks(monkeypatch, rank, lora_rank):
+    local_weights = {"local_layer": torch.tensor([4.0])}
+    expected = [
+        ("hf.model.first", torch.arange(6).reshape(2, 3).T),
+        ("hf.model.second", torch.tensor([5.0])),
+    ]
+    exported = []
+
+    def export(weights):
+        assert weights is local_weights
+        for name, tensor in expected:
+            exported.append(name)
+            yield [(name, tensor)]
+
+    monkeypatch.setattr(
+        distributed_sync.HfWeightIteratorBase,
+        "create",
+        lambda args, model, **kwargs: SimpleNamespace(
+            get_hf_weight_chunks=export, param_filter=WeightSyncFilter(args, model)
+        ),
+    )
+    monkeypatch.setattr(distributed_sync.dist, "get_rank", lambda **kwargs: rank)
+    monkeypatch.setattr(distributed_sync.dist, "barrier", lambda **kwargs: None)
+    monkeypatch.setattr(distributed_sync, "get_gloo_group", lambda: object())
+    monkeypatch.setattr(distributed_sync.mpu, "get_pipeline_model_parallel_rank", lambda: rank)
+    monkeypatch.setattr(distributed_sync.ray, "get", lambda refs: refs)
+    connect = Mock(return_value=object())
+    monkeypatch.setattr(distributed_sync, "connect_rollout_engines_from_distributed", connect)
+
+    args = SimpleNamespace(
+        megatron_to_hf_mode="bridge",
+        lora_rank=lora_rank,
+        lora_merge_mode=lora_rank > 0,
+        qwen_ple_skip_frozen_sync=False,
+    )
+    updater = distributed_sync.UpdateWeightFromDistributed(
+        args, (), lambda: local_weights, model_name="test-model", quantization_config=None
+    )
+    engine = Mock()
+    updater.connect_rollout_engines([engine], Mock())
+    pushed = []
+    monkeypatch.setattr(
+        updater, "_update_bucket_weights_from_distributed", lambda weights, pbar: pushed.extend(weights)
+    )
+    updater.update_weights()
+
+    assert exported == [name for name, _ in expected]
+    if rank == 0:
+        assert connect.call_count == 1
+        assert [name for name, _ in pushed] == exported
+        for (_, actual), (_, value) in zip(pushed, expected, strict=True):
+            torch.testing.assert_close(actual, value)
+            assert actual.is_contiguous()
+        engine.pause_generation.remote.assert_called_once_with()
+        engine.continue_generation.remote.assert_called_once_with()
+    else:
+        connect.assert_not_called()
+        assert pushed == []
+        engine.pause_generation.remote.assert_not_called()
+        engine.continue_generation.remote.assert_not_called()

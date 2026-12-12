@@ -54,6 +54,8 @@ def arguments_module(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def sglang_engine_module(monkeypatch):
+    from relax.utils import megatron_peft_utils
+
     ray = ModuleType("ray")
     ray.get_runtime_context = lambda: SimpleNamespace()
     monkeypatch.setitem(sys.modules, "ray", ray)
@@ -135,9 +137,6 @@ def sglang_engine_module(monkeypatch):
     logging_utils.get_logger = logging.getLogger
     monkeypatch.setitem(sys.modules, "relax.utils.logging_utils", logging_utils)
 
-    megatron_peft_utils = ModuleType("relax.utils.megatron_peft_utils")
-    megatron_peft_utils.convert_megatron_to_sglang_target_modules = lambda value: value
-    megatron_peft_utils.is_lora_enabled = lambda _args: False
     monkeypatch.setitem(sys.modules, "relax.utils.megatron_peft_utils", megatron_peft_utils)
 
     # Restore both import caches so later tests cannot reuse the stubbed engine.
