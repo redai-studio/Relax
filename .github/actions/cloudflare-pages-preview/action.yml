@@ -55,6 +55,7 @@ runs:
       env:
         PREVIEW_ACTION_PATH: ${{ github.action_path }}
         NUMBER: ${{ steps.pr.outputs.number }}
+        PAGES_PROJECT: ${{ inputs.project-name }}
         PREVIEW_ALIAS: ${{ steps.deploy.outputs.pages-deployment-alias-url }}
         PREVIEW_URL: ${{ steps.deploy.outputs.deployment-url }}
       with:

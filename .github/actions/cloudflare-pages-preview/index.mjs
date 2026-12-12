@@ -47,13 +47,23 @@ export async function comment({ github, context, number }) {
   const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number })
   if (!matches(pr, run)) return
 
-  const { PREVIEW_ALIAS, PREVIEW_URL } = process.env
+  const { PAGES_PROJECT, PREVIEW_ALIAS, PREVIEW_URL } = process.env
   if (!PREVIEW_ALIAS || !PREVIEW_URL) throw new Error('Missing Pages preview URL')
-  const alias = PREVIEW_ALIAS.replace(/^https:\/\//, '')
+  const alias = `https://${PREVIEW_ALIAS.replace(/^https:\/\//, '')}`
+  const repo = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}`
+  const logo =
+    'https://user-images.githubusercontent.com/23264/106598434-9e719e00-654f-11eb-9e59-6167043cfa01.png'
   const body = `${marker}
-[Cloudflare Pages preview](https://${alias}) · [Build for ${run.head_sha.slice(0, 8)}](${PREVIEW_URL})
+## Deploying ${PAGES_PROJECT} with <img src="${logo}" width="16" alt=""> Cloudflare Pages
 
-This public site contains unreviewed content from the pull request.`
+<table>
+<tr><td><strong>Latest commit</strong></td><td><a href="${repo}/commit/${run.head_sha}"><code>${run.head_sha.slice(0, 7)}</code></a></td></tr>
+<tr><td><strong>Status</strong></td><td>✅ Deploy successful!</td></tr>
+<tr><td><strong>Preview URL</strong></td><td><a href="${PREVIEW_URL}">${PREVIEW_URL}</a></td></tr>
+<tr><td><strong>Branch Preview URL</strong></td><td><a href="${alias}">${alias}</a></td></tr>
+</table>
+
+[View logs](${repo}/actions/runs/${context.runId}) · <sub>Public preview of unreviewed pull request content.</sub>`
   if (previous) {
     await github.rest.issues.updateComment({ ...context.repo, comment_id: previous.id, body })
   } else {
