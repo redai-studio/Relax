@@ -81,7 +81,7 @@ from relax.utils.agentic_obs.records import utc_now
 from relax.utils.agentic_obs.writers import best_effort
 from relax.utils.http_utils import is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
-from relax.utils.types import get_spec_token_counts
+from relax.utils.types import WeightVersionSpan, get_spec_token_counts
 
 
 # Stable actor-name prefix embedded in opaque Session route tokens. Renaming it
@@ -109,7 +109,12 @@ _AGENTIC_SHARD_ALLOCATOR_ENV = {
 # value can starve long-lived chat/progress RPCs, while an unnecessarily large
 # value permits more live Python coroutines and memory pressure.
 _AGENTIC_SHARD_MAX_CONCURRENCY = 4096
+_SESSION_CLOSE_TIMEOUT_S = 2.0
 _BACKEND_CONTROL_TIMEOUT_S = 2.0
+# The completion-version status query is audit metadata on the finalize path:
+# bound it so a queued or slow RPC cannot delay the normal export. Past the
+# bound the version exports as unknown, same as an RPC failure.
+_COMPLETION_VERSION_TIMEOUT_S = 2.0
 _BACKEND_CLEANUP_RETRY_SECONDS = 1.0
 _AGENT_CLEANUP_TIMEOUT_S = 150.0
 # Explicit external-resource accounting includes the supervisor's separate root
@@ -3365,7 +3370,9 @@ class AgenticSessionShard:
     ) -> None:
         """Accumulate one backend attempt on the stable IR ref."""
 
+        token_start = len(ir.pending_token_delta)
         ir.pending_token_delta.extend(result.new_tokens)
+        token_end = len(ir.pending_token_delta)
         ir.pending_logprob_delta.extend(result.new_log_probs)
         if getattr(result, "new_topk_token_ids", None) is not None:
             ir.pending_topk_token_ids_delta.append(result.new_topk_token_ids)
@@ -3376,6 +3383,17 @@ class AgenticSessionShard:
             )
         ir.pending_generation_elapsed_s += result.elapsed
         ir.latest_backend_meta = dict(result.meta_info)
+        weight_version = result.meta_info.get("weight_version")
+        if token_end > token_start:
+            ir.pending_weight_version_spans.append(
+                WeightVersionSpan(
+                    version=str(weight_version) if weight_version is not None else None,
+                    token_start=token_start,
+                    token_end=token_end,
+                    attempt_seq=ir.weight_version_attempt_count,
+                )
+            )
+        ir.weight_version_attempt_count += 1
         self._accumulate_request_meta(ir, meta_info=result.meta_info)
         if replay_manager.replay_data_manager.uses_references and replay_manager.rollout_kinds(self.args):
             if session is not None and session.group.rollout_mode == "train":
@@ -3468,6 +3486,7 @@ class AgenticSessionShard:
             if ir.pending_topk_support_complete_delta
             else None,
             weight_version_delta=ir.pending_weight_version_delta,
+            weight_version_spans=ir.pending_weight_version_spans,
             spec_delta=ir.pending_spec_delta,
             prefix_cache_delta=ir.pending_prefix_cache_delta,
             wall_elapsed_s=time.monotonic() - ir.wall_started_at,
@@ -3615,6 +3634,7 @@ class AgenticSessionShard:
         finalize_arrive_at = time.time()
         outcome: _SessionResultPayload
         failure = None
+        completion_version = await self._completion_weight_version(session)
         async with session.lock:
             finalize_lock_acquired_at = time.time()
             if session.phase is not SessionPhase.ACTIVE:
@@ -3622,10 +3642,15 @@ class AgenticSessionShard:
             session.phase = SessionPhase.FINALIZING
             try:
                 output = cast(SessionResources, session.resources).process.output
+                # The completion stamp rides with the finalize timestamps: both
+                # land in the trajectory trace's ``events`` mapping via
+                # ``_build_sample``, and ``None`` (unknown boundary) writes
+                # nothing rather than publishing a guess.
                 finalize_events = {
                     "finalize_arrive_at": finalize_arrive_at,
                     "finalize_lock_acquired_at": finalize_lock_acquired_at,
                     "finalize_start_at": time.time(),
+                    "generation_complete_weight_version": completion_version,
                 }
                 outcome = self._build_session_export_transport(
                     session=session,
@@ -3650,6 +3675,61 @@ class AgenticSessionShard:
                 )
                 failure = ("export_failed", "infra", str(outcome))
         await self._finish_session(session, outcome, failure=failure)
+
+    async def _completion_weight_version(self, session: _SessionRecord) -> str | None:
+        """Confirmed release read where the completion marker meets the ledger.
+
+        Read once at the start of finalize — the point on the completion path
+        closest to the completion event itself — and only from a publication
+        ledger carrying confirmed releases in the same version-id space the
+        span labels use. On the managed LoRA path that ledger is the runtime's
+        ``default_version`` (``LoRAVersionManager.commit`` advances it, and
+        only then), so a release that landed while the Session's last tool call
+        was still returning is included. The finalize marker arrives at the
+        actor as one status RPC, and the reply is the ledger snapshot taken
+        where that marker lands — the same single event loop the commits run
+        on, so the stamp and every publication are totally ordered and no
+        cross-process clock comparison is involved. Every release committing
+        between the Session's completion and the read is folded into the stamp,
+        so the wait undercounts all of them — the guide documents this bounded
+        approximation explicitly. Paths with no ledger to read (the ordinary
+        colocate/hybrid/traditional-DCS paths) leave the completion stamp
+        ``None`` and the wait unknown — never a substitute observation.
+
+        Observability metadata only: with dumping off the query would be a pure
+        extra RPC on the finalize path, so it is skipped; the read stays bounded
+        by ``_COMPLETION_VERSION_TIMEOUT_S`` so a queued or slow reply cannot
+        delay the normal export.
+        """
+
+        if not self._trajectory_recorder.enabled:
+            return None
+        if self._lora_runtime is None:
+            # Ordinary path: no publication ledger at the completion event, so
+            # the boundary stays unknown.
+            return None
+        try:
+            status = await asyncio.wait_for(self._lora_runtime.status.remote(), timeout=_COMPLETION_VERSION_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "agentic_obs: completion weight version timed out after %ss for session_id=%s",
+                _COMPLETION_VERSION_TIMEOUT_S,
+                session.session_id,
+            )
+            return None
+        except Exception as error:  # noqa: BLE001 - observability must not fail finalization
+            logger.warning(
+                "agentic_obs: completion weight version unavailable for session_id=%s: %s: %s",
+                session.session_id,
+                type(error).__name__,
+                error,
+            )
+            return None
+        default = status.get("default_version") if isinstance(status, dict) else None
+        # The ledger snapshot taken where the finalize marker lands is the
+        # boundary itself; a missing value (no publisher, bare status shape)
+        # leaves the wait unknown rather than borrowing any other observation.
+        return None if default is None else str(default)
 
     def _build_session_export_transport(
         self,

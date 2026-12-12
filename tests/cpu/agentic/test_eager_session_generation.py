@@ -79,6 +79,7 @@ async def harness(*, mode="train", **overrides):
     shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
     shard._pending_backend_cleanups = {}
     shard._admission_client = None
+    shard._lora_runtime = None
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=0)
     processes, generated, held_permits = {}, [], set()
     generation_gate = asyncio.Event()

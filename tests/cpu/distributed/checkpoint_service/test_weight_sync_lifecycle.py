@@ -2,7 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
@@ -58,6 +58,9 @@ def rollout_backend(monkeypatch):
     backend = object.__new__(device_direct.DeviceDirectBackend)
     backend.weight_version = 0
     backend._skip_empty_actor_fwd_ref_sync = False
+    backend._raw_sync_world_size = 1
+    backend._raw_target_world_size = 1
+    backend._managed_lora_publisher = None
     backend._use_bridge = backend._lora_merge_mode = backend._lora_adapter_mode = False
     backend._group_name = "pp0"
     backend._is_pp_src_rank = True
@@ -109,6 +112,268 @@ def test_dcs_quantized_rollout_restores_and_repacks_before_resume(rollout_backen
         expected.append(("/continue_generation", None))
         assert events == expected
         assert awaited[-1] == ["/continue_generation"]
+
+
+def test_actor_fwd_only_sync_does_not_publish_a_new_weight_version(rollout_backend):
+    """Only a rollout publish advances the ordinal generation reports back.
+
+    An actor_fwd-only sync still runs (a failed rollout handshake does not stop
+    it), but the rollout engines keep serving the old weights. Counting it
+    would label the next generation one version newer than the weights it
+    actually used and make every consumption age one too high.
+    """
+    backend, events, _ = rollout_backend
+    # The end-of-push marker to actor_fwd goes through the coordinator.
+    backend.coordinator_url = "http://dcs"
+    backend.http_client = SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(raise_for_status=lambda: None))
+    backend.update_weights_for_rollout(rollout_only=True)
+    assert backend.weight_version == 1
+    backend.update_weights_for_rollout(actor_fwd_only=True)
+    assert backend.weight_version == 1
+    backend.update_weights_for_rollout(rollout_only=True)
+    assert backend.weight_version == 2  # not 3: the actor_fwd-only attempt was not a publish
+
+
+def test_adapter_delta_skip_does_not_publish_a_new_weight_version(rollout_backend):
+    """A delta-skipped adapter push publishes nothing, so it must not advance.
+
+    The adapter push is the only transport for a LoRA update; when no adapter
+    parameter moved, nothing reaches the rollout engines and generation keeps
+    sampling the previous adapter. The call-level advance would otherwise label
+    those tokens one version newer and inflate every consumption age by one.
+
+    Runs the real ``_push_lora_adapter_distributed`` with only the collective
+    delta decision stubbed, so the skip branch under test is production code.
+    """
+    backend, events, _ = rollout_backend
+    backend._lora_adapter_mode = True
+    backend.args.update_weight_buffer_size = 1024
+    backend._megatron = SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: iter(()))
+    backend._lora_sync = SimpleNamespace(
+        base_sync_done=True,
+        adapter_loaded=True,
+        prev_state=None,
+        should_skip=lambda all_params: (True, {"unchanged": True}),
+    )
+    backend.model = []
+    broadcast_calls = []
+    backend._batch_request = lambda endpoint, payload=None: broadcast_calls.append(endpoint) or []
+    with patch.object(
+        device_direct.dist, "broadcast", side_effect=AssertionError("a skipped push must not broadcast")
+    ):
+        backend.update_weights_for_rollout(rollout_only=True)
+
+    # The rollout pause/resume control-plane calls still happen around a weight
+    # sync; what must not happen is any adapter transfer to the engines.
+    assert "/update_lora_from_distributed" not in broadcast_calls
+    assert "/update_weight_version" not in broadcast_calls
+    assert backend.weight_version == 0  # delta-skipped: no new published ordinal
+
+
+def test_adapter_delta_skip_with_actor_fwd_does_not_advance_either(rollout_backend):
+    """A dual-recipient call (rollout + actor_fwd) delta-skips the same way.
+
+    The steady fully-async service check passes ``rollout_only=False`` when
+    actor_fwd is healthy, but in adapter mode after the base sync that call
+    still skips the rollout base broadcast — the adapter push is the only
+    rollout transport. The entry advance must be suppressed on that path too,
+    or a skipped push would move ``published_weight_version`` past what the
+    engines serve and fresh samples would report lag=1.
+    """
+    backend, events, _ = rollout_backend
+    backend._lora_adapter_mode = True
+    backend.args.update_weight_buffer_size = 1024
+    backend._megatron = SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: iter(()))
+    backend._lora_sync = SimpleNamespace(
+        base_sync_done=True,
+        adapter_loaded=True,
+        prev_state=None,
+        should_skip=lambda all_params: (True, {"unchanged": True}),
+    )
+    backend.model = []
+    backend._lora_moe_etp_checked = True
+    broadcast_calls = []
+    backend._batch_request = lambda endpoint, payload=None: broadcast_calls.append(endpoint) or []
+    backend.coordinator_url = "http://dcs"
+    backend.http_client = SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(raise_for_status=lambda: None))
+    with patch.object(
+        device_direct.dist, "broadcast", side_effect=AssertionError("a skipped push must not broadcast")
+    ):
+        backend.update_weights_for_rollout(rollout_only=False)
+
+    assert "/update_lora_from_distributed" not in broadcast_calls
+    assert "/update_weight_version" not in broadcast_calls
+    assert backend.weight_version == 0  # delta-skipped dual-recipient call publishes nothing
+
+
+def _wire_adapter_publish(backend, monkeypatch, *, adapter_loaded, fail_receipt=None):
+    """Drive the adapter-publish path with receipts that must actually be
+    awaited.
+
+    Returns ``(timeline, requests)`` where ``timeline`` interleaves every HTTP
+    fan-out (``("request", endpoint)``) with every ``ray.get`` receipt wait
+    (``("await", receipt)``), so a missing wait shows up as ordering, and
+    ``requests`` maps endpoint to the last payload sent.
+    """
+    backend._lora_adapter_mode = True
+    backend.args.update_weight_buffer_size = 1024
+    backend._megatron = SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: iter(()))
+    adapter = {"lora_A.weight": torch.ones(2, 2)}
+    backend._lora_sync = SimpleNamespace(
+        base_sync_done=True,
+        adapter_loaded=adapter_loaded,
+        prev_state={"stale": True},
+        should_skip=lambda all_params: (False, {}),
+        export_local_adapter=lambda all_params: adapter,
+        gather_full_adapter=lambda local, all_gather: adapter,
+        config_dict=lambda: {"r": 8},
+    )
+    backend.model = []
+    backend.device = torch.device("cpu")
+    backend._model_update_groups = object()
+    backend.lock = Mock()
+    backend.lock.acquire.remote.return_value = "lock_acquired"
+    backend.lock.release.remote.return_value = "lock_released"
+
+    def flush_cache(**kwargs):
+        # The versioned-hicache topology makes the producer stamp every flush
+        # with the version it flushed for; the adapter-publish path flushes
+        # before the stamp advances, so this stays the pre-publish version.
+        assert kwargs == {"weight_version": str(backend.weight_version)}
+        return "flush_cache"
+
+    backend.rollout_engines[0].flush_cache.remote.side_effect = flush_cache
+    timeline = []
+    requests = {}
+
+    def batch_request(endpoint, payload=None, get_rank=False):
+        timeline.append(("request", endpoint))
+        requests[endpoint] = payload
+        return [("receipt", endpoint)]
+
+    backend._batch_request = batch_request
+
+    def fake_get(refs):
+        # The lock spin loop reads this result, so pass every value through.
+        if isinstance(refs, list) and refs and isinstance(refs[0], tuple) and refs[0][0] == "receipt":
+            awaited = refs[0][1]
+        else:
+            awaited = refs
+        timeline.append(("await", awaited))
+        if fail_receipt is not None and awaited == fail_receipt:
+            raise RuntimeError(f"{fail_receipt} receipt failed")
+        return refs
+
+    monkeypatch.setattr(device_direct.ray, "get", fake_get)
+    return timeline, requests
+
+
+def test_adapter_publish_stamps_the_engine_version(rollout_backend, monkeypatch):
+    """A pushed adapter moves the engines' generation label to the new ordinal.
+
+    The adapter payload carries no version field, so the push alone leaves the
+    engines labeling generation with the first base ordinal forever while
+    ``weight_version`` advances every publish — every consumption age would
+    read the publish count too high. The stamp must ride after the engines
+    confirm the load (the ordinal describes served weights, not a hope) and
+    before generation resumes, inside the lock and the try block so a failure
+    keeps the adapter push's fail-every-rank-while-paused contract.
+
+    Enters through ``update_weights_for_rollout`` so the real orchestration
+    runs: pause/flush, adapter push, and the resume. The receipts are objects
+    ``ray.get`` must unwrap (the lock spin loop reads its return value), so
+    an implementation that fires the requests without awaiting engine
+    confirmation cannot produce the recorded timeline.
+    """
+    backend, _, _ = rollout_backend
+    backend.weight_version = 3
+    timeline, requests = _wire_adapter_publish(backend, monkeypatch, adapter_loaded=True)
+    with patch.object(device_direct.dist, "broadcast"):
+        backend.update_weights_for_rollout(rollout_only=True)
+
+    # The stamp rides between the load confirmation and the resume, all inside
+    # the lock (acquired before /update_lora_from_distributed is even sent).
+    assert timeline == [
+        ("request", "/pause_generation"),
+        ("await", "/pause_generation"),
+        ("await", "flush_cache"),
+        ("await", "lock_acquired"),
+        ("request", "/update_lora_from_distributed"),
+        ("await", "/update_lora_from_distributed"),
+        ("request", "/update_weight_version"),
+        ("await", "/update_weight_version"),
+        ("await", "lock_released"),
+        ("request", "/continue_generation"),
+        ("await", "/continue_generation"),
+    ]
+    assert requests["/update_weight_version"] == {"new_version": "4", "abort_all_requests": False}
+    assert backend._lora_sync.prev_state == {}  # success path stores the fresh snapshot
+    assert backend.weight_version == 4
+    assert backend.lock.release.remote.called
+
+
+def test_adapter_publish_with_actor_fwd_advances_once(rollout_backend, monkeypatch):
+    """A dual-recipient adapter publish moves the counter by one, not two.
+
+    With actor_fwd healthy the service check passes ``rollout_only=False``, but
+    in adapter mode after the base sync that call skips the rollout base
+    broadcast and the adapter push is the only rollout transport. The entry
+    advance is suppressed on that path, so the publish moves the counter
+    exactly one step past what the engines served before: buffered samples at
+    the old ordinal must read lag=1, not lag=2.
+    """
+    backend, _, _ = rollout_backend
+    backend.weight_version = 3
+    backend._lora_moe_etp_checked = True
+    # The dual-recipient call finishes the actor_fwd push with the end-of-sync
+    # marker to the coordinator before the adapter publish runs.
+    backend.coordinator_url = "http://dcs"
+    backend.http_client = SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(raise_for_status=lambda: None))
+    timeline, requests = _wire_adapter_publish(backend, monkeypatch, adapter_loaded=True)
+    with patch.object(device_direct.dist, "broadcast"):
+        with patch.object(device_direct.dist, "all_reduce", lambda *a, **kw: None):
+            backend.update_weights_for_rollout(rollout_only=False)
+
+    assert requests["/update_weight_version"] == {"new_version": "4", "abort_all_requests": False}
+    assert backend.weight_version == 4  # one publish: 3 -> 4, not 3 -> 5
+
+
+def test_adapter_stamp_receipt_failure_keeps_generation_paused(rollout_backend, monkeypatch):
+    """A failed stamp receipt fails every rank while generation stays paused.
+
+    The stamp is what lets generation labels follow each adapter publish, so a
+    stamp the engines never confirmed must not look published: the push error
+    is shared to every rank, the lock is still released, and generation is
+    never resumed. This test covers the failed receipt and lock release.
+    """
+    backend, _, _ = rollout_backend
+    backend.weight_version = 3
+    timeline, _ = _wire_adapter_publish(
+        backend, monkeypatch, adapter_loaded=False, fail_receipt="/update_weight_version"
+    )
+    with patch.object(device_direct.dist, "broadcast"):
+        with pytest.raises(RuntimeError, match="LoRA adapter push to the rollout engines failed"):
+            backend.update_weights_for_rollout(rollout_only=True)
+
+    # The load was confirmed, but the stamp receipt raised inside the try
+    # block, so the push unwound through the finally: the lock is released
+    # even though nothing resumes generation afterwards.
+    assert timeline == [
+        ("request", "/pause_generation"),
+        ("await", "/pause_generation"),
+        ("await", "flush_cache"),
+        ("await", "lock_acquired"),
+        ("request", "/update_lora_from_distributed"),
+        ("await", "/update_lora_from_distributed"),
+        ("request", "/update_weight_version"),
+        ("await", "/update_weight_version"),
+        ("await", "lock_released"),
+    ]
+    assert backend.lock.release.remote.called
+    assert all(e != ("request", "/continue_generation") for e in timeline)  # generation stays paused
+    assert not backend._lora_sync.adapter_loaded  # the receipt failed, so the push never confirmed
+    assert backend._lora_sync.prev_state == {"stale": True}  # the failed push stored no snapshot
+    assert backend.weight_version == 3  # the stamp failed, so the ordinal never advanced
 
 
 def test_quantized_adapter_delta_does_not_restore_or_repack_frozen_base(rollout_backend):

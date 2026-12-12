@@ -92,7 +92,9 @@ def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypat
     monkeypatch.setattr(inference_sync, "check_services_health", Mock(return_value=(True, False)))
     monkeypatch.setattr(inference_sync, "wait_for_previous_eval", Mock())
     monkeypatch.setattr(inference_sync, "_evaluate_rollout", Mock())
-    monkeypatch.setattr(backend, "train", Mock(side_effect=lambda *args: advance(1.0)))
+    # The real train() takes consumed_weight_version= (and may grow further
+    # kwargs); the mock only advances the clock, so it must swallow them.
+    monkeypatch.setattr(backend, "train", Mock(side_effect=lambda *args, **kwargs: advance(1.0)))
     monkeypatch.setattr(backend, "log_rollout_data", Mock())
     monkeypatch.setattr(
         backend,

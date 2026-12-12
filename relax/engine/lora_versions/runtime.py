@@ -270,6 +270,16 @@ class LoRAVersionRuntime:
             await asyncio.sleep(interval)
 
     async def status(self) -> dict[str, Any]:
+        """Snapshot the publication ledger.
+
+        ``commit`` and ``status`` run on this actor's single event loop, so the
+        reply is one consistent snapshot taken at a point totally ordered
+        against every commit: a caller that treats this reply as its completion
+        boundary (the Session finalize marker) samples the ledger on the same
+        sortable edge the publications use. No wall clock is involved — the
+        reply carries no timestamps, only the ledger state.
+        """
+
         publisher = self._publisher
         return {
             "closing": self._closing,

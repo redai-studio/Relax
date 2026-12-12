@@ -43,29 +43,13 @@ from relax.agentic.stage_recorder import (
 from relax.utils.agentic_obs import agentic_obs_enabled, merge_train_updates, resolve_agentic_obs_config
 from relax.utils.agentic_obs.writers import close_observation_writers
 from relax.utils.training.data_fields import build_data_fields
-from relax.utils.types import Sample
-
-
-class _FakeTokenizer:
-    def encode(self, text, add_special_tokens=False):
-        del add_special_tokens
-        return [ord(ch) for ch in str(text)]
-
-    def decode(self, token_ids, skip_special_tokens=False):
-        del skip_special_tokens
-        return "".join(chr(token_id) for token_id in token_ids)
-
-
-def _chars(text: str) -> list[int]:
-    return [ord(ch) for ch in text]
-
-
-def _read_jsonl(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+from relax.utils.types import Sample, WeightVersionSpan
+from tests.utils.agentic_obs import helpers
+from tests.utils.agentic_obs.helpers import read_jsonl
 
 
 def _read_stage_ends(path: Path) -> list[dict]:
-    rows = _read_jsonl(path)
+    rows = read_jsonl(path)
     for stage_id in {row["stage_id"] for row in rows if row["scope"] != "session"}:
         pair = [row for row in rows if row["stage_id"] == stage_id]
         assert len(pair) == 2
@@ -130,15 +114,15 @@ def _two_turn_forest() -> tuple[SessionForest, str]:
         rollout_id=7,
         abort_count=0,
         messages_delta=check_messages([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]),
-        train_token_delta=_chars("hi"),
-        rollout_token_delta=_chars("hi"),
+        train_token_delta=helpers.chars("hi"),
+        rollout_token_delta=helpers.chars("hi"),
     )
     first_resp = forest.append_resp(
         parent_state_hash=first_obs.state_hash,
         rollout_id=7,
         abort_count=0,
         messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "a"}]}],
-        token_delta=_chars("a"),
+        token_delta=helpers.chars("a"),
         logprob_delta=[-0.1],
         status="completed",
         export_metadata_patch={"request_id": "req-1"},
@@ -148,15 +132,15 @@ def _two_turn_forest() -> tuple[SessionForest, str]:
         rollout_id=8,
         abort_count=0,
         messages_delta=check_messages([{"role": "user", "content": [{"type": "text", "text": "more"}]}]),
-        train_token_delta=_chars("more"),
-        rollout_token_delta=_chars("more"),
+        train_token_delta=helpers.chars("more"),
+        rollout_token_delta=helpers.chars("more"),
     )
     leaf = forest.append_resp(
         parent_state_hash=second_obs.state_hash,
         rollout_id=8,
         abort_count=0,
         messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "bb"}]}],
-        token_delta=_chars("bb"),
+        token_delta=helpers.chars("bb"),
         logprob_delta=[-0.2, -0.3],
         status="completed",
         export_metadata_patch={"request_id": "req-2"},
@@ -178,7 +162,7 @@ def test_trajectory_media_respects_sidecar_switch(tmp_path, dump_media) -> None:
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDRA=="}},
         {"type": "image_url", "image_url": {"url": "https://example/a.png"}},
     ]
-    sample = forest.build_sample(leaf_state_hash=leaf_hash, tokenizer=_FakeTokenizer())
+    sample = forest.build_sample(leaf_state_hash=leaf_hash, tokenizer=helpers.FakeTokenizer())
     args = _obs_args(tmp_path, dump_agentic_obs_media=dump_media)
     config = resolve_agentic_obs_config(args)
     recorder = ShardTrajectoryRecorder(args, shard_ordinal=0)
@@ -197,7 +181,7 @@ def test_trajectory_media_respects_sidecar_switch(tmp_path, dump_media) -> None:
 
     asyncio.run(scenario())
 
-    (record,) = _read_jsonl(config.trajectory_path(0))
+    (record,) = read_jsonl(config.trajectory_path(0))
     assert record["export_name"] == "answer"
     serialized = json.dumps(record)
     assert "QUJDRA" not in serialized
@@ -526,7 +510,7 @@ def _emit_update(args, rollout_id, data, step_id=0, successful=True):
 
 
 def _read_train_samples(path):
-    return [sample for record in _read_jsonl(path) for sample in record["samples"]]
+    return [sample for record in read_jsonl(path) for sample in record["samples"]]
 
 
 @pytest.mark.parametrize("kwargs", [{"tp_rank": 1}, {"last_stage": False}])
@@ -555,7 +539,7 @@ def test_train_scalars_never_raise_into_the_training_step(tmp_path, fake_mpu) ->
     _emit_update(args, 7, broken)
     close_train_appenders()
 
-    (record,) = _read_jsonl(resolve_agentic_obs_config(args).train_scalar_path(7, 0))
+    (record,) = read_jsonl(resolve_agentic_obs_config(args).train_scalar_path(7, 0))
     assert not record["input_complete"]
     assert record["samples"] == []
 
@@ -602,7 +586,7 @@ def test_trajectory_media_write_leaves_event_loop_free(tmp_path, monkeypatch):
         {"type": "text", "text": message["content"]},
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDRA=="}},
     ]
-    sample = forest.build_sample(leaf_state_hash=leaf_hash, tokenizer=_FakeTokenizer())
+    sample = forest.build_sample(leaf_state_hash=leaf_hash, tokenizer=helpers.FakeTokenizer())
     sample.sample_export_id = 42
     entered = threading.Event()
     release = threading.Event()
@@ -635,7 +619,7 @@ def test_trajectory_media_write_leaves_event_loop_free(tmp_path, monkeypatch):
 
     asyncio.run(scenario())
     assert next(config.media_dir.iterdir()).read_bytes() == b"ABCD"
-    assert _read_jsonl(config.trajectory_path(0))[0]["sample_export_id"] == "42"
+    assert read_jsonl(config.trajectory_path(0))[0]["sample_export_id"] == "42"
 
 
 @pytest.fixture
@@ -970,7 +954,7 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     shard = object.__new__(shard_type)
     shard.args = args
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=3)
-    shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
+    shard._generation_backend = SimpleNamespace(tokenizer=helpers.FakeTokenizer())
     group_id = f"{rollout_mode}:dataset_a:7:prepare_group_0"
     session = SimpleNamespace(
         forest=forest, group=SimpleNamespace(group_id=group_id, rollout_mode=rollout_mode), observation=None
@@ -986,7 +970,7 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
         return transport
 
     transport = asyncio.run(scenario())
-    (record,) = _read_jsonl(resolve_agentic_obs_config(args).trajectory_path(3))
+    (record,) = read_jsonl(resolve_agentic_obs_config(args).trajectory_path(3))
     assert record["group_id"] == group_id
     assert record["rollout_mode"] == rollout_mode
     assert record["sample_export_id"] == str(transport.exports[0]["sample_payload"]["sample_export_id"])
@@ -1068,7 +1052,7 @@ def test_update_membership_masks_and_optimizer_skip(tmp_path, fake_mpu):
     train_hooks.close_train_appenders()
     close_observation_writers()
     config = resolve_agentic_obs_config(args)
-    first, second = _read_jsonl(config.train_scalar_path(8, 0))
+    first, second = read_jsonl(config.train_scalar_path(8, 0))
     assert first["update_id"] != second["update_id"]
     assert first["schema_version"] == "4.0.0"
     assert json.loads(config.manifest_path.read_text())["train_schema_version"] == first["schema_version"]
@@ -1082,8 +1066,8 @@ def test_update_membership_masks_and_optimizer_skip(tmp_path, fake_mpu):
     assert first["samples"][1]["effective_tokens"] == 0
     assert first["samples"][1]["loss_mask"] == {"ranges": []}
     assert first["samples"][1]["advantage_mean"] == pytest.approx(0.0)
-    stages = [r for path in config.stages_dir.glob("actor_*.jsonl") for r in _read_jsonl(path)]
-    inputs = [r for path in config.train_debug_dir.glob("*.jsonl") for r in _read_jsonl(path)]
+    stages = [r for path in config.stages_dir.glob("actor_*.jsonl") for r in read_jsonl(path)]
+    inputs = [r for path in config.train_debug_dir.glob("*.jsonl") for r in read_jsonl(path)]
     merged = {r["update_id"]: r for r in merge_train_updates(stages, inputs)}
     committed, skipped = merged["actor:8:0"], merged["actor:8:1"]
     assert committed["status"] == "committed" and committed["optimizer_step"] == 1
@@ -1111,7 +1095,7 @@ def test_train_jsonl_loss_mask_ranges_roundtrip(tmp_path, fake_mpu):
     _emit_update(args, 1, data)
     train_hooks.close_train_appenders()
     config = resolve_agentic_obs_config(args)
-    (record,) = _read_jsonl(config.train_scalar_path(1, 0))
+    (record,) = read_jsonl(config.train_scalar_path(1, 0))
     (sample,) = record["samples"]
     assert sample["loss_mask"] == {"ranges": [[6, 22, 1], [25, 34, 2]]}
     restored = [0] * sample["response_length"]
@@ -1121,7 +1105,7 @@ def test_train_jsonl_loss_mask_ranges_roundtrip(tmp_path, fake_mpu):
     assert sample["effective_tokens"] == sum(mask)
     assert len(json.dumps(sample["loss_mask"])) < len(json.dumps(mask))
     legacy = {**record, "schema_version": "3.0.0", "samples": [{**sample, "loss_mask": mask}]}
-    stages = [row for path in config.stages_dir.glob("actor_*.jsonl") for row in _read_jsonl(path)]
+    stages = [row for path in config.stages_dir.glob("actor_*.jsonl") for row in read_jsonl(path)]
     (summary,) = merge_train_updates(stages, [record])
     assert summary["status"] == "committed" and summary["input_complete"]
     assert merge_train_updates(stages, [legacy]) == [summary]
@@ -1142,12 +1126,12 @@ def test_update_joins_remote_dp_members_even_when_local_input_is_empty(tmp_path,
     train_hooks.close_train_appenders()
     close_observation_writers()
     config = resolve_agentic_obs_config(args)
-    stages = [r for path in config.stages_dir.glob("actor_*.jsonl") for r in _read_jsonl(path)]
-    inputs = [r for path in config.train_debug_dir.glob("*.jsonl") for r in _read_jsonl(path)]
+    stages = [r for path in config.stages_dir.glob("actor_*.jsonl") for r in read_jsonl(path)]
+    inputs = [r for path in config.train_debug_dir.glob("*.jsonl") for r in read_jsonl(path)]
     (event,) = merge_train_updates(stages, inputs)
     assert event["status"] == "committed"
     assert event["group_ids"] == ["remote-group"] and event["groups_finalized"]
-    assert _read_jsonl(config.train_scalar_path(1, 0))[0]["samples"] == []
+    assert read_jsonl(config.train_scalar_path(1, 0))[0]["samples"] == []
 
 
 def test_update_exception_does_not_run_a_collective_or_commit(tmp_path, fake_mpu, monkeypatch):
@@ -1163,7 +1147,7 @@ def test_update_exception_does_not_run_a_collective_or_commit(tmp_path, fake_mpu
     train_hooks.close_train_appenders()
     close_observation_writers()
     config = resolve_agentic_obs_config(args)
-    assert _read_jsonl(config.train_scalar_path(1, 0))[0]["samples"]
+    assert read_jsonl(config.train_scalar_path(1, 0))[0]["samples"]
     (event,) = _read_stage_ends(config.stages_dir / "actor_00000001_dp_000.jsonl")
     assert event["status"] == "failed" and event["reason_code"] == "train_step_failed"
     assert not event["groups_finalized"] and not event["input_complete"]
@@ -1293,7 +1277,7 @@ def test_train_stage_concurrent_initialization_drains_every_record(tmp_path, fak
                 future.result(timeout=5)
         train_hooks.close_train_appenders()
         assert len(executors) == 1
-        rows = _read_jsonl(state.config.stages_dir / "actor_00000007_dp_000.jsonl")
+        rows = read_jsonl(state.config.stages_dir / "actor_00000007_dp_000.jsonl")
         assert {row["sample_export_id"] for row in rows} == {str(i) for i in range(8)}
     finally:
         release_factory.set()
@@ -1410,7 +1394,7 @@ def test_multiple_exports_publish_only_after_all_payloads_succeed(
     shard.args = args
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=3)
     shard._generation_backend = SimpleNamespace(
-        tokenizer=_FakeTokenizer(), compiler=SimpleNamespace(apply_chat_template_kwargs={})
+        tokenizer=helpers.FakeTokenizer(), compiler=SimpleNamespace(apply_chat_template_kwargs={})
     )
     session = SimpleNamespace(forest=forest, group=SimpleNamespace(group_id="g", rollout_mode="train"))
     hashes = iter([leaf_hash, "missing" if failure_phase == "validation" else leaf_hash])
@@ -1548,7 +1532,7 @@ def test_rollout_membership_cannot_reopen_after_terminal(tmp_path, rollout_modul
 
     asyncio.run(scenario())
     rows = _read_stage_ends(resolve_agentic_obs_config(args).stage_path(7))
-    rows = _read_jsonl(resolve_agentic_obs_config(args).stage_path(7))
+    rows = read_jsonl(resolve_agentic_obs_config(args).stage_path(7))
     assert [row["status"] for row in rows] == ["start", "failed"]
     assert [row["event_seq"] for row in rows] == [1, 2]
     assert rows[-1]["groups_finalized"] and rows[-1]["group_ids"] == ["g1", "g2"]
@@ -1772,9 +1756,9 @@ def test_inventory_replicates_and_resampling_join_original_prompt(tmp_path):
 
     asyncio.run(scenario())
     root = resolve_agentic_obs_config(args).root
-    (prompt,) = _read_jsonl(next((root / "prompts").glob("*.jsonl")))
-    groups = _read_jsonl(next((root / "groups").glob("*.jsonl")))
-    sessions = _read_jsonl(next((root / "sessions").glob("*.jsonl")))
+    (prompt,) = read_jsonl(next((root / "prompts").glob("*.jsonl")))
+    groups = read_jsonl(next((root / "groups").glob("*.jsonl")))
+    sessions = read_jsonl(next((root / "sessions").glob("*.jsonl")))
     assert prompt["input_payload"]["text"] == "original" and prompt["prompt_preview"] == "transformed"
     assert {row["prompt_id"] for row in groups + sessions} == {prompt["prompt_id"]}
     assert len(groups) == 2 and len(sessions) == 4
@@ -1821,9 +1805,9 @@ def test_runtime_inventory_covers_prepare_failure_before_any_export(
 
     asyncio.run(scenario())
     root = resolve_agentic_obs_config(args).root
-    sessions = _read_jsonl(next((root / "sessions").glob("*.jsonl")))
-    events = _read_jsonl(next((root / "stages").glob("*.jsonl")))
-    assert len(_read_jsonl(next((root / "groups").glob("*.jsonl")))) == 1
+    sessions = read_jsonl(next((root / "sessions").glob("*.jsonl")))
+    events = read_jsonl(next((root / "stages").glob("*.jsonl")))
+    assert len(read_jsonl(next((root / "groups").glob("*.jsonl")))) == 1
     assert len(sessions) == 3
     assert len(events) == (3 if remote_unknown else 6)
     assert {s["session_id"] for s in sessions} == {e["session_id"] for e in events}
@@ -1871,7 +1855,7 @@ def _session_observation_fixture(tmp_path):
         fully_async=False,
     )
     shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
-    shard._generation_backend = SimpleNamespace(abort_request=AsyncMock(), tokenizer=_FakeTokenizer())
+    shard._generation_backend = SimpleNamespace(abort_request=AsyncMock(), tokenizer=helpers.FakeTokenizer())
     shard._notify_state_change = lambda group=None: None
     shard._train_generation_open = True
     shard._generation_gate_lock = asyncio.Lock()
@@ -1907,7 +1891,7 @@ def test_session_failure_has_single_terminal_without_export(tmp_path, rollout_mo
         assert session.forest is None and not shard._session_records
 
     asyncio.run(scenario())
-    (event,) = _read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
+    (event,) = read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
     assert event["scope"] == "session" and event["reason_code"] == failure_code
     assert event["is_terminal"] and event["status"] == "failed" and event["category"] == "execution"
     assert (event["request_count"], event["attempt_count"], event["generated_tokens"]) == (3, 4, 936)
@@ -1991,7 +1975,7 @@ def test_session_attempt_tokens_include_abort_and_cleanup_result(
         await shard._trajectory_recorder.aclose()
 
     asyncio.run(scenario())
-    events = _read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
+    events = read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
     terminal = events[-1]
     assert terminal["is_terminal"] and terminal["token_count_complete"]
     assert terminal["request_count"] == 1
@@ -2117,9 +2101,9 @@ def test_deferred_prepare_does_not_create_failed_or_duplicate_sessions(tmp_path,
 
     asyncio.run(scenario())
     root = resolve_agentic_obs_config(args).root
-    assert len(_read_jsonl(next((root / "groups").glob("*.jsonl")))) == 1
-    assert len(_read_jsonl(next((root / "sessions").glob("*.jsonl")))) == 2
-    starts = _read_jsonl(next((root / "stages").glob("*.jsonl")))
+    assert len(read_jsonl(next((root / "groups").glob("*.jsonl")))) == 1
+    assert len(read_jsonl(next((root / "sessions").glob("*.jsonl")))) == 2
+    starts = read_jsonl(next((root / "stages").glob("*.jsonl")))
     assert len(starts) == 2 and all(row["status"] == "start" for row in starts)
 
 
@@ -2143,7 +2127,7 @@ def test_prompt_binary_media_respects_sidecar_switch(tmp_path, dump_media):
 
     asyncio.run(scenario())
     root = tmp_path / "run_test"
-    (record,) = _read_jsonl(next((root / "prompts").glob("*.jsonl")))
+    (record,) = read_jsonl(next((root / "prompts").glob("*.jsonl")))
     assert record["input_payload"]["image"]["bytes"].startswith("<media:sha256:")
     media = list((root / "media").glob("*.bin"))
     assert bool(media) == dump_media
@@ -2202,7 +2186,7 @@ def test_session_cleanup_diagnostics_do_not_change_success(tmp_path, rollout_mod
         await shard._trajectory_recorder.aclose()
 
     asyncio.run(scenario())
-    (terminal,) = _read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
+    (terminal,) = read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
     assert terminal["diagnostics"][0]["reason_code"] == "routing_key_release_failed"
     assert terminal["status"] == "completed" and terminal["is_terminal"]
     assert terminal["export_ids"] == [str((3 << 56) + 1)]
@@ -2238,7 +2222,7 @@ def test_shutdown_records_terminal_session_before_closing_writer(tmp_path, rollo
         await asyncio.wait_for(shard.shutdown(), 1)
 
     asyncio.run(scenario())
-    rows = _read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
+    rows = read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
     terminal = [row for row in rows if row["scope"] == "session" and row["is_terminal"]]
     assert len(terminal) == 1 and terminal[0]["status"] == "completed"
 
@@ -2258,6 +2242,15 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
         shard._trajectory_recorder.next_sample_export_id()  # Exercise a nonzero low bit across the artifact boundary.
         forest, leaf_hash = _two_turn_forest()
         forest.lineage(leaf_hash)[2].weight_version_delta.append("v1")
+        # forest.lineage includes the synthetic root at index 0, so the two resp
+        # nodes sit at forest-side indices 2 and 4. The second span exercises
+        # the unknown-version (None) path through the JSONL boundary.
+        forest.lineage(leaf_hash)[2].weight_version_spans.append(
+            WeightVersionSpan(version="v1", token_start=0, token_end=1, attempt_seq=0)
+        )
+        forest.lineage(leaf_hash)[4].weight_version_spans.append(
+            WeightVersionSpan(version=None, token_start=0, token_end=2, attempt_seq=0)
+        )
         forest.session_id = session.session_id
         session.forest = forest
         inventory.record_group("g", [Sample(prompt="hi", group_index=2, index=5)], ["s"])
@@ -2317,7 +2310,7 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
     assert not config.stage_path(6).exists()
     assert json.loads(config.manifest_path.read_text())["cp_size"] == 1
     rows = {
-        stream: [row for path in (root / stream).glob("*.jsonl") for row in _read_jsonl(path)]
+        stream: [row for path in (root / stream).glob("*.jsonl") for row in read_jsonl(path)]
         for stream in ("prompts", "groups", "sessions", "trajectories", "stages", "train")
     }
     assert all(rows.values())
@@ -2330,7 +2323,7 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
     export_id = trajectory["sample_export_id"]
     assert export_id == str(sample.sample_export_id)
     assert int(export_id) >> 56 == 15 and int(export_id) & 1
-    assert trajectory["schema_version"] == "3.0.0" and trajectory["run_id"] == "run_test"
+    assert trajectory["schema_version"] == "3.2.0" and trajectory["run_id"] == "run_test"
     assert trajectory["sample_index"] == 5 and "index" not in trajectory
     assert trajectory["group_index"] == 2 and trajectory["label"] == "gold"
     assert trajectory["export_name"] is None and trajectory["exported_at"].endswith("Z")
@@ -2359,6 +2352,15 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
     session_terminal = [event for event in rows["stages"] if event["scope"] == "session" and event["is_terminal"]]
     assert len(session_terminal) == 1 and session_terminal[0]["export_ids"] == [export_id]
 
+    # The resp nodes carry their captured spans (the None version round-trips as
+    # JSON null); obs nodes carry the empty default.
+    assert [node["weight_version_spans"] for node in lineage if node["kind"] == "resp"] == [
+        [{"version": "v1", "token_start": 0, "token_end": 1, "attempt_seq": 0}],
+        [{"version": None, "token_start": 0, "token_end": 2, "attempt_seq": 0}],
+    ]
+    obs_nodes = [node for node in lineage if node["kind"] == "obs"]
+    assert all(node["weight_version_spans"] == [] for node in obs_nodes)
+
 
 def test_inventory_drains_even_when_runtime_cleanup_fails(tmp_path):
     from relax.agentic.pipeline import GroupInput
@@ -2371,7 +2373,7 @@ def test_inventory_drains_even_when_runtime_cleanup_fails(tmp_path):
         await runtime.shutdown()
 
     asyncio.run(scenario())
-    assert len(_read_jsonl(next((tmp_path / "run_test/groups").glob("*.jsonl")))) == 1
+    assert len(read_jsonl(next((tmp_path / "run_test/groups").glob("*.jsonl")))) == 1
 
 
 def test_admitted_calls_rejected_before_generation_remain_in_session_timeline(tmp_path, rollout_module):
@@ -2402,7 +2404,7 @@ def test_admitted_calls_rejected_before_generation_remain_in_session_timeline(tm
         await shard._trajectory_recorder.aclose()
 
     asyncio.run(scenario())
-    (event,) = _read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
+    (event,) = read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
     assert event["status"] == "completed" and event["llm_calls_complete"]
     assert event["request_count"] == 2 and event["attempt_count"] == 0
     assert event["generated_tokens"] == 0 and event["export_ids"] == []
@@ -2451,7 +2453,7 @@ def test_request_infra_failure_closes_call_as_failed(tmp_path, rollout_module, b
         await shard._trajectory_recorder.aclose()
 
     asyncio.run(scenario())
-    (event,) = _read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
+    (event,) = read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
     (call,) = event["llm_calls"]
     assert event["status"] == call["status"] == "failed"
     assert event["llm_calls_complete"] and call["reason_code"] == "request_infra_failed"
@@ -2475,7 +2477,7 @@ def test_stage_failure_is_paired_with_actual_start(tmp_path, stage, cancelled):
                 drained = threading.Event()
                 assert recorder._worker.submit(drained.set)
                 assert await asyncio.to_thread(drained.wait, 5)
-                (start,) = _read_jsonl(resolve_agentic_obs_config(args).stage_path(7))
+                (start,) = read_jsonl(resolve_agentic_obs_config(args).stage_path(7))
                 assert start["status"] == "start"
                 raise error_type("operation stopped")
         recorder.close()
@@ -2499,7 +2501,7 @@ def test_train_start_does_not_wait_for_tensor_writer(tmp_path, fake_mpu, monkeyp
         drained = threading.Event()
         assert train_hooks._STAGE_EXECUTOR.submit(drained.set)
         assert drained.wait(5)
-        (start,) = _read_jsonl(path)
+        (start,) = read_jsonl(path)
         assert start["status"] == "start"
         train_hooks.capture_training_input(_rollout_data([7]))
         train_hooks.record_optimizer_result(True)
@@ -2535,7 +2537,7 @@ def test_registration_error_after_shard_execution_has_only_one_session_end(tmp_p
         await shard._trajectory_recorder.aclose()
 
     asyncio.run(scenario())
-    events = [row for path in (tmp_path / "run_test/stages").glob("*.jsonl") for row in _read_jsonl(path)]
+    events = [row for path in (tmp_path / "run_test/stages").glob("*.jsonl") for row in read_jsonl(path)]
     assert len(events) == 4
     for session_id in {row["session_id"] for row in events}:
         pair = sorted((row for row in events if row["session_id"] == session_id), key=lambda row: row["event_seq"])
@@ -2559,7 +2561,7 @@ def test_group_drop_preserves_cancellation_reason_and_finishes_once(tmp_path, ro
         assert session.result_cell.terminal
 
     asyncio.run(scenario())
-    (event,) = _read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
+    (event,) = read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
     assert event["status"] == "cancelled" and event["reason_code"] == reason_code
     assert event["event_seq"] == 2 and event["llm_calls"] == []
 
@@ -2703,7 +2705,7 @@ def test_first_request_group_boundaries_preserve_gating_and_cleanup(tmp_path, ro
             before = dict(events)
             await shard._open_group(group)
             assert events == before  # resume must not overwrite first-start boundaries
-            sample = forest.build_sample(leaf_state_hash=leaf, tokenizer=_FakeTokenizer())
+            sample = forest.build_sample(leaf_state_hash=leaf, tokenizer=helpers.FakeTokenizer())
             assert all(sample.metadata["agentic_trace"]["events"][key] == value for key, value in before.items())
         else:
             assert not events
