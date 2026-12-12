@@ -41,6 +41,9 @@ class BridgeShardSource:
         self.index: list[McoreParamExport] | None = None
         self.frozen_rows: frozenset[str] = frozenset()
         self._frozen_hf_names: frozenset[str] = frozenset()
+        self.ple_exports: list[tuple[str, str | None, bool, bool, int]] = []
+        self._trainable_ple_vkeys: set[str] = set()
+        self._trainable_ple_hf_names: frozenset[str] = frozenset()
         self.keys: list[str | None] = []
         self.dtypes: list[torch.dtype] = []
         self.output_dtypes: list[torch.dtype] = []
@@ -83,7 +86,28 @@ class BridgeShardSource:
             if tensor is not None and not tensor.requires_grad and tensor.device.type == "cpu":
                 frozen.add(name)
         self.frozen_rows = frozenset(sources[name] for name in frozen)
-        return {iterator._vanilla_key_map[name] for name in frozen if name in iterator._vanilla_key_map}
+        frozen_vkeys = {iterator._vanilla_key_map[name] for name in frozen if name in iterator._vanilla_key_map}
+        trainable_ple_vkeys = set(self._trainable_ple_vkeys)
+        # Also detect unfrozen PLE tables before prepare() (e.g. during auto_select PROBE_FULL)
+        # so large trainable PLE tables never consume pinned snapshot budget.
+        converter = getattr(iterator, "_bridge_converter", None)
+        if converter is not None:
+            task_map = getattr(converter, "_bridge_task_map", None) or {}
+            if not task_map and hasattr(converter, "init_tasks"):
+                try:
+                    converter.init_tasks()
+                    task_map = getattr(converter, "_bridge_task_map", None) or {}
+                except Exception:
+                    task_map = {}
+            by_obj = {id(t): vkey for vkey, t in vanilla_tensors.items()}
+            for task in task_map.values():
+                mapping = getattr(task, "mapping", None)
+                param = getattr(task, "param_weight", None)
+                if type(mapping).__name__ == "PLENGramEmbeddingMapping" and param is not None:
+                    vkey = by_obj.get(id(param))
+                    if vkey is not None:
+                        trainable_ple_vkeys.add(vkey)
+        return frozen_vkeys | trainable_ple_vkeys
 
     def _collect_frozen_hf_names(
         self, metadata_group: Any | None = None, global_names: Iterable[str] | None = None
@@ -188,8 +212,22 @@ class BridgeShardSource:
                 continue
             grp = by_name.get(name)
             if grp is None:
-                item = make_weight(name)
-                item_bytes = item.values.numel() * item.dtype.itemsize
+                value = values[name]
+                flat = value.detach().contiguous().reshape(-1)
+                shape = tuple(value.shape)
+                dtype = value.dtype
+                item_bytes = flat.numel() * dtype.itemsize
+                if max_bytes is not None and item_bytes > max_bytes:
+                    if ordinary:
+                        yield ordinary
+                        ordinary = []
+                        ordinary_bytes = 0
+                    max_elems = max(1, (max_bytes - 2 * WIRE_ALIGNMENT) // dtype.itemsize)
+                    for lo in range(0, flat.numel(), max_elems):
+                        hi = min(flat.numel(), lo + max_elems)
+                        yield [DeltaWeight(name, shape, dtype, None, flat[lo:hi], verify, False, slice_start=lo)]
+                    continue
+                item = DeltaWeight(name, shape, dtype, None, flat, verify, False)
                 if max_bytes is not None and ordinary and ordinary_bytes + item_bytes > max_bytes:
                     yield ordinary
                     ordinary = []
@@ -257,6 +295,9 @@ class BridgeShardSource:
                 frozen_rows=self.frozen_rows,
             )
 
+        ple_recs = [rec for rec in index if rec.is_ple]
+        index = [rec for rec in index if not rec.is_ple]
+
         tensors = list(
             named_params_and_buffers(args, model, convert_to_global_name=False, include_persistent_buffers=True)
         )
@@ -266,6 +307,10 @@ class BridgeShardSource:
             return (t.device, t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype)
 
         by_storage = {identity(t): key for key, t in tensors if t.numel()}
+
+        # Coordinate trainable PLE ownership & deterministic export order across all ranks.
+        self._prepare_trainable_ple(ple_recs, by_object, by_storage, identity, metadata_group)
+
         keys: list[str | None] = []
         local_types: list[torch.dtype | None] = []
         lookup_error: str | None = None
@@ -302,14 +347,22 @@ class BridgeShardSource:
                 raise ValueError("Bridge ranks disagree on weight storage dtype")
             dtypes.append(owned.pop())
 
-        # Exclude frozen host PLE HF slots globally across PP stages when validating schema.
+        # Exclude frozen host PLE HF slots and trainable PLE HF slots (streamed via iter_ple_shards)
+        # when validating ordinary projection geometry against native FULL schema.
         self._frozen_hf_names = (
             self._collect_frozen_hf_names(metadata_group, self.frozen_rows) if self.frozen_rows else frozenset()
         )
-        frozen_hf = self._frozen_hf_names
+        trainable_ple_names = frozenset(name for name, *_ in self.ple_exports)
+        self._trainable_ple_hf_names = (
+            self._collect_frozen_hf_names(metadata_group, trainable_ple_names) if trainable_ple_names else frozenset()
+        )
+        missing_ple_schema = sorted(self._trainable_ple_hf_names - set(self.schema.keys()))
+        if missing_ple_schema:
+            raise ValueError(f"Trainable PLE HF shards missing from native FULL schema: {missing_ple_schema[:8]}")
+        excluded_hf = self._frozen_hf_names | self._trainable_ple_hf_names
 
         projected = {n: tuple(shape) for rec in index for n, shape in (rec.slots or ())}
-        native = {name: shape for name, (shape, _) in self.schema.items() if name not in frozen_hf}
+        native = {name: shape for name, (shape, _) in self.schema.items() if name not in excluded_hf}
         if native != projected:
             missing = sorted(native.keys() - projected.keys())
             extra = sorted(projected.keys() - native.keys())
@@ -619,4 +672,209 @@ class BridgeShardSource:
                         max(limit, dense_budget_bytes or limit),
                         max_round_bytes,
                         gpu_budget_bytes,
+                    )
+
+        if self.ple_exports:
+            yield from self._stream_trainable_ple_chunks(current, metadata_group, device, limit)
+
+    def _prepare_trainable_ple(
+        self,
+        ple_recs: list[McoreParamExport],
+        by_object: dict[int, str],
+        by_storage: dict[tuple, str],
+        identity: Any,
+        metadata_group: Any,
+    ) -> None:
+        """Build a rank-uniform deterministic export plan for trainable PLE
+        tables."""
+        from megatron.core import parallel_state as mpu
+
+        self.ple_exports = []
+        self._trainable_ple_vkeys = set()
+        if metadata_group is None:
+            return
+        world = dist.get_world_size(metadata_group)
+        global_rank = dist.get_process_group_ranks(metadata_group)[dist.get_rank(metadata_group)]
+        pp_rank = int(mpu.get_pipeline_model_parallel_rank())
+        dp_rank = int(mpu.get_data_parallel_rank(with_context_parallel=True))
+        tp_rank = int(mpu.get_tensor_model_parallel_rank())
+
+        local_ple: dict[str, str] = {}
+        for rec in ple_recs:
+            if rec.param is None:
+                continue
+            key = by_object.get(id(rec.param)) or by_storage.get(identity(rec.param))
+            if key is None:
+                raise ValueError(f"No Actor-local weight for trainable PLE task {rec.megatron_name}")
+            local_ple[rec.megatron_name] = key
+
+        gathered: list[Any] = [None] * world
+        if world > 1:
+            dist.all_gather_object(
+                gathered, (global_rank, pp_rank, dp_rank, tp_rank, sorted(local_ple)), group=metadata_group
+            )
+        else:
+            gathered[0] = (global_rank, pp_rank, dp_rank, tp_rank, sorted(local_ple))
+
+        all_names = sorted({name for _, _, _, _, names in gathered for name in names})
+        for ple_name in all_names:
+            owners = [
+                (g_rank, p_rank, d_rank, t_rank)
+                for g_rank, p_rank, d_rank, t_rank, names in gathered
+                if ple_name in names
+            ]
+            # Pick the lowest (pp_rank, dp_rank) replica to deduplicate DP/EP copies,
+            # and elect its tp_rank==0 member as the shard representative.
+            target_pp, target_dp = min((p_rank, d_rank) for _, p_rank, d_rank, _ in owners)
+            tp_members = [
+                (t_rank, g_rank)
+                for g_rank, p_rank, d_rank, t_rank in owners
+                if p_rank == target_pp and d_rank == target_dp
+            ]
+            rep_rank = min(tp_members, key=lambda x: x[0])[1]
+            in_tp_group = ple_name in local_ple and pp_rank == target_pp and dp_rank == target_dp
+            is_rep = global_rank == rep_rank
+            local_key = local_ple.get(ple_name)
+            if local_key is not None:
+                self._trainable_ple_vkeys.add(local_key)
+            self.ple_exports.append((ple_name, local_key, in_tp_group, is_rep, rep_rank))
+
+    def _stream_trainable_ple_chunks(
+        self,
+        current: Mapping[str, torch.Tensor],
+        metadata_group: Any,
+        device: torch.device,
+        max_bytes: int,
+    ) -> Iterator[list[DeltaWeight]]:
+        """Stream trainable PLE tables via TP-coordinated ``iter_ple_shards``
+        and bounded dense slices."""
+        from relax.distributed.delta_weight_sync.driver import ShardDeltaExporter
+
+        ranks = dist.get_process_group_ranks(metadata_group)
+        root_global = ranks[0]
+        group_rank = dist.get_rank(metadata_group)
+        is_root = group_rank == 0
+        converter = self.iterator._bridge_converter
+
+        def _yield_bounded_slices(
+            b_name: str,
+            b_shape: tuple[int, ...],
+            b_dtype_str: str,
+            n_chunks: int,
+            max_elems: int,
+            *,
+            flat: torch.Tensor | None,
+            is_rep: bool,
+            rep_rank: int,
+        ) -> Iterator[list[DeltaWeight]]:
+            b_dtype = getattr(torch, b_dtype_str)
+            total = int(torch.Size(b_shape).numel())
+            chunked = n_chunks > 1
+            for c_idx in range(n_chunks):
+                lo = c_idx * max_elems
+                hi = min(total, lo + max_elems)
+                # Pre-P2P allocation & error vote so rep never stalls in dist.send on root OOM.
+                prep_err: BaseException | None = None
+                recv_buf: torch.Tensor | None = None
+                send_buf: torch.Tensor | None = None
+                try:
+                    if is_root and not is_rep:
+                        recv_buf = torch.empty(hi - lo, dtype=b_dtype, device="cpu")
+                    elif is_rep and not is_root:
+                        assert flat is not None
+                        send_buf = flat[lo:hi].to(device="cpu").contiguous()
+                except BaseException as exc:
+                    prep_err = exc
+                ShardDeltaExporter._sync_group_error(metadata_group, group_rank, prep_err)
+
+                if is_rep and not is_root:
+                    assert send_buf is not None
+                    dist.send(send_buf, dst=root_global, group=metadata_group)
+                elif is_root and not is_rep:
+                    assert recv_buf is not None
+                    dist.recv(recv_buf, src=rep_rank, group=metadata_group)
+
+                # Post-P2P device staging & error vote so peers never hang in driver._sync_group_error.
+                move_err: BaseException | None = None
+                chunk_t: torch.Tensor | None = None
+                try:
+                    if is_rep and is_root:
+                        assert flat is not None
+                        chunk_t = flat[lo:hi].to(device=device)
+                    elif is_root:
+                        assert recv_buf is not None
+                        chunk_t = recv_buf.to(device=device)
+                except BaseException as exc:
+                    move_err = exc
+                ShardDeltaExporter._sync_group_error(metadata_group, group_rank, move_err)
+
+                if is_root:
+                    assert chunk_t is not None
+                    yield [DeltaWeight(b_name, b_shape, b_dtype, None, chunk_t, slice_start=lo if chunked else None)]
+                else:
+                    yield []
+
+        for ple_name, local_key, in_tp_group, is_rep, rep_rank in self.ple_exports:
+            if in_tp_group:
+                assert local_key is not None
+                local_tensor = current[local_key].detach()
+                for hf_name, shard in converter.iter_ple_shards(ple_name, local_tensor, all_pp_stages=False):
+                    flat: torch.Tensor | None = None
+                    if is_rep:
+                        try:
+                            flat = shard.detach().contiguous().reshape(-1)
+                            if flat.is_floating_point() and not torch.isfinite(flat).all():
+                                meta_box: list[Any] = [("__error__", f"Nonfinite trainable PLE shard: {hf_name}")]
+                            else:
+                                shape = tuple(shard.shape)
+                                dtype = shard.dtype
+                                dtype_str = str(dtype).removeprefix("torch.")
+                                max_elems = max(1, (max_bytes - 2 * WIRE_ALIGNMENT) // dtype.itemsize)
+                                n_chunks = (flat.numel() + max_elems - 1) // max_elems
+                                meta_box = [(hf_name, shape, dtype_str, n_chunks, max_elems)]
+                        except BaseException as exc:
+                            flat = None
+                            meta_box = [
+                                (
+                                    "__error__",
+                                    f"Trainable PLE prepare failed for {hf_name}: {type(exc).__name__}: {exc}",
+                                )
+                            ]
+                    else:
+                        meta_box = [None]
+                    del shard
+                    dist.broadcast_object_list(meta_box, src=rep_rank, group=metadata_group)
+                    if meta_box[0] is not None and meta_box[0][0] == "__error__":
+                        raise ValueError(meta_box[0][1])
+                    b_name, b_shape, b_dtype_str, n_chunks, max_elems = meta_box[0]
+                    yield from _yield_bounded_slices(
+                        b_name,
+                        b_shape,
+                        b_dtype_str,
+                        n_chunks,
+                        max_elems,
+                        flat=flat,
+                        is_rep=is_rep,
+                        rep_rank=rep_rank,
+                    )
+                end_box: list[Any] = [None]
+                dist.broadcast_object_list(end_box, src=rep_rank, group=metadata_group)
+            else:
+                while True:
+                    meta_box = [None]
+                    dist.broadcast_object_list(meta_box, src=rep_rank, group=metadata_group)
+                    if meta_box[0] is None:
+                        break
+                    if meta_box[0][0] == "__error__":
+                        raise ValueError(meta_box[0][1])
+                    b_name, b_shape, b_dtype_str, n_chunks, max_elems = meta_box[0]
+                    yield from _yield_bounded_slices(
+                        b_name,
+                        b_shape,
+                        b_dtype_str,
+                        n_chunks,
+                        max_elems,
+                        flat=None,
+                        is_rep=False,
+                        rep_rank=rep_rank,
                     )

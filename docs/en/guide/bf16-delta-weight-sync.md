@@ -58,5 +58,5 @@ Alternatively, `memory_weight_sync_config` may point to a JSON file path contain
 ## Supported Models & Current Scope
 
 - **Supported**: Dense and MoE Megatron-to-SGLang models converted through `BridgeConverter` (verified on Qwen3.5 dense/MoE, DeepSeek V4 Flash, Gemma4, Qwen3.8-Flash-Next, and Qwen4-35B-A3B).
-- **Frozen PLE tables**: Models with host-offloaded frozen PLE embeddings (`QWEN38_PLE_CPU_OFFLOAD=1` or `--qwen-ple-skip-frozen-sync`) automatically skip frozen PLE parameters across all PP stages. Trainable PLE synchronization is layered in a follow-up PR.
+- **Frozen & trainable PLE tables**: Models with host-offloaded frozen PLE embeddings (`QWEN38_PLE_CPU_OFFLOAD=1` or `--qwen-ple-skip-frozen-sync`) automatically skip frozen PLE parameters across all PP stages. When PLE is trainable (`QWEN38_PLE_CPU_OFFLOAD=0`, unfrozen), `BridgeShardSource` streams full HF PLE shards in deterministic TP-coordinated order via `BridgeConverter.iter_ple_shards()` using bounded slices and reassembles each complete shard on the receiver before invoking `model.load_weights`, while all other parameters remain on sparse delta.
 - **Verification**: Set `verify_every: 1` during bring-up to validate 100% bit-exact parity across every rollout GPU, then set `verify_every: 0` for production training.

@@ -50,6 +50,7 @@ class DeltaWeight:
     values: torch.Tensor
     verify: bool = False
     atomic: bool = False
+    slice_start: int | None = None
 
     @property
     def full(self) -> bool:
@@ -95,7 +96,9 @@ def encode(
     if not items:
         raise ValueError("A wire frame requires at least one tensor")
     if atomic:
-        if any(not w.full or w.dtype != items[0].dtype for w in items) or len({w.name for w in items}) != len(items):
+        if any(not w.full or w.slice_start is not None or w.dtype != items[0].dtype for w in items) or len(
+            {w.name for w in items}
+        ) != len(items):
             raise ValueError("An atomic loader group requires unique, same-dtype dense weights")
     all_dense = all(w.full for w in items)
     frame_limit = max(max_bytes, dense_max_bytes) if all_dense and dense_max_bytes is not None else max_bytes
@@ -129,22 +132,28 @@ def encode(
                 ):
                     raise ValueError(f"Invalid int32 positions or sparse dtype for {w.name}")
                 indices.append(pos)
+            elif w.slice_start is not None:
+                total = math.prod(w.shape)
+                if type(w.slice_start) is not int or w.slice_start < 0 or nnz <= 0 or w.slice_start + nnz > total:
+                    raise ValueError(f"Invalid dense slice bounds for {w.name}: start={w.slice_start} nnz={nnz}")
             elif nnz != math.prod(w.shape):
                 raise ValueError(f"Incomplete dense weight for {w.name}")
             stop = pos_bytes if dense else pos_bytes + 4 * nnz
-            entries.append(
-                dict(
-                    name=w.name,
-                    dtype=dtype_str,
-                    shape=list(w.shape),
-                    pos_start=pos_bytes,
-                    pos_end=stop,
-                    val_start=count,
-                    val_end=count + nnz,
-                    full=dense,
-                    count=nnz,
-                )
+            entry = dict(
+                name=w.name,
+                dtype=dtype_str,
+                shape=list(w.shape),
+                pos_start=pos_bytes,
+                pos_end=stop,
+                val_start=count,
+                val_end=count + nnz,
+                full=dense,
+                count=nnz,
             )
+            if w.slice_start is not None:
+                entry["slice_start"] = w.slice_start
+                entry["slice_end"] = w.slice_start + nnz
+            entries.append(entry)
             values.append(w.values)
             count += nnz
             pos_bytes = stop

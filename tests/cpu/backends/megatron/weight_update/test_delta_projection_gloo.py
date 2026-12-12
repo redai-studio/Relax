@@ -19,7 +19,6 @@ from relax.backends.megatron.weight_update.delta_weight_sync.projection import (
     build_export_index,
 )
 from relax.backends.megatron.weight_update.fusion import fusion_groups
-from relax.distributed.delta_weight_sync.driver import NativeFullFallback
 
 
 def _free_port() -> int:
@@ -135,17 +134,22 @@ def test_build_export_index_skips_frozen_ple_and_falls_back_on_trainable_ple(mon
             "model.ple.shard_0.weight": ((4, 4), torch.bfloat16),
         }
 
-        # Trainable PLE triggers NativeFullFallback in PR 2.
-        with pytest.raises(NativeFullFallback, match="Trainable PLE table"):
-            build_export_index(
-                bridge,
-                [],
-                {},
-                metadata_group=gloo_group,
-                postprocess=lambda _n, out: out,
-                postprocess_preserves_bits=lambda _n, _hf: True,
-                native_schema=schema,
-            )
+        # Trainable PLE is tagged with is_ple=True for TP-coordinated shard streaming.
+        index_trainable = build_export_index(
+            bridge,
+            [],
+            {},
+            metadata_group=gloo_group,
+            postprocess=lambda _n, out: out,
+            postprocess_preserves_bits=lambda _n, _hf: True,
+            native_schema=schema,
+        )
+        assert [r.megatron_name for r in index_trainable] == [
+            "decoder.layers.0.linear.weight",
+            "decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight",
+        ]
+        assert index_trainable[0].is_ple is False
+        assert index_trainable[1].is_ple is True
 
         # Frozen PLE in frozen_rows is cleanly skipped while linear parameter is indexed.
         index = build_export_index(

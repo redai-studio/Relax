@@ -58,5 +58,5 @@ memory_weight_sync_config:
 ## 适用范围与验收建议
 
 - **适用模型**：支持所有通过 `BridgeConverter` 导出权重的稠密与 MoE Megatron-SGLang 模型（已在 Qwen3.5 稠密/MoE、DeepSeek V4 Flash、Gemma4、Qwen3.8-Flash-Next 及 Qwen4-35B-A3B 完成实机验证）。
-- **冻结 PLE 词表**：启用主机端卸载冻结 PLE（`QWEN38_PLE_CPU_OFFLOAD=1` 或 `--qwen-ple-skip-frozen-sync`）时，各 PP 阶段自动跳过冻结 PLE 同步；可训练 PLE 同步将在后续叠层 PR 中提供。
+- **冻结与可训练 PLE 词表**：启用主机端卸载冻结 PLE（`QWEN38_PLE_CPU_OFFLOAD=1` 或 `--qwen-ple-skip-frozen-sync`）时，各 PP 阶段自动跳过冻结 PLE 同步；当开启可训练 PLE（`QWEN38_PLE_CPU_OFFLOAD=0` 且未冻结）时，发送端按全 TP 确定性顺序调用 `BridgeConverter.iter_ple_shards()` 按受限分块流式导出 PLE 分片，接收端先重组为完整 HuggingFace PLE 分片再单次交给 `model.load_weights`，其余常规参数继续走稀疏增量。
 - **联调与生产配置**：新模型上线联调建议先设 `verify_every: 1` 核验全推理卡 100% 逐字节一致，生产训练切换回 `verify_every: 0` 以获得最佳同步性能。

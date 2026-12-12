@@ -53,6 +53,7 @@ class _ActivePublication:
     verifier: InstalledWeightVerifier | None = None
     receive_slab: torch.Tensor | None = None
     decode_workspace: torch.Tensor | None = None
+    reassembly: dict[str, tuple[torch.Tensor, int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -284,10 +285,18 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
                 state.active.verifier = InstalledWeightVerifier(model)
 
             for spec, positions, values in frame_flushes(directory, raw):
-                apply_flush(model, spec, positions, values, decode_workspace=state.active.decode_workspace)
+                apply_flush(
+                    model,
+                    spec,
+                    positions,
+                    values,
+                    decode_workspace=state.active.decode_workspace,
+                    reassembly=state.active.reassembly,
+                )
                 if state.active.seed and state.active.schema is not None:
                     for p in spec["params"]:
-                        state.active.schema[p["name"]] = (list(p["shape"]), str(p["dtype"]))
+                        if "slice_start" not in p or int(p["slice_end"]) == math.prod(p["shape"]):
+                            state.active.schema[p["name"]] = (list(p["shape"]), str(p["dtype"]))
 
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -376,6 +385,8 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
                 raise RuntimeError(
                     f"Finalize frame count mismatch: received {active.frames}, expected {expected_frames}"
                 )
+            if active.reassembly:
+                raise RuntimeError(f"Incomplete reassembled tensors at finalize: {sorted(active.reassembly)}")
             if active.seed and active.schema is not None:
                 got_digest = schema_digest(active.schema)
                 if got_digest != cmd.get("schema_digest") or len(active.schema) != int(cmd.get("schema_count", -1)):
