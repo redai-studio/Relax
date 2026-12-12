@@ -97,6 +97,7 @@ cuda = [
     { include-group = "gpu" },
     "transformers==5.23.0",  # Qwen3.8 support in the patched SGLang runtime.
     "hydra-core",
+    "pillow<12",  # MoviePy 2.2.1 from the SGLang diffusion extra.
     "protobuf<7",  # CUTLASS DSL and the gRPC clients must agree on Protobuf 6.
     "grpcio-tools",
     "grpcio-health-checking",
