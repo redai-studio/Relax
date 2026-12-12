@@ -211,9 +211,8 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
 def validate_fsdp_turbo_args(args) -> None:
     """Validate Relax args without importing ``fsdp_turbo`` during parsing.
 
-    Only colocated, critic-free/KL-free GRPO and SFT are supported. Actor
-    offload is a no-op because sharded weights stay resident; static memory
-    must be budgeted with ``--sglang-mem-fraction-static``.
+    Only colocated, critic-free/KL-free GRPO and SFT are supported. GRPO can
+    offload training shards between phases when FSDP CPU offload is disabled.
     """
     from relax.algorithms import algorithm_needs_critic
 

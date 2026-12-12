@@ -35,6 +35,7 @@ from relax.backends.fsdp_turbo.model_utils import (
     sft_microbatch_nll_stats,
     sft_step_supervised_tokens,
 )
+from relax.backends.fsdp_turbo.train_offload import HostBackups, model_storages, optimizer_storages
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, load_turbo_config, validate_turbo_config
 from relax.backends.fsdp_turbo.weight_update import FSDPTurboUpdateWeight
 from relax.distributed.ray.train_actor import TrainRayActor
@@ -51,7 +52,7 @@ from relax.utils.data.stream_dataloader import (
     get_data_from_transfer_queue,
     post_process_rollout_data,
 )
-from relax.utils.device import make_current_torch_device
+from relax.utils.device import get_torch_device_module, make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -168,6 +169,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if hasattr(self.turbo.model, "gradient_checkpointing_enable"):
             self.turbo.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         self.turbo.train()
+        self._phase_offload = (
+            args.offload_train and not is_sft_mode(args) and not turbo_config.distributed.fsdp_plan.cpu_offload
+        )
+        self._model_backup = HostBackups()
+        self._optimizer_backup = HostBackups()
         self._init_optimizer(args, turbo_config)
 
         from fsdp_turbo.distributed.parallel_state import get_parallel_state
@@ -447,6 +453,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             raise ValueError("fsdp_turbo requires matching visual forward participation across ranks per microbatch")
 
     def _train_actor(self, rollout_id: int, rollout_data: dict) -> None:
+        self.wake_up()
         # Close stale half-open intervals before starting full-step train so a prior exception cannot
         # leave timer state that masks the next error.
         if "train" in Timer().start_time:
@@ -895,6 +902,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     def update_weights(self) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
+        if self._phase_offload:
+            self._model_backup.restore()
+            self._offload_optimizer()
+            dist.barrier(group=get_gloo_group())
         if self.args.offload_rollout or self.args.use_fault_tolerance:
             recovery_error = [None]
             if dist.get_rank() == 0:
@@ -924,6 +935,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             if dist.get_rank() == 0:
                 ray.get(self.rollout_manager.clear_num_new_engines.remote())
         self.weight_updater.update_weights()
+        if self._phase_offload:
+            self.sleep()
+            dist.barrier(group=get_gloo_group())
         # Warm KV and graph regions for the next generate round.
         if self.args.offload_rollout and dist.get_rank() == 0:
             ray.get(self.rollout_manager.onload_kv.remote())
@@ -931,19 +945,29 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
         if self.args.debug_rollout_only or self.role != "actor":
             return
+        if self._model_backup.copies or self._optimizer_backup.copies:
+            raise RuntimeError("Save Turbo checkpoints during the training phase, before rollout offload")
         save_checkpoint(
             self.args, rollout_id, self.turbo, self.optimizer, self.hf_config, self.tokenizer, self.lr_scheduler
         )
 
+    def _offload_optimizer(self) -> None:
+        device = get_torch_device_module()
+        device.synchronize()
+        # A shared allocation must stay readable until the weight push completes.
+        self._optimizer_backup.offload(optimizer_storages(self.optimizer) - model_storages(self.turbo))
+        device.empty_cache()
+
     def sleep(self, tags=None) -> None:
-        logger.warning(
-            "[fsdp_turbo] sleep() is a no-op: sharded train weights stay resident. "
-            "Budget --sglang-mem-fraction-static so engine + train sides fit together."
-        )
+        if self._phase_offload:
+            self._offload_optimizer()
+            self._model_backup.offload(model_storages(self.turbo))
+            get_torch_device_module().empty_cache()
 
     def wake_up(self, tags=None) -> None:
-        # Resident sharded weights need no reload.
-        logger.warning("[fsdp_turbo] wake_up() is a no-op: sharded train weights stay resident.")
+        if self._phase_offload:
+            self._model_backup.restore()
+            self._optimizer_backup.restore()
 
     def _get_parallel_config(self) -> dict:
         return self.train_parallel_config
