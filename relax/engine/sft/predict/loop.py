@@ -19,12 +19,12 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from relax.engine.sft.dataset.chat_template import _merge_per_sample_kwargs, _to_chat_messages
+from relax.engine.sft.dataset.chat_template import _ASSISTANT_MASKED_ROLES, _prepare_sft_chat, _to_chat_messages
 from relax.engine.sft.dataset.glm_chat_template_patch import (
     align_glm_tool_media,
     has_reorderable_tool_media,
+    is_glm_chat_template,
     patch_glm53_thinking_template,
-    try_patch_glm53_chat_template,
     validate_glm53_enable_thinking,
 )
 from relax.engine.sft.dataset.sample import CanonicalSample
@@ -69,30 +69,21 @@ def _build_multimodal_inputs(sample: CanonicalSample) -> dict | None:
     }
 
 
+def _split_eval_sample(sample: CanonicalSample) -> tuple[CanonicalSample, str]:
+    """Drop the target before resolving options from the history."""
+    for index in range(len(sample.messages) - 1, -1, -1):
+        message = sample.messages[index]
+        if message.role in _ASSISTANT_MASKED_ROLES:
+            content = message.content
+            reference = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            return replace(sample, messages=sample.messages[:index]), reference
+    return sample, ""
+
+
 def split_prompt_and_reference(sample: CanonicalSample) -> tuple[list[dict], str]:
-    """Drop the trailing assistant turn and return ``(prompt_messages,
-    reference_text)``.
-
-    ``prompt_messages`` is OpenAI-style ``[{"role": ..., "content": ...}]`` with
-    everything up to (not including) the LAST assistant message.
-
-    ``reference`` is the dropped assistant message's content. List-of-parts
-    content (e.g. multimodal) is JSON-serialized so the JSONL line stays
-    valid; downstream consumers can parse it back if they care.
-    """
-    messages = sample.messages
-    last_assistant_idx = -1
-    for i in range(len(messages) - 1, -1, -1):
-        if messages[i].role == "assistant":
-            last_assistant_idx = i
-            break
-    if last_assistant_idx < 0:
-        prompt_messages = [{"role": m.role, "content": m.content} for m in messages]
-        return prompt_messages, ""
-    prompt_messages = [{"role": m.role, "content": m.content} for m in messages[:last_assistant_idx]]
-    ref_content = messages[last_assistant_idx].content
-    reference = ref_content if isinstance(ref_content, str) else json.dumps(ref_content, ensure_ascii=False)
-    return prompt_messages, reference
+    """Return the OpenAI prompt messages and the final response as text."""
+    prompt, reference = _split_eval_sample(sample)
+    return _to_chat_messages(prompt), reference
 
 
 def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> list[tuple[str, str, dict | None]]:
@@ -182,33 +173,34 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
             except Exception:
                 logger.exception(f"render_eval_prompts: load failed for idx={idx}; skipping.")
                 continue
-            prompt_msgs, reference = split_prompt_and_reference(sample)
+            sample, reference = _split_eval_sample(sample)
             try:
-                sample_kwargs = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
-                template = sample_kwargs.get("chat_template") or getattr(tokenizer, "chat_template", None)
-                patch_result = try_patch_glm53_chat_template(sample, template, sample_kwargs)
-                template_kwargs = {}
-                if patch_result is not None:
-                    prompt_msgs = _to_chat_messages(sample)[: len(prompt_msgs)]
-                    template_kwargs = dict(
-                        patch_result.kwargs,
-                        chat_template=patch_result.template,
-                        continue_final_message=False,
-                        return_assistant_tokens_mask=False,
-                    )
-                template_kwargs.update(tools=sample.tools, tokenize=False, add_generation_prompt=True)
+                prompt_msgs, template_kwargs = _prepare_sft_chat(
+                    sample,
+                    tokenizer=tokenizer,
+                    apply_chat_template_kwargs=apply_chat_template_kwargs,
+                    last_turn_only=getattr(config, "sft_loss_last_turn_only", False),
+                )
+                template_kwargs.update(
+                    tools=sample.tools,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    continue_final_message=False,
+                    return_assistant_tokens_mask=False,
+                )
                 prompt = tokenizer.apply_chat_template(prompt_msgs, **template_kwargs)
                 if sample.images or sample.videos or sample.audios:
                     # Only send media belonging to the retained prompt turns.
                     media = collect_message_multimodal_data(prompt_msgs)
                     sample = replace(
                         sample,
-                        messages=sample.messages[: len(prompt_msgs)],
                         images=media["image"],
                         videos=media["video"],
                         audios=media["audio"],
                     )
-                    if patch_result is not None and has_reorderable_tool_media(sample):
+                    if has_reorderable_tool_media(sample) and is_glm_chat_template(
+                        template_kwargs.get("chat_template") or getattr(tokenizer, "chat_template", None)
+                    ):
                         sample = align_glm_tool_media(
                             sample,
                             prompt_msgs,

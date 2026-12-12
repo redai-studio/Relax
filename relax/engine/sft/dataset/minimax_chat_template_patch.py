@@ -2,6 +2,7 @@
 
 """Enable assistant-response masks for MiniMax-M3 chat templates."""
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -27,7 +28,30 @@ def try_patch_minimax_chat_template(
     header = "{{- bos_token ~ 'ai' ~ '\\n' }}"
     if not start_marker or not end_marker or block.count(header) != 1 or block.count(eos) != 1:
         raise ValueError("Cannot identify MiniMax assistant header and end-of-turn boundaries.")
-    block = block.replace(header, header + "{%- set reply -%}")
+    resolved = dict(kwargs)
+    enabled = resolved.get("enable_thinking")
+    if enabled is not None:
+        if not isinstance(enabled, bool):
+            raise ValueError("MiniMax enable_thinking must be true or false")
+        # The native M3.1 template hard-codes adaptive mode.
+        mode = "enabled" if enabled else "disabled"
+        before = re.sub(
+            r"Current thinking mode: adaptive\.[^'\\]*", f"Current thinking mode: {mode}.", before, count=1
+        )
+
+    prefix = ""
+    if enabled is False:
+        resolved.pop("reasoning_effort", None)
+        resolved.pop("effort", None)
+        # Keep the native parsing of embedded reasoning and content. Replace
+        # only the rendered reasoning block by the same prefill used at decode.
+        prefix = "{{- think_end_token }}"
+        thought = "{{- think_begin_token ~ reasoning_content ~ think_end_token }}"
+        if block.count(prefix) != 1 or block.count(thought) != 1:
+            raise ValueError("Cannot identify the MiniMax thinking prefix.")
+        block = block.replace(thought, "").replace(prefix, "")
+        rest = rest.replace(header, header + prefix)
+    block = block.replace(header, header + prefix + "{%- set reply -%}")
     # The template may strip leading system messages or rebuild each message.
     # Assistant order stays unchanged, so select by turn rather than message fields.
     block = block.replace(
@@ -41,6 +65,6 @@ def try_patch_minimax_chat_template(
     learn = [message.learn for message in sample.messages if message.role in ("assistant", "function_call")]
     return TemplatePatchResult(
         "{% set turn = namespace(index=0) %}" + before + start_marker + block + end_marker + rest,
-        {**kwargs, _ASSISTANT_LEARN: learn},
+        {**resolved, _ASSISTANT_LEARN: learn},
         "minimax_m3_assistant",
     )

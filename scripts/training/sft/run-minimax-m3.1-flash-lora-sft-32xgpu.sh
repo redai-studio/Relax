@@ -8,6 +8,8 @@
 # TRAIN_FILE is relative to DATA_DIR and defaults to minimax-m3.1-flash-sft.jsonl.
 # JSONL rows use OpenAI messages and optional tools. For tool turns, put calls in
 # assistant.tool_calls before the tool replies. Inline JSON in content is plain text.
+# Set metadata.apply_chat_template_kwargs.enable_thinking per row to override
+# adaptive mode. With false, the prompt includes </mm:think> and loss starts after it.
 # For images, match each <image> in messages to a path in images, in order.
 # With MODEL_DIR, DATA_DIR, SAVE_DIR and RAY_ADDRESS set, run image SFT with
 #   TRAIN_FILE=train.jsonl MULTIMODAL_KEYS='{"image":"images"}' EXP_NAME=minimax-image-lora \

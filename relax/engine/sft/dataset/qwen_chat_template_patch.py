@@ -37,6 +37,13 @@ _QWEN_ASSISTANT_RENDER_BLOCK = "\n".join(
         "        {%- endif %}",
     )
 )
+# In non-thinking mode the generation prompt already contains the empty
+# block. Keep real reasoning and the answer (including whitespace) intact.
+_QWEN_GENERATION_START = (
+    "        {%- set relax_prefill = relax_has_visible_thinking and enable_thinking is false and not reasoning_content %}"
+    "{%- if relax_prefill %}{{- '\\n</think>\\n\\n' }}{%- endif %}"
+    "{%- generation %}"
+)
 _QWEN_ASSISTANT_GENERATION_RENDER_BLOCK = "\n".join(
     (
         f"        {_QWEN_VISIBLE_THINKING_SET}",
@@ -45,9 +52,9 @@ _QWEN_ASSISTANT_GENERATION_RENDER_BLOCK = "\n".join(
         "        {%- else %}",
         "            {{- '<|im_start|>' + message.role + '\\n' }}",
         "        {%- endif %}",
-        "        {%- generation %}",
+        _QWEN_GENERATION_START,
         "        {%- if relax_has_visible_thinking %}",
-        "            {{- reasoning_content + '\\n</think>\\n\\n' + content }}",
+        "            {{- ('' if relax_prefill else reasoning_content + '\\n</think>\\n\\n') + content }}",
         "        {%- else %}",
         "            {{- content }}",
         "        {%- endif %}",
@@ -81,9 +88,9 @@ _QWEN_COMPACT_ASSISTANT_GENERATION_RENDER_BLOCK = "\n".join(
         "        {%- else %}",
         "            {{- '<|im_start|>' + message.role + '\\n' }}",
         "        {%- endif %}",
-        "        {%- generation %}",
+        _QWEN_GENERATION_START,
         "        {%- if relax_has_visible_thinking %}",
-        "            {{- reasoning_content.strip('\\n') + '\\n</think>\\n\\n' + content.lstrip('\\n') }}",
+        "            {{- ('' if relax_prefill else reasoning_content.strip('\\n') + '\\n</think>\\n\\n') + content.lstrip('\\n') }}",
         "        {%- else %}",
         "            {{- content }}",
         "        {%- endif %}",

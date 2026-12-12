@@ -1047,13 +1047,16 @@ def _render_per_message_fallback(
         if msg.role == "assistant" and not message_selection_only:
             reasoning = msgs[msg_idx].get("reasoning_content")
             # A literal closing tag at the start of structured reasoning can look like an empty block.
-            think_end = (
-                _empty_think_region_end(rendered_text, content_start, span_end)
-                if ignore_empty_think
-                and dialect is _CHATML
-                and not (mask_reasoning and reasoning and reasoning.strip())
-                else -1
-            )
+            think_end = -1
+            if dialect is _CHATML and not (mask_reasoning and reasoning and reasoning.strip()):
+                if ignore_empty_think:
+                    think_end = _empty_think_region_end(rendered_text, content_start, span_end)
+                elif extra_kwargs.get("enable_thinking") is False:
+                    # Preserve whitespace belonging to the answer after the exact prefill.
+                    for prefix in (_NON_THINKING_PREFIX, "<think></think>"):
+                        if rendered_text.startswith(prefix, content_start):
+                            think_end = content_start + len(prefix)
+                            break
             if think_end >= 0:
                 # empty `<think>…</think>` region (plus trailing whitespace)
                 # stays out of the loss.
@@ -1539,6 +1542,28 @@ def render_with_loss_mask(
     )
 
 
+def _prepare_sft_chat(
+    sample: CanonicalSample,
+    *,
+    tokenizer: Any,
+    apply_chat_template_kwargs: dict | None,
+    last_turn_only: bool,
+) -> tuple[list[dict[str, Any]], dict]:
+    """Prepare SFT history and template options for training or prediction."""
+    patch_result = _resolve_sft_template_kwargs(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+    )
+    return _prepare_chat_messages(
+        sample,
+        patch_result.kwargs,
+        last_turn_only=last_turn_only,
+        normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
+        normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
+    )
+
+
 def render_to_text(
     sample: CanonicalSample,
     *,
@@ -1558,17 +1583,11 @@ def render_to_text(
         return tokenizer.apply_chat_template(
             request["messages"], tools=request["tools"], tokenize=False, **request["kwargs"]
         )
-    patch_result = _resolve_sft_template_kwargs(
+    messages, template_kwargs = _prepare_sft_chat(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
-    )
-    messages, template_kwargs = _prepare_chat_messages(
-        sample,
-        patch_result.kwargs,
         last_turn_only=last_turn_only,
-        normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
-        normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
     )
     return tokenizer.apply_chat_template(
         messages,
