@@ -178,6 +178,10 @@ def test_chat_protocol_surfaces_check_messages_field_paths() -> None:
     ("payload", "path"),
     [
         (
+            {"input": [{"role": "assistant", "content": [{"type": "unsupported"}]}]},
+            "input[0].content",
+        ),
+        (
             {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": ""}]}]},
             "input[0].content[0].image_url",
         ),

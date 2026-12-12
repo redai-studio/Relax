@@ -21,16 +21,23 @@ pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
 
 
 @pytest.mark.parametrize(
-    ("rollout_only", "lora_rank", "merged", "expected"),
-    [(False, 0, False, "0"), (False, 8, True, "0"), (False, 8, False, None), (True, 0, False, "1")],
+    ("loss_type", "rollout_only", "lora_rank", "merged", "expected"),
+    [
+        ("policy_loss", False, 0, False, "0"),
+        ("policy_loss", False, 8, True, "0"),
+        ("policy_loss", False, 8, False, None),
+        ("policy_loss", True, 0, False, "1"),
+        ("sft", False, 0, False, "0"),
+    ],
 )
 def test_minimax_policy_passes_fusion_override_at_launch(
-    monkeypatch, sglang_engine_module, rollout_only, lora_rank, merged, expected
+    monkeypatch, sglang_engine_module, loss_type, rollout_only, lora_rank, merged, expected
 ):
     module = sglang_engine_module
     engine = object.__new__(module.SGLangEngine)
     engine.args = SimpleNamespace(
-        loss_type="policy_loss",
+        loss_type=loss_type,
+        sft_predict_interval=1 if loss_type == "sft" else None,
         debug_rollout_only=rollout_only,
         lora_rank=lora_rank,
         lora_merge_mode=merged,

@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl import MiniMaxM3VisionAttention, MiniMaxM3VLModel
+from megatron.bridge.utils.common_utils import slice_batch_for_context_parallel
+from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
 
 
 if TYPE_CHECKING:
@@ -43,10 +45,6 @@ class MiniMaxM31VLModel(MiniMaxM3VLModel):
         padding_mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        # Padding is at the end of each causal THD document. Relax already
-        # excludes these rows in its rank-local loss mask. Bridge accepts only
-        # global inputs here and has no padding_mask argument.
-        del padding_mask
         if pixel_values_videos is not None or video_grid_thw is not None:
             raise ValueError("MiniMax-M3.1-Flash SFT supports text and image inputs.")
         # Bridge segments attention by image and reads grid dimensions on the host.
@@ -54,26 +52,51 @@ class MiniMaxM31VLModel(MiniMaxM3VLModel):
             image_grid_thw = grid_thws
         if image_grid_thw is not None and image_grid_thw.device.type != "cpu":
             raise ValueError("MiniMax requires the host image grid for vision encoding.")
-        if not self.pre_process and self.config._pg_collection.cp.size() > 1:
-            # Bridge needs a full-length reference on stages without embeddings.
-            # THD RoPE derives positions from cu_seqlens.
-            assert input_ids is not None and packed_seq_params is not None
-            bounds = packed_seq_params.cu_seqlens_q_cpu
-            positions = torch.arange(packed_seq_params.max_seqlen_q, device=input_ids.device)
-            position_ids = torch.cat(
-                [positions[: end - start] for start, end in zip(bounds[:-1], bounds[1:], strict=True)]
-            ).unsqueeze(0)
+        groups = self.config._pg_collection
+        if self.pre_process:
+            if inputs_embeds is None:
+                if input_ids is None:
+                    raise ValueError("MiniMax requires input_ids or inputs_embeds on the first pipeline stage.")
+                inputs_embeds = self.language_model.embedding(input_ids=input_ids, position_ids=None).transpose(0, 1)
+            if pixel_values is not None:
+                if input_ids is None or image_grid_thw is None:
+                    raise ValueError("MiniMax requires input_ids and image_grid_thw with pixel_values.")
+                features = self.get_image_features(pixel_values, image_grid_thw)
+                mask = input_ids == self.config.image_token_id
+                torch._assert_async(
+                    mask.sum() == features.shape[0], "MiniMax image feature count does not match placeholder tokens."
+                )
+                inputs_embeds = inputs_embeds.masked_scatter(mask.unsqueeze(-1), features.to(inputs_embeds))
+            inputs_embeds = inputs_embeds.transpose(0, 1).contiguous()
         if labels is None:
             # Relax SFT consumes the batch mask when computing its external loss.
             loss_mask = None
-        return super().forward(
-            input_ids=input_ids,
+        # Later PP stages can have only a CP-local padding mask and no global
+        # sequence tensors. THD RoPE uses the packed document boundaries.
+        if inputs_embeds is not None or labels is not None or position_ids is not None:
+            inputs_embeds, labels, loss_mask, position_ids, attention_mask = slice_batch_for_context_parallel(
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                loss_mask=loss_mask,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                packed_seq_params=packed_seq_params,
+                pg_collection=groups,
+            )
+        if self.config.sequence_parallel:
+            if inputs_embeds is not None:
+                inputs_embeds = scatter_to_sequence_parallel_region(inputs_embeds, group=groups.tp)
+            if padding_mask is not None:
+                # Relax already sliced this mask by CP. With decoder_input or
+                # on later PP stages, GPT expects the local SP shard as well.
+                padding_mask = padding_mask.chunk(groups.tp.size(), dim=1)[groups.tp.rank()].contiguous()
+
+        output = self.language_model(
+            input_ids=None,
+            decoder_input=inputs_embeds,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            pixel_values=pixel_values,
-            image_grid_thw=image_grid_thw,
-            mm_token_type_ids=mm_token_type_ids,
+            padding_mask=padding_mask,
             labels=labels,
             inference_context=inference_context,
             runtime_gather_output=runtime_gather_output,
@@ -83,12 +106,13 @@ class MiniMaxM31VLModel(MiniMaxM3VLModel):
             loss_mask=loss_mask,
             **kwargs,
         )
+        return (output, loss_mask) if loss_mask is not None else output
 
     def _project_vision(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         project = super()._project_vision
         if _SEGMENTED_VISION or grid_thw.size(0) == 1:
             return project(pixel_values, grid_thw)
-        # Older Bridge runs unmasked attention across the entire patch axis.
+        # ROCm's Bridge 6862ee1 mixes images. Drop this fallback when all builds accept segment_lengths.
         counts = grid_thw.prod(dim=-1).tolist()
         return torch.cat(
             [
@@ -96,22 +120,3 @@ class MiniMaxM31VLModel(MiniMaxM3VLModel):
                 for pixels, grid in zip(pixel_values.split(counts), grid_thw, strict=True)
             ]
         )
-
-    @staticmethod
-    def _scatter_features(
-        inputs_embeds: torch.Tensor,
-        input_ids: torch.Tensor | None,
-        *,
-        token_id: int,
-        features: torch.Tensor | None,
-        modality: str,
-    ) -> torch.Tensor:
-        if features is None:
-            return inputs_embeds
-        if input_ids is None:
-            raise ValueError(f"input_ids are required for MiniMax {modality} features.")
-        mask = input_ids == token_id
-        torch._assert_async(
-            mask.sum() == features.shape[0], f"MiniMax {modality} feature count does not match placeholder tokens."
-        )
-        return inputs_embeds.masked_scatter(mask.unsqueeze(-1), features.to(inputs_embeds))

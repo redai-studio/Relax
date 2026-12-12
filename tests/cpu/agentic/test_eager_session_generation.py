@@ -221,6 +221,11 @@ async def test_terminal_eos_is_hidden_only_from_agent_message(tokenizer_ids, tok
         assert response["usage"]["completion_tokens"] == len(tokens)
         history = [{"role": "user", "content": "p"}, response["message"]]
         replay = service_module._normalized_chat_request({"messages": history})
+        output = service_module._responses_response_payload(response, {})["output"]
+        continued = service_module._normalized_responses_request(
+            {"input": [history[0], *output, {"role": "user", "content": "next"}]}
+        )
+        assert continued["messages"][:-1] == replay["messages"]
         records = SessionOutput.from_payload({"name": "main", "messages": replay["messages"]}).records
         export = h.shard._build_session_export_transport(
             session=session, reward=None, metadata={}, output_records=records, finalize_events={}

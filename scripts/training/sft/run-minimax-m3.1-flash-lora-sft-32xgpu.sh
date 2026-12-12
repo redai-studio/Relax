@@ -48,6 +48,8 @@ LORA_ARGS=(
    --lora-target-modules linear_qkv linear_proj
    --lora-scope language
    --lora-dropout 0
+   # Adapter-only checkpoints omit the base model's expert bias.
+   --moe-router-bias-update-rate 0
    --lora-merge-mode
    --freeze-vision-model
    --freeze-vision-projection

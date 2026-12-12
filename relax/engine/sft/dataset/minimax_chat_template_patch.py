@@ -38,7 +38,7 @@ def try_patch_minimax_chat_template(
         "{%- else -%}{{ reply }}{%- endif -%}"
         "{%- set turn.index = turn.index + 1 -%}",
     )
-    learn = [message.learn for message in sample.messages if message.role == "assistant"]
+    learn = [message.learn for message in sample.messages if message.role in ("assistant", "function_call")]
     return TemplatePatchResult(
         "{% set turn = namespace(index=0) %}" + before + start_marker + block + end_marker + rest,
         {**kwargs, _ASSISTANT_LEARN: learn},

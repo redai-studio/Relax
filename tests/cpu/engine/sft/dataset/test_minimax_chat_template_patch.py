@@ -5,7 +5,7 @@ from tokenizers import Tokenizer, decoders, models
 from transformers import PreTrainedTokenizerFast
 from transformers.utils.chat_template_utils import render_jinja_template
 
-from relax.engine.sft.dataset.chat_template import render_with_loss_mask
+from relax.engine.sft.dataset.chat_template import render_to_text, render_with_loss_mask
 from relax.engine.sft.dataset.minimax_chat_template_patch import try_patch_minimax_chat_template
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 
@@ -73,8 +73,11 @@ def test_minimax_patch_supervises_full_assistant_replies() -> None:
     assert try_patch_minimax_chat_template(sample, patch.template, patch.kwargs) is None
 
 
-@pytest.mark.parametrize(("learn_history", "last_turn_only"), [(False, False), (True, True)])
-def test_minimax_excluded_turn_remains_in_context(learn_history: bool, last_turn_only: bool) -> None:
+@pytest.mark.parametrize(
+    ("learn_history", "last_turn_only", "last_role"),
+    [(False, False, "assistant"), (True, True, "assistant"), (True, True, "function_call")],
+)
+def test_minimax_excluded_turn_remains_in_context(learn_history: bool, last_turn_only: bool, last_role: str) -> None:
     backend = Tokenizer(models.BPE(vocab={chr(i): i for i in range(128)}, merges=[]))
     backend.decoder = decoders.Fuse()
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<eos>", chat_template=_MINIMAX_TEMPLATE)
@@ -85,7 +88,7 @@ def test_minimax_excluded_turn_remains_in_context(learn_history: bool, last_turn
                 role="assistant", content="First reply", reasoning_content="Skipped reasoning", learn=learn_history
             ),
             CanonicalMessage(role="user", content="Second?", learn=False),
-            CanonicalMessage(role="assistant", content="Second reply", reasoning_content="Kept reasoning", learn=True),
+            CanonicalMessage(role=last_role, content="Second reply", reasoning_content="Kept reasoning", learn=True),
         ],
         metadata={"source_dataset": "unit-test", "row_index": 0},
     )
@@ -103,7 +106,10 @@ def test_minimax_excluded_turn_remains_in_context(learn_history: bool, last_turn
         last_turn_only=last_turn_only,
         apply_chat_template_kwargs={"chat_template": override},
     )
-    original_ids = tokenizer.apply_chat_template([vars(message) for message in sample.messages], return_dict=False)
-    assert ids.tolist() == original_ids
+    reference = [vars(message).copy() for message in sample.messages]
+    reference[-1]["role"] = "assistant"
+    assert ids.tolist() == tokenizer.apply_chat_template(reference, return_dict=False)
+    assert render_to_text(sample, tokenizer=tokenizer) == tokenizer.apply_chat_template(reference, tokenize=False)
+    assert sample.messages[-1].role == last_role
     assert "Skipped reasoning</mm:think>First reply" in tokenizer.decode(ids)
     assert tokenizer.decode(ids[mask.bool()]) == "<mm:think>Kept reasoning</mm:think>Second reply<eos>\n"

@@ -625,7 +625,7 @@ def _responses_input_messages(request_input: Any, instructions: Any) -> list[dic
                 canonical_parts.append(image_block(part, field=part_field))
                 has_image = True
         if not canonical_parts:
-            return ""
+            return None if role == "assistant" else ""
         if not has_image:
             separator = "\n\n" if role == "system" else ""
             return separator.join(cast(str, part["text"]) for part in canonical_parts)
@@ -699,7 +699,7 @@ def _responses_input_messages(request_input: Any, instructions: Any) -> list[dic
             )
             if canonical_role == "assistant":
                 pending_assistant_field = field
-                if content:
+                if content is not None:
                     pending_text.append(cast(str, content))
             else:
                 messages.append({"role": canonical_role, "content": content})
@@ -1097,7 +1097,9 @@ def _responses_output_items(result: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
     content = message.get("content")
-    if content:
+    tool_calls = message.get("tool_calls")
+    # An EOS-only turn still needs a message for full-history replay.
+    if content or (content == "" and not reasoning_content and not tool_calls):
         text_part: dict[str, Any] = {
             "type": "output_text",
             "text": content,
@@ -1112,7 +1114,6 @@ def _responses_output_items(result: dict[str, Any]) -> list[dict[str, Any]]:
                 "content": [text_part],
             }
         )
-    tool_calls = message.get("tool_calls")
     if tool_calls:
         for tool_call in tool_calls:
             function = cast(dict[str, Any], tool_call["function"])

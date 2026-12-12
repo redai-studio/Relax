@@ -53,23 +53,27 @@ def test_minimax_forward_returns_tensor_when_labels_are_absent():
     model = MiniMaxM31VLModel.__new__(MiniMaxM31VLModel)
     torch.nn.Module.__init__(model)
     model.pre_process = False
-    groups = SimpleNamespace(cp=SimpleNamespace(size=lambda: 1))
-    model.config = SimpleNamespace(_pg_collection=groups, sequence_parallel=False)
+    groups = SimpleNamespace(cp=SimpleNamespace(size=lambda: 1), tp=SimpleNamespace(size=lambda: 2, rank=lambda: 1))
+    model.config = SimpleNamespace(_pg_collection=groups, sequence_parallel=True)
     logits = torch.zeros(1, 3, 8)
     mask = torch.tensor([[0, 1, 1]])
     labels = torch.tensor([[1, 2, 3]])
     expected_logits = logits.clone()
     expected_mask = mask.clone()
 
-    def language_forward(*, labels, loss_mask, **kwargs):
+    def language_forward(*, labels, loss_mask, padding_mask, **kwargs):
         if labels is None:
             assert loss_mask is None
+            torch.testing.assert_close(padding_mask, torch.tensor([[False, False, True]]))
             return logits
+        assert padding_mask is None
         torch.testing.assert_close(loss_mask, expected_mask, rtol=0, atol=0)
         return torch.zeros_like(labels, dtype=torch.float32)
 
     model.language_model = language_forward
-    output = model(loss_mask=mask, padding_mask=torch.tensor([[False, False, True]]))
+    # A later pipeline stage receives a CP-local mask. Its second SP shard
+    # must exclude only the last token, independently of the target mask.
+    output = model(loss_mask=mask, padding_mask=torch.tensor([[False, True, True, False, False, True]]))
     assert isinstance(output, torch.Tensor)
     torch.testing.assert_close(output, expected_logits, rtol=0, atol=0)
 

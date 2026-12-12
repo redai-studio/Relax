@@ -767,6 +767,11 @@ def _prepare_chat_messages(
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
         mask_reasoning=mask_reasoning,
     )
+    if _ASSISTANT_LEARN in template_kwargs:
+        # MiniMax renders only assistant turns, including legacy function calls.
+        for message in messages:
+            if message["role"] == "function_call":
+                message["role"] = "assistant"
     if not add_non_thinking_prefix or normalize_qwen38_reasoning:
         # Qwen3.8's native template renders one think scaffold per assistant
         # under its preserve gate; inserting another prefix duplicates it.
