@@ -26,6 +26,7 @@ from megatron.core.transformer.multi_token_prediction import MultiTokenPredictio
 from megatron.core.transformer.spec_utils import import_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import core_transformer_config_from_args
+from megatron.training.global_vars import set_args
 from transformers import PretrainedConfig
 
 from relax.models.common.lora import resolve_lora_targets
@@ -190,6 +191,10 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "attention_backend",
         "tensor_model_parallel_size",
         "sequence_parallel",
+        "tp_comm_overlap",
+        "tp_comm_overlap_ag",
+        "tp_comm_overlap_rs",
+        "tp_comm_overlap_cfg",
         "pipeline_model_parallel_size",
         "virtual_pipeline_model_parallel_size",
         # Let a launch script pass an explicit --pipeline-model-parallel-layout
@@ -455,6 +460,15 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         # owns the physical layout, so the CLI never sees this pattern.
         args.hybrid_layer_pattern = provider.hybrid_layer_pattern
 
+    # MindSpeed-Bridge activates itself lazily from the AutoBridge factory above and
+    # publishes its own feature-argument Namespace through
+    # ``megatron.training.global_vars.set_args``, which hides the training Namespace
+    # from every Megatron ``get_args()`` caller (e.g. ``get_model`` reading
+    # ``create_all_gather_group``). Re-publish our Namespace now that Bridge is done
+    # with the provider; Bridge features keep their own view through
+    # ``megatron_adaptor.utils.args_utils.get_full_args``.
+    set_args(args)
+
     # Pickle provider for offline inspection / reproducibility (only on rank 0)
     if not dist.is_initialized() or dist.get_rank(group=dist.group.WORLD) == 0:
         save_path = args.save or "/tmp/relax"
@@ -524,10 +538,17 @@ def _make_json_safe(value: Any, seen: set[int] | None = None) -> Any:
 def _dump_provider_config(provider: Any, save_path: str) -> None:
     os.makedirs(save_path, exist_ok=True)
 
+    # Best effort: this dump is a debugging artifact, never a training input. The NPU
+    # Bridge runtime replaces provider classes it re-exports into ``megatron.bridge``,
+    # so pickling can fail on class identity ("it's not the same object as ..."); the
+    # JSON snapshot below still carries the full config.
     pkl_path = os.path.join(save_path, "transformer_config.pkl")
-    with open(pkl_path, "wb") as f:
-        pickle.dump(provider, f)
-    logger.info(f"Provider config saved to {pkl_path}")
+    try:
+        with open(pkl_path, "wb") as f:
+            pickle.dump(provider, f)
+        logger.info(f"Provider config saved to {pkl_path}")
+    except Exception as e:
+        logger.warning(f"Skipped provider pickle dump to {pkl_path}: {type(e).__name__}: {e}")
 
     json_path = os.path.join(save_path, "transformer_config.json")
     with open(json_path, "w") as f:

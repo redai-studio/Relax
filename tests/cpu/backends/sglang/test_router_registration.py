@@ -63,9 +63,12 @@ def sglang_engine_module(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "relax.utils.env", env)
 
+    from relax.utils.http_utils import sglang_admin_headers
+
     http_utils = ModuleType("relax.utils.http_utils")
     http_utils.get_host_info = lambda: ("worker", "127.0.0.1")
     http_utils.router_worker_base_url = router_worker_base_url
+    http_utils.sglang_admin_headers = sglang_admin_headers
     monkeypatch.setitem(sys.modules, "relax.utils.http_utils", http_utils)
 
     logging_utils = ModuleType("relax.utils.logging_utils")

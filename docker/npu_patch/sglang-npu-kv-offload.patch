@@ -1,0 +1,64 @@
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 04ef6ae..c7c08ec 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -331,6 +331,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
+ )
+ from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+ from sglang.srt.managers.scheduler_components.state_check import CheckPhase
++from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+ from sglang.srt.managers.scheduler_components.weight_updater import (
+     SchedulerWeightUpdaterManager,
+ )
+@@ -6253,6 +6254,9 @@ class Scheduler(
+     def flush_cache(self, empty_cache: bool = True):
+         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
+         if self.is_fully_idle(ignore_waiting=self.pause_state.paused):
++            if GPU_MEMORY_TYPE_KV_CACHE in self.weight_updater.offload_tags:
++                # The release already cleared and synchronized these pools.
++                return True
+             self.cur_batch_for_debug = None
+             self.last_batch = None
+             if self.uocr_runtime is not None:
+diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+index 21c199d..a22e735 100644
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -492,7 +492,8 @@ class SchedulerWeightUpdaterManager:
+             tags = GPU_MEMORY_ALL_TYPES
+ 
+         for tag in tags:
+-            self.offload_tags.add(tag)
++            if tag != GPU_MEMORY_TYPE_KV_CACHE:
++                self.offload_tags.add(tag)
+ 
+         if GPU_MEMORY_TYPE_KV_CACHE in tags:
+             if scheduler is not None:
+@@ -506,9 +507,13 @@ class SchedulerWeightUpdaterManager:
+                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
+                     if queue is not None:
+                         queue.release_memory_occupation()
+-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
++            # Reset hybrid state mappings while the KV region is still mapped.
++            # clear() may enqueue device writes; finish them before unmapping.
+             # Cannot be refused: its idle gate is the check at the top.
+             self.flush_cache()
++            torch.get_device_module().synchronize()
++            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
++            self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+ 
+         if GPU_MEMORY_TYPE_WEIGHTS in tags:
+             self._assert_weight_cache_inactive("release_memory_occupation")
+diff --git a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+index e831c37..ca01104 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
++++ b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
+ _is_npu = is_npu()
+ 
+ 
+-UNBALANCED_MODEL_LOADING_TIMEOUT_S = 480  # leave more time for post data processing
++UNBALANCED_MODEL_LOADING_TIMEOUT_S = 1800  # leave more time for post data processing
+ 
+ 
+ def reserve_rope_cache_for_long_sequences(model, model_config, logger=None):

@@ -2,6 +2,7 @@
 """Sequence-chunked MTP head and loss implementation, selected by the static
 MCore entry point."""
 
+import contextvars
 import inspect
 
 import torch
@@ -25,14 +26,28 @@ logger = get_logger(__name__)
 _ROLL_TENSOR_PARAMETERS = set(inspect.signature(roll_tensor).parameters)
 _MTP_TRACKER_PARAMETERS = set(inspect.signature(MTPLossLoggingHelper.save_loss_to_tracker).parameters)
 _COMPUTE_MTP_ACCEPTANCE_COUNTS = getattr(_mtp_mod, "_compute_mtp_acceptance_counts", None)
+# core_v0.18's process_mtp_loss has no input_ids argument, but SFT passes
+# labels=None and expects MTP labels to be derived from the token ids.  The
+# install hook records the current input ids here around GPTModel._postprocess.
+_RELAX_MTP_INPUT_IDS = contextvars.ContextVar("relax_mtp_input_ids", default=None)
 
 
 def _normalization_counts(num_tokens, original_num_tokens, cp_group):
+    """Return counts normalized over the context-parallel group.
+
+    core_v0.18 has no ``get_mtp_normalization_counts`` helper.  Keep the CP
+    contract locally: every rank must contribute its local pre-roll and post-
+    roll counts, including ranks with no local targets.
+    """
     helper = getattr(_mtp_mod, "get_mtp_normalization_counts", None)
     if helper is not None:
         return helper(num_tokens, original_num_tokens, cp_group)
-    if cp_group is not None and cp_group.size() > 1:
-        raise RuntimeError("MTP with CP requires the current docker/patch/latest/megatron.patch")
+    cp_size = cp_group.size() if cp_group is not None else 1
+    if cp_size > 1:
+        original = torch.zeros_like(num_tokens) if original_num_tokens is None else original_num_tokens
+        counts = torch.stack((num_tokens, original))
+        torch.distributed.all_reduce(counts, group=cp_group)
+        return counts[0], counts[1], cp_size
     return num_tokens, original_num_tokens, 1
 
 
@@ -239,6 +254,17 @@ def _save_mtp_loss_to_tracker(
     if avg_group is None:
         avg_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
     denominator = num_tokens if global_num_tokens is None else global_num_tokens
+    # Token-weighted metric: keep the raw CE sum and the valid-token count per
+    # depth; the training loop reduces them once and divides at the end.
+    tracker = MTPLossLoggingHelper.tracker
+    for key in ("_relax_mtp_loss_sum", "_relax_mtp_token_count"):
+        if key not in tracker:
+            tracker[key] = torch.zeros(config.mtp_num_layers, device=mtp_loss.device, dtype=torch.float32)
+    # ``layer_number`` is 1-based in the tracker protocol but the chunked loop
+    # below uses 0-based indices; accept either without an out-of-range write.
+    layer_index = layer_number if 0 <= layer_number < config.mtp_num_layers else layer_number - 1
+    tracker["_relax_mtp_loss_sum"][layer_index] += mtp_loss.detach().float().sum()
+    tracker["_relax_mtp_token_count"][layer_index] += num_tokens.detach().float()
     # Preserve the Qwen3.8 baseline's mean of per-microbatch raw CEs,
     # independently of the new runtime's token-weighted objective tracker.
     if (
@@ -385,12 +411,12 @@ def process_mtp_loss(
             return hidden_states
         if loss_mask is None:
             loss_mask = torch.ones_like(input_ids)
-        labels, loss_mask = roll_tensor(
-            [input_ids, loss_mask],
+        labels, loss_mask, _ = _roll_mtp_labels_and_mask(
+            input_ids,
+            loss_mask,
             cp_group=cp_group,
             packed_seq_params=packed_seq_params,
-            roll_context=sequence_roll_context,
-            sequence_fields=["input_ids", "loss_mask"],
+            sequence_roll_context=sequence_roll_context,
             roll_depth=0,
             **layout_kwargs,
         )
@@ -487,16 +513,25 @@ def process_mtp_loss(
 
         layer_loss_mask = loss_mask
         if mtp_input_mask is not None:
-            [mtp_input_mask] = roll_tensor(
-                [mtp_input_mask],
-                cp_group=cp_group,
-                packed_seq_params=packed_seq_params,
-                fill_values=[False],
-                roll_context=sequence_roll_context,
-                sequence_fields=["mtp_input_mask"],
-                roll_depth=mtp_layer_number,
-                **layout_kwargs,
-            )
+            if "tensors" in _ROLL_TENSOR_PARAMETERS:
+                [mtp_input_mask] = roll_tensor(
+                    [mtp_input_mask],
+                    cp_group=cp_group,
+                    packed_seq_params=packed_seq_params,
+                    fill_values=[False],
+                    roll_context=sequence_roll_context,
+                    sequence_fields=["mtp_input_mask"],
+                    roll_depth=mtp_layer_number,
+                    **layout_kwargs,
+                )
+            else:
+                mtp_input_mask, _ = roll_tensor(
+                    mtp_input_mask,
+                    shifts=-1,
+                    dims=-1,
+                    cp_group=cp_group,
+                    packed_seq_params=packed_seq_params,
+                )
             cumulative_mtp_input_mask = (
                 mtp_input_mask if cumulative_mtp_input_mask is None else cumulative_mtp_input_mask & mtp_input_mask
             )
@@ -555,3 +590,61 @@ def process_mtp_loss(
             )
 
     return hidden_states
+
+
+def install_chunked_mtp_loss_patch() -> None:
+    """Install the core_v0.18 ``process_mtp_loss`` dispatch hook.
+
+    The 920 image carried this dispatch in ``docker/patch/megatron`` (the
+    ``20260915`` patch), but the target stack keeps its Megatron-LM patch to
+    the four release-critical items.  Installing the hook from Relax keeps the
+    behaviour without touching the Megatron-LM checkout.
+    """
+    from megatron.core.models.gpt import gpt_model
+
+    original = gpt_model.process_mtp_loss
+    if getattr(original, "_relax_chunked_mtp", False):
+        return
+
+    chunked_impl = process_mtp_loss
+
+    def _process_mtp_loss_dispatch(*args, **kwargs):
+        config = kwargs.get("config")
+        if config is None and len(args) >= 9:
+            # core_v0.18 positional order ends with
+            # ..., is_training, compute_language_model_loss, config
+            config = args[8]
+        fused_linear = (
+            config is not None
+            and getattr(config, "cross_entropy_loss_fusion", False)
+            and getattr(config, "cross_entropy_fusion_impl", "") == "linear"
+        )
+        if _chunked_mtp_enabled() and not fused_linear:
+            labels = kwargs.get("labels")
+            if labels is None and len(args) > 1:
+                labels = args[1]
+            if labels is None:
+                input_ids = _RELAX_MTP_INPUT_IDS.get()
+                if input_ids is not None:
+                    kwargs = dict(kwargs)
+                    kwargs["input_ids"] = input_ids
+            return chunked_impl(*args, **kwargs)
+        return original(*args, **kwargs)
+
+    _process_mtp_loss_dispatch._relax_chunked_mtp = True
+    gpt_model.process_mtp_loss = _process_mtp_loss_dispatch
+
+    from megatron.core.models.gpt.gpt_model import GPTModel
+
+    original_postprocess = GPTModel._postprocess
+    if not getattr(original_postprocess, "_relax_mtp_input_ids", False):
+
+        def _postprocess(self, hidden_states, input_ids, *args, **kwargs):
+            token = _RELAX_MTP_INPUT_IDS.set(input_ids)
+            try:
+                return original_postprocess(self, hidden_states, input_ids, *args, **kwargs)
+            finally:
+                _RELAX_MTP_INPUT_IDS.reset(token)
+
+        _postprocess._relax_mtp_input_ids = True
+        GPTModel._postprocess = _postprocess

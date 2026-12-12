@@ -165,6 +165,26 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
         wait.assert_not_called()
 
 
+def test_launch_server_process_uses_env_admin_key_for_health_flush(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    process = Mock()
+    process.start = Mock()
+    process.is_alive.return_value = True
+    multiprocessing = SimpleNamespace(set_start_method=Mock(), Process=Mock(return_value=process))
+    wait = Mock()
+    monkeypatch.setattr(module, "multiprocessing", multiprocessing)
+    monkeypatch.setattr(module, "_wait_server_healthy", wait)
+    monkeypatch.setattr(module.os, "getpid", lambda: 123)
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "env-admin-key")
+    server_args = SimpleNamespace(node_rank=0, url=lambda: "http://worker:8000", api_key="api-key")
+
+    module.launch_server_process(server_args)
+
+    assert wait.call_args.kwargs["api_key"] == "env-admin-key"
+
+
 @pytest.mark.parametrize(
     ("routing_replay", "parent_alive", "references", "reference_publication", "disaggregation_mode"),
     [
@@ -388,6 +408,35 @@ def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_mod
     assert os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE") == expected_package
     assert os.environ.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE") == expected_package
     assert "SGLANG_DSV4_FP4_EXPERTS" not in os.environ
+
+
+@pytest.mark.parametrize("server_key,env_key", [("genrm-admin", None), (None, "genrm-env")])
+def test_genrm_engine_configures_admin_requests(monkeypatch, sglang_engine_module, server_key, env_key):
+    module = sglang_engine_module
+    server_args = {"node_rank": 0, "host": "127.0.0.1", "port": 5000}
+    if server_key is not None:
+        server_args["admin_api_key"] = server_key
+    if env_key is not None:
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", env_key)
+    else:
+        monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    monkeypatch.setattr(module, "_compute_genrm_server_args", lambda *_args, **_kwargs: (server_args, []))
+    engine = module.GenRMEngine(
+        SimpleNamespace(
+            rollout_external=False,
+            genrm_engine_config={},
+            optimize_routing_replay=False,
+            sglang_external_model_package=None,
+            warm_hf_checkpoint_page_cache=False,
+        ),
+        rank=0,
+    )
+    engine._init_normal = Mock()
+    engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
+    expected_key = server_key or env_key
+    assert engine._admin_request_kwargs.get("headers") == (
+        {"Authorization": f"Bearer {expected_key}"} if expected_key else None
+    )
 
 
 def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module):
@@ -1249,3 +1298,38 @@ def test_file_hicache_config_enables_versioned_weight_control(
     assert module.requests.get.call_args.kwargs.get("headers") == (
         {"Authorization": "Bearer shared-test-admin"} if enabled else None
     )
+
+
+@pytest.mark.parametrize(
+    "admin_key,env_key",
+    [(None, None), ("normal-admin-key", None), (None, "env-admin-key")],
+)
+def test_normal_engine_reuses_server_admin_key_for_control_requests(
+    monkeypatch, sglang_engine_module, admin_key, env_key
+):
+    module = sglang_engine_module
+    server_args = {"node_rank": 0, "host": "worker", "port": 8000}
+    if admin_key is not None:
+        server_args["admin_api_key"] = admin_key
+    if env_key is not None:
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", env_key)
+    else:
+        monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
+    args = SimpleNamespace(
+        fully_async=True, rollout_external=True, sglang_router_ip="router", sglang_router_port=30000
+    )
+    engine = module.SGLangEngine(args, 0)
+    engine._init_external = Mock()
+    engine.get_pid_and_node_id = lambda: {}
+    engine.init("worker:8001", 8000, 8002, host="worker", skip_dcs_registration=True)
+
+    expected_key = admin_key or env_key
+    expected_headers = {"Authorization": f"Bearer {expected_key}"} if expected_key else None
+    assert engine._admin_request_kwargs.get("headers") == expected_headers
+
+    response = Mock()
+    post = Mock(return_value=response)
+    monkeypatch.setattr(module.requests, "post", post)
+    engine._make_request("begin_weight_update", {})
+    assert post.call_args.kwargs.get("headers") == expected_headers

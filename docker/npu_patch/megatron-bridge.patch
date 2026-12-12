@@ -1,68 +1,73 @@
 diff --git a/src/megatron/bridge/models/conversion/utils.py b/src/megatron/bridge/models/conversion/utils.py
-index 86ddf8661..115624b16 100644
+index 3e3e1a4f6..9bada80c7 100644
 --- a/src/megatron/bridge/models/conversion/utils.py
 +++ b/src/megatron/bridge/models/conversion/utils.py
-@@ -203,6 +203,17 @@ def remove_non_pickleables(obj, max_depth: int = 3, current_depth: int = 0):
+@@ -231,6 +231,18 @@ def remove_non_pickleables(obj, max_depth: int = 3, current_depth: int = 0):
          ):  # bound methods
              return None
  
-+    # Convert OmegaConf containers to plain dict/list to avoid in-place
-+    # mutation triggering "dictionary changed size during iteration" errors
-+    # inside OmegaConf's internal _flags_cache handling.
++    # OmegaConf containers show up inside module configs (fields declared as
++    # container unions). Walking their ``__dict__`` and assigning the cleaned
++    # values back trips OmegaConf's own validation ("Unions of containers are
++    # not supported"), so hand the recursion plain containers instead.
 +    try:
-+        from omegaconf import DictConfig, ListConfig, OmegaConf as _OmegaConf
++        from omegaconf import DictConfig, ListConfig, OmegaConf
 +
 +        if isinstance(obj, (DictConfig, ListConfig)):
-+            obj = _OmegaConf.to_container(obj, resolve=True)
++            obj = OmegaConf.to_container(obj, resolve=True)
 +    except ImportError:
 +        pass
 +
      # Handle dataclass/object with attributes
      if hasattr(obj, "__dict__"):
          # Create a copy to avoid modifying the original
-@@ -213,9 +224,18 @@ def remove_non_pickleables(obj, max_depth: int = 3, current_depth: int = 0):
- 
-             # Recursively clean attribute
+@@ -243,7 +255,14 @@ def remove_non_pickleables(obj, max_depth: int = 3, current_depth: int = 0):
              cleaned_value = remove_non_pickleables(attr_value, max_depth, current_depth + 1)
--
--            # Set the cleaned value (or None if it was removed)
+ 
+             # Set the cleaned value (or None if it was removed)
 -            setattr(cleaned_obj, attr_name, cleaned_value)
-+            if hasattr(cleaned_obj, '__setattr__'):
-+                try:
-+                    setattr(cleaned_obj, attr_name, cleaned_value)
-+                except (ValueError, TypeError) as e:
-+                    # 跳过 OmegaConf 不支持的类型
-+                    if "Unions of containers" in str(e):
-+                        print(f"Skipping attribute '{attr_name}' due to Union type")
-+                        continue
-+                    raise
-+            else:
-+                # Fallback for objects without __setattr__ override
++            try:
 +                setattr(cleaned_obj, attr_name, cleaned_value)
++            except (ValueError, TypeError) as exc:
++                # Structured configs validate values on assignment and can reject the
++                # cleaned container ("Unions of containers are not supported"). The copy
++                # is only broadcast for IPC, so keep the original value in that case.
++                if "Unions of containers" not in str(exc):
++                    raise
  
          return cleaned_obj
  
-diff --git a/src/megatron/bridge/peft/utils.py b/src/megatron/bridge/peft/utils.py
-index 1ca5b18bd..4797e2e42 100644
---- a/src/megatron/bridge/peft/utils.py
-+++ b/src/megatron/bridge/peft/utils.py
-@@ -33,6 +33,7 @@ from megatron.core.transformer.moe.router import TopKRouter
+diff --git a/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py b/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py
+index 811d0b605..c9cefa195 100644
+--- a/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py
++++ b/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py
+@@ -35,6 +35,6 @@ from .modeling_qwen3_asr import Qwen3ASRAudioEncoder, Qwen3ASRForConditionalGene
+ from .processing_qwen3_asr import Qwen3ASRProcessor
  
- from megatron.bridge.utils.import_utils import safe_import_from
  
-+from relax.utils.device import is_npu_available
- 
- TEColumnParallelLinear, HAVE_TE_COL_LINEAR = safe_import_from(
-     "megatron.core.extensions.transformer_engine", "TEColumnParallelLinear"
-@@ -62,7 +63,10 @@ HAVE_TE = all(
-     )
- )
- 
--MixedFusedLayerNorm, HAVE_APEX = safe_import_from("apex.normalization.fused_layer_norm", "MixedFusedLayerNorm")
-+if is_npu_available:
-+    MixedFusedLayerNorm, HAVE_APEX = None, False
-+else:
-+    MixedFusedLayerNorm, HAVE_APEX = safe_import_from("apex.normalization.fused_layer_norm", "MixedFusedLayerNorm")
- 
- TECL = (TEColumnParallelLinear, TELayerNormColumnParallelLinear, TEColumnParallelGroupedLinear)
- TERL = (TERowParallelLinear, TERowParallelGroupedLinear)
+-AutoConfig.register("qwen3_asr", Qwen3ASRConfig)
+-AutoModel.register(Qwen3ASRConfig, Qwen3ASRForConditionalGeneration)
+-AutoProcessor.register(Qwen3ASRConfig, Qwen3ASRProcessor)
++AutoConfig.register("qwen3_asr", Qwen3ASRConfig, exist_ok=True)
++AutoModel.register(Qwen3ASRConfig, Qwen3ASRForConditionalGeneration, exist_ok=True)
++AutoProcessor.register(Qwen3ASRConfig, Qwen3ASRProcessor, exist_ok=True)
+diff --git a/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
+index 70839bafc..14497209a 100644
+--- a/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
++++ b/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
+@@ -120,6 +120,7 @@ class Qwen3VLGPTModel(GPTModel):
+         *,
+         inference_params: Optional[BaseInferenceContext] = None,
+         loss_mask: Optional[Tensor] = None,
++        mtp_kwargs: Optional[dict] = None,
+         # args for deepstack
+         visual_pos_masks: Optional[torch.Tensor] = None,
+         deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
+@@ -210,6 +211,7 @@ class Qwen3VLGPTModel(GPTModel):
+             runtime_gather_output=runtime_gather_output,
+             extra_block_kwargs=extra_block_kwargs,
+             inference_context=inference_context,
++            mtp_kwargs=mtp_kwargs,
+         )
+
+         if _shadow_embedding:

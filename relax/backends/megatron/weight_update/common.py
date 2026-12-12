@@ -188,7 +188,8 @@ def _restore_tp_weight(name, partitions, partition_dim, split_sizes=None):
         assert partition_dim == 0, "GDN components must be sharded along rows"
         components = [part.split(split_sizes, dim=0) for part in partitions]
         return torch.cat([parts[index] for index in range(len(split_sizes)) for parts in components], dim=0)
-    if "linear_fc1.weight" in name and "vision_model" not in name:
+    visual_fc1 = re.search(r"(?:^|\.)visual\.(?:decoder\.layers\.\d+\.mlp|merger)\.linear_fc1\.weight$", name)
+    if "linear_fc1.weight" in name and "vision_model" not in name and not visual_fc1:
         components = [part.chunk(2, dim=0) for part in partitions]
         partitions = [part[0] for part in components] + [part[1] for part in components]
         if is_npu_available:

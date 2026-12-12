@@ -212,6 +212,19 @@ def test_private_admin_key_is_required(tmp_path, monkeypatch):
     assert load_hicache_admin_key() == "private"
 
 
+def test_dcs_proxy_uses_sglang_admin_env_for_non_hicache(endpoint, monkeypatch):
+    from relax.distributed.checkpoint_service.backends.device_direct import RolloutEngine
+
+    client, state = endpoint
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "unit-test-admin")
+    host, port = client.base_url.removeprefix("http://").split(":")
+    cls = RolloutEngine.__ray_metadata__.modified_class
+    engine = cls(0, {"ip": host, "port": int(port), "metadata": {}})
+    assert engine._admin_request_kwargs == {"headers": {"Authorization": "Bearer unit-test-admin"}}
+    engine.make_request("/init_weights_update_group", {})
+    assert state.mutations == ["init_weights_update_group"]
+
+
 def test_engine_control_authenticates_pause_flush_and_resume(endpoint):
     from relax.backends.sglang.sglang_engine import SGLangEngine
 

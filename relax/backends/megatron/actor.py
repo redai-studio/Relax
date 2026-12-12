@@ -1,4 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
+# ruff: noqa: I001  (megatron_adaptor must be imported before megatron.core)
 
 import asyncio
 import json
@@ -17,15 +18,15 @@ from typing import Any, List
 import ray
 import torch
 import torch.distributed as dist
-from megatron.core import mpu
 
 
 try:
-    # NPU patch
-    from mindspeed.megatron_adaptor import repatch
+    # Installs the NPU stand-ins; must run before a config Namespace is unpickled.
+    import megatron_adaptor  # noqa
 except ImportError:
-    repatch = None
+    pass
 
+from megatron.core import mpu
 from tensordict import TensorDict
 from transformers import AutoTokenizer
 
@@ -460,8 +461,6 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self.genrm_manager = None
 
-        if repatch is not None:
-            repatch(args)
         init(args)
         self.data_system_client = attach_tq_client(
             args.tq_config,
@@ -3149,6 +3148,14 @@ class MegatronTrainRayActor(TrainRayActor):
             self._training_state_parked = True
 
         if self.args.offload_rollout:
+            # Weight-update scratch buffers stay in the training allocator's cache
+            # after update_weights(). SGLang's resume_memory_occupation remaps its
+            # whole KV pool with aclrtMallocPhysical, so cached blocks can leave it
+            # just short at high --sglang-mem-fraction-static. The TMS path owns its
+            # allocations in a dedicated pool; only the NPU selective path needs
+            # this. CUDA already clears in print_memory(clear_before_print=...).
+            if device_utils.is_npu_available and not self._train_state_offloader.uses_tms:
+                clear_memory()
             # Wait for every trainer to release update buffers before restoring KV/GenRM.
             dist.barrier(group=get_gloo_group())
 

@@ -159,7 +159,7 @@ OPTIMIZER_ARGS=(
 
 SGLANG_ARGS=(
   --rollout-num-gpus-per-engine 8
-  --sglang-mem-fraction-static 0.85
+  --sglang-mem-fraction-static 0.7
   --sglang-max-running-requests 132
   --sglang-cuda-graph-bs 4 8 16 24 32 40 48 64 128
   --sglang-device npu

@@ -231,8 +231,6 @@ def test_selective_mtp_gathers_sp_before_selection(monkeypatch):
 )
 def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
     cp_size = 2 if fallback in ("cp2", "cp2_local_plan") else 1
-    if cp_size == 2 and not hasattr(patch._mtp_mod, "get_mtp_normalization_counts"):
-        pytest.skip("CP requires the MCore MTP normalization patch")
     cp_group = SimpleNamespace(size=lambda: cp_size)
     reductions = []
 

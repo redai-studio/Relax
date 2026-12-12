@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from __future__ import annotations
+
 import copy
 import dataclasses
 import functools
@@ -42,7 +44,7 @@ from relax.utils import device as device_utils
 from relax.utils import scale_utils
 from relax.utils.async_utils import run
 from relax.utils.env import Envs
-from relax.utils.http_utils import get_host_info, router_worker_base_url
+from relax.utils.http_utils import get_host_info, router_worker_base_url, sglang_admin_headers
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import convert_megatron_to_sglang_target_modules, is_lora_enabled
 from relax.utils.model_source import ModelSource, SGLangLoadPlan
@@ -385,6 +387,10 @@ def _run_scheduler_with_shard_p2p(
 
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
     """Launch the server with the capture hooks configured by its engine."""
+    # Some NPU stacks set a forkserver context while importing torch_npu.
+    # SGLang's scheduler children rely on spawn semantics; pin the method in
+    # this launcher process before SGLang starts them.
+    multiprocessing.set_start_method("spawn", force=True)
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
 
@@ -473,9 +479,16 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
     if server_args.node_rank != 0:
         return p
 
+    # ServerArgs leaves ``admin_api_key`` unresolved until ``resolve_once``;
+    # SGLang resolves a missing explicit key from ``SGLANG_ADMIN_API_KEY``.
+    # The health flush is an ADMIN_OPTIONAL endpoint, so use the same effective
+    # admin key here instead of sending a bare/invalid bearer token.
+    api_key = (
+        getattr(server_args, "admin_api_key", None) or os.environ.get("SGLANG_ADMIN_API_KEY") or server_args.api_key
+    )
     _wait_server_healthy(
         base_url=server_args.url(),
-        api_key=getattr(server_args, "admin_api_key", None) or server_args.api_key,
+        api_key=api_key,
         is_process_alive=lambda: p.is_alive(),
     )
 
@@ -494,10 +507,9 @@ def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None):
             limit (backward-compatible default).  A ``TimeoutError`` is
             raised when the deadline is exceeded.
     """
-    headers = {
-        "Content-Type": "application/json; charset=utf-8",
-        "Authorization": f"Bearer {api_key}",
-    }
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     # Per-request timeout for individual HTTP calls so that a single
     # ``requests.get`` does not block indefinitely on a black-holed host.
     _REQUEST_TIMEOUT = 10  # seconds (connect + read)
@@ -566,6 +578,11 @@ class SGLangEngine(RayActor):
         self._sync_nextn_draft = False
         if register_sigterm_handler:
             self._register_sigterm_handler()
+
+    def _configure_admin_request_kwargs(self, server_args_dict: dict) -> None:
+        """Mirror SGLang's admin-key resolution for control requests."""
+        headers = sglang_admin_headers(server_args_dict.get("admin_api_key"))
+        self._admin_request_kwargs = {"headers": headers} if headers else {}
 
     def _register_sigterm_handler(self):
         """Register SIGTERM handler for platform-initiated pod eviction.
@@ -687,7 +704,6 @@ class SGLangEngine(RayActor):
                 # Mooncake converts this field with str(), including YAML/TOML dates.
                 normalized_cache_config["extra_backend_tag"] = str(normalized_cache_config["extra_backend_tag"])
             server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
-        self._admin_request_kwargs = {}
         if self._weight_versioned_hicache:
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
@@ -695,7 +711,7 @@ class SGLangEngine(RayActor):
             if server_args_dict.get("admin_api_key") not in (None, admin_key):
                 raise ValueError("Versioned HiCache requires a shared admin API key")
             server_args_dict["admin_api_key"] = admin_key
-            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
+        self._configure_admin_request_kwargs(server_args_dict)
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
@@ -848,6 +864,7 @@ class SGLangEngine(RayActor):
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
+
         server_args = ServerArgs(**server_args_dict)
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
@@ -2008,6 +2025,7 @@ class GenRMEngine(SGLangEngine):
             disaggregation_bootstrap_port,
             base_gpu_id=self.base_gpu_id,
         )
+        self._configure_admin_request_kwargs(server_args_dict)
 
         self.node_rank = server_args_dict["node_rank"]
         self.server_host = server_args_dict["host"]  # with [] if ipv6

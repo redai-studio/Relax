@@ -1,0 +1,65 @@
+diff --git a/mindspeed_bridge/models/qwen_vl/modelling_qwen3_vl/gated_delta_net.py b/mindspeed_bridge/models/qwen_vl/modelling_qwen3_vl/gated_delta_net.py
+index 600cf3f..2e5e4a0 100644
+--- a/mindspeed_bridge/models/qwen_vl/modelling_qwen3_vl/gated_delta_net.py
++++ b/mindspeed_bridge/models/qwen_vl/modelling_qwen3_vl/gated_delta_net.py
+@@ -1,4 +1,5 @@
+ # Copyright (c) 2026, HUAWEI CORPORATION.  All rights reserved.
++import logging
+ import os
+ from typing import Any
+ 
+@@ -12,11 +13,16 @@ def gated_delta_net_init_wrapper(original_init):
+         # GDN, which manages context parallelism through pg_collection.cp.
+         kwargs.pop("cp_comm_type", None)
+         original_init(self, config, *args, **kwargs)
+-        # Relax's bridge provider does not expose ``use_ascend_gdn`` as a CLI
+-        # field; honor the same environment switch the Qwen4 GDN path uses so
+-        # packed SFT can select the AscendC kernel.
+         gdn_backend = os.environ.get("MINDSPEED_BRIDGE_GDN_BACKEND", "").strip().lower()
+-        if getattr(config, "use_ascend_gdn", False) or gdn_backend == "ascendc":
++        if not gdn_backend:
++            if getattr(config, "use_ascend_gdn", False):
++                gdn_backend = "ascendc"
++            elif getattr(config, "use_triton_gdn", False):
++                gdn_backend = "triton"
++            else:
++                gdn_backend = "torch"
++
++        if gdn_backend == "ascendc":
+             # Import lazily so checkpoint conversion and non-Ascend environments
+             # do not require MindSpeed-Ops or the optional fla_npu extension.
+             from mindspeed_bridge.models.qwen_vl.modelling_qwen3_vl.flash_gated_delta_rule import (
+@@ -24,18 +30,23 @@ def gated_delta_net_init_wrapper(original_init):
+             )
+ 
+             self.gated_delta_rule = flash_gated_delta_rule
+-        elif getattr(config, "use_triton_gdn", False) or gdn_backend in ("triton", "triton_gdn"):
++            if not getattr(patched_init, "_logged_ascend_gdn", False):
++                logging.getLogger(__name__).warning("Selected Ascend GDN from %s", __file__)
++                patched_init._logged_ascend_gdn = True
++        elif gdn_backend in ("triton", "triton_gdn"):
+             from mindspeed_bridge.models.qwen_vl.modelling_qwen3_vl.chunk_gated_delta_rule import (
+                 chunk_gated_delta_rule,
+             )
+ 
+             self.gated_delta_rule = chunk_gated_delta_rule
+-        else:
++        elif gdn_backend == "torch":
+             from mindspeed_bridge.models.qwen_vl.modelling_qwen3_vl.chunk_gated_delta_rule import (
+                 torch_chunk_gated_delta_rule,
+             )
+ 
+             self.gated_delta_rule = torch_chunk_gated_delta_rule
++        else:
++            raise ValueError(f"Invalid MINDSPEED_BRIDGE_GDN_BACKEND={gdn_backend!r}; expected ascendc, triton, triton_gdn or torch")
+ 
+     return patched_init
+ 
+diff --git a/requirements.txt b/requirements.txt
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,3 +1,3 @@
+ megatron-energon
+-transformers==5.3.0
++transformers==5.16.1
+ qwen_vl_utils

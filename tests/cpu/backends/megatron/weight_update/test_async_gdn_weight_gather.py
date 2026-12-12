@@ -145,6 +145,22 @@ def test_non_sharded_gdn_named_tensor_needs_no_gdn_config(monkeypatch, kind):
     assert actual.data_ptr() == tensor.data_ptr()
 
 
+@pytest.mark.parametrize(
+    ("name", "expected_rows"),
+    [
+        ("module.visual.decoder.layers.0.mlp.linear_fc1.weight", [0, 1, 2, 3]),
+        ("module.visual.merger.linear_fc1.weight", [0, 1, 2, 3]),
+        ("module.decoder.layers.0.mlp.linear_fc1.weight", [0, 2, 1, 3]),
+    ],
+)
+def test_restore_fc1_tp_row_order(name, expected_rows):
+    from relax.backends.megatron.weight_update.common import _restore_tp_weight
+
+    shards = [torch.tensor([[0], [1]]), torch.tensor([[2], [3]])]
+    actual = _restore_tp_weight(name, shards, partition_dim=0)
+    torch.testing.assert_close(actual, torch.tensor(expected_rows).unsqueeze(1))
+
+
 def test_gather_restores_flash_kda_components(monkeypatch):
     from relax.backends.megatron.weight_update import common
 

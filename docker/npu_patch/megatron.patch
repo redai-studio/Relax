@@ -1,326 +1,32 @@
-diff --git a/megatron/core/dist_checkpointing/strategies/common.py b/megatron/core/dist_checkpointing/strategies/common.py
-index 41c21d93d..5d39d47c4 100644
---- a/megatron/core/dist_checkpointing/strategies/common.py
-+++ b/megatron/core/dist_checkpointing/strategies/common.py
-@@ -84,9 +84,9 @@ class TorchCommonLoadStrategy(LoadCommonStrategy):
-         try:
-             if MultiStorageClientFeature.is_enabled():
-                 msc = MultiStorageClientFeature.import_package()
--                return msc.torch.load(load_path, map_location='cpu')
-+                return msc.torch.load(load_path, map_location='cpu', weights_only=False)
-             else:
--                return torch.load(load_path, map_location='cpu')
-+                return torch.load(load_path, map_location='cpu', weights_only=False)
-         except FileNotFoundError as e:
-             err_msg = f'Common file {load_path} does not exist'
-             if MultiStorageClientFeature.is_enabled():
-diff --git a/megatron/core/dist_checkpointing/strategies/torch.py b/megatron/core/dist_checkpointing/strategies/torch.py
-index a5b6c009b..805249275 100644
---- a/megatron/core/dist_checkpointing/strategies/torch.py
-+++ b/megatron/core/dist_checkpointing/strategies/torch.py
-@@ -503,10 +503,8 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
-     def _validate_global_shapes(self, metadata, sharded_tensors):
-         for sh_ten in sharded_tensors:
-             if sh_ten.key not in metadata.state_dict_metadata:
--                raise KeyError(
--                    f"{sh_ten.key} from model not in state dict:"
--                    f" {sorted(metadata.state_dict_metadata.keys())}"
--                )
-+                print(f"{sh_ten.key} from model not in state dict, will skip")
-+                continue
-             loaded_shape = metadata.state_dict_metadata[sh_ten.key].size
-             expected_shape = sh_ten.global_shape
-             if loaded_shape != expected_shape:
-@@ -530,7 +528,7 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
-         tensor_metadata = self.metadata.state_dict_metadata
-         metadata_with_sizes = [
-             (tensor_metadata[key], tensor_metadata[key].size, sharded_tensor)
--            for key, sharded_tensor in self.allow_shape_mismatch_sharded_tensors.items()
-+            for key, sharded_tensor in self.allow_shape_mismatch_sharded_tensors.items() if key in tensor_metadata
-         ]
-         try:
-             # Temporarily set sizes to expected shapes
-@@ -802,6 +800,7 @@ class TorchDistLoadShardedStrategy(LoadShardedStrategy):
-             planner=MCoreLoadPlanner(
-                 shapes_validation_sharded_tensors=flexible_shape_sharded_tensors,
-                 allow_shape_mismatch_sharded_tensors=allow_shape_mismatch_sharded_tensors,
-+                allow_partial_load=True,
-             ),
-         )
+diff --git a/megatron/core/dist_checkpointing/strategies/nvrx.py b/megatron/core/dist_checkpointing/strategies/nvrx.py
+index e4b1c1a9a..46d433376 100644
+--- a/megatron/core/dist_checkpointing/strategies/nvrx.py
++++ b/megatron/core/dist_checkpointing/strategies/nvrx.py
+@@ -41,9 +41,8 @@ def has_nvrx_async_support() -> bool:
+         getattr(state_dict_saver, "save_state_dict_async_finalize", None),
+         getattr(state_dict_saver, "save_state_dict_async_plan", None),
+     )
+-    assert (
+-        is_nvrx_min_version()
+-    ), f"Minimum required nvidia-resiliency-ext package version is {NVRX_MIN_VERSION}."
++    if not is_nvrx_min_version():
++        return False
  
-diff --git a/megatron/core/extensions/transformer_engine.py b/megatron/core/extensions/transformer_engine.py
-index ef8527e9e..3e0be165b 100644
---- a/megatron/core/extensions/transformer_engine.py
-+++ b/megatron/core/extensions/transformer_engine.py
-@@ -639,6 +639,7 @@ class TELinear(te.pytorch.Linear):
-         self.te_quant_params: Optional[TEQuantizationParams] = None
+     return all(symbol is not None for symbol in required_symbols) and hasattr(
+         filesystem_async, "_results_queue"
+@@ -82,6 +81,6 @@ def is_nvrx_min_version(version: str = NVRX_MIN_VERSION) -> bool:
+     except (ImportError, ModuleNotFoundError):
+         HAVE_NVRX = False
  
-         for param in self.parameters():
-+            setattr(param, "parallel_mode", parallel_mode)
-             if is_expert:
-                 # Reduce the gradient on the expert_data_parallel group for expert linear layers
-                 setattr(param, "allreduce", not self.expert_parallel)
-@@ -1456,6 +1457,58 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
+-    nvrx_version = str(nvrx.__version__) if HAVE_NVRX else "0.0.0"
++    nvrx_version = str(getattr(nvrx, "__version__", "0.0.0")) if HAVE_NVRX else "0.0.0"
  
- if HAVE_TE and is_te_min_version("1.9.0.dev0"):
- 
-+    def ceil_div(x: int, y: int) -> int:
-+        return (x + y - 1) // y
-+
-+    class _FakeInt4QuantizationSTE(torch.autograd.Function):
-+        @staticmethod
-+        def forward(ctx, x, group_size):
-+            m, n = x.shape
-+            block_size_m, block_size_n = 1, group_size
-+
-+            m_padded = ceil_div(m, block_size_m) * block_size_m
-+            n_padded = ceil_div(n, block_size_n) * block_size_n
-+
-+            x_padded = torch.zeros((m_padded, n_padded), dtype=x.dtype, device=x.device)
-+            x_padded[:m, :n] = x
-+
-+            x_view = x_padded.view(
-+                m_padded // block_size_m,
-+                block_size_m,
-+                n_padded // block_size_n,
-+                block_size_n,
-+            )
-+
-+            x_max = x_view.abs().float().amax(dim=(1, 3), keepdim=True)
-+            q_max = 7
-+            x_scale = x_max / q_max
-+
-+            x_scale = x_scale.clamp(min=1e-5)
-+
-+            x_div = x_view / x_scale
-+            x_round = torch.round(x_div)
-+
-+            x_q_clamped = x_round.clamp(-q_max, q_max)
-+
-+            x_dequant_view = x_q_clamped * x_scale
-+
-+            x_dequant_full = x_dequant_view.view_as(x_padded)
-+            x_out = x_dequant_full[:m, :n].contiguous().to(x.dtype)
-+
-+            return x_out
-+
-+        @staticmethod
-+        def backward(ctx, grad_output):
-+            return grad_output, None
-+
-+    def fake_int4_quantization_ste(x, group_size):
-+        x_out = _FakeInt4QuantizationSTE.apply(x, group_size)
-+
-+        if hasattr(x, 'main_grad'):
-+            x_out.main_grad = x.main_grad
-+
-+        return x_out
-+
-     class TEGroupedLinear(te.pytorch.GroupedLinear):
-         """
-         Wrapper for the Transformer-Engine's `GroupedLinear` layer.
-@@ -1653,6 +1706,17 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
-                 self.te_quant_params, self.training, is_context_quantized
-             )
- 
-+        def _get_grouped_linear_weight_tensors(self):
-+            weight_tensors = [getattr(self, f"weight{i}") for i in range(self.num_gemms)]
-+
-+            if os.getenv("OPEN_TRAINING_INT4_FAKE_QAT_FLAG", "0") == "1":
-+                group_size = int(os.getenv("OPEN_TRAINING_INT4_GROUP_SIZE", "128"))
-+                weight_tensors = [
-+                    fake_int4_quantization_ste(w, group_size) for w in weight_tensors
-+                ]
-+
-+            return weight_tensors
-+
-         def forward(self, x, m_splits):
-             """Forward."""
-             _is_first_microbatch = (
-@@ -1661,7 +1725,15 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
-             quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
- 
-             with quant_context:
--                out = super().forward(x, m_splits, is_first_microbatch=_is_first_microbatch)
-+                if os.getenv("OPEN_TRAINING_INT4_FAKE_QAT_FLAG", "0") == "1":
-+                    out = super().forward(
-+                        x,
-+                        m_splits,
-+                        is_first_microbatch=_is_first_microbatch,
-+                        weight_tensors=self._get_grouped_linear_weight_tensors(),
-+                    )
-+                else:
-+                    out = super().forward(x, m_splits, is_first_microbatch=_is_first_microbatch)
-             self.is_first_microbatch = False
- 
-             # TE only returns a tuple when return_bias is True, otherwise
-diff --git a/megatron/core/fusions/fused_mla_yarn_rope_apply.py b/megatron/core/fusions/fused_mla_yarn_rope_apply.py
-index 1fd5dcfae..472409a0e 100644
---- a/megatron/core/fusions/fused_mla_yarn_rope_apply.py
-+++ b/megatron/core/fusions/fused_mla_yarn_rope_apply.py
-@@ -385,6 +385,7 @@ def rotary_fwd_kv_kernel(
-     SIN,
-     emb_dim: tl.constexpr,
-     k_dim: tl.constexpr,
-+    k_dim_ceil: tl.constexpr,
-     v_dim: tl.constexpr,
-     head_num: tl.constexpr,
-     batch_size,
-@@ -434,21 +435,27 @@ def rotary_fwd_kv_kernel(
-     cos_right = tl.load(COS + token_idx * emb_dim + emb_dim // 2 + tl.arange(0, emb_dim // 2))
-     sin_right = tl.load(SIN + token_idx * emb_dim + emb_dim // 2 + tl.arange(0, emb_dim // 2))
- 
--    KV_ptr = KV + pid_m * stride_kv_seq + pid_head * BLOCK_H * stride_kv_nheads
--    kv_off = tl.arange(0, BLOCK_H)[:, None] * stride_kv_nheads
--    mask = kv_off < head_num * stride_kv_nheads
--    k_in_off = kv_off + tl.arange(0, k_dim)[None, :]
--    v_in_off = kv_off + k_dim + tl.arange(0, v_dim)[None, :]
--    k = tl.load(KV_ptr + k_in_off, mask=mask)
--    v = tl.load(KV_ptr + v_in_off, mask=mask)
-+    KV_ptr = KV + pid_m * stride_kv_seq
-+    ki_range = tl.arange(0, BLOCK_H)[:, None] + pid_head * BLOCK_H
-+    kj_range = tl.arange(0, k_dim_ceil)[None, :]
-+    mask_k = (ki_range < head_num) & (kj_range < k_dim)
-+    mask_v = ki_range < head_num
-+    k_off = ki_range * stride_kv_nheads + kj_range
-+    if v_dim > 0:
-+        v_off = ki_range * stride_kv_nheads + k_dim + tl.arange(0, v_dim)[None, :]
-+        v = tl.load(KV_ptr + v_off, mask=mask_v)
-+    else:
-+        v = tl.zeros((BLOCK_H, 1), dtype=KV.dtype.element_ty)
-+    k = tl.load(KV_ptr + k_off, mask=mask_k)
- 
--    K_ptr = O_KEY + pid_m * stride_k_seq + pid_head * BLOCK_H * stride_k_nheads
--    V_ptr = O_VALUE + pid_m * stride_v_seq + pid_head * BLOCK_H * stride_v_nheads
-+    K_ptr = O_KEY + pid_m * stride_k_seq
-+    V_ptr = O_VALUE + pid_m * stride_v_seq
- 
--    k_out_off = tl.arange(0, BLOCK_H)[:, None] * stride_k_nheads + tl.arange(0, k_dim)[None, :]
--    v_out_off = tl.arange(0, BLOCK_H)[:, None] * stride_v_nheads + tl.arange(0, v_dim)[None, :]
--    tl.store(K_ptr + k_out_off, k, mask=mask)
--    tl.store(V_ptr + v_out_off, v, mask=mask)
-+    k_out_off = ki_range * stride_k_nheads + kj_range
-+    tl.store(K_ptr + k_out_off, k, mask=mask_k)
-+    if v_dim > 0:
-+        v_out_off = ki_range * stride_v_nheads + tl.arange(0, v_dim)[None, :]
-+        tl.store(V_ptr + v_out_off, v, mask=mask_v)
- 
-     EMB = K_POS_EMB + pid_m * stride_emb_seq
-     # x1 = t[..., 0::2], x2 = t[..., 1::2]
-@@ -460,14 +467,12 @@ def rotary_fwd_kv_kernel(
-     x_left = x_left.expand_dims(0).broadcast_to(BLOCK_H, emb_dim // 2)
-     x_right = x_right.expand_dims(0).broadcast_to(BLOCK_H, emb_dim // 2)
- 
--    x_left_off = (
--        tl.arange(0, BLOCK_H)[:, None] * stride_k_nheads
--        + k_dim
--        + tl.arange(0, emb_dim // 2)[None, :]
--    )
-+    x_range = tl.arange(0, BLOCK_H)[:, None] + pid_head * BLOCK_H
-+    mask_x = x_range < head_num
-+    x_left_off = x_range * stride_k_nheads + k_dim + tl.arange(0, emb_dim // 2)[None, :]
-     x_right_off = x_left_off + emb_dim // 2
--    tl.store(K_ptr + x_left_off, x_left, mask=mask)
--    tl.store(K_ptr + x_right_off, x_right, mask=mask)
-+    tl.store(K_ptr + x_left_off, x_left, mask=mask_x)
-+    tl.store(K_ptr + x_right_off, x_right, mask=mask_x)
- 
- 
- @triton.autotune(
-@@ -493,6 +498,7 @@ def rotary_bwd_kv_kernel(
-     SIN,
-     emb_dim: tl.constexpr,
-     k_dim: tl.constexpr,
-+    k_dim_ceil: tl.constexpr,
-     v_dim: tl.constexpr,
-     head_num: tl.constexpr,
-     batch_size,
-@@ -533,27 +539,32 @@ def rotary_bwd_kv_kernel(
-     else:
-         token_idx = _get_thd_token_idx(cu_seqlens_kv, pid_m, seq_num, cp_rank, cp_size)
- 
--    dKV_ptr = dKV + pid_m * stride_dkv_seq + pid_head * BLOCK_H * stride_dkv_nheads
--    dkv_off = tl.arange(0, BLOCK_H)[:, None] * stride_dkv_nheads
--    mask = dkv_off < head_num * stride_dkv_nheads
--    dk_out_off = dkv_off + tl.arange(0, k_dim)[None, :]
--    dv_out_off = dkv_off + k_dim + tl.arange(0, v_dim)[None, :]
--
--    dK_ptr = dK + pid_m * stride_dk_seq + pid_head * BLOCK_H * stride_dk_nheads
--    dV_ptr = dV + pid_m * stride_dv_seq + pid_head * BLOCK_H * stride_dv_nheads
--    dk_in_off = tl.arange(0, BLOCK_H)[:, None] * stride_dk_nheads + tl.arange(0, k_dim)[None, :]
--    dv_in_off = tl.arange(0, BLOCK_H)[:, None] * stride_dv_nheads + tl.arange(0, v_dim)[None, :]
--    dk = tl.load(dK_ptr + dk_in_off, mask=mask)
--    dv = tl.load(dV_ptr + dv_in_off, mask=mask)
--    tl.store(dKV_ptr + dk_out_off, dk, mask=mask)
--    tl.store(dKV_ptr + dv_out_off, dv, mask=mask)
-+    dKV_ptr = dKV + pid_m * stride_dkv_seq
-+    ki_range = tl.arange(0, BLOCK_H)[:, None] + pid_head * BLOCK_H
-+    kj_range = tl.arange(0, k_dim_ceil)[None, :]
-+    mask_k = (ki_range < head_num) & (kj_range < k_dim)
-+    mask_v = ki_range < head_num
-+    dk_out_off = ki_range * stride_dkv_nheads + kj_range
-+
-+    dK_ptr = dK + pid_m * stride_dk_seq
-+    dV_ptr = dV + pid_m * stride_dv_seq
-+    dk_in_off = ki_range * stride_dk_nheads + kj_range
-+
-+    dk = tl.load(dK_ptr + dk_in_off, mask=mask_k)
-+    tl.store(dKV_ptr + dk_out_off, dk, mask=mask_k)
-+
-+    if v_dim > 0:
-+        dv_out_off = ki_range * stride_dkv_nheads + k_dim + tl.arange(0, v_dim)[None, :]
-+        dv_in_off = ki_range * stride_dv_nheads + tl.arange(0, v_dim)[None, :]
-+        dv = tl.load(dV_ptr + dv_in_off, mask=mask_v)
-+        tl.store(dKV_ptr + dv_out_off, dv, mask=mask_v)
- 
-     if pid_head == 0:
-         x_left_accum = tl.zeros((BLOCK_H, emb_dim // 2), dtype=tl.float32)
-         x_right_accum = tl.zeros((BLOCK_H, emb_dim // 2), dtype=tl.float32)
-         for i in tl.static_range(triton.cdiv(head_num, BLOCK_H)):
--            dK_ptr = dK + pid_m * stride_dk_seq + i * BLOCK_H * stride_dk_nheads
--            x_off = tl.arange(0, BLOCK_H)[:, None] * stride_dk_nheads + k_dim
-+            dK_ptr = dK + pid_m * stride_dk_seq
-+            x_off = tl.arange(0, BLOCK_H)[:, None] * stride_dk_nheads + k_dim + i * BLOCK_H * stride_dk_nheads
-             mask = x_off < head_num * stride_dk_nheads
-             x_left_off = x_off + tl.arange(0, emb_dim // 2)[None, :]
-             x_right_off = x_left_off + emb_dim // 2
-@@ -632,6 +643,7 @@ class ApplyMLARotaryEmbKV(torch.autograd.Function):
- 
-         o_key = kv.new_empty(total_seqlen, nheads, emb_dim + k_dim)
-         o_value = kv.new_empty(total_seqlen, nheads, v_dim)
-+        k_dim_ceil = triton.next_power_of_2(k_dim)
- 
-         grid = lambda META: (total_seqlen, triton.cdiv(nheads, META["BLOCK_H"]))
-         rotary_fwd_kv_kernel[grid](
-@@ -643,6 +655,7 @@ class ApplyMLARotaryEmbKV(torch.autograd.Function):
-             sin,
-             emb_dim,
-             k_dim,
-+            k_dim_ceil,
-             v_dim,
-             nheads,
-             batch_size,
-@@ -700,6 +713,7 @@ class ApplyMLARotaryEmbKV(torch.autograd.Function):
- 
-         d_kv = dk.new_empty(total_seqlen, nheads, ctx.k_dim + ctx.v_dim)
-         d_emb = dk.new_empty(total_seqlen, 1, ctx.emb_dim)
-+        k_dim_ceil = triton.next_power_of_2(ctx.k_dim)
- 
-         grid = lambda META: (total_seqlen, triton.cdiv(nheads, META["BLOCK_H"]))
-         rotary_bwd_kv_kernel[grid](
-@@ -711,6 +725,7 @@ class ApplyMLARotaryEmbKV(torch.autograd.Function):
-             sin,
-             ctx.emb_dim,
-             ctx.k_dim,
-+            k_dim_ceil,
-             ctx.v_dim,
-             nheads,
-             batch_size,
+     return PkgVersion(nvrx_version) >= PkgVersion(version)
 diff --git a/megatron/core/inference/contexts/dynamic_context.py b/megatron/core/inference/contexts/dynamic_context.py
-index 5dc2d5030..cafd8f843 100644
+index 4a0d0cba5..39dad455f 100644
 --- a/megatron/core/inference/contexts/dynamic_context.py
 +++ b/megatron/core/inference/contexts/dynamic_context.py
-@@ -61,7 +61,8 @@ except ImportError:
+@@ -66,7 +66,8 @@ except ImportError:
  try:
      from torch_memory_saver import torch_memory_saver
  
@@ -330,309 +36,559 @@ index 5dc2d5030..cafd8f843 100644
      HAVE_TORCH_MEMORY_SAVER = True
  except ImportError:
      HAVE_TORCH_MEMORY_SAVER = False
-diff --git a/megatron/core/models/gpt/gpt_layer_specs.py b/megatron/core/models/gpt/gpt_layer_specs.py
-index 49501ee54..4745f6a90 100755
---- a/megatron/core/models/gpt/gpt_layer_specs.py
-+++ b/megatron/core/models/gpt/gpt_layer_specs.py
-@@ -181,6 +181,8 @@ def get_gpt_layer_with_transformer_engine_spec(
-     use_te_activation_func: bool = False,
-     use_kitchen_attention: bool = False,
-     kitchen_attention_backend: str = "sdpa",
-+    post_self_attn_layernorm: bool = False,
-+    post_mlp_layernorm: bool = False,
- ) -> ModuleSpec:
-     """Use this spec to use lower-level Transformer Engine modules (required for fp8 training).
+diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
+index b388161a6..d9c0a59a9 100644
+--- a/megatron/core/optimizer/distrib_optimizer.py
++++ b/megatron/core/optimizer/distrib_optimizer.py
+@@ -987,6 +987,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
+                 step = torch.tensor(steps[0], dtype=torch.float32, device="cpu")
+                 for v in self.optimizer.state.values():
+                     v["step"] = step.detach().clone()
++                # The hybrid (CPU-offload) optimizer rebuilds its sub-optimizer
++                # state in the load hooks that run after this method, so the
++                # counter written above is not the one the next step reads.
++                # Re-apply it once, right before the first update.
++                self._pending_adam_step = float(steps[0])
  
-@@ -262,9 +264,11 @@ def get_gpt_layer_with_transformer_engine_spec(
-                     ),
-                 ),
-                 self_attn_bda=get_bias_dropout_add,
-+                post_self_attn_layernorm=TENorm if post_self_attn_layernorm else IdentityOp,
-                 pre_mlp_layernorm=backend.layer_norm() if num_experts else IdentityOp,
-                 mlp=mlp,
-                 mlp_bda=get_bias_dropout_add,
-+                post_mlp_layernorm=TENorm if post_mlp_layernorm else IdentityOp,
-             ),
-         )
-     else:
-@@ -288,9 +292,11 @@ def get_gpt_layer_with_transformer_engine_spec(
-                     ),
-                 ),
-                 self_attn_bda=get_bias_dropout_add,
-+                post_self_attn_layernorm=TENorm if post_self_attn_layernorm else IdentityOp,
-                 pre_mlp_layernorm=backend.layer_norm() if num_experts else IdentityOp,
-                 mlp=mlp,
-                 mlp_bda=get_bias_dropout_add,
-+                post_mlp_layernorm=TENorm if post_mlp_layernorm else IdentityOp,
-                 sharded_state_dict_keys_map={
-                     "mlp.0.weight": "mlp.linear_fc1.layer_norm_weight",
-                     "mlp.0.bias": "mlp.linear_fc1.layer_norm_bias",
-@@ -536,6 +542,8 @@ def get_gpt_decoder_layer_specs(
-             use_te_activation_func=config.use_te_activation_func,
-             use_kitchen_attention=config.use_kitchen_attention,
-             kitchen_attention_backend=config.kitchen_attention_backend,
-+            post_self_attn_layernorm=config.post_self_attn_layernorm,
-+            post_mlp_layernorm=config.post_mlp_layernorm,
-         )
-         moe_layer_spec = get_gpt_layer_with_transformer_engine_spec(
-             num_experts=config.num_moe_experts,
-@@ -548,6 +556,8 @@ def get_gpt_decoder_layer_specs(
-             use_te_activation_func=config.use_te_activation_func,
-             use_kitchen_attention=config.use_kitchen_attention,
-             kitchen_attention_backend=config.kitchen_attention_backend,
-+            post_self_attn_layernorm=config.post_self_attn_layernorm,
-+            post_mlp_layernorm=config.post_mlp_layernorm,
-         )
-     else:
-         layer_norm_impl = LNImpl
+         # Optimizer.
+         self.optimizer.load_state_dict(
+@@ -3015,6 +3020,31 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
+         Under the hood, either launch synchronous param all-gathers or get ready to launch
+         asynchorous all-gathers that get overlapped with the next forward pass.
+         """
++        # Restore the Adam step counter (see load_state_dict): the value from
++        # the checkpoint param_groups is re-applied here, after every hook that
++        # rebuilds the offloaded sub-optimizer state has run.
++        _pending_step = getattr(self, "_pending_adam_step", None)
++        if _pending_step is not None and isinstance(self.optimizer, HybridDeviceOptimizer):
++            _step_t = torch.tensor(_pending_step, dtype=torch.float32, device="cpu")
++            _seen = set()
++            _all_states = list(self.optimizer.state.values())
++            for _opt in getattr(self.optimizer, "sub_optimizers", []):
++                _all_states.extend(_opt.state.values())
++            for _s in _all_states:
++                if id(_s) in _seen:
++                    continue
++                _seen.add(id(_s))
++                if torch.is_tensor(_s.get("step")):
++                    _s["step"].copy_(_step_t)
++                elif "exp_avg" in _s:
++                    _s["step"] = _step_t.clone()
++            self._pending_adam_step = None
++            log_single_rank(
++                logger,
++                logging.INFO,
++                f"restored Adam step counter {_pending_step} before the first update after load",
++            )
++
+         update_successful = super().step_with_ready_grads()
+ 
+         should_sync_params = not self.ddp_config.overlap_param_gather and not getattr(
+diff --git a/megatron/core/utils.py b/megatron/core/utils.py
+index 2e9164824..6cab13c79 100644
+--- a/megatron/core/utils.py
++++ b/megatron/core/utils.py
+@@ -1187,10 +1187,16 @@ def local_multi_tensor_l2_norm(chunk_size, noop_flag, tensor_lists, per_tensor,
+     Computes l2 norm for a list of contiguous tensors
+     works as a drop-in replacement for amp_C.multi_tensor_l2norm
+     """
+-    l2 = [[(torch.norm(tensor)) for tensor in tensor_list] for tensor_list in tensor_lists]
+-    l2_reduced = torch.norm(torch.tensor(l2))
+-    l2_cuda = torch.tensor([float(l2_reduced)], dtype=torch.float, device="cuda")
+-    return l2_cuda, None
++    # Keep every per-tensor norm on device: building a Python list of 0-dim
++    # tensors and converting it with ``torch.tensor(l2)`` calls one
++    # ``aten::item`` (host sync) per gradient, which dominates this fallback on
++    # NPU. Stacking the norms and reducing with a single tensor op avoids the
++    # per-tensor device drains; the fp32 stack preserves the previous numerics.
++    norms = [torch.linalg.vector_norm(tensor, 2.0) for tensor_list in tensor_lists for tensor in tensor_list]
++    if not norms:
++        return torch.zeros(1, dtype=torch.float, device=torch.cuda.current_device()), None
++    l2_reduced = torch.linalg.vector_norm(torch.stack([norm.float() for norm in norms]), 2.0)
++    return l2_reduced.reshape(1), None
+ 
+ 
+ # works as a drop-in replacement for amp_C.multi_tensor_scale
+diff --git a/megatron/training/training.py b/megatron/training/training.py
+index 3930cc46a..7f1bbf9d3 100644
+--- a/megatron/training/training.py
++++ b/megatron/training/training.py
+@@ -1622,11 +1622,27 @@ def wrap_model_chunks_with_ddp(
+ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap_with_ddp=True, config=None, pg_collection=None):
+     """Build the model."""
+     args = get_args()
++    # Some patch layers (MindSpeed-Bridge feature adaptors) publish a reduced
++    # feature-only Namespace to ``get_args``. When that Namespace predates
++    # common Megatron fields, fall back to the real global set by
++    # ``global_vars.set_args``.
++    if not hasattr(args, "load"):
++        try:
++            from megatron.training.global_vars import get_args as _global_get_args
++
++            _fallback_args = _global_get_args()
++        except Exception:
++            _fallback_args = None
++        if _fallback_args is not None and hasattr(_fallback_args, "load"):
++            args = _fallback_args
+     args.model_type = model_type
+     if pg_collection is None:
+         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+ 
+-        if args.create_all_gather_group:
++        # Default off when the caller's argparse snapshot predates this flag
++        # (local Relax-right port). Semantics are unchanged: the CLI default
++        # for --create-all-gather-group is False.
++        if getattr(args, "create_all_gather_group", False):
+             timeout = timedelta(minutes=args.distributed_timeout_minutes) if args.distributed_timeout_minutes else None
+             dp_cp_ag, expt_dp_ag = create_all_gather_groups(
+                 for_expert_parallelism=(args.expert_model_parallel_size > 1),
 diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gpt_model.py
-index e287344c1..388295f61 100644
+index 99853939f..e69470f44 100644
 --- a/megatron/core/models/gpt/gpt_model.py
 +++ b/megatron/core/models/gpt/gpt_model.py
-@@ -6,7 +6,7 @@ from typing import Dict, Literal, Optional
- import torch
- from torch import Tensor
- 
--from megatron.core import parallel_state, tensor_parallel
-+from megatron.core import tensor_parallel
- from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
- from megatron.core.dist_checkpointing.mapping import ShardedStateDict
- from megatron.core.inference.contexts import BaseInferenceContext
-@@ -26,9 +26,8 @@ from megatron.core.quantization.utils import get_quant_config_or_none
- from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
- from megatron.core.transformer.enums import CudaGraphScope, ModelType
- from megatron.core.transformer.multi_token_prediction import (
--    MTPLossAutoScaler,
--    MTPLossLoggingHelper,
+@@ -33,6 +33,7 @@ from megatron.core.transformer.multi_token_prediction import (
      MultiTokenPredictionBlock,
-+    process_mtp_loss,
-     roll_tensor,
-     tie_word_embeddings_state_dict,
+     mtp_on_this_rank,
+     process_mtp_loss,
++    roll_tensor,
  )
-@@ -482,6 +481,7 @@ class GPTModel(LanguageModule):
-         inference_params: Optional[BaseInferenceContext] = None,
-         loss_mask: Optional[Tensor] = None,
+ from megatron.core.transformer.spec_utils import ModuleSpec
+ from megatron.core.transformer.transformer_block import TransformerBlock
+@@ -513,6 +514,7 @@ class GPTModel(LanguageModule):
          padding_mask: Optional[Tensor] = None,
-+        mtp_kwargs: Optional[dict] = {},
+         output_processor: Optional[Callable[..., Tensor]] = None,
+         output_processor_context: Optional[Any] = None,
++        mtp_kwargs: Optional[dict] = None,
      ) -> Tensor:
          """Forward function of the GPT Model This function passes the input tensors
          through the embedding layer, and then the decoder and finally into the post
-@@ -554,6 +554,7 @@ class GPTModel(LanguageModule):
-             runtime_gather_output=runtime_gather_output,
-             extra_block_kwargs=extra_block_kwargs,
+@@ -595,6 +597,7 @@ class GPTModel(LanguageModule):
              inference_context=inference_context,
+             output_processor=output_processor,
+             output_processor_context=output_processor_context,
 +            mtp_kwargs=mtp_kwargs,
          )
- 
+
      def _postprocess(
-@@ -575,6 +576,7 @@ class GPTModel(LanguageModule):
-         runtime_gather_output=None,
-         extra_block_kwargs=None,
+@@ -619,6 +622,7 @@ class GPTModel(LanguageModule):
          inference_context=None,
-+        mtp_kwargs={},
+         output_processor=None,
+         output_processor_context=None,
++        mtp_kwargs=None,
      ):
          """Postprocesses decoder hidden states to generate logits or compute loss.
- 
-@@ -588,8 +590,26 @@ class GPTModel(LanguageModule):
-         # logits and loss
-         output_weight = None
-         if self.share_embeddings_and_output_weights:
--            output_weight = self.shared_embedding_or_output_weight()
--        if mtp_in_postprocess:
-+            output_weight = self.shared_embedding_or_output_weight().detach()
+
+@@ -639,11 +643,28 @@ class GPTModel(LanguageModule):
+             and inference_context.num_speculative_tokens > 0
+         )
+
++        # MTP targets come from Relax's legacy ``mtp_kwargs`` when a model
++        # wrapper forwards them (the raw tokens in the common case, or
++        # pre-shifted labels for the unsplit VL path). The main language-model
++        # loss still uses ``labels`` unchanged; Relax computes that loss
++        # externally.
 +        mtp_labels = labels
-+        if mtp_kwargs is not None and mtp_kwargs.get("mtp_labels", None) is not None:
++        if mtp_kwargs is not None and mtp_kwargs.get("mtp_labels") is not None:
 +            mtp_labels = mtp_kwargs["mtp_labels"]
-+            mtp_labels, _ = roll_tensor(
-+                mtp_labels,
-+                shifts=-1,
-+                dims=-1,
-+                cp_group=self.pg_collection.cp,
-+                packed_seq_params=packed_seq_params,
-+            )
-+            if loss_mask is not None:
-+                loss_mask, _ = roll_tensor(
-+                    loss_mask,
++            if not mtp_kwargs.get("labels_are_shifted", False):
++                mtp_labels, _ = roll_tensor(
++                    mtp_labels,
 +                    shifts=-1,
 +                    dims=-1,
 +                    cp_group=self.pg_collection.cp,
 +                    packed_seq_params=packed_seq_params,
 +                )
-+        if mtp_in_postprocess and not in_inference_mode and mtp_labels is not None:
++
+         # logits and loss
+         output_weight = None
+         if self.share_embeddings_and_output_weights:
+             output_weight = self.shared_embedding_or_output_weight()
+-        if mtp_in_postprocess and not (in_inference_mode or is_spec_decode):
++        if mtp_in_postprocess and mtp_labels is not None and not (in_inference_mode or is_spec_decode):
              hidden_states = self.mtp(
                  input_ids=input_ids,
                  position_ids=position_ids,
-@@ -609,56 +629,19 @@ class GPTModel(LanguageModule):
-             return hidden_states
+@@ -669,11 +690,11 @@ class GPTModel(LanguageModule):
+                 # Cache decoder hidden states for serial MTP computation
+                 # after speculative token verification.
+                 self._decoder_hidden_states_cache = hidden_states
+-            else:
++            elif mtp_labels is not None:
+                 # In training/eval, use the utility function for processing MTP loss/scaling.
+                 hidden_states = process_mtp_loss(
+                     hidden_states=hidden_states,
+-                    labels=labels,
++                    labels=mtp_labels,
+                     loss_mask=loss_mask,
+                     output_layer=self.output_layer,
+                     output_weight=output_weight,
+
+diff --git a/megatron/core/ssm/gated_delta_net.py b/megatron/core/ssm/gated_delta_net.py
+index 1dbaf161e..51eb9e177 100644
+--- a/megatron/core/ssm/gated_delta_net.py
++++ b/megatron/core/ssm/gated_delta_net.py
+@@ -7,6 +7,7 @@
  
-         if self.config.mtp_num_layers is not None:
--            mtp_labels = labels.clone()
--            hidden_states_list = torch.chunk(hidden_states, 1 + self.config.mtp_num_layers, dim=0)
--            hidden_states = hidden_states_list[0]
--            if loss_mask is None:
--                # if loss_mask is not provided, use all ones as loss_mask
--                loss_mask = torch.ones_like(mtp_labels)
--            for mtp_layer_number in range(self.config.mtp_num_layers):
--                # output
--                mtp_logits, _ = self.output_layer(
--                    hidden_states_list[mtp_layer_number + 1],
--                    weight=output_weight,
--                    runtime_gather_output=runtime_gather_output,
--                )
--                # Calc loss for the current Multi-Token Prediction (MTP) layers.
--                mtp_labels, _ = roll_tensor(
--                    mtp_labels,
--                    shifts=-1,
--                    dims=-1,
--                    cp_group=self.cp_group,
--                    packed_seq_params=packed_seq_params,
--                )
--                loss_mask, num_tokens = roll_tensor(
--                    loss_mask,
--                    shifts=-1,
--                    dims=-1,
--                    cp_group=self.cp_group,
--                    packed_seq_params=packed_seq_params,
--                )
--                mtp_loss = self.compute_language_model_loss(mtp_labels, mtp_logits)
--                mtp_loss = loss_mask * mtp_loss
--                if self.training:
--                    # TODO(shifangx): remove the use of parallel_state here
--                    # after moving loss logging to loss_func in pretrain_gpt.py
--                    MTPLossLoggingHelper.save_loss_to_tracker(
--                        torch.sum(mtp_loss) / num_tokens,
--                        mtp_layer_number,
--                        self.config.mtp_num_layers,
--                        avg_group=parallel_state.get_data_parallel_group(
--                            with_context_parallel=True
--                        ),
--                    )
--                mtp_loss_scale = self.config.mtp_loss_scaling_factor / self.config.mtp_num_layers
--                if self.config.calculate_per_token_loss:
--                    hidden_states = MTPLossAutoScaler.apply(
--                        hidden_states, mtp_loss_scale * mtp_loss
--                    )
--                else:
--                    hidden_states = MTPLossAutoScaler.apply(
--                        hidden_states, mtp_loss_scale * mtp_loss / num_tokens
--                    )
-+            hidden_states = process_mtp_loss(
-+                hidden_states=hidden_states,
-+                labels=mtp_labels,
-+                loss_mask=loss_mask,
-+                output_layer=self.output_layer,
-+                output_weight=output_weight,
-+                runtime_gather_output=runtime_gather_output,
-+                compute_language_model_loss=self.compute_language_model_loss,
-+                config=self.config,
-+                cp_group=self.pg_collection.cp,
-+                packed_seq_params=packed_seq_params,
-+                is_training=self.training,
-+            )
-         sequence_parallel_override = False
+ import logging
+ from dataclasses import dataclass, replace
++from functools import lru_cache
+ from typing import List, Optional, Tuple, Union
  
-         if in_inference_mode and inference_context.materialize_only_last_token_logits:
-diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
-index c87ccd5ff..8a78442c3 100644
---- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
-+++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
-@@ -249,6 +249,12 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
-         return cpu_optimizers
- 
-     def _get_sub_optimizer_param_groups(self, offload_fraction: float):
-+        import warnings
-+
-+        warnings.warn(
-+            "CPU offload optimizer init can be very slow (potentially minutes) for "
-+            "large MoE models due to per-parameter pinned-memory allocation and H2D copies."
-+        )
-         params = []
-         for group in self.param_groups:
-             params.extend(group["params"])
-diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
-index 4192b0bb7..3a6fb539d 100644
---- a/megatron/core/optimizer/distrib_optimizer.py
-+++ b/megatron/core/optimizer/distrib_optimizer.py
-@@ -418,7 +418,7 @@
- 
-                 # fp32 params.
-                 elif model_param.type() == 'torch.cuda.FloatTensor':
--                    shard_model_param = model_param.view(-1)[param_range.start : param_range.end]
-+                    shard_model_param = model_param.detach().view(-1)[param_range.start : param_range.end]
-                     model_fp32_params_this_group.append(model_param)
-                     shard_fp32_params_this_group.append(shard_model_param)
-                     tensor_parallel.copy_tensor_model_parallel_attributes(
-@@ -680,6 +680,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
-                 # TE FusedAdam will not accumulate step for empty param groups, so we need to
-                 # align the step across param groups.
-                 param_group["step"] = int(step)
-+            if "step" in param_group and param_group["step"] is None:
-+                del param_group["step"]
- 
-         # Grad scaler state.
-         if self.grad_scaler:
-diff --git a/megatron/core/parallel_state.py b/megatron/core/parallel_state.py
-index 0bcea5687..a23bc5bc6 100644
---- a/megatron/core/parallel_state.py
-+++ b/megatron/core/parallel_state.py
-@@ -11,6 +11,7 @@ from typing import Callable, List, Optional
- 
- import numpy as np
  import torch
-+import torch.distributed as dist
+@@ -308,7 +309,8 @@ class GatedDeltaNet(MegatronModule):
+                 not self.config.deterministic_mode
+             ), "Packed sequence does not support deterministic mode."
  
- from .utils import GlobalMemoryBuffer, GlobalSymmetricMemoryBuffer, is_torch_min_version
+-            # Resolve cu_seqlens with alignment padding handling.
++            # Resolve cu_seqlens with alignment padding handling. Only the q
++            # side is resolved (one device->host sync per microbatch); kv must match.
+             cu_seqlens_q = self._resolve_cu_seqlens(
+                 packed_seq_params.cu_seqlens_q_padded,
+                 packed_seq_params.cu_seqlens_q,
+@@ -316,14 +318,12 @@ class GatedDeltaNet(MegatronModule):
+                 "cu_seqlens_q",
+                 cp_size=self.cp_size,
+             )
+-            cu_seqlens_kv = self._resolve_cu_seqlens(
+-                packed_seq_params.cu_seqlens_kv_padded,
+-                packed_seq_params.cu_seqlens_kv,
+-                seq_len,
+-                "cu_seqlens_kv",
+-                cp_size=self.cp_size,
++            cu_seqlens_kv = (
++                packed_seq_params.cu_seqlens_kv_padded
++                if packed_seq_params.cu_seqlens_kv_padded is not None
++                else packed_seq_params.cu_seqlens_kv
+             )
+-            assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
++            assert _packed_cu_seqlens_equal(packed_seq_params, cu_seqlens_q, cu_seqlens_kv), (
+                 "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
+                 f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
+             )
+@@ -342,40 +342,41 @@ class GatedDeltaNet(MegatronModule):
+         nvtx_range_pop(suffix="in_proj")
  
-diff --git a/megatron/core/pipeline_parallel/p2p_communication.py b/megatron/core/pipeline_parallel/p2p_communication.py
-index ac839c21f..f18309217 100644
---- a/megatron/core/pipeline_parallel/p2p_communication.py
-+++ b/megatron/core/pipeline_parallel/p2p_communication.py
-@@ -26,22 +26,22 @@ def _batched_p2p_ops(
-     ops = []
-     if tensor_send_prev is not None:
-         send_prev_op = torch.distributed.P2POp(
--            torch.distributed.isend, tensor_send_prev, prev_pipeline_rank, group
-+            torch.distributed.isend, tensor_send_prev, prev_pipeline_rank,
-         )
-         ops.append(send_prev_op)
-     if tensor_recv_prev is not None:
-         recv_prev_op = torch.distributed.P2POp(
--            torch.distributed.irecv, tensor_recv_prev, prev_pipeline_rank, group
-+            torch.distributed.irecv, tensor_recv_prev, prev_pipeline_rank,
-         )
-         ops.append(recv_prev_op)
-     if tensor_send_next is not None:
-         send_next_op = torch.distributed.P2POp(
--            torch.distributed.isend, tensor_send_next, next_pipeline_rank, group
-+            torch.distributed.isend, tensor_send_next, next_pipeline_rank,
-         )
-         ops.append(send_next_op)
-     if tensor_recv_next is not None:
-         recv_next_op = torch.distributed.P2POp(
--            torch.distributed.irecv, tensor_recv_next, next_pipeline_rank, group
-+            torch.distributed.irecv, tensor_recv_next, next_pipeline_rank,
-         )
-         ops.append(recv_next_op)
-     if len(ops) > 0:
-diff --git a/megatron/core/transformer/attention.py b/megatron/core/transformer/attention.py
-index 2200b5582..17daad9c7 100644
---- a/megatron/core/transformer/attention.py
-+++ b/megatron/core/transformer/attention.py
-@@ -1486,6 +1486,14 @@ class SelfAttention(Attention):
-         if output_gate:
-             # Gate [sq, b, ng, np/ng * hn] -> [sq, b, np, hn]
-             gate = gate.reshape(*gate.shape[:2], -1, self.hidden_size_per_attention_head)
-+            if self.config.num_query_groups < self.world_size:
-+                idx = get_tensor_model_parallel_rank() % (
-+                        self.world_size // self.config.num_query_groups
+         # CP All to All: CP to HP
+-        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
+-            unpacked_qkvzba = _unpack_sequence(qkvzba, cu_seqlens_q // self.cp_size, dim=0)
+-            outputs = []
+-            for qkvzba_i in unpacked_qkvzba:
+-                qkvzba_i = tensor_a2a_cp2hp(
+-                    qkvzba_i,
+-                    seq_dim=0,
+-                    head_dim=-1,
+-                    cp_group=self.pg_collection.cp,
+-                    split_sections=[
+-                        self.qk_dim_local_tp,
+-                        self.qk_dim_local_tp,
+-                        self.v_dim_local_tp,
+-                        self.v_dim_local_tp,
+-                        self.num_value_heads // self.tp_size,
+-                        self.num_value_heads // self.tp_size,
+-                    ],
+-                )
+-                outputs.append(qkvzba_i)
+-            qkvzba = torch.cat(outputs, dim=0)
+-        else:
+-            qkvzba = tensor_a2a_cp2hp(
++        if self.cp_size > 1:
++            # Pre-permute head dim so a single unsectioned a2a is equivalent to per-section a2a.
++            # The permutation is built once per shape; its inverse gives a cheap backward that
++            # avoids NPU's slow last-dim index_select scatter.
++            qkvzba = _permute_head_for_split_sections(
+                 qkvzba,
+-                seq_dim=0,
+-                head_dim=-1,
+-                cp_group=self.pg_collection.cp,
+-                split_sections=[
++                (
+                     self.qk_dim_local_tp,
+                     self.qk_dim_local_tp,
+                     self.v_dim_local_tp,
+                     self.v_dim_local_tp,
+                     self.num_value_heads // self.tp_size,
+                     self.num_value_heads // self.tp_size,
+-                ],
++                ),
++                self.cp_size,
++            )
++        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
++            qkvzba = tensor_a2a_cp2hp(
++                qkvzba,
++                seq_dim=0,
++                head_dim=-1,
++                cp_group=self.pg_collection.cp,
++                undo_attention_load_balancing=False,
++            )
++            if self.cp_size > 1:
++                # Permute at the seq dim so that a single unsectioned a2a
++                # is equivalent to per-sequence a2a.
++                # This also folds the ``_undo_attention_load_balancing`` step.
++                thd_cp_a2a_idx, thd_cp_a2a_inv = _get_thd_cp_a2a_perm(
++                    packed_seq_params, cu_seqlens_q, self.cp_size, seq_len
 +                )
-+                size = self.num_attention_heads_per_partition // (
-+                        self.world_size // self.config.num_query_groups
-+                )
-+                gate = gate[:, :, idx * size: (idx + 1) * size, :]
-             return query, key, value, gate
++                qkvzba = qkvzba.index_select(0, thd_cp_a2a_idx)
++        else:
++            qkvzba = tensor_a2a_cp2hp(
++                qkvzba, seq_dim=0, head_dim=-1, cp_group=self.pg_collection.cp
+             )
  
-         return query, key, value
+         # Transpose: s b x --> b s x
+@@ -489,14 +490,15 @@ class GatedDeltaNet(MegatronModule):
+ 
+         # CP all to all: HP to CP
+         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
+-            unpacked_norm_out = _unpack_sequence(norm_out, cu_seqlens_q, dim=0)
+-            outputs = []
+-            for norm_out_i in unpacked_norm_out:
+-                norm_out_i = tensor_a2a_hp2cp(
+-                    norm_out_i, seq_dim=0, head_dim=-1, cp_group=self.pg_collection.cp
+-                )
+-                outputs.append(norm_out_i)
+-            norm_out = torch.cat(outputs, dim=0)
++            if self.cp_size > 1:
++                norm_out = norm_out.index_select(0, thd_cp_a2a_inv)
++            norm_out = tensor_a2a_hp2cp(
++                norm_out,
++                seq_dim=0,
++                head_dim=-1,
++                cp_group=self.pg_collection.cp,
++                redo_attention_load_balancing=False,
++            )
+         else:
+             norm_out = tensor_a2a_hp2cp(
+                 norm_out, seq_dim=0, head_dim=-1, cp_group=self.pg_collection.cp
+@@ -573,15 +575,25 @@ class GatedDeltaNet(MegatronModule):
+         return g, beta
+ 
+     def _resolve_cu_seqlens(
+-        self, cu_seqlens_padded, cu_seqlens_actual, total_seq_len, name, cp_size: int = 1
++        self,
++        cu_seqlens_padded,
++        cu_seqlens_actual,
++        total_seq_len,
++        name,
++        cp_size: int = 1,
+     ):
+-        """Resolve cu_seqlens for packed sequence all-to-all, handling alignment padding."""
++        """Resolve cu_seqlens for packed sequence all-to-all, handling alignment padding.
++
++        Relax's ``_patch_gdn_cu_seqlens_validation`` memoizes this method per
++        microbatch, so this body runs once per packed sequence/layer group.
++        """
+         if cu_seqlens_padded is not None:
+             cu_seqlens = cu_seqlens_padded
+         else:
+             cu_seqlens = cu_seqlens_actual
+ 
+-        total_cu = cu_seqlens[-1].cpu().item()
++        cu_seqlens_cpu = cu_seqlens.cpu()  # one sync per microbatch via Relax memoization
++        total_cu = cu_seqlens_cpu[-1].item()
+         if total_cu != total_seq_len:
+             raise ValueError(
+                 f"GDN: {name}[-1]={total_cu} does not match "
+@@ -589,7 +601,7 @@ class GatedDeltaNet(MegatronModule):
+                 f"({cu_seqlens_padded=}, {cu_seqlens_actual=})."
+             )
+ 
+-        seq_lengths = cu_seqlens[1:] - cu_seqlens[:-1]
++        seq_lengths = cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]
+         if (seq_lengths % cp_size != 0).any():
+             raise ValueError(
+                 f"All per-sequence lengths in cu_seqlens must be divisible by cp_size={cp_size}, "
+@@ -708,6 +720,133 @@ def _unpack_sequence(x, cu_seqlens, dim=1):
+     return unpacked_x
+ 
+ 
++def _build_thd_cp_a2a_perm(
++    cu_seqlens: torch.Tensor, cp_size: int, t_global: int
++) -> tuple[torch.Tensor, torch.Tensor]:
++    cu = cu_seqlens.to(dtype=torch.long)
++    t_local = t_global // cp_size
++
++    positions = torch.arange(t_global, device=cu.device)
++    seq_idx = torch.bucketize(positions, cu[1:], right=True)
++    seq_lens = torch.diff(cu)
++    halves = seq_lens // (2 * cp_size)  # per-sequence half-chunk size
++    local_starts = cu[:-1] // cp_size
++    global_starts = cu[:-1]
++
++    half_i = halves[seq_idx]
++    pos_in_seq = positions - global_starts[seq_idx]
++
++    natural_chunk = pos_in_seq // half_i  # in [0, 2*cp)
++    offset = pos_in_seq - natural_chunk * half_i
++
++    # Invert the ordering produced by `_undo_attention_load_balancing`:
++    #   natural_chunk < cp:   load_balanced = 2 * natural_chunk
++    #   natural_chunk >= cp:  load_balanced = 4*cp - 2*natural_chunk - 1
++    lb_chunk = torch.where(
++        natural_chunk < cp_size, 2 * natural_chunk, 4 * cp_size - 2 * natural_chunk - 1
++    )
++
++    # In the per-sequence load-balanced layout each rank owns load-balanced
++    # chunks (2r) and (2r+1), in that order, of every sequence.
++    rank = lb_chunk // 2
++    half_within_rank = lb_chunk - 2 * rank
++    k = half_within_rank * half_i + offset
++
++    idx = rank * t_local + local_starts[seq_idx] + k
++
++    inv = torch.empty_like(idx)
++    inv[idx] = positions
++
++    return idx, inv
++
++
++class _PermuteLastDim(torch.autograd.Function):
++    """Apply a precomputed last-dim permutation with a cheap inverse backward.
++
++    The stock NPU autograd for ``index_select`` along the last dim uses a slow
++    scatter; because the index is a complete permutation, its backward is just
++    another ``index_select`` with the inverse permutation.
++    """
++
++    @staticmethod
++    def forward(ctx, tensor, perm, inv):
++        ctx.inv = inv
++        return tensor.index_select(-1, perm)
++
++    @staticmethod
++    def backward(ctx, grad_output):
++        return grad_output.index_select(-1, ctx.inv), None, None
++
++
++@lru_cache(maxsize=32)
++def _build_head_perm_for_split_sections(
++    split_sections: tuple[int, ...], cp_size: int, device: torch.device
++):
++    """Build (perm, inverse_perm) for the fused-section all-to-all layout."""
++    assert all(
++        s % cp_size == 0 for s in split_sections
++    ), f"split_sections {split_sections} must be divisible by cp_size {cp_size} for GDN"
++    offset = 0
++    parts = []
++    for s in split_sections:
++        parts.append(torch.arange(offset, offset + s, device=device, dtype=torch.long).view(cp_size, -1))
++        offset += s
++    perm = torch.cat(parts, dim=-1).view(-1)
++    inv = torch.empty_like(perm)
++    inv[perm] = torch.arange(perm.numel(), device=device, dtype=torch.long)
++    return perm, inv
++
++
++def _permute_head_for_split_sections(
++    tensor: torch.Tensor, split_sections: tuple[int, ...], cp_size: int
++) -> torch.Tensor:
++    perm, inv = _build_head_perm_for_split_sections(split_sections, cp_size, tensor.device)
++    return _PermuteLastDim.apply(tensor, perm, inv)
++
++
++def _tensor_version(tensor) -> Optional[int]:
++    """Return the tensor version, or None for inference tensors without one."""
++    try:
++        return tensor._version
++    except (AttributeError, RuntimeError):
++        return None
++
++
++def _packed_cu_seqlens_equal(packed_seq_params, cu_seqlens_q, cu_seqlens_kv) -> bool:
++    """Cache the per-layer cu_seqlens equality check per microbatch."""
++    key = (
++        id(cu_seqlens_q),
++        cu_seqlens_q.data_ptr(),
++        _tensor_version(cu_seqlens_q),
++        id(cu_seqlens_kv),
++        cu_seqlens_kv.data_ptr(),
++        _tensor_version(cu_seqlens_kv),
++    )
++    cached = getattr(packed_seq_params, "_gdn_cu_seqlens_equal_cache", None)
++    if cached is not None and cached[0] == key:
++        return cached[1]
++    equal = torch.equal(cu_seqlens_q, cu_seqlens_kv)
++    packed_seq_params._gdn_cu_seqlens_equal_cache = (key, equal)
++    return equal
++
++
++def _get_thd_cp_a2a_perm(packed_seq_params, cu_seqlens, cp_size, t_global):
++    """Return the cached seq permutation for this microbatch."""
++    key = (
++        id(cu_seqlens),
++        cu_seqlens.data_ptr(),
++        _tensor_version(cu_seqlens),
++        cp_size,
++        t_global,
++    )
++    cached = getattr(packed_seq_params, "_gdn_thd_cp_a2a_perm_cache", None)
++    if cached is not None and cached[0] == key:
++        return cached[1], cached[2]
++    idx, inv = _build_thd_cp_a2a_perm(cu_seqlens, cp_size, t_global)
++    packed_seq_params._gdn_thd_cp_a2a_perm_cache = (key, idx, inv)
++    return idx, inv
++
++
+ ####################
+ # Sharded state dict utilities
+ ####################
+diff --git a/megatron/core/ssm/mamba_context_parallel.py b/megatron/core/ssm/mamba_context_parallel.py
+index 3925f8bd8..9dc45bbd9 100644
+--- a/megatron/core/ssm/mamba_context_parallel.py
++++ b/megatron/core/ssm/mamba_context_parallel.py
+@@ -7,7 +7,7 @@ import torch.nn as nn
+ import torch.nn.functional as F
+ 
+ from megatron.core.packed_seq_params import PackedSeqParams
+-from megatron.core.tensor_parallel import all_to_all
++from megatron.core.tensor_parallel.mappings import all_to_all_hp2sp, all_to_all_sp2hp
+ from megatron.core.utils import is_te_min_version
+ 
+ try:
+@@ -322,20 +322,9 @@ def _all_to_all_cp2hp(
+     """
+     assert input_.dim() == 3, "all_to_all_cp2hp assumes 3-d input shape."
+     s_in, b_in, h_in = input_.shape
+-    # Squash the first two dimensions -> [s*b, h]
+-    input_ = input_.reshape(-1, h_in)
+-    # Split into world_size chunks along the h dimension
+-    world_size = cp_group.size()
+-    h_out = h_in // world_size
+-    split_tensors = torch.split(input_, split_size_or_sections=h_out, dim=1)
+-    # Concat the chunks along the s*b dimension
+-    concat_tensor = torch.cat(split_tensors, dim=0)
+-    # TODO(duncan): Can the following be optimized by using the non-single (tensor list) version of
+-    # all-to-all?
+-    # Swap chunks of dim0 across the cp ranks
+-    output = all_to_all(cp_group, concat_tensor)
+-    # Recover the s and b dimensions
+-    output = output.reshape(s_in * world_size, b_in, h_out)
++    s_out, h_out = s_in * cp_group.size(), h_in // cp_group.size()
++    output = all_to_all_sp2hp(input_, group=cp_group)
++    output = output.reshape(s_out, b_in, h_out)
+     return output
+ 
+ 
+@@ -361,18 +350,9 @@ def _all_to_all_hp2cp(
+     """
+     assert input_.dim() == 3, "all_to_all_hp2cp assumes 3-d input shape."
+     s_in, b_in, h_in = input_.shape
+-    # Squash the first two dimensions -> [s*b, h]
+-    input_ = input_.reshape(-1, h_in)
+-    # Swap chunks of dim0 across the cp ranks
+-    input_exchanged = all_to_all(cp_group, input_)
+-    # Split into world_size chunks along the s*b dimension
+-    world_size = cp_group.size()
+-    s_out = s_in // world_size
+-    split_tensors = torch.split(input_exchanged, split_size_or_sections=s_out * b_in, dim=0)
+-    # Concat the chunks along the h dimension
+-    output = torch.cat(split_tensors, dim=-1)
+-    # Recover the s and b dimensions
+-    output = output.reshape(s_out, b_in, h_in * world_size)
++    s_out, h_out = s_in // cp_group.size(), h_in * cp_group.size()
++    output = all_to_all_hp2sp(input_, group=cp_group)
++    output = output.reshape(s_out, b_in, h_out)
+     return output
+ 
+ 
 diff --git a/megatron/core/transformer/module.py b/megatron/core/transformer/module.py
 --- a/megatron/core/transformer/module.py
 +++ b/megatron/core/transformer/module.py
@@ -677,7 +633,7 @@ diff --git a/megatron/core/transformer/module.py b/megatron/core/transformer/mod
  class Float16Module(MegatronModule):
      """Float 16 Module.
  
-@@ -431,13 +465,17 @@
+@@ -431,13 +465,17 @@ class Float16Module(MegatronModule):
          self.pg_collection = getattr(module, 'pg_collection', None)
  
          if self.fp16:
@@ -697,379 +653,3 @@ diff --git a/megatron/core/transformer/module.py b/megatron/core/transformer/mod
  
              def float16_convertor(val):
                  return val.bfloat16()
-diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
-index 61c7f8d2c..c5aec56a1 100644
---- a/megatron/core/transformer/moe/moe_utils.py
-+++ b/megatron/core/transformer/moe/moe_utils.py
-@@ -706,6 +706,10 @@ def topk_routing_with_score_function(
-                 scores, topk, num_groups, group_topk, _compute_topk
-             )
- 
-+    from relax.distributed.replay_manager.backend.megatron import get_routing_replay_compute_topk
-+
-+    compute_topk = get_routing_replay_compute_topk(compute_topk)
-+
-     if score_function == "softmax":
-         if use_pre_softmax:
-             scores = torch.softmax(logits, dim=-1, dtype=torch.float32).type_as(logits)
-diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
-index 4be974017..0dfdb0928 100644
---- a/megatron/core/transformer/moe/router.py
-+++ b/megatron/core/transformer/moe/router.py
-@@ -206,6 +206,10 @@ class TopKRouter(Router):
-         if self.config.moe_enable_routing_replay:
-             self.router_replay = RouterReplay()
- 
-+        from relax.distributed.replay_manager.backend.megatron import register_routing_replay
-+
-+        register_routing_replay(self)
-+
-     def _maintain_float32_expert_bias(self):
-         """
-         Maintain the expert bias in float32.
-diff --git a/megatron/core/transformer/multi_token_prediction.py b/megatron/core/transformer/multi_token_prediction.py
-index 2edb652bf..7a068271b 100755
---- a/megatron/core/transformer/multi_token_prediction.py
-+++ b/megatron/core/transformer/multi_token_prediction.py
-@@ -586,6 +586,102 @@ class MTPLossAutoScaler(torch.autograd.Function):
-         MTPLossAutoScaler.main_loss_backward_scale = scale
- 
- 
-+def _call_output_layer_for_mtp_loss(
-+    output_layer: Callable,
-+    hidden_states: Tensor,
-+    output_weight: Optional[Tensor],
-+    runtime_gather_output: Optional[bool],
-+    **kwargs,
-+):
-+    """Call the output layer without letting MTP loss update lm_head parameters."""
-+    output_layer_params = {name: param.detach() for name, param in output_layer.named_parameters()}
-+    output_layer_buffers = dict(output_layer.named_buffers())
-+    detached_output_weight = output_weight.detach() if output_weight is not None else None
-+    return torch.func.functional_call(
-+        output_layer,
-+        {**output_layer_params, **output_layer_buffers},
-+        (hidden_states,),
-+        {
-+            "weight": detached_output_weight,
-+            "runtime_gather_output": runtime_gather_output,
-+            **kwargs,
-+        },
-+    )
-+
-+
-+def process_mtp_loss(
-+    hidden_states: Tensor,
-+    labels: Optional[Tensor],
-+    loss_mask: Optional[Tensor],
-+    output_layer: Callable,
-+    output_weight: Optional[Tensor],
-+    runtime_gather_output: Optional[bool],
-+    compute_language_model_loss: Callable,
-+    config: TransformerConfig,
-+    cp_group: Optional[torch.distributed.ProcessGroup] = None,
-+    packed_seq_params: Optional[PackedSeqParams] = None,
-+    is_training: bool = True,
-+    fuse_linear_cross_entropy: bool = False,
-+    scale_logits_fn: Optional[Callable] = None,
-+) -> Tensor:
-+    """Process MTP loss and return the first hidden-state chunk."""
-+    if labels is None:
-+        return hidden_states
-+
-+    hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
-+    hidden_states = hidden_states_list[0]
-+
-+    mtp_labels = labels.clone()
-+    if loss_mask is None:
-+        loss_mask = torch.ones_like(mtp_labels)
-+
-+    for mtp_layer_number in range(config.mtp_num_layers):
-+        mtp_labels, _ = roll_tensor(
-+            mtp_labels, shifts=-1, dims=-1, cp_group=cp_group, packed_seq_params=packed_seq_params
-+        )
-+        loss_mask, num_tokens = roll_tensor(
-+            loss_mask, shifts=-1, dims=-1, cp_group=cp_group, packed_seq_params=packed_seq_params
-+        )
-+        if fuse_linear_cross_entropy:
-+            mtp_loss = _call_output_layer_for_mtp_loss(
-+                output_layer,
-+                hidden_states_list[mtp_layer_number + 1],
-+                output_weight=output_weight,
-+                runtime_gather_output=runtime_gather_output,
-+                output_cross_entropy_loss=True,
-+                labels=mtp_labels,
-+            )
-+        else:
-+            mtp_logits, _ = _call_output_layer_for_mtp_loss(
-+                output_layer,
-+                hidden_states_list[mtp_layer_number + 1],
-+                output_weight=output_weight,
-+                runtime_gather_output=runtime_gather_output,
-+            )
-+            if scale_logits_fn is not None:
-+                mtp_logits = scale_logits_fn(mtp_logits)
-+            mtp_loss = compute_language_model_loss(mtp_labels, mtp_logits)
-+        mtp_loss = loss_mask * mtp_loss
-+        mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
-+        if is_training:
-+            mtp_loss_for_log = (
-+                mtp_loss_scale * torch.sum(mtp_loss) * (num_tokens > 0).to(mtp_loss.dtype)
-+            ) / num_tokens.clamp(min=1)
-+            MTPLossLoggingHelper.save_loss_to_tracker(
-+                mtp_loss_for_log,
-+                mtp_layer_number,
-+                config.mtp_num_layers,
-+                avg_group=parallel_state.get_data_parallel_group(with_context_parallel=True),
-+            )
-+        if config.calculate_per_token_loss:
-+            hidden_states = MTPLossAutoScaler.apply(hidden_states, mtp_loss_scale * mtp_loss)
-+        else:
-+            hidden_states = MTPLossAutoScaler.apply(
-+                hidden_states, mtp_loss_scale * mtp_loss / num_tokens
-+            )
-+    return hidden_states
-+
-+
- class MultiTokenPredictionLayer(MegatronModule):
-     """The implementation for Multi-Token Prediction (MTP) which extends
-     the prediction scope to multiple future tokens at each position.
-@@ -709,17 +805,19 @@ class MultiTokenPredictionLayer(MegatronModule):
-             cp_group=self.cp_group,
-             packed_seq_params=packed_seq_params,
-         )
--        position_ids, _ = roll_tensor(
--            position_ids,
--            shifts=-1,
--            dims=-1,
--            cp_group=self.cp_group,
--            packed_seq_params=packed_seq_params,
--        )
-+        if position_ids is not None:
-+            position_ids, _ = roll_tensor(
-+                position_ids,
-+                shifts=-1,
-+                dims=-1,
-+                cp_group=self.cp_group,
-+                packed_seq_params=packed_seq_params,
-+            )
-         # embedding
-         decoder_input = embedding(input_ids=input_ids, position_ids=position_ids)
-+        decoder_input = decoder_input.detach()
- 
--        hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
-+        hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=False)
- 
-         return input_ids, position_ids, decoder_input, hidden_states
- 
-@@ -821,22 +919,63 @@ class MultiTokenPredictionLayer(MegatronModule):
-         return hidden_states
- 
-     def _checkpointed_forward(self, forward_func, *args, **kwargs):
-+        """Wrap `forward_func` with activation checkpointing while only passing tensors.
-+
-+        Non-tensor arguments are captured via closure so checkpoint implementations never receive
-+        them directly, avoiding save_for_backward issues with non-tensor inputs.
-+        """
-+        positional_specs = []
-+        kw_specs = []
-+        tensor_args: List[torch.Tensor] = []
-+
-+        for arg in args:
-+            if torch.is_tensor(arg):
-+                positional_specs.append(('tensor', len(tensor_args)))
-+                tensor_args.append(arg)
-+            else:
-+                positional_specs.append(('const', arg))
-+
-+        for key, value in kwargs.items():
-+            if torch.is_tensor(value):
-+                kw_specs.append((key, ('tensor', len(tensor_args))))
-+                tensor_args.append(value)
-+            else:
-+                kw_specs.append((key, ('const', value)))
-+
-+        def run(*flat_tensor_args):
-+            rebuilt_args = []
-+            for spec_type, payload in positional_specs:
-+                if spec_type == 'tensor':
-+                    rebuilt_args.append(flat_tensor_args[payload])
-+                else:
-+                    rebuilt_args.append(payload)
-+
-+            rebuilt_kwargs = {}
-+            for key, (spec_type, payload) in kw_specs:
-+                if spec_type == 'tensor':
-+                    rebuilt_kwargs[key] = flat_tensor_args[payload]
-+                else:
-+                    rebuilt_kwargs[key] = payload
-+
-+            return forward_func(*rebuilt_args, **rebuilt_kwargs)
-+
-+        tensor_args_tuple = tuple(tensor_args)
-+
-         def checkpoint_handler():
-             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
-             if self.config.fp8:
-                 from megatron.core.extensions.transformer_engine import te_checkpoint
- 
-                 return te_checkpoint(
--                    forward_func,
-+                    run,
-                     self.config.distribute_saved_activations,
-                     tensor_parallel.random.get_cuda_rng_tracker,
-                     parallel_state.get_tensor_model_parallel_group(),
--                    *args,
--                    **kwargs,
-+                    *tensor_args_tuple,
-                 )
-             else:
-                 return tensor_parallel.checkpoint(
--                    forward_func, self.config.distribute_saved_activations, *args, *kwargs.values()
-+                    run, self.config.distribute_saved_activations, *tensor_args_tuple
-                 )
- 
-         if self.config.recompute_method == 'uniform':
-@@ -1053,7 +1192,7 @@ class MultiTokenPredictionBlock(MegatronModule):
-         self._build_layers(pg_collection)
-         assert len(self.layers) > 0, "MultiTokenPredictionBlock must have at least one layer."
-         self.cp_group = pg_collection.cp
--
-+        self._register_mtp_grad_hooks()
-     def _build_layers(self, pg_collection):
-         def build_layer(layer_spec, layer_number):
-             fp8_init_context = get_fp8_context(self.config, is_init=True)
-@@ -1074,6 +1213,26 @@ class MultiTokenPredictionBlock(MegatronModule):
-             ]
-         )
- 
-+    def _register_mtp_grad_hooks(self):
-+        if len(self.layers) == 0:
-+            return
-+
-+        def _make_sync_hook():
-+            def _hook(grad):
-+                torch.npu.synchronize()
-+            return _hook
-+
-+        sync_keys = [
-+            "self_attention.linear_qkv.weight",
-+            "eh_proj.weight",                    
-+        ]
-+
-+        for name, param in self.layers[0].named_parameters():
-+            for key in sync_keys:
-+                if key in name:
-+                    param.register_hook(_make_sync_hook())
-+                    break
-+
-     def forward(
-         self,
-         input_ids: Tensor,
-diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
-index eaae58590..0f01f6bc0 100644
---- a/megatron/core/transformer/transformer_config.py
-+++ b/megatron/core/transformer/transformer_config.py
-@@ -227,6 +227,9 @@ class TransformerConfig(ModelParallelConfig):
-     attention_output_gate: bool = False
-     """Whether to apply output gate to the attention layers."""
- 
-+    post_self_attn_layernorm: bool = False
-+    post_mlp_layernorm: bool = False
-+
-     test_mode: bool = False
-     """Whether to run real-time tests."""
- 
-diff --git a/megatron/core/transformer/transformer_layer.py b/megatron/core/transformer/transformer_layer.py
-index a5eaec928..fb90da8ef 100644
---- a/megatron/core/transformer/transformer_layer.py
-+++ b/megatron/core/transformer/transformer_layer.py
-@@ -224,6 +224,7 @@ class TransformerLayerSubmodules:
-     input_layernorm: Union[ModuleSpec, type] = IdentityOp
-     self_attention: Union[ModuleSpec, type] = IdentityOp
-     self_attn_bda: Union[ModuleSpec, type] = IdentityFuncOp
-+    post_self_attn_layernorm: Union[ModuleSpec, type] = IdentityOp
- 
-     pre_cross_attn_layernorm: Union[ModuleSpec, type] = IdentityOp
-     cross_attention: Union[ModuleSpec, type] = IdentityOp
-@@ -232,6 +233,7 @@ class TransformerLayerSubmodules:
-     pre_mlp_layernorm: Union[ModuleSpec, type] = IdentityOp
-     mlp: Union[ModuleSpec, type] = IdentityOp
-     mlp_bda: Union[ModuleSpec, type] = IdentityFuncOp
-+    post_mlp_layernorm: Union[ModuleSpec, type] = IdentityOp
- 
-     # Mapping for sharded tensor keys to be applied in `sharded_state_dict` method
-     sharded_state_dict_keys_map: Dict[str, str] = field(default_factory=dict)
-@@ -311,6 +313,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
-         # [Module 3: BiasDropoutFusion]
-         self.self_attn_bda = build_module(submodules.self_attn_bda)
- 
-+        self.post_self_attn_layernorm = build_module(
-+            submodules.post_self_attn_layernorm,
-+            config=self.config,
-+            hidden_size=self.config.hidden_size,
-+            eps=self.config.layernorm_epsilon,
-+        )
-+
-         # [Module 4: Post SelfAttention] Optional Layernorm after self-attn
-         self.pre_cross_attn_layernorm = build_module(
-             submodules.pre_cross_attn_layernorm,
-@@ -376,6 +385,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
- 
-         self.is_moe_layer = isinstance(self.mlp, MoELayer)
- 
-+        self.post_mlp_layernorm = build_module(
-+            submodules.post_mlp_layernorm,
-+            config=self.config,
-+            hidden_size=self.config.hidden_size,
-+            eps=self.config.layernorm_epsilon,
-+        )
-+
-         self.recompute_input_layernorm = False
-         self.recompute_pre_mlp_layernorm = False
-         self.recompute_mlp = False
-@@ -615,6 +631,10 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
-                 attention_output_with_bias[0]
-             )
- 
-+        attention_output, attention_output_bias = attention_output_with_bias
-+        attention_output = self.post_self_attn_layernorm(attention_output)
-+        attention_output_with_bias = (attention_output, attention_output_bias)
-+
-         # TODO: could we move `bias_dropout_add_exec_handler` itself
-         # inside the module provided in the `bias_dropout_add_spec` module?
-         nvtx_range_push(suffix="self_attn_bda")
-@@ -755,6 +775,10 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
-                 self._set_fc2_residual(residual)
-             mlp_output_with_bias = self.mlp(pre_mlp_layernorm_output, padding_mask=padding_mask)
- 
-+        mlp_output, mlp_output_bias = mlp_output_with_bias
-+        mlp_output = self.post_mlp_layernorm(mlp_output)
-+        mlp_output_with_bias = (mlp_output, mlp_output_bias)
-+
-         nvtx_range_pop(suffix="mlp")
- 
-         if (
-diff --git a/megatron/training/arguments.py b/megatron/training/arguments.py
-index 46f3c28b1..c61e8b45e 100644
---- a/megatron/training/arguments.py
-+++ b/megatron/training/arguments.py
-@@ -1365,6 +1365,9 @@ def core_transformer_config_from_args(args, config_class=None):
- 
-     kw_args['inference_sampling_seed'] = args.seed
- 
-+    kw_args['post_self_attn_layernorm'] = args.post_self_attn_layernorm
-+    kw_args['post_mlp_layernorm'] = args.post_mlp_layernorm
-+
-     # handle quantization config
-     # NOTE: Kitchen arguments are only added to the namespace when
-     # Kitchen library is available.
-@@ -1643,7 +1646,7 @@ def _add_network_size_args(parser):
-                        help='Maximum number of position embeddings to use. '
-                        'This is the size of position embedding.')
-     group.add_argument('--position-embedding-type', type=str, default='learned_absolute',
--                        choices=['learned_absolute', 'rope', 'mrope', 'relative', 'none'],
-+                        choices=['learned_absolute', 'rope', 'yarn', 'mrope', 'relative', 'none'],
-                         help='Position embedding type.')
-     group.add_argument('--relative-attention-num-buckets', type=int, default=32,
-                         help='Number of buckets for relative position embeddings.')

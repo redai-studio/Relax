@@ -56,6 +56,7 @@ def update_block(guard):
             model=chunks,
             args=SimpleNamespace(check_for_nan_in_loss_and_grad=False),
             losses_reduced=[],
+            global_num_tokens=torch.tensor(1),
             _is_global_zero_token_step=lambda _: False,
             wait_for_checkpoint_copy=wait_for_checkpoint_copy,
             record_optimizer_result=record_optimizer_result,
