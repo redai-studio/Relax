@@ -89,3 +89,20 @@ The documentation can be deployed to:
 - Any static hosting service
 
 See [VitePress deployment guide](https://vitepress.dev/guide/deploy) for details.
+
+The site defaults to `/Relax/` for GitHub Pages and local development. Set `DOCS_BASE` to the [deployment path](https://vitepress.dev/reference/site-config#base) when hosting elsewhere. Use `/` for the domain root or a path such as `/docs/` for a subdirectory. Include the leading and trailing slashes. To preview a build locally, use the same value for `npm run docs:build` and `npm run docs:preview`.
+
+### Cloudflare Pages previews
+
+Connect the repository to [Cloudflare Pages](https://developers.cloudflare.com/pages/configuration/git-integration/github-integration/) and choose `main` as the production branch. Build from the repository root and publish `docs/.vitepress/dist`. Set these variables in both the production and preview environments.
+
+- `DOCS_BASE=/` serves the site at the root of each deployment URL.
+- [`SKIP_DEPENDENCY_INSTALL=1`](https://developers.cloudflare.com/pages/configuration/build-image/#skip-dependency-install) skips the training dependencies in `requirements.txt`.
+
+Use this build command to install only the documentation dependencies.
+
+```sh
+pip install fastapi pydantic && npm install && npm run docs:build
+```
+
+For pull requests within the connected repository, share the [branch alias](https://developers.cloudflare.com/pages/configuration/preview-deployments/#preview-aliases) to follow new builds or the deployment URL to review one commit. For a pull request from a fork, connect the fork separately and share its preview link.
