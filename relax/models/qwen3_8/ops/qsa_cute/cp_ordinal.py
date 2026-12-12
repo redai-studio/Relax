@@ -13,6 +13,8 @@ import triton.language as tl
 from torch import Tensor
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from relax.utils.data import zigzag
+
 from .ordinal_rank import TOPK, OrdinalOrder, encode_score, order_short_rows
 from .selector import select_ids
 from .triton_qsa_select import _qsa_select_score_kernel
@@ -49,12 +51,16 @@ def _batches(rows: int, blocks: int, cp_rank: int, cp_size: int) -> list[_Batch]
     if batch_rows * padded_width > max_entries:
         limit = max_entries // padded_width
         batch_rows = 1 << (limit.bit_length() - 1)
-    half = rows // 2
-    back_start = (2 * cp_size - cp_rank - 1) * half
+    segments = zigzag.ranges(rows * cp_size, cp_size, cp_rank)
     batches = []
     for start in range(0, rows, batch_rows):
         end = min(rows, start + batch_rows)
-        absolute_end = cp_rank * half + end if end <= half else back_start + end - half
+        relative_end = end
+        for lo, hi in segments:
+            if relative_end <= hi - lo:
+                absolute_end = lo + relative_end
+                break
+            relative_end -= hi - lo
         batches.append(_Batch(start, end, min(blocks, absolute_end // 4)))
     return batches
 

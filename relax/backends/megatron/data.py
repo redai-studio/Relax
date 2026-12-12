@@ -20,6 +20,7 @@ from torch.nn.utils.rnn import pad_sequence
 from relax.engine.sft.runtime import is_embedding_sft_mode, is_preference_mode, is_sft_mode
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
+from relax.utils.data import zigzag
 from relax.utils.data.data import get_minimum_num_micro_batch_size
 from relax.utils.data.packing import get_binpack_partitions, padded_document_length, vl_cp_document_alignment
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
@@ -908,11 +909,9 @@ def get_batch(
             # each MTP depth would supervise the position one past what it predicts.
             mtp_labels_padded = F.pad(t_padded[1:], (0, 1), value=pad_token_id)
             mtp_loss_mask_padded = m_padded
-            chunk = pad_to // (2 * cp_size)
-            s1, e1 = chunk * cp_rank, chunk * (cp_rank + 1)
-            s2, e2 = chunk * (2 * cp_size - cp_rank - 1), chunk * (2 * cp_size - cp_rank)
-            mtp_label_chunks.append(torch.cat([mtp_labels_padded[s1:e1], mtp_labels_padded[s2:e2]]))
-            mtp_loss_chunks.append(torch.cat([mtp_loss_mask_padded[s1:e1], mtp_loss_mask_padded[s2:e2]]))
+            segments = zigzag.ranges(pad_to, cp_size, cp_rank)
+            mtp_label_chunks.extend(mtp_labels_padded[a:b] for a, b in segments)
+            mtp_loss_chunks.extend(mtp_loss_mask_padded[a:b] for a, b in segments)
         batch["unsplit_mtp_labels"] = torch.cat(mtp_label_chunks).unsqueeze(0)
         batch["unsplit_mtp_loss_mask"] = torch.cat(mtp_loss_chunks).unsqueeze(0)
 

@@ -15,6 +15,7 @@ except ModuleNotFoundError as exc:
         raise
     mpu = None
 
+from relax.utils.data import zigzag
 from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
 from relax.utils.logging_utils import get_logger
 from relax.utils.reloadable_process_group import ReloadableProcessGroup
@@ -181,28 +182,14 @@ def get_logits_and_tokens_offset_with_cp(
         assert max_seq_len is not None, "max_seq_len must be provided for qkv_format=bshd"
         chunk_size = (max_seq_len + 2 * cp_size - 1) // (2 * cp_size)
 
-    # the offset of 2 chunks
-    chunk_0 = (cp_rank * chunk_size, (cp_rank + 1) * chunk_size)
-    chunk_1 = ((2 * cp_size - cp_rank - 1) * chunk_size, (2 * cp_size - cp_rank) * chunk_size)
-
-    # the offset of 2 logits, note that the logits need a "-1".
-    logits_0 = (max(chunk_0[0], prompt_length - 1), min(chunk_0[1], total_length - 1))
-    logits_1 = (max(chunk_1[0], prompt_length - 1), min(chunk_1[1], total_length - 1))
-
-    # when the sequence is empty, make an empty slice to continue the gradient flow.
-    if logits_0[0] < logits_0[1]:
-        token_0 = (logits_0[0] + 1, logits_0[1] + 1)
-    else:
-        logits_0 = (0, 0)
-        token_0 = (0, 0)
-
-    if logits_1[0] < logits_1[1]:
-        token_1 = (logits_1[0] + 1, logits_1[1] + 1)
-    else:
-        logits_1 = (0, 0)
-        token_1 = (0, 0)
-
-    return chunk_size, (chunk_0, chunk_1), (logits_0, logits_1), (token_0, token_1)
+    chunks = zigzag.ranges(2 * cp_size * chunk_size, cp_size, cp_rank)
+    logits = []
+    tokens = []
+    for start, stop in chunks:
+        lo, hi = max(start, prompt_length - 1), min(stop, total_length - 1)
+        logits.append((lo, hi) if lo < hi else (0, 0))
+        tokens.append((lo + 1, hi + 1) if lo < hi else (0, 0))
+    return chunk_size, chunks, tuple(logits), tuple(tokens)
 
 
 def _slice_loss_mask_with_cp(
@@ -458,38 +445,20 @@ def all_gather_with_cp(
 
     prompt_length = total_length - response_length
 
-    chunk_0 = tensor[: logits_offset[0][1] - logits_offset[0][0]]
-    chunk_1 = tensor[logits_offset[0][1] - logits_offset[0][0] :]
-    assert chunk_1.shape[0] == logits_offset[1][1] - logits_offset[1][0]
-
-    def zero(len: int) -> torch.Tensor:
-        return torch.zeros(
-            [len] + list(tensor.shape[1:]),
-            dtype=tensor.dtype,
-            device=tensor.device,
-            requires_grad=tensor.requires_grad,
-        )
-
-    # logprob should be within the range of [prompt_length - 1, total_length - 1]
-    if chunk_0.shape[0] == 0 and chunk_1.shape[0] == 0:
-        # all empty
-        full_tensor = zero(response_length)
-    elif chunk_0.shape[0] != 0 and chunk_1.shape[0] == 0:
-        # only first chunk
-        left = zero(logits_offset[0][0] - (prompt_length - 1))
-        right = zero(total_length - 1 - logits_offset[0][1])
-        full_tensor = torch.cat([left, chunk_0, right], dim=0)
-    elif chunk_0.shape[0] == 0 and chunk_1.shape[0] != 0:
-        # only second chunk
-        left = zero(logits_offset[1][0] - (prompt_length - 1))
-        right = zero(total_length - 1 - logits_offset[1][1])
-        full_tensor = torch.cat([left, chunk_1, right], dim=0)
-    else:
-        left = zero(logits_offset[0][0] - (prompt_length - 1))
-        mid = zero(logits_offset[1][0] - logits_offset[0][1])
-        right = zero(total_length - 1 - logits_offset[1][1])
-        full_tensor = torch.cat([left, chunk_0, mid, chunk_1, right], dim=0)
-
+    parts = []
+    cursor = prompt_length - 1
+    local = 0
+    for start, stop in logits_offset:
+        if stop <= start:
+            continue
+        parts.append(tensor.new_zeros((start - cursor, *tensor.shape[1:])))
+        parts.append(tensor[local : local + stop - start])
+        local += stop - start
+        cursor = stop
+    assert local == tensor.shape[0]
+    # Keep even an empty shard in the autograd graph for the collective.
+    parts.extend((tensor[:0], tensor.new_zeros((total_length - 1 - cursor, *tensor.shape[1:]))))
+    full_tensor = torch.cat(parts)
     assert full_tensor.shape[0] == response_length, f"Expected {response_length}, got {full_tensor.shape}"
     full_tensor = dist.nn.all_reduce(full_tensor, group=cp_group)
     return full_tensor
@@ -556,10 +525,7 @@ def slice_with_cp(
     pad = 2 * cp_size * chunk_size - token_len
     tokens = pad_tokens(tokens, pad)
 
-    # get 2 chunk for thd cp
-    start_1, end_1 = chunk_size * cp_rank, chunk_size * (cp_rank + 1)
-    start_2, end_2 = chunk_size * (2 * cp_size - cp_rank - 1), chunk_size * (2 * cp_size - cp_rank)
-    return torch.cat([tokens[start_1:end_1], tokens[start_2:end_2]])
+    return torch.cat([tokens[a:b] for a, b in zigzag.ranges(2 * cp_size * chunk_size, cp_size, cp_rank)])
 
 
 def slice_log_prob_with_cp(
@@ -593,13 +559,10 @@ def slice_log_prob_with_cp(
         dynamic_cp_rank=dynamic_cp_rank,
     )
 
-    chunk_1 = log_prob[logits_offset[0][0] - (prompt_length - 1) : logits_offset[0][1] - (prompt_length - 1)]
-    chunk_2 = log_prob[logits_offset[1][0] - (prompt_length - 1) : logits_offset[1][1] - (prompt_length - 1)]
-
+    parts = [log_prob[a - (prompt_length - 1) : b - (prompt_length - 1)] for a, b in logits_offset]
     if isinstance(log_prob, list):
-        return chunk_1 + chunk_2
-    else:
-        return torch.cat([chunk_1, chunk_2], dim=0)
+        return [item for part in parts for item in part]
+    return torch.cat(parts)
 
 
 def compute_dynamic_cp_size(max_seq_len: int, max_tokens_per_gpu: int) -> int:
@@ -841,14 +804,18 @@ def gdn_reassemble_full(
     sync) for standalone/unit-test use.
     """
     cu = cu_seqlens if isinstance(cu_seqlens, list) else cu_seqlens.tolist()
-    local_cu = [c // cp_size for c in cu]
-    pieces: list[torch.Tensor] = []
-    for i in range(len(local_cu) - 1):
-        lo, hi = local_cu[i], local_cu[i + 1]
-        cs = (hi - lo) // 2  # per-rank chunk_size (each rank holds 2 chunks)
-        first_halves = [gathered[r][lo : lo + cs] for r in range(cp_size)]  # chunks 0..cp-1
-        second_halves = [gathered[r][lo + cs : hi] for r in range(cp_size)][::-1]  # chunks cp..2cp-1
-        pieces.extend(first_halves + second_halves)
+    pieces = []
+    for start, stop in zip(cu, cu[1:]):
+        segments = []
+        for rank in range(cp_size):
+            local = start // cp_size
+            for lo, hi in zigzag.ranges(stop - start, cp_size, rank):
+                if hi > lo:
+                    segments.append((lo, gathered[rank][local : local + hi - lo]))
+                local += hi - lo
+        pieces.extend(value for _, value in sorted(segments, key=lambda item: item[0]))
+    if not pieces:
+        return gathered[0][:0]
     return torch.cat(pieces, dim=0)
 
 
@@ -874,11 +841,7 @@ def gdn_cp_slice(
     pieces: list[torch.Tensor] = []
     for i in range(len(full_cu) - 1):
         flo, fhi = full_cu[i], full_cu[i + 1]
-        cs = (fhi - flo) // (2 * cp_size)
-        c1 = full[flo + cp_rank * cs : flo + (cp_rank + 1) * cs]
-        c2 = full[flo + (2 * cp_size - cp_rank - 1) * cs : flo + (2 * cp_size - cp_rank) * cs]
-        pieces.append(c1)
-        pieces.append(c2)
+        pieces.extend(full[flo + lo : flo + hi] for lo, hi in zigzag.ranges(fhi - flo, cp_size, cp_rank))
     return torch.cat(pieces, dim=0)
 
 
