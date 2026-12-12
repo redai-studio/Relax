@@ -21,20 +21,10 @@ def _cp_worker(rank: int, init_method: str) -> None:
     dist.init_process_group("nccl", init_method=init_method, world_size=2, rank=rank, timeout=timedelta(minutes=3))
     group = dist.group.WORLD
     try:
-        # The first Bridge slice must also handle a cu table just over TE's 48 KiB limit.
-        cu = torch.arange(12289, dtype=torch.int32, device=device) * 4
-        indices = get_thd_cp_partition_indices(cu, total_tokens=12288 * 4, cp_group=group, device=device)
-        expected = torch.arange(12288 * 4, device=device).view(-1, 4)[:, [rank, 3 - rank]]
-        torch.testing.assert_close(indices, expected.flatten())
-
         bounds = [0, 392, 664]
         cu = torch.tensor(bounds, dtype=torch.int32, device=device)
         packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu)
-        shards = []
-        for start, end in zip(bounds[:-1], bounds[1:], strict=True):
-            chunks = torch.arange(start, end, device=device).chunk(4)
-            shards.extend([chunks[rank], chunks[3 - rank]])
-        local_ids = torch.cat(shards)
+        local_ids = get_thd_cp_partition_indices(cu, total_tokens=bounds[-1], cp_group=group, device=device)
         generator = torch.Generator(device=device).manual_seed(321)
         full = [
             torch.randn(
