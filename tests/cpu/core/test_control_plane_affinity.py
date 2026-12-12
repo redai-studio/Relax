@@ -216,6 +216,8 @@ def test_rollout_manager_records_startup_after_resolving_epoch_cap(
         global_batch_size=32,
         start_rollout_id=0,
         reward_key=None,
+        autoscaler_config=None,
+        enable_affinity=True,
     )
 
     placement_group_module.create_rollout_manager(args, "pg")

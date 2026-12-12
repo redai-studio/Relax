@@ -24,6 +24,18 @@ ROOT = Path(__file__).resolve().parents[3]
 arguments_module = _arguments_module_fixture
 
 
+def _main_args(*, fault_events_enabled=False, use_health_check=False, fault_events_port=0):
+    """Build the namespace passed to ``main()`` with parser defaults."""
+    return SimpleNamespace(
+        fault_events_enabled=fault_events_enabled,
+        use_health_check=use_health_check,
+        fault_events_port=fault_events_port,
+        autoscaler_config=None,
+        enable_affinity=True,
+        use_rollout_routing_replay=False,
+    )
+
+
 @pytest.fixture
 def train_loader(monkeypatch):
     modules = []
@@ -167,7 +179,7 @@ def test_reference_startup_failure_cleans_once_under_watchdog(train_loader, monk
     )
 
     with pytest.raises(SystemExit) as exc:
-        module.main(SimpleNamespace(fault_events_enabled=False, use_health_check=False, fault_events_port=0))
+        module.main(_main_args())
 
     assert exc.value.code == 1
     assert [event for event in events if isinstance(event, tuple) and event[0] == "cleanup"] == [("cleanup", True)]
@@ -185,7 +197,7 @@ def test_failed_training_joins_driver_loop_before_ray_shutdown(train_loader, mon
     monkeypatch.setattr(module.ray, "shutdown", lambda: alive_at_disconnect.append(shared._thread.is_alive()))
     try:
         with pytest.raises(SystemExit) as exc:
-            module.main(SimpleNamespace(fault_events_enabled=False, use_health_check=False, fault_events_port=0))
+            module.main(_main_args())
         assert exc.value.code == 1
         assert alive_at_disconnect == [False]
     finally:
@@ -211,7 +223,7 @@ def test_train_runtime_preserves_success_and_failure_cleanup(train_loader, monke
         return runtime
 
     monkeypatch.setattr(runtime_module, "start_fault_events", factory)
-    args = SimpleNamespace(fault_events_enabled=enabled, use_health_check=True, fault_events_port=0)
+    args = _main_args(fault_events_enabled=enabled, use_health_check=True)
     with pytest.raises(SystemExit) as exc:
         module.main(args)
     expected = int(fail_at is not None)
@@ -229,7 +241,14 @@ def test_train_runtime_preserves_success_and_failure_cleanup(train_loader, monke
     if fail_at is None:
         assert events.index("controller_shutdown") < events.index("finish_tracking") < events.index("serve_shutdown")
     assert (module._fault_runtime is not None) is enabled
-    assert set(vars(args)) == {"fault_events_enabled", "use_health_check", "fault_events_port"}
+    assert set(vars(args)) == {
+        "fault_events_enabled",
+        "use_health_check",
+        "fault_events_port",
+        "autoscaler_config",
+        "enable_affinity",
+        "use_rollout_routing_replay",
+    }
     if enabled:
         assert events.index("fault_close") < events.index("serve_shutdown")
         if fail_at != "tracking":
@@ -243,7 +262,7 @@ def test_train_default_off_does_not_start_runtime(train_loader, monkeypatch):
     factory = Mock(side_effect=AssertionError("default-off observer must not start"))
     monkeypatch.setattr(runtime_module, "start_fault_events", factory)
     with pytest.raises(SystemExit) as exc:
-        module.main(SimpleNamespace(fault_events_enabled=False, use_health_check=False, fault_events_port=0))
+        module.main(_main_args())
     assert exc.value.code == 0
     factory.assert_not_called()
     assert module._fault_runtime is None
@@ -255,7 +274,7 @@ def test_train_health_gate_emits_fixed_hint_and_does_not_start(train_loader, mon
     logger = Mock()
     monkeypatch.setattr(runtime_module, "logger", logger)
     with pytest.raises(SystemExit) as exc:
-        module.main(SimpleNamespace(fault_events_enabled=True, use_health_check=False, fault_events_port=0))
+        module.main(_main_args(fault_events_enabled=True))
     assert exc.value.code == 0
     assert module._fault_runtime is None
     logger.warning.assert_called_once_with("Fault events require --use-health-check; collection disabled")
@@ -265,7 +284,7 @@ def test_train_observer_start_failure_is_fixed_and_keeps_training(train_loader, 
     module, events, _ = train_loader()
     monkeypatch.setattr(runtime_module, "start_fault_events", Mock(side_effect=RuntimeError("private failure text")))
     with pytest.raises(SystemExit) as exc:
-        module.main(SimpleNamespace(fault_events_enabled=True, use_health_check=True, fault_events_port=0))
+        module.main(_main_args(fault_events_enabled=True, use_health_check=True))
     assert exc.value.code == 0
     assert "training_loop" in events
     module.logger.warning.assert_called_once_with("Fault event runtime unavailable")
@@ -303,7 +322,7 @@ def test_train_occupied_query_port_keeps_internal_recording(train_loader, monkey
         occupied.listen(1)
         port = occupied.getsockname()[1]
         with pytest.raises(SystemExit) as exc:
-            module.main(SimpleNamespace(fault_events_enabled=True, use_health_check=True, fault_events_port=port))
+            module.main(_main_args(fault_events_enabled=True, use_health_check=True, fault_events_port=port))
     assert exc.value.code == 0
     assert "controller_shutdown" in events
     assert len(queried) == 1
