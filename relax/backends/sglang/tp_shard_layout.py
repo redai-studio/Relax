@@ -14,7 +14,13 @@ def _matrix(shape: tuple[int, ...]) -> tuple[int, int]:
     return shape[0], prod(shape[1:])
 
 
-def _linear_module(module, param: torch.nn.Parameter, tp_rank: int) -> str | None:
+def _linear_module(
+    module,
+    param: torch.nn.Parameter,
+    tp_rank: int,
+    *,
+    valid_tp_pairs: set[tuple[int, int]] | None = None,
+) -> str | None:
     if (
         type(param) is not torch.nn.Parameter
         or param.dtype != torch.bfloat16
@@ -32,6 +38,15 @@ def _linear_module(module, param: torch.nn.Parameter, tp_rank: int) -> str | Non
         "VocabParallelEmbedding",
         "ParallelLMHead",
     )
+    mod_tp_rank = getattr(module, "tp_rank", None)
+    mod_tp_size = getattr(module, "tp_size", None)
+    if valid_tp_pairs is not None:
+        valid_tp_sizes = {sz for _, sz in valid_tp_pairs}
+        tp_mismatch = (
+            mod_tp_size not in valid_tp_sizes if embedding else (mod_tp_rank, mod_tp_size) not in valid_tp_pairs
+        )
+    else:
+        tp_mismatch = not embedding and mod_tp_rank != tp_rank
     if (
         not (
             embedding
@@ -39,10 +54,9 @@ def _linear_module(module, param: torch.nn.Parameter, tp_rank: int) -> str | Non
             and cls.__name__
             in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear")
         )
-        or not embedding
-        and getattr(module, "tp_rank", None) != tp_rank
-        or type(getattr(module, "tp_size", None)) is not int
-        or module.tp_size < 1
+        or tp_mismatch
+        or type(mod_tp_size) is not int
+        or mod_tp_size < 1
         or getattr(module, "use_presharded_weights", False)
         or type(getattr(module, "quant_method", None)).__name__
         != ("UnquantizedEmbeddingMethod" if embedding else "UnquantizedLinearMethod")

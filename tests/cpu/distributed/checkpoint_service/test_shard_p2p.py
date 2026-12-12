@@ -478,8 +478,7 @@ def test_shard_p2p_admission_checks_cuda_device() -> None:
         reason = shard_p2p_admission_reason(base, accelerator_type=non_cuda)
         assert reason is not None and "non-CUDA" in reason
     dp_attn = SimpleNamespace(**{**base.__dict__, "sglang_enable_dp_attention": True})
-    dp_reason = shard_p2p_admission_reason(dp_attn, accelerator_type=AcceleratorType.CUDA)
-    assert dp_reason is not None and "DP attention" in dp_reason
+    assert shard_p2p_admission_reason(dp_attn, accelerator_type=AcceleratorType.CUDA) is None
     off = SimpleNamespace(**{**base.__dict__, "use_shard_p2p_weight_sync": False})
     assert shard_p2p_admission_reason(off, accelerator_type=AcceleratorType.CUDA) == "disabled"
 
@@ -2039,23 +2038,23 @@ def _make_connect_rollout_engines_harness(monkeypatch, uw, *, offload_train: boo
     return updater, fake_engine
 
 
-def test_connect_rollout_engines_disables_shard_p2p_on_dp_attention_layout(monkeypatch) -> None:
-    """`connect_rollout_engines` must disable Shard P2P when any receiver
-    reports `enable_dp_attention=True` in its resolved layout (covering YAML
-    overrides as well as CLI flags) and keep it enabled when False."""
+def test_connect_rollout_engines_admits_dp_attention_and_rejects_spec_layout(monkeypatch) -> None:
+    """`connect_rollout_engines` keeps Shard P2P enabled when a receiver
+    reports `enable_dp_attention=True`, and disables it when speculative
+    decoding is active."""
     pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
     pytest.importorskip(
         "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
     )
     from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
 
-    for dp_attn, expected_enabled in ((False, True), (True, False)):
+    for layout, expected_enabled in (
+        ({"enable_dp_attention": False, "device": "cuda"}, True),
+        ({"enable_dp_attention": True, "device": "cuda"}, True),
+        ({"enable_dp_attention": False, "speculative_algorithm": "EAGLE", "device": "cuda"}, False),
+    ):
         updater, fake_engine = _make_connect_rollout_engines_harness(monkeypatch, uw)
-        monkeypatch.setattr(
-            uw,
-            "_query_receiver_layouts",
-            lambda _engines, _group, flag=dp_attn: ([{"enable_dp_attention": flag, "device": "cuda"}], None),
-        )
+        monkeypatch.setattr(uw, "_query_receiver_layouts", lambda _engines, _group, cfg=layout: ([cfg], None))
         monkeypatch.setattr(updater, "_configure_sync_process_groups", lambda: None)
 
         updater.connect_rollout_engines([fake_engine], object(), engine_gpu_counts=[1], engine_gpu_offsets=[0])

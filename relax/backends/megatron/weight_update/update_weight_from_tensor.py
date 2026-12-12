@@ -339,10 +339,7 @@ class UpdateWeightFromTensor:
                 if sp2p_err is None
                 else []
             )
-            dp_attn_enabled = sp2p_err is None and any(
-                bool(cfg.get("enable_dp_attention", False)) for cfg in sp2p_layouts
-            )
-            if sp2p_err is not None or spec_algos or non_cuda_devices or dp_attn_enabled:
+            if sp2p_err is not None or spec_algos or non_cuda_devices:
                 if self._shard_p2p_driver is not None and dist.get_rank(group=group) == 0 and self.rollout_engines:
                     try:
                         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
@@ -373,8 +370,6 @@ class UpdateWeightFromTensor:
                 if dist.get_rank(group=group) == 0:
                     if spec_algos:
                         reason = f"speculative decoding active on receiver ({', '.join(spec_algos)})"
-                    elif dp_attn_enabled:
-                        reason = "DP attention active on receiver"
                     elif non_cuda_devices:
                         reason = f"non-CUDA receiver device ({', '.join(non_cuda_devices)})"
                     else:

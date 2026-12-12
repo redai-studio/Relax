@@ -254,10 +254,12 @@ def test_shard_p2p_admission_fully_async_hybrid_and_dp_attention() -> None:
         )
         is not None
     )
-    reason = shard_p2p_admission_reason(
-        SimpleNamespace(**{**base, "sglang_enable_dp_attention": True}), accelerator_type=AcceleratorType.CUDA
+    assert (
+        shard_p2p_admission_reason(
+            SimpleNamespace(**{**base, "sglang_enable_dp_attention": True}), accelerator_type=AcceleratorType.CUDA
+        )
+        is None
     )
-    assert reason is not None and "DP attention" in reason
 
 
 def test_rejected_logical_param_drops_entire_fused_component() -> None:
@@ -556,6 +558,19 @@ def test_device_direct_shard_p2p_receiver_admission_and_reset(monkeypatch) -> No
     monkeypatch.setattr(device_direct.dist, "broadcast_object_list", lambda *_a, **_k: None)
     monkeypatch.setattr(device_direct.ray, "get", lambda x: x)
 
+    backend._validate_shard_p2p_receivers(group=None, health_source=0)
+    assert backend._use_shard_p2p is True and backend._shard_p2p_driver is fake_driver
+
+    backend.rollout_engines = {
+        0: _make_fake_remote_engine(
+            {
+                "enable_dp_attention": True,
+                "speculative_algorithm": "EAGLE",
+                "device": "cuda",
+                "custom_weight_loader": [SHARD_P2P_LOADER],
+            }
+        )
+    }
     backend._validate_shard_p2p_receivers(group=None, health_source=0)
     assert (
         backend._use_shard_p2p is False
@@ -1066,3 +1081,229 @@ def test_gemma4_qkv_sliding_and_k_eq_v_direct_bit_exact_sim(monkeypatch: pytest.
                 [q[r * q_r : (r + 1) * q_r], k[ki * kv_r : (ki + 1) * kv_r], v_exp[ki * kv_r : (ki + 1) * kv_r]], dim=0
             )
             assert torch.equal(rollout_weights[r][f"model.layers.{idx}.self_attn.qkv_proj.weight"], expected)
+
+
+def test_dp_attention_qwen4_exp_disjoint_fused_storage_and_host_dedup() -> None:
+    """DP Attention (`tp=8, dp=2 -> attn_tp=4`) + `Qwen4Exp` adapter + disjoint
+    fused GDN storage (`in_proj_qkvz` + `in_proj_ba` slicing one storage) must
+    emit direct targets, reject mismatched `tp_rank`, and let Host-Dedup Relay
+    halve cross-host Attention RDMA across the two intra-host DP replicas."""
+    from relax.backends.sglang.tp_shard_adapters import needs_native_refresh, target_parameter
+
+    tp_size, dp_size = 8, 2
+    attn_tp_size = tp_size // dp_size
+    hidden, heads, kv_heads, hd = 16, 8, 4, 4
+    q_total, kv_total = heads * hd, kv_heads * hd
+    gdn_qkvz_sizes = (8, 4, 4, 8)
+    gdn_ba_sizes = (4, 4)
+    vocab = 32
+
+    class UnquantizedLinearMethod:
+        pass
+
+    class UnquantizedEmbeddingMethod:
+        pass
+
+    class _FakeRow(torch.nn.Module):
+        def __init__(self, r: int, sz: int, rows: int, cols: int) -> None:
+            super().__init__()
+            self.tp_rank, self.tp_size = r, sz
+            self.quant_method = UnquantizedLinearMethod()
+            self.weight = torch.nn.Parameter(torch.zeros((rows, cols // sz), dtype=torch.bfloat16))
+            self.weight.input_dim = 1
+            self.weight.weight_loader = self.weight_loader
+
+        def weight_loader(self, *_a, **_k) -> None:
+            pass
+
+    _FakeRow.__name__ = "RowParallelLinear"
+    _FakeRow.__module__ = "sglang.srt.layers.linear"
+
+    class _FakeMerged(torch.nn.Module):
+        def __init__(self, r: int, sz: int, out_sizes: tuple[int, ...], cols: int) -> None:
+            super().__init__()
+            self.tp_rank, self.tp_size = r, sz
+            self.output_sizes = list(out_sizes)
+            self.output_partition_sizes = [s // sz for s in out_sizes]
+            self.quant_method = UnquantizedLinearMethod()
+            self.weight = torch.nn.Parameter(
+                torch.zeros((sum(self.output_partition_sizes), cols), dtype=torch.bfloat16)
+            )
+            self.weight.output_dim = 0
+            self.weight.weight_loader = self.weight_loader
+
+        def weight_loader(self, *_a, **_k) -> None:
+            pass
+
+    _FakeMerged.__name__ = "MergedColumnParallelLinear"
+    _FakeMerged.__module__ = "sglang.srt.layers.linear"
+
+    class _FakeEmbed(torch.nn.Module):
+        def __init__(self, r: int, sz: int, cls_name: str) -> None:
+            super().__init__()
+            self.tp_rank, self.tp_size = r, sz
+            self.org_vocab_size = self.num_embeddings = vocab
+            part = vocab // sz
+            self.shard_indices = SimpleNamespace(org_vocab_start_index=r * part, org_vocab_end_index=(r + 1) * part)
+            self.quant_method = UnquantizedEmbeddingMethod()
+            self.weight = torch.nn.Parameter(torch.zeros((part, hidden), dtype=torch.bfloat16))
+            self.weight.output_dim = 0
+            self.weight.weight_loader = self.weight_loader
+
+        def weight_loader(self, *_a, **_k) -> None:
+            pass
+
+    _FakeEmbed.__module__ = "sglang.srt.layers.vocab_parallel_embedding"
+
+    class _FakeVocabEmbed(_FakeEmbed):
+        pass
+
+    _FakeVocabEmbed.__name__ = "VocabParallelEmbedding"
+    _FakeVocabEmbed.__module__ = "sglang.srt.layers.vocab_parallel_embedding"
+
+    class _FakeLMHead(_FakeEmbed):
+        pass
+
+    _FakeLMHead.__name__ = "ParallelLMHead"
+    _FakeLMHead.__module__ = "sglang.srt.layers.vocab_parallel_embedding"
+
+    class Qwen4ExpForConditionalGeneration(torch.nn.Module):
+        def __init__(self, r: int) -> None:
+            super().__init__()
+            attn_r = r % attn_tp_size
+            self._routed_experts_weights_of_layer = {}
+            qkv = _make_qkv_linear(attn_r, attn_tp_size, heads, kv_heads, hd, hidden)
+            o_proj = _FakeRow(attn_r, attn_tp_size, hidden, q_total)
+            in_qkvz = _FakeMerged(attn_r, attn_tp_size, gdn_qkvz_sizes, hidden)
+            in_ba = _FakeMerged(attn_r, attn_tp_size, gdn_ba_sizes, hidden)
+            # Simulate Qwen3_5GatedDeltaNet.finalize_fused_in_proj(): disjoint slices of 1 storage.
+            fused = torch.zeros((in_qkvz.weight.shape[0] + in_ba.weight.shape[0], hidden), dtype=torch.bfloat16)
+            w_qkvz = in_qkvz.weight.shape[0]
+            in_qkvz.weight.data = fused[:w_qkvz]
+            in_ba.weight.data = fused[w_qkvz:]
+            self._fused_in_proj_weight = fused
+            lin_attn = torch.nn.Module()
+            lin_attn.in_proj_qkvz = in_qkvz
+            lin_attn.in_proj_ba = in_ba
+            layer0 = torch.nn.Module()
+            layer0.qkv_proj = qkv
+            layer0.o_proj = o_proj
+            layer0.linear_attn = lin_attn
+            # Include a mismatched-rank layer to prove fail-closed rejection.
+            layer0.bad_proj = _FakeRow((attn_r + 1) % attn_tp_size, attn_tp_size, hidden, q_total)
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = _FakeVocabEmbed(attn_r, attn_tp_size, "VocabParallelEmbedding")
+            self.model.layers = torch.nn.ModuleList([layer0])
+            self.lm_head = _FakeLMHead(r, tp_size, "ParallelLMHead")
+
+    Qwen4ExpForConditionalGeneration.__module__ = "sglang.srt.models.qwen4_exp"
+
+    models = {r: Qwen4ExpForConditionalGeneration(r) for r in range(tp_size)}
+    assert needs_native_refresh(models[0]) is True
+    assert target_parameter(models[0], "model.language_model.layers.0.self_attn.q_proj.weight") == (
+        "model.layers.0.qkv_proj.weight",
+        "q",
+    )
+    assert target_parameter(models[0], "model.language_model.layers.0.linear_attn.in_proj_z.weight") == (
+        "model.layers.0.linear_attn.in_proj_qkvz.weight",
+        3,
+    )
+
+    torch.manual_seed(42)
+    gold = {
+        "model.language_model.layers.0.self_attn.q_proj.weight": torch.randn((q_total, hidden), dtype=torch.bfloat16),
+        "model.language_model.layers.0.self_attn.k_proj.weight": torch.randn((kv_total, hidden), dtype=torch.bfloat16),
+        "model.language_model.layers.0.self_attn.v_proj.weight": torch.randn((kv_total, hidden), dtype=torch.bfloat16),
+        "model.language_model.layers.0.self_attn.o_proj.weight": torch.randn((hidden, q_total), dtype=torch.bfloat16),
+        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": torch.randn(
+            (sum(gdn_qkvz_sizes[:3]), hidden), dtype=torch.bfloat16
+        ),
+        "model.language_model.layers.0.linear_attn.in_proj_z.weight": torch.randn(
+            (gdn_qkvz_sizes[3], hidden), dtype=torch.bfloat16
+        ),
+        "model.language_model.layers.0.linear_attn.in_proj_b.weight": torch.randn(
+            (gdn_ba_sizes[0], hidden), dtype=torch.bfloat16
+        ),
+        "model.language_model.layers.0.linear_attn.in_proj_a.weight": torch.randn(
+            (gdn_ba_sizes[1], hidden), dtype=torch.bfloat16
+        ),
+        "model.language_model.embed_tokens.weight": torch.randn((vocab, hidden), dtype=torch.bfloat16),
+        "lm_head.weight": torch.randn((vocab, hidden), dtype=torch.bfloat16),
+    }
+    candidate_specs = {k: {"shape": list(v.shape), "dtype": str(torch.bfloat16)} for k, v in gold.items()}
+    candidate_specs["model.language_model.layers.0.self_attn.bad_proj.weight"] = {
+        "shape": [hidden, q_total],
+        "dtype": str(torch.bfloat16),
+    }
+
+    replies = []
+    for r in range(tp_size):
+        valid_pairs = {(r, tp_size), (r % attn_tp_size, attn_tp_size), (0, 1)}
+        regs, rej = describe_target_regions_with_rejections(models[r], r, candidate_specs, valid_tp_pairs=valid_pairs)
+        assert rej == ["model.language_model.layers.0.self_attn.bad_proj.weight"]
+        replies.append({"rollout_rank": r, "target_regions": regs})
+
+    actor_eps = [EndpointIdentity(rank=0, hostname="actor-0", boot_id="ba", local_rank=0)]
+    rollout_eps = [
+        EndpointIdentity(rank=r, hostname="roll-0", boot_id="br", local_rank=r, replica_id=0, tp_rank=r)
+        for r in range(tp_size)
+    ]
+    source_regions = [_src(0, f"meg.{k}", k, (0, 0), tuple(v.shape)) for k, v in gold.items()]
+    sched = build_slot_schedule(
+        actor_eps,
+        rollout_eps,
+        source_regions,
+        deserialize_target_regions(replies),
+        slot_bytes=64 * 1024,
+        all_logical_params=sorted(gold),
+        enable_host_ipc_relay=True,
+    )
+    assert sched.direct_logical_params == frozenset(gold) and not sched.fallback_logical_params
+    # Every weight is sent across hosts ONCE (1x full logical size) even though DP2 duplicates Attention/GDN/Embed!
+    expected_1x_bytes = sum(v.numel() * 2 for v in gold.values())
+    assert sched.total_remote_bytes == expected_1x_bytes
+    relay_followers = {
+        f for slot in sched.slots_by_src[0] for followers in slot.relay_followers.values() for f in followers
+    }
+    assert relay_followers == {1, 2, 3, 4, 5, 6, 7}
+
+    actor_weights = {0: {f"meg.{k}": v for k, v in gold.items()}}
+    rollout_weights = {r: {k: p.data for k, p in models[r].named_parameters()} for r in range(tp_size)}
+    execute_schedule_cpu_sim(sched.slots_by_src, actor_weights, rollout_weights, slot_bytes=64 * 1024)
+
+    for r in range(tp_size):
+        attn_r = r % attn_tp_size
+        q_r, kv_r = q_total // attn_tp_size, kv_total // attn_tp_size
+        exp_qkv = torch.cat(
+            [
+                gold["model.language_model.layers.0.self_attn.q_proj.weight"][attn_r * q_r : (attn_r + 1) * q_r],
+                gold["model.language_model.layers.0.self_attn.k_proj.weight"][attn_r * kv_r : (attn_r + 1) * kv_r],
+                gold["model.language_model.layers.0.self_attn.v_proj.weight"][attn_r * kv_r : (attn_r + 1) * kv_r],
+            ],
+            dim=0,
+        )
+        assert torch.equal(models[r].model.layers[0].qkv_proj.weight.data, exp_qkv)
+        # Verify disjoint fused storage was updated in-place for both in_proj_qkvz and in_proj_ba!
+        qkvz_parts = torch.split(
+            gold["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"], gdn_qkvz_sizes[:3], dim=0
+        )
+        z_full = gold["model.language_model.layers.0.linear_attn.in_proj_z.weight"]
+        exp_qkvz = torch.cat(
+            [
+                part[attn_r * (s // attn_tp_size) : (attn_r + 1) * (s // attn_tp_size)]
+                for part, s in zip((*qkvz_parts, z_full), gdn_qkvz_sizes, strict=True)
+            ],
+            dim=0,
+        )
+        exp_ba = torch.cat(
+            [
+                gold[f"model.language_model.layers.0.linear_attn.in_proj_{p}.weight"][
+                    attn_r * (s // attn_tp_size) : (attn_r + 1) * (s // attn_tp_size)
+                ]
+                for p, s in zip(("b", "a"), gdn_ba_sizes, strict=True)
+            ],
+            dim=0,
+        )
+        assert torch.equal(models[r]._fused_in_proj_weight, torch.cat([exp_qkvz, exp_ba], dim=0))
+        lm_part = vocab // tp_size
+        assert torch.equal(models[r].lm_head.weight.data, gold["lm_head.weight"][r * lm_part : (r + 1) * lm_part])

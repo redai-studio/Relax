@@ -143,11 +143,16 @@ def target_parameter(model, hf_name: str) -> tuple[str, str | int | tuple[str, .
     if remap is not None:
         name = remap(name)
     model_name = type(model).__name__
-    qwen = model_name.startswith("Qwen3") and type(model).__module__ in (
-        "sglang.srt.models.qwen3",
-        "sglang.srt.models.qwen3_5",
-        "sglang.srt.models.qwen3_vl",
-    )
+    model_mod = type(model).__module__
+    qwen = (
+        model_name.startswith("Qwen3")
+        and model_mod
+        in (
+            "sglang.srt.models.qwen3",
+            "sglang.srt.models.qwen3_5",
+            "sglang.srt.models.qwen3_vl",
+        )
+    ) or (model_name.startswith("Qwen4Exp") and model_mod == "sglang.srt.models.qwen4_exp")
     if not qwen and not (
         name.rpartition(".")[0].endswith(
             (
@@ -173,7 +178,7 @@ def target_parameter(model, hf_name: str) -> tuple[str, str | int | tuple[str, .
         name = "model." + name[len("model.language_model.") :]
     elif qwen and name.startswith("model.visual."):
         name = "visual." + name[len("model.visual.") :]
-    if qwen and "Qwen3_5" in model_name and ".self_attn." in name:
+    if qwen and ("Qwen3_5" in model_name or "Qwen4Exp" in model_name) and ".self_attn." in name:
         name = name.replace(".self_attn.", ".")
     if qwen and name.startswith("visual."):
         return name.replace(".attn.qkv.", ".attn.qkv_proj."), None
@@ -215,9 +220,10 @@ def target_parameter(model, hf_name: str) -> tuple[str, str | int | tuple[str, .
 
 
 def needs_native_refresh(model) -> bool:
-    """Qwen3.5 MoE rebuilds its routed-expert LazyValue on an empty load."""
+    """Qwen3.5 / Qwen4Exp MoE rebuilds its routed-expert LazyValue on an empty
+    load."""
+    mod, name = type(model).__module__, type(model).__name__
     return (
-        type(model).__module__ == "sglang.srt.models.qwen3_5"
-        and type(model).__name__ == "Qwen3_5MoeForConditionalGeneration"
-        and getattr(model, "_routed_experts_weights_of_layer", None) is not None
-    )
+        (mod == "sglang.srt.models.qwen3_5" and name == "Qwen3_5MoeForConditionalGeneration")
+        or (mod == "sglang.srt.models.qwen4_exp" and name == "Qwen4ExpForConditionalGeneration")
+    ) and getattr(model, "_routed_experts_weights_of_layer", None) is not None

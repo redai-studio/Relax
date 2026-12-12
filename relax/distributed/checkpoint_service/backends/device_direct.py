@@ -769,13 +769,10 @@ class DeviceDirectBackend(CommBackend):
                         or cfg.get("speculative_draft_model_path") is not None
                     }
                 )
-                dp_attn = any(bool(cfg.get("enable_dp_attention", False)) for cfg in infos)
                 non_cuda = sorted({str(cfg.get("device")) for cfg in infos if cfg.get("device") not in (None, "cuda")})
                 missing_loader = any(SHARD_P2P_LOADER not in (cfg.get("custom_weight_loader") or ()) for cfg in infos)
                 if spec_algos:
                     reject[0] = f"speculative decoding active on receiver ({', '.join(spec_algos)})"
-                elif dp_attn:
-                    reject[0] = "DP attention active on receiver"
                 elif non_cuda:
                     reject[0] = f"non-CUDA receiver device ({', '.join(non_cuda)})"
                 elif missing_loader:

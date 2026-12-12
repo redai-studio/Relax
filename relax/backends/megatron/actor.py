@@ -695,7 +695,6 @@ class MegatronTrainRayActor(TrainRayActor):
                 ("actor",)
                 if getattr(args, "use_shard_p2p_weight_sync", False)
                 and (args.colocate or (args.hybrid and not args.hybrid_weights_backuper_on_gpu))
-                and not getattr(args, "sglang_enable_dp_attention", False)
                 and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA
                 else ()
             ),

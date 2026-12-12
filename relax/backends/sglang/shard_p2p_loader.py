@@ -454,21 +454,60 @@ def _describe_model_params(model: torch.nn.Module) -> dict[str, dict[str, Any]]:
     return specs
 
 
+def _storage_byte_range(tensor: torch.Tensor) -> tuple[int, int] | None:
+    if not tensor.is_contiguous():
+        return None
+    nbytes = tensor.numel() * tensor.element_size()
+    if nbytes == 0:
+        return (0, 0)
+    start = tensor.storage_offset() * tensor.element_size()
+    return (start, start + nbytes)
+
+
+def _byte_ranges_overlap(a: tuple[int, int] | None, b: tuple[int, int] | None) -> bool:
+    if a is None or b is None:
+        return True
+    return a[0] < b[1] and b[0] < a[1]
+
+
 def _find_aliased_params(
     model: torch.nn.Module,
     params: Mapping[str, torch.nn.Parameter],
     modules: Mapping[str, torch.nn.Module],
     candidate_specs: Mapping[str, Mapping[str, Any]],
 ) -> set[str]:
-    shared: dict[Any, set[tuple[str, str]]] = defaultdict(set)
+    shared: dict[Any, list[tuple[str, str, tuple[int, int] | None]]] = defaultdict(list)
+    seen: set[tuple[str, str]] = set()
     for name, value in params.items():
-        shared[StorageWeakRef(value.untyped_storage())].add(("param", name))
+        key = ("param", name)
+        if key not in seen:
+            seen.add(key)
+            shared[StorageWeakRef(value.untyped_storage())].append(("param", name, _storage_byte_range(value)))
     for name, value in model.named_buffers(remove_duplicate=False):
-        shared[StorageWeakRef(value.untyped_storage())].add(("buffer", name))
-    aliased = {name for owners in shared.values() if len(owners) > 1 for kind, name in owners if kind == "param"}
-    native_mappings = None
+        key = ("buffer", name)
+        if key not in seen:
+            seen.add(key)
+            shared[StorageWeakRef(value.untyped_storage())].append(("buffer", name, _storage_byte_range(value)))
+    aliased: set[str] = set()
+    overlapping_groups: list[list[tuple[str, str]]] = []
     for owners in shared.values():
-        if len(owners) < 2 or any(kind != "param" for kind, _ in owners):
+        if len(owners) < 2:
+            continue
+        group_overlaps: list[tuple[str, str]] = []
+        for idx, (kind_i, name_i, rng_i) in enumerate(owners):
+            if any(
+                _byte_ranges_overlap(rng_i, rng_j)
+                for jdx, (_kind_j, _name_j, rng_j) in enumerate(owners)
+                if jdx != idx
+            ):
+                group_overlaps.append((kind_i, name_i))
+                if kind_i == "param":
+                    aliased.add(name_i)
+        if len(group_overlaps) >= 2:
+            overlapping_groups.append(group_overlaps)
+    native_mappings = None
+    for owners in overlapping_groups:
+        if any(kind != "param" for kind, _ in owners):
             continue
         names = {name for _, name in owners}
         aliases = [modules.get(name.rpartition(".")[0]) for name in names]
@@ -627,12 +666,16 @@ def describe_target_regions_with_rejections(
     model: torch.nn.Module,
     tp_rank: int,
     candidate_specs: Mapping[str, Mapping[str, Any]],
+    *,
+    valid_tp_pairs: set[tuple[int, int]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Resolve address-free target regions AND record any logical params owned
     by this rank that failed direct eligibility so no peer partially syncs
     them."""
     if not candidate_specs:
         return [], []
+    if valid_tp_pairs is None:
+        valid_tp_pairs = _valid_tp_pairs_for_worker(tp_rank)
     params = dict(model.named_parameters(remove_duplicate=False))
     modules = dict(model.named_modules(remove_duplicate=False))
     aliased = _find_aliased_params(model, params, modules, candidate_specs)
@@ -652,7 +695,7 @@ def describe_target_regions_with_rejections(
         if name in aliased:
             rejected.add(hf)
             continue
-        kind = _linear_module(module, param, tp_rank)
+        kind = _linear_module(module, param, tp_rank, valid_tp_pairs=valid_tp_pairs)
         if kind is None:
             rejected.add(hf)
             continue
@@ -678,11 +721,45 @@ def describe_target_regions(
     model: torch.nn.Module,
     tp_rank: int,
     candidate_specs: Mapping[str, Mapping[str, Any]],
+    *,
+    valid_tp_pairs: set[tuple[int, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve address-free target regions for ordinary TP, GDN, Embed/LMHead,
     and MoE experts."""
-    regions, _ = describe_target_regions_with_rejections(model, tp_rank, candidate_specs)
+    regions, _ = describe_target_regions_with_rejections(
+        model, tp_rank, candidate_specs, valid_tp_pairs=valid_tp_pairs
+    )
     return regions
+
+
+def _valid_tp_pairs_for_worker(tp_rank: int) -> set[tuple[int, int]] | None:
+    """Return all `(rank, size)` TP pairs valid for linear/embedding modules on
+    this SGLang worker, including `attn_tp` under `--enable-dp-attention` and
+    replicated `(0, 1)`."""
+    try:
+        from sglang.srt.distributed import parallel_state
+
+        parallel = None
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+        except Exception:
+            get_parallel_ps = getattr(parallel_state, "get_parallel", None)
+            if callable(get_parallel_ps):
+                parallel = get_parallel_ps()
+        tp_group = getattr(parallel, "tp_group", None) if parallel is not None else None
+        if tp_group is None:
+            tp_group = parallel_state.get_tp_group()
+        pairs: set[tuple[int, int]] = {(int(tp_group.rank_in_group), int(tp_group.world_size)), (0, 1)}
+        if parallel is not None:
+            attn_r = getattr(parallel, "attn_tp_rank", None)
+            attn_sz = getattr(parallel, "attn_tp_size", None)
+            if isinstance(attn_r, int) and isinstance(attn_sz, int) and attn_sz >= 1:
+                pairs.add((attn_r, attn_sz))
+        return pairs
+    except Exception:
+        return None
 
 
 def _get_worker_context() -> tuple[int, int, int, Any | None]:
