@@ -771,41 +771,74 @@ def _is_readonly_tent_seed_request(obj: Any) -> bool:
         return False
 
 
-def _install_tokenizer_control_hook(tokenizer_control_type: type | None = None) -> None:
-    """Wrap ``TokenizerControlMixin.update_weights_from_tensor`` so read-only
-    seed commands (``export_seed``, ``transfer_push``) dispatch directly to the
-    scheduler without waiting on ``model_update_lock.writer_lock`` behind
-    active generations, while preserving target-side write protection."""
-    if tokenizer_control_type is None:
+class _NullAsyncLockContext:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return False
+
+
+class _BypassWriterLockProxy:
+    """Proxy for ``TokenizerManager.model_update_lock`` that turns
+    ``writer_lock`` into a no-op async context manager for a single read-only
+    TENT seed command while delegating all other attributes."""
+
+    def __init__(self, underlying: Any) -> None:
+        self._underlying = underlying
+        self.writer_lock = _NullAsyncLockContext()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._underlying, name)
+
+
+def _resolve_tokenizer_control_types(tokenizer_control_type: type | None = None) -> list[type]:
+    if tokenizer_control_type is not None:
+        return [tokenizer_control_type]
+    resolved: list[type] = []
+    for mod_name, cls_name in (
+        ("sglang.srt.managers.tokenizer_control_mixin", "TokenizerControlMixin"),
+        ("sglang.srt.managers.tokenizer_communicator_mixin", "TokenizerCommunicatorMixin"),
+        ("sglang.srt.managers.tokenizer_manager", "TokenizerManager"),
+    ):
         try:
-            from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
-
-            tokenizer_control_type = TokenizerControlMixin
+            mod = __import__(mod_name, fromlist=[cls_name])
+            cls = getattr(mod, cls_name, None)
+            if isinstance(cls, type) and "update_weights_from_tensor" in cls.__dict__ and cls not in resolved:
+                resolved.append(cls)
         except ImportError:
-            return
+            continue
+    return resolved
 
-    original = getattr(tokenizer_control_type, "update_weights_from_tensor", None)
-    if original is None or getattr(original, "_relax_tent_seed_sync_hooked", False):
-        return
 
-    @wraps(original)
-    async def wrapped_tokenizer_update(self, obj, request=None):
-        if not _is_readonly_tent_seed_request(obj):
-            return await original(self, obj, request)
+def _install_tokenizer_control_hook(tokenizer_control_type: type | None = None) -> None:
+    """Wrap ``TokenizerControlMixin`` / ``TokenizerCommunicatorMixin``
+    ``update_weights_from_tensor`` in the parent ``TokenizerManager`` process
+    so read-only seed commands (``export_seed``, ``transfer_push``) dispatch
+    directly to the scheduler without waiting on
+    ``model_update_lock.writer_lock`` behind active generations, while
+    preserving target-side write protection."""
+    for target_cls in _resolve_tokenizer_control_types(tokenizer_control_type):
+        original = getattr(target_cls, "update_weights_from_tensor", None)
+        if original is None or getattr(original, "_relax_tent_seed_sync_hooked", False):
+            continue
 
-        from sglang.srt.managers.tokenizer_communicator_mixin import FanOutCommunicator
-        from sglang.srt.utils import get_parallel, normalize_serialized_named_tensor_payloads
+        @wraps(original)
+        async def wrapped_tokenizer_update(self, obj, request=None, _orig=original):
+            if not _is_readonly_tent_seed_request(obj):
+                return await _orig(self, obj, request)
 
-        self.auto_create_handle_loop()
-        assert get_parallel().dp_size == 1 or get_parallel().enable_dp_attention, (
-            "dp_size must be 1 or dp attention must be enabled for update weights from tensor"
-        )
-        obj.serialized_named_tensors = normalize_serialized_named_tensor_payloads(obj.serialized_named_tensors)
-        results = await self.update_weights_from_tensor_communicator(obj)
-        return FanOutCommunicator.merge_results(results)
+            orig_lock = getattr(self, "model_update_lock", None)
+            if orig_lock is not None:
+                self.model_update_lock = _BypassWriterLockProxy(orig_lock)
+            try:
+                return await _orig(self, obj, request)
+            finally:
+                if orig_lock is not None:
+                    self.model_update_lock = orig_lock
 
-    wrapped_tokenizer_update._relax_tent_seed_sync_hooked = True
-    setattr(tokenizer_control_type, "update_weights_from_tensor", wrapped_tokenizer_update)
+        wrapped_tokenizer_update._relax_tent_seed_sync_hooked = True
+        setattr(target_cls, "update_weights_from_tensor", wrapped_tokenizer_update)
 
 
 def _run_and_aggregate_tp_flush_cache(
@@ -896,6 +929,16 @@ def install_tent_seed_sync_hook(
         requested_flush = getattr(recv_req, "flush_cache", False)
         recv_req.weight_version = None
         recv_req.flush_cache = False
+        has_session_attr = hasattr(self, "_session")
+        prev_session = getattr(self, "_session", None)
+        if has_session_attr and prev_session is None:
+            selector_val = getattr(recv_req, "selector", "all") or "all"
+            try:
+                from sglang.srt.managers.scheduler_components.weight_updater import _WeightUpdateSession
+
+                self._session = _WeightUpdateSession(selector=selector_val, loaded_weights=False)
+            except Exception:
+                self._session = SimpleNamespace(selector=selector_val, loaded_weights=False)
         try:
             result = original(self, recv_req)
             selector = getattr(self, "_select_runners", None)
@@ -924,6 +967,8 @@ def install_tent_seed_sync_hook(
                     self.record_weight_version_after_update(requested_version)
             return result
         finally:
+            if has_session_attr:
+                self._session = prev_session
             recv_req.weight_version = requested_version
             recv_req.flush_cache = requested_flush
 

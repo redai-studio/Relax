@@ -392,10 +392,16 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
         )
     from relax.backends.sglang.tent_seed_sync import (
         TENT_SEED_SYNC_LOADER,
+        install_tent_seed_sync_hook,
         run_scheduler_with_tent_seed_sync_hook,
     )
 
     if TENT_SEED_SYNC_LOADER in (getattr(server_args, "custom_weight_loader", None) or []):
+        # Install the parent-process TokenizerManager hook before launch_server
+        # starts FastAPI / TokenizerManager so read-only seed commands
+        # (export_seed, transfer_push) bypass model_update_lock.writer_lock
+        # even while in-flight generations hold reader locks.
+        install_tent_seed_sync_hook()
         launch_kwargs["run_scheduler_process_func"] = functools.partial(
             run_scheduler_with_tent_seed_sync_hook,
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
@@ -1989,10 +1995,13 @@ class SGLangEngine(RayActor):
         logger.info(f"Simulating crash on engine {self.server_host}:{self.server_port}...")
         self.shutdown()
 
-    def unregister_dcs(self):
-        if self.node_rank == 0 and self.checkpoint_engine_client is not None:
-            logger.info(f"Unregistering checkpoint engine client for engine {self.server_host}:{self.server_port}...")
-            run(self.checkpoint_engine_client.unregister())
+    def unregister_dcs(self) -> bool:
+        if self.node_rank != 0:
+            return True
+        if self.checkpoint_engine_client is None:
+            return False
+        logger.info(f"Unregistering checkpoint engine client for engine {self.server_host}:{self.server_port}...")
+        return bool(run(self.checkpoint_engine_client.unregister()))
 
 
 class GenRMEngine(SGLangEngine):

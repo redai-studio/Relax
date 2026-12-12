@@ -1202,11 +1202,13 @@ class TestSyncWeightsForScaledOutEngines:
 
         # Subcase A: e0 succeeds register_dcs, e1 fails register_dcs
         e0 = make_mock_engine(url="http://e0:1")
+        e0._actor_id.hex.return_value = "actor-e0"
         e1 = make_mock_engine(url="http://e1:1")
+        e1._actor_id.hex.return_value = "actor-e1"
         e0.register_dcs.remote.side_effect = lambda: (events.append("e0_reg_dcs"), AwaitableValue(None))[1]
         e1.register_dcs.remote.side_effect = lambda: AwaitableValue(RuntimeError("e1 dcs failed"))
-        e0.unregister_dcs.remote.side_effect = lambda: (events.append("e0_unreg_dcs"), AwaitableValue(None))[1]
-        e1.unregister_dcs.remote.side_effect = lambda: (events.append("e1_unreg_dcs"), AwaitableValue(None))[1]
+        e0.unregister_dcs.remote.side_effect = lambda: (events.append("e0_unreg_dcs"), AwaitableValue(True))[1]
+        e1.unregister_dcs.remote.side_effect = lambda: (events.append("e1_unreg_dcs"), AwaitableValue(True))[1]
 
         req_a = ScaleOutRequest(
             request_id="req-partial-dcs",
@@ -1217,18 +1219,31 @@ class TestSyncWeightsForScaledOutEngines:
         res_a = await manager._finalize_engine_group_registration(req_a, srv, engines=[e0, e1])
         assert res_a.success is False
         assert events.index("e0_unreg_dcs") < events.index("lock_released")
+        # Both live engines (including e1 whose registration may have timed out client-side) are rolled back
+        assert events.index("e1_unreg_dcs") < events.index("lock_released")
 
-        # Subcase B: both succeed register_dcs, e0 succeeds register_to_router, e1 returns False
+        # Subcase B: both succeed register_dcs, r0 succeeds register_to_router, r1 returns False
         events.clear()
         r0 = make_mock_engine(url="http://r0:1")
+        r0._actor_id.hex.return_value = "actor-r0"
         r1 = make_mock_engine(url="http://r1:1")
+        r1._actor_id.hex.return_value = "actor-r1"
         r0.register_to_router.remote.return_value = AwaitableValue(True)
         r1.register_to_router.remote.return_value = AwaitableValue(False)
         r0.unregister_from_router = SimpleNamespace(
-            remote=lambda: (events.append("r0_unreg_router"), AwaitableValue(True))[1]
+            remote=lambda wait_for_removal=False: (
+                events.append(f"r0_unreg_router:{wait_for_removal}"),
+                AwaitableValue(True),
+            )[1]
         )
-        r0.unregister_dcs.remote.side_effect = lambda: (events.append("r0_unreg_dcs"), AwaitableValue(None))[1]
-        r1.unregister_dcs.remote.side_effect = lambda: (events.append("r1_unreg_dcs"), AwaitableValue(None))[1]
+        r1.unregister_from_router = SimpleNamespace(
+            remote=lambda wait_for_removal=False: (
+                events.append(f"r1_unreg_router:{wait_for_removal}"),
+                AwaitableValue(True),
+            )[1]
+        )
+        r0.unregister_dcs.remote.side_effect = lambda: (events.append("r0_unreg_dcs"), AwaitableValue(True))[1]
+        r1.unregister_dcs.remote.side_effect = lambda: (events.append("r1_unreg_dcs"), AwaitableValue(True))[1]
 
         req_b = ScaleOutRequest(
             request_id="req-partial-router",
@@ -1238,8 +1253,125 @@ class TestSyncWeightsForScaledOutEngines:
         )
         res_b = await manager._finalize_engine_group_registration(req_b, srv, engines=[r0, r1])
         assert res_b.success is False
-        assert events.index("r0_unreg_router") < events.index("lock_released")
+        assert events.index("r0_unreg_router:True") < events.index("lock_released")
+        assert events.index("r1_unreg_router:True") < events.index("lock_released")
         assert events.index("r0_unreg_dcs") < events.index("lock_released")
+        assert events.index("r1_unreg_dcs") < events.index("lock_released")
+
+    @pytest.mark.asyncio
+    async def test_scale_out_releases_weight_sync_lock_while_actor_publication_in_flight(self, patch_async_helpers):
+        """Round-5 Issue 1: When Actor calls set_weight_updating(True) before
+        acquiring _weight_sync_lock and scale-out wins _weight_sync_lock first,
+        scale-out must release _weight_sync_lock before awaiting
+        _wait_for_active_weight_publication, then re-acquire _weight_sync_lock
+        and re-confirm the newly published seed."""
+        seed_old = make_mock_engine(url="http://seed-old:30000", weight_version="v8")
+        seed_old._actor_id.hex.return_value = "actor-old"
+        seed_new = make_mock_engine(url="http://seed-new:30000", weight_version="v8")
+        seed_new._actor_id.hex.return_value = "actor-new"
+        target = make_mock_engine(url="http://target:30000", weight_version="default")
+
+        group = make_engine_group(engines=[seed_old, seed_new])
+        srv = make_rollout_server(engine_groups=[group])
+        manager = create_test_manager(servers={"default": srv})
+        manager.register_recovered_engines(["actor-old"], weight_version="v8")
+
+        events: list[str] = []
+        acquire_count = 0
+
+        def on_acquire():
+            nonlocal acquire_count
+            acquire_count += 1
+            events.append(f"lock_acquire:{acquire_count}")
+            if acquire_count == 1:
+                # Actor called set_weight_updating(True) right before scale-out acquired _weight_sync_lock
+                manager._training_weight_updating = True
+            return AwaitableValue(True)
+
+        def on_release():
+            events.append(f"lock_release:{acquire_count}")
+            return AwaitableValue(None)
+
+        async def fake_wait_publication(wait_timeout):
+            if acquire_count == 0:
+                return True
+            events.append("wait_actor_publication")
+            # Lock MUST have been released before scale-out waits for Actor publication!
+            assert events[-2] == "lock_release:1"
+            # Actor finishes publishing v9 to seed_new while holding the released lock
+            seed_new.get_weight_version.remote.return_value = AwaitableValue("v9")
+            manager.register_recovered_engines(["actor-new"], weight_version="v9")
+            manager._training_weight_updating = False
+            return True
+
+        manager._weight_sync_lock.acquire.remote.side_effect = on_acquire
+        manager._weight_sync_lock.release.remote.side_effect = on_release
+        manager._wait_for_active_weight_publication = fake_wait_publication
+
+        ok = await manager._sync_weights_from_seed_engine([target], timeout=60)
+        assert ok is True
+        assert events == [
+            "lock_acquire:1",
+            "lock_release:1",
+            "wait_actor_publication",
+            "lock_acquire:2",
+            "lock_release:2",
+        ]
+        # Stale seed_old (v8) was superseded; sync used newly published seed_new (v9)
+        seed_old.init_weights_send_group_for_remote_instance.remote.assert_not_called()
+        seed_new.init_weights_send_group_for_remote_instance.remote.assert_called_once()
+        target.update_weight_version.remote.assert_called_once_with("v9")
+
+    @pytest.mark.asyncio
+    async def test_partial_admission_rollback_checks_boolean_dcs_and_router_confirmation(self, patch_async_helpers):
+        """Round-5 Issue 3: _confirm_partial_admission_rollback must treat
+        unregister_dcs returning False/None or unregister_from_router(wait_for_removal=True)
+        returning False as unconfirmed unless engine_group.unregister_elastic_dcs
+        confirms removal by actor_id."""
+        seed = make_mock_engine(url="http://seed:1", weight_version="v1")
+        g_init = make_engine_group(engines=[seed])
+        srv = make_rollout_server(engine_groups=[g_init])
+        manager = create_test_manager(servers={"default": srv})
+
+        e0 = make_mock_engine(url="http://e0:1")
+        e0._actor_id.hex.return_value = "actor-e0"
+        # e0.unregister_dcs returns False (e.g. client._registered was still False when RPC timed out)
+        e0.unregister_dcs.remote.return_value = AwaitableValue(False)
+        e0.unregister_from_router = SimpleNamespace(remote=lambda wait_for_removal=False: AwaitableValue(False))
+
+        # Without engine_group/coordinator fallback and with router returning False -> rollback returns False
+        confirmed_fail = await manager._confirm_partial_admission_rollback(
+            dcs_engines=[e0],
+            router_engines=[e0],
+        )
+        assert confirmed_fail is False
+
+        # When router confirms removal with wait_for_removal=True and engine_group.unregister_elastic_dcs succeeds by actor_id
+        wait_flags: list[bool] = []
+        e0.unregister_from_router = SimpleNamespace(
+            remote=lambda wait_for_removal=False: (
+                wait_flags.append(wait_for_removal),
+                AwaitableValue(bool(wait_for_removal)),
+            )[1]
+        )
+        elastic_group = make_engine_group(engines=[e0], is_scaled_out=True)
+        elastic_group.engine_init_records = {
+            0: SimpleNamespace(router_cleanup=SimpleNamespace(actor_id="actor-e0")),
+        }
+        elastic_dcs_calls: list[int] = []
+        elastic_group.unregister_elastic_dcs = lambda slot, record: (
+            elastic_dcs_calls.append(slot),
+            True,
+        )[1]
+        confirmed_ok = await manager._confirm_partial_admission_rollback(
+            dcs_engines=[e0],
+            router_engines=[e0],
+            engine_group=elastic_group,
+            rank_offset=4,
+        )
+        assert confirmed_ok is True
+        assert wait_flags == [True]
+        assert elastic_dcs_calls == [0]
 
     def test_unconfirmed_recipient_report_at_v9_rejects_stale_v8_seed(self, patch_ray_get):
         """Item 3c: If Actor published v9 to B while reporting RPC to Manager

@@ -95,7 +95,7 @@ def make_mock_engine(
     engine.get_weight_version.remote.return_value = AwaitableValue(weight_version)
     engine.health_generate.remote.return_value = AwaitableValue(healthy)
     engine.register_dcs.remote.return_value = AwaitableValue(None)
-    engine.unregister_dcs.remote.return_value = AwaitableValue(None)
+    engine.unregister_dcs.remote.return_value = AwaitableValue(True)
     engine.register_to_router.remote.return_value = AwaitableValue(True)
     engine.unregister_from_router.remote.return_value = AwaitableValue(True)
     engine.shutdown.remote.return_value = AwaitableValue(None)

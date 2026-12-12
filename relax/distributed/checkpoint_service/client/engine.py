@@ -277,20 +277,35 @@ class CheckpointEngineClient:
         response.raise_for_status()
         self._registered = False
 
-    async def unregister(self) -> None:
-        """Unregister node from coordinator."""
-        if not self._registered:
-            return
+    async def unregister(self) -> bool:
+        """Unregister node from coordinator and confirm removal."""
+        params: dict[str, Any] = {"role": self.role, "rank": self.rank}
+        actor_id = (getattr(self.role_info, "metadata", None) or {}).get("actor_id")
+        if actor_id:
+            params["actor_id"] = actor_id
+        elif not self._registered:
+            return True
 
         try:
             response = await self._http_client.delete(
                 f"{self.coordinator_url}/unregister",
-                params={"role": self.role, "rank": self.rank},
+                params=params,
             )
-            response.raise_for_status()
+            if response.status_code == 404:
+                try:
+                    not_found = response.json() == {"detail": "Node not found"}
+                except Exception:
+                    not_found = False
+                if not not_found:
+                    response.raise_for_status()
+            else:
+                response.raise_for_status()
+            self._registered = False
             logger.info(f"Unregistered from coordinator: {self.node_id}")
+            return True
         except Exception as e:
             logger.warning(f"Failed to unregister from coordinator: {e}")
+            return False
 
     async def _init_backend(self, lock) -> None:
         """Initialize communication backend (currently DeviceDirectBackend)."""

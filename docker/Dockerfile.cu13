@@ -240,6 +240,12 @@ RUN --mount=type=bind,source=docker/scripts/build_transfer_queue.sh,target=/tmp/
 # Build top-level Mooncake-TENT (USE_TENT=ON) from pinned community source.
 FROM ${TRAIN_IMAGE} as mooncake_tent_builder
 ARG MOONCAKE_COMMIT
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake curl git patchelf pkg-config \
+        libasio-dev libcli11-dev libcurl4-openssl-dev libgflags-dev \
+        libgoogle-glog-dev libhiredis-dev libibverbs-dev libjsoncpp-dev \
+        libnuma-dev liburing-dev libxxhash-dev libyaml-cpp-dev libzstd-dev && \
+    rm -rf /var/lib/apt/lists/*
 RUN --mount=type=bind,source=docker/scripts/build_mooncake_tent.py,target=/tmp/build_mooncake_tent.py \
     git clone https://github.com/kvcache-ai/Mooncake.git /tmp/Mooncake && \
     cd /tmp/Mooncake && git checkout --detach "$MOONCAKE_COMMIT" && \

@@ -775,3 +775,93 @@ def test_tent_seed_sync_retire_state_preserves_unretired_state_and_readonly_seed
     assert tent_mod._is_readonly_tent_seed_request(seed_export_req) is True
     assert tent_mod._is_readonly_tent_seed_request(seed_push_req) is True
     assert tent_mod._is_readonly_tent_seed_request(target_prep_req) is False
+
+
+def test_tent_seed_sync_parent_tokenizer_hook_bypasses_writer_lock_while_reader_lock_held():
+    """Round-5 Issue 2: When an in-flight generation holds
+    TokenizerManager.model_update_lock.reader_lock in the parent process, read-
+    only TENT seed requests (export_seed, transfer_push) must bypass
+    writer_lock on both TokenizerControlMixin and TokenizerCommunicatorMixin,
+    while write/target requests still acquire writer_lock."""
+    import asyncio
+
+    writer_attempts: list[str] = []
+
+    class _FakeRWLock:
+        def __init__(self) -> None:
+            self.reader_count = 0
+            self.writer_acquired = False
+
+        @property
+        def writer_lock(self):
+            lock = self
+
+            class _WriterCtx:
+                async def __aenter__(self_ctx):
+                    writer_attempts.append("enter_writer")
+                    if lock.reader_count > 0:
+                        raise RuntimeError("Deadlock: writer_lock blocked by active reader_lock")
+                    lock.writer_acquired = True
+                    return None
+
+                async def __aexit__(self_ctx, exc_type, exc, tb):
+                    lock.writer_acquired = False
+                    return False
+
+            return _WriterCtx()
+
+    class _FakeTokenizerMixin:
+        def __init__(self) -> None:
+            self.model_update_lock = _FakeRWLock()
+            self.is_pause = False
+
+        async def update_weights_from_tensor(self, obj, request=None):
+            if not self.is_pause:
+                async with self.model_update_lock.writer_lock:
+                    return True, f"updated:{obj.load_format}"
+            return True, f"paused:{obj.load_format}"
+
+    tent_mod._install_tokenizer_control_hook(_FakeTokenizerMixin)
+    mgr = _FakeTokenizerMixin()
+    # Simulate an active in-flight generation holding reader_lock
+    mgr.model_update_lock.reader_count = 1
+
+    seed_export_req = SimpleNamespace(
+        load_format=TENT_SEED_SYNC_LOADER,
+        weight_version=None,
+        flush_cache=False,
+        abort_all_requests=False,
+        serialized_named_tensors=encode_tent_control_payload([{"op": "export_seed"}]),
+    )
+    seed_push_req = SimpleNamespace(
+        load_format=TENT_SEED_SYNC_LOADER,
+        weight_version=None,
+        flush_cache=False,
+        abort_all_requests=False,
+        serialized_named_tensors=encode_tent_control_payload([{"op": "transfer_push"}]),
+    )
+    target_prep_req = SimpleNamespace(
+        load_format=TENT_SEED_SYNC_LOADER,
+        weight_version=None,
+        flush_cache=False,
+        abort_all_requests=False,
+        serialized_named_tensors=encode_tent_control_payload([{"op": "prepare_target"}]),
+    )
+
+    # Read-only seed requests complete immediately without touching real writer_lock
+    ok_exp, msg_exp = asyncio.run(mgr.update_weights_from_tensor(seed_export_req))
+    ok_push, msg_push = asyncio.run(mgr.update_weights_from_tensor(seed_push_req))
+    assert ok_exp is True and msg_exp == f"updated:{TENT_SEED_SYNC_LOADER}"
+    assert ok_push is True and msg_push == f"updated:{TENT_SEED_SYNC_LOADER}"
+    assert writer_attempts == []
+    # Original model_update_lock is restored after the call
+    assert isinstance(mgr.model_update_lock, _FakeRWLock)
+
+    # Target/write requests MUST still attempt writer_lock (and block when reader_lock is held)
+    try:
+        asyncio.run(mgr.update_weights_from_tensor(target_prep_req))
+        raise AssertionError("Expected target request to acquire writer_lock")
+    except RuntimeError as exc:
+        assert "writer_lock blocked by active reader_lock" in str(exc)
+    assert writer_attempts == ["enter_writer"]
+

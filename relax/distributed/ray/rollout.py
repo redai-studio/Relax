@@ -3096,8 +3096,10 @@ class RolloutManager(ReloadableMixin):
             except Exception as e:
                 logger.error(f"{log_prefix} {replica_str}: DCS registration failed: {e}")
                 rollback_ok = await self._confirm_partial_admission_rollback(
-                    dcs_engines=registered_dcs_engines or live_engines,
+                    dcs_engines=live_engines,
                     router_engines=(),
+                    engine_group=engine_group,
+                    rank_offset=rank_offset,
                 )
                 detail = str(e) if rollback_ok else f"{e} (dcs unregistration unconfirmed)"
                 return EngineFinalizeResult(
@@ -3127,8 +3129,10 @@ class RolloutManager(ReloadableMixin):
             except Exception as e:
                 logger.error(f"{log_prefix} {replica_str}: router registration failed: {e}")
                 rollback_ok = await self._confirm_partial_admission_rollback(
-                    dcs_engines=registered_dcs_engines or live_engines,
-                    router_engines=registered_router_engines or live_engines,
+                    dcs_engines=live_engines,
+                    router_engines=live_engines,
+                    engine_group=engine_group,
+                    rank_offset=rank_offset,
                 )
                 detail = str(e) if rollback_ok else f"{e} (router/dcs unregistration unconfirmed)"
                 return EngineFinalizeResult(
@@ -3797,11 +3801,57 @@ class RolloutManager(ReloadableMixin):
                 ray.get(self._weight_sync_lock.release.remote())
                 logger.info(f"[ScaleOut][Timeline] event=lock_released mono_ms={time.monotonic() * 1e3:.2f}")
 
+    def _unregister_dcs_by_actor_id(
+        self,
+        engine: Any,
+        *,
+        engine_group: EngineGroup | None = None,
+        fallback_rank: int | None = None,
+    ) -> bool | None:
+        """Directly confirm DCS removal by ``(role='rollout', rank, actor_id)``
+        via ``coordinator_url/unregister``.
+
+        Returns ``True`` when the coordinator confirms removal or reports 404
+        ``{"detail": "Node not found"}``, ``False`` when the HTTP delete fails,
+        or ``None`` when ``coordinator_url`` / ``actor_id`` is unavailable so
+        the caller should fall back to ``engine.unregister_dcs.remote()``.
+        """
+        if engine_group is not None:
+            for slot, record in (getattr(engine_group, "engine_init_records", None) or {}).items():
+                cleanup = getattr(record, "router_cleanup", None)
+                actor_id = getattr(cleanup, "actor_id", None)
+                if actor_id and actor_id == self._engine_actor_id_hex(engine):
+                    if callable(getattr(engine_group, "unregister_elastic_dcs", None)):
+                        return bool(engine_group.unregister_elastic_dcs(slot, record))
+        coord_url = str(getattr(getattr(self, "args", None), "coordinator_url", "") or "").rstrip("/")
+        actor_id = self._engine_actor_id_hex(engine)
+        if not coord_url or not actor_id or fallback_rank is None:
+            return None
+        try:
+            response = requests.delete(
+                f"{coord_url}/unregister",
+                params={"role": "rollout", "rank": fallback_rank, "actor_id": actor_id},
+                timeout=3.0,
+            )
+            if response.status_code != 404 or response.json() != {"detail": "Node not found"}:
+                response.raise_for_status()
+            return True
+        except Exception as error:
+            logger.warning(
+                "Failed to unregister rollout rank %s (actor_id=%s) from DCS (%s)",
+                fallback_rank,
+                actor_id,
+                type(error).__name__,
+            )
+            return False
+
     async def _confirm_partial_admission_rollback(
         self,
         *,
         dcs_engines: Sequence[Any],
         router_engines: Sequence[Any],
+        engine_group: EngineGroup | None = None,
+        rank_offset: int = 0,
     ) -> bool:
         """Unregister partially admitted targets from Router and DCS inside
         ``_weight_sync_lock`` and confirm every revocation succeeded."""
@@ -3814,9 +3864,12 @@ class RolloutManager(ReloadableMixin):
             confirmed = False
             for _ in range(2):
                 try:
-                    ref = unreg_router_remote()
-                    res = await asyncio.wait_for(ref, timeout=10) if hasattr(ref, "__await__") else ref
-                    if res is not False and not (isinstance(res, dict) and res.get("success") is False):
+                    try:
+                        ref = unreg_router_remote(wait_for_removal=True)
+                    except TypeError:
+                        ref = unreg_router_remote()
+                    res = await asyncio.wait_for(ref, timeout=15) if hasattr(ref, "__await__") else ref
+                    if res is True or (isinstance(res, dict) and res.get("success") is True):
                         confirmed = True
                         break
                 except Exception as exc:
@@ -3825,17 +3878,42 @@ class RolloutManager(ReloadableMixin):
                 logger.error("[ScaleOut] Could not confirm Router unregistration during partial admission rollback")
                 all_confirmed = False
 
-        for engine in dcs_engines:
+        nodes_per_engine = max(1, getattr(engine_group, "nodes_per_engine", 1))
+        base_rank = getattr(engine_group, "rank_offset", rank_offset) if engine_group is not None else rank_offset
+        for idx, engine in enumerate(dcs_engines):
+            fallback_rank = base_rank + idx * nodes_per_engine
             unreg_dcs = getattr(engine, "unregister_dcs", None)
             unreg_dcs_remote = getattr(unreg_dcs, "remote", None)
-            if not callable(unreg_dcs_remote):
-                continue
             confirmed = False
             for _ in range(2):
+                direct_ok = self._unregister_dcs_by_actor_id(
+                    engine,
+                    engine_group=engine_group,
+                    fallback_rank=fallback_rank,
+                )
+                if direct_ok is True:
+                    if callable(unreg_dcs_remote):
+                        try:
+                            ref = unreg_dcs_remote()
+                            if hasattr(ref, "__await__"):
+                                await asyncio.wait_for(ref, timeout=5)
+                        except Exception:
+                            pass
+                    confirmed = True
+                    break
+                if not callable(unreg_dcs_remote):
+                    if direct_ok is None:
+                        confirmed = True
+                        break
+                    continue
                 try:
                     ref = unreg_dcs_remote()
                     res = await asyncio.wait_for(ref, timeout=10) if hasattr(ref, "__await__") else ref
-                    if res is not False and not (isinstance(res, dict) and res.get("success") is False):
+                    if res is True or (
+                        direct_ok is None
+                        and res is not False
+                        and not (isinstance(res, dict) and res.get("success") is False)
+                    ):
                         confirmed = True
                         break
                 except Exception as exc:
@@ -4391,15 +4469,54 @@ class RolloutManager(ReloadableMixin):
                 out_of_lock_prechecked_seed = prechecked[0]
 
             # Prevent Actor-side DCS weight sync from overlapping with this
-            # remote instance sync.
+            # remote instance sync. If an Actor DCS publication has already set
+            # _training_weight_updating=True before reaching _weight_sync_lock,
+            # release _weight_sync_lock immediately, wait for the publication to
+            # finish, and re-acquire so Actor and scale-out never deadlock.
             logger.info(f"[ScaleOut][Timeline] event=lock_wait_start mono_ms={time.monotonic() * 1e3:.2f}")
-            while not weight_sync_lock_acquired:
-                weight_sync_lock_acquired = await asyncio.to_thread(ray.get, self._weight_sync_lock.acquire.remote())
-                if not weight_sync_lock_acquired:
-                    await asyncio.sleep(0.5)
+            lock_deadline = time.monotonic() + max(1.0, timeout)
+            while True:
+                while not weight_sync_lock_acquired:
+                    weight_sync_lock_acquired = await asyncio.to_thread(
+                        ray.get, self._weight_sync_lock.acquire.remote()
+                    )
+                    if not weight_sync_lock_acquired:
+                        if time.monotonic() >= lock_deadline:
+                            _record(
+                                ScaleOutFailure(
+                                    ScaleOutFailureCategory.WEIGHT_SYNC_FAILED,
+                                    "timed out acquiring weight sync lock",
+                                )
+                            )
+                            return False
+                        await asyncio.sleep(0.5)
+                if not getattr(self, "_training_weight_updating", False):
+                    break
+                logger.info(
+                    "[ScaleOut][SeedSelect] Releasing weight sync lock to let active DCS weight publication finish..."
+                )
+                weight_sync_lock_acquired = False
+                await asyncio.to_thread(ray.get, self._weight_sync_lock.release.remote())
+                remaining_wait = max(0.0, lock_deadline - time.monotonic())
+                if remaining_wait <= 0.0:
+                    _record(
+                        ScaleOutFailure(
+                            ScaleOutFailureCategory.WEIGHT_SYNC_FAILED,
+                            "timed out waiting for active weight publication",
+                        )
+                    )
+                    return False
+                await self._wait_for_active_weight_publication(remaining_wait)
+                if getattr(self, "_training_weight_updating", False):
+                    _record(
+                        ScaleOutFailure(
+                            ScaleOutFailureCategory.WEIGHT_SYNC_FAILED,
+                            "timed out waiting for active weight publication",
+                        )
+                    )
+                    return False
             logger.info(f"[ScaleOut][Timeline] event=lock_acquired mono_ms={time.monotonic() * 1e3:.2f}")
 
-            await self._wait_for_active_weight_publication(timeout)
             in_lock_candidates = self._get_healthy_seed_engines(model_name)
             if not in_lock_candidates:
                 logger.error("[ScaleOut][WeightSync] No healthy seed engines available inside weight sync lock")
