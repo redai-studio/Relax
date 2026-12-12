@@ -91,6 +91,11 @@ examples = [
 [dependency-groups]
 test = ["pytest", "pytest-asyncio", "pytest-xdist"]
 
+# PyArrow 26 requires NumPy 2 at import time but omits that requirement from its wheel metadata.
+numpy1 = ["numpy<2", "pyarrow<26"]
+# Keep the preinstalled gRPC clients compatible with Protobuf 6 on CUDA and Ascend.
+grpc = ["protobuf<7", "grpcio-health-checking", "grpcio-reflection"]
+
 # CUDA and ROCm share Ray and Tokenizers but use different Transformers.
 gpu = ["ray==2.56.1", "tokenizers==0.23.2"]
 cuda = [
@@ -98,17 +103,15 @@ cuda = [
     "transformers==5.23.0",  # Qwen3.8 support in the patched SGLang runtime.
     "hydra-core",
     "pillow<12",  # MoviePy 2.2.1 from the SGLang diffusion extra.
-    "protobuf<7",  # CUTLASS DSL and the gRPC clients must agree on Protobuf 6.
+    { include-group = "grpc" },
     "grpcio-tools",
-    "grpcio-health-checking",
-    "grpcio-reflection",
     "cuda-pathfinder",
     "setuptools-scm>=8",  # SGLang is built without build isolation.
 ]
 
 cu12 = [
     { include-group = "cuda" },
-    "numpy<2",  # Keep the compiled NumPy 1 stack.
+    { include-group = "numpy1" },
     "scipy",
     "ml-dtypes",
     "nixl==1.3.2",  # Installs both matching CUDA backend wheels.
@@ -124,7 +127,12 @@ rocm = [
     "transformers==5.16.0",
     "onnxscript",  # Transformer Engine 2.18 wheel installed with --no-deps
 ]
-ascend = ["numpy<2", "ray==2.55.1", "protobuf<7", "fastokens==0.3.1"]
+ascend = [
+    { include-group = "numpy1" },
+    { include-group = "grpc" },
+    "ray==2.55.1",
+    "fastokens==0.3.1",
+]
 
 [tool.uv]
 # uv also resolves each included group independently.
@@ -132,13 +140,12 @@ conflicts = [
     [{ group = "cu12" }, { group = "cu13" }, { group = "rocm" }, { group = "ascend" }],
     [{ group = "cuda" }, { group = "rocm" }],
     [{ group = "gpu" }, { group = "ascend" }],
+    [{ group = "numpy1" }, { group = "cu13" }],
 ]
 
 # The CUDA Transformers release requires Python 3.11.
 [tool.uv.dependency-groups]
 cuda = { requires-python = ">=3.11" }
-cu12 = { requires-python = ">=3.11" }
-cu13 = { requires-python = ">=3.11" }
 
 [tool.hatch.version]
 source = "vcs"

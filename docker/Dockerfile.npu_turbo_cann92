@@ -191,10 +191,6 @@ RUN git clone https://gitcode.com/Ascend/FSDPTurbo.git /root/FSDPTurbo && \
     pip install -e . --no-deps --no-build-isolation
 
 RUN python -m pip install --no-cache-dir --no-deps \
-        grpcio-health-checking==1.76.0 \
-        grpcio-reflection==1.76.0
-
-RUN python -m pip install --no-cache-dir --no-deps \
         --index-url https://download.pytorch.org/whl/cpu \
         torch==2.10.0+cpu torchvision==0.25.0+cpu torchaudio==2.10.0+cpu && \
     python -m pip install --no-cache-dir --no-deps \
