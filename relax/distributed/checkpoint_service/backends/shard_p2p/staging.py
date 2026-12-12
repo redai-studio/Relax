@@ -146,62 +146,21 @@ def _unpack_u64(value: int) -> tuple[int, int]:
     return (value >> 32) & 0xFFFFFFFF, value & 0xFFFFFFFF
 
 
-class LocalIpcSignalChannel:
-    """Zero-socket, sub-microsecond POSIX shared-memory signal ring for same-
-    host IPC pairs.
+class _ShmSignalBase:
+    """Shared POSIX SHM lifecycle base (`ctypes.c_uint64` view + `atexit` +
+    idempotent `close`/`__del__`)."""
 
-    Layout per ``(src_rank, dst_rank)`` link (32 bytes = 2 ping-pong slots, aligned u64):
-    - ``u64[0], u64[1]``: latest ``(version, slot_id)`` signaled ready by Actor for ping 0 / 1
-    - ``u64[2], u64[3]``: latest ``(version, slot_id)`` acknowledged by Rollout for ping 0 / 1
-
-    Because Ping-Pong enforces strict 2-slot backpressure (slot ``s`` never starts until
-    slot ``s - 2`` is ACKed), ping 0 and ping 1 never collide even when Actor issues
-    consecutive slots before Rollout polls.
-    """
-
-    def __init__(self, name: str, *, create: bool) -> None:
+    def __init__(self, name: str, *, create: bool, num_words: int) -> None:
         self.name = name
         self._owner = create
         self._closed = False
         self._words: Any = None
-        self._shm = shared_memory.SharedMemory(name=name, create=create, size=32)
-        self._words = (ctypes.c_uint64 * 4).from_buffer(self._shm.buf)
+        self._shm = shared_memory.SharedMemory(name=name, create=create, size=num_words * 8)
+        self._words = (ctypes.c_uint64 * num_words).from_buffer(self._shm.buf)
         if create:
-            for i in range(4):
+            for i in range(num_words):
                 self._words[i] = 0
             _register_owned_shm(self)
-        self._last_ready_seen = [0, 0]
-        self._last_ack_seen = [0, 0]
-
-    def signal_ready(self, version: int, slot_id: int) -> None:
-        p = slot_id & 1
-        self._words[p] = _pack_u64(version, slot_id + 1)
-
-    def poll_ready(self) -> list[tuple[int, int]]:
-        events: list[tuple[int, int]] = []
-        words = self._words
-        for p in (0, 1):
-            val = int(words[p])
-            if val != 0 and val != self._last_ready_seen[p]:
-                self._last_ready_seen[p] = val
-                ver, sid_plus_one = _unpack_u64(val)
-                events.append((ver, sid_plus_one - 1))
-        return events
-
-    def signal_ack(self, version: int, slot_id: int) -> None:
-        p = slot_id & 1
-        self._words[2 + p] = _pack_u64(version, slot_id + 1)
-
-    def poll_ack(self) -> list[tuple[int, int]]:
-        events: list[tuple[int, int]] = []
-        words = self._words
-        for p in (0, 1):
-            val = int(words[2 + p])
-            if val != 0 and val != self._last_ack_seen[p]:
-                self._last_ack_seen[p] = val
-                ver, sid_plus_one = _unpack_u64(val)
-                events.append((ver, sid_plus_one - 1))
-        return events
 
     def close(self) -> None:
         if self._closed:
@@ -226,30 +185,51 @@ class LocalIpcSignalChannel:
             pass
 
 
-class MultiplexedIpcSignalChannel:
+class LocalIpcSignalChannel(_ShmSignalBase):
+    """Zero-socket, 32B POSIX SHM 2-slot ping-pong signal ring for same-host
+    IPC pairs (`u64[0..1]` ready, `u64[2..3]` ack)."""
+
+    def __init__(self, name: str, *, create: bool) -> None:
+        super().__init__(name, create=create, num_words=4)
+        self._last_ready_seen = [0, 0]
+        self._last_ack_seen = [0, 0]
+
+    def _poll_pair(self, base: int, seen: list[int]) -> list[tuple[int, int]]:
+        events: list[tuple[int, int]] = []
+        words = self._words
+        for p in (0, 1):
+            val = int(words[base + p])
+            if val != 0 and val != seen[p]:
+                seen[p] = val
+                ver, sid_plus_one = _unpack_u64(val)
+                events.append((ver, sid_plus_one - 1))
+        return events
+
+    def signal_ready(self, version: int, slot_id: int) -> None:
+        self._words[slot_id & 1] = _pack_u64(version, slot_id + 1)
+
+    def poll_ready(self) -> list[tuple[int, int]]:
+        return self._poll_pair(0, self._last_ready_seen)
+
+    def signal_ack(self, version: int, slot_id: int) -> None:
+        self._words[2 + (slot_id & 1)] = _pack_u64(version, slot_id + 1)
+
+    def poll_ack(self) -> list[tuple[int, int]]:
+        return self._poll_pair(2, self._last_ack_seen)
+
+
+class MultiplexedIpcSignalChannel(_ShmSignalBase):
     """Lock-free, O(1)-channel-count POSIX SHM SPSC ring multiplexing all
     `src_ranks` sharing one same-host `(relay_rank, follower_rank)` GPU pair.
 
-    Keeps open SHM files/fds strictly bounded to `<= (local_gpus - 1)` per GPU
-    (at most 7 on an 8-GPU node regardless of whether the cluster has 16 or
-    1024+ GPUs). Each entry is accessed via an aligned `ctypes.c_uint64` array
-    (single hardware 64-bit store/load with zero `memset` tearing, unlike
-    CPython `struct.pack_into`) carrying a 1-bit wrap phase tag + `(src_idx,
-    slot_id, version_24)`:
+    Each aligned `ctypes.c_uint64` entry packs:
     - bit 63:      wrap phase (`((idx >> cap_shift) & 1) ^ 1`)
-    - bits 47..62: `src_idx` (16-bit index into `src_ranks`, up to 65,536 sources)
-    - bits 24..46: `slot_id` (23-bit slot id; `ABORT_SLOT_ID = 0x7FFFFF` sentinel)
+    - bits 47..62: `src_idx` (16-bit index into `src_ranks`)
+    - bits 24..46: `slot_id` (23-bit slot id; `ABORT_SLOT_ID = 0x7FFFFF`)
     - bits 0..23:  `version & 0xFFFFFF`
-
-    Ring capacity `cap >= 4*K + 16` (power of 2) strictly exceeds the `2*K`
-    Ping-Pong in-flight bound.
     """
 
     def __init__(self, name: str, *, create: bool, src_ranks: Sequence[int]) -> None:
-        self.name = name
-        self._owner = create
-        self._closed = False
-        self._words: Any = None
         ordered_srcs = tuple(sorted({int(r) for r in src_ranks}))
         if not ordered_srcs:
             raise ValueError("MultiplexedIpcSignalChannel requires at least one src_rank")
@@ -257,33 +237,38 @@ class MultiplexedIpcSignalChannel:
             raise ValueError(f"Too many multiplexed src_ranks ({len(ordered_srcs)} > {_MUX_SRC_MASK + 1})")
         self.src_ranks = ordered_srcs
         self._src_to_idx: dict[int, int] = {r: i for i, r in enumerate(ordered_srcs)}
-        min_cap = max(16, 4 * len(ordered_srcs) + 16)
-        cap_shift = (min_cap - 1).bit_length()
+        cap_shift = (max(16, 4 * len(ordered_srcs) + 16) - 1).bit_length()
         self._cap = 1 << cap_shift
         self._cap_shift = cap_shift
         self._mask = self._cap - 1
-        total_words = self._cap * 2
-        total_bytes = total_words * 8
-        self._shm = shared_memory.SharedMemory(name=name, create=create, size=total_bytes)
-        self._words = (ctypes.c_uint64 * total_words).from_buffer(self._shm.buf)
-        if create:
-            for i in range(total_words):
-                self._words[i] = 0
-            _register_owned_shm(self)
+        super().__init__(name, create=create, num_words=self._cap * 2)
         self._ready_prod = 0
         self._ready_cons = 0
         self._ack_prod = 0
         self._ack_cons = 0
 
     def _pack_entry(self, idx: int, src_rank: int, version: int, slot_id: int) -> int:
-        src_idx = self._src_to_idx[src_rank]
         phase = ((idx >> self._cap_shift) & 1) ^ 1
         return (
             (phase << 63)
-            | ((src_idx & _MUX_SRC_MASK) << 47)
+            | ((self._src_to_idx[src_rank] & _MUX_SRC_MASK) << 47)
             | ((slot_id & _MUX_SLOT_MASK) << 24)
             | (version & _MUX_VER_MASK)
         )
+
+    def _poll_ring(self, base: int, cons: int) -> tuple[list[tuple[int, int, int]], int]:
+        events: list[tuple[int, int, int]] = []
+        words, mask, cap_shift, src_ranks = self._words, self._mask, self._cap_shift, self.src_ranks
+        while True:
+            expected_phase = ((cons >> cap_shift) & 1) ^ 1
+            word = int(words[base + (cons & mask)])
+            if ((word >> 63) & 1) != expected_phase:
+                break
+            events.append(
+                (src_ranks[(word >> 47) & _MUX_SRC_MASK], word & _MUX_VER_MASK, (word >> 24) & _MUX_SLOT_MASK)
+            )
+            cons += 1
+        return events, cons
 
     def signal_ready(self, src_rank: int, version: int, slot_id: int) -> None:
         idx = self._ready_prod
@@ -291,23 +276,7 @@ class MultiplexedIpcSignalChannel:
         self._ready_prod = idx + 1
 
     def poll_ready(self) -> list[tuple[int, int, int]]:
-        events: list[tuple[int, int, int]] = []
-        words = self._words
-        cons = self._ready_cons
-        mask = self._mask
-        cap_shift = self._cap_shift
-        src_ranks = self.src_ranks
-        while True:
-            expected_phase = ((cons >> cap_shift) & 1) ^ 1
-            word = int(words[cons & mask])
-            if ((word >> 63) & 1) != expected_phase:
-                break
-            src_idx = (word >> 47) & _MUX_SRC_MASK
-            slot_id = (word >> 24) & _MUX_SLOT_MASK
-            ver = word & _MUX_VER_MASK
-            events.append((src_ranks[src_idx], ver, slot_id))
-            cons += 1
-        self._ready_cons = cons
+        events, self._ready_cons = self._poll_ring(0, self._ready_cons)
         return events
 
     def signal_ack(self, src_rank: int, version: int, slot_id: int) -> None:
@@ -316,47 +285,8 @@ class MultiplexedIpcSignalChannel:
         self._ack_prod = idx + 1
 
     def poll_ack(self) -> list[tuple[int, int, int]]:
-        events: list[tuple[int, int, int]] = []
-        words = self._words
-        cons = self._ack_cons
-        mask = self._mask
-        cap = self._cap
-        cap_shift = self._cap_shift
-        src_ranks = self.src_ranks
-        while True:
-            expected_phase = ((cons >> cap_shift) & 1) ^ 1
-            word = int(words[cap + (cons & mask)])
-            if ((word >> 63) & 1) != expected_phase:
-                break
-            src_idx = (word >> 47) & _MUX_SRC_MASK
-            slot_id = (word >> 24) & _MUX_SLOT_MASK
-            ver = word & _MUX_VER_MASK
-            events.append((src_ranks[src_idx], ver, slot_id))
-            cons += 1
-        self._ack_cons = cons
+        events, self._ack_cons = self._poll_ring(self._cap, self._ack_cons)
         return events
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._words = None
-        if getattr(self, "_shm", None) is not None:
-            try:
-                self._shm.close()
-            except Exception:
-                pass
-            if self._owner:
-                try:
-                    self._shm.unlink()
-                except FileNotFoundError:
-                    pass
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
 
 
 def export_ipc_buffer(tensor: torch.Tensor) -> dict[str, Any]:
@@ -712,31 +642,32 @@ class StagingPool:
             raise RuntimeError("StagingPool has no rx_buf storage to export")
         return export_ipc_buffer(self._rx_storage)
 
-    def import_source_ipc(self, src_rank: int, payload: Mapping[str, Any]) -> None:
+    def _import_ipc(
+        self,
+        bufs: dict[int, torch.Tensor],
+        keys: dict[int, tuple[Any, ...]],
+        peer_rank: int,
+        payload: Mapping[str, Any],
+    ) -> None:
         if self.device.type != "cuda":
             raise RuntimeError("CUDA IPC import requires a CUDA StagingPool")
         key = _ipc_identity_key(payload)
-        if src_rank in self.imported_ipc_bufs and self._imported_ipc_keys.get(src_rank) == key:
+        if peer_rank in bufs and keys.get(peer_rank) == key:
             return
-        self.imported_ipc_bufs.pop(src_rank, None)
-        self._imported_ipc_keys.pop(src_rank, None)
-        self.imported_ipc_bufs[src_rank] = import_ipc_buffer(payload, self.device.index)
-        self._imported_ipc_keys[src_rank] = key
+        bufs.pop(peer_rank, None)
+        keys.pop(peer_rank, None)
+        bufs[peer_rank] = import_ipc_buffer(payload, self.device.index)
+        keys[peer_rank] = key
+
+    def import_source_ipc(self, src_rank: int, payload: Mapping[str, Any]) -> None:
+        self._import_ipc(self.imported_ipc_bufs, self._imported_ipc_keys, src_rank, payload)
 
     def release_source_ipc(self, src_rank: int) -> None:
         self.imported_ipc_bufs.pop(src_rank, None)
         self._imported_ipc_keys.pop(src_rank, None)
 
     def import_relay_ipc(self, relay_rank: int, payload: Mapping[str, Any]) -> None:
-        if self.device.type != "cuda":
-            raise RuntimeError("CUDA IPC import requires a CUDA StagingPool")
-        key = _ipc_identity_key(payload)
-        if relay_rank in self.imported_relay_ipc_bufs and self._imported_relay_ipc_keys.get(relay_rank) == key:
-            return
-        self.imported_relay_ipc_bufs.pop(relay_rank, None)
-        self._imported_relay_ipc_keys.pop(relay_rank, None)
-        self.imported_relay_ipc_bufs[relay_rank] = import_ipc_buffer(payload, self.device.index)
-        self._imported_relay_ipc_keys[relay_rank] = key
+        self._import_ipc(self.imported_relay_ipc_bufs, self._imported_relay_ipc_keys, relay_rank, payload)
 
     def release_relay_ipc(self, relay_rank: int) -> None:
         self.imported_relay_ipc_bufs.pop(relay_rank, None)

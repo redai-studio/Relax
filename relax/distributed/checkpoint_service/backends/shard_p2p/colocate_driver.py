@@ -96,6 +96,51 @@ def _wait_all_futures(
     return replies, first_error
 
 
+def _dispatch_control_rpcs(
+    cmds: Sequence[tuple[Any, list[tuple[str, torch.Tensor]]]],
+    *,
+    rpc_caller: Callable[[Any, list[tuple[str, torch.Tensor]]], Mapping[str, Any]],
+    async_rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any] | None,
+    rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]] | None,
+) -> tuple[list[list[dict[str, Any]]], str | None]:
+    """Dispatch `(engine, cmd)` control RPCs concurrently (draining partial
+    futures on launch error) or sequentially when no async launcher is
+    supplied."""
+    if async_rpc_launcher is not None and rpc_waiter is not None:
+        futures: list[Any] = []
+        try:
+            for engine, cmd in cmds:
+                futures.append(async_rpc_launcher(engine, cmd))
+        except Exception as exc:
+            _wait_all_futures(futures, rpc_waiter, parse_replies=False)
+            return [], str(exc) or type(exc).__name__
+        return _wait_all_futures(futures, rpc_waiter, parse_replies=True)
+    return [_parse_control_reply(rpc_caller(engine, cmd)) for engine, cmd in cmds], None
+
+
+def retire_rollout_engines(
+    engines: Sequence[Any],
+    rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any],
+    rpc_waiter: Callable[[Sequence[Any]], Any],
+) -> None:
+    """Best-effort `retire` fan-out releasing Rollout `rx_buf`/SHM before
+    native fallback (never raises)."""
+    if not engines:
+        return
+    retire_cmd = encode_command("retire")
+    refs: list[Any] = []
+    for eng in engines:
+        try:
+            refs.append(rpc_launcher(eng, retire_cmd))
+        except Exception:
+            pass
+    for ref in refs:
+        try:
+            rpc_waiter([ref])
+        except Exception:
+            pass
+
+
 def _parse_control_reply(response: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     if not response or response.get("success") is not True:
         raise RuntimeError(f"SGLang Shard P2P control call failed: {response}")
@@ -247,33 +292,34 @@ class ColocateShardP2PDriver:
                     and len(engine_gpu_counts) == len(rollout_engines)
                 )
                 if can_parallel_init:
-                    assert async_rpc_launcher is not None and rpc_waiter is not None and engine_gpu_counts is not None
-                    init_futures: list[Any] = []
+                    assert engine_gpu_counts is not None
+                    init_cmds: list[tuple[Any, list[tuple[str, torch.Tensor]]]] = []
                     base_rank = 0
-                    try:
-                        for replica_id, (engine, eng_gpus) in enumerate(
-                            zip(rollout_engines, engine_gpu_counts, strict=True)
-                        ):
-                            payload = encode_command(
-                                "init_endpoint",
-                                {
-                                    "slot_bytes": self.slot_bytes,
-                                    "allocate_rx": False,
-                                    "base_rollout_rank": base_rank,
-                                    "replica_id": replica_id,
-                                    "candidate_specs": merged_specs,
-                                },
+                    for replica_id, (engine, eng_gpus) in enumerate(
+                        zip(rollout_engines, engine_gpu_counts, strict=True)
+                    ):
+                        init_cmds.append(
+                            (
+                                engine,
+                                encode_command(
+                                    "init_endpoint",
+                                    {
+                                        "slot_bytes": self.slot_bytes,
+                                        "allocate_rx": False,
+                                        "base_rollout_rank": base_rank,
+                                        "replica_id": replica_id,
+                                        "candidate_specs": merged_specs,
+                                    },
+                                ),
                             )
-                            init_futures.append(async_rpc_launcher(engine, payload))
-                            base_rank += int(eng_gpus)
-                    except Exception as exc:
-                        init_error = str(exc) or type(exc).__name__
-                        _wait_all_futures(init_futures, rpc_waiter)
-                        init_futures = []
-                    if init_error is None:
-                        per_engine_replies, init_error = _wait_all_futures(
-                            init_futures, rpc_waiter, parse_replies=True
                         )
+                        base_rank += int(eng_gpus)
+                    per_engine_replies, init_error = _dispatch_control_rpcs(
+                        init_cmds,
+                        rpc_caller=rpc_caller,
+                        async_rpc_launcher=async_rpc_launcher,
+                        rpc_waiter=rpc_waiter,
+                    )
                     if init_error is None:
                         for expected_cnt, replies in zip(engine_gpu_counts, per_engine_replies, strict=True):
                             if len(replies) != int(expected_cnt):
@@ -411,27 +457,15 @@ class ColocateShardP2PDriver:
                             payload["relay_requests_by_rank"] = reqs_by_replica[rep_id]
                         prep_cmds.append((rollout_engines[rep_id], encode_command("prepare_rx_and_relay", payload)))
 
-                    prep_replies: list[dict[str, Any]] = []
-                    prep_err: str | None = None
-                    if async_rpc_launcher is not None and rpc_waiter is not None:
-                        prep_futures: list[Any] = []
-                        try:
-                            for engine, cmd in prep_cmds:
-                                prep_futures.append(async_rpc_launcher(engine, cmd))
-                        except Exception as exc:
-                            prep_err = str(exc) or type(exc).__name__
-                            _wait_all_futures(prep_futures, rpc_waiter, parse_replies=False)
-                            prep_futures = []
-                        if prep_err is None:
-                            per_eng, prep_err = _wait_all_futures(prep_futures, rpc_waiter, parse_replies=True)
-                            if prep_err is None:
-                                for rep_list in per_eng:
-                                    prep_replies.extend(rep_list)
-                    else:
-                        for engine, cmd in prep_cmds:
-                            prep_replies.extend(_parse_control_reply(rpc_caller(engine, cmd)))
+                    per_eng, prep_err = _dispatch_control_rpcs(
+                        prep_cmds,
+                        rpc_caller=rpc_caller,
+                        async_rpc_launcher=async_rpc_launcher,
+                        rpc_waiter=rpc_waiter,
+                    )
                     if prep_err is not None:
                         raise RuntimeError(f"prepare_rx_and_relay failed: {prep_err}")
+                    prep_replies = [rep for rep_list in per_eng for rep in rep_list]
                     for rep in prep_replies:
                         rk_int = int(rep["rollout_rank"])
                         if "endpoint" in rep:
@@ -448,26 +482,9 @@ class ColocateShardP2PDriver:
 
                 scatter_payloads = []
                 for src_r in range(self.world_size):
-                    (
-                        src_param_table,
-                        writes_z,
-                        my_rx_lanes,
-                        my_dst_to_relay,
-                        my_relay_wave,
-                        my_peer_order,
-                    ) = global_plan.encode_src_payload(src_r)
-                    r_peer_endpoints = {dst_r: reply_endpoint_by_rank[dst_r] for dst_r in sorted(my_rx_lanes)}
-                    scatter_payloads.append(
-                        (
-                            src_param_table,
-                            writes_z,
-                            my_rx_lanes,
-                            my_dst_to_relay,
-                            my_relay_wave,
-                            my_peer_order,
-                            r_peer_endpoints,
-                        )
-                    )
+                    src_ptab, writes_z, rx_lanes, d2r, rwave, porder = global_plan.encode_src_payload(src_r)
+                    r_eps = {dst_r: reply_endpoint_by_rank[dst_r] for dst_r in sorted(rx_lanes)}
+                    scatter_payloads.append((src_ptab, writes_z, rx_lanes, d2r, rwave, porder, r_eps))
                 common_meta[0] = (
                     global_plan.topology_fingerprint,
                     global_plan.direct_logical_params,
@@ -490,33 +507,22 @@ class ColocateShardP2PDriver:
             dist.broadcast_object_list(common_meta, src=0, group=self.gloo_group)
             my_scatter_box: list[Any] = [None]
             dist.scatter_object_list(
-                my_scatter_box,
-                scatter_payloads if self.rank == 0 else None,
-                src=0,
-                group=self.gloo_group,
+                my_scatter_box, scatter_payloads if self.rank == 0 else None, src=0, group=self.gloo_group
             )
-            (
-                my_src_param_table,
-                my_writes_z,
-                my_peer_rx_lane,
-                my_dst_to_relay,
-                my_relay_wave,
-                my_peer_order,
-                my_peer_endpoints,
-            ) = my_scatter_box[0]
-            scatter_payloads = None
+            my_payload = my_scatter_box[0]
         else:
             assert scatter_payloads is not None
-            (
-                my_src_param_table,
-                my_writes_z,
-                my_peer_rx_lane,
-                my_dst_to_relay,
-                my_relay_wave,
-                my_peer_order,
-                my_peer_endpoints,
-            ) = scatter_payloads[0]
-            scatter_payloads = None
+            my_payload = scatter_payloads[0]
+        scatter_payloads = None
+        (
+            my_src_param_table,
+            my_writes_z,
+            my_peer_rx_lane,
+            my_dst_to_relay,
+            my_relay_wave,
+            my_peer_order,
+            my_peer_endpoints,
+        ) = my_payload
 
         (
             fp,
@@ -713,20 +719,12 @@ class ColocateShardP2PDriver:
                 else:
                     bind_cmds = [_build_engine_bind_cmd(i) for i in range(len(rollout_engines))]
 
-                if async_rpc_launcher is not None and rpc_waiter is not None:
-                    bind_futures: list[Any] = []
-                    try:
-                        for engine, cmd in bind_cmds:
-                            bind_futures.append(async_rpc_launcher(engine, cmd))
-                    except Exception as exc:
-                        bind_error = str(exc) or type(exc).__name__
-                        _wait_all_futures(bind_futures, rpc_waiter)
-                        bind_futures = []
-                    if bind_error is None:
-                        _, bind_error = _wait_all_futures(bind_futures, rpc_waiter, parse_replies=True)
-                else:
-                    for engine, cmd in bind_cmds:
-                        _parse_control_reply(rpc_caller(engine, cmd))
+                _, bind_error = _dispatch_control_rpcs(
+                    bind_cmds,
+                    rpc_caller=rpc_caller,
+                    async_rpc_launcher=async_rpc_launcher,
+                    rpc_waiter=rpc_waiter,
+                )
             except Exception as exc:
                 bind_error = str(exc) or type(exc).__name__
 

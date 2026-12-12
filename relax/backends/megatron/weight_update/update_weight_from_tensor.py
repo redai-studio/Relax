@@ -859,9 +859,10 @@ class UpdateWeightFromTensor:
     def _update_weights_shard_p2p(self) -> None:
         """Colocate Shard P2P sync: 0 Megatron NCCL PGs woken, fixed 2x128 MiB
         staging."""
-        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER, compare_weight_fingerprints
         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
             ColocateShardP2PDriver,
+            retire_rollout_engines,
         )
         from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import (
             UnifiedMegatronSource,
@@ -1004,18 +1005,7 @@ class UpdateWeightFromTensor:
                         "[Shard P2P] plan_and_bind failed (%s); retiring Rollout Shard P2P state and falling back to native",
                         exc,
                     )
-                    if all_engines:
-                        from relax.backends.sglang.shard_p2p_loader import encode_command
-
-                        retire_cmd = encode_command("retire")
-                        retire_refs: list[ObjectRef] = []
-                        for eng in all_engines:
-                            try:
-                                retire_refs.append(_launch_shard_p2p_rpc(eng, retire_cmd))
-                            except Exception:
-                                pass
-                        if retire_refs:
-                            drain_ipc_refs(retire_refs)
+                    retire_rollout_engines(all_engines, _launch_shard_p2p_rpc, drain_ipc_refs)
                 dist.barrier(group=gloo_group)
                 self._use_shard_p2p = False
                 if self._shard_p2p_driver is not None:
@@ -1162,20 +1152,7 @@ class UpdateWeightFromTensor:
             audit_err: str | None = None
             if rank == 0:
                 try:
-                    checked = 0
-                    mismatches: list[str] = []
-                    for eng_idx, (nat_eng, p2p_eng) in enumerate(zip(native_fps, p2p_fps, strict=True)):
-                        for nat_tp, p2p_tp in zip(nat_eng, p2p_eng, strict=True):
-                            tp_r = nat_tp["tp_rank"]
-                            for pname, nat_fp in sorted(nat_tp["fingerprints"].items()):
-                                checked += 1
-                                cur_fp = p2p_tp["fingerprints"].get(pname)
-                                if cur_fp != nat_fp:
-                                    is_zero = (
-                                        cur_fp is not None and cur_fp[1] == 0 and cur_fp[3] == 0 and cur_fp[4] == 0
-                                    )
-                                    tag = "ZERO" if is_zero else "DIFF"
-                                    mismatches.append(f"{tag}:eng{eng_idx}.tp{tp_r}.{pname}(bytes={nat_fp[0]})")
+                    checked, mismatches = compare_weight_fingerprints(native_fps, p2p_fps)
                     if mismatches:
                         audit_err = f"checked={checked} mismatches={len(mismatches)} sample={mismatches[:25]}"
                         logger.error("[Shard P2P] consistency_check FAILED: %s", audit_err)

@@ -1371,11 +1371,16 @@ class DeviceDirectBackend(CommBackend):
         """Disaggregated/Hybrid Shard P2P direct weight sync (`Actor ->
         Rollout`) with `<1%` fallback and decoupled `actor_fwd`/`reference` raw
         broadcast."""
-        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER, encode_command
+        from relax.backends.sglang.shard_p2p_loader import (
+            SHARD_P2P_LOADER,
+            compare_weight_fingerprints,
+            encode_command,
+        )
         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
             ColocateShardP2PDriver,
             _raise_if_any_rank_failed,
             _wait_all_futures,
+            retire_rollout_engines,
         )
         from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import (
             UnifiedMegatronSource,
@@ -1514,19 +1519,7 @@ class DeviceDirectBackend(CommBackend):
                         "[Shard P2P async] plan_and_bind failed (%s); retiring Rollout Shard P2P state and falling back to native",
                         exc,
                     )
-                    if ordered_engines:
-                        retire_cmd = encode_command("retire")
-                        retire_refs: list[Any] = []
-                        for eng in ordered_engines:
-                            try:
-                                retire_refs.append(_launch_shard_p2p_rpc(eng, retire_cmd))
-                            except Exception:
-                                pass
-                        if retire_refs:
-                            try:
-                                _wait_all_futures(retire_refs, ray.get, parse_replies=False)
-                            except Exception:
-                                pass
+                    retire_rollout_engines(ordered_engines, _launch_shard_p2p_rpc, ray.get)
                 if dist.is_initialized() and gloo_group is not None:
                     dist.barrier(group=gloo_group)
                 self._use_shard_p2p = False
@@ -1634,20 +1627,7 @@ class DeviceDirectBackend(CommBackend):
             audit_err: str | None = None
             if rank == 0:
                 try:
-                    checked = 0
-                    mismatches: list[str] = []
-                    for eng_idx, (nat_eng, p2p_eng) in enumerate(zip(native_fps, p2p_fps, strict=True)):
-                        for nat_tp, p2p_tp in zip(nat_eng, p2p_eng, strict=True):
-                            tp_r = nat_tp["tp_rank"]
-                            for pname, nat_fp in sorted(nat_tp["fingerprints"].items()):
-                                checked += 1
-                                cur_fp = p2p_tp["fingerprints"].get(pname)
-                                if cur_fp != nat_fp:
-                                    is_zero = (
-                                        cur_fp is not None and cur_fp[1] == 0 and cur_fp[3] == 0 and cur_fp[4] == 0
-                                    )
-                                    tag = "ZERO" if is_zero else "DIFF"
-                                    mismatches.append(f"{tag}:eng{eng_idx}.tp{tp_r}.{pname}(bytes={nat_fp[0]})")
+                    checked, mismatches = compare_weight_fingerprints(native_fps, p2p_fps)
                     if mismatches:
                         audit_err = f"checked={checked} mismatches={len(mismatches)} sample={mismatches[:25]}"
                         logger.error("[Shard P2P async] consistency_check FAILED: %s", audit_err)

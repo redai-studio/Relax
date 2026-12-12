@@ -27,7 +27,7 @@ import zlib
 from array import array
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from functools import wraps
 from typing import Any
 
@@ -206,36 +206,11 @@ _BIN_KIND_RELAY_FOLLOWER = 2
 _BIN_KIND_RELAY_SOURCE = 3
 
 
-def _rect_to_dict(op: RectOp) -> dict[str, Any]:
-    return {
-        "src_key": op.src_key,
-        "dst_key": op.dst_key,
-        "src_offset": op.src_offset,
-        "dst_offset": op.dst_offset,
-        "rows": op.rows,
-        "row_bytes": op.row_bytes,
-        "src_stride": op.src_stride,
-        "dst_stride": op.dst_stride,
-        "itemsize": op.itemsize,
-    }
-
-
-def _peer_write_to_dict(pw: PeerWriteOp) -> dict[str, Any]:
-    return {
-        "src_rank": pw.src_rank,
-        "dst_rank": pw.dst_rank,
-        "tx_offset": pw.tx_offset,
-        "rx_offset": pw.rx_offset,
-        "nbytes": pw.nbytes,
-    }
-
-
 def encode_src_dst_scatters_binary(
     slots: Sequence[TransferSlot], dst_param_index: Mapping[str, int]
 ) -> dict[int, bytes]:
     """Pack one Actor rank's receiver-side scatters and relay metadata into
-    flat little-endian `<11q` byte buffers grouped by `dst_rank` (runs in
-    parallel across all Actor ranks)."""
+    flat little-endian `<11q` byte buffers grouped by `dst_rank`."""
     by_dst: dict[int, array] = {}
 
     def _get_buf(dst_rank: int) -> array:
@@ -246,60 +221,38 @@ def encode_src_dst_scatters_binary(
         return buf
 
     for slot in slots:
-        slot_id = slot.slot_id
-        src_rank = slot.src_rank
-        for dst_rank, ops in slot.local_ipc_scatters.items():
-            if not ops:
-                continue
-            buf = _get_buf(dst_rank)
-            for op in ops:
-                buf.extend(
-                    (
-                        slot_id,
-                        src_rank,
-                        _BIN_KIND_LOCAL,
-                        dst_param_index[op.dst_key],
-                        op.src_offset,
-                        op.dst_offset,
-                        op.rows,
-                        op.row_bytes,
-                        op.src_stride,
-                        op.dst_stride,
-                        op.itemsize,
+        slot_id, src_rank = slot.slot_id, slot.src_rank
+        for kind, mapping in ((_BIN_KIND_LOCAL, slot.local_ipc_scatters), (_BIN_KIND_REMOTE, slot.remote_scatters)):
+            for dst_rank, ops in mapping.items():
+                if not ops:
+                    continue
+                buf = _get_buf(dst_rank)
+                for op in ops:
+                    buf.extend(
+                        (
+                            slot_id,
+                            src_rank,
+                            kind,
+                            dst_param_index[op.dst_key],
+                            op.src_offset,
+                            op.dst_offset,
+                            op.rows,
+                            op.row_bytes,
+                            op.src_stride,
+                            op.dst_stride,
+                            op.itemsize,
+                        )
                     )
-                )
-        for dst_rank, ops in slot.remote_scatters.items():
-            if not ops:
-                continue
-            buf = _get_buf(dst_rank)
-            for op in ops:
-                buf.extend(
-                    (
-                        slot_id,
-                        src_rank,
-                        _BIN_KIND_REMOTE,
-                        dst_param_index[op.dst_key],
-                        op.src_offset,
-                        op.dst_offset,
-                        op.rows,
-                        op.row_bytes,
-                        op.src_stride,
-                        op.dst_stride,
-                        op.itemsize,
-                    )
-                )
         for relay_rank, followers in slot.relay_followers.items():
-            if not followers:
-                continue
-            buf = _get_buf(relay_rank)
-            for follower_r in followers:
-                buf.extend((slot_id, src_rank, _BIN_KIND_RELAY_FOLLOWER, follower_r, 0, 0, 0, 0, 0, 0, 0))
+            if followers:
+                buf = _get_buf(relay_rank)
+                for follower_r in followers:
+                    buf.extend((slot_id, src_rank, _BIN_KIND_RELAY_FOLLOWER, follower_r, 0, 0, 0, 0, 0, 0, 0))
         for dst_rank, relay_rank in slot.relay_sources.items():
-            buf = _get_buf(dst_rank)
-            buf.extend((slot_id, src_rank, _BIN_KIND_RELAY_SOURCE, relay_rank, 0, 0, 0, 0, 0, 0, 0))
+            _get_buf(dst_rank).extend((slot_id, src_rank, _BIN_KIND_RELAY_SOURCE, relay_rank, 0, 0, 0, 0, 0, 0, 0))
 
-    out: dict[int, bytes] = {}
     need_swap = sys.byteorder != "little"
+    out: dict[int, bytes] = {}
     for dst_rank, buf in by_dst.items():
         if need_swap:
             buf.byteswap()
@@ -373,24 +326,11 @@ def decode_dst_scatters_binary(b64_blob: str, dst_rank: int, param_table: Sequen
     ) in _SCATTER_BIN_STRUCT.iter_unpack(raw):
         key = (src_rank, slot_id)
         all_keys.add(key)
-        if kind == _BIN_KIND_REMOTE:
-            remote_by_key[key].append(
+        if kind in (_BIN_KIND_REMOTE, _BIN_KIND_LOCAL):
+            is_remote = kind == _BIN_KIND_REMOTE
+            (remote_by_key if is_remote else local_by_key)[key].append(
                 RectOp(
-                    src_key="rx_buf",
-                    dst_key=param_table[arg0],
-                    src_offset=src_off,
-                    dst_offset=dst_off,
-                    rows=rows,
-                    row_bytes=row_bytes,
-                    src_stride=src_stride,
-                    dst_stride=dst_stride,
-                    itemsize=itemsize,
-                )
-            )
-        elif kind == _BIN_KIND_LOCAL:
-            local_by_key[key].append(
-                RectOp(
-                    src_key="h2d_buf",
+                    src_key="rx_buf" if is_remote else "h2d_buf",
                     dst_key=param_table[arg0],
                     src_offset=src_off,
                     dst_offset=dst_off,
@@ -441,12 +381,10 @@ def serialize_slot(slot: TransferSlot) -> dict[str, Any]:
             "total_bytes": slot.source_chunk.total_bytes,
             "quant_mode": slot.source_chunk.quant_mode,
         },
-        "local_ipc_scatters": {
-            str(r): [_rect_to_dict(op) for op in ops] for r, ops in slot.local_ipc_scatters.items()
-        },
-        "remote_packs": [_rect_to_dict(op) for op in slot.remote_packs],
-        "remote_writes": [_peer_write_to_dict(pw) for pw in slot.remote_writes],
-        "remote_scatters": {str(r): [_rect_to_dict(op) for op in ops] for r, ops in slot.remote_scatters.items()},
+        "local_ipc_scatters": {str(r): [asdict(op) for op in ops] for r, ops in slot.local_ipc_scatters.items()},
+        "remote_packs": [asdict(op) for op in slot.remote_packs],
+        "remote_writes": [asdict(pw) for pw in slot.remote_writes],
+        "remote_scatters": {str(r): [asdict(op) for op in ops] for r, ops in slot.remote_scatters.items()},
         "relay_followers": {str(r): list(fs) for r, fs in slot.relay_followers.items()},
         "relay_sources": {str(r): int(src) for r, src in slot.relay_sources.items()},
         "wave_id": slot.wave_id,
@@ -754,31 +692,16 @@ def _get_worker_context() -> tuple[int, int, int, Any | None]:
         from sglang.srt.distributed import parallel_state
 
         get_parallel = getattr(parallel_state, "get_parallel", None)
-        if callable(get_parallel):
-            parallel = get_parallel()
-            tp_group = parallel.tp_group
-            tp_rank = int(tp_group.rank_in_group)
-            try:
-                pp_group = parallel.pp_group
-                pp_rank = int(pp_group.rank_in_group)
-                pp_size = int(pp_group.world_size)
-            except Exception:
-                pp_rank, pp_size = 0, 1
-            if pp_size > 1:
-                world_group = parallel.world_group
-                return tp_rank, pp_rank, int(world_group.rank_in_group), world_group.cpu_group
-            return tp_rank, pp_rank, tp_rank, tp_group.cpu_group
-
-        tp_group = parallel_state.get_tp_group()
+        parallel = get_parallel() if callable(get_parallel) else None
+        tp_group = parallel.tp_group if parallel is not None else parallel_state.get_tp_group()
         tp_rank = int(tp_group.rank_in_group)
         try:
-            pp_group = parallel_state.get_pp_group()
-            pp_rank = int(pp_group.rank_in_group)
-            pp_size = int(pp_group.world_size)
+            pp_group = parallel.pp_group if parallel is not None else parallel_state.get_pp_group()
+            pp_rank, pp_size = int(pp_group.rank_in_group), int(pp_group.world_size)
         except Exception:
             pp_rank, pp_size = 0, 1
         if pp_size > 1:
-            world_group = parallel_state.get_world_group()
+            world_group = parallel.world_group if parallel is not None else parallel_state.get_world_group()
             return tp_rank, pp_rank, int(world_group.rank_in_group), world_group.cpu_group
         return tp_rank, pp_rank, tp_rank, tp_group.cpu_group
     except Exception:
@@ -889,11 +812,6 @@ def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any])
         "relay_ipc_exports": exports,
         "relay_shm_names": relay_shm_names,
     }
-
-
-def _handle_export_relay_ipc(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict[str, Any]:
-    """Backward-compatible wrapper around `_handle_prepare_rx_and_relay`."""
-    return _handle_prepare_rx_and_relay(model, cmd)
 
 
 def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int) -> dict[str, Any]:
@@ -1096,6 +1014,27 @@ def tensor_bitwise_fingerprint(tensor: torch.Tensor) -> list[int]:
     return [nbytes, s0, s1, s2, tail_val]
 
 
+def compare_weight_fingerprints(
+    native_fps: Sequence[Sequence[Mapping[str, Any]]],
+    p2p_fps: Sequence[Sequence[Mapping[str, Any]]],
+) -> tuple[int, list[str]]:
+    """Compare native vs Shard P2P bitwise fingerprints across all engines and
+    TP ranks, returning `(checked_count, mismatch_descriptions)`."""
+    checked = 0
+    mismatches: list[str] = []
+    for eng_idx, (nat_eng, p2p_eng) in enumerate(zip(native_fps, p2p_fps, strict=True)):
+        for nat_tp, p2p_tp in zip(nat_eng, p2p_eng, strict=True):
+            tp_r = nat_tp["tp_rank"]
+            for pname, nat_fp in sorted(nat_tp["fingerprints"].items()):
+                checked += 1
+                cur_fp = p2p_tp["fingerprints"].get(pname)
+                if cur_fp != nat_fp:
+                    is_zero = cur_fp is not None and cur_fp[1] == 0 and cur_fp[3] == 0 and cur_fp[4] == 0
+                    tag = "ZERO" if is_zero else "DIFF"
+                    mismatches.append(f"{tag}:eng{eng_idx}.tp{tp_r}.{pname}(bytes={nat_fp[0]})")
+    return checked, mismatches
+
+
 def _handle_fingerprints(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
     """Return fast GPU-native bitwise fingerprints for all parameters (~0.15s,
     0 CPU copies)."""
@@ -1129,7 +1068,7 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
         op = str(cmd["op"])
         if op == "init_endpoint":
             reply = _handle_init_endpoint(model, cmd, tp_rank, pp_rank, local_rank)
-        elif op in ("prepare_rx_and_relay", "export_relay_ipc"):
+        elif op == "prepare_rx_and_relay":
             reply = _handle_prepare_rx_and_relay(model, cmd)
         elif op == "bind_schedule":
             reply = _handle_bind_schedule(model, cmd, tp_rank)
@@ -1144,15 +1083,10 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
         elif op == "retire":
             state = model.__dict__.pop("_relax_shard_p2p_state", None)
             if state is not None:
-                for ch in state.local_channels.values():
-                    ch.close()
-                state.local_channels.clear()
-                for ch in state.relay_out_channels.values():
-                    ch.close()
-                state.relay_out_channels.clear()
-                for ch in state.relay_in_channels.values():
-                    ch.close()
-                state.relay_in_channels.clear()
+                for ch_map in (state.local_channels, state.relay_out_channels, state.relay_in_channels):
+                    for ch in ch_map.values():
+                        ch.close()
+                    ch_map.clear()
                 state.pool.close()
             reply = {"rollout_rank": local_rank, "retired": True}
         else:
