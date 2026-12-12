@@ -7,94 +7,65 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
+  actions: read
+  pull-requests: write
 
 jobs:
-  resolve:
+  preview:
     if: >-
       github.repository == 'redai-studio/Relax' &&
       vars.CLOUDFLARE_PAGES_PROJECT != '' &&
-      github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.path == '.github/workflows/deploy-docs.yml' &&
-      contains(fromJSON('["success","failure"]'), github.event.workflow_run.conclusion)
-    runs-on: ubuntu-slim
-    timeout-minutes: 3
-    outputs:
-      number: ${{ steps.pr.outputs.number }}
-    steps:
-      # workflow_run checks out the default branch, never the PR's code.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/scripts
-      - id: pr
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/docs_preview.py resolve
-
-  preview:
-    needs: resolve
-    if: needs.resolve.outputs.number != ''
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: docs-preview-${{ needs.resolve.outputs.number }}
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: write
+      group: docs-preview-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
     environment:
       name: docs-preview
       deployment: false
-    env:
-      PR_NUMBER: ${{ needs.resolve.outputs.number }}
-      PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # workflow_run checks out the default branch. Only the static site comes from the PR.
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: github.event.workflow_run.conclusion == 'success'
+          sparse-checkout: .github/scripts/docs-preview.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
         with:
-          node-version: 24
-          package-manager-cache: false
-
-      - name: Install Wrangler outside the checkout
-        if: github.event.workflow_run.conclusion == 'success'
-        working-directory: ${{ runner.temp }}
-        run: npm install --prefix cli --no-save --ignore-scripts --no-audit --no-fund wrangler@4.173.1
-
-      - name: Check this run's static site and recheck the PR head
-        id: prepare
-        if: github.event.workflow_run.conclusion == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/docs_preview.py prepare
-
-      - name: Deploy static files to the PR alias
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          name: docs-preview-${{ github.event.workflow_run.run_attempt }}
+          path: ${{ runner.temp }}/site
+      - name: Check the site and match the open PR
+        id: pr
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { prepare } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/docs-preview.mjs`)
+            await prepare({ github, context, core })
+      - name: Deploy preview
         id: deploy
-        if: steps.prepare.outputs.ready == 'true'
-        working-directory: ${{ runner.temp }}
+        if: steps.pr.outputs.number
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: '4.173.1'
+          command: >-
+            pages deploy ${{ runner.temp }}/site
+            --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+            --branch=pr-${{ steps.pr.outputs.number }}
+            --commit-hash=${{ github.event.workflow_run.head_sha }}
+      - name: Update preview link
+        if: steps.deploy.outputs.pages-environment == 'preview'
+        uses: actions/github-script@v8
         env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/deployment.jsonl
-        run: |
-          cli/node_modules/.bin/wrangler pages deploy site \
-            --project-name "$PAGES_PROJECT" --branch "pr-$PR_NUMBER" --commit-hash "$HEAD_SHA"
-
-      - name: Verify the public deployment
-        id: verify
-        if: steps.deploy.outcome == 'success'
-        run: python3 .github/scripts/docs_preview.py verify
-
-      - name: Update the PR preview comment
-        if: "!cancelled()"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PREVIEW_URL: ${{ steps.verify.outputs.url }}
-        run: python3 .github/scripts/docs_preview.py comment
+          NUMBER: ${{ steps.pr.outputs.number }}
+          PREVIEW_ALIAS: ${{ steps.deploy.outputs.pages-deployment-alias-url }}
+          PREVIEW_URL: ${{ steps.deploy.outputs.deployment-url }}
+        with:
+          script: |
+            const { comment } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/docs-preview.mjs`)
+            await comment({ github, context, number: Number(process.env.NUMBER) })
