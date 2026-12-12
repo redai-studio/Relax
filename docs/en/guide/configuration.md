@@ -59,7 +59,7 @@ Trainable visual towers require matching image/video branches across ranks in ea
 
 The Turbo YAML/JSON `optimizer` section controls optimizer and LR settings; Megatron CLI optimizer flags do not override it. Explicit `warmup_steps`, including `0`, overrides `warmup_ratio`. Batch size and data paths remain CLI settings.
 
-Ulysses CP is currently SFT-only. Qwen4 Exp SFT supports CP with `memory.chunk_loss: true`; `memory.chunk_loss_size` sets the chunk row count. This requires TP=1, MTP disabled, and `memory.chunk_batch: false`. `chunk_batch` and `chunk_loss` are separate settings and are not interchangeable.
+With the FSDP Turbo NPU image from [PR #928](https://github.com/redai-studio/Relax/pull/928), Qwen4 Exp SFT can combine `memory.chunk_loss: true` with MTP. Use TP=1 and `memory.chunk_batch: false`. Use CP=1 or Ulysses CP (SFT only). Set `memory.chunk_loss_size` to a positive number of rows per chunk. Keep MTP disabled with chunk loss on older images.
 
 The full-layer 128-NPU SFT recipe is `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`, using `configs/turbo_config/qwen3_8_flash_next.yaml`. Set `HF_CHECKPOINT` to the model directory and `DATA_DIR` to the directory containing training parquet files. Use `LOAD_PATH` to resume and `SAVE_INTERVAL` to override the default checkpoint interval of 5000. Per-token loss is always enabled.
 
