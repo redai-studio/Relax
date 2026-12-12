@@ -4,6 +4,7 @@ import inspect
 import re
 from argparse import Namespace
 from collections.abc import Iterator, Mapping, Sequence
+from itertools import chain
 
 import torch
 import torch.distributed as dist
@@ -405,6 +406,14 @@ def _named_params_and_buffers_vanilla(
             yield _compute_fqn(name), buffer
 
 
+# Grouped GEMMs number the weight or bias, SequentialMLP numbers its child module.
+_EXPERT_INDEX = re.compile(r"\.experts\.(?:local_experts\.|.+?\.(?:weight|bias))(\d+)(?=\.|$)")
+
+
+def match_expert_index(name: str) -> re.Match[str] | None:
+    return _EXPERT_INDEX.search(name)
+
+
 def _named_params_and_buffers_global(
     args: Namespace, model: Sequence[torch.nn.Module], include_persistent_buffers: bool = False
 ) -> Iterator[tuple[str, torch.Tensor]]:
@@ -413,9 +422,10 @@ def _named_params_and_buffers_global(
     Adjusts indices for virtual PP + EP offsets. Handles decoder.layers,
     mtp.layers (Multi-Token Prediction), expert_bias.
     """
-    ep_size = mpu.get_expert_model_parallel_world_size()
-    ep_rank = mpu.get_expert_model_parallel_rank()
+    expert_offset = 0
     if args.num_experts:
+        ep_size = mpu.get_expert_model_parallel_world_size()
+        ep_rank = mpu.get_expert_model_parallel_rank()
         expert_offset = ep_rank * args.num_experts // ep_size
 
     sig = inspect.signature(get_transformer_layer_offset)
@@ -435,75 +445,17 @@ def _named_params_and_buffers_global(
                 if match and hasattr(layer, "layer_number"):
                     prefix, local_index = match.groups()
                     hybrid_layer_indices[(prefix, local_index)] = layer.layer_number - 1
-        for name, param in model_module.named_parameters():
-            # for model without ddp wrap
+        for name, tensor in chain(
+            model_module.named_parameters(), _named_buffers_for_weight_update(model_module, include_persistent_buffers)
+        ):
             if not name.startswith("module.module."):
                 name = "module." + name
 
-            decoder_layers_pattern = r"module\.module\.(?:(.*)\.)?decoder\.layers\.(\d+)\.(.+)"
-            match = re.match(decoder_layers_pattern, name)
-            if not match:
-                # MTP (Multi-Token Prediction) layers for speculative decoding
-                mtp_layers_pattern = r"module\.module\.(?:(.*)\.)?mtp\.layers\.(\d+)\.(.+)"
-                match = re.match(mtp_layers_pattern, name)
-                if not match:
-                    yield name, param
-                    continue
-
-                # MTP layer indices start from 0
-                middle_path, layer_idx, rest = match.groups()
-                # GPT MTP uses transformer_layer; hybrid MTP (e.g. Qwen3.8)
-                # nests its transformer layer inside mtp_model_layer.layers.
-                expert_pattern = (
-                    r"((?:transformer_layer|mtp_model_layer\.layers\.\d+)\.mlp\.experts\..+)\.weight(\d+)$"
-                )
-                match = re.match(expert_pattern, rest)
-                if not match:
-                    yield name, param
-                    continue
-
-                rest, expert_idx = match.groups()
-                expert_idx = int(expert_idx) + expert_offset
-                if middle_path is None:
-                    middle_path = ""
-                else:
-                    middle_path += "."
-                yield (
-                    f"module.module.{middle_path}mtp.layers.{layer_idx}.{rest}.weight{expert_idx}",
-                    param,
-                )
-                continue
-
-            middle_path, layer_idx, rest = match.groups()
-            global_layer_idx = hybrid_layer_indices.get((middle_path, layer_idx), int(layer_idx) + layer_offset)
-            if middle_path is None:
-                middle_path = ""
-            else:
-                middle_path += "."
-
-            match = re.fullmatch(r"((?:inner_layer\.)?mlp\.experts\..+)\.weight(\d+)", rest)
-            if match:
-                rest, expert_idx = match.groups()
-                expert_idx = int(expert_idx) + expert_offset
-                rest = f"{rest}.weight{expert_idx}"
-            yield f"module.module.{middle_path}decoder.layers.{global_layer_idx}.{rest}", param
-
-        # Treat selected model-state buffers needed by rollout as normal parameters.
-        for name, buffer in _named_buffers_for_weight_update(model_module, include_persistent_buffers):
-            # for model without ddp wrap
-            if not name.startswith("module.module."):
-                name = "module." + name
-
-            decoder_layers_pattern = r"module\.module\.(?:(.*)\.)?decoder\.layers\.(\d+)\.(.+)"
-
-            match = re.match(decoder_layers_pattern, name)
-            if not match:
-                yield name, buffer
-            else:
-                middle_path, layer_idx, rest = match.groups()
-                global_layer_idx = hybrid_layer_indices.get((middle_path, layer_idx), int(layer_idx) + layer_offset)
-                if middle_path is None:
-                    middle_path = ""
-                else:
-                    middle_path += "."
-                yield f"module.module.{middle_path}decoder.layers.{global_layer_idx}.{rest}", buffer
+            # MTP layers have their own layer numbering, but share the decoder's EP layout.
+            layer = re.match(r"module\.module\.(?:(.*)\.)?decoder\.layers\.(\d+)\.", name)
+            if layer:
+                global_layer_idx = hybrid_layer_indices.get((layer[1], layer[2]), int(layer[2]) + layer_offset)
+                name = name[: layer.start(2)] + str(global_layer_idx) + name[layer.end(2) :]
+            if expert_offset and (expert := match_expert_index(name)):
+                name = name[: expert.start(1)] + str(int(expert[1]) + expert_offset) + name[expert.end(1) :]
+            yield name, tensor

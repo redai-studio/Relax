@@ -6521,6 +6521,77 @@ index fab5c4d9..faa7e43e 100644
  def set_global_experts_capturer(capturer: Optional[RoutedExpertsCapturer]):
  
      get_resources().experts_capturer = capturer
+diff --git a/python/sglang/srt/utils/hf_transformers/config.py b/python/sglang/srt/utils/hf_transformers/config.py
+index 645ee3c10..7e890fff1 100644
+--- a/python/sglang/srt/utils/hf_transformers/config.py
++++ b/python/sglang/srt/utils/hf_transformers/config.py
+@@ -50,6 +50,47 @@
+
+ def _set_architectures(config, arch_name):
+     config.update({"architectures": [arch_name]})
++
++
++def _prepare_gemma4_attention_profiles(text_config):
++    """Project heterogeneous HF attention shapes onto SGLang's full/SWA fields."""
++    layers = getattr(text_config, "per_layer_config", None)
++    if layers is None or not hasattr(text_config, "allow_global_per_layer_attribute_access"):
++        return None
++
++    by_type = {}
++    overrides = {
++        int(i): fields for i, fields in text_config.to_dict().get("per_layer_config", {}).items()
++    }
++    # The decoder reads its other settings from one shared config. A per-layer
++    # change to these settings cannot be represented by its two attention layouts.
++    uniform = {}
++    extra_fields = {key for fields in overrides.values() for key in fields} - {"head_dim", "num_key_value_heads"}
++    for field in sorted(extra_fields):
++        value = getattr(layers[0], field)
++        if any(getattr(layers[i], field) != value for i in range(1, len(text_config.layer_types))):
++            raise ValueError(f"SGLang cannot apply per-layer Gemma4 overrides for {field}")
++        uniform[field] = value
++
++    for i, kind in enumerate(text_config.layer_types):
++        if kind not in ("full_attention", "sliding_attention"):
++            raise ValueError(f"Unsupported Gemma4 attention type at layer {i}: {kind}")
++        layer = layers[i]
++        shape = (layer.head_dim, layer.num_key_value_heads)
++        if by_type.setdefault(kind, shape) != shape:
++            raise ValueError(f"SGLang requires one head dimension and KV head count for {kind}")
++        overrides.setdefault(i, {}).update(head_dim=shape[0], num_key_value_heads=shape[1])
++
++    if not by_type:
++        raise ValueError("Gemma4 requires at least one attention layer")
++    full = by_type.get("full_attention") or by_type["sliding_attention"]
++    sliding = by_type.get("sliding_attention", full)
++    text_config.allow_global_per_layer_attribute_access = True
++    for field, value in uniform.items():
++        setattr(text_config, field, value)
++    text_config.head_dim, text_config.num_key_value_heads = sliding
++    text_config.global_head_dim, text_config.num_global_key_value_heads = full
++    return overrides
+
+
+ def _apply_deepseek_ocr_overrides(config, model):
+@@ -226,6 +267,7 @@
+             # variants for full-attention layers.  SGLang expects the opposite:
+             # base = full-attention, `swa_*` = sliding-window overrides.
+             text_config = config.text_config
++            layer_profiles = _prepare_gemma4_attention_profiles(text_config)
+             global_head_dim = getattr(text_config, "global_head_dim", None)
+             global_kv_heads = getattr(text_config, "num_global_key_value_heads", None)
+
+@@ -245,6 +287,10 @@
+                 text_config.v_head_dim = text_config.head_dim
+             if not hasattr(text_config, "swa_v_head_dim"):
+                 text_config.swa_v_head_dim = text_config.swa_head_dim
++
++            if layer_profiles is not None:
++                # HF stores overrides relative to the current base, which is now full attention.
++                text_config.per_layer_config = layer_profiles
+
+             # Unified Gemma4 names the end-of-audio token `eoa_token_index`,
+             # but the multimodal processor expects `eoa_token_id`.
 diff --git a/rust/sglang-radix-tree/src/python_bindings.rs b/rust/sglang-radix-tree/src/python_bindings.rs
 index 3b930856..698971b2 100644
 --- a/rust/sglang-radix-tree/src/python_bindings.rs
@@ -18618,3 +18689,519 @@ diff --git a/python/sglang/srt/layers/attention/dsa_backend.py b/python/sglang/s
          # Use FA3 for SM90 (Hopper/H200)
          return flash_attn_varlen_func(
              q=q,
+diff --git a/python/sglang/srt/layers/attention/dsv4/compressor.py b/python/sglang/srt/layers/attention/dsv4/compressor.py
+--- a/python/sglang/srt/layers/attention/dsv4/compressor.py
++++ b/python/sglang/srt/layers/attention/dsv4/compressor.py
+@@ -426,8 +426,13 @@
+     def load_ape_weight(self, param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+         assert param is self.ape
+         assert loaded_weight.shape == param.shape
++        # Transform checkpoint coordinates before the resident write so partial
++        # or repeated weight reloads preserve untouched words in the installed layout.
++        if self.overlap and not _is_npu:
++            halves = torch.chunk(loaded_weight, 2, dim=-1)
++            loaded_weight = torch.cat(halves, dim=0).view(self.ratio, -1)
+         param.data.copy_(loaded_weight)
+-        self._apply_ape_hotfix()
++        self.ape_converted = True
+
+     def get_state_pool(self, attn_backend: AttentionBackend) -> CompressStatePool:
+         token_to_kv_pool = attn_backend.token_to_kv_pool
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -1861,6 +1861,15 @@
+     torch_empty_cache: bool = True
+
+
++class ContinueGenerationReqOutput(BaseReq, kw_only=True):
++    success: bool
++    message: str = ""
++
++
++class _PPResumeCommitReq(BaseReq, kw_only=True):
++    epoch: int
++
++
+ class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):
+     """Sent by each TokenizerWorker on startup to register its IPC name with the router."""
+
+@@ -1868,9 +1877,10 @@
+
+
+ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
+-    """Broadcast from router to all workers to set is_pause state."""
++    """Apply the admission decision, or reject a superseded request at its origin."""
+
+     is_pause: bool
++    superseded: bool = False
+
+
+ class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -134,6 +134,8 @@
+     CloseSessionReqInput,
+     ConfigureLoggingReq,
+     ContinueGenerationReqInput,
++    ContinueGenerationReqOutput,
++    _PPResumeCommitReq,
+     DestroyWeightsUpdateGroupReqInput,
+     DetachHiCacheStorageReqInput,
+     DetachHiCacheStorageReqOutput,
+@@ -447,6 +449,10 @@
+ ):
+     """A scheduler that manages a tensor parallel GPU worker."""
+
++    _pp_resumes: Optional[Deque] = None
++    _pp_resume_commits: Optional[List] = None
++    _pp_resume_commit_epoch: Optional[int] = None
++
+     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
+     kv_shard_widening: int = 1
+
+@@ -1305,6 +1311,11 @@
+         self.session_controller = SessionController(self.tree_cache)
+         self.forward_sleep_time = None
+         self._engine_paused = False
++        if self.pp_group.world_size > 1:
++            self._pp_resumes = deque()
++            self._pp_resume_commits = []
++            self._pp_resume_commit_epoch = None
++            self._pp_pause_epoch = 0
+
+     def init_chunked_prefill(self):
+         self.chunked_prefill_size = get_schedule().chunked_prefill_size
+@@ -2073,6 +2084,8 @@
+             and get_parallel().attn_cp_rank == 0
+         ):
+             local_reqs = self._poll_timeout_aborts()
++            if self._pp_resume_commits:
++                local_reqs = [*local_reqs, *self._pp_resume_commits]
+         recv_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
+         if recv_reqs:
+             self.metrics_reporter.record_scheduler_active()
+@@ -2102,19 +2116,20 @@
+             if vmm_errors is not None and any(vmm_errors):
+                 self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
+                 continue
++
++            if isinstance(recv_req, _PPResumeCommitReq):
++                self._commit_pp_resume(recv_req.epoch)
++                continue
+
+             output = self._request_dispatcher(recv_req)
+             if output is not None:
+-                if self.rust_server is not None:
+-                    # Embedded Rust server: every control-request response goes
+-                    # back through the egress ring (the zmq tokenizer socket is
+-                    # not consumed); the Rust api_server shapes it per-endpoint.
+-                    self.rust_server.push_control_output(recv_req, output)
+-                elif isinstance(output, RpcReqOutput):
+-                    if self.ipc_channels.recv_from_rpc is not None:
+-                        sock_send(self.ipc_channels.recv_from_rpc, output)
+-                else:
+-                    self.ipc_channels.send_to_tokenizer.send_output(output, recv_req)
++                self._send_control_output(output, recv_req)
++
++        if self._pp_resumes:
++            try:
++                next(self._pp_resumes[0])
++            except StopIteration:
++                self._pp_resumes.popleft()
+
+         self.flush_wrapper.check_pending()
+         if self.external_corpus_manager is not None:
+@@ -2125,6 +2140,32 @@
+         if get_disagg().enable_pd_role_switch and self._event_loop_should_restart:
+             self._event_loop_should_restart = False
+             raise role_switch.PdRoleSwitchRestart()
++
++    def _commit_pp_resume(self, epoch: int):
++        if self._pp_resume_commits:
++            self._pp_resume_commits = [req for req in self._pp_resume_commits if req.epoch != epoch]
++        self._pp_resume_commit_epoch = epoch
++        try:
++            if self._pp_resumes:
++                try:
++                    while True:
++                        next(self._pp_resumes[0])
++                except StopIteration:
++                    self._pp_resumes.popleft()
++        finally:
++            self._pp_resume_commit_epoch = None
++
++    def _send_control_output(self, output, recv_req):
++        if self.rust_server is not None:
++            # Embedded Rust server: every control-request response goes
++            # back through the egress ring (the zmq tokenizer socket is
++            # not consumed); the Rust api_server shapes it per-endpoint.
++            self.rust_server.push_control_output(recv_req, output)
++        elif isinstance(output, RpcReqOutput):
++            if self.ipc_channels.recv_from_rpc is not None:
++                sock_send(self.ipc_channels.recv_from_rpc, output)
++        else:
++            self.ipc_channels.send_to_tokenizer.send_output(output, recv_req)
+
+     @staticmethod
+     def _tokenized_requests(recv_req):
+@@ -5632,6 +5668,8 @@
+
+     def pause_generation(self, recv_req: PauseGenerationReqInput):
+         assert recv_req.mode in ("in_place", "retract")
++        if self._pp_resumes:
++            self._pp_pause_epoch += 1
+         self._engine_paused = True
+
+         if recv_req.mode == "in_place":
+@@ -5723,7 +5761,90 @@
+         self.kv_events_publisher.publish_kv_events()
+
+     def continue_generation(self, recv_req: ContinueGenerationReqInput):
+-        self.weight_updater.finalize_pending_bf16_weights()
++        if self._pp_resumes is not None:
++            # The PP loops forward this request only after dispatch returns.
++            self._pp_resumes.append(self._resume_pipeline(recv_req, self._pp_pause_epoch))
++            return None
++        self._engine_paused = True
++        success = True
++        try:
++            self._prepare_resume_generation(recv_req)
++        except Exception:
++            logger.exception("Failed to prepare generation resume")
++            success = False
++        if self.tp_group.world_size > 1:
++            common = torch.tensor(int(success), dtype=torch.int32)
++            torch.distributed.all_reduce(common, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
++            success = bool(common.item())
++        if not success:
++            return ContinueGenerationReqOutput(success=False, message="Cannot prepare generation resume")
++        self._engine_paused = False
++        return ContinueGenerationReqOutput(success=True)
++
++    def _resume_pipeline(self, req, epoch):
++        """Poll on the scheduler thread so PP can keep forwarding requests."""
++
++        def vote(success):
++            common = torch.tensor(int(success), dtype=torch.int32)
++            work = torch.distributed.all_reduce(
++                common,
++                op=torch.distributed.ReduceOp.MIN,
++                group=self.world_group.cpu_group,
++                async_op=True,
++            )
++            while self._pp_resume_commit_epoch is None and not work.is_completed():
++                yield
++            work.wait()
++            return bool(common.item())
++
++        self._engine_paused = True
++        success = epoch == self._pp_pause_epoch
++        if success:
++            try:
++                self._prepare_resume_generation(req)
++            except Exception:
++                logger.exception("Failed to prepare pipeline generation resume")
++                success = False
++        try:
++            success = yield from vote(success)
++        except Exception:
++            # A failed communicator cannot authorize another collective on just
++            # the surviving ranks. Keep this stage paused for engine recovery.
++            self._engine_paused = True
++            raise
++        if success:
++            parallel = get_parallel()
++            if (
++                parallel.pp_rank == 0
++                and parallel.attn_tp_rank == 0
++                and parallel.attn_cp_rank == 0
++            ):
++                self._pp_resume_commits.append(_PPResumeCommitReq(epoch=epoch))
++            # Wait for the lockstep commit relayed through recv_reqs so every
++            # PP/TP rank unpauses on the exact same microbatch iteration.
++            while self._pp_resume_commit_epoch is None:
++                yield
++            success = epoch == self._pp_pause_epoch
++            self._engine_paused = not success
++        else:
++            self._engine_paused = True
++        self._send_control_output(
++            ContinueGenerationReqOutput(
++                success=success,
++                message="" if success else "Cannot resume pipeline generation",
++            ),
++            req,
++        )
++
++    def _prepare_resume_generation(self, recv_req):
++        if getattr(self, "_resume_requires_restart", False):
++            raise RuntimeError("Resume preparation partially failed; restart the scheduler")
++        try:
++            self.weight_updater.finalize_pending_bf16_weights()
++        except Exception:
++            # A later expert can fail after earlier experts were repacked in place.
++            self._resume_requires_restart = True
++            raise
+         if recv_req.torch_empty_cache:
+             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
+             torch.cuda.empty_cache()
+@@ -5742,8 +5862,12 @@
+             self.disaggregation_mode == DisaggregationMode.DECODE
+             and self.disagg_decode_prealloc_queue is not None
+         ):
+-            self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
+-        self._engine_paused = False
++            try:
++                self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
++            except Exception:
++                # A prefix of the detached request list may already be enqueued.
++                self._resume_requires_restart = True
++                raise
+
+     def handle_scale_elastic_ep(
+         self, recv_req: ScaleElasticEPReqInput
+diff --git a/python/sglang/srt/managers/scheduler_pp_mixin.py b/python/sglang/srt/managers/scheduler_pp_mixin.py
+--- a/python/sglang/srt/managers/scheduler_pp_mixin.py
++++ b/python/sglang/srt/managers/scheduler_pp_mixin.py
+@@ -147,12 +147,16 @@
+                             recv_reqs,
+                             async_send=True,
+                         )
+-                with torch.profiler.record_function("get_next_batch_to_run"):
+-                    plan = self.get_next_batch_to_run(
+-                        running_batch=self.running_batch, last_batch=self.last_batch
+-                    )
+-                    self.running_batch = plan.running_batch
+-                    self.mbs[mb_id] = plan.batch_to_run
++                if self._engine_paused:
++                    self._record_scheduler_state_for_paused_engine()
++                    self.mbs[mb_id] = None
++                else:
++                    with torch.profiler.record_function("get_next_batch_to_run"):
++                        plan = self.get_next_batch_to_run(
++                            running_batch=self.running_batch, last_batch=self.last_batch
++                        )
++                        self.running_batch = plan.running_batch
++                        self.mbs[mb_id] = plan.batch_to_run
+                 self.running_mbs[mb_id] = self.running_batch
+                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
+                 self.cur_batch_for_debug = cur_batch
+@@ -298,11 +302,15 @@
+                 self.process_prefill_chunk(
+                     last_batch=self.last_batch, running_batch=self.running_batch
+                 )
+-                self._process_hicache_events()
+-                prefill_plan = self.get_new_batch_prefill(self.running_batch)
+-                batch = prefill_plan.batch_to_run
+-                self.running_batch = prefill_plan.running_batch
+-                batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
++                if self._engine_paused:
++                    self._record_scheduler_state_for_paused_engine()
++                    batch = None
++                else:
++                    self._process_hicache_events()
++                    prefill_plan = self.get_new_batch_prefill(self.running_batch)
++                    batch = prefill_plan.batch_to_run
++                    self.running_batch = prefill_plan.running_batch
++                    batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
+                 self.mbs[mb_id] = batch
+                 self.running_mbs[mb_id] = self.running_batch
+
+@@ -452,10 +460,14 @@
+                 self._pp_commit_comm_work(send_transfer_work)
+
+                 # get batch to run and proxy tensors if needed
+-                plan = self.get_next_disagg_decode_batch_to_run(
+-                    running_batch=self.running_batch
+-                )
+-                self.running_batch = plan.running_batch
+-                batch = plan.batch_to_run
++                if self._engine_paused:
++                    self._record_scheduler_state_for_paused_engine()
++                    batch = None
++                else:
++                    plan = self.get_next_disagg_decode_batch_to_run(
++                        running_batch=self.running_batch
++                    )
++                    self.running_batch = plan.running_batch
++                    batch = plan.batch_to_run
+                 self.mbs[mb_id] = batch
+                 self.running_mbs[mb_id] = self.running_batch
+diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
+--- a/python/sglang/srt/managers/tokenizer_control_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -24,6 +24,7 @@
+     ClearHiCacheReqInput,
+     ClearHiCacheReqOutput,
+     CloseSessionReqInput,
++    ContinueGenerationReqOutput,
+     DestroyWeightsUpdateGroupReqInput,
+     DestroyWeightsUpdateGroupReqOutput,
+     DetachHiCacheStorageReqInput,
+@@ -130,6 +131,7 @@
+     ("slow_down", SlowDownReqOutput),
+     ("pd_role_switch", PdRoleSwitchReqOutput),
+     ("flush_cache", FlushCacheReqOutput),
++    ("continue_generation", ContinueGenerationReqOutput),
+     ("add_external_corpus", AddExternalCorpusReqOutput),
+     ("remove_external_corpus", RemoveExternalCorpusReqOutput),
+     ("list_external_corpora", ListExternalCorporaReqOutput),
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -2345,10 +2345,18 @@
+                         next_abort = now + 1.0
+                     await asyncio.sleep(0.01)
+
++    async def _await_scheduler_resume(self, obj: ContinueGenerationReqInput):
++        self.auto_create_handle_loop()
++        results = await self.continue_generation_communicator(obj)
++        if not all(result.success for result in results):
++            message = " | ".join(result.message for result in results if not result.success)
++            raise fastapi.HTTPException(status_code=400, detail=message)
++
+     async def continue_generation(self, obj: ContinueGenerationReqInput):
+         async with self.is_pause_cond:
++            self.is_pause = True
++            await self._await_scheduler_resume(obj)
+             self.is_pause = False
+-            await self._async_dispatch_to_scheduler(obj)
+             self.is_pause_cond.notify_all()
+
+     async def update_weights_from_disk(
+diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang/srt/managers/multi_tokenizer_mixin.py
+--- a/python/sglang/srt/managers/multi_tokenizer_mixin.py
++++ b/python/sglang/srt/managers/multi_tokenizer_mixin.py
+@@ -27,9 +27,12 @@
+ import signal
+ import sys
+ import threading
++import uuid
+ import zlib
+ from multiprocessing import shared_memory
+ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type
++
++from fastapi import HTTPException
+
+ import psutil
+ import setproctitle
+@@ -507,6 +510,8 @@
+
+     async def router_worker_obj(self):
+         """Forward path: workers → scheduler, with pause/continue broadcast."""
++        # Only the most recently accepted control may reopen admission.
++        pending_resume = None
+         while True:
+             recv_obj = await async_sock_recv(self.receive_from_worker)
+
+@@ -519,14 +524,29 @@
+                     )
+                 continue
+
++            if isinstance(recv_obj, PauseContinueBroadcastReq):
++                origin = recv_obj.http_worker_ipc
++                if pending_resume != (origin, recv_obj.rid):
++                    recv_obj.superseded = True
++                    self.socket_mapping.send_output(origin, recv_obj)
++                    continue
++                pending_resume = None
++                for ipc_name in self.all_worker_ipcs:
++                    self.socket_mapping.send_output(ipc_name, recv_obj)
++                continue
++
+             if isinstance(
+                 recv_obj, (PauseGenerationReqInput, ContinueGenerationReqInput)
+             ):
+-                # Broadcast to ALL workers so every worker's is_pause is set
+-                is_pause = isinstance(recv_obj, PauseGenerationReqInput)
+-                broadcast = PauseContinueBroadcastReq(is_pause=is_pause)
++                if isinstance(recv_obj, PauseGenerationReqInput):
++                    pending_resume = None
++                    broadcast = PauseContinueBroadcastReq(is_pause=True, rid=recv_obj.rid)
++                else:
++                    pending_resume = (recv_obj.http_worker_ipc, recv_obj.rid)
++                    # Close admission during preparation without acknowledging any waiter.
++                    broadcast = PauseContinueBroadcastReq(is_pause=True)
+                 for ipc_name in self.all_worker_ipcs:
+                     self.socket_mapping.send_output(ipc_name, broadcast)
+                 # Forward to scheduler rank 0 (it broadcasts to all TP/PP/DP
+                 # ranks internally). Skip for abort mode which drains via polling.
+                 if not (
+@@ -680,7 +700,7 @@
+         self._dispatch_to_scheduler(reg)
+
+         # Future for awaiting pause/continue broadcast confirmation
+-        self._pause_continue_future: Optional[asyncio.Future] = None
++        self._pause_continue_waiters: Dict[str, asyncio.Future] = {}
+
+         # Register PauseContinueBroadcastReq in the result dispatcher so
+         # handle_loop routes it to _handle_pause_continue_broadcast
+@@ -690,13 +710,19 @@
+             [(PauseContinueBroadcastReq, self._handle_pause_continue_broadcast)]
+         )
+
++    async def _await_admission_broadcast(self, obj):
++        waiter = asyncio.get_running_loop().create_future()
++        self._pause_continue_waiters[obj.rid] = waiter
++        try:
++            self._dispatch_to_scheduler(obj)
++            if not await waiter:
++                raise HTTPException(status_code=409, detail="A newer generation control superseded this resume")
++        finally:
++            del self._pause_continue_waiters[obj.rid]
++
+     async def pause_generation(self, obj: PauseGenerationReqInput):
+-        loop = asyncio.get_event_loop()
+-        self._pause_continue_future = loop.create_future()
+-        # Send to router which will broadcast to all workers
+-        # (router also handles forwarding to scheduler for non-abort modes)
+-        self._dispatch_to_scheduler(obj)
+-        await self._pause_continue_future
++        obj.rid = uuid.uuid4().hex
++        await self._await_admission_broadcast(obj)
+
+         if obj.mode == "abort":
+             # Abort polling: only the originator checks its own lock state
+@@ -708,9 +734,9 @@
+                 await asyncio.sleep(1.0)
+
+     async def continue_generation(self, obj: ContinueGenerationReqInput):
+-        loop = asyncio.get_event_loop()
+-        self._pause_continue_future = loop.create_future()
+-        self._dispatch_to_scheduler(obj)
+-        await self._pause_continue_future
++        obj.rid = uuid.uuid4().hex
++        await self._await_scheduler_resume(obj)
++        # Only the router orders this completion against subsequent generation controls.
++        await self._await_admission_broadcast(PauseContinueBroadcastReq(is_pause=False, rid=obj.rid))
+
+     def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
+@@ -720,17 +746,15 @@
+
+     async def _apply_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
+         """Apply pause/continue state under the condition lock."""
+-        async with self.is_pause_cond:
+-            if obj.is_pause:
+-                self.is_pause = True
+-            else:
+-                self.is_pause = False
+-                self.is_pause_cond.notify_all()
+-
+-        # Resolve the pending future if this worker initiated the pause/continue
+-        if self._pause_continue_future and not self._pause_continue_future.done():
+-            self._pause_continue_future.set_result(True)
+-            self._pause_continue_future = None
++        if not obj.superseded:
++            async with self.is_pause_cond:
++                self.is_pause = obj.is_pause
++                if not self.is_pause:
++                    self.is_pause_cond.notify_all()
++
++        waiter = self._pause_continue_waiters.get(obj.rid)
++        if waiter is not None and not waiter.done():
++            waiter.set_result(not obj.superseded)
+
+
+ def get_tokenizer_worker_class(server_args: ServerArgs) -> Type[TokenizerWorker]:
