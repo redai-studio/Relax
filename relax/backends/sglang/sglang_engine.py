@@ -479,9 +479,18 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
     if server_args.node_rank != 0:
         return p
 
+    # ServerArgs leaves ``admin_api_key`` unresolved until ``resolve_once``;
+    # SGLang resolves a missing explicit key from ``SGLANG_ADMIN_API_KEY``.
+    # The health flush is an ADMIN_OPTIONAL endpoint, so use the same effective
+    # admin key here instead of sending a bare/invalid bearer token.
+    api_key = (
+        getattr(server_args, "admin_api_key", None)
+        or os.environ.get("SGLANG_ADMIN_API_KEY")
+        or server_args.api_key
+    )
     _wait_server_healthy(
         base_url=server_args.url(),
-        api_key=getattr(server_args, "admin_api_key", None) or server_args.api_key,
+        api_key=api_key,
         is_process_alive=lambda: p.is_alive(),
     )
 
@@ -500,10 +509,9 @@ def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None):
             limit (backward-compatible default).  A ``TimeoutError`` is
             raised when the deadline is exceeded.
     """
-    headers = {
-        "Content-Type": "application/json; charset=utf-8",
-        "Authorization": f"Bearer {api_key}",
-    }
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     # Per-request timeout for individual HTTP calls so that a single
     # ``requests.get`` does not block indefinitely on a black-holed host.
     _REQUEST_TIMEOUT = 10  # seconds (connect + read)

@@ -165,6 +165,26 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
         wait.assert_not_called()
 
 
+def test_launch_server_process_uses_env_admin_key_for_health_flush(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    process = Mock()
+    process.start = Mock()
+    process.is_alive.return_value = True
+    multiprocessing = SimpleNamespace(set_start_method=Mock(), Process=Mock(return_value=process))
+    wait = Mock()
+    monkeypatch.setattr(module, "multiprocessing", multiprocessing)
+    monkeypatch.setattr(module, "_wait_server_healthy", wait)
+    monkeypatch.setattr(module.os, "getpid", lambda: 123)
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "env-admin-key")
+    server_args = SimpleNamespace(node_rank=0, url=lambda: "http://worker:8000", api_key="api-key")
+
+    module.launch_server_process(server_args)
+
+    assert wait.call_args.kwargs["api_key"] == "env-admin-key"
+
+
 @pytest.mark.parametrize(
     ("routing_replay", "parent_alive", "references", "reference_publication", "disaggregation_mode"),
     [
