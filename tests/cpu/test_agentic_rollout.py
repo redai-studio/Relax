@@ -3900,7 +3900,7 @@ async def test_concurrent_agentic_backend_requests_use_explicit_session_headers(
     parents = [Stage("rl.agent.run") for _ in range(2)]
     ready = asyncio.Event()
     entered = 0
-    calls = []
+    headers_by_prompt_token = {}
     recorders = []
 
     async def post(url, payload, headers=None, **kwargs):
@@ -3909,7 +3909,7 @@ async def test_concurrent_agentic_backend_requests_use_explicit_session_headers(
         if entered == 2:
             ready.set()
         await ready.wait()
-        calls.append((payload["rid"], dict(headers)))
+        headers_by_prompt_token[payload["input_ids"][0]] = dict(headers)
         return {
             "output_ids": [7],
             "meta_info": {"id": payload["rid"], "weight_version": "7", "finish_reason": {"type": "stop"}},
@@ -3922,6 +3922,7 @@ async def test_concurrent_agentic_backend_requests_use_explicit_session_headers(
             shard, group, session, ir = _router_recovery_shard()
             session.session_id = f"session-{index}"
             ir.request_id = f"request-{index}"
+            ir.history_rollout_token_prefix = [index]
             session.observation = SessionObservation()
             session.trace.agent_span = parent
             shard._trajectory_recorder = ShardTrajectoryRecorder(
@@ -3944,10 +3945,10 @@ async def test_concurrent_agentic_backend_requests_use_explicit_session_headers(
         headers = {}
         tracing.inject_context(headers)
         assert headers == {}
-        assert len(calls) == 2
-        for request_id, headers in calls:
-            index = int(request_id.split(":")[0].split("-")[-1])
-            context = parents[index].context()
+        assert entered == len(parents)
+        for index, parent in enumerate(parents):
+            headers = headers_by_prompt_token[index]
+            context = parent.context()
             assert (
                 headers["traceparent"] == f"00-{context['trace_id']}-{context['span_id']}-{context['trace_flags']:02x}"
             )

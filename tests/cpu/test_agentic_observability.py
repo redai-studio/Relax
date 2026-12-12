@@ -2236,15 +2236,18 @@ def test_session_attempt_tokens_include_abort_and_cleanup_result(
         )
         session.live_irs.add(ir)
         cleanup = []
+        submitted_ids = []
 
-        async def generate(**kw):
+        async def generate(*, request_id, **kw):
+            submitted_ids.append(request_id)
             if late_result:
                 cleanup.append(asyncio.create_task(shard._finish_session(session, None)))
                 while session.finish_task is None:
                     await asyncio.sleep(0)
-                return BackendGenerateResult([3, 4, 5], [-1.0] * 3, "stop", {"queue_time": 0.03}, 0.1)
-            shard._train_generation_open = False
-            return BackendGenerateResult([1, 2], [-1.0] * 2, "abort", {"queue_time": 0.02}, 0.1)
+            elif len(submitted_ids) == 1:
+                shard._train_generation_open = False
+                return BackendGenerateResult([1, 2], [-1.0] * 2, "abort", {"queue_time": 0.02}, 0.1)
+            return BackendGenerateResult([3, 4, 5], [-1.0] * 3, "stop", {"queue_time": 0.03}, 0.1)
 
         shard._generation_backend.generate = generate
         ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
@@ -2256,9 +2259,6 @@ def test_session_attempt_tokens_include_abort_and_cleanup_result(
             assert ir.abort_count == 1 and not session.result_cell.terminal
             session.rollout_id = 8
             shard._train_generation_open = True
-            shard._generation_backend.generate = AsyncMock(
-                return_value=BackendGenerateResult([3, 4, 5], [-1.0] * 3, "stop", {"queue_time": 0.03}, 0.1)
-            )
             shard._dispatch_queued_irs_locked(session)
             await ir.runner_task
             await shard._finish_session(session, None)
@@ -2266,8 +2266,9 @@ def test_session_attempt_tokens_include_abort_and_cleanup_result(
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
         assert session.observation.failure[:2] == ("group_discarded", "selection")
         await shard._trajectory_recorder.aclose()
+        return submitted_ids
 
-    asyncio.run(scenario())
+    submitted_ids = asyncio.run(scenario())
     events = _read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
     terminal = events[-1]
     assert terminal["is_terminal"] and terminal["token_count_complete"]
@@ -2278,9 +2279,8 @@ def test_session_attempt_tokens_include_abort_and_cleanup_result(
     (call,) = terminal["llm_calls"]
     assert call["request_id"] == "req" and terminal["llm_calls_complete"]
     assert [attempt["rollout_id"] for attempt in call["attempts"]] == ([7] if late_result else [7, 8])
-    assert [attempt["backend_request_id"] for attempt in call["attempts"]] == (
-        ["req:0"] if late_result else ["req:0", "req:1"]
-    )
+    assert [attempt["backend_request_id"] for attempt in call["attempts"]] == submitted_ids
+    assert len(set(submitted_ids)) == terminal["attempt_count"]
     assert [attempt["status"] for attempt in call["attempts"]] == (
         ["completed"] if late_result else ["aborted", "completed"]
     )
@@ -2701,6 +2701,8 @@ def test_request_infra_failure_closes_call_as_failed(tmp_path, rollout_module, b
     from relax.agentic.pipeline import RuntimeGroupError
     from relax.agentic.session.state import InflightRequest, RequestKind
 
+    generate = AsyncMock(side_effect=RuntimeGroupError("backend failed"))
+
     async def scenario():
         shard, session = _session_observation_fixture(tmp_path)
         session.observation.begin_call("req")
@@ -2712,7 +2714,7 @@ def test_request_infra_failure_closes_call_as_failed(tmp_path, rollout_module, b
             yield
 
         shard._admission_lease = shard._sglang_request_permit = permit
-        shard._generation_backend.generate = AsyncMock(side_effect=RuntimeGroupError("backend failed"))
+        shard._generation_backend.generate = generate
         ir = InflightRequest(
             "req",
             "root",
@@ -2729,16 +2731,23 @@ def test_request_infra_failure_closes_call_as_failed(tmp_path, rollout_module, b
         if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
         await shard._trajectory_recorder.aclose()
+        return shard._generation_backend.abort_request
 
-    asyncio.run(scenario())
+    abort_request = asyncio.run(scenario())
     (event,) = _read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
     (call,) = event["llm_calls"]
     assert event["status"] == call["status"] == "failed"
     assert event["llm_calls_complete"] and call["reason_code"] == "request_infra_failed"
     assert len(call["attempts"]) == (0 if before_backend else 1)
-    if not before_backend:
-        assert call["attempts"][0]["status"] == "failed"
-        assert call["attempts"][0]["backend_request_id"] == "req:0"
+    if before_backend:
+        generate.assert_not_awaited()
+        abort_request.assert_not_awaited()
+    else:
+        generate.assert_awaited_once()
+        abort_request.assert_awaited_once_with(generate.await_args.kwargs["request_id"])
+        (attempt,) = call["attempts"]
+        assert attempt["status"] == "failed"
+        assert attempt["backend_request_id"] == generate.await_args.kwargs["request_id"]
         assert event["generated_tokens"] is None and not event["token_count_complete"]
 
 

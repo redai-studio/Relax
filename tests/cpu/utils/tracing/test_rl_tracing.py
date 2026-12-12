@@ -687,12 +687,12 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(
             ],
         }
     }
-    node = lambda identity, parent, messages, kind="resp": SimpleNamespace(
+    node = lambda identity, parent, messages, kind="resp", request_id=None: SimpleNamespace(
         state_hash=identity,
         parent_state_hash=parent,
         kind=kind,
         messages_delta=messages,
-        export_metadata_patch={"request_id": "request"},
+        export_metadata_patch={"request_id": request_id} if request_id is not None else {},
         tools=[],
     )
     forest = SimpleNamespace(
@@ -709,9 +709,12 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(
                         "tool_calls": [{"id": "tool-1", "function": {"name": "search", "arguments": "{}"}}],
                     }
                 ],
+                request_id="tool-request",
             ),
-            "b": node("b", "a", [{"role": "tool", "tool_call_id": "tool-1", "content": "final tool result"}]),
-            "c": node("c", "a", [{"role": "assistant", "content": "other branch"}]),
+            "b": node(
+                "b", "a", [{"role": "tool", "tool_call_id": "tool-1", "content": "final tool result"}], kind="obs"
+            ),
+            "c": node("c", "root", [{"role": "assistant", "content": "other branch"}], request_id="request"),
         },
     )
     session = SimpleNamespace(
@@ -814,6 +817,9 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(
     assert data["tools"][0]["return_message"]["content"] == "final tool result"
     assert data["requests"][0]["start_time"] == 1794182400.0
     request = data["requests"][0]
+    (response_state,) = [state for state in data["states"] if state["request_id"] == request["request_id"]]
+    assert response_state["hash"] == request["resp_state_hash"]
+    assert response_state["parent_hash"] == request["parent_state_hash"]
     assert request == {
         "request_id": "request",
         "model": "models/policy",
