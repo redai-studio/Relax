@@ -85,6 +85,18 @@ For Qwen4 image/text CPT, one optional JSON argument controls supervision:
 - Masking changes targets, not input context. Padding and positions without a next-token target remain excluded. Training and validation use the same configuration; changing it changes the loss denominator, so losses with different masks are not directly comparable.
 - Configurable masks require `cpt + multimodal` and the native Qwen4 encoder. They currently support text and images, not video or audio expansion.
 
+The Qwen4 launcher reuses the existing two-node SFT setup:
+
+```bash
+MODEL_DIR=/path/to/Qwen4-35B-A3B DATA_PATH=/path/to/train.jsonl \
+bash scripts/training/cpt/run-qwen4-35B-A3B-vl-cpt-16xgpu.sh \
+  --sft-cpt-loss-mask '{"image":1}'
+```
+
+This launcher skips whole oversized samples; malformed media remains an error by default. Choose image resolution and sequence capacity from processor-expanded lengths. Do not truncate image placeholders independently of their media. A public-dataset recipe can use these same framework arguments without dataset-specific branches.
+
+For a public image/tool example with one-command CPU preparation and role/image mask verification, see the [InSight-doc recipe](../../../examples/insight_doc_cpt/README.md).
+
 ## Relationship to the ms-swift Baseline
 
 The implementation follows `PretrainArguments` and the generation template in the adjacent ms-swift repository: CPT disables the chat template. Qwen3.5 argument initialization also changes `all` to `all+ignore_empty_think` automatically. Select the `qwen3_5` template to match this default behavior. The Relax training runtime does not require ms-swift to be installed.

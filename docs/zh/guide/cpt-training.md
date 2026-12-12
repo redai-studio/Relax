@@ -85,6 +85,18 @@ Qwen4 图文 CPT 只需一个可选 JSON 参数控制监督范围：
 - mask 只改变监督目标，不删除输入上下文。padding 和没有下一词目标的位置仍被排除。训练与验证使用同一配置；切换 mask 会改变 loss 的分母，不能直接比较不同 mask 下的 loss。
 - 可配置 mask 要求 `cpt + multimodal` 和 Qwen4 原生编码器，目前支持文本与图片，不支持视频或音频展开。
 
+Qwen4 启动脚本复用已有双机 SFT 配置：
+
+```bash
+MODEL_DIR=/path/to/Qwen4-35B-A3B DATA_PATH=/path/to/train.jsonl \
+bash scripts/training/cpt/run-qwen4-35B-A3B-vl-cpt-16xgpu.sh \
+  --sft-cpt-loss-mask '{"image":1}'
+```
+
+脚本整条跳过超长样本，媒体格式错误默认报错。根据 processor 展开后的长度选择图像分辨率和序列容量，不要脱离媒体单独截断图片占位符。公开数据 recipe 可直接使用这些框架参数，无需添加数据集专用分支。
+
+公开图文工具轨迹的一键 CPU 预处理与角色/图片 mask 核验，见 [InSight-doc recipe](../../../examples/insight_doc_cpt/README.md)。
+
 ## 与 ms-swift 基线的关系
 
 参考相邻 ms-swift 仓库的 `PretrainArguments` 和生成模板：CPT 关闭 chat template。Qwen3.5 的参数初始化还会自动把 `all` 调整为 `all+ignore_empty_think`。选择 `qwen3_5` 模板可匹配此默认行为；Relax 训练运行时无需依赖或安装 ms-swift。
