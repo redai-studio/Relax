@@ -1166,21 +1166,35 @@ def compare_weight_fingerprints(
 
 
 def _handle_fingerprints(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
-    """Return fast GPU-native bitwise fingerprints for all parameters (~0.15s,
-    0 CPU copies)."""
+    """Return fast GPU-native bitwise fingerprints for all CUDA parameters
+    (~0.15s, 0 CPU copies).
+
+    CPU-offloaded host tables (e.g., Qwen4ExpPinnedHostEmbedding) are never
+    touched by Shard P2P and are skipped when CUDA parameters are present so
+    audit RPCs do not block hashing tens of GB in host memory.
+    """
     if torch.cuda.is_available():
         torch.cuda.synchronize()
+    params = list(model.named_parameters())
+    has_cuda = any(p.device.type == "cuda" for _, p in params)
     fps: dict[str, list[int]] = {}
-    for name, param in model.named_parameters():
+    for name, param in params:
+        if has_cuda and param.device.type != "cuda":
+            continue
         fps[name] = tensor_bitwise_fingerprint(param)
     return {"tp_rank": tp_rank, "fingerprints": fps}
 
 
 def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
-    """Zero all model parameters in-place on GPU before Shard P2P consistency-
-    check pass."""
+    """Zero all CUDA model parameters in-place before Shard P2P consistency-
+    check pass (preserving CPU-offloaded host tables untouched by Shard
+    P2P)."""
+    params = list(model.named_parameters())
+    has_cuda = any(p.device.type == "cuda" for _, p in params)
     count = 0
-    for _, param in model.named_parameters():
+    for _, param in params:
+        if has_cuda and param.device.type != "cuda":
+            continue
         param.detach().zero_()
         count += 1
     if torch.cuda.is_available():
