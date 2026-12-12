@@ -37,6 +37,7 @@ from relax.models.qwen3_8.ops.qsa_selector import (
 from relax.models.qwen3_8.ops.qsa_selector import (
     score_topk_pack as score_topk_pack,
 )
+from relax.utils.activation_replay import Values, replay_or_run
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
@@ -115,6 +116,25 @@ def select_blocks(
         return qsa_dispatch.cpu_select(
             self, q, pooled_keys, block_valid, doc_ids, positions, uniform_doc_len, output_format
         )
+
+    def compute(_capture: bool) -> Values:
+        return (_select_tiles(self, q, pooled_keys, positions, offsets, nbytes, k),)
+
+    signature = (q.shape, pooled_keys.shape, offsets, k, self.compress_ratio)
+    return replay_or_run("topk", signature, compute)[0], False
+
+
+def _select_tiles(
+    self: qsa.QSAIndexer,
+    q: Tensor,
+    pooled_keys: Tensor,
+    positions: Tensor,
+    offsets: tuple[int, ...],
+    nbytes: int,
+    k: int,
+) -> Tensor:
+    total, heads, dim = q.shape
+    n_docs, columns, _ = pooled_keys.shape
     # Like the original selector, rely on _pool_keys producing a valid prefix
     # of floor(doc_length / R) complete blocks and document-relative positions.
     # Causal visibility never exceeds that prefix, so invalid pooled-key tails
@@ -136,7 +156,6 @@ def select_blocks(
         raise ValueError("RELAX_QWEN38_QSA_SELECTOR_TILE_MIB must be positive")
     tile_bytes = _TILE_BYTES if tile_mib is None else tile_mib << 20
     tile = max(1, min(total, tile_bytes // max(1, per_query)))
-    k = min(self.block_topk, columns)
     for start_doc, end_doc, doc in zip(offsets, offsets[1:], range(n_docs)):
         if start_doc == end_doc:
             continue
@@ -166,7 +185,7 @@ def select_blocks(
             # gathers the same entries before the optional result sort.
             top = torch.topk(scores, k=min(k, visible), dim=-1, sorted=False)
             pack_topk(top.indices, top.values, selected[start:end])
-    return selected, False
+    return selected
 
 
 def indexer_forward(

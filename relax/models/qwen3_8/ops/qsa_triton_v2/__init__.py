@@ -17,6 +17,7 @@ import triton
 
 from relax.models.qwen3_8.ops import qsa_fused_attention as base
 from relax.models.qwen3_8.ops.qsa_triton_v2 import kernels as ops
+from relax.utils.activation_replay import Values, replay_or_run
 
 
 @dataclass(frozen=True)
@@ -155,10 +156,21 @@ class _Attention(torch.autograd.Function):
         config: Config,
         save_residual: bool,
     ) -> torch.Tensor:
-        out = torch.empty_like(q)
-        lse = torch.empty((q.shape[1], q.shape[0]), device=q.device, dtype=torch.float32)
-        residual = torch.empty_like(q) if save_residual else None
-        launch("fwd", q, k, v, selection, plan, query_ids, scale, config, out=out, lse=lse, out_residual=residual)
+        def compute(capture: bool) -> Values:
+            out = torch.empty_like(q)
+            lse = torch.empty((q.shape[1], q.shape[0]), device=q.device, dtype=torch.float32)
+            residual = torch.empty_like(q) if save_residual or capture else None
+            launch("fwd", q, k, v, selection, plan, query_ids, scale, config, out=out, lse=lse, out_residual=residual)
+            return out, residual, lse
+
+        # Q/K/V and the plan are rebuilt by the native checkpoint. Only the
+        # local kernel is optional. The original VJP always sees its residual.
+        out, residual, lse = replay_or_run(
+            "sparse_attention",
+            (q.shape, k.shape, q.dtype, scale, config),
+            compute,
+            required_bytes=2 * q.nbytes + 4 * q.shape[0] * q.shape[1],
+        )
         ctx.save_for_backward(q, k, v, out, residual, lse)
         ctx.args = selection, plan, query_ids, scale, config
         return out

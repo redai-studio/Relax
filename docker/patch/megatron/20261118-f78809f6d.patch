@@ -5879,10 +5879,10 @@ index c28f28d..ca8f22d 100644
                  indexer_topk_idxs_for_loss = indexer_topk_idxs.masked_fill(
 diff --git a/megatron/core/transformer/experimental_attention_variant/qsa.py b/megatron/core/transformer/experimental_attention_variant/qsa.py
 new file mode 100644
-index 0000000..282b065
+index 0000000..def77fc
 --- /dev/null
 +++ b/megatron/core/transformer/experimental_attention_variant/qsa.py
-@@ -0,0 +1,1494 @@
+@@ -0,0 +1,1499 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Qwen Sparse Attention (QSA) of Qwen4-Exp / Qwen3.8-Flash-Next.
@@ -5949,6 +5949,11 @@ index 0000000..282b065
 +    HAVE_FLEX_ATTENTION = False
 +
 +_QSA_SELECT_TILE_BYTES = 64 << 20
++
++
++def _read_host_scalar(value: Tensor):
++    """Scalar readback hook for an optional host-transfer scheduler."""
++    return value.item()
 +
 +
 +@dataclass
@@ -6102,7 +6107,7 @@ index 0000000..282b065
 +        doc = doc.clamp_min(0)
 +        positions = arange - starts[doc]
 +        max_doc_len = (
-+            int((cu[1:] - cu[:-1]).max().item())
++            int(_read_host_scalar((cu[1:] - cu[:-1]).max()))
 +            if stage2_max_doc_len is None
 +            else stage2_max_doc_len
 +        )
@@ -6240,7 +6245,7 @@ index 0000000..282b065
 +            block_valid [n_docs, n_blocks_max])``. Only complete blocks are valid.
 +        """
 +        R = self.compress_ratio
-+        n_docs = int(doc_ids.max().item()) + 1
++        n_docs = int(_read_host_scalar(doc_ids.max())) + 1
 +        n_blocks_max = max_doc_len // R
 +        D = raw_keys.shape[-1]
 +        block_of_token = positions.long() // R
@@ -6387,7 +6392,7 @@ index 0000000..282b065
 +        else:
 +            selected = torch.empty(T, nbytes, dtype=torch.uint8, device=q.device)
 +        visible = ((positions.long() + 1) // R).clamp_max(n_blocks_max)  # complete blocks per query
-+        all_selected = bool((visible <= self.block_topk).all().item())
++        all_selected = bool(_read_host_scalar((visible <= self.block_topk).all()))
 +        block_ids = torch.arange(n_blocks_max, device=q.device)
 +        # Bound scores, converted queries and the temporary scatter buffer together. The
 +        # selected-ID output remains O(T * block_topk) when requested.
@@ -12186,6 +12191,37 @@ index 24d2db1..72263ab 100644
      diagnostics[:, RouterDiagnosticChannel.AUX_ACTUAL_OVERLAP, 0] = overlap
      diagnostics[:, RouterDiagnosticChannel.VALID_TOKEN_COUNT, 0] = valid_token_count
      diagnostics[:, RouterDiagnosticChannel.TOPK_BOUNDARY_RELATIVE_MARGIN, 0] = (
+diff --git a/megatron/core/rerun_state_machine.py b/megatron/core/rerun_state_machine.py
+index cf408967bf87..5b93f1fccd4e 100644
+--- a/megatron/core/rerun_state_machine.py
++++ b/megatron/core/rerun_state_machine.py
+@@ -31,6 +31,8 @@
+ """
+
+ logger = logging.getLogger(__name__)
++# Optional scheduler hook for validation predicates that read back a CUDA scalar.
++_validation_rejected = bool
+
+ _GLOBAL_RERUN_STATE_MACHINE: Optional["RerunStateMachine"] = None
+
+@@ -568,7 +570,7 @@
+         # rejected when fatal. This is a backward-compatible behavior for infs and NaNs.
+         if self.mode == RerunMode.DISABLED:
+             result_rejected: bool = rejection_func(result)
+-            if result_rejected:
++            if _validation_rejected(result_rejected):
+                 self._log_validation_error_to_file(
+                     status=RerunValidationStatus.RERUN_DISABLED, result=result, message=message
+                 )
+@@ -645,7 +647,7 @@
+                 return
+
+             result_rejected = self.error_injector.maybe_inject() or rejection_func(result)
+-            if result_rejected:
++            if _validation_rejected(result_rejected):
+                 self.failed_validation_call = validation_call
+                 self.initial_result = result
+                 self.rerun_requested = True
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py

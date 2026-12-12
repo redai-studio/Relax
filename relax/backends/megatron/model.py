@@ -43,6 +43,7 @@ from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
 from relax.models.common.lora import finalize_lora_models
 from relax.utils import tracking_utils
+from relax.utils.activation_transfer import priority_scalar, priority_transfers
 from relax.utils.agentic_obs import agentic_obs_enabled
 from relax.utils.agentic_obs.records import OBSERVATION_DATA_FIELDS
 from relax.utils.data.stream_dataloader import MicroBatchListIterator, StreamingTQIterator
@@ -423,7 +424,7 @@ def _main_loss_has_tokens(batch: dict) -> bool:
     num_tokens = loss_mask.detach().sum()
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         torch.distributed.all_reduce(num_tokens, group=mpu.get_data_parallel_group(with_context_parallel=True))
-    return bool(num_tokens.item() > 0)
+    return bool(priority_scalar(num_tokens) > 0)
 
 
 def get_optimizer_param_scheduler(args: Namespace, optimizer: MegatronOptimizer) -> OptimizerParamScheduler:
@@ -653,6 +654,11 @@ def setup_model_and_optimizer(
             ModelType.encoder_or_decoder,
             wrap_with_ddp=role in ["actor", "critic"],
         )
+    if role == "actor" and getattr(args, "activation_offload_modules", None):
+        from .activation_offload import install
+
+        for chunk in model:
+            install(_unwrap_module(chunk), args.actor_num_gpus_per_node, modules=args.activation_offload_modules)
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
     if args.enable_mtp_training and args.sft_chunked_logits:
@@ -851,7 +857,8 @@ def _patch_gdn_for_dynamic_cp(linear_cp_mode: str | None = None) -> None:
         if cached is not None and version is not None and cached[0] is cu_seqlens and cached[1] == version:
             cu_seqlens_cpu = cached[2]
         else:
-            cu_seqlens_cpu = cu_seqlens.tolist()
+            with priority_transfers(cu_seqlens.device, "d2h"):
+                cu_seqlens_cpu = cu_seqlens.tolist()
             packed_seq_params._gdn_cu_seqlens_cpu = (cu_seqlens, version, cu_seqlens_cpu)
         _, batch, _ = hidden_states.shape
 
@@ -1382,7 +1389,7 @@ def _is_global_zero_token_step(losses_reduced: list[dict[str, object]]) -> bool:
             src=mpu.get_pipeline_model_parallel_last_rank(),
             group=mpu.get_pipeline_model_parallel_group(),
         )
-    return bool(signal.item())
+    return bool(priority_scalar(signal))
 
 
 def _prepare_mtp_training_window(
@@ -1762,6 +1769,11 @@ def train_one_step(
             decoder_seq_length=args.decoder_seq_length,
             forward_only=False,
         )
+    if getattr(args, "activation_offload_modules", None):
+        for chunk in model:
+            runtime = getattr(_unwrap_module(chunk), "_relax_activation_runtime", None)
+            if runtime is not None:
+                runtime.finish_step()
     if bind_routing_replay is not None:
         RoutingReplay.clear_all()
 
