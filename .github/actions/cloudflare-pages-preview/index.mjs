@@ -1,7 +1,7 @@
 import { readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
-const marker = '<!-- relax-ci:docs-preview -->'
+const marker = '<!-- cloudflare-pages-preview -->'
 
 function matches(pr, run) {
   return (
@@ -31,7 +31,7 @@ export async function prepare({ github, context, core }) {
   const reserved = ['functions', '_worker.js', '_headers', '_redirects', '_routes.json']
   for (const entry of readdirSync(site, { recursive: true, withFileTypes: true })) {
     if (entry.isSymbolicLink() || reserved.includes(entry.name.toLowerCase())) {
-      throw new Error('Only static documentation files can be published')
+      throw new Error('Only static files can be published')
     }
   }
   core.setOutput('number', prs[0].number)
@@ -51,7 +51,7 @@ export async function comment({ github, context, number }) {
   if (!PREVIEW_ALIAS || !PREVIEW_URL) throw new Error('Missing Pages preview URL')
   const alias = PREVIEW_ALIAS.replace(/^https:\/\//, '')
   const body = `${marker}
-[Docs preview](https://${alias}) · [Build for ${run.head_sha.slice(0, 8)}](${PREVIEW_URL})
+[Cloudflare Pages preview](https://${alias}) · [Build for ${run.head_sha.slice(0, 8)}](${PREVIEW_URL})
 
 This public site contains unreviewed content from the pull request.`
   if (previous) {
