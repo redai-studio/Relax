@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, watch } from 'vue'
-import { useRoute } from 'vitepress'
+import { useData, useRoute } from 'vitepress'
 
 const canvasRef = ref<HTMLCanvasElement | null>(null)
 const isHome = ref(false)
 const route = useRoute()
+const { isDark } = useData()
 
 let animationId: number | null = null
 
@@ -147,7 +148,7 @@ onMounted(() => {
   buildDarkGradient()
 
   function animate() {
-    // Clear canvas — transparent so body bg (#141414) shows through
+    // Clear canvas — transparent so the page background shows through
     ctx!.clearRect(0, 0, canvas!.width, canvas!.height)
 
     time += WAVE_SPEED
@@ -275,7 +276,7 @@ onMounted(() => {
     //    Bottom-to-top sweep: dark at bottom, transparent at top.
     //    As scroll progresses, the dark region rises and intensifies.
     // --------------------------------------------------
-    if (sp > 0.01) {
+    if (isDark.value && sp > 0.01) {
       const maxAlpha = 0.45
       const alpha = sp * maxAlpha
 
@@ -328,6 +329,10 @@ watch(
 </template>
 
 <style scoped>
+:root:not(.dark) .ascii-bg-canvas {
+  opacity: 0.28;
+}
+
 .ascii-bg-canvas {
   position: fixed;
   top: 0;

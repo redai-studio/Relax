@@ -58,7 +58,7 @@ const secondaryLink = 'https://github.com/redai-studio/Relax/discussions'
 
 .cta-container {
   position: relative;
-  background: rgba(19, 19, 22, 0.8);
+  background: var(--home-surface);
   padding: 48px;
   border-radius: 12px;
   border: 1px solid rgba(72, 71, 75, 0.1);
@@ -84,7 +84,7 @@ const secondaryLink = 'https://github.com/redai-studio/Relax/discussions'
   font-family: "Space Grotesk", sans-serif;
   font-size: 2.2rem;
   font-weight: 700;
-  color: #f0edf1;
+  color: var(--home-text);
   margin-bottom: 20px;
 }
 
@@ -104,7 +104,7 @@ const secondaryLink = 'https://github.com/redai-studio/Relax/discussions'
   position: relative;
   font-family: "Manrope", sans-serif;
   font-size: 1.125rem;
-  color: #acaaae;
+  color: var(--home-muted);
   max-width: 560px;
   margin: 0 auto 40px;
   line-height: 1.6;
@@ -144,24 +144,24 @@ const secondaryLink = 'https://github.com/redai-studio/Relax/discussions'
   transform: scale(0.95);
 }
 
-.cta-btn--primary {
-  background: #e8384a;
+.dark .cta-btn--primary {
+  background: var(--home-accent);
   color: #ffffff;
 }
 
-.cta-btn--primary:hover {
+.dark .cta-btn--primary:hover {
   filter: brightness(1.1);
   box-shadow: 0 0 24px rgba(232, 56, 74, 0.3);
 }
 
 .cta-btn--secondary {
   background: transparent;
-  color: #f0edf1;
+  color: var(--home-text);
   border: 1px solid rgba(72, 71, 75, 0.6);
 }
 
 .cta-btn--secondary:hover {
-  background: rgba(37, 37, 42, 0.6);
+  background: rgba(var(--home-ink), 0.06);
   border-color: rgba(72, 71, 75, 0.9);
 }
 </style>
