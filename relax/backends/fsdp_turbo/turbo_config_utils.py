@@ -158,6 +158,8 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
 def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, native_cp: bool = False) -> None:
     """Reject unsupported FSDPTurbo plans.
 
+    Qwen4 GRPO supports chunked projection with TP=1 and CP=1.
+
     Ulysses CP is SFT-only: Relax feeds whole batches and the model forward
     must shard internally, either natively (``native_cp``) or via
     ``module_patches``. Qwen4 SFT chunked projection also supports Ulysses,
@@ -168,8 +170,8 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
     if int(getattr(distributed, "kda_p2p_parallel_size", 1) or 1) > 1:
         raise ValueError("fsdp_turbo does not support KDA P2P; keep distributed.kda_p2p_parallel_size=1.")
     if getattr(config.memory, "chunk_loss", False):
-        if not allow_cp or not native_cp:
-            raise ValueError("Relax chunk loss currently requires Qwen4 Exp SFT.")
+        if not native_cp:
+            raise ValueError("Relax chunk loss currently requires Qwen4 Exp.")
         if any(
             int(getattr(distributed, field, 1) or 1) != 1
             for field in (
