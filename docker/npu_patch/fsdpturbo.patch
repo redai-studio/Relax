@@ -1009,3 +1009,110 @@ index 2dc4746..d1318b9 100644
          block_budget: tl.constexpr,
          compress_ratio: tl.constexpr,
          BLOCK_T: tl.constexpr,
+diff --git a/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py b/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py
+--- a/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py
++++ b/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py
+@@ -283,13 +283,13 @@
+     def __init__(self, custom_check_fn: Optional[Callable] = None, backend=None):
+         self.key_to_swap_tensor = getattr(self, "key_to_swap_tensor", {})
+         self.tensor_key_to_ = getattr(self, "tensor_key_to_", {})
+-        self._key_manager = getattr(self, "_key_manager", None) or TensorKeyManager()
++        self._key_managers = defaultdict(TensorKeyManager)
+         self._d2h_stream: Optional[torch.Stream] = getattr(self, "_d2h_stream", None)
+         self._h2d_stream: Optional[torch.Stream] = getattr(self, "_h2d_stream", None)
+         self.custom_check_fn = custom_check_fn
+
+         self._backend = backend
+-        self._last_packed_layer = getattr(self, "_last_packed_layer", None)
++        self._last_packed_layers: Dict[str, int] = {}
+         if self._backend is not None:
+             self._backend.set_streams(self.d2h_stream, self.h2d_stream)
+
+@@ -301,20 +301,22 @@
+         """
+         self.custom_check_fn = fn
+
+-    def swap_out_cur_and_release_prev(self, tensor: torch.Tensor, layer_idx: int, layer_nums: int):
++    def swap_out_cur_and_release_prev(
++        self, tensor: torch.Tensor, layer_idx: int, layer_nums: int, *, module_tag: str = "default"
++    ):
+         """async swap out current layer and release previous layer"""
+         if self._backend is not None and layer_idx == 0:
+             self._backend.drain_loads()
+
+-        prev_layer = self._last_packed_layer
++        prev_layer = self._last_packed_layers.get(module_tag)
+         if prev_layer is not None and layer_idx > prev_layer:
+-            self.release_device_tensor(prev_layer)
+-        self._last_packed_layer = layer_idx
++            self.release_device_tensor(module_tag, prev_layer)
++        self._last_packed_layers[module_tag] = layer_idx
+
+         if not is_valid_for_swap(tensor, self.custom_check_fn):
+             return tensor
+
+-        tensor_key, _ = self.get_swap_key(layer_idx)
++        tensor_key = self.get_swap_key(module_tag, layer_idx)
+         swap_tensor = SwapTensor(tensor, tensor_key, self._backend)
+
+         # The last layer does not need to swap because it will be used in backward soon.
+@@ -343,8 +345,8 @@
+                 self.key_to_swap_tensor.pop(tensor.key)
+
+             if prefetch:
+-                tensor_layer_idx, tensor_idx = tensor.key
+-                self.prefetch_tensors(tensor_layer_idx, tensor_idx, h2d_stream, d2h_stream)
++                module_tag, tensor_layer_idx, tensor_idx = tensor.key
++                self.prefetch_tensors(module_tag, tensor_layer_idx, tensor_idx, h2d_stream, d2h_stream)
+         else:
+             result = tensor
+
+@@ -352,28 +354,30 @@
+             self._backend.drain_loads()
+         return result
+
+-    def get_swap_key(self, layer_idx):
+-        return self._key_manager.get_key(layer_idx)
++    def get_swap_key(self, module_tag, layer_idx):
++        key, _ = self._key_managers[module_tag].get_key(layer_idx)
++        return (module_tag, *key)
+
+     def exist(self, key):
+         return key in self.key_to_swap_tensor
+
+-    def release_device_tensor(self, layer_idx):
++    def release_device_tensor(self, module_tag, layer_idx):
+         for tensor_key, swap_tensor in self.key_to_swap_tensor.items():
+-            if tensor_key[0] == layer_idx:
++            if tensor_key[:2] == (module_tag, layer_idx):
+                 swap_tensor.wait_d2h_finished(self.d2h_stream, True)
+
+-    def prefetch_tensors(self, layer_idx, tensor_idx, h2d_stream, d2h_stream):
++    def prefetch_tensors(self, module_tag, layer_idx, tensor_idx, h2d_stream, d2h_stream):
+         """Prefetch tensors to device memory.
+
+         Args:
++            module_tag: Module family that owns the saved tensors.
+             layer_idx: Current layer index.
+             tensor_idx: Current tensor index.
+             h2d_stream: Stream for host-to-device transfers.
+             d2h_stream: Stream for device-to-host transfers.
+         """
+-        prefetch_keys = self._key_manager.get_prefetch_keys(layer_idx, tensor_idx)
+-        for prefetch_key in prefetch_keys:
++        for key in self._key_managers[module_tag].get_prefetch_keys(layer_idx, tensor_idx):
++            prefetch_key = (module_tag, *key)
+             if self.exist(prefetch_key):
+                 swap_tensor = self.key_to_swap_tensor.pop(prefetch_key)
+                 if self._backend is None:
+@@ -451,7 +455,9 @@
+         """Enter the context and set up swap hooks."""
+
+         def _on_save_for_backward(tensor):
+-            swap_tensor = self.swap_handler.swap_out_cur_and_release_prev(tensor, self.layer_idx, self.layer_nums)
++            swap_tensor = self.swap_handler.swap_out_cur_and_release_prev(
++                tensor, self.layer_idx, self.layer_nums, module_tag=self.module_tag
++            )
+             return swap_tensor
+
+         def _on_get_saved_tensor(tensor) -> torch.Tensor:

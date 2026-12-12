@@ -864,3 +864,25 @@ RAY_NO_WAIT=1 CKPT=/path/to/gemma4 PROMPT_DATA=/path/to/image-messages.jsonl \
 视觉特征在唯一一次 sequence-parallel scatter 前写入 embedding。processor 插入的图像分隔符和展开的图像 tokens 均不参与 loss。注意力遵循 [Transformers 5.16 Gemma4 mask](https://github.com/huggingface/transformers/blob/v5.16.0/src/transformers/models/gemma4/modeling_gemma4.py)：全局层保持因果；当 `use_bidirectional_attention="vision"` 时，滑窗层采用 `(因果 OR 同图像) AND 滑动窗口`。不同 packed 样本之间保持隔离。
 
 适配器支持 CP1、PP1 的图像输入；音频、视频和 MoE VL 接入不在此 profile 范围内。建议保留默认超长策略 `skip`，保证图像 features 与 tokens 对齐。整模 CUDA 数值一致性、TP8 图像训练、64K 显存／稳定性及训练后视觉权重导出仍需在目标环境验证；CPU 适配器测试仅验证接口与梯度链路。
+
+### FSDPTurbo Profiling
+
+Relax的FSDPTurbo训练后端直接读取`--turbo-config`中的`run.profile`。例如，用以下配置只采集全局rank 0的第5个训练步。
+
+```yaml
+run:
+  profile:
+    enabled: true
+    ranks: [0]
+    wait_steps: 0
+    warmup_steps: 0
+    active_steps: 1
+    repeat: 1
+    skip_first: 4
+    output_dir: ./profile
+    record_shapes: false
+    profile_memory: false
+    with_stack: false
+```
+
+按actor完成的训练步推进采集，每步可包含多个微批。`ranks: null`采集全部全局rank，`ranks: []`不采集。`output_dir`相对于训练进程工作目录，也可以使用所有采集rank可写的绝对路径。开启`run.profile.enabled`后使用Turbo调度，旧的`RELAX_PROFILE_MB`微批调试路径停用。
