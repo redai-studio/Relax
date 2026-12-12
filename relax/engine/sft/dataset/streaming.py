@@ -631,7 +631,7 @@ class SFTStreamingDataset:
                     label_key,
                     multimodal_keys if cpt_template != "multimodal" else None,
                     conversation_key_map if cpt_template != "multimodal" else None,
-                    tool_key,
+                    tool_key if cpt_template != "multimodal" else None,
                     system_prompt,
                     apply_chat_template_kwargs if cpt_template != "multimodal" else None,
                     loss_last_turn_only,
@@ -1173,12 +1173,19 @@ class SFTStreamingDataset:
             }
             if effective_kwargs.get("add_generation_prompt") or effective_kwargs.get("add_non_thinking_prefix"):
                 raise ValueError("Multimodal CPT cannot append generation prompts")
-            # Use exactly the processor's rendered text, including user turns.
-            text = render_to_text(
-                sample, tokenizer=self.tokenizer, apply_chat_template_kwargs=self.apply_chat_template_kwargs
-            )
-            cpt_rendered_text = text
-            short_ids = torch.tensor(self.tokenizer.encode(text, add_special_tokens=False), dtype=torch.long)
+            if qwen4_chat_encoder(self.tokenizer) is not None:
+                # Preserve native token provenance: literal control strings are text.
+                short_ids, _ = render_with_loss_mask(
+                    sample, tokenizer=self.tokenizer, apply_chat_template_kwargs=self.apply_chat_template_kwargs
+                )
+            else:
+                # Use exactly the processor's rendered text, including user turns.
+                cpt_rendered_text = render_to_text(
+                    sample, tokenizer=self.tokenizer, apply_chat_template_kwargs=self.apply_chat_template_kwargs
+                )
+                short_ids = torch.tensor(
+                    self.tokenizer.encode(cpt_rendered_text, add_special_tokens=False), dtype=torch.long
+                )
             short_mask = mask_cpt_media_tokens(short_ids, self.tokenizer, self._pad_token_ids)
         elif self.training_mode == "cpt":
             short_ids, short_mask = render_cpt(sample, tokenizer=self.tokenizer, template=self.cpt_template)
@@ -1214,7 +1221,7 @@ class SFTStreamingDataset:
         if has_multimodal_content(sample):
             if sft_processor_text is not None:
                 rendered_text = sft_processor_text
-            elif self.training_mode != "cpt" and (encoder_cls := qwen4_chat_encoder(self.tokenizer)) is not None:
+            elif (encoder_cls := qwen4_chat_encoder(self.tokenizer)) is not None:
                 if any(m.role == "tool" and m.tool_call_id is not None for m in sample.messages):
                     # Native encoding reorders correlated tool results into call order.
                     messages = encoder_cls(self.tokenizer).normalize_messages(qwen4_chat_messages(sample))
