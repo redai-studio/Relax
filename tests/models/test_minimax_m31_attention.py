@@ -31,7 +31,10 @@ def test_packed_minimax_msa_matches_dense_masked_attention_and_gradients(cp_size
         torch.randn(bounds[-1], heads, head_dim, device=device, dtype=torch.bfloat16, generator=generator)
         for heads in (4, 2, 2)
     ]
-    q, k, v = (tensor.requires_grad_() for tensor in (q, k, v))
+    q.requires_grad_()
+    # Production reduces dK/dV in FP32. Accumulate simulated ranks on FP32
+    # leaves too, while keeping each attention call and its inputs in BF16.
+    k, v = k.float().requires_grad_(), v.float().requires_grad_()
     actual = torch.empty_like(q)
     for cp_rank in range(cp_size):
         # Independent zigzag layout, including a document whose chunk boundary
@@ -57,7 +60,7 @@ def test_packed_minimax_msa_matches_dense_masked_attention_and_gradients(cp_size
             block_size,
         )
         core = SimpleNamespace(_owner=SimpleNamespace(_msa_block_form=form), softmax_scale=scale)
-        part = MiniMaxM3SparseCoreAttention.forward(core, q[query_ids], k, v)
+        part = MiniMaxM3SparseCoreAttention.forward(core, q[query_ids], k.to(q.dtype), v.to(q.dtype))
         actual = actual.index_copy(0, query_ids, part.view_as(q[query_ids]))
 
     ref_q, ref_k, ref_v = (tensor.detach().double().requires_grad_() for tensor in (q, k, v))
