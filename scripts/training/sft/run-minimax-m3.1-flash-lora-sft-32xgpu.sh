@@ -5,13 +5,16 @@
 # Convert a complete official checkpoint to BF16:
 # python scripts/tools/convert_minimax_m3_to_bf16.py --model-dir "$MODEL_DIR/MiniMax-M3.1-Flash" \
 #   --save-dir "$MODEL_DIR/MiniMax-M3.1-Flash-BF16" --device cpu
-# Provide "$DATA_DIR/minimax-m3.1-flash-sft.jsonl" with messages and optional tools.
-# For image training, use <image> in messages, include corresponding paths in
-# images, and set MULTIMODAL_KEYS='{"image":"images"}'.
+# TRAIN_FILE is relative to DATA_DIR and defaults to minimax-m3.1-flash-sft.jsonl.
+# JSONL rows use OpenAI messages and optional tools. For tool turns, put calls in
+# assistant.tool_calls before the tool replies. Inline JSON in content is plain text.
+# For images, match each <image> in messages to a path in images, in order.
+# With MODEL_DIR, DATA_DIR, SAVE_DIR and RAY_ADDRESS set, run image SFT with
+#   TRAIN_FILE=train.jsonl MULTIMODAL_KEYS='{"image":"images"}' EXP_NAME=minimax-image-lora \
+#     bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-minimax-m3.1-flash-lora-sft-32xgpu.sh
 # For context parallelism, set SFT_CONTEXT_PARALLEL_SIZE and a compatible
 # SFT_CONTEXT_LENGTH. The default per-GPU token budget is context length / CP.
 # Use a fresh EXP_NAME for a new run.
-# Launch through scripts/entrypoint/ray-job.sh.
 set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
@@ -56,7 +59,7 @@ LORA_ARGS=(
 )
 SFT_ARGS=(
    --loss-type sft
-   --prompt-data "${DATA_DIR}/minimax-m3.1-flash-sft.jsonl"
+   --prompt-data "${DATA_DIR}/${TRAIN_FILE:-minimax-m3.1-flash-sft.jsonl}"
    --input-key messages
    --tool-key tools
    --seq-length "$CONTEXT_LENGTH"
