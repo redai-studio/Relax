@@ -18,7 +18,7 @@ Qwen3.5-35B-A3B当前验证通过的配置冻结视觉主干，继续训练merge
 
 ## 环境与目录
 
-先按 [Relax 安装说明](../../README.md) 准备训练环境，并将初始模型的 HF 权重放到 `HF_CHECKPOINT`。以下命令均在仓库根目录执行；训练需要可用的 8 GPU Ray 环境，评测可单独部署模型服务。
+先按 [Relax 安装说明](../../README.md) 准备训练环境，并将初始模型的 HF 权重放到 `HF_CHECKPOINT`。以下命令均在仓库根目录执行。Qwen 示例使用 8 GPU Ray 环境，评测可单独部署模型服务。MiniMax 的卡数与数据准备见[专用步骤](#minimax-语言侧全参-sft)。
 
 ```bash
 export MODEL_DIR=/path/to/models
@@ -59,6 +59,29 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
 ```
 
 模型脚本会先审计数据，再进行完整轨迹 SFT。并行度、重算和 batch 参数可通过脚本支持的环境变量设置。默认每 200 步及最后一步保存 checkpoint，保留最近一份 native 和 HF 导出；最终 HF 权重位于 `${SAVE_DIR}/${EXP_NAME}/final-hf-<step>`。
+
+### MiniMax 语言侧全参 SFT
+
+[40 卡脚本](scripts/run-minimax-m3.1-flash-40xgpu.sh) 从 MiniMax-M3.1-Flash BF16 基座训练全部 60 层语言模型，不使用 LoRA。视觉塔和投影层冻结，仍使用图片输入。稀疏注意力的离散索引器沿用模型的固定参数。该脚本只运行 SFT，不运行下方的 V\*Bench 评测。
+
+使用上面第 1 步准备的七域数据。MiniMax 需要结构化的工具调用。以下转换保留原始切分、样本 ID、图片路径和工具回复，将助手的内联调用和推理分别写入 `tool_calls` 和 `reasoning_content`。输出使用新目录，续训时直接复用。
+
+```bash
+python3 examples/opensearch_vl/tools/structure_messages.py \
+  --source "${DATA_DIR}/opensearch_vl/32k" \
+  --output "${DATA_DIR}/opensearch_vl/minimax"
+```
+
+将完整 BF16 模型放在 `${MODEL_DIR}/MiniMax-M3.1-Flash-BF16`。如需转换，请使用 [BF16 转换脚本](../../scripts/tools/convert_minimax_m3_to_bf16.py)。在已启动的 5 台 8 卡 H800 Ray 集群上设置 `RAY_ADDRESS` 为 Ray Jobs 服务地址，从仓库根目录运行。
+
+```bash
+export EXP_NAME=minimax-m3.1-flash-opensearch-vl-32k-40xgpu
+bash scripts/entrypoint/ray-job.sh examples/opensearch_vl/scripts/run-minimax-m3.1-flash-40xgpu.sh
+```
+
+全局批量为 32，序列上限为 32K。TP4、PP5、CP2、EP8，每卡 token 预算为 16K。Adam 优化器状态卸载到 CPU，梯度使用 FP32。默认训练 1 个 epoch，每 100 步验证一次，每 200 步和末步保存原生检查点，保留最新一份。复用 `SAVE_DIR` 和 `EXP_NAME` 可从该检查点恢复。
+
+默认记录 TensorBoard 和 ClearML。若各节点已安装 SwanLab 并完成登录，设置 `ENABLE_SWANLAB=1` 和 `SWANLAB_WORKSPACE` 可同步训练标量，项目名由 `SWANLAB_PROJ_NAME` 指定，默认为 `Relax-opensearch-vl`。
 
 ## 3. 评测基座与 SFT 模型
 

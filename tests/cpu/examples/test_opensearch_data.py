@@ -127,6 +127,31 @@ def test_prepare_cli_retains_long_rows_without_a_model(tmp_path, prepare, archiv
     assert (domain / "images").exists() is not archived
 
 
+def test_structure_messages_preserves_preamble_and_tool_exchange(monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    from structure_messages import structure_messages
+
+    messages = [
+        {
+            "role": "assistant",
+            "content": '<think>Look up.</think><tool_call>{"name":"search","arguments":{"q":"a"}}</tool_call>',
+        },
+        {"role": "tool", "content": "<image> <think>quoted text</think>"},
+        {"role": "assistant", "content": "Found. <think>Check.</think>\n<response>A</response>"},
+    ]
+    structure_messages(messages)
+    assert messages == [
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "Look up.",
+            "tool_calls": [{"type": "function", "function": {"name": "search", "arguments": {"q": "a"}}}],
+        },
+        {"role": "tool", "content": "<image> <think>quoted text</think>"},
+        {"role": "assistant", "content": "Found. \n<response>A</response>", "reasoning_content": "Check."},
+    ]
+
+
 def test_zip_and_file_images_have_identical_normalized_pixels(tmp_path, prepare):
     domain = tmp_path / "fvqa"
     (domain / "images").mkdir(parents=True)
