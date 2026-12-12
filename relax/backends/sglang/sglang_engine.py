@@ -484,9 +484,7 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
     # The health flush is an ADMIN_OPTIONAL endpoint, so use the same effective
     # admin key here instead of sending a bare/invalid bearer token.
     api_key = (
-        getattr(server_args, "admin_api_key", None)
-        or os.environ.get("SGLANG_ADMIN_API_KEY")
-        or server_args.api_key
+        getattr(server_args, "admin_api_key", None) or os.environ.get("SGLANG_ADMIN_API_KEY") or server_args.api_key
     )
     _wait_server_healthy(
         base_url=server_args.url(),
