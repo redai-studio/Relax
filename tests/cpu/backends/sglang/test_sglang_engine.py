@@ -129,7 +129,10 @@ def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglan
 
 
 @pytest.mark.parametrize("node_rank", [0, 1])
-def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeypatch, sglang_engine_module, node_rank):
+@pytest.mark.parametrize("probe_dir", [None, "scheduler-roster"])
+def test_launch_server_process_returns_owned_process_and_only_head_waits(
+    monkeypatch, sglang_engine_module, node_rank, probe_dir
+):
     module = sglang_engine_module
     events = []
 
@@ -146,11 +149,11 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     server_args = SimpleNamespace(node_rank=node_rank, url=lambda: "http://worker:8000", api_key="api_key")
 
-    assert module.launch_server_process(server_args) is process
+    assert module.launch_server_process(server_args, probe_dir=probe_dir) is process
 
     multiprocessing.set_start_method.assert_called_once_with("spawn", force=True)
     multiprocessing.Process.assert_called_once_with(
-        target=module._launch_server_with_patches, args=(server_args, 123, False)
+        target=module._launch_server_with_patches, args=(server_args, 123, False, probe_dir)
     )
     process.start.assert_called_once_with()
     if node_rank == 0:

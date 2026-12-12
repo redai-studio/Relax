@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -63,6 +64,7 @@ def rollout_backend(monkeypatch):
     backend._is_pp_src_rank = True
     backend.args = SimpleNamespace(num_experts=4, qwen_ple_skip_frozen_sync=False)
     backend.param_filter = WeightSyncFilter(backend.args, [])
+    backend._raw_sync_world_size = backend._raw_target_world_size = 1
     backend.quantization_config = None
     backend.rollout_engines = {0: Mock()}
     backend.rollout_topology = {0: {"metadata": {"weight_versioned_hicache": True}}}
@@ -123,6 +125,123 @@ def test_quantized_adapter_delta_does_not_restore_or_repack_frozen_base(rollout_
     events.clear()
     backend.update_weights_for_rollout(rollout_only=True)
     assert events == [("/pause_generation", None), "flush", "adapter", ("/continue_generation", None)]
+
+
+@pytest.mark.parametrize("fully_async", [False, True])
+def test_full_streams_offloaded_ple_and_uses_main_filter_bootstrap(rollout_backend, monkeypatch, fully_async):
+    from relax.utils import distributed_utils
+
+    backend, _, _ = rollout_backend
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
+    monkeypatch.setattr(device_direct.dist, "get_global_rank", lambda group, rank: rank)
+    name = "module.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    table = torch.arange(8).reshape(4, 2)
+    backend.device = torch.device("cpu")
+    backend._use_bridge = True
+    backend._weights_getter = lambda: {name: table}
+    del backend._named_params_and_buffers  # Use the real hybrid snapshot iterator.
+    backend._live_param_global_names = {name}
+    backend._megatron = SimpleNamespace(mpu=Mock())
+    backend._rollout_bucket_splitter = None
+    backend._bridge_converter = Mock()
+    sent = []
+
+    def iter_ple_shards(param_name, rows):
+        assert param_name == name
+        assert rows is table
+        yield "shard0", rows[:2]
+        yield "shard1", rows[2:]
+
+    backend._bridge_converter.iter_ple_shards = iter_ple_shards
+    backend._update_bucket_weights_from_distributed = lambda tensors, **kw: sent.extend(tensors)
+    backend.args.fully_async, backend.args.hybrid, backend.args.bf16 = fully_async, not fully_async, True
+    backend._lora_enabled = False
+    if fully_async:
+        monkeypatch.setattr(distributed_utils, "get_gloo_group", device_direct.get_gloo_group)
+        monkeypatch.setattr(device_direct.dist, "get_world_size", lambda group: 1)
+        monkeypatch.setattr(
+            device_direct.dist, "all_gather_object", lambda rows, data, **kw: rows.__setitem__(0, data)
+        )
+        monkeypatch.setattr(device_direct.ray, "get", lambda refs: refs)
+        projection = torch.nn.Parameter(torch.ones(2))
+        backend.device = torch.device("cpu")
+        backend.args.update_weight_buffer_size = 1024
+        model = torch.nn.Module()
+        owner = model
+        for part in name.split(".")[:-1]:
+            owner.add_module(part, torch.nn.Module())
+            owner = getattr(owner, part)
+        owner.register_buffer("weight", table)
+        backend.args.qwen_ple_skip_frozen_sync = True
+        backend.param_filter = WeightSyncFilter(backend.args, [model])
+        backend._weights_getter = lambda: {name: table, "proj": projection}
+        backend._bridge_converter.convert = lambda key, value: [(key, value)]
+        backend._megatron.all_gather_param = lambda args, key, value: value
+        backend._megatron.mpu.get_pipeline_model_parallel_rank.return_value = 0
+        backend._rollout_topology_signature = {(0, "host", 80, 1, "engine")}
+    backend.update_weights_for_rollout(rollout_only=True)
+    all_names = ["shard0", "shard1"] + (["proj"] if fully_async else [])
+    assert [key for key, _ in sent] == all_names
+    torch.testing.assert_close(torch.cat([shard for _, shard in sent[:2]]), table)
+    if fully_async:
+        sent.clear()
+        backend.update_weights_for_rollout(rollout_only=True)
+        assert [key for key, _ in sent] == ["proj"]
+        sent.clear()
+        # A new raw consumer must receive the table along with the rollout.
+        raw = []
+        backend._weights_getter = lambda: {"proj": projection, name: table}
+        backend._raw_target_world_size = 2
+        backend._update_bucket_weights_from_distributed_for_actor_fwd_ref = raw.extend
+        backend._finish_actor_fwd_ref_sync = lambda: None
+        backend.update_weights_for_rollout()
+        assert [key for key, _ in raw] == ["proj", name]
+        assert [key for key, _ in sent] == ["proj", "shard0", "shard1"]
+        backend.param_filter.reset("rollout")
+        sent.clear()
+        raw.clear()
+        backend.update_weights_for_rollout()
+        assert [key for key, _ in raw] == ["proj", name]
+        assert [key for key, _ in sent] == ["proj", "shard0", "shard1"]
+
+
+@pytest.mark.parametrize("has_raw_recipient", [False, True])
+def test_delta_publication_gathers_raw_weights_only_for_consumers(rollout_backend, monkeypatch, has_raw_recipient):
+    from relax.backends.sglang.sglang_engine import _sglang_has_weight_update_session
+    from relax.utils import distributed_utils
+
+    backend, events, _ = rollout_backend
+    monkeypatch.setattr(distributed_utils, "get_gloo_group", device_direct.get_gloo_group)
+    backend._skip_empty_actor_fwd_ref_sync = not has_raw_recipient
+    backend._weights_getter = Mock()
+    backend.args.offload_rollout = False
+    backend.args.update_weight_buffer_size = 1024
+    backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
+    backend.param_filter.complete(("rollout", "raw"))
+    backend._delta_rollout_recipients = lambda: (True, [backend.rollout_engines[0]], [1])
+    backend.delta_exporter = SimpleNamespace(
+        config=SimpleNamespace(receive_overlap=False, auto_select=False),
+        synchronize=lambda *args, **kwargs: events.append("delta"),
+        finish_delivery=lambda: events.append("finish_delta"),
+    )
+    weight = torch.tensor([1.25])
+    backend._named_params_and_buffers = Mock(return_value=[("weight", weight)])
+    backend._megatron = SimpleNamespace(all_gather_param=lambda args, name, value: value)
+    raw_weights = []
+    backend._update_bucket_weights_from_distributed_for_actor_fwd_ref = raw_weights.extend
+    backend._finish_actor_fwd_ref_sync = lambda: events.append("finish_raw")
+
+    backend.update_weights_for_rollout()
+
+    assert backend._named_params_and_buffers.call_count == int(has_raw_recipient)
+    assert raw_weights == ([("weight", weight)] if has_raw_recipient else [])
+    expected = [("/pause_generation", None), "flush"]
+    if _sglang_has_weight_update_session():
+        expected.append(("/begin_weight_update", None))
+    expected += ["push", "delta", "finish_raw"] if has_raw_recipient else ["delta"]
+    if _sglang_has_weight_update_session():
+        expected.append(("/end_weight_update", None))
+    assert events == [*expected, ("/continue_generation", None), "finish_delta"]
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -234,6 +353,30 @@ def test_replacement_sync_requires_every_pp_source_and_expected_engine(
         ) == ["A", "B"]
     assert len(broadcasts) == 2
     client._backend.update_weights_for_rollout.assert_called_once_with(True, False)
+
+
+@pytest.mark.parametrize("certified", [True, False])
+def test_dcs_binds_only_the_current_head_and_its_sibling_owners(monkeypatch, certified):
+    backend = object.__new__(device_direct.DeviceDirectBackend)
+    backend.args = SimpleNamespace(rollout_http_timeout=5)
+    backend.rollout_manager = Mock()
+    head, peer = Mock(), Mock()
+    head._actor_id.hex.return_value = "logical-head"
+    head.bind_delta_engine_owners.remote.return_value = certified
+    backend.rollout_manager.get_delta_engine_owners.remote.return_value = [head, peer]
+    monkeypatch.setattr(device_direct, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(device_direct.dist, "get_rank", lambda **kw: 0)
+    monkeypatch.setattr(device_direct.dist, "get_process_group_ranks", lambda group: [0, 1])
+    monkeypatch.setattr(device_direct.dist, "broadcast_object_list", lambda *a, **kw: None)
+    monkeypatch.setattr(device_direct.ray, "get", lambda obj, timeout: obj)
+    metadata = dict(actor_id="logical-head", delta_tp_nodes=2)
+    expected = {"logical-head"} if certified else set()
+    assert backend._bind_delta_tp_engines([metadata]) == expected
+    head.bind_delta_engine_owners.remote.assert_called_once_with([head, peer], timeout=5)
+    assert not peer.bind_delta_engine_owners.remote.called
+    backend.rollout_manager.get_delta_engine_owners.remote.return_value = [peer, head]
+    with pytest.raises(RuntimeError, match="registration disagrees"):
+        backend._bind_delta_tp_engines([metadata])
 
 
 @pytest.mark.parametrize("rank", [0, 1])
