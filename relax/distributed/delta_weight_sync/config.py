@@ -32,6 +32,7 @@ class DeltaSyncConfig:
     sender_pipeline: bool = True
     coalesce_delta_frames: bool = True
     verify_every: int = 0
+    auto_select: bool = True
 
     @classmethod
     def load(cls, source: str | Path | Mapping[str, Any]) -> DeltaSyncConfig:
@@ -83,7 +84,7 @@ class DeltaSyncConfig:
                 raise ValueError(f"Delta setting {name} must be a nonnegative integer")
         if self.staging_budget_bytes > self.receiver_gpu_budget_bytes:
             raise ValueError("staging_budget_bytes exceeds receiver_gpu_budget_bytes")
-        for name in ("full_only", "sender_pipeline", "coalesce_delta_frames"):
+        for name in ("full_only", "sender_pipeline", "coalesce_delta_frames", "auto_select"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"Delta setting {name} must be boolean")
         if self.transport not in ("nccl_socket", "nccl", "gloo"):

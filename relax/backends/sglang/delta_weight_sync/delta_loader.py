@@ -21,7 +21,7 @@ import os
 import time
 import zlib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from typing import Any
 
@@ -61,6 +61,8 @@ class _DeltaReceiverState:
     active: _ActivePublication | None = None
     committed_version: str | None = None
     triton_warmed: bool = False
+    native_catalog: dict[str, tuple[list[int], str]] = field(default_factory=dict)
+    native_version: str | None = None
 
 
 def encode_command(op: str, payload: Mapping[str, Any] | None = None) -> list[tuple[str, torch.Tensor]]:
@@ -334,7 +336,23 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
             _release_active(state)
             seed = bool(cmd["seed"])
             base = cmd.get("base")
-            if not seed and base != state.committed_version:
+            if not seed and bool(cmd.get("adopt_native_base", False)):
+                exp_digest = cmd.get("expected_schema_digest")
+                exp_count = int(cmd.get("expected_schema_count", -1))
+                if (
+                    not state.native_catalog
+                    or state.native_version != base
+                    or len(state.native_catalog) != exp_count
+                    or schema_digest(state.native_catalog) != exp_digest
+                ):
+                    raise RuntimeError(
+                        "Cannot adopt native FULL base: "
+                        f"expected version={base!r} count={exp_count} digest={exp_digest!r}, "
+                        f"receiver has version={state.native_version!r} count={len(state.native_catalog)}"
+                    )
+                _maybe_warmup_triton(model, state, device)
+                state.committed_version = str(base) if base is not None else None
+            elif not seed and base != state.committed_version:
                 raise RuntimeError(
                     f"Delta base version mismatch: sender expects {base!r}, receiver has {state.committed_version!r}"
                 )
@@ -430,3 +448,45 @@ def install_reply_forwarder(manager_type: type | None = None) -> None:
 
     wrapped._relax_delta_reply_forwarder = True
     setattr(manager_type, "update_weights_from_tensor", wrapped)
+    _install_native_catalog_observer(manager_type)
+
+
+def _install_native_catalog_observer(manager_type: type) -> None:
+    """Record native distributed FULL parameter metadata so auto_select can
+    adopt the native baseline without touching SGLang patches."""
+    orig_dist = getattr(manager_type, "update_weights_from_distributed", None)
+    if orig_dist is not None and not getattr(orig_dist, "_relax_delta_catalog_observer", False):
+
+        @wraps(orig_dist)
+        def wrapped_dist(self: Any, recv_req: Any, *args: Any, **kwargs: Any) -> Any:
+            result = orig_dist(self, recv_req, *args, **kwargs)
+            ok = result[0] if isinstance(result, tuple) else getattr(result, "success", False)
+            if ok:
+                names = getattr(recv_req, "names", None) or ()
+                shapes = getattr(recv_req, "shapes", None) or ()
+                dtypes = getattr(recv_req, "dtypes", None) or ()
+                version = getattr(recv_req, "weight_version", None)
+                for model in _resolve_manager_models(self):
+                    st = _get_state(model)
+                    for name, shape, dtype in zip(names, shapes, dtypes, strict=False):
+                        st.native_catalog[str(name)] = ([int(x) for x in shape], str(dtype).removeprefix("torch."))
+                    if version is not None:
+                        st.native_version = str(version)
+            return result
+
+        wrapped_dist._relax_delta_catalog_observer = True
+        setattr(manager_type, "update_weights_from_distributed", wrapped_dist)
+
+    orig_ver = getattr(manager_type, "record_weight_version_after_update", None)
+    if orig_ver is not None and not getattr(orig_ver, "_relax_delta_version_observer", False):
+
+        @wraps(orig_ver)
+        def wrapped_ver(self: Any, weight_version: Any, *args: Any, **kwargs: Any) -> Any:
+            result = orig_ver(self, weight_version, *args, **kwargs)
+            if weight_version is not None:
+                for model in _resolve_manager_models(self):
+                    _get_state(model).native_version = str(weight_version)
+            return result
+
+        wrapped_ver._relax_delta_version_observer = True
+        setattr(manager_type, "record_weight_version_after_update", wrapped_ver)

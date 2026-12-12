@@ -31,6 +31,7 @@ memory_weight_sync_config:
   sender_pipeline: true
   coalesce_delta_frames: true
   verify_every: 0
+  auto_select: true
 ```
 
 Alternatively, `memory_weight_sync_config` may point to a JSON file path containing the same fields.
@@ -52,6 +53,7 @@ Alternatively, `memory_weight_sync_config` may point to a JSON file path contain
 | `sender_pipeline` | `true` | Overlap sender-side diff/pack with NCCL broadcast. |
 | `coalesce_delta_frames` | `true` | Coalesce small shard deltas into packed `WireBucket` frames. |
 | `verify_every` | `0` | Verification cadence: when `> 0`, every N-th delta step compares all installed SGLang weights byte-for-byte against a native full reload and raises on any mismatch. |
+| `auto_select` | `true` | Automatically benchmark outer publication latency over 4 steps (native SEED → native PROBE_FULL → Delta PROBE_DELTA → lock faster; ties pick native FULL and retire the delta group safely in the next pause window). Disabled automatically when `full_only: true` or `verify_every > 0`. |
 
 ## Supported Models & Current Scope
 
