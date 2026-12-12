@@ -34,6 +34,8 @@ def role_config(*, hybrid=False):
         offload_train=False,
         offload_rollout=False,
         enable_weights_backuper=True,
+        autoscaler_config=None,
+        enable_affinity=True,
         rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
     )
 

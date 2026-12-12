@@ -62,6 +62,7 @@ def _make_teacher_manager(monkeypatch, *, num_replicas=1, gpus_per_replica=16, s
         teacher_sglang_dp_size=8,
         genrm_instances=None,
         genrm_model_path=None,
+        enable_affinity=True,
     )
     pg = ("shared-pg", list(range(160)), [i % 8 for i in range(160)]) if shared_pg else None
     manager_cls = teacher_manager_module.TeacherManager.__ray_metadata__.modified_class

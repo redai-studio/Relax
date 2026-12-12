@@ -35,7 +35,7 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
         if not args.use_dynamic_batch_size:
             unsupported.append("fully-async MM replay requires dynamic token batching")
         inline_forward = args.true_on_policy_mode or (
-            args.rollout_batch_size * args.n_samples_per_prompt == getattr(args, "global_batch_size", -1)
+            args.rollout_batch_size * args.n_samples_per_prompt == args.global_batch_size
         )
         if not inline_forward:
             unsupported.append("fully-async MM replay requires inline actor log-probabilities")
@@ -47,7 +47,7 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
         unsupported.append("requires frozen vision model and projection/merger")
     if not getattr(args, "bf16", True):
         unsupported.append("requires BF16 visual embeddings")
-    if getattr(args, "multimodal_keys", None) is None:
+    if args.multimodal_keys is None:
         unsupported.append("requires multimodal input mapping")
     from relax.algorithms import algorithm_needs_critic
 

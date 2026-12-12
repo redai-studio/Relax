@@ -49,6 +49,8 @@ def _make_args(**overrides) -> SimpleNamespace:
         "rm_type_fallback": None,
         "disable_eval_async_judge": False,
         "defer_reward_to_post_process": False,
+        "autoscaler_config": None,
+        "enable_affinity": True,
     }
     defaults.update(overrides)
     return SimpleNamespace(**defaults)

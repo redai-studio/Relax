@@ -37,7 +37,7 @@ def elastic_rollout_enabled(args: Any) -> bool:
     if enabled is not None:
         return enabled
 
-    config_path = getattr(args, "autoscaler_config", None)
+    config_path = args.autoscaler_config
     return bool(config_path and _autoscaler_enabled(config_path))
 
 
@@ -50,14 +50,14 @@ def maybe_pin_baseline_to_stable(args) -> None:
         os.environ["RELAX_INITIAL_NODE_GROUP"] = "stable"
 
     node_group = None
-    if autoscaler_enabled and getattr(args, "enable_affinity", True):
+    if autoscaler_enabled and args.enable_affinity:
         node_group = os.environ.get("RELAX_INITIAL_NODE_GROUP", "").strip() or "stable"
     setattr(args, _CONTROL_PLANE_NODE_GROUP_ATTR, node_group)
 
 
 def _get_elastic_node_group(args: Any) -> Optional[str]:
     """Return the baseline node group for an enabled Relax autoscaler job."""
-    if args is None or not getattr(args, "enable_affinity", True):
+    if args is None or not args.enable_affinity:
         return None
 
     if hasattr(args, _CONTROL_PLANE_NODE_GROUP_ATTR):
@@ -77,7 +77,7 @@ def get_scale_out_node_group(args: Any) -> Optional[str]:
     if prefix is not None:
         # An explicitly empty prefix keeps scale-out on generic resources.
         return prefix.strip() or None
-    if getattr(args, "enable_affinity", True):
+    if args.enable_affinity:
         return Envs.RELAX_ELASTIC_NODE_GROUP
     return None
 

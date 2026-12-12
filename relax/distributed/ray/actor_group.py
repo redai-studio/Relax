@@ -104,17 +104,13 @@ class RayTrainGroup:
 
         # Select before workers start: TMS preload cannot be switched safely later.
         self._selective_offload_for_weight_sync = False
-        if (
-            self.role == "actor"
-            and self.args.train_backend == "megatron"
-            and getattr(self.args, "use_direct_gpu_weight_sync", False)
-        ):
+        if self.role == "actor" and self.args.train_backend == "megatron" and self.args.use_direct_gpu_weight_sync:
             from relax.backends.megatron.weight_update.utils import validate_actor_weight_retention
 
             reason = validate_actor_weight_retention(
                 self.args,
                 role=self.role,
-                with_ref=bool(getattr(self.args, "kl_coef", 0) or getattr(self.args, "use_kl_loss", False)),
+                with_ref=bool(self.args.kl_coef or self.args.use_kl_loss),
                 with_teacher=bool(self.args.opd_teacher_load),
             )
             if reason is None:
@@ -130,7 +126,7 @@ class RayTrainGroup:
                 logger.info(
                     "Colocate weight-sync overlap: %sselective offload before Actor startup; "
                     "TMS preload disabled. Unsupported receivers will use ordinary selective offload and weight sync.",
-                    "automatically selecting " if not getattr(self.args, "selective_offload", False) else "using ",
+                    "automatically selecting " if not self.args.selective_offload else "using ",
                 )
 
         # Only preload the torch_memory_saver hook when it is actually the offload
