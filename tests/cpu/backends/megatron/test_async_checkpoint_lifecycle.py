@@ -1,11 +1,14 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Exercise rank participation and ownership before an async writer starts."""
+"""Exercise checkpoint rank participation and async writer ownership."""
 
+import errno
 import os
 from argparse import Namespace
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
+from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
 
@@ -100,6 +103,7 @@ def test_checkpoint_modelopt_is_rejected_on_all_ranks_before_staging(tmp_path):
 
 def _handoff_rank(rank, directory):
     from megatron.core.dist_checkpointing.strategies import torch as strategy
+    from megatron.training import async_utils
     from nvidia_resiliency_ext.checkpointing.async_ckpt.core import AsyncRequest
     from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
     from torch.distributed.checkpoint.filesystem import _StoragePrefix
@@ -133,13 +137,18 @@ def _handoff_rank(rank, directory):
                     only_load_weight=False,
                 )
             )
-            modules = strategy.get_async_strategy("nvrx")[1]
-            queue = modules["AsyncCallsQueue"](persistent=True)
+            if hasattr(strategy, "get_async_strategy"):
+                modules = strategy.get_async_strategy("nvrx")[1]
+                writer_class = modules["FileSystemWriterAsync"]
+                queue = modules["AsyncCallsQueue"](persistent=True)
+            else:
+                writer_class = strategy.TorchDistSaveShardedStrategy.async_writer_class
+                queue = async_utils._async_calls_queue
             planner = DefaultSavePlanner()
             planner.set_up_planner({"model": torch.tensor([3.0, 9.0])})
             plan = replace(planner.create_local_plan(), storage_data=_StoragePrefix(f"__{rank}_"))
             for _ in range(2):
-                writer = modules["FileSystemWriterAsync"](directory, thread_count=1)
+                writer = writer_class(directory, thread_count=1)
                 with pytest.raises((OSError, RuntimeError), match="before writer submission"):
                     with checkpoint.checkpoint_source(SimpleNamespace()):
                         writer.prepare_write_data(plan, planner)
@@ -158,6 +167,52 @@ def _handoff_rank(rank, directory):
 def test_checkpoint_pre_submission_failure_cancels_all_ranks_before_queueing(tmp_path):
     pytest.importorskip("nvidia_resiliency_ext.checkpointing.async_ckpt.core")
     mp.spawn(_handoff_rank, args=(str(tmp_path),), nprocs=2, join=True)
+
+
+def _finalization_rank(rank: int, directory: str) -> None:
+    from megatron.training.checkpointing import _finalize_checkpoint_on_all_ranks
+    from nvidia_resiliency_ext.checkpointing.async_ckpt.core import AsyncRequest
+
+    checkpoint_dir = Path(directory)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{directory}/rendezvous", rank=rank, world_size=2, timeout=timedelta(seconds=15)
+    )
+    try:
+
+        def fail_publish() -> None:
+            raise OSError(errno.ENOSPC, "injected run_config.yaml write failure")
+
+        def publish() -> None:
+            (checkpoint_dir / "tracker").write_text("9")
+
+        with pytest.MonkeyPatch.context() as patch:
+            # Keep the real NVRx request-index collective on the CPU.
+            patch.setattr(torch.cuda, "current_device", lambda: "cpu")
+            finalize = partial(
+                _finalize_checkpoint_on_all_ranks, fail_publish if rank == 0 else None, dist.group.WORLD
+            )
+            request = AsyncRequest(None, (), [finalize], call_idx=1)
+            expected_error = OSError if rank == 0 else RuntimeError
+            with pytest.raises(expected_error, match="injected run_config.yaml write failure"):
+                request.execute_finalize_fns()
+            assert (checkpoint_dir / "tracker").read_text() == "8"
+            dist.barrier(group=dist.group.WORLD)
+
+            finalize = partial(_finalize_checkpoint_on_all_ranks, publish if rank == 0 else None, dist.group.WORLD)
+            request = AsyncRequest(None, (), [finalize], call_idx=2)
+            assert request.execute_finalize_fns() == 2
+            assert (checkpoint_dir / "tracker").read_text() == "9"
+    finally:
+        dist.destroy_process_group()
+
+
+def test_checkpoint_finalization_propagates_owner_write_failure(tmp_path):
+    global_vars = pytest.importorskip("megatron.training.global_vars")
+    if not hasattr(global_vars, "get_run_config"):
+        pytest.skip("run_config checkpoint finalization requires the newer Megatron Core")
+    pytest.importorskip("nvidia_resiliency_ext.checkpointing.async_ckpt.core")
+    (tmp_path / "tracker").write_text("8")
+    mp.spawn(_finalization_rank, args=(str(tmp_path),), nprocs=2, join=True)
 
 
 def test_checkpoint_submission_failure_releases_unstarted_snapshot(tmp_path, monkeypatch):

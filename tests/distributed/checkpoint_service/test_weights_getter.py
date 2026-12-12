@@ -32,7 +32,7 @@ def _bare_backend(*, weights_getter, device, use_bridge=False) -> DeviceDirectBa
     backend = DeviceDirectBackend.__new__(DeviceDirectBackend)
     backend._weights_getter = weights_getter
     backend.device = device
-    backend.args = Namespace()
+    backend.args = Namespace(qwen_ple_skip_frozen_sync=False)
     backend.param_filter = WeightSyncFilter(backend.args, [])
     backend.model = [torch.nn.Linear(2, 2)]
     backend._use_bridge = use_bridge

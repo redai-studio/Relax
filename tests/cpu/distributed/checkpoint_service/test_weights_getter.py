@@ -39,7 +39,7 @@ def _bare_backend(*, weights_getter, device, use_bridge=False) -> DeviceDirectBa
     backend = DeviceDirectBackend.__new__(DeviceDirectBackend)
     backend._weights_getter = weights_getter
     backend.device = device
-    backend.args = Namespace()
+    backend.args = Namespace(qwen_ple_skip_frozen_sync=False)
     backend.param_filter = WeightSyncFilter(backend.args, [])
     backend.model = [torch.nn.Linear(2, 2)]
     backend._use_bridge = use_bridge
@@ -72,7 +72,7 @@ def test_weights_getter_none_falls_back_to_live_model():
 def test_skipped_snapshot_is_not_staged_to_gpu():
     name = "module.decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
     backend = _bare_backend(weights_getter=lambda: {name: torch.ones(2, 2)}, device=torch.device("cuda"))
-    backend.param_filter = WeightSyncFilter(Namespace(), [])
+    backend.param_filter = WeightSyncFilter(Namespace(qwen_ple_skip_frozen_sync=False), [])
     backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
     backend.param_filter.active = True
     # This remains a CPU test: any attempted .to(cuda) would fail with hidden GPUs.
@@ -104,7 +104,7 @@ def test_bridge_snapshot_names_are_initialized_before_first_sync(monkeypatch):
     monkeypatch.setattr(device_direct.httpx, "Client", MagicMock())
     monkeypatch.setattr(device_direct, "is_lora_enabled", lambda _: False)
     backend = DeviceDirectBackend(
-        Namespace(megatron_to_hf_mode="bridge"),
+        Namespace(megatron_to_hf_mode="bridge", qwen_ple_skip_frozen_sync=False),
         BackendType.GLOO,
         None,
         [model],

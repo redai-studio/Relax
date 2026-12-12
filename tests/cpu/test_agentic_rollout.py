@@ -123,6 +123,8 @@ def _runtime_args(**overrides):
         "global_batch_size": 2,
         "num_iters_per_train_update": 1,
         "train_backend": "megatron",
+        "use_dynamic_batch_size": False,
+        "custom_reward_post_process_path": None,
     }
     base.update(overrides)
     if base["over_sampling_batch_size"] is None:
@@ -436,6 +438,8 @@ def _transfer_args(**overrides: Any) -> Namespace:
         "num_iters_per_train_update": 4,
         "n_samples_per_prompt": 2,
         "agentic_custom_advantage_path": None,
+        "use_dynamic_batch_size": False,
+        "custom_reward_post_process_path": None,
     }
     args.update(overrides)
     return Namespace(**args)
@@ -2152,7 +2156,12 @@ async def test_admission_lease_uses_train_prefix_and_releases_after_backend_atte
 
 def _shard_new():
     shard = object.__new__(AgenticSessionShard.__ray_metadata__.modified_class)
-    shard.args = SimpleNamespace(fully_async=True, partial_rollout=False, agentic_native_replay_dir=None)
+    shard.args = SimpleNamespace(
+        fully_async=True,
+        partial_rollout=False,
+        agentic_native_replay_dir=None,
+        use_rollout_routing_replay=False,
+    )
     shard._pending_backend_cleanups = {}
     return shard
 
@@ -2185,6 +2194,7 @@ def _router_recovery_shard():
         partial_rollout_max_aborted_count=None,
         router_cb_timeout_duration_secs=0,
         agentic_native_replay_dir=None,
+        use_rollout_routing_replay=False,
     )
     shard._train_generation_open = True
     shard._generation_gate_lock = asyncio.Lock()

@@ -100,7 +100,7 @@ def _resolve_rollout_engine_class(args):
     ``SGLangEngine`` is returned so existing runs are unaffected (design doc
     8.3).
     """
-    class_path = getattr(args, "rollout_engine_class_path", None)
+    class_path = args.rollout_engine_class_path
     if class_path:
         return load_function(class_path)
     return SGLangEngine
@@ -5250,11 +5250,7 @@ def _start_router(
     if not force_new and owns_endpoint and any(proc.is_alive() for proc in _LAUNCHED_ROUTER_PROCESSES):
         raise RuntimeError("A managed PD router is already running; reconcile it before another startup")
 
-    if (
-        getattr(args, "use_rollout_routing_replay", False)
-        and not args.debug_train_only
-        and not args.load_debug_rollout_data
-    ):
+    if args.use_rollout_routing_replay and not args.debug_train_only and not args.load_debug_rollout_data:
         # The Ray worker can have a different installation from the driver.
         from relax.backends.sglang.arguments import validate_router_replay_support
         from relax.distributed.replay_manager.config import references_enabled
@@ -5621,7 +5617,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             and not args.debug_train_only
         )
         if defer_router:
-            if args.rollout_external or getattr(args, "rollout_engine_class_path", None):
+            if args.rollout_external or args.rollout_engine_class_path:
                 raise ValueError("Managed static PD startup requires native, framework-launched SGLang engines")
             if getattr(args, "router_dp_aware", False):
                 raise ValueError("Managed static PD startup does not support DP-aware worker identities")

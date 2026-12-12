@@ -30,9 +30,7 @@ class V41VisionRouter(TopKRouter):
     def _routing_expert_bias(self, logits: torch.Tensor, input_ids: torch.Tensor | None) -> torch.Tensor:
         if input_ids is None:
             return self.expert_bias
-        if input_ids.shape != logits.shape[:2]:
-            raise ValueError(
-                "V4.1 visual routing requires sequence-parallel token IDs aligned with the router logits."
-            )
-        image = input_ids.reshape(-1, 1) == self.image_token_id
+        if input_ids.shape != (logits.shape[1], logits.shape[0]):
+            raise ValueError("V4.1 visual routing requires batch-first token IDs aligned with the router logits.")
+        image = input_ids.transpose(0, 1).reshape(-1, 1) == self.image_token_id
         return torch.where(image, self.vision_bias, self.expert_bias)

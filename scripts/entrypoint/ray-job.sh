@@ -67,10 +67,13 @@ source "${DIR}/kernel-cache.sh"
 # SIGKILLed `/usr/bin/python3 ... ray start --head` on the head node → GCS reset → jobs
 # vanished + SSH/dashboard flapped (see project memory "ray-job.sh kills head"). The new
 # script is structurally incapable of hitting a ray daemon, so it is safe to run clusterwide.
+# Ray's State and Jobs clients prefer this environment variable over --address.
+if [[ -n "${RAY_JOBS_ADDRESS:-}" ]]; then
+    export RAY_API_SERVER_ADDRESS="$RAY_JOBS_ADDRESS"
+fi
 # Fresh/dedicated clusters can preserve all existing jobs and placements.
 if [[ "${RELAX_SKIP_CLUSTER_CLEANUP:-0}" != 1 ]]; then
 if [[ -n "${RAY_JOBS_ADDRESS:-}" ]]; then
-    export RAY_API_SERVER_ADDRESS="${RAY_API_SERVER_ADDRESS:-$RAY_JOBS_ADDRESS}"
     # The cleanup helpers connect via Ray Core; Jobs and Serve use the dashboard.
     if ! _cleanup_dashboard=$(timeout 30 python - <<'PYRAY'
 import os
@@ -236,7 +239,6 @@ NVSHMEM_LIB_PATH="${NVSHMEM_LIB_PATH:-/usr/local/lib/python3.12/dist-packages/nv
 # torch lib path is required for fake_int4_quant_cuda.so to find libc10.so / libtorch.so
 TORCH_LIB_PATH="${TORCH_LIB_PATH:-/usr/local/lib/python3.12/dist-packages/torch/lib}"
 CURRENT_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${NVSHMEM_LIB_PATH}:${TORCH_LIB_PATH}"
-CURRENT_LD_LIBRARY_PATH="${RELAX_RAY_LD_LIBRARY_PATH:-$CURRENT_LD_LIBRARY_PATH}"
 
 relax_kernel_cache_configure "${_RAY_JOB_RUN_SCRIPT}" "$@"
 relax_kernel_cache_start_agents cluster
