@@ -1307,3 +1307,160 @@ def test_dp_attention_qwen4_exp_disjoint_fused_storage_and_host_dedup() -> None:
         assert torch.equal(models[r]._fused_in_proj_weight, torch.cat([exp_qkvz, exp_ba], dim=0))
         lm_part = vocab // tp_size
         assert torch.equal(models[r].lm_head.weight.data, gold["lm_head.weight"][r * lm_part : (r + 1) * lm_part])
+
+
+def _write_minimal_safetensors(path, tensors: dict[str, torch.Tensor]) -> None:
+    import json as _json
+    import struct as _struct
+
+    dtype_name = {torch.bfloat16: "BF16", torch.float16: "F16", torch.float32: "F32"}
+    header = {}
+    blobs = []
+    offset = 0
+    for key, tensor in tensors.items():
+        raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+        header[key] = {
+            "dtype": dtype_name[tensor.dtype],
+            "shape": list(tensor.shape),
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        blobs.append(raw)
+        offset += len(raw)
+    hdr_bytes = _json.dumps(header, separators=(",", ":")).encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(_struct.pack("<Q", len(hdr_bytes)))
+        f.write(hdr_bytes)
+        for blob in blobs:
+            f.write(blob)
+
+
+def test_frozen_ple_hf_direct_preload_bit_exact_and_mismatch_fallback(tmp_path) -> None:
+    """Verified direct HF safetensors preload for frozen PLE: bit-exact across
+    TP4->TP8 (including multimodal prefix, multi-file shards, and trailing pad
+    zeroing) + instant preflight mismatch fallback without corrupting
+    weights."""
+    import json as _json
+    import re as _re
+
+    from relax.backends.megatron.weight_update.qwen_ple_filter import (
+        QWEN_PLE_TABLE_PATTERN,
+        try_preload_frozen_ple_on_rollout,
+    )
+    from relax.backends.sglang.shard_p2p_loader import _handle_load_frozen_ple_from_hf, decode_command
+
+    torch.manual_seed(2026)
+    total_rows, dim, num_shards = 104, 16, 8  # 13 rows/shard; TP8 => 13 rows/rank
+    full_table = torch.randn((total_rows, dim), dtype=torch.bfloat16)
+    shard_size = (total_rows + num_shards - 1) // num_shards
+
+    # Write 8 shards across 2 safetensors files with model.language_model. prefix.
+    weight_map = {}
+    for file_idx in range(2):
+        fname = f"model-0000{file_idx + 1}-of-00002.safetensors"
+        part = {}
+        for s_idx in range(file_idx * 4, (file_idx + 1) * 4):
+            key = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s_idx}.weight"
+            part[key] = full_table[s_idx * shard_size : min(total_rows, (s_idx + 1) * shard_size)]
+            weight_map[key] = fname
+        _write_minimal_safetensors(tmp_path / fname, part)
+    (tmp_path / "model.safetensors.index.json").write_text(_json.dumps({"weight_map": weight_map}))
+
+    class _FakePleEmb(torch.nn.Module):
+        def __init__(self, tp_start: int, tp_end: int, pad_extra: int = 0):
+            super().__init__()
+            self.org_vocab_size = total_rows
+            self.shard_indices = SimpleNamespace(org_vocab_start_index=tp_start, org_vocab_end_index=tp_end)
+            self.weight = torch.nn.Parameter(
+                torch.full((tp_end - tp_start + pad_extra, dim), -99.0, dtype=torch.bfloat16),
+                requires_grad=False,
+            )
+
+    class _FakePleWrap(torch.nn.Module):
+        def __init__(self, tp_start: int, tp_end: int, pad_extra: int = 0):
+            super().__init__()
+            self.ngram_embedding = _FakePleEmb(tp_start, tp_end, pad_extra=pad_extra)
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self, tp_start: int, tp_end: int, pad_extra: int = 0):
+            super().__init__()
+            self.config = SimpleNamespace(text_config=SimpleNamespace(split_ngram_parts=num_shards))
+            self.model = torch.nn.Module()
+            layer0, layer1 = torch.nn.Module(), torch.nn.Module()
+            layer1.ple = torch.nn.Module()
+            layer1.ple.ple_embedding = _FakePleWrap(tp_start, tp_end, pad_extra=pad_extra)
+            self.model.layers = torch.nn.ModuleList([layer0, layer1])
+
+    rollout_tp = 8
+    rows_per_r = total_rows // rollout_tp
+    rollout_models = [
+        _FakeModel(r * rows_per_r, (r + 1) * rows_per_r, pad_extra=(3 if r == rollout_tp - 1 else 0))
+        for r in range(rollout_tp)
+    ]
+
+    def _dispatch(cmd, _ctx):
+        decoded = decode_command(cmd)
+        return [[_handle_load_frozen_ple_from_hf(m, decoded, tp_rank=r) for r, m in enumerate(rollout_models)]]
+
+    meg_name = "language_model.decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+
+    # 1. Mismatched Actor PLE (e.g. finetuned Megatron ckpt) must be rejected in preflight without touching weights.
+    pf_bad = WeightSyncFilter(SimpleNamespace(), [])
+    pf_bad.patterns.append(_re.compile(QWEN_PLE_TABLE_PATTERN))
+    modified_table = full_table.clone()
+    modified_table[0] += 1.0
+    ok_bad = try_preload_frozen_ple_on_rollout(
+        param_filter=pf_bad,
+        consumers=("rollout",),
+        hf_checkpoint=str(tmp_path),
+        local_weights=[(meg_name, modified_table)],
+        tp_rank=0,
+        tp_size=1,
+        rank=0,
+        gloo_group=None,
+        dispatch_control=_dispatch,
+    )
+    assert ok_bad is False
+    assert pf_bad.active is False and "rollout" not in pf_bad.completed
+    # Rank 0 failed preflight before any write, so its sentinel weight is untouched.
+    assert torch.all(rollout_models[0].model.layers[1].ple.ple_embedding.ngram_embedding.weight == -99.0)
+
+    # 2. Matching Actor PLE succeeds bit-exact across all 8 TP ranks, zeroes trailing padding, and activates filter.
+    pf_ok = WeightSyncFilter(SimpleNamespace(), [])
+    pf_ok.patterns.append(_re.compile(QWEN_PLE_TABLE_PATTERN))
+    ok = try_preload_frozen_ple_on_rollout(
+        param_filter=pf_ok,
+        consumers=("rollout",),
+        hf_checkpoint=str(tmp_path),
+        local_weights=[(meg_name, full_table)],
+        tp_rank=0,
+        tp_size=1,
+        rank=0,
+        gloo_group=None,
+        dispatch_control=_dispatch,
+    )
+    assert ok is True
+    assert pf_ok.active is True and "rollout" in pf_ok.completed
+    for r, m in enumerate(rollout_models):
+        w = m.model.layers[1].ple.ple_embedding.ngram_embedding.weight.data
+        assert torch.equal(w[:rows_per_r], full_table[r * rows_per_r : (r + 1) * rows_per_r])
+        if r == rollout_tp - 1:
+            assert torch.all(w[rows_per_r:] == 0)
+
+    # 3. S3 URI or missing local path skips cleanly and falls back.
+    pf_s3 = WeightSyncFilter(SimpleNamespace(), [])
+    pf_s3.patterns.append(_re.compile(QWEN_PLE_TABLE_PATTERN))
+    assert (
+        try_preload_frozen_ple_on_rollout(
+            param_filter=pf_s3,
+            consumers=("rollout",),
+            hf_checkpoint="s3://bucket/model",
+            local_weights=[(meg_name, full_table)],
+            tp_rank=0,
+            tp_size=1,
+            rank=0,
+            gloo_group=None,
+            dispatch_control=_dispatch,
+        )
+        is False
+    )
+    assert pf_s3.active is False

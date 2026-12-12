@@ -20,8 +20,14 @@ class WeightSyncFilter:
         self.completed: set[str] = set()
         self.active = False
 
+    def matches(self, name: str) -> bool:
+        return any(pattern.search(name) for pattern in self.patterns)
+
+    def needs_bootstrap(self, consumer: str = "rollout") -> bool:
+        return bool(self.patterns) and consumer not in self.completed
+
     def should_skip(self, name: str) -> bool:
-        return self.active and any(pattern.search(name) for pattern in self.patterns)
+        return self.active and self.matches(name)
 
     def begin(self, consumers: Sequence[str], process_group: dist.ProcessGroup) -> None:
         if self._frozen_qwen_ple:

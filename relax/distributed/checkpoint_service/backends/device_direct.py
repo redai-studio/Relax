@@ -1415,6 +1415,35 @@ class DeviceDirectBackend(CommBackend):
         if self._shard_p2p_parallel_coords is None and self._megatron.mpu.model_parallel_is_initialized():
             self._shard_p2p_parallel_coords = UnifiedMegatronSource._parallel_coords(global_rank=rank)
 
+        param_filter = getattr(self, "param_filter", None)
+        preloaded_ple_names: frozenset[str] = frozenset()
+        if (
+            callable(getattr(param_filter, "needs_bootstrap", None))
+            and param_filter.needs_bootstrap("rollout")
+            and not getattr(self.args, "use_megatron_fsdp", False)
+        ):
+            from relax.backends.megatron.weight_update.qwen_ple_filter import try_preload_frozen_ple_on_rollout
+
+            coords = self._shard_p2p_parallel_coords or (0, 0, 0, 0, 1, 0, 1, 0)
+            ple_consumers = ("rollout",) if rollout_only else ("rollout", "raw")
+            local_ple_weights = [
+                (name, tensor) for name, tensor in self._iter_shard_p2p_local_weights() if param_filter.matches(name)
+            ]
+            if try_preload_frozen_ple_on_rollout(
+                param_filter=param_filter,
+                consumers=ple_consumers,
+                hf_checkpoint=getattr(self.args, "hf_checkpoint", None),
+                local_weights=local_ple_weights,
+                tp_rank=coords[3],
+                tp_size=coords[4],
+                rank=rank,
+                gloo_group=gloo_group,
+                dispatch_control=_call_shard_p2p_control_all,
+                bridge_converter=self._bridge_converter if self._use_bridge else None,
+                label="Shard P2P async",
+            ):
+                preloaded_ple_names = frozenset(name for name, _ in local_ple_weights)
+
         run_consistency_audit = bool(
             getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
         )
@@ -1607,7 +1636,7 @@ class DeviceDirectBackend(CommBackend):
             rollout_only=rollout_only,
             actor_fwd_only=False,
             pbar=pbar,
-            skip_rollout_names=self._shard_p2p_direct_megatron_params,
+            skip_rollout_names=self._shard_p2p_direct_megatron_params | preloaded_ple_names,
             run_non_experts=(not rollout_only) or self._shard_p2p_has_fallback_non_experts,
             run_experts=(not rollout_only) or self._shard_p2p_has_fallback_experts,
         )
@@ -1649,7 +1678,14 @@ class DeviceDirectBackend(CommBackend):
         """
         if self._use_bridge and name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight"):
             return self._update_ple_weight_from_distributed(
-                name, param, converted_named_tensors, origin_named_tensors, rollout_only, actor_fwd_only, pbar
+                name,
+                param,
+                converted_named_tensors,
+                origin_named_tensors,
+                rollout_only,
+                actor_fwd_only,
+                pbar,
+                skip_rollout=skip_rollout,
             )
         param = self._megatron.all_gather_param(self.args, name, param)
         if not self._is_pp_src_rank:
@@ -1699,6 +1735,7 @@ class DeviceDirectBackend(CommBackend):
         rollout_only: bool,
         actor_fwd_only: bool,
         pbar: tqdm | None,
+        skip_rollout: bool = False,
     ) -> int | None:
         """Keep every TP rank in Bridge's shard collectives; only src sends."""
 
@@ -1742,7 +1779,7 @@ class DeviceDirectBackend(CommBackend):
 
         send_from_source(flush_previous_weights)
 
-        export_hf = not actor_fwd_only and not self._lora_skip_rollout_base
+        export_hf = not actor_fwd_only and not self._lora_skip_rollout_base and not skip_rollout
         if export_hf and getattr(self.args, "use_megatron_fsdp", False):
             # Bridge streams TP-local rows. Undo only DP sharding, once for both consumers.
             local_rows = self._megatron.fsdp_gather_local_param(local_rows, name)

@@ -941,6 +941,39 @@ class UpdateWeightFromTensor:
         if self._shard_p2p_parallel_coords is None and mpu.model_parallel_is_initialized():
             self._shard_p2p_parallel_coords = UnifiedMegatronSource._parallel_coords(global_rank=rank)
 
+        param_filter = getattr(self._hf_weight_iterator, "param_filter", None)
+        if (
+            callable(getattr(param_filter, "needs_bootstrap", None))
+            and param_filter.needs_bootstrap("rollout")
+            and not getattr(self.args, "use_megatron_fsdp", False)
+        ):
+            from relax.backends.megatron.weight_update.qwen_ple_filter import try_preload_frozen_ple_on_rollout
+
+            coords = self._shard_p2p_parallel_coords or (0, 0, 0, 0, 1, 0, 1, 0)
+            vanilla_map = getattr(self._hf_weight_iterator, "_vanilla_key_map", {}) or {}
+            non_exp_buckets = getattr(self._hf_weight_iterator, "_non_expert_buckets", ()) or ()
+            local_ple_weights = [
+                (info.name, megatron_local_weights[vkey])
+                for bucket in non_exp_buckets
+                for info in bucket
+                if param_filter.matches(info.name)
+                and (vkey := vanilla_map.get(info.name)) is not None
+                and vkey in megatron_local_weights
+            ]
+            try_preload_frozen_ple_on_rollout(
+                param_filter=param_filter,
+                consumers=("rollout",),
+                hf_checkpoint=getattr(self.args, "hf_checkpoint", None),
+                local_weights=local_ple_weights,
+                tp_rank=coords[3],
+                tp_size=coords[4],
+                rank=rank,
+                gloo_group=gloo_group,
+                dispatch_control=_call_shard_p2p_control_all,
+                bridge_converter=getattr(self._hf_weight_iterator, "_bridge_converter", None),
+                label="Shard P2P",
+            )
+
         run_consistency_audit = bool(
             getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
         )

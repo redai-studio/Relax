@@ -18,14 +18,19 @@ intercepted, leased, or poisoned.
 from __future__ import annotations
 
 import base64
+import ctypes
+import hashlib
 import json
+import os
 import re
 import struct
 import sys
+import time
 import zlib
 from array import array
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from functools import wraps
 from typing import Any
@@ -1202,6 +1207,281 @@ def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
     return {"tp_rank": tp_rank, "zeroed": count}
 
 
+_PLE_SHARD_KEY_RE = re.compile(r"^(?P<prefix>.+)\.ngram_embedding\.shard_(?P<idx>\d+)\.weight$")
+_SAFETENSORS_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "F8_E4M3": torch.float8_e4m3fn,
+}
+
+
+def _read_safetensors_header(path: str) -> tuple[int, dict[str, Any]]:
+    with open(path, "rb") as f:
+        raw_len = f.read(8)
+        if len(raw_len) != 8:
+            raise EOFError(f"truncated safetensors header length in {path}")
+        hlen = struct.unpack("<Q", raw_len)[0]
+        hdr = json.loads(f.read(hlen))
+    return 8 + hlen, hdr
+
+
+def _read_exact_into(f: Any, mv: memoryview) -> None:
+    nbytes = len(mv)
+    off = 0
+    while off < nbytes:
+        n = f.readinto(mv[off:])
+        if not n:
+            raise EOFError(f"short safetensors read ({off}/{nbytes} bytes)")
+        off += n
+
+
+def _handle_load_frozen_ple_from_hf(model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int) -> dict[str, Any]:
+    """Load frozen PLE n-gram table slices directly from local HF safetensors
+    into each TP rank's host/device embedding buffer, with preflight and post-
+    load Actor row-fingerprint verification."""
+    from relax.backends.megatron.weight_update.qwen_ple_filter import (
+        compute_ple_row_digest,
+        normalize_hf_ple_module_prefix,
+    )
+
+    def _fail(reason: str) -> dict[str, Any]:
+        return {"loaded": False, "tp_rank": tp_rank, "reason": reason}
+
+    hf_checkpoint = str(cmd.get("hf_checkpoint") or "")
+    table_specs = cmd.get("tables") or {}
+    if not hf_checkpoint or not os.path.isdir(hf_checkpoint):
+        return _fail(f"hf_checkpoint not a local directory: {hf_checkpoint!r}")
+    if not isinstance(table_specs, Mapping) or not table_specs:
+        return _fail("empty table specs")
+
+    ple_modules: dict[str, torch.nn.Module] = {}
+    for mod_name, mod in model.named_modules():
+        emb = getattr(mod, "ngram_embedding", None)
+        if (
+            emb is not None
+            and isinstance(emb, torch.nn.Module)
+            and hasattr(emb, "weight")
+            and hasattr(emb, "shard_indices")
+        ):
+            ple_modules[mod_name] = emb
+
+    unknown_local = sorted(set(ple_modules.keys()) - set(table_specs.keys()))
+    if unknown_local:
+        return _fail(f"unexpected local PLE modules not in Actor specs: {unknown_local}")
+    if not ple_modules:
+        return {"loaded": True, "tp_rank": tp_rank, "tables": {}, "load_s": 0.0, "bytes_read": 0}
+
+    try:
+        index_path = os.path.join(hf_checkpoint, "model.safetensors.index.json")
+        single_path = os.path.join(hf_checkpoint, "model.safetensors")
+        if os.path.isfile(index_path):
+            with open(index_path, encoding="utf-8") as f:
+                weight_map = json.load(f).get("weight_map") or {}
+        elif os.path.isfile(single_path):
+            _, hdr = _read_safetensors_header(single_path)
+            weight_map = {k: "model.safetensors" for k in hdr if k != "__metadata__"}
+        else:
+            return _fail("missing model.safetensors.index.json and model.safetensors")
+    except Exception as exc:
+        return _fail(f"failed reading safetensors index: {type(exc).__name__}: {exc}")
+
+    shards_by_table: dict[str, dict[int, tuple[str, str]]] = defaultdict(dict)
+    for raw_key, fname in weight_map.items():
+        if ".ngram_embedding.shard_" not in raw_key:
+            continue
+        norm_key = raw_key.replace("model.language_model.", "model.") if "language_model" in raw_key else raw_key
+        m = _PLE_SHARD_KEY_RE.match(norm_key)
+        if m is None:
+            continue
+        tkey = normalize_hf_ple_module_prefix(m.group("prefix"))
+        shards_by_table[tkey][int(m.group("idx"))] = (raw_key, str(fname))
+
+    model_cfg = getattr(model, "config", None)
+    text_cfg = getattr(model_cfg, "text_config", model_cfg)
+    cfg_split_parts = getattr(text_cfg, "split_ngram_parts", getattr(model_cfg, "split_ngram_parts", None))
+
+    header_cache: dict[str, tuple[int, dict[str, Any]]] = {}
+
+    def _get_header(fname: str) -> tuple[int, dict[str, Any]]:
+        cached = header_cache.get(fname)
+        if cached is not None:
+            return cached
+        fpath = os.path.join(hf_checkpoint, fname)
+        info = _read_safetensors_header(fpath)
+        header_cache[fname] = info
+        return info
+
+    # Phase 1: validate metadata, plan overlapping slices, and run fast preflight
+    # digest check directly from safetensors before reading tens of GB.
+    file_jobs: dict[str, list[tuple[int, int, int, int, torch.nn.Module, int]]] = defaultdict(list)
+    table_runtime: list[tuple[str, torch.nn.Module, int, int, list[tuple[int, str]]]] = []
+
+    try:
+        for tkey, emb in sorted(ple_modules.items()):
+            spec = table_specs[tkey]
+            shard_map = shards_by_table.get(tkey)
+            if not shard_map:
+                return _fail(f"no HF PLE shards found for {tkey}")
+            num_shards = len(shard_map)
+            if set(shard_map.keys()) != set(range(num_shards)):
+                return _fail(f"non-contiguous HF PLE shard indices for {tkey}")
+            if cfg_split_parts is not None and int(cfg_split_parts) != num_shards:
+                return _fail(f"shard count mismatch for {tkey}: hf={num_shards} config={cfg_split_parts}")
+
+            org_vocab_size = int(getattr(emb, "org_vocab_size", 0))
+            actor_total_rows = int(spec["total_rows"])
+            dim = int(spec["dim"])
+            if org_vocab_size <= 0 or actor_total_rows != org_vocab_size:
+                return _fail(f"row count mismatch for {tkey}: actor={actor_total_rows} rollout={org_vocab_size}")
+            if emb.weight.ndim != 2 or int(emb.weight.shape[1]) != dim:
+                return _fail(f"dim mismatch for {tkey}: actor={dim} rollout={tuple(emb.weight.shape)}")
+            if str(emb.weight.dtype) != str(spec["dtype"]):
+                return _fail(f"dtype mismatch for {tkey}: actor={spec['dtype']} rollout={emb.weight.dtype}")
+
+            tp_start = int(emb.shard_indices.org_vocab_start_index)
+            tp_end = int(emb.shard_indices.org_vocab_end_index)
+            expected_local_rows = tp_end - tp_start
+            if expected_local_rows < 0 or expected_local_rows > int(emb.weight.shape[0]):
+                return _fail(
+                    f"invalid TP range for {tkey}: [{tp_start}, {tp_end}) vs weight rows {emb.weight.shape[0]}"
+                )
+
+            shard_size = (org_vocab_size + num_shards - 1) // num_shards
+            local_samples = [(int(r), str(d)) for r, d in spec["samples"] if tp_start <= int(r) < tp_end]
+            if expected_local_rows > 0:
+                lo_idx = tp_start // shard_size
+                hi_idx = min(num_shards - 1, (tp_end - 1) // shard_size)
+                covered = 0
+                shard_spans: list[tuple[int, int, str, int, int]] = []
+                itemsize = emb.weight.element_size()
+                row_bytes = dim * itemsize
+                for s_idx in range(lo_idx, hi_idx + 1):
+                    raw_key, fname = shard_map[s_idx]
+                    data_base, hdr = _get_header(fname)
+                    meta = hdr.get(raw_key)
+                    if meta is None:
+                        return _fail(f"missing key {raw_key} in {fname}")
+                    st_dtype = _SAFETENSORS_DTYPE_TO_TORCH.get(str(meta.get("dtype")))
+                    if st_dtype != emb.weight.dtype:
+                        return _fail(
+                            f"safetensors dtype mismatch for {raw_key}: {meta.get('dtype')} vs {emb.weight.dtype}"
+                        )
+                    st_shape = meta.get("shape") or []
+                    if len(st_shape) != 2 or int(st_shape[1]) != dim:
+                        return _fail(f"safetensors shape mismatch for {raw_key}: {st_shape} vs dim={dim}")
+                    actual_rows = int(st_shape[0])
+                    if actual_rows <= 0 or actual_rows > shard_size:
+                        return _fail(
+                            f"invalid shard row count for {raw_key}: actual={actual_rows} shard_size={shard_size}"
+                        )
+                    beg_off, end_off = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+                    if end_off - beg_off != actual_rows * row_bytes:
+                        return _fail(f"corrupt data_offsets for {raw_key} in {fname}")
+
+                    shard_start = s_idx * shard_size
+                    shard_end = shard_start + actual_rows
+                    ov_start = max(shard_start, tp_start)
+                    ov_end = min(shard_end, tp_end)
+                    if ov_start < ov_end:
+                        n_rows = ov_end - ov_start
+                        local_start = ov_start - tp_start
+                        src_start = ov_start - shard_start
+                        file_offset = data_base + beg_off + src_start * row_bytes
+                        file_jobs[fname].append((file_offset, local_start, n_rows, n_rows * row_bytes, emb, dim))
+                        shard_spans.append((shard_start, shard_end, fname, data_base + beg_off, row_bytes))
+                        covered += n_rows
+                if covered != expected_local_rows:
+                    return _fail(
+                        f"incomplete shard coverage for {tkey}: covered={covered} expected={expected_local_rows}"
+                    )
+
+                # Fast preflight on boundary local samples before loading full slice.
+                preflight = [local_samples[0]] if local_samples else []
+                if len(local_samples) > 1:
+                    preflight.append(local_samples[-1])
+                for g_row, expected_digest in preflight:
+                    matched_span = next(
+                        (sp for sp in shard_spans if sp[0] <= g_row < sp[1]),
+                        None,
+                    )
+                    if matched_span is None:
+                        return _fail(f"preflight sample row {g_row} not covered for {tkey}")
+                    s_start, _s_end, fname, shard_data_off, rbytes = matched_span
+                    with open(os.path.join(hf_checkpoint, fname), "rb") as f:
+                        f.seek(shard_data_off + (g_row - s_start) * rbytes)
+                        raw_row = f.read(rbytes)
+                    if len(raw_row) != rbytes:
+                        return _fail(f"preflight short read for {tkey}[{g_row}]")
+                    got_digest = hashlib.blake2b(raw_row, digest_size=8).hexdigest()
+                    if got_digest != expected_digest:
+                        return _fail(f"preflight_fingerprint_mismatch({tkey}[{g_row}])")
+
+            table_runtime.append((tkey, emb, tp_start, tp_end, local_samples))
+    except Exception as exc:
+        return _fail(f"preflight error: {type(exc).__name__}: {exc}")
+
+    # Phase 2: zero-copy parallel file load directly into emb.weight.data.
+    t_io0 = time.monotonic()
+    total_bytes_read = 0
+
+    def _run_file(item: tuple[str, list[tuple[int, int, int, int, torch.nn.Module, int]]]) -> int:
+        fname, jobs = item
+        jobs_sorted = sorted(jobs, key=lambda x: x[0])
+        read_bytes = 0
+        with open(os.path.join(hf_checkpoint, fname), "rb") as f:
+            for file_offset, local_start, n_rows, nbytes, emb, dim in jobs_sorted:
+                f.seek(file_offset)
+                target = emb.weight.data[local_start : local_start + n_rows]
+                if target.device.type == "cpu" and target.is_contiguous():
+                    mv = memoryview((ctypes.c_char * nbytes).from_address(target.data_ptr()))
+                    _read_exact_into(f, mv)
+                else:
+                    buf = bytearray(nbytes)
+                    _read_exact_into(f, memoryview(buf))
+                    src = torch.frombuffer(buf, dtype=emb.weight.dtype).view(n_rows, dim)
+                    target.copy_(src.to(device=target.device, dtype=target.dtype))
+                read_bytes += nbytes
+        return read_bytes
+
+    try:
+        file_items = list(file_jobs.items())
+        if len(file_items) <= 1:
+            for item in file_items:
+                total_bytes_read += _run_file(item)
+        else:
+            with ThreadPoolExecutor(max_workers=min(2, len(file_items))) as ex:
+                for nbytes in ex.map(_run_file, file_items):
+                    total_bytes_read += nbytes
+    except Exception as exc:
+        return _fail(f"io load error: {type(exc).__name__}: {exc}")
+    load_s = time.monotonic() - t_io0
+
+    # Phase 3: zero trailing padding rows and verify EVERY local sample row in memory.
+    verified_by_table: dict[str, list[int]] = {}
+    for tkey, emb, tp_start, tp_end, local_samples in table_runtime:
+        local_rows = tp_end - tp_start
+        if int(emb.weight.shape[0]) > local_rows:
+            emb.weight.data[local_rows:].zero_()
+        verified_rows: list[int] = []
+        for g_row, expected_digest in local_samples:
+            got_digest = compute_ple_row_digest(emb.weight.data[g_row - tp_start])
+            if got_digest != expected_digest:
+                return _fail(f"post_load_fingerprint_mismatch({tkey}[{g_row}])")
+            verified_rows.append(g_row)
+        verified_by_table[tkey] = verified_rows
+
+    if torch.cuda.is_available() and any(emb.weight.device.type == "cuda" for _, emb, _, _, _ in table_runtime):
+        torch.cuda.synchronize()
+    return {
+        "loaded": True,
+        "tp_rank": tp_rank,
+        "tables": verified_by_table,
+        "load_s": round(load_s, 4),
+        "bytes_read": total_bytes_read,
+    }
+
+
 @torch.no_grad()
 def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]]) -> None:
     """SGLang custom_weight_loader entry point for Shard P2P."""
@@ -1218,6 +1498,8 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
             reply = _handle_bind_schedule(model, cmd, tp_rank)
         elif op == "execute_sync":
             reply = _handle_execute_sync(model, cmd)
+        elif op == "load_frozen_ple_from_hf":
+            reply = _handle_load_frozen_ple_from_hf(model, cmd, tp_rank)
         elif op == "fingerprints":
             reply = _handle_fingerprints(model, tp_rank)
             reply["pp_rank"] = pp_rank
