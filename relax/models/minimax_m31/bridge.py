@@ -66,26 +66,24 @@ class MiniMaxM31ModelProvider(MiniMaxM3VLModelProvider):
             raise ValueError("MiniMax-M3.1-Flash supports text and image inputs.")
         if args.overlap_grad_reduce and not frozen_vision and not language_lora:
             raise ValueError("MiniMax SFT with trainable vision parameters requires overlap-grad-reduce off.")
-        args.multimodal_input_key_map = {"image_grid_thw": "grid_thws"}
-        if args.context_parallel_size > 1:
-            if args.cp_partition_mode != "zigzag":
-                raise ValueError("MiniMax-M3.1-Flash requires per-document zigzag context parallelism.")
-            args.global_packed_thd_cp = True
-            args.uses_unsplit_forward = True
-        if args.dynamic_context_parallel:
-            raise ValueError("MiniMax-M3.1-Flash requires static context parallelism.")
-        if args.context_parallel_size > 1 and (
-            args.enable_mtp_training or (args.loss_type != "sft" and not full_policy)
-        ):
-            raise ValueError(
-                "MiniMax-M3.1-Flash context parallelism requires SFT or full-parameter policy training without MTP."
-            )
         if args.qkv_format != "thd" or args.allgather_cp:
             raise ValueError("MiniMax-M3.1-Flash requires regular THD sequence packing.")
         if args.tensor_model_parallel_size not in (1, 2, 4):
             raise ValueError("MiniMax-M3.1-Flash supports tensor parallel sizes 1, 2, and 4.")
         if args.apply_rope_fusion:
             raise ValueError("MiniMax-M3.1-Flash requires --no-rope-fusion.")
+        if args.dynamic_context_parallel:
+            raise ValueError("MiniMax-M3.1-Flash requires static context parallelism.")
+        if args.context_parallel_size > 1:
+            if args.cp_partition_mode != "zigzag":
+                raise ValueError("MiniMax-M3.1-Flash requires per-document zigzag context parallelism.")
+            if args.enable_mtp_training or (args.loss_type != "sft" and not full_policy):
+                raise ValueError(
+                    "MiniMax-M3.1-Flash context parallelism requires SFT or full-parameter policy training without MTP."
+                )
+            args.global_packed_thd_cp = True
+            args.uses_unsplit_forward = True
+        args.multimodal_input_key_map = {"image_grid_thw": "grid_thws"}
 
     def provide(
         self, pre_process: bool | None = None, post_process: bool | None = None, vp_stage: int | None = None
