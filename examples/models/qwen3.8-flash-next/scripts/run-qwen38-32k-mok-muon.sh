@@ -21,6 +21,21 @@ export EXP_NAME="${EXP_NAME:-qwen38-32k-mok-muon}"
 export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen38-qsa}"
 # Preserve this recipe's setting when ray-job.sh resets the generic variable.
 export QWEN38_CUDA_DEVICE_MAX_CONNECTIONS="${QWEN38_CUDA_DEVICE_MAX_CONNECTIONS:-32}"
+if [[ "${TRAIN_BACKEND:-ddp}" != ddp ]]; then
+    echo 'The 32k entry uses TRAIN_BACKEND=ddp' >&2; exit 2
+fi
+MTP_NUM_LAYERS="${MTP_NUM_LAYERS:-1}"
+OPTIMIZER="${OPTIMIZER:-muon}"
+USE_MXFP8="${USE_MXFP8:-1}"
+FP8_PARAM_GATHER="${FP8_PARAM_GATHER:-${USE_MXFP8}}"
+case "${MTP_NUM_LAYERS}" in 0|1) ;; *) echo 'MTP_NUM_LAYERS must be 0 or 1' >&2; exit 2 ;; esac
+case "${OPTIMIZER}" in adam|muon) ;; *) echo 'OPTIMIZER must be adam or muon' >&2; exit 2 ;; esac
+case "${USE_MXFP8}:${FP8_PARAM_GATHER}" in
+    0:0|1:0|1:1) ;;
+    *) echo 'USE_MXFP8 and FP8_PARAM_GATHER must be 0 or 1; FP8 gather requires MXFP8' >&2; exit 2 ;;
+esac
+DEFAULT_LAYOUT='Et*48mL'
+if [[ "${MTP_NUM_LAYERS}" == 0 ]]; then DEFAULT_LAYOUT='Et*48L'; fi
 now=$(date "+%Y%m%d-%H%M%S")
 export SUBMISSION_ID="${SUBMISSION_ID:-${EXP_NAME}-${now}-$$}"
 
@@ -138,7 +153,7 @@ PARALLEL_ARGS=(
     --context-parallel-size 1
     --expert-model-parallel-size 8
     --expert-tensor-parallel-size 1
-    --pipeline-model-parallel-layout 'Et*48L'
+    --pipeline-model-parallel-layout "${PIPELINE_LAYOUT:-${DEFAULT_LAYOUT}}"
     --linear-cp-mode headwise
     --moe-token-dispatcher-type alltoall
     --cuda-graph-impl none
@@ -167,10 +182,19 @@ CKPT_ARGS=(
     --max-actor-ckpt-to-keep 2
 )
 
+MTP_ARGS=(--mtp-num-layers "${MTP_NUM_LAYERS}")
+if [[ "${MTP_NUM_LAYERS}" == 1 ]]; then
+    MTP_ARGS=(
+        --enable-mtp-training
+        --mtp-num-layers "${MTP_NUM_LAYERS}"
+        --mtp-loss-scaling-factor 0.1
+        --mtp-detach-paths none
+    )
+fi
 SFT_ARGS=(
     --loss-type sft
     --prompt-data "${DATA_DIR}"
-    --mtp-num-layers 0
+    "${MTP_ARGS[@]}"
     --input-key messages
     --tool-key tools
     --apply-chat-template
@@ -194,15 +218,26 @@ SFT_ARGS=(
     --freeze-vision-projection
     --freeze-params-name-list '(^|\.)per_layer_embedding\.|self_attention\.indexer\.'
 )
+if [[ "${OPTIMIZER}" == muon ]]; then
+    OPTIMIZER_OPTIONS=(
+        --muon-momentum 0.95
+        --muon-nesterov
+        --muon-coefficient-type polar_express
+        --muon-num-ns-steps 8
+        --muon-scale-mode spectral
+        --muon-extra-scale-factor 0.2
+        --muon-tp-mode duplicated
+        --no-use-precision-aware-optimizer
+    )
+else
+    OPTIMIZER_OPTIONS=(
+        --use-precision-aware-optimizer
+        --no-store-param-remainders
+    )
+fi
+
 OPTIMIZER_ARGS=(
-    --optimizer muon
-    --muon-momentum 0.95
-    --muon-nesterov
-    --muon-coefficient-type polar_express
-    --muon-num-ns-steps 8
-    --muon-scale-mode spectral
-    --muon-extra-scale-factor 0.2
-    --muon-tp-mode duplicated
+    --optimizer "${OPTIMIZER}"
     --lr 2e-5
     --lr-decay-style cosine
     --lr-decay-iters "${LR_DECAY_ITERS:-2023}"
@@ -214,17 +249,13 @@ OPTIMIZER_ARGS=(
     --adam-beta2 0.98
     --clip-grad 1.0
     --use-distributed-optimizer
-    --no-use-precision-aware-optimizer
+    "${OPTIMIZER_OPTIONS[@]}"
     --moe-aux-loss-coeff 0
 )
 
 MISC_ARGS=(
     --seed 1234
     --bf16
-    --fp8-format e4m3
-    --fp8-recipe mxfp8
-    --fp8-param-gather
-    --reuse-grad-buf-for-mxfp8-param-ag
     --attention-dropout 0.0
     --hidden-dropout 0.0
     --attention-softmax-in-fp32
@@ -232,8 +263,24 @@ MISC_ARGS=(
     --accumulate-allreduce-grads-in-fp32
     --train-env-vars "${TRAIN_ENV_JSON}"
     --overlap-grad-reduce
-    --overlap-param-gather
 )
+if [[ "${USE_MXFP8}" == 1 ]]; then
+    MISC_ARGS+=(
+        --fp8-format e4m3
+        --fp8-recipe mxfp8
+    )
+fi
+if [[ "${FP8_PARAM_GATHER}" == 1 ]]; then
+    MISC_ARGS+=(
+        --fp8-param-gather
+        --reuse-grad-buf-for-mxfp8-param-ag
+    )
+fi
+# Primary FP8 Adam weights require synchronous parameter gathering.
+if [[ "${FP8_PARAM_GATHER}" == 0 || "${OPTIMIZER}" == muon ]]; then
+    MISC_ARGS+=(--overlap-param-gather)
+fi
+
 if [[ "${QWEN38_SFT_HEALTH_CHECK:-1}" == 1 ]]; then
     MISC_ARGS+=(--use-health-check)
 fi
