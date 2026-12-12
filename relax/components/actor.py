@@ -26,9 +26,11 @@ from relax.engine.sft.runtime import (
     sft_partition_ids,
     sft_task_name,
 )
+from relax.utils import tracing
 from relax.utils.async_utils import get_async_loop, run
 from relax.utils.opd.opd_utils import set_managed_opd_teacher_on_train_group
 from relax.utils.tq.lifecycle import attach_tq_client, clear_training_partition
+from relax.utils.tracing.service import trace_service_init
 from relax.utils.training.data_fields import build_async_train_data_fields, build_data_fields
 from relax.utils.training.intervals import should_save_checkpoint
 
@@ -60,6 +62,7 @@ class Actor(Base):
     - sync: Waits for rollout data before each training step
     """
 
+    @trace_service_init
     def __init__(
         self,
         healthy: Any,
@@ -283,6 +286,7 @@ class Actor(Base):
         if self.step < self.config.num_rollout:
             raise RuntimeError("Actor stopped before all training steps finished")
 
+    @tracing.traced(tracing.stages.actor_step, step="local_step")
     def _run_training_step(self, local_step: int) -> None:
         """Train and clear consumed data before committing the next step."""
         self._logger.info(f"Actor training step {local_step}/{self.config.num_rollout}")
@@ -404,13 +408,16 @@ class Actor(Base):
                 self.actor_model.update_weights()
             return False
 
-        if self.config.hybrid:
-            refs = self.actor_model.train_hybrid(self.step)
-        elif self.config.fully_async:
-            refs = self.actor_model.train_fully_async(self.step)
-        else:
-            refs = self.actor_model.async_train(self.step)
-        self._recovery.wait(refs)
+        with tracing.stages.train_step("actor", step=self.step) as span:
+            headers = span.headers()
+            trace_options = {"trace_headers": headers} if headers else {}
+            if self.config.hybrid:
+                refs = self.actor_model.train_hybrid(self.step, **trace_options)
+            elif self.config.fully_async:
+                refs = self.actor_model.train_fully_async(self.step, **trace_options)
+            else:
+                refs = self.actor_model.async_train(self.step, **trace_options)
+            self._recovery.wait(refs)
         if self.config.train_backend == "megatron":
             synchronized = self._recovery.synchronize(
                 lambda: complete_inference_step(
@@ -435,6 +442,7 @@ class Actor(Base):
         if should_save_checkpoint(self.config, self.step + 1):
             self.actor_model.save_model(self.step, force_sync=self.step + 1 == self.config.num_rollout)
 
+    @tracing.traced(tracing.stages.actor_step, step="step")
     def train(self, step: int, clear_data: bool = True) -> Dict[str, Any]:
         """Execute a single training step (for external control).
 

@@ -975,7 +975,11 @@ class BaseDataset(abc.ABC):
         from relax.utils.agentic_obs.source import SourceRow, snapshot_source
 
         source = (
-            snapshot_source(data, metadata_key=self.metadata_key, split=getattr(self, "source_split", "train"))
+            snapshot_source(
+                data,
+                metadata_key=self.metadata_key,
+                split=getattr(self, "source_split", "train"),
+            )
             if isinstance(data, SourceRow)
             else None
         )

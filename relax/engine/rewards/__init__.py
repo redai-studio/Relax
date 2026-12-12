@@ -12,6 +12,7 @@ import ray
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
+from relax.utils.tracing.decorators import trace_reward
 from relax.utils.types import Sample
 
 from .async_eval import (
@@ -536,6 +537,7 @@ register_reward("dapo-genrm", async_compute_score_genrm, mode="async")
 register_reward("dummy", lambda args, sample: _dummy_reward(args), mode="async")
 
 
+@trace_reward(args_arg="args", sample_arg="sample")
 async def async_rm(args, sample: Sample, **kwargs):
     """Single-sample reward computation.
 
@@ -546,6 +548,7 @@ async def async_rm(args, sample: Sample, **kwargs):
         return await _get_reward_executor(args).execute(args, sample, **kwargs)
 
 
+@trace_reward(args_arg="args", sample_arg="samples")
 async def batched_async_rm(
     args,
     samples: list[Sample],

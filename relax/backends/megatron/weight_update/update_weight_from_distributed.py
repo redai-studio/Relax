@@ -15,6 +15,7 @@ from ray.actor import ActorHandle
 from tqdm import tqdm
 
 from relax.utils import device as device_utils
+from relax.utils import tracing
 from relax.utils.distributed_utils import get_gloo_group, init_process_group
 from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.logging_utils import get_logger
@@ -103,6 +104,7 @@ class UpdateWeightFromDistributed:
         self._model_update_groups = None
 
     @torch.no_grad()
+    @tracing.traced(tracing.stages.actor_publish_weights)
     def update_weights(self) -> None:
         """Pause → flush → non-expert (TP) → expert (EP) → continue.
 

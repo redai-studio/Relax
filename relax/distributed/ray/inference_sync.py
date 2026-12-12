@@ -11,6 +11,7 @@ import requests
 
 from relax.distributed.settlement import wait_all
 from relax.engine.sft.runtime import is_offline_mode, overlaps_sft_step_tail
+from relax.utils import tracing
 from relax.utils.logging_utils import get_logger
 from relax.utils.utils import get_serve_url
 
@@ -170,12 +171,15 @@ def complete_inference_step(
             _end_rollout_update(config, step, managed=managed)
             settle(train_group.async_inference_call("finish_training_metrics", step))
             return
+    trace_options = {"trace_headers": tracing.current_headers()} if tracing.enabled() else {}
     if config.fully_async and not config.hybrid:
         refs = train_group.async_update_weights_fully_async(
-            step, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only
+            step, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, **trace_options
         )
     else:
-        refs = train_group.async_update_weights()
+        if tracing.enabled():
+            trace_options["trace_step"] = step
+        refs = train_group.async_update_weights(**trace_options)
     settle_weights = wait_all if getattr(config, "inference_recovery", False) else settle
     settle_weights(refs)
     if not asynchronous:

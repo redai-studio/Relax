@@ -868,7 +868,7 @@ class FSDPTrainRayActor(TrainRayActor):
             f"{' (skipped: degenerate)' if skipped else ''}"
         )
 
-    def train(self, rollout_id: int, rollout_data_ref=None) -> None:
+    def train(self, rollout_id: int, rollout_data_ref=None, *, trace_headers: dict[str, str] | None = None) -> None:
         """Consume this rollout's transitions and run FlowGRPO updates.
 
         Fetches the numeric TQ rows, hydrates each group's trajectory sidecar,

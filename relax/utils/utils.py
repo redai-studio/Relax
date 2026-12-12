@@ -16,7 +16,7 @@ from relax.algorithms import get_algorithm
 from relax.algorithms.rewards import REWARD_NORMALIZERS
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.producer import PendingSampleWrite
-from relax.utils.agentic_obs import agentic_obs_enabled
+from relax.utils.agentic_obs import observation_data_fields
 from relax.utils.agentic_obs.records import UNASSIGNED_SAMPLE_EXPORT_ID, encode_group_ids, group_ids_to_tensor
 from relax.utils.data.image_refs import MULTIMODAL_PAYLOAD_FIELDS
 from relax.utils.device import get_ray_accelerator_name
@@ -25,6 +25,7 @@ from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
 from relax.utils.multimodal.stats import get_image_metric_inputs
 from relax.utils.timer import Timer
+from relax.utils.tracing.decorators import trace_transfer
 from relax.utils.types import RolloutBatch, Sample
 
 
@@ -188,6 +189,7 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     # via a declared hook, so the default token converter below is bypassed
     # (design doc 8.3). When unset the standard token path runs unchanged.
     custom_convert_path = args.custom_convert_samples_to_train_data_path
+    observation_fields = observation_data_fields(args)
     if custom_convert_path is not None:
         custom_convert_func = load_function(custom_convert_path)
         train_data = custom_convert_func(args, samples)
@@ -207,9 +209,9 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
                     if isinstance(log_probs, torch.Tensor)
                     else [torch.zeros(len(row), dtype=torch.bool) for row in log_probs]
                 )
-        if agentic_obs_enabled(args):
+        if "sample_export_ids" in observation_fields:
             # Output rows may be reordered/expanded. Missing observation IDs
-            # degrade to unknown, while both TQ columns must still be published.
+            # degrade to unknown, while the requested TQ columns must still be published.
             rows = (
                 int(train_data.batch_size[0])
                 if isinstance(train_data, TensorDict)
@@ -238,10 +240,11 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
             train_data["sample_export_ids"] = (
                 torch.tensor(ids, dtype=torch.int64) if isinstance(train_data, TensorDict) else ids
             )
-            encoded = encode_group_ids(groups)
-            train_data["agentic_group_ids"] = (
-                group_ids_to_tensor(encoded) if isinstance(train_data, TensorDict) else encoded
-            )
+            if "agentic_group_ids" in observation_fields:
+                encoded = encode_group_ids(groups)
+                train_data["agentic_group_ids"] = (
+                    group_ids_to_tensor(encoded) if isinstance(train_data, TensorDict) else encoded
+                )
         return train_data
 
     rewards = post_process_rewards(args, samples)
@@ -353,12 +356,9 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
 
         produce_opd_transfer_data(args, samples, train_data)
 
-    if agentic_obs_enabled(args):
-        # The join key linking this row to its trajectory and stage records.
-        # Written only when observability is on, because the consumer-side field
-        # whitelist is gated on the same flag and a requested-but-absent column
-        # makes async_get_meta wait forever.
+    if "sample_export_ids" in observation_fields:
         train_data["sample_export_ids"] = [sample.sample_export_id for sample in samples]
+    if "agentic_group_ids" in observation_fields:
         train_data["agentic_group_ids"] = encode_group_ids([sample.agentic_group_id or "" for sample in samples])
 
     total_lengths = [len(t) for t in train_data["tokens"]]
@@ -577,6 +577,10 @@ def post_process_env(args, env):
     if "env_vars" not in env or not isinstance(env["env_vars"], dict):
         env["env_vars"] = {}
 
+    from relax.utils import tracing
+
+    env["env_vars"].update(tracing.get_runtime_envs())
+
     # Dynamic-batch streaming ends via the producer's is_last signal, not a
     # pre-allocated partition, so pre-allocate the minimum (1) and let it grow.
     # The non-dynamic path still pre-allocates the exact count for its .all() check.
@@ -762,6 +766,7 @@ async def put_rollout_batch(
         await write()
 
 
+@trace_transfer(samples_arg="batch_samples", partition_arg="rollout_id")
 async def transfer_batch_to_data_system(
     args: Namespace,
     batch_samples: List,

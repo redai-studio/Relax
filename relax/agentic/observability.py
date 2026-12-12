@@ -36,11 +36,12 @@ from relax.utils.agentic_obs import (
     AsyncJsonlAppender,
     ExportTrajectoryRecord,
     LineageNode,
+    collect_agentic_observations,
     pack_sample_export_id,
     resolve_agentic_obs_config,
     strip_media,
 )
-from relax.utils.agentic_obs.config import agentic_obs_enabled, write_manifest
+from relax.utils.agentic_obs.config import write_manifest
 from relax.utils.agentic_obs.records import SHARD_ORDINAL_SHIFT, ExportStageRecord, utc_now
 from relax.utils.agentic_obs.writers import CLOSE_TIMEOUT, best_effort, close_background
 from relax.utils.logging_utils import get_logger
@@ -61,7 +62,7 @@ _SHARD_GENERATIONS = iter(range((1 << SHARD_ORDINAL_SHIFT) // _EXPORTS_PER_GENER
 def shard_generation_args(args: Namespace) -> Namespace:
     """Allocate a fleet range in the driver, which survives Controller
     recovery."""
-    if not agentic_obs_enabled(args):
+    if not collect_agentic_observations(args):
         return args
     observed = copy(args)
     observed.agentic_obs_shard_generation = next(_SHARD_GENERATIONS)
@@ -132,12 +133,13 @@ class SessionObservation:
         if call is not None and call["finished_at"] is None:
             call.update(status=status, finished_at=utc_now(), **fields)
 
-    def begin_attempt(self, request_id: str, rollout_id: int) -> dict[str, Any]:
+    def begin_attempt(self, request_id: str, rollout_id: int, *, backend_request_id: str) -> dict[str, Any]:
         self.begin_call(request_id)
         attempts = self.calls[request_id]["attempts"]
         attempt = {
             "attempt_index": len(attempts),
             "rollout_id": rollout_id,
+            "backend_request_id": backend_request_id,
             "started_at": utc_now(),
             "finished_at": None,
             "status": "running",
@@ -174,11 +176,8 @@ def resolve_shard_ordinal(default: int = 0) -> int:
 
 
 class ShardTrajectoryRecorder:
-    """Allocate export ids and queue trajectory records for one shard.
-
-    Disabled unless ``--dump-agentic-obs`` names a directory, in which case
-    both entry points are a single ``None`` check.
-    """
+    """Allocate export IDs for one shard and queue explicitly requested
+    dumps."""
 
     def __init__(self, args: Namespace, *, shard_ordinal: Optional[int] = None) -> None:
         self._config: Optional[AgenticObsConfig] = resolve_agentic_obs_config(args)
@@ -187,12 +186,13 @@ class ShardTrajectoryRecorder:
         self._counter: Iterator[int] = itertools.count()
         self._writer: Optional[AsyncJsonlAppender] = None
         self._stage_writer: Optional[AsyncJsonlAppender] = None
-        if self._config is not None:
+        if collect_agentic_observations(args):
             generation = getattr(args, "agentic_obs_shard_generation", None)
             if generation is None:
                 generation = next(_SHARD_GENERATIONS)
             start = generation * _EXPORTS_PER_GENERATION
             self._counter = iter(range(start, start + _EXPORTS_PER_GENERATION))
+        if self._config is not None:
             write_manifest(args, self._config)
             self._stage_writer = AsyncJsonlAppender(self._config.stages_dir / f"shard_{self._shard_ordinal:02d}.jsonl")
             self._writer = AsyncJsonlAppender(
@@ -236,7 +236,7 @@ class ShardTrajectoryRecorder:
         request_id: str | None = None,
         sampling_config: dict[str, Any] | None = None,
     ) -> None:
-        if self._config is None or self._stage_writer is None or observation.terminal:
+        if observation.terminal:
             return
         # Request/cleanup hooks update the local ledger, never the session stream.
         if stage == "request" and request_id is not None:
@@ -252,7 +252,9 @@ class ShardTrajectoryRecorder:
             if call["finished_at"] is None:
                 observation.finish_call(call["request_id"], "cancelled", reason_code=reason_code or "session_ended")
         observation.event_seq += 1
-        observation.terminal = is_terminal
+        observation.terminal = True
+        if self._stage_writer is None or self._config is None:
+            return
         self._stage_writer.submit(
             ExportStageRecord(
                 None,

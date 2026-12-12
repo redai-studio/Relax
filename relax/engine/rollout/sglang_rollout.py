@@ -39,6 +39,7 @@ from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainO
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
+from relax.utils import tracing
 from relax.utils.async_utils import run
 from relax.utils.data.data import Dataset
 from relax.utils.data.data_utils import get_preencoded_text_prompt_ids
@@ -78,6 +79,8 @@ from relax.utils.score_centering import (
 )
 from relax.utils.timer import Timer
 from relax.utils.tq.lifecycle import clear_training_partition
+from relax.utils.tracing.decorators import trace_filter_function
+from relax.utils.tracing.rollout import record_sample_mode, trace_rollout_sample
 from relax.utils.training.eval_config import EvalDatasetConfig
 from relax.utils.training.train_dump_utils import save_debug_rollout_data
 from relax.utils.types import Sample
@@ -204,7 +207,7 @@ class GenerateState(metaclass=SingletonMeta):
         if rollout abort has been signalled by the time the permit is acquired.
         """
         async with self.inference_permit():
-            return await post(url, payload, headers=headers)
+            return await post(url, payload, headers=tracing.inject_context(headers))
 
     def reset(self) -> None:
         self.remaining_batch_size = 0
@@ -370,6 +373,7 @@ def _decode_rollout_indexer_topk(meta_info: dict[str, Any], num_rows: int) -> np
 async def _post_generation(
     args: Namespace, state: "GenerateState", url: str, payload: dict, headers: dict | None, evaluation: bool
 ) -> Any:
+    headers = tracing.inject_context(headers)
     router_recovery_enabled = not evaluation and args.fully_async
     for attempt in range(2):
         if attempt and state.abort_event.is_set():
@@ -719,6 +723,7 @@ async def _dispatch_generate(
             sample.status = Sample.Status.ABORTED
             return sample
         with state.dp_rank_context() as _:
+            record_sample_mode("resume_generate" if sample.response_length > 0 else "generate")
             if custom_generate_func is None:
                 return await generate(args, sample, sampling_params, evaluation=evaluation)
             if "evaluation" in inspect.signature(custom_generate_func).parameters:
@@ -743,6 +748,7 @@ async def _dispatch_generate(
         _dispatch_evaluation.reset(mode_token)
 
 
+@trace_rollout_sample(args_arg="args", sample_arg="sample")
 @track_custom_replay_outputs
 async def generate_and_rm(
     args: Namespace,
@@ -761,8 +767,11 @@ async def generate_and_rm(
         assert sample.response is not None
         if not args.group_rm:
             assert sample.reward is not None
+        record_sample_mode("reuse")
         return sample
 
+    if resume_judge_only:
+        record_sample_mode("resume_reward")
     teacher_routing_enabled = opd.is_teacher_routing_enabled(args, evaluation=evaluation)
     if teacher_routing_enabled and not args.group_rm:
         state.opd_manager.response_stats.admit(sample.response_key, sample.metadata["teacher_id"])
@@ -1064,6 +1073,7 @@ def reset_data_window(timeout: float = 30.0) -> None:
     CURRENT_ROLLOUT_BATCH.clear()
 
 
+@tracing.trace_iteration
 async def generate_rollout_async(
     args: Namespace, rollout_id: int, data_source: Callable[[int], list[list[Sample]]], data_system_client: Any
 ) -> tuple[RolloutFnTrainOutput, list[list[Sample]]]:
@@ -1119,7 +1129,9 @@ async def _generate_rollout_async(
 
     # instantiate data filters
     dynamic_filter = (
-        load_function(args.dynamic_sampling_filter_path) if args.dynamic_sampling_filter_path is not None else None
+        trace_filter_function(load_function(args.dynamic_sampling_filter_path))
+        if args.dynamic_sampling_filter_path is not None
+        else None
     )
 
     metric_gatherer = MetricGatherer()
@@ -1548,7 +1560,6 @@ EVAL_PROMPT_DATASET = {}
 
 
 async def eval_rollout(args: Namespace, rollout_id: int) -> tuple[RolloutFnEvalOutput, list[list[Sample]]]:
-
     state = GenerateState(args)
     # Increment evaluating counter so that abort() knows to wait for eval to finish.
     # This prevents abort_all from killing in-flight eval requests on SGLang workers.

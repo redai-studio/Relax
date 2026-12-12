@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from relax.utils import tracing
+
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -28,7 +30,7 @@ def component_methods(file: str, name: str, methods: list[str], **bindings):
         body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls],
         type_ignores=[],
     )
-    env = {"asyncio": asyncio, "threading": threading, **bindings}
+    env = {"asyncio": asyncio, "threading": threading, "tracing": tracing, **bindings}
     exec(compile(ast.fix_missing_locations(module), str(ROOT / "relax" / "components" / file), "exec"), env)
     return env[name]()
 

@@ -5,6 +5,12 @@ from setuptools import find_packages, setup
 import versioneer
 
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
+
+
 def get_requires():
     def read_requires(requirements_file):
         with open(requirements_file, "r", encoding="utf-8") as f:
@@ -17,15 +23,20 @@ def get_requires():
     return read_requires("requirements.txt")
 
 
-extra_require = {
-    "test": [],
-    "gpu": [],
-    "math": [],
-    "vllm": [],
-    "sglang": [],
-    "mcore": [],
-    "transferqueue": [],
-}
+def get_extras_require() -> dict[str, list[str]]:
+    with open("pyproject.toml", "rb") as pyproject:
+        groups = tomllib.load(pyproject)["dependency-groups"]
+
+    def expand(name: str) -> list[str]:
+        requirements = []
+        for entry in groups[name]:
+            if isinstance(entry, str):
+                requirements.append(entry)
+            else:
+                requirements.extend(expand(entry["include-group"]))
+        return requirements
+
+    return {name: expand(name) for name in groups}
 
 
 def main():
@@ -45,7 +56,7 @@ def main():
         packages=find_packages(),
         python_requires=">=3.10.0",
         install_requires=get_requires(),
-        extras_require=extra_require,
+        extras_require=get_extras_require(),
         classifiers=[
             "Development Status :: 4 - Beta",
             "Intended Audience :: Developers",

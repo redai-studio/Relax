@@ -36,6 +36,7 @@ from relax.distributed.coordination import PeerStepBarrier, RolloutOffloadBarrie
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
 from relax.engine.sft.bootstrap import resolve_sft_algo_key, resolve_sft_num_rollout, validate_sft_resource
 from relax.utils import device as device_utils
+from relax.utils import tracing
 from relax.utils.async_utils import run, shutdown_async_loop
 from relax.utils.data.identity_window_sampler import IdentityWindowSampler
 from relax.utils.env import Envs
@@ -1692,6 +1693,7 @@ class Controller:
             # weights have been synchronized. Remove source weight shards
             # before any service starts its training/rollout loop.
             if not resume_existing:
+                tracing.record_job_setup(self.config)
                 self._cleanup_s3_model_weights_after_init()
 
             task_refs = []
