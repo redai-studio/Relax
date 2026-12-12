@@ -1,9 +1,9 @@
 ---
 name: blog-writer
-description: Write, translate, update, and prepare bilingual Relax blog posts under docs/en/blog and docs/zh/blog. Covers verified frontmatter, rich summaries, image submodule revisions, and static-site validation. Repository READMEs and skill instructions do not require bilingual copies.
+description: Write, translate, or update bilingual Relax blog posts under docs/en/blog and docs/zh/blog, or develop blog pages and components. Covers frontmatter, rich summaries, image submodule revisions, local HMR previews, and static-site validation. Repository READMEs and skill instructions do not require bilingual copies.
 ---
 
-# Relax 博客撰写与发布
+# Relax 博客编写、开发与发布
 
 为 Relax 文档站撰写、翻译或更新博客。图片与发布规范以 [docs/README.md](../../docs/README.md) 的「Images」和「Publishing Blog Posts」为准；普通公开指南使用 [doc-writer](../doc-writer/SKILL.md)。遵循 [AGENTS.md 的 Markdown 写作格式](../../AGENTS.md#markdown-写作格式)，自然段和列表项正文保持一个源码行，不做 hard wrap。双语要求只适用于公开博客文章，不要求 README、SKILL.md、references、模板或 PR 文本同时提供中英文。
 
@@ -62,11 +62,15 @@ git submodule update --init docs/public/images
 - 中英文共用与语言无关的图片；图中文字需要翻译时使用 `-en`、`-zh` 后缀。图片提供有意义的替代文本，必要时用图注解释配置、数据来源或结论。
 - 示意图优先 SVG，截图和照片优先 WebP。保证文字可读，压缩图片，使图片子模块的每个文件不超过 500 KiB。图片大小检查由图片仓库的 pre-commit hook 和 `Image Size Check` CI 执行，配置与本地检查步骤见该仓库的 README。不为压缩图片新增项目依赖，也不迁移已有图片，除非用户要求。
 - Markdown 引用如 `![架构概览](/images/blog/hello-world/architecture.svg)`。不写 `docs/public`、`/Relax/` 或 GitHub raw URL。VitePress 负责部署前缀；若编写 Vue 组件，使用 `withBase()`。
-- 图片与文章可同时开 PR，并互相链接依赖。先合入图片 PR，再把 Relax 子模块切到图片仓库中已合入的提交，将 `docs/public/images` 指针与文章一起暂存、构建验证后请求最终 review。不要让最终指针依赖仅存在于贡献者 fork 的提交；具体步骤见 [Article and image PRs](../../docs/README.md#article-and-image-prs)。
-- 不使用 `git submodule update --remote` 作为构建步骤，构建必须使用主仓库记录的提交。仅推送图片仓库不会更新网站，还需要在 Relax 合入指针更新并触发部署。
+- 文章 PR 和图片 PR 可以并行评审，两个 PR 应互相链接。只要 Relax PR 依赖图片 PR，就必须在 Relax PR 描述顶部用 `> [!CAUTION]` 声明依赖。下一行以 `> ` 开头，链接到具体的图片 PR，并明确写出合并顺序。先合入图片 PR，再将 `docs/public/images` 指向图片仓库的合入提交，构建验证通过后才能合入 Relax PR。
+- 将图片指针与文章一起暂存并验证后再请求最终评审。最终指针不能只在贡献者的 fork 中可用。构建使用主仓库记录的提交，不使用 `git submodule update --remote`。仅推送图片仓库不会更新网站，具体步骤见 [Article and image PRs](../../docs/README.md#article-and-image-prs)。
 - 遵循本次任务对提交、推送和发布的授权。加载 SKILL 不授予额外远端写入权限。图片提交尚未发布时，保留本地改动并明确说明，不把不可获取的指针当作发布完成。
 
-## 验证与交付
+## 本地预览
+
+编写博客或开发博客页面、组件时，优先复用当前工作区的 VitePress 开发服务器。若尚未启动，按 [Development](../../docs/README.md#development) 安装依赖后，在仓库根目录运行 `npm run docs:dev`。打开终端显示的地址，通过热更新（HMR）查看保存后的效果，无需反复构建。
+
+## 交付前的静态构建验证
 
 1. 对照两种语言，核实元信息、链接、图片与技术结论；检查图片子模块的 `git status`，确认主仓库指向预期、可获取的图片提交。
 2. 从仓库根目录运行：
