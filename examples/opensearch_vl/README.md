@@ -79,7 +79,7 @@ export EXP_NAME=minimax-m3.1-flash-opensearch-vl-32k-40xgpu
 bash scripts/entrypoint/ray-job.sh examples/opensearch_vl/scripts/run-minimax-m3.1-flash-40xgpu.sh
 ```
 
-全局批量为 32，序列上限为 32K。TP4、PP5、CP2、EP8，每卡 token 预算为 16K。主梯度使用 BF16 以降低显存占用，Adam 主权重保持 FP32，优化器状态卸载到 CPU。默认训练 1 个 epoch，每 100 步验证一次，每 200 步和末步保存原生检查点，保留最新一份。复用 `SAVE_DIR` 和 `EXP_NAME` 可从该检查点恢复。
+全局批量为 32，序列上限为 32K。TP4、PP5、CP2、EP8，每卡 token 预算为 16K。主梯度使用 BF16 以降低显存占用，Adam 主权重保持 FP32，优化器状态卸载到 CPU。为降低主机内存占用，关闭 CPU 参数和梯度的内存锁页。默认训练 1 个 epoch，每 100 步验证一次，每 200 步和末步保存原生检查点，保留最新一份。复用 `SAVE_DIR` 和 `EXP_NAME` 可从该检查点恢复。
 
 默认记录 TensorBoard 和 ClearML。若各节点已安装 SwanLab 并完成登录，设置 `ENABLE_SWANLAB=1` 和 `SWANLAB_WORKSPACE` 可同步训练标量，项目名由 `SWANLAB_PROJ_NAME` 指定，默认为 `Relax-opensearch-vl`。
 

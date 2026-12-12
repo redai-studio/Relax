@@ -83,6 +83,8 @@ OPTIMIZER_ARGS=(
     --use-distributed-optimizer
     --optimizer-cpu-offload
     --optimizer-offload-fraction 1
+    --no-pin-cpu-params
+    --no-pin-cpu-grads
     --overlap-cpu-optimizer-d2h-h2d
     --use-precision-aware-optimizer
     --main-grads-dtype bf16
