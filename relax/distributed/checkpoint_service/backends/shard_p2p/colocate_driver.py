@@ -19,6 +19,7 @@ import torch
 import torch.distributed as dist
 
 from relax.backends.sglang.shard_p2p_loader import (
+    compare_weight_fingerprints,
     deserialize_target_regions,
     encode_command,
     encode_src_dst_scatters_binary,
@@ -187,6 +188,59 @@ def _parse_control_reply(response: Mapping[str, Any] | None) -> list[dict[str, A
     decoder = json.JSONDecoder()
     decoded, _ = decoder.raw_decode(message)
     return list(decoded.get("replies", []))
+
+
+def dispatch_control_all(
+    engines: Sequence[Any],
+    cmd: list[tuple[str, torch.Tensor]],
+    *,
+    rank: int,
+    gloo_group: Any,
+    rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any],
+    rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]],
+    context: str,
+    timeout_s: float | None = 300.0,
+) -> list[list[dict[str, Any]]]:
+    replies: list[list[dict[str, Any]]] = []
+    ctrl_err: str | None = None
+    if rank == 0:
+        replies, ctrl_err = _dispatch_control_rpcs(
+            [(eng, cmd) for eng in engines],
+            rpc_caller=lambda eng, payload: rpc_waiter([rpc_launcher(eng, payload)])[0],
+            async_rpc_launcher=rpc_launcher,
+            rpc_waiter=rpc_waiter,
+            timeout_s=timeout_s,
+        )
+    _raise_if_any_rank_failed(ctrl_err, gloo_group, context)
+    return replies
+
+
+def verify_consistency_fingerprints(
+    native_fps: Sequence[Sequence[Mapping[str, Any]]],
+    p2p_fps: Sequence[Sequence[Mapping[str, Any]]],
+    *,
+    rank: int,
+    gloo_group: Any,
+    label: str,
+    audit_start_t: float,
+) -> None:
+    audit_err: str | None = None
+    if rank == 0:
+        try:
+            checked, mismatches = compare_weight_fingerprints(native_fps, p2p_fps)
+            if mismatches:
+                audit_err = f"checked={checked} mismatches={len(mismatches)} sample={mismatches[:25]}"
+                logger.error("[%s] consistency_check FAILED: %s", label, audit_err)
+            else:
+                logger.info(
+                    "[%s] consistency_check PASSED: checked=%d mismatches=0 direct_triton_verify=PASS audit_s=%.2f",
+                    label,
+                    checked,
+                    time.monotonic() - audit_start_t,
+                )
+        except Exception as exc:
+            audit_err = str(exc) or type(exc).__name__
+    _raise_if_any_rank_failed(audit_err, gloo_group, f"{label} weight consistency check failed")
 
 
 class ColocateShardP2PDriver:

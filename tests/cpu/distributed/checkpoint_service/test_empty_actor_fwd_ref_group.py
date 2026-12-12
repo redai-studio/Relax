@@ -25,6 +25,7 @@ def load_methods(source=None):
         "init_process_groups_for_actor_fwd_ref",
         "_update_bucket_weights_from_distributed_for_actor_fwd_ref",
         "update_weights_for_rollout",
+        "_run_distributed_weight_passes",
         "_named_params_and_buffers",
         "recv_weight",
     }
@@ -218,6 +219,9 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
         actor.quantization_config = None
         actor._weights_getter = None
         actor._named_params_and_buffers = lambda **kwargs: self.methods["_named_params_and_buffers"](actor, **kwargs)
+        actor._run_distributed_weight_passes = lambda **kwargs: self.methods["_run_distributed_weight_passes"](
+            actor, **kwargs
+        )
         actor.weight_version = 0
         actor._use_bridge = actor._lora_merge_mode = actor._lora_adapter_mode = False
         actor.managed_lora_publication_enabled = False

@@ -345,24 +345,13 @@ class UpdateWeightFromTensor:
             if sp2p_err is not None or spec_algos or non_cuda_devices or dp_attn_enabled:
                 if self._shard_p2p_driver is not None and dist.get_rank(group=group) == 0 and self.rollout_engines:
                     try:
-                        from sglang.srt.utils import MultiprocessingSerializer
-
-                        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
                         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
                             retire_rollout_engines,
                         )
 
-                        cnt_by_eng = {
-                            id(eng): cnt for eng, cnt in zip(self.rollout_engines, colocate_gpu_counts, strict=True)
-                        }
                         retire_rollout_engines(
                             self.rollout_engines,
-                            lambda eng, payload: eng.update_weights_from_tensor.remote(
-                                serialized_named_tensors=[MultiprocessingSerializer.serialize(payload)]
-                                * cnt_by_eng[id(eng)],
-                                load_format=SHARD_P2P_LOADER,
-                                flush_cache=False,
-                            ),
+                            self._make_shard_p2p_rpc_launcher(self.rollout_engines, colocate_gpu_counts),
                             drain_ipc_refs,
                         )
                     except Exception:
@@ -883,14 +872,34 @@ class UpdateWeightFromTensor:
         dist.barrier(group=get_gloo_group())
         self._hf_weight_iterator.param_filter.complete(("rollout",))
 
+    @staticmethod
+    def _make_shard_p2p_rpc_launcher(
+        engines: Sequence[Any], gpu_counts: Sequence[int]
+    ) -> Callable[[Any, list[tuple[str, torch.Tensor]]], ObjectRef]:
+        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+
+        count_by_engine = {id(eng): cnt for eng, cnt in zip(engines, gpu_counts, strict=True)}
+
+        def _launch(engine: Any, payload: list[tuple[str, torch.Tensor]]) -> ObjectRef:
+            serialized = MultiprocessingSerializer.serialize(payload, output_str=True)
+            return engine.update_weights_from_tensor.remote(
+                serialized_named_tensors=[serialized] * count_by_engine[id(engine)],
+                load_format=SHARD_P2P_LOADER,
+                flush_cache=False,
+            )
+
+        return _launch
+
     def _update_weights_shard_p2p(self) -> None:
         """Colocate Shard P2P sync: 0 Megatron NCCL PGs woken, fixed 2x128 MiB
         staging."""
-        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER, compare_weight_fingerprints
+        from relax.backends.sglang.shard_p2p_loader import encode_command
         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
             ColocateShardP2PDriver,
             _raise_if_any_rank_failed,
+            dispatch_control_all,
             retire_rollout_engines,
+            verify_consistency_fingerprints,
         )
         from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import (
             UnifiedMegatronSource,
@@ -916,15 +925,7 @@ class UpdateWeightFromTensor:
             if len(self._colocate_gpu_counts) == len(all_engines)
             else (self.args.rollout_num_gpus_per_engine,) * len(all_engines)
         )
-        count_by_engine = {id(eng): cnt for eng, cnt in zip(all_engines, gpu_counts, strict=True)}
-
-        def _launch_shard_p2p_rpc(engine: Any, payload: list[tuple[str, torch.Tensor]]) -> ObjectRef:
-            serialized = MultiprocessingSerializer.serialize(payload, output_str=True)
-            return engine.update_weights_from_tensor.remote(
-                serialized_named_tensors=[serialized] * count_by_engine[id(engine)],
-                load_format=SHARD_P2P_LOADER,
-                flush_cache=False,
-            )
+        _launch_shard_p2p_rpc = self._make_shard_p2p_rpc_launcher(all_engines, gpu_counts)
 
         def _call_shard_p2p_rpc(engine: Any, payload: list[tuple[str, torch.Tensor]]) -> Mapping[str, Any]:
             return ray.get(_launch_shard_p2p_rpc(engine, payload))
@@ -932,27 +933,15 @@ class UpdateWeightFromTensor:
         def _call_shard_p2p_control_all(
             cmd: list[tuple[str, torch.Tensor]], context: str
         ) -> list[list[dict[str, Any]]]:
-            from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import _parse_control_reply
-
-            replies: list[list[dict[str, Any]]] = []
-            ctrl_err: str | None = None
-            if rank == 0:
-                refs: list[ObjectRef] = []
-                try:
-                    for eng in all_engines:
-                        refs.append(_launch_shard_p2p_rpc(eng, cmd))
-                except Exception as exc:
-                    ctrl_err = str(exc) or type(exc).__name__
-                    drain_ipc_refs(refs)
-                    refs = []
-                for ref in refs:
-                    try:
-                        replies.append(_parse_control_reply(ray.get(ref)))
-                    except Exception as exc:
-                        if ctrl_err is None:
-                            ctrl_err = str(exc) or type(exc).__name__
-            raise_if_any_rank_failed(ctrl_err, gloo_group, context)
-            return replies
+            return dispatch_control_all(
+                all_engines,
+                cmd,
+                rank=rank,
+                gloo_group=gloo_group,
+                rpc_launcher=_launch_shard_p2p_rpc,
+                rpc_waiter=ray.get,
+                context=context,
+            )
 
         if self._shard_p2p_parallel_coords is None and mpu.model_parallel_is_initialized():
             self._shard_p2p_parallel_coords = UnifiedMegatronSource._parallel_coords(global_rank=rank)
@@ -964,8 +953,6 @@ class UpdateWeightFromTensor:
         zero_cmd: list[tuple[str, torch.Tensor]] = []
         t_audit0 = monotonic()
         if run_consistency_audit:
-            from relax.backends.sglang.shard_p2p_loader import encode_command
-
             # Run native golden baseline BEFORE plan_and_bind() allocates NIXL/staging/IPC contexts
             # so native's full-PG + TP all-gather peak never collides with Shard P2P VRAM.
             zero_cmd = encode_command("zero_params")
@@ -1192,27 +1179,12 @@ class UpdateWeightFromTensor:
 
         dist.barrier(group=gloo_group)
         if run_consistency_audit:
-            from relax.backends.sglang.shard_p2p_loader import encode_command
-
-            fp_cmd = encode_command("fingerprints")
-            p2p_fps = _call_shard_p2p_control_all(fp_cmd, "Shard P2P consistency audit final fingerprints RPC failed")
-            audit_err: str | None = None
-            if rank == 0:
-                try:
-                    checked, mismatches = compare_weight_fingerprints(native_fps, p2p_fps)
-                    if mismatches:
-                        audit_err = f"checked={checked} mismatches={len(mismatches)} sample={mismatches[:25]}"
-                        logger.error("[Shard P2P] consistency_check FAILED: %s", audit_err)
-                    else:
-                        logger.info(
-                            "[Shard P2P] consistency_check PASSED: checked=%d mismatches=0 "
-                            "direct_triton_verify=PASS audit_s=%.2f",
-                            checked,
-                            monotonic() - t_audit0,
-                        )
-                except Exception as exc:
-                    audit_err = str(exc) or type(exc).__name__
-            raise_if_any_rank_failed(audit_err, gloo_group, "Shard P2P weight consistency check failed")
+            p2p_fps = _call_shard_p2p_control_all(
+                encode_command("fingerprints"), "Shard P2P consistency audit final fingerprints RPC failed"
+            )
+            verify_consistency_fingerprints(
+                native_fps, p2p_fps, rank=rank, gloo_group=gloo_group, label="Shard P2P", audit_start_t=t_audit0
+            )
 
         defer_generation = (
             getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid
