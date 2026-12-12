@@ -28,6 +28,7 @@ from relax.backends.fsdp_turbo.data_parallel import build_microbatches
 from relax.backends.fsdp_turbo.lr_scheduler import MegatronParityWarmupCosineScheduler
 from relax.backends.fsdp_turbo.model_utils import (
     _is_qwen4_exp,
+    _resolved_mtp_estimation_state,
     build_turbo_model,
     compute_rollout_log_probs,
     grpo_microbatch_loss,
@@ -59,7 +60,7 @@ from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.timer import Timer
 from relax.utils.training.data_fields import build_data_fields
 from relax.utils.training.intervals import should_save_checkpoint
-from relax.utils.utils import get_debug_data
+from relax.utils.utils import get_debug_data, record_batch_perf_metadata
 
 
 logger = get_logger(__name__)
@@ -191,6 +192,24 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from relax.utils.training.flops_counter import FlopsCounter
 
         self.flops_counter = FlopsCounter(self.hf_config)
+        vision_freeze_state = getattr(self.turbo.model, "vision_freeze_state", None)
+        if vision_freeze_state is not None:
+            # Certify vision freezes for the MFU estimator from the actual
+            # post-freeze requires_grad state resolved by build_turbo_model.
+            self.flops_counter.vision_freeze_state = vision_freeze_state
+        ple_freeze_state = getattr(self.turbo.model, "ple_freeze_state", None)
+        if ple_freeze_state is not None:
+            # Same for PLE: the non-VP build force-freezes the n-gram lookup
+            # table, which the freeze regexes do not describe.
+            self.flops_counter.ple_freeze_state = ple_freeze_state
+        # Turbo builds its MTP depth from the YAML alone (mtp_num_layers +
+        # mtp_loss_scaling_factor); the shared MFU logger must score the
+        # recipe the built model actually applies — MTP only runs when the
+        # SFT forward receives labels, and detach switches live on the built
+        # text config — not the default Megatron-side args flags.
+        self.flops_counter.mtp_state = _resolved_mtp_estimation_state(
+            self.turbo.model, is_sft_mode(args), self._mtp_loss_scaling
+        )
 
         # Initialize the metrics adapter on the primary rank.
         if (not dist.is_initialized()) or dist.get_rank() == 0:
@@ -549,12 +568,19 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         evaluation_step = evaluation_step_for_rollout(self.args, rollout_id)
         if is_sft_mode(self.args) and should_run_sft_eval(self.args, evaluation_step):
             self._run_sft_eval(rollout_id, evaluation_step)
+        if not is_sft_mode(self.args):
+            self._run_step_evaluation(rollout_id)
 
         # Close full-step train before the perf logger resets timers, then reopen train_wait.
         Timer().end("train")
         Timer().start("train_wait")
 
         self._log_rollout_and_perf(rollout_id, rollout_data, is_primary)
+        # Rank 0 waits for the final eval only after every rank finished the
+        # perf collectives above: the final generation can outlive
+        # --distributed-timeout-minutes, and the other ranks must not block
+        # in the Gloo gather while it runs.
+        self._await_final_evaluation(rollout_id)
 
     def _train_sft(
         self,
@@ -748,13 +774,17 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from relax.utils.metrics.metric_utils import compute_rollout_step
         from relax.utils.training.train_metric_utils import log_perf_data_raw
 
-        total_lengths = [int(length) for length in rollout_data.get("total_lengths") or []]
-        # Count unique samples once across TP/CP partners, then expose global
-        # lengths to the existing throughput/FLOPs logger on every rank.
-        lengths_by_rank = [None] * dist.get_world_size()
-        unique_lengths = total_lengths if dist.get_rank() == self._same_data_ranks[0] else []
-        dist.all_gather_object(lengths_by_rank, unique_lengths, group=get_gloo_group())
-        Timer().seq_lens = [length for lengths in lengths_by_rank for length in lengths]
+        # Shared per-batch metadata gather (Megatron parity): supervised-token
+        # counts stack and move to the host in one transfer, and the modality
+        # stats land on the same Timer fields. Only TP/CP partners replay
+        # identical shards, so each same-data group's leader contributes
+        # while every rank joins the single Gloo gather.
+        record_batch_perf_metadata(
+            rollout_data,
+            get_gloo_group(),
+            include_response_lens=True,
+            unique_data=dist.get_rank() == self._same_data_ranks[0],
+        )
         total_lengths = Timer().seq_lens
         if total_lengths and is_primary:
             rollout_log = {
@@ -886,6 +916,89 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         stats /= len(self._same_data_ranks)
         metrics = compute_ppl_metrics(float(stats[0].item()), int(stats[1].item()))
         logger.info(f"[fsdp_turbo] SFT eval @ step={evaluation_step}: {metrics}")
+
+    # ------------------------------------------------------------------
+    # RL generative eval (triggered on the Rollout side via /evaluate)
+    # ------------------------------------------------------------------
+
+    def _run_step_evaluation(self, rollout_id: int) -> None:
+        """Trigger the RolloutManager's held-out eval pass (rank 0, best-
+        effort).
+
+        Mirrors ``backends/fsdp/actor.py::_run_step_evaluation`` for the RL
+        path: the actor only pokes ``GET /evaluate``; the rollout side decides
+        whether this step is an eval step (``--eval-interval`` /
+        ``--eval-prompt-data``). The endpoint only queues the pass — real
+        generation runs in the background — so the request carries a short
+        HTTP timeout. Failures are logged, never fatal; the final-step
+        completion wait lives in ``_await_final_evaluation`` and runs after
+        the perf collectives.
+        """
+        if (not dist.is_initialized()) or dist.get_rank() != 0:
+            return
+        if self.rollout_manager is None:
+            return
+        if self.args.eval_interval is None:
+            return
+        try:
+            import requests
+
+            from relax.utils.utils import get_serve_url
+
+            rollout_serve_url = get_serve_url("rollout")
+            # The endpoint only schedules the pass (generation runs in the
+            # background), so a short HTTP timeout is enough.
+            response = requests.get(f"{rollout_serve_url}/evaluate", params={"train_step": rollout_id}, timeout=60)
+            response.raise_for_status()
+        except Exception as e:
+            logger.warning(f"[train {rollout_id}] post-train evaluation failed: {e}")
+
+    def _await_final_evaluation(self, rollout_id: int) -> None:
+        """Keep the final eval alive after the last training collectives.
+
+        Runs after ``_log_rollout_and_perf`` so every rank has finished the
+        perf gather: the final generation can outlive ``--distributed-timeout-
+        minutes``, and the other ranks must not block in the Gloo collective
+        while rank 0 polls for completion. Only rank 0 waits, and only when it
+        scheduled eval passes at all.
+        """
+        if (not dist.is_initialized()) or dist.get_rank() != 0:
+            return
+        if self.rollout_manager is None or self.args.eval_interval is None:
+            return
+        if rollout_id + 1 < self.args.num_rollout:
+            return
+        try:
+            from relax.utils.utils import get_serve_url
+
+            self._wait_for_final_evaluation(get_serve_url("rollout"))
+        except Exception as e:
+            logger.warning(f"[train {rollout_id}] final evaluation wait failed: {e}")
+
+    def _wait_for_final_evaluation(self, rollout_serve_url: str) -> None:
+        """Keep the final eval alive before Ray tears down Serve.
+
+        Periodic evals run asynchronously while the next rollout is produced.
+        On the final step there is no next rollout, so the job can otherwise
+        exit immediately after scheduling ``/evaluate`` and lose the final
+        metric.
+        """
+        import requests
+
+        timeout_s = float(getattr(self.args, "final_eval_wait_timeout", None) or 1800.0)
+        poll_s = float(getattr(self.args, "final_eval_poll_interval", None) or 10.0)
+        start = time.monotonic()
+        while True:
+            response = requests.get(f"{rollout_serve_url}/is_eval_done", timeout=10)
+            response.raise_for_status()
+            if response.json()["done"]:
+                return
+            elapsed = time.monotonic() - start
+            if elapsed >= timeout_s:
+                logger.warning(f"Timed out waiting for final evaluation after {elapsed:.1f}s; proceeding.")
+                return
+            logger.info("Waiting for final evaluation to finish before completing training...")
+            time.sleep(poll_s)
 
     # ------------------------------------------------------------------
     # Weight sync / checkpointing / lifecycle

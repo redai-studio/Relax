@@ -65,6 +65,9 @@ def log_perf_data_raw(
                 has_image_inputs=getattr(timer_instance, "has_image_inputs", False),
                 audio_seqlens=audio_seqlens,
                 image_grid_thw=getattr(timer_instance, "image_grid_thw", None),
+                # Freeze regexes match one backend's parameter names; the
+                # estimator audits them against that backend's spellings only.
+                train_backend=getattr(args, "train_backend", None),
                 freeze_vision_model=args.freeze_vision_model,
                 freeze_vision_projection=args.freeze_vision_projection,
                 freeze_language_model=args.freeze_language_model,
@@ -76,6 +79,23 @@ def log_perf_data_raw(
             for name in ("enable_mtp_training", "mtp_num_layers", "mtp_detach_paths", "mtp_only_training"):
                 if hasattr(args, name):
                     estimate_kwargs[name] = getattr(args, name)
+            resolved_vision_freeze = getattr(flops_counter, "vision_freeze_state", None)
+            if resolved_vision_freeze is not None:
+                # Actual post-freeze vision scopes from the backend that
+                # applied the policy; the estimator certifies vision freezes
+                # from this state instead of reconstructing regex semantics.
+                estimate_kwargs["resolved_vision_freeze"] = tuple(resolved_vision_freeze)
+            resolved_ple_freeze = getattr(flops_counter, "ple_freeze_state", None)
+            if resolved_ple_freeze is not None:
+                # Actual post-build PLE state: without VP the build
+                # force-freezes the n-gram lookup table, which the freeze
+                # regexes do not describe.
+                estimate_kwargs["resolved_ple_freeze"] = tuple(resolved_ple_freeze)
+            resolved_mtp_state = getattr(flops_counter, "mtp_state", None)
+            if resolved_mtp_state:
+                # The backend's effective MTP recipe (e.g. Turbo trains it
+                # from the YAML config) overrides the shared args-side flags.
+                estimate_kwargs.update(dict(resolved_mtp_state))
             estimate_kwargs.update(head_projection_tokens or {})
             estimated_tflops, peak_tflops = flops_counter.estimate(**estimate_kwargs)
         except Exception as e:  # noqa: BLE001 - perf metrics are advisory

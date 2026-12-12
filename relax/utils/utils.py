@@ -114,27 +114,39 @@ def _extract_audio_seqlens(multimodal_train_inputs) -> list[int]:
 
 
 def record_batch_perf_metadata(
-    rollout_data: RolloutBatch, dp_group: torch.distributed.ProcessGroup, *, include_response_lens: bool
+    rollout_data: RolloutBatch,
+    dp_group: torch.distributed.ProcessGroup,
+    *,
+    include_response_lens: bool,
+    unique_data: bool = True,
 ) -> None:
     """Gather original sample lengths and CPU modality metadata once per DP
-    group."""
-    mm_inputs = rollout_data.get("multimodal_train_inputs") or []
-    response_lens = []
-    if include_response_lens:
-        # SFT already counted supervised tokens on CPU before moving its loss masks.
-        if "learn_lengths" in rollout_data:
-            response_lens = rollout_data["learn_lengths"]
-        else:
-            counts = [torch.as_tensor(mask).sum() for mask in rollout_data["loss_masks"]]
-            if counts:
-                response_lens = torch.stack(counts).to(device="cpu", dtype=torch.long).tolist()
-    local_metadata = (
-        rollout_data["total_lengths"],
-        response_lens,
-        _has_image_inputs(mm_inputs),
-        _extract_image_grids(mm_inputs),
-        _extract_audio_seqlens(mm_inputs),
-    )
+    group.
+
+    ``unique_data=False`` marks TP/CP partners that replay an identical
+    shard: they skip extraction and contribute empty metadata so each sample
+    is counted once while every rank still joins the collective.
+    """
+    if unique_data:
+        mm_inputs = rollout_data.get("multimodal_train_inputs") or []
+        response_lens = []
+        if include_response_lens:
+            # SFT already counted supervised tokens on CPU before moving its loss masks.
+            if "learn_lengths" in rollout_data:
+                response_lens = rollout_data["learn_lengths"]
+            else:
+                counts = [torch.as_tensor(mask).sum() for mask in rollout_data["loss_masks"]]
+                if counts:
+                    response_lens = torch.stack(counts).to(device="cpu", dtype=torch.long).tolist()
+        local_metadata = (
+            rollout_data["total_lengths"],
+            response_lens,
+            _has_image_inputs(mm_inputs),
+            _extract_image_grids(mm_inputs),
+            _extract_audio_seqlens(mm_inputs),
+        )
+    else:
+        local_metadata = ([], [], False, [], [])
     # Text-only ranks also participate when another DP shard contains images.
     gathered = [None] * torch.distributed.get_world_size(dp_group)
     torch.distributed.all_gather_object(gathered, local_metadata, group=dp_group)

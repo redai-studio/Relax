@@ -1439,6 +1439,106 @@ def _exclude_frozen_visual_from_fsdp(model: torch.nn.Module, fsdp_plan: Any) -> 
     return True
 
 
+def _bucket_freeze_state(seen: int, frozen_count: int) -> bool | None:
+    """Map a counted parameter bucket to fully frozen / trainable / partial.
+
+    Returns True when every parameter is frozen, False when none is (or the
+    bucket is empty), and None when the bucket mixes both — whole-bucket
+    scoring cannot price that mix.
+    """
+    if seen == 0 or frozen_count == 0:
+        return False
+    return True if frozen_count == seen else None
+
+
+def _resolved_vision_freeze_state(model: torch.nn.Module) -> tuple[bool | None, bool | None] | None:
+    """Aggregate the visual subtree's actual freeze scopes after the policy.
+
+    Each scope is True (fully frozen), False (fully trainable), or None
+    (partially frozen). The Qwen3.8 MFU estimator scores whole scopes only, so
+    partial scopes must refuse the estimate instead of over- or under-counting.
+    Freeze regex semantics — including negative lookaheads that keep single
+    weights trainable — cannot be reconstructed from name probes, so the post-
+    freeze ``requires_grad`` state is the authoritative certification. Returns
+    None when the model has no visual parameters.
+    """
+    visual = getattr(getattr(model, "model", None), "visual", None)
+    if visual is None:
+        return None
+    tower_seen = tower_frozen = 0
+    projection_seen = projection_frozen = 0
+    for name, param in visual.named_parameters():
+        frozen = not param.requires_grad
+        if name.startswith("blocks."):
+            tower_seen += 1
+            tower_frozen += frozen
+        else:
+            projection_seen += 1
+            projection_frozen += frozen
+    if not tower_seen and not projection_seen:
+        return None
+    return (_bucket_freeze_state(tower_seen, tower_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
+
+
+def _resolved_ple_freeze_state(model: torch.nn.Module) -> tuple[bool | None, bool | None] | None:
+    """Aggregate the PLE parameters' actual freeze state after the build.
+
+    Each bucket is True (fully frozen), False (fully trainable), or None
+    (partially frozen — e.g. the force-frozen lookup plus a regex that freezes
+    only ``key_proj``). The Qwen3.8 MFU estimator scores whole buckets only, so
+    a partial bucket must refuse the estimate instead of collapsing it to the
+    trainable side and over-counting the frozen weights' backward work. The
+    non-VP build materializes the CPU n-gram lookup table with a forced freeze,
+    so the freeze regexes do not describe it; the built parameters are the
+    authoritative state. Returns None when the model has no PLE parameters.
+    """
+    lookup_seen = lookup_frozen = 0
+    projection_seen = projection_frozen = 0
+    for name, param in model.named_parameters():
+        if ".ple." not in name:
+            continue
+        frozen = not param.requires_grad
+        if name.endswith("ple_embedding.ngram_embedding.weight"):
+            lookup_seen += 1
+            lookup_frozen += frozen
+        else:
+            projection_seen += 1
+            projection_frozen += frozen
+    if not lookup_seen and not projection_seen:
+        return None
+    return (_bucket_freeze_state(lookup_seen, lookup_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
+
+
+def _resolved_mtp_estimation_state(model: torch.nn.Module, sft_mode: bool, mtp_loss_scaling: float | None) -> dict:
+    """Build the MFU estimator's MTP recipe from the actual training mode.
+
+    The MTP loss — and with it the MTP head's forward — only runs when the SFT
+    forward receives labels; the patched qwen4_exp forward returns before the
+    MTP head when labels is None, so an RL actor reusing an MTP-enabled YAML
+    must not count the MTP layer. Detach switches are read from the built text
+    config (fsdp_turbo forwards ``turbo_config.model.mtp_detach_*`` there),
+    matching the detach behavior the built model actually applies.
+    """
+    config = getattr(model, "config", None)
+    text_cfg = getattr(config, "text_config", None) or config
+    depth = int(getattr(text_cfg, "mtp_num_layers", 0) or 0)
+    detach_paths = tuple(
+        path
+        for path, flag in (
+            ("embedding", "mtp_detach_embedding"),
+            ("backbone", "mtp_detach_backbone"),
+            ("lm-head", "mtp_detach_lm_head"),
+        )
+        if getattr(text_cfg, flag, False)
+    )
+    enable = depth > 0 and bool(mtp_loss_scaling) and sft_mode
+    return {
+        "enable_mtp_training": enable,
+        "mtp_num_layers": depth if enable else 0,
+        "mtp_detach_paths": detach_paths,
+    }
+
+
 def _materialize_frozen_visual(model: torch.nn.Module, fsdp_plan: Any, master_dtype: torch.dtype) -> None:
     """Place ignored vision weights on the compute device after checkpoint
     load."""
@@ -1760,6 +1860,7 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     _pin_fp_state_to_compute_dtype(model, turbo_config, torch_dtype)
     _apply_param_freeze(model, args)
     frozen_visual_replica = _exclude_frozen_visual_from_fsdp(model, turbo_config.distributed.fsdp_plan)
+    vision_freeze_state = _resolved_vision_freeze_state(model)
 
     # Clear the default ParallelState created by from_pretrained so FSDPTurbo uses the real plan.
     from fsdp_turbo.distributed.parallel_state import ParallelState, Singleton
@@ -1791,6 +1892,12 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     finally:
         _fsp.get_fsdp_modules = _orig_get_fsdp_modules
 
+    if vision_freeze_state is not None:
+        # Post-freeze vision scopes for the MFU estimator: freeze regex
+        # semantics (e.g. negative lookaheads) cannot be reconstructed from
+        # name probes, so the estimator certifies from this actual state.
+        model.vision_freeze_state = vision_freeze_state
+
     # Materialize meta shards without replacing the already loaded VP table.
     # Restore non-persistent buffers separately because checkpoints omit them.
     turbo.model._apply(lambda tensor: torch.empty_like(tensor, device="cpu") if tensor.is_meta else tensor)
@@ -1820,6 +1927,13 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
 
         materialize_ngram_embedding_on_cpu(turbo, dtype=torch.bfloat16, hf_dir=model_path, freeze=True)
         _pin_ngram_tables_to_bf16(turbo)
+
+    ple_freeze_state = _resolved_ple_freeze_state(turbo.model)
+    if ple_freeze_state is not None:
+        # Post-build PLE state for the MFU estimator: without VP the build
+        # force-freezes the n-gram lookup table regardless of the freeze
+        # regexes, so the estimator certifies from this actual state.
+        turbo.model.ple_freeze_state = ple_freeze_state
 
     logger.info("[qwen4_exp] meta model materialized with local shards and wrapped by FSDPTurbo")
     return turbo
