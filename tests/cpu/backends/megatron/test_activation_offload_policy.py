@@ -5,47 +5,92 @@ import pytest
 import torch
 
 from relax.backends.megatron import activation_offload as offload
+from relax.backends.megatron.activation_policy import Cost, choose
+from relax.utils.activation_replay import active_replay, replay_or_run
+from relax.utils.activation_transfer import Transfer
 
 
-def test_activation_offload_budget_declines_new_buffer_without_allocation():
-    pool = offload._Pool(0)
-    assert pool.take(4096) is None
-    assert pool.reserved == 0
+def test_activation_plan_shares_both_deadlines_and_prioritizes_savings_per_byte():
+    cheap, useful, late, next_group = ((n, "op", 0) for n in range(4))
+    costs = {
+        cheap: Cost(1, 6, 1, 10, 10),
+        useful: Cost(1, 5, 4, 10, 10),
+        late: Cost(3, 2, 100, 10, 1),
+        next_group: Cost(2, 6, 3, 10, 10),
+    }
+    # 10 bytes/ms down and 1 up gives each group only 7 usable bytes.
+    assert choose(costs, 30, 20, 10, 1) == {useful: 5, next_group: 6}
+    # Adjacent groups overlap at prefetch. Host slots are also bounded separately.
+    assert choose(costs, 30, 10, 10, 1) == {useful: 5}
+    assert choose(costs, 6, 20, 10, 1) == {useful: 5}
+    costs[useful].benefit = 0
+    assert choose(costs, 6, 20, 10, 1) == {next_group: 6}
+    assert not choose(costs, 30, 20, 0, 10)
 
 
-def test_activation_offload_version_witness_detects_write_after_original_view_dies():
-    import torch
+def test_activation_replay_unfinished_ticket_recomputes_without_waiting():
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
 
-    from relax.backends.megatron.activation_offload import _version_witness
+    rt = SimpleNamespace(steps=3, stats=Counter())
+    group = offload._Group(rt, 0, None)
+    group.replaying = True
+    ticket = Transfer()
+    group.entries[1, "local", 0] = offload._Entry((), torch.empty(4), tickets=[ticket], values=(torch.tensor(9.0),))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(group.invoke, 1, "local", (), lambda _: (torch.tensor(3.0),), 0)
+        try:
+            assert result.result(timeout=3)[0] == 3
+        finally:
+            ticket.cancel()
+    assert rt.stats["local/late"] == 1
 
-    base = torch.ones(32)
-    view = base.view(-1)
-    witness = _version_witness(view)
-    assert witness.untyped_storage().nbytes() == 0
-    initial = base._version
-    del view
-    base.add_(2)
-    assert witness._version == base._version > initial
 
-
-def test_activation_offload_saves_dynamic_shapes_under_dynamo():
-    saves = offload._LayerSaves(SimpleNamespace(device=torch.device("cpu")), torch.nn.Module(), 4)
-
-    @torch.compile(backend="eager", dynamic=True)
-    def pack(value):
-        return saves.pack(value)
-
-    for length in (17, 29):
-        x = torch.arange(length, dtype=torch.float32, requires_grad=True)
-        with torch.autograd.graph.saved_tensors_hooks(pack, saves.unpack):
-            loss = x.square().sum()
-        loss.backward()
+def test_activation_replay_cannot_bypass_autograd_outside_a_local_function():
+    token = active_replay.set(lambda *args: pytest.fail("would discard the VJP"))
+    try:
+        x = torch.arange(4.0, requires_grad=True)
+        (y,) = replay_or_run("square", (), lambda _: (x.square(),))
+        y.sum().backward()
         torch.testing.assert_close(x.grad, 2 * x.detach())
+    finally:
+        active_replay.reset(token)
+
+
+def test_activation_replay_scope_preserves_native_grouping_and_microbatches(monkeypatch):
+    from torch.utils.checkpoint import checkpoint
+
+    tp = SimpleNamespace(checkpoint=lambda fn, x: checkpoint(fn, x, use_reentrant=True))
+    offload._install_checkpoint_scope(tp)
+    monkeypatch.setattr(offload, "_stamp", object)  # Only isolate device timing.
+    rt = SimpleNamespace(steps=0, stats={}, samples=[], downloads=None, uploads=None)
+    calls = []
+
+    def layer(x):
+        calls.append((offload._group.get(), torch.is_grad_enabled()))
+        return x.square()
+
+    def forward(x):
+        token = offload._stack.set((rt, []))
+        try:
+            return tp.checkpoint(layer, tp.checkpoint(layer, x))
+        finally:
+            offload._stack.reset(token)
+
+    a, b = torch.tensor(2.0, requires_grad=True), torch.tensor(3.0, requires_grad=True)
+    x, y = forward(a), forward(b)
+    x.backward()
+    y.backward()
+    assert (a.grad, b.grad) == (32, 108)
+    assert len({g for g, grad in calls if not grad}) == 4
+    assert [g for g, grad in calls if grad] == [calls[i][0] for i in (1, 0, 3, 2)]
+    assert offload._group.get() is None
 
 
 @pytest.mark.parametrize(
     "modules",
     [
+        ("auto",),
         ("qsa",),
         ("qsa", "gdn"),
         ("gdn",),
@@ -53,7 +98,7 @@ def test_activation_offload_saves_dynamic_shapes_under_dynamo():
         ("layer",),
     ],
 )
-def test_selective_offload_splits_mixed_checkpoints_and_leaves_mtp_native(monkeypatch, modules):
+def test_activation_offload_keeps_mixed_checkpoints_and_mtp_gradients(monkeypatch, modules):
     from copy import deepcopy
 
     from torch.utils.checkpoint import checkpoint
@@ -66,8 +111,12 @@ def test_selective_offload_splits_mixed_checkpoints_and_leaves_mtp_native(monkey
     # CPU checkpoint uses real reentrant autograd; the CUDA runtime is the only
     # simulated device boundary. GPU DMA has a separate stream/gradient test.
     monkeypatch.setattr(tp, "checkpoint", lambda fn, distribute, *xs: checkpoint(fn, *xs, use_reentrant=True))
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(offload, "_Runtime", lambda *args: SimpleNamespace(device=torch.device("cpu")))
+    monkeypatch.setattr(offload, "_stamp", object)
+    monkeypatch.setattr(
+        offload, "_Runtime", lambda *args: SimpleNamespace(steps=0, stats={}, samples=[], downloads=None, uploads=None)
+    )
+
+    seen = []
 
     class Attention(torch.nn.Module):
         def __init__(self):
@@ -76,6 +125,8 @@ def test_selective_offload_splits_mixed_checkpoints_and_leaves_mtp_native(monkey
             self.calls = 0
 
         def forward(self, x):
+            if active_replay.get() is not None:
+                seen.append(self)
             self.calls += 1
             return torch.sin(x * self.weight)
 
@@ -157,15 +208,6 @@ def test_selective_offload_splits_mixed_checkpoints_and_leaves_mtp_native(monkey
     dec = backbone.decoder = Decoder()
     mtp = backbone.mtp = Attention()
     reference = deepcopy(model)
-    # Observe the autograd trigger without replacing the offload policy or hooks.
-    calls = []
-    prefetch = offload._LayerSaves.prefetch
-
-    def observe_prefetch(saves, grad):
-        calls.append(saves.number)
-        return prefetch(saves, grad)
-
-    monkeypatch.setattr(offload._LayerSaves, "prefetch", observe_prefetch)
     offload.install(model, 1, modules=modules)
     x = torch.tensor([0.2, -0.6], requires_grad=True)
     z = x.detach().clone().requires_grad_()
@@ -181,9 +223,10 @@ def test_selective_offload_splits_mixed_checkpoints_and_leaves_mtp_native(monkey
     for p, q in zip(model.parameters(), reference.parameters(), strict=True):
         torch.testing.assert_close(p.grad, q.grad)
     selected = [i for i in range(1, 9) if ("qsa" if i in (4, 8) else "gdn") in modules]
-    if native:
-        selected = list(range(1, 9)) if modules == ("layer",) else [3]
-    assert [layer.self_attention.calls for layer in dec.layers] == [1 if i in selected else 2 for i in range(1, 9)]
-    assert all(layer.mlp.calls == (1 if modules == ("layer",) else 2) for layer in dec.layers)
-    assert mtp.calls == 2
-    assert calls == list(reversed(selected))
+    if modules in (("layer",), ("auto",)):
+        selected = list(range(1, 9))
+    elif modules == ("CostlyAttention",):
+        selected = [3]
+    assert [layer.layer_number for layer in dec.layers if layer.self_attention in seen] == selected
+    assert all(layer.self_attention.calls == layer.mlp.calls == 2 for layer in dec.layers)
+    assert mtp.calls == 2 and mtp not in seen

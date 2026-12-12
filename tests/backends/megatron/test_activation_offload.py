@@ -9,38 +9,68 @@ from relax.utils.activation_transfer import TransferRequest, priority_transfers
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU for async pinned DMA")
 
 
-@pytest.mark.parametrize("prefetch", [False, True])
-def test_activation_offload_restores_saved_values_and_gradients_on_consumer_stream(monkeypatch, prefetch):
-    # Use a small representative pressure budget; copies and allocator events are real.
-    monkeypatch.setattr(offload, "_MIN_BYTES", 1 << 16)
+@pytest.mark.parametrize("ready", [True, False])
+def test_activation_replay_hit_and_late_copy_preserve_gradients(monkeypatch, ready):
+    from contextlib import nullcontext
+    from functools import partial
+
+    from torch.utils.checkpoint import checkpoint
+
+    from relax.utils.activation_replay import active_replay, replay_or_run
+
     monkeypatch.setattr(offload, "_COPY_BYTES", 1 << 14)
     device = torch.device("cuda", torch.cuda.current_device())
     rt = offload._Runtime(device, 1)
-    layer = torch.nn.Module()
-    x = torch.linspace(-1, 1, 65536, device=device, requires_grad=True)
-    forward = offload._LayerSaves(rt, layer, 40)
-    with torch.autograd.graph.saved_tensors_hooks(forward.pack, forward.unpack):
-        hidden = (x * 3).reshape(256, 256).T
-        other = (x * 2 + 1).reshape(256, 256).T
-        out = hidden.square() + other.square()
-    expected_bytes = hidden.nbytes + other.nbytes
-    del hidden, other
-    assert forward.spilled == 0
-    with priority_transfers(device, "d2h"):
-        forward.spill()
-        # Both saves outlive their original Python views while the worker is
-        # paused. Exercise reuse of same-sized blocks on the producer stream.
-        torch.empty_like(x).fill_(123)
-    assert forward.spilled == expected_bytes
-    if prefetch:
-        rt.limit = 1 << 50
-        forward.prefetch(x.detach())
-    consumer = torch.cuda.Stream(device=device)
-    consumer.wait_stream(torch.cuda.current_stream(device))
-    with torch.cuda.stream(consumer):
-        actual = torch.autograd.grad(out.sum(), x)[0]
-    torch.cuda.current_stream(device).wait_stream(consumer)
-    torch.testing.assert_close(actual, 26 * x + 4)
+    rt.steps, rt.peak, rt.budget = 2, 1 << 40, 1 << 24
+    key = (1, "square", 0)
+    x = torch.linspace(-2, 2, 65536, device=device, requires_grad=True)
+    rt.plan[key] = x.nbytes * 2
+    rt.slots[key] = torch.empty(x.nbytes * 2, device="cpu", pin_memory=True, dtype=torch.uint8)
+    group = offload._Group(rt, 0, None)
+    calls = []
+
+    class Square(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            def build(capture):
+                calls.append(capture)
+                return value.square(), value * 2
+
+            y, slope = replay_or_run("square", (value.shape,), build)
+            ctx.save_for_backward(slope)
+            return y
+
+        @staticmethod
+        def backward(ctx, grad):
+            return grad * ctx.saved_tensors[0]
+
+    def run(value):
+        token = active_replay.set(partial(group.invoke, 1))
+        try:
+            return Square.apply(value)
+        finally:
+            active_replay.reset(token)
+
+    y = checkpoint(partial(group.run, run), x, use_reentrant=True)
+    entry = rt.leases[key]
+    for copy in entry.tickets:
+        copy.result(timeout=15).synchronize()
+    with nullcontext() if ready else priority_transfers(device, "h2d"):
+        group.prefetch()
+        if ready:
+            for copy in entry.tickets:
+                copy.result(timeout=15).synchronize()
+        y.sum().backward()
+        if not ready:
+            assert not any(copy.done() for copy in entry.tickets)
+            assert not rt.room(rt.budget)
+    for copy in entry.tickets:
+        copy.result(timeout=15).synchronize()
+    assert rt.room(rt.budget)
+    assert key not in rt.leases
+    assert calls == ([True] if ready else [True, False])
+    torch.testing.assert_close(y, x.detach().square())
+    torch.testing.assert_close(x.grad, 2 * x.detach())
 
 
 def test_offload_priority_allows_metadata_before_bulk_and_promotes_waiting_consumer():

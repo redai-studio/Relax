@@ -1771,6 +1771,11 @@ def train_one_step(
             decoder_seq_length=args.decoder_seq_length,
             forward_only=False,
         )
+    if getattr(args, "activation_offload_modules", None):
+        for chunk in model:
+            runtime = getattr(_unwrap_module(chunk), "_relax_activation_runtime", None)
+            if runtime is not None:
+                runtime.finish_step()
     if bind_routing_replay is not None:
         RoutingReplay.clear_all()
 

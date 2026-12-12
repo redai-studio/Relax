@@ -18,6 +18,8 @@ class Transfer(Future[torch.cuda.Event]):
     """The future resolves only after the completion event has been
     recorded."""
 
+    start: torch.cuda.Event | None = None
+
     def query(self) -> bool:
         return self.done() and self.result().query()
 
@@ -208,8 +210,14 @@ class TransferQueue:
                             # The pending request owns the source until this stream
                             # is registered, including time spent waiting for a gate.
                             job.src.record_stream(self.stream)
+                        if start == 0 and job.dst.is_cuda:
+                            job.dst.record_stream(self.stream)
+                        if start == 0 and job.src.nbytes >= 1 << 20:
+                            job.ticket.start = torch.cuda.Event(enable_timing=True)
+                            job.ticket.start.record(self.stream)
                         job.dst[start:end].copy_(job.src[start:end], non_blocking=True)
-                        event = self.stream.record_event()
+                        event = torch.cuda.Event(enable_timing=job.ticket.start is not None and end == job.src.numel())
+                        event.record(self.stream)
                     inflight = event
                     with self.cv:
                         job.offset = end

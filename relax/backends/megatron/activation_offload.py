@@ -1,26 +1,28 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Offload saved tensors at selected Megatron decoder checkpoint boundaries."""
+"""Opportunistic local result reuse inside native Megatron checkpoints."""
 
 from __future__ import annotations
 
 import sys
-import weakref
+from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial, wraps
 from pathlib import Path
-from threading import RLock
-from typing import Any, Callable, Iterator
+from threading import Thread
+from typing import Any, Callable
 
 import torch
 
+from relax.utils.activation_replay import Compute, Values, active_replay, replay_or_run
 from relax.utils.activation_transfer import Transfer, TransferQueue, TransferRequest, priority_scalar
 from relax.utils.logging_utils import get_logger
+
+from .activation_policy import Cost, Key, choose
 
 
 logger = get_logger(__name__)
 _MIB = 1 << 20
-_MIN_BYTES = 32 * _MIB
 _COPY_BYTES = 64 * _MIB
 
 
@@ -40,228 +42,392 @@ def _host_budget(local_ranks: int) -> int:
     return max(0, available) // (2 * max(1, local_ranks))
 
 
-class _Pool:
-    """A bounded set of pinned buffers.
+def _stamp() -> torch.cuda.Event:
+    event = torch.cuda.Event(enable_timing=True)
+    event.record()
+    return event
 
-    Reuse is gated by the last DMA on each buffer.
+
+@dataclass
+class _Probe:
+    key: Key
+    size: int
+    start: torch.cuda.Event
+    end: torch.cuda.Event
+
+
+@dataclass
+class _Entry:
+    """One lease per invocation.
+
+    A missed prefetch still owns its buffers until DMA completes.
     """
 
-    def __init__(self, limit: int):
-        self.limit = limit
-        self.reserved = 0
-        self.free: list[tuple[torch.Tensor, torch.cuda.Event | Transfer]] = []
-        self.lock = RLock()
+    signature: tuple
+    host: torch.Tensor
+    specs: list[tuple[torch.Size, torch.dtype, int] | None] = field(default_factory=list)
+    tickets: list[Transfer] = field(default_factory=list)
+    values: Values | None = None
+    released: bool = False
+    complete: bool = False
 
-    def take(self, size: int) -> torch.Tensor | None:
-        with self.lock:
-            for i, (buf, event) in enumerate(self.free):
-                if buf.numel() >= size and event.query():
-                    return self.free.pop(i)[0]
-            capacity = (size + _MIN_BYTES - 1) // _MIN_BYTES * _MIN_BYTES
-            if self.reserved + capacity > self.limit:
-                return None
-            buf = torch.empty(capacity, dtype=torch.uint8, device="cpu", pin_memory=True)
-            self.reserved += capacity
-            return buf
+    def ready(self) -> bool:
+        if not self.complete:
+            self.complete = all(ticket.query() for ticket in self.tickets)
+        return self.complete
 
-    def put(self, buf: torch.Tensor, event: torch.cuda.Event | Transfer) -> None:
-        with self.lock:
-            self.free.append((buf, event))
+    def spill(self, values: Values, gate: torch.cuda.Event, label: str, batch: list[TransferRequest]) -> None:
+        offset = 0
+        for tensor in values:
+            if tensor is None:
+                self.specs.append(None)
+                continue
+            size = tensor.nbytes
+            self.specs.append((tensor.shape, tensor.dtype, size))
+            src = tensor.detach().view(-1).view(torch.uint8)
+            req = TransferRequest(self.host[offset : offset + size], src, _COPY_BYTES, (gate,), label)
+            batch.append(req)
+            self.tickets.append(req.ticket)
+            offset += size
 
-
-def _version_witness(value: torch.Tensor) -> torch.Tensor:
-    # Only rebind our private detached alias. It shares the original version counter but
-    # must not own the old GPU storage after D2H. set_() would bump that counter itself.
-    witness = value.detach()
-    witness.data = value.new_empty(0)
-    return witness
-
-
-def _resident(t: torch.Tensor) -> tuple[torch.Tensor, int | None]:
-    return t.detach(), None if t.is_inference() else t._version
-
-
-class _Save:
-    def __init__(self, value: torch.Tensor):
-        self.value: torch.Tensor | None = value.detach()
-        self.origin = weakref.ref(value)
-        self.version = value._version
-        self.witness: torch.Tensor | None = None
-        self.producer = torch.cuda.current_stream(value.device)
-        self.size, self.shape, self.stride, self.dtype = value.nbytes, value.shape, value.stride(), value.dtype
-        self.host: torch.Tensor | None = None
-        self.done: Transfer | None = None
-        self.ready: Transfer | None = None
-        self.lease: weakref.finalize | None = None
-        self.lock = RLock()
-
-    def spill(
-        self, rt: _Runtime, stream: torch.cuda.Stream, gate: torch.cuda.Event, label: str, batch: list[TransferRequest]
-    ) -> bool:
-        with self.lock:
-            source = self.value
-            assert source is not None
-            buf = rt.pool.take(self.size)
-            if buf is None:
-                return False
-            self.witness = _version_witness(source)
-            host = buf[: self.size].view(self.dtype)
-            request = TransferRequest(
-                host,
-                source.as_strided((source.numel(),), (1,)),
-                _COPY_BYTES,
-                (gate,) if self.producer == stream else (gate, self.producer.record_event()),
-                label,
+    def prefetch(self, rt: _Runtime, label: str, batch: list[TransferRequest]) -> None:
+        values = []
+        offset = 0
+        self.complete = False
+        self.tickets.clear()
+        # Reuse compute-stream allocator blocks. The gate protects their previous uses.
+        gate = torch.cuda.current_stream(rt.device).record_event()
+        for spec in self.specs:
+            if spec is None:
+                values.append(None)
+                continue
+            shape, dtype, size = spec
+            value = torch.empty(shape, dtype=dtype, device=rt.device)
+            values.append(value)
+            req = TransferRequest(
+                value.view(-1).view(torch.uint8), self.host[offset : offset + size], _COPY_BYTES, (gate,), label
             )
-            batch.append(request)
-            self.done = request.ticket
-            self.host, self.value = host, None
-            self.lease = weakref.finalize(self, rt.pool.put, buf, self.done)
-            return True
-
-    def restore(self, rt: _Runtime, label: str, batch: list[TransferRequest] | None = None) -> None:
-        with self.lock:
-            if self.host is None:
-                return
-            assert self.done is not None and self.lease is not None
-            with torch.cuda.stream(rt.h2d):
-                value = torch.empty_strided(self.shape, self.stride, dtype=self.dtype, device=rt.device)
-                request = TransferRequest(
-                    value.as_strided((value.numel(),), (1,)),
-                    self.host,
-                    _COPY_BYTES,
-                    (self.done,),
-                    label,
-                )
-            if batch is None:
-                rt.uploads.submit_many([request])
-            else:
-                batch.append(request)
-            self.ready = request.ticket
-            # If autograd discards an unused save instead, the finalizer returns the buffer after D2H.
-            _, put, (buf, _), _ = self.lease.detach()
-            put(buf, self.ready)
-            self.value, self.host = value, None
-
-    def unpack(self, rt: _Runtime, label: str) -> torch.Tensor:
-        witness = self.witness if self.witness is not None else self.value
-        if witness is not None and witness._version != self.version:
-            raise RuntimeError("A saved activation was modified in-place")
-        self.restore(rt, label)
-        assert self.value is not None
-        if self.ready is not None:
-            consumer = torch.cuda.current_stream(rt.device)
-            rt.downloads.promote(self.done)
-            rt.uploads.promote(self.ready)
-            consumer.wait_event(self.ready.result())
-            self.value.record_stream(consumer)
-        return self.value
+            batch.append(req)
+            self.tickets.append(req.ticket)
+            offset += size
+        self.values = tuple(values)
 
 
 class _Runtime:
-    def __init__(self, device: torch.device, local_ranks: int):
-        self.device = device
-        self.d2h = torch.cuda.Stream(device=device)
-        self.h2d = torch.cuda.Stream(device=device)
-        self.downloads = TransferQueue(self.d2h, "d2h")
-        self.uploads = TransferQueue(self.h2d, "h2d")
-        self.pool = _Pool(_host_budget(local_ranks))
-        # Sample the CUDA driver once. Layer decisions only read CPU-side allocator counters.
-        free, total = torch.cuda.mem_get_info(device)
-        self.limit = max(0, free + torch.cuda.memory_reserved(device) - total // 5)
+    """One per decoder.
 
-
-class _LayerSaves:
-    """Autograd owns the save handles.
-
-    Prefetch never keeps a released graph alive.
+    Decisions and leases are owned by the training thread.
     """
 
-    def __init__(self, rt: _Runtime, module: torch.nn.Module, number: int, kind: str = "activation"):
-        self.rt = rt
-        self.module = module
-        self.number = number
-        self.kind = kind
-        self.saves: dict[int, weakref.ReferenceType[_Save]] = {}
-        self.handles: list[weakref.ReferenceType[_Save]] = []
-        self.spilled = 0
-        self.budget_resident = 0
+    def __init__(self, device: torch.device, local_ranks: int):
+        self.device = device
+        self.downloads = TransferQueue(torch.cuda.Stream(device=device), "d2h")
+        self.h2d = torch.cuda.Stream(device=device)
+        self.uploads = TransferQueue(self.h2d, "h2d")
+        self.host_limit = _host_budget(local_ranks)
+        self.slots: dict[Key, torch.Tensor] = {}
+        self.allocated_host = 0
+        self.allocating: Thread | None = None
+        self.leases: dict[Key, _Entry] = {}
+        self.costs: dict[Key, Cost] = {}
+        self.plan: dict[Key, int] = {}
+        self.samples: list[tuple[_Group, _Group]] = []
+        self.stats: Counter = Counter()
+        self.attempts: Counter = Counter()
+        self.hits: Counter = Counter()
+        self.peak = 0
+        self.reserved = 0
+        self.budget = 0
+        self.slack = 0
+        self.steps = 0
+        self.paused = False
+        self.rates = {"d2h": 0.0, "h2d": 0.0}
+        self.timings: list[tuple[str, int, Transfer]] = []
 
-    @torch.compiler.disable
-    def pack(self, t: torch.Tensor) -> tuple[torch.Tensor, int | None] | _Save:
-        if (
-            type(t) is not torch.Tensor
-            or t.device != self.rt.device
-            or t.layout != torch.strided
-            or t.nbytes < _MIN_BYTES
-            or t.is_inference()
-            or t.is_neg()
-            or t.is_conj()
-            or t.storage_offset() != 0
-            or t.untyped_storage().nbytes() != t.nbytes
-            or not torch.ops.aten.is_non_overlapping_and_dense.default(t)
-        ):
-            return _resident(t)
-        # FSDP can publish a new weight view inside a submodule pre-hook.
-        ptr = t.untyped_storage().data_ptr()
-        for tensors in (self.module.parameters(), self.module.buffers()):
-            if any(p.device == t.device and p.untyped_storage().data_ptr() == ptr for p in tensors):
-                return _resident(t)
-        key = id(t)
-        ref = self.saves.get(key)
-        saved = ref() if ref is not None else None
-        if saved is not None and saved.origin() is t and saved.version == t._version:
-            return saved
-        saved = _Save(t)
-        ref = weakref.ref(saved)
-        self.saves[key] = ref
-        self.handles.append(ref)
-        return saved
+    def room(self, needed: int) -> bool:
+        if self.paused or not 0 < needed <= self.budget:
+            return False
+        held = 0
+        for key, lease in list(self.leases.items()):
+            if not lease.ready():
+                held += lease.host.nbytes
+            elif lease.released:
+                del self.leases[key]
+            elif lease.values is not None:
+                held += lease.host.nbytes
+        # The baseline peak includes the native fallback. Keep additional
+        # slack for allocator rounding, dynamic MoE workspaces and delayed frees.
+        return (
+            held + needed <= self.budget
+            and torch.cuda.memory_allocated(self.device) + held + 2 * needed + self.slack < self.peak
+        )
 
-    def spill(self) -> None:
-        label = f"{self.kind}/D2H/L{self.number}"
-        stream = torch.cuda.current_stream(self.rt.device)
-        gate = stream.record_event()
-        with torch.profiler.record_function(label), self.rt.downloads.batch() as batch:
-            for ref in self.handles:
-                saved = ref()
-                if saved is not None:
-                    if saved.spill(self.rt, stream, gate, label, batch):
-                        self.spilled += saved.size
-                    else:
-                        self.budget_resident += saved.size
-        self.saves.clear()
-
-    def prefetch(self, _grad: torch.Tensor) -> None:
-        if not self.spilled:
+    def _prime(self) -> None:
+        if self.allocating is not None and self.allocating.is_alive():
             return
-        room = max(0, self.rt.limit - torch.cuda.memory_allocated(self.rt.device))
-        label = f"{self.kind}/H2D-prefetch/L{self.number}"
-        with torch.profiler.record_function(label), self.rt.uploads.batch() as batch:
-            for ref in reversed(self.handles):
-                saved = ref()
-                if saved is not None and saved.host is not None and saved.size <= room:
-                    saved.restore(self.rt, label, batch)
-                    room -= saved.size
+        missing = [(k, n) for k, n in self.plan.items() if k not in self.slots]
+        if not missing:
+            return
 
-    @torch.compiler.disable
-    def unpack(self, packed: tuple[torch.Tensor, int | None] | _Save) -> torch.Tensor:
-        if isinstance(packed, _Save):
-            label = f"{self.kind}/H2D-on-demand/L{self.number}"
-            if packed.host is not None:
-                with torch.profiler.record_function(label):
-                    return packed.unpack(self.rt, label)
-            return packed.unpack(self.rt, label)
-        value, version = packed
-        if version is not None and value._version != version:
-            raise RuntimeError("A saved activation was modified in-place")
-        return value
+        def allocate() -> None:
+            with torch.cuda.device(self.device):
+                for key, size in missing:
+                    if self.allocated_host + size > self.host_limit:
+                        continue
+                    try:
+                        self.slots[key] = torch.empty(size, dtype=torch.uint8, device="cpu", pin_memory=True)
+                        self.allocated_host += size
+                    except (RuntimeError, MemoryError) as exc:
+                        logger.warning("Activation host allocation declined: %s", exc)
+                        return
+
+        self.allocating = Thread(target=allocate, name="activation-pin", daemon=True)
+        self.allocating.start()
+
+    def _measure(self) -> None:
+        remaining = []
+        for group, later in self.samples:
+            if not all(p.end.query() for p in group.probes) or not later.end.query() or not later.backward.query():
+                remaining.append((group, later))
+                continue
+            fwd = group.end.elapsed_time(later.end)
+            bwd = later.backward.elapsed_time(group.backward)
+            for probe in group.probes:
+                ms = probe.start.elapsed_time(probe.end)
+                if probe.key in self.costs:
+                    self.costs[probe.key].observe(probe.size, ms, fwd, bwd)
+                else:
+                    self.costs[probe.key] = Cost(group.index, probe.size, ms, fwd, bwd)
+        self.samples = remaining
+        pending = []
+        for direction, size, ticket in self.timings:
+            if not ticket.query():
+                pending.append((direction, size, ticket))
+                continue
+            ms = ticket.start.elapsed_time(ticket.result())
+            if ms > 0:
+                rate = size / ms
+                prev = self.rates[direction]
+                self.rates[direction] = 0.9 * prev + 0.1 * rate if prev else rate
+        self.timings = pending
+
+    def finish_step(self) -> None:
+        self._measure()
+        allocated = torch.cuda.max_memory_allocated(self.device)
+        reserved = torch.cuda.max_memory_reserved(self.device)
+        self.steps += 1
+        if self.steps <= 2:
+            # No speculative allocations in the two native calibration steps.
+            self.peak = max(self.peak, allocated)
+            self.reserved = max(self.reserved, reserved)
+            self.budget = self.slack = self.peak // 64
+        elif self.attempts and (allocated > self.peak or reserved > self.reserved):
+            # Repeated overshoots progressively reduce speculation, not the safety margin.
+            self.budget //= 2
+            self.paused = True
+        else:
+            self.paused = False
+        for key, count in self.attempts.items():
+            cost = self.costs[key]
+            cost.benefit = 0.5 * (cost.benefit + self.hits[key] / count)
+            if cost.benefit <= 0.25:
+                cost.benefit = 0.0
+        if self.steps >= 2:
+            # Bootstrap with a conservative rate until the worker has recorded real DMA times.
+            self.plan = choose(
+                self.costs, self.host_limit, self.budget, self.rates["d2h"] or 8 * _MIB, self.rates["h2d"] or 8 * _MIB
+            )
+            self._prime()
+        logger.info(
+            "Activation replay step=%d allocated=%d peak_limit=%d budget=%d paused=%s next=%s counters=%s GB/s=%s",
+            self.steps,
+            allocated,
+            self.peak,
+            self.budget,
+            self.paused,
+            dict(Counter(k[1] for k in self.plan)),
+            dict(self.stats),
+            {k: round(v / 1e6, 2) for k, v in self.rates.items()},
+        )
+        self.stats.clear()
+        self.hits.clear()
+        self.attempts.clear()
+        for lease in self.leases.values():
+            lease.released = True
+            lease.values = None
 
 
-def _on_gradient(output: Any, saves: _LayerSaves) -> None:
-    hidden = output[0] if isinstance(output, tuple) else output
-    if isinstance(hidden, torch.Tensor) and hidden.requires_grad:
-        hidden.register_hook(saves.prefetch)
+class _Group:
+    """Captured by exactly one checkpoint closure, never shared by
+    microbatches."""
+
+    def __init__(self, rt: _Runtime, index: int, previous: _Group | None):
+        self.rt = rt
+        self.index = index
+        self.previous = previous
+        self.occurrences: Counter = Counter()
+        self.entries: dict[Key, _Entry] = {}
+        self.probes: list[_Probe] = []
+        self.replaying = False
+        self.later: _Group | None = None
+        self.backward: torch.cuda.Event | None = None
+        self.end: torch.cuda.Event | None = None
+        self.batch: list[TransferRequest] = []
+
+    def _publish(self, queue: TransferQueue) -> None:
+        if self.batch:
+            for request in self.batch:
+                if request.src.nbytes >= _MIB:
+                    self.rt.timings.append((queue.direction, request.src.nbytes, request.ticket))
+            queue.submit_many(self.batch)
+            self.batch = []
+
+    def prefetch(self) -> None:
+        for key, entry in self.entries.items():
+            if entry.ready() and self.rt.room(entry.host.nbytes):
+                entry.prefetch(self.rt, f"{key[1]}/H2D/L{key[0]}", self.batch)
+                self.rt.stats["h2d_bytes"] += sum(spec[2] for spec in entry.specs if spec is not None)
+        self._publish(self.rt.uploads)
+
+    def run(self, fn: Callable, *args: Any, **kwargs: Any) -> Any:
+        replay = torch.is_grad_enabled()
+        self.occurrences.clear()
+        if replay:
+            self.replaying = True
+            if self.rt.steps < 2:
+                self.backward = _stamp()
+            if self.previous is not None:
+                self.previous.prefetch()
+                if self.previous.end is not None and self.rt.steps < 2:
+                    self.previous.later = self
+        token = _group.set(self)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _group.reset(token)
+            if replay:
+                if self.later is not None and self.probes:
+                    self.rt.samples.append((self, self.later))
+                for entry in self.entries.values():
+                    entry.values = None
+                    entry.released = True
+                self.entries.clear()
+                self.previous = None
+            else:
+                if self.rt.steps < 2:
+                    self.end = _stamp()
+                self._publish(self.rt.downloads)
+
+    def invoke(self, layer: int, name: str, signature: tuple, compute: Compute, required_bytes: int) -> Values:
+        rt = self.rt
+        key = (layer, name, self.occurrences[layer, name])
+        self.occurrences[layer, name] += 1
+        if self.replaying:
+            entry = self.entries.get(key)
+            if entry is not None:
+                if entry.signature == signature and entry.values is not None and entry.ready():
+                    consumer = torch.cuda.current_stream(rt.device)
+                    for value in entry.values:
+                        if value is not None:
+                            value.record_stream(consumer)
+                    rt.hits[key] += 1
+                    rt.stats[f"{name}/hit"] += 1
+                    with torch.profiler.record_function(f"Replay/hit/{name}/L{layer}"):
+                        return entry.values
+                rt.stats[f"{name}/late"] += 1
+            if rt.steps < 2:
+                start = _stamp()
+                result = compute(False)
+                end = _stamp()
+                size = sum(x.nbytes for x in result if x is not None)
+                self.probes.append(_Probe(key, size, start, end))
+                return result
+            return compute(False)
+
+        slot = rt.slots.get(key)
+        if (
+            key not in rt.plan
+            or slot is None
+            or not rt.room(slot.nbytes)
+            or key in rt.leases
+            or required_bytes > slot.nbytes
+        ):
+            rt.stats[f"{name}/skip"] += 1
+            return compute(False)
+        result = compute(True)
+        tensors = [x for x in result if x is not None]
+        if (
+            not tensors
+            or sum(x.nbytes for x in tensors) > slot.nbytes
+            or any(
+                x.nbytes == 0
+                or x.device != rt.device
+                or not x.is_contiguous()
+                or x.untyped_storage().nbytes() != x.nbytes
+                or x.storage_offset()
+                or x.is_conj()
+                or x.is_neg()
+                for x in tensors
+            )
+        ):
+            rt.stats[f"{name}/ineligible"] += 1
+            return result
+        entry = _Entry(signature, slot)
+        entry.spill(result, torch.cuda.current_stream(rt.device).record_event(), f"{name}/D2H/L{layer}", self.batch)
+        self.entries[key] = rt.leases[key] = entry
+        rt.stats["d2h_bytes"] += sum(x.nbytes for x in tensors)
+        rt.attempts[key] += 1
+        return result
+
+
+_group: ContextVar[_Group | None] = ContextVar("activation_group", default=None)
+_stack: ContextVar[tuple[_Runtime, list[_Group]] | None] = ContextVar("activation_groups", default=None)
+
+
+def _install_checkpoint_scope(tp: Any) -> None:
+    native = tp.checkpoint
+    if getattr(native, "_relax_replay", False):
+        return
+
+    @wraps(native)
+    def checkpoint(function: Callable, *args: Any, **kwargs: Any) -> Any:
+        scope = _stack.get()
+        if scope is None or _group.get() is not None:
+            return native(function, *args, **kwargs)
+        rt, groups = scope
+        group = _Group(rt, len(groups), groups[-1] if groups else None)
+        groups.append(group)
+        return native(partial(group.run, function), *args, **kwargs)
+
+    checkpoint._relax_replay = True
+    tp.checkpoint = checkpoint
+
+
+def _install_fla_scope() -> None:
+    # FLA's custom autograd function owns the VJP. Only its pure local
+    # subroutine is replaceable, never CP state exchange or persistent state.
+    module = sys.modules.get("fla.ops.gated_delta_rule.chunk")
+    native = getattr(module, "chunk_gated_delta_rule_fwd", None)
+    if native is None or getattr(native, "_relax_replay", False):
+        return
+
+    @wraps(native)
+    def forward(*args: Any, **kwargs: Any) -> Values:
+        if (
+            args
+            or active_replay.get() is None
+            or kwargs.get("cp_context") is not None
+            or kwargs.get("initial_state") is not None
+            or kwargs.get("output_final_state", True)
+            or kwargs.get("use_gate_in_kernel", False)
+        ):
+            return native(*args, **kwargs)
+        q = kwargs["q"]
+        signature = (q.shape, q.dtype, kwargs["v"].shape, kwargs.get("chunk_size"), kwargs.get("scale"))
+        return replay_or_run("delta_rule", signature, lambda _: native(**kwargs))
+
+    forward._relax_replay = True
+    module.chunk_gated_delta_rule_fwd = forward
 
 
 def _validation_rejected(value: Any) -> bool:
@@ -303,33 +469,13 @@ def _prioritize_metadata(model: torch.nn.Module, get_runtime: Callable[[], _Runt
             seen.add(id(dispatcher))
 
 
-@dataclass
-class _Batch:
-    saves: list[_LayerSaves] = field(default_factory=list)
-    last_output: Any = None
-
-
-def checkpoint_ranges(layers: torch.nn.ModuleList, start: int, end: int) -> Iterator[tuple[int, int, bool]]:
-    """Keep contiguous unselected stretches inside their original checkpoint
-    group."""
-    pending = start
-    for index in range(start, end):
-        if getattr(layers[index], "_relax_qsa_attention_retained", False):
-            if pending < index:
-                yield pending, index, True
-            yield index, index + 1, False
-            pending = index + 1
-    if pending < end:
-        yield pending, end, True
-
-
 def install(
     model: torch.nn.Module,
     local_ranks: int,
     *,
     modules: tuple[str, ...] | list[str],
 ) -> None:
-    """Retain selected layers or their attention on this pipeline stage.
+    """Restrict optional operator reuse to selected decoder scopes.
 
     MTP keeps its own checkpoint policy.
     """
@@ -343,6 +489,8 @@ def install(
         or getattr(cfg, "fp8", None)
         or getattr(cfg, "fp4", None)
         or getattr(cfg, "cuda_graph_impl", "none") not in ("none", None)
+        or getattr(cfg, "cpu_offloading", False)
+        or getattr(cfg, "fine_grained_activation_offloading", False)
         or cfg.recompute_granularity != "full"
         or cfg.recompute_method != "uniform"
     ):
@@ -354,21 +502,19 @@ def install(
         names = {t.__name__ for t in type(module).__mro__ if t not in (object, torch.nn.Module)}
         return selectors.intersection(names | {boundary})
 
-    matched = set()
+    matched = selectors.intersection({"auto"})
+    if "auto" in selectors and len(selectors) != 1:
+        raise ValueError("Use auto alone or specify an explicit module list")
     targets = []
     for layer in decoder.layers:
         attention = getattr(layer, "self_attention", None)
         whole = matches(layer, "layer")
         selected = matches(attention, "self_attention") if isinstance(attention, torch.nn.Module) else set()
         matched.update(whole | selected)
-        if whole or selected:
-            if not whole and not callable(getattr(layer, "_relax_native_forward_mlp", None)):
-                raise ValueError(f"Layer {layer.layer_number} lacks the attention/MLP checkpoint boundary")
-            target = layer if whole else attention
-            label = {"QwenSparseSelfAttention": "QSA", "GatedDeltaNet": "GDN"}.get(
-                type(target).__name__, type(target).__name__
-            )
-            targets.append((layer, target, label))
+        if "auto" in selectors or whole:
+            targets.append((layer, layer.layer_number))
+        elif selected:
+            targets.append((attention, layer.layer_number))
 
     if cfg.pipeline_model_parallel_size > 1:
         from megatron.core import parallel_state
@@ -383,86 +529,51 @@ def install(
     if not targets:
         return
 
-    from megatron.core import recompute
+    from megatron.core import tensor_parallel
 
-    native = getattr(decoder, "_relax_native_checkpointed_forward", recompute.checkpointed_forward)
-    if not getattr(native, "supports_activation_checkpoint_ranges", False):
-        raise ValueError("Selective activation offload requires the matching Relax Megatron checkpoint patch")
+    _install_checkpoint_scope(tensor_parallel)
+    _install_fla_scope()
+    runtime = None
 
-    decoder._relax_activation_checkpoint_ranges = partial(checkpoint_ranges, decoder.layers)
-    batches: ContextVar[_Batch | None] = ContextVar("decoder_activation_saves", default=None)
-    runtime: _Runtime | None = None
+    def wrap(target: torch.nn.Module, number: int) -> None:
+        native = target.forward
 
-    def wrap_module(target: torch.nn.Module, number: int, kind: str) -> None:
-        original = target.forward
+        @wraps(native)
+        def scoped(*args: Any, **kwargs: Any) -> Any:
+            group = _group.get()
+            if group is None:
+                return native(*args, **kwargs)
+            token = active_replay.set(partial(group.invoke, number))
+            try:
+                return native(*args, **kwargs)
+            finally:
+                active_replay.reset(token)
 
-        @wraps(original)
-        def forward(*args: Any, **kwargs: Any) -> Any:
-            nonlocal runtime
-            batch = batches.get()
-            if batch is None:
-                return original(*args, **kwargs)
-            if not torch.is_grad_enabled():
-                raise RuntimeError(f"{kind} L{number} is still enclosed by a reentrant checkpoint")
-            if runtime is None:
-                runtime = _Runtime(torch.device("cuda", torch.cuda.current_device()), local_ranks)
-            saves = _LayerSaves(runtime, target, number, kind)
-            with torch.autograd.graph.saved_tensors_hooks(saves.pack, saves.unpack):
-                result = original(*args, **kwargs)
-            if target is targets[-1][1]:
-                # The last layer output can also be the decoder output. Register
-                # its predecessor after the immediately needed prefetch in that case.
-                batch.last_output = result
-            elif batch.saves:
-                _on_gradient(result, batch.saves[-1])
-            batch.saves.append(saves)
-            return result
+        target.forward = scoped
 
-        target.forward = forward
-
-    def after_layer(layer: torch.nn.Module, _inputs: tuple, _output: Any) -> None:
-        batch = batches.get()
-        if batch is None or not batch.saves or batch.saves[-1].number != layer.layer_number:
-            return
-        saves = batch.saves[-1]
-        # Gate D2H on the completed layer output, including its MLP.
-        if saves.handles:
-            saves.spill()
-
-    for layer, target, kind in targets:
-        layer._relax_qsa_attention_retained = True  # Native Megatron retained-layer checkpoint hook.
-        if target is layer:
-            layer._relax_qsa_full_layer_retained = True
-        wrap_module(target, layer.layer_number, kind)
-        layer.register_forward_hook(after_layer)
-
+    for module, number in targets:
+        wrap(module, number)
     _prioritize_metadata(model, lambda: runtime)
-
     original = decoder.forward
 
     @wraps(original)
     def forward(*args: Any, **kwargs: Any) -> Any:
+        nonlocal runtime
         if not decoder.training or not torch.is_grad_enabled():
             return original(*args, **kwargs)
-        batch = _Batch()
-        token = batches.set(batch)
+        if runtime is None:
+            hidden = args[0] if args else kwargs.get("hidden_states")
+            device = (
+                hidden.device
+                if isinstance(hidden, torch.Tensor)
+                else torch.device("cuda", torch.cuda.current_device())
+            )
+            runtime = _Runtime(device, local_ranks)
+            model._relax_activation_runtime = runtime
+        token = _stack.set((runtime, []))
         try:
-            result = original(*args, **kwargs)
-            if batch.saves:
-                _on_gradient(result, batch.saves[-1])
-                if len(batch.saves) > 1 and batch.last_output is not None:
-                    _on_gradient(batch.last_output, batch.saves[-2])
-                if (
-                    not torch.distributed.is_initialized()
-                    or torch.distributed.get_rank(torch.distributed.group.WORLD) == 0
-                ):
-                    stats = [(s.number, s.spilled, s.budget_resident) for s in batch.saves]
-                    logger.info(
-                        "Activation bytes (layer, D2H, resident due to host cap): %s",
-                        stats,
-                    )
-            return result
+            return original(*args, **kwargs)
         finally:
-            batches.reset(token)
+            _stack.reset(token)
 
     decoder.forward = forward
