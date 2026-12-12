@@ -3234,24 +3234,34 @@ class MegatronTrainRayActor(TrainRayActor):
             lock_acquired = True
             # Every PP source must select recipients after rank 0 owns the sync lock.
             dist.barrier(group=get_gloo_group())
-            if not rollout_only:
-                run(self.checkpoint_engine_client.init_process_groups_for_actor_fwd_ref(rollout_id))
-            sync_options = {}
-            if expected_rollout_actor_ids is not None:
-                sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
-            synced_actor_ids = run(
-                self.checkpoint_engine_client.update_weights_for_rollout(rollout_only, actor_fwd_only, **sync_options)
+            delta_exporter = (
+                None
+                if actor_fwd_only
+                else getattr(getattr(self.checkpoint_engine_client, "_backend", None), "delta_exporter", None)
             )
-            if not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0 and synced_actor_ids:
-                try:
-                    ray.get(
-                        self.rollout_manager.register_recovered_engines.remote(synced_actor_ids),
-                        timeout=self.args.rollout_http_timeout,
+            with delta_exporter.publication(get_gloo_group()) if delta_exporter is not None else nullcontext():
+                if not rollout_only:
+                    run(self.checkpoint_engine_client.init_process_groups_for_actor_fwd_ref(rollout_id))
+                sync_options = {}
+                if expected_rollout_actor_ids is not None:
+                    sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
+                synced_actor_ids = run(
+                    self.checkpoint_engine_client.update_weights_for_rollout(
+                        rollout_only, actor_fwd_only, **sync_options
                     )
-                except Exception:
-                    # Publication is unconfirmed; retry after the next successful
-                    # sync without stranding other ranks at their barrier.
-                    logger.exception("Recovered engine Router publication failed; will retry after weight sync")
+                )
+                if not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0 and synced_actor_ids:
+                    try:
+                        ray.get(
+                            self.rollout_manager.register_recovered_engines.remote(synced_actor_ids),
+                            timeout=self.args.rollout_http_timeout,
+                        )
+                    except Exception:
+                        # Publication is unconfirmed; roll back pending delta snapshot and
+                        # retry after the next successful sync without stranding other ranks.
+                        if delta_exporter is not None:
+                            delta_exporter.recipients_confirmed = False
+                        logger.exception("Recovered engine Router publication failed; will retry after weight sync")
         finally:
             if managed:
 

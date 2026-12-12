@@ -261,6 +261,24 @@ class DeviceDirectBackend(CommBackend):
             if self._use_bridge:
                 _ = self._bridge_converter
 
+        self.delta_exporter = None
+        if (
+            not registration_only
+            and role_info is not None
+            and role_info.role_name == "actor"
+            and bool(model)
+            and not self._lora_enabled
+        ):
+            from relax.backends.megatron.weight_update.delta_weight_sync.factory import create_delta_exporter
+
+            self.delta_exporter = create_delta_exporter(
+                self.args,
+                self.model,
+                model_name=self.model_name,
+                quantization_config=self.quantization_config,
+                param_filter=self.param_filter,
+            )
+
         # LoRA weight-sync state. Mirrors the colocate UpdateWeightFromTensor fields so the
         # fully-async path supports both merge mode (fold adapter into base, reuse the NCCL
         # broadcast) and adapter mode (base synced once, adapter pushed to SGLang each step).
@@ -413,6 +431,9 @@ class DeviceDirectBackend(CommBackend):
 
         if self._lora_adapter_mode:
             raise NotImplementedError("Rollout transport recovery does not support LoRA adapter mode")
+        delta = getattr(self, "delta_exporter", None)
+        if delta is not None:
+            delta.disconnect()
         if self._model_update_groups is not None:
             dist.destroy_process_group(self._model_update_groups)
             self._model_update_groups = None
@@ -652,7 +673,8 @@ class DeviceDirectBackend(CommBackend):
                 self._group_name = f"slime-pp_{state['pp_rank']}"
                 self.rollout_topology = dict(topology_data.get("nodes", {}).get("rollout", {}))
                 state["reuse"] = bool(
-                    self._model_update_groups is not None
+                    (self._model_update_groups is not None or getattr(self, "delta_exporter", None) is not None)
+                    and self._rollout_topology_signature is not None
                     and self._rollout_topology_signature_of(self.rollout_topology) == self._rollout_topology_signature
                     and self.rollout_engines
                 )
@@ -708,12 +730,60 @@ class DeviceDirectBackend(CommBackend):
                     self._cleanup_rollout_engines()
                     self._rollout_topology_signature = None
                     self._create_rollout_engines(self.rollout_topology)
-                    self._rebuild_rollout_process_group()
+                    if getattr(self, "delta_exporter", None) is not None:
+                        self._rollout_topology_signature = self._rollout_topology_signature_of(self.rollout_topology)
+                    else:
+                        self._rebuild_rollout_process_group()
                 except Exception as error:
                     outcome[0] = f"{type(error).__name__}: {error}"
             dist.broadcast_object_list(outcome, src=source["rank"], group=group)
             if outcome[0] is not None:
                 raise RuntimeError(f"Rollout weight group PP{source['pp_rank']} rebuild failed: {outcome[0]}")
+
+    def _build_delta_endpoints(self) -> list[Any]:
+        from relax.distributed.delta_weight_sync.driver import EngineEndpoint
+
+        default_gpus = self.args.rollout_num_gpus_per_engine
+        endpoints: list[EngineEndpoint] = []
+        for rank, info in sorted(self.rollout_topology.items(), key=lambda kv: int(kv[0])):
+            meta = (info.get("metadata") or {}) if isinstance(info, dict) else {}
+            headers: tuple[tuple[str, str], ...] = ()
+            if meta.get("weight_versioned_hicache"):
+                from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
+
+                headers = (("Authorization", f"Bearer {load_hicache_admin_key()}"),)
+            endpoints.append(
+                EngineEndpoint(
+                    actor_id=str(meta.get("actor_id") or f"rollout-{rank}"),
+                    base_url=f"http://{_wrap_ipv6(info['ip'])}:{info['port']}",
+                    tp_size=int(meta.get("num_gpus_per_engine") or default_gpus),
+                    headers=headers,
+                )
+            )
+        return endpoints
+
+    def _rebuild_native_rollout_groups_for_fallback(self) -> None:
+        """Build native DCS rollout NCCL groups across all PP sources after a
+        delta runtime fallback."""
+        group = get_gloo_group()
+        training_rank = dist.get_rank(group)
+        is_src = bool(getattr(self, "_is_pp_src_rank", False))
+        pp_rank = self._megatron.mpu.get_pipeline_model_parallel_rank() if is_src else None
+        state = {"rank": training_rank, "source": is_src, "pp_rank": pp_rank}
+        states = [None] * dist.get_world_size(group)
+        dist.all_gather_object(states, state, group=group)
+        sources = sorted((item for item in states if item["source"]), key=lambda item: item["pp_rank"])
+        for source in sources:
+            outcome = [None]
+            if training_rank == source["rank"]:
+                try:
+                    self._rollout_topology_signature = None
+                    self._rebuild_rollout_process_group()
+                except Exception as error:
+                    outcome[0] = f"{type(error).__name__}: {error}"
+            dist.broadcast_object_list(outcome, src=source["rank"], group=group)
+            if outcome[0] is not None:
+                raise RuntimeError(f"Fallback native rollout group PP{source['pp_rank']} build failed: {outcome[0]}")
 
     def _rebuild_rollout_process_group(self) -> None:
         """Rebuild one PP source's transport after shared health agreement."""
@@ -995,54 +1065,88 @@ class DeviceDirectBackend(CommBackend):
                     {"restore_weights_before_load": True, "post_process_quantization": False},
                 )
 
-        buffer_size = 0
-        converted_named_tensors = []
-        origin_named_tensors = []
-        # non expert params
-        pbar = tqdm(desc=f"[{self._group_name}] Update weights") if self._is_pp_src_rank else None
+        delta_synced = False
+        delta = getattr(self, "delta_exporter", None)
+        if not actor_fwd_only and not managed and delta is not None:
+            from relax.distributed.delta_weight_sync.driver import NativeFullFallback
 
-        for name, param in self._named_params_and_buffers(name_filter=lambda n: ".experts." not in n):
-            if not self._should_sync_tensor(name, param):
-                continue
-            buffer_size = self._update_weight_from_distributed(
-                name,
-                param,
-                converted_named_tensors,
-                origin_named_tensors,
-                buffer_size,
-                rollout_only,
-                actor_fwd_only,
-                pbar=pbar,
-            )
+            gloo_group = get_gloo_group()
+            delta_endpoints = self._build_delta_endpoints() if dist.get_rank(group=gloo_group) == 0 else []
 
-        if converted_named_tensors or origin_named_tensors:
+            def _delta_weights_getter() -> Mapping[str, torch.Tensor]:
+                if self._weights_getter is not None:
+                    return self._weights_getter()
+                return dict(
+                    self._megatron.named_params_and_buffers(
+                        self.args, self.model, convert_to_global_name=False, include_persistent_buffers=True
+                    )
+                )
+
+            try:
+                delta.synchronize(
+                    _delta_weights_getter,
+                    endpoints=delta_endpoints,
+                    version=str(self.weight_version),
+                    group=gloo_group,
+                )
+                delta_synced = True
+            except NativeFullFallback as exc:
+                if dist.get_rank(group=gloo_group) == 0:
+                    logger.warning("Delta weight sync falling back permanently to native FULL: %s", exc)
+                delta.disconnect(group=gloo_group)
+                self.delta_exporter = None
+                self._rebuild_native_rollout_groups_for_fallback()
+
+        if not (delta_synced and rollout_only):
+            native_actor_fwd_only = actor_fwd_only or delta_synced
+            buffer_size = 0
+            converted_named_tensors = []
+            origin_named_tensors = []
+            # non expert params
+            pbar = tqdm(desc=f"[{self._group_name}] Update weights") if self._is_pp_src_rank else None
+
+            for name, param in self._named_params_and_buffers(name_filter=lambda n: ".experts." not in n):
+                if not self._should_sync_tensor(name, param):
+                    continue
+                buffer_size = self._update_weight_from_distributed(
+                    name,
+                    param,
+                    converted_named_tensors,
+                    origin_named_tensors,
+                    buffer_size,
+                    rollout_only,
+                    native_actor_fwd_only,
+                    pbar=pbar,
+                )
+
+            if converted_named_tensors or origin_named_tensors:
+                if not rollout_only:
+                    self._update_bucket_weights_from_distributed_for_actor_fwd_ref(origin_named_tensors)
+                if converted_named_tensors and not native_actor_fwd_only:
+                    if self._rollout_bucket_splitter is not None:
+                        self._rollout_bucket_splitter(converted_named_tensors, require_complete=True)
+                    self._update_bucket_weights_from_distributed(converted_named_tensors, pbar=pbar)
+                    converted_named_tensors.clear()
+                origin_named_tensors.clear()
+            dist.barrier(group=get_gloo_group())
+
+            if self._lora_adapter_mode and getattr(self.args, "num_experts", 0):
+                # Adapter mode + MoE: the expert delta reaches the rollout as a pure adapter via the
+                # /update_lora_from_distributed push, so the expert base is converted for rollout only on
+                # the first sync (base is frozen in LoRA training). actor_fwd/reference has no adapter
+                # transport of its own, so every sync it receives the current expert adapter folded
+                # into the base weight{N} (its own expert adapters are zeroed at init). Two passes,
+                # each with the specialized rollout_only/actor_fwd_only flag, express the pure-vs-folded
+                # divergence without changing the expert-bucket arity (merge/dense stay single-pass).
+                if not native_actor_fwd_only and not self._lora_skip_rollout_base:
+                    self._run_expert_pass(rollout_only=True, actor_fwd_only=False, pbar=pbar)
+                if not rollout_only:
+                    self._run_expert_pass(rollout_only=False, actor_fwd_only=True, pbar=pbar)
+            else:
+                self._run_expert_pass(rollout_only=rollout_only, actor_fwd_only=native_actor_fwd_only, pbar=pbar)
+            dist.barrier(group=get_gloo_group())
             if not rollout_only:
-                self._update_bucket_weights_from_distributed_for_actor_fwd_ref(origin_named_tensors)
-            if converted_named_tensors and not actor_fwd_only:
-                if self._rollout_bucket_splitter is not None:
-                    self._rollout_bucket_splitter(converted_named_tensors, require_complete=True)
-                self._update_bucket_weights_from_distributed(converted_named_tensors, pbar=pbar)
-                converted_named_tensors.clear()
-            origin_named_tensors.clear()
-        dist.barrier(group=get_gloo_group())
-
-        if self._lora_adapter_mode and getattr(self.args, "num_experts", 0):
-            # Adapter mode + MoE: the expert delta reaches the rollout as a pure adapter via the
-            # /update_lora_from_distributed push, so the expert base is converted for rollout only on
-            # the first sync (base is frozen in LoRA training). actor_fwd/reference has no adapter
-            # transport of its own, so every sync it receives the current expert adapter folded
-            # into the base weight{N} (its own expert adapters are zeroed at init). Two passes,
-            # each with the specialized rollout_only/actor_fwd_only flag, express the pure-vs-folded
-            # divergence without changing the expert-bucket arity (merge/dense stay single-pass).
-            if not actor_fwd_only and not self._lora_skip_rollout_base:
-                self._run_expert_pass(rollout_only=True, actor_fwd_only=False, pbar=pbar)
-            if not rollout_only:
-                self._run_expert_pass(rollout_only=False, actor_fwd_only=True, pbar=pbar)
-        else:
-            self._run_expert_pass(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, pbar=pbar)
-        dist.barrier(group=get_gloo_group())
-        if not rollout_only:
-            self._finish_actor_fwd_ref_sync()
+                self._finish_actor_fwd_ref_sync()
 
         # Adapter mode: (re)register the trained LoRA adapter on every rollout engine. The base
         # was already broadcast above on the first sync; the adapter itself is broadcast over the
@@ -1096,11 +1200,14 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
-            if self.param_filter.active:
+            if self.param_filter.active and not delta_synced:
                 self._rollout_control_request(
                     "/update_weight_version", {"new_version": str(self.weight_version), "abort_all_requests": False}
                 )
             self._rollout_control_request("/continue_generation")
+            delta_after = getattr(self, "delta_exporter", None)
+            if delta_synced and delta_after is not None:
+                delta_after.finish_delivery()
             dist.barrier(group=get_gloo_group())
             # NOTE: rollout proxy actors are intentionally kept alive across weight
             # updates so init_process_group_for_rollout can reuse them (and the NCCL

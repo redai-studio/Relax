@@ -82,6 +82,27 @@ class RayTrainGroup:
         assert pg is not None
         pg, reordered_bundle_indices, _reordered_gpu_ids = pg
 
+        det_nchannels_env: dict[str, str] = {}
+        if (
+            getattr(self.args, "memory_weight_sync_config", None)
+            and getattr(self.args, "sglang_enable_deterministic_inference", False)
+            and getattr(self.args, "rollout_num_gpus_per_engine", 1) > 1
+        ):
+            # SGLang deterministic inference (TP > 1) pins NCCL_MIN/MAX_NCHANNELS; align
+            # Actor so the cross-process delta NCCL communicator agrees on channel count.
+            det_channels = str(
+                (self.runtime_env or {})
+                .get("env_vars", {})
+                .get(
+                    "SGLANG_DETERMINISTIC_NCCL_NCHANNELS",
+                    os.environ.get("SGLANG_DETERMINISTIC_NCCL_NCHANNELS", "8"),
+                )
+            )
+            det_nchannels_env = {
+                "NCCL_MIN_NCHANNELS": det_channels,
+                "NCCL_MAX_NCHANNELS": det_channels,
+            }
+
         env_vars = {
             # because sglang will always set NCCL_CUMEM_ENABLE to 0
             # we need also set it to 0 to prevent nccl error.
@@ -89,6 +110,7 @@ class RayTrainGroup:
             "NVTE_FP8_BLOCK_SCALING_FP32_SCALES": Envs.NVTE_FP8_BLOCK_SCALING_FP32_SCALES,
             **{name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST},
             **self.runtime_env.get("env_vars", {}),
+            **det_nchannels_env,
             **self.args.train_env_vars,
         }
         # Compiler cache paths are train-actor-only.  Putting them in the Job
