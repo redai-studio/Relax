@@ -122,8 +122,17 @@ make docs-dev                       # 启动 VitePress 文档开发服务器
 ```
 
 - 提交遵循 Conventional Commits（`feat:`, `fix:`, `docs:`），详见 `git-commit` skill
+- `pre-commit install` 会安装 `pre-commit` 和 `commit-msg` 钩子。若尚未安装 `commit-msg`，须先执行 `pre-commit run --hook-stage commit-msg --commit-msg-filename "$message_file"`，通过后再用 `git commit -F "$message_file"` 提交。
 - 默认仅创建本地 commit；用户授权 push 或创建 PR 时，遵循 `relax-github-workflow` skill
 - 测试要求与执行入口统一见下方 Testing。
+
+每次创建 PR 或修改标题、正文前，先确认文案适合公开，再在仓库根目录用 Gitleaks 检查最终标题（`$title`）和正文文件（`$body_file`）。检查通过后才能发布，文案改动后须重新检查。
+
+```bash
+set -euo pipefail
+{ printf '%s\n' "$title"; cat "$body_file"; } |
+  uvx --from nogoo9-gitleaks==8.30.1 gitleaks stdin --config .gitleaks.toml --redact --ignore-gitleaks-allow
+```
 
 ## Testing
 
