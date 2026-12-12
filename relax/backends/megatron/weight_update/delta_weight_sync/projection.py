@@ -125,6 +125,7 @@ class McoreParamExport:
     local_hf_ranges: dict[str, tuple[int, int]] | None = None
     native_full_slots: frozenset[str] = frozenset()
     module_sources: dict[str, str] | None = None
+    is_ple: bool = False
 
 
 def _local_hf_views(mapping: Any, name: str) -> frozenset[str]:
@@ -236,10 +237,17 @@ def build_export_index(
         if norm_name in frozen_rows or name in frozen_rows:
             continue
         if _is_ple_mapping(mapping):
-            probe_error = NativeFullFallback(
-                f"Trainable PLE table {name} is not enabled in core delta sync; falling back to native FULL"
+            index.append(
+                McoreParamExport(
+                    megatron_name=name,
+                    param=param,
+                    spec=ShardSpec(full_shape=(0,), place=0, gather_group=None, contributes=False),
+                    probe=None,
+                    module=task.megatron_module,
+                    is_ple=True,
+                )
             )
-            break
+            continue
         if param is None:
             if pp_world == 1:
                 continue
@@ -322,10 +330,10 @@ def build_export_index(
     if native_schema is not None:
         for rec in index:
             rec.local_hf_ranges = _local_hf_ranges(rec, slot_cache.get(rec.megatron_name), native_schema)
-    unowned = [rec.megatron_name for rec in index if rec.slots is None]
+    unowned = [rec.megatron_name for rec in index if rec.slots is None and not rec.is_ple]
     if unowned:
         logger.warning("Delta export drops %d unmapped bridge row(s): %s", len(unowned), unowned[:8])
-        index = [rec for rec in index if rec.slots is not None]
+        index = [rec for rec in index if rec.slots is not None or rec.is_ple]
     return index
 
 
@@ -338,7 +346,7 @@ def _exchange_slot_tables(
     local_rows: list[list[tuple[str, tuple[int, ...]]] | None] = []
     if error is None:
         for rec in index:
-            if rec.param is None:
+            if rec.param is None or rec.is_ple:
                 local_rows.append(None)
                 continue
             if rec.megatron_name not in slot_cache:

@@ -751,7 +751,9 @@ class ShardDeltaExporter:
         verify = mode == "delta_verify"
 
         # 3. Start async host snapshot backup (coordinated across training ranks).
-        frozen = self.sharded.frozen_shards() if not seed else set()
+        # Skip frozen host PLE and streamed trainable PLE from snapshot banks even
+        # during seed so live_shards still publishes them while pinned budget stays bounded.
+        frozen = self.sharded.frozen_shards()
         backup: ShardBackup | None = None
         live_shards: dict[str, torch.Tensor] = {}
         snap_err: str | None = None
