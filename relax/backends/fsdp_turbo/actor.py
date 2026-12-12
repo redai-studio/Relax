@@ -30,6 +30,8 @@ from relax.backends.fsdp_turbo.model_utils import (
     _is_qwen4_exp,
     build_turbo_model,
     compute_rollout_log_probs,
+    consistency_reference_stats,
+    finalize_consistency_metrics,
     grpo_microbatch_loss,
     sft_microbatch_loss,
     sft_microbatch_nll_stats,
@@ -155,6 +157,16 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self._has_trainable_visual = any(
             param.requires_grad and "visual" in name.split(".") for name, param in self.turbo.named_parameters()
         )
+
+        # Rollout routing replay: SGLang records MoE top-k ids during rollout,
+        # and the replay-aware FP32 router reuses them in every training
+        # forward (including the old-log-prob recompute and activation
+        # recomputation). None when the feature is off.
+        self._routing_replay = None
+        if getattr(args, "use_rollout_routing_replay", False):
+            from .routing_replay import install_router_replay
+
+            self._routing_replay = install_router_replay(self.turbo, args)
 
         # MTP (Qwen3.8/qwen4_exp multi-token prediction): scaling applied to
         # the MTP loss stashed by the patched forward; None disables it.
@@ -536,7 +548,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             if num_per_epoch:
                 log_dict["train/cur_epoch"] = (rollout_id + 1) / num_per_epoch
             tracking_utils.log(self.args, log_dict, step_key="train/step")
-            tracking_utils.flush_metrics(self.args, rollout_id)
             logger.info(f"step {rollout_id}: {log_dict}")
 
         is_train_done = (rollout_id + 1) == self.args.num_rollout
@@ -649,6 +660,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     ) -> dict[str, float]:
         """Accumulate GRPO gradients and metrics for one optimizer batch."""
         metrics: dict[str, float] = defaultdict(float)
+        if self._routing_replay is not None:
+            self._routing_replay.clear()
         from relax.algorithms import get_algorithm
 
         token_global = get_algorithm(self.args.advantage_estimator).advantage_normalization == "token_global"
@@ -658,14 +671,28 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 sum(float(mask.sum()) for mask in rollout_data["loss_masks"]), device
             )
         # Recompute old-policy log-probs unless rollout log-probs are trusted.
-        if not self.args.use_rollout_logprobs:
+        # Mismatch metrics need both sides on hand before the microbatch loop to
+        # center the Pearson accumulators on the data-group means.
+        if not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics:
             logger.info(
                 f"[fsdp_turbo] rollout={rollout_id}: recomputing old log-probs ({len(microbatches)} microbatches)"
             )
             rollout_data["log_probs"] = compute_rollout_log_probs(
-                self.turbo, rollout_data, microbatches, device, temperature=self.args.rollout_temperature
+                self.turbo,
+                rollout_data,
+                microbatches,
+                device,
+                temperature=self.args.rollout_temperature,
+                routing_replay=self._routing_replay,
+                rollout_id=rollout_id,
             )
             logger.info(f"[fsdp_turbo] rollout={rollout_id}: old log-probs done")
+
+        consistency_shifts = None
+        if self.args.get_mismatch_metrics:
+            consistency_shifts = consistency_reference_stats(
+                rollout_data, device, self.parallel_state.get_group("data")
+            )
 
         # KL is zero because this backend requires kl_coef == 0.
         kl = [
@@ -685,6 +712,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         # RELAX_PROFILE_MB=N profiles the first N GRPO microbatches on the primary rank.
         profile_mb_count = int(os.environ.get("RELAX_PROFILE_MB", "0") or 0)
         profile_is_primary = (not dist.is_initialized()) or dist.get_rank() == 0
+        log_micro_metrics = os.environ.get("RELAX_LOG_MICRO_METRICS", "1") == "1"
         for mb_idx, microbatch in enumerate(microbatches):
             use_prof = profile_mb_count and mb_idx < profile_mb_count and profile_is_primary
             if use_prof:
@@ -705,8 +733,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 device,
                 step_sample_count=mean_step_samples,
                 step_token_count=mean_step_tokens,
+                routing_replay=self._routing_replay,
+                rollout_id=rollout_id,
+                consistency_shifts=consistency_shifts,
             )
             loss.backward()
+            if self._routing_replay is not None:
+                # Replay rows must stay installed through backward so Turbo's
+                # activation recomputation sees the same expert ids.
+                self._routing_replay.clear()
             if use_prof:
                 prof.__exit__(None, None, None)
                 trace_path = f"/tmp/relax_npu_prof_rollout{rollout_id}_mb{mb_idx}.json"
@@ -727,15 +762,136 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 except Exception as e:  # noqa: BLE001 - compression is best-effort
                     logger.warning(f"[fsdp_turbo] trace gzip failed, kept raw json: {e}")
                 logger.info(f"[fsdp_turbo] NPU op-level profile exported to {trace_path}")
+            if log_micro_metrics and profile_is_primary:
+                logger.info(
+                    "[fsdp_turbo] micro rollout=%s mb=%d metrics=%s",
+                    rollout_id,
+                    mb_idx,
+                    {key: float(value) for key, value in micro_metrics.items()},
+                )
             for key, value in micro_metrics.items():
-                weight = 1.0 if key == "pg_loss" else len(microbatch) / mean_step_samples
-                metrics[key] += value * weight
-        metric_names = ("pg_loss", "ratio_clipped_frac", "sampled_nll")
-        reduced = torch.tensor([metrics[key] for key in metric_names], dtype=torch.float32, device=device)
-        dist.all_reduce(reduced, group=self.parallel_state.get_group("data"))
-        for key, value in zip(metric_names, reduced.tolist()):
-            metrics[key] = value / self._dp_size
+                if key.endswith(("_abs_max", "_abs_p99")):
+                    current = metrics.get(key)
+                    metrics[key] = value if current is None else max(current, value)
+                elif key == "train_rollout_prob_count" or key.startswith(
+                    (
+                        "train_rollout_prob_sum_",
+                        "train_rollout_logprob_sum_",
+                        "train_rollout_prob_abs_sum_",
+                        "train_rollout_logprob_abs_sum_",
+                        "train_rollout_bucket_count_",
+                    )
+                ):
+                    # Centered sums/counts feed Pearson and bucket ratios; keep
+                    # them unscaled so the ratio and the n >= 2 check stay valid.
+                    metrics[key] += value
+                else:
+                    weight = 1.0 if key == "pg_loss" else len(microbatch) / mean_step_samples
+                    metrics[key] += value * weight
+        # Global max keys and the max-over-microbatches p99 keys use MAX; the
+        # rest are sums scaled by metric_scale and averaged over the data group.
+        max_keys = [key for key in metrics if key.endswith(("_abs_max", "_abs_p99"))]
+        sum_keys = [key for key in metrics if key not in max_keys]
+        if sum_keys:
+            reduced = torch.tensor([metrics[key] for key in sum_keys], dtype=torch.float32, device=device)
+            dist.all_reduce(reduced, group=self.parallel_state.get_group("data"))
+            for key, value in zip(sum_keys, reduced.tolist()):
+                metrics[key] = value / self._dp_size
+        if max_keys:
+            reduced_max = torch.tensor([metrics[key] for key in max_keys], dtype=torch.float32, device=device)
+            dist.all_reduce(
+                reduced_max,
+                op=dist.ReduceOp.MAX,
+                group=self.parallel_state.get_group("data"),
+            )
+            for key, value in zip(max_keys, reduced_max.tolist()):
+                metrics[key] = value
+        finalize_consistency_metrics(metrics)
+        metrics.update(self._advantage_return_metrics(rollout_data, advantages, returns, device))
 
+        return metrics
+
+    def _advantage_return_metrics(
+        self,
+        rollout_data: dict,
+        advantages: list[torch.Tensor],
+        returns: list[torch.Tensor],
+        device: torch.device,
+    ) -> dict[str, float]:
+        """Masked advantage/return/reward statistics for the step log.
+
+        Reduces over the data group so the printed values describe the whole
+        optimizer batch instead of this rank's shard.
+        """
+        masks = rollout_data.get("loss_masks") or []
+        group = self.parallel_state.get_group("data")
+
+        def _masked_cat(values: list[torch.Tensor]) -> torch.Tensor | None:
+            parts = []
+            for index, value in enumerate(values):
+                value = value.detach().float().reshape(-1)
+                if index < len(masks):
+                    mask = masks[index].to(device=value.device, dtype=torch.bool).reshape(-1)
+                    if mask.numel() == value.numel():
+                        # An all-zero mask contributes an empty slice, not the
+                        # full sample: padded/aborted samples must not inflate
+                        # count or change mean/zero_frac.
+                        parts.append(value[mask])
+                        continue
+                parts.append(value)
+            return torch.cat(parts) if parts else None
+
+        def _stats(name: str, values: torch.Tensor | None) -> dict[str, float]:
+            # Every data-group rank must enter both collectives, including ranks
+            # whose local shard has no supervised token: an early return here
+            # would leave the others waiting in all_reduce.
+            has_values = values is not None and values.numel() > 0
+            if has_values:
+                values = values.to(device=device)
+                total = torch.stack(
+                    [
+                        torch.tensor(float(values.numel()), dtype=torch.float32, device=device),
+                        values.sum(),
+                        (values * values).sum(),
+                        (values > 0).sum().to(dtype=torch.float32),
+                        (values == 0).sum().to(dtype=torch.float32),
+                    ]
+                )
+                extremes = torch.tensor([values.max(), -values.min()], dtype=torch.float32, device=device)
+            else:
+                total = torch.zeros(5, dtype=torch.float32, device=device)
+                extremes = torch.full((2,), float("-inf"), dtype=torch.float32, device=device)
+            dist.all_reduce(total, group=group)
+            dist.all_reduce(extremes, op=dist.ReduceOp.MAX, group=group)
+            if float(total[0].item()) <= 0.0:
+                return {}
+            count = total[0].clamp(min=1.0)
+            mean = total[1] / count
+            variance = (total[2] / count - mean * mean).clamp(min=0.0)
+            return {
+                f"{name}/count": float(count.item()),
+                f"{name}/mean": float(mean.item()),
+                f"{name}/std": float(variance.sqrt().item()),
+                f"{name}/max": float(extremes[0].item()),
+                f"{name}/min": float(-extremes[1].item()),
+                f"{name}/positive_frac": float((total[3] / count).item()),
+                f"{name}/zero_frac": float((total[4] / count).item()),
+            }
+
+        metrics: dict[str, float] = {}
+        metrics.update(_stats("advantages", _masked_cat(advantages)))
+        metrics.update(_stats("returns", _masked_cat(returns)))
+
+        reward_values = []
+        for reward in rollout_data.get("rewards") or []:
+            if isinstance(reward, torch.Tensor):
+                reward = reward.detach().float().reshape(-1)
+                if reward.numel():
+                    reward_values.append(float(reward.mean().item()))
+            else:
+                reward_values.append(float(reward))
+        reward_tensor = torch.tensor(reward_values, dtype=torch.float32, device=device) if reward_values else None
+        metrics.update(_stats("rewards", reward_tensor))
         return metrics
 
     def _log_rollout_and_perf(self, rollout_id: int, rollout_data: dict, is_primary: bool) -> None:
@@ -774,6 +930,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             flops_counter=self.flops_counter,
             world_size=dist.get_world_size() if dist.is_initialized() else 1,
         )
+        if is_primary:
+            # One flush after the perf log covers both the train and perf
+            # scalars for this step. The shared perf helper must not flush:
+            # Megatron/FSDP own their step-end reporting lifecycle.
+            tracking_utils.flush_metrics(self.args, rollout_id)
 
     # ------------------------------------------------------------------
     # SFT eval (PPL over the producer's eval chunks)

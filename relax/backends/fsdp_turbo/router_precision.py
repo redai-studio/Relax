@@ -18,7 +18,20 @@ def _qwen4_router_forward_fp32(
     with torch.autocast(device_type=hidden_states.device.type, enabled=False):
         router_logits = F.linear(hidden_states.float(), self.weight.float())
         router_probs = F.softmax(router_logits, dim=-1, dtype=torch.float32)
-        router_scores, router_indices = torch.topk(router_probs, self.top_k, dim=-1)
+        # Rollout routing replay: when the actor installed a controller, use the
+        # expert ids SGLang chose during rollout instead of recomputing topk.
+        # The controller returns None for MTP routers and for non-strict
+        # fallbacks, in which case the normal topk path is used.
+        controller = getattr(self, "_routing_replay_controller", None)
+        layer_idx = getattr(self, "_routing_replay_layer_idx", None)
+        recorded_indices = None
+        if controller is not None and layer_idx is not None:
+            recorded_indices = controller.get(layer_idx, router_probs.shape[0])
+        if recorded_indices is not None:
+            router_scores = router_probs.gather(1, recorded_indices)
+            router_indices = recorded_indices
+        else:
+            router_scores, router_indices = torch.topk(router_probs, self.top_k, dim=-1)
         if self.norm_topk_prob:
             router_scores = router_scores / router_scores.sum(dim=-1, keepdim=True)
     return router_logits, router_scores, router_indices
