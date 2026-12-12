@@ -1343,6 +1343,59 @@ def test_dense_routed_expert_decode_preserves_alignment_diagnostics():
         decode_routed_experts({**meta, "routed_experts": payload + "!"}, 2, 1, 1)
 
 
+def test_full_moe_replay_rejects_missing_routes_even_when_first_row_has_none():
+    from relax.utils.types import Sample
+
+    manager = ReplayManager(config=ReplayConfig(delivery="full"))
+    missing = Sample(tokens=[11, 12])
+    with pytest.raises(RuntimeError, match="rollout_routed_experts"):
+        manager.register_producer({"moe"}).build_tq_fields([missing])
+
+    optional = manager.register_producer(set())
+    assert optional.build_tq_fields([missing]) == {}
+    present = Sample(tokens=[13, 14], rollout_routed_experts=np.zeros((1, 2, 1), dtype=np.int32))
+    with pytest.raises(RuntimeError, match="rollout_routed_experts"):
+        optional.build_tq_fields([missing, present])
+
+
+@pytest.mark.parametrize(
+    "routes,num_experts,error",
+    [
+        (np.array([[[1.5], [0.0]]]), 4, TypeError),
+        (np.zeros((1, 1, 2), dtype=np.int32), 4, ValueError),  # Same packed width, swapped layer and top-k axes.
+        (np.zeros((2, 2, 1), dtype=np.int32), 4, ValueError),
+        (np.array([[[0], [-1]]]), 4, ValueError),
+        (np.array([[[0], [4]]]), 4, ValueError),
+        (np.array([[[0], [2**31]]], dtype=np.uint64), None, ValueError),
+    ],
+)
+def test_full_moe_replay_rejects_invalid_routes_before_packing(routes, num_experts, error):
+    from relax.utils.types import Sample
+
+    producer = ReplayManager(config=ReplayConfig(delivery="full")).register_producer({"moe"})
+    args = SimpleNamespace(num_layers=2, moe_router_topk=1, num_experts=num_experts)
+    with pytest.raises(error, match="rollout_routed_experts"):
+        producer.build_tq_fields([Sample(tokens=[11, 12], rollout_routed_experts=routes)], model_args=args)
+
+
+def test_full_moe_replay_packs_one_token_and_strided_routes_without_losing_ids():
+    from relax.utils.types import Sample
+
+    manager = ReplayManager(config=ReplayConfig(delivery="full"))
+    producer = manager.register_producer({"moe"})
+    args = SimpleNamespace(num_layers=2, moe_router_topk=1, num_experts=512)
+    routes = np.array([[[0, 20], [511, 30]], [[256, 40], [3, 50]]], dtype=np.uint16)[:, :, :1]
+    samples = [
+        Sample(tokens=[10], rollout_routed_experts=routes[:0]),
+        Sample(tokens=[11, 12, 13], rollout_routed_experts=routes),
+    ]
+    fields = producer.build_tq_fields(samples, model_args=args)
+    packed = manager.pack("rollout_routed_experts", fields["rollout_routed_experts"])
+    assert packed.dtype == torch.int32
+    assert packed.offsets().tolist() == [0, 0, 2]
+    assert packed.values().tolist() == [[0, 511], [256, 3]]
+
+
 @pytest.mark.asyncio
 async def test_registry_reclaims_batch_without_blocking_publications():
     from threading import Event

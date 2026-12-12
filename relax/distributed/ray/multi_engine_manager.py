@@ -84,6 +84,7 @@ class MultiEngineManager:
         nodes_per_engine: int = 1,
         engine_actor_cls: type,
         skip_init: bool = False,
+        startup_timeout_s: float = _ENGINE_REBUILD_TIMEOUT_S,
         log_prefix: str = "",
     ) -> None:
         self.args = args
@@ -101,7 +102,7 @@ class MultiEngineManager:
         self._onloaded = True
 
         if not skip_init:
-            self._init_engines(list(range(num_slots)))
+            self._init_engines(list(range(num_slots)), timeout_s=startup_timeout_s)
 
     @property
     def engines(self) -> list[Any]:
@@ -163,7 +164,7 @@ class MultiEngineManager:
     # Engine bring-up.
     # ------------------------------------------------------------------
 
-    def _init_engines(self, ranks: list[int]) -> int:
+    def _init_engines(self, ranks: list[int], *, timeout_s: float = _ENGINE_REBUILD_TIMEOUT_S) -> int:
         """Create actors for uninitialized or retired slot ranks, fire
         init.remote() for all of them, then await everything in one ray.get so
         a large engine doesn't pay N x cold-load latency.
@@ -214,7 +215,7 @@ class MultiEngineManager:
             ]
             # Bounded: a bundle on a dead node never schedules, and an unbounded
             # ray.get would block the training step forever.
-            ray.get(init_handles, timeout=_ENGINE_REBUILD_TIMEOUT_S)
+            ray.get(init_handles, timeout=timeout_s)
         except Exception:
             self._retire_engines(ranks)
             raise

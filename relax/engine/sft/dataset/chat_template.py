@@ -46,6 +46,7 @@ from relax.engine.sft.dataset.qwen_chat_template_patch import (
 )
 from relax.engine.sft.dataset.raw_text import _render_raw_text_concat, raw_text_concat_enabled
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
+from relax.utils.chat_template import merge_chat_template_kwargs
 from relax.utils.data.kimi_k3 import encode_kimi_k3_sft, is_kimi_k3_tokenizer, make_kimi_k3_sft_request
 from relax.utils.data.qwen4 import encode_qwen4_sft, qwen4_chat_encoder
 from relax.utils.logging_utils import get_logger
@@ -1270,19 +1271,17 @@ def _project_char_mask(
     return torch.tensor(token_ids, dtype=torch.long), torch.tensor(loss_mask, dtype=torch.long)
 
 
-def _merge_per_sample_kwargs(sample: CanonicalSample, apply_chat_template_kwargs: dict | None) -> dict:
-    """Merge global apply_chat_template_kwargs with any per-sample override in
-    ``sample.metadata['apply_chat_template_kwargs']``. Per-sample wins.
-
-    Mirrors the pattern in ``relax/utils/data/data_utils.py`` so a sample can
-    override (e.g.) ``chat_template`` or ``enable_thinking`` on the fly. Most
-    callers leave this empty and rely on the launcher-supplied ``--apply-chat-
-    template-kwargs`` global.
-    """
-    per_sample = None
-    if sample.metadata is not None and isinstance(sample.metadata, dict):
-        per_sample = sample.metadata.get("apply_chat_template_kwargs")
-    return {**(apply_chat_template_kwargs or {}), **(per_sample or {})}
+def _merge_per_sample_kwargs(
+    sample: CanonicalSample,
+    apply_chat_template_kwargs: dict | None,
+    tokenizer: Any,
+    *,
+    thinking_key: str | None = None,
+) -> dict:
+    per_sample = sample.metadata.get("apply_chat_template_kwargs") if isinstance(sample.metadata, dict) else None
+    return merge_chat_template_kwargs(
+        apply_chat_template_kwargs, per_sample, tokenizer=tokenizer, tools=sample.tools, thinking_key=thinking_key
+    )
 
 
 def _resolve_sft_template_kwargs(
@@ -1292,7 +1291,7 @@ def _resolve_sft_template_kwargs(
     apply_chat_template_kwargs: dict | None,
 ) -> TemplatePatchResult:
     """Merge template kwargs and apply the unique matching model adapter."""
-    merged = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
+    merged = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs, tokenizer)
     effective_template = merged.get("chat_template") or getattr(tokenizer, "chat_template", None)
     return apply_chat_template_patchers(
         sample,
@@ -1450,7 +1449,9 @@ def render_with_loss_mask(
             raise ValueError("Reasoning masking is unsupported with raw-text concatenation")
         return _render_raw_text_concat(sample, tokenizer=tokenizer)
     if qwen4_chat_encoder(tokenizer) is not None:
-        kwargs = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
+        kwargs = _merge_per_sample_kwargs(
+            sample, apply_chat_template_kwargs, tokenizer, thinking_key="enable_thinking"
+        )
         if kwargs.pop("add_generation_prompt", False):
             raise ValueError("Qwen4 SFT expects complete messages, without a generation prompt")
         last_round = _last_round_learn_indices(sample) if last_turn_only else None

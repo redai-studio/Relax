@@ -380,10 +380,8 @@ def test_actual_error_return_flows_through_restart_consume_and_training_loop(run
 def test_actual_local_debug_still_requires_all_three_bits(runtime, debug):
     observe(runtime)
     trace = []
-    controller, _ = make_controller(
-        runtime, {Roles.advantages: make_service(trace, failure="step")}, trace, debug=debug
-    )
-    controller.restart_serve(Roles.advantages)
+    controller, _ = make_controller(runtime, {Roles.sft: make_service(trace, failure="step")}, trace, debug=debug)
+    controller.restart_serve(Roles.sft)
     terminal = records(runtime)[-1]
     assert terminal["expected_evidence"] == 7 and terminal["failed_evidence"] == 2
 
@@ -466,12 +464,12 @@ def test_actual_startup_business_trace_survives_observation_failures(runtime, fa
 
 def test_actual_checker_local_then_global_does_not_readopt_local_fault(runtime, monkeypatch):
     status = HealthStatusImpl(fault_generation=0)
-    status.report_error("advantages", "first fault")
-    status.report_error("actor", "second fault")
+    status.report_error(Roles.sft, "first fault")
+    status.report_error(Roles.advantages, "second fault")
     rpc = LocalStatusRPC(status)
     monkeypatch.setattr(health_system.ray, "get", lambda result: result)
     trace = []
-    controller, _ = make_controller(runtime, {Roles.advantages: make_service(trace), Roles.actor: object()}, trace)
+    controller, _ = make_controller(runtime, {Roles.sft: make_service(trace), Roles.advantages: object()}, trace)
     controller._health_manager.mark_healthy = status.mark_healthy
     controller._run_global_restart = lambda: None
     adopted = []
@@ -480,18 +478,19 @@ def test_actual_checker_local_then_global_does_not_readopt_local_fault(runtime, 
         controller.restart_serve(role)
         adopted.append(controller._fault_recovery)
         controller._consume_restart_cycle()
-        if role == "actor":
+        if role == Roles.advantages:
             checker._stop_event.set()
 
     checker = health_system.HealthChecker(rpc, callback, check_interval=0, fault_events=runtime)
     asyncio.run(checker._check_loop())
     local, global_ = adopted
     assert local.outcome == "recovery_succeeded"
-    assert [fault.role for fault in local.members] == ["advantages"]
-    assert [fault.role for fault in global_.members] == ["actor"]
+    assert [fault.role for fault in local.members] == [Roles.sft]
+    assert global_.mode == "global"
+    assert [fault.role for fault in global_.members] == [Roles.advantages]
     events = records(runtime)
     assert sum(e["event_type"] == "fault_detected" for e in events) == 2
-    assert [e["role"] for e in events if e["recovery_id"] == global_.recovery_id] == ["actor"]
+    assert [e["role"] for e in events if e["recovery_id"] == global_.recovery_id] == [Roles.advantages]
 
 
 def test_actual_checker_merges_receipts_before_callback_destroys_receiver(runtime, monkeypatch):

@@ -144,11 +144,13 @@ class Producer:
                 error.add_note(f"Replay ingress cleanup failed: {cleanup!r}")
             raise
 
-    def build_tq_fields(self, samples: Sequence[Any]) -> dict[str, Any]:
+    def build_tq_fields(self, samples: Sequence[Any], *, model_args: Any = None) -> dict[str, Any]:
         self.manager._ensure_open()
         if not samples or (self.manager.uses_references and not self.kinds):
             return {}
-        result = self.manager.build_tq_fields(samples, required_fields=frozenset(FIELDS[kind] for kind in self.kinds))
+        result = self.manager.build_tq_fields(
+            samples, required_fields=frozenset(FIELDS[kind] for kind in self.kinds), model_args=model_args
+        )
         if self.manager.uses_references:
             for refs in result[REFERENCE_FIELD]:
                 if not self.kinds.issubset(refs):

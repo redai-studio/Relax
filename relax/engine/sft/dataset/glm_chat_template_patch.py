@@ -10,6 +10,7 @@ from typing import Any
 
 from relax.engine.sft.dataset.chat_template_patch import TemplatePatchResult
 from relax.engine.sft.dataset.sample import CanonicalSample
+from relax.utils.chat_template import merge_chat_template_kwargs
 
 
 _NATIVE_GATE = "{%- if (not clear_thinking or loop.index0 > ns.last_user_index) and reasoning_content is defined -%}"
@@ -53,13 +54,14 @@ def try_patch_glm53_chat_template(
     if not isinstance(template, str) or (patched := patch_glm53_thinking_template(template)) is None:
         return None
 
-    resolved = dict(kwargs)
     # The mixed dataset uses the legacy key. Only import its boolean switch,
     # leaving recipe-level reasoning_effort and other options alone.
     per_sample = sample.metadata.get("apply_chat_template_kwargs") or {}
     legacy = sample.metadata.get("chat_template_kwargs")
-    if "enable_thinking" not in per_sample and isinstance(legacy, Mapping) and "enable_thinking" in legacy:
-        resolved["enable_thinking"] = legacy["enable_thinking"]
+    if isinstance(legacy, Mapping) and "enable_thinking" in legacy:
+        kwargs = {**kwargs, "enable_thinking": legacy["enable_thinking"]}
+    # The patched template introduces this switch even when the checkpoint Jinja does not declare it.
+    resolved = merge_chat_template_kwargs(kwargs, per_sample, thinking_key="enable_thinking")
     validate_glm53_enable_thinking(resolved)
 
     return TemplatePatchResult(template=patched, kwargs=resolved, patch_name="glm53_thinking")

@@ -133,7 +133,10 @@ async def test_terminal_abort_reaches_worker_while_generate_holds_only_connectio
 
     app = web.Application()
     app.add_routes([web.post("/generate", generate), web.get("/workers", workers), web.post("/abort_request", abort)])
-    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    # Generation and abort must reach the worker even when the caller uses a proxy.
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
     monkeypatch.setattr(http_utils, "_http_client", None)
     monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
     monkeypatch.setattr(http_utils, "_client_concurrency", 0)

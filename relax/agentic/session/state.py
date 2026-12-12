@@ -443,6 +443,7 @@ class MsgNode:
     rollout_routed_experts: RoutingReplay | None = None
     rollout_mm_embedding_refs: dict[str, Any] | None = None
     export_metadata_patch: dict[str, Any] = field(default_factory=dict)
+    generation_prompt: str | None = None
 
 
 @dataclass(eq=False)
@@ -675,6 +676,7 @@ class SessionForest:
         messages_delta: list[dict[str, Any]],
         train_token_delta: list[int],
         rollout_token_delta: list[int],
+        generation_prompt: str | None = None,
         multimodal_train_inputs_delta: dict[str, Any] | None = None,
         backend_image_data_delta: list[str] | None = None,
         backend_audio_data_delta: list[str] | None = None,
@@ -700,6 +702,7 @@ class SessionForest:
                 messages_delta=messages_delta,
                 train_token_delta=train_token_delta,
                 rollout_token_delta=rollout_token_delta,
+                generation_prompt=generation_prompt,
                 multimodal_train_inputs_delta=multimodal_train_inputs_delta,
                 backend_image_data_delta=backend_image_data_delta if backend_image_data_delta is not None else [],
                 backend_audio_data_delta=backend_audio_data_delta if backend_audio_data_delta is not None else [],

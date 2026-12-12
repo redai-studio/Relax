@@ -36,56 +36,38 @@ def drain():
 @pytest.mark.parametrize("observe", [False, True])
 @pytest.mark.parametrize("failure", [None, "validation", "compaction", "routing"])
 def test_session_export_compacts_incrementally_before_publishing(observe, failure):
-    path = Path(__file__).resolve().parents[3] / "relax/agentic/session/service.py"
-    tree = ast.parse(path.read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AgenticSessionShard")
-    cls.body = [
-        node
-        for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_build_session_export_transport"
-    ]
-    cls.bases, cls.decorator_list = [], []
-    hashes = iter(["leaf", "missing" if failure == "validation" else "leaf", "leaf", "leaf"])
-    scope = {
-        "copy": copy,
-        "cast": lambda typ, value: value,
-        "SessionForest": object,
-        "SessionExportTransport": NS,
-        "_NonFinalizableExportError": ValueError,
-        "_merge_export_metadata": lambda target, patch: target.update(patch),
-        "_messages_tools_template_state_hash": lambda *args: next(hashes),
-        "normalize_template_kwargs": lambda value: value,
-        "replay_manager": NS(replay_data_manager=NS(uses_references=False)),
-    }
-    exec("from __future__ import annotations\n" + ast.unparse(cls), scope)
-    shard = scope["AgenticSessionShard"]()
-    shard.args = NS(use_rollout_routing_replay=failure == "routing", num_layers=1, moe_router_topk=1)
-    shard._generation_backend = NS(compiler=NS(apply_chat_template_kwargs={}))
-    live_samples, payloads, recorded = [], [], []
+    from relax.agentic.session.service import AgenticSessionShard, _NonFinalizableExportError
+    from relax.agentic.session.state import SessionForest
 
-    class Sample:
-        def __init__(self, metadata):
-            self.metadata = metadata
+    messages = [{"role": "assistant", "content": "ok"}]
+    forest = SessionForest.create_empty(session_id="s")
+    forest.append_resp(
+        parent_state_hash=forest.root_state_hash,
+        rollout_id=0,
+        abort_count=0,
+        messages_delta=messages,
+        token_delta=list(b"ok"),
+        logprob_delta=[-0.1, -0.2],
+    )
+    shard = object.__new__(AgenticSessionShard.__ray_metadata__.modified_class)
+    shard.args = NS(use_rollout_routing_replay=failure == "routing", num_layers=1, moe_router_topk=1)
+    tokenizer = NS(decode=lambda ids, **kwargs: bytes(ids).decode())
+    shard._generation_backend = NS(tokenizer=tokenizer, compiler=NS(apply_chat_template_kwargs={}))
+    live_samples, payloads, recorded = [], [], []
+    build = shard._build_sample
+    export_payload = shard._export_payload
 
     def build_sample(**kwargs):
         # Assignment can still own the preceding Sample while constructing this one.
         assert sum(ref() is not None for ref in live_samples) <= 1
-        sample = Sample(kwargs["metadata"])
+        sample = build(**kwargs)
         live_samples.append(weakref.ref(sample))
         return sample
 
     def compact(*, name, sample):
         if failure == "compaction" and payloads:
             raise ValueError("compaction failed")
-        payload = {
-            "name": name,
-            "sample_payload": {
-                "sample_export_id": sample.sample_export_id,
-                "metadata": copy.deepcopy(sample.metadata),
-                "tokens": [1, 2],
-                "rollout_routed_experts": None,
-            },
-        }
+        payload = export_payload(name=name, sample=sample)
         payloads.append(payload)
         return payload
 
@@ -97,10 +79,10 @@ def test_session_export_compacts_incrementally_before_publishing(observe, failur
 
     shard._build_sample, shard._export_payload = build_sample, compact
     shard._trajectory_recorder = NS(next_sample_export_id=lambda: len(payloads), record=record)
-    session = NS(
-        forest=NS(nodes_by_hash={"leaf": None}), group=NS(group_id="g", rollout_mode="train"), observation=NS()
-    )
-    records = tuple({"name": str(i), "metadata": {"export": i}, "messages": []} for i in range(4))
+    session = NS(forest=forest, group=NS(group_id="g", rollout_mode="train"), observation=NS())
+    records = tuple({"name": str(i), "metadata": {"export": i}, "messages": messages} for i in range(4))
+    if failure == "validation":
+        records[1]["messages"] = [{"role": "assistant", "content": "uncommitted"}]
 
     def export():
         return shard._build_session_export_transport(
@@ -108,7 +90,12 @@ def test_session_export_compacts_incrementally_before_publishing(observe, failur
         )
 
     if failure is not None:
-        with pytest.raises(ValueError):
+        error, match = {
+            "validation": (_NonFinalizableExportError, "does not match a committed Forest state"),
+            "compaction": (ValueError, "compaction failed"),
+            "routing": (_NonFinalizableExportError, "routed-experts shape"),
+        }[failure]
+        with pytest.raises(error, match=match):
             export()
         assert not recorded
     else:
