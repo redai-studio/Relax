@@ -110,5 +110,9 @@ def test_minimax_lora_counts_only_vision_forward_for_language_targets():
     train, _ = counter.estimate([9, 2], 1, **options, lora_target_modules=["linear_qkv", "linear_proj"])
     # One image adds 768 patch + 896 linear + 256 attention + 1056 projector, forward only.
     assert train * 1e12 == pytest.approx(71_488 + 2_976)
+    frozen_base, _ = counter.estimate(
+        [9, 2], 1, **options, lora_target_modules=["linear_qkv", "linear_proj"], freeze_language_model=True
+    )
+    assert frozen_base == train
     unknown, _ = counter.estimate([9, 2], 1, **options, lora_target_modules=["q_proj"])
     assert isnan(unknown)

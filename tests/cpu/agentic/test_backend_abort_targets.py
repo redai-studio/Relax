@@ -3,7 +3,6 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -137,7 +136,8 @@ async def test_terminal_abort_reaches_worker_while_generate_holds_only_connectio
     monkeypatch.setattr(http_utils, "_http_client", None)
     monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
     monkeypatch.setattr(http_utils, "_client_concurrency", 0)
-    monkeypatch.setattr(runtime, "load_agentic_compiler_resources", lambda _: Mock(processor=None))
+    resources = runtime.AgenticCompilerResources(tokenizer=object(), processor=None, cpu_executor=None)
+    monkeypatch.setattr(runtime, "load_agentic_compiler_resources", lambda _: resources)
     async with TestServer(app) as server:
         args = SimpleNamespace(
             sglang_router_ip=server.host,

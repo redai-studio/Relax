@@ -69,7 +69,7 @@ def test_minimax_forward_returns_tensor_when_labels_are_absent():
         return torch.zeros_like(labels, dtype=torch.float32)
 
     model.language_model = language_forward
-    output = model(loss_mask=mask)
+    output = model(loss_mask=mask, padding_mask=torch.tensor([[False, False, True]]))
     assert isinstance(output, torch.Tensor)
     torch.testing.assert_close(output, expected_logits, rtol=0, atol=0)
 

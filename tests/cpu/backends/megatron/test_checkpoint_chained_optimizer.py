@@ -247,6 +247,7 @@ def test_checkpoint_optimizer_bucket_planning_errors(checkpoint_cpu_group, monke
         load=str(tmp_path),
         ckpt_format="torch_dist",
         ckpt_step=selected_step if selection == "explicit_step" else None,
+        use_precision_aware_optimizer=False,
         no_load_rng=True,
         finetune=False,
         non_persistent_ckpt_type="global" if selection == "non_persistent" else None,

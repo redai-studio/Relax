@@ -179,6 +179,19 @@ def test_initial_publication_uses_actor_after_loading_external_role(monkeypatch,
         return 0, 0
 
     monkeypatch.setattr(actor_module, "load_checkpoint", load_checkpoint)
+
+    # This toy model has no HF mapping. Capture the real actor snapshot at
+    # the Bridge export boundary and leave selection and publication intact.
+    def export(weights):
+        yield list(weights.items())
+
+    monkeypatch.setattr(
+        publication.HfWeightIteratorBase,
+        "create",
+        lambda args, model, **kwargs: SimpleNamespace(
+            get_hf_weight_chunks=export, param_filter=publication.WeightSyncFilter(args, model)
+        ),
+    )
     actor._init_weight_management(
         with_ref=external_role == "ref",
         with_opd_teacher=external_role == "teacher",
@@ -186,27 +199,24 @@ def test_initial_publication_uses_actor_after_loading_external_role(monkeypatch,
         loaded_rollout_id=-1,
     )
 
-    # Run the distributed publisher, replacing only communication with a receiver capture.
     received = {}
 
-    def receive(name, param, converted, buffer_size, *, pbar):
-        received[name] = param.detach().clone()
-        return buffer_size
+    def receive(weights, *, pbar):
+        received.update((name, param.detach().clone()) for name, param in weights)
 
-    monkeypatch.setattr(publication.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(publication.dist, "get_rank", lambda **kwargs: 0)
+    monkeypatch.setattr(publication.ray, "get", lambda refs: refs)
+    monkeypatch.setattr(publication.mpu, "get_pipeline_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(publication, "connect_rollout_engines_from_distributed", lambda *args, **kwargs: object())
     monkeypatch.setattr(publication.dist, "barrier", lambda **kwargs: None)
     monkeypatch.setattr(publication, "get_gloo_group", lambda: None)
-    monkeypatch.setattr(
-        publication,
-        "named_params_and_buffers",
-        lambda args, model: actor_module.named_params_and_buffers(args, model, convert_to_global_name=False),
-    )
-    monkeypatch.setattr(actor.weight_updater, "_update_weight_from_distributed", receive)
-    actor.weight_updater._is_pp_src_rank = False
+    monkeypatch.setattr(actor.weight_updater, "_update_bucket_weights_from_distributed", receive)
+    actor.weight_updater.connect_rollout_engines([], None)
     actor.weight_updater.update_weights()
     actor._advance_keep_old_actor_queue()
 
     torch.testing.assert_close(received["vp_stages.0.weight"], torch.tensor([1.0]))
+    torch.testing.assert_close(model.weight, torch.tensor([1.0]))
     assert actor._active_model_tag == "actor"
     for tag in ("actor", "old_actor", "rollout_actor"):
         torch.testing.assert_close(actor.weights_backuper.get(tag)["vp_stages.0.weight"], torch.tensor([1.0]))

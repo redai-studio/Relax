@@ -127,7 +127,8 @@ def estimate_minimax_m3_flops(
     vision_training = has_vision and not forward_only and not lora
     tower_backward = vision_training and not freeze_vision_model
     projector_backward = vision_training and not freeze_vision_projection
-    language_training = not forward_only and not freeze_language_model and (not lora or lora_scope != "vision")
+    # PEFT injects trainable language adapters after the provider freezes the base.
+    language_training = not forward_only and (lora or not freeze_language_model)
     language_backward = language_training or tower_backward or projector_backward
 
     # Selective SFT projects only the retained rows. Inference still uses the full sequence.

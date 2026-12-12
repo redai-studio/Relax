@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from inspect import signature
 from typing import TYPE_CHECKING, Any
 
 import torch
-from megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl import MiniMaxM3VLModel
+from megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl import MiniMaxM3VisionAttention, MiniMaxM3VLModel
 
 
 if TYPE_CHECKING:
     from megatron.core.inference.contexts import BaseInferenceContext
     from megatron.core.packed_seq_params import PackedSeqParams
+
+
+_SEGMENTED_VISION = "segment_lengths" in signature(MiniMaxM3VisionAttention.forward).parameters
 
 
 class MiniMaxM31VLModel(MiniMaxM3VLModel):
@@ -36,8 +40,13 @@ class MiniMaxM31VLModel(MiniMaxM3VLModel):
         inference_params: BaseInferenceContext | None = None,
         loss_mask: torch.Tensor | None = None,
         grid_thws: torch.Tensor | None = None,
+        padding_mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        # Padding is at the end of each causal THD document. Relax already
+        # excludes these rows in its rank-local loss mask. Bridge accepts only
+        # global inputs here and has no padding_mask argument.
+        del padding_mask
         if pixel_values_videos is not None or video_grid_thw is not None:
             raise ValueError("MiniMax-M3.1-Flash SFT supports text and image inputs.")
         # Bridge segments attention by image and reads grid dimensions on the host.
@@ -73,6 +82,19 @@ class MiniMaxM31VLModel(MiniMaxM3VLModel):
             inference_params=inference_params,
             loss_mask=loss_mask,
             **kwargs,
+        )
+
+    def _project_vision(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+        project = super()._project_vision
+        if _SEGMENTED_VISION or grid_thw.size(0) == 1:
+            return project(pixel_values, grid_thw)
+        # Older Bridge runs unmasked attention across the entire patch axis.
+        counts = grid_thw.prod(dim=-1).tolist()
+        return torch.cat(
+            [
+                project(pixels, grid.unsqueeze(0))
+                for pixels, grid in zip(pixel_values.split(counts), grid_thw, strict=True)
+            ]
         )
 
     @staticmethod

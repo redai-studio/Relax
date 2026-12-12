@@ -347,6 +347,7 @@ def test_loss_function_exports_effective_tokens_independent_of_metric_denominato
         task_type="causal_lm",
         true_on_policy_mode=False,
         advantage_estimator=None,
+        loss_type="policy_loss",
         mtp_only_training=True,
         calculate_per_token_loss=calculate_per_token_loss,
         qkv_format="thd",
