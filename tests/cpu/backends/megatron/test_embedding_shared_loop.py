@@ -35,6 +35,7 @@ def _args(**overrides):
         allgather_cp=False,
         recompute_loss_function=False,
         use_opd=False,
+        multimodal_keys=None,
     )
     values.update(overrides)
     values.setdefault("use_rollout_indexer_replay", False)

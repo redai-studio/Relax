@@ -31,7 +31,7 @@ def keep_within_tp4_dispatch_limit(
 
 
 def enabled(args: Any) -> bool:
-    return getattr(args, "custom_megatron_before_train_step_hook_path", None) == ENTRY
+    return args.custom_megatron_before_train_step_hook_path == ENTRY
 
 
 def _check_args(args: Any) -> None:
