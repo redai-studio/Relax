@@ -34,7 +34,7 @@ from tests.utils.agentic_obs import helpers
 
 def _shard_new():
     shard = object.__new__(AgenticSessionShard.__ray_metadata__.modified_class)
-    shard.args = SimpleNamespace(fully_async=True, partial_rollout=False)
+    shard.args = SimpleNamespace(fully_async=True, partial_rollout=False, use_rollout_routing_replay=False)
     return shard
 
 
@@ -59,6 +59,7 @@ def _router_recovery_shard():
         partial_rollout_max_aborted_count=None,
         use_slime_router=False,
         router_cb_timeout_duration_secs=0,
+        use_rollout_routing_replay=False,
     )
     shard._train_generation_open = True
     shard._state_revision = 0
