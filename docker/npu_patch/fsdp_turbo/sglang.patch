@@ -1944,3 +1944,49 @@ index 9b625575f3..62b58ca1b1 100644
          # After the PP vote, every stage must enter reset on the same iteration.
          if pp_all_idle or self.is_fully_idle(ignore_waiting=self.pause_state.paused):
              self.cur_batch_for_debug = None
+diff --git a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+index 8460964..f287db3 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
++++ b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+@@ -351,6 +351,14 @@ class WeightUpdater:
+         # A load outside a session (startup, update from disk) may have left a
+         # half that would otherwise pair with this session's other half.
+         _discard_pending_weight_halves(model)
++        # The restore frees the packed originals into the allocator pool just
++        # before the chunk stream starts loading weights. Draft (MTP) expert
++        # loaders allocate param-sized layout temporaries per chunk and can
++        # fail while those freed blocks sit cached in fragmented segments
++        # (16-machine RL colocate, weight-sync v68: 2.62GiB free-in-pool with
++        # 2.23MiB device free). Return the pool to the device so the chunk
++        # loads get their room.
++        torch.get_device_module(self.device).empty_cache()
+ 
+     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
+         """Finish the session; return why the update is incomplete, or None."""
+@@ -446,10 +454,22 @@ class WeightUpdater:
+         bucket = FlattenedTensorBucket(
+             flattened_tensor=flattened_tensor, metadata=converted_metadata
+         )
+-        reconstructed_tensors = bucket.reconstruct_tensors()
+-
+-        # Load the reconstructed tensors using the standard method
+-        self.get_model().load_weights(reconstructed_tensors)
++        try:
++            reconstructed_tensors = bucket.reconstruct_tensors()
++
++            # Load the reconstructed tensors using the standard method
++            self.get_model().load_weights(reconstructed_tensors)
++        except torch.OutOfMemoryError:
++            # RL colocate weight syncs run near the device floor; expert
++            # layout temporaries sized like whole params can hit it while the
++            # allocator pool still holds free fragmented segments (16-machine
++            # run, weight-sync v68: a 202MiB allocation failed with 2.23MiB
++            # free but 2.62GiB free-in-pool). Return those segments to the
++            # device and retry once; the load rewrites the same params, so a
++            # partially-applied first attempt is safe to redo.
++            torch.get_device_module(self.device).empty_cache()
++            reconstructed_tensors = bucket.reconstruct_tensors()
++            self.get_model().load_weights(reconstructed_tensors)
+ 
+         return True, "Success"
+ 

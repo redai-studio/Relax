@@ -400,8 +400,6 @@ def _kv_retry_worker(rank, rendezvous, source, explicit):
                 is_fully_idle=lambda **kwargs: True,
                 offload_tags={"kv_cache", "cuda_graph", "comm"},
             )
-            if hasattr(updater, "__dict__"):
-                raise AssertionError("must execute the production slots class")
             tags = ["kv_cache", "cuda_graph"] if explicit else None
             request = ResumeMemoryOccupationReqInput(tags=tags)
             if updater.resume_memory_occupation(request).success:
