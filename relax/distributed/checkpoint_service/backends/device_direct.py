@@ -1627,6 +1627,8 @@ class DeviceDirectBackend(CommBackend):
                 gloo_group=gloo_group,
                 local_megatron_to_logical=m2l,
                 direct_logical_params=schedule.direct_logical_params,
+                local_weights=local_weights,
+                parallel_coords=self._shard_p2p_parallel_coords,
             )
             local_fb_non_exp = any(
                 ".experts." not in name and name not in direct_megatron for name, _ in local_weights

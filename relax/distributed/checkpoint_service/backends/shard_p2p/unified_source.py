@@ -376,6 +376,66 @@ def collect_direct_local_sources(
     return source_regions, megatron_to_logical, candidate_specs, source_tensors
 
 
+def _iter_dedup_local_param_sizes(
+    local_weights: Iterable[tuple[str, torch.Tensor]],
+    parallel_coords: tuple[int, ...],
+) -> Iterator[tuple[str, int, bool]]:
+    """Yield single-replica deduplicated `(name, shard_nbytes, is_tp)` entries
+    owned by this rank (`dp_r == 0` for non-experts, `edp_r == 0` for
+    experts)."""
+    _pp_r, _ep_r, dp_r, tp_r, tp_sz, etp_r, etp_sz = parallel_coords[:7]
+    edp_r = parallel_coords[7] if len(parallel_coords) > 7 else dp_r
+    for name, raw_tensor in local_weights:
+        nbytes = raw_tensor.numel() * raw_tensor.element_size()
+        if nbytes <= 0:
+            continue
+        is_expert = ".experts." in name
+        if is_expert:
+            if edp_r != 0:
+                continue
+            is_tp = bool(
+                getattr(raw_tensor, "tensor_model_parallel", False)
+                and getattr(raw_tensor, "parallel_mode", None) != "duplicated"
+                and etp_sz > 1
+            )
+            if is_tp or etp_r == 0:
+                yield name, nbytes, is_tp
+        else:
+            if dp_r != 0:
+                continue
+            is_tp = bool(
+                getattr(raw_tensor, "tensor_model_parallel", False)
+                and getattr(raw_tensor, "parallel_mode", None) != "duplicated"
+                and tp_sz > 1
+            )
+            if is_tp or tp_r == 0:
+                yield name, nbytes, is_tp
+
+
+def log_fallback_param_summary(
+    fallback_items: Sequence[tuple[str, int, bool]],
+    *,
+    label: str = "Shard P2P",
+    top_k: int = 8,
+) -> int:
+    """Log fallback parameter count, total MiB, and top-`top_k` largest entries
+    on rank 0; return total fallback bytes."""
+    total_bytes = sum(nbytes for _, nbytes, _ in fallback_items)
+    if not fallback_items:
+        return 0
+    top = sorted(fallback_items, key=lambda it: (-it[1], it[0]))[:top_k]
+    summary = ", ".join(f"{name}({nbytes / 1024**2:.1f}MiB,tp={is_tp})" for name, nbytes, is_tp in top)
+    logger.info(
+        "[%s] fallback_params=%d fallback_mib=%.2f top%d=[%s]",
+        label,
+        len(fallback_items),
+        total_bytes / 1024**2,
+        top_k,
+        summary,
+    )
+    return total_bytes
+
+
 def compute_logical_model_bytes(
     local_weights: Iterable[tuple[str, torch.Tensor]],
     *,
@@ -389,28 +449,7 @@ def compute_logical_model_bytes(
     coords = (
         parallel_coords if parallel_coords is not None else UnifiedMegatronSource._parallel_coords(global_rank=rank)
     )
-    _pp_r, _ep_r, dp_r, tp_r, tp_sz, _etp_r, _etp_sz = coords[:7]
-    edp_r = coords[7] if len(coords) > 7 else dp_r
-
-    local_bytes = 0
-    for name, raw_tensor in local_weights:
-        nbytes = raw_tensor.numel() * raw_tensor.element_size()
-        if nbytes <= 0:
-            continue
-        if ".experts." in name:
-            if edp_r == 0:
-                local_bytes += nbytes
-        else:
-            if dp_r != 0:
-                continue
-            is_tp = bool(
-                getattr(raw_tensor, "tensor_model_parallel", False)
-                and getattr(raw_tensor, "parallel_mode", None) != "duplicated"
-                and tp_sz > 1
-            )
-            if is_tp or tp_r == 0:
-                local_bytes += nbytes
-
+    local_bytes = sum(nbytes for _, nbytes, _ in _iter_dedup_local_param_sizes(local_weights, coords))
     if gloo_group is not None and dist.is_initialized():
         total_t = torch.tensor([local_bytes], dtype=torch.int64, device="cpu")
         dist.all_reduce(total_t, op=dist.ReduceOp.SUM, group=gloo_group)
@@ -425,23 +464,55 @@ def resolve_direct_megatron_params(
     gloo_group: Any,
     local_megatron_to_logical: Mapping[str, set[str]],
     direct_logical_params: frozenset[str],
+    local_weights: Iterable[tuple[str, torch.Tensor]] | None = None,
+    parallel_coords: tuple[int, ...] | None = None,
+    log_label: str = "Shard P2P async",
 ) -> frozenset[str]:
     """Agree across all Actor ranks on which Megatron parameters are 100%
-    covered by `direct_logical_params` and may be skipped on native
-    fallback."""
+    covered by `direct_logical_params` and may be skipped on native fallback.
+
+    When `local_weights` is provided, also logs the top fallback Megatron
+    parameters on rank 0 using the same `log_fallback_param_summary` format as
+    Colocate (`UnifiedMegatronSource.finalize_fallback_plan`).
+    """
     local_m2l = {k: sorted(v) for k, v in local_megatron_to_logical.items()}
+    local_specs: list[tuple[str, int, bool]] | None = None
+    if local_weights is not None:
+        coords = (
+            parallel_coords
+            if parallel_coords is not None
+            else UnifiedMegatronSource._parallel_coords(global_rank=rank)
+        )
+        local_specs = list(_iter_dedup_local_param_sizes(local_weights, coords))
+    my_entry = (local_m2l, local_specs)
     if gloo_group is not None and dist.is_initialized() and world_size > 1:
         gathered: list[Any] = [None] * world_size
-        dist.all_gather_object(gathered, local_m2l, group=gloo_group)
+        dist.all_gather_object(gathered, my_entry, group=gloo_group)
     else:
-        gathered = [local_m2l]
+        gathered = [my_entry]
     global_m2l: dict[str, set[str]] = {}
-    for part in gathered:
-        for k, vals in part.items():
+    for part_m2l, _ in gathered:
+        for k, vals in part_m2l.items():
             global_m2l.setdefault(k, set()).update(vals)
-    return frozenset(
+    direct_megatron = frozenset(
         m_name for m_name, logicals in global_m2l.items() if logicals and logicals.issubset(direct_logical_params)
     )
+    if rank == 0 and local_weights is not None:
+        fb_sizes: dict[str, int] = {}
+        fb_is_tp: dict[str, bool] = {}
+        for _, part_specs in gathered:
+            if not part_specs:
+                continue
+            for name, nbytes, is_tp in part_specs:
+                if name in direct_megatron:
+                    continue
+                fb_sizes[name] = fb_sizes.get(name, 0) + nbytes
+                fb_is_tp[name] = fb_is_tp.get(name, False) or is_tp
+        log_fallback_param_summary(
+            [(name, nbytes, fb_is_tp[name]) for name, nbytes in fb_sizes.items()],
+            label=log_label,
+        )
+    return direct_megatron
 
 
 class UnifiedMegatronSource:
@@ -757,12 +828,10 @@ class UnifiedMegatronSource:
         self.last_total_model_bytes = total_model_bytes
         self.last_fallback_bytes = fallback_bytes
         if rank == 0 and plan:
-            top = sorted(plan, key=lambda it: it.info.size * len(it.owner_ranks), reverse=True)[:8]
-            summary = ", ".join(
-                f"{it.info.name}({it.info.size * len(it.owner_ranks) / 1024**2:.1f}MiB,tp={it.is_tp_sharded})"
-                for it in top
+            log_fallback_param_summary(
+                [(it.info.name, it.info.size * len(it.owner_ranks), it.is_tp_sharded) for it in plan],
+                label="Shard P2P",
             )
-            logger.info("[Shard P2P] fallback_params=%d top8=[%s]", len(plan), summary)
         return direct_megatron, fallback_bytes
 
     def iter_fallback_hf_chunks(

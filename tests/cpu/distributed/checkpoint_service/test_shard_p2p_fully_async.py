@@ -277,8 +277,37 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
     inits = lambda: sum(
         1 for e, p in eng.requests_log if e == "/update_weights_from_tensor" and op_of(p) == "init_endpoint"
     )
+    fb_logs: list[str] = []
+    monkeypatch.setattr(us.logger, "info", lambda msg, *a: fb_logs.append(msg % a if a else str(msg)))
     be.update_weights_for_rollout(rollout_only=True, actor_fwd_only=False)
     assert ag == ["n.w"] and rb == [["hf.n.w"]] and afb == [] and inits() == 1
+    assert any("[Shard P2P async] fallback_params=1 " in s and "top8=[n.w(" in s and "o.w" not in s for s in fb_logs)
+    tp_fb = torch.ones((512, 1024), dtype=torch.bfloat16)  # 1.0 MiB per TP shard
+    tp_fb.tensor_model_parallel = True
+    tp_entries = [
+        (
+            {"o.w": [w_hf]},
+            list(us._iter_dedup_local_param_sizes([("o.w", dt), ("tp.fb", tp_fb)], (0, 0, dp, tp, 2, 0, 1, dp))),
+        )
+        for dp in (0, 1)
+        for tp in (0, 1)
+    ]
+    fb_logs.clear()
+    monkeypatch.setattr(us.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        us.dist, "all_gather_object", lambda out, _x, group=None: out.__setitem__(slice(None), tp_entries)
+    )
+    assert us.resolve_direct_megatron_params(
+        rank=0,
+        world_size=4,
+        gloo_group=object(),
+        local_megatron_to_logical={"o.w": {w_hf}},
+        direct_logical_params=frozenset({w_hf}),
+        local_weights=[("o.w", dt), ("tp.fb", tp_fb)],
+        parallel_coords=(0, 0, 0, 0, 2, 0, 1, 0),
+    ) == frozenset({"o.w"})
+    assert fb_logs == ["[Shard P2P async] fallback_params=1 fallback_mib=2.00 top8=[tp.fb(2.0MiB,tp=True)]"]
+    monkeypatch.setattr(us.dist, "is_initialized", lambda: False)
     assert any(e == "/update_weight_version" for e, _ in eng.requests_log)
     ag.clear(), rb.clear()
     be.update_weights_for_rollout(rollout_only=True, actor_fwd_only=False)
