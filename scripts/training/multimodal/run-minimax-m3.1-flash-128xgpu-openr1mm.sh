@@ -56,6 +56,8 @@ ROLLOUT_ARGS=(
     --num-rollout "${NUM_ROLLOUT:-50}"
     --num-steps-per-rollout 1
     --rollout-batch-size 8
+    # Values above 8 favor faster groups. Unused samples are discarded each round.
+    --over-sampling-batch-size "${OVER_SAMPLING_BATCH_SIZE:-8}"
     --n-samples-per-prompt 8
     --global-batch-size 64
     --rollout-max-prompt-len 3072
@@ -81,7 +83,7 @@ SGLANG_ARGS=(
     --sglang-disable-piecewise-cuda-graph
     --sglang-mm-enable-dp-encoder
     --update-weights-interval 1
-    --update-weight-buffer-size 268435456
+    --update-weight-buffer-size "${UPDATE_WEIGHT_BUFFER_SIZE:-268435456}"
 )
 PARALLEL_ARGS=(
     --tensor-model-parallel-size 4
