@@ -25,8 +25,9 @@ source "${ROOT}/scripts/models/minimax-m3.1-flash.sh"
 # --input-dir INPUT.parquet --output-dir OUTPUT.parquet, then set PROMPT_DATA.
 split_dir="${DATA_DIR}/multimodal-open-r1-8k-verified/splits/stratified-eval128-v1"
 SAVE_INTERVAL="${SAVE_INTERVAL:-10}"
+HF_CKPT="${MODEL_DIR}/MiniMax-M3.1-Flash-BF16"
 CKPT_ARGS=(
-    --hf-checkpoint "${MODEL_DIR}/MiniMax-M3.1-Flash-BF16"
+    --hf-checkpoint "$HF_CKPT"
     --megatron-to-hf-mode bridge
     --trust-remote-code
 )
@@ -141,6 +142,36 @@ MISC_ARGS=(
     --tb-project-name "${PROJECT_NAME:-Relax/grpo/openr1mm}"
     --tb-experiment-name "${EXP_NAME}-${now}"
 )
+
+# SGLang starts multiple tokenizer processes per host. Populate the local HF
+# module cache once before they import the custom image processor concurrently.
+# Ray Core on the head discovers the local cluster separately from Ray Jobs.
+env -u RAY_ADDRESS python3 - "$HF_CKPT" <<'PY'
+import sys
+
+import ray
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+
+@ray.remote(num_cpus=1)
+def warm_processor(model: str) -> None:
+    from transformers import AutoProcessor
+
+    AutoProcessor.from_pretrained(model, trust_remote_code=True)
+
+
+ray.init(address="auto")
+nodes = [node["NodeID"] for node in ray.nodes() if node["Alive"] and node["Resources"].get("GPU")]
+ray.get(
+    [
+        warm_processor.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node, soft=False)).remote(sys.argv[1])
+        for node in nodes
+    ],
+    timeout=300,
+)
+ray.shutdown()
+PY
+
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --address="${RAY_ADDRESS}" \
     --submission-id="${SUBMISSION_ID}" \
