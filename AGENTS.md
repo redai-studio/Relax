@@ -117,7 +117,7 @@ CRITICAL: 以下规则不可违反。
 ```bash
 pip install -e .                    # 以开发模式安装
 pip install -r requirements.txt
-pre-commit install                  # 首次使用或缺少 commit-msg 钩子时执行
+pre-commit install                  # 首次使用时执行
 pre-commit run --all-files           # lint + format（等同 make format）
 make docs-dev                       # 启动 VitePress 文档开发服务器
 ```
