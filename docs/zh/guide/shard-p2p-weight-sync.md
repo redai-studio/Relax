@@ -4,7 +4,7 @@
 
 **Shard P2P** 在统一的 HF 逻辑坐标系上对 Actor 与 Rollout 两端分片直接求交，通过**固定双缓冲**完成同机单句柄 CUDA IPC、同机宿主去重 Relay 与跨机 NIXL RDMA Write 点对点直传，仅将少量未适配参数（常规 BF16 模型 `<1%`）交还原生路径按需轻量回退。
 
-- **默认关闭**：不显式开启时对现有权重同步路径零行为变化。
+- **默认关闭**：不显式开启时不启用 Shard P2P 直传路径（注：Fully Async 原生路径同步补齐了 PP-stage 异常传播）。
 - **前置要求**：CUDA GPU、Megatron 后端（`--train-backend megatron`）、Bridge 导出（`--megatron-to-hf-mode bridge`），且运行环境需安装包含 `UCX` 插件的 `nixl`。同时支持 **Colocate**（`--colocate`）与 **Fully Async / Hybrid**（`DeviceDirectBackend`），并支持 **SGLang DP Attention**。
 
 ## 如何开启
@@ -29,7 +29,7 @@
 | --- | --- | --- | --- |
 | `--use-shard-p2p-weight-sync` | flag | `False` | 开启 Shard P2P 权重同步（支持 Colocate 与 Fully Async / Hybrid）。不满足准入条件时自动记录 warning 日志并回退原生同步。 |
 | `--shard-p2p-staging-buffer-size` | int | `128` | 固定双缓冲每个槽位的大小（单位 MiB，最小有效值为 `1`）。单机常驻约 `4 × slot_size`（`h2d_buf` + `rx_buf` 各 2 槽），跨机常驻约 `6 × slot_size`（额外增加 `tx_buf` 2 槽）；纯跨机实时 GPU 源（Fully Async）省略 `h2d_buf`，单卡常驻进一步降低。 |
-| `--check-shard-p2p-weight-consistency` | flag | `False` | 仅在首轮同步（`v=1`）对全量参数做原生 Bridge 64 位位级指纹校验，并在直传前释放非必要通信组避免首步显存叠加；校验通过后第 2 步起自动切回纯热路径（首轮审计期间自动跳过冻结 PLE 直读优化以确保原生对照完整）。建议新模型/新拓扑上线前验证一次，稳定运行可关闭。 |
+| `--check-shard-p2p-weight-consistency` | flag | `False` | 仅在首轮同步（`v=1`）对全部 CUDA 参数做原生 Bridge 64 位位级指纹校验（混合设备模型跳过未由直传触碰的 CPU 宿主表），并在直传前释放非必要通信组避免首步显存叠加；校验通过后第 2 步起自动切回纯热路径（首轮审计期间自动跳过冻结 PLE 直读优化以确保原生对照完整）。建议新模型/新拓扑上线前验证一次，稳定运行可关闭。 |
 
 ### 确认生效与排查日志
 
@@ -106,7 +106,7 @@
 | `--use-direct-gpu-weight-sync` | **互斥（Shard P2P 优先）** | 二者不叠加运行；当 Shard P2P 通过准入时，自动关闭 Actor GPU 权重保留直传（`actor_weight_retention_requested=False`）。 |
 | `--colocate-expert-weight-routing` / 自动 BF16 专家路由 | **互斥（Shard P2P 替代）** | Shard P2P 已统一覆盖普通 TP 与 BF16 路由专家直传；启用时自动抑制原生专家路由路径。 |
 | `--qwen-ple-skip-frozen-sync` | **兼容（支持校验直读）** | 配置本地 `--hf-checkpoint` 且未开启首轮一致性审计时，首轮由各 Rollout 并行直读冻结 CPU PLE 表，并与 Actor 做 **100% 全表分块 BLAKE2b 校验**，校验通过后整轮同步完成才跳过 Rollout PLE 传输；遇任意不匹配或 I/O 失败自动回退原生 `iter_ple_shards`。 |
-| `--update-weight-buffer-size` | **仅作用于回退参数** | 仅限制局部回退到原生 GPU Bridge 的分桶上限（`min(128 MiB, --update-weight-buffer-size)`）；主力直传缓冲大小由 `--shard-p2p-staging-buffer-size` 控制。 |
+| `--update-weight-buffer-size` | **仅作用于回退参数** | 仅限制局部回退参数的分桶上限（Colocate 使用 `min(128 MiB, --update-weight-buffer-size)`，Fully Async 使用配置值本身）；主力直传缓冲大小由 `--shard-p2p-staging-buffer-size` 控制。 |
 | `UCX_*` 环境变量 | **一般无需手工设置** | Shard P2P 通过 NIXL 局部 `engine_config` 传入 `RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda`，不污染全局 `os.environ`，避免 UCX `rc_gda` 在多卡 Colocate 下每卡多占约 `3.5 GiB` 跨卡 CUDA Context。 |
 
 ### 局部参数自动回退（整任务仍走 Shard P2P）

@@ -2427,6 +2427,19 @@ def test_nixl_poll_exception_rx_taint_shm_reaper_and_control_sync(monkeypatch, t
         st.run_sender_slots_gpu(tx_pool, [sl], {}, version=1, timeout_s=5.0)
     assert released == ["hA"] and tx_pool.tainted is True
 
+    # 1b. TX post_rdma_write exception during agent.transfer() must taint pool (unknown in-flight DMA).
+    tx2 = st.StagingPool(torch.device("cpu"), slot_bytes=1024, allocate_h2d=True)
+    tx2.tx_bufs = [torch.zeros(64, dtype=torch.uint8), torch.zeros(64, dtype=torch.uint8)]
+    tx2._peer_names, tx2._peer_rx_ptrs = {1: "p1"}, {1: (4096, 8192, 0)}
+    tx2.agent = SimpleNamespace(
+        get_xfer_descs=lambda *_a: "d",
+        initialize_xfer=lambda *_a, **_k: "hT",
+        transfer=lambda _h: (_ for _ in ()).throw(RuntimeError("tx submit err")),
+    )
+    with pytest.raises(RuntimeError, match="tx submit err"):
+        tx2.post_rdma_write(1, 0, 0, 0, 16, version=1, slot_id=0)
+    assert tx2.tainted is True
+
     # 2. Receiver _handle_execute_sync failure taints RX pool and blocks reuse until rebind.
     rx_m = torch.nn.Linear(4, 4, bias=False).to(torch.bfloat16)
     rx_pool = st.StagingPool(torch.device("cpu"), slot_bytes=1024, allocate_rx=True)
@@ -2442,7 +2455,7 @@ def test_nixl_poll_exception_rx_taint_shm_reaper_and_control_sync(monkeypatch, t
     with pytest.raises(RuntimeError, match="tainted"):
         ldr._handle_execute_sync(rx_m, {"version": 2})
 
-    # 3. SHM reaper uses strict rsp_ fullmatch (never unlinks unrelated rm* files).
+    # 3. SHM reaper uses strict rsp_ fullmatch and skips Linux when PID namespace token is unavailable.
     monkeypatch.setattr(st, "_pidns_token", lambda: "1234abcd")
     (tmp_path / "rmcache_p99999999_state").write_bytes(b"keep")
     (tmp_path / "rsp_mabcdef_n00000000_p99999999_0_1").write_bytes(b"other_ns")
@@ -2452,8 +2465,25 @@ def test_nixl_poll_exception_rx_taint_shm_reaper_and_control_sync(monkeypatch, t
     assert (tmp_path / "rmcache_p99999999_state").exists()
     assert (tmp_path / "rsp_mabcdef_n00000000_p99999999_0_1").exists()
     assert not (tmp_path / "rsp_mabcdef_n1234abcd_p99999999_0_1").exists()
+    (tmp_path / "rsp_mabcdef_n_p99999999_0_1").write_bytes(b"empty_ns")
+    monkeypatch.setattr(st.sys, "platform", "linux")
+    monkeypatch.setattr(st, "_pidns_token", lambda: "")
+    assert st.reap_dead_pid_shm_files(str(tmp_path)) == 0
+    assert (tmp_path / "rsp_mabcdef_n_p99999999_0_1").exists()
 
-    # 4. control() coordinates worker error across TP ranks via all_gather_object.
+    # 4. control() coordinates worker error across TP ranks via all_gather_object, and replica allgather fails fast.
+    drv = ColocateShardP2PDriver(
+        rank=0, local_rank=0, world_size=1, gloo_group=None, slot_bytes=1024, device=torch.device("cpu")
+    )
+    with pytest.raises(NotImplementedError):
+        drv.plan_and_bind(
+            rollout_engines=[],
+            source_regions=[],
+            all_logical_params=[],
+            rpc_caller=lambda *_: {},
+            enable_replica_allgather=True,
+        )
+    drv.close()
     monkeypatch.setattr(ldr, "_get_worker_context", lambda: (0, 2, 0, object()))
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)

@@ -490,6 +490,113 @@ def _group_source_blocks(
     return blocks
 
 
+def _geom_entry_key(t: TargetRegionSpec) -> tuple:
+    r = t.region
+    s = r.shard
+    return (t.logical_param, s.offset, s.shape, s.storage_offset, r.row_stride, r.itemsize, r.storage_offset)
+
+
+def _uniform_1d_cover(intervals: Sequence[tuple[int, int]], span: int) -> bool:
+    """Return True iff `intervals` tile `[0, span)` with zero gaps and uniform
+    positive multiplicity."""
+    if span <= 0 or not intervals:
+        return False
+    delta: dict[int, int] = defaultdict(int)
+    for lo, hi in intervals:
+        if lo < 0 or hi > span or hi <= lo:
+            return False
+        delta[lo] += 1
+        delta[hi] -= 1
+    pts = sorted(delta.keys() | {0, span})
+    cur = 0
+    expected: int | None = None
+    for i in range(len(pts) - 1):
+        cur += delta.get(pts[i], 0)
+        if cur <= 0:
+            return False
+        if expected is None:
+            expected = cur
+        elif cur != expected:
+            return False
+    return True
+
+
+def _uniform_2d_cover(rects: Sequence[tuple[int, int, int, int]], max_r: int, max_c: int) -> bool:
+    """Return True iff `rects` `(r0, c0, r1, c1)` cover `[0, max_r) x [0,
+    max_c)` with zero gaps and uniform positive multiplicity."""
+    if max_r <= 0 or max_c <= 0 or not rects:
+        return False
+    if all(c0 == 0 and c1 == max_c for _, c0, _, c1 in rects):
+        return _uniform_1d_cover([(r0, r1) for r0, _, r1, _ in rects], max_r)
+    if all(r0 == 0 and r1 == max_r for r0, _, r1, _ in rects):
+        return _uniform_1d_cover([(c0, c1) for _, c0, _, c1 in rects], max_c)
+    rs = sorted({0, max_r, *(r0 for r0, _, _, _ in rects), *(r1 for _, _, r1, _ in rects)})
+    cs = sorted({0, max_c, *(c0 for _, c0, _, _ in rects), *(c1 for _, _, _, c1 in rects)})
+    r_idx = {v: i for i, v in enumerate(rs)}
+    c_idx = {v: i for i, v in enumerate(cs)}
+    nr, nc = len(rs) - 1, len(cs) - 1
+    grid = [[0] * nc for _ in range(nr)]
+    for r0, c0, r1, c1 in rects:
+        if r0 < 0 or c0 < 0 or r1 > max_r or c1 > max_c or r1 <= r0 or c1 <= c0:
+            return False
+        for ri in range(r_idx[r0], r_idx[r1]):
+            row = grid[ri]
+            for ci in range(c_idx[c0], c_idx[c1]):
+                row[ci] += 1
+    expected = grid[0][0]
+    if expected <= 0:
+        return False
+    return all(cell == expected for row in grid for cell in row)
+
+
+def _engine_logical_coverage_ok(
+    lp: str,
+    geoms_for_lp: Sequence[int],
+    dst_ranks_by_geom: Sequence[Sequence[int]],
+    geom_lp_rects: Sequence[Mapping[str, list[tuple[int, int, int, int]]]],
+    rollout_by_rank: Mapping[int, EndpointIdentity],
+    expected_workers_by_rep_pp: Mapping[tuple[int, int], set[int]],
+    all_replica_ids: set[int],
+    actor_rows: int,
+    actor_cols: int,
+) -> bool:
+    """Verify every Rollout engine covers the full logical span of `lp` with
+    uniform multiplicity and complete per-PP-stage worker ownership (catching
+    silent single-worker / DP-Attention misses inside an engine)."""
+    per_rep_rects: dict[int, list[tuple[int, int, int, int]]] = defaultdict(list)
+    per_rep_pp_ranks: dict[tuple[int, int], set[int]] = defaultdict(set)
+    for gid in geoms_for_lp:
+        rects = geom_lp_rects[gid].get(lp)
+        if not rects:
+            continue
+        for dst_rank in dst_ranks_by_geom[gid]:
+            ep = rollout_by_rank[dst_rank]
+            per_rep_rects[ep.replica_id].extend(rects)
+            per_rep_pp_ranks[(ep.replica_id, ep.pp_rank)].add(dst_rank)
+    if set(per_rep_rects.keys()) != all_replica_ids:
+        return False
+    is_expert = ".experts." in lp
+    allow_row_clip = ("embed" in lp) or ("lm_head" in lp)
+    for rep_id in all_replica_ids:
+        if not is_expert:
+            for (r_id, pp_r), seen_ranks in per_rep_pp_ranks.items():
+                if r_id == rep_id and seen_ranks != expected_workers_by_rep_pp[(rep_id, pp_r)]:
+                    return False
+        rects = per_rep_rects[rep_id]
+        max_r = max(r1 for _, _, r1, _ in rects)
+        max_c = max(c1 for _, _, _, c1 in rects)
+        if max_c != actor_cols:
+            return False
+        if allow_row_clip:
+            if not (0 < max_r <= actor_rows):
+                return False
+        elif max_r != actor_rows:
+            return False
+        if not _uniform_2d_cover(rects, max_r, max_c):
+            return False
+    return True
+
+
 def plan_global_writes(
     actor_endpoints: Sequence[EndpointIdentity],
     rollout_endpoints: Sequence[EndpointIdentity],
@@ -600,7 +707,7 @@ def plan_global_writes(
 
     geom_id_by_key: dict[tuple, int] = {}
     geom_target_param: list[str] = []
-    geom_target_nbytes: list[int] = []
+    geom_lp_rects: list[dict[str, list[tuple[int, int, int, int]]]] = []
     geom_covered: list[bool] = []
     geom_templates: list[tuple] = []
     dst_ranks_by_geom: list[list[int]] = []
@@ -609,42 +716,11 @@ def plan_global_writes(
     for (dst_rank, target_param), tgts in targets_by_rank_param.items():
         nbytes, dtype = target_meta_by_rank_param[(dst_rank, target_param)]
         if len(tgts) == 1:
-            t0 = tgts[0]
-            r0 = t0.region
-            s0 = r0.shard
-            keys_tuple = (
-                (
-                    t0.logical_param,
-                    s0.offset,
-                    s0.shape,
-                    s0.storage_offset,
-                    r0.row_stride,
-                    r0.itemsize,
-                    r0.storage_offset,
-                ),
-            )
+            keys_tuple = (_geom_entry_key(tgts[0]),)
             ordered_tgts: list[TargetRegionSpec] | None = None
         else:
-            key_list = [
-                (
-                    t.logical_param,
-                    t.region.shard.offset,
-                    t.region.shard.shape,
-                    t.region.shard.storage_offset,
-                    t.region.row_stride,
-                    t.region.itemsize,
-                    t.region.storage_offset,
-                )
-                for t in tgts
-            ]
-            is_sorted = True
-            prev_k = key_list[0]
-            for k in key_list[1:]:
-                if k < prev_k:
-                    is_sorted = False
-                    break
-                prev_k = k
-            if is_sorted:
+            key_list = [_geom_entry_key(t) for t in tgts]
+            if all(key_list[i] <= key_list[i + 1] for i in range(len(key_list) - 1)):
                 keys_tuple = tuple(key_list)
                 ordered_tgts = None
             else:
@@ -661,7 +737,8 @@ def plan_global_writes(
         gid = len(geom_target_param)
         geom_id_by_key[geom_key] = gid
         geom_target_param.append(target_param)
-        geom_target_nbytes.append(nbytes)
+        lp_rects: dict[str, list[tuple[int, int, int, int]]] = defaultdict(list)
+        geom_lp_rects.append(lp_rects)
         dst_ranks_by_geom.append([dst_rank])
 
         g_node = ("geom", gid)
@@ -672,6 +749,9 @@ def plan_global_writes(
         idx = 0
         for t in iter_tgts:
             seen_logical_targets.add(t.logical_param)
+            r0, c0 = t.region.shard.offset
+            sr, sc_ = t.region.shard.shape
+            lp_rects[t.logical_param].append((r0, c0, r0 + sr, c0 + sc_))
             l_node = ("logical", t.logical_param)
             g_adj.add(l_node)
             graph[l_node].add(g_node)
@@ -721,7 +801,17 @@ def plan_global_writes(
     # 4. Connected-component atomic fallback check over `(logical_param <-> geom_id)`
     rejected_set = frozenset(rejected_logical_params)
     all_replica_ids = {rollout_by_rank[r].replica_id for r in leader_ranks}
-    geom_replicas: list[set[int]] = [{rollout_by_rank[r].replica_id for r in ranks} for ranks in dst_ranks_by_geom]
+    expected_workers_by_rep_pp: dict[tuple[int, int], set[int]] = defaultdict(set)
+    for r in leader_ranks:
+        ep = rollout_by_rank[r]
+        expected_workers_by_rep_pp[(ep.replica_id, ep.pp_rank)].add(r)
+    actor_span_by_lp: dict[str, tuple[int, int]] = {
+        lp: (
+            max(sg.rep0.region.shard.offset[0] + sg.rep0.region.shard.shape[0] for sg in sgs),
+            max(sg.rep0.region.shard.offset[1] + sg.rep0.region.shard.shape[1] for sg in sgs),
+        )
+        for lp, sgs in shards_by_logical.items()
+    }
     direct_logical: set[str] = set()
     accepted_geoms: list[int] = []
     visited: set[tuple] = set()
@@ -750,17 +840,20 @@ def plan_global_writes(
             continue
         if not all(geom_covered[gid] for gid in comp_geoms):
             continue
-        if len(all_replica_ids) > 1:
-            missing_replica = False
-            for lp in comp_logical:
-                covered_reps: set[int] = set()
-                for nb in graph[("logical", lp)]:
-                    covered_reps.update(geom_replicas[nb[1]])
-                if covered_reps != all_replica_ids:
-                    missing_replica = True
-                    break
-            if missing_replica:
-                continue
+        if any(
+            not _engine_logical_coverage_ok(
+                lp,
+                [nb[1] for nb in graph[("logical", lp)]],
+                dst_ranks_by_geom,
+                geom_lp_rects,
+                rollout_by_rank,
+                expected_workers_by_rep_pp,
+                all_replica_ids,
+                *actor_span_by_lp[lp],
+            )
+            for lp in comp_logical
+        ):
+            continue
         direct_logical.update(comp_logical)
         accepted_geoms.extend(sorted(comp_geoms))
 

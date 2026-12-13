@@ -747,25 +747,33 @@ def describe_target_regions(
     return regions
 
 
+def _sglang_parallel_state() -> tuple[Any, Any, Any]:
+    """Resolve SGLang `(parallel_state_mod, parallel_ctx, tp_group)` in one
+    place for both worker context and valid TP-pair derivation."""
+    from sglang.srt.distributed import parallel_state
+
+    parallel = None
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+    except Exception:
+        get_parallel_ps = getattr(parallel_state, "get_parallel", None)
+        if callable(get_parallel_ps):
+            parallel = get_parallel_ps()
+    tp_group = getattr(parallel, "tp_group", None) if parallel is not None else None
+    if tp_group is None:
+        tp_group = parallel_state.get_tp_group()
+    return parallel_state, parallel, tp_group
+
+
 def _valid_tp_pairs_for_worker(tp_rank: int) -> set[tuple[int, int]] | None:
     """Return all `(rank, size)` TP pairs valid for linear/embedding modules on
     this SGLang worker, including `attn_tp` under `--enable-dp-attention` and
     replicated `(0, 1)`."""
+    multi_rank = dist.is_initialized() and dist.get_world_size() > 1
     try:
-        from sglang.srt.distributed import parallel_state
-
-        parallel = None
-        try:
-            from sglang.srt.runtime_context import get_parallel
-
-            parallel = get_parallel()
-        except Exception:
-            get_parallel_ps = getattr(parallel_state, "get_parallel", None)
-            if callable(get_parallel_ps):
-                parallel = get_parallel_ps()
-        tp_group = getattr(parallel, "tp_group", None) if parallel is not None else None
-        if tp_group is None:
-            tp_group = parallel_state.get_tp_group()
+        _, parallel, tp_group = _sglang_parallel_state()
         pairs: set[tuple[int, int]] = {(int(tp_group.rank_in_group), int(tp_group.world_size)), (0, 1)}
         if parallel is not None:
             attn_r = getattr(parallel, "attn_tp_rank", None)
@@ -773,7 +781,9 @@ def _valid_tp_pairs_for_worker(tp_rank: int) -> set[tuple[int, int]] | None:
             if isinstance(attn_r, int) and isinstance(attn_sz, int) and attn_sz >= 1:
                 pairs.add((attn_r, attn_sz))
         return pairs
-    except Exception:
+    except Exception as exc:
+        if multi_rank:
+            raise RuntimeError(f"Failed to resolve valid TP pairs in multi-rank worker: {exc}") from exc
         return None
 
 
@@ -782,21 +792,7 @@ def _get_worker_context() -> tuple[int, int, int, Any | None]:
     arbitrary SGLang TP × PP layouts."""
     multi_rank = dist.is_initialized() and dist.get_world_size() > 1
     try:
-        from sglang.srt.distributed import parallel_state
-
-        parallel = None
-        try:
-            from sglang.srt.runtime_context import get_parallel
-
-            parallel = get_parallel()
-        except Exception:
-            get_parallel_ps = getattr(parallel_state, "get_parallel", None)
-            if callable(get_parallel_ps):
-                parallel = get_parallel_ps()
-
-        tp_group = getattr(parallel, "tp_group", None) if parallel is not None else None
-        if tp_group is None:
-            tp_group = parallel_state.get_tp_group()
+        parallel_state, parallel, tp_group = _sglang_parallel_state()
         tp_rank = int(tp_group.rank_in_group)
 
         pp_group = getattr(parallel, "pp_group", None) if parallel is not None else None
@@ -829,7 +825,8 @@ def _handle_init_endpoint(
     slot_bytes = int(cmd.get("slot_bytes", DEFAULT_SLOT_BYTES))
     allocate_rx = bool(cmd.get("allocate_rx", True))
     candidate_specs = cmd.get("candidate_specs") or {}
-    device = next(model.parameters()).device
+    model_params = list(model.parameters())
+    device = next((p.device for p in model_params if p.device.type == "cuda"), model_params[0].device)
     state: _ShardP2PReceiverState | None = getattr(model, "_relax_shard_p2p_state", None)
     rollout_rank = int(cmd.get("base_rollout_rank", 0)) + local_rank
     if state is None or state.pool.slot_bytes != slot_bytes or state.pool.tainted:
@@ -1000,69 +997,69 @@ def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict
     version = int(cmd["version"])
     timeout_s = float(cmd.get("timeout_s", 120.0))
     verify = bool(cmd.get("verify", False))
-    # Refresh live parameter data_ptr() ONCE (~0.01 ms, 0 ibv_reg_mr, 0 dynamic GPU allocs!)
-    live_params = {name: p.detach() for name, p in model.named_parameters()}
-    if state.slots:
-        local_channels = state.local_channels
-        relay_out = state.relay_out_channels
-        relay_in = state.relay_in_channels
+    try:
+        # Refresh live parameter data_ptr() ONCE (~0.01 ms, 0 ibv_reg_mr, 0 dynamic GPU allocs!)
+        live_params = {name: p.detach() for name, p in model.named_parameters()}
+        if state.slots:
+            local_channels = state.local_channels
+            relay_out = state.relay_out_channels
+            relay_in = state.relay_in_channels
 
-        def poll_local_signals() -> list[tuple[int, int, int]]:
-            events: list[tuple[int, int, int]] = []
-            for src_r, ch in local_channels.items():
-                for ver, slot_id in ch.poll_ready():
-                    events.append((src_r, ver, slot_id))
-            return events
+            def poll_local_signals() -> list[tuple[int, int, int]]:
+                events: list[tuple[int, int, int]] = []
+                for src_r, ch in local_channels.items():
+                    for ver, slot_id in ch.poll_ready():
+                        events.append((src_r, ver, slot_id))
+                return events
 
-        def send_local_ack(src_r: int, _dst_r: int, ver: int, slot_id: int) -> None:
-            local_channels[src_r].signal_ack(ver, slot_id)
+            def send_local_ack(src_r: int, _dst_r: int, ver: int, slot_id: int) -> None:
+                local_channels[src_r].signal_ack(ver, slot_id)
 
-        def send_relay_signal(src_r: int, ver: int, slot_id: int, followers: Sequence[int]) -> None:
-            for follower_r in followers:
-                relay_out[follower_r].signal_ready(src_r, ver, slot_id)
+            def send_relay_signal(src_r: int, ver: int, slot_id: int, followers: Sequence[int]) -> None:
+                for follower_r in followers:
+                    relay_out[follower_r].signal_ready(src_r, ver, slot_id)
 
-        def poll_relay_acks() -> list[tuple[int, int, int, int]]:
-            acks: list[tuple[int, int, int, int]] = []
-            for follower_r, ch in relay_out.items():
-                for src_r, ver, slot_id in ch.poll_ack():
-                    acks.append((src_r, follower_r, ver, slot_id))
-            return acks
+            def poll_relay_acks() -> list[tuple[int, int, int, int]]:
+                acks: list[tuple[int, int, int, int]] = []
+                for follower_r, ch in relay_out.items():
+                    for src_r, ver, slot_id in ch.poll_ack():
+                        acks.append((src_r, follower_r, ver, slot_id))
+                return acks
 
-        def poll_relay_in_signals() -> list[tuple[int, int, int, int]]:
-            events: list[tuple[int, int, int, int]] = []
-            for relay_r, ch in relay_in.items():
-                for src_r, ver, slot_id in ch.poll_ready():
-                    events.append((src_r, relay_r, ver, slot_id))
-            return events
+            def poll_relay_in_signals() -> list[tuple[int, int, int, int]]:
+                events: list[tuple[int, int, int, int]] = []
+                for relay_r, ch in relay_in.items():
+                    for src_r, ver, slot_id in ch.poll_ready():
+                        events.append((src_r, relay_r, ver, slot_id))
+                return events
 
-        def send_relay_in_ack(src_r: int, relay_r: int, ver: int, slot_id: int) -> None:
-            relay_in[relay_r].signal_ack(src_r, ver, slot_id)
+            def send_relay_in_ack(src_r: int, relay_r: int, ver: int, slot_id: int) -> None:
+                relay_in[relay_r].signal_ack(src_r, ver, slot_id)
 
-        def send_abort(ver: int) -> None:
-            if state.pool.agent is not None:
-                payload = pack_notif(ver, ABORT_SLOT_ID)
-                for peer_name in list(state.pool._peer_names.values()):
+            def send_abort(ver: int) -> None:
+                if state.pool.agent is not None:
+                    payload = pack_notif(ver, ABORT_SLOT_ID)
+                    for peer_name in list(state.pool._peer_names.values()):
+                        try:
+                            state.pool.agent.send_notif(peer_name, payload)
+                        except Exception:
+                            pass
+                for ch in local_channels.values():
                     try:
-                        state.pool.agent.send_notif(peer_name, payload)
+                        ch.signal_ack(ver, ABORT_SLOT_ID)
                     except Exception:
                         pass
-            for ch in local_channels.values():
-                try:
-                    ch.signal_ack(ver, ABORT_SLOT_ID)
-                except Exception:
-                    pass
-            for ch in relay_out.values():
-                try:
-                    ch.signal_ready(ch.src_ranks[0], ver, ABORT_SLOT_ID)
-                except Exception:
-                    pass
-            for ch in relay_in.values():
-                try:
-                    ch.signal_ack(ch.src_ranks[0], ver, ABORT_SLOT_ID)
-                except Exception:
-                    pass
+                for ch in relay_out.values():
+                    try:
+                        ch.signal_ready(ch.src_ranks[0], ver, ABORT_SLOT_ID)
+                    except Exception:
+                        pass
+                for ch in relay_in.values():
+                    try:
+                        ch.signal_ack(ch.src_ranks[0], ver, ABORT_SLOT_ID)
+                    except Exception:
+                        pass
 
-        try:
             run_receiver_slots_gpu(
                 state.pool,
                 state.slots,
@@ -1079,13 +1076,13 @@ def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict
                 timeout_s=timeout_s,
                 verify=verify,
             )
-        except Exception:
-            # Unconfirmed remote RDMA writes may still be in flight after an abort/timeout;
-            # quarantine the RX pool so rebind allocates fresh buffers rather than reusing RX.
-            state.pool.tainted = True
-            raise
-    if state.needs_native_refresh and hasattr(model, "load_weights"):
-        model.load_weights([])
+        if state.needs_native_refresh and hasattr(model, "load_weights"):
+            model.load_weights([])
+    except Exception:
+        # Unconfirmed remote RDMA writes may still be in flight after any failure
+        # during execute_sync; quarantine the RX pool so rebind allocates fresh storage.
+        state.pool.tainted = True
+        raise
     return {
         "rollout_rank": state.rollout_rank,
         "version": version,
@@ -1549,6 +1546,8 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
             reply = _handle_execute_sync(model, cmd)
         elif op == "load_frozen_ple_from_hf":
             reply = _handle_load_frozen_ple_from_hf(model, cmd, tp_rank)
+            reply["pp_rank"] = pp_rank
+            reply["local_rank"] = local_rank
         elif op == "fingerprints":
             reply = _handle_fingerprints(model, tp_rank)
             reply["pp_rank"] = pp_rank

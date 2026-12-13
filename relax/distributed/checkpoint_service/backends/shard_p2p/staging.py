@@ -25,6 +25,7 @@ import glob
 import os
 import re
 import struct
+import sys
 import time
 import uuid
 import weakref
@@ -52,7 +53,7 @@ _MUX_SRC_BITS = 16
 _MUX_SRC_MASK = (1 << _MUX_SRC_BITS) - 1
 _ACTIVE_OWNED_SHM_CHANNELS: weakref.WeakSet[Any] = weakref.WeakSet()
 _QUARANTINED_TAINTED_POOLS: list[Any] = []
-_DEAD_SHM_PID_RE = re.compile(r"^rsp_[0-9a-zA-Z]+(?:_n([0-9a-f]{8}))?_p(\d+)_\d+_\d+$")
+_DEAD_SHM_PID_RE = re.compile(r"^rsp_[0-9a-zA-Z]{1,16}(?:_n([0-9a-f]{8}))?_p(\d{1,10})_\d+_\d+$")
 
 
 def _pidns_token() -> str:
@@ -90,36 +91,37 @@ atexit.register(_cleanup_owned_shm_channels)
 
 def reap_dead_pid_shm_files(shm_dir: str = "/dev/shm") -> int:
     """Opportunistically unlink stale Shard P2P POSIX SHM files in `shm_dir`
-    whose owning PID no longer exists (`ProcessLookupError`), skipping files
-    tagged with a different Linux PID namespace."""
+    whose owning PID no longer exists (`ProcessLookupError`), requiring a
+    verified matching Linux PID namespace on Linux."""
     if not os.path.isdir(shm_dir):
         return 0
     cur_ns = _pidns_token()
+    if sys.platform.startswith("linux") and not cur_ns:
+        return 0
     reaped = 0
-    for pattern in ("rsp_*_p*_*",):
-        for path in glob.glob(os.path.join(shm_dir, pattern)):
-            base = os.path.basename(path)
-            m = _DEAD_SHM_PID_RE.fullmatch(base)
-            if m is None:
-                continue
-            file_ns, pid_str = m.group(1), m.group(2)
-            if cur_ns and file_ns != cur_ns:
-                continue
-            pid = int(pid_str)
-            if pid <= 0 or pid == os.getpid():
-                continue
-            try:
-                os.kill(pid, 0)
-                continue
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                continue
-            try:
-                os.unlink(path)
-                reaped += 1
-            except OSError:
-                pass
+    for path in glob.glob(os.path.join(shm_dir, "rsp_*_p*_*")):
+        base = os.path.basename(path)
+        m = _DEAD_SHM_PID_RE.fullmatch(base)
+        if m is None:
+            continue
+        file_ns, pid_str = m.group(1), m.group(2)
+        if cur_ns and file_ns != cur_ns:
+            continue
+        pid = int(pid_str)
+        if pid <= 0 or pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, 0)
+            continue
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            continue
+        try:
+            os.unlink(path)
+            reaped += 1
+        except OSError:
+            pass
     return reaped
 
 
@@ -694,6 +696,13 @@ class StagingPool:
     def release_relay_ipc(self, relay_rank: int) -> None:
         self.imported_relay_ipc_bufs.pop(relay_rank, None)
 
+    @staticmethod
+    def _peer_fingerprint(meta: Mapping[str, Any]) -> tuple[str, tuple[int, int, int] | None]:
+        meta_b64 = meta.get("agent_metadata") or ""
+        rx_ptrs = meta.get("rx_ptrs") or []
+        new_rx = (int(rx_ptrs[0]), int(rx_ptrs[1]), int(meta["device_index"])) if len(rx_ptrs) == 2 else None
+        return meta_b64, new_rx
+
     def sync_peers(self, desired_peers: Mapping[int, Mapping[str, Any]]) -> None:
         """Synchronize remote NIXL peer table safely across failover rank
         permutations: disconnect ALL removed or changed ranks BEFORE connecting
@@ -704,10 +713,7 @@ class StagingPool:
         for peer_rank in sorted(desired_keys):
             if peer_rank not in self._peer_names:
                 continue
-            meta = desired_peers[peer_rank]
-            meta_b64 = meta.get("agent_metadata") or ""
-            rx_ptrs = meta.get("rx_ptrs") or []
-            new_rx = (int(rx_ptrs[0]), int(rx_ptrs[1]), int(meta["device_index"])) if len(rx_ptrs) == 2 else None
+            meta_b64, new_rx = self._peer_fingerprint(desired_peers[peer_rank])
             if self._peer_meta_b64.get(peer_rank) != meta_b64 or self._peer_rx_ptrs.get(peer_rank) != new_rx:
                 self.disconnect_peer(peer_rank)
         for peer_rank in sorted(desired_keys):
@@ -729,11 +735,9 @@ class StagingPool:
         return lookup
 
     def connect_peer(self, peer_rank: int, meta: Mapping[str, Any]) -> None:
-        meta_b64 = meta.get("agent_metadata") or ""
+        meta_b64, new_rx = self._peer_fingerprint(meta)
         if self.agent is None or not meta_b64:
             return
-        rx_ptrs = meta.get("rx_ptrs") or []
-        new_rx = (int(rx_ptrs[0]), int(rx_ptrs[1]), int(meta["device_index"])) if len(rx_ptrs) == 2 else None
         if peer_rank in self._peer_names:
             if self._peer_meta_b64.get(peer_rank) == meta_b64 and self._peer_rx_ptrs.get(peer_rank) == new_rx:
                 return
@@ -778,7 +782,13 @@ class StagingPool:
         src_desc = self.agent.get_xfer_descs([(src_ptr, nbytes, self.device.index)], "VRAM")
         dst_desc = self.agent.get_xfer_descs([(dst_ptr, nbytes, rx_dev)], "VRAM")
         hdl = self.agent.initialize_xfer("WRITE", src_desc, dst_desc, peer_name, notif_msg=msg)
-        st = self.agent.transfer(hdl)
+        try:
+            st = self.agent.transfer(hdl)
+        except Exception:
+            # Submission state is unknown (DMA may already be in flight); quarantine
+            # the pool rather than releasing the handle or freeing registered VRAM.
+            self.tainted = True
+            raise
         if st not in ("DONE", "PROC"):
             self.agent.release_xfer_handle(hdl)
             raise RuntimeError(f"NIXL transfer failed with state={st}")

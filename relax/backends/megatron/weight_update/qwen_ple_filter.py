@@ -9,6 +9,7 @@ import math
 import os
 import re
 import time
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -28,67 +29,54 @@ _PLE_LAYER_RE = re.compile(
 )
 _PLE_SHARD_SUFFIX_RE = re.compile(r"\.ngram_embedding\.shard_\d+\.weight$")
 _PLE_DIGEST_TARGET_BYTES = 32 * 1024 * 1024  # ~32 MiB per chunk => ~3.2K chunks for 102.4 GB
-_ACTOR_PLE_DIGEST_CACHE: dict[
-    tuple[int, int, tuple[int, ...], torch.dtype, int, int, int],
-    tuple[dict[tuple[int, int], str], dict[int, str]],
-] = {}
-_ACTOR_PLE_DIGEST_CACHE_MAX = 32
+_MAX_PLE_CHUNKS_PER_TABLE = 16384
+
+
+def _blake2b_tensor_bytes(tensor: torch.Tensor, *, digest_size: int) -> str:
+    """Return a deterministic BLAKE2b hex digest over all raw bytes of `tensor`
+    with zero heap copy on contiguous CPU tensors."""
+    t = tensor.detach()
+    if t.device.type != "cpu":
+        t = t.cpu()
+    t = t.contiguous()
+    nbytes = t.numel() * t.element_size()
+    if nbytes == 0:
+        return hashlib.blake2b(b"", digest_size=digest_size).hexdigest()
+    mv = memoryview((ctypes.c_char * nbytes).from_address(t.data_ptr()))
+    return hashlib.blake2b(mv, digest_size=digest_size).hexdigest()
 
 
 def compute_ple_row_digest(row: torch.Tensor) -> str:
     """Return a deterministic 64-bit hex digest of a single PLE row's raw bytes
     (used for fast `<5ms` boundary preflight)."""
-    t = row.detach()
-    if t.device.type != "cpu":
-        t = t.cpu()
-    t = t.contiguous()
-    nbytes = t.numel() * t.element_size()
-    if nbytes == 0:
-        return hashlib.blake2b(b"", digest_size=8).hexdigest()
-    mv = memoryview((ctypes.c_char * nbytes).from_address(t.data_ptr()))
-    return hashlib.blake2b(mv, digest_size=8).hexdigest()
+    return _blake2b_tensor_bytes(row, digest_size=8)
 
 
 def compute_ple_slice_digest(rows: torch.Tensor) -> str:
     """Return a deterministic 128-bit BLAKE2b hex digest over all raw bytes of
     `rows` with zero heap copy on contiguous CPU tensors."""
-    t = rows.detach()
-    if t.device.type != "cpu":
-        t = t.cpu()
-    t = t.contiguous()
-    nbytes = t.numel() * t.element_size()
-    if nbytes == 0:
-        return hashlib.blake2b(b"", digest_size=16).hexdigest()
-    mv = memoryview((ctypes.c_char * nbytes).from_address(t.data_ptr()))
-    return hashlib.blake2b(mv, digest_size=16).hexdigest()
+    return _blake2b_tensor_bytes(rows, digest_size=16)
 
 
-def _choose_ple_chunk_rows(
+def _ple_aligned_spans(
     actor_local_rows: int,
     total_rows: int,
     row_bytes: int,
     rollout_tp_size: int | None = None,
     target_bytes: int = _PLE_DIGEST_TARGET_BYTES,
-) -> int:
-    """Choose a chunk row count dividing Actor's local TP slice (and Rollout's
-    TP slice when evenly divisible) so full-table chunk hashes align without
-    boundary straddling."""
-    base = max(1, int(actor_local_rows))
+) -> tuple[int, list[tuple[int, int]]]:
+    """Partition `[0, actor_local_rows)` into Rollout-aligned chunks capped at
+    `target_bytes` without degenerating on prime row counts."""
+    block_rows = max(1, int(actor_local_rows))
     if rollout_tp_size is not None and rollout_tp_size > 0 and total_rows % rollout_tp_size == 0:
-        base = math.gcd(base, total_rows // int(rollout_tp_size))
-    if base * max(1, int(row_bytes)) <= target_bytes:
-        return base
-    max_rows = max(1, target_bytes // max(1, int(row_bytes)))
-    best = 1
-    limit = math.isqrt(base)
-    for d in range(1, limit + 1):
-        if base % d == 0:
-            if d <= max_rows and d > best:
-                best = d
-            q = base // d
-            if q <= max_rows and q > best:
-                best = q
-    return best
+        block_rows = math.gcd(block_rows, total_rows // int(rollout_tp_size))
+    max_chunk_rows = max(1, target_bytes // max(1, int(row_bytes)))
+    spans: list[tuple[int, int]] = []
+    for blk_lo in range(0, int(actor_local_rows), block_rows):
+        blk_hi = min(int(actor_local_rows), blk_lo + block_rows)
+        for off in range(blk_lo, blk_hi, max_chunk_rows):
+            spans.append((off, min(blk_hi, off + max_chunk_rows)))
+    return min(block_rows, max_chunk_rows), spans
 
 
 def normalize_hf_ple_module_prefix(name: str) -> str:
@@ -124,29 +112,14 @@ def _hash_local_ple_tensor(
     tensor: torch.Tensor,
     *,
     row_start: int,
-    chunk_rows: int,
+    spans: Sequence[tuple[int, int]],
 ) -> tuple[dict[tuple[int, int], str], dict[int, str]]:
-    """Compute (and cache) full-slice chunk BLAKE2b digests plus boundary
-    preflight row digests for a frozen local PLE tensor."""
+    """Compute fresh full-slice chunk BLAKE2b digests plus boundary preflight
+    row digests for a local PLE tensor."""
     t_cpu = tensor.detach()
     if t_cpu.device.type != "cpu":
         t_cpu = t_cpu.cpu()
     t_cpu = t_cpu.contiguous()
-    cache_key = (
-        id(tensor),
-        t_cpu.data_ptr(),
-        tuple(t_cpu.shape),
-        t_cpu.dtype,
-        int(getattr(tensor, "_version", 0)),
-        int(row_start),
-        int(chunk_rows),
-    )
-    cached = _ACTOR_PLE_DIGEST_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    rows_per_rank = int(t_cpu.shape[0])
-    spans = [(off, min(rows_per_rank, off + chunk_rows)) for off in range(0, rows_per_rank, chunk_rows)]
 
     def _hash_span(span: tuple[int, int]) -> tuple[tuple[int, int], str]:
         lo, hi = span
@@ -162,50 +135,55 @@ def _hash_local_ple_tensor(
             for k, dg in ex.map(_hash_span, spans):
                 chunk_digests[k] = dg
 
+    rows_per_rank = int(t_cpu.shape[0])
     preflight_rows: dict[int, str] = {row_start: compute_ple_row_digest(t_cpu[0])}
     if rows_per_rank > 1:
         preflight_rows[row_start + rows_per_rank - 1] = compute_ple_row_digest(t_cpu[rows_per_rank - 1])
-
-    if len(_ACTOR_PLE_DIGEST_CACHE) >= _ACTOR_PLE_DIGEST_CACHE_MAX:
-        _ACTOR_PLE_DIGEST_CACHE.clear()
-    _ACTOR_PLE_DIGEST_CACHE[cache_key] = (chunk_digests, preflight_rows)
     return chunk_digests, preflight_rows
 
 
 def collect_actor_frozen_ple_specs(
-    local_weights: Iterable[tuple[str, torch.Tensor]],
+    local_weights: Iterable[tuple[str, torch.Tensor]] | Callable[[], Iterable[tuple[str, torch.Tensor]]],
     *,
     tp_rank: int,
     tp_size: int,
     gloo_group: Any,
     bridge_converter: Any = None,
     rollout_tp_size: int | None = None,
+    out_local_names: set[str] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     """Build per-table full-coverage chunked BLAKE2b digest specs across Actor
     ranks.
 
-    Each rank hashes 100% of its TP-local slice `[tp_rank * rows_per_rank,
-    (tp_rank + 1) * rows_per_rank)` into Rollout-aligned chunks (cached for
-    frozen tensors), plus boundary preflight row digests, then gathers tiny
-    metadata dicts over `gloo_group` while verifying DP/CP agreement and
-    complete `[0, total_rows)` coverage.
+    Evaluates `local_weights` (iterable or lazy callable) inside error-guarded
+    collection, hashes 100% of each rank's TP-local slice into Rollout-aligned
+    chunks, and gathers tiny metadata dicts over `gloo_group` while verifying
+    DP/CP agreement and complete `[0, total_rows)` coverage.
     """
     local_tables: dict[str, dict[str, Any]] = {}
     local_err: str | None = None
     try:
-        for name, tensor in local_weights:
+        items = local_weights() if callable(local_weights) else local_weights
+        for name, tensor in items:
             if not re.search(QWEN_PLE_TABLE_PATTERN, name):
                 continue
             if tensor.ndim != 2 or tensor.shape[0] <= 0 or tensor.shape[1] <= 0:
                 continue
+            if out_local_names is not None:
+                out_local_names.add(name)
             rows_per_rank = int(tensor.shape[0])
-            total_rows = rows_per_rank * max(1, int(tp_size))
+            eff_tp = max(1, int(tp_size))
+            total_rows = rows_per_rank * eff_tp
             dim = int(tensor.shape[1])
             row_start = int(tp_rank) * rows_per_rank
-            chunk_rows = _choose_ple_chunk_rows(
+            chunk_rows, spans = _ple_aligned_spans(
                 rows_per_rank, total_rows, dim * tensor.element_size(), rollout_tp_size=rollout_tp_size
             )
-            chunk_digests, preflight_rows = _hash_local_ple_tensor(tensor, row_start=row_start, chunk_rows=chunk_rows)
+            if len(spans) * eff_tp > _MAX_PLE_CHUNKS_PER_TABLE:
+                raise RuntimeError(
+                    f"PLE chunk count {len(spans) * eff_tp} exceeds cap {_MAX_PLE_CHUNKS_PER_TABLE} for {name}"
+                )
+            chunk_digests, preflight_rows = _hash_local_ple_tensor(tensor, row_start=row_start, spans=spans)
             table_key = resolve_ple_table_key(name, bridge_converter=bridge_converter)
             local_tables[table_key] = {
                 "total_rows": total_rows,
@@ -269,6 +247,8 @@ def collect_actor_frozen_ple_specs(
     for tkey, entry in sorted(merged.items()):
         total_rows = int(entry["total_rows"])
         chunks_sorted = sorted(entry["chunks"].items(), key=lambda kv: kv[0])
+        if len(chunks_sorted) > _MAX_PLE_CHUNKS_PER_TABLE:
+            return {}, f"merged PLE chunk count {len(chunks_sorted)} exceeds cap for {tkey}"
         cursor = 0
         for (c_start, c_end), _ in chunks_sorted:
             if c_start != cursor or c_end <= c_start:
@@ -292,7 +272,7 @@ def try_preload_frozen_ple_on_rollout(
     param_filter: Any,
     consumers: Sequence[str],
     hf_checkpoint: str | None,
-    local_weights: Iterable[tuple[str, torch.Tensor]],
+    local_weights: Iterable[tuple[str, torch.Tensor]] | Callable[[], Iterable[tuple[str, torch.Tensor]]],
     tp_rank: int,
     tp_size: int,
     rank: int,
@@ -300,6 +280,8 @@ def try_preload_frozen_ple_on_rollout(
     dispatch_control: Callable[[list[tuple[str, torch.Tensor]], str], list[list[dict[str, Any]]]],
     bridge_converter: Any = None,
     rollout_tp_size: int | None = None,
+    expected_engine_gpu_counts: Sequence[int] | None = None,
+    out_preloaded_names: set[str] | None = None,
     commit_completed: bool = False,
     label: str = "Shard P2P",
 ) -> bool:
@@ -308,14 +290,13 @@ def try_preload_frozen_ple_on_rollout(
 
     Returns ``True`` only when every Rollout engine and worker loaded from
     ``hf_checkpoint`` and verified 100% of Actor's full-table chunk BLAKE2b
-    digests in memory. Activates `param_filter` for the current sync step
-    without prematurely committing ``"rollout"`` to ``completed`` (unless
-    ``commit_completed=True``), so callers commit ``completed`` only after the
-    full weight-sync step succeeds.
+    digests with uniform per-engine replica multiplicity. Activates
+    `param_filter` for the current sync step without prematurely committing
+    ``"rollout"`` to ``completed`` (unless ``commit_completed=True``).
 
-    On a confirmed mismatch or I/O error, returns ``False`` without raising so
-    the caller seamlessly falls back to native PLE transfer. On an unconfirmed
-    control RPC timeout (`ShardP2PRpcTimeoutError`), propagates the timeout on
+    On a confirmed mismatch or Rollout I/O rejection (`loaded=False`), returns
+    ``False`` without raising so the caller falls back to native PLE transfer.
+    On an unconfirmed control RPC failure or timeout, propagates the error on
     all ranks instead of concurrently overlapping fallback writes with an
     in-flight Rollout load.
     """
@@ -335,6 +316,7 @@ def try_preload_frozen_ple_on_rollout(
         return False
 
     t0 = time.monotonic()
+    local_names: set[str] = set()
     specs, spec_err = collect_actor_frozen_ple_specs(
         local_weights,
         tp_rank=tp_rank,
@@ -342,31 +324,47 @@ def try_preload_frozen_ple_on_rollout(
         gloo_group=gloo_group,
         bridge_converter=bridge_converter,
         rollout_tp_size=rollout_tp_size,
+        out_local_names=local_names,
     )
     if spec_err is not None or not specs:
         if rank == 0 and spec_err is not None:
             logger.warning("[%s] frozen PLE HF preload skipped (%s); falling back to native transfer", label, spec_err)
         return False
 
-    from relax.backends.sglang.shard_p2p_loader import encode_command
+    cmd: list[tuple[str, torch.Tensor]] = []
+    encode_err: str | None = None
+    try:
+        from relax.backends.sglang.shard_p2p_loader import encode_command
 
-    cmd = encode_command("load_frozen_ple_from_hf", {"hf_checkpoint": hf_path, "tables": specs})
+        cmd = encode_command("load_frozen_ple_from_hf", {"hf_checkpoint": hf_path, "tables": specs})
+    except Exception as exc:
+        encode_err = f"{type(exc).__name__}: {exc}"
+    if use_gloo:
+        enc_box = [encode_err]
+        dist.broadcast_object_list(enc_box, src=0, group=gloo_group)
+        encode_err = enc_box[0]
+    if encode_err is not None:
+        if rank == 0:
+            logger.warning("[%s] frozen PLE command encode failed (%s); falling back to native", label, encode_err)
+        return False
+
     replies: list[list[dict[str, Any]]] = []
     rpc_err: str | None = None
-    fatal_timeout = False
+    rpc_fatal_kind: str | None = None  # "timeout" | "transport"
     try:
         replies = dispatch_control(cmd, f"{label} frozen PLE HF preload failed")
     except ShardP2PRpcTimeoutError as exc:
         rpc_err = str(exc) or type(exc).__name__
-        fatal_timeout = True
+        rpc_fatal_kind = "timeout"
     except Exception as exc:
         rpc_err = str(exc) or type(exc).__name__
+        rpc_fatal_kind = "transport"
 
-    verdict: list[tuple[bool, str | None, float, int, bool]] = [(False, rpc_err, 0.0, 0, fatal_timeout)]
+    verdict: list[tuple[bool, str | None, float, int, str | None]] = [(False, rpc_err, 0.0, 0, rpc_fatal_kind)]
     if rank == 0 and rpc_err is None:
         try:
             if not replies:
-                verdict = [(False, "empty Rollout replies", 0.0, 0, False)]
+                verdict = [(False, "empty Rollout replies", 0.0, 0, None)]
             else:
                 expected_by_table = {tkey: {int(c[0]) for c in info["chunks"]} for tkey, info in specs.items()}
                 ok = True
@@ -377,8 +375,24 @@ def try_preload_frozen_ple_on_rollout(
                     if not eng_replies:
                         ok, reason = False, f"engine {eng_idx} returned empty replies"
                         break
-                    covered_by_table: dict[str, set[int]] = {tkey: set() for tkey in specs}
-                    for rep in eng_replies:
+                    if (
+                        expected_engine_gpu_counts is not None
+                        and eng_idx < len(expected_engine_gpu_counts)
+                        and len(eng_replies) != int(expected_engine_gpu_counts[eng_idx])
+                    ):
+                        ok = False
+                        reason = (
+                            f"engine {eng_idx} worker reply count mismatch: "
+                            f"{len(eng_replies)} != {expected_engine_gpu_counts[eng_idx]}"
+                        )
+                        break
+                    chunk_counts_by_table: dict[str, dict[int, int]] = {
+                        tkey: {c: 0 for c in exp_cs} for tkey, exp_cs in expected_by_table.items()
+                    }
+                    seen_workers: set[tuple[int, int, int]] = set()
+                    workers_by_pp: dict[int, set[tuple[int, int, int]]] = defaultdict(set)
+                    table_workers_by_pp: dict[tuple[str, int], set[tuple[int, int, int]]] = defaultdict(set)
+                    for w_idx, rep in enumerate(eng_replies):
                         if not isinstance(rep, Mapping) or not rep.get("loaded", False):
                             ok = False
                             reason = (
@@ -386,6 +400,15 @@ def try_preload_frozen_ple_on_rollout(
                             )
                             reason += str(rep.get("reason", "not loaded") if isinstance(rep, Mapping) else rep)
                             break
+                        tp_r = int(rep.get("tp_rank", w_idx))
+                        pp_r = int(rep.get("pp_rank", 0))
+                        loc_r = int(rep.get("local_rank", tp_r))
+                        w_key = (pp_r, tp_r, loc_r)
+                        if w_key in seen_workers:
+                            ok, reason = False, f"engine {eng_idx} duplicate worker identity {w_key}"
+                            break
+                        seen_workers.add(w_key)
+                        workers_by_pp[pp_r].add(w_key)
                         max_load_s = max(max_load_s, float(rep.get("load_s", 0.0)))
                         total_bytes += int(rep.get("bytes_read", 0))
                         rep_tables = rep.get("tables") or {}
@@ -394,30 +417,56 @@ def try_preload_frozen_ple_on_rollout(
                             reason = f"engine {eng_idx} unexpected PLE tables: {sorted(set(rep_tables.keys()) - set(specs.keys()))}"
                             break
                         for tkey, verified_chunks in rep_tables.items():
-                            covered_by_table[tkey].update(int(c) for c in verified_chunks)
-                    if not ok:
-                        break
-                    for tkey, expected_chunks in expected_by_table.items():
-                        if covered_by_table[tkey] != expected_chunks:
-                            ok = False
-                            reason = (
-                                f"engine {eng_idx} verified {len(covered_by_table[tkey])}/{len(expected_chunks)} "
-                                f"chunks for {tkey}"
-                            )
+                            c_counts = chunk_counts_by_table[tkey]
+                            if verified_chunks:
+                                table_workers_by_pp[(tkey, pp_r)].add(w_key)
+                            for c_raw in verified_chunks:
+                                c_int = int(c_raw)
+                                if c_int not in c_counts:
+                                    ok, reason = False, f"engine {eng_idx} unexpected chunk {c_int} for {tkey}"
+                                    break
+                                c_counts[c_int] += 1
+                            if not ok:
+                                break
+                        if not ok:
                             break
                     if not ok:
                         break
-                verdict = [(ok, reason, max_load_s, total_bytes, False)]
+                    for tkey, c_counts in chunk_counts_by_table.items():
+                        mults = set(c_counts.values())
+                        if not mults or 0 in mults or len(mults) != 1:
+                            ok = False
+                            reason = f"engine {eng_idx} non-uniform PLE chunk multiplicity {sorted(mults)} for {tkey}"
+                            break
+                        for pp_r, all_pp_workers in workers_by_pp.items():
+                            holders = table_workers_by_pp.get((tkey, pp_r))
+                            if holders and holders != all_pp_workers:
+                                ok = False
+                                reason = (
+                                    f"engine {eng_idx} pp{pp_r} partial worker PLE load "
+                                    f"({len(holders)}/{len(all_pp_workers)}) for {tkey}"
+                                )
+                                break
+                        if not ok:
+                            break
+                    if not ok:
+                        break
+                verdict = [(ok, reason, max_load_s, total_bytes, None)]
         except Exception as exc:
-            verdict = [(False, f"reply parse error: {type(exc).__name__}: {exc}", 0.0, 0, False)]
+            verdict = [(False, f"reply parse error: {type(exc).__name__}: {exc}", 0.0, 0, None)]
 
     if use_gloo:
         dist.broadcast_object_list(verdict, src=0, group=gloo_group)
 
-    ok_final, reason_final, max_load_s, total_bytes, timed_out_final = verdict[0]
-    if timed_out_final:
+    ok_final, reason_final, max_load_s, total_bytes, fatal_kind = verdict[0]
+    if fatal_kind == "timeout":
         raise ShardP2PRpcTimeoutError(
             f"[{label}] frozen PLE direct HF preload timed out ({reason_final}); aborting to avoid concurrent writes"
+        )
+    if fatal_kind is not None:
+        raise RuntimeError(
+            f"[{label}] frozen PLE direct HF preload RPC failed unconfirmed ({reason_final}); "
+            "aborting to avoid concurrent writes"
         )
     if not ok_final:
         if rank == 0:
@@ -428,6 +477,8 @@ def try_preload_frozen_ple_on_rollout(
             )
         return False
 
+    if out_preloaded_names is not None:
+        out_preloaded_names.update(local_names)
     if commit_completed:
         param_filter.complete(("rollout",))
     other_ready = bool(param_filter.patterns) and all(

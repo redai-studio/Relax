@@ -108,6 +108,15 @@ def _kv_shared_layers(model) -> set[int] | None:
     return set(range(num_layers - num_kv_shared, num_layers))
 
 
+def _packed_modules_mapping(model) -> dict | None:
+    packed = getattr(model, "packed_modules_mapping", None)
+    if isinstance(packed, dict):
+        return packed
+    lang = getattr(model, "language_model", None)
+    packed = getattr(lang, "packed_modules_mapping", None)
+    return packed if isinstance(packed, dict) else None
+
+
 def _supports_packed_qkv(model, resolved_param_name: str) -> bool:
     """Qualify generic split q/k/v -> QKVParallelLinear stacking, including
     Gemma-4 ``attention_k_eq_v`` layers where SGLang declares
@@ -128,8 +137,8 @@ def _supports_packed_qkv(model, resolved_param_name: str) -> bool:
         match = _LAYER_INDEX_RE.search(resolved_param_name)
         if match is None or int(match.group(1)) in kv_shared:
             return False
-    packed = getattr(model, "packed_modules_mapping", None)
-    if isinstance(packed, dict) and "qkv_proj" in packed:
+    packed = _packed_modules_mapping(model)
+    if packed is not None and "qkv_proj" in packed:
         qkv_sources = packed["qkv_proj"]
         return isinstance(qkv_sources, (list, tuple)) and tuple(qkv_sources) == ("q_proj", "k_proj", "v_proj")
     return resolved_param_name.endswith(".self_attn.qkv_proj.weight")
@@ -202,7 +211,14 @@ def target_parameter(model, hf_name: str) -> tuple[str, str | int | tuple[str, .
     ):
         if original in name:
             resolved = _native_copy_name(model, name.replace(original, fused))
-            if not qwen and shard in ("q", "k", "v"):
+            if fused == ".gate_up_proj.":
+                packed = _packed_modules_mapping(model)
+                if packed is not None and "gate_up_proj" in packed:
+                    gu = packed["gate_up_proj"]
+                    if not isinstance(gu, (list, tuple)) or len(gu) != 2 or set(gu) != {"gate_proj", "up_proj"}:
+                        return None
+                    shard = list(gu).index("gate_proj" if original == ".gate_proj." else "up_proj")
+            elif not qwen and shard in ("q", "k", "v"):
                 if not _supports_packed_qkv(model, resolved):
                     return None
                 k_eq_v = _k_eq_v_layers(model)

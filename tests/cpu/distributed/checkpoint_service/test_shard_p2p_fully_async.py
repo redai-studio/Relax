@@ -58,7 +58,9 @@ def _init_reply(rank: int, host: str, boot: str, hf: str, param: str, slot_bytes
     return {"success": True, "message": json.dumps({"op": "init_endpoint", "replies": [r]})}
 
 
-def _make_engine(info: dict, *, boot: str = "rb", host: str = "rn", fail_retire: bool = False):
+def _make_engine(
+    info: dict, *, boot: str = "rb", host: str = "rn", fail_retire: bool = False, empty_retire: bool = False
+):
     log: list[tuple[str, dict]] = []
 
     def _req(ep: str, pl=None, timeout=None):
@@ -66,8 +68,11 @@ def _make_engine(info: dict, *, boot: str = "rb", host: str = "rn", fail_retire:
         if ep != "/update_weights_from_tensor":
             return {"success": True}
         cmd = json.loads(pl["serialized_named_tensors"][0])
-        if cmd["op"] == "retire" and fail_retire:
-            raise RuntimeError("retire failed")
+        if cmd["op"] == "retire":
+            if fail_retire:
+                raise RuntimeError("retire failed")
+            replies = [] if empty_retire else [{"rollout_rank": 0, "retired": True}]
+            return {"success": True, "message": json.dumps({"op": "retire", "replies": replies})}
         if cmd["op"] == "init_endpoint":
             w = "model.layers.0.o_proj.weight"
             return _init_reply(cmd["base_rollout_rank"], host, boot, w, w, cmd["slot_bytes"], cmd["replica_id"])
@@ -233,7 +238,7 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
     be.rollout_engines, be.rollout_topology = {0: eng}, topo_d
     be._rollout_topology_signature = be._shard_p2p_active_topology_signature = sig
     be._shard_p2p_sync_seq, be._shard_p2p_parallel_coords = 0, (0, 0, 0, 0, 1, 0, 1, 0)
-    be._shard_p2p_direct_megatron_params = be._shard_p2p_fallback_logical_params = frozenset()
+    be._shard_p2p_direct_megatron_params = frozenset()
 
     patches = [
         (device_direct, "get_gloo_group", noop),
@@ -326,19 +331,20 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
         be._update_weights_via_shard_p2p(rollout_only=True, pbar=None)
     assert nat == [] and not any(op_of(pl) == "retire" for _, pl in et.requests_log)
 
-    # 2. Clean non-timeout plan_and_bind error with unconfirmed retire must fail hard.
-    e0, e1 = _make_engine({}), _make_engine({}, fail_retire=True)
-    be._use_shard_p2p, be._shard_p2p_active_topology_signature, be.rollout_engines = (
-        True,
-        frozenset({"s3"}),
-        {0: e0, 1: e1},
-    )
-    monkeypatch.setattr(
-        cd.ColocateShardP2PDriver, "plan_and_bind", lambda self, **_k: (_ for _ in ()).throw(RuntimeError("UCX"))
-    )
-    with pytest.raises(RuntimeError, match="retire did not confirm"):
-        be._update_weights_via_shard_p2p(rollout_only=True, pbar=None)
-    assert nat == [] and any(op_of(pl) == "retire" for _, pl in e0.requests_log)
+    # 2. Clean non-timeout plan_and_bind error with unconfirmed or empty-ACK retire must fail hard.
+    for e_bad in (_make_engine({}, fail_retire=True), _make_engine({}, empty_retire=True)):
+        e0 = _make_engine({})
+        be._use_shard_p2p, be._shard_p2p_active_topology_signature, be.rollout_engines = (
+            True,
+            frozenset({"s3"}),
+            {0: e0, 1: e_bad},
+        )
+        monkeypatch.setattr(
+            cd.ColocateShardP2PDriver, "plan_and_bind", lambda self, **_k: (_ for _ in ()).throw(RuntimeError("UCX"))
+        )
+        with pytest.raises(RuntimeError, match="retire did not confirm"):
+            be._update_weights_via_shard_p2p(rollout_only=True, pbar=None)
+        assert nat == [] and any(op_of(pl) == "retire" for _, pl in e0.requests_log)
 
     # 3. Clean non-timeout plan_and_bind error with all engines confirming retire falls back cleanly.
     e0_ok, e1_ok = _make_engine({}), _make_engine({})
@@ -348,7 +354,16 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
     assert any(op_of(pl) == "retire" for _, pl in e0_ok.requests_log)
     assert any(op_of(pl) == "retire" for _, pl in e1_ok.requests_log)
 
-    # 4. PP-stage source failure during native fallback propagates to non-source peer via _sync_pp_src_action.
+    # 4. PP-stage source failure (including deferred convert() error) propagates via _sync_pp_src_action.
+    monkeypatch.undo()
+    sync_ctxs: list[str] = []
+    be._bridge_converter.convert = lambda _n, _p: (_ for _ in ()).throw(RuntimeError("conv boom"))
+    monkeypatch.setattr(device_direct, "get_gloo_group", noop)
+    monkeypatch.setattr(device_direct.dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(be, "_sync_pp_src_action", lambda fn, *, context: (sync_ctxs.append(context), fn())[1])
+    with pytest.raises(RuntimeError, match="conv boom"):
+        be._run_distributed_weight_passes(rollout_only=True, actor_fwd_only=False, pbar=None, run_experts=False)
+    assert sync_ctxs == ["non-expert final weight flush"]
     peer = object.__new__(DeviceDirectBackend)
     peer._is_pp_src_rank = False
     peer._megatron = NS(
@@ -621,7 +636,21 @@ def test_dp_attention_qwen4_exp_disjoint_fused_storage_and_host_dedup() -> None:
         == []
     )
     del models[0].model.bad_embed
-    assert _linear_module(models[0].model.layers[0].o_proj, "w", [hid, qt], require_cuda=True) is None
+    o_mod = models[0].model.layers[0].o_proj
+    assert _linear_module(o_mod, o_mod.weight, 0, valid_tp_pairs={(0, atp)}, require_cuda=False) == "RowParallelLinear"
+    assert _linear_module(o_mod, o_mod.weight, 0, valid_tp_pairs={(0, atp)}, require_cuda=True) is None
+    # packed_modules_mapping governs gate_up_proj shard order and rejects unknown orderings.
+    rev_m = NS(packed_modules_mapping={"gate_up_proj": ["up_proj", "gate_proj"]}, named_parameters=lambda: [])
+    assert target_parameter(rev_m, "model.layers.0.mlp.gate_proj.weight") == (
+        "model.layers.0.mlp.gate_up_proj.weight",
+        1,
+    )
+    assert target_parameter(rev_m, "model.layers.0.mlp.up_proj.weight") == (
+        "model.layers.0.mlp.gate_up_proj.weight",
+        0,
+    )
+    bad_m = NS(packed_modules_mapping={"gate_up_proj": ["gate_proj", "other_proj"]}, named_parameters=lambda: [])
+    assert target_parameter(bad_m, "model.layers.0.mlp.gate_proj.weight") is None
     assert target_parameter(models[0], f"{p}.linear_attn.in_proj_z.weight") == (
         "model.layers.0.linear_attn.in_proj_qkvz.weight",
         3,
@@ -651,6 +680,13 @@ def test_dp_attention_qwen4_exp_disjoint_fused_storage_and_host_dedup() -> None:
         [_src(0, f"m.{k}", k, (0, 0), sh) for k, sh in specs],
     )
     tr = ldr.deserialize_target_regions(reps)
+    # Dropping one DP-Attention worker's q_proj targets must move q_proj (and its fused qkv component) to fallback.
+    q_name = f"{p}.self_attn.q_proj.weight"
+    tr_drop = [t for t in tr if not (t.target_rank == 5 and t.logical_param == q_name)]
+    gp_drop = sc.plan_global_writes(
+        [_ep(0, "a0", "ba")], r_eps, srcs, tr_drop, slot_bytes=65536, all_logical_params=sorted(gold)
+    )
+    assert q_name not in gp_drop.direct_logical_params and q_name in gp_drop.fallback_logical_params
     sched = sc.build_slot_schedule(
         [_ep(0, "a0", "ba")], r_eps, srcs, tr, slot_bytes=65536, all_logical_params=sorted(gold)
     )
@@ -734,17 +770,34 @@ def test_frozen_ple_hf_direct_preload_bit_exact_and_mismatch_fallback(tmp_path) 
     bad_mid[1] += 1.0
     ok_mid, pf_mid = _run(str(tmp_path), bad_mid)
     assert ok_mid is False and pf_mid.active is False and "rollout" not in pf_mid.completed
-    # Unconfirmed control RPC timeout must propagate instead of silently falling back.
+    # Unconfirmed control RPC errors (timeout or transport exception) must propagate instead of silently falling back.
     with pytest.raises(cd.ShardP2PRpcTimeoutError):
         _run(str(tmp_path), full, custom_disp=lambda _c, _ctx: (_ for _ in ()).throw(cd.ShardP2PRpcTimeoutError("t")))
-    # Non-uniform HF shard row count must be rejected cleanly.
+    with pytest.raises(RuntimeError, match="conn reset"):
+        _run(str(tmp_path), full, custom_disp=lambda _c, _ctx: (_ for _ in ()).throw(RuntimeError("conn reset")))
+    # Prime-factor row counts must stay bounded in _ple_aligned_spans while preserving Rollout TP alignment.
+    from relax.backends.megatron.weight_update.qwen_ple_filter import _ple_aligned_spans
+
+    prime_rows = 16 * 524287
+    _, p_spans = _ple_aligned_spans(prime_rows, prime_rows, row_bytes=256, rollout_tp_size=8)
+    assert len(p_spans) <= 128 and p_spans[0][0] == 0 and p_spans[-1][1] == prime_rows
+    assert all(p_spans[i][1] == p_spans[i + 1][0] for i in range(len(p_spans) - 1))
+    assert any(hi == prime_rows // 8 for _, hi in p_spans)
+    # Non-uniform HF shard row count (all 8 shards present, shard_0 shortened by 1 row) must be rejected cleanly.
     bad_dir = tmp_path / "bad_shards"
     bad_dir.mkdir()
-    k0 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
-    raw0 = full[: ssz - 1].contiguous().view(torch.uint8).numpy().tobytes()
-    hb0 = json.dumps({k0: {"dtype": "BF16", "shape": [ssz - 1, dim], "data_offsets": [0, len(raw0)]}}).encode()
-    (bad_dir / "bad.safetensors").write_bytes(struct.pack("<Q", len(hb0)) + hb0 + raw0)
-    (bad_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {k0: "bad.safetensors"}}))
+    bhdr, bblobs, bwmap, boff = {}, [], {}, 0
+    for si in range(nsh):
+        k = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{si}.weight"
+        part = full[: ssz - 1] if si == 0 else full[si * ssz : (si + 1) * ssz]
+        raw = part.contiguous().view(torch.uint8).numpy().tobytes()
+        bhdr[k] = {"dtype": "BF16", "shape": [part.shape[0], dim], "data_offsets": [boff, boff + len(raw)]}
+        bwmap[k] = "bad.safetensors"
+        bblobs.append(raw)
+        boff += len(raw)
+    hb0 = json.dumps(bhdr, separators=(",", ":")).encode()
+    (bad_dir / "bad.safetensors").write_bytes(struct.pack("<Q", len(hb0)) + hb0 + b"".join(bblobs))
+    (bad_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": bwmap}))
     assert _run(str(bad_dir), full)[0] is False
     assert _run("s3://bucket/model", full)[0] is False
     # Bit-exact match activates filter for this step without prematurely committing completed.
