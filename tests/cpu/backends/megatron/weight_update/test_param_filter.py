@@ -104,115 +104,65 @@ def _ple_hf_gloo_worker(rank: int, init_method: str, ckpt_dir: str) -> None:
     dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2, timeout=timedelta(seconds=20))
     try:
         torch.manual_seed(2027)
-        total_rows, dim, num_shards = 64, 16, 4
-        full_table = torch.randn((total_rows, dim), dtype=torch.bfloat16)
-        local_rows = full_table[rank * 32 : (rank + 1) * 32].contiguous()
-        meg_name = "language_model.decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+        full = torch.randn((64, 16), dtype=torch.bfloat16)
+        local = full[rank * 32 : (rank + 1) * 32].contiguous()
+        meg = "language_model.decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight"
 
-        class _Emb(torch.nn.Module):
-            def __init__(self, s: int, e: int):
-                super().__init__()
-                self.org_vocab_size = total_rows
-                self.shard_indices = SimpleNamespace(org_vocab_start_index=s, org_vocab_end_index=e)
-                self.weight = torch.nn.Parameter(torch.zeros((e - s, dim), dtype=torch.bfloat16), requires_grad=False)
+        def _mk(s: int, e: int) -> torch.nn.Module:
+            emb, wrap, ple, l0, l1, body, m = (torch.nn.Module() for _ in range(7))
+            emb.org_vocab_size, emb.shard_indices = 64, SimpleNamespace(org_vocab_start_index=s, org_vocab_end_index=e)
+            emb.weight = torch.nn.Parameter(torch.zeros((e - s, 16), dtype=torch.bfloat16), requires_grad=False)
+            wrap.ngram_embedding, ple.ple_embedding, l1.ple = emb, wrap, ple
+            body.layers, m.model = torch.nn.ModuleList([l0, l1]), body
+            m.config = SimpleNamespace(text_config=SimpleNamespace(split_ngram_parts=4))
+            return m
 
-        class _Wrap(torch.nn.Module):
-            def __init__(self, s: int, e: int):
-                super().__init__()
-                self.ngram_embedding = _Emb(s, e)
-
-        class _Model(torch.nn.Module):
-            def __init__(self, s: int, e: int):
-                super().__init__()
-                self.config = SimpleNamespace(text_config=SimpleNamespace(split_ngram_parts=num_shards))
-                self.model = torch.nn.Module()
-                l0, l1 = torch.nn.Module(), torch.nn.Module()
-                l1.ple = torch.nn.Module()
-                l1.ple.ple_embedding = _Wrap(s, e)
-                self.model.layers = torch.nn.ModuleList([l0, l1])
-
-        rollout_models = [_Model(r * 16, (r + 1) * 16) for r in range(4)] if rank == 0 else []
-
-        def _dispatch(cmd, _ctx):
-            if rank != 0:
-                return []
-            decoded = decode_command(cmd)
-            return [[_handle_load_frozen_ple_from_hf(m, decoded, tp_rank=r) for r, m in enumerate(rollout_models)]]
-
-        # 1. Success across 2 real Gloo Actor ranks (TP=2 -> Rollout TP=4).
-        pf = WeightSyncFilter(Namespace(), [])
-        pf.patterns.append(re.compile(QWEN_PLE_TABLE_PATTERN))
-        ok = try_preload_frozen_ple_on_rollout(
-            param_filter=pf,
-            consumers=("rollout",),
-            hf_checkpoint=ckpt_dir,
-            local_weights=[(meg_name, local_rows)],
-            tp_rank=rank,
-            tp_size=2,
-            rank=rank,
-            gloo_group=dist.group.WORLD,
-            dispatch_control=_dispatch,
+        models = [_mk(r * 16, (r + 1) * 16) for r in range(4)] if rank == 0 else []
+        disp = lambda cmd, _c: (
+            [[_handle_load_frozen_ple_from_hf(m, decode_command(cmd), tp_rank=r) for r, m in enumerate(models)]]
+            if rank == 0
+            else []
         )
-        assert ok is True and pf.active is True and "rollout" in pf.completed
-        if rank == 0:
-            for r, m in enumerate(rollout_models):
-                assert torch.equal(
-                    m.model.layers[1].ple.ple_embedding.ngram_embedding.weight.data,
-                    full_table[r * 16 : (r + 1) * 16],
-                )
-
-        # 2. Mismatch on rank 1 cleanly propagates verdict=False to all ranks via Gloo.
-        bad_rows = local_rows.clone()
-        if rank == 1:
-            bad_rows[-1] += 1.0
-        pf_bad = WeightSyncFilter(Namespace(), [])
-        pf_bad.patterns.append(re.compile(QWEN_PLE_TABLE_PATTERN))
-        ok_bad = try_preload_frozen_ple_on_rollout(
-            param_filter=pf_bad,
-            consumers=("rollout",),
-            hf_checkpoint=ckpt_dir,
-            local_weights=[(meg_name, bad_rows)],
-            tp_rank=rank,
-            tp_size=2,
-            rank=rank,
-            gloo_group=dist.group.WORLD,
-            dispatch_control=_dispatch,
-        )
-        assert ok_bad is False and pf_bad.active is False and "rollout" not in pf_bad.completed
+        for bad in (False, True):
+            rows = local.clone()
+            if bad and rank == 1:
+                rows[-1] += 1.0
+            pf = WeightSyncFilter(Namespace(), [])
+            pf.patterns.append(re.compile(QWEN_PLE_TABLE_PATTERN))
+            kw = dict(param_filter=pf, consumers=("rollout",), hf_checkpoint=ckpt_dir, local_weights=[(meg, rows)])
+            ok = try_preload_frozen_ple_on_rollout(
+                **kw, tp_rank=rank, tp_size=2, rank=rank, gloo_group=dist.group.WORLD, dispatch_control=disp
+            )
+            assert ok is (not bad) and pf.active is (not bad) and (("rollout" in pf.completed) is (not bad))
+            if not bad and rank == 0:
+                for r, m in enumerate(models):
+                    assert torch.equal(
+                        m.model.layers[1].ple.ple_embedding.ngram_embedding.weight.data, full[r * 16 : (r + 1) * 16]
+                    )
         dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
 def test_frozen_ple_hf_direct_preload_multi_rank_gloo(tmp_path):
-    """Real 2-rank Gloo collective regression for Actor TP2 -> Rollout TP4 HF
-    PLE preload (success + mismatch verdict broadcast)."""
+    """Real 2-rank Gloo regression for Actor TP2 -> Rollout TP4 HF PLE
+    preload."""
     import json
     import struct
 
     import torch.multiprocessing as mp
 
     torch.manual_seed(2027)
-    total_rows, dim, num_shards = 64, 16, 4
-    full_table = torch.randn((total_rows, dim), dtype=torch.bfloat16)
-    shard_size = total_rows // num_shards
-    ckpt_dir = tmp_path / "ckpt"
-    ckpt_dir.mkdir()
-    header, blobs, offset, weight_map = {}, [], 0, {}
-    for s_idx in range(num_shards):
-        key = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s_idx}.weight"
-        t = full_table[s_idx * shard_size : (s_idx + 1) * shard_size]
-        raw = t.contiguous().view(torch.uint8).numpy().tobytes()
-        header[key] = {"dtype": "BF16", "shape": list(t.shape), "data_offsets": [offset, offset + len(raw)]}
+    full, ckpt = torch.randn((64, 16), dtype=torch.bfloat16), tmp_path / "ckpt"
+    ckpt.mkdir()
+    hdr, blobs, off, wmap = {}, [], 0, {}
+    for s in range(4):
+        k = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight"
+        raw = full[s * 16 : (s + 1) * 16].contiguous().view(torch.uint8).numpy().tobytes()
+        hdr[k], wmap[k] = {"dtype": "BF16", "shape": [16, 16], "data_offsets": [off, off + len(raw)]}, "m.safetensors"
         blobs.append(raw)
-        offset += len(raw)
-        weight_map[key] = "model-00001-of-00001.safetensors"
-    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    with open(ckpt_dir / "model-00001-of-00001.safetensors", "wb") as f:
-        f.write(struct.pack("<Q", len(hdr_bytes)))
-        f.write(hdr_bytes)
-        for blob in blobs:
-            f.write(blob)
-    (ckpt_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
-
-    mp.spawn(_ple_hf_gloo_worker, args=((tmp_path / "gloo_ple_hf").as_uri(), str(ckpt_dir)), nprocs=2, join=True)
+        off += len(raw)
+    hb = json.dumps(hdr, separators=(",", ":")).encode()
+    (ckpt / "m.safetensors").write_bytes(struct.pack("<Q", len(hb)) + hb + b"".join(blobs))
+    (ckpt / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wmap}))
+    mp.spawn(_ple_hf_gloo_worker, args=((tmp_path / "gloo_ple_hf").as_uri(), str(ckpt)), nprocs=2, join=True)
