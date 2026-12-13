@@ -117,22 +117,14 @@ CRITICAL: 以下规则不可违反。
 ```bash
 pip install -e .                    # 以开发模式安装
 pip install -r requirements.txt
+pre-commit install                  # 首次使用或缺少 commit-msg 钩子时执行
 pre-commit run --all-files           # lint + format（等同 make format）
 make docs-dev                       # 启动 VitePress 文档开发服务器
 ```
 
 - 提交遵循 Conventional Commits（`feat:`, `fix:`, `docs:`），详见 `git-commit` skill
-- `pre-commit install` 会安装 `pre-commit` 和 `commit-msg` 钩子。若尚未安装 `commit-msg`，须先执行 `pre-commit run --hook-stage commit-msg --commit-msg-filename "$message_file"`，通过后再用 `git commit -F "$message_file"` 提交。
-- 默认仅创建本地 commit；用户授权 push 或创建 PR 时，遵循 `relax-github-workflow` skill
+- 默认仅创建本地 commit。用户授权推送或创建、更新 PR 时，按 [relax-github-workflow](skills/relax-github-workflow/SKILL.md#prepare-and-publish-a-pr) 操作，发布前检查 PR 标题和正文。
 - 测试要求与执行入口统一见下方 Testing。
-
-每次创建 PR 或修改标题、正文前，先确认文案适合公开，再在仓库根目录用 Gitleaks 检查最终标题（`$title`）和正文文件（`$body_file`）。检查通过后才能发布，文案改动后须重新检查。
-
-```bash
-set -euo pipefail
-{ printf '%s\n' "$title"; cat "$body_file"; } |
-  uvx --from nogoo9-gitleaks==8.30.1 python .pre-commit-hooks/gitleaks_tracked.py --stdin
-```
 
 ## Testing
 
