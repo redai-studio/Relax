@@ -192,13 +192,15 @@ RUN . /etc/relax_build.env && \
 FROM ${TRAIN_IMAGE} as ultra_ep_builder
 ARG ULTRA_EP_COMMIT=1474022d7e19b30d931d43364fe814c478b9fb3a
 RUN --mount=type=bind,source=docker/patch/ultra_ep/1474022-nvml-uuid.patch,target=/tmp/ultra-ep-nvml.patch \
+    . /etc/relax_build.env && \
+    if [ "$RELAX_EXPECT_SM" = "90" ]; then export TORCH_CUDA_ARCH_LIST="9.0"; fi && \
     git init /tmp/UltraEP && \
     cd /tmp/UltraEP && \
     git fetch --depth=1 https://github.com/Dots-Infra/UltraEP.git "$ULTRA_EP_COMMIT" && \
     git checkout --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "$ULTRA_EP_COMMIT" && \
     git apply /tmp/ultra-ep-nvml.patch && \
-    CUDA_VISIBLE_DEVICES="" TORCH_CUDA_ARCH_LIST=9.0 MAX_JOBS=8 \
+    env -u LD_PRELOAD CUDA_VISIBLE_DEVICES="" MAX_JOBS=8 \
         python -m pip wheel --no-build-isolation --no-deps --wheel-dir /opt/ultra-ep-wheels . && \
     cd / && rm -rf /tmp/UltraEP
 
@@ -446,11 +448,22 @@ ARG HYBRID_EP_COMMIT
 ENV RELAX_HYBRID_EP_COMMIT=${HYBRID_EP_COMMIT}
 # DeepEP declares the pynvml distribution; nvidia-ml-py alone only supplies its import.
 # 13.0.1 permits nvidia-ml-py >=12 without the <13 cap of pynvml 12.0.0.
+# UltraEP requires NVML Python >=12.570 for the fabric-domain APIs.
 RUN --mount=type=bind,from=hybridep_builder,source=/opt/ep-wheels,target=/tmp/ep-wheels \
+    --mount=type=bind,from=ultra_ep_builder,source=/opt/ultra-ep-wheels,target=/tmp/ultra-ep-wheels \
     --mount=type=cache,target=/root/.cache/pip \
-    pip install --no-deps "nvidia-nvshmem-cu13==3.4.5" "pynvml==13.0.1" && \
-    pip install --force-reinstall --no-deps /tmp/ep-wheels/*.whl && \
+    pip install --no-deps "nvidia-nvshmem-cu13==3.4.5" "pynvml==13.0.1" "nvidia-ml-py>=12.570" && \
+    pip install --force-reinstall --no-deps /tmp/ep-wheels/*.whl /tmp/ultra-ep-wheels/*.whl && \
     python /opt/relax/validate_hybridep_install.py && \
+    ultra_ep_so=$(CUDA_VISIBLE_DEVICES="" python -c "import torch, ultra_ep._C; from ultra_ep import Manager; from pynvml import c_nvmlGpuFabricInfoV_t, nvmlDeviceGetGpuFabricInfoV; print(ultra_ep._C.__file__)") && \
+    cuobjdump --list-elf "$ultra_ep_so" > /tmp/ultra-ep-cubins.txt && \
+    case "$RELAX_GPU_ARCH" in \
+        hopper) grep -Eq 'sm_90a?\.cubin' /tmp/ultra-ep-cubins.txt ;; \
+        blackwell) grep -q 'sm_100a\.cubin' /tmp/ultra-ep-cubins.txt && \
+                   grep -q 'sm_103a\.cubin' /tmp/ultra-ep-cubins.txt ;; \
+        *) echo "Unsupported UltraEP GPU_ARCH: $RELAX_GPU_ARCH" >&2; exit 1 ;; \
+    esac && \
+    rm /tmp/ultra-ep-cubins.txt && \
     python -m pip check
 
 # Enable the EFA NCCL plugin only for 280G Blackwell; Hopper clusters may not have EFA.
@@ -458,10 +471,8 @@ FROM relax_ep as relax_hopper
 # Match the CUDA 12 FA3 source/API, rebuilt for this image's Torch/CUDA ABI.
 # Bind the wheel instead of retaining an archive or adding a COPY layer.
 RUN --mount=type=bind,from=fa3_builder,source=/opt/fa3-wheels,target=/tmp/fa3-wheels \
-    --mount=type=bind,from=ultra_ep_builder,source=/opt/ultra-ep-wheels,target=/tmp/ultra-ep-wheels \
-    pip install --no-cache-dir --force-reinstall --no-deps /tmp/fa3-wheels/*.whl /tmp/ultra-ep-wheels/*.whl && \
-    ultra_ep_so=$(python -c "import torch, flash_attn_3._C, ultra_ep._C; from pynvml import c_nvmlGpuFabricInfoV_t, nvmlDeviceGetGpuFabricInfoV; print(ultra_ep._C.__file__)") && \
-    cuobjdump --list-elf "$ultra_ep_so" | grep -Eq 'sm_90a?\.cubin'
+    pip install --no-cache-dir --force-reinstall --no-deps /tmp/fa3-wheels/*.whl && \
+    python -c "import torch, flash_attn_3._C"
 ENV LD_LIBRARY_PATH=/opt/sglang/lib/python3.12/site-packages/torch/lib:${LD_LIBRARY_PATH}
 
 FROM relax_ep as relax_blackwell

@@ -12653,7 +12653,7 @@ index 0000000..188303d
 +        except ModuleNotFoundError as error:
 +            if error.name != "ultra_ep":
 +                raise
-+            raise RuntimeError("UltraEP requires the CUDA 13 Hopper Relax image") from error
++            raise RuntimeError("UltraEP requires the CUDA 13 Relax image with the UltraEP extension installed") from error
 +
 +        expert_numel = config.hidden_size * config.moe_ffn_hidden_size
 +        manager = Manager(
