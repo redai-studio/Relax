@@ -1751,6 +1751,10 @@ def train_one_step(
         get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
+    if Envs.RELAX_MOK_RETAIN_FIRST_8:
+        from .mok_retention import retained_forward_backward
+
+        forward_backward_func = retained_forward_backward(forward_backward_func, model, args)
     with packing_metrics.collect_head_rows():
         losses_reduced = forward_backward_func(
             forward_step_func=forward_step,
