@@ -33,7 +33,8 @@ from relax.core.registry import ALGOS, ROLES, process_role
 from relax.core.service import Service, create_placement_group
 from relax.distributed.checkpoint_service.coordinator.service import create_dcs_deployment
 from relax.distributed.coordination import PeerStepBarrier, RolloutOffloadBarrier
-from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
+from relax.distributed.settlement import is_service_failure
+from relax.engine.rollout.base_types import EvalJudgeError
 from relax.engine.sft.bootstrap import resolve_sft_algo_key, resolve_sft_num_rollout, validate_sft_resource
 from relax.utils import device as device_utils
 from relax.utils.async_utils import run, shutdown_async_loop
@@ -185,7 +186,7 @@ def _actor_rollout_pg_roles(config: Namespace) -> list[str]:
 
 class GlobalRestartRequired(RuntimeError):
     def __init__(self, role: str, state: Any) -> None:
-        super().__init__(f"Local recovery of {role} requires global restart")
+        super().__init__(f"Service failure requires recovery of {role}")
         self.role, self.state = role, state
 
 
@@ -214,7 +215,7 @@ class Controller:
             config._turbo_checkpoint_generation = checkpoint_generation(config.save)
         # Startup tasks receive this config before TQ selects the backend. A global restart reuses it.
         self._inference_recovery = config.inference_recovery_state = None
-        self._terminal_eval_error: EvalJudgeError | None = None
+        self._terminal_service_error: Exception | None = None
         config.inference_recovery = False
         self.serve_dict = {}
         self._teacher_manager = None
@@ -1387,8 +1388,8 @@ class Controller:
     def _check_inference_recovery(self, state: Any) -> None:
         if self._restarting or state is not self._inference_recovery:
             raise RuntimeError("Global restart has taken over inference recovery")
-        if self._terminal_eval_error is not None:
-            raise self._terminal_eval_error
+        if self._terminal_service_error is not None:
+            raise self._terminal_service_error
 
     def _recover_inference(self, role: str, state: Any) -> Any:
         """Run on the tracked recovery worker, including the entire rebuild."""
@@ -1456,7 +1457,7 @@ class Controller:
             try:
                 await rollout.handle.drain_eval_judges.remote(recovering=True)
             except EvalJudgeError as exc:
-                self._record_terminal_eval_error(state, exc)
+                self._record_terminal_service_error(state, exc)
                 raise
         return step
 
@@ -1544,30 +1545,34 @@ class Controller:
         try:
             result.set_result(self._recover_inference(role, state))
         except EvalJudgeError as exc:
-            self._record_terminal_eval_error(state, exc)
+            self._record_terminal_service_error(state, exc)
             result.set_exception(exc)
         except BaseException as exc:
             result.set_exception(exc)
         # No resource operations after completing the result; callers still join this thread.
 
-    def _record_terminal_eval_error(self, state: Any, exc: EvalJudgeError) -> None:
+    def _record_terminal_service_error(self, state: Any, exc: Exception) -> None:
         # Publish before the worker exits so a pending health callback cannot restart this generation.
         with self._restart_lock:
-            if not self._restarting and state is self._inference_recovery and self._terminal_eval_error is None:
-                self._terminal_eval_error = exc
+            if state is self._inference_recovery and self._terminal_service_error is None:
+                self._terminal_service_error = exc
 
-    async def _supervise_inference(self, role: str, response: Any, lock: asyncio.Lock) -> None:
+    async def _supervise_service(self, role: str, response: Any, lock: asyncio.Lock) -> None:
         state = self._inference_recovery
         while True:
             try:
                 await response
                 return
-            except DatasetStateMismatchError:
-                raise
-            except EvalJudgeError as exc:
-                self._record_terminal_eval_error(state, exc)
-                raise
-            except Exception:
+            except Exception as exc:
+                if self._restarting and isinstance(exc, ray.exceptions.TaskCancelledError):
+                    raise asyncio.CancelledError from exc
+                local = state is not None and str(role) in {"rollout", "actor_fwd"}
+                if not is_service_failure(exc) or not (local or self._health_check_enabled):
+                    self._record_terminal_service_error(state, exc)
+                    raise
+                logger.warning(f"Service '{role}' needs recovery: {exc}")
+                if not local:
+                    raise GlobalRestartRequired(role, state) from exc
                 async with lock:
                     with self._restart_lock:
                         self._check_inference_recovery(state)
@@ -1703,10 +1708,7 @@ class Controller:
                 task_ref = service._task_ref if resume_existing else service.run()
                 if task_ref is not None:
                     task_refs.append(task_ref)
-                    if recovery_state is not None and str(role) in {"rollout", "actor_fwd"}:
-                        supervised.append(self._supervise_inference(role, task_ref, recovery_lock))
-                    else:
-                        supervised.append(task_ref)
+                    supervised.append(self._supervise_service(role, task_ref, recovery_lock))
                     service_names.append(service.role)
 
             with self._pending_task_refs_lock:
@@ -1742,16 +1744,8 @@ class Controller:
                         raise
                     raise RuntimeError("Service task cancelled for recovery") from e
                 except EvalJudgeError as exc:
-                    if recovery_state is not None:
-                        self._record_terminal_eval_error(recovery_state, exc)
+                    self._record_terminal_service_error(recovery_state, exc)
                     raise
-                except (GlobalRestartRequired, DatasetStateMismatchError):
-                    raise
-                except Exception as e:
-                    raise RuntimeError(f"Service task failed: {e}") from e
-                finally:
-                    with self._pending_task_refs_lock:
-                        self._pending_task_refs.clear()
 
         resume_existing = False
         pending_recovery = None
@@ -1766,25 +1760,22 @@ class Controller:
                         self._training_wait_done.clear()
                     run(run_all_services(resume_existing=resume_existing, startup=startup))
                 finally:
+                    # Global reinitialization resets Controller fields once the waiter exits.
+                    terminal_error = self._terminal_service_error
                     self._training_wait_done.set()
                 if self._restarting:
                     raise RuntimeError("Service completion interrupted by recovery")
                 logger.info("All services running successfully")
                 return  # Normal completion, exit
             except Exception as e:
-                if isinstance(e, GlobalRestartRequired):
+                if isinstance(e, GlobalRestartRequired) and terminal_error is None:
                     self.restart_serve(e.role, expected_state=e.state)
                 startup.fail(self._restarting, self._fault_recovery)
                 if self._restarting:
                     startup.interrupt()
-                    # A restart is in progress (triggered by HealthChecker callback thread).
-                    # The service task failure is expected because restart kills the old replica.
-                    # Block here until the global restart completes (teardown + re-init),
-                    # then loop back to re-run run_all_services() with the freshly
-                    # initialized Controller state.
-                    logger.warning(
-                        f"Training loop interrupted by ongoing restart, waiting for restart to complete: {e}"
-                    )
+                    # Always acknowledge an in-flight restart, even if a service
+                    # returned a terminal error just before cancellation.
+                    logger.warning(f"Waiting for ongoing recovery after service interruption: {e}")
                     restart_done_event = self._restart_done_event
                     restart_done_event.wait()  # Block until _global_restart signals done
                     # Copy the completed attempt before ACK permits the next
@@ -1799,20 +1790,25 @@ class Controller:
                         pending_recovery = None
                         pending_initialized = False
 
-                    if restart_error is not None:
-                        logger.exception(f"{restart_mode} restart failed, cannot recover: {restart_error}")
-                        self._report_error_to_metrics_service(restart_error)
-                        raise RuntimeError(f"{restart_mode} restart failed: {restart_error}") from restart_error
-
-                    logger.info(f"{restart_mode} restart completed, re-running training loop")
-                    continue
-                if self._terminal_eval_error is not None and e is not self._terminal_eval_error:
-                    self._report_error_to_metrics_service(self._terminal_eval_error)
-                    raise self._terminal_eval_error from e
+                    if terminal_error is None:
+                        if restart_error is not None:
+                            logger.exception(f"{restart_mode} restart failed, cannot recover: {restart_error}")
+                            self._report_error_to_metrics_service(restart_error)
+                            raise RuntimeError(f"{restart_mode} restart failed: {restart_error}") from restart_error
+                        logger.info(f"{restart_mode} restart completed, re-running training loop")
+                        continue
+                if terminal_error is not None and e is not terminal_error:
+                    self._report_error_to_metrics_service(terminal_error)
+                    raise terminal_error
                 logger.exception(f"Training loop failed: {e}")
                 # Report error to metrics service for Apprise notification
                 self._report_error_to_metrics_service(e)
                 raise
+            finally:
+                # A restart requested by a failed response still needs the other
+                # handles for cancellation before Ray shuts down.
+                with self._pending_task_refs_lock:
+                    self._pending_task_refs.clear()
 
     def _dispose_rollout_manager(self, lookup_timeout: float = 5.0, dispose_timeout: float = 35.0) -> bool:
         """Ask the owning actor to release engines and routers before deleting
@@ -1908,24 +1904,27 @@ class Controller:
         """
         self._health_manager.stop(timeout)
 
-    def restart_serve(self, role: str, *, expected_state: Any = None, from_health_check: bool = False) -> None:
+    def restart_serve(self, role: str, *, expected_state: Any = ..., from_health_check: bool = False) -> None:
         """Publish each recovery generation before work that can fail."""
-        state = self._inference_recovery if expected_state is None else expected_state
+        # None is a real generation for runs without local inference recovery.
+        # Only independent callers may wait for the training loop to ACK a prior restart.
+        independent = expected_state is ...
+        state = self._inference_recovery if independent else expected_state
         global_count = self._global_restart_count
         while True:
-            if expected_state is None:
+            if independent:
                 self._restart_consumed_event.wait()
             with self._restart_lock:
                 if (
                     state is not self._inference_recovery
                     or global_count != self._global_restart_count
-                    or self._terminal_eval_error is not None
+                    or self._terminal_service_error is not None
                 ):
                     return
-                if expected_state is not None and self._restarting:
+                if not independent and self._restarting:
                     return
                 if not self._restart_consumed_event.is_set():
-                    if expected_state is not None:
+                    if not independent:
                         return
                     continue
                 worker = self._local_recovery_thread
@@ -1946,6 +1945,8 @@ class Controller:
 
                 break
         try:
+            if not independent and not from_health_check and self._fault_events is not None:
+                self._observe_service_failure(role)
             self._restart_serve(role, worker)
         except BaseException as exc:
             self._restart_error = exc
@@ -1962,6 +1963,20 @@ class Controller:
                 except BaseException as cancel_error:
                     logger.warning(f"Failed to cancel tasks after recovery error: {cancel_error}")
             self._restart_done_event.set()
+
+    def _observe_service_failure(self, role: str) -> None:
+        # The Controller owns this restart already. Publish the same fault identity
+        # the health checker would supply before planning recovery.
+        try:
+            details = ray.get(
+                self._health_manager.status.mark_unhealthy.remote(
+                    role, "Service unavailable", return_fault=True, include_trace_context=True
+                ),
+                timeout=5,
+            )
+            self._fault_events.observe_fault(details["fault"], role, details.get("trace_contexts"))
+        except Exception:
+            self._fault_events.note_unknown()
 
     def _restart_serve(self, role: str, worker: threading.Thread | None = None) -> None:
         """Restart a service after it becomes unhealthy.

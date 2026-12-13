@@ -20,8 +20,9 @@ class BackgroundLoopRunner:
     """Share one live thread among callers on the same event loop.
 
     Each run owns its completion and error, even if a later run starts before
-    its waiters resume. Cancelling a waiter does not stop the thread. Stop
-    signals, health reporting and restart decisions belong to the component.
+    its waiters resume. Cancelling a waiter does not stop the thread. The
+    component owns stop signals. The Controller handles failures returned by
+    run().
     """
 
     def __init__(self) -> None:

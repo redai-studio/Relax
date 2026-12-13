@@ -23,6 +23,7 @@ from typing import Any
 import requests
 import torch.distributed as dist
 
+from relax.distributed.settlement import is_service_failure
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils import tracking_utils
 from relax.utils.distributed_utils import get_gloo_group
@@ -134,7 +135,8 @@ async def handle_predict(rollout, train_step: int) -> dict[str, Any]:
     except Exception as e:
         error_msg = f"Predict failed for train_step {train_step}: {type(e).__name__}: {str(e)}"
         rollout._logger.exception(error_msg)
-        rollout.healthy.report_error.remote("rollout", error_msg)
+        if is_service_failure(e):
+            rollout.healthy.report_error.remote("rollout", error_msg)
         return {"status": "error", "message": error_msg}
     finally:
         # Mirror RL's per-cycle reset: full no-tag offload after each

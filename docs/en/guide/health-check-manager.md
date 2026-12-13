@@ -89,18 +89,11 @@ class ServiceHealthState:
 
 ### Error-Based Detection
 
-Services self-report errors via `report_error()`. The HealthChecker polls `get_unhealthy_services()` every second and triggers recovery immediately.
+The Controller checks the exception returned by each service's `run()`. With health checks enabled, loss of a running Ray actor, worker, node or Serve replica can trigger recovery. Inference can also signal that its engines are unavailable or that old operations cannot safely finish. Eligible inference services first use [local recovery](./inference-recovery.md).
 
-```python
-# Inside service background loop (e.g., Actor._background_run):
-try:
-    ray.get(self.actor_model.train_fully_async(self.step))
-    # Report heartbeat on success
-    self.healthy.update_heartbeat.remote("actor", self.step + 1)
-except Exception as e:
-    # Report error on failure — triggers recovery within ~1s
-    self.healthy.report_error.remote("actor", f"Training failed: {e}")
-```
+Checkpoint and dataset cursor write failures, invalid data, scoring errors and other application exceptions stop training with the original error. A generic timeout or an actor constructor failure alone does not trigger recovery. If the Controller receives a terminal error while another service is restarting, it acknowledges that restart and reports the terminal error without retrying training.
+
+The HealthChecker also polls explicit service health reports every second. Reserve `report_error()` for a known unhealthy service. A fatal report terminates the job.
 
 ### Heartbeat-Based Detection
 
@@ -114,9 +107,9 @@ This catches cases where a service crashes silently without calling `report_erro
 
 | Condition                                     | Strategy             | Description                                      |
 | --------------------------------------------- | -------------------- | ------------------------------------------------ |
-| **Actor / Rollout / ActorFwd** fails          | **Global restart**   | Full Controller teardown + re-init from zero     |
+| **Actor / Rollout / ActorFwd / Critic / Reference / GenRM** needs recovery          | **Global restart**   | Full Controller teardown + re-init from zero     |
 | Any role restart_count **≥ 3**                | **Global restart**   | System is unstable, need clean slate             |
-| Other roles fail (e.g., Critic, Advantages)   | **In-place restart** | Reuse placement group, restore step, re-run task |
+| Other roles need recovery (e.g., Advantages)   | **In-place restart** | Reuse placement group, restore step, re-run task |
 | Global restart count > `--max-global-restart` | **Terminate**        | `os._exit(1)` — system is unrecoverable          |
 
 ### Global Restart
@@ -187,7 +180,7 @@ When health checking is enabled, you'll see logs like:
 [INFO] Global health check system enabled
 [INFO] Health checker started
 [INFO] HealthManager initialized
-[WARNING] Service actor is unhealthy: RayTaskError(OutOfMemoryError), triggering restart
+[WARNING] Service actor is unhealthy: RayActorError, triggering restart
 [INFO] Restarting service 'actor'...
 [WARNING] Triggering global restart due to: actor failure
 [INFO] === Starting GLOBAL restart #1 (max=3) ===
@@ -234,7 +227,7 @@ curl http://localhost:8000/actor/mark_unhealthy_for_testing
 ### Health Check Not Triggering Recovery
 
 1. Verify `--use-health-check` is in your launch command
-2. Check that the service properly calls `report_error()` on failure
+2. Check for an application error that terminated the job before recovery
 3. For heartbeat-based detection, wait at least 120s after service crash
 
 ### Global Restart Fails

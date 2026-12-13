@@ -26,6 +26,7 @@ from relax.distributed.replay_manager.backend.sglang import (
     post_generation_request,
     track_custom_replay_outputs,
 )
+from relax.distributed.settlement import InferenceUnavailableError
 from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter
 from relax.engine.rewards import async_rm, batched_async_rm
 from relax.engine.rewards.async_eval import (
@@ -384,15 +385,21 @@ async def _post_generation(
                 fail_fast_no_workers=router_recovery_enabled,
                 retry_after_no_workers=bool(attempt),
             )
+        except (httpx.NetworkError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as error:
+            raise InferenceUnavailableError("SGLang generation connection failed") from error
         except httpx.HTTPStatusError as error:
             if not evaluation and is_expected_sglang_499(error):
                 raise GenerationAborted from error
-            if not router_recovery_enabled or not is_router_no_available_workers(error):
+            if not is_router_no_available_workers(error):
                 raise
+            if not router_recovery_enabled:
+                raise InferenceUnavailableError("SGLang router has no available workers") from error
             if state.abort_event.is_set():
                 raise GenerationAborted from error
             if attempt:
-                raise RuntimeError("SGLang router still has no available workers after recovery wait") from error
+                raise InferenceUnavailableError(
+                    "SGLang router still has no available workers after recovery wait"
+                ) from error
             wait_s = float(getattr(args, "router_cb_timeout_duration_secs", 60)) + 2
             logger.warning("SGLang router has no available workers; retrying generation once after %.1fs", wait_s)
             try:

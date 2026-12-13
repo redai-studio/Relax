@@ -6,31 +6,21 @@ import asyncio
 import logging
 import os
 import threading
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from ray.exceptions import RayActorError, RayTaskError, TaskCancelledError, WorkerCrashedError
+from torch.distributed.checkpoint.api import CheckpointException
 
 from relax.components.background_loop import BackgroundLoopRunner
 from relax.components.recovery import RecoveryGate
-from relax.engine.rewards.async_eval import EvalJudgeError
-from relax.engine.rollout.base_types import DatasetStateMismatchError
+from relax.core.controller import Controller
 
 
 ROOT = Path(__file__).resolve().parents[3]
-
-
-def restart_required_type():
-    tree = ast.parse((ROOT / "relax/core/controller.py").read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "GlobalRestartRequired")
-    namespace = {"Any": object}
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), "controller.py", "exec"), namespace)
-    return namespace["GlobalRestartRequired"]
-
-
-GlobalRestartRequired = restart_required_type()
 
 
 def load_methods(path, class_name, names, namespace):
@@ -44,23 +34,12 @@ def load_methods(path, class_name, names, namespace):
     return type(class_name, (), {name: namespace[name] for name in names})
 
 
-def actor_fixture(monkeypatch, health=True, fail=True, report_fail=False):
+def actor_fixture(monkeypatch, health=True, fail=True):
     from relax.components.actor import Actor
 
-    reported = threading.Event()
     error = ValueError("training failed")
-
-    def report(*args):
-        return object()
-
-    def get(ref, timeout):
-        if report_fail:
-            raise TimeoutError("health unavailable")
-        reported.set()
-
     cls = Actor.func_or_class.__mro__[1]
     monkeypatch.setattr("relax.utils.tq.lifecycle.detach_tq_client", Mock())
-    monkeypatch.setitem(cls._background_run.__globals__, "ray", SimpleNamespace(get=get))
     actor = object.__new__(cls)
     actor.config = SimpleNamespace(num_rollout=2, fully_async=True, use_health_check=health)
     actor._recovery = RecoveryGate(actor.config, "actor")
@@ -71,38 +50,23 @@ def actor_fixture(monkeypatch, health=True, fail=True, report_fail=False):
     actor._lock = threading.Lock()
     actor._stop_event = threading.Event()
     actor._logger_instance = logging.getLogger(__name__)
-    actor.healthy = SimpleNamespace(report_error=SimpleNamespace(remote=report), update_heartbeat=Mock())
+    actor.healthy = Mock()
     actor.data_system_client = Mock()
     actor._execute_training = Mock(side_effect=error if fail else None, return_value=False)
-    return actor, reported, error
+    return actor, error
 
 
-def test_actor_failure_waits_for_recovery_and_reaches_all_callers(monkeypatch):
-    actor, reported, error = actor_fixture(monkeypatch)
-
-    async def check():
-        first = asyncio.create_task(actor.run())
-        assert await asyncio.to_thread(reported.wait, 2)
-        second = asyncio.create_task(actor.run())
-        await asyncio.sleep(0.02)
-        assert not first.done() and not second.done()
-        actor._stop_event.set()
-        results = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), 2)
-        assert all(result is error for result in results)
-
-    asyncio.run(check())
-
-
-@pytest.mark.parametrize("health,report_fail", [(False, False), (True, True)])
-def test_actor_failure_without_recovery_propagates_original(monkeypatch, health, report_fail):
-    actor, _, error = actor_fixture(monkeypatch, health=health, report_fail=report_fail)
+@pytest.mark.parametrize("health", [False, True])
+def test_actor_failure_propagates_original(monkeypatch, health):
+    actor, error = actor_fixture(monkeypatch, health=health)
     with pytest.raises(ValueError) as caught:
         asyncio.run(actor.run())
     assert caught.value is error
+    actor.healthy.report_error.remote.assert_not_called()
 
 
 def test_actor_only_completes_after_all_steps(monkeypatch):
-    actor, _, _ = actor_fixture(monkeypatch, fail=False)
+    actor, _ = actor_fixture(monkeypatch, fail=False)
     asyncio.run(actor.run())
     assert actor.step == 2
     assert actor._execute_training.call_count == 2
@@ -110,34 +74,17 @@ def test_actor_only_completes_after_all_steps(monkeypatch):
 
 @pytest.mark.parametrize("health", [False, True])
 def test_actor_early_stop_is_not_success_or_health_failure(monkeypatch, health):
-    actor, reported, _ = actor_fixture(monkeypatch, health=health, fail=False)
+    actor, _ = actor_fixture(monkeypatch, health=health, fail=False)
     actor._stop_event.set()
     with pytest.raises(RuntimeError, match="before all training"):
         asyncio.run(actor.run())
-    assert not reported.is_set()
+    actor.healthy.report_error.remote.assert_not_called()
     actor._execute_training.assert_not_called()
 
 
 def controller_fixture():
-    from relax.utils.fault_events.recovery import GlobalStartup
-
-    ns = dict(
-        logger=logging.getLogger(__name__),
-        run=asyncio.run,
-        asyncio=asyncio,
-        Optional=Optional,
-        ROLES=SimpleNamespace(rollout="rollout"),
-        Any=Any,
-        threading=threading,
-        GlobalRestartRequired=GlobalRestartRequired,
-        DatasetStateMismatchError=DatasetStateMismatchError,
-        EvalJudgeError=EvalJudgeError,
-        GlobalStartup=GlobalStartup,
-    )
-    cls = load_methods(
-        "relax/core/controller.py", "Controller", {"restart_serve", "training_loop", "_consume_restart_cycle"}, ns
-    )
-    ctrl = cls()
+    ctrl = object.__new__(Controller)
+    ctrl._health_check_enabled = True
     ctrl._fault_events = None
     ctrl._fault_recovery = None
     ctrl._fault_rebuild_ready = None
@@ -150,9 +97,10 @@ def controller_fixture():
     ctrl._restart_error = None
     ctrl._restarting = False
     ctrl._inference_recovery = None
-    ctrl._terminal_eval_error = None
+    ctrl._terminal_service_error = None
     ctrl._global_restart_count = 0
     ctrl._local_recovery_thread = None
+    ctrl._local_recovery_role = None
     ctrl._training_wait_done = threading.Event()
     ctrl._training_wait_done.set()
     ctrl._pending_task_refs_lock = threading.Lock()
@@ -203,7 +151,7 @@ def test_controller_retries_recovery_but_never_reports_failed_recovery_as_succes
         if len(calls) == 1:
             ctrl.restart_serve("actor")
             if not old_returns:
-                raise RuntimeError("old replica deleted")
+                raise TaskCancelledError()
 
     ctrl.serve_dict = {"actor": SimpleNamespace(run=service_run, role="actor")}
     if recovery_fails:
@@ -218,16 +166,102 @@ def test_controller_retries_recovery_but_never_reports_failed_recovery_as_succes
         assert not ctrl._restart_done_event.is_set()
 
 
-def test_controller_unhandled_service_failure_propagates():
+def checkpoint_error():
+    failure = OSError(9, "Bad file descriptor")
+    cause = CheckpointException("write", {0: (failure, traceback.StackSummary())})
+    return RayTaskError("save", "checkpoint write failed", cause).as_instanceof_cause()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("worker failed"),
+        TimeoutError("application deadline"),
+        RayActorError(actor_init_failed=True),
+        checkpoint_error(),
+    ],
+)
+def test_controller_unhandled_service_failure_propagates(error):
     ctrl = controller_fixture()
-
-    async def service_run():
-        raise ValueError("worker failed")
-
-    ctrl.serve_dict = {"actor": SimpleNamespace(run=service_run, role="actor")}
-    with pytest.raises(RuntimeError, match="worker failed"):
+    ctrl.restart_serve = Mock()
+    ctrl.serve_dict = {"actor": SimpleNamespace(run=AsyncMock(side_effect=error), role="actor")}
+    with pytest.raises(type(error)) as caught:
         ctrl.training_loop()
-    ctrl._report_error_to_metrics_service.assert_called_once()
+    assert caught.value is error
+    ctrl.restart_serve.assert_not_called()
+    ctrl._report_error_to_metrics_service.assert_called_once_with(error)
+
+
+@pytest.mark.parametrize("restart_fails", [False, True])
+def test_checkpoint_failure_wins_over_inflight_restart(restart_fails):
+    ctrl = controller_fixture()
+    error = checkpoint_error()
+    ctrl._restart_serve = Mock(side_effect=RuntimeError("rebuild failed") if restart_fails else None)
+
+    async def save():
+        ctrl._on_service_unhealthy("rollout")
+        raise error
+
+    ctrl.serve_dict = {"actor": SimpleNamespace(run=AsyncMock(side_effect=save), role="actor")}
+    with pytest.raises(type(error)) as caught:
+        ctrl.training_loop()
+    assert caught.value is error
+    assert ctrl._restart_consumed_event.is_set() and not ctrl._restarting
+    ctrl._restart_serve.assert_called_once_with("rollout", None)
+    ctrl.serve_dict["actor"].run.assert_awaited_once()
+    ctrl._report_error_to_metrics_service.assert_called_once_with(error)
+
+
+@pytest.mark.parametrize("error", [RayActorError(), RayTaskError("train", "worker lost", WorkerCrashedError())])
+def test_lost_worker_restarts_after_waiter_exits(error):
+    ctrl = controller_fixture()
+    ctrl.serve_dict = {"actor": SimpleNamespace(run=AsyncMock(side_effect=[error, None]), role="actor")}
+
+    def restart(role, worker):
+        assert ctrl._training_wait_done.is_set()
+        assert ctrl._pending_task_refs
+
+    ctrl._restart_serve = Mock(side_effect=restart)
+    ctrl.training_loop()
+    ctrl._restart_serve.assert_called_once_with("actor", None)
+    assert ctrl.serve_dict["actor"].run.await_count == 2
+    ctrl._report_error_to_metrics_service.assert_not_called()
+
+
+def test_response_failure_publishes_fault_before_planning_recovery(monkeypatch):
+    from relax.utils.fault_events.runtime import FaultEventRuntime
+    from relax.utils.health_system import HealthStatus
+
+    ctrl = controller_fixture()
+    runtime = ctrl._fault_events = FaultEventRuntime()
+    generation, seed = runtime.bind_source()
+    status = HealthStatus.__ray_metadata__.modified_class(generation, seed)
+    ctrl._health_manager.status = SimpleNamespace(mark_unhealthy=SimpleNamespace(remote=status.mark_unhealthy))
+    monkeypatch.setattr("relax.core.controller.ray.get", lambda ref, timeout: ref)
+    ctrl.serve_dict = {"actor": SimpleNamespace(run=AsyncMock(side_effect=[RayActorError(), None]), role="actor")}
+    plans = []
+
+    def restart(role, worker):
+        plans.append(runtime.plan_recovery(role, "global", ctrl.config, ctrl.serve_dict))
+
+    ctrl._restart_serve = restart
+    try:
+        ctrl.training_loop()
+        assert len(plans) == 1
+        assert [fault.role for fault in plans[0].members] == ["actor"]
+    finally:
+        runtime.close()
+        runtime._consumer.join(3)
+
+
+def test_lost_worker_respects_disabled_health_check():
+    ctrl = controller_fixture()
+    ctrl._health_check_enabled = False
+    ctrl.restart_serve = Mock()
+    ctrl.serve_dict = {"actor": SimpleNamespace(run=AsyncMock(side_effect=RayActorError()), role="actor")}
+    with pytest.raises(RayActorError):
+        ctrl.training_loop()
+    ctrl.restart_serve.assert_not_called()
 
 
 def test_next_recovery_waits_until_previous_error_is_consumed():
@@ -258,7 +292,7 @@ def test_successful_recovery_allows_later_independent_recovery():
         calls.append(1)
         if len(calls) in (1, 3):
             ctrl.restart_serve("actor")
-            raise RuntimeError("replica deleted")
+            raise TaskCancelledError()
 
     ctrl.serve_dict = {"actor": SimpleNamespace(run=service_run, role="actor")}
     ctrl.training_loop()
@@ -434,7 +468,7 @@ def test_local_recovery_resumes_existing_task_without_restarting_service():
 
     async def first():
         ctrl.restart_serve("sft")
-        raise RuntimeError("old replica deleted")
+        raise TaskCancelledError()
 
     service = SimpleNamespace(run=Mock(side_effect=first), role="sft")
     ctrl._restart_serve = restart

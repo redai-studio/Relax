@@ -89,18 +89,11 @@ class ServiceHealthState:
 
 ### 错误上报检测
 
-服务通过 `report_error()` 主动上报错误。HealthChecker 每秒轮询 `get_unhealthy_services()`，一旦发现异常立即触发恢复。
+Controller 检查各服务 `run()` 返回的异常。启用健康检查后，运行中的 Ray Actor、Worker、节点或 Serve 副本失联可以触发恢复。推理引擎不可用、旧操作无法安全收尾时，推理服务也会发出明确的故障信号。符合条件的推理服务优先尝试[局部恢复](./inference-recovery.md)。
 
-```python
-# 服务后台循环内部（如 Actor._background_run）：
-try:
-    ray.get(self.actor_model.train_fully_async(self.step))
-    # 成功时上报心跳
-    self.healthy.update_heartbeat.remote("actor", self.step + 1)
-except Exception as e:
-    # 失败时上报错误 —— 约 1 秒内触发恢复
-    self.healthy.report_error.remote("actor", f"Training failed: {e}")
-```
+保存 checkpoint 或数据游标失败、数据无效、评分失败等应用异常会终止训练并保留原始错误。普通超时或 Actor 初始化失败本身不会触发恢复。如果 Controller 收到这些错误时另一个服务正在重启，它会等待并确认本次重启结果，随后上报原始错误并退出。
+
+HealthChecker 还会每秒轮询一次服务主动上报的健康状态。只有确认服务异常时才应调用 `report_error()`。标记为 fatal 的报告会终止任务。
 
 ### 心跳超时检测
 
@@ -114,9 +107,9 @@ except Exception as e:
 
 | 条件                                    | 策略         | 说明                                         |
 | --------------------------------------- | ------------ | -------------------------------------------- |
-| **Actor / Rollout / ActorFwd** 故障     | **全局重启** | 完整的 Controller 销毁 + 从零重新初始化      |
+| **Actor / Rollout / ActorFwd / Critic / Reference / GenRM** 需要恢复     | **全局重启** | 完整的 Controller 销毁 + 从零重新初始化      |
 | 任意角色重启次数 **≥ 3**                | **全局重启** | 系统不稳定，需要全新起步                     |
-| 其他角色故障（如 Critic、Advantages）   | **就地重启** | 复用 placement group，恢复步数，重新运行任务 |
+| 其他角色需要恢复（如 Advantages）   | **就地重启** | 复用 placement group，恢复步数，重新运行任务 |
 | 全局重启次数超过 `--max-global-restart` | **终止**     | `os._exit(1)` —— 系统无法恢复                |
 
 ### 全局重启
@@ -187,7 +180,7 @@ health_manager.stop(timeout=2.0)
 [INFO] Global health check system enabled
 [INFO] Health checker started
 [INFO] HealthManager initialized
-[WARNING] Service actor is unhealthy: RayTaskError(OutOfMemoryError), triggering restart
+[WARNING] Service actor is unhealthy: RayActorError, triggering restart
 [INFO] Restarting service 'actor'...
 [WARNING] Triggering global restart due to: actor failure
 [INFO] === Starting GLOBAL restart #1 (max=3) ===
@@ -234,7 +227,7 @@ curl http://localhost:8000/actor/mark_unhealthy_for_testing
 ### 健康检查未触发恢复
 
 1. 确认启动命令中包含 `--use-health-check`
-2. 检查服务是否在故障时正确调用了 `report_error()`
+2. 检查任务是否因应用异常直接退出
 3. 对于心跳超时检测，服务崩溃后需等待至少 120 秒
 
 ### 全局重启失败

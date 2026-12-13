@@ -78,12 +78,7 @@ class Critic(Base):
         except Exception as exc:
             error_msg = f"Critic training failed at step {self.step}: {type(exc).__name__}: {str(exc)}"
             self._logger.exception(error_msg)
-            try:
-                self.healthy.report_error.remote("critic", error_msg)
-            except Exception:
-                pass
-            if not getattr(self.config, "use_health_check", False):
-                raise
+            raise
 
     def _wait_for_rollout_data(self) -> None:
         """Block until this round's rollout data is ready and rollout is

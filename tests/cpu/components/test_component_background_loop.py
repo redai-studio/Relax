@@ -47,20 +47,10 @@ def component(request, monkeypatch):
 
 
 @pytest.mark.parametrize("health_check", [False, True])
-@pytest.mark.parametrize("report_fails", [False, True])
-async def test_component_concurrent_failure_preserves_health_policy(
-    component, health_check, report_fails, monkeypatch
-):
+async def test_component_concurrent_failure_reaches_all_callers(component, health_check):
     component.config.use_health_check = health_check
-    report_ack = threading.Event()
-    if component.role == "actor":
-        namespace = type(component)._background_run.__globals__
-        monkeypatch.setitem(namespace, "ray", Mock(get=lambda ref, timeout: report_ack.set()))
     release = threading.Event()
     error = ValueError("compute failed")
-    report_error = RuntimeError("health report failed")
-    if report_fails:
-        component.healthy.report_error.remote.side_effect = report_error
 
     def fail(*args):
         assert release.wait(5)
@@ -74,19 +64,10 @@ async def test_component_concurrent_failure_preserves_health_policy(
         await asyncio.sleep(0)
     finally:
         release.set()
-    if component.role == "actor" and health_check and not report_fails:
-        assert await asyncio.to_thread(report_ack.wait, 5)
-        assert all(not task.done() for task in tasks)
-        component._stop_event.set()
     results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 5)
-    expected = None if health_check else error
-    if component.role == "actor":
-        expected = error
-    elif report_fails and component.role != "critic":
-        expected = report_error
-    assert all(result is expected for result in results)
+    assert all(result is error for result in results)
     worker.assert_called_once()
-    component.healthy.report_error.remote.assert_called_once()
+    component.healthy.report_error.remote.assert_not_called()
     component.healthy.update_heartbeat.remote.assert_not_called()
     assert component.step == 0
     assert component.data_system_client.reset_consumption.call_count == (component.role != "critic")

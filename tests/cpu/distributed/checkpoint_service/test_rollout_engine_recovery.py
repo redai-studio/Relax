@@ -99,7 +99,7 @@ def test_update_rollout_engines_dead_engine_seed_healthy_degrades_no_raise():
 
 def test_update_rollout_engines_all_dead_raises():
     backend = _make_backend({0: object(), 1: object()}, _fixed({0, 1}))
-    with pytest.raises(RuntimeError, match="No healthy rollout engines"):
+    with pytest.raises(device_direct.InferenceUnavailableError, match="No healthy rollout engines"):
         backend._update_rollout_engines(max_retries=2, retry_interval=0)
     assert backend.rollout_engines == {}
 
@@ -381,6 +381,7 @@ def test_rollout_recovery_agrees_across_gloo_ranks(case: str, monkeypatch: pytes
             assert {item["source"] for item in records if item["op"] == "health"} == {0}
             if case == "all_unhealthy":
                 assert all(errors) and len(set(errors)) == 1, outcomes
+                assert errors[0].startswith("InferenceUnavailableError: "), errors
                 assert "health check failed" in errors[0] and "No healthy rollout engines" in errors[0], errors
                 assert not any(item["op"] != "health" for item in records), records
             elif case == "rebuild_error":

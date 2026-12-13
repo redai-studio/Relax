@@ -347,12 +347,34 @@ async def test_router_recovery_does_not_retry_after_abort_during_wait(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.ConnectError("unreachable"), httpx.RemoteProtocolError("disconnected")])
+async def test_generation_transport_failure_signals_unavailability(monkeypatch, error):
+    monkeypatch.setattr(sglang_rollout, "post", AsyncMock(side_effect=error))
+    with pytest.raises(sglang_rollout.InferenceUnavailableError) as caught:
+        await _post_generation(
+            _router_args(), SimpleNamespace(abort_event=asyncio.Event()), "http://test/generate", {}, None, False
+        )
+    assert caught.value.__cause__ is error
+
+
+@pytest.mark.asyncio
+async def test_generation_pool_timeout_does_not_establish_server_loss(monkeypatch):
+    error = httpx.PoolTimeout("client connections busy")
+    monkeypatch.setattr(sglang_rollout, "post", AsyncMock(side_effect=error))
+    with pytest.raises(httpx.PoolTimeout) as caught:
+        await _post_generation(
+            _router_args(), SimpleNamespace(abort_event=asyncio.Event()), "http://test/generate", {}, None, False
+        )
+    assert caught.value is error
+
+
+@pytest.mark.asyncio
 async def test_router_recovery_reports_persistent_503(monkeypatch):
     async def fake_post(*_args, **_kwargs):
         raise _NO_WORKERS_503()
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
-    with pytest.raises(RuntimeError, match="still has no available workers"):
+    with pytest.raises(sglang_rollout.InferenceUnavailableError, match="still has no available workers"):
         await _post_generation(
             _router_args(),
             SimpleNamespace(aborted=False, abort_event=asyncio.Event()),

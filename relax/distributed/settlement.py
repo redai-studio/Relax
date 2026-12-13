@@ -5,8 +5,39 @@
 import ray
 
 
+class InferenceUnavailableError(RuntimeError):
+    """Generation cannot proceed because the inference service is
+    unavailable."""
+
+
 class UnsafeInferenceError(RuntimeError):
     """An unknown old operation cannot participate in local recovery."""
+
+
+def is_service_failure(error: BaseException) -> bool:
+    """Only a lost service or unsafe distributed work warrants recovery.
+
+    Unwrap Ray transport envelopes only. An application error can itself chain
+    a network or storage error without losing the serving process.
+    """
+    from ray.exceptions import NodeDiedError, RayActorError, RayTaskError, WorkerCrashedError
+    from ray.serve.exceptions import DeploymentUnavailableError, ReplicaUnavailableError
+
+    while isinstance(error, RayTaskError):
+        error = error.cause
+    if isinstance(error, RayActorError):
+        return not error.actor_init_failed
+    return isinstance(
+        error,
+        (
+            WorkerCrashedError,
+            NodeDiedError,
+            DeploymentUnavailableError,
+            ReplicaUnavailableError,
+            InferenceUnavailableError,
+            UnsafeInferenceError,
+        ),
+    )
 
 
 def wait_all(refs: list, timeout: float = 600) -> list:
