@@ -37,10 +37,8 @@ _QWEN_ASSISTANT_RENDER_BLOCK = "\n".join(
         "        {%- endif %}",
     )
 )
-# In non-thinking mode the generation prompt already contains the empty
-# block. Keep real reasoning and the answer (including whitespace) intact.
 _QWEN_GENERATION_START = (
-    "        {%- set relax_prefill = relax_has_visible_thinking and enable_thinking is false and not reasoning_content %}"
+    "        {%- set relax_prefill = relax_has_visible_thinking and not reasoning_content %}"
     "{%- if relax_prefill %}{{- '\\n</think>\\n\\n' }}{%- endif %}"
     "{%- generation %}"
 )
@@ -119,6 +117,13 @@ _QWEN38_GENERATION_START = "\n".join(
         "            {{- content }}",
     )
 )
+_QWEN36_GENERATION_START = _QWEN38_GENERATION_START.replace(_QWEN38_PRESERVE_HISTORY_GATE, _QWEN_PRESERVE_HISTORY_GATE)
+_QWEN36_PREFILLED_START = _QWEN36_GENERATION_START.replace(
+    "{%- generation %}",
+    _QWEN_VISIBLE_THINKING_SET
+    + "{%- if relax_has_visible_thinking and not reasoning_content %}{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}"
+    + "{%- generation %}",
+).replace(_QWEN_PRESERVE_HISTORY_GATE, "{%- if relax_has_visible_thinking and reasoning_content %}")
 _QWEN38_UNMARKED_START = "\n".join(
     (
         f"        {_QWEN38_PRESERVE_HISTORY_GATE}",
@@ -329,9 +334,31 @@ def _patch_qwen_tool_call_content(template: str) -> tuple[str, bool]:
 
 
 @lru_cache(maxsize=32)
-def _patch_qwen_generation_markers(template: str) -> tuple[str, bool]:
+def prefills_empty_think(template: str | None) -> bool:
+    """Check Qwen's actual prompt once, keeping the existing policy for other
+    ChatML templates."""
+    if not template or "ns.last_query_index" not in template:
+        return True
+    if "add_generation_prompt" not in template or "enable_thinking" not in template:
+        return False
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    prompts, _ = render_jinja_template(
+        [[{"role": "user", "content": "Q"}]],
+        chat_template=template,
+        enable_thinking=False,
+        add_generation_prompt=True,
+    )
+    return prompts[0].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+
+@lru_cache(maxsize=32)
+def _patch_qwen_generation_markers(template: str, prefill: bool) -> tuple[str, bool]:
     """Add HF generation markers around Qwen assistant output when safe."""
     if HAS_GENERATION_MARKER(template):
+        # Qwen3.6 marks the entire empty block. Keep its native end marker and trailing newline.
+        if prefill and _QWEN36_GENERATION_START in template:
+            return template.replace(_QWEN36_GENERATION_START, _QWEN36_PREFILLED_START, 1), True
         return template, False
 
     render_blocks = (
@@ -343,6 +370,10 @@ def _patch_qwen_generation_markers(template: str) -> tuple[str, bool]:
         if render_count != 1:
             continue
 
+        if not prefill:
+            generation_render_block = generation_render_block.replace(
+                _QWEN_GENERATION_START, "        {%- set relax_prefill = false %}{%- generation %}"
+            )
         render_pos = template.find(render_block)
         patched = template[:render_pos] + generation_render_block + template[render_pos + len(render_block) :]
         end_pos = patched.find(_QWEN_ASSISTANT_END, render_pos + len(generation_render_block))
@@ -395,8 +426,9 @@ def try_patch_qwen_chat_template(
     if preserve_thinking is None and _has_learnable_historical_thinking(sample):
         resolved_kwargs["preserve_thinking"] = True
 
-    if _assistant_generation_mask_matches_sample(sample):
-        patched_template, generation_changed = _patch_qwen_generation_markers(patched_template)
+    if _assistant_generation_mask_matches_sample(sample) or HAS_GENERATION_MARKER(patched_template):
+        prefill = resolved_kwargs.get("enable_thinking") is False and prefills_empty_think(patched_template)
+        patched_template, generation_changed = _patch_qwen_generation_markers(patched_template, prefill)
         changed = changed or generation_changed
 
     return TemplatePatchResult(

@@ -45,6 +45,7 @@ from relax.engine.sft.dataset.glm_chat_template_patch import (
 from relax.engine.sft.dataset.minimax_chat_template_patch import _ASSISTANT_LEARN, try_patch_minimax_chat_template
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     is_qwen38_chat_template,
+    prefills_empty_think,
     split_qwen38_leading_thinking,
     supports_batched_qwen_chat_template,
     try_patch_qwen_chat_template,
@@ -1051,7 +1052,7 @@ def _render_per_message_fallback(
             if dialect is _CHATML and not (mask_reasoning and reasoning and reasoning.strip()):
                 if ignore_empty_think:
                     think_end = _empty_think_region_end(rendered_text, content_start, span_end)
-                elif extra_kwargs.get("enable_thinking") is False:
+                elif extra_kwargs.get("enable_thinking") is False and prefills_empty_think(effective_template):
                     # Preserve whitespace belonging to the answer after the exact prefill.
                     for prefix in (_NON_THINKING_PREFIX, "<think></think>"):
                         if rendered_text.startswith(prefix, content_start):

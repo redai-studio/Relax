@@ -155,8 +155,10 @@ def test_minimax_disabled_thinking_prefills_only_the_prompt(tmp_path, minimax_to
     )
     [(prompt, reference, _)] = render_eval_prompts(config)
     assert reference == "Answer"
-    assert prompt.endswith("]~b]ai\n</mm:think>")
-    assert "<tool_call>crop" in prompt
+    assert prompt == (
+        "user\nQ<eos>]~b]ai\n</mm:think>]<]minimax[>[<tool_call>crop]<]minimax[>[</tool_call><eos>\n"
+        "tool\nresult<eos>]~b]ai\n</mm:think>"
+    )
     sample = CanonicalSample(
         messages=[CanonicalMessage(**msg, learn=msg["role"] in ("assistant", "function_call")) for msg in messages],
         metadata={**metadata, "source_dataset": "test", "row_index": 0},

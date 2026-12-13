@@ -12,8 +12,12 @@ from relax.models.minimax_m31.bridge import MiniMaxM31Bridge, MiniMaxM31ModelPro
 from relax.models.minimax_m31.vlm import MiniMaxM31VLModel  # noqa: E402
 
 
-@pytest.mark.parametrize(("sparse", "gate_dtype"), [(False, torch.float32), (True, torch.bfloat16)])
-def test_minimax_router_precision_survives_bridge_pre_wrap(monkeypatch, sparse, gate_dtype):
+@pytest.mark.parametrize(
+    ("sparse", "legacy_factory", "gate_dtype"),
+    [(False, False, torch.float32), (False, True, torch.float32), (True, False, torch.bfloat16)],
+)
+def test_minimax_router_precision_survives_bridge_pre_wrap(monkeypatch, sparse, legacy_factory, gate_dtype):
+    from megatron.bridge.models.minimax_m3.minimax_m3_bridge import MiniMaxM3VLModelProvider
     from megatron.core.transformer.module import Float16Module
     from megatron.core.transformer.moe.router import TopKRouter
 
@@ -21,21 +25,26 @@ def test_minimax_router_precision_survives_bridge_pre_wrap(monkeypatch, sparse, 
 
     text = SimpleNamespace(
         torch_dtype=torch.bfloat16,
-        num_hidden_layers=1,
+        num_hidden_layers=2,
         hidden_size=4,
         intermediate_size=8,
         num_attention_heads=1,
         num_key_value_heads=1,
         num_local_experts=2,
         sparse_attention_config={
-            "sparse_attention_freq": [sparse],
+            "sparse_attention_freq": [sparse, True],
             "use_sparse_attention": True,
             "sparse_score_type": "max",
             "sparse_disable_index_value": [True],
             "sparse_num_index_heads": 1,
         },
     )
-    provider = MiniMaxM31Bridge().provider_bridge(SimpleNamespace(config=SimpleNamespace(text_config=text)))
+    bridge = MiniMaxM31Bridge()
+    if legacy_factory:
+        # Older Bridge versions always build the base provider, even for registered subclasses.
+        bridge.PROVIDER_CLASS = MiniMaxM3VLModelProvider
+    provider = bridge.provider_bridge(SimpleNamespace(config=SimpleNamespace(text_config=text)))
+    assert provider.lightning_indexer_layers == ([] if sparse else [1])
     # Exercise Core's router without constructing a full decoder or its CUDA-only bias buffer.
     provider.moe_router_enable_expert_bias = False
     provider.perform_initialization = False

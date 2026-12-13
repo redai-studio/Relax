@@ -1042,12 +1042,25 @@ def test_qwen_legacy_tool_call_content_requires_boolean():
         try_patch_qwen_chat_template(_make_sample(), template, {"legacy_tool_call_content": "true"})
 
 
+_QWEN_SWITCHABLE_PROMPT = r"""
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is false %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- else %}
+        {{- '<think>\n' }}
+    {%- endif %}
+{%- endif %}"""
+
+
 def test_qwen_disabled_thinking_excludes_only_prefill_in_mixed_batch():
     from tokenizers import Tokenizer, models
     from transformers import PreTrainedTokenizerFast
 
     backend = Tokenizer(models.BPE(vocab={chr(i): i for i in range(128)}, merges=[]))
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, chat_template=_QWEN35_RENDER_TEMPLATE)
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, chat_template=_QWEN35_RENDER_TEMPLATE + _QWEN_SWITCHABLE_PROMPT
+    )
     samples = [
         CanonicalSample(
             messages=[CanonicalMessage("user", "Q", False), CanonicalMessage("assistant", "A<|im_end|>B", True)],
@@ -1065,3 +1078,57 @@ def test_qwen_disabled_thinking_excludes_only_prefill_in_mixed_batch():
     answer = "A<|im_end|>B<|im_end|>\n"
     learned = [_learned_text(*result) for result in results]
     assert learned == [answer, "\n</think>\n\n" + answer] * 2
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["thinking-only", "native-generation"])
+def test_qwen_disabled_thinking_starts_loss_at_generation_boundary(native):
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    # The compact VL template ignores enable_thinking. Qwen3.6 supplies the full
+    # empty block, but includes it inside its native generation markers.
+    if native:
+        template = (
+            r"""
+{%- set ns = namespace(last_query_index=0) %}
+{%- for message in messages %}
+    {%- set content = message.content %}
+    {%- if message.role == "assistant" %}
+        {%- set reasoning_content = '' %}
+        {{- '<|im_start|>' + message.role + '\n' }}
+        {%- generation %}
+        {%- if (preserve_thinking is defined and preserve_thinking is true) or (loop.index0 > ns.last_query_index) %}
+            {{- '<think>\n' + reasoning_content + '\n</think>\n\n' + content }}
+        {%- else %}
+            {{- content }}
+        {%- endif %}
+        {{- '<|im_end|>' }}
+        {%- endgeneration %}
+        {{- '\n' }}
+    {%- else %}
+        {{- '<|im_start|>user\n' + content + '<|im_end|>\n' }}
+    {%- endif %}
+{%- endfor %}"""
+            + _QWEN_SWITCHABLE_PROMPT
+        )
+    else:
+        template = _QWEN3_COMPACT_RENDER_TEMPLATE.replace(
+            '    {%- if message.role == "assistant" %}',
+            r"""    {%- if message.role == "user" %}
+        {{- '<|im_start|>user\n' + content + '<|im_end|>\n' }}
+    {%- elif message.role == "assistant" %}""",
+        ).replace(
+            "template-end", r"{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n<think>\n' }}{%- endif %}"
+        )
+    backend = Tokenizer(models.BPE(vocab={chr(i): i for i in range(128)}, merges=[]))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, chat_template=template)
+    kwargs = {"enable_thinking": False, "preserve_thinking": True}
+    for history in ([], [CanonicalMessage("user", "old", False), CanonicalMessage("assistant", "old answer", False)]):
+        messages = [*history, CanonicalMessage("user", "Q", False), CanonicalMessage("assistant", "A", True)]
+        sample = CanonicalSample(messages=messages, metadata={"source_dataset": "test", "row_index": 0})
+        prompt = tokenizer.apply_chat_template(
+            [vars(m) for m in messages[:-1]], add_generation_prompt=True, tokenize=False, **kwargs
+        )
+        ids, mask = render_with_loss_mask(sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs)
+        assert "".join(map(chr, ids.tolist())) == prompt + ("A" if native else "\n</think>\n\nA") + "<|im_end|>\n"
+        assert _learned_text(ids, mask) == ("A<|im_end|>" if native else "\n</think>\n\nA<|im_end|>\n")

@@ -154,8 +154,12 @@ class MiniMaxM31Bridge(MiniMaxM3Bridge):
         hf_config = hf_pretrained.config
         sparse = _get_msa_config(hf_config)
         provider = super().provider_bridge(hf_pretrained)
-        if sparse is None:
+        if sparse is None and isinstance(provider, _MiniMaxM3Provider):
             return provider
+        # Older Bridge factories instantiate the upstream class directly, bypassing the registered provider.
+        provider_values = {f.name: getattr(provider, f.name) for f in fields(MiniMaxM3VLModelProvider) if f.init}
+        if sparse is None:
+            return _MiniMaxM3Provider(**provider_values)
         if getattr(hf_config, "quantization_config", None):
             raise ValueError(
                 "MiniMax-M3.1-Flash SFT requires a BF16 checkpoint. Run scripts/tools/convert_minimax_m3_to_bf16.py."
@@ -167,7 +171,6 @@ class MiniMaxM31Bridge(MiniMaxM3Bridge):
             or sparse["sparse_num_index_heads"] != provider.num_query_groups
         ):
             raise ValueError("Unsupported MiniMax-M3.1-Flash sparse-attention configuration.")
-        provider_values = {f.name: getattr(provider, f.name) for f in fields(MiniMaxM3VLModelProvider) if f.init}
         provider_values["lightning_indexer_layers"] = []
         provider_values["transformer_layer_spec"] = minimax_m31_block_spec
         # The native 200064 rows divide evenly across TP 1/2/4. Extra rows change the policy softmax.
