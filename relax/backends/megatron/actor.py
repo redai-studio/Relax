@@ -691,6 +691,14 @@ class MegatronTrainRayActor(TrainRayActor):
             ),
             single_tag=None if args.enable_weights_backuper else "actor",
             shared_cpu_buffers=shared_cpu_buffers,
+            pack_host_tags=(
+                ("actor",)
+                if args.use_shard_p2p_weight_sync
+                and args.colocate
+                and not getattr(args, "sglang_enable_dp_attention", False)
+                and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA
+                else ()
+            ),
         )
         self._active_model_tag: str | None = "actor"
         # Only the DCS actor snapshot may stay on device; other roles stay on host.
@@ -940,7 +948,10 @@ class MegatronTrainRayActor(TrainRayActor):
                     if isinstance(module, MoKMegakernel):
                         module.invalidate_storage_cache()
         if not keep_process_groups:
-            destroy_process_groups()
+            if getattr(getattr(self, "weight_updater", None), "_use_shard_p2p", False):
+                destroy_process_groups(defer_delay=True)
+            else:
+                destroy_process_groups()
 
         self._train_state_offloader.offload()
 
@@ -2533,7 +2544,7 @@ class MegatronTrainRayActor(TrainRayActor):
             data_fields=data_fields,
             rollout_id=rollout_id,
             token_budget=token_budget,
-            max_stream_stall_s=getattr(self.args, "streaming_tq_stall_timeout_s", 7200),
+            max_stream_stall_s=self.args.streaming_tq_stall_timeout_s,
             loss_scale=1.0,  # forward-only: __loss_scale__ is unused
             # streaming=True drained predicate; PP=1 here (see _use_streaming_fwd) so
             # all_consumed's PP reduction is harmless.
@@ -3128,7 +3139,10 @@ class MegatronTrainRayActor(TrainRayActor):
         if reconnect_rollout_engines:
             self.sleep()
         elif self.args.offload_train and not self._keep_train_process_groups:
-            destroy_process_groups()
+            if getattr(getattr(self, "weight_updater", None), "_use_shard_p2p", False):
+                destroy_process_groups(defer_delay=True)
+            else:
+                destroy_process_groups()
         if retain_actor_weights:
             # Retention replaces sleep(): the committed CPU snapshot is now
             # safe for local rollout recovery without waking the Actor.
@@ -3147,7 +3161,7 @@ class MegatronTrainRayActor(TrainRayActor):
         # all GPUs during generate in shared-bundles mode).
         if retain_actor_weights:
             calls = [self.rollout_manager.onload_kv.remote]
-            if self.genrm_manager and not getattr(self.args, "defer_reward_to_post_process", False):
+            if self.genrm_manager and not self.args.defer_reward_to_post_process:
                 calls.extend(manager.onload.remote for manager in self.genrm_manager)
             run_rank0_rpc_calls(calls, get_gloo_group())
         elif self.args.offload_rollout:
@@ -3408,7 +3422,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     data_fields=data_fields,
                     rollout_id=rollout_id,
                     token_budget=token_budget,
-                    max_stream_stall_s=getattr(self.args, "streaming_tq_stall_timeout_s", 7200),
+                    max_stream_stall_s=self.args.streaming_tq_stall_timeout_s,
                     loss_scale=loss_scale,
                     # PP-collective-free PER-WINDOW end-of-stream check: the
                     # streaming PP schedule pulls per-stage at different schedule

@@ -72,7 +72,7 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(
     actor = object.__new__(module.HfWeightIteratorBridge)
     actor.__dict__.update(
         args=SimpleNamespace(update_weight_buffer_size=4),
-        param_filter=WeightSyncFilter(SimpleNamespace(), []),
+        param_filter=WeightSyncFilter(SimpleNamespace(qwen_ple_skip_frozen_sync=False), []),
         _bridge_converter=converter,
         lora_merge_mode=False,
         _non_expert_buckets=[infos],

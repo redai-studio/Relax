@@ -30,7 +30,7 @@ set -eo pipefail
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
-export EXP_NAME="${EXP_NAME:-kimi-k3-full-lora-sft-pokemon-zh-blackwell-280g-gpu64-bridge}"
+export EXP_NAME="${EXP_NAME:-kimi-k3-full-lora-sft-pokemon-zh-blackwell-gpu64-bridge}"
 # Produce an early adapter checkpoint for conversion validation.
 export NUM_STEPS="${NUM_STEPS:-1}"
 export SAVE_INTERVAL="${SAVE_INTERVAL:-1}"

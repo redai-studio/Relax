@@ -278,7 +278,9 @@ def _gloo_recovery_worker(rank: int, world_size: int, rendezvous: str, topology:
         initialized = True
         backend = object.__new__(module.DeviceDirectBackend)
         backend.role_info = object()
-        backend.args = SimpleNamespace(rollout_num_gpus_per_engine=1, hybrid=False, offload_rollout=False)
+        backend.args = SimpleNamespace(
+            rollout_num_gpus_per_engine=1, hybrid=False, offload_rollout=False, qwen_ple_skip_frozen_sync=False
+        )
         backend.param_filter = module.WeightSyncFilter(backend.args, [])
         backend.param_filter.patterns.append(re.compile(r"^sentinel$"))
         backend.param_filter.complete(("rollout", "raw"))

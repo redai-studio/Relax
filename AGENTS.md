@@ -93,7 +93,8 @@ configs/env.yaml         运行时环境配置
 CRITICAL: 以下规则不可违反。
 
 - 禁止通配导入、硬编码密钥/路径/端点
-- 禁止跳过 pre-commit hooks
+- 禁止跳过 pre-commit hooks。Gitleaks、Ruff 等静态检查报错时，优先修复触发问题的代码或文档。
+- 默认禁止添加行内忽略、扩大白名单或放宽检查规则。如果修复涉及兼容性、正确性等取舍，先向用户说明影响并询问，再按确认的方案处理。
 - 禁止猜测集群配置或重建 CUDA/驱动栈
 - 调试时直接修改 `scripts/training/` 下的训练脚本来调整参数，启动入口遵循下方 Configuration & Launching 规则
 - 禁止做与目标无关的代码改动，如 code format 等

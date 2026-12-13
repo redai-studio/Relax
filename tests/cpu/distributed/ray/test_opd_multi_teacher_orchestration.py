@@ -73,6 +73,8 @@ def _base_args(**overrides):
         opd_teacher_routes=None,
         opd_teacher_delta_dir=None,
         resource={"actor": [1, 16], "rollout": [1, 8], "teacher": [1, 8]},
+        autoscaler_config=None,
+        rollout_engine_class_path=None,
     )
     defaults.update(overrides)
     return Namespace(**defaults)

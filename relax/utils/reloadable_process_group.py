@@ -152,6 +152,7 @@ def monkey_patch_torch_dist(args: Namespace | None = None):
 
 class ReloadableProcessGroup(torch.distributed.ProcessGroup):
     GROUPS = {}
+    _RELOAD_COOLDOWN_DEADLINE: dict[int, float] = {}
 
     def __init__(self, group, ranks):
         super().__init__(
@@ -171,7 +172,7 @@ class ReloadableProcessGroup(torch.distributed.ProcessGroup):
         return getattr(self.group, name)
 
     @staticmethod
-    def destroy_process_groups(post_destroy_delay: float = 2.0, *, force: bool = False):
+    def destroy_process_groups(post_destroy_delay: float = 2.0, *, force: bool = False, defer_delay: bool = False):
         pid = os.getpid()
         destroyed_count = 0
         for reloadable_group in ReloadableProcessGroup.GROUPS.get(pid, []):
@@ -194,13 +195,25 @@ class ReloadableProcessGroup(torch.distributed.ProcessGroup):
             reloadable_group.group = None
 
         if destroyed_count > 0 and post_destroy_delay > 0:
-            # Wait for OS to release NCCL socket ports (TCP TIME_WAIT),
-            # preventing "Address already in use" on subsequent reload.
-            logger.info(
-                f"Destroyed {destroyed_count} process groups, waiting {post_destroy_delay}s "
-                "for NCCL socket port release"
-            )
-            time.sleep(post_destroy_delay)
+            if defer_delay:
+                # Defer the TCP TIME_WAIT cooldown until a subsequent reload actually
+                # recreates a destroyed communicator; rollout sync/generation naturally
+                # spans far longer than 2s so the wait becomes 0s on steady steps.
+                deadline = time.monotonic() + post_destroy_delay
+                prev = ReloadableProcessGroup._RELOAD_COOLDOWN_DEADLINE.get(pid, 0.0)
+                ReloadableProcessGroup._RELOAD_COOLDOWN_DEADLINE[pid] = max(prev, deadline)
+                logger.info(
+                    f"Destroyed {destroyed_count} process groups, deferring {post_destroy_delay}s "
+                    "NCCL socket port release cooldown until next reload"
+                )
+            else:
+                # Wait for OS to release NCCL socket ports (TCP TIME_WAIT),
+                # preventing "Address already in use" on subsequent reload.
+                logger.info(
+                    f"Destroyed {destroyed_count} process groups, waiting {post_destroy_delay}s "
+                    "for NCCL socket port release"
+                )
+                time.sleep(post_destroy_delay)
 
     @staticmethod
     def reload_process_groups(
@@ -212,6 +225,14 @@ class ReloadableProcessGroup(torch.distributed.ProcessGroup):
         pid = os.getpid()
         reloadable_groups = ReloadableProcessGroup.GROUPS.get(pid, []) if process_groups is None else process_groups
         logger.info(f"Reloading {len(reloadable_groups)} process groups in pid {pid}")
+        if any(rg.group is None for rg in reloadable_groups):
+            deadline = ReloadableProcessGroup._RELOAD_COOLDOWN_DEADLINE.pop(pid, 0.0)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                logger.info(
+                    f"Waiting remaining {remaining:.2f}s for NCCL socket port release before reloading process groups"
+                )
+                time.sleep(remaining)
         old_new_group = old_new_group_dict.get(pid)
         for idx, reloadable_group in enumerate(reloadable_groups):
             if reloadable_group.group is not None:
@@ -397,13 +418,15 @@ def _should_skip_reload_and_destroy() -> bool:
     return device_utils.is_klx() or _skip_reload_for_fsdp
 
 
-def destroy_process_groups(post_destroy_delay: float = 2.0, *, force: bool = False):
+def destroy_process_groups(post_destroy_delay: float = 2.0, *, force: bool = False, defer_delay: bool = False):
     """Release offloaded groups; force also releases retained sync groups."""
     if _should_skip_reload_and_destroy():
         return
     if device_utils.is_npu_available:
         post_destroy_delay = 0.0
-    ReloadableProcessGroup.destroy_process_groups(post_destroy_delay=post_destroy_delay, force=force)
+    ReloadableProcessGroup.destroy_process_groups(
+        post_destroy_delay=post_destroy_delay, force=force, defer_delay=defer_delay
+    )
 
 
 def reload_process_groups(

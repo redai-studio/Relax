@@ -51,7 +51,7 @@ POKEMON_DATA_DIR="${POKEMON_DATA_DIR:-${DATA_DIR:-}}"
 : "${POKEMON_DATA_DIR:?Set DATA_DIR or POKEMON_DATA_DIR to the shared dataset directory}"
 PROMPT_DATA="['${POKEMON_DATA_DIR}/pokemon_gpt4o_zh.parquet']"
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/kimi-k3-pokemon}"
-EXP_NAME="${EXP_NAME:-kimi-k3-full-sft-pokemon-zh-blackwell-280g-gpu128-bridge}"
+EXP_NAME="${EXP_NAME:-kimi-k3-full-sft-pokemon-zh-blackwell-gpu128-bridge}"
 NUM_STEPS="${NUM_STEPS:-200}"
 # 8192 * CP4 = 32768-token packing budget, as validated on the 64-GPU run.
 MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-8192}"

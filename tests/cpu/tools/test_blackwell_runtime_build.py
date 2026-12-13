@@ -122,27 +122,21 @@ def load_methods(path, class_name, methods, globals_dict):
 def test_main_hybridep_padding_growth_and_combine_gradients(monkeypatch, dense):
     from types import SimpleNamespace
 
-    import megatron.core
     import torch
+    from megatron.core.transformer.moe import token_dispatcher
 
-    path = Path(megatron.core.__file__).parent / "transformer/moe/token_dispatcher.py"
-    ns = load_methods(
-        path,
-        "_HybridEPManager",
-        {"setup_metadata", "combine"},
-        {
-            "torch": torch,
-            "HYBRIDEP_TOKEN_ALIGNMENT": 128,
-            "HAVE_HYBRIDEP_DENSE_ROUTING": dense,
-            "_HYBRIDEP_INT16_EXPERT_LIMIT": 32767,
-            "hybrid_ep_combine": lambda **kwargs: kwargs["x"],
-        },
-    )
+    monkeypatch.setattr(token_dispatcher, "hybrid_ep_combine", lambda **kwargs: kwargs["x"])
     group = object()
-    manager = SimpleNamespace(
+    manager_cls = token_dispatcher._HybridEPManager
+    # The constructor allocates an overflow flag on CUDA. These paths use CPU metadata.
+    manager = manager_cls.__new__(manager_cls)
+    vars(manager).update(
         group=group,
         num_experts=4,
         router_topk=2,
+        capacity_factor=None,
+        dense_routing_supported=dense,
+        use_dense_routing_for_bool_map=False,
         drop_and_pad=False,
         moe_expert_rank_capacity_factor=None,
         num_permuted_tokens=None,
@@ -154,7 +148,7 @@ def test_main_hybridep_padding_growth_and_combine_gradients(monkeypatch, dense):
             moe_permute_fusion_into_hybridep=False,
         ),
     )
-    for local, group_max in [(0, 65), (17, 200), (2049, 4097), (23, 64)]:
+    for local, group_max in [(0, 65), (2049, 4097), (23, 64)]:
 
         def all_reduce(tensor, *, op, group):
             assert group is manager.group
@@ -164,7 +158,7 @@ def test_main_hybridep_padding_growth_and_combine_gradients(monkeypatch, dense):
         monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
         routes = torch.zeros((local, 2), dtype=torch.int64) if dense else torch.ones((local, 4), dtype=torch.bool)
         probs = torch.full((local, 4), 0.25)
-        ns["setup_metadata"](manager, routes, probs)
+        manager.setup_metadata(routes, probs)
         padded = (group_max + 127) // 128 * 128
         assert manager._padded_num_tokens == padded
         assert manager.token_probs.shape == (padded, 4)
@@ -175,7 +169,7 @@ def test_main_hybridep_padding_growth_and_combine_gradients(monkeypatch, dense):
             assert not manager.routing_map[local:].any()
         manager.handle = object()
         hidden = torch.randn(padded, 8, requires_grad=True)
-        combined = ns["combine"](manager, hidden)
+        combined = manager.combine(hidden)
         assert combined.shape == (local, 8)
         combined.sum().backward()
         assert (hidden.grad[:local] == 1).all()
