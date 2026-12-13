@@ -17,6 +17,12 @@ from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 from relax.utils import device as device_utils
 from relax.utils import megatron_bridge_utils
+from relax.utils.agentic_obs.weight_publication import (
+    begin_publication,
+    commit_publication,
+    observe_install_result,
+    publication_label,
+)
 from relax.utils.device import make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.logging_utils import get_logger
@@ -722,6 +728,8 @@ class UpdateWeightFromTensor:
             )
             self._ipc_allocator_version = self.weight_version
 
+        begin_publication(self)
+
         # Pause/flush must cover both IPC and distributed-broadcast engines,
         # otherwise NCCL-path engines see torn reads and stale radix-KV cache.
         all_engines = list(self.rollout_engines) + list(self.distributed_rollout_engines)
@@ -732,7 +740,8 @@ class UpdateWeightFromTensor:
             if self._route_experts or retained:
                 self._call_engines_and_wait(all_engines, method, **kwargs)
             elif rank == 0:
-                ray.get([getattr(engine, method).remote(**kwargs) for engine in all_engines])
+                results = ray.get([getattr(engine, method).remote(**kwargs) for engine in all_engines])
+                observe_install_result(self, results)
 
         # Explicit expert routing uses post-processing instead of an update session.
         explicit_expert_routing = self._route_experts and not getattr(self, "_auto_expert_routing", False)
@@ -848,7 +857,8 @@ class UpdateWeightFromTensor:
         if not explicit_expert_routing:
             call_engines("end_weight_update")
         if self._route_experts or self._hf_weight_iterator.param_filter.active:
-            call_engines("update_weight_version", weight_version=str(self.weight_version))
+            call_engines("update_weight_version", weight_version=publication_label(self))
+        commit_publication(self)
         if not defer_generation and (self._route_experts or not retained):
             call_engines("continue_generation")
         dist.barrier(group=get_gloo_group())
@@ -871,6 +881,7 @@ class UpdateWeightFromTensor:
         rank = dist.get_rank(group=gloo_group)
         world_size = dist.get_world_size(group=gloo_group)
         self._hf_weight_iterator.param_filter.begin(("rollout",), gloo_group)
+        begin_publication(self)
 
         all_engines = list(self.rollout_engines)
         self._call_engines_and_wait(all_engines, "pause_generation")
@@ -1113,7 +1124,8 @@ class UpdateWeightFromTensor:
             getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid
         )
         self._call_engines_and_wait(all_engines, "end_weight_update")
-        self._call_engines_and_wait(all_engines, "update_weight_version", weight_version=str(self.weight_version))
+        self._call_engines_and_wait(all_engines, "update_weight_version", weight_version=publication_label(self))
+        commit_publication(self)
         if not defer_generation:
             self._call_engines_and_wait(all_engines, "continue_generation")
         dist.barrier(group=gloo_group)
@@ -1485,7 +1497,7 @@ class UpdateWeightFromTensor:
                 bucket_allocator=self._ipc_bucket_allocator,
                 ipc_gather_src=self._ipc_gather_src,
                 ipc_gather_group=self._ipc_gather_group,
-                weight_version=None if self._route_experts else self.weight_version,
+                weight_version=None if self._route_experts else publication_label(self),
                 dispatch_errors=dispatch_errors,
                 direct_layout=getattr(self, "_direct_expert_layout", None),
                 pack_error_group=pack_error_group,
@@ -1496,7 +1508,7 @@ class UpdateWeightFromTensor:
             refs_distributed = update_weights_from_distributed(
                 self._group_name,
                 self._model_update_groups,
-                self.weight_version,
+                publication_label(self),
                 self.distributed_rollout_engines,
                 hf_named_tensors,
             )
