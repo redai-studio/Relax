@@ -59,10 +59,9 @@ class ImageSFT(Base):
                 )
                 self.step += 1
                 self.healthy.update_heartbeat.remote("sft", self.step)
-        except Exception as exc:
+        except Exception:
             self._healthy = False
             self._logger.exception("Image SFT producer failed at step %s", self.step)
-            self.healthy.report_error.remote("sft", f"Image SFT: {type(exc).__name__}: {exc}", fatal=True)
             raise
 
     async def stop(self) -> None:

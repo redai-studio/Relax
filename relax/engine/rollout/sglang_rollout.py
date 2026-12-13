@@ -60,6 +60,7 @@ from relax.utils.data.processing_utils import (
 )
 from relax.utils.data.processor_pool import ProcessorPool, prepare_mm_inputs_for_ipc, process_sample_in_worker
 from relax.utils.http_utils import (
+    generation_transport,
     get_router_worker_urls,
     is_expected_sglang_499,
     is_router_no_available_workers,
@@ -376,24 +377,21 @@ async def _post_generation(
         if attempt and state.abort_event.is_set():
             raise GenerationAborted
         try:
-            return await post_generation_request(
-                replay_data_manager,
-                post,
-                url,
-                payload,
-                headers=headers,
-                fail_fast_no_workers=router_recovery_enabled,
-                retry_after_no_workers=bool(attempt),
-            )
-        except (httpx.NetworkError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as error:
-            raise InferenceUnavailableError("SGLang generation connection failed") from error
+            with generation_transport(retry_no_workers=router_recovery_enabled):
+                return await post_generation_request(
+                    replay_data_manager,
+                    post,
+                    url,
+                    payload,
+                    headers=headers,
+                    fail_fast_no_workers=router_recovery_enabled,
+                    retry_after_no_workers=bool(attempt),
+                )
         except httpx.HTTPStatusError as error:
             if not evaluation and is_expected_sglang_499(error):
                 raise GenerationAborted from error
             if not is_router_no_available_workers(error):
                 raise
-            if not router_recovery_enabled:
-                raise InferenceUnavailableError("SGLang router has no available workers") from error
             if state.abort_event.is_set():
                 raise GenerationAborted from error
             if attempt:

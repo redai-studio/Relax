@@ -97,6 +97,12 @@ class HealthStatus:
         fault = self._observe("get", role)
         return fault_details(fault, self._fault_source, role, self._fault_observation_error)
 
+    def record_service_failure(self, role: str) -> dict:
+        """Identify a response failure already being handled by the
+        Controller."""
+        self._observe("error", role, "reported_error")
+        return self._fault_details(role)
+
     def mark_healthy(self, role: str) -> None:
         """Mark a service as healthy.
 

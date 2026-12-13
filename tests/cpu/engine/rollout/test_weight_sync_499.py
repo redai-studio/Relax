@@ -224,8 +224,9 @@ async def test_eval_delegate_skips_reference_capture_and_keeps_sglang_499_visibl
 
 
 @pytest.mark.asyncio
-async def test_standard_post_keeps_unrelated_499_visible(monkeypatch):
-    error = _status_error(499, body={"error": {"message": "upstream closed"}})
+@pytest.mark.parametrize("status", [499, 502, 503])
+async def test_standard_post_preserves_unrecognized_http_errors(monkeypatch, status):
+    error = _status_error(status, body={"error": {"message": "upstream closed"}})
 
     async def fake_post(*_args, **_kwargs):
         raise error

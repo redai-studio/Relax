@@ -75,11 +75,12 @@ from relax.agentic.session.state import (
 from relax.agentic.startup_metrics import FirstRequestMetrics
 from relax.distributed import replay_manager
 from relax.distributed.replay_manager.producer import prepare_replay_export
+from relax.distributed.settlement import InferenceUnavailableError
 from relax.engine.lora_versions.identity import VersionIdentity
 from relax.engine.lora_versions.manager import SessionKey
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.agentic_obs.writers import best_effort
-from relax.utils.http_utils import is_router_no_available_workers
+from relax.utils.http_utils import generation_transport, is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
 from relax.utils.types import get_spec_token_counts
 
@@ -322,6 +323,10 @@ def _decode_routed_experts(
         args.num_layers,
         args.moe_router_topk,
     )
+
+
+class AgenticInferenceUnavailableError(RuntimeGroupError, InferenceUnavailableError):
+    """A group failure that also signals inference service loss."""
 
 
 class AgenticChatRequestError(HTTPException):
@@ -3110,21 +3115,25 @@ class AgenticSessionShard:
                             observation.begin_attempt(ir.request_id, ir.rollout_id) if observation else None
                         )
                         try:
-                            result = await self._generation_backend.generate(
-                                input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
-                                sampling_params={**ir.sampling_params, "max_new_tokens": remaining_tokens},
-                                session_id=session.session_id,
-                                request_id=backend_request_id,
-                                image_data=ir.history_backend_image_data,
-                                audio_data=ir.history_backend_audio_data,
-                                video_data=ir.history_backend_video_data,
-                                return_logprob=group.rollout_mode == "train" or ir.logprobs,
-                                collect_score_centering=group.rollout_mode == "train",
-                                evaluation=group.rollout_mode == "eval",
-                                routed_experts_start_len=ir.referenced_route_rows,
-                                fail_fast_no_workers=router_recovery_enabled,
-                                **managed_kwargs,
-                            )
+                            with generation_transport(
+                                retry_no_workers=router_recovery_enabled and not managed_kwargs,
+                                error_type=AgenticInferenceUnavailableError,
+                            ):
+                                result = await self._generation_backend.generate(
+                                    input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
+                                    sampling_params={**ir.sampling_params, "max_new_tokens": remaining_tokens},
+                                    session_id=session.session_id,
+                                    request_id=backend_request_id,
+                                    image_data=ir.history_backend_image_data,
+                                    audio_data=ir.history_backend_audio_data,
+                                    video_data=ir.history_backend_video_data,
+                                    return_logprob=group.rollout_mode == "train" or ir.logprobs,
+                                    collect_score_centering=group.rollout_mode == "train",
+                                    evaluation=group.rollout_mode == "eval",
+                                    routed_experts_start_len=ir.referenced_route_rows,
+                                    fail_fast_no_workers=router_recovery_enabled,
+                                    **managed_kwargs,
+                                )
                             # Capture ownership before releasing the generate permit,
                             # which can await while a Session is being finalized.
                             if group.rollout_mode == "train" and not await session.replay.adopt_response(
@@ -3177,7 +3186,11 @@ class AgenticSessionShard:
                                     observation.token_count_complete = False
                                 observation_attempt.update(
                                     status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
-                                    reason_code=type(error).__name__,
+                                    reason_code=type(
+                                        error.__cause__
+                                        if isinstance(error, AgenticInferenceUnavailableError)
+                                        else error
+                                    ).__name__,
                                 )
                             if not router_unavailable:
                                 if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 400:
@@ -3206,7 +3219,9 @@ class AgenticSessionShard:
                         self._notify_state_change(group)
                         return
                 if recovery_attempt:
-                    raise RuntimeGroupError("SGLang router still has no available workers after recovery wait")
+                    raise AgenticInferenceUnavailableError(
+                        "SGLang router still has no available workers after recovery wait"
+                    )
                 wait_s = float(getattr(self.args, "router_cb_timeout_duration_secs", 60)) + 2
                 logger.warning("SGLang router has no available workers; retrying generation once after %.1fs", wait_s)
                 await asyncio.sleep(wait_s)

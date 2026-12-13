@@ -103,7 +103,7 @@ def test_unhealthy_inference_defers_only_same_live_local_worker():
         controller._restart_serve.assert_called_once_with("actor", worker)
         controller._consume_restart_cycle()
         controller._restart_serve.reset_mock()
-        controller.restart_serve("rollout", expected_state=controller._inference_recovery)
+        controller.restart_serve("rollout", source="response", expected_state=controller._inference_recovery)
         controller._restart_serve.assert_called_once_with("rollout", worker)
     finally:
         release.set()
@@ -130,7 +130,7 @@ def test_restart_requests_claim_only_one_cycle(monkeypatch):
     first.start()
     try:
         assert entered.wait(2)
-        controller.restart_serve("rollout", expected_state=controller._inference_recovery)
+        controller.restart_serve("rollout", source="response", expected_state=controller._inference_recovery)
         controller._restart_serve.assert_called_once_with("actor", None)
         assert not controller._restart_done_event.is_set()
     finally:
@@ -146,7 +146,7 @@ def test_restart_rejects_previous_recovery_state(monkeypatch):
     controller._inference_recovery = object()
     controller._restart_serve = Mock()
 
-    controller.restart_serve("rollout", expected_state=object())
+    controller.restart_serve("rollout", source="response", expected_state=object())
 
     controller._restart_serve.assert_not_called()
     assert not controller._restarting
@@ -262,7 +262,7 @@ async def test_supervisor_failure_requests_global_outside_async_loop():
     async def failed_response():
         raise InferenceUnavailableError("inference failed")
 
-    with pytest.raises(controller_module.GlobalRestartRequired) as raised:
+    with pytest.raises(controller_module.ServiceRecoveryRequired) as raised:
         await controller._supervise_service("rollout", failed_response(), asyncio.Lock())
 
     assert raised.value.role == "rollout"
@@ -407,9 +407,10 @@ def test_training_loop_requests_global_after_service_wait_returns(monkeypatch):
         coroutine.close()
         stages.append("wait")
         if len(stages) == 1:
-            raise controller_module.GlobalRestartRequired("rollout", state)
+            raise controller_module.ServiceRecoveryRequired("rollout", state)
 
-    def restart(role, *, expected_state):
+    def restart(role, *, source, expected_state):
+        assert source == "response"
         assert controller._training_wait_done.is_set()
         assert expected_state is state
         stages.append("global")

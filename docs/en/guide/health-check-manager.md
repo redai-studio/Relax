@@ -93,6 +93,10 @@ The Controller checks the exception returned by each service's `run()`. With hea
 
 Checkpoint and dataset cursor write failures, invalid data, scoring errors and other application exceptions stop training with the original error. A generic timeout or an actor constructor failure alone does not trigger recovery. If the Controller receives a terminal error while another service is restarting, it acknowledges that restart and reports the terminal error without retrying training.
 
+A training failure such as a PyTorch `DistBackendError`, `DistNetworkError` or CUDA `RuntimeError` can occur while all workers are still alive. These exceptions alone stop the job. Relax does not infer worker loss from NCCL or CUDA error text. A separate report of a lost worker or a missed heartbeat still qualifies for recovery.
+
+For ordinary and agentic rollout, evaluation and SFT prediction, a lost generation connection or the router's `no_available_workers` response after applicable retries signals service loss. A generic HTTP 502 or 503 alone does not qualify. Errors in scoring and output writing stay outside this classification.
+
 The HealthChecker also polls explicit service health reports every second. Reserve `report_error()` for a known unhealthy service. A fatal report terminates the job.
 
 ### Heartbeat-Based Detection

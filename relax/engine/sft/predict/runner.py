@@ -23,7 +23,7 @@ from typing import Any
 import requests
 import torch.distributed as dist
 
-from relax.distributed.settlement import is_service_failure
+from relax.core.service_failure import is_service_failure
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils import tracking_utils
 from relax.utils.distributed_utils import get_gloo_group

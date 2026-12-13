@@ -55,6 +55,7 @@ from relax.agentic.session.service import (
     _SessionResultCell,
 )
 from relax.agentic.session.state import InflightRequest, RequestKind, SessionForest, check_messages
+from relax.core.service_failure import is_service_failure
 from relax.engine.lora_versions.manager import SessionKey
 from relax.utils.types import Sample
 from tests.cpu.engine.lora_versions.test_manager import publish
@@ -2565,6 +2566,7 @@ async def test_agentic_persistent_router_503_fails_after_one_wait(monkeypatch):
 
     assert len(calls) == 2
     assert len(failures) == 1 and isinstance(failures[0], RuntimeGroupError)
+    assert is_service_failure(failures[0])
     assert not ir.backend_started
     assert not adapter._requests
 
@@ -2670,6 +2672,7 @@ async def test_shard_response_loss_aborts_original_wire_id_and_retains_failed_cl
     assert len(generated) == 1
     assert aborted
     assert isinstance(session.result_cell.payload, RuntimeGroupError)
+    assert is_service_failure(session.result_cell.payload)
     assert session.live_irs == ({ir} if abort_failures else set())
     if abort_failures:
         assert ir.backend_started
@@ -3186,6 +3189,7 @@ async def test_managed_generation_transport_error_aborts_and_ends_session():
     await asyncio.wait_for(task, 2)
     backend.generate.assert_awaited_once()
     assert isinstance(session.result_cell.payload, RuntimeGroupError)
+    assert is_service_failure(session.result_cell.payload)
     assert session.session_id not in shard._session_records
     while shard._agent_cleanup_tasks:
         await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks)), 2)

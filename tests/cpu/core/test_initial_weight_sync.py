@@ -22,13 +22,13 @@ ROOT = Path(__file__).resolve().parents[3]
 
 def restart_required_type():
     tree = ast.parse((ROOT / "relax/core/controller.py").read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "GlobalRestartRequired")
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ServiceRecoveryRequired")
     namespace = {"Any": object}
     exec(compile(ast.Module(body=[cls], type_ignores=[]), "controller.py", "exec"), namespace)
-    return namespace["GlobalRestartRequired"]
+    return namespace["ServiceRecoveryRequired"]
 
 
-GlobalRestartRequired = restart_required_type()
+ServiceRecoveryRequired = restart_required_type()
 
 
 def extract_method(relative_path, class_name, name, namespace):
@@ -127,7 +127,7 @@ class InitialWeightSyncTests(unittest.TestCase):
         namespace = {
             "asyncio": asyncio,
             "GlobalStartup": GlobalStartup,
-            "GlobalRestartRequired": GlobalRestartRequired,
+            "ServiceRecoveryRequired": ServiceRecoveryRequired,
             "DatasetStateMismatchError": DatasetStateMismatchError,
             "EvalJudgeError": EvalJudgeError,
             "ROLES": roles,

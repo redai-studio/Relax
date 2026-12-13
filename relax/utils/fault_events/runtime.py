@@ -530,14 +530,18 @@ class FaultEventRuntime:
             if not self._enqueue(self._draft(fault, kind, reason, event_id, recovery)):
                 self._increment("_lost")
 
-    def plan_recovery(self, role: str, mode: str, config: Namespace, roles: Collection[str]) -> Recovery | None:
+    def plan_recovery(
+        self, role: str, mode: str, config: Namespace, roles: Collection[str], *, response_fault: dict | None = None
+    ) -> Recovery | None:
         """Freeze configured operations before the old controller is torn
         down."""
         try:
             if type(mode) is not str or mode not in ("local", "global"):
                 raise ValueError("INVALID_RECOVERY: mode must be local or global")
             plan = global_plan(config, roles) if mode == "global" else None
-            return self._admit_recovery(service_role(role), mode, int(expected_evidence(mode, config, roles)), plan)
+            return self._admit_recovery(
+                service_role(role), mode, int(expected_evidence(mode, config, roles)), plan, response_fault
+            )
         except Exception:
             self.note_unknown()
             return None
@@ -565,7 +569,9 @@ class FaultEventRuntime:
             self.note_unknown()
             return None
 
-    def _admit_recovery(self, role: str, mode: str, expected: int, plan: RecoveryPlan | None) -> Recovery | None:
+    def _admit_recovery(
+        self, role: str, mode: str, expected: int, plan: RecoveryPlan | None, response_fault: dict | None = None
+    ) -> Recovery | None:
         return self._call(
             self._start_recovery,
             role,
@@ -575,6 +581,7 @@ class FaultEventRuntime:
             tuple(new_id() for _ in range(_MAX_MEMBERS)),
             tuple(new_id() for _ in range(2 * _MAX_MEMBERS)) if mode == "local" else (),
             plan,
+            response_fault,
         )
 
     def _start_recovery(
@@ -586,6 +593,7 @@ class FaultEventRuntime:
         event_ids: tuple[str, ...],
         local_event_ids: tuple[str, ...],
         plan: RecoveryPlan | None,
+        response_fault: dict | None,
     ) -> Recovery | None:
         if (
             self._snapshot_invalid.is_set()
@@ -602,6 +610,15 @@ class FaultEventRuntime:
             self.note_unknown()
             return None
         active = {fault.fault_id for recovery in self._recoveries.values() for fault in recovery.members}
+        if response_fault is not None:
+            # Health snapshots exclude response-only failures. Publish and claim
+            # the identity under one lock so a poll cannot remove it in between.
+            fault = FaultContext.from_dict(response_fault["fault"])
+            if fault.role != role:
+                raise ValueError("INVALID_FAULT")
+            contexts = self._parse_contexts(response_fault.get("trace_contexts"), (fault,))
+            if not self._observe_fault(fault, contexts):
+                return None
         candidates = []
         for fault in self._snapshot:
             publication = self._publications.get((fault.source_generation, fault.role))

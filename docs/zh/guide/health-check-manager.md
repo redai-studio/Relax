@@ -93,6 +93,10 @@ Controller 检查各服务 `run()` 返回的异常。启用健康检查后，运
 
 保存 checkpoint 或数据游标失败、数据无效、评分失败等应用异常会终止训练并保留原始错误。普通超时或 Actor 初始化失败本身不会触发恢复。如果 Controller 收到这些错误时另一个服务正在重启，它会等待并确认本次重启结果，随后上报原始错误并退出。
 
+训练时，Worker 仍在运行也可能抛出 PyTorch 的 `DistBackendError`、`DistNetworkError` 或 CUDA `RuntimeError`。单独收到这些异常会终止任务。Relax 不会根据 NCCL 或 CUDA 报错文本推断 Worker 失联。独立检测到的 Worker 失联或心跳超时仍可触发恢复。
+
+普通 Rollout、Agentic Rollout、评估和 SFT 预测共用生成请求的故障判定。连接中断或按原策略重试后路由仍返回 `no_available_workers` 时，框架会标记推理服务不可用。单独的 HTTP 502、503 状态码不足以触发恢复。评分和写出结果时的连接异常不参与这项判定。
+
 HealthChecker 还会每秒轮询一次服务主动上报的健康状态。只有确认服务异常时才应调用 `report_error()`。标记为 fatal 的报告会终止任务。
 
 ### 心跳超时检测

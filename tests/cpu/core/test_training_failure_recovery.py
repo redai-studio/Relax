@@ -13,7 +13,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from ray.exceptions import RayActorError, RayTaskError, TaskCancelledError, WorkerCrashedError
-from ray.serve.exceptions import ReplicaUnavailableError
+from ray.serve.exceptions import ReplicaUnavailableError, RequestCancelledError
+from torch.distributed import DistBackendError, DistNetworkError
 from torch.distributed.checkpoint.api import CheckpointException
 
 from relax.components.background_loop import BackgroundLoopRunner
@@ -135,8 +136,16 @@ def test_restart_publishes_state_and_signals_on_every_exit(failure):
 
 
 @pytest.mark.parametrize("recovery_fails", [False, True])
-@pytest.mark.parametrize("old_returns", [False, True])
-def test_controller_retries_recovery_but_never_reports_failed_recovery_as_success(recovery_fails, old_returns):
+@pytest.mark.parametrize(
+    "cancel",
+    [
+        None,
+        TaskCancelledError(),
+        RequestCancelledError("serve"),
+        RayTaskError("run", "cancelled", TaskCancelledError()),
+    ],
+)
+def test_controller_retries_recovery_but_never_reports_failed_recovery_as_success(recovery_fails, cancel):
     ctrl = controller_fixture()
     calls = []
     error = ValueError("reinitialization failed")
@@ -151,8 +160,8 @@ def test_controller_retries_recovery_but_never_reports_failed_recovery_as_succes
         calls.append(1)
         if len(calls) == 1:
             ctrl.restart_serve("actor")
-            if not old_returns:
-                raise TaskCancelledError()
+            if cancel is not None:
+                raise cancel
 
     ctrl.serve_dict = {"actor": SimpleNamespace(run=service_run, role="actor")}
     if recovery_fails:
@@ -179,6 +188,10 @@ def checkpoint_error():
         ValueError("worker failed"),
         TimeoutError("application deadline"),
         RayActorError(actor_init_failed=True),
+        RayTaskError("train", "bad collective", DistBackendError("invalid argument")),
+        RayTaskError("save", "store unavailable", DistNetworkError("store disconnected")),
+        RuntimeError("CUDA error"),
+        RequestCancelledError("outside-recovery"),
         checkpoint_error(),
     ],
 )
@@ -262,19 +275,26 @@ def test_response_failure_publishes_fault_before_planning_recovery(monkeypatch):
     runtime = ctrl._fault_events = FaultEventRuntime()
     generation, seed = runtime.bind_source()
     status = HealthStatus.__ray_metadata__.modified_class(generation, seed)
-    ctrl._health_manager.status = SimpleNamespace(mark_unhealthy=SimpleNamespace(remote=status.mark_unhealthy))
+    status.mark_healthy("actor")
+    ctrl._health_manager.status = SimpleNamespace(
+        record_service_failure=SimpleNamespace(remote=status.record_service_failure)
+    )
     monkeypatch.setattr("relax.core.controller.ray.get", lambda ref, timeout: ref)
-    ctrl.serve_dict = {"actor": SimpleNamespace(run=AsyncMock(side_effect=[RayActorError(), None]), role="actor")}
-    plans = []
+    ctrl.config.advantage_estimator = "grpo"
+    ctrl._inference_recovery_timeout = 1
+    ctrl.serve_dict = {"actor": SimpleNamespace(run=AsyncMock(side_effect=RayActorError()), role="actor")}
 
-    def restart(role, worker):
-        plans.append(runtime.plan_recovery(role, "global", ctrl.config, ctrl.serve_dict))
+    def increment(role):
+        runtime.observe_snapshot(status.get_unhealthy_services(include_faults=True))
+        return 1
 
-    ctrl._restart_serve = restart
+    ctrl._health_manager.increment_restart_count = increment
+    ctrl._run_global_restart = Mock(side_effect=ctrl.serve_dict.clear)
     try:
         ctrl.training_loop()
-        assert len(plans) == 1
-        assert [fault.role for fault in plans[0].members] == ["actor"]
+        ctrl._run_global_restart.assert_called_once_with()
+        assert status.get_unhealthy_services() == []
+        assert [fault.role for fault in ctrl._fault_recovery.members] == ["actor"]
     finally:
         runtime.close()
         runtime._consumer.join(3)
@@ -307,6 +327,26 @@ def test_next_recovery_waits_until_previous_error_is_consumed():
     assert not next_cycle.is_alive()
     ctrl._restart_serve.assert_called_once_with("another role", None)
     assert ctrl._restart_error is None
+
+
+def test_health_reports_without_shared_gate_wait_for_ack_but_responses_do_not():
+    ctrl = controller_fixture()
+    ctrl._restart_serve = Mock()
+    ctrl._on_service_unhealthy("sft")
+    ctrl.restart_serve("sft", source="response", expected_state=None)
+    ctrl._restart_serve.assert_called_once_with("sft", None)
+
+    checker = threading.Thread(target=ctrl._on_service_unhealthy, args=("actor",))
+    checker.start()
+    try:
+        checker.join(0.05)
+        assert checker.is_alive()
+        ctrl._restart_serve.assert_called_once_with("sft", None)
+    finally:
+        ctrl._consume_restart_cycle()
+        checker.join(2)
+    assert not checker.is_alive()
+    ctrl._restart_serve.assert_called_with("actor", None)
 
 
 def test_successful_recovery_allows_later_independent_recovery():

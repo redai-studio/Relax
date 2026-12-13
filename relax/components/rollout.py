@@ -16,9 +16,9 @@ from ray import serve
 
 from relax.components.base import Base
 from relax.components.recovery import RecoveryGate
+from relax.core.service_failure import is_service_failure
 from relax.distributed.coordination import PeerStepBarrier
 from relax.distributed.ray.placement_group import create_rollout_manager
-from relax.distributed.settlement import is_service_failure
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
 from relax.utils.env import Envs
 from relax.utils.http_utils import _wrap_ipv6
@@ -441,12 +441,11 @@ class Rollout(Base):
         del rollout
         self._peer_barrier = peers
 
-    def _start_eval(self, rollout_id: int) -> asyncio.Future:
+    def _start_eval(self, rollout_id: int) -> None:
         ref = self.rollout_manager.eval.remote(rollout_id=rollout_id)
         task = asyncio.ensure_future(ref)
         self._eval_handlers[task] = ref
         task.add_done_callback(self._finish_eval)
-        return task
 
     def _finish_eval(self, task: asyncio.Future) -> None:
         self._eval_handlers.pop(task)
@@ -454,6 +453,17 @@ class Rollout(Base):
             error = task.exception()
             if self._eval_error is None or isinstance(error, EvalJudgeError):
                 self._eval_error = error
+
+    async def _wait_for_eval(self) -> None:
+        try:
+            if self._eval_error is not None:
+                raise self._eval_error
+            if self._eval_handlers:
+                await asyncio.gather(*(asyncio.shield(task) for task in self._eval_handlers))
+        except Exception as exc:
+            if is_service_failure(exc):
+                self._recovery_gate.fail(exc)
+            raise
 
     async def _async_run(self) -> None:
         from relax.engine.sft.runtime import is_offline_mode
@@ -464,15 +474,12 @@ class Rollout(Base):
             return
         try:
             if self.config.eval_interval is not None and self.step == 0 and not self.config.skip_eval_before_train:
-                await asyncio.shield(self._start_eval(rollout_id=0))
+                self._start_eval(rollout_id=0)
             partition_complete = None
             while True:
                 local_step = self.step
 
-                if self._eval_error is not None:
-                    raise self._eval_error
-                if self._eval_handlers:
-                    await asyncio.gather(*(asyncio.shield(task) for task in self._eval_handlers))
+                await self._wait_for_eval()
 
                 if self._stop_event.is_set():
                     self._logger.info("Rollout loop stopping by request")

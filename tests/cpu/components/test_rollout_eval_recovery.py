@@ -3,14 +3,19 @@
 import asyncio
 import logging
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from fastapi import HTTPException
+from ray.exceptions import RayError, RayTaskError
 
+from relax.components.recovery import InferenceRecoveryState, RecoveryGate
 from relax.components.rollout import Rollout
 from relax.distributed.ray.rollout import RolloutManager
+from relax.distributed.settlement import InferenceUnavailableError
 from relax.engine.rewards.async_eval import EvalJudgeError
+from relax.engine.sft.predict.runner import handle_predict
 
 
 def _manager():
@@ -134,6 +139,79 @@ async def test_inline_reward_failure_is_terminal_only_for_recovery_evaluation(mo
         await score(args, samples, evaluation=True)
     with pytest.raises(ValueError, match="reward failed"):
         await score(args, samples, evaluation=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [True, False])
+async def test_eval_generation_failure_admits_local_recovery(monkeypatch, initial):
+    async def evaluate(rollout_id):
+        error = RayTaskError("eval", "worker unavailable", InferenceUnavailableError("generation failed"))
+        raise RayError.from_bytes(error.to_bytes()).as_instanceof_cause()
+
+    rollout = _component(evaluate, Mock())
+    rollout.step = 0
+    rollout.config.inference_recovery = True
+    rollout.config.skip_eval_before_train = not initial
+    state = InferenceRecoveryState.__ray_metadata__.modified_class(has_actor_fwd=True)
+    rollout.config.inference_recovery_state = SimpleNamespace(report_error=SimpleNamespace(remote=state.report_error))
+    rollout._recovery_gate = RecoveryGate(rollout.config, "rollout")
+    monkeypatch.setattr("relax.components.recovery.ray.get", lambda ref: ref)
+    if not initial:
+        await rollout.evaluate(0)
+        await asyncio.gather(*rollout._eval_handlers, return_exceptions=True)
+
+    with pytest.raises(InferenceUnavailableError):
+        await rollout._async_run()
+    assert state.paused
+    assert state.request_recovery("rollout") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["router", "generate", "write"])
+async def test_sft_predict_reports_only_generation_connection_loss(monkeypatch, failure):
+    from relax.distributed.ray import rollout as rollout_module
+
+    manager = _manager()
+    manager.health_monitoring_resume = Mock()
+    manager.args = SimpleNamespace(
+        sglang_router_ip="router",
+        sglang_router_port=80,
+        eval_temperature=None,
+        eval_max_response_len=None,
+        eval_top_p=None,
+        lora_rank=0,
+    )
+    discover = AsyncMock(return_value=["http://worker"])
+    generate = AsyncMock(return_value={"text": "answer"})
+    monkeypatch.setattr(rollout_module, "get_router_worker_urls", discover)
+    monkeypatch.setattr(rollout_module, "post", generate)
+    if failure == "router":
+        discover.side_effect = httpx.ConnectError("router unavailable")
+    elif failure == "generate":
+        generate.side_effect = httpx.RemoteProtocolError("connection lost")
+
+    async def predict(step):
+        try:
+            await manager.generate_predict(["prompt"])
+            raise httpx.ConnectError("output write failed")
+        except Exception as error:
+            envelope = RayTaskError("run_predict", str(error), error)
+            raise RayError.from_bytes(envelope.to_bytes()).as_instanceof_cause() from error
+
+    rollout = _component(Mock(), Mock())
+    rollout.healthy = Mock()
+    rollout.config.loss_type = "sft"
+    rollout.config.offload_rollout = True
+    rollout.rollout_manager.run_predict = SimpleNamespace(remote=predict)
+    rollout.rollout_manager.offload = SimpleNamespace(remote=AsyncMock())
+    response = await handle_predict(rollout, 1)
+    assert response["status"] == "error"
+    if failure == "write":
+        assert "output write failed" in response["message"]
+        rollout.healthy.report_error.remote.assert_not_called()
+    else:
+        rollout.healthy.report_error.remote.assert_called_once_with("rollout", response["message"])
+    rollout.rollout_manager.offload.remote.assert_awaited_once()
 
 
 @pytest.mark.asyncio
