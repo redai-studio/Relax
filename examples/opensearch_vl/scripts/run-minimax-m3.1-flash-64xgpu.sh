@@ -2,8 +2,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 # MiniMax-M3.1-Flash full language SFT, frozen vision tower and projector.
-# From the repository root on a running 40-GPU Ray cluster, after data preparation:
-# bash scripts/entrypoint/ray-job.sh examples/opensearch_vl/scripts/run-minimax-m3.1-flash-40xgpu.sh
+# From the repository root on a running 64-GPU Ray cluster, after data preparation:
+# bash scripts/entrypoint/ray-job.sh examples/opensearch_vl/scripts/run-minimax-m3.1-flash-64xgpu.sh
 set -eo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
@@ -12,7 +12,7 @@ RELAX_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 : "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}"
 : "${RAY_ADDRESS:?Set RAY_ADDRESS to the Ray Jobs dashboard HTTP address}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/opensearch-vl}"
-EXP_NAME="${EXP_NAME:-minimax-m3.1-flash-opensearch-vl-32k-40xgpu}"
+EXP_NAME="${EXP_NAME:-minimax-m3.1-flash-opensearch-vl-32k-64xgpu}"
 now="$(date +%Y%m%d-%H%M%S)"
 SUBMISSION_ID="${SUBMISSION_ID:-${EXP_NAME}-${now}}"
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
@@ -56,12 +56,12 @@ SFT_ARGS=(
 )
 PARALLEL_ARGS=(
     --tensor-model-parallel-size 4
-    --pipeline-model-parallel-size 5
+    --pipeline-model-parallel-size 4
     # Three dense layers on the first stage, output projection on the last.
-    --decoder-first-pipeline-num-layers 13
-    --decoder-last-pipeline-num-layers 11
+    --decoder-first-pipeline-num-layers 16
+    --decoder-last-pipeline-num-layers 14
     --context-parallel-size 2
-    --expert-model-parallel-size 8
+    --expert-model-parallel-size 16
     --expert-tensor-parallel-size 1
     --sequence-parallel
     --moe-token-dispatcher-type alltoall
@@ -83,8 +83,6 @@ OPTIMIZER_ARGS=(
     --use-distributed-optimizer
     --optimizer-cpu-offload
     --optimizer-offload-fraction 1
-    --no-pin-cpu-params
-    --no-pin-cpu-grads
     --overlap-cpu-optimizer-d2h-h2d
     --use-precision-aware-optimizer
     --main-grads-dtype bf16
@@ -102,7 +100,7 @@ MISC_ARGS=(
     --sft-chunked-logits
     --sft-logits-chunk-size 256
     --recompute-loss-function
-    --empty-unused-memory-level 1
+    --empty-unused-memory-level 0
     --use-health-check
     --use-clearml
     --use-metrics-service
@@ -132,7 +130,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --working-dir="${WORKING_DIR}" \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train \
-    --resource '{"sft":[1,0],"actor":[1,40]}' \
+    --resource '{"sft":[1,0],"actor":[1,64]}' \
     --num-data-storage-units 1 \
     "${MODEL_ARGS[@]}" \
     "${CKPT_ARGS[@]}" \
