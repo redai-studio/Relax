@@ -206,6 +206,12 @@ def test_adapter_delta_skip_with_actor_fwd_does_not_advance_either(rollout_backe
     assert backend.weight_version == 0  # delta-skipped dual-recipient call publishes nothing
 
 
+def assert_same_dict(actual, expected):
+    """Assertion usable inside a ``lambda`` stub: raises unless equal."""
+    assert actual == expected
+    return None
+
+
 def _wire_adapter_publish(backend, monkeypatch, *, adapter_loaded, fail_receipt=None):
     """Drive the adapter-publish path with receipts that must actually be
     awaited.
@@ -374,6 +380,75 @@ def test_adapter_stamp_receipt_failure_keeps_generation_paused(rollout_backend, 
     assert not backend._lora_sync.adapter_loaded  # the receipt failed, so the push never confirmed
     assert backend._lora_sync.prev_state == {"stale": True}  # the failed push stored no snapshot
     assert backend.weight_version == 3  # the stamp failed, so the ordinal never advanced
+
+
+def test_adapter_first_sync_broadcasts_the_gathered_adapter(rollout_backend, monkeypatch):
+    """The first-sync adapter push sends the exported HF-format adapter, not
+    raw training params.
+
+    The first push rides the base publication, but what reaches the engines is
+    still an adapter payload: the bridge-exported, PP-gathered tensors whose
+    names the engine's ``LoRAManager`` can match. Broadcasting the raw
+    ``named_params_and_buffers`` dict instead would ship only this rank's TP
+    shard under Megatron names (``vp_stages.*.self_attention.linear_qkv.*``)
+    the loader cannot resolve, and the first generation batch would fail to
+    fill the LoRA buffers.
+
+    The raw params are deliberately distinct from the exported adapter, so an
+    implementation that skips the export cannot satisfy the name assertion;
+    and the ordinal must move exactly once (the entry base publication), with
+    the stamp restating it.
+    """
+    backend, _, _ = rollout_backend
+    backend.weight_version = 0
+    raw_params = {
+        "vp_stages.0.self_attention.linear_qkv.lora_a": torch.zeros(2, 2),
+        "base.weight": torch.ones(1),
+    }
+    merged_adapter = {"base_model.model.lora_A.weight": torch.full((2, 2), 2.0)}
+    backend._lora_adapter_mode = True
+    backend.args.update_weight_buffer_size = 1024
+    backend._megatron = SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: iter(raw_params.items()))
+    backend._lora_sync = SimpleNamespace(
+        base_sync_done=False,
+        adapter_loaded=False,
+        prev_state=None,
+        should_skip=lambda all_params: (False, {}),
+        export_local_adapter=lambda all_params: (
+            assert_same_dict(all_params, raw_params) or {"local.marker": torch.zeros(1)}
+        ),
+        gather_full_adapter=lambda local, all_gather: (
+            assert_same_dict(local, {"local.marker": torch.zeros(1)}) or merged_adapter
+        ),
+        config_dict=lambda: {"r": 8},
+    )
+    backend.model = []
+    backend.device = torch.device("cpu")
+    backend._model_update_groups = object()
+    backend.lock = Mock()
+    backend.lock.acquire.remote.return_value = "lock_acquired"
+    backend.lock.release.remote.return_value = "lock_released"
+    timeline, requests = [], {}
+
+    def batch_request(endpoint, payload=None, get_rank=False):
+        timeline.append(("request", endpoint))
+        requests[endpoint] = payload
+        return [("receipt", endpoint)]
+
+    backend._batch_request = batch_request
+    monkeypatch.setattr(device_direct.ray, "get", lambda refs: refs)
+    with patch.object(device_direct.dist, "broadcast"):
+        backend.update_weights_for_rollout(rollout_only=True)
+
+    payload = requests["/update_lora_from_distributed"]
+    assert payload["names"] == list(merged_adapter)  # the gathered adapter, not raw params
+    assert payload["shapes"] == [[2, 2]]
+    # The first-sync push rides the base publication: the entry advanced once
+    # (0 -> 1) and the stamp restates it — no second advance.
+    assert requests["/update_weight_version"] == {"new_version": "1", "abort_all_requests": False}
+    assert backend.weight_version == 1
+    assert backend._lora_sync.adapter_loaded  # the push confirmed, adapter mode is live
+    assert backend._lora_sync.prev_state == {}  # the fresh snapshot backed the next delta-skip
 
 
 def test_quantized_adapter_delta_does_not_restore_or_repack_frozen_base(rollout_backend):

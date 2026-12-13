@@ -1694,6 +1694,10 @@ class DeviceDirectBackend(CommBackend):
         already counted, and the collective delta-skip publishes nothing — in
         both cases ``False``, so the caller must not advance again.
 
+        Every push broadcasts the same exported HF-format adapter (bridge TP-
+        gathers each tensor, then a PP gather to rank 0); the first-sync push
+        differs only in which ordinal it stamps.
+
         Mirrors the base-weight NCCL path (``_update_bucket_weights_from_distributed``):
         rank 0 fans out metadata via ``_batch_request("/update_lora_from_distributed")``
         then broadcasts the adapter tensors ``src=0`` on ``self._model_update_groups``,
@@ -1728,18 +1732,20 @@ class DeviceDirectBackend(CommBackend):
             # the adapter it actually sampled from and read every consumption
             # age one too high.
             return False
-        # A first-sync push rides the base publication: the entry site already
-        # advanced ``weight_version`` for it and the base payload carried that
-        # ordinal, so this returns False too — the caller advances only for a
-        # post-first-sync adapter publication below.
-        if first_sync:
-            self._broadcast_adapter(all_params, new_state, stamp_ordinal=self.weight_version)
-            return False
-
-        # Export full HF-format adapter tensors (bridge TP-gathers internally), then gather across
-        # PP to rank 0 (== PP-rank 0, the group src) for a single broadcast; other ranks get None.
+        # Every push — first or later — sends the exported HF-format adapter: the
+        # bridge TP-gathers each tensor, so broadcasting raw ``all_params`` instead
+        # would ship only this rank's TP shard under Megatron names the engine's
+        # adapter loader cannot match (vp_stages.*.self_attention.linear_qkv.*),
+        # and the first generation batch would fail to fill the LoRA buffers.
         local_adapter = self._lora_sync.export_local_adapter(all_params)
         merged = self._lora_sync.gather_full_adapter(local_adapter, all_gather=False)
+        # A first-sync push rides the base publication: the entry site already
+        # advanced ``weight_version`` for it and the base payload carried that
+        # ordinal, so this stamps the current value and returns False — the caller
+        # advances only for a post-first-sync adapter publication below.
+        if first_sync:
+            self._broadcast_adapter(merged, new_state, stamp_ordinal=self.weight_version)
+            return False
         self._broadcast_adapter(merged, new_state, stamp_ordinal=self.weight_version + 1)
         return True
 
