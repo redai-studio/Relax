@@ -123,7 +123,7 @@ make docs-dev                       # 启动 VitePress 文档开发服务器
 ```
 
 - 提交遵循 Conventional Commits（`feat:`, `fix:`, `docs:`），详见 `git-commit` skill
-- 默认仅创建本地 commit。用户授权推送或创建、更新 PR 时，按 [relax-github-workflow](skills/relax-github-workflow/SKILL.md#prepare-and-publish-a-pr) 操作，发布前检查 PR 标题和正文。
+- 默认仅创建本地 commit。推送或发布须经用户授权。发布或编辑 PR 标题、正文、评论和评审前，按 [relax-github-workflow](skills/relax-github-workflow/SKILL.md#check-github-text) 检查。
 - 测试要求与执行入口统一见下方 Testing。
 
 ## Testing
