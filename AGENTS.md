@@ -131,7 +131,7 @@ make docs-dev                       # 启动 VitePress 文档开发服务器
 ```bash
 set -euo pipefail
 { printf '%s\n' "$title"; cat "$body_file"; } |
-  uvx --from nogoo9-gitleaks==8.30.1 gitleaks stdin --config .gitleaks.toml --redact --ignore-gitleaks-allow
+  uvx --from nogoo9-gitleaks==8.30.1 python .pre-commit-hooks/gitleaks_tracked.py --stdin
 ```
 
 ## Testing

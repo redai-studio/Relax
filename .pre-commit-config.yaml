@@ -86,7 +86,7 @@ repos:
         pass_filenames: false
       - id: gitleaks-commit-msg
         name: gitleaks (commit message)
-        entry: sh -c 'exec gitleaks stdin --config .gitleaks.toml --redact --verbose --ignore-gitleaks-allow < "$1"' --
+        entry: python .pre-commit-hooks/gitleaks_tracked.py --stdin
         language: python
         language_version: python3
         additional_dependencies: *gitleaks_deps
