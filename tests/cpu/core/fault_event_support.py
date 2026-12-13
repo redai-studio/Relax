@@ -251,5 +251,7 @@ def config(**kwargs):
         fully_async=True,
         hybrid=False,
         loss_type=None,
+        autoscaler_config=None,
+        enable_affinity=True,
     )
     return Namespace(**{**values, **kwargs})

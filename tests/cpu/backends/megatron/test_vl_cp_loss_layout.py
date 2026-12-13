@@ -289,6 +289,7 @@ def test_glm_packed_batch_matches_unsplit_next_token_loss(monkeypatch, cp_size, 
         sft_chunked_logits=True,
         linear_cp_mode=linear_cp_mode,
         recompute_loss_function=False,
+        sft_logits_chunk_size=1024,
         opd_log_prob_top_k=0,
     )
     monkeypatch.setattr(data, "get_args", lambda: args)

@@ -33,7 +33,7 @@ QWEN_PLE_NAME = "module.module.decoder.layers.0.per_layer_embedding.ple_embeddin
 def _backend(converter, gather, send_hf, send_raw, *, source=True, skip_base=False, control_group=None):
     backend = DeviceDirectBackend.__new__(DeviceDirectBackend)
     backend.device = torch.device("cpu")
-    backend.args = Namespace(update_weight_buffer_size=8)
+    backend.args = Namespace(update_weight_buffer_size=8, qwen_ple_skip_frozen_sync=False)
     backend.param_filter = WeightSyncFilter(backend.args, [])
     backend._raw_sync_world_size = 1
     backend._is_pp_src_rank = source
@@ -407,7 +407,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
             )
             backend = _backend(converter, gather, send_hf, send_raw, source=rank == 0)
             if skip_ple:
-                backend.param_filter = WeightSyncFilter(Namespace(), [])
+                backend.param_filter = WeightSyncFilter(Namespace(qwen_ple_skip_frozen_sync=False), [])
                 backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
             backend.role_info = SimpleNamespace(role_name="actor")
             backend.backend_type = "gloo"

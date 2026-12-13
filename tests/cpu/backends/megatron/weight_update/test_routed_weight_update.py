@@ -24,7 +24,12 @@ def module():
 def test_cpu_snapshot_recovery_reconnects_after_receiver_loses_fence(module, monkeypatch):
 
     updater = object.__new__(module.UpdateWeightFromTensor)
-    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, offload_train=False, use_direct_gpu_weight_sync=True)
+    updater.args = SimpleNamespace(
+        rollout_num_gpus_per_engine=1,
+        offload_train=False,
+        use_direct_gpu_weight_sync=True,
+        qwen_ple_skip_frozen_sync=False,
+    )
     updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = True
     updater._hf_weight_iterator = SimpleNamespace(param_filter=WeightSyncFilter(updater.args, []))
     updater.lora_enabled = updater._route_experts = False
@@ -129,7 +134,9 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
         )
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater._route_experts = True
-    updater.args = SimpleNamespace(inference_recovery=mode != "disabled", colocate=True, hybrid=mode == "hybrid")
+    updater.args = SimpleNamespace(
+        inference_recovery=mode != "disabled", colocate=True, hybrid=mode == "hybrid", qwen_ple_skip_frozen_sync=False
+    )
     updater._auto_expert_routing = automatic_bf16
     updater.lora_enabled = updater.lora_merge_mode = False
     updater.rollout_engines, updater.distributed_rollout_engines = [engine], []
@@ -234,7 +241,9 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater._route_experts = updater.lora_enabled = updater.use_distribute = False
     updater.quantization_config = {"quant_method": "compressed-tensors"}
-    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, update_weight_buffer_size=16)
+    updater.args = SimpleNamespace(
+        rollout_num_gpus_per_engine=1, update_weight_buffer_size=16, qwen_ple_skip_frozen_sync=False
+    )
     updater.rollout_engines, updater.distributed_rollout_engines = [engine], []
     updater.weight_version = 0
     updater.weights_getter = Mock(side_effect=AssertionError("retained sync read CPU backup"))

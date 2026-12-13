@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, watch } from 'vue'
+import { withBase } from 'vitepress'
 
 const props = defineProps<{
   specUrl: string
@@ -17,7 +18,7 @@ async function renderSwagger() {
   container.value.innerHTML = ''
 
   SwaggerUIBundle({
-    url: props.specUrl,
+    url: withBase(props.specUrl),
     domNode: container.value,
     presets: [
       SwaggerUIBundle.presets.apis,

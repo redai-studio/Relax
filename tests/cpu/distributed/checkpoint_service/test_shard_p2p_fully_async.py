@@ -218,7 +218,7 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
         }
     )
     be.role_info, be.model, be.model_name, be.weight_version = NS(role_name="actor"), [object()], "qwen3_5", 0
-    be.param_filter, be.device = WeightSyncFilter(NS(), []), torch.device("cpu")
+    be.param_filter, be.device = WeightSyncFilter(NS(qwen_ple_skip_frozen_sync=False), []), torch.device("cpu")
     be._use_bridge = be._is_pp_src_rank = be._use_shard_p2p = True
     be._raw_sync_world_size = be._raw_target_world_size = 1
     be._group_name, be.coordinator_url = "slime-pp_0", "http://coord.test"
@@ -774,7 +774,7 @@ def test_frozen_ple_hf_direct_preload_bit_exact_and_mismatch_fallback(tmp_path) 
     meg = "language_model.decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight"
 
     def _run(ckpt: str, tbl: torch.Tensor, custom_disp=None):
-        pf = WeightSyncFilter(NS(), [])
+        pf = WeightSyncFilter(NS(qwen_ple_skip_frozen_sync=False), [])
         pf.patterns.append(re.compile(QWEN_PLE_TABLE_PATTERN))
         kw = dict(param_filter=pf, consumers=("rollout",), hf_checkpoint=ckpt, local_weights=[(meg, tbl)])
         ok = try_preload_frozen_ple_on_rollout(

@@ -83,7 +83,7 @@ def test_default_filter_needs_no_extra_collectives(monkeypatch):
         pytest.fail("the default synchronization path must not add a collective")
 
     monkeypatch.setattr(torch.distributed, "all_reduce", unexpected)
-    policy = WeightSyncFilter(Namespace(), [])
+    policy = WeightSyncFilter(Namespace(qwen_ple_skip_frozen_sync=False), [])
     policy.begin(("rollout",), object())
     assert not policy.should_skip("anything")
 
@@ -127,7 +127,7 @@ def _ple_hf_gloo_worker(rank: int, init_method: str, ckpt_dir: str) -> None:
             rows = local.clone()
             if bad and rank == 1:
                 rows[-1] += 1.0
-            pf = WeightSyncFilter(Namespace(), [])
+            pf = WeightSyncFilter(Namespace(qwen_ple_skip_frozen_sync=False), [])
             pf.patterns.append(re.compile(QWEN_PLE_TABLE_PATTERN))
             if asym_completed and rank == 0:
                 pf.complete(("rollout",))

@@ -193,6 +193,7 @@ def _bridge_args(**overrides):
         "sft_async_prepack": False,
         "qwen38_sft_mok_packing": False,
         "task_type": "causal_lm",
+        "loss_type": "policy_loss",
         "hf_checkpoint": "fake-hf",
         "attention_backend": "flash",
         "tensor_model_parallel_size": 2,
