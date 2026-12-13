@@ -476,6 +476,7 @@ def test_separate_bridge_weight_sync_drains_export_on_all_ranks(monkeypatch, ran
     monkeypatch.setattr(distributed_sync, "connect_rollout_engines_from_distributed", connect)
 
     args = SimpleNamespace(
+        train_backend="megatron",
         megatron_to_hf_mode="bridge",
         lora_rank=lora_rank,
         lora_merge_mode=lora_rank > 0,
