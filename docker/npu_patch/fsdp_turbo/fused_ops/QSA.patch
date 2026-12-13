@@ -7375,7 +7375,7 @@ new file mode 100644
 index 000000000..f17ee6dfd
 --- /dev/null
 +++ b/attention/qsa_grouped_attention_metadata/CMakeLists.txt
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,23 @@
 +# -----------------------------------------------------------------------------------------------------------
 +# Copyright (c) 2026 Huawei Technologies Co., Ltd.
 +# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
@@ -7397,10 +7397,6 @@ index 000000000..f17ee6dfd
 +# Compiled operator directories are appended after the common UT discovery pass, so register this operator's
 +# tests explicitly to ensure build.sh -u discovers its cases.
 +if(ENABLE_TEST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
-+    add_subdirectory(tests)
-+endif()
-+
-+if(ENABLE_TEST)
 +    add_subdirectory(tests)
 +endif()
 diff --git a/attention/generic_block_sparse_attention_metadata/op_host/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/op_host/CMakeLists.txt
@@ -8216,7 +8212,7 @@ new file mode 100644
 index 000000000..f670cf003
 --- /dev/null
 +++ b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/__init__.py
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +"""Precompiled Qwen38 grouped QSA and fused HC operators."""
 diff --git a/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/_runtime.py b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/_runtime.py
 new file mode 100644
