@@ -10,6 +10,10 @@ _VISION_START = "]<]start of image[>["
 _VISION_END = "]<]end of image[>["
 
 
+def is_minimax_chat_template(template: str | None) -> bool:
+    return bool(template and "]<]minimax[>[" in template)
+
+
 def is_minimax_processor(processor: Any) -> bool:
     return IMAGE_TOKEN in (getattr(processor, "IMAGE_TOKEN", None), getattr(processor, "image_token", None))
 

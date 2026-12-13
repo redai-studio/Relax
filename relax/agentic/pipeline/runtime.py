@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import os
 import time
 import uuid
@@ -35,6 +34,7 @@ from relax.agentic.pipeline import (
     SessionSpec,
     TrainingFieldArtifact,
 )
+from relax.agentic.pipeline.chat_template import render_prompt
 from relax.agentic.pipeline.session_capacity import SessionCapacity, SessionReservation
 from relax.agentic.profile import mark_sample_agentic_event
 from relax.agentic.session.state import check_messages
@@ -44,7 +44,6 @@ from relax.distributed.replay_manager.backend.sglang import post_generation_requ
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.async_utils import finish_before_cancellation
-from relax.utils.data import minimax
 from relax.utils.http_utils import (
     get,
     init_http_client,
@@ -93,51 +92,6 @@ def _http_failure_metadata(error: httpx.HTTPStatusError) -> tuple[str, str]:
         # Diagnostics must not replace the original HTTP error.
         pass
     return cleanup, code
-
-
-# Compiler calibration messages used to measure the chat-template prefix. Their
-# exact roles and text affect prefix subtraction, so changes require tokenizer
-# and template coverage rather than cosmetic editing.
-_DUMMY_MESSAGES = [
-    {"role": "system", "content": "You are a helpful assistant."},
-    {"role": "user", "content": "I am a user."},
-]
-
-
-# OpenAI stores historical function.arguments as JSON text, while current
-# Hugging Face tool-use templates such as Qwen3.5 expect a mapping. Match
-# SGLang serving_chat by decoding arguments only in this rendering copy.
-def _messages_for_chat_template(
-    messages: list[dict[str, Any]], *, minimax_images: bool = False
-) -> list[dict[str, Any]]:
-    rendered_messages = list(messages)
-    for message_index, message in enumerate(messages):
-        tool_calls = message.get("tool_calls") or ()
-        rendered_tool_calls = list(tool_calls)
-        changed = False
-        for call_index, tool_call in enumerate(tool_calls):
-            function = tool_call["function"]
-            arguments = function.get("arguments")
-            if isinstance(arguments, str):
-                try:
-                    arguments = json.loads(arguments)
-                except json.JSONDecodeError as exc:
-                    raise ValueError("Assistant tool call function.arguments must be valid JSON.") from exc
-                if not isinstance(arguments, dict):
-                    raise ValueError("Assistant tool call function.arguments must be a JSON object.")
-                rendered_function = dict(function)
-                rendered_function["arguments"] = arguments
-                rendered_tool_call = dict(tool_call)
-                rendered_tool_call["function"] = rendered_function
-                rendered_tool_calls[call_index] = rendered_tool_call
-                changed = True
-        if changed:
-            rendered_message = dict(message)
-            rendered_message["tool_calls"] = rendered_tool_calls
-            rendered_messages[message_index] = rendered_message
-        if minimax_images:
-            rendered_messages[message_index] = minimax.render_image_slots(rendered_messages[message_index])
-    return rendered_messages
 
 
 @dataclass(frozen=True)
@@ -258,7 +212,6 @@ class SGLangMessageCompiler:
     ) -> None:
         self.tokenizer = tokenizer
         self.processor = processor
-        self._is_minimax = bool(minimax.minimax_image_token_wrappers(tokenizer))
         self.processor_pool = processor_pool
         self.apply_chat_template_kwargs = apply_chat_template_kwargs or {}
         self.use_audio_in_video = use_audio_in_video
@@ -270,82 +223,35 @@ class SGLangMessageCompiler:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None,
-    ) -> tuple[str, list[int], int, dict[str, float]]:
-        template_started_at = time.monotonic()
-        prompt_text = self.tokenizer.apply_chat_template(
-            _messages_for_chat_template(messages, minimax_images=self._is_minimax),
-            tools=tools,
-            tokenize=False,
-            add_generation_prompt=True,
-            **(chat_template_kwargs or {}),
-        )
-        template_elapsed_s = time.monotonic() - template_started_at
-
-        tokenize_started_at = time.monotonic()
-        backend_prompt_ids = list(self.tokenizer.encode(prompt_text, add_special_tokens=False))
-        tokenize_elapsed_s = time.monotonic() - tokenize_started_at
-        return (
-            prompt_text,
-            backend_prompt_ids,
-            0,
-            {
-                "apply_chat_template_elapsed_s": template_elapsed_s,
-                "tokenizer_encode_elapsed_s": tokenize_elapsed_s,
-            },
-        )
-
-    def _build_observation_prompt_sync(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None,
-        chat_template_kwargs: dict[str, Any] | None,
         *,
+        observation: bool = False,
         previous_message: dict[str, Any] | None = None,
         previous_token: int | None = None,
     ) -> tuple[str, list[int], int, dict[str, float]]:
-        template_kwargs = chat_template_kwargs or {}
-        rendered_messages = _messages_for_chat_template(messages, minimax_images=self._is_minimax)
-        prefix_messages = _DUMMY_MESSAGES
-        if previous_message is not None:
-            prefix_messages = _DUMMY_MESSAGES + _messages_for_chat_template(
-                [previous_message], minimax_images=self._is_minimax
-            )
         template_started_at = time.monotonic()
-        dummy_prompt = self.tokenizer.apply_chat_template(
-            prefix_messages,
-            tools=tools,
-            tokenize=False,
-            add_generation_prompt=False,
-            **template_kwargs,
-        ).rstrip("\n")
-        formatted_prompt = self.tokenizer.apply_chat_template(
-            prefix_messages + rendered_messages,
-            tools=tools,
-            tokenize=False,
-            add_generation_prompt=True,
-            **template_kwargs,
+        prompt_text, prefix = render_prompt(
+            self.tokenizer,
+            messages,
+            tools,
+            chat_template_kwargs or {},
+            observation=observation,
+            previous_message=previous_message,
+            previous_token=previous_token,
         )
         template_elapsed_s = time.monotonic() - template_started_at
 
         tokenize_started_at = time.monotonic()
-        if previous_message is not None:
-            formatted_prompt = minimax.tool_result_suffix(
-                self.tokenizer, dummy_prompt, formatted_prompt, previous_token
-            )
-            trim_length = 0
-        else:
-            trim_length = len(self.tokenizer.encode(dummy_prompt, add_special_tokens=False))
-        backend_prompt_ids = list(self.tokenizer.encode(formatted_prompt, add_special_tokens=False))
-        tokenize_elapsed_s = time.monotonic() - tokenize_started_at
+        trim_length = len(self.tokenizer.encode(prefix, add_special_tokens=False)) if prefix else 0
+        backend_prompt_ids = list(self.tokenizer.encode(prompt_text, add_special_tokens=False))
         if trim_length:
             backend_prompt_ids = backend_prompt_ids[trim_length:]
         return (
-            formatted_prompt,
+            prompt_text,
             backend_prompt_ids,
             trim_length,
             {
                 "apply_chat_template_elapsed_s": template_elapsed_s,
-                "tokenizer_encode_elapsed_s": tokenize_elapsed_s,
+                "tokenizer_encode_elapsed_s": time.monotonic() - tokenize_started_at,
             },
         )
 
@@ -569,16 +475,17 @@ class SGLangMessageCompiler:
         previous_message: dict[str, Any] | None = None,
         previous_token: int | None = None,
     ) -> EncodedMessages:
-        prompt_builder = self._build_observation_prompt_sync
-        if self._is_minimax:
-            previous_message = minimax.tool_call_for_observation(messages_delta, previous_message)
-            prompt_builder = partial(prompt_builder, previous_message=previous_message, previous_token=previous_token)
         return await self._encode_with_prompt_builder(
             messages_delta,
             tools=tools,
             chat_template_kwargs=chat_template_kwargs,
             multimodal_inputs=multimodal_inputs,
-            prompt_builder=prompt_builder,
+            prompt_builder=partial(
+                self._build_prompt_sync,
+                observation=True,
+                previous_message=previous_message,
+                previous_token=previous_token,
+            ),
         )
 
 

@@ -8,6 +8,7 @@ from typing import Any
 
 from relax.engine.sft.dataset.chat_template_patch import HAS_GENERATION_MARKER, TemplatePatchResult
 from relax.engine.sft.dataset.sample import CanonicalSample
+from relax.utils.data.minimax import is_minimax_chat_template
 
 
 _ASSISTANT_LEARN = "_relax_minimax_assistant_learn"
@@ -16,7 +17,7 @@ _ASSISTANT_LEARN = "_relax_minimax_assistant_learn"
 def try_patch_minimax_chat_template(
     sample: CanonicalSample, template: str | None, kwargs: Mapping[str, Any]
 ) -> TemplatePatchResult | None:
-    if not template or "]<]minimax[>[" not in template or HAS_GENERATION_MARKER(template):
+    if not template or not is_minimax_chat_template(template) or HAS_GENERATION_MARKER(template):
         return None
     assistant = "{%- if message.role == 'assistant' -%}"
     tool = "{%- elif message.role == 'tool' -%}"

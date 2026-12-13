@@ -56,9 +56,8 @@ def test_chat_string_image_url_matches_canonical_image_fixture() -> None:
     assert _canonical_fields(_normalized_chat_request(request)) == expected
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("sampled_eos", [True, False])
-async def test_minimax_tool_observation_compiles_with_committed_assistant_context(sampled_eos: bool) -> None:
+@pytest.fixture
+def image_tokenizer() -> Any:
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
 
@@ -69,7 +68,17 @@ async def test_minimax_tool_observation_compiles_with_committed_assistant_contex
     tokenizer.add_special_tokens(
         {"additional_special_tokens": [IMAGE_TOKEN, "]<]start of image[>[", "]<]end of image[>["]}
     )
+    return tokenizer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sampled_eos", [True, False])
+async def test_minimax_tool_observation_compiles_with_committed_assistant_context(
+    image_tokenizer: Any, sampled_eos: bool
+) -> None:
+    tokenizer = image_tokenizer
     tokenizer.chat_template = (
+        "{% set ns_token = ']<]minimax[>[' -%}"
         "{% macro content_of(content) -%}"
         "{% if content is string %}{{ content }}{% else -%}"
         "{% for part in content -%}"
@@ -115,6 +124,19 @@ async def test_minimax_tool_observation_compiles_with_committed_assistant_contex
     )
     assert committed + encoded.backend_prompt_ids == expected
     assert image["type"] == "image_url"
+
+
+@pytest.mark.asyncio
+async def test_tool_observation_uses_active_template_even_with_minimax_image_vocab(image_tokenizer: Any) -> None:
+    tokenizer = image_tokenizer
+    tokenizer.chat_template = (
+        "{% for msg in messages %}{% if msg.role == 'tool' %}{{ msg.content[0].image_url.url }}"
+        "{% else %}{{ msg.content }}{% endif %}{% endfor %}"
+    )
+    compiler = SGLangMessageCompiler(tokenizer=tokenizer, processor=None, cpu_executor=None)
+    image = {"type": "image_url", "image_url": {"url": "result.png"}}
+    encoded = await compiler.encode_observation_delta([{"role": "tool", "content": [image]}], tools=[])
+    assert encoded.backend_prompt_ids == tokenizer.encode("result.png", add_special_tokens=False)
 
 
 def test_legal_images_unify_to_canonical_image_url_shape() -> None:
