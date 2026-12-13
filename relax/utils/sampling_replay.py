@@ -15,42 +15,42 @@ from relax.utils.types import Sample
 def validate_sampling_replay_args(args: Namespace) -> None:
     if not getattr(args, "use_rollout_sampling_replay", False):
         return
-    if (
-        getattr(args, "train_backend", "megatron") != "megatron"
-        or getattr(args, "loss_type", "policy_loss") != "policy_loss"
-    ):
+    if args.train_backend != "megatron" or args.loss_type != "policy_loss":
         raise ValueError("sampling replay requires Megatron policy_loss")
-    if getattr(args, "advantage_estimator", None) == "score_centering" or getattr(args, "use_opd", False):
+    if args.advantage_estimator == "score_centering" or args.use_opd:
         raise ValueError("sampling replay requires standard policy scoring without Score Centering or OPD")
-    keys = getattr(args, "multimodal_keys", None)
-    if keys and set(keys) != {"image"}:
+    if args.multimodal_keys and set(args.multimodal_keys) != {"image"}:
         raise ValueError("sampling replay supports text and standard image inputs only")
-    for field in (
-        "custom_convert_samples_to_train_data_path",
-        "custom_generate_function_path",
-        "use_agentic_rollout",
-        "rollout_external",
-        "sglang_config",
-        "rollout_engine_class_path",
-    ):
-        if getattr(args, field, None):
-            raise ValueError(f"sampling replay does not support {field}")
-    if getattr(args, "rollout_function_path", None) not in (
-        None,
-        "relax.engine.rollout.sglang_rollout.generate_rollout",
-    ):
+    if args.custom_convert_samples_to_train_data_path:
+        raise ValueError("sampling replay does not support custom_convert_samples_to_train_data_path")
+    if args.custom_generate_function_path:
+        raise ValueError("sampling replay does not support custom_generate_function_path")
+    if args.use_agentic_rollout:
+        raise ValueError("sampling replay does not support use_agentic_rollout")
+    if args.rollout_external:
+        raise ValueError("sampling replay does not support rollout_external")
+    if args.rollout_engine_class_path:
+        raise ValueError("sampling replay does not support rollout_engine_class_path")
+    if args.rollout_function_path != "relax.engine.rollout.sglang_rollout.generate_rollout":
         raise ValueError("sampling replay requires the standard SGLang rollout")
-    if getattr(args, "use_slime_router", False) and "RadixTreeMiddleware" in getattr(
-        args, "slime_router_middleware_paths", []
+    temperature = args.rollout_temperature
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not math.isfinite(temperature)
+        or temperature < 1e-6
     ):
-        raise ValueError("sampling replay does not support radix-tree trajectory rewriting")
-    if getattr(args, "sglang_speculative_algorithm", None):
-        raise ValueError("sampling replay does not support speculative decoding")
-    if getattr(args, "sglang_sampling_backend", None) != "pytorch":
-        raise ValueError("sampling replay requires --sglang-sampling-backend pytorch for native support capture")
-    temperature = float(args.rollout_temperature)
-    if not math.isfinite(temperature) or temperature < 1e-6:
         raise ValueError("sampling replay requires finite rollout_temperature >= 1e-6")
+
+    if args.debug_train_only or args.load_debug_rollout_data is not None:
+        return
+
+    if args.sglang_config:
+        raise ValueError("sampling replay does not support sglang_config")
+    if args.sglang_speculative_algorithm:
+        raise ValueError("sampling replay does not support speculative decoding")
+    if args.sglang_sampling_backend != "pytorch":
+        raise ValueError("sampling replay requires --sglang-sampling-backend pytorch for native support capture")
     if not isinstance(args.rollout_top_k, int) or args.rollout_top_k < 1:
         raise ValueError("sampling replay requires finite positive rollout_top_k (SGLang support capture limit)")
     if not 0 < args.rollout_top_p <= 1:
@@ -80,7 +80,8 @@ def configure_sampling_replay_request(args: Namespace, payload: dict[str, Any]) 
     payload["return_logprob"] = True
     payload["return_sampling_mask"] = True
     payload["sampling_logprobs_mode"] = "support"
-    payload["sampling_params"] = {**sampling, "no_stop_trim": True}
+    sampling["no_stop_trim"] = True
+    payload["sampling_params"] = sampling
 
 
 def sampling_replay_prefix(sample: Sample) -> RolloutSamplingMask:
@@ -101,8 +102,8 @@ def parse_sampling_replay_response(
     meta = output["meta_info"]
     pairs = meta.get("output_token_logprobs")
     rows = meta.get("output_token_sampling_mask")
-    probabilities = meta.get("output_token_sampling_logprobs")
-    if not all(isinstance(values, list) for values in (pairs, rows, probabilities)):
+    support_log_probs = meta.get("output_token_sampling_logprobs")
+    if not all(isinstance(values, list) for values in (pairs, rows, support_log_probs)):
         raise ValueError(
             f"sampling replay requires native support/logprobs for every token: {meta.get('finish_reason')}"
         )
@@ -112,10 +113,10 @@ def parse_sampling_replay_response(
     n = len(tokens)
     if output.get("output_ids", tokens) != tokens or meta.get("completion_tokens", n) != n:
         raise ValueError("sampling replay output tokens and completion count disagree")
-    if len(rows) != n or len(probabilities) != n or meta.get("output_token_sampling_mask_length", n) != n:
+    if len(rows) != n or len(support_log_probs) != n or meta.get("output_token_sampling_mask_length", n) != n:
         raise ValueError("sampling replay support rows must match generated tokens")
     sampled_logprobs = []
-    for token, row, values in zip(tokens, rows, probabilities, strict=True):
+    for token, row, values in zip(tokens, rows, support_log_probs, strict=True):
         ids, logprobs = np.asarray(row), np.asarray(values, dtype=np.float64)
         if ids.ndim != 1 or not 0 < len(ids) <= top_k or not np.issubdtype(ids.dtype, np.integer):
             raise ValueError("sampling replay requires nonempty integer support bounded by top_k")

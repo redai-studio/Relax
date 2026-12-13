@@ -16,10 +16,10 @@ def _owned_integer_tensor(values: Sequence[int] | torch.Tensor, dtype: torch.dty
     if tensor.numel():
         if tensor.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
             raise ValueError("sampling mask arrays must contain integers")
-        tensor = tensor.to(torch.int64)
-        if (tensor < 0).any() or (tensor > torch.iinfo(dtype).max).any():
+        max_value = torch.iinfo(dtype).max
+        if (tensor < 0).any() or (torch.iinfo(tensor.dtype).max > max_value and (tensor > max_value).any()):
             raise ValueError(f"sampling mask values must fit nonnegative {dtype}")
-    return tensor.to(dtype=dtype).clone()
+    return tensor.to(dtype=dtype, copy=True)
 
 
 @dataclass(frozen=True, eq=False)

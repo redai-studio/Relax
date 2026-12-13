@@ -459,7 +459,7 @@ class ReplayManager:
             for sample in samples:
                 refs = sample.rollout_replay_refs
                 if not refs:
-                    raise RuntimeError("Reference mode requires SGLang-published replay manifests")
+                    raise RuntimeError("Reference mode: missing replay manifest")
                 validate_sample(refs, sample.tokens, sample.response_length if "sampling" in refs else None)
                 for kind, field in FIELDS.items():
                     if field in required_fields and kind not in refs:

@@ -188,7 +188,6 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     # Native generative RL emits a lightweight diffusion TQ row (numeric-only)
     # via a declared hook, so the default token converter below is bypassed
     # (design doc 8.3). When unset the standard token path runs unchanged.
-    replay_enabled = getattr(args, "use_rollout_sampling_replay", False)
     custom_convert_path = args.custom_convert_samples_to_train_data_path
     if custom_convert_path is not None:
         custom_convert_func = load_function(custom_convert_path)
@@ -270,18 +269,22 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         "sample_indices": sample_indices,
     }
 
-    if replay_enabled:
+    if getattr(args, "use_rollout_sampling_replay", False):
         for sample in samples:
             mask = sample.rollout_sampling_mask
             if mask is None:
                 raise ValueError(f"Sample {sample.index}: missing rollout_sampling_mask with sampling replay enabled")
             if len(mask) != sample.response_length:
                 raise ValueError(f"Sample {sample.index}: sampling mask length must match response_length")
-            behavior = np.asarray(sample.rollout_log_probs, dtype=np.float64)
-            if behavior.shape != (len(mask),) or not np.isfinite(behavior).all() or (behavior > 1e-6).any():
+            behavior_log_probs = np.asarray(sample.rollout_log_probs, dtype=np.float64)
+            if (
+                behavior_log_probs.shape != (len(mask),)
+                or not np.isfinite(behavior_log_probs).all()
+                or (behavior_log_probs > 1e-6).any()
+            ):
                 raise ValueError(f"Sample {sample.index}: expected one finite behavior logprob per response token")
             singleton = np.diff(mask.offsets.numpy()) == 1
-            if not np.allclose(np.exp(behavior[singleton]), 1.0, rtol=1e-5, atol=1e-5):
+            if not np.allclose(np.exp(behavior_log_probs[singleton]), 1.0, rtol=1e-5, atol=1e-5):
                 raise ValueError(f"Sample {sample.index}: singleton support must have unit behavior probability")
         if not replay_data_manager.uses_references:
             train_data["rollout_sampling_mask_ids"] = [sample.rollout_sampling_mask.ids for sample in samples]
@@ -760,7 +763,7 @@ async def put_rollout_batch(
     """Attach replay holds before sending samples and sampler metadata to
     TQ."""
     if batch is None:
-        if getattr(args, "use_rollout_sampling_replay", False) and replay_data_manager.uses_references:
+        if replay_data_manager.uses_references and getattr(args, "use_rollout_sampling_replay", False):
             producer = replay_data_manager.register_producer({"sampling"})
             from relax.utils.async_utils import finish_before_cancellation
 

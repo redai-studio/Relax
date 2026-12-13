@@ -404,6 +404,7 @@ def native_generate(monkeypatch):
         ),
         processor=SimpleNamespace(image_token_id=99),
         opd_manager=_manager(),
+        partial_genrm=None,
     )
     output = {
         "prompt_token_ids": [1, 99, 99, 99, 2],

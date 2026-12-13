@@ -656,7 +656,7 @@ def get_log_probs_and_entropy(
                     sample_index=sample_idx,
                     total_lengths=total_lengths,
                     response_lengths=response_lengths,
-                    local_seq_length=logits.shape[0] * logits.shape[1],
+                    local_seq_length=logits.size(1),
                     cp_size=scoring_cp_size,
                     cp_rank=dynamic_cp_rank if dynamic_cp_rank is not None else mpu.get_context_parallel_rank(),
                     allgather_cp=args.allgather_cp,
