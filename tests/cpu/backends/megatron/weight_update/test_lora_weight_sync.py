@@ -506,6 +506,7 @@ def adapter_server_args(tmp_path):
         seed=42,
         offload_rollout=True,
         sglang_pp_size=1,
+        use_shard_p2p_weight_sync=False,
         sglang_dp_size=1,
         sglang_ep_size=1,
         use_rollout_routing_replay=False,

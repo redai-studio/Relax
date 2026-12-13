@@ -2485,7 +2485,7 @@ def _compute_server_args(
             loaders.append(EXPERT_SLICE_LOADER)
         if args.colocate and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
-        if getattr(args, "use_shard_p2p_weight_sync", False):
+        if args.use_shard_p2p_weight_sync:
             from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
 
             if SHARD_P2P_LOADER not in loaders:

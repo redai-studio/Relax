@@ -28,6 +28,7 @@ def test_cpu_cache_is_independent_of_pd_topology(request, monkeypatch, worker_ty
         seed=42,
         offload_rollout=True,
         sglang_pp_size=1,
+        use_shard_p2p_weight_sync=False,
         sglang_dp_size=1,
         sglang_ep_size=1,
         use_rollout_routing_replay=False,
