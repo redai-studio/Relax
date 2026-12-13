@@ -226,7 +226,7 @@ def test_qwen38_restore_failure_blocks_collective_rebuild(resume_lifecycle, loca
     assert "comm" in state.updater.offload_tags
 
 
-def test_partial_comm_release_retry_runs_backend_again(lifecycle):
+def test_partial_comm_release_retry_runs_backend_again(lifecycle, monkeypatch):
     class Backend:
         tag = "comm"
         handles_cuda_graph = False
@@ -246,7 +246,18 @@ def test_partial_comm_release_retry_runs_backend_again(lifecycle):
                 raise RuntimeError("group B destroy failed after group A")
 
     backend = Backend()
-    lifecycle.updater._sleep_comm_backend = lambda: backend
+    from sglang.srt.managers.scheduler_components import weight_updater as module
+
+    monkeypatch.setattr(module, "get_parallel", lambda: SimpleNamespace(tp_group=SimpleNamespace(cpu_group=None)))
+    monkeypatch.setattr(module, "make_sleep_comm_backend", lambda **kwargs: backend)
+    lifecycle.updater = module.SchedulerWeightUpdaterManager(
+        tp_worker=SimpleNamespace(),
+        draft_worker=None,
+        memory_saver_adapter=SimpleNamespace(),
+        flush_cache=lambda **kwargs: True,
+        is_fully_idle=lambda **kwargs: True,
+    )
+    assert not hasattr(lifecycle.updater, "__dict__")
     request = SimpleNamespace(tags=["comm"])
     assert not lifecycle.updater.release_memory_occupation(request).success
     assert "comm" in lifecycle.updater.offload_tags
@@ -329,3 +340,84 @@ def test_weights_failure_returns_on_both_real_gloo_ranks(tmp_path, full):
     import torch.multiprocessing as mp
 
     mp.spawn(_weights_failure_worker, args=(str(tmp_path / "rendezvous"), source, full), nprocs=2, join=True)
+
+
+def _kv_retry_worker(rank, rendezvous, source, explicit):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    sys.path.insert(0, str(Path(source) / "python"))
+    from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
+    from sglang.srt.managers.scheduler_components import weight_updater as module
+
+    dist.init_process_group(
+        "gloo", init_method="file://" + rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=25)
+    )
+    try:
+
+        def gather(value):
+            values = [None, None]
+            dist.all_gather_object(values, value, group=dist.group.WORLD)
+            return values
+
+        class Backend:
+            tag = "comm"
+            handles_cuda_graph = True
+            resume_requires = {"kv_cache"}
+            calls = 0
+
+            def unsupported_reason(self):
+                return None
+
+            def agree(self, decision):
+                return all(gather(decision))
+
+            def resume(self):
+                self.calls += 1
+
+        backend = Backend()
+        fail = [True]
+
+        def resume(tag):
+            if rank == 1 and tag == "kv_cache" and fail[0]:
+                fail[0] = False
+                raise RuntimeError("KV restore fails once on rank 1")
+
+        with (
+            patch.object(
+                module, "get_parallel", lambda: SimpleNamespace(tp_group=SimpleNamespace(cpu_group=dist.group.WORLD))
+            ),
+            patch.object(module, "make_sleep_comm_backend", lambda **kwargs: backend),
+            patch.object(module, "control_request_all_gather_object", gather),
+        ):
+            updater = module.SchedulerWeightUpdaterManager(
+                tp_worker=SimpleNamespace(),
+                draft_worker=None,
+                memory_saver_adapter=SimpleNamespace(resume=resume),
+                flush_cache=lambda **kwargs: True,
+                is_fully_idle=lambda **kwargs: True,
+                offload_tags={"kv_cache", "cuda_graph", "comm"},
+            )
+            if hasattr(updater, "__dict__"):
+                raise AssertionError("must execute the production slots class")
+            tags = ["kv_cache", "cuda_graph"] if explicit else None
+            request = ResumeMemoryOccupationReqInput(tags=tags)
+            if updater.resume_memory_occupation(request).success:
+                raise AssertionError("first restore must fail on both ranks")
+            result = updater.resume_memory_occupation(request)
+            if not result.success or updater.offload_tags or backend.calls != 1:
+                raise AssertionError(f"rank {rank}: {result}, {updater.offload_tags}, {backend.calls}")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["tagless", "explicit-tags"])
+def test_production_manager_kv_retry_agrees_on_both_ranks(tmp_path, explicit):
+    source = os.environ.get("SGLANG_SOURCE_DIR")
+    if not source:
+        pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
+    import torch.multiprocessing as mp
+
+    mp.spawn(_kv_retry_worker, args=(str(tmp_path / "kv-retry"), source, explicit), nprocs=2, join=True)

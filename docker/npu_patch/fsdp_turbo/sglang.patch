@@ -1064,6 +1064,11 @@ index 75602c090e..6b207cdea9 100644
  
  if TYPE_CHECKING:
      from sglang.srt.model_executor.model_runner import ModelRunner
+@@ -143,3 +147,4 @@ class SchedulerWeightUpdaterManager:
+     metrics_collector: Optional[Any] = None
+     offload_tags: set = field(default_factory=set)
++    _partial_offload_tags: set = field(default_factory=set)
+     stashed_model_static_state: Any = None
 @@ -508,13 +512,60 @@ class SchedulerWeightUpdaterManager:
              [count for count, _ in outcomes],
          )
@@ -1250,16 +1255,16 @@ index 75602c090e..6b207cdea9 100644
 +        backend = self._sleep_comm_backend()
 +        backend_tag = backend.tag if backend is not None else None
 +        try:
-+            if not recv_req.tags:
-+                # No tags means "resume what was released", not "resume all".
-+                tags = [tag for tag in all_known_tags() if tag in self.offload_tags]
-+            else:
-+                tags = resolve_release_tags(recv_req.tags)
-+
 +            # Dependency decisions must agree even after a partial local restore.
 +            released = self.offload_tags
 +            if backend is not None:
 +                released = set().union(*control_request_all_gather_object(set(released)))
++            if not recv_req.tags:
++                # No tags means "resume what was released", not "resume all".
++                tags = [tag for tag in all_known_tags() if tag in released]
++            else:
++                tags = resolve_release_tags(recv_req.tags)
++
 +            comm_released = backend_tag is not None and backend_tag in released
 +            if backend_tag is not None and (backend_tag in tags or comm_released):
 +                reason = backend.unsupported_reason()
