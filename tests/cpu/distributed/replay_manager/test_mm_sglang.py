@@ -21,6 +21,7 @@ from relax.distributed.replay_manager.config import ReplayConfig
 from relax.distributed.replay_manager.core import ReplayInventory, ReplayManager
 from relax.distributed.replay_manager.mm_embedding import read_mm_embedding, release_media_entries
 from relax.distributed.replay_manager.storage import TQReplayStorage
+from relax.distributed.settlement import InferenceUnavailableError
 
 
 @pytest.fixture
@@ -228,8 +229,9 @@ async def test_builtin_mm_generation_transfers_only_delivered_response_leases(ca
             torch.testing.assert_close(read_mm_embedding(store, entries[0]), expected)
             release_media_entries(store, entries)
         else:
-            with pytest.raises(httpx.ReadError):
+            with pytest.raises(InferenceUnavailableError) as caught:
                 await result
+            assert isinstance(caught.value.__cause__, httpx.ReadError)
             if delivery == "late-publication":
                 assert publish() == []
             runtime.flush()

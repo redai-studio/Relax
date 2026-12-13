@@ -13,10 +13,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from ray.exceptions import RayActorError, RayTaskError, TaskCancelledError, WorkerCrashedError
+from ray.serve.exceptions import ReplicaUnavailableError
 from torch.distributed.checkpoint.api import CheckpointException
 
 from relax.components.background_loop import BackgroundLoopRunner
-from relax.components.recovery import RecoveryGate
+from relax.components.recovery import InferenceRecoveryState, RecoveryGate
 from relax.core.controller import Controller
 
 
@@ -226,6 +227,31 @@ def test_lost_worker_restarts_after_waiter_exits(error):
     ctrl._restart_serve.assert_called_once_with("actor", None)
     assert ctrl.serve_dict["actor"].run.await_count == 2
     ctrl._report_error_to_metrics_service.assert_not_called()
+
+
+def test_lost_advantages_replica_after_admission_requires_global_restart():
+    ctrl = controller_fixture()
+    ctrl.config = SimpleNamespace(
+        advantage_estimator="grpo", fully_async=True, hybrid=False, debug_train_only=False, debug_rollout_only=False
+    )
+    ctrl._teacher_manager = None
+    ctrl._inference_recovery_timeout = 1
+    ctrl._health_manager.increment_restart_count = Mock(return_value=1)
+    ctrl._health_manager.mark_healthy = Mock()
+    state = ctrl._inference_recovery = InferenceRecoveryState.__ray_metadata__.modified_class(has_actor_fwd=True)
+
+    async def lose_replica():
+        assert state.enter("advantages", 0, 0)
+        raise ReplicaUnavailableError("advantages")
+
+    service = SimpleNamespace(role="advantages", run=lose_replica, restart=Mock(), _task_ref=None)
+    ctrl.serve_dict = {"advantages": service}
+    ctrl._run_global_restart = Mock(side_effect=ctrl.serve_dict.clear)
+
+    ctrl.training_loop()
+
+    ctrl._run_global_restart.assert_called_once_with()
+    service.restart.assert_not_called()
 
 
 def test_response_failure_publishes_fault_before_planning_recovery(monkeypatch):

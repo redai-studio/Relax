@@ -108,8 +108,9 @@ This catches cases where a service crashes silently without calling `report_erro
 | Condition                                     | Strategy             | Description                                      |
 | --------------------------------------------- | -------------------- | ------------------------------------------------ |
 | **Actor / Rollout / ActorFwd / Critic / Reference / GenRM** needs recovery          | **Global restart**   | Full Controller teardown + re-init from zero     |
+| **Advantages** needs recovery with shared inference recovery state | **Global restart** | Rebuild the admission gate so a lost replica cannot keep a step reserved |
 | Any role restart_count **≥ 3**                | **Global restart**   | System is unstable, need clean slate             |
-| Other roles need recovery (e.g., Advantages)   | **In-place restart** | Reuse placement group, restore step, re-run task |
+| Other roles need recovery (including Advantages without shared recovery state)   | **In-place restart** | Reuse placement group, restore step, re-run task |
 | Global restart count > `--max-global-restart` | **Terminate**        | `os._exit(1)` — system is unrecoverable          |
 
 ### Global Restart
