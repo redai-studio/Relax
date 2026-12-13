@@ -310,42 +310,59 @@ def test_lost_worker_respects_disabled_health_check():
     ctrl.restart_serve.assert_not_called()
 
 
-def test_next_recovery_waits_until_previous_error_is_consumed():
+def observe_restart_wait(ctrl, monkeypatch):
+    waiting = threading.Event()
+    consumed = ctrl._restart_consumed_event
+    wait = consumed.wait
+
+    def wait_for_ack():
+        waiting.set()
+        return wait()
+
+    monkeypatch.setattr(consumed, "wait", wait_for_ack)
+    return waiting
+
+
+def test_next_recovery_waits_until_previous_error_is_consumed(monkeypatch):
     ctrl = controller_fixture()
     error = ValueError("first recovery failed")
     ctrl._restart_serve = Mock(side_effect=error)
     ctrl.restart_serve("actor")
-    next_cycle = threading.Thread(target=ctrl.restart_serve, args=("another role",), daemon=True)
+    waiting = observe_restart_wait(ctrl, monkeypatch)
+    next_cycle = threading.Thread(target=ctrl.restart_serve, args=("another role",))
     next_cycle.start()
-    next_cycle.join(0.05)
-    assert next_cycle.is_alive()
-    assert ctrl._restart_error is error
-    ctrl._restart_serve = Mock()
-    mode, failure = ctrl._consume_restart_cycle()
+    try:
+        assert waiting.wait(2)
+        assert ctrl._restart_error is error
+        ctrl._restart_serve = Mock()
+    finally:
+        mode, failure = ctrl._consume_restart_cycle()
+        next_cycle.join(2)
     assert mode == "global" and failure is error
-    next_cycle.join(2)
     assert not next_cycle.is_alive()
     ctrl._restart_serve.assert_called_once_with("another role", None)
     assert ctrl._restart_error is None
 
 
-def test_health_reports_without_shared_gate_wait_for_ack_but_responses_do_not():
+def test_health_reports_without_shared_gate_wait_for_ack_but_responses_do_not(monkeypatch):
     ctrl = controller_fixture()
     ctrl._restart_serve = Mock()
     ctrl._on_service_unhealthy("sft")
+    ctrl._restart_mode = "local"
     ctrl.restart_serve("sft", source="response", expected_state=None)
     ctrl._restart_serve.assert_called_once_with("sft", None)
 
+    waiting = observe_restart_wait(ctrl, monkeypatch)
     checker = threading.Thread(target=ctrl._on_service_unhealthy, args=("actor",))
     checker.start()
     try:
-        checker.join(0.05)
-        assert checker.is_alive()
+        assert waiting.wait(2)
         ctrl._restart_serve.assert_called_once_with("sft", None)
     finally:
         ctrl._consume_restart_cycle()
         checker.join(2)
     assert not checker.is_alive()
+    assert ctrl._restart_serve.call_count == 2
     ctrl._restart_serve.assert_called_with("actor", None)
 
 
@@ -624,17 +641,30 @@ def test_real_controller_initialization_wires_health_callback_and_preserves_rest
         megatron_to_hf_mode="raw",
     )
     controller = module.Controller(config)
-    health.start.assert_called_once_with(
-        on_unhealthy=controller._on_service_unhealthy, on_fatal=controller._on_service_fatal
-    )
+    health.start.assert_called_once()
+    assert health.start.call_args.kwargs["on_fatal"] == controller._on_service_fatal
+    old_callback = health.start.call_args.kwargs["on_unhealthy"]
     restart = Mock()
     monkeypatch.setattr(controller, "_restart_serve", restart)
-    health.start.call_args.kwargs["on_unhealthy"]("actor")
+    old_callback("actor")
     restart.assert_called_once_with("actor", None)
     done, consumed = controller._restart_done_event, controller._restart_consumed_event
     controller._restart_mode = "global"
     controller._restarting = True
     consumed.clear()
+    controller._global_restart_count += 1
+    # The driver joins the checker before this restart can be acknowledged.
+    restart.reset_mock()
+    checker = threading.Thread(target=old_callback, args=("actor",))
+    checker.start()
+    checker.join(2)
+    try:
+        assert not checker.is_alive()
+        restart.assert_not_called()
+    finally:
+        if checker.is_alive():
+            consumed.set()
+            checker.join(2)
     controller.__init__(config)
     assert controller._restart_done_event is done
     assert controller._restart_consumed_event is consumed
@@ -643,3 +673,10 @@ def test_real_controller_initialization_wires_health_callback_and_preserves_rest
     assert not done.is_set()
     assert consumed.is_set()
     assert not controller._restarting
+
+    # An old checker can return from a pending status RPC after reinitialization.
+    restart.reset_mock()
+    old_callback("actor")
+    restart.assert_not_called()
+    health.start.call_args.kwargs["on_unhealthy"]("actor")
+    restart.assert_called_once_with("actor", None)

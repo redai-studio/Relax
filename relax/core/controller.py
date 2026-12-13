@@ -319,7 +319,7 @@ class Controller:
             # Start health management with service restart callback
             if self._health_check_enabled:
                 self._health_manager.start(
-                    on_unhealthy=self._on_service_unhealthy,
+                    on_unhealthy=partial(self._on_service_unhealthy, generation=self._global_restart_count),
                     on_fatal=self._on_service_fatal,
                 )
                 logger.info("Global health check system enabled")
@@ -813,14 +813,9 @@ class Controller:
             self._restart_consumed_event.set()
         return restart_mode, restart_error
 
-    def _on_service_unhealthy(self, role: str) -> None:
-        """Callback when a service becomes unhealthy. Initiates service
-        restart.
-
-        Args:
-            role: Service role name that became unhealthy.
-        """
-        self.restart_serve(role, source="health", expected_state=self._inference_recovery)
+    def _on_service_unhealthy(self, role: str, *, generation: int | None = None) -> None:
+        # A poll can outlive its checker when the driver initiates a rebuild.
+        self.restart_serve(role, source="health", expected_generation=generation)
 
     def _on_service_fatal(self, role: str, error_msg: str) -> None:
         """Callback when a service reports a fatal (non-recoverable) error.
@@ -1905,17 +1900,17 @@ class Controller:
         self._health_manager.stop(timeout)
 
     def restart_serve(
-        self, role: str, *, source: Literal["manual", "health", "response"] = "manual", expected_state: Any = None
+        self,
+        role: str,
+        *,
+        source: Literal["manual", "health", "response"] = "manual",
+        expected_state: Any = None,
+        expected_generation: int | None = None,
     ) -> None:
         """Publish each recovery generation before work that can fail."""
-        state = self._inference_recovery if source == "manual" else expected_state
-        # The response handler owns the ACK and must never wait for itself.
-        # Without a shared gate, consecutive health reports are independent.
-        wait_for_ack = source == "manual" or (source == "health" and state is None)
-        global_count = self._global_restart_count
+        state = expected_state if source == "response" else self._inference_recovery
+        global_count = self._global_restart_count if expected_generation is None else expected_generation
         while True:
-            if wait_for_ack:
-                self._restart_consumed_event.wait()
             with self._restart_lock:
                 if (
                     state is not self._inference_recovery
@@ -1923,29 +1918,30 @@ class Controller:
                     or self._terminal_service_error is not None
                 ):
                     return
-                if not wait_for_ack and self._restarting:
-                    return
-                if not self._restart_consumed_event.is_set():
-                    if not wait_for_ack:
+                if self._restart_consumed_event.is_set():
+                    worker = self._local_recovery_thread
+                    if (
+                        source == "health"
+                        and self._local_recovery_role == role
+                        and worker is not None
+                        and worker.is_alive()
+                    ):
+                        logger.warning(f"Inference service '{role}' is already undergoing local recovery")
                         return
-                    continue
-                worker = self._local_recovery_thread
-                if (
-                    source == "health"
-                    and self._local_recovery_role == role
-                    and worker is not None
-                    and worker.is_alive()
-                ):
-                    logger.warning(f"Inference service '{role}' is already undergoing local recovery")
+                    self._restart_consumed_event.clear()
+                    self._restarting = True
+                    self._restart_done_event.clear()
+                    self._restart_error = None
+                    self._restart_mode = "global"
+                    self._fault_recovery = None
+                    break
+                # The response handler owns the ACK. An old checker must also
+                # exit during global teardown so the driver can join its thread.
+                if source == "response":
                     return
-                self._restart_consumed_event.clear()
-                self._restarting = True
-                self._restart_done_event.clear()
-                self._restart_error = None
-                self._restart_mode = "global"
-                self._fault_recovery = None
-
-                break
+                if source == "health" and (state is not None or self._restart_mode == "global"):
+                    return
+            self._restart_consumed_event.wait()
         try:
             if source == "response" and self._fault_events is not None:
                 self._restart_serve(role, worker, response_fault=self._response_fault(role))
