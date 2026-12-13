@@ -110,10 +110,10 @@ def test_qwen38_live_flush_clears_pools_and_busy_flush_preserves_them(lifecycle)
 def test_qwen38_release_flushes_before_marking_and_unmapping_kv(lifecycle, tags):
     lifecycle.updater.release_memory_occupation(SimpleNamespace(tags=tags))
     assert lifecycle.events[:7] == ["clear_pool"] * 6 + ["empty_cache"]
-    assert lifecycle.events[7] == "pause:kv_cache"
+    assert lifecycle.events[7:9] == ["synchronize", "pause:kv_cache"]
     assert lifecycle.events[-1] == "synchronize"
     if not tags:
-        assert lifecycle.events[8:-1] == ["export_static_state", "barrier", "pause:weights", "pause:cuda_graph"]
+        assert lifecycle.events[9:-1] == ["export_static_state", "barrier", "pause:weights", "pause:cuda_graph"]
     before = list(lifecycle.events)
     assert lifecycle.scheduler.flush_cache()
     assert lifecycle.events == before

@@ -4,7 +4,8 @@ import dataclasses
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
+from functools import cached_property
 from itertools import chain
 
 import torch
@@ -21,6 +22,8 @@ except ImportError:  # bridge <= 0.5.x
 
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
+from relax.backends.megatron.weight_update.fusion import _PAIR_SENTINEL, _fused_pair_key
+from relax.distributed.delta_weight_sync.shard_snapshot import CudaShardInputs
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
 from relax.utils.distributed_utils import get_gloo_group
@@ -34,13 +37,15 @@ from relax.utils.megatron_peft_utils import (
 from relax.utils.misc import get_hf_config
 from relax.utils.types import ParamInfo
 
-from .bridge_converter import BridgeConverter
+from .bridge_converter import BridgeConverter, _normalize_global_name
 from .common import (
+    QWEN4EXP_PLE_TABLE_SUFFIX,
     all_gather_param,
     all_gather_params_async,
     fsdp_gather_local_param,
     fsdp_tp_local_shape,
     gdn_component_sizes,
+    is_host_ple_table,
     named_params_and_buffers,
 )
 from .expert_gather import Bf16ExpertGather, PackedExpertGather, bucket_expert_projections, bucket_experts_by_owner
@@ -53,43 +58,10 @@ logger = get_logger(__name__)
 
 _NON_BLOCKING = device_utils.use_non_blocking_copy()
 
-# Name fragments that SGLang fuses pairwise inside a single load_weights() call,
-# so both halves must land in the same sync chunk:
-#   - MLA HF-style : q_a_proj + kv_a_proj_with_mqa -> fused_qkv_a_proj_with_mqa
-#   - MLA DSv4-native: wq_a + wkv -> wqkv_a (deepseek_v4.py `fuse_wqa_wkv`)
-#   - DSv4 compressor: wkv + wgate (deepseek_v4.py COMPRESSOR_PART)
-# Each of those asserts its pending-pair cache is empty when the call ends.
-#
-# Matching replaces the fragment with a sentinel, so the REST of the name -- the
-# `.weight` vs `.weight_scale_inv` tail included -- becomes the pairing key. That
-# matters: quantize_params_fp8 emits weight and scale adjacently, so keying on a
-# stripped suffix alone would pair wq_a.weight with wq_a.weight_scale_inv instead
-# of with its wkv counterpart.
-#
-# Native checkpoints spell the attention module "attn"; SGLang also accepts
-# its HF spelling "self_attn". Other WKV projections can be standalone.
-_FUSED_PAIR_FRAGMENTS = (
-    (".q_a_proj.", ".kv_a_proj_with_mqa."),
-    (".attn.wq_a.", ".attn.wkv."),
-    (".self_attn.wq_a.", ".self_attn.wkv."),
-    (".compressor.wkv.", ".compressor.wgate."),
-)
-_PAIR_SENTINEL = "\x00"
-_QWEN4EXP_PLE_TABLE_SUFFIX = ".per_layer_embedding.ple_embedding.ngram_embedding.weight"
-
 
 def _is_lm_head(name: str) -> bool:
     name = strip_param_name_prefix(name).replace(".to_wrap.", ".")
     return name in ("output_layer.weight", "language_model.output_layer.weight")
-
-
-def _fused_pair_key(name: str) -> str | None:
-    """Key both halves by their module, projection family and tensor suffix."""
-    for index, pair in enumerate(_FUSED_PAIR_FRAGMENTS):
-        for fragment in pair:
-            if fragment in name:
-                return name.replace(fragment, f"{_PAIR_SENTINEL}{index}{_PAIR_SENTINEL}", 1)
-    return None
 
 
 class HfWeightIteratorBridge(HfWeightIteratorBase):
@@ -469,6 +441,49 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             yield gathered
             del gathered
 
+    @cached_property
+    def host_ple_sources(self) -> dict[str, str]:
+        return {
+            info.name: _normalize_global_name(info.name)
+            for bucket in self._non_expert_buckets
+            for info in bucket
+            if is_host_ple_table(info.name)
+        }
+
+    def _load_non_expert_bucket(self, infos, weights, device, rank, merge_fn, *, backup_done=None, use_fsdp=False):
+        ordinary = (
+            [info for info in infos if info.name not in self.host_ple_sources] if self.host_ple_sources else infos
+        )
+        loaded = []
+        if ordinary:
+            loaded = _load_to_gpu(
+                ordinary, weights, self._vanilla_key_map, device, rank, merge_fn=merge_fn, backup_done=backup_done
+            )
+            if use_fsdp:
+                # PP receivers need full TP-local buffers after the owning stage gathers its DP shards.
+                loaded = [
+                    fsdp_gather_local_param(param, info.name) if rank == info.src_rank else param
+                    for info, param in zip(ordinary, loaded, strict=True)
+                ]
+            _pp_broadcast(ordinary, loaded)
+            _ep_broadcast(ordinary, loaded)
+        if len(ordinary) == len(infos):
+            return loaded
+
+        # The host PLE mapping broadcasts bounded row windows from its PP owner.
+        raw = weights.shards if isinstance(weights, CudaShardInputs) else weights
+        ordinary_params = iter(loaded)
+        params = []
+        for info in infos:
+            if info.name not in self.host_ple_sources:
+                params.append(next(ordinary_params))
+            elif rank == info.src_rank:
+                rows = raw[self._vanilla_key_map[info.name]]
+                params.append(fsdp_gather_local_param(rows, info.name) if use_fsdp else rows)
+            else:
+                params.append(None)
+        return params
+
     def _iter_hf_params(
         self,
         megatron_local_weights,
@@ -492,23 +507,13 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         device = device_utils.make_current_torch_device()
         rank = dist.get_rank()
         # Eagerly init bridge converter so all ranks are ready before broadcast.
-        self._bridge_converter.init_tasks()
-        self._bridge_converter.broadcast_and_apply_configs()
+        converter = self._bridge_converter
+        converter.init_tasks()
+        converter.broadcast_and_apply_configs()
 
         # In LoRA merge mode, fold each adapter into its base weight at load time
         # (on the owning rank), so the rest of the pipeline sees a single merged model.
         merge_fn = self._merge_base_with_adapter if self.lora_merge_mode else None
-
-        def load_bucket(infos: Sequence[ParamInfo]) -> list[torch.nn.Parameter]:
-            params = _load_to_gpu(
-                infos, megatron_local_weights, self._vanilla_key_map, device, rank, merge_fn=merge_fn
-            )
-            if backup_done is None:
-                device_module.synchronize()
-            else:
-                # The CPU backup runs on a separate stream and may still be in flight.
-                device_module.current_stream().synchronize()
-            return params
 
         # --- Expert weights: quantize-before-broadcast path ---
         expert_buckets = (
@@ -521,12 +526,20 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         )
         for bucket_infos, phase_caches in zip(expert_buckets, caches, strict=True):
             t_c0 = time.monotonic()
-            params = load_bucket(bucket_infos)
+            params = _load_to_gpu(
+                bucket_infos,
+                megatron_local_weights,
+                self._vanilla_key_map,
+                device,
+                rank,
+                merge_fn=merge_fn,
+                backup_done=backup_done,
+            )
             all_converted = []
             for info, param in zip(bucket_infos, params, strict=True):
                 gathered = all_gather_param(self.args, info.name, param)
                 if rank == info.src_rank:
-                    all_converted.append(self._bridge_converter.convert(info.name, gathered))
+                    all_converted.append(converter.convert(info.name, gathered))
                 else:
                     all_converted.append(None)
                 del gathered
@@ -553,15 +566,15 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                     torch.cuda.empty_cache()
                 trim_event = None
             t_b0 = time.monotonic()
-            params = load_bucket(bucket_infos)
-            if getattr(self.args, "use_megatron_fsdp", False):
-                # PP receivers hold full TP-local buffers. Gather the owning stage's DP shards first.
-                params = [
-                    fsdp_gather_local_param(param, info.name) if rank == info.src_rank else param
-                    for info, param in zip(bucket_infos, params, strict=True)
-                ]
-            _pp_broadcast(bucket_infos, params)
-            _ep_broadcast(bucket_infos, params)
+            params = self._load_non_expert_bucket(
+                bucket_infos,
+                megatron_local_weights,
+                device,
+                rank,
+                merge_fn,
+                backup_done=backup_done,
+                use_fsdp=getattr(self.args, "use_megatron_fsdp", False),
+            )
             t_b1 = time.monotonic()
             t_bcast_total += t_b1 - t_b0
 
@@ -573,18 +586,18 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         [
                             (info, param)
                             for info, param in zip(bucket_infos, params, strict=True)
-                            if not info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX)
+                            if not info.name.endswith(QWEN4EXP_PLE_TABLE_SUFFIX)
                         ],
                         gdn_split_sizes=self._gdn_split_sizes,
                     )
                 )
                 t_gather_total += time.monotonic() - t_g0
             for info, param in zip(bucket_infos, params, strict=True):
-                if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX):
+                if info.name.endswith(QWEN4EXP_PLE_TABLE_SUFFIX):
                     # Bridge's PLE mapping assembles one HF shard per TP collective.
                     # A full TP gather here would materialize the entire n-gram
                     # table (and convert() would retain all its shard views).
-                    shards = self._bridge_converter.iter_ple_shards(info.name, param)
+                    shards = converter.iter_ple_shards(info.name, param, all_pp_stages=True)
                     while True:
                         t_g0 = time.monotonic()
                         try:
@@ -605,7 +618,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 t_g1 = time.monotonic()
                 t_gather_total += t_g1 - t_g0
 
-                converted = self._bridge_converter.convert(info.name, gathered)
+                converted = converter.convert(info.name, gathered)
                 t_convert_total += time.monotonic() - t_g1
 
                 param_count += len(converted)
@@ -867,7 +880,9 @@ def _bucket_by_size(infos, args, *, buffer_size: int | None = None):
     return buckets
 
 
-def _load_to_gpu(bucket_infos, megatron_local_weights, vanilla_key_map, device, rank, merge_fn=None):
+def _load_to_gpu(
+    bucket_infos, megatron_local_weights, vanilla_key_map, device, rank, merge_fn=None, *, backup_done=None
+):
     """Materialize a bucket from the Actor weight source on the export device.
 
     No broadcast. When ``merge_fn`` is given (LoRA merge mode), each owned
@@ -877,7 +892,17 @@ def _load_to_gpu(bucket_infos, megatron_local_weights, vanilla_key_map, device, 
     params = []
     for info in bucket_infos:
         if rank == info.src_rank:
-            source = megatron_local_weights[vanilla_key_map[info.name]]
+            vanilla_key = vanilla_key_map[info.name]
+            if (
+                isinstance(megatron_local_weights, CudaShardInputs)
+                and merge_fn is None
+                and info.name.endswith(QWEN4EXP_PLE_TABLE_SUFFIX)
+            ):
+                # iter_ple_shards only reads the locked owner's rows. Cloning the entire table
+                # here would undo the native streaming bound before its first HF shard is produced.
+                source = megatron_local_weights.shards[vanilla_key].detach()
+            else:
+                source = megatron_local_weights[vanilla_key]
             param = torch.nn.Parameter(source.to(device=device, non_blocking=_NON_BLOCKING), requires_grad=False)
         else:
             param = torch.nn.Parameter(torch.empty(info.shape, dtype=info.dtype, device=device), requires_grad=False)
@@ -886,6 +911,11 @@ def _load_to_gpu(bucket_infos, megatron_local_weights, vanilla_key_map, device, 
         if merge_fn is not None and rank == info.src_rank:
             param = merge_fn(info, param, megatron_local_weights, device)
         params.append(param)
+    if backup_done is None:
+        device_module.synchronize()
+    else:
+        # The CPU backup runs on a separate stream and may still be in flight.
+        device_module.current_stream().synchronize()
     return params
 
 

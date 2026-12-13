@@ -405,6 +405,8 @@ Partial Rollout 最适合 `max_response_len` 较大（如 8K+）且响应长度�
 
 如果在权重同步期间观察到显存压力，可减小该值。
 
+实测效果、开启方式、支持布局和内存预算见 [Delta 权重同步](./delta-weight-sync.md)。
+
 ---
 
 ## 全异步训练

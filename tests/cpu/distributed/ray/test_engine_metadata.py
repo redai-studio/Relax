@@ -104,6 +104,20 @@ def engine_rows(result, model_name="actor", group_index=0):
     return result["models"][model_name]["engine_groups"][group_index]["engines"]
 
 
+def test_delta_owner_snapshot_covers_one_logical_engine_generation():
+    owners = [make_engine() for _ in range(4)]
+    for index, owner in enumerate(owners):
+        owner._actor_id.hex.return_value = f"owner-{index}"
+    manager, group = make_manager(owners, [])
+    group.num_gpus_per_engine = 16
+    assert manager.get_delta_engine_owners("owner-2") == owners[2:4]
+    with pytest.raises(RuntimeError, match="no longer registered"):
+        manager.get_delta_engine_owners("owner-3")
+    group.all_engines[3] = None
+    with pytest.raises(RuntimeError, match="Missing a node owner"):
+        manager.get_delta_engine_owners("owner-2")
+
+
 def test_get_engines_info_never_submits_getters_while_init_pending(zero_wait_get):
     engine = make_engine()
     manager, _ = make_manager([engine], [InitResult(pending=True)])

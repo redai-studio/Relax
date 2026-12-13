@@ -721,7 +721,7 @@ index ec2456e..e6b75aa 100644
 diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
 --- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
 +++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
-@@ -1,6 +1,7 @@
+@@ -1,10 +1,50 @@
  # Copyright (c) 2025, NVIDIA CORPORATION and Alibaba PAI. All rights reserved.
 +import os
  from collections import defaultdict
@@ -730,7 +730,50 @@ diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatr
 
  import torch
 
-@@ -76,6 +77,14 @@
+
++# Nonblocking H2D copy_ converts on CUDA, which otherwise stages the entire CPU
++# master in its original dtype. Reuse one tile on the caller's H2D stream.
++_COPY_BACK_STAGING_BYTES = 64 << 20
++
++
++def _copy_cast_tiles(dst: torch.Tensor, src: torch.Tensor, staging: torch.Tensor) -> None:
++    if src.numel() <= staging.numel():
++        tile = staging.narrow(0, 0, src.numel()).view(src.shape)
++        tile.copy_(src, non_blocking=True)
++        dst.copy_(tile, non_blocking=True)
++        return
++
++    # Narrow basic views; flattening a strided parameter could copy it and lose writes.
++    dim = next(i for i, size in enumerate(src.shape) if size > 1)
++    width = max(1, staging.numel() // (src.numel() // src.size(dim)))
++    for start in range(0, src.size(dim), width):
++        length = min(width, src.size(dim) - start)
++        _copy_cast_tiles(dst.narrow(dim, start, length), src.narrow(dim, start, length), staging)
++
++
++def _copy_cpu_master_to_gpu(dst: torch.Tensor, src: torch.Tensor) -> None:
++    if (
++        dst.dtype == src.dtype
++        or src.numel() * src.element_size() <= _COPY_BACK_STAGING_BYTES
++        or not dst.is_cuda
++        or src.device.type != "cpu"
++        or src.shape != dst.shape
++        or dst.layout != torch.strided
++        or src.layout != torch.strided
++    ):
++        dst.copy_(src, non_blocking=True)
++        return
++
++    staging = torch.empty(
++        _COPY_BACK_STAGING_BYTES // src.element_size(), dtype=src.dtype, device=dst.device
++    )
++    _copy_cast_tiles(dst, src, staging)
++
++
+ def _param_generator(cpu_optimizer):
+     for group in cpu_optimizer.param_groups:
+         for param in group["params"]:
+@@ -76,6 +116,14 @@
          self.overlap_cpu_optimizer_d2h_h2d = overlap_cpu_optimizer_d2h_h2d
          self.param_update_in_fp32 = param_update_in_fp32
          self.sub_optimizer_kwargs = kwargs
@@ -745,20 +788,20 @@ diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatr
 
          self._init_sub_optimizers()
          self._register_load_state_dict_hooks()
-@@ -121,7 +130,11 @@
+@@ -121,7 +169,11 @@
                  with torch.cuda.stream(self._h2d_stream):
                      for param in _param_generator(optimizer):
                          gpu_param = self.cpu_copys_map_gpu_param[param]
 -                        gpu_param.data.copy_(param.data, non_blocking=True)
 +                        callback = self._param_copy_back_gpu_callbacks.get(gpu_param)
 +                        if callback is None:
-+                            gpu_param.data.copy_(param.data, non_blocking=True)
++                            _copy_cpu_master_to_gpu(gpu_param.data, param.data)
 +                        else:
 +                            callback(gpu_param, param)
                  self._h2d_stream.record_event().wait(torch.cuda.current_stream())
 
              return param_copy_back_gpu_hook
-@@ -225,8 +238,8 @@
+@@ -225,8 +277,8 @@
 
      @staticmethod
      def build_cpu_optimizer_list(cpu_optimizer_cls, cpu_param_groups):
@@ -769,7 +812,7 @@ diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatr
 
          Args:
              cpu_optimizer_cls (Type[torch.optim.Optimizer]): A torch optimizer class
-@@ -242,13 +255,23 @@
+@@ -242,13 +294,23 @@
              params = group_defaults.pop("params")
              if isinstance(params, torch.Tensor):
                  params = [params]
@@ -785,7 +828,7 @@ diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatr
 +                _cpu_param_group["params"] = params[start : start + batch_size]
                  cpu_optimizers.append(cpu_optimizer_cls([_cpu_param_group]))
          return cpu_optimizers
- 
+
      def _get_sub_optimizer_param_groups(self, offload_fraction: float):
 +        import warnings
 +        warnings.warn(
@@ -795,7 +838,7 @@ diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatr
          params = []
          for group in self.param_groups:
              params.extend(group["params"])
-@@ -276,6 +299,8 @@
+@@ -276,6 +338,8 @@
                      cpu_copy = True
                  if self.param_update_in_fp32 and param.dtype != torch.float32:
                      param = param.detach().clone().float()
@@ -804,7 +847,7 @@ diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatr
                      param_to_fp32_param[orig_param] = param
 
                  if cpu_copy:
-@@ -370,11 +395,11 @@
+@@ -370,11 +434,11 @@
          if not self.param_update_in_fp32:
              return
          for param, v in self.state.items():
@@ -818,10 +861,10 @@ diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatr
 +            # that copy, after distributed checkpoint loading replaces master_param.
 +            inner_param = self.param_to_inner_param[param]
 +            inner_param.data.copy_(v["master_param"])
- 
+
      def update_fp32_param_by_new_param(self):
          """
-@@ -382,6 +407,16 @@
+@@ -382,6 +446,16 @@
          """
          for param, fp32_param in self.param_to_fp32_param.items():
              fp32_param.data.copy_(param)
@@ -835,7 +878,7 @@ diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatr
 +        for param, cpu_copy in self.gpu_params_map_cpu_copy.items():
 +            if param not in self.param_to_fp32_param:
 +                cpu_copy.data.copy_(param)
- 
+
      def _register_load_state_dict_hooks(self):
          def pre_load_state_dict_hook(self, state_dict):
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
@@ -11726,6 +11769,39 @@ diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/tran
 
          # Final layer norm.
          if self.final_layernorm is not None:
+diff --git a/megatron/bridge/models/deepseek/deepseek_v4_bridge.py b/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
+--- a/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
++++ b/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
+@@ -976,6 +976,28 @@
+     # Export: restore HF quantized weight/scale pairs
+     # ------------------------------------------------------------------
+
++    def hf_export_preserves_tensor_bits(
++        self,
++        task: WeightConversionTask,
++        hf_names: tuple[str, ...],
++        hf_state_dict: Mapping[str, torch.Tensor],
++    ) -> bool:
++        """Declare identity for outputs that the export hook will not requantize.
++
++        This describes tensor values only; callers must still validate the final
++        names and shapes after omitted biases and legacy scorer-key rewrites.
++        """
++        if task.weight_dtype is not None:
++            return True
++        for name in hf_names:
++            if ".indexer.scorer.weights_proj." in name and name not in hf_state_dict:
++                legacy_name = name.replace(".indexer.scorer.weights_proj.", ".indexer.weights_proj.")
++                if legacy_name in hf_state_dict:
++                    name = legacy_name
++            if name.endswith(".weight") and name[: -len(".weight")] + ".scale" in hf_state_dict:
++                return False
++        return True
++
+     def maybe_modify_converted_hf_weight(
+         self,
+         task: WeightConversionTask,
+
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py

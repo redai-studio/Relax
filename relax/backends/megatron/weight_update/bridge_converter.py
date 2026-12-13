@@ -16,7 +16,11 @@ from megatron.core import mpu
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.megatron.weight_conversion.processors import quantize_params, remove_padding
-from relax.backends.megatron.weight_update.common import named_params_and_buffers
+from relax.backends.megatron.weight_update.common import (
+    is_host_ple_table,
+    match_expert_index,
+    named_params_and_buffers,
+)
 from relax.backends.megatron.weight_update.expert_routing import bf16_expert_projection
 from relax.utils import device as device_utils
 from relax.utils.logging_utils import get_logger
@@ -210,6 +214,8 @@ class BridgeConverter:
         self._bridge_expert_transposes_down: bool = True
         self._configs_broadcast_done: bool = False
         self._hf_alias_checkpoint_keys: frozenset[str] | None = None
+        self._model_export_hook = None
+        self._model_export_state = None
         # DeepSeek-V4 mHC alpha buffering, see _convert_hc_alpha.
         self._hc_alpha_buf: dict[str, dict[str, torch.Tensor]] = {}
         self._hc_alpha_hf_name: dict[str, str] = {}
@@ -223,6 +229,51 @@ class BridgeConverter:
     # ------------------------------------------------------------------
     # Lazy initialisation
     # ------------------------------------------------------------------
+
+    def _bind_model_export_hook(self, bridge: Any) -> None:
+        """Bind the model-owned HF export contract for BF16 fully async
+        publication."""
+        if (
+            not getattr(self._args, "fully_async", False)
+            or getattr(self._args, "hybrid", False)
+            or not getattr(self._args, "bf16", False)
+            or self._quantization_config
+        ):
+            return
+        model_bridge = bridge._model_bridge
+        if not getattr(self._args, "memory_weight_sync_config", None) and not getattr(
+            model_bridge, "hf_export_preserves_tensors", False
+        ):
+            return
+        from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+
+        method = "maybe_modify_converted_hf_weight"
+        implementation = getattr(type(model_bridge), method, None)
+        if implementation is None or implementation is getattr(MegatronModelBridge, method, None):
+            return
+        self._model_export_hook = getattr(model_bridge, method)
+        self._model_export_state = getattr(bridge.hf_pretrained, "state", {})
+
+    @property
+    def postprocess_preserves_bits(self) -> bool:
+        return self._model_export_hook is None
+
+    def local_hf_postprocess_preserves_bits(self, global_name: str, hf_names: frozenset[str]) -> bool:
+        """Use the native hook's explicit per-parameter tensor identity
+        contract."""
+        if self.postprocess_preserves_bits:
+            return True
+        model_bridge = self._model_export_hook.__self__
+        capability = "hf_export_preserves_tensor_bits"
+        for cls in type(model_bridge).__mro__:
+            if capability in vars(cls):
+                break
+            if "maybe_modify_converted_hf_weight" in vars(cls):
+                return False  # A custom export override must redeclare its contract.
+        else:
+            return False
+        _, task = self._lookup_task(_normalize_global_name(global_name))
+        return task is not None and getattr(model_bridge, capability)(task, tuple(hf_names), self._model_export_state)
 
     def init_tasks(self) -> None:
         """Build the bridge task map on first use.
@@ -248,6 +299,7 @@ class BridgeConverter:
 
         bridge = AutoBridge.from_hf_pretrained(self._args.hf_checkpoint, trust_remote_code=True)
         checkpoint_keys = _get_hf_checkpoint_keys(bridge)
+        self._bind_model_export_hook(bridge)
         if checkpoint_keys is not None:
             self._hf_alias_checkpoint_keys = frozenset(
                 key
@@ -315,15 +367,17 @@ class BridgeConverter:
         for task in self._bridge_task_map.values():
             if task.megatron_module is not None:
                 prefix = task.global_param_name.split(".")[0]
-                if prefix not in self._config_map:
-                    self._config_map[prefix] = task.megatron_module.config
+                config = task.megatron_module.config
+                self._config_map.setdefault(prefix, config)
+                # Hybrid-attention layers can override the root model geometry.
+                self._config_map[task.global_param_name] = config
 
         # Patch local tasks that have megatron_module=None (Phase 2 tasks
         # from named_params_and_buffers that AutoBridge didn't produce).
         for name, task in list(self._bridge_task_map.items()):
             if task.megatron_module is None:
                 prefix = name.split(".")[0]
-                config = self._config_map.get(prefix)
+                config = self._config_map.get(name, self._config_map.get(prefix))
                 if config is not None:
                     self._bridge_task_map[name] = dataclasses.replace(
                         task, megatron_module=SimpleNamespace(config=config)
@@ -361,9 +415,12 @@ class BridgeConverter:
         if pp_size > 1:
             # Keep live configs local: they can contain process groups that
             # all_gather_object cannot pickle. Clean a copy for PP transfer.
-            local_config_map = {
-                prefix: _picklable_config_snapshot(config) for prefix, config in self._config_map.items()
-            }
+            snapshots = {}
+            local_config_map = {}
+            for name, config in self._config_map.items():
+                if id(config) not in snapshots:
+                    snapshots[id(config)] = _picklable_config_snapshot(config)
+                local_config_map[name] = snapshots[id(config)]
             all_config_maps: list[dict[str, Any] | None] = [None] * pp_size
             dist.all_gather_object(
                 obj=local_config_map,
@@ -378,7 +435,7 @@ class BridgeConverter:
         for name, task in list(self._bridge_task_map.items()):
             if task.megatron_module is None:
                 prefix = name.split(".")[0]
-                config = self._config_map.get(prefix)
+                config = self._config_map.get(name, self._config_map.get(prefix))
                 if config is not None:
                     self._bridge_task_map[name] = dataclasses.replace(
                         task, megatron_module=SimpleNamespace(config=config)
@@ -630,7 +687,9 @@ class BridgeConverter:
                 named_tensors.append((hf_name + "_packed", tensor.view(torch.uint8)))
         return named_tensors
 
-    def iter_ple_shards(self, name: str, local_rows: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
+    def iter_ple_shards(
+        self, name: str, local_rows: torch.Tensor | None, *, all_pp_stages: bool = False
+    ) -> Iterator[tuple[str, torch.Tensor]]:
         """Export a TP-sharded Qwen4Exp PLE table one HF shard at a time.
 
         The Bridge mapping owns the TP all-reduce for each shard. All TP ranks
@@ -649,10 +708,12 @@ class BridgeConverter:
         if not isinstance(mapping, PLENGramEmbeddingMapping):
             raise ValueError(f"No Qwen4Exp PLE shard mapping for {global_name}")
 
-        # Relax has already broadcast this TP-local tensor over PP/EP. Preserve
-        # Bridge's TP group so _PLEShardExport.gather_shard can all-reduce rows.
+        # The host mapping broadcasts bounded row windows from the PP owner.
+        # Stage-local DCS and pre-broadcast device inputs already have their TP rows.
+        host = is_host_ple_table(name)
         pp_group = mapping.pp_group
-        mapping.pp_group = None
+        if not (host and all_pp_stages):
+            mapping.pp_group = None
         try:
             shards = mapping.megatron_to_hf(local_rows, task.megatron_module if task is not None else None)
             for hf_name, shard in shards.items():
@@ -691,7 +752,7 @@ class BridgeConverter:
                 f"Available task map keys: {list(self._bridge_task_map.keys())[:10]}..."
             )
             prefix = global_name.split(".")[0]
-            config = self._config_map.get(prefix)
+            config = self._config_map.get(global_name, self._config_map.get(prefix))
             if config is None:
                 config = next(iter(self._config_map.values()), None)
             donor = SimpleNamespace(config=config) if config is not None else None
@@ -734,6 +795,17 @@ class BridgeConverter:
                 )
                 raise
 
+        values = self.postprocess_hf_outputs(global_name, converted_dict)
+        return quantize_params(self._args, name, values, self._quantization_config)
+
+    def postprocess_hf_outputs(self, global_name: str, converted_dict: dict) -> list[tuple[str, torch.Tensor]]:
+        """Use the same checkpoint names and expert tensor layout for FULL and
+        sparse Bridge probes."""
+        if self._model_export_hook is not None:
+            _, task = self._lookup_task(_normalize_global_name(global_name))
+            if task is None:
+                raise ValueError(f"Missing native Bridge export task for {global_name}")
+            converted_dict = self._model_export_hook(task, converted_dict, self._model_export_state)
         converted_named_tensors = []
         for hf_name, tensor in converted_dict.items():
             if self._hf_alias_checkpoint_keys is None:
@@ -746,7 +818,7 @@ class BridgeConverter:
             converted_named_tensors.append((resolved_name, tensor))
 
         # Post-process expert weights: split fused gate_up_proj, fix transposes
-        expert_id_match = re.search(r"weight(\d+)", global_name)
+        expert_id_match = match_expert_index(global_name)
         if expert_id_match is not None:
             expert_id = expert_id_match.group(1)
             postprocessed: list[tuple[str, torch.Tensor]] = []
@@ -772,4 +844,4 @@ class BridgeConverter:
                     postprocessed.append((hf_name, tensor))
             converted_named_tensors = postprocessed
 
-        return quantize_params(self._args, name, converted_named_tensors, self._quantization_config)
+        return converted_named_tensors

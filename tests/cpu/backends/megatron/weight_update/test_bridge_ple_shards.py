@@ -85,3 +85,30 @@ def test_bridge_ple_shards_restores_pp_group_on_early_close(qwen_ple_converter, 
     shards.close()
     assert mapping.pp_group is pp_group
     assert mapping.tp_group is tp_group
+
+
+@pytest.mark.parametrize("qwen_ple_converter", [(False, 1), (True, 1)], indirect=True)
+def test_host_ple_passes_only_owner_rows_to_native_pp_mapping(qwen_ple_converter, monkeypatch):
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
+
+    converter, name, mapping, tp, pp = qwen_ple_converter
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
+    global_name = "module.module." + name
+    owner = name in converter._bridge_task_map
+    local_rows = torch.arange(6).view(3, 2)
+    weights = {"local": local_rows} if owner else {}
+    iterator = bridge.HfWeightIteratorBridge.__new__(bridge.HfWeightIteratorBridge)
+    iterator._non_expert_buckets = [[SimpleNamespace(name=global_name, src_rank=7)]]
+    iterator._vanilla_key_map = {global_name: "local"} if owner else {}
+
+    def native(self, rows, module):
+        assert self.pp_group is pp and self.tp_group is tp
+        assert rows is (local_rows if owner else None)
+        return {"hf.table": torch.tensor([17])}
+
+    monkeypatch.setattr(type(mapping), "megatron_to_hf", native)
+    (rows,) = iterator._load_non_expert_bucket(
+        iterator._non_expert_buckets[0], weights, torch.device("meta"), 7 if owner else 3, None
+    )
+    (result,) = converter.iter_ple_shards(global_name, rows, all_pp_stages=True)
+    assert result[0] == "hf.table" and result[1].tolist() == [17]

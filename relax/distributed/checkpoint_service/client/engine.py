@@ -264,6 +264,7 @@ class CheckpointEngineClient:
                 params={"role": self.role, "rank": self.rank},
             )
             response.raise_for_status()
+            self._registered = False
             logger.info(f"Unregistered from coordinator: {self.node_id}")
         except Exception as e:
             logger.warning(f"Failed to unregister from coordinator: {e}")

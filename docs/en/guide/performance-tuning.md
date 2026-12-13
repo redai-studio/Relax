@@ -405,6 +405,8 @@ For MoE models with large parameter counts, chunk the weight update to avoid mem
 
 Reduce this value if you observe memory pressure during weight synchronization.
 
+See [Delta Weight Synchronization](./delta-weight-sync.md) for measurements, activation, supported layouts and memory budgets.
+
 ---
 
 ## Fully Async Training
