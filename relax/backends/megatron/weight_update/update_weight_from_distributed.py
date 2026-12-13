@@ -166,6 +166,9 @@ class UpdateWeightFromDistributed:
                 ray.get(
                     [engine.update_weight_version.remote(str(self.weight_version)) for engine in self.rollout_engines]
                 )
+            from relax.agentic.weight_audit import record_publication
+
+            record_publication(self)
             ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
         dist.barrier(group=get_gloo_group())
 

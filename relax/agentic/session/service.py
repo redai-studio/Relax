@@ -73,6 +73,7 @@ from relax.agentic.session.state import (
     normalize_tools,
 )
 from relax.agentic.startup_metrics import FirstRequestMetrics
+from relax.agentic.weight_audit import attempt_weight_version
 from relax.distributed import replay_manager
 from relax.distributed.replay_manager.producer import prepare_replay_export
 from relax.engine.lora_versions.identity import VersionIdentity
@@ -2914,13 +2915,18 @@ class AgenticSessionShard:
         except Exception as error:
             raise RuntimeGroupError(f"SGLang permit cancellation failed: {type(error).__name__}: {error}") from error
 
-    async def _release_sglang_request_permit(self, permit_id: str) -> None:
+    async def _release_sglang_request_permit(
+        self, permit_id: str, audit: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
         # Ray can cancel a remote release despite asyncio.shield. Release is
         # idempotent by permit_id, so retry with a fresh ObjectRef, not the cancelled one.
         for attempt in range(3):
             try:
-                await self._sglang_request_limiter.release_request_permit.remote(permit_id)
-                return
+                return await self._sglang_request_limiter.release_request_permit.remote(
+                    permit_id,
+                    audit_version=audit.get("version") if audit is not None else None,
+                    audit=audit is not None,
+                )
             except Exception as error:
                 if not _is_ray_task_cancelled(error) or attempt == 2:
                     raise RuntimeGroupError(
@@ -3006,13 +3012,15 @@ class AgenticSessionShard:
             raise RuntimeGroupError(f"SGLang permit acquire failed: {type(error).__name__}: {error}") from error
         if not acquired:
             raise asyncio.CancelledError()
+        audit = {}
         try:
-            yield
+            yield audit
         finally:
-            await finish_before_cancellation(
-                self._release_sglang_request_permit(permit_id),
+            snapshot = await finish_before_cancellation(
+                self._release_sglang_request_permit(permit_id, audit),
                 "sglang-permit-release",
             )
+            audit["publication"] = snapshot or {}
 
     async def _abort_backend_ir(self, ir: InflightRequest) -> None:
         """Keep one abort owner until the original backend attempt
@@ -3068,7 +3076,7 @@ class AgenticSessionShard:
             for recovery_attempt in range(2):
                 router_unavailable = False
                 async with self._admission_lease(session, ir):
-                    async with self._sglang_request_permit():
+                    async with self._sglang_request_permit() as attempt_audit:
                         managed_kwargs = {}
                         if session.lora_key is not None:
                             async with session.lock:
@@ -3138,6 +3146,8 @@ class AgenticSessionShard:
                             if session.lora_binding is not None:
                                 result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
                                 result.meta_info["weight_version"] = str(session.lora_binding.version_id)
+                            if attempt_audit is not None:
+                                attempt_audit["version"] = attempt_weight_version(result.meta_info)
                             if observation is not None:
                                 # Count each returned delta before cleanup or a
                                 # superseding generation gate can discard it.
@@ -3196,6 +3206,7 @@ class AgenticSessionShard:
                                 "generation_end_at",
                             )
                 if not router_unavailable:
+                    result.meta_info["_relax_publication"] = (attempt_audit or {}).get("publication", {})
                     break
                 async with session.lock:
                     if not is_current():
@@ -3365,6 +3376,17 @@ class AgenticSessionShard:
     ) -> None:
         """Accumulate one backend attempt on the stable IR ref."""
 
+        if result.new_tokens:
+            start = len(ir.pending_token_delta)
+            version = attempt_weight_version(result.meta_info)
+            ir.pending_weight_version_spans.append(
+                {
+                    "start": start,
+                    "end": start + len(result.new_tokens),
+                    "weight_version": str(version) if version is not None else None,
+                    "publication": dict(result.meta_info.get("_relax_publication", {})),
+                }
+            )
         ir.pending_token_delta.extend(result.new_tokens)
         ir.pending_logprob_delta.extend(result.new_log_probs)
         if getattr(result, "new_topk_token_ids", None) is not None:
@@ -3468,6 +3490,8 @@ class AgenticSessionShard:
             if ir.pending_topk_support_complete_delta
             else None,
             weight_version_delta=ir.pending_weight_version_delta,
+            weight_version_spans=ir.pending_weight_version_spans,
+            generation_end_publication=ir.latest_backend_meta.get("_relax_publication", {}),
             spec_delta=ir.pending_spec_delta,
             prefix_cache_delta=ir.pending_prefix_cache_delta,
             wall_elapsed_s=time.monotonic() - ir.wall_started_at,
@@ -4347,6 +4371,9 @@ class AgenticChatAPIService:
         """Lend Shards and their shared admission Coordinator to Runtime."""
 
         return tuple(self._session_shards.items()), self._admission_coordinator
+
+    async def record_publication(self, epoch: str, sequence: int, version: str) -> None:
+        await self._admission_coordinator.record_publication.remote(epoch, sequence, version)
 
 
 def deploy_agentic_chat_api_services(

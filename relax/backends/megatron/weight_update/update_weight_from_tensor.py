@@ -849,6 +849,10 @@ class UpdateWeightFromTensor:
             call_engines("end_weight_update")
         if self._route_experts or self._hf_weight_iterator.param_filter.active:
             call_engines("update_weight_version", weight_version=str(self.weight_version))
+        if rank == 0:
+            from relax.agentic.weight_audit import record_publication
+
+            record_publication(self)
         if not defer_generation and (self._route_experts or not retained):
             call_engines("continue_generation")
         dist.barrier(group=get_gloo_group())
@@ -1114,6 +1118,10 @@ class UpdateWeightFromTensor:
         )
         self._call_engines_and_wait(all_engines, "end_weight_update")
         self._call_engines_and_wait(all_engines, "update_weight_version", weight_version=str(self.weight_version))
+        if rank == 0:
+            from relax.agentic.weight_audit import record_publication
+
+            record_publication(self)
         if not defer_generation:
             self._call_engines_and_wait(all_engines, "continue_generation")
         dist.barrier(group=gloo_group)

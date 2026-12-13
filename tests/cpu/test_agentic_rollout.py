@@ -1985,8 +1985,12 @@ async def test_request_permit_compensation_accepts_ray_cancellation() -> None:
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("after_cancel", [False, True])
 async def test_request_permit_retries_cancelled_release_without_leaking(wrapped: bool, after_cancel: bool) -> None:
+    from relax.agentic.weight_audit import PublicationLedger
+
     coordinator_cls = AdmissionCoordinator.__ray_metadata__.modified_class
     coordinator = object.__new__(coordinator_cls)
+    coordinator._publications = PublicationLedger()
+    coordinator._publications.record("policy", 1, "v1")
     coordinator._request_permits = asyncio.BoundedSemaphore(1)
     coordinator._active_request_permits = set()
     coordinator._cancelled_request_permits = {}
@@ -1994,20 +1998,22 @@ async def test_request_permit_retries_cancelled_release_without_leaking(wrapped:
     shard = _request_permit_shard(acquire)
     cancelled_once = False
 
-    async def release(permit_id):
+    async def release(permit_id, **kwargs):
         nonlocal cancelled_once
         if not cancelled_once:
             cancelled_once = True
             raise _ray_task_cancellation(wrapped=wrapped)
-        await coordinator_cls.release_request_permit(coordinator, permit_id)
+        return await coordinator_cls.release_request_permit(coordinator, permit_id, **kwargs)
 
     shard._sglang_request_limiter.release_request_permit.remote = release
     if after_cancel:
         acquire_ref = asyncio.create_task(acquire("permit-1"))
         await shard._release_sglang_request_permit_after_cancel(acquire_ref, "permit-1")
     else:
-        async with shard._sglang_request_permit():
+        async with shard._sglang_request_permit() as audit:
+            audit["version"] = "v1"
             assert len(coordinator._active_request_permits) == 1
+        assert audit["publication"] == {"epoch": "policy", "sequence": 1, "source_sequence": 1}
     assert not coordinator._active_request_permits
     assert not coordinator._cancelled_request_permits
     # A following request can use the returned slot, and release was not doubled.
@@ -2023,7 +2029,7 @@ async def test_request_permit_finishes_retry_before_propagating_local_cancellati
     released = asyncio.Event()
     cancelled_once = False
 
-    async def release(permit_id):
+    async def release(permit_id, **kwargs):
         nonlocal cancelled_once
         if not cancelled_once:
             cancelled_once = True
@@ -2290,6 +2296,7 @@ async def test_agentic_run_ir_requeues_empty_delta_abort_without_clearing_prefix
     ir.pending_topk_token_ids_delta = [np.array([[300, 301]], dtype=np.int32)]
     ir.pending_topk_logprob_delta = [np.array([[-0.5, -2.0]], dtype=np.float32)]
     ir.pending_weight_version_delta = ["v1"]
+    ir.pending_weight_version_spans = [{"start": 0, "end": 1, "weight_version": "v1"}]
     ir.pending_spec_delta["completion_token_num"] = 1
     ir.pending_prefix_cache_delta["cached_tokens"] = 2
 
@@ -2307,6 +2314,7 @@ async def test_agentic_run_ir_requeues_empty_delta_abort_without_clearing_prefix
     np.testing.assert_array_equal(ir.pending_topk_token_ids_delta[0], [[300, 301]])
     np.testing.assert_array_equal(ir.pending_topk_logprob_delta[0], [[-0.5, -2.0]])
     assert ir.pending_weight_version_delta == ["v1"]
+    assert ir.pending_weight_version_spans == [{"start": 0, "end": 1, "weight_version": "v1"}]
     assert ir.pending_spec_delta["completion_token_num"] == 1
     assert ir.pending_prefix_cache_delta["cached_tokens"] == 2
 
@@ -3587,6 +3595,102 @@ def test_routing_replay_preserves_selected_session_branch():
     np.testing.assert_array_equal(sibling.rollout_routed_experts, sibling_routes)
     np.testing.assert_array_equal(first.rollout_routed_experts, first_routes)
     np.testing.assert_array_equal(next_routes, np.full((7, 2, 2), 20, dtype=np.int32))
+
+
+@pytest.mark.parametrize("tokens", [[], [97]])
+async def test_weight_provenance_excludes_late_cancelled_backend_result(tokens):
+    shard, _group, session, ir = _router_recovery_shard()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def generate(**_kwargs):
+        started.set()
+        await release.wait()
+        return BackendGenerateResult(
+            new_tokens=tokens,
+            new_log_probs=[-0.5] * len(tokens),
+            finish_type="stop",
+            meta_info={"weight_version": "cancelled"},
+            elapsed=0.1,
+        )
+
+    shard._generation_backend = SimpleNamespace(generate=generate, tokenizer=_FakeTokenizer())
+    task = asyncio.create_task(shard._run_ir(session, ir))
+    ir.runner_task = task
+    await started.wait()
+    session.live_irs.remove(ir)
+    ir.runner_task = None
+    release.set()
+    await task
+    assert ir.pending_token_delta == [300]
+    assert not ir.pending_weight_version_spans
+
+
+@pytest.mark.parametrize("completion_snapshot", [{"epoch": "policy", "sequence": 3}, {}])
+async def test_partial_zero_token_finish_uses_request_completion_snapshot(completion_snapshot):
+    from relax.agentic.weight_audit import diagnose, prepare_audit
+
+    shard, _group, session, ir = _router_recovery_shard()
+    shard.args.agentic_reasoning_parser = None
+    shard.args.agentic_tool_call_parser = None
+    shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
+    forest, observation = _forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    session.forest = forest
+    ir.parent_state_hash = observation.state_hash
+    ir.pending_token_delta = []
+    ir.pending_logprob_delta = []
+    for tokens, finish, snapshot in [
+        ([97], "abort", {"epoch": "policy", "sequence": 1, "source_sequence": 1}),
+        ([], "stop", completion_snapshot),
+    ]:
+        shard._apply_generate_result(
+            ir,
+            BackendGenerateResult(
+                new_tokens=tokens,
+                new_log_probs=[-0.5] * len(tokens),
+                finish_type=finish,
+                meta_info={"weight_version": "1", "_relax_publication": snapshot},
+                elapsed=0.1,
+            ),
+        )
+    ir.pending_status = "completed"
+    shard._terminal_response_locked(session=session, ir=ir, finish_type="stop")
+    sample = forest.build_sample(
+        leaf_state_hash=session.resp_state_hash_by_request_id[ir.request_id], tokenizer=_FakeTokenizer()
+    )
+    report = diagnose(prepare_audit(sample), {"epoch": "policy", "sequence": 4})
+    assert sample.tokens == [112, 97]
+    assert len(report["spans"]) == 1
+    assert report["spans"][0]["consumption_age"] == 3
+    assert report["post_generation_wait_lag"] == (1 if completion_snapshot else None)
+    assert report["spans"][0]["generation_age"] == (2 if completion_snapshot else None)
+
+
+async def test_weight_provenance_tracks_partial_attempts_missing_and_zero_token_results():
+    shard, _group, _session, ir = _router_recovery_shard()
+    ir.pending_token_delta = []
+    ir.pending_logprob_delta = []
+    for tokens, version in [([97, 98], "10"), ([], "11"), ([99], None), ([100], "12")]:
+        shard._apply_generate_result(
+            ir,
+            BackendGenerateResult(
+                new_tokens=tokens,
+                new_log_probs=[-0.5] * len(tokens),
+                finish_type="abort",
+                meta_info={"weight_version": version},
+                elapsed=0.1,
+            ),
+        )
+    assert ir.pending_token_delta == [97, 98, 99, 100]
+    assert [(s["start"], s["end"], s["weight_version"]) for s in ir.pending_weight_version_spans] == [
+        (0, 2, "10"),
+        (2, 3, None),
+        (3, 4, "12"),
+    ]
 
 
 @pytest.mark.parametrize("retired", [False, True])
