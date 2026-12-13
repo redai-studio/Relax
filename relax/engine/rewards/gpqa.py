@@ -10,8 +10,11 @@ DEFAULT_VALID_LETTERS = list(string.ascii_uppercase[:8])
 
 def _answer_text(response: str) -> str:
     text = response.rsplit("</think>", 1)[-1]
-    # Both letter and text matching must ignore choices discussed before the last final answer.
-    return re.split(r"\bfinal\s+(?=(?:answer|option|choice)\b)", text, flags=re.IGNORECASE)[-1].strip()
+    # Keep the answer cue for letter extraction, but drop earlier tentative choices.
+    parts = re.split(r"\bfinal\s+(?=(?:answer|option|choice)\b)", text, flags=re.IGNORECASE)
+    if len(parts) > 1:
+        return parts[-1].strip()
+    return re.split(r"\b(?=answer(?:\s+is\b|\s*:))", text, flags=re.IGNORECASE)[-1].strip()
 
 
 def _normalize_text(text: str) -> str:
@@ -37,10 +40,13 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
         return None
 
     patterns = [
+        # A terminal boxed choice can follow a discussion of other options.
+        r"\\boxed\{\s*([A-Z])\s*\}[.\s]*(?:\\\)|\\\]|\${1,2})?[.!*\s]*\Z",
         r"\b(?:answer|option|choice|choose|select|pick)\b(?:\s+is\b)?[\s:*]*[(\[]?([A-Z])\b",
         r"\b([A-Z])\s+is\s+(?:the\s+)?correct\b",
         r"^\s*[(\[]?([A-Z])[.)\]](?:\s|$)",
-        r"\b([A-Z])\b[\s.)\]}*$!]*(?:</answer>)?\s*$",
+        # A trailing letter may be a unit, as in "0.5 c". Require a bare or marked selection.
+        r"(?:^|[(\[{*$]|<answer>)\s*([A-Z])\b[\s.)\]}*$!]*(?:</answer>)?\s*$",
     ]
 
     valid_letters = {letter.upper() for letter in valid_letters}
@@ -104,8 +110,14 @@ def compute_gpqa_reward(response: str, label, metadata: dict | None = None) -> f
 
     candidate_answers = []
     if correct_letter and correct_letter in options:
-        if answer and answer in options.values():
-            return float(answer == options[correct_letter])
+        # Compare the payload before normalization can collapse distinct choices such as Co and CO.
+        text = re.sub(r"^(?:answer|option|choice)\b(?:\s+is\b)?[\s:*]*", "", answer, flags=re.IGNORECASE)
+        for candidate in (answer, text, text.lstrip(" *").rstrip(" *.!")):
+            if candidate and candidate in options.values():
+                return float(candidate == options[correct_letter])
+        normalized = _normalize_text(text)
+        if normalized and sum(_normalize_text(choice) == normalized for choice in options.values()) > 1:
+            return 0.0
         candidate_answers.append(options[correct_letter])
 
     for key in ("correct_answer", "answer_text"):
