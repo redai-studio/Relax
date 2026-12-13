@@ -100,7 +100,7 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
         )
         self.broadcast.assert_called_once()
         bcast_args, bcast_kwargs = self.broadcast.call_args
-        self.assertTrue(torch.equal(bcast_args[0], self.tensor.data))
+        torch.testing.assert_close(bcast_args[0], self.tensor.data, rtol=0, atol=0, check_dtype=False)
         self.assertEqual(bcast_args[1:], (0,))
         self.assertEqual(bcast_kwargs, {"group": actor._model_update_groups_for_actor_fwd_ref, "async_op": True})
         self.wait.assert_called_once()

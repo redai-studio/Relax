@@ -353,10 +353,19 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
 
     be._validate_shard_p2p_receivers(group=None, health_source=0)
     assert be._use_shard_p2p is True
-    # Receiver DP Attention + PP > 1 (e.g. from CLI or --sglang-config YAML) must fall back cleanly.
-    be.rollout_engines = {0: _make_engine({**info, "pp_size": 2, "enable_dp_attention": True})}
+    # Receiver DP Attention + PP > 1 (e.g. from CLI or --sglang-config YAML) must fall back cleanly
+    # and the next update must send formerly-direct o.w alongside n.w via native buckets.
+    dp_pp_eng = _make_engine({**info, "pp_size": 2, "enable_dp_attention": True})
+    be.rollout_engines = {0: dp_pp_eng}
     be._validate_shard_p2p_receivers(group=None, health_source=0)
     assert be._use_shard_p2p is False and be._shard_p2p_driver is None
+    fb_start = len(dp_pp_eng.requests_log)
+    ag.clear(), bcast_shapes.clear()
+    be.update_weights_for_rollout(rollout_only=True, actor_fwd_only=False)
+    fb_reqs = dp_pp_eng.requests_log[fb_start:]
+    assert ag == ["o.w", "n.w"]
+    assert not any(e == "/update_weights_from_tensor" for e, _ in fb_reqs)
+    assert [p["names"] for e, p in fb_reqs if e == "/update_weights_from_distributed"] == [["hf.o.w", "hf.n.w"]]
     # Plain PP > 1 without DP Attention remains admitted; speculative decoding still rejects.
     be._use_shard_p2p = True
     be.rollout_engines = {0: _make_engine({**info, "pp_size": 2, "enable_dp_attention": False})}
@@ -577,6 +586,7 @@ def test_vision_and_gemma4_qkv_direct_bit_exact_sim(monkeypatch: pytest.MonkeyPa
         if mn not in sys.modules:
             monkeypatch.setitem(sys.modules, mn, types.ModuleType(mn))
     monkeypatch.setitem(sys.modules, "megatron.bridge.models.conversion.param_mapping", pm)
+    monkeypatch.setattr(sys.modules["megatron.bridge.models.conversion"], "param_mapping", pm, raising=False)
 
     def _collect_qkv(mcls, hf_arg, src_n: str, packed: torch.Tensor, tp: int, cfg):
         srcs, aw, cand = [], {}, {}
