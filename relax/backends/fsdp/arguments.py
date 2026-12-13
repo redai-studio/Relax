@@ -336,7 +336,7 @@ def _validate_art_config(args: Namespace, sampling: dict, errors: List[str]) -> 
         _fail(errors, getattr(args, key, None) != value, f"ART requires {key}={value!r}.")
     _fail(errors, bool(args.fsdp_cpu_offload), "ART requires GPU-resident FSDP shards.")
     _fail(errors, bool(args.use_streaming_dataset), "ART currently requires an eager dataset.")
-    _fail(errors, getattr(args, "max_staleness", 0) != 0, "ART currently requires max_staleness=0.")
+    _fail(errors, args.max_staleness != 0, "ART currently requires max_staleness=0.")
     _fail(
         errors,
         float(getattr(args, "generative_kl_coef", 0.0) or 0.0) != 0,
@@ -897,7 +897,7 @@ def validate_i2i_sft_config(args: Namespace) -> None:
         "Image SFT does not support text classification",
     )
     _fail(errors, getattr(args, "micro_batch_size", 1) != 1, "Image SFT currently requires --micro-batch-size 1")
-    _fail(errors, getattr(args, "n_samples_per_prompt", 1) != 1, "Image SFT requires --n-samples-per-prompt 1")
+    _fail(errors, args.n_samples_per_prompt != 1, "Image SFT requires --n-samples-per-prompt 1")
     _fail(errors, args.num_updates_per_batch != 1, "Image SFT takes one optimizer update per batch")
     batch = getattr(args, "global_batch_size", 0) or 0
     _fail(

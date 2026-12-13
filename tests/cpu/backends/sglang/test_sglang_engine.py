@@ -367,6 +367,7 @@ def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_mod
         fp16=False,
         optimize_routing_replay=False,
         warm_hf_checkpoint_page_cache=False,
+        qwen_ple_skip_frozen_sync=False,
     )
     overrides = {"model_path": str(reward)}
     if reward_type == "deepseek_v41":
@@ -893,6 +894,7 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
         sglang_disable_shared_experts_fusion=False,
         sglang_enforce_shared_experts_fusion=enforce,
         use_rollout_indexer_replay=False,
+        qwen_ple_skip_frozen_sync=False,
     )
 
     result, _ = module._compute_server_args(
@@ -927,6 +929,7 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         use_rollout_routing_replay=False,
         fp16=False,
         use_rollout_indexer_replay=False,
+        qwen_ple_skip_frozen_sync=False,
         colocate=True,
     )
     result, _ = module._compute_server_args(
@@ -977,6 +980,7 @@ def test_policy_pd_routing_replay_accepts_configured_topology(monkeypatch, sglan
         sglang_disaggregation_mode=None,
         fp16=False,
         use_rollout_indexer_replay=False,
+        qwen_ple_skip_frozen_sync=False,
     )
     result, _ = module._compute_server_args(
         args,
@@ -1114,6 +1118,8 @@ def _compute_engine_server_args(
         sglang_ep_size=1,
         use_rollout_routing_replay=False,
         fp16=False,
+        qwen_ple_skip_frozen_sync=False,
+        colocate=False,
         sglang_mm_feature_transport=parsed.sglang_mm_feature_transport,
         sglang_device=getattr(parsed, "sglang_device", None),
     )

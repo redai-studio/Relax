@@ -55,7 +55,7 @@ def aiohttp_json_post_kwargs(payload: dict) -> dict:
 
 def router_routing_policies(args: Namespace) -> tuple[str | None, ...]:
     """Return the policies used by the primary model's router."""
-    policy = getattr(args, "sglang_router_policy", None) or getattr(args, "router_policy", None)
+    policy = args.sglang_router_policy or getattr(args, "router_policy", None)
     has_pd = getattr(args, "_sglang_router_pd_disaggregation", args.prefill_num_servers is not None)
     if has_pd:
         return (

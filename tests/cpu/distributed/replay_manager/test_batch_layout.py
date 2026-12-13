@@ -56,7 +56,13 @@ def refs():
 def test_consumer_layout_maps_duplicate_records_and_rank_local_padding(ranks, vl, allgather, expected_by_cp):
     a, b = refs()
     ranks.cp = len(expected_by_cp)
-    args = SimpleNamespace(qkv_format="thd", is_vl_model=vl, allgather_cp=allgather, data_pad_size_multiplier=2)
+    args = SimpleNamespace(
+        qkv_format="thd",
+        is_vl_model=vl,
+        allgather_cp=allgather,
+        data_pad_size_multiplier=2,
+        qwen38_sft_mok_packing=False,
+    )
     for ranks.cp_rank, expected_text in enumerate(expected_by_cp):
         full = expected_text.split()
         for sp in (False, True):
