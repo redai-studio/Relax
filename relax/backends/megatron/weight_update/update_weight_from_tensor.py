@@ -313,13 +313,13 @@ class UpdateWeightFromTensor:
         prev_sync_pgs = getattr(self, "process_groups_for_update", None)
         shard_p2p_disabled = False
         if self.use_distribute and getattr(self, "_shard_p2p_driver", None) is not None:
-            prev_engines = getattr(self, "_shard_p2p_bound_engines", ())
+            prev_engines = self._shard_p2p_bound_engines
             if dist.get_rank(group=group) == 0 and prev_engines:
                 from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
                     retire_rollout_engines,
                 )
 
-                prev_counts = getattr(self, "_shard_p2p_bound_gpu_counts", ())
+                prev_counts = self._shard_p2p_bound_gpu_counts
                 if len(prev_counts) != len(prev_engines):
                     prev_counts = (self.args.rollout_num_gpus_per_engine,) * len(prev_engines)
                 retired_ok = retire_rollout_engines(
@@ -1127,7 +1127,7 @@ class UpdateWeightFromTensor:
             if required_pg_kinds != self._shard_p2p_fallback_group_kinds:
                 self._retain_shard_p2p_fallback_groups(required_group_kinds=required_pg_kinds)
             if rank == 0:
-                total_model_bytes = getattr(self._shard_p2p_source, "last_total_model_bytes", 0)
+                total_model_bytes = self._shard_p2p_source.last_total_model_bytes
                 if total_model_bytes > 0:
                     direct_pct = 100.0 * max(0, total_model_bytes - fallback_bytes) / total_model_bytes
                 elif schedule.total_replica_bytes > 0:

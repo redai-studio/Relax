@@ -547,10 +547,23 @@ def test_vision_and_gemma4_qkv_direct_bit_exact_sim(monkeypatch: pytest.MonkeyPa
     """Verify Qwen3.5 Vision `ConcatenatedQKVMapping` and Gemma-4
     `attention_k_eq_v` QKV direct sync bit-exactly."""
 
+    try:
+        from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+    except ModuleNotFoundError:
+        for mn in ("megatron", "megatron.core", "megatron.core.transformer"):
+            if mn not in sys.modules:
+                monkeypatch.setitem(sys.modules, mn, types.ModuleType(mn))
+        sys.modules["megatron.core"].mpu = NS()
+        mctl = types.ModuleType("megatron.core.transformer.transformer_layer")
+        mctl.get_transformer_layer_offset = lambda *_a, **_k: 0
+        monkeypatch.setitem(sys.modules, "megatron.core.transformer.transformer_layer", mctl)
+        from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+
     class _Map:
         def __init__(self, hf_param, tp_rank: int, tp_size: int) -> None:
             self.hf_param, self.tp_rank, self.tp_size = hf_param, tp_rank, tp_size
             self.is_expert = self.is_adapter = False
+            self.pp_group = self._tp_group = self._etp_group = self.ep_group = None
 
         _get_config = lambda self, mod: mod.config
         local_hf_params = lambda self, *_a, **_k: []
@@ -558,9 +571,11 @@ def test_vision_and_gemma4_qkv_direct_bit_exact_sim(monkeypatch: pytest.MonkeyPa
     ConcatQKV, QKVMap = type("ConcatenatedQKVMapping", (_Map,), {}), type("QKVMapping", (_Map,), {})
     G4Map = type("_Gemma4DenseQKVMapping", (QKVMap,), {})
     pm = types.ModuleType("megatron.bridge.models.conversion.param_mapping")
+    pm.MegatronParamMapping = _Map
     pm._module_uses_fsdp, pm.ConcatenatedQKVMapping, pm.QKVMapping = (lambda _m: False), ConcatQKV, QKVMap
     for mn in ("megatron", "megatron.bridge", "megatron.bridge.models", "megatron.bridge.models.conversion"):
-        monkeypatch.setitem(sys.modules, mn, types.ModuleType(mn))
+        if mn not in sys.modules:
+            monkeypatch.setitem(sys.modules, mn, types.ModuleType(mn))
     monkeypatch.setitem(sys.modules, "megatron.bridge.models.conversion.param_mapping", pm)
 
     def _collect_qkv(mcls, hf_arg, src_n: str, packed: torch.Tensor, tp: int, cfg):
@@ -619,26 +634,42 @@ def test_vision_and_gemma4_qkv_direct_bit_exact_sim(monkeypatch: pytest.MonkeyPa
         exp = torch.cat([vq[tp * qs : (tp + 1) * qs], vk[tp * qs : (tp + 1) * qs], vv[tp * qs : (tp + 1) * qs]], 0)
         assert torch.equal(vrw[ep.rank][vk_p], exp)
 
-    # 2. Gemma-4 full-attention (groups=4 < TP=8, attention_k_eq_v) + kv_shared rejection
+    # 2. Gemma-4 full-attention (groups=4 < TP=8, attention_k_eq_v) + sliding-window V preservation + kv_shared rejection
     torch.manual_seed(29)
     gh, grp, ghd, gtp = 16, 4, 8, 8
-    gq, gk = torch.randn((gh * ghd, hid), dtype=torch.bfloat16), torch.randn((grp * ghd, hid), dtype=torch.bfloat16)
-    gpk = _pack_qkv(gq, gk, torch.full((grp * ghd, hid), -999.0, dtype=torch.bfloat16), gh, grp, ghd)
-    gsn = "module.decoder.layers.0.self_attention.linear_qkv.weight"
-    ghfn = {p: f"model.language_model.layers.0.self_attn.{p}_proj.weight" for p in ("q", "k", "v")}
+    gq = torch.randn((gh * ghd, hid), dtype=torch.bfloat16)
+    gk = torch.randn((grp * ghd, hid), dtype=torch.bfloat16)
+    gv_poison = torch.full((grp * ghd, hid), -999.0, dtype=torch.bfloat16)
+    gpk = _pack_qkv(gq, gk, gv_poison, gh, grp, ghd)
+    sq = torch.randn((gh * ghd, hid), dtype=torch.bfloat16)
+    sk = torch.randn((grp * ghd, hid), dtype=torch.bfloat16)
+    sv = torch.randn((grp * ghd, hid), dtype=torch.bfloat16)
+    spk = _pack_qkv(sq, sk, sv, gh, grp, ghd)
+    gsn0 = "module.decoder.layers.0.self_attention.linear_qkv.weight"
+    gsn1 = "module.decoder.layers.1.self_attention.linear_qkv.weight"
+    ghfn0 = {p: f"model.language_model.layers.0.self_attn.{p}_proj.weight" for p in ("q", "k", "v")}
+    ghfn1 = {p: f"model.language_model.layers.1.self_attn.{p}_proj.weight" for p in ("q", "k", "v")}
     gcfg = NS(
         hidden_size=hid, num_attention_heads=gh, num_query_groups=grp, kv_channels=ghd, attention_output_gate=False
     )
-    gcfg.attention_k_eq_v, gcfg.window_size, gcfg.window_attn_skip_freq = True, (512, 0), ["full_attention"]
-    gcfg.num_layers, gcfg.num_kv_shared_layers = 1, 0
-    g_srcs, g_aw, g_cand = _collect_qkv(G4Map, ghfn, gsn, gpk, gtp, gcfg)
-    assert ghfn["v"] not in g_cand
+    gcfg.attention_k_eq_v, gcfg.window_size = True, (512, 0)
+    gcfg.window_attn_skip_freq, gcfg.num_layers, gcfg.num_kv_shared_layers = (
+        ["full_attention", "sliding_attention"],
+        2,
+        0,
+    )
+    g0_srcs, g0_aw, g0_cand = _collect_qkv(G4Map, ghfn0, gsn0, gpk, gtp, gcfg)
+    g1_srcs, g1_aw, g1_cand = _collect_qkv(G4Map, ghfn1, gsn1, spk, gtp, gcfg)
+    assert ghfn0["v"] not in g0_cand and ghfn1["v"] in g1_cand
+    g_srcs = g0_srcs + g1_srcs
+    g_aw = {r: {**g0_aw[r], **g1_aw[r]} for r in range(gtp)}
+    g_cand = {**g0_cand, **g1_cand}
     kv_cfg = NS(**{**gcfg.__dict__, "window_attn_skip_freq": ["full_attention"] * 2, "num_layers": 2})
     kv_cfg.num_kv_shared_layers = 1
     kv_hfn = {p: f"model.language_model.layers.1.self_attn.{p}_proj.weight" for p in ("q", "k", "v")}
     kv_t = NS(mapping=G4Map(kv_hfn, 0, gtp), global_param_name="l1", megatron_module=NS(config=kv_cfg))
     with pytest.raises(NotImplementedError):
-        local_tp_regions("l1", g_aw[0][gsn], kv_t, 0, gtp)
+        local_tp_regions("l1", g0_aw[0][gsn0], kv_t, 0, gtp)
 
     class Gemma4ForConditionalGeneration(torch.nn.Module):
         packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
@@ -647,12 +678,19 @@ def test_vision_and_gemma4_qkv_direct_bit_exact_sim(monkeypatch: pytest.MonkeyPa
             super().__init__()
             self.config = NS(
                 text_config=NS(
-                    attention_k_eq_v=True, layer_types=["full_attention"], num_hidden_layers=1, num_kv_shared_layers=0
+                    attention_k_eq_v=True,
+                    layer_types=["full_attention", "sliding_attention"],
+                    num_hidden_layers=2,
+                    num_kv_shared_layers=0,
                 )
             )
-            ly, sa, body = torch.nn.Module(), torch.nn.Module(), torch.nn.Module()
-            sa.qkv_proj = _make_sgl("QKVParallelLinear", tp_r, gtp, heads=gh, groups=grp, hd=ghd, cols=hid)
-            ly.self_attn, body.layers, self.language_model = sa, torch.nn.ModuleList([ly]), body
+            layers, body = torch.nn.ModuleList(), torch.nn.Module()
+            for _ in range(2):
+                ly, sa = torch.nn.Module(), torch.nn.Module()
+                sa.qkv_proj = _make_sgl("QKVParallelLinear", tp_r, gtp, heads=gh, groups=grp, hd=ghd, cols=hid)
+                ly.self_attn = sa
+                layers.append(ly)
+            body.layers, self.language_model = layers, body
 
         @property
         def model(self):
@@ -667,13 +705,15 @@ def test_vision_and_gemma4_qkv_direct_bit_exact_sim(monkeypatch: pytest.MonkeyPa
             return {0}
 
     gmods = {r: Gemma4ForConditionalGeneration(r) for r in range(gtp)}
-    gk_p = "language_model.layers.0.self_attn.qkv_proj.weight"
-    assert gk_p in dict(gmods[0].named_parameters(remove_duplicate=False))
+    gk_p0 = "language_model.layers.0.self_attn.qkv_proj.weight"
+    gk_p1 = "language_model.layers.1.self_attn.qkv_proj.weight"
+    assert gk_p0 in dict(gmods[0].named_parameters(remove_duplicate=False))
     assert "model.layers.0.self_attn.qkv_proj.weight" not in dict(gmods[0].named_parameters(remove_duplicate=False))
     assert (
-        target_parameter(gmods[0], ghfn["q"]) == (gk_p, "q")
-        and target_parameter(gmods[0], ghfn["k"]) == (gk_p, ("k", "v"))
-        and target_parameter(gmods[0], ghfn["v"]) is None
+        target_parameter(gmods[0], ghfn0["q"]) == (gk_p0, "q")
+        and target_parameter(gmods[0], ghfn0["k"]) == (gk_p0, ("k", "v"))
+        and target_parameter(gmods[0], ghfn0["v"]) is None
+        and target_parameter(gmods[0], ghfn1["v"]) == (gk_p1, "v")
     )
     greps = [
         {"rollout_rank": r, "target_regions": ldr.describe_target_regions_with_rejections(gmods[r], r, g_cand)[0]}
@@ -682,28 +722,64 @@ def test_vision_and_gemma4_qkv_direct_bit_exact_sim(monkeypatch: pytest.MonkeyPa
     a8, r8 = [_ep(r, "n0", "b0", r, 0, r) for r in range(gtp)], [_ep(r, "n1", "b1", r, 0, r) for r in range(gtp)]
     gtr = ldr.deserialize_target_regions(greps)
     gsc = sc.build_slot_schedule(a8, r8, g_srcs, gtr, slot_bytes=65536, all_logical_params=sorted(g_cand))
-    assert not gsc.fallback_logical_params and gsc.total_remote_bytes == (gq.numel() + gk.numel()) * 2
-    grw = {r: {gk_p: gmods[r].language_model.layers[0].self_attn.qkv_proj.weight.data} for r in range(gtp)}
+    assert not gsc.fallback_logical_params
+    assert gsc.total_remote_bytes == (gq.numel() + gk.numel() + sq.numel() + sk.numel() + sv.numel()) * 2
+    grw = {
+        r: {
+            gk_p0: gmods[r].language_model.layers[0].self_attn.qkv_proj.weight.data,
+            gk_p1: gmods[r].language_model.layers[1].self_attn.qkv_proj.weight.data,
+        }
+        for r in range(gtp)
+    }
     st.execute_schedule_cpu_sim(gsc.slots_by_src, g_aw, grw, 65536)
-    # Mirror Gemma4ForConditionalGeneration.load_weights: strip ^model., route stacked Q/K + dup K->V on k_eq_v layers.
+
+    # Compare against real BridgeConverter.convert() output (where Megatron's QKVMapping returns
+    # Q, K, and poisoned synthetic V for layer 0 and independent V for layer 1) fed into
+    # Gemma4ForConditionalGeneration's native load_weights contract.
+    def _mk_g4_export_map(hf_dict, q_t, k_t, v_t):
+        m = G4Map(hf_dict, 0, 1)
+        m.megatron_to_hf = lambda _p, _mod: {hf_dict["q"]: q_t, hf_dict["k"]: k_t, hf_dict["v"]: v_t}
+        return m
+
+    bc = object.__new__(BridgeConverter)
+    bc._tasks_initialized, bc._mxfp4_pack_format, bc._hf_alias_checkpoint_keys = True, False, None
+    bc._args, bc._quantization_config, bc._bridge_expert_transposes_down = NS(vocab_size=None), None, False
+    bc._bridge_task_map = {
+        "decoder.layers.0.self_attention.linear_qkv.weight": NS(
+            mapping=_mk_g4_export_map(ghfn0, gq, gk, gv_poison), megatron_module=NS(config=gcfg)
+        ),
+        "decoder.layers.1.self_attention.linear_qkv.weight": NS(
+            mapping=_mk_g4_export_map(ghfn1, sq, sk, sv), megatron_module=NS(config=gcfg)
+        ),
+    }
+    exported_l0 = bc.convert("module.module.decoder.layers.0.self_attention.linear_qkv.weight", gpk)
+    exported_l1 = bc.convert("module.module.decoder.layers.1.self_attention.linear_qkv.weight", spk)
+    assert [n for n, _ in exported_l0] == [ghfn0["q"], ghfn0["k"]]
+    assert [n for n, _ in exported_l1] == [ghfn1["q"], ghfn1["k"], ghfn1["v"]]
+
     native_mods = {r: Gemma4ForConditionalGeneration(r) for r in range(gtp)}
     qr, kvr, reps = (gh // gtp) * ghd, ghd, gtp // grp
     for r in range(gtp):
         pdict = dict(native_mods[r].named_parameters())
         k_eq_v = native_mods[r]._get_k_eq_v_layers()
-        for hf_n, w_full in ((ghfn["q"], gq), (ghfn["k"], gk)):
+        for hf_n, w_full in exported_l0 + exported_l1:
             stripped = hf_n.removeprefix("model.")
-            for suffix, sid in ((".q_proj.", "q"), (".k_proj.", "k")):
+            layer_idx = int(stripped.split(".layers.")[1].split(".")[0])
+            for suffix, sid in ((".q_proj.", "q"), (".k_proj.", "k"), (".v_proj.", "v")):
                 if suffix in stripped:
                     p_dst = pdict[stripped.replace(suffix, ".qkv_proj.")]
                     if sid == "q":
                         p_dst.data[:qr].copy_(w_full[r * qr : (r + 1) * qr])
-                    else:
+                    elif sid == "k":
                         ki = r // reps
                         p_dst.data[qr : qr + kvr].copy_(w_full[ki * kvr : (ki + 1) * kvr])
-                        if 0 in k_eq_v:
+                        if layer_idx in k_eq_v:
                             p_dst.data[qr + kvr : qr + 2 * kvr].copy_(w_full[ki * kvr : (ki + 1) * kvr])
-        assert torch.equal(grw[r][gk_p], native_mods[r].language_model.layers[0].self_attn.qkv_proj.weight.data)
+                    else:
+                        ki = r // reps
+                        p_dst.data[qr + kvr : qr + 2 * kvr].copy_(w_full[ki * kvr : (ki + 1) * kvr])
+        assert torch.equal(grw[r][gk_p0], native_mods[r].language_model.layers[0].self_attn.qkv_proj.weight.data)
+        assert torch.equal(grw[r][gk_p1], native_mods[r].language_model.layers[1].self_attn.qkv_proj.weight.data)
 
 
 def test_dp_attention_qwen4_exp_disjoint_fused_storage_and_host_dedup() -> None:

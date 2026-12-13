@@ -4,7 +4,7 @@
 
 **Shard P2P** 在统一的 HF 逻辑坐标系上对 Actor 与 Rollout 两端分片直接求交，通过**固定双缓冲**完成同机单句柄 CUDA IPC、同机宿主去重 Relay 与跨机 NIXL RDMA Write 点对点直传，仅将少量未适配参数（常规 BF16 模型 `<1%`）交还原生路径按需轻量回退。
 
-- **默认关闭**：不显式开启时不启用 Shard P2P 直传路径（注：Fully Async 原生路径同步补齐了 PP-stage 异常传播）。
+- **默认关闭**：不显式开启时默认仍使用原生权重传输（注：Fully Async 原生路径同步改为并发清理各引擎缓存，并在同一 PP 阶段传播同步错误）。
 - **前置要求**：CUDA GPU、Megatron 后端（`--train-backend megatron`）、Bridge 导出（`--megatron-to-hf-mode bridge`），且运行环境需安装包含 `UCX` 插件的 `nixl`。同时支持 **Colocate**（`--colocate`）与 **Fully Async / Hybrid**（`DeviceDirectBackend`），并支持 **SGLang DP Attention**。
 
 ## 如何开启
@@ -96,7 +96,7 @@
 | **LoRA 训练**（Merge 模式与 Adapter 模式） | 启动准入 | LoRA 推权仍使用原生合并/增量同步协议。 |
 | **Megatron FSDP**（`--use-megatron-fsdp`） | 启动准入 | 暂不支持 Megatron FSDP 参数切分直传。 |
 | **推测解码 / Draft Runner**（`--sglang-speculative-algorithm` 或 `--sglang-config` YAML 中配置 draft model） | 启动准入 & 接收端探测 | CLI 与 YAML 覆盖均会被拦截并回退原生同步。 |
-| **SGLang DP Attention + PP > 1**（`--sglang-enable-dp-attention` 与 `--sglang-pp-size > 1` 联用，含 YAML 配置） | 启动准入 & 接收端探测 | 单独开启 DP Attention（`pp_size=1`）或单独开启 Rollout PP 均支持；二者联用时自动回退原生同步。 |
+| **SGLang DP Attention + PP > 1**（`--sglang-enable-dp-attention` 与 `--sglang-pp-size > 1` 联用，含 YAML 配置） | 启动准入 & 接收端探测 | DP Attention 在 Rollout `PP=1` 时可用，与 Rollout `PP>1` 联用时自动回退原生同步（单独 Rollout `PP>1` 沿用基线准入，不承诺在当前上游 SGLang 版本下可用）。 |
 | **MTP 训练**（`--enable-mtp-training`） | 启动准入 | 启用 MTP 头训练时自动回退原生同步。 |
 | **重连时接收端布局探测失败** | 重连阶段 | 自动关闭 Shard P2P、释放受限通信组标记、重新拉起原生 Megatron NCCL 通信组并切回原生同步。 |
 

@@ -1157,7 +1157,7 @@ class ColocateShardP2PDriver:
         #    waiting for timeout_s.
         sync_error: str | None = None
         my_slots = self.schedule.slots_by_src.get(self.rank, ())
-        num_waves = max(1, getattr(self.schedule, "num_waves", 1))
+        num_waves = max(1, self.schedule.num_waves)
 
         def send_local_signal(ver: int, slot_id: int, dst_ranks: Sequence[int]) -> None:
             for dst_r in dst_ranks:
@@ -1197,7 +1197,7 @@ class ColocateShardP2PDriver:
         else:
             slots_by_wave: dict[int, list[Any]] = defaultdict(list)
             for s in my_slots:
-                slots_by_wave[getattr(s, "wave_id", 0)].append(s)
+                slots_by_wave[s.wave_id].append(s)
             for wave_id in range(num_waves):
                 if _run_wave(slots_by_wave.get(wave_id)):
                     break

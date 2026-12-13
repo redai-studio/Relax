@@ -954,7 +954,7 @@ def test_colocate_driver_error_coordination_across_ranks(monkeypatch) -> None:
         rank=0, local_rank=0, world_size=2, gloo_group=object(), slot_bytes=1024, device=torch.device("cpu")
     )
     driver.ensure_pool(need_h2d=False, need_tx=False)
-    driver.schedule = SimpleNamespace(slots_by_src={})
+    driver.schedule = SimpleNamespace(slots_by_src={}, num_waves=1)
 
     # 1. Receiver failure on future 0 still drains sibling future 1 before raising across all ranks
     awaited_futs: list[str] = []
@@ -2023,6 +2023,7 @@ def _make_connect_rollout_engines_harness(monkeypatch, uw, *, offload_train: boo
     updater._use_shard_p2p = True
     updater._shard_p2p_driver = None
     updater._shard_p2p_bound_engines = ()
+    updater._shard_p2p_bound_gpu_counts = ()
     updater._shard_p2p_fallback_group_kinds = frozenset()
     updater._route_experts = False
     updater._auto_expert_routing = False
@@ -2202,9 +2203,11 @@ def test_lane_aware_packing_binary_codec_and_lazy_rx(monkeypatch) -> None:
         for dr, raw in ldr.unpack_rank_dst_chunks(packed):
             c_by_dst[dr].append(raw)
     ref = build_slot_schedule(actors, roll_1h, srcs, tgts, slot_bytes=8192, enable_host_ipc_relay=True)
+    dec_by_dst: dict[int, list[sc.TransferSlot]] = {}
     for dr in range(4):
         b64 = base64.b64encode(zlib.compress(b"".join(c_by_dst[dr]), 1)).decode()
         dec = ldr.decode_dst_scatters_binary(b64, dr, gp.dst_param_table)
+        dec_by_dst[dr] = dec
         f = lambda s: (
             s.src_rank,
             s.slot_id,
@@ -2213,6 +2216,23 @@ def test_lane_aware_packing_binary_codec_and_lazy_rx(monkeypatch) -> None:
             s.relay_sources.get(dr),
         )
         assert [f(s) for s in dec] == [f(s) for s in ref.slots_by_dst[dr]]
+    # Independently verify per-slot relay fanout invariants across all 4 sources and 4 receivers
+    # (including rank 0 as a follower) without pinning leader election order.
+    for sr in range(4):
+        remote_dsts = sorted({pw.dst_rank for s in s_by_src[sr] for pw in s.remote_writes})
+        assert len(remote_dsts) == 1
+        leader = remote_dsts[0]
+        expected_followers = tuple(r for r in range(4) if r != leader)
+        leader_slots = [s for s in dec_by_dst[leader] if s.src_rank == sr]
+        assert len(leader_slots) == 1
+        assert tuple(sorted(leader_slots[0].relay_followers.get(leader, ()))) == expected_followers
+        assert leader_slots[0].relay_sources == {}
+        for flw in expected_followers:
+            flw_slots = [s for s in dec_by_dst[flw] if s.src_rank == sr]
+            assert len(flw_slots) == 1
+            assert flw_slots[0].relay_sources == {flw: leader}
+            assert flw_slots[0].relay_followers == {}
+    assert any(0 not in {pw.dst_rank for s in s_by_src[sr] for pw in s.remote_writes} for sr in range(4))
     rw = {r: {"s.w2": torch.zeros((4, 32, 32), dtype=torch.uint16)} for r in range(4)}
     execute_schedule_cpu_sim(s_by_src, {e: {f"m.w2.{e}": full_w2[e].contiguous()} for e in range(4)}, rw, 8192)
     assert all(torch.equal(rw[r]["s.w2"], full_w2[:, :, (r % 2) * 32 : ((r % 2) + 1) * 32]) for r in range(4))

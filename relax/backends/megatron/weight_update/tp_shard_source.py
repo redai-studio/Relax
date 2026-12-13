@@ -49,6 +49,28 @@ def _gemma4_is_sliding_layer(config, layer_index: int) -> bool | None:
     return None
 
 
+def gemma4_omits_v_proj(mapping, megatron_module) -> bool | None:
+    """Return whether a Gemma-4 QKV mapping omits ``v_proj``
+    (``attention_k_eq_v`` on a non-sliding layer), ``False`` when V is
+    independent or not Gemma-4 QKV, or ``None`` if Gemma-4 ``attention_k_eq_v``
+    is enabled but the layer type cannot be resolved."""
+    if type(mapping).__name__ not in ("_Gemma4QKVMapping", "_Gemma4DenseQKVMapping"):
+        return False
+    config = mapping._get_config(megatron_module)
+    if not getattr(config, "attention_k_eq_v", False):
+        return False
+    names = getattr(mapping, "hf_param", None)
+    if not isinstance(names, dict) or not isinstance(names.get("q"), str):
+        return None
+    match = _LAYER_INDEX_RE.search(names["q"])
+    if match is None:
+        return None
+    is_sliding = _gemma4_is_sliding_layer(config, int(match.group(1)))
+    if is_sliding is None:
+        return None
+    return not is_sliding
+
+
 def _gdn_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size: int) -> list[dict] | None:
     if type(task.mapping).__name__ != "GDNLinearMappingSeparate":
         return None
@@ -157,10 +179,10 @@ def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
             if num_layers <= 0 or layer_index >= num_layers - num_kv_shared:
                 raise NotImplementedError("Gemma-4 kv_shared QKV layers stay on native fallback")
         if getattr(config, "attention_k_eq_v", False):
-            is_sliding = _gemma4_is_sliding_layer(config, layer_index)
-            if is_sliding is None:
+            omit_flag = gemma4_omits_v_proj(mapping, task.megatron_module)
+            if omit_flag is None:
                 raise NotImplementedError("Gemma-4 attention_k_eq_v requires resolvable sliding/full layer type")
-            omit_v = not is_sliding
+            omit_v = omit_flag
     elif not is_exact_qkv:
         raw_v_dim = getattr(config, "v_head_dim", None)
         if (
