@@ -1285,7 +1285,7 @@ class DeviceDirectBackend(CommBackend):
         """Run `action` on `_is_pp_src_rank` and broadcast `(error_str,
         result)` across all ranks in this PP stage so TP/DP/CP/EP peers fail
         together instead of entering the next collective and deadlocking."""
-        mpu = getattr(self._megatron, "mpu", None)
+        mpu = getattr(getattr(self, "_megatron", None), "mpu", None)
         if (
             mpu is None
             or not callable(getattr(mpu, "get_tensor_and_data_parallel_group", None))
@@ -1393,11 +1393,7 @@ class DeviceDirectBackend(CommBackend):
                         converted_named_tensors.clear()
                     origin_named_tensors.clear()
 
-                sync_fn = getattr(self, "_sync_pp_src_action", None)
-                if sync_fn is not None:
-                    sync_fn(_flush_final_non_experts, context="non-expert final weight flush")
-                else:
-                    _flush_final_non_experts()
+                self._sync_pp_src_action(_flush_final_non_experts, context="non-expert final weight flush")
             except Exception as exc:
                 non_exp_err = f"{type(exc).__name__}: {exc}"
         _sync_pass_error(non_exp_err, "native non-expert weight pass failed")
@@ -1482,7 +1478,8 @@ class DeviceDirectBackend(CommBackend):
                 context=context,
             )
 
-        if self._shard_p2p_parallel_coords is None and self._megatron.mpu.model_parallel_is_initialized():
+        mpu = getattr(getattr(self, "_megatron", None), "mpu", None)
+        if self._shard_p2p_parallel_coords is None and mpu is not None and mpu.model_parallel_is_initialized():
             self._shard_p2p_parallel_coords = UnifiedMegatronSource._parallel_coords(global_rank=rank)
 
         run_consistency_audit = bool(
@@ -2041,11 +2038,7 @@ class DeviceDirectBackend(CommBackend):
                     converted_hf_tensors.clear()
             flattened.clear()
 
-        sync_fn = getattr(self, "_sync_pp_src_action", None)
-        if sync_fn is not None:
-            sync_fn(_send_expert_bucket, context="expert bucket weight update")
-        elif self._is_pp_src_rank:
-            _send_expert_bucket()
+        self._sync_pp_src_action(_send_expert_bucket, context="expert bucket weight update")
         all_gathered_params.clear()
 
     def _update_bucket_weights_from_distributed(

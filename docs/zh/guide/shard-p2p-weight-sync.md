@@ -96,6 +96,7 @@
 | **LoRA 训练**（Merge 模式与 Adapter 模式） | 启动准入 | LoRA 推权仍使用原生合并/增量同步协议。 |
 | **Megatron FSDP**（`--use-megatron-fsdp`） | 启动准入 | 暂不支持 Megatron FSDP 参数切分直传。 |
 | **推测解码 / Draft Runner**（`--sglang-speculative-algorithm` 或 `--sglang-config` YAML 中配置 draft model） | 启动准入 & 接收端探测 | CLI 与 YAML 覆盖均会被拦截并回退原生同步。 |
+| **SGLang DP Attention + PP > 1**（`--sglang-enable-dp-attention` 与 `--sglang-pp-size > 1` 联用，含 YAML 配置） | 启动准入 & 接收端探测 | 单独开启 DP Attention（`pp_size=1`）或单独开启 Rollout PP 均支持；二者联用时自动回退原生同步。 |
 | **MTP 训练**（`--enable-mtp-training`） | 启动准入 | 启用 MTP 头训练时自动回退原生同步。 |
 | **重连时接收端布局探测失败** | 重连阶段 | 自动关闭 Shard P2P、释放受限通信组标记、重新拉起原生 Megatron NCCL 通信组并切回原生同步。 |
 

@@ -50,11 +50,28 @@ def packed_copy_loader(module, param):
 
 
 def _has_parameter(model, name: str) -> bool:
-    try:
-        model.get_parameter(name)
-    except AttributeError:
+    """Return True only when ``name`` is a registered parameter path matching
+    ``model.named_parameters(remove_duplicate=False)``, ignoring Python
+    ``@property`` aliases such as ``Gemma4ForConditionalGeneration.model``."""
+    if not isinstance(getattr(model, "_modules", None), dict):
+        try:
+            model.get_parameter(name)
+        except AttributeError:
+            return False
+        return True
+    parts = name.split(".")
+    if not parts:
         return False
-    return True
+    cur = model
+    for attr in parts[:-1]:
+        submodules = getattr(cur, "_modules", None)
+        if not isinstance(submodules, dict) or attr not in submodules:
+            return False
+        cur = submodules[attr]
+        if cur is None:
+            return False
+    params = getattr(cur, "_parameters", None)
+    return isinstance(params, dict) and params.get(parts[-1]) is not None
 
 
 def _native_copy_name(model, name: str) -> str:
@@ -71,7 +88,13 @@ def _native_copy_name(model, name: str) -> str:
                 return mapped[0]
             candidates.append(mapped[0])
     for base in candidates:
-        for prefix, replacement in (("model.language_model.", "model."), ("language_model.", "")):
+        for prefix, replacement in (
+            ("model.language_model.", "language_model."),
+            ("model.language_model.", "language_model.model."),
+            ("model.language_model.", "model."),
+            ("language_model.", ""),
+            ("model.", ""),
+        ):
             if base.startswith(prefix):
                 candidate = replacement + base[len(prefix) :]
                 if _has_parameter(model, candidate):

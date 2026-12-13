@@ -276,6 +276,16 @@ def validate_shard_p2p_server_infos(
     non_cuda = sorted({str(cfg.get("device")) for cfg in infos if cfg.get("device") not in (None, "cuda")})
     if non_cuda:
         return f"non-CUDA receiver device ({', '.join(non_cuda)})"
+    dp_pp = sorted(
+        {
+            max(int(cfg.get("pp_size") or 1), int(cfg.get("pipeline_parallel_size") or 1))
+            for cfg in infos
+            if bool(cfg.get("enable_dp_attention", False))
+            and max(int(cfg.get("pp_size") or 1), int(cfg.get("pipeline_parallel_size") or 1)) > 1
+        }
+    )
+    if dp_pp:
+        return f"DP attention with pipeline parallelism active on receiver (pp_size={', '.join(map(str, dp_pp))})"
     if any(
         (require_loader or "custom_weight_loader" in cfg)
         and SHARD_P2P_LOADER not in (cfg.get("custom_weight_loader") or ())

@@ -196,8 +196,8 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
     `actor_fwd` decoupling, receiver admission/reset, and `plan_and_bind`
     failure fallback."""
     dt, ft = torch.ones((8, 8), dtype=torch.bfloat16), torch.ones((8,), dtype=torch.bfloat16)
-    ag, rb, afb, noop = [], [], [], lambda *_a, **_k: None
-    info = {"speculative_algorithm": None, "enable_dp_attention": True, "device": "cuda"}
+    ag, afb, bcast_shapes, noop = [], [], [], lambda *_a, **_k: None
+    info = {"speculative_algorithm": None, "enable_dp_attention": True, "pp_size": 1, "device": "cuda"}
     info["custom_weight_loader"] = [ldr.SHARD_P2P_LOADER]
     eng = _make_engine(info)
     topo_d = {"0": {"ip": "192.0.2.2", "port": 30000, "metadata": {"num_gpus_per_engine": 1}}}
@@ -223,6 +223,7 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
     be._raw_sync_world_size = be._raw_target_world_size = 1
     be._group_name, be.coordinator_url = "slime-pp_0", "http://coord.test"
     be._model_update_groups, be._model_update_groups_for_actor_fwd_ref = object(), object()
+    be.lock = NS(acquire=NS(remote=lambda: True), release=NS(remote=lambda: None))
     be.http_client = NS(post=lambda *_a, **_k: NS(raise_for_status=noop))
     be._bridge_converter = NS(
         init_tasks=noop,
@@ -230,8 +231,9 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
         can_convert=lambda _n: True,
         convert=lambda n, p: [(f"hf.{n}", p)],
     )
+    current_params = [("o.w", dt), ("n.w", ft)]
     be._megatron = NS(
-        named_params_and_buffers=lambda *_a, **_k: [("o.w", dt), ("n.w", ft)],
+        named_params_and_buffers=lambda *_a, **_k: list(current_params),
         all_gather_param=lambda _a, n, p: (ag.append(n), p)[1],
         mpu=NS(model_parallel_is_initialized=lambda: False),
     )
@@ -246,12 +248,16 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
         (device_direct.dist, "get_rank", lambda group=None: 0),
         (device_direct.dist, "get_world_size", lambda group=None: 1),
         (device_direct.dist, "barrier", noop),
+        (
+            device_direct.dist,
+            "broadcast",
+            lambda t, *_a, **_k: (bcast_shapes.append(tuple(t.shape)), NS(wait=noop))[1],
+        ),
         (device_direct.dist, "broadcast_object_list", noop),
         (device_direct.dist, "all_reduce", noop),
         (device_direct.ray, "get", lambda x: x),
         (device_direct.device_module, "empty_cache", noop),
         (device_direct, "_serialize_shard_p2p_payload", lambda p: json.dumps(ldr.decode_command(p))),
-        (be, "_update_bucket_weights_from_distributed", lambda items, pbar=None: rb.append([n for n, _ in items])),
         (
             be,
             "_update_bucket_weights_from_distributed_for_actor_fwd_ref",
@@ -280,7 +286,11 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
     fb_logs: list[str] = []
     monkeypatch.setattr(us.logger, "info", lambda msg, *a: fb_logs.append(msg % a if a else str(msg)))
     be.update_weights_for_rollout(rollout_only=True, actor_fwd_only=False)
-    assert ag == ["n.w"] and rb == [["hf.n.w"]] and afb == [] and inits() == 1
+    step1_reqs = list(eng.requests_log)
+    step1_buckets = [p for e, p in step1_reqs if e == "/update_weights_from_distributed"]
+    assert ag == ["n.w"] and bcast_shapes == [(8,)] and afb == [] and inits() == 1
+    assert [(p["names"], p["weight_version"]) for p in step1_buckets] == [(["hf.n.w"], "1")]
+    assert not any(e == "/update_weight_version" for e, _ in step1_reqs)
     assert any("[Shard P2P async] fallback_params=1 " in s and "top8=[n.w(" in s and "o.w" not in s for s in fb_logs)
     tp_fb = torch.ones((512, 1024), dtype=torch.bfloat16)  # 1.0 MiB per TP shard
     tp_fb.tensor_model_parallel = True
@@ -308,19 +318,73 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
     ) == frozenset({"o.w"})
     assert fb_logs == ["[Shard P2P async] fallback_params=1 fallback_mib=2.00 top8=[tp.fb(2.0MiB,tp=True)]"]
     monkeypatch.setattr(us.dist, "is_initialized", lambda: False)
-    assert any(e == "/update_weight_version" for e, _ in eng.requests_log)
-    ag.clear(), rb.clear()
+    ag.clear(), bcast_shapes.clear()
+    step2_start = len(eng.requests_log)
     be.update_weights_for_rollout(rollout_only=True, actor_fwd_only=False)
-    assert inits() == 1 and ag == ["n.w"] and rb == [["hf.n.w"]]
-    ag.clear(), rb.clear(), afb.clear()
+    step2_reqs = eng.requests_log[step2_start:]
+    step2_buckets = [p for e, p in step2_reqs if e == "/update_weights_from_distributed"]
+    assert inits() == 1 and ag == ["n.w"] and bcast_shapes == [(8,)]
+    assert [(p["names"], p["weight_version"]) for p in step2_buckets] == [(["hf.n.w"], "2")]
+    assert not any(e == "/update_weight_version" for e, _ in step2_reqs)
+    # Pure-direct step (no fallback bucket): explicit /update_weight_version must precede /continue_generation.
+    ag.clear(), bcast_shapes.clear()
+    current_params[:] = [("o.w", dt)]
+    be._shard_p2p_has_fallback_non_experts = False
+    step3_start = len(eng.requests_log)
+    be.update_weights_for_rollout(rollout_only=True, actor_fwd_only=False)
+    step3_reqs = eng.requests_log[step3_start:]
+    step3_eps = [e for e, _ in step3_reqs]
+    assert ag == [] and bcast_shapes == [] and "/update_weights_from_distributed" not in step3_eps
+    ver_idx = step3_eps.index("/update_weight_version")
+    assert ver_idx < step3_eps.index("/continue_generation")
+    assert step3_reqs[ver_idx][1]["new_version"] == "3"
+    # Hybrid rollout + actor_fwd step: rollout skips direct o.w, actor_fwd receives both o.w and n.w.
+    ag.clear(), bcast_shapes.clear(), afb.clear()
+    current_params[:] = [("o.w", dt), ("n.w", ft)]
+    be._shard_p2p_has_fallback_non_experts = True
+    step4_start = len(eng.requests_log)
     be.update_weights_for_rollout(rollout_only=False, actor_fwd_only=False)
-    assert afb == [["o.w", "n.w"]] and rb == [["hf.n.w"]]
+    step4_reqs = eng.requests_log[step4_start:]
+    assert afb == [["o.w", "n.w"]]
+    assert [(p["names"], p["weight_version"]) for e, p in step4_reqs if e == "/update_weights_from_distributed"] == [
+        (["hf.n.w"], "4")
+    ]
+    assert not any(e == "/update_weight_version" for e, _ in step4_reqs)
 
+    be._validate_shard_p2p_receivers(group=None, health_source=0)
+    assert be._use_shard_p2p is True
+    # Receiver DP Attention + PP > 1 (e.g. from CLI or --sglang-config YAML) must fall back cleanly.
+    be.rollout_engines = {0: _make_engine({**info, "pp_size": 2, "enable_dp_attention": True})}
+    be._validate_shard_p2p_receivers(group=None, health_source=0)
+    assert be._use_shard_p2p is False and be._shard_p2p_driver is None
+    # Plain PP > 1 without DP Attention remains admitted; speculative decoding still rejects.
+    be._use_shard_p2p = True
+    be.rollout_engines = {0: _make_engine({**info, "pp_size": 2, "enable_dp_attention": False})}
     be._validate_shard_p2p_receivers(group=None, health_source=0)
     assert be._use_shard_p2p is True
     be.rollout_engines = {0: _make_engine({**info, "speculative_algorithm": "EAGLE"})}
     be._validate_shard_p2p_receivers(group=None, health_source=0)
     assert be._use_shard_p2p is False and be._shard_p2p_driver is None
+
+    # Static CLI admission check mirrors receiver validation for DP Attention + PP > 1.
+    from relax.distributed.checkpoint_service.backends.shard_p2p.common import shard_p2p_admission_reason
+
+    base_args = NS(
+        use_shard_p2p_weight_sync=True,
+        colocate=True,
+        fully_async=False,
+        hybrid=False,
+        rollout_external=False,
+        megatron_to_hf_mode="bridge",
+        enable_mtp_training=False,
+        sglang_enable_dp_attention=True,
+        sglang_pp_size=2,
+    )
+    assert "pipeline parallelism" in (shard_p2p_admission_reason(base_args, accelerator_type="cuda") or "")
+    base_args.sglang_pp_size = 1
+    assert shard_p2p_admission_reason(base_args, accelerator_type="cuda") is None
+    base_args.sglang_enable_dp_attention, base_args.sglang_pp_size = False, 2
+    assert shard_p2p_admission_reason(base_args, accelerator_type="cuda") is None
 
     drv2 = Mock()
     be._shard_p2p_driver, be._shard_p2p_bound_signature, be._model_update_groups = drv2, frozenset({"s2"}), None
@@ -576,24 +640,40 @@ def test_vision_and_gemma4_qkv_direct_bit_exact_sim(monkeypatch: pytest.MonkeyPa
     with pytest.raises(NotImplementedError):
         local_tp_regions("l1", g_aw[0][gsn], kv_t, 0, gtp)
 
-    class Gemma4ForCausalLM(torch.nn.Module):
+    class Gemma4ForConditionalGeneration(torch.nn.Module):
         packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
         def __init__(self, tp_r: int) -> None:
             super().__init__()
             self.config = NS(
-                attention_k_eq_v=True, layer_types=["full_attention"], num_hidden_layers=1, num_kv_shared_layers=0
+                text_config=NS(
+                    attention_k_eq_v=True, layer_types=["full_attention"], num_hidden_layers=1, num_kv_shared_layers=0
+                )
             )
             ly, sa, body = torch.nn.Module(), torch.nn.Module(), torch.nn.Module()
             sa.qkv_proj = _make_sgl("QKVParallelLinear", tp_r, gtp, heads=gh, groups=grp, hd=ghd, cols=hid)
-            ly.self_attn, body.layers, self.model = sa, torch.nn.ModuleList([ly]), body
+            ly.self_attn, body.layers, self.language_model = sa, torch.nn.ModuleList([ly]), body
+
+        @property
+        def model(self):
+            return self.language_model
+
+        def __setattr__(self, name, value):
+            if name == "model":
+                return
+            super().__setattr__(name, value)
 
         def _get_k_eq_v_layers(self) -> set[int]:
             return {0}
 
-    gmods, gk_p = {r: Gemma4ForCausalLM(r) for r in range(gtp)}, "model.layers.0.self_attn.qkv_proj.weight"
+    gmods = {r: Gemma4ForConditionalGeneration(r) for r in range(gtp)}
+    gk_p = "language_model.layers.0.self_attn.qkv_proj.weight"
+    assert gk_p in dict(gmods[0].named_parameters(remove_duplicate=False))
+    assert "model.layers.0.self_attn.qkv_proj.weight" not in dict(gmods[0].named_parameters(remove_duplicate=False))
     assert (
-        target_parameter(gmods[0], ghfn["k"]) == (gk_p, ("k", "v")) and target_parameter(gmods[0], ghfn["v"]) is None
+        target_parameter(gmods[0], ghfn["q"]) == (gk_p, "q")
+        and target_parameter(gmods[0], ghfn["k"]) == (gk_p, ("k", "v"))
+        and target_parameter(gmods[0], ghfn["v"]) is None
     )
     greps = [
         {"rollout_rank": r, "target_regions": ldr.describe_target_regions_with_rejections(gmods[r], r, g_cand)[0]}
@@ -603,13 +683,27 @@ def test_vision_and_gemma4_qkv_direct_bit_exact_sim(monkeypatch: pytest.MonkeyPa
     gtr = ldr.deserialize_target_regions(greps)
     gsc = sc.build_slot_schedule(a8, r8, g_srcs, gtr, slot_bytes=65536, all_logical_params=sorted(g_cand))
     assert not gsc.fallback_logical_params and gsc.total_remote_bytes == (gq.numel() + gk.numel()) * 2
-    grw = {r: {gk_p: gmods[r].model.layers[0].self_attn.qkv_proj.weight.data} for r in range(gtp)}
+    grw = {r: {gk_p: gmods[r].language_model.layers[0].self_attn.qkv_proj.weight.data} for r in range(gtp)}
     st.execute_schedule_cpu_sim(gsc.slots_by_src, g_aw, grw, 65536)
+    # Mirror Gemma4ForConditionalGeneration.load_weights: strip ^model., route stacked Q/K + dup K->V on k_eq_v layers.
+    native_mods = {r: Gemma4ForConditionalGeneration(r) for r in range(gtp)}
     qr, kvr, reps = (gh // gtp) * ghd, ghd, gtp // grp
     for r in range(gtp):
-        ki = r // reps
-        exp = torch.cat([gq[r * qr : (r + 1) * qr], gk[ki * kvr : (ki + 1) * kvr], gk[ki * kvr : (ki + 1) * kvr]], 0)
-        assert torch.equal(grw[r][gk_p], exp)
+        pdict = dict(native_mods[r].named_parameters())
+        k_eq_v = native_mods[r]._get_k_eq_v_layers()
+        for hf_n, w_full in ((ghfn["q"], gq), (ghfn["k"], gk)):
+            stripped = hf_n.removeprefix("model.")
+            for suffix, sid in ((".q_proj.", "q"), (".k_proj.", "k")):
+                if suffix in stripped:
+                    p_dst = pdict[stripped.replace(suffix, ".qkv_proj.")]
+                    if sid == "q":
+                        p_dst.data[:qr].copy_(w_full[r * qr : (r + 1) * qr])
+                    else:
+                        ki = r // reps
+                        p_dst.data[qr : qr + kvr].copy_(w_full[ki * kvr : (ki + 1) * kvr])
+                        if 0 in k_eq_v:
+                            p_dst.data[qr + kvr : qr + 2 * kvr].copy_(w_full[ki * kvr : (ki + 1) * kvr])
+        assert torch.equal(grw[r][gk_p], native_mods[r].language_model.layers[0].self_attn.qkv_proj.weight.data)
 
 
 def test_dp_attention_qwen4_exp_disjoint_fused_storage_and_host_dedup() -> None:
