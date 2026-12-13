@@ -2385,3 +2385,81 @@ def test_multiplexed_shm_ring_and_mid_sync_abort_cascade(monkeypatch) -> None:
     assert time.monotonic() - t0 < 2.0 and aborted == [7]
     for obj in (fc, lc, pool, f_pool, s_pool):
         obj.close()
+
+
+def test_nixl_poll_exception_rx_taint_shm_reaper_and_control_sync(monkeypatch, tmp_path) -> None:
+    """Regressions: no double-release on NIXL poll exception, RX pool tainted
+    on execute_sync failure, strict SHM reaper matching, and control() error
+    sync across TP ranks."""
+    from contextlib import nullcontext
+
+    import torch.distributed as dist
+
+    from relax.backends.sglang import shard_p2p_loader as ldr
+    from relax.distributed.checkpoint_service.backends.shard_p2p import schedule as sc
+    from relax.distributed.checkpoint_service.backends.shard_p2p import staging as st
+
+    # 1. NIXL poll: handle A DONE (released once), handle B raises -> A never double-released, pool tainted.
+    fst = SimpleNamespace(wait_event=lambda _e: None, synchronize=lambda: None)
+    ev_fn = lambda: SimpleNamespace(record=lambda _s=None: None, query=lambda: True)
+    for attr, fn in (
+        ("Stream", lambda device=None: fst),
+        ("Event", ev_fn),
+        ("current_stream", lambda _d=None: fst),
+        ("stream", lambda _s=None: nullcontext()),
+    ):
+        monkeypatch.setattr(torch.cuda, attr, fn)
+    released: list[str] = []
+    tx_pool = st.StagingPool(torch.device("cpu"), slot_bytes=1024, allocate_h2d=True)
+    tx_pool.static_meta = torch.empty((2, 16, 7), dtype=torch.int64)
+    tx_pool._peer_names = {1: "p1", 2: "p2"}
+    tx_pool.agent = SimpleNamespace(
+        get_new_notifs=lambda: {},
+        check_xfer_state=lambda h: "DONE" if h == "hA" else (_ for _ in ()).throw(RuntimeError("ucx err")),
+        release_xfer_handle=lambda h: released.append(h),
+        remove_remote_agent=lambda _p: None,
+    )
+    handles = iter([("hA", True), ("hB", True)])
+    monkeypatch.setattr(tx_pool, "post_rdma_write", lambda *_a, **_k: next(handles))
+    rw = (sc.PeerWriteOp(0, 1, 0, 0, 16), sc.PeerWriteOp(0, 2, 16, 0, 16))
+    sl = sc.TransferSlot(0, 0, sc.SourceChunkSpec(0, (), 0), {}, (), rw, {})
+    with pytest.raises(RuntimeError, match="ucx err"):
+        st.run_sender_slots_gpu(tx_pool, [sl], {}, version=1, timeout_s=5.0)
+    assert released == ["hA"] and tx_pool.tainted is True
+
+    # 2. Receiver _handle_execute_sync failure taints RX pool and blocks reuse until rebind.
+    rx_m = torch.nn.Linear(4, 4, bias=False).to(torch.bfloat16)
+    rx_pool = st.StagingPool(torch.device("cpu"), slot_bytes=1024, allocate_rx=True)
+    rx_m._relax_shard_p2p_state = ldr._ShardP2PReceiverState(
+        pool=rx_pool, rollout_rank=0, tp_rank=0, pp_rank=0, replica_id=0, identity={}, slots=(sl,)
+    )
+    monkeypatch.setattr(
+        ldr, "run_receiver_slots_gpu", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("rx fail"))
+    )
+    with pytest.raises(RuntimeError, match="rx fail"):
+        ldr._handle_execute_sync(rx_m, {"version": 1})
+    assert rx_pool.tainted is True
+    with pytest.raises(RuntimeError, match="tainted"):
+        ldr._handle_execute_sync(rx_m, {"version": 2})
+
+    # 3. SHM reaper uses strict rsp_ fullmatch (never unlinks unrelated rm* files).
+    monkeypatch.setattr(st, "_pidns_token", lambda: "1234abcd")
+    (tmp_path / "rmcache_p99999999_state").write_bytes(b"keep")
+    (tmp_path / "rsp_mabcdef_n00000000_p99999999_0_1").write_bytes(b"other_ns")
+    (tmp_path / "rsp_mabcdef_n1234abcd_p99999999_0_1").write_bytes(b"dead")
+    monkeypatch.setattr(st.os, "kill", lambda _pid, _sig: (_ for _ in ()).throw(ProcessLookupError()))
+    assert st.reap_dead_pid_shm_files(str(tmp_path)) == 1
+    assert (tmp_path / "rmcache_p99999999_state").exists()
+    assert (tmp_path / "rsp_mabcdef_n00000000_p99999999_0_1").exists()
+    assert not (tmp_path / "rsp_mabcdef_n1234abcd_p99999999_0_1").exists()
+
+    # 4. control() coordinates worker error across TP ranks via all_gather_object.
+    monkeypatch.setattr(ldr, "_get_worker_context", lambda: (0, 2, 0, object()))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    peer_err = {"ok": False, "op": "retire", "tp_rank": 1, "pp_rank": 0, "local_rank": 1, "error": "boom"}
+    monkeypatch.setattr(
+        dist, "all_gather_object", lambda out, local, group=None: out.__setitem__(slice(None), [local, peer_err])
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        ldr.control(torch.nn.Linear(2, 2, bias=False), ldr.encode_command("retire"))

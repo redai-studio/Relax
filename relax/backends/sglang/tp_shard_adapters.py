@@ -225,5 +225,8 @@ def needs_native_refresh(model) -> bool:
     mod, name = type(model).__module__, type(model).__name__
     return (
         (mod == "sglang.srt.models.qwen3_5" and name == "Qwen3_5MoeForConditionalGeneration")
-        or (mod == "sglang.srt.models.qwen4_exp" and name == "Qwen4ExpForConditionalGeneration")
+        or (
+            mod == "sglang.srt.models.qwen4_exp"
+            and name in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+        )
     ) and getattr(model, "_routed_experts_weights_of_layer", None) is not None

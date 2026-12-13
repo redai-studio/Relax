@@ -52,18 +52,52 @@ from .topology import EndpointIdentity
 logger = get_logger(__name__)
 
 
+class ShardP2PRpcTimeoutError(TimeoutError):
+    """Raised uniformly across Actor ranks when a Rollout control RPC times out
+    and engine completion cannot be confirmed."""
+
+
+_TIMEOUT_ERR_PREFIX = "[SHARD_P2P_RPC_TIMEOUT] "
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, TimeoutError) or "timeout" in type(cur).__name__.lower():
+            return True
+        cur = getattr(cur, "cause", None) or cur.__cause__ or cur.__context__
+    return False
+
+
+def _format_rpc_error(exc: BaseException) -> str:
+    msg = str(exc) or type(exc).__name__
+    if msg.startswith(_TIMEOUT_ERR_PREFIX):
+        return msg
+    return f"{_TIMEOUT_ERR_PREFIX}{msg}" if _is_timeout_exception(exc) else msg
+
+
 def _raise_if_any_rank_failed(error: str | None, group: Any, context: str) -> None:
     """Propagate a local failure across all Actor ranks so no peer hangs at a
     collective barrier."""
     if group is None or not dist.is_initialized():
         if error is not None:
+            if error.startswith(_TIMEOUT_ERR_PREFIX):
+                raise ShardP2PRpcTimeoutError(f"{context}: {error[len(_TIMEOUT_ERR_PREFIX) :]}")
             raise RuntimeError(f"{context}: {error}")
         return
     gathered: list[str | None] = [None] * dist.get_world_size(group=group)
     dist.all_gather_object(gathered, error, group=group)
-    failures = [f"rank {rank}: {msg}" for rank, msg in enumerate(gathered) if msg is not None]
+    is_timeout = any(msg is not None and msg.startswith(_TIMEOUT_ERR_PREFIX) for msg in gathered)
+    failures = [
+        f"rank {rank}: {msg[len(_TIMEOUT_ERR_PREFIX) :] if msg.startswith(_TIMEOUT_ERR_PREFIX) else msg}"
+        for rank, msg in enumerate(gathered)
+        if msg is not None
+    ]
     if failures:
-        raise RuntimeError(f"{context}: {'; '.join(failures)}")
+        exc_cls = ShardP2PRpcTimeoutError if is_timeout else RuntimeError
+        raise exc_cls(f"{context}: {'; '.join(failures)}")
 
 
 def _sync_wave_barrier(error: str | None, group: Any) -> bool:
@@ -97,7 +131,10 @@ def _wait_all_futures(
                 ready, timed_out = ray.wait(pending, num_returns=len(pending), timeout=max(0.0, float(timeout_s)))
                 pending = list(ready)
                 if timed_out:
-                    first_error = f"Timed out waiting for {len(timed_out)}/{len(futures)} Shard P2P control RPC(s) after {timeout_s:.1f}s"
+                    first_error = (
+                        f"{_TIMEOUT_ERR_PREFIX}Timed out waiting for {len(timed_out)}/{len(futures)} "
+                        f"Shard P2P control RPC(s) after {timeout_s:.1f}s"
+                    )
         except Exception:
             pass
     for fut in pending:
@@ -107,8 +144,11 @@ def _wait_all_futures(
                 for item in res:
                     replies.append(_parse_control_reply(item))
         except Exception as exc:
-            if first_error is None:
-                first_error = str(exc) or type(exc).__name__
+            err = _format_rpc_error(exc)
+            if first_error is None or (
+                err.startswith(_TIMEOUT_ERR_PREFIX) and not first_error.startswith(_TIMEOUT_ERR_PREFIX)
+            ):
+                first_error = err
     return replies, first_error
 
 
@@ -129,10 +169,22 @@ def _dispatch_control_rpcs(
             for engine, cmd in cmds:
                 futures.append(async_rpc_launcher(engine, cmd))
         except Exception as exc:
-            _wait_all_futures(futures, rpc_waiter, parse_replies=False, timeout_s=min(15.0, timeout_s or 15.0))
-            return [], str(exc) or type(exc).__name__
+            _, drain_err = _wait_all_futures(
+                futures, rpc_waiter, parse_replies=False, timeout_s=min(15.0, timeout_s or 15.0)
+            )
+            err = _format_rpc_error(exc)
+            if (
+                drain_err is not None
+                and drain_err.startswith(_TIMEOUT_ERR_PREFIX)
+                and not err.startswith(_TIMEOUT_ERR_PREFIX)
+            ):
+                err = f"{_TIMEOUT_ERR_PREFIX}{err}; {drain_err[len(_TIMEOUT_ERR_PREFIX) :]}"
+            return [], err
         return _wait_all_futures(futures, rpc_waiter, parse_replies=True, timeout_s=timeout_s)
-    return [_parse_control_reply(rpc_caller(engine, cmd)) for engine, cmd in cmds], None
+    try:
+        return [_parse_control_reply(rpc_caller(engine, cmd)) for engine, cmd in cmds], None
+    except Exception as exc:
+        return [], _format_rpc_error(exc)
 
 
 def retire_rollout_engines(
@@ -141,21 +193,26 @@ def retire_rollout_engines(
     rpc_waiter: Callable[[Sequence[Any]], Any],
     *,
     timeout_s: float = 15.0,
-) -> None:
-    """Best-effort bounded-timeout `retire` fan-out releasing Rollout
-    `rx_buf`/SHM before native fallback (never raises or hangs
-    indefinitely)."""
+) -> bool:
+    """Bounded-timeout `retire` fan-out releasing Rollout `rx_buf`/SHM before
+    native fallback.
+
+    Returns ``True`` only when every engine was launched and confirmed
+    ``retire`` cleanly before ``timeout_s``; returns ``False`` if any engine
+    failed to launch, timed out, or returned an error (never raises).
+    """
     if not engines:
-        return
+        return True
     retire_cmd = encode_command("retire")
     refs: list[Any] = []
+    all_ok = True
     for eng in engines:
         try:
             refs.append(rpc_launcher(eng, retire_cmd))
         except Exception:
-            pass
+            all_ok = False
     if not refs:
-        return
+        return False
     ready_refs: list[Any] = refs
     try:
         import ray
@@ -164,6 +221,7 @@ def retire_rollout_engines(
             ready, timed_out = ray.wait(refs, num_returns=len(refs), timeout=max(0.0, float(timeout_s)))
             ready_refs = list(ready)
             if timed_out:
+                all_ok = False
                 logger.warning(
                     "Shard P2P retire timed out on %d/%d Rollout engine(s) after %.1fs; abandoning hung refs",
                     len(timed_out),
@@ -174,9 +232,14 @@ def retire_rollout_engines(
         pass
     for ref in ready_refs:
         try:
-            rpc_waiter([ref])
+            res = rpc_waiter([ref])
+            if isinstance(res, Sequence) and res:
+                first = res[0]
+                if isinstance(first, Mapping) and first.get("success") is False:
+                    all_ok = False
         except Exception:
-            pass
+            all_ok = False
+    return all_ok
 
 
 def _parse_control_reply(response: Mapping[str, Any] | None) -> list[dict[str, Any]]:
@@ -435,7 +498,7 @@ class ColocateShardP2PDriver:
                         rollout_replies.extend(replies)
                         base_rank += len(replies)
             except Exception as exc:
-                init_error = str(exc) or type(exc).__name__
+                init_error = _format_rpc_error(exc)
 
         _raise_if_any_rank_failed(init_error, self.gloo_group, "Shard P2P init_endpoint failed")
 
@@ -555,6 +618,10 @@ class ColocateShardP2PDriver:
                         rpc_waiter=rpc_waiter,
                     )
                     if prep_err is not None:
+                        if prep_err.startswith(_TIMEOUT_ERR_PREFIX):
+                            raise ShardP2PRpcTimeoutError(
+                                f"prepare_rx_and_relay failed: {prep_err[len(_TIMEOUT_ERR_PREFIX) :]}"
+                            )
                         raise RuntimeError(f"prepare_rx_and_relay failed: {prep_err}")
                     prep_replies = [rep for rep_list in per_eng for rep in rep_list]
                     for rep in prep_replies:
@@ -590,7 +657,7 @@ class ColocateShardP2PDriver:
                 )
                 del global_plan
             except Exception as exc:
-                plan_error = str(exc) or type(exc).__name__
+                plan_error = _format_rpc_error(exc)
 
         _raise_if_any_rank_failed(plan_error, self.gloo_group, "Shard P2P schedule planning failed")
 
@@ -816,7 +883,7 @@ class ColocateShardP2PDriver:
                     rpc_waiter=rpc_waiter,
                 )
             except Exception as exc:
-                bind_error = str(exc) or type(exc).__name__
+                bind_error = _format_rpc_error(exc)
 
         _raise_if_any_rank_failed(bind_error, self.gloo_group, "Shard P2P bind_schedule failed")
 

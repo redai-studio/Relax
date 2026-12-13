@@ -52,7 +52,7 @@ _MUX_SRC_BITS = 16
 _MUX_SRC_MASK = (1 << _MUX_SRC_BITS) - 1
 _ACTIVE_OWNED_SHM_CHANNELS: weakref.WeakSet[Any] = weakref.WeakSet()
 _QUARANTINED_TAINTED_POOLS: list[Any] = []
-_DEAD_SHM_PID_RE = re.compile(r"^(?:rm[0-9a-zA-Z]+|rsp_[0-9a-zA-Z]+)(?:_n([0-9a-f]+))?_p(\d+)_")
+_DEAD_SHM_PID_RE = re.compile(r"^rsp_[0-9a-zA-Z]+(?:_n([0-9a-f]{8}))?_p(\d+)_\d+_\d+$")
 
 
 def _pidns_token() -> str:
@@ -96,14 +96,14 @@ def reap_dead_pid_shm_files(shm_dir: str = "/dev/shm") -> int:
         return 0
     cur_ns = _pidns_token()
     reaped = 0
-    for pattern in ("rm*_p*_*", "rsp_*_p*_*"):
+    for pattern in ("rsp_*_p*_*",):
         for path in glob.glob(os.path.join(shm_dir, pattern)):
             base = os.path.basename(path)
-            m = _DEAD_SHM_PID_RE.match(base)
+            m = _DEAD_SHM_PID_RE.fullmatch(base)
             if m is None:
                 continue
             file_ns, pid_str = m.group(1), m.group(2)
-            if file_ns and cur_ns and file_ns != cur_ns:
+            if cur_ns and file_ns != cur_ns:
                 continue
             pid = int(pid_str)
             if pid <= 0 or pid == os.getpid():
@@ -596,8 +596,6 @@ class StagingPool:
         self._peer_names: dict[int, str] = {}
         self._peer_meta_b64: dict[int, str] = {}
         self._peer_rx_ptrs: dict[int, tuple[int, int, int]] = {}  # dst_rank -> (ptr0, ptr1, dev_idx)
-        self._reusable_handles: dict[tuple[int, int, int, int, int], Any] = {}
-        self._handle_reuse_ok: bool | None = None
         self.imported_ipc_bufs: dict[int, torch.Tensor] = {}  # same-host src_rank -> mapped (2, slot_bytes)
         self.imported_relay_ipc_bufs: dict[int, torch.Tensor] = {}  # same-host relay_rank -> mapped (2, slot_bytes)
         self._live_pack_cache: dict[int, tuple[RectOp, ...]] = {}
@@ -752,11 +750,6 @@ class StagingPool:
         peer_name = self._peer_names.pop(peer_rank, None)
         self._peer_meta_b64.pop(peer_rank, None)
         self._peer_rx_ptrs.pop(peer_rank, None)
-        stale_keys = [k for k in self._reusable_handles if k[0] == peer_rank]
-        for key in stale_keys:
-            hdl = self._reusable_handles.pop(key)
-            if self.agent is not None:
-                self.agent.release_xfer_handle(hdl)
         if peer_name is not None and self.agent is not None:
             self.agent.remove_remote_agent(peer_name)
 
@@ -782,14 +775,6 @@ class StagingPool:
         dst_ptr = rx_base + rx_offset
         msg = pack_notif(version, slot_id)
 
-        cache_key = (dst_rank, ping, tx_offset, rx_offset, nbytes)
-        if self._handle_reuse_ok is not False and cache_key in self._reusable_handles:
-            hdl = self._reusable_handles[cache_key]
-            st = self.agent.transfer(hdl, notif_msg=msg)
-            if st not in ("DONE", "PROC"):
-                raise RuntimeError(f"NIXL transfer failed with state={st}")
-            return (None if st == "DONE" else hdl), False
-
         src_desc = self.agent.get_xfer_descs([(src_ptr, nbytes, self.device.index)], "VRAM")
         dst_desc = self.agent.get_xfer_descs([(dst_ptr, nbytes, rx_dev)], "VRAM")
         hdl = self.agent.initialize_xfer("WRITE", src_desc, dst_desc, peer_name, notif_msg=msg)
@@ -797,9 +782,6 @@ class StagingPool:
         if st not in ("DONE", "PROC"):
             self.agent.release_xfer_handle(hdl)
             raise RuntimeError(f"NIXL transfer failed with state={st}")
-        if self._handle_reuse_ok is True:
-            self._reusable_handles[cache_key] = hdl
-            return (None if st == "DONE" else hdl), False
         if st == "DONE":
             self.agent.release_xfer_handle(hdl)
             return None, False
@@ -831,13 +813,6 @@ class StagingPool:
                 self.disconnect_peer(peer_rank)
             except Exception:
                 pass
-        for hdl in list(self._reusable_handles.values()):
-            if self.agent is not None:
-                try:
-                    self.agent.release_xfer_handle(hdl)
-                except Exception:
-                    pass
-        self._reusable_handles.clear()
         for reg in list(self._registrations):
             if self.agent is not None:
                 try:
@@ -1028,13 +1003,24 @@ def run_sender_slots_gpu(
             # 3. Poll in-flight NIXL RDMA transfers and admit paced pending writes
             for p in (0, 1):
                 if inflight_xfers[p]:
-                    still_running = []
-                    for idx_h, (hdl, owned) in enumerate(inflight_xfers[p]):
-                        st = pool.agent.check_xfer_state(hdl)
+                    batch = inflight_xfers[p]
+                    still_running: list[tuple[Any, bool]] = []
+                    for idx_h, (hdl, owned) in enumerate(batch):
+                        try:
+                            st = pool.agent.check_xfer_state(hdl)
+                        except Exception:
+                            pool.tainted = True
+                            inflight_xfers[p] = still_running + batch[idx_h + 1 :]
+                            raise
                         if st == "DONE":
                             last_progress = time.monotonic()
                             if owned:
-                                pool.agent.release_xfer_handle(hdl)
+                                try:
+                                    pool.agent.release_xfer_handle(hdl)
+                                except Exception:
+                                    pool.tainted = True
+                                    inflight_xfers[p] = still_running + batch[idx_h + 1 :]
+                                    raise
                         elif st == "PROC":
                             still_running.append((hdl, owned))
                         else:
@@ -1043,7 +1029,7 @@ def run_sender_slots_gpu(
                                     pool.agent.release_xfer_handle(hdl)
                                 except Exception:
                                     pass
-                            inflight_xfers[p] = still_running + inflight_xfers[p][idx_h + 1 :]
+                            inflight_xfers[p] = still_running + batch[idx_h + 1 :]
                             raise RuntimeError(f"NIXL transfer failed with state={st}")
                     inflight_xfers[p] = still_running
                 if pending_writes[p]:

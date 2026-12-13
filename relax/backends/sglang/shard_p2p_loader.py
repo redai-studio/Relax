@@ -538,6 +538,8 @@ def _bf16_fused_moe_targets(
     params: Mapping[str, torch.nn.Parameter],
     aliased: set[str],
     rejected: set[str] | None = None,
+    *,
+    require_cuda: bool = False,
 ) -> list[dict[str, Any]]:
     """Extract address-free target regions for BF16 `FusedMoE`
     (`UnquantizedFusedMoEMethod`)."""
@@ -604,6 +606,7 @@ def _bf16_fused_moe_targets(
         param = params.get(param_name)
         if (
             param is None
+            or (require_cuda and param.device.type != "cuda")
             or param.dtype != torch.bfloat16
             or param.ndim != 3
             or not param.is_contiguous()
@@ -683,6 +686,7 @@ def describe_target_regions_with_rejections(
         valid_tp_pairs = _valid_tp_pairs_for_worker(tp_rank)
     params = dict(model.named_parameters(remove_duplicate=False))
     modules = dict(model.named_modules(remove_duplicate=False))
+    has_cuda = any(p.device.type == "cuda" for p in params.values())
     aliased = _find_aliased_params(model, params, modules, candidate_specs)
 
     results: list[dict[str, Any]] = []
@@ -700,13 +704,15 @@ def describe_target_regions_with_rejections(
         if name in aliased:
             rejected.add(hf)
             continue
-        kind = _linear_module(module, param, tp_rank, valid_tp_pairs=valid_tp_pairs)
+        kind = _linear_module(module, param, tp_rank, valid_tp_pairs=valid_tp_pairs, require_cuda=has_cuda)
         if kind is None:
             rejected.add(hf)
             continue
         nbytes = param.numel() * param.element_size()
         itemsize = param.element_size()
-        emitted = list(_target_regions(name, param, module, kind, shard, hf, dict(spec)))
+        emitted = list(
+            _target_regions(name, param, module, kind, shard, hf, dict(spec), valid_tp_pairs=valid_tp_pairs)
+        )
         if not emitted:
             rejected.add(hf)
             continue
@@ -716,7 +722,11 @@ def describe_target_regions_with_rejections(
             results.append(region)
 
     # 2. BF16 FusedMoE (`UnquantizedFusedMoEMethod`)
-    results.extend(_bf16_fused_moe_targets(model, candidate_specs, modules, params, aliased, rejected=rejected))
+    results.extend(
+        _bf16_fused_moe_targets(
+            model, candidate_specs, modules, params, aliased, rejected=rejected, require_cuda=has_cuda
+        )
+    )
 
     return results, sorted(rejected)
 
@@ -898,7 +908,7 @@ def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any])
             shm_name = str(raw_shm)
         else:
             relay_tag = str(req.get("relay_tag", "rly"))
-            shm_name = make_shm_name("rm", relay_tag, state.rollout_rank, follower_r)
+            shm_name = make_shm_name("rsp_m", relay_tag, state.rollout_rank, follower_r)
         raw_srcs = req.get("src_ranks")
         src_ranks = [int(s) for s in raw_srcs] if raw_srcs is not None else [int(req["src_rank"])]
         state.relay_out_channels[follower_r] = MultiplexedIpcSignalChannel(shm_name, create=True, src_ranks=src_ranks)
@@ -1052,22 +1062,28 @@ def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict
                 except Exception:
                     pass
 
-        run_receiver_slots_gpu(
-            state.pool,
-            state.slots,
-            state.rollout_rank,
-            live_params,
-            version=version,
-            local_signal_poll=poll_local_signals if local_channels else None,
-            local_ack_send=send_local_ack if local_channels else None,
-            relay_signal_send=send_relay_signal if relay_out else None,
-            relay_ack_poll=poll_relay_acks if relay_out else None,
-            relay_in_signal_poll=poll_relay_in_signals if relay_in else None,
-            relay_in_ack_send=send_relay_in_ack if relay_in else None,
-            abort_send=send_abort,
-            timeout_s=timeout_s,
-            verify=verify,
-        )
+        try:
+            run_receiver_slots_gpu(
+                state.pool,
+                state.slots,
+                state.rollout_rank,
+                live_params,
+                version=version,
+                local_signal_poll=poll_local_signals if local_channels else None,
+                local_ack_send=send_local_ack if local_channels else None,
+                relay_signal_send=send_relay_signal if relay_out else None,
+                relay_ack_poll=poll_relay_acks if relay_out else None,
+                relay_in_signal_poll=poll_relay_in_signals if relay_in else None,
+                relay_in_ack_send=send_relay_in_ack if relay_in else None,
+                abort_send=send_abort,
+                timeout_s=timeout_s,
+                verify=verify,
+            )
+        except Exception:
+            # Unconfirmed remote RDMA writes may still be in flight after an abort/timeout;
+            # quarantine the RX pool so rebind allocates fresh buffers rather than reusing RX.
+            state.pool.tainted = True
+            raise
     if state.needs_native_refresh and hasattr(model, "load_weights"):
         model.load_weights([])
     return {
@@ -1238,10 +1254,10 @@ def _read_exact_into(f: Any, mv: memoryview) -> None:
 
 def _handle_load_frozen_ple_from_hf(model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int) -> dict[str, Any]:
     """Load frozen PLE n-gram table slices directly from local HF safetensors
-    into each TP rank's host/device embedding buffer, with preflight and post-
-    load Actor row-fingerprint verification."""
+    into each TP rank's host/device embedding buffer, with fast boundary
+    preflight and full-slice chunked BLAKE2b post-load verification."""
     from relax.backends.megatron.weight_update.qwen_ple_filter import (
-        compute_ple_row_digest,
+        compute_ple_slice_digest,
         normalize_hf_ple_module_prefix,
     )
 
@@ -1315,7 +1331,7 @@ def _handle_load_frozen_ple_from_hf(model: torch.nn.Module, cmd: Mapping[str, An
     # Phase 1: validate metadata, plan overlapping slices, and run fast preflight
     # digest check directly from safetensors before reading tens of GB.
     file_jobs: dict[str, list[tuple[int, int, int, int, torch.nn.Module, int]]] = defaultdict(list)
-    table_runtime: list[tuple[str, torch.nn.Module, int, int, list[tuple[int, str]]]] = []
+    table_runtime: list[tuple[str, torch.nn.Module, int, int, list[tuple[int, int, str]]]] = []
 
     try:
         for tkey, emb in sorted(ple_modules.items()):
@@ -1347,8 +1363,30 @@ def _handle_load_frozen_ple_from_hf(model: torch.nn.Module, cmd: Mapping[str, An
                     f"invalid TP range for {tkey}: [{tp_start}, {tp_end}) vs weight rows {emb.weight.shape[0]}"
                 )
 
+            # Validate full-table chunk alignment: every overlapping chunk must lie strictly
+            # inside [tp_start, tp_end) and tile 100% of expected_local_rows (fail-closed).
+            raw_chunks = spec.get("chunks") or []
+            local_chunks: list[tuple[int, int, str]] = []
+            chunk_covered = 0
+            for c_start_raw, c_end_raw, c_digest in raw_chunks:
+                c_start, c_end = int(c_start_raw), int(c_end_raw)
+                if c_end <= tp_start or c_start >= tp_end:
+                    continue
+                if c_start < tp_start or c_end > tp_end or c_end <= c_start:
+                    return _fail(
+                        f"chunk [{c_start}, {c_end}) straddles Rollout TP slice [{tp_start}, {tp_end}) for {tkey}"
+                    )
+                local_chunks.append((c_start, c_end, str(c_digest)))
+                chunk_covered += c_end - c_start
+            if chunk_covered != expected_local_rows:
+                return _fail(
+                    f"incomplete chunk coverage for {tkey}: covered={chunk_covered} expected={expected_local_rows}"
+                )
+
             shard_size = (org_vocab_size + num_shards - 1) // num_shards
-            local_samples = [(int(r), str(d)) for r, d in spec["samples"] if tp_start <= int(r) < tp_end]
+            local_preflight = [
+                (int(r), str(d)) for r, d in (spec.get("preflight") or []) if tp_start <= int(r) < tp_end
+            ]
             if expected_local_rows > 0:
                 lo_idx = tp_start // shard_size
                 hi_idx = min(num_shards - 1, (tp_end - 1) // shard_size)
@@ -1371,9 +1409,11 @@ def _handle_load_frozen_ple_from_hf(model: torch.nn.Module, cmd: Mapping[str, An
                     if len(st_shape) != 2 or int(st_shape[1]) != dim:
                         return _fail(f"safetensors shape mismatch for {raw_key}: {st_shape} vs dim={dim}")
                     actual_rows = int(st_shape[0])
-                    if actual_rows <= 0 or actual_rows > shard_size:
+                    is_last_shard = s_idx == num_shards - 1
+                    expected_shard_rows = org_vocab_size - s_idx * shard_size if is_last_shard else shard_size
+                    if actual_rows <= 0 or actual_rows != expected_shard_rows:
                         return _fail(
-                            f"invalid shard row count for {raw_key}: actual={actual_rows} shard_size={shard_size}"
+                            f"non-uniform shard row count for {raw_key}: actual={actual_rows} expected={expected_shard_rows}"
                         )
                     beg_off, end_off = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
                     if end_off - beg_off != actual_rows * row_bytes:
@@ -1397,14 +1437,11 @@ def _handle_load_frozen_ple_from_hf(model: torch.nn.Module, cmd: Mapping[str, An
                     )
 
                 # Fast preflight on boundary local samples before loading full slice.
-                preflight = [local_samples[0]] if local_samples else []
-                if len(local_samples) > 1:
-                    preflight.append(local_samples[-1])
+                preflight = [local_preflight[0]] if local_preflight else []
+                if len(local_preflight) > 1:
+                    preflight.append(local_preflight[-1])
                 for g_row, expected_digest in preflight:
-                    matched_span = next(
-                        (sp for sp in shard_spans if sp[0] <= g_row < sp[1]),
-                        None,
-                    )
+                    matched_span = next((sp for sp in shard_spans if sp[0] <= g_row < sp[1]), None)
                     if matched_span is None:
                         return _fail(f"preflight sample row {g_row} not covered for {tkey}")
                     s_start, _s_end, fname, shard_data_off, rbytes = matched_span
@@ -1417,7 +1454,7 @@ def _handle_load_frozen_ple_from_hf(model: torch.nn.Module, cmd: Mapping[str, An
                     if got_digest != expected_digest:
                         return _fail(f"preflight_fingerprint_mismatch({tkey}[{g_row}])")
 
-            table_runtime.append((tkey, emb, tp_start, tp_end, local_samples))
+            table_runtime.append((tkey, emb, tp_start, tp_end, local_chunks))
     except Exception as exc:
         return _fail(f"preflight error: {type(exc).__name__}: {exc}")
 
@@ -1457,19 +1494,31 @@ def _handle_load_frozen_ple_from_hf(model: torch.nn.Module, cmd: Mapping[str, An
         return _fail(f"io load error: {type(exc).__name__}: {exc}")
     load_s = time.monotonic() - t_io0
 
-    # Phase 3: zero trailing padding rows and verify EVERY local sample row in memory.
+    # Phase 3: zero trailing padding rows and verify 100% of local chunks via full BLAKE2b digests.
     verified_by_table: dict[str, list[int]] = {}
-    for tkey, emb, tp_start, tp_end, local_samples in table_runtime:
+    for tkey, emb, tp_start, tp_end, local_chunks in table_runtime:
         local_rows = tp_end - tp_start
         if int(emb.weight.shape[0]) > local_rows:
             emb.weight.data[local_rows:].zero_()
-        verified_rows: list[int] = []
-        for g_row, expected_digest in local_samples:
-            got_digest = compute_ple_row_digest(emb.weight.data[g_row - tp_start])
-            if got_digest != expected_digest:
-                return _fail(f"post_load_fingerprint_mismatch({tkey}[{g_row}])")
-            verified_rows.append(g_row)
-        verified_by_table[tkey] = verified_rows
+
+        def _verify_chunk(
+            chunk: tuple[int, int, str], _emb: torch.nn.Module = emb, _tp_start: int = tp_start
+        ) -> tuple[int, int, bool]:
+            c_start, c_end, exp_digest = chunk
+            got = compute_ple_slice_digest(_emb.weight.data[c_start - _tp_start : c_end - _tp_start])
+            return c_start, c_end, got == exp_digest
+
+        verified_chunks: list[int] = []
+        if len(local_chunks) <= 1 or emb.weight.device.type != "cpu":
+            results_v = [_verify_chunk(ch) for ch in local_chunks]
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(local_chunks))) as ex:
+                results_v = list(ex.map(_verify_chunk, local_chunks))
+        for c_start, c_end, matched in results_v:
+            if not matched:
+                return _fail(f"post_load_chunk_digest_mismatch({tkey}[{c_start}:{c_end}])")
+            verified_chunks.append(c_start)
+        verified_by_table[tkey] = verified_chunks
 
     if torch.cuda.is_available() and any(emb.weight.device.type == "cuda" for _, emb, _, _, _ in table_runtime):
         torch.cuda.synchronize()

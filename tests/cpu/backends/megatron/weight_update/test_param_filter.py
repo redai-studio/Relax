@@ -123,17 +123,27 @@ def _ple_hf_gloo_worker(rank: int, init_method: str, ckpt_dir: str) -> None:
             if rank == 0
             else []
         )
-        for bad in (False, True):
+        for bad, asym_completed in ((False, False), (True, False), (False, True)):
             rows = local.clone()
             if bad and rank == 1:
                 rows[-1] += 1.0
             pf = WeightSyncFilter(Namespace(), [])
             pf.patterns.append(re.compile(QWEN_PLE_TABLE_PATTERN))
+            if asym_completed and rank == 0:
+                pf.complete(("rollout",))
             kw = dict(param_filter=pf, consumers=("rollout",), hf_checkpoint=ckpt_dir, local_weights=[(meg, rows)])
             ok = try_preload_frozen_ple_on_rollout(
-                **kw, tp_rank=rank, tp_size=2, rank=rank, gloo_group=dist.group.WORLD, dispatch_control=disp
+                **kw,
+                tp_rank=rank,
+                tp_size=2,
+                rank=rank,
+                gloo_group=dist.group.WORLD,
+                dispatch_control=disp,
+                rollout_tp_size=4,
             )
-            assert ok is (not bad) and pf.active is (not bad) and (("rollout" in pf.completed) is (not bad))
+            assert ok is (not bad) and pf.active is (not bad)
+            if not asym_completed:
+                assert "rollout" not in pf.completed
             if not bad and rank == 0:
                 for r, m in enumerate(models):
                     assert torch.equal(

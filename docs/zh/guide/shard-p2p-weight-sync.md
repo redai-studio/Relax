@@ -1,19 +1,18 @@
-# Shard P2P Colocate 权重同步
+# Shard P2P 权重同步
 
-在 Megatron + SGLang 的 Colocate RL 训练中，原生权重同步每步需要重新唤醒训练侧 NCCL 通信组、执行整参 AllGather 拼出完整 HF 参数、向全部 Rollout 引擎广播并由接收端重切分。当模型规模达到百亿至千亿级或多机异构部署时，同步耗时与同步窗口显存峰值会成为显著瓶颈。
+在 Megatron + SGLang 的 **Colocate** 与 **Fully Async / Hybrid** RL 训练中，原生权重同步每步需要执行整参 AllGather 拼出完整 HF 参数、向全部 Rollout 引擎广播并由接收端重切分（Colocate 场景还需额外唤醒全量训练侧 NCCL 通信组）。当模型规模达到百亿至千亿级或多机异构部署时，同步耗时与同步窗口显存峰值会成为显著瓶颈。
 
-**Shard P2P** 在统一的 HF 逻辑坐标系上对 Actor 与 Rollout 两端分片直接求交，通过**固定双缓冲**完成同机单句柄 CUDA IPC 与跨机 NIXL RDMA Write 点对点直传，仅将少量未适配参数（常规 BF16 模型 `<1%`）交还原生 GPU Bridge 按需轻量回退。
+**Shard P2P** 在统一的 HF 逻辑坐标系上对 Actor 与 Rollout 两端分片直接求交，通过**固定双缓冲**完成同机单句柄 CUDA IPC、同机宿主去重 Relay 与跨机 NIXL RDMA Write 点对点直传，仅将少量未适配参数（常规 BF16 模型 `<1%`）交还原生路径按需轻量回退。
 
 - **默认关闭**：不显式开启时对现有权重同步路径零行为变化。
-- **前置要求**：CUDA GPU、Megatron 后端（`--train-backend megatron`）、Colocate 模式（`--colocate`）、Bridge 导出（`--megatron-to-hf-mode bridge`），且运行环境需安装包含 `UCX` 插件的 `nixl`。
+- **前置要求**：CUDA GPU、Megatron 后端（`--train-backend megatron`）、Bridge 导出（`--megatron-to-hf-mode bridge`），且运行环境需安装包含 `UCX` 插件的 `nixl`。同时支持 **Colocate**（`--colocate`）与 **Fully Async / Hybrid**（`DeviceDirectBackend`），并支持 **SGLang DP Attention**。
 
 ## 如何开启
 
-在现有 CUDA Megatron Colocate 启动命令中追加 `--use-shard-p2p-weight-sync` 即可开启：
+在现有 CUDA Megatron（Colocate 或 Fully Async / Hybrid）启动命令中追加 `--use-shard-p2p-weight-sync` 即可开启：
 
 ```bash
-# 1. 最简开启（推荐默认配置）
---colocate \
+# 1. 最简开启（Colocate 或 Fully Async / Hybrid 均适用）
 --megatron-to-hf-mode bridge \
 --use-shard-p2p-weight-sync
 
@@ -28,9 +27,9 @@
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `--use-shard-p2p-weight-sync` | flag | `False` | 开启 Colocate Shard P2P 权重同步。不满足准入条件时自动记录 warning 日志并回退原生同步。 |
-| `--shard-p2p-staging-buffer-size` | int | `128` | 固定双缓冲每个槽位的大小（单位 MiB，最小有效值为 `1`）。单机常驻约 `4 × slot_size`（`h2d_buf` + `rx_buf` 各 2 槽），跨机常驻约 `6 × slot_size`（额外增加 `tx_buf` 2 槽）。 |
-| `--check-shard-p2p-weight-consistency` | flag | `False` | 仅在首轮同步（`v=1`）对全量参数做原生 Bridge 64 位位级指纹校验，并在直传前释放非必要通信组避免首步显存叠加；校验通过后第 2 步起自动切回纯热路径。建议新模型/新拓扑上线前验证一次，稳定运行可关闭。 |
+| `--use-shard-p2p-weight-sync` | flag | `False` | 开启 Shard P2P 权重同步（支持 Colocate 与 Fully Async / Hybrid）。不满足准入条件时自动记录 warning 日志并回退原生同步。 |
+| `--shard-p2p-staging-buffer-size` | int | `128` | 固定双缓冲每个槽位的大小（单位 MiB，最小有效值为 `1`）。单机常驻约 `4 × slot_size`（`h2d_buf` + `rx_buf` 各 2 槽），跨机常驻约 `6 × slot_size`（额外增加 `tx_buf` 2 槽）；纯跨机实时 GPU 源（Fully Async）省略 `h2d_buf`，单卡常驻进一步降低。 |
+| `--check-shard-p2p-weight-consistency` | flag | `False` | 仅在首轮同步（`v=1`）对全量参数做原生 Bridge 64 位位级指纹校验，并在直传前释放非必要通信组避免首步显存叠加；校验通过后第 2 步起自动切回纯热路径（首轮审计期间自动跳过冻结 PLE 直读优化以确保原生对照完整）。建议新模型/新拓扑上线前验证一次，稳定运行可关闭。 |
 
 ### 确认生效与排查日志
 
@@ -76,7 +75,7 @@
 
 | 场景 | 建议 | 原因 |
 | --- | --- | --- |
-| **多机 / 百卡级 BF16 Colocate RL**（尤其 30B+ 稠密或 100B+ MoE） | **强烈建议开启** | 原生跨机全参聚合与广播随模型和引擎数快速膨胀，Shard P2P 实测可提速 `4×–20×`。 |
+| **多机 / 百卡级 BF16 Colocate 或 Fully Async / Hybrid RL**（尤其 30B+ 稠密或 100B+ MoE） | **强烈建议开启** | 原生跨机全参聚合与广播随模型和引擎数快速膨胀，Shard P2P 实测可提速 `4×–20×`。 |
 | **Actor 与 Rollout 拓扑高度异构**（如训练开 `PP/CP/TP/EP/ETP`，推理切分为多副本不同 `TP/EP/PP`） | **强烈建议开启** | 只传输重叠逻辑区间，消除接收端大量丢弃冗余分片的开销。 |
 | **权重同步窗口显存紧张 / 推权期易 OOM** | **建议开启** | 推权期间无需拉起全部训练 NCCL 组与整参 AllGather，同步窗口显存降低 `7–15 GB/卡`。 |
 | **单机 8 卡小模型（如 ≤7B）或训练阶段已贴近 OOM 红线** | **按需评估** | 小模型原生推权本身耗时很短，常驻 `0.5–1.5 GiB/卡` 缓冲反而可能压缩训练显存余量；如需尝试建议先配 `--shard-p2p-staging-buffer-size 32` 或 `64`。 |
@@ -90,13 +89,12 @@
 | 冲突 / 不支持条件 | 检测阶段 | 说明 |
 | --- | --- | --- |
 | **非 CUDA 加速器**（Ascend NPU / AMD ROCm / KLX / XPU / PPU / CPU） | 启动准入 & 接收端探测 | 依赖 CUDA IPC 与 NIXL GPU 缓冲。 |
-| **非 Colocate 模式**（未开 `--colocate`，如分离式 / 全异步）或 **`--rollout-external`** / **混合远端与共卡引擎** | 启动准入 & 连接阶段 | 仅面向全共卡 Colocate 拓扑；混合远端引擎场景请使用 [DCS](./distributed-checkpoint.md)。 |
-| **非 Megatron 后端**（`--train-backend fsdp` / `fsdp_turbo`） | 架构范围 | 当前仅接入 Megatron Colocate `UpdateWeightFromTensor`，FSDP / FSDPTurbo 后端忽略该选项。 |
+| **外部引擎 / Colocate 混合远端引擎**（`--rollout-external` 或 Colocate 下同时混用共卡与远端引擎） | 启动准入 & 连接阶段 | Colocate 混合远端引擎或外部接入场景自动回退原生同步；纯分离式 / 全异步请直接通过 `DeviceDirectBackend` 开启。 |
+| **非 Megatron 后端**（`--train-backend fsdp` / `fsdp_turbo`） | 架构范围 | 当前仅接入 Megatron（Colocate `UpdateWeightFromTensor` 与 Fully Async / Hybrid `DeviceDirectBackend`），FSDP / FSDPTurbo 后端忽略该选项。 |
 | **非 Bridge 导出模式**（`--megatron-to-hf-mode != bridge`，如 `raw`） | 启动准入 | 逻辑区间映射与回退导出依赖 Megatron Bridge。 |
 | **量化推权**（启用 `quantization_config`，如 FP8 / MXFP4 / compressed-tensors） | 启动准入 | 当前直传路径面向 BF16 权重，量化推权自动走原生路径。 |
 | **LoRA 训练**（Merge 模式与 Adapter 模式） | 启动准入 | LoRA 推权仍使用原生合并/增量同步协议。 |
 | **Megatron FSDP**（`--use-megatron-fsdp`） | 启动准入 | 暂不支持 Megatron FSDP 参数切分直传。 |
-| **SGLang DP Attention**（`--sglang-enable-dp-attention` 或 `--sglang-config` YAML 中开启 `enable_dp_attention`） | 启动准入 & 接收端探测 | CLI 与 YAML 覆盖均会被拦截并回退原生同步。 |
 | **推测解码 / Draft Runner**（`--sglang-speculative-algorithm` 或 `--sglang-config` YAML 中配置 draft model） | 启动准入 & 接收端探测 | CLI 与 YAML 覆盖均会被拦截并回退原生同步。 |
 | **MTP 训练**（`--enable-mtp-training`） | 启动准入 | 启用 MTP 头训练时自动回退原生同步。 |
 | **重连时接收端布局探测失败** | 重连阶段 | 自动关闭 Shard P2P、释放受限通信组标记、重新拉起原生 Megatron NCCL 通信组并切回原生同步。 |
@@ -107,7 +105,7 @@
 | --- | --- | --- |
 | `--use-direct-gpu-weight-sync` | **互斥（Shard P2P 优先）** | 二者不叠加运行；当 Shard P2P 通过准入时，自动关闭 Actor GPU 权重保留直传（`actor_weight_retention_requested=False`）。 |
 | `--colocate-expert-weight-routing` / 自动 BF16 专家路由 | **互斥（Shard P2P 替代）** | Shard P2P 已统一覆盖普通 TP 与 BF16 路由专家直传；启用时自动抑制原生专家路由路径。 |
-| `--qwen-ple-skip-frozen-sync` | **兼容** | Shard P2P 遵循 `param_filter`；首轮 PLE 大表走原生 GPU Bridge 逐分片回退（`iter_ple_shards`），后续步同样跳过。 |
+| `--qwen-ple-skip-frozen-sync` | **兼容（支持校验直读）** | 配置本地 `--hf-checkpoint` 且未开启首轮一致性审计时，首轮由各 Rollout 并行直读冻结 CPU PLE 表，并与 Actor 做 **100% 全表分块 BLAKE2b 校验**，校验通过后整轮同步完成才跳过 Rollout PLE 传输；遇任意不匹配或 I/O 失败自动回退原生 `iter_ple_shards`。 |
 | `--update-weight-buffer-size` | **仅作用于回退参数** | 仅限制局部回退到原生 GPU Bridge 的分桶上限（`min(128 MiB, --update-weight-buffer-size)`）；主力直传缓冲大小由 `--shard-p2p-staging-buffer-size` 控制。 |
 | `UCX_*` 环境变量 | **一般无需手工设置** | Shard P2P 通过 NIXL 局部 `engine_config` 传入 `RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda`，不污染全局 `os.environ`，避免 UCX `rc_gda` 在多卡 Colocate 下每卡多占约 `3.5 GiB` 跨卡 CUDA Context。 |
 
@@ -117,7 +115,7 @@
 
 - 非 BF16 参数、非连续张量，以及量化 / 转置 / 带 bias 的专家权重
 - 开启 **EPLB**（动态专家负载均衡）时的路由专家（常规非专家参数仍直传，回退占比会相应上升）
-- VLM 视觉塔（`vision_tower` / `visual` / `vision_model`）及特例算子（如 `attention_k_eq_v`、非 Qwen3 门控 QKV、Qwen PLE n-gram 大表）
+- 其余未适配的 VLM 视觉塔权重（Qwen3.5 Vision QKV、Gemma-4 `attention_k_eq_v` 与 `Qwen4Exp` 分离融合 GDN 投影已支持直传）以及未命中校验直读的 Qwen PLE n-gram 大表
 - 融合参数（如 QKV、`gate_up`）同一连通分量中存在未完整覆盖的切片时，整组原子回退原生 GPU Bridge，保证全 rank 数值一致
 
 ## 相关文档

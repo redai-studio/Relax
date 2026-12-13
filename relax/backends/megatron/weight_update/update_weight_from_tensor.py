@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import os
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
@@ -106,6 +107,7 @@ class UpdateWeightFromTensor:
         self._shard_p2p_driver: Any = None
         self._shard_p2p_source: Any = None
         self._shard_p2p_bound_engines: tuple[Any, ...] = ()
+        self._shard_p2p_bound_gpu_counts: tuple[int, ...] = ()
         self._shard_p2p_sync_seq: int = 0
         self._shard_p2p_parallel_coords: tuple[int, ...] | None = None
         self._shard_p2p_fallback_group_kinds: frozenset[str] = frozenset()
@@ -314,9 +316,29 @@ class UpdateWeightFromTensor:
         prev_sync_pgs = getattr(self, "process_groups_for_update", None)
         shard_p2p_disabled = False
         if self.use_distribute and getattr(self, "_shard_p2p_driver", None) is not None:
+            prev_engines = getattr(self, "_shard_p2p_bound_engines", ())
+            if dist.get_rank(group=group) == 0 and prev_engines:
+                try:
+                    from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
+                        retire_rollout_engines,
+                    )
+
+                    prev_counts = getattr(self, "_shard_p2p_bound_gpu_counts", ())
+                    if len(prev_counts) != len(prev_engines):
+                        prev_counts = (self.args.rollout_num_gpus_per_engine,) * len(prev_engines)
+                    retire_rollout_engines(
+                        prev_engines,
+                        self._make_shard_p2p_rpc_launcher(prev_engines, prev_counts),
+                        ray.get,
+                        timeout_s=15.0,
+                    )
+                except Exception:
+                    pass
+            dist.barrier(group=group)
             self._shard_p2p_driver.close()
             self._shard_p2p_driver = None
             self._shard_p2p_bound_engines = ()
+            self._shard_p2p_bound_gpu_counts = ()
         if getattr(self, "_use_shard_p2p", False) and not self.use_distribute and self.rollout_engines:
             # Query live receiver layouts so YAML --sglang-config overrides enabling
             # speculative decoding / draft runners (which do not write back to Actor args)
@@ -349,12 +371,15 @@ class UpdateWeightFromTensor:
                         retire_rollout_engines(
                             self.rollout_engines,
                             self._make_shard_p2p_rpc_launcher(self.rollout_engines, colocate_gpu_counts),
-                            drain_ipc_refs,
+                            ray.get,
+                            timeout_s=15.0,
                         )
                     except Exception:
                         pass
                 self._use_shard_p2p = False
                 shard_p2p_disabled = True
+                self._shard_p2p_bound_engines = ()
+                self._shard_p2p_bound_gpu_counts = ()
                 if self._shard_p2p_driver is not None:
                     try:
                         self._shard_p2p_driver.close()
@@ -891,6 +916,7 @@ class UpdateWeightFromTensor:
         from relax.backends.sglang.shard_p2p_loader import encode_command
         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
             ColocateShardP2PDriver,
+            ShardP2PRpcTimeoutError,
             _raise_if_any_rank_failed,
             dispatch_control_all,
             retire_rollout_engines,
@@ -941,13 +967,32 @@ class UpdateWeightFromTensor:
         if self._shard_p2p_parallel_coords is None and mpu.model_parallel_is_initialized():
             self._shard_p2p_parallel_coords = UnifiedMegatronSource._parallel_coords(global_rank=rank)
 
+        run_consistency_audit = bool(
+            getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
+        )
         param_filter = getattr(self._hf_weight_iterator, "param_filter", None)
         if (
-            callable(getattr(param_filter, "needs_bootstrap", None))
-            and param_filter.needs_bootstrap("rollout")
+            not run_consistency_audit
+            and param_filter is not None
+            and bool(getattr(param_filter, "patterns", ()))
+            and callable(getattr(param_filter, "needs_bootstrap", None))
             and not getattr(self.args, "use_megatron_fsdp", False)
         ):
             from relax.backends.megatron.weight_update.qwen_ple_filter import try_preload_frozen_ple_on_rollout
+
+            ple_timeout_s = float(os.environ.get("RELAX_SHARD_P2P_PLE_LOAD_TIMEOUT_S", "600"))
+
+            def _call_ple_control_all(cmd: list[tuple[str, torch.Tensor]], context: str) -> list[list[dict[str, Any]]]:
+                return dispatch_control_all(
+                    all_engines,
+                    cmd,
+                    rank=rank,
+                    gloo_group=gloo_group,
+                    rpc_launcher=_launch_shard_p2p_rpc,
+                    rpc_waiter=ray.get,
+                    context=context,
+                    timeout_s=ple_timeout_s,
+                )
 
             coords = self._shard_p2p_parallel_coords or (0, 0, 0, 0, 1, 0, 1, 0)
             vanilla_map = getattr(self._hf_weight_iterator, "_vanilla_key_map", {}) or {}
@@ -960,6 +1005,9 @@ class UpdateWeightFromTensor:
                 and (vkey := vanilla_map.get(info.name)) is not None
                 and vkey in megatron_local_weights
             ]
+            rollout_tp_size = getattr(self.args, "sglang_tp_size", None) or getattr(
+                self.args, "rollout_num_gpus_per_engine", None
+            )
             try_preload_frozen_ple_on_rollout(
                 param_filter=param_filter,
                 consumers=("rollout",),
@@ -969,14 +1017,12 @@ class UpdateWeightFromTensor:
                 tp_size=coords[4],
                 rank=rank,
                 gloo_group=gloo_group,
-                dispatch_control=_call_shard_p2p_control_all,
+                dispatch_control=_call_ple_control_all,
                 bridge_converter=getattr(self._hf_weight_iterator, "_bridge_converter", None),
+                rollout_tp_size=rollout_tp_size,
                 label="Shard P2P",
             )
 
-        run_consistency_audit = bool(
-            getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
-        )
         native_fps: list[list[dict[str, Any]]] = []
         zero_cmd: list[tuple[str, torch.Tensor]] = []
         t_audit0 = monotonic()
@@ -1051,17 +1097,33 @@ class UpdateWeightFromTensor:
                     replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
                 )
             except Exception as exc:
-                # Planning/binding failed BEFORE touching any Rollout weights:
-                # best-effort retire partially initialized Rollout state (rx_buf / SHM),
-                # disable Shard P2P cleanly across all Actor ranks, restore native NCCL PGs,
-                # and finish this step via native colocated HF chunk streaming.
+                if isinstance(exc, ShardP2PRpcTimeoutError):
+                    if rank == 0:
+                        logger.error(
+                            "[Shard P2P] plan_and_bind timed out (%s); aborting instead of falling back onto potentially hung engines",
+                            exc,
+                        )
+                    self._shard_p2p_bound_engines = ()
+                    self._shard_p2p_bound_gpu_counts = ()
+                    raise
+                # Planning/binding failed cleanly BEFORE touching any Rollout weights:
+                # confirm every Rollout engine retired Shard P2P state (rx_buf / SHM) before
+                # falling back to native sync; if retire cannot be confirmed, fail hard.
+                retired_ok = True
                 if rank == 0:
                     logger.warning(
-                        "[Shard P2P] plan_and_bind failed (%s); retiring Rollout Shard P2P state and falling back to native",
+                        "[Shard P2P] plan_and_bind failed (%s); retiring Rollout Shard P2P state before native fallback",
                         exc,
                     )
-                    retire_rollout_engines(all_engines, _launch_shard_p2p_rpc, drain_ipc_refs)
-                dist.barrier(group=gloo_group)
+                    retired_ok = retire_rollout_engines(all_engines, _launch_shard_p2p_rpc, ray.get, timeout_s=15.0)
+                retire_box = [retired_ok]
+                dist.broadcast_object_list(retire_box, src=0, group=gloo_group)
+                if not retire_box[0]:
+                    self._shard_p2p_bound_engines = ()
+                    self._shard_p2p_bound_gpu_counts = ()
+                    raise RuntimeError(
+                        f"[Shard P2P] plan_and_bind failed ({exc}) and Rollout retire did not confirm on all engines"
+                    ) from exc
                 self._use_shard_p2p = False
                 if self._shard_p2p_driver is not None:
                     try:
@@ -1071,6 +1133,7 @@ class UpdateWeightFromTensor:
                     self._shard_p2p_driver = None
                 self._shard_p2p_source = None
                 self._shard_p2p_bound_engines = ()
+                self._shard_p2p_bound_gpu_counts = ()
                 for pg in getattr(self, "process_groups_for_update", None) or ():
                     pg._keep_alive_for_weight_sync = False
                 self.process_groups_for_update = None
@@ -1107,6 +1170,7 @@ class UpdateWeightFromTensor:
                 parallel_coords=self._shard_p2p_parallel_coords,
             )
             self._shard_p2p_bound_engines = tuple(all_engines)
+            self._shard_p2p_bound_gpu_counts = tuple(gpu_counts)
             required_pg_kinds = self._shard_p2p_source.required_fallback_group_kinds
             if required_pg_kinds != self._shard_p2p_fallback_group_kinds:
                 self._retain_shard_p2p_fallback_groups(required_group_kinds=required_pg_kinds)
@@ -1155,6 +1219,7 @@ class UpdateWeightFromTensor:
                 )
             except Exception:
                 self._shard_p2p_bound_engines = ()
+                self._shard_p2p_bound_gpu_counts = ()
                 raise
             # 4) Zero all SGLang parameters on GPU (~0.02s) so any unwritten param is caught loudly
             _call_shard_p2p_control_all(zero_cmd, "Shard P2P consistency audit pre-p2p zero_params failed")

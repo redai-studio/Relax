@@ -15,6 +15,7 @@ Features:
 
 import asyncio
 import logging
+import os
 import re
 import socket
 import time
@@ -751,8 +752,8 @@ class DeviceDirectBackend(CommBackend):
 
     def _validate_shard_p2p_receivers(self, group: Any, health_source: int) -> None:
         """Verify every healthy rollout engine supports Shard P2P (no
-        speculative decoding, no DP attention, CUDA device, loader registered);
-        otherwise disable Shard P2P collectively."""
+        speculative decoding, CUDA device, loader registered); otherwise
+        disable Shard P2P collectively."""
         from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
 
         training_rank = dist.get_rank(group)
@@ -788,7 +789,10 @@ class DeviceDirectBackend(CommBackend):
 
                 ordered_engines, ordered_gpu_counts = self._shard_p2p_ordered_engines()
                 retire_rollout_engines(
-                    ordered_engines, self._make_shard_p2p_rpc_launcher(ordered_engines, ordered_gpu_counts), ray.get
+                    ordered_engines,
+                    self._make_shard_p2p_rpc_launcher(ordered_engines, ordered_gpu_counts, timeout_s=15.0),
+                    ray.get,
+                    timeout_s=15.0,
                 )
             self._use_shard_p2p = False
             self._close_shard_p2p()
@@ -797,7 +801,10 @@ class DeviceDirectBackend(CommBackend):
 
     @staticmethod
     def _make_shard_p2p_rpc_launcher(
-        engines: Sequence[Any], gpu_counts: Sequence[int]
+        engines: Sequence[Any],
+        gpu_counts: Sequence[int],
+        *,
+        timeout_s: float | None = 300.0,
     ) -> Callable[[Any, list[tuple[str, torch.Tensor]]], Any]:
         from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
 
@@ -805,14 +812,14 @@ class DeviceDirectBackend(CommBackend):
 
         def _launch(engine: Any, payload: list[tuple[str, torch.Tensor]]) -> Any:
             serialized = _serialize_shard_p2p_payload(payload)
-            return engine.make_request.remote(
-                "/update_weights_from_tensor",
-                {
-                    "serialized_named_tensors": [serialized] * count_by_engine[id(engine)],
-                    "load_format": SHARD_P2P_LOADER,
-                    "flush_cache": False,
-                },
-            )
+            req_payload = {
+                "serialized_named_tensors": [serialized] * count_by_engine[id(engine)],
+                "load_format": SHARD_P2P_LOADER,
+                "flush_cache": False,
+            }
+            if timeout_s is not None:
+                return engine.make_request.remote("/update_weights_from_tensor", req_payload, timeout=timeout_s)
+            return engine.make_request.remote("/update_weights_from_tensor", req_payload)
 
         return _launch
 
@@ -1287,6 +1294,41 @@ class DeviceDirectBackend(CommBackend):
             or self._bridge_converter.can_convert(name)
         )
 
+    def _sync_pp_src_action(self, action: Callable[[], Any], *, context: str) -> Any:
+        """Run `action` on `_is_pp_src_rank` and broadcast `(error_str,
+        result)` across all ranks in this PP stage so TP/DP/CP/EP peers fail
+        together instead of entering the next collective and deadlocking."""
+        mpu = getattr(self._megatron, "mpu", None)
+        if (
+            mpu is None
+            or not callable(getattr(mpu, "get_tensor_and_data_parallel_group", None))
+            or not hasattr(dist, "is_initialized")
+            or not dist.is_initialized()
+            or (
+                callable(getattr(mpu, "model_parallel_is_initialized", None))
+                and not mpu.model_parallel_is_initialized()
+            )
+        ):
+            return action() if self._is_pp_src_rank else None
+        control_group = mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
+        if control_group is None or dist.get_world_size(control_group) <= 1:
+            return action() if self._is_pp_src_rank else None
+        source_rank = dist.get_global_rank(control_group, 0)
+        error: Exception | None = None
+        status: list[Any] = [None, None]
+        if self._is_pp_src_rank:
+            try:
+                status[1] = action()
+            except Exception as exc:
+                error = exc
+                status[0] = f"{type(exc).__name__}: {exc}"
+        dist.broadcast_object_list(status, src=source_rank, group=control_group)
+        if status[0] is not None:
+            if error is not None:
+                raise error
+            raise RuntimeError(f"{context} failed on PP source rank {source_rank}: {status[0]}")
+        return status[1]
+
     def _run_distributed_weight_passes(
         self,
         *,
@@ -1300,69 +1342,104 @@ class DeviceDirectBackend(CommBackend):
         """Run native non-expert and expert broadcast loops with optional per-
         parameter rollout skip (used for Shard P2P `<1%` fallback and decoupled
         `actor_fwd`/`reference` sync)."""
+
+        def _sync_pass_error(pass_err: str | None, context: str) -> None:
+            gloo_group = get_gloo_group()
+            if (
+                gloo_group is not None
+                and hasattr(dist, "is_initialized")
+                and dist.is_initialized()
+                and hasattr(dist, "all_gather_object")
+            ):
+                from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
+                    _raise_if_any_rank_failed,
+                )
+
+                _raise_if_any_rank_failed(pass_err, gloo_group, context)
+                return
+            if pass_err is not None:
+                raise RuntimeError(f"{context}: {pass_err}")
+            dist.barrier(group=gloo_group)
+
+        non_exp_err: str | None = None
         if run_non_experts:
-            buffer_size = 0
-            converted_named_tensors: list[tuple[str, torch.Tensor]] = []
-            origin_named_tensors: list[tuple[str, torch.Tensor]] = []
-            non_exp_filter = (
-                (lambda n: ".experts." not in n and n not in skip_rollout_names)
-                if (rollout_only and skip_rollout_names)
-                else (lambda n: ".experts." not in n)
-            )
-            for name, param in self._named_params_and_buffers(name_filter=non_exp_filter):
-                if not self._should_sync_tensor(name, param):
-                    continue
-                skip_rollout = name in skip_rollout_names
-                if rollout_only and skip_rollout:
-                    continue
-                buffer_size = self._update_weight_from_distributed(
-                    name,
-                    param,
-                    converted_named_tensors,
-                    origin_named_tensors,
-                    buffer_size,
-                    rollout_only,
-                    actor_fwd_only,
-                    pbar=pbar,
-                    skip_rollout=skip_rollout,
+            try:
+                buffer_size = 0
+                converted_named_tensors: list[tuple[str, torch.Tensor]] = []
+                origin_named_tensors: list[tuple[str, torch.Tensor]] = []
+                non_exp_filter = (
+                    (lambda n: ".experts." not in n and n not in skip_rollout_names)
+                    if (rollout_only and skip_rollout_names)
+                    else (lambda n: ".experts." not in n)
                 )
+                for name, param in self._named_params_and_buffers(name_filter=non_exp_filter):
+                    if not self._should_sync_tensor(name, param):
+                        continue
+                    skip_rollout = name in skip_rollout_names
+                    if rollout_only and skip_rollout:
+                        continue
+                    buffer_size = self._update_weight_from_distributed(
+                        name,
+                        param,
+                        converted_named_tensors,
+                        origin_named_tensors,
+                        buffer_size,
+                        rollout_only,
+                        actor_fwd_only,
+                        pbar=pbar,
+                        skip_rollout=skip_rollout,
+                    )
 
-            if converted_named_tensors or origin_named_tensors:
-                if not rollout_only:
-                    self._update_bucket_weights_from_distributed_for_actor_fwd_ref(origin_named_tensors)
-                if converted_named_tensors and not actor_fwd_only:
-                    if self._rollout_bucket_splitter is not None:
-                        self._rollout_bucket_splitter(converted_named_tensors, require_complete=True)
-                    self._update_bucket_weights_from_distributed(converted_named_tensors, pbar=pbar)
-                    converted_named_tensors.clear()
-                origin_named_tensors.clear()
-        dist.barrier(group=get_gloo_group())
+                def _flush_final_non_experts() -> None:
+                    if not (converted_named_tensors or origin_named_tensors):
+                        return
+                    if not rollout_only:
+                        self._update_bucket_weights_from_distributed_for_actor_fwd_ref(origin_named_tensors)
+                    if converted_named_tensors and not actor_fwd_only:
+                        if self._rollout_bucket_splitter is not None:
+                            self._rollout_bucket_splitter(converted_named_tensors, require_complete=True)
+                        self._update_bucket_weights_from_distributed(converted_named_tensors, pbar=pbar)
+                        converted_named_tensors.clear()
+                    origin_named_tensors.clear()
 
+                sync_fn = getattr(self, "_sync_pp_src_action", None)
+                if sync_fn is not None:
+                    sync_fn(_flush_final_non_experts, context="non-expert final weight flush")
+                else:
+                    _flush_final_non_experts()
+            except Exception as exc:
+                non_exp_err = f"{type(exc).__name__}: {exc}"
+        _sync_pass_error(non_exp_err, "native non-expert weight pass failed")
+
+        exp_err: str | None = None
         if run_experts:
-            if self._lora_adapter_mode and getattr(self.args, "num_experts", 0):
-                # Adapter mode + MoE: the expert delta reaches the rollout as a pure adapter via the
-                # /update_lora_from_distributed push, so the expert base is converted for rollout only on
-                # the first sync (base is frozen in LoRA training). actor_fwd/reference has no adapter
-                # transport of its own, so every sync it receives the current expert adapter folded
-                # into the base weight{N} (its own expert adapters are zeroed at init). Two passes,
-                # each with the specialized rollout_only/actor_fwd_only flag, express the pure-vs-folded
-                # divergence without changing the expert-bucket arity (merge/dense stay single-pass).
-                if not actor_fwd_only and not self._lora_skip_rollout_base:
+            try:
+                if self._lora_adapter_mode and getattr(self.args, "num_experts", 0):
+                    # Adapter mode + MoE: the expert delta reaches the rollout as a pure adapter via the
+                    # /update_lora_from_distributed push, so the expert base is converted for rollout only on
+                    # the first sync (base is frozen in LoRA training). actor_fwd/reference has no adapter
+                    # transport of its own, so every sync it receives the current expert adapter folded
+                    # into the base weight{N} (its own expert adapters are zeroed at init). Two passes,
+                    # each with the specialized rollout_only/actor_fwd_only flag, express the pure-vs-folded
+                    # divergence without changing the expert-bucket arity (merge/dense stay single-pass).
+                    if not actor_fwd_only and not self._lora_skip_rollout_base:
+                        self._run_expert_pass(
+                            rollout_only=True, actor_fwd_only=False, pbar=pbar, skip_rollout_names=skip_rollout_names
+                        )
+                    if not rollout_only:
+                        self._run_expert_pass(
+                            rollout_only=False, actor_fwd_only=True, pbar=pbar, skip_rollout_names=skip_rollout_names
+                        )
+                else:
                     self._run_expert_pass(
-                        rollout_only=True, actor_fwd_only=False, pbar=pbar, skip_rollout_names=skip_rollout_names
+                        rollout_only=rollout_only,
+                        actor_fwd_only=actor_fwd_only,
+                        pbar=pbar,
+                        skip_rollout_names=skip_rollout_names,
                     )
-                if not rollout_only:
-                    self._run_expert_pass(
-                        rollout_only=False, actor_fwd_only=True, pbar=pbar, skip_rollout_names=skip_rollout_names
-                    )
-            else:
-                self._run_expert_pass(
-                    rollout_only=rollout_only,
-                    actor_fwd_only=actor_fwd_only,
-                    pbar=pbar,
-                    skip_rollout_names=skip_rollout_names,
-                )
-        dist.barrier(group=get_gloo_group())
+            except Exception as exc:
+                exp_err = f"{type(exc).__name__}: {exc}"
+        _sync_pass_error(exp_err, "native expert weight pass failed")
 
     def _update_weights_via_shard_p2p(self, *, rollout_only: bool, pbar: tqdm | None) -> None:
         """Disaggregated/Hybrid Shard P2P direct weight sync (`Actor ->
@@ -1371,6 +1448,7 @@ class DeviceDirectBackend(CommBackend):
         from relax.backends.sglang.shard_p2p_loader import encode_command
         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
             ColocateShardP2PDriver,
+            ShardP2PRpcTimeoutError,
             _raise_if_any_rank_failed,
             dispatch_control_all,
             retire_rollout_engines,
@@ -1395,6 +1473,7 @@ class DeviceDirectBackend(CommBackend):
             ordered_engines, ordered_gpu_counts = self._shard_p2p_ordered_engines()
 
         _launch_shard_p2p_rpc = self._make_shard_p2p_rpc_launcher(ordered_engines, ordered_gpu_counts)
+        _launch_sync_rpc = self._make_shard_p2p_rpc_launcher(ordered_engines, ordered_gpu_counts, timeout_s=None)
 
         def _call_shard_p2p_rpc(engine: Any, payload: list[tuple[str, torch.Tensor]]) -> Mapping[str, Any]:
             return ray.get(_launch_shard_p2p_rpc(engine, payload))
@@ -1415,20 +1494,45 @@ class DeviceDirectBackend(CommBackend):
         if self._shard_p2p_parallel_coords is None and self._megatron.mpu.model_parallel_is_initialized():
             self._shard_p2p_parallel_coords = UnifiedMegatronSource._parallel_coords(global_rank=rank)
 
+        run_consistency_audit = bool(
+            getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
+        )
         param_filter = getattr(self, "param_filter", None)
         preloaded_ple_names: frozenset[str] = frozenset()
         if (
-            callable(getattr(param_filter, "needs_bootstrap", None))
-            and param_filter.needs_bootstrap("rollout")
+            not run_consistency_audit
+            and param_filter is not None
+            and bool(getattr(param_filter, "patterns", ()))
+            and callable(getattr(param_filter, "needs_bootstrap", None))
             and not getattr(self.args, "use_megatron_fsdp", False)
         ):
             from relax.backends.megatron.weight_update.qwen_ple_filter import try_preload_frozen_ple_on_rollout
+
+            ple_timeout_s = float(os.environ.get("RELAX_SHARD_P2P_PLE_LOAD_TIMEOUT_S", "600"))
+            _launch_ple_rpc = self._make_shard_p2p_rpc_launcher(
+                ordered_engines, ordered_gpu_counts, timeout_s=ple_timeout_s
+            )
+
+            def _call_ple_control_all(cmd: list[tuple[str, torch.Tensor]], context: str) -> list[list[dict[str, Any]]]:
+                return dispatch_control_all(
+                    ordered_engines,
+                    cmd,
+                    rank=rank,
+                    gloo_group=gloo_group,
+                    rpc_launcher=_launch_ple_rpc,
+                    rpc_waiter=ray.get,
+                    context=context,
+                    timeout_s=ple_timeout_s,
+                )
 
             coords = self._shard_p2p_parallel_coords or (0, 0, 0, 0, 1, 0, 1, 0)
             ple_consumers = ("rollout",) if rollout_only else ("rollout", "raw")
             local_ple_weights = [
                 (name, tensor) for name, tensor in self._iter_shard_p2p_local_weights() if param_filter.matches(name)
             ]
+            rollout_tp_size = getattr(self.args, "sglang_tp_size", None) or getattr(
+                self.args, "rollout_num_gpus_per_engine", None
+            )
             if try_preload_frozen_ple_on_rollout(
                 param_filter=param_filter,
                 consumers=ple_consumers,
@@ -1438,15 +1542,13 @@ class DeviceDirectBackend(CommBackend):
                 tp_size=coords[4],
                 rank=rank,
                 gloo_group=gloo_group,
-                dispatch_control=_call_shard_p2p_control_all,
+                dispatch_control=_call_ple_control_all,
                 bridge_converter=self._bridge_converter if self._use_bridge else None,
+                rollout_tp_size=rollout_tp_size,
                 label="Shard P2P async",
             ):
                 preloaded_ple_names = frozenset(name for name, _ in local_ple_weights)
 
-        run_consistency_audit = bool(
-            getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
-        )
         native_fps: list[list[dict[str, Any]]] = []
         zero_cmd: list[tuple[str, torch.Tensor]] = []
         t_audit0 = time.monotonic()
@@ -1527,17 +1629,36 @@ class DeviceDirectBackend(CommBackend):
                     replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
                 )
             except Exception as exc:
-                # Planning/binding failed BEFORE touching any Rollout weights:
-                # best-effort retire any partially initialized Rollout state (rx_buf / SHM),
-                # disable Shard P2P cleanly across all Actor ranks, and fall back to native sync.
+                if isinstance(exc, ShardP2PRpcTimeoutError):
+                    if rank == 0:
+                        logger.error(
+                            "[Shard P2P async] plan_and_bind timed out (%s); aborting instead of falling back onto potentially hung engines",
+                            exc,
+                        )
+                    self._shard_p2p_bound_signature = None
+                    raise
+                # Planning/binding failed cleanly BEFORE touching any Rollout weights:
+                # confirm every Rollout engine retired Shard P2P state (rx_buf / SHM) before
+                # falling back to native sync; if retire cannot be confirmed, fail hard.
+                retired_ok = True
                 if rank == 0:
                     logger.warning(
-                        "[Shard P2P async] plan_and_bind failed (%s); retiring Rollout Shard P2P state and falling back to native",
+                        "[Shard P2P async] plan_and_bind failed (%s); retiring Rollout Shard P2P state before native fallback",
                         exc,
                     )
-                    retire_rollout_engines(ordered_engines, _launch_shard_p2p_rpc, ray.get)
+                    retire_launcher = self._make_shard_p2p_rpc_launcher(
+                        ordered_engines, ordered_gpu_counts, timeout_s=15.0
+                    )
+                    retired_ok = retire_rollout_engines(ordered_engines, retire_launcher, ray.get, timeout_s=15.0)
                 if dist.is_initialized() and gloo_group is not None:
-                    dist.barrier(group=gloo_group)
+                    retire_box = [retired_ok]
+                    dist.broadcast_object_list(retire_box, src=0, group=gloo_group)
+                    retired_ok = bool(retire_box[0])
+                if not retired_ok:
+                    self._shard_p2p_bound_signature = None
+                    raise RuntimeError(
+                        f"[Shard P2P async] plan_and_bind failed ({exc}) and Rollout retire did not confirm on all engines"
+                    ) from exc
                 self._use_shard_p2p = False
                 try:
                     self._close_shard_p2p()
@@ -1547,6 +1668,7 @@ class DeviceDirectBackend(CommBackend):
                     rollout_only=rollout_only,
                     actor_fwd_only=False,
                     pbar=pbar,
+                    skip_rollout_names=preloaded_ple_names,
                 )
                 return
             direct_megatron = resolve_direct_megatron_params(
@@ -1606,7 +1728,7 @@ class DeviceDirectBackend(CommBackend):
                     version=self._shard_p2p_sync_seq,
                     source_tensors=source_tensors,
                     rollout_engines=ordered_engines,
-                    async_rpc_launcher=_launch_shard_p2p_rpc,
+                    async_rpc_launcher=_launch_sync_rpc,
                     rpc_waiter=ray.get,
                     verify=True,
                 )
@@ -1622,7 +1744,7 @@ class DeviceDirectBackend(CommBackend):
                 version=self._shard_p2p_sync_seq,
                 source_tensors=source_tensors,
                 rollout_engines=ordered_engines,
-                async_rpc_launcher=_launch_shard_p2p_rpc,
+                async_rpc_launcher=_launch_sync_rpc,
                 rpc_waiter=ray.get,
             )
         except Exception:
@@ -1688,12 +1810,13 @@ class DeviceDirectBackend(CommBackend):
                 skip_rollout=skip_rollout,
             )
         param = self._megatron.all_gather_param(self.args, name, param)
-        if not self._is_pp_src_rank:
-            return
-
+        buffer_size = 0 if buffer_size is None else buffer_size
         param_size = param.numel() * param.element_size()
-        if buffer_size + param_size > self.args.update_weight_buffer_size:
-            if converted_named_tensors or origin_named_tensors:
+        if buffer_size > 0 and buffer_size + param_size > self.args.update_weight_buffer_size:
+
+            def _flush_bucket() -> int:
+                if not (converted_named_tensors or origin_named_tensors):
+                    return 0
                 ready = converted_named_tensors
                 pending = []
                 if self._rollout_bucket_splitter is not None and not actor_fwd_only:
@@ -1705,7 +1828,18 @@ class DeviceDirectBackend(CommBackend):
                 if not actor_fwd_only:
                     converted_named_tensors[:] = pending
                 origin_named_tensors.clear()
-                buffer_size = sum(tensor.numel() * tensor.element_size() for _, tensor in pending)
+                return sum(tensor.numel() * tensor.element_size() for _, tensor in pending)
+
+            sync_fn = getattr(self, "_sync_pp_src_action", None)
+            if sync_fn is not None:
+                next_size = sync_fn(_flush_bucket, context=f"weight bucket flush before {name}")
+                buffer_size = 0 if next_size is None else int(next_size)
+            elif self._is_pp_src_rank:
+                buffer_size = _flush_bucket()
+            else:
+                buffer_size = 0
+        if not self._is_pp_src_rank:
+            return buffer_size + param_size
         origin_named_tensors += [(name, param)]
         if not actor_fwd_only and not skip_rollout and not self._lora_skip_rollout_base:
             if self._lora_enabled and is_lora_adapter_param(name):
@@ -1744,12 +1878,12 @@ class DeviceDirectBackend(CommBackend):
         control_group = self._megatron.mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
         source_rank = dist.get_global_rank(control_group, 0)
 
-        def send_from_source(action: Callable[[], None]) -> None:
+        def send_from_source(action: Callable[[], Any]) -> Any:
             error = None
-            status = [None]
+            status: list[Any] = [None, None]
             if self._is_pp_src_rank:
                 try:
-                    action()
+                    status[1] = action()
                 except Exception as exc:
                     error = exc
                     status[0] = f"{type(exc).__name__}: {exc}"
@@ -1760,24 +1894,26 @@ class DeviceDirectBackend(CommBackend):
                 if error is not None:
                     raise error
                 raise RuntimeError(f"PLE update {name} failed on source rank {source_rank}: {status[0]}")
+            return status[1]
 
-        def flush_rollout_bucket() -> None:
+        def flush_rollout_bucket() -> int:
             if not converted_named_tensors or actor_fwd_only:
-                return
+                return sum(tensor.numel() * tensor.element_size() for _, tensor in converted_named_tensors)
             ready, pending = converted_named_tensors, []
             if self._rollout_bucket_splitter is not None:
                 ready, pending = self._rollout_bucket_splitter(converted_named_tensors)
             if ready:
                 self._update_bucket_weights_from_distributed(ready, pbar=pbar)
             converted_named_tensors[:] = pending
+            return sum(tensor.numel() * tensor.element_size() for _, tensor in converted_named_tensors)
 
-        def flush_previous_weights() -> None:
+        def flush_previous_weights() -> int:
             if origin_named_tensors and not rollout_only:
                 self._update_bucket_weights_from_distributed_for_actor_fwd_ref(origin_named_tensors)
             origin_named_tensors.clear()
-            flush_rollout_bucket()
+            return flush_rollout_bucket()
 
-        send_from_source(flush_previous_weights)
+        remaining_bytes = send_from_source(flush_previous_weights)
 
         export_hf = not actor_fwd_only and not self._lora_skip_rollout_base and not skip_rollout
         if export_hf and getattr(self.args, "use_megatron_fsdp", False):
@@ -1795,22 +1931,20 @@ class DeviceDirectBackend(CommBackend):
             finally:
                 del gathered
 
-        def send_shard(converted: tuple[str, torch.Tensor]) -> None:
+        def send_shard(converted: tuple[str, torch.Tensor]) -> int:
             name, shard = converted
             converted_named_tensors.append((name, shard.to(self.device)))
-            flush_rollout_bucket()
+            return flush_rollout_bucket()
 
         if export_hf:
             # PLE mappings expect TP-local rows and perform an all-reduce per
             # HF shard. Neither gather the full table nor filter non-src ranks.
             with closing(self._bridge_converter.iter_ple_shards(name, local_rows)) as shards:
                 for converted in shards:
-                    send_from_source(lambda converted=converted: send_shard(converted))
+                    remaining_bytes = send_from_source(lambda converted=converted: send_shard(converted))
                     del converted
 
-        if self._is_pp_src_rank:
-            return sum(tensor.numel() * tensor.element_size() for _, tensor in converted_named_tensors)
-        return None
+        return 0 if remaining_bytes is None else int(remaining_bytes)
 
     def _run_expert_pass(
         self,
@@ -1941,26 +2075,32 @@ class DeviceDirectBackend(CommBackend):
             handle.wait()
 
         named_tensors.clear()
-        if not self._is_pp_src_rank:
-            return
 
-        all_gathered_params = sum(all_gathered_params, [])
-        if not rollout_only:
-            self._update_bucket_weights_from_distributed_for_actor_fwd_ref(all_gathered_params)
-        if not actor_fwd_only:
-            converted_hf_tensors = []
-            for name, param in all_gathered_params:
-                if name in skip_rollout_names:
-                    continue
-                if self._use_bridge:
-                    converted_hf_tensors += self._bridge_converter.convert(name, param)
-                else:
-                    converted_hf_tensors += self._megatron.convert_to_hf(
-                        self.args, self.model_name, name, param, self.quantization_config
-                    )
-            if converted_hf_tensors:
-                self._update_bucket_weights_from_distributed(converted_hf_tensors, pbar)
-                converted_hf_tensors.clear()
+        def _send_expert_bucket() -> None:
+            flattened = sum(all_gathered_params, [])
+            if not rollout_only:
+                self._update_bucket_weights_from_distributed_for_actor_fwd_ref(flattened)
+            if not actor_fwd_only:
+                converted_hf_tensors = []
+                for name, param in flattened:
+                    if name in skip_rollout_names:
+                        continue
+                    if self._use_bridge:
+                        converted_hf_tensors += self._bridge_converter.convert(name, param)
+                    else:
+                        converted_hf_tensors += self._megatron.convert_to_hf(
+                            self.args, self.model_name, name, param, self.quantization_config
+                        )
+                if converted_hf_tensors:
+                    self._update_bucket_weights_from_distributed(converted_hf_tensors, pbar)
+                    converted_hf_tensors.clear()
+            flattened.clear()
+
+        sync_fn = getattr(self, "_sync_pp_src_action", None)
+        if sync_fn is not None:
+            sync_fn(_send_expert_bucket, context="expert bucket weight update")
+        elif self._is_pp_src_rank:
+            _send_expert_bucket()
         all_gathered_params.clear()
 
     def _update_bucket_weights_from_distributed(
@@ -2350,13 +2490,13 @@ class RolloutEngine:
         response.raise_for_status()
         return response.json()
 
-    def make_request(self, endpoint: str, payload: Optional[Dict] = None, timeout: float | None = 300.0) -> Any:
+    def make_request(self, endpoint: str, payload: Optional[Dict] = None, timeout: float | None = None) -> Any:
         """Send a synchronous HTTP POST to the rollout node and return JSON.
 
         Args:
             endpoint: Path on the node (e.g. '/init_weights_update_group').
             payload: Optional JSON payload.
-            timeout: Optional HTTP request timeout in seconds (defaults to 300s).
+            timeout: Optional HTTP request timeout in seconds (defaults to None).
 
         Returns:
             Parsed JSON response from the remote node.
