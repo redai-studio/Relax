@@ -11,10 +11,10 @@ cd /path/to/Relax
 python3 -c "import torch, ray, sglang, relax"
 ```
 
-如果当前环境尚未安装本仓库，可以先执行：
+标准运行镜像已包含示例依赖。如需注册当前源码，运行：
 
 ```bash
-python3 -m pip install -e .
+python3 -m pip install --no-deps -e .
 ```
 
 准备 student 和 teacher checkpoint。默认目录约定如下：

@@ -73,7 +73,8 @@ python -m tools.mopd.pack_teacher_pair \
 ### Step 1: 下载数据
 
 ```bash
-pip install datasets pandas hf
+# 独立数据准备环境；官方 Relax 镜像已包含这些依赖
+pip install datasets pandas huggingface-hub
 
 # GSM8K + Geometry3K
 python -c "

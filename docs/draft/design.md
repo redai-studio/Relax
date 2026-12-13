@@ -42,4 +42,4 @@ relax/                       核心框架
 - `scripts/` — 训练启动脚本与模型配置
 - `configs/env.yaml` — 运行时环境配置
 - `tests/` — 测试用例
-- `requirements.txt` — 依赖管理
+- `pyproject.toml` — 依赖管理

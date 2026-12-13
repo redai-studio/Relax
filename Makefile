@@ -87,10 +87,10 @@ help:
 	@echo "  Existing remote images are skipped; DO_PUSH=0 checks local images"
 
 install:
-	pip install -e .
-	pip install -r requirements.txt
+	pip install -e '.[examples]'
 
 test:
+	pip install --group test
 	pytest tests/
 
 lint:

@@ -54,7 +54,7 @@ For SSH sessions where opening a browser is inconvenient, the same command can r
 python -m relax.entrypoints.visualize <save>/rollout_result --tui
 ```
 
-Requires the optional packages `textual` and `rich` (`pip install textual rich`). Not in `requirements.txt` — web users have zero extra dependencies.
+Requires the optional packages `textual` and `rich` (`pip install textual rich`). Not in `pyproject.toml` — web users have zero extra dependencies.
 
 | Flag | Default | Purpose |
 |---|---|---|

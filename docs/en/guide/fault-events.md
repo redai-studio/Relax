@@ -6,7 +6,7 @@ HealthStatus supplies stable fault identities and completion receipts through it
 
 ## Enable the query endpoint
 
-The HTTP endpoint requires Uvicorn 0.36.0 or newer, as declared in `requirements.txt`. Earlier versions cannot load the custom event loop used for connection deadlines.
+The HTTP endpoint requires Uvicorn 0.36.0 or newer, as declared in `pyproject.toml`. Earlier versions cannot load the custom event loop used for connection deadlines.
 
 Add `--use-health-check --fault-events-enabled` to your existing training command. Both flags are required. The feature is off by default; requesting fault history without health checks prints a fixed warning and leaves collection disabled.
 
@@ -127,7 +127,7 @@ Fault-log export keeps the existing event schema, local query API and recovery c
 
 The driver owns one private official SDK `LoggerProvider`, with an explicit `service.name=relax` resource, and one official OTLP HTTP exporter. Only a newly accepted Store commit supplies an immutable record snapshot to a separate bounded export queue: at most 512 queued records and one in flight. `offer` constructs the SDK `LogRecord` on the Runtime consumer, outside Store and admission locks. Only the export worker emits the SDK record, invokes `SimpleLogRecordProcessor` and performs export/network I/O. There is no second SDK batch queue.
 
-The dependencies are `opentelemetry-sdk>=1.45.0,<1.46` and `opentelemetry-exporter-otlp-proto-http>=1.45.0,<1.46` for Python 3.10 and newer, plus the `opentelemetry-exporter-otlp` umbrella in the same range so a preinstalled gRPC exporter stays on the SDK's release; export itself uses HTTP only. The 1.45 range preserves the exporter's owned-client diagnostic interface used to suppress potentially sensitive transport error details, without changing any global logger. If that compatibility contract is unavailable, export startup fails closed while local history continues. The private provider and exporter are created only when this fault-log export is enabled.
+Fault logs use OTLP over HTTP. The `opentelemetry-exporter-otlp` requirement in `pyproject.toml` keeps the HTTP and gRPC exporters compatible with the SDK, including in images that already have a gRPC exporter. Relax creates a private provider and exporter only when you enable export. It suppresses sensitive transport diagnostics on that client without changing global logging. If the SDK lacks this interface, export stays off and local history continues.
 
 Export requires both fault-history flags and an explicitly configured endpoint. For an existing local OTLP HTTP receiver, configure the driver environment before starting the existing training command:
 

@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from runtime_requirements import image_constraints
+
 
 def main() -> None:
     import torch
@@ -35,20 +37,12 @@ def main() -> None:
         f"transformer-engine=={os.environ['TE_VERSION']}",
         f"transformer-engine-cu13=={os.environ['TE_VERSION']}",
         f"transformer-engine-torch=={os.environ['TE_VERSION']}",
-        "numpy==2.2.6",
-        "ray==2.56.1",
-        "transformers==5.23.0",
-        "tokenizers==0.23.2",
         "quack-kernels==0.6.4",
-        "pyarrow==20.0.0",
-        "huggingface-hub==1.31.0",
-        "packaging==25.0",
-        "protobuf>=6.33.5,<7",
-        "pillow==11.3.0",
         "flash-attn==2.7.4.post1",
         "flash-linear-attention==0.4.1",
         f"tilelang=={os.environ['TILELANG_VERSION']}",
     ]
+    pins.extend(str(req) for req in image_constraints(Path(__file__).with_name("pyproject.toml"), "cu13"))
     Path("/etc/relax-cu130-constraints.txt").write_text("\n".join(pins) + "\n")
     sys.stdout.write(f"Preserving base Torch: {torch.__version__} CUDA: {torch.version.cuda}\n")
 

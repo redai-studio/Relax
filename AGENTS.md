@@ -115,8 +115,7 @@ CRITICAL: 以下规则不可违反。
 ## Development Workflow
 
 ```bash
-pip install -e .                    # 以开发模式安装
-pip install -r requirements.txt
+pip install -e '.[examples]' --group test   # 开发环境，pip 25.1+
 pre-commit run --all-files           # lint + format（等同 make format）
 make docs-dev                       # 启动 VitePress 文档开发服务器
 ```
@@ -188,6 +187,8 @@ pytest tests/gpux4
 Codex 的子代理名称为 `arch_expert`；Claude/OpenCode 使用文件名对应的 `arch-expert`。
 
 Fire the appropriate **expert subagent** or **load a skill** based on what you're working on. Experts are read-only consultants with deep domain knowledge; skills are step-by-step implementation guides.
+
+修改 Python 包依赖、示例依赖或镜像依赖版本时，先读 [`relax-dependencies`](skills/relax-dependencies/SKILL.md)。
 
 修改或审查 Dockerfile、镜像构建及依赖补丁时，先读 [`relax-dockerfile`](skills/relax-dockerfile/SKILL.md)。
 

@@ -240,13 +240,17 @@ RUN for sources in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt
     && rm apptainer_1.4.1_amd64.deb \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt /tmp/requirements.txt
+# Resolve the runtime and CUDA 12 pins together against the compiled training stack.
+# NIXL packages both backends and selects cu12 based on Torch.
+COPY pyproject.toml docker/scripts/runtime_requirements.py /opt/relax/
 
 RUN --mount=type=bind,from=transferqueue_builder,source=/opt/tq-wheels,target=/tmp/tq-wheels \
-    pip install --no-cache-dir "ray[default,serve]==2.56.1" && \
+    python -c 'import importlib.metadata as m; print("\n".join("{}=={}".format(d.metadata["Name"], d.version) for d in m.distributions() if d.metadata["Name"].lower().replace("_", "-") in ("torch", "torchvision", "torchaudio", "triton", "transformer-engine", "transformer-engine-cu12", "transformer-engine-torch") or d.metadata["Name"].lower().startswith("nvidia-")))' > /tmp/cu12-abi-constraints.txt && \
+    pip install --no-cache-dir 'pip>=25.1' && \
     pip install --ignore-installed PyJWT && \
-    pip install -r /tmp/requirements.txt --no-cache-dir && \
-    pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
+    python /opt/relax/runtime_requirements.py cu12 -c /tmp/cu12-abi-constraints.txt && \
+    rm /tmp/cu12-abi-constraints.txt && \
+    pip install --no-cache-dir "compressed_tensors>=0.13.0" 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
     python -m pip install --no-index --no-deps --force-reinstall \
         /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4-py3-none-any.whl
 
@@ -313,26 +317,17 @@ RUN python /opt/relax/install_legacy_fla.py --target /opt/relax/compat/fla-0.4.2
         --patch /tmp/fla042.patch --manifest /etc/relax-fla042-runtime.json && \
     rm /tmp/fla042.patch
 COPY --from=hybridep_builder /opt/ep-wheels /tmp/ep-wheels
-COPY docker/cu12-runtime-requirements.txt /opt/relax/cu12-runtime-requirements.txt
 COPY docker/patch/transformer_engine/2.14.1-cu12-wheel-tag.patch /opt/relax/te-wheel-tag.patch
 # Frontend 1.31.0+cu12 uses the same SM90 top-k clamps as 1.30.0 with CuTe DSL 4.6.2.
 COPY docker/patch/cudnn/1.30.0-dsa-sm90-signature-cache.patch /tmp/cudnn-dsa-sm90-signature-cache.patch
-# Resolve late so existing compiled layers remain cached. NIXL packages both
-# backends, but dispatches to cu12 based on Torch; this does not change CUDA.
-# Pin Qwen3.8 HF support without replacing the CUDA/Torch/TE/DeepEP stack.
-RUN python -c 'import importlib.metadata as m; print("\n".join("{}=={}".format(d.metadata["Name"], d.version) for d in m.distributions() if d.metadata["Name"].lower().replace("_", "-") in ("torch", "torchvision", "torchaudio", "triton", "transformer-engine", "transformer-engine-cu12", "transformer-engine-torch") or d.metadata["Name"].lower().startswith("nvidia-")))' > /tmp/cu12-abi-constraints.txt && \
-    pip install --no-cache-dir -c /tmp/cu12-abi-constraints.txt -r /opt/relax/cu12-runtime-requirements.txt && \
-    python /opt/relax/repair_te_wheel_metadata.py /opt/relax/te-wheel-tag.patch && \
+RUN python /opt/relax/repair_te_wheel_metadata.py /opt/relax/te-wheel-tag.patch && \
     pip install --no-deps "nvidia-nvshmem-cu12==3.4.5" "pynvml==13.0.1" && \
     pip install --force-reinstall --no-deps /tmp/ep-wheels/*.whl && \
     rm -r /tmp/ep-wheels && \
-    pip install --no-cache-dir setuptools-scm==9.2.2 && \
     SGLANG_BUILD_RUST_EXTS=none SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=0.5.21 \
         pip install --no-cache-dir --no-deps --no-build-isolation -e /sgl-workspace/sglang/python && \
-    pip install --no-cache-dir -c /tmp/cu12-abi-constraints.txt transformers==5.23.0 tokenizers==0.23.2 && \
     pip uninstall -y nvidia-cuda-nvcc && \
     python -c 'from importlib.metadata import version; \
-        assert version("transformers") == "5.23.0"; assert version("tokenizers") == "0.23.2"; \
         assert version("sglang") == "0.5.21"; \
         from transformers.models.auto.configuration_auto import CONFIG_MAPPING; \
         assert CONFIG_MAPPING["qwen4_exp"].model_type == "qwen4_exp"; \

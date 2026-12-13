@@ -12,20 +12,31 @@ import sys
 from pathlib import Path
 
 from install_legacy_fla import SOURCE_SHA256, source_hash
+from packaging.requirements import Requirement
 from record_qwen35_runtime import validate_pip_check
+from runtime_requirements import image_constraints
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=("cu12", "cu13"), default="cu13")
+    parser.add_argument("--pyproject", type=Path, default=Path(__file__).with_name("pyproject.toml"))
     args = parser.parse_args()
-    expected = {"ray": "2.56.1", "numpy": "2.2.6", "nvidia-nccl-cu13": "2.30.7", "fla-core": "0.5.2"}
-    if args.profile == "cu12":
-        expected.pop("numpy")
-        expected.pop("nvidia-nccl-cu13")
-    for package, version in expected.items():
-        if md.version(package) != version:
-            raise ValueError(f"{package}: expected {version}, got {md.version(package)}")
+    constraints = list(image_constraints(args.pyproject, args.profile))
+    constraints.append(Requirement("fla-core==0.5.2"))
+    if args.profile == "cu13":
+        constraints.append(Requirement("nvidia-nccl-cu13==2.30.7"))
+    expected = {}
+    for req in constraints:
+        version = md.version(req.name)
+        # Exact builds must also reject local vendor suffixes allowed by PEP 440.
+        spec = str(req.specifier)
+        if spec.startswith("=="):
+            if version != spec[2:]:
+                raise ValueError(f"{req.name}: expected {spec[2:]}, got {version}")
+        elif version not in req.specifier:
+            raise ValueError(f"Expected {req}, got {version}")
+        expected[req.name] = version
     import torch
     from flash_mla import flash_mla_sparse_fwd
 
@@ -45,12 +56,6 @@ def main() -> None:
         validate_pip_check(check)
     elif check.returncode:
         raise ValueError(check.stdout + check.stderr)
-    if args.profile == "cu12":
-        from packaging.version import Version
-
-        if Version(md.version("numpy")) >= Version("2"):
-            raise ValueError("The CUDA 12 image requires numpy<2")
-        expected["numpy"] = md.version("numpy")
     if args.profile == "cu12" or os.environ["RELAX_GPU_ARCH"] == "blackwell":
         manifest = json.loads(Path("/etc/relax-fla042-runtime.json").read_text())
         if manifest["source_sha256"] != SOURCE_SHA256 or source_hash(Path(manifest["root"]) / "fla") != SOURCE_SHA256:

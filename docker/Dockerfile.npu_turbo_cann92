@@ -63,15 +63,13 @@ RUN pip install --upgrade packaging setuptools==80.10.2 && \
     pip install numpy==1.26.4 && \
     pip install --index-url https://download.pytorch.org/whl/cpu \
         --extra-index-url "${PIP_INDEX_URL}" \
-        torch==2.10.0+cpu torchvision==0.25.0+cpu torchaudio==2.10.0+cpu && \
+        torch==2.10.0+cpu torchvision==0.25.0+cpu torchaudio==2.10.0+cpu tensordict && \
     pip install --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/ \
         torch-npu==2.10.0.post7
 ARG PIP_DEPENDENCY_INDEX_URL=${PIP_INDEX_URL}
 ENV PIP_INDEX_URL=${PIP_DEPENDENCY_INDEX_URL}
 RUN pip config set global.index-url "${PIP_INDEX_URL}"
 RUN pip install triton-ascend==3.6.0 --extra-index-url=https://triton-ascend.osinfra.cn/pypi/simple
-RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
-    pip_install tensordict==0.10.0 pyvers==0.1.0 --no-deps
 RUN git clone https://github.com/redai-studio/TransferQueue.git /root/TransferQueue && \
     cd /root/TransferQueue && \
     git checkout 9784ad0d8a5f0db93ff8326379ab2a6d06e640a0 && \
@@ -87,22 +85,23 @@ RUN git clone https://gitcode.com/ascend/MindSpeed.git /root/MindSpeed && \
 
 COPY docker/npu_patch/mindspeed.patch /root/Relax/docker/npu_patch/
 
-RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
-    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
     source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
+    git -C /root/MindSpeed-Bridge checkout v0.3.1 && \
     cd /root/MindSpeed && git checkout e4772499 && \
     git apply --check /root/Relax/docker/npu_patch/mindspeed.patch && \
     git apply /root/Relax/docker/npu_patch/mindspeed.patch && \
-    pip install pybind11 ninja wheel six regex decorator attrs psutil pyyaml protobuf \
-        einops scipy sentencepiece pytest pytest-mock 'transformers>=4.43.2' \
+    pip install -c /root/MindSpeed-Bridge/requirements.txt \
+        pybind11 ninja wheel six regex decorator attrs psutil pyyaml protobuf \
+        einops scipy sentencepiece pytest pytest-mock transformers \
         gpytorch pandas scikit-learn SQLAlchemy pydantic && \
     pip install -e . --no-deps && \
     cd /root/Megatron-LM && git checkout core_v0.16.1 && pip install -e . --no-build-isolation && \
     cd /root/Megatron-Bridge && git checkout v0.3.1 && \
     cd /root/MindSpeed-Ops && git checkout 7ccec74448e07a36e137cf4173efa042ca235637 && pip install -e . --no-build-isolation --no-deps && \
-    cd /root/MindSpeed-Bridge && git checkout v0.3.1 && \
-    pip install megatron-energon transformers==5.3.0 qwen_vl_utils tensorboard omegaconf \
+    cd /root/MindSpeed-Bridge && \
+    pip install megatron-energon qwen_vl_utils tensorboard omegaconf \
         flash-linear-attention setuptools hydra-core coverage nvidia-modelopt \
         nvidia-resiliency-ext accelerate datasets && \
     pip install -e . --no-deps
@@ -176,10 +175,11 @@ FROM train AS relax
 
 WORKDIR /root
 
-COPY requirements.txt /tmp/requirements.txt
+COPY pyproject.toml docker/scripts/runtime_requirements.py /opt/relax/
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
-    pip install -r /tmp/requirements.txt --no-cache-dir && \
-    pip_install ray==2.55.1 protobuf==6.33.6 fastokens==0.3.1
+    pip_install --no-cache-dir 'pip>=25.1' && \
+    (python /opt/relax/runtime_requirements.py ascend || \
+     python /opt/relax/runtime_requirements.py ascend --index-url https://pypi.org/simple)
 
 COPY docker/npu_patch/fsdpturbo.patch /root/Relax/docker/npu_patch/
 
@@ -192,18 +192,11 @@ RUN git clone https://gitcode.com/Ascend/FSDPTurbo.git /root/FSDPTurbo && \
     pip install -e . --no-deps --no-build-isolation
 
 RUN python -m pip install --no-cache-dir --no-deps \
-        transformers==5.19.0 \
-        huggingface-hub==1.33.0 \
-        protobuf==6.33.6 \
-        grpcio-health-checking==1.76.0 \
-        grpcio-reflection==1.76.0
-
-RUN python -m pip install --no-cache-dir --no-deps \
         --index-url https://download.pytorch.org/whl/cpu \
         torch==2.10.0+cpu torchvision==0.25.0+cpu torchaudio==2.10.0+cpu && \
     python -m pip install --no-cache-dir --no-deps \
         --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/ \
-        torch-npu==2.10.0.post7 triton==3.6.0 numpy==1.26.4 && \
+        torch-npu==2.10.0.post7 triton==3.6.0 && \
     python -m pip install --no-cache-dir --no-deps \
         --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple triton-ascend==3.6.0
 
