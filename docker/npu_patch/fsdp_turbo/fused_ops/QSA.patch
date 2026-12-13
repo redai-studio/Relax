@@ -7370,10 +7370,39 @@ index 3ebdd475e..f775d2df8 100644
 +        }
 +    }
  }
-diff --git a/attention/generic_block_sparse_attention_metadata/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/CMakeLists.txt
-similarity index 100%
-copy from attention/generic_block_sparse_attention_metadata/CMakeLists.txt
-copy to attention/qsa_grouped_attention_metadata/CMakeLists.txt
+diff --git a/attention/qsa_grouped_attention_metadata/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/CMakeLists.txt
+new file mode 100644
+index 000000000..f17ee6dfd
+--- /dev/null
++++ b/attention/qsa_grouped_attention_metadata/CMakeLists.txt
+@@ -0,0 +1,27 @@
++# -----------------------------------------------------------------------------------------------------------
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++# CANN Open Software License Agreement Version 2.0 (the "License").
++# Please refer to the License for details. You may not use this file except in compliance with the License.
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++# See LICENSE in the root of the software repository for the full text of the License.
++# -----------------------------------------------------------------------------------------------------------
++
++file(GLOB CURRENT_DIRS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/*)
++list(REMOVE_ITEM CURRENT_DIRS tests)
++foreach(SUB_DIR ${CURRENT_DIRS})
++    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${SUB_DIR}/CMakeLists.txt")
++        add_subdirectory(${SUB_DIR})
++    endif()
++endforeach()
++
++# Compiled operator directories are appended after the common UT discovery pass, so register this operator's
++# tests explicitly to ensure build.sh -u discovers its cases.
++if(ENABLE_TEST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
++    add_subdirectory(tests)
++endif()
++
++if(ENABLE_TEST)
++    add_subdirectory(tests)
++endif()
 diff --git a/attention/generic_block_sparse_attention_metadata/op_host/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/op_host/CMakeLists.txt
 similarity index 85%
 copy from attention/generic_block_sparse_attention_metadata/op_host/CMakeLists.txt
@@ -8405,3 +8434,80 @@ index 000000000..eae4c5dcd
 +    cmdclass={"build_ext": BuildExtension},
 +    zip_safe=False,
 +)
+diff --git a/attention/qsa_grouped_attention_metadata/tests/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/tests/CMakeLists.txt
+new file mode 100644
+index 000000000..53712ad5f
+--- /dev/null
++++ b/attention/qsa_grouped_attention_metadata/tests/CMakeLists.txt
+@@ -0,0 +1,2 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++add_subdirectory(ut)
+diff --git a/attention/qsa_grouped_attention_metadata/tests/ut/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/tests/ut/CMakeLists.txt
+new file mode 100644
+index 000000000..aa5d11f41
+--- /dev/null
++++ b/attention/qsa_grouped_attention_metadata/tests/ut/CMakeLists.txt
+@@ -0,0 +1,2 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++add_subdirectory(op_host)
+diff --git a/attention/qsa_grouped_attention_metadata/tests/ut/op_host/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/tests/ut/op_host/CMakeLists.txt
+new file mode 100644
+index 000000000..64526a11a
+--- /dev/null
++++ b/attention/qsa_grouped_attention_metadata/tests/ut/op_host/CMakeLists.txt
+@@ -0,0 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++if(UT_TEST_ALL OR OP_HOST_UT)
++    add_modules_ut_sources(UT_NAME ${OP_TILING_MODULE_NAME} MODE PRIVATE DIR ${CMAKE_CURRENT_SOURCE_DIR})
++endif()
+diff --git a/attention/qsa_grouped_attention_metadata/tests/ut/op_host/test_qsa_grouped_attention_metadata_scheduler_tiling.cpp b/attention/qsa_grouped_attention_metadata/tests/ut/op_host/test_qsa_grouped_attention_metadata_scheduler_tiling.cpp
+new file mode 100644
+index 000000000..213917ab6
+--- /dev/null
++++ b/attention/qsa_grouped_attention_metadata/tests/ut/op_host/test_qsa_grouped_attention_metadata_scheduler_tiling.cpp
+@@ -0,0 +1,45 @@
++// Copyright (c) 2026 Huawei Technologies Co., Ltd.
++// Licensed under CANN Open Software License Agreement Version 2.0.
++#include "gtest/gtest.h"
++#include "../../../op_kernel_aicpu/qsa_grouped_attention_metadata_scheduler.h"
++#include <array>
++using namespace aicpu::qsa_grouped_attention_metadata;
++using namespace optiling::qsa_grouped_attention_metadata;
++
++TEST(QsaGroupedAttentionMetadataSchedulerTest, MetadataEncoding)
++{
++    ScheduleInput input;
++    input.batchSize = 1;
++    input.numQHeads = 4;
++    input.numKvHeads = 1;
++    input.maxQSeqLen = 2;
++    input.headDim = 128;
++    input.blockShapeX = 1;
++    input.blockShapeY = 128;
++    input.blockIndexStride = 16;
++    input.qBlockStorageNum = 2;
++    input.isPackedGQA = 1;
++    input.aicCoreNum = 32;
++    input.qSeqLens = {2};
++    input.validBlockNums = {12, 3};
++    ScheduleResult result;
++    ASSERT_EQ(BuildSchedule(input, result), BSAScheduleStatus::BSA_SUCCESS);
++    std::array<MetadataType, METADATA_TOTAL_SIZE> metadata{};
++    ASSERT_EQ(EncodeMetadata(result, metadata.data(), metadata.size()), BSAScheduleStatus::BSA_SUCCESS);
++    EXPECT_EQ(metadata[MAGIC_INDEX], METADATA_MAGIC);
++    EXPECT_EQ(metadata[VERSION_INDEX], METADATA_VERSION);
++    EXPECT_EQ(metadata[METADATA_USED_SIZE_INDEX], static_cast<int32_t>(METADATA_USED_SIZE));
++    EXPECT_EQ(metadata[SA_USED_CORE_NUM_INDEX], 2);
++    EXPECT_EQ(metadata[SA_TOTAL_TASK_NUM_INDEX], 2);
++    EXPECT_EQ(metadata[FD_ACTIVE_CORE_NUM_INDEX], 5);
++    EXPECT_EQ(metadata[DECODE_PER_CORE_TASK_NUM_INDEX], 3);
++    EXPECT_EQ(metadata[COMBINE_TASK_NUM_INDEX], 1);
++    EXPECT_EQ(metadata[FD_SCHEDULE_FLAGS_INDEX], static_cast<int32_t>(FD_SCHEDULE_ENABLED | FD_ACTUAL_BLOCK_PREFIX));
++    EXPECT_EQ(metadata[FD_TOTAL_FLAT_TASK_NUM_INDEX], 15);
++    EXPECT_EQ(metadata[FD_PARTIAL_TASK_NUM_INDEX], 4);
++    EXPECT_EQ(metadata[CONFIG_SIGNATURE_INDEX], static_cast<int32_t>(result.configSignature));
++    EXPECT_EQ(metadata[GetDecodeScheduleIndex(4, DECODE_BASE_TASK_START_INDEX)], 1);
++    EXPECT_EQ(metadata[GetCombineScheduleIndex(0, COMBINE_BASE_TASK_INDEX)], 0);
++    EXPECT_EQ(metadata[GetCombineScheduleIndex(0, COMBINE_PARTIAL_COUNT_INDEX)], 4);
++    EXPECT_EQ(metadata[METADATA_USED_SIZE], 0);
++}
