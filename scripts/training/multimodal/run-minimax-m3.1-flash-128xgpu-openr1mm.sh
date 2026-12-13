@@ -39,6 +39,12 @@ if [[ ${SAVE_INTERVAL} -gt 0 ]]; then
         --max-actor-ckpt-to-keep 1
     )
 fi
+# NUM_EPOCH takes precedence over the short run's rollout limit.
+if [[ -n "${NUM_EPOCH:-}" ]]; then
+    RUN_LENGTH_ARGS=(--num-epoch "$NUM_EPOCH")
+else
+    RUN_LENGTH_ARGS=(--num-rollout "${NUM_ROLLOUT:-50}")
+fi
 ROLLOUT_ARGS=(
     --prompt-data "${PROMPT_DATA:-${split_dir}/train.parquet}"
     --input-key prompt
@@ -53,7 +59,7 @@ ROLLOUT_ARGS=(
     --prefetch-chunk-size 0
     --rollout-shuffle
     --rollout-seed 1234
-    --num-rollout "${NUM_ROLLOUT:-50}"
+    "${RUN_LENGTH_ARGS[@]}"
     --num-steps-per-rollout 1
     --rollout-batch-size 8
     # Values above 8 favor faster groups. Unused samples are discarded each round.
@@ -85,6 +91,9 @@ SGLANG_ARGS=(
     --update-weights-interval 1
     --update-weight-buffer-size "${UPDATE_WEIGHT_BUFFER_SIZE:-268435456}"
 )
+if [[ "${USE_SHARD_P2P_WEIGHT_SYNC:-0}" == 1 ]]; then
+    SGLANG_ARGS+=(--use-shard-p2p-weight-sync --check-shard-p2p-weight-consistency)
+fi
 PARALLEL_ARGS=(
     --tensor-model-parallel-size 4
     --pipeline-model-parallel-size 4
