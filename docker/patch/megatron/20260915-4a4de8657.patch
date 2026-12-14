@@ -6190,10 +6190,10 @@ index a4bb7ae4f..d754f0e00 100644
  
 diff --git a/megatron/core/transformer/experimental_attention_variant/qsa.py b/megatron/core/transformer/experimental_attention_variant/qsa.py
 new file mode 100644
-index 000000000..282b065bc
+index 000000000..aed31c292
 --- /dev/null
 +++ b/megatron/core/transformer/experimental_attention_variant/qsa.py
-@@ -0,0 +1,1494 @@
+@@ -0,0 +1,1474 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Qwen Sparse Attention (QSA) of Qwen4-Exp / Qwen3.8-Flash-Next.
@@ -6550,30 +6550,10 @@ index 000000000..282b065bc
 +            ``(pooled [n_docs, n_blocks_max, D], block_positions [n_docs, n_blocks_max],
 +            block_valid [n_docs, n_blocks_max])``. Only complete blocks are valid.
 +        """
-+        R = self.compress_ratio
-+        n_docs = int(doc_ids.max().item()) + 1
-+        n_blocks_max = max_doc_len // R
-+        D = raw_keys.shape[-1]
-+        block_of_token = positions.long() // R
-+        in_block = block_of_token < n_blocks_max  # tokens of the incomplete tail are dropped
-+        # A block is complete when its document has >= (block+1)*R tokens.
-+        doc_lens = torch.zeros(n_docs, dtype=torch.long, device=raw_keys.device)
-+        doc_lens.scatter_add_(0, doc_ids.long(), torch.ones_like(doc_ids, dtype=torch.long))
-+        blocks_per_doc = doc_lens // R
-+        block_valid = torch.arange(n_blocks_max, device=raw_keys.device).unsqueeze(
-+            0
-+        ) < blocks_per_doc.unsqueeze(1)
-+        flat_index = (doc_ids.long() * n_blocks_max + block_of_token)[in_block]
-+        pooled = torch.zeros(n_docs * n_blocks_max, D, dtype=torch.float32, device=raw_keys.device)
-+        pooled.index_add_(0, flat_index, raw_keys[in_block].float())
-+        pooled = (pooled / R).to(raw_keys.dtype).view(n_docs, n_blocks_max, D)
-+        pooled = pooled * block_valid.unsqueeze(-1).to(pooled.dtype)
-+        block_positions = (
-+            (torch.arange(n_blocks_max, device=raw_keys.device, dtype=torch.long) * R)
-+            .unsqueeze(0)
-+            .expand(n_docs, -1)
-+        )
-+        return pooled, block_positions, block_valid
++        from relax.models.qwen3_8.ops.qsa_pool_fp32 import pool_padded_keys
++
++        n_docs = int(doc_ids.max().item()) + 1 if doc_ids.numel() else 0
++        return pool_padded_keys(raw_keys, doc_ids, positions, n_docs, max_doc_len, self.compress_ratio)
 +
 +    def _select_mixed_packed_ids(
 +        self,
@@ -7690,10 +7670,10 @@ index 000000000..282b065bc
 +]
 diff --git a/megatron/core/transformer/experimental_attention_variant/qsa_id_mixed_router.py b/megatron/core/transformer/experimental_attention_variant/qsa_id_mixed_router.py
 new file mode 100644
-index 000000000..edab207b0
+index 000000000..9481cfabc
 --- /dev/null
 +++ b/megatron/core/transformer/experimental_attention_variant/qsa_id_mixed_router.py
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,157 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Experimental bounded-memory document-local QSA selected-ID router.
@@ -7724,27 +7704,19 @@ index 000000000..edab207b0
 +    Returns pooled keys, document block prefix/count, each pool row's document
 +    and relative block ID, and a validity mask for unused upper-bound rows.
 +    """
++    from relax.models.qwen3_8.ops.qsa_pool_fp32 import pool_complete_keys
++
 +    tokens, dim = raw_keys.shape
-+    doc_long = doc_ids.long()
-+    doc_lengths = torch.zeros(num_docs, dtype=torch.int32, device=raw_keys.device)
-+    doc_lengths.scatter_add_(0, doc_long, torch.ones_like(doc_ids, dtype=torch.int32))
-+    blocks_per_doc = doc_lengths // ratio
++    means, blocks_per_doc = pool_complete_keys(raw_keys, doc_ids, positions, num_docs, ratio)
 +    block_prefix = torch.cat(
 +        (
 +            torch.zeros(1, dtype=torch.int32, device=raw_keys.device),
 +            blocks_per_doc.cumsum(0, dtype=torch.int32),
 +        )
 +    )
-+    complete = positions < blocks_per_doc[doc_long] * ratio
-+    # Packed tokens are in document order. Drop each tail before grouping so
-+    # adjacent documents never share a block. CUDA index_add_ can reorder FP32 sums.
-+    blocks = raw_keys[complete].reshape(-1, ratio, dim)
-+    total = blocks[:, 0].float()
-+    for offset in range(1, ratio):
-+        total = total + blocks[:, offset].float()
 +    upper_bound = tokens // ratio
 +    pooled = raw_keys.new_zeros((upper_bound, dim))
-+    pooled[: blocks.shape[0]] = (total / ratio).to(raw_keys.dtype)
++    pooled[: means.shape[0]] = means
 +    global_block = torch.arange(upper_bound, dtype=torch.int32, device=raw_keys.device)
 +    block_doc = torch.searchsorted(block_prefix[1:].contiguous(), global_block, right=True)
 +    block_doc = block_doc.clamp(max=num_docs - 1)
