@@ -1,0 +1,373 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+"""Offload the tensors saved by a live, single-layer checkpoint closure."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import threading
+import weakref
+from collections import Counter
+from collections.abc import Callable, Iterable
+from contextvars import ContextVar
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch import Tensor, nn
+from torch.autograd.graph import saved_tensors_hooks
+
+from relax.utils.logging_utils import get_logger
+
+
+logger = get_logger(__name__)
+_ALIGNMENT = 256
+_MIN_ELEMENTS = 128 * 1024
+
+
+def _pinned_pool(size: int, device: torch.device) -> Tensor:
+    """First-touch pinned pages on CPUs local to the visible CUDA device."""
+    try:
+        with Path("/proc/self/maps").open() as maps:
+            runtime = next(row.split(maxsplit=5)[-1].strip() for row in maps if "/libcudart.so" in row)
+        bus = ctypes.create_string_buffer(32)
+        lookup = ctypes.CDLL(runtime).cudaDeviceGetPCIBusId
+        lookup.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        if lookup(bus, len(bus), device.index) != 0:
+            raise OSError("CUDA PCI bus lookup failed")
+        domain, bus_id, slot = bus.value.decode("ascii").lower().split(":")
+        pci = f"{int(domain, 16):04x}:{bus_id}:{slot}"
+        node = int((Path("/sys/bus/pci/devices") / pci / "numa_node").read_text())
+        local = set()
+        for entry in Path(f"/sys/devices/system/node/node{node}/cpulist").read_text().strip().split(","):
+            first, _, last = entry.partition("-")
+            local.update(range(int(first), int(last or first) + 1))
+        previous = os.sched_getaffinity(0)
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        os.sched_setaffinity(0, previous & local)
+    except (AttributeError, OSError, StopIteration, ValueError) as exc:
+        logger.info("Using the default NUMA policy for pinned activations: %s", exc)
+        return torch.empty(size, dtype=torch.uint8, pin_memory=True, device="cpu")
+    try:
+        pool = torch.empty(size, dtype=torch.uint8, pin_memory=True, device="cpu")
+        address = pool.data_ptr()
+        data = memoryview((ctypes.c_ubyte * size).from_address(address)).cast("B")
+        data[0] = 0
+        pages = data[(-address % page_size) :: page_size]
+        pages[:] = bytes(len(pages))
+        return pool
+    finally:
+        os.sched_setaffinity(0, previous)
+
+
+class _Arena:
+    """Reserve host storage until both autograd and asynchronous copies release
+    it."""
+
+    def __init__(self, size: int, device: torch.device) -> None:
+        self.pool = _pinned_pool(size, device)
+        self.free = [(0, size)]
+        self.retired: list[tuple[int, int, list[torch.cuda.Event]]] = []
+        self.lock = threading.Lock()
+
+    def retire(self, start: int, size: int, events: list[torch.cuda.Event]) -> None:
+        with self.lock:
+            self.retired.append((start, size, events))
+
+    def collect(self) -> None:
+        with self.lock:
+            pending = []
+            available = []
+            for start, size, events in self.retired:
+                if all(event.query() for event in events):
+                    available.append((start, size))
+                else:
+                    pending.append((start, size, events))
+            self.retired = pending
+            if available:
+                merged = []
+                for start, size in sorted(self.free + available):
+                    if merged and sum(merged[-1]) == start:
+                        offset, length = merged.pop()
+                        merged.append((offset, length + size))
+                    else:
+                        merged.append((start, size))
+                self.free = merged
+
+    def acquire(self, count: int, dtype: torch.dtype) -> _Slab | None:
+        size = ((count * dtype.itemsize + _ALIGNMENT - 1) // _ALIGNMENT) * _ALIGNMENT
+        with self.lock:
+            for i, (start, length) in enumerate(self.free):
+                if length >= size:
+                    host = self.pool.narrow(0, start, count * dtype.itemsize).view(dtype)
+                    slab = _Slab(host)
+                    weakref.finalize(slab, self.retire, start, size, slab.events)
+                    self.free[i : i + 1] = [(start + size, length - size)] if length > size else []
+                    return slab
+        return None
+
+
+class _Slab:
+    def __init__(self, host: Tensor) -> None:
+        self.host = host
+        self.gpu: Tensor | None = None
+        self.events: list[torch.cuda.Event] = []
+
+
+class _Saved:
+    def __init__(self, tensor: Tensor) -> None:
+        self.source = tensor.detach()
+        self.version = None if tensor.is_inference() else tensor._version
+        self.shape = tensor.shape
+        self.stride = tensor.stride() if tensor.layout == torch.strided else ()
+        self.span = 0
+        self.offset = 0
+        self.slab: _Slab | None = None
+        self.group: _Group | None = None
+
+    @torch.compiler.disable
+    def unpack(self) -> Tensor:
+        if self.version is not None and self.source._version != self.version:
+            raise RuntimeError("A tensor saved for backward was modified in-place")
+        if self.slab is None:
+            return self.source
+        self.group.reload()
+        stream = torch.cuda.current_stream(self.group.manager.device)
+        stream.wait_event(self.group.ready)
+        gpu = self.slab.gpu
+        gpu.record_stream(stream)
+        return gpu.as_strided(self.shape, self.stride, self.offset)
+
+
+def _backend_owned(tensor: Tensor) -> bool:
+    return getattr(tensor, "_TE_do_not_offload", False) or getattr(tensor, "_do_not_offload", False)
+
+
+class _Group:
+    def __init__(self, manager: CheckpointActivationOffload) -> None:
+        self.manager = manager
+        self.pending: dict[tuple, _Saved] = {}
+        self.originals: list[tuple[int, weakref.ReferenceType[Tensor]]] = []
+        self.excluded: set[int] = set()
+        self.producers: set[torch.cuda.Stream] = set()
+        self.slabs: list[weakref.ReferenceType[_Slab]] = []
+        self.written: torch.cuda.Event | None = None
+        self.ready: torch.cuda.Event | None = None
+        self.reload_lock = threading.Lock()
+
+    def pack(self, tensor: Tensor) -> _Saved:
+        if (
+            tensor.device != self.manager.device
+            or tensor.layout != torch.strided
+            or type(tensor) is not Tensor
+            or tensor.is_conj()
+            or tensor.is_neg()
+            or tensor.is_quantized
+            or tensor.is_inference()
+        ):
+            return _Saved(tensor)
+        storage = tensor.untyped_storage()._cdata
+        if _backend_owned(tensor) or self.manager.is_discarded(tensor):
+            self.excluded.add(storage)
+            return _Saved(tensor)
+        if tensor.numel() < _MIN_ELEMENTS or storage in self.manager.persistent:
+            return _Saved(tensor)
+        span = 1 + sum((n - 1) * stride for n, stride in zip(tensor.shape, tensor.stride(), strict=True))
+        if span * tensor.element_size() > max(2 * tensor.nbytes, 4096):
+            return _Saved(tensor)
+        key = (storage, tensor.storage_offset(), tensor.dtype, tensor.shape, tensor.stride(), tensor._version)
+        self.originals.append((storage, weakref.ref(tensor)))
+        if tensor._base is not None:
+            self.originals.append((storage, weakref.ref(tensor._base)))
+        if key not in self.pending:
+            saved = _Saved(tensor)
+            saved.span = span
+            self.pending[key] = saved
+        self.producers.add(torch.cuda.current_stream(tensor.device))
+        return self.pending[key]
+
+    def flush(self) -> None:
+        if not self.pending:
+            return
+        manager = self.manager
+        manager.arena.collect()
+        compute = torch.cuda.current_stream(manager.device)
+        for producer in self.producers:
+            if producer != compute:
+                compute.wait_stream(producer)
+        for storage, ref in self.originals:
+            original = ref()
+            if original is not None and _backend_owned(original):
+                self.excluded.add(storage)
+        batches: dict[torch.dtype, list[_Saved]] = {}
+        for key, saved in self.pending.items():
+            t = saved.source
+            if (
+                key[0] in self.excluded
+                or t._version != saved.version
+                or manager.is_discarded(t)
+                or t.storage_offset() + saved.span > t.untyped_storage().nbytes() // t.element_size()
+            ):
+                continue
+            batches.setdefault(t.dtype, []).append(saved)
+        self.originals.clear()
+        self.pending.clear()
+        self.producers.clear()
+        submitted = []
+        try:
+            for dtype, tickets in batches.items():
+                slab = self._offload(dtype, tickets, compute)
+                if slab is not None:
+                    submitted.append(slab)
+        finally:
+            if submitted:
+                self.written = manager.d2h.record_event()
+                for slab in submitted:
+                    slab.events.append(self.written)
+
+    def _offload(self, dtype: torch.dtype, tickets: list[_Saved], compute: torch.cuda.Stream) -> _Slab | None:
+        # Pack a private snapshot. Preserve every source view's alignment and physical strides.
+        manager = self.manager
+        count = 0
+        parts = []
+        for saved in tickets:
+            t = saved.source
+            pad = (t.data_ptr() // t.element_size() - count) % (_ALIGNMENT // t.element_size())
+            if pad:
+                parts.append(manager.padding.view(dtype)[:pad])
+            saved.offset = count + pad
+            count = saved.offset + saved.span
+            t.record_stream(compute)
+            parts.append(t.as_strided((saved.span,), (1,)))
+        slab = manager.arena.acquire(count, dtype)
+        if slab is None:
+            manager.stats["budget_kept_bytes"] += count * dtype.itemsize
+            return None
+        snapshot = torch.cat(parts)
+        stream = manager.d2h
+        stream.wait_stream(compute)
+        with torch.cuda.stream(stream):
+            try:
+                snapshot.record_stream(stream)
+                slab.host.copy_(snapshot, non_blocking=True)
+            except BaseException:
+                slab.events.append(stream.record_event())
+                raise
+        manager.stats["d2h_bytes"] += slab.host.nbytes
+        self.slabs.append(weakref.ref(slab))
+        for saved in tickets:
+            saved.slab = slab
+            saved.group = self
+            # Keep the original version counter without retaining its CUDA storage.
+            saved.source.data = manager.empty.view(dtype)
+        return slab
+
+    def reload(self) -> None:
+        with self.reload_lock:
+            if self.ready is not None or self.written is None:
+                return
+            stream = self.manager.h2d
+            slabs = [slab for ref in self.slabs if (slab := ref()) is not None]
+            with torch.cuda.stream(stream):
+                stream.wait_event(self.written)
+                try:
+                    for slab in slabs:
+                        if slab.gpu is None:
+                            slab.gpu = slab.host.to(self.manager.device, non_blocking=True)
+                            self.manager.stats["h2d_bytes"] += slab.host.nbytes
+                finally:
+                    # Protect every pinned lease even if only part of the group was submitted.
+                    done = stream.record_event()
+                    for slab in slabs:
+                        slab.events[:] = [done]
+                self.ready = done
+
+
+class _Capture:
+    def __init__(self, manager: CheckpointActivationOffload) -> None:
+        self.manager = manager
+        self.group = _Group(manager)
+        self.last: weakref.ReferenceType[_Group] | None = None
+
+    def advance(self) -> None:
+        self.group.flush()
+        if self.group.written is not None:
+            self.last = weakref.ref(self.group)
+        self.group = _Group(self.manager)
+
+    @torch.compiler.disable
+    def pack(self, tensor: Tensor) -> _Saved:
+        return self.group.pack(tensor)
+
+
+class CheckpointActivationOffload:
+    """Manage live saved tensors for independent BF16 checkpoint closures."""
+
+    def __init__(self, model: nn.Module, *, capacity_bytes: int, layers: Iterable[nn.Module]) -> None:
+        from megatron.core.tensor_parallel.random import is_checkpoint_without_output_tensor
+
+        if capacity_bytes <= 0:
+            raise ValueError("Pinned activation capacity must be positive")
+        self.is_discarded = is_checkpoint_without_output_tensor
+        self.stats: Counter[str] = Counter()
+        self.device = torch.device("cuda", torch.cuda.current_device())
+        self.arena = _Arena(capacity_bytes, self.device)
+        self.h2d = torch.cuda.Stream(device=self.device)
+        self.d2h = torch.cuda.Stream(device=self.device)
+        self.padding = torch.zeros(_ALIGNMENT, device=self.device, dtype=torch.uint8)
+        self.empty = self.padding[:0]
+        self.capture: ContextVar[_Capture | None] = ContextVar("checkpoint_activation_capture", default=None)
+        self.refresh(model)
+        for layer in layers:
+            layer.register_forward_pre_hook(self._enter_layer)
+            layer.register_forward_hook(self._leave_layer)
+
+    def refresh(self, model: nn.Module) -> None:
+        self.persistent = {
+            t.untyped_storage()._cdata
+            for tensors in (model.named_parameters(), model.named_buffers())
+            for _, t in tensors
+            if t.device == self.device and t.layout == torch.strided
+        }
+        self.arena.collect()
+
+    def _enter_layer(self, module: nn.Module, inputs: tuple) -> None:
+        if (capture := self.capture.get()) is not None:
+            capture.advance()
+
+    def _leave_layer(self, module: nn.Module, inputs: tuple, output: Any) -> None:
+        if (capture := self.capture.get()) is not None:
+            previous = capture.last
+            group = capture.group
+            capture.advance()
+            hidden = output[0] if isinstance(output, (tuple, list)) else output
+            if isinstance(hidden, Tensor) and hidden.requires_grad:
+                if group.written is not None:
+                    hidden.register_hook(lambda grad: group.reload())
+                self.prefetch_after(hidden, previous)
+
+    def run(self, function: Callable, inputs: tuple) -> tuple[Any, weakref.ReferenceType[_Group] | None]:
+        if self.capture.get() is not None or not torch.is_grad_enabled():
+            raise RuntimeError("Activation offload requires a top-level differentiable checkpoint closure")
+        if torch._C._autograd._top_saved_tensors_default_hooks(False) is not None:
+            raise RuntimeError("Activation offload cannot replace an active saved-tensor hook")
+        self.stats["executed_chunks"] += 1
+        capture = _Capture(self)
+        token = self.capture.set(capture)
+        try:
+            with saved_tensors_hooks(capture.pack, _Saved.unpack):
+                result = function(*inputs)
+                capture.advance()
+        finally:
+            self.capture.reset(token)
+        return result, capture.last
+
+    @staticmethod
+    def prefetch_after(hidden: Tensor, handle: weakref.ReferenceType[_Group] | None) -> None:
+        if handle is not None and isinstance(hidden, Tensor) and hidden.requires_grad:
+
+            def prefetch(grad: Tensor) -> None:
+                if (group := handle()) is not None:
+                    group.reload()
+
+            hidden.register_hook(prefetch)

@@ -25,6 +25,18 @@ SFT 通过 `--loss-type sft` 启用。该模式下，Relax 会启动一个 SFT p
 | [`run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh`](../../../examples/seq_cls_sft/run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh) | SST-2、AG News 或 GoEmotions | `Qwen3.5-35B-A3B` | 8 GPU Actor，加 SFT producer | LoRA 序列分类 SFT，默认使用 GoEmotions。 |
 | [`run-qwen38-flash-next-fp8-32xgpu.sh`](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu.sh) | 用户提供的消息、工具与图像数据 | `Qwen3.8-Flash-Next` | 四节点 32 GPU Actor，加 SFT producer | 主干 MoE 使用 MXFP8，PLE、视觉和 MTP 保持可训练；使用已有 Ray 集群。 |
 
+## Qwen4-35B-A3B LoRA 激活卸载（实验性）
+
+在已启动 Ray 的单机八卡上，使用包含本分支 Megatron 和 Bridge 补丁的 Relax 镜像。将 `MODEL_DIR` 设为模型目录，`DATA_PATH` 设为含 `messages` 字段的 JSONL 文件，然后在仓库根目录运行以下脚本。
+
+```bash
+bash scripts/training/sft/run-qwen4-35B-A3B-vl-lora-sft-8xgpu-activation-offload.sh
+```
+
+脚本使用 BF16 和逐层均匀重算的分组，在前向把符合条件的激活卸载到 CPU，在反向提前回载上一层，保留门控混合的局部重算。请勿叠加其他激活卸载方式。
+
+`RELAX_CHECKPOINT_OFFLOAD_MAX_MIB` 控制每张卡的主机锁页内存预算，脚本默认值为 `65536`（八卡合计 512 GiB）。预算不足时，放不下的激活留在 GPU 上。默认运行 12 步，设置 `NUM_STEPS` 可调整步数。参数更新与常驻训练仍有差异，建议仅用于短程对照。
+
 ## Qwen3.8 Flash Next：MoE FP8 与 PLE、视觉、MTP 训练
 
 该配方在 Blackwell 上对主干 routed/shared expert GEMM 使用 MXFP8。`PARAM_STORAGE=bf16`（默认）保留 BF16 模型参数；`PARAM_STORAGE=fp8` 将选中的专家参数保存为 TE MXFP8 tensor。两种模式的主权重和梯度累积均使用 FP32。GDN、QSA、PLE、视觉和 MTP 保留原有计算精度和参数存储。这个边界有实际形状约束：TP4 下 GDN 投影的本地宽度为 4120，不满足 MXFP8 的 32 元素对齐要求。

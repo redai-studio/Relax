@@ -220,6 +220,9 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_PROFILE_RANKS = EnvProperty("RELAX_PROFILE_RANKS", str, None)
     RELAX_PROFILE_GZIP_LEVEL = EnvProperty("RELAX_PROFILE_GZIP_LEVEL", int, None)
     RELAX_QWEN38_HC_FUSED_MIX = EnvProperty("RELAX_QWEN38_HC_FUSED_MIX", bool, True)
+    RELAX_CHECKPOINT_OFFLOAD_MAX_MIB = EnvProperty("RELAX_CHECKPOINT_OFFLOAD_MAX_MIB", int, 0)
+    # Run full GC every N scheduled collections. The first and final collections are always full.
+    RELAX_MANUAL_GC_FULL_EVERY = EnvProperty("RELAX_MANUAL_GC_FULL_EVERY", int, 1)
     RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD = EnvProperty("RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD", bool, False)
     RELAX_QWEN38_CHECKPOINT_ASYNC_D2H = EnvProperty("RELAX_QWEN38_CHECKPOINT_ASYNC_D2H", bool, False)
     RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH = EnvProperty("RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH", bool, False)

@@ -25,6 +25,18 @@ The current launch scripts use `ray job submit` and auto-source [`scripts/entryp
 | [`run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh`](../../../examples/seq_cls_sft/run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh) | SST-2, AG News, or GoEmotions | `Qwen3.5-35B-A3B` | 8 GPU actor plus SFT producer | LoRA sequence-classification SFT; defaults to GoEmotions. |
 | [`run-qwen38-flash-next-fp8-32xgpu.sh`](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu.sh) | User-provided messages, tools, and images | `Qwen3.8-Flash-Next` | 32 GPU actor across four nodes plus SFT producer | Backbone MoE MXFP8 with trainable PLE, vision, and MTP. Uses an existing Ray cluster. |
 
+## Qwen4-35B-A3B LoRA activation offload (experimental)
+
+Use a single eight-GPU node with Ray running and a Relax image that includes the Megatron and Bridge patches from this revision. Set `MODEL_DIR` to the model directory and `DATA_PATH` to a JSONL file with a `messages` field. Run the following script from the repository root.
+
+```bash
+bash scripts/training/sft/run-qwen4-35B-A3B-vl-lora-sft-8xgpu-activation-offload.sh
+```
+
+The BF16 recipe reuses uniform checkpoint groups of one layer each. It moves eligible activations to the CPU during the forward pass and prefetches the previous layer during backward. The gated mixer still uses local recomputation. Use this recipe without other activation offload modes.
+
+`RELAX_CHECKPOINT_OFFLOAD_MAX_MIB` sets the pinned host memory budget per GPU. The script defaults to `65536` MiB per GPU (512 GiB across eight GPUs). Activations that do not fit stay on the GPU. Set `NUM_STEPS` to change the default of 12 updates. Use short comparisons only while parameter updates still differ from training with resident activations.
+
 ## Qwen3.8 Flash Next: MoE FP8 with trainable PLE, vision, and MTP
 
 This recipe uses Blackwell MXFP8 for the backbone's routed and shared expert GEMMs. `PARAM_STORAGE=bf16` (default) retains BF16 model parameters; `PARAM_STORAGE=fp8` stores the selected expert parameters as TE MXFP8 tensors. Both modes use FP32 master weights and gradient accumulation. GDN, QSA, PLE, vision, and MTP retain their original compute precision and parameter storage. This boundary matters: a TP4 GDN projection has local width 4120, which does not satisfy MXFP8's 32-element alignment.

@@ -12,6 +12,7 @@ import torch.distributed as dist
 
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
+from relax.utils.env import Envs
 from relax.utils.log_style import format_role_tag
 from relax.utils.logging_utils import get_logger
 
@@ -75,10 +76,19 @@ def collect_manual_gc(args: Namespace, *, final: bool = False) -> None:
 
     if not getattr(args, "manual_gc", False):
         return
-    if final or (args.manual_gc_interval > 0 and _manual_gc_step % args.manual_gc_interval == 0):
+    if final:
         gc.collect()
-    if not final:
-        _manual_gc_step += 1
+        return
+    interval = args.manual_gc_interval
+    if interval > 0 and _manual_gc_step % interval == 0:
+        full_every = Envs.RELAX_MANUAL_GC_FULL_EVERY
+        if full_every < 1:
+            raise ValueError("RELAX_MANUAL_GC_FULL_EVERY must be positive")
+        if _manual_gc_step // interval % full_every == 0:
+            gc.collect()
+        else:
+            gc.collect(1)
+    _manual_gc_step += 1
 
 
 @contextmanager
