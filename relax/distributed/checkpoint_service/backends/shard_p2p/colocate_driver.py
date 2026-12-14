@@ -80,7 +80,8 @@ def _wait_all_futures(
     parse_replies: bool = True,
     timeout_s: float | None = None,
 ) -> tuple[list[list[dict[str, Any]]], str | None]:
-    """Await submitted futures individually with an optional bounded Ray wait."""
+    """Await submitted futures individually with an optional bounded Ray
+    wait."""
     pending = list(futures)
     first_error: str | None = None
     if timeout_s is not None and pending:
@@ -137,7 +138,8 @@ def retire_rollout_engines(
     *,
     timeout_s: float = 15.0,
 ) -> None:
-    """Best-effort bounded-timeout `retire` fan-out releasing Rollout `rx_buf`/SHM."""
+    """Best-effort bounded-timeout `retire` fan-out releasing Rollout
+    `rx_buf`/SHM."""
     if not engines:
         return
     retire_cmd = encode_command("retire")

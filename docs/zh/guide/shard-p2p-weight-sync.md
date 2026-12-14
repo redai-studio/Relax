@@ -29,7 +29,7 @@
 | --- | --- | --- | --- |
 | `--use-shard-p2p-weight-sync` | flag | `False` | 开启 Shard P2P 权重同步（支持 Colocate 与 Fully Async / Hybrid）。不满足准入条件时自动记录 warning 日志并回退原生同步。 |
 | `--shard-p2p-staging-buffer-size` | int | `128` | 固定双缓冲每个槽位的大小（单位 MiB，最小有效值为 `1`）。单机常驻约 `4 × slot_size`（`h2d_buf` + `rx_buf` 各 2 槽），跨机常驻约 `6 × slot_size`（额外增加 `tx_buf` 2 槽）；纯跨机实时 GPU 源（Fully Async）省略 `h2d_buf`，单卡常驻进一步降低。 |
-| `--check-shard-p2p-weight-consistency` | flag | `False` | 仅在首轮同步（`v=1`）对全部 CUDA 参数做原生 Bridge 64 位位级指纹校验（混合设备模型跳过未由直传触碰的 CPU 宿主表），并在直传前释放非必要通信组避免首步显存叠加；校验通过后第 2 步起自动切回纯热路径（首轮审计期间自动跳过冻结 PLE 直读优化以确保原生对照完整）。建议新模型/新拓扑上线前验证一次，稳定运行可关闭。 |
+| `--check-shard-p2p-weight-consistency` | flag | `False` | 仅在首轮同步（`v=1`）对全部 CUDA 参数做原生 Bridge 64 位位级指纹校验（混合设备模型跳过未由直传触碰的 CPU 宿主表），并在直传前释放非必要通信组避免首步显存叠加；校验通过后第 2 步起自动切回纯热路径。建议新模型/新拓扑上线前验证一次，稳定运行可关闭。 |
 
 ### 确认生效与排查日志
 
