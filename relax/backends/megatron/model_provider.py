@@ -463,6 +463,8 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         _dump_provider_config(provider, save_path)
 
     if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG and provider.context_parallel_size > 1:
+        if Envs.RELAX_QWEN38_PLE_SHARDED:
+            raise ValueError("RELAX_QWEN38_CP_QUAD_ZIGZAG is incompatible with RELAX_QWEN38_PLE_SHARDED for CP > 1")
         if (
             not _is_qwen38_provider(provider)
             or getattr(args, "qkv_format", "thd") != "thd"
