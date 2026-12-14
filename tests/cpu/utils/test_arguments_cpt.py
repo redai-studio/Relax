@@ -43,8 +43,26 @@ def test_multimodal_cpt_accepts_tool_definitions(arguments_module):
         "tools",
         "--eval-tool-key",
         "tools",
+        "--sft-cpt-loss-mask",
+        '{"user":0,"image":1}',
     )
     arguments_module._validate_cpt_args(args)
+    assert args.sft_cpt_loss_mask == {"user": 0, "image": 1}
+
+
+@pytest.mark.parametrize("mode, template", [("sft", "raw"), ("cpt", "raw"), ("cpt", "qwen3_5")])
+def test_cpt_role_masks_require_multimodal_cpt(arguments_module, mode, template):
+    args = _parsed_cpt_args(
+        arguments_module,
+        "--sft-training-mode",
+        mode,
+        "--sft-cpt-template",
+        template,
+        "--sft-cpt-loss-mask",
+        '{"user":0}',
+    )
+    with pytest.raises(ValueError, match="--sft-cpt-loss-mask requires"):
+        arguments_module._validate_cpt_args(args)
 
 
 def test_default_sft_and_rl_are_unchanged(arguments_module, monkeypatch):

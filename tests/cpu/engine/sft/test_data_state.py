@@ -69,18 +69,22 @@ def test_data_state_rejects_configuration_change_but_allows_longer_run(tmp_path)
         restore_data_state(args, dataset(), 1, 13)
 
 
-def test_reasoning_mask_preserves_legacy_resume_but_rejects_policy_changes(tmp_path):
+@pytest.mark.parametrize(
+    "option, disabled, enabled",
+    [("sft_mask_reasoning", False, True), ("sft_cpt_loss_mask", None, {"user": 0, "image": 1})],
+)
+def test_loss_mask_preserves_legacy_resume_but_rejects_policy_changes(tmp_path, option, disabled, enabled):
     args, original = config(tmp_path), dataset()
     samples, _ = original.get_batch(4)
     save_data_state(args, original, 1, 13, samples)
-    args.sft_mask_reasoning = False
+    setattr(args, option, disabled)
     restore_data_state(args, dataset(), 1, 13)
-    args.sft_mask_reasoning = True
+    setattr(args, option, enabled)
     with pytest.raises(ValueError, match="configuration"):
         restore_data_state(args, dataset(), 1, 13)
     save_data_state(args, original, 1, 13, samples)
     restore_data_state(args, dataset(), 1, 13)
-    args.sft_mask_reasoning = False
+    setattr(args, option, disabled)
     with pytest.raises(ValueError, match="configuration"):
         restore_data_state(args, dataset(), 1, 13)
 

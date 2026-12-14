@@ -73,6 +73,18 @@ bash scripts/training/cpt/run-qwen3.5-35B-A3B-cpt-8xgpu.sh
 
 现有读取器也支持 JSON 字符串形式的 `tools`，以及规范的 assistant `tool_calls` / `tool` 消息。Qwen4 使用 checkpoint 原生编码器，直接将 token ID 交给 processor，保留正文中字面控制标记的文本语义。
 
+Qwen4 图文 CPT 只需一个可选 JSON 参数控制监督范围：
+
+```bash
+--sft-cpt-loss-mask '{"system":1,"tools":1,"user":1,"assistant":1,"tool_call":1,"tool_response":1,"image":1}'
+```
+
+- 每项设为 `0` 或 `1`。省略的文本角色默认为 `1`，`image` 默认为 `0`；不传整个参数则保留已有全文本 mask。
+- `tools` 控制注入的工具定义与使用说明，`tool_call` 控制调用，`tool_response` 控制工具回复。`assistant` 包含思考和答案，所有 assistant 轮次共用开关，不提供逐轮覆盖。
+- 图片同时受所属消息角色和 `image` 开关控制。`image=1` 对展开后的图片占位与边界 token 计算 next-token 交叉熵，不是重建像素，也不会解冻视觉模型。
+- mask 只改变监督目标，不删除输入上下文。padding 和没有下一词目标的位置仍被排除。训练与验证使用同一配置；切换 mask 会改变 loss 的分母，不能直接比较不同 mask 下的 loss。
+- 可配置 mask 要求 `cpt + multimodal` 和 Qwen4 原生编码器，目前支持文本与图片，不支持视频或音频展开。
+
 ## 与 ms-swift 基线的关系
 
 参考相邻 ms-swift 仓库的 `PretrainArguments` 和生成模板：CPT 关闭 chat template。Qwen3.5 的参数初始化还会自动把 `all` 调整为 `all+ignore_empty_think`。选择 `qwen3_5` 模板可匹配此默认行为；Relax 训练运行时无需依赖或安装 ms-swift。
@@ -87,7 +99,7 @@ bash scripts/training/cpt/run-qwen3.5-35B-A3B-cpt-8xgpu.sh
 | 超长文档 | 支持现有 `keep`、`skip`、`truncate_left`、`truncate_right` |
 | ms-swift 的 `truncation_strategy=split` | 暂未实现；请提前离线切分长文档，每行一个片段 |
 | ms-swift 的 `cached_dataset` 导出格式 | 不直接读取；使用 Relax 支持的 JSONL/Parquet |
-| 多模态 CPT | 保留 chat/processor 布局并监督全文本 |
+| 多模态 CPT | 保留 chat/processor 布局并监督全文本；支持 Qwen4 图文 mask 配置 |
 
 `capacity = max_tokens_per_gpu × context_parallel_size`。示例使用右侧截断；因此超长文档会丢弃尾部，尾部 EOS 也可能被截掉。需要保留全部语料时，应离线切分并留出 EOS 的位置。`keep` 可能超出动态批处理容量；`skip` 会改变实际消耗的行数，断点恢复时可能重读或跳过部分数据。稳定续训建议使用预先切分的数据，保持一行对应一个训练样本。
 

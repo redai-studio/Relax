@@ -48,7 +48,7 @@ from relax.utils.data.kimi_k3 import (
     is_kimi_k3_tokenizer,
     make_kimi_k3_sft_request,
 )
-from relax.utils.data.qwen4 import qwen4_chat_encoder
+from relax.utils.data.qwen4 import encode_qwen4_cpt, qwen4_chat_encoder
 from relax.utils.data.streaming_dataset import CompositeStreamingReader, IndexManager, PrefetchBuffer, StreamingReader
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -611,6 +611,7 @@ class SFTStreamingDataset:
         loss_mask_reasoning: bool = False,
         training_mode: str = "sft",
         cpt_template: str = "raw",
+        cpt_loss_mask: dict[str, int] | None = None,
         line_offsets_cache: dict | None = None,
         image_preprocess_on_rank: bool = False,
         metric_groups: dict[str, Any] | None = None,
@@ -623,6 +624,7 @@ class SFTStreamingDataset:
         if cpt_template != "raw" and training_mode != "cpt":
             raise ValueError("A CPT template requires training_mode=cpt")
         self.cpt_template = cpt_template
+        self.cpt_loss_mask = cpt_loss_mask
         if training_mode == "cpt":
             if task_type != "causal_lm":
                 raise ValueError("CPT requires task_type=causal_lm")
@@ -1173,7 +1175,18 @@ class SFTStreamingDataset:
             }
             if effective_kwargs.get("add_generation_prompt") or effective_kwargs.get("add_non_thinking_prefix"):
                 raise ValueError("Multimodal CPT cannot append generation prompts")
-            if qwen4_chat_encoder(self.tokenizer) is not None:
+            if self.cpt_loss_mask is not None:
+                if qwen4_chat_encoder(self.tokenizer) is None:
+                    raise ValueError("Configurable CPT masks require the Qwen4 native chat encoder")
+                ids, mask = encode_qwen4_cpt(
+                    self.tokenizer,
+                    qwen4_chat_messages(sample),
+                    sample.tools,
+                    {**effective_kwargs, "add_generation_prompt": False},
+                    self.cpt_loss_mask,
+                )
+                short_ids, short_mask = torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long)
+            elif qwen4_chat_encoder(self.tokenizer) is not None:
                 # Preserve native token provenance: literal control strings are text.
                 short_ids, _ = render_with_loss_mask(
                     sample, tokenizer=self.tokenizer, apply_chat_template_kwargs=self.apply_chat_template_kwargs
@@ -1186,7 +1199,8 @@ class SFTStreamingDataset:
                 short_ids = torch.tensor(
                     self.tokenizer.encode(cpt_rendered_text, add_special_tokens=False), dtype=torch.long
                 )
-            short_mask = mask_cpt_media_tokens(short_ids, self.tokenizer, self._pad_token_ids)
+            if self.cpt_loss_mask is None:
+                short_mask = mask_cpt_media_tokens(short_ids, self.tokenizer, self._pad_token_ids)
         elif self.training_mode == "cpt":
             short_ids, short_mask = render_cpt(sample, tokenizer=self.tokenizer, template=self.cpt_template)
         elif self._sft_adapter is not None:
@@ -1366,9 +1380,16 @@ class SFTStreamingDataset:
         if self.task_type == "seq_cls":
             loss_mask = torch.zeros_like(tokens)
         elif self.training_mode == "cpt" and self.cpt_template == "multimodal":
-            # Video processors may insert timestamps and delimiters, so CPT must
-            # mask the expanded sequence directly without SFT span alignment.
-            loss_mask = mask_cpt_media_tokens(tokens, self.tokenizer, self._pad_token_ids)
+            if self.cpt_loss_mask is None:
+                # Preserve the all-text path, including video-inserted timestamps.
+                loss_mask = mask_cpt_media_tokens(tokens, self.tokenizer, self._pad_token_ids)
+            else:
+                loss_mask = _expand_loss_mask_via_alignment(
+                    short_ids=rendered.short_ids,
+                    short_mask=rendered.short_mask,
+                    expanded_ids=tokens,
+                    pad_token_ids=self._pad_token_ids | {self.tokenizer.convert_tokens_to_ids("<|image_pad|>")},
+                )
         elif prompt_ids is None:
             loss_mask = rendered.short_mask
         elif self._sft_adapter is not None and self._sft_adapter.has_image_offsets(mm_inputs):

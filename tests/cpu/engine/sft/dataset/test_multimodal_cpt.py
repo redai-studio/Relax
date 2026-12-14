@@ -4,6 +4,8 @@ role."""
 
 import json
 import os
+import re
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -182,5 +184,87 @@ def test_qwen4_cpt_preserves_native_tools_and_literal_tokens(tmp_path):
         expected_mask = torch.tensor([int(t not in visual_ids) for t in expected.tolist()])
         assert torch.equal(sample.loss_mask, expected_mask)
         assert sample.multimodal_train_inputs["image_grid_thw"].shape == (1, 3)
+
+        def configured(mask):
+            from relax.components.sft import _create_sft_train_dataset
+
+            config = SimpleNamespace(
+                prompt_data=str(path),
+                input_key="messages",
+                label_key=None,
+                metadata_key="",
+                tool_key="tools",
+                system_prompt=None,
+                multimodal_keys={"image": "images"},
+                sft_training_mode="cpt",
+                sft_cpt_template="multimodal",
+                sft_cpt_loss_mask=mask,
+                apply_chat_template_kwargs={"preserve_thinking": True},
+                loss_type="sft",
+            )
+            return _create_sft_train_dataset(
+                config,
+                tokenizer=tokenizer,
+                processor_pool=pool,
+                capacity=40960,
+                prefetch_buffer_size=0,
+                prefetch_chunk_size=1,
+                prefetch_num_workers=1,
+                pad_token_ids=frozenset(),
+                oversize_strategy="skip",
+                oversize_custom_fn=None,
+                invalid_multimodal_strategy="error",
+                task_type="causal_lm",
+                classification_sentinel_token_id=None,
+            )._process_one(0)
+
+        def check_text(processed, text, value):
+            decoded, offsets = tokenizer.model.decode_with_offsets(processed.tokens.tolist())
+            matches = list(re.finditer(re.escape(text), decoded))
+            assert matches, text
+            for match in matches:
+                positions = [i for i, start in enumerate(offsets) if match.start() <= start < match.end()]
+                assert positions
+                assert processed.loss_mask[positions].tolist() == [value] * len(positions)
+
+        default = configured({})
+        assert torch.equal(default.tokens, expected)
+        assert torch.equal(default.loss_mask, expected_mask)
+        all_on = configured({"image": 1})
+        assert torch.equal(all_on.tokens, expected)
+        assert torch.equal(all_on.loss_mask, torch.ones_like(expected))
+        from relax.utils.sft_utils import align_loss_mask_for_sft
+
+        shifted = align_loss_mask_for_sft(all_on.loss_mask)
+        assert shifted[:-1].tolist() == [1] * (len(expected) - 1)
+        assert shifted[-1] == 0  # Packing still excludes the nonexistent next target.
+
+        for system, tools_on, user, assistant, call, reply in [(0, 1, 0, 1, 0, 1), (1, 0, 1, 0, 1, 0)]:
+            processed = configured(
+                {
+                    "system": system,
+                    "tools": tools_on,
+                    "user": user,
+                    "assistant": assistant,
+                    "tool_call": call,
+                    "tool_response": reply,
+                    "image": 1,
+                }
+            )
+            assert torch.equal(processed.tokens, expected)
+            check_text(processed, "Follow the rule twice: rule, rule.", system)
+            check_text(processed, "Inspect ", user)
+            check_text(processed, "Check the evidence.", assistant)
+            check_text(processed, "Keep this analysis.", assistant)
+            check_text(processed, "Record found.", assistant)
+            check_text(processed, "<function=lookup>\n", call)
+            check_text(processed, "404 unavailable", reply)
+            check_text(processed, "The literal <|image_pad|> is text.", tools_on)
+            assert processed.loss_mask[torch.isin(expected, torch.tensor(visual_ids))].unique().tolist() == [user]
+
+        all_off = configured(
+            {key: 0 for key in ("system", "tools", "user", "assistant", "tool_call", "tool_response", "image")}
+        )
+        assert torch.equal(all_off.loss_mask, torch.zeros_like(expected))
     finally:
         pool.shutdown()
