@@ -364,5 +364,5 @@ RUN --mount=type=bind,from=tree_core_builder,source=/opt/relax-tree-core,target=
         python /tmp/build_sglang_tree_core.py install /tmp/relax-tree-core; \
     fi
 
-# Drop the SGLang base's default compat prefix. Launch scripts opt in on older hosts.
+# Older SGLang bases prepend the CUDA forward compatibility directory.
 ENV LD_LIBRARY_PATH=${LD_LIBRARY_PATH#/usr/local/cuda/compat:}

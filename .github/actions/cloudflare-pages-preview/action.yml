@@ -1,0 +1,64 @@
+name: Cloudflare Pages preview
+description: Publish a PR's static site from a workflow run and update its preview comment
+
+inputs:
+  artifact-name:
+    description: Static site artifact from the triggering workflow run
+    required: true
+  project-name:
+    description: Cloudflare Pages project name
+    required: true
+  account-id:
+    description: Cloudflare account ID
+    required: true
+  api-token:
+    description: Cloudflare API token with Pages Edit permission
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ github.event.workflow_run.id }}
+        name: ${{ inputs.artifact-name }}
+        path: ${{ runner.temp }}/site
+
+    - name: Check the site and match the open PR
+      id: pr
+      uses: actions/github-script@v8
+      env:
+        PREVIEW_ACTION_PATH: ${{ github.action_path }}
+      with:
+        script: |
+          const { prepare } = await import(`${process.env.PREVIEW_ACTION_PATH}/index.mjs`)
+          await prepare({ github, context, core })
+
+    - name: Deploy preview
+      id: deploy
+      if: steps.pr.outputs.number
+      uses: cloudflare/wrangler-action@v4
+      with:
+        apiToken: ${{ inputs.api-token }}
+        accountId: ${{ inputs.account-id }}
+        wranglerVersion: '4.173.1'
+        command: >-
+          pages deploy ${{ runner.temp }}/site
+          --project-name=${{ inputs.project-name }}
+          --branch=pr-${{ steps.pr.outputs.number }}
+          --commit-hash=${{ github.event.workflow_run.head_sha }}
+
+    - name: Update preview link
+      if: steps.deploy.outputs.pages-environment == 'preview'
+      uses: actions/github-script@v8
+      env:
+        PREVIEW_ACTION_PATH: ${{ github.action_path }}
+        NUMBER: ${{ steps.pr.outputs.number }}
+        PAGES_PROJECT: ${{ inputs.project-name }}
+        PREVIEW_ALIAS: ${{ steps.deploy.outputs.pages-deployment-alias-url }}
+        PREVIEW_URL: ${{ steps.deploy.outputs.deployment-url }}
+      with:
+        script: |
+          const { comment } = await import(`${process.env.PREVIEW_ACTION_PATH}/index.mjs`)
+          await comment({ github, context, number: Number(process.env.NUMBER) })

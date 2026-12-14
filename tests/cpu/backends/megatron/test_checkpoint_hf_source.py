@@ -126,7 +126,12 @@ def test_full_checkpoint_preserves_hdo_step_only_when_applicable(monkeypatch, tm
     resume_path.mkdir()
     (resume_path / "latest_checkpointed_iteration.txt").write_text("7")
     (resume_path / "iter_0000007").mkdir()
-    args = SimpleNamespace(load=str(resume_path), optimizer_cpu_offload=True, no_load_optim=case == "no_optim")
+    args = SimpleNamespace(
+        load=str(resume_path),
+        optimizer_cpu_offload=True,
+        no_load_optim=case == "no_optim",
+        use_precision_aware_optimizer=False,
+    )
     monkeypatch.setattr(DistributedOptimizer, "load_state_dict", original_load)
     monkeypatch.setattr(checkpoint, "get_args", lambda: args)
     monkeypatch.setattr(checkpoint, "_alias_renamed_transfer_queue_enum", lambda: None)

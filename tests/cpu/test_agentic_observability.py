@@ -90,6 +90,8 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "agentic_native_replay_dir": None,
         "agentic_program_admission": False,
         "num_rollout": 10,
+        "rollout_batch_size": None,
+        "agentic_custom_advantage_path": None,
         "reward_key": None,
         "use_rollout_routing_replay": False,
         "use_rollout_indexer_replay": False,
@@ -108,6 +110,8 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "kl_coef": 0.0,
         "true_on_policy_mode": False,
         "use_rollout_logprobs": False,
+        "use_dynamic_batch_size": False,
+        "custom_reward_post_process_path": None,
     }
     args.update(overrides)
     return Namespace(**args)
