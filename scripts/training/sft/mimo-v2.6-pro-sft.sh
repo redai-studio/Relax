@@ -112,9 +112,13 @@ if [[ "$RELAX_ENTRYPOINT_MODE" == local ]]; then
 fi
 
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
+# Ray Jobs otherwise lets the GCS address in RAY_ADDRESS override --address.
+if [[ -n "${RAY_DASHBOARD_ADDRESS:-}" && -z "${RAY_API_SERVER_ADDRESS:-}" ]]; then
+    export RAY_API_SERVER_ADDRESS="$RAY_DASHBOARD_ADDRESS"
+fi
 mkdir -p "$SCRIPT_DIR/log"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
-    --address="${RAY_DASHBOARD_ADDRESS:-http://127.0.0.1:8265}" \
+    --address="${RAY_API_SERVER_ADDRESS:-http://127.0.0.1:8265}" \
     ${WORKING_DIR:+--working-dir "$WORKING_DIR"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- "${TRAIN_CMD[@]}" 2>&1 | tee "$SCRIPT_DIR/log/$EXP_NAME-$now.log"

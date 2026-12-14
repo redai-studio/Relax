@@ -88,18 +88,30 @@ def _split_mimo_assistant_thinking(
 ) -> tuple[str | list[dict], str | None]:
     """Move a leading rendered block to MiMo's reasoning field, preserving
     subsequent media."""
-    first = content[0] if isinstance(content, list) and content else None
-    text_item = first if isinstance(first, dict) and first.get("type") == "text" else None
-    text = text_item.get("text") if text_item is not None else content
-    if not isinstance(text, str):
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        # MiMo renders adjacent text parts without separators, even inside a tag.
+        leading = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+                break
+            leading.append(part["text"])
+        text = "".join(leading)
+    else:
         return content, reasoning_content
     reasoning, answer = split_embedded_thinking(text.lstrip())
     if reasoning is None:
         return content, reasoning_content
     if reasoning_content is not None:
         raise ValueError("MiMo assistant has both reasoning_content and a leading <think> block")
-    if text_item is not None:
-        return [{**text_item, "text": answer}, *content[1:]], reasoning
+    if isinstance(content, list):
+        # Trim only the consumed prefix. Keep the answer's part metadata and all later media.
+        remaining = len(text) - len(answer)
+        for i, segment in enumerate(leading):
+            if remaining <= len(segment):
+                return [{**content[i], "text": segment[remaining:]}, *content[i + 1 :]], reasoning
+            remaining -= len(segment)
     return answer, reasoning
 
 

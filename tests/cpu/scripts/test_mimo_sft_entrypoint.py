@@ -29,7 +29,9 @@ def launch(tmp_path):
     (entry / "ray-job.sh").write_text('export RELAX_ENTRYPOINT_MODE=ray-job RUNTIME_ENV_JSON="{}"; exec bash "$@"\n')
     for name, code in {
         "timeout": 'shift; exec "$@"',
-        "ray": 'if [ "$1" = status ]; then exit "${STATUS:-0}"; fi\nprintf "%s\\n" "$@"',
+        "ray": (
+            'if [ "$1" = status ]; then exit "${STATUS:-0}"; fi\nprintf "%s\\n" "${RAY_API_SERVER_ADDRESS:-}" "$@"'
+        ),
     }.items():
         cmd = tmp_path / name
         cmd.write_text("#!/bin/sh\n" + code + "\n")
@@ -105,6 +107,23 @@ def test_multinode_avoids_local_startup(launch, recipe, actor_gpus):
         assert json.loads(args[args.index("--resource") + 1])["actor"] == [1, actor_gpus]
         assert args[args.index("--prompt-data") + 1] == "input data"
         assert args[-2:] == ["--seed", "42"]
+
+
+@pytest.mark.parametrize("api_address", ["", "https://jobs.example.org"])
+def test_mimo_pro_job_submission_uses_http_endpoint_with_gcs_address(launch, api_address):
+    dashboard = "https://dashboard.example.org"
+    result = launch(
+        PRO_LONG_CONTEXT,
+        RAY_ADDRESS="head:6379",
+        RAY_DASHBOARD_ADDRESS=dashboard,
+        RAY_API_SERVER_ADDRESS=api_address,
+    )
+    assert result.returncode == 0, result.stderr
+    # Ray Jobs resolves the environment before the CLI flag, including the GCS address.
+    submitted_api, *args = result.stdout.splitlines()
+    assert args[:2] == ["job", "submit"]
+    assert submitted_api == (api_address or dashboard)
+    assert f"--address={submitted_api}" in args
 
 
 def test_mimo_pro_existing_ray_job_propagates_driver_failure(launch, tmp_path):

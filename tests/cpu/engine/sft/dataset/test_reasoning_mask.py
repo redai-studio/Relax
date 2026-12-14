@@ -53,13 +53,13 @@ def _tokenizer(native=False):
     return tokenizer
 
 
-def _sample(messages):
+def _sample(messages, *, multimodal_keys=None):
     return _build_canonical_sample_from_row(
         {"messages": messages},
         row_index=0,
         prompt_key="messages",
         label_key=None,
-        multimodal_keys=None,
+        multimodal_keys=multimodal_keys,
         metadata_key="metadata",
         tool_key="tools",
         system_prompt=None,
@@ -76,7 +76,7 @@ def mimo_tokenizer():
     tokenizer.chat_template = (
         "{% for message in messages %}"
         "{% set content = message.content if message.content is string "
-        "else message.content | map(attribute='text') | join %}"
+        "else message.content | map(attribute='text', default='<image>') | join %}"
         "{% if message.role == 'assistant' %}"
         "{% set reasoning = message.get('reasoning_content', '') %}"
         "{{ '<|im_start|>assistant\\n<think>' ~ reasoning ~ '</think>' ~ content }}"
@@ -132,6 +132,27 @@ def test_mimo_last_round_loss_starts_at_native_generation_boundary(mimo_tokenize
     assert align_loss_mask_for_sft(mask)[len(prefix) - 1] == 1
     expected = "<think></think>ANSWER<|im_end|>" if thinking else "ANSWER<|im_end|>"
     assert mimo_tokenizer.decode(ids[mask.bool()]) == expected
+
+
+def test_mimo_masks_thinking_across_text_blocks_and_preserves_media(mimo_tokenizer):
+    content = [
+        {"type": "text", "text": "  <thi"},
+        {"type": "text", "text": "nk>WHY</thi"},
+        {"type": "text", "text": "nk>ANSWER"},
+        {"type": "image", "image": "example.png"},
+        {"type": "text", "text": "TAIL"},
+    ]
+    sample = _sample([{"role": "assistant", "content": content}], multimodal_keys={"image": "images"})
+    original = deepcopy(sample.messages)
+    ids, mask = render_with_loss_mask(sample, tokenizer=mimo_tokenizer, mask_reasoning=True)
+    rendered = render_to_text(sample, tokenizer=mimo_tokenizer)
+    assert (
+        mimo_tokenizer.decode(ids)
+        == rendered
+        == "<|im_start|>assistant\n<think>WHY</think>ANSWER<image>TAIL<|im_end|>"
+    )
+    assert mimo_tokenizer.decode(ids[mask.bool()]) == "ANSWER<image>TAIL<|im_end|>"
+    assert sample.messages == original
 
 
 def test_mimo_rejects_duplicate_reasoning_sources(mimo_tokenizer):
