@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Build context: repository root. Published docker/Dockerfile.cu13 `relax`
-# target, GPU_ARCH=hopper, source e528b189; build.sh enforces the base digest.
+# target, GPU_ARCH=hopper, built with the current dependency patches.
+# build.sh requires an immutable digest; image.py checks the TransferQueue build.
 ARG TRAIN_IMAGE
 FROM ${TRAIN_IMAGE} AS harbor
 
@@ -14,8 +15,10 @@ RUN --mount=type=bind,from=harbor_assets,source=harbor-wheelhouse-0.24.0,target=
     --mount=type=bind,source=examples/claude_code_harbor/docker/image.py,target=/tmp/harbor-image.py \
     --mount=type=bind,source=examples/claude_code_harbor/docker/assets.lock.json,target=/tmp/harbor-assets.lock.json \
     --mount=type=bind,source=examples/claude_code_harbor/sandbox-runtime-0.0.77-apptainer.patch,target=/tmp/harbor-srt.patch \
+    --mount=type=bind,source=docker/patch/transferqueue/9784ad0-assignment-transform.patch,target=/tmp/harbor-tq.patch \
     python3 /tmp/harbor-image.py install --assets /tmp/harbor-assets \
-        --lock /tmp/harbor-assets.lock.json --patch /tmp/harbor-srt.patch
+        --lock /tmp/harbor-assets.lock.json --patch /tmp/harbor-srt.patch \
+        --tq-patch /tmp/harbor-tq.patch
 
 ENV RELAX=/root/Relax \
     MEGATRON=/root/Megatron-LM \

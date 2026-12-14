@@ -31,6 +31,34 @@ operators must deploy a router with the same R3 forwarding capability; Relax
 cannot infer that capability from the client's installed package. Non-R3 jobs
 continue to use the normal dependency range.
 
+## P/D reference manifests
+
+Managed reference R3 requires the `pd_replay_manifest_v1` capability in
+`_relax_build.json`. Rebuild the wheel after updating this patch; the version
+number alone does not distinguish older builds. The managed router checks the
+capability on its launch host. External router operators must deploy the same
+protocol explicitly.
+
+P publishes prompt rows as a prefix record plus a separate handoff row. D
+publishes only the generated suffix; its uncomputed prompt slots never enter a
+reference. The HTTP `replay_pd` envelope contains the phase, unique request RID,
+token counts, absolute start offset and at most three record descriptors. The
+router validates both manifests and merges descriptors only. It rejects mixed
+inline/reference responses, mismatched requests, owners, shapes or row coverage.
+Zero-token completions omit the handoff record; one-token completions need no D
+record. JSON, batched responses and terminal SSE events use the same merge.
+
+The receiver validates attempt membership at response handoff and token identity
+before accepting the route spans. Both P and D remain under the request's replay attempt until delivery;
+cancellation or malformed responses reclaim the attempt, including late seals.
+Each attention-DP replica publishes once, independently of the other phase's DP
+rank. Explicit full delivery and unpatched external engines retain native arrays.
+
+Run `tests/cpu/backends/sglang/test_pd_replay_manifest_router.py` against the newly
+built native extension, together with `test_pd_routing_replay_router.py` and
+`test_pd_failure_cleanup_router.py`. These tests exercise real HTTP routing and
+R3 storage/ownership with CPU capture and worker boundaries.
+
 ## Image build
 
 The `router_builder` stage uses the same `TRAIN_IMAGE` as the final image,

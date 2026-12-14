@@ -127,7 +127,9 @@ def convert_megatron_to_hf_target_modules(megatron_modules: list[str]) -> list[s
     return _expand_target_modules(megatron_modules, {})
 
 
-def convert_megatron_to_sglang_target_modules(megatron_modules: list[str]) -> list[str]:
+def convert_megatron_to_sglang_target_modules(
+    megatron_modules: list[str], *, model_type: str | None = None
+) -> list[str]:
     """Expand Megatron-style LoRA target module names to the names SGLang
     matches by.
 
@@ -145,7 +147,10 @@ def convert_megatron_to_sglang_target_modules(megatron_modules: list[str]) -> li
     Returns:
         List of SGLang-style module names with duplicates removed.
     """
-    return _expand_target_modules(megatron_modules, MEGATRON_TO_SGLANG_MODULES)
+    overrides = MEGATRON_TO_SGLANG_MODULES
+    if model_type == "qwen4_moe":
+        overrides = {**overrides, "in_proj": ["in_proj_qkvz", "in_proj_ba"]}
+    return _expand_target_modules(megatron_modules, overrides)
 
 
 def is_lora_adapter_param(name: str) -> bool:
@@ -181,15 +186,17 @@ def _split_lora_tensor_name(name: str) -> Tuple[str, str] | None:
     return None
 
 
-def repack_gdn_adapter_for_sglang(adapter: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def repack_gdn_adapter_for_sglang(
+    adapter: dict[str, torch.Tensor], *, model_type: str | None = None
+) -> dict[str, torch.Tensor]:
     """Rewrite Bridge's 4-way GDN ``in_proj`` adapter into SGLang's fused
     ``in_proj_qkvz``.
 
     Megatron trains ONE adapter on the fused ``in_proj`` ([q, k, v, z, b, a]); Megatron-Bridge
     exports it as four HF tensors sharing a single ``lora_A``. SGLang instead expects the
     ``[q, k, v, z]`` block as one ``in_proj_qkvz`` adapter (``lora_A`` is replicated 4x by its
-    own ``_normalize_in_proj_qkvz``, which is exactly the fused semantics) and has no LoRA
-    support at all for the ``b``/``a`` gate slices. So:
+    own ``_normalize_in_proj_qkvz``). Qwen4 additionally hosts the ``[b, a]`` block
+    as ``in_proj_ba``. For other models:
 
     * ``lora_B`` of ``in_proj_qkv`` and ``in_proj_z`` are concatenated along the output dim;
     * the shared ``lora_A`` is emitted once, unchanged;
@@ -198,6 +205,7 @@ def repack_gdn_adapter_for_sglang(adapter: dict[str, torch.Tensor]) -> dict[str,
       value here would mean the trained policy and the rollout policy disagree on the GDN
       gates, so it is a hard error rather than a silent truncation.
 
+    Qwen4 also serves the b/a gates as in_proj_ba, so those trained rows are retained.
     Non-GDN entries and adapters from models without GDN layers pass through untouched.
 
     Args:
@@ -234,7 +242,7 @@ def repack_gdn_adapter_for_sglang(adapter: dict[str, torch.Tensor]) -> dict[str,
 
         if ".lora_B." in suffix:
             for gate_part in GDN_GATE_PARTS:
-                if bool(parts[gate_part].any()):
+                if model_type != "qwen4_moe" and bool(parts[gate_part].any()):
                     raise ValueError(
                         f"GDN gate adapter '{prefix}{gate_part}{suffix}' is nonzero, but SGLang "
                         "cannot host LoRA on the GDN b/a slices, so it would be dropped and the "
@@ -248,6 +256,13 @@ def repack_gdn_adapter_for_sglang(adapter: dict[str, torch.Tensor]) -> dict[str,
         else:
             # lora_A is shared across all four projections; emit one copy.
             repacked[f"{prefix}{GDN_SGLANG_FUSED_MODULE}{suffix}"] = parts[GDN_QKVZ_PARTS[0]]
+
+        if model_type == "qwen4_moe":
+            repacked[f"{prefix}in_proj_ba{suffix}"] = (
+                torch.cat([parts[part] for part in GDN_GATE_PARTS], dim=0)
+                if ".lora_B." in suffix
+                else parts[GDN_GATE_PARTS[0]]
+            )
 
     if not consumed:
         return adapter
@@ -613,6 +628,47 @@ def extract_lora_delta(
     return delta, new_state
 
 
+class _ScaleReplicatedFC2Forward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, output: torch.Tensor, scale: float) -> torch.Tensor:
+        return output * scale
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        # MCore's external reduction already delivers the full output gradient to each TP shard.
+        return grad_output, None
+
+
+def _scale_shared_fc2_output(adapter: torch.nn.Module, inputs: tuple, output: torch.Tensor) -> torch.Tensor:
+    return _ScaleReplicatedFC2Forward.apply(output, adapter._relax_shared_fc2_scale)
+
+
+def fix_shared_expert_lora_overlap(model: torch.nn.Module) -> None:
+    """Contribute one TP share of the replicated FC2 adapter to MCore's
+    external sum."""
+    for name, module in model.named_modules():
+        if not f".{name}".endswith(".shared_experts.linear_fc2"):
+            continue
+        adapter = getattr(module, "adapter", None)
+        if not getattr(getattr(adapter, "config", None), "moe_shared_expert_overlap", False):
+            continue
+        from megatron.bridge.peft.utils import ParallelLinearAdapter
+
+        if not isinstance(adapter, ParallelLinearAdapter):
+            continue
+        # Bridge PR #6089 handles the correction inside ParallelLinearAdapter.
+        if hasattr(adapter, "_external_tp_reduce_scale") or hasattr(adapter, "_relax_shared_fc2_scale"):
+            continue
+        base = module.to_wrap
+        external_reduce = getattr(base, "parallel_mode", "") is None or getattr(base, "explicit_expert_comm", False)
+        if not (external_reduce and adapter.input_is_parallel and adapter.linear_out.gather_output):
+            continue
+        tp_size = adapter.linear_out.tp_group.size()
+        if tp_size > 1:
+            adapter._relax_shared_fc2_scale = 1.0 / tp_size
+            adapter.register_forward_hook(_scale_shared_fc2_output)
+
+
 def build_lora_peft(args):
     """Build a Megatron-Bridge PEFT (LoRA) object from training arguments.
 
@@ -666,6 +722,7 @@ __all__ = [
     "MEGATRON_TO_SGLANG_MODULES",
     "write_hf_peft_adapter",
     "extract_lora_delta",
+    "fix_shared_expert_lora_overlap",
     "inherit_lora_tp_grad_sync",
     "install_gdn_gate_mask_hooks",
     "is_lora_enabled",

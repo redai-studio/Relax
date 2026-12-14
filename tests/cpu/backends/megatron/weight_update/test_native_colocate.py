@@ -10,7 +10,7 @@ from relax.backends.megatron.weight_update.utils import (
     validate_sglang_weight_sync_support,
 )
 from relax.backends.sglang.weight_loader import NATIVE_SYNC_FENCE_LOADER, fence_native_weights
-from relax.utils.training.tensor_backper import _TensorBackuperNormal
+from relax.utils.training.tensor_backuper import _TensorBackuperNormal
 
 
 @pytest.mark.parametrize("supports_fence", [False, True])

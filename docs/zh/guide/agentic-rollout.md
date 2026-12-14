@@ -747,8 +747,8 @@ Fully async 留存不要求每个 session 都经过同一套 abort/resume 时序
 
 #### KV Scheduling
 
-Program-aware admission 可以根据预测的 KV 使用量延迟 backend attempt。Session lifecycle 可以在 session 结束时
-释放 Session radix-cache entry。参见 [Agentic KV Scheduling](./agentic-kv-scheduling.md)。
+Program-aware admission 可以根据预测的 KV 使用量延迟 backend attempt。参见
+[Agentic KV Scheduling](./agentic-kv-scheduling.md)。
 
 ## 运维与故障排除
 

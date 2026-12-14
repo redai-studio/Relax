@@ -23,7 +23,7 @@ from relax.backends.megatron.reference_integrity import (
 )
 from relax.engine.sft.runtime import is_dpo_mode
 from relax.utils.model_source import is_model_source_alias
-from relax.utils.training import tensor_backper
+from relax.utils.training import tensor_backuper
 
 
 def test_megatron_resume_detection_ignores_fresh_output_directory(tmp_path):
@@ -142,9 +142,9 @@ def test_reference_rebuild_preserves_actor_and_optimizer(
     parameter.square().sum().backward()
     optimizer.step()
     actor_value = parameter.detach().clone()
-    monkeypatch.setattr(tensor_backper, "_PIN_MEMORY", False)
-    monkeypatch.setattr(tensor_backper, "_NON_BLOCKING", False)
-    monkeypatch.setattr(tensor_backper.device_module, "synchronize", lambda: None)
+    monkeypatch.setattr(tensor_backuper, "_PIN_MEMORY", False)
+    monkeypatch.setattr(tensor_backuper, "_NON_BLOCKING", False)
+    monkeypatch.setattr(tensor_backuper.device_module, "synchronize", lambda: None)
 
     reference_root = tmp_path / "reference"
     reference_root.mkdir()
@@ -179,7 +179,7 @@ def test_reference_rebuild_preserves_actor_and_optimizer(
     original_args = vars(instance.args).copy()
     instance.model = [object()]
     instance.optimizer = optimizer
-    instance.weights_backuper = tensor_backper.TensorBackuper.create(lambda: [("weight", parameter)], single_tag=None)
+    instance.weights_backuper = tensor_backuper.TensorBackuper.create(lambda: [("weight", parameter)], single_tag=None)
     instance.weights_backuper.backup("actor")
     instance._active_model_tag = "actor"
     instance._expected_dpo_reference_identity = None

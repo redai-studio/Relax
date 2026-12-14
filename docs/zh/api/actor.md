@@ -30,7 +30,7 @@ Actor 运行后台训练循环：
 
 ## HTTP 端点
 
-<SwaggerUI specUrl="/Relax/openapi/actor.json" />
+<SwaggerUI specUrl="/openapi/actor.json" />
 
 ## 源码
 

@@ -453,28 +453,33 @@ def test_media_and_route_bodies_share_a_tq_field_without_dtype_conflicts():
             pass
 
     backend = TQBodyBackend("mixed", Client)
-    config = ReplayConfig(delivery="reference", run_id="a", chunk_rows=2, capacity_bytes=26)
+    config = ReplayConfig(delivery="reference", run_id="a", chunk_rows=2, capacity_bytes=38)
     inventory = ReplayInventory(config, lambda _: None)
     store = TQReplayStorage(config, inventory=inventory)
     store._backend = backend
     media = np.arange(32, dtype=np.uint8).reshape(2, 16)
     routes = np.array([[1, 5], [7, 3]], dtype=np.int32)
     compact = np.array([[0, 127, 128, 255, 3], [255, 128, 127, 0, 1]], dtype=np.uint8)
+    shorts = np.array([[0, 255, 511], [256, 1, 32767]], dtype=np.int32)
     try:
         backend.write_many(["media"], (media,))
         refs = []
-        for codec, values in (("int32", routes), ("uint8", compact.astype(np.int32))):
+        for codec, values in (("int32", routes), ("uint8", compact.astype(np.int32)), ("int16", shorts)):
             publication = store.begin_publication(kind="moe", layers=1, topk=values.shape[1], codec=codec)
             publication.append(2, lambda _, values=values: values.copy())
             refs.append(publication.finish([10, 11, 12]))
-        actual_media, actual_routes, actual_compact = backend.read(["media", *(f"{ref.record}:0:0" for ref in refs)])
-        assert all(value.dtype == np.uint8 for value in (actual_media, actual_routes, actual_compact))
+        actual_media, actual_routes, actual_compact, actual_shorts = backend.read(
+            ["media", *(f"{ref.record}:0:0" for ref in refs)]
+        )
+        assert all(value.dtype == np.uint8 for value in (actual_media, actual_routes, actual_compact, actual_shorts))
         assert actual_compact.nbytes == 10  # No alignment padding for an odd top-k.
         np.testing.assert_array_equal(actual_media, media)
         np.testing.assert_array_equal(actual_routes.view(np.int32), routes)
         np.testing.assert_array_equal(actual_compact, compact)
-        assert inventory._used_bytes == 26  # 16 raw bytes plus 10 compact bytes.
-        for ref, expected in zip(refs, (routes, compact), strict=True):
+        np.testing.assert_array_equal(actual_shorts.view(np.int16), shorts)
+        assert actual_shorts.nbytes == 12  # Odd top-k needs no alignment padding.
+        assert inventory._used_bytes == 38  # 16 int32 + 10 uint8 + 12 int16 bytes.
+        for ref, expected in zip(refs, (routes, compact, shorts), strict=True):
             output = np.empty((2, ref.topk), dtype=np.int64)
             with store.reader([ref]) as session:
                 session.read_into(0, 0, [1, 0], output, [0, 1])

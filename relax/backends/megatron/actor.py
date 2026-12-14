@@ -118,7 +118,7 @@ from relax.utils.utils import (
 
 from ...utils.profile_utils import TrainProfiler
 from ...utils.straggler import install_straggler_profiler
-from ...utils.training.tensor_backper import TensorBackuper
+from ...utils.training.tensor_backuper import TensorBackuper
 from .async_checkpoint import is_installed as checkpoint_snapshot_installed
 from .checkpoint import _checkpoint_iteration_dir, is_megatron_checkpoint, load_checkpoint
 from .collective_utils import _agree_drained
@@ -665,6 +665,19 @@ class MegatronTrainRayActor(TrainRayActor):
             return
 
         # Hybrid switches live model roles; rollout pushes read the actor snapshot.
+        shared_cpu_buffers = ()
+        # TODO(NPU): Remove this platform guard once the NPU Megatron backend
+        # supports the same PLE snapshot-sharing path.
+        if args.enable_weights_backuper and not device_utils.is_npu_available:
+            from megatron.core.transformer.per_layer_embedding import PinnedVocabParallelEmbedding
+
+            # This host table is immutable during training, in every training mode.
+            shared_cpu_buffers = tuple(
+                module.weight
+                for chunk in self.model
+                for module in chunk.modules()
+                if isinstance(module, PinnedVocabParallelEmbedding)
+            )
         self.weights_backuper = TensorBackuper.create(
             source_getter=lambda: named_params_and_buffers(
                 self.args,
@@ -677,12 +690,26 @@ class MegatronTrainRayActor(TrainRayActor):
                 include_persistent_buffers=args.megatron_to_hf_mode == "bridge",
             ),
             single_tag=None if args.enable_weights_backuper else "actor",
+            shared_cpu_buffers=shared_cpu_buffers,
+            pack_host_tags=(
+                ("actor",)
+                if args.use_shard_p2p_weight_sync
+                and args.colocate
+                and not getattr(args, "sglang_enable_dp_attention", False)
+                and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA
+                else ()
+            ),
         )
         self._active_model_tag: str | None = "actor"
         # Only the DCS actor snapshot may stay on device; other roles stay on host.
         self._use_dcs_hybrid_weight_sync = self.args.hybrid
         self._weights_backup_on_device = self._use_dcs_hybrid_weight_sync and self.args.hybrid_weights_backuper_on_gpu
         self.weights_backuper.backup("actor", on_device=self._weights_backup_on_device)
+        if self.args.keep_old_actor:
+            # Seed history from the loaded actor before loading another checkpoint.
+            self.weights_backuper.backup("old_actor")
+            if args.update_weights_interval == 1:
+                self.weights_backuper.backup("rollout_actor")
 
         if with_ref:
             if is_dpo_mode(args):
@@ -697,12 +724,8 @@ class MegatronTrainRayActor(TrainRayActor):
         if with_opd_teacher:
             self.load_other_checkpoint("teacher", args.opd_teacher_load)
 
-        if self.args.keep_old_actor:
-            # Load old_actor checkpoint
-            self.load_other_checkpoint("old_actor", args.load)
-            # Create rollout_actor as a copy of current actor
-            if args.update_weights_interval == 1:
-                self.weights_backuper.backup("rollout_actor")
+        # External checkpoints overwrite the live model read by the first publication.
+        self._switch_model("actor")
 
         if self._use_dcs_hybrid_weight_sync:
             self.checkpoint_engine_client = self._create_checkpoint_engine_client(
@@ -925,7 +948,10 @@ class MegatronTrainRayActor(TrainRayActor):
                     if isinstance(module, MoKMegakernel):
                         module.invalidate_storage_cache()
         if not keep_process_groups:
-            destroy_process_groups()
+            if getattr(getattr(self, "weight_updater", None), "_use_shard_p2p", False):
+                destroy_process_groups(defer_delay=True)
+            else:
+                destroy_process_groups()
 
         self._train_state_offloader.offload()
 
@@ -1043,6 +1069,7 @@ class MegatronTrainRayActor(TrainRayActor):
             self.args.no_load_optim = True
             self.args.no_load_rng = True
             self.args.finetune = True
+            self.weights_backuper.materialize_shared_cpu_buffers()
             self._active_model_tag = None
             load_checkpoint(
                 self.model,
@@ -2517,7 +2544,7 @@ class MegatronTrainRayActor(TrainRayActor):
             data_fields=data_fields,
             rollout_id=rollout_id,
             token_budget=token_budget,
-            max_stream_stall_s=getattr(self.args, "streaming_tq_stall_timeout_s", 7200),
+            max_stream_stall_s=self.args.streaming_tq_stall_timeout_s,
             loss_scale=1.0,  # forward-only: __loss_scale__ is unused
             # streaming=True drained predicate; PP=1 here (see _use_streaming_fwd) so
             # all_consumed's PP reduction is harmless.
@@ -3112,7 +3139,10 @@ class MegatronTrainRayActor(TrainRayActor):
         if reconnect_rollout_engines:
             self.sleep()
         elif self.args.offload_train and not self._keep_train_process_groups:
-            destroy_process_groups()
+            if getattr(getattr(self, "weight_updater", None), "_use_shard_p2p", False):
+                destroy_process_groups(defer_delay=True)
+            else:
+                destroy_process_groups()
         if retain_actor_weights:
             # Retention replaces sleep(): the committed CPU snapshot is now
             # safe for local rollout recovery without waking the Actor.
@@ -3131,7 +3161,7 @@ class MegatronTrainRayActor(TrainRayActor):
         # all GPUs during generate in shared-bundles mode).
         if retain_actor_weights:
             calls = [self.rollout_manager.onload_kv.remote]
-            if self.genrm_manager and not getattr(self.args, "defer_reward_to_post_process", False):
+            if self.genrm_manager and not self.args.defer_reward_to_post_process:
                 calls.extend(manager.onload.remote for manager in self.genrm_manager)
             run_rank0_rpc_calls(calls, get_gloo_group())
         elif self.args.offload_rollout:
@@ -3261,6 +3291,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 old_ckpt_step = self.args.ckpt_step
                 self.args.ckpt_step = self.args.opd_teacher_ckpt_step
 
+            self.weights_backuper.materialize_shared_cpu_buffers()
             _, _ = load_checkpoint(
                 self.model,
                 None,
@@ -3391,7 +3422,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     data_fields=data_fields,
                     rollout_id=rollout_id,
                     token_budget=token_budget,
-                    max_stream_stall_s=getattr(self.args, "streaming_tq_stall_timeout_s", 7200),
+                    max_stream_stall_s=self.args.streaming_tq_stall_timeout_s,
                     loss_scale=loss_scale,
                     # PP-collective-free PER-WINDOW end-of-stream check: the
                     # streaming PP schedule pulls per-stage at different schedule

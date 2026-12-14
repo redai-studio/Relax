@@ -117,7 +117,15 @@ def test_projection_counts_are_training_only_and_consumed_once(monkeypatch):
     counter.estimate.return_value = (300.0, 100.0)
     monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
     monkeypatch.setattr(train_metric_utils.tracking_utils, "log", lambda *a, **k: None)
-    args = Namespace(wandb_always_use_train_step=False)
+    args = Namespace(
+        wandb_always_use_train_step=False,
+        freeze_language_model=False,
+        freeze_vision_model=False,
+        freeze_vision_projection=False,
+        lora_rank=0,
+        freeze_params_name_list=None,
+        only_train_params_name_list=None,
+    )
     for rollout in range(2):
         train_metric_utils.log_perf_data_raw(rollout, args, True, counter, world_size=2)
     calls = counter.estimate.call_args_list

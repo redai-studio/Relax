@@ -26,18 +26,24 @@ if [[ -f "${VAL_DATA}" ]]; then
     )
 fi
 
-TRAIN_ARGS=(
-    "${MODEL_ARGS[@]}"
+CKPT_ARGS=(
     --hf-checkpoint "${HF_CKPT}"
     --megatron-to-hf-mode bridge
     --load "${SAVE_DIR}/${EXP_NAME}"
     --save "${SAVE_DIR}/${EXP_NAME}"
     --save-interval 50
     --max-actor-ckpt-to-keep 4
+    --trust-remote-code
+)
+
+RESOURCE_ARGS=(
     --resource '{"actor": [1, 128], "sft": [1, 0]}'
     --num-gpus-per-node 8
     --num-data-storage-units 16
-    --train-env-vars '{"PYTORCH_ALLOC_CONF":"expandable_segments:True"}'
+    --sft-max-in-flight-steps 2
+)
+
+SFT_ARGS=(
     --loss-type sft
     --prompt-data "${PROMPT_DATA}"
     --input-key messages
@@ -46,11 +52,13 @@ TRAIN_ARGS=(
     --apply-chat-template-kwargs '{"thinking_mode":"thinking","preserve_thinking":true}'
     --num-rollout 200
     --global-batch-size 128
+    --sft-oversize-strategy skip
+    --calculate-per-token-loss
+)
+
+PERF_ARGS=(
     --max-tokens-per-gpu 8192
     --data-pad-size-multiplier 128
-    --sft-oversize-strategy skip
-    --sft-max-in-flight-steps 2
-    "${EVAL_ARGS[@]}"
     --balance-data
     --qkv-format thd
     --use-dynamic-batch-size
@@ -62,7 +70,6 @@ TRAIN_ARGS=(
     --sequence-parallel
     --allgather-cp
     --cp-partition-mode contiguous
-    --calculate-per-token-loss
     --empty-unused-memory-level 1
     --recompute-granularity full
     --recompute-method uniform
@@ -73,6 +80,16 @@ TRAIN_ARGS=(
     --moe-permute-fusion
     --overlap-grad-reduce
     --overlap-param-gather
+    --bf16
+    --transformer-impl transformer_engine
+    --attention-backend flash
+    --attention-dropout 0.0
+    --hidden-dropout 0.0
+    --attention-softmax-in-fp32
+    --accumulate-allreduce-grads-in-fp32
+)
+
+OPTIMIZER_ARGS=(
     --optimizer adam
     --lr 1e-6
     --lr-decay-style constant
@@ -84,22 +101,33 @@ TRAIN_ARGS=(
     --optimizer-cpu-offload
     --overlap-cpu-optimizer-d2h-h2d
     --use-precision-aware-optimizer
-    --bf16
-    --transformer-impl transformer_engine
-    --attention-backend flash
-    --attention-dropout 0.0
-    --hidden-dropout 0.0
-    --attention-softmax-in-fp32
-    --accumulate-allreduce-grads-in-fp32
-    --seed 1234
-    --trust-remote-code
+)
+
+TRACKING_ARGS=(
     --log-interval 1
     --use-clearml
     --use-metrics-service
     --tb-project-name "${PROJECT_NAME:-Relax/sft/vision}"
     --tb-experiment-name "${EXP_NAME}-$(date +%Y%m%d-%H%M%S)"
     --use-tensorboard
+)
+
+MISC_ARGS=(
+    --train-env-vars '{"PYTORCH_ALLOC_CONF":"expandable_segments:True"}'
+    --seed 1234
     --sft-tq-timeout-minutes 90
+)
+
+TRAIN_ARGS=(
+    "${MODEL_ARGS[@]}"
+    "${CKPT_ARGS[@]}"
+    "${RESOURCE_ARGS[@]}"
+    "${SFT_ARGS[@]}"
+    "${EVAL_ARGS[@]}"
+    "${PERF_ARGS[@]}"
+    "${OPTIMIZER_ARGS[@]}"
+    "${TRACKING_ARGS[@]}"
+    "${MISC_ARGS[@]}"
     "$@"
 )
 if [[ "${DRY_RUN:-0}" == 1 ]]; then

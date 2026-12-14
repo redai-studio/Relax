@@ -141,9 +141,9 @@ def chunkflow_forward_backward_no_pipelining(
 
     args = get_args()
     chunk_size = int(args.chunkflow_chunk_size)
-    policy = getattr(args, "chunkflow_pack_policy", "staggered")
+    policy = args.chunkflow_pack_policy
     # K=0 retains all activations; otherwise earlier chunks use Fp/Fr.
-    keep_last_k = getattr(args, "chunkflow_keep_last_k", 0) or 1 << 30
+    keep_last_k = args.chunkflow_keep_last_k or 1 << 30
     runtime = require_runtime(model)
 
     config = get_model_config(model)

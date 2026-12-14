@@ -106,6 +106,10 @@ driver 与训练 rank 使用不同 UID 时，应在启动前预置共享组可�
 
 选中原生 Megatron 检查点后，缺失对应 iteration 目录会直接报错，不再回退到 HF 初始化。加载 DCP 前会检查分片文件是否缺失或被截断。续训需要优化器、scheduler 和 RNG 状态；有意重置时，使用 `--no-load-optim` 重置优化器与 scheduler、`--no-load-rng` 重置 RNG，或使用 `--finetune` 从原生模型权重开始新训练。这些选项不会修复损坏的分片。Megatron release 检查点仍按仅加载权重处理。从 HF 权重初始化时，请明确指定 HF 来源。
 
+原生续训仅支持当前训练运行时保存的检查点，要求 Megatron Core 和 Bridge 版本一致，且模型、检查点和优化器配置兼容。如果要保留旧检查点的训练状态，请使用保存它时的 Relax 代码版本和训练镜像续训。
+
+如果要在新版中接着训练这些权重，请先在原运行时[导出标准 Hugging Face 权重](./model-conversion.md)。启动新版训练时，将 `--hf-checkpoint` 和 `--load` 都指向导出的 HF 目录，并指定新的 `--save` 目录。新训练从第 0 步开始，重新初始化优化器、scheduler、随机数状态和数据进度。
+
 ---
 
 ## 数据配置
@@ -197,6 +201,9 @@ driver 与训练 rank 使用不同 UID 时，应在启动前预置共享组可�
 | `--update-weight-buffer-size` | int | 512MB | 权重更新的缓冲区大小（字节）。分块更新权重，对 MoE 模型有用 |
 | `--update-weights-interval` | int | 1 | 权重更新间隔 |
 | `--keep-old-actor` | flag | False | 是否在训练过程中保留 Rollout 模型 |
+| `--use-shard-p2p-weight-sync` | flag | False | 开启 CUDA Megatron Colocate Shard P2P 权重同步（不满足准入条件时自动回退原生路径）。详见 [Shard P2P Colocate 权重同步](./shard-p2p-weight-sync.md) |
+| `--shard-p2p-staging-buffer-size` | int | 128 | Shard P2P 固定双缓冲单槽大小（MiB）；紧显存场景可调小至 `64` 或 `32` |
+| `--check-shard-p2p-weight-consistency` | flag | False | Shard P2P 首轮同步（`v=1`）与原生 Bridge 做全量 64 位逐位校验 |
 
 ### 外部推理引擎
 

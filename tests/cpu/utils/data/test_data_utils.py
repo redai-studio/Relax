@@ -292,3 +292,38 @@ def test_dataset_same_seed_preserves_batches_across_completion_orders(tmp_path, 
             for dataset in datasets
         ]
         assert batches[0] == batches[1]
+
+
+def test_process_raw_sample_keeps_native_ids_after_custom_prompt(monkeypatch):
+    class Tokenizer:
+        def apply_chat_template(self, messages, *, tokenize, enable_thinking, add_generation_prompt, **kwargs):
+            text = messages[-1]["content"] + ("<think>" if enable_thinking else "")
+            return [*text.encode(), 256] if tokenize and add_generation_prompt else text
+
+        def decode(self, ids, **kwargs):
+            return bytes(ids[:-1]).decode()
+
+    monkeypatch.setattr(data_utils, "qwen4_chat_encoder", lambda tokenizer: object())
+    sample = data_utils.process_raw_sample(
+        {
+            "text": "question",
+            "metadata": {"apply_chat_template_kwargs": {"enable_thinking": False}},
+        },
+        Tokenizer(),
+        None,
+        apply_chat_template=True,
+        apply_chat_template_kwargs={"enable_thinking": True},
+        custom_prompt_func=lambda prompt, data: prompt + " Respond in JSON.",
+    )
+
+    assert sample.prompt == "question Respond in JSON."
+    assert sample.prompt_token_ids == [*b"question Respond in JSON.", 256]
+
+
+def test_length_filters_use_native_ids_instead_of_rendered_text():
+    native = Sample(prompt="short", prompt_token_ids=list(range(31)))
+    plain = Sample(prompt="ok", metadata={"prompt_token_ids": None})
+
+    assert not data_utils.check_sample_length(native, tokenize_characters, None, 30)
+    assert data_utils.check_sample_length(native, tokenize_characters, None, 31)
+    assert data_utils.filter_long_prompts([native, plain], tokenize_characters, None, 30) == [plain]

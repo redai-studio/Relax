@@ -11,6 +11,7 @@ import json
 import os
 import secrets
 import stat
+import time
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Iterator
@@ -19,6 +20,8 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+
+_QUARANTINE_SECONDS = 60.0
 
 
 def _process_identity(pid: int) -> str | None:
@@ -39,6 +42,19 @@ def _released(owner: dict[str, Any]) -> bool:
         }
     except (OSError, ValueError, KeyError):
         return False
+
+
+def _owner_exited(owner: dict[str, Any]) -> bool:
+    pid, starttime = owner.get("pid"), owner.get("starttime")
+    if type(pid) is not int or pid <= 0 or not isinstance(starttime, str) or not starttime.isdecimal():
+        return False
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return fields[0] == "Z" or fields[19] != starttime
+    except FileNotFoundError:
+        return True
+    except (OSError, IndexError):
+        return False  # An unreadable identity is not evidence of owner exit.
 
 
 class SessionLease:
@@ -77,8 +93,9 @@ class SessionLease:
                     del state["slots"][str(self.index)]
                     cleared = True
                 else:
-                    # An exited agent or expired timeout is not container-release proof.
-                    # Keep this debit after unlocking; later claims also check the receipt.
+                    owner.setdefault("quarantined_at_monotonic", time.monotonic())
+                    # Keep the unknown receipt. A later claim may expire only
+                    # the pool debit after 60s, owner exit and an available lock.
                     logger.warning(
                         "Harbor Session slot quarantined: session_id=%s slot=%s resource_path=%s",
                         owner["session_id"],
@@ -99,10 +116,9 @@ class SessionPool:
     """FIFO physical execution admission shared by all agent processes on a
     node.
 
-    Stable flock files hold live slots. A persistent identity-bound debit
-    fences owner death until the existing Harbor cgroup/supervisor receipt
-    proves release. Train and Eval use the same pool; logical Group assembly
-    remains in Relax.
+    Stable flock files hold live slots. Unknown dead-owner debits expire after
+    60s with an audit record; this is not physical resource-release proof.
+    Train and Eval use the same pool; logical Group assembly remains in Relax.
     """
 
     def __init__(self, cache_root: Path, scope: str, capacity: int) -> None:
@@ -206,11 +222,62 @@ class SessionPool:
             state["pending"][ticket] = owner
         return ticket, owner
 
+    def _expire_quarantined(self, state: dict[str, Any]) -> None:
+        # Caller holds pool.lock. Probe every retained slot so an earlier free
+        # slot cannot indefinitely hide an expired debit at a higher index.
+        now = time.monotonic()
+        for index, old in list(state["slots"].items()):
+            if not old["armed"]:
+                continue
+            fd = os.open(self.directory / f"slot-{index}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                if _released(old):
+                    continue
+                started = old.get("quarantined_at_monotonic")
+                if type(started) not in (int, float) or not 0 <= started <= now:
+                    # Legacy records start a full grace period at first sight.
+                    old["quarantined_at_monotonic"] = now
+                    continue
+                if now - started < _QUARANTINE_SECONDS or not _owner_exited(old):
+                    continue
+                # Commit the audit and debit removal in the same state update.
+                # Retain the original unknown proof for forensic inspection.
+                state.setdefault("forced_reclaims", []).append(
+                    {
+                        "slot": index,
+                        "owner": dict(old),
+                        "at_monotonic": now,
+                        "at_unix": time.time(),
+                        "reason": "quarantine_60s_owner_exited_lock_free",
+                        "physical_release_confirmed": False,
+                    }
+                )
+                del state["slots"][index]
+                logger.warning(
+                    "Harbor Session slot forcibly reclaimed after quarantine: session_id=%s slot=%s; "
+                    "physical release remains unconfirmed",
+                    old["session_id"],
+                    index,
+                )
+            finally:
+                os.close(fd)
+
     def _try_grant(self, ticket: str, owner: dict[str, Any]) -> SessionLease | None:
         lease = None
         old = None
         try:
             with self._locked_state() as state:
+                if ticket not in state["pending"]:
+                    raise RuntimeError("Harbor Session queue ownership was lost")
+                if state["pending"][ticket]["token"] != owner["token"]:
+                    raise RuntimeError("Harbor Session queue identity changed")
+                # Any valid waiter can expire old debits during a mixed-version
+                # rollout. FIFO order still controls which waiter gets a slot.
+                self._expire_quarantined(state)
                 while state["pending"]:
                     first = min(state["pending"], key=int)
                     waiting = state["pending"][first]

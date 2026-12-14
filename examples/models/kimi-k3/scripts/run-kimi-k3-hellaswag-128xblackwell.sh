@@ -57,7 +57,7 @@ HELLASWAG_DATA_DIR="${HELLASWAG_DATA_DIR:-${DATA_DIR:-}}"
 PROMPT_DATA="['${HELLASWAG_DATA_DIR}/train.jsonl']"
 EVAL_DATA="${HELLASWAG_DATA_DIR}/validation.jsonl"
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/kimi-k3-hellaswag}"
-EXP_NAME="${EXP_NAME:-kimi-k3-full-sft-hellaswag-blackwell-280g-gpu128-bridge}"
+EXP_NAME="${EXP_NAME:-kimi-k3-full-sft-hellaswag-blackwell-gpu128-bridge}"
 # 25600 train rows / GBS 256 = 100 steps = exactly one epoch.
 NUM_STEPS="${NUM_STEPS:-100}"
 MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-16384}"

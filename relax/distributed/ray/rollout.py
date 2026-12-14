@@ -100,7 +100,7 @@ def _resolve_rollout_engine_class(args):
     ``SGLangEngine`` is returned so existing runs are unaffected (design doc
     8.3).
     """
-    class_path = getattr(args, "rollout_engine_class_path", None)
+    class_path = args.rollout_engine_class_path
     if class_path:
         return load_function(class_path)
     return SGLangEngine
@@ -558,9 +558,7 @@ class EngineGroup:
                 for key, default_val in {
                     "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
                     "SGLANG_QSA_DETERMINISTIC_TOPK": "0",
-                    "SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE": "0",
                     "RELAX_QWEN38_FP32_ROUTER": "0",
-                    "RELAX_QWEN_ROUTED_FP32_REDUCE": "0",
                     "RELAX_SG_ATTN_TP_FP32_REDUCE": "0",
                     "RELAX_GDN_PREFILL_FP32_PRODUCT": "0",
                     "RELAX_GDN_DECODE_FP32_PRODUCT": "0",
@@ -3713,7 +3711,7 @@ class RolloutManager(ReloadableMixin):
                     _record(ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, f"pause error: {e}"))
                     return False
 
-            pp_size = max(getattr(self.args, "sglang_pp_size", 1), 1)
+            pp_size = max(self.args.sglang_pp_size, 1)
             rollout_gpus_per_engine = max(self.args.rollout_num_gpus_per_engine, 1)
             tp_size = max(rollout_gpus_per_engine // pp_size, 1)
 
@@ -5252,15 +5250,12 @@ def _start_router(
     if not force_new and owns_endpoint and any(proc.is_alive() for proc in _LAUNCHED_ROUTER_PROCESSES):
         raise RuntimeError("A managed PD router is already running; reconcile it before another startup")
 
-    if (
-        getattr(args, "use_rollout_routing_replay", False)
-        and not args.debug_train_only
-        and not args.load_debug_rollout_data
-    ):
+    if args.use_rollout_routing_replay and not args.debug_train_only and not args.load_debug_rollout_data:
         # The Ray worker can have a different installation from the driver.
         from relax.backends.sglang.arguments import validate_router_replay_support
+        from relax.distributed.replay_manager.config import references_enabled
 
-        validate_router_replay_support()
+        validate_router_replay_support(pd_references=has_pd_disaggregation and references_enabled())
 
     if (
         initial_pd_workers is None
@@ -5622,7 +5617,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             and not args.debug_train_only
         )
         if defer_router:
-            if args.rollout_external or getattr(args, "rollout_engine_class_path", None):
+            if args.rollout_external or args.rollout_engine_class_path:
                 raise ValueError("Managed static PD startup requires native, framework-launched SGLang engines")
             if getattr(args, "router_dp_aware", False):
                 raise ValueError("Managed static PD startup does not support DP-aware worker identities")

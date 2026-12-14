@@ -224,9 +224,17 @@ def test_wrapper_uses_pool_and_restores_resource_environment(tmp_path, monkeypat
     for key in ("RELAX_REQUIRE_RESOURCE_RELEASE", "RELAX_RESOURCE_RELEASE_PATH", "RELAX_RESOURCE_RELEASE_NONCE"):
         monkeypatch.delenv(key, raising=False)
 
+    startup_marker = tmp_path / "startup-ready.json"
+    monkeypatch.setenv("RELAX_AGENT_STARTUP_READY_PATH", str(startup_marker))
+    monkeypatch.setenv("RELAX_AGENT_STARTUP_NONCE", "this-execution")
     called = []
 
     async def external_agent() -> None:
+        marker = json.loads(startup_marker.read_text())
+        assert marker["session_id"] == "wrapped"
+        assert marker["nonce"] == "this-execution"
+        assert marker["phase"] == "acquired"
+        assert marker["at_monotonic"] > 0
         assert os.environ["RELAX_REQUIRE_RESOURCE_RELEASE"] == "1"
         called.append(os.environ["RELAX_SESSION_ID"])
         ResourceReleaseGuard().finish()

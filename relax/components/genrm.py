@@ -19,7 +19,7 @@ from typing import Any, List, Optional, Union
 
 import httpx
 import ray
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from ray import serve
 from ray.serve.schema import LoggingConfig
@@ -80,7 +80,9 @@ class Message(BaseModel):
 class GenerateRequest(BaseModel):
     """Request model for genRM generation (OpenAI chat format).
 
-    Accepts a list of messages in OpenAI format with optional sampling params.
+    Image inputs use OpenAI `image_url` parts in message content. Image
+    requests accept temperature, top_p, top_k, and max_new_tokens in
+    sampling_params.
     """
 
     messages: Union[List[Message], List[dict]]
@@ -230,9 +232,9 @@ class GenRM(Base):
             GenerateResponse containing raw model response text
         """
         try:
-            output = await self._call_engine(request.route_key, request.messages, request.sampling_params)
-            response = output.get("text", "").strip()
-            return GenerateResponse(response=response)
+            messages = [m if isinstance(m, dict) else m.model_dump() for m in request.messages]
+            text = await self._call_engine(request.route_key, messages, request.sampling_params)
+            return GenerateResponse(response=text.strip())
 
         except Exception as e:
             self._logger.error(f"GenRM generation failed (route_key={request.route_key}): {e}")
@@ -268,24 +270,7 @@ class GenRM(Base):
         host, port = hosts_ports[idx]
         return key, idx, host, port
 
-    async def _call_engine(
-        self, route_key: Optional[str], messages: list, sampling_params: Optional[dict] = None
-    ) -> dict:
-        """Call an SGLang engine for text generation.
-
-        Uses the engine addresses obtained from the selected instance's
-        GenRMManager to send HTTP requests to the underlying SGLang server.
-
-        Args:
-            route_key: Selects which genRM instance to use.
-            messages: List of chat messages in OpenAI format.
-            sampling_params: Optional per-request sampling params that override defaults.
-
-        Returns:
-            Dict containing at least {"text": str} from the SGLang server.
-        """
-        key, idx, host, port = self._pick_engine(route_key)
-        spec = self.instance_specs[key]
+    async def _encode_text_messages(self, key: str, messages: list[dict], chat_template_kwargs: dict) -> list[int]:
         # ensure plain list — some tokenizers return BatchEncoding which is not JSON-serializable
         # Tokenization (chat-template render + encode) is synchronous CPU work; run it in a
         # worker thread so it does not block this replica's event loop. Fast (Rust) tokenizers
@@ -295,8 +280,6 @@ class GenRM(Base):
         # the jinja template — e.g. `{"enable_thinking": false}` for Qwen3+ to
         # suppress the default <think> block. Keys unused by the template are
         # silently dropped by transformers, so this is safe across model families.
-        sampling_config = spec["sampling_config"]
-        chat_template_kwargs = sampling_config.get("chat_template_kwargs", {}) or {}
         input_ids = await asyncio.to_thread(
             self.tokenizers[key].apply_chat_template,
             messages,
@@ -312,21 +295,43 @@ class GenRM(Base):
                 else list(input_ids)
             )
 
-        # Merge per-request sampling params with default config
-        default_sampling = {
+        return input_ids
+
+    async def _call_engine(
+        self, route_key: Optional[str], messages: list[dict], sampling_params: Optional[dict] = None
+    ) -> str:
+        """Generate judge text on an engine of the selected instance."""
+        key, _, host, port = self._pick_engine(route_key)
+        sampling_config = self.instance_specs[key]["sampling_config"]
+        chat_template_kwargs = sampling_config.get("chat_template_kwargs", {}) or {}
+        defaults = {
             "temperature": sampling_config.get("temperature", 0.2),
             "top_p": sampling_config.get("top_p", 1.0),
             "top_k": sampling_config.get("top_k", -1),
             "max_new_tokens": sampling_config.get("max_response_len", 1024),
         }
-        # Override defaults with per-request params
-        if sampling_params:
-            default_sampling.update(sampling_params)
-
-        payload = {
-            "input_ids": input_ids,
-            "sampling_params": default_sampling,
-        }
+        sampling = {**defaults, **(sampling_params or {})}
+        has_image = any(
+            isinstance(part, dict) and part.get("type") == "image_url"
+            for message in messages
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+        )
+        if has_image:
+            # Only sampling options from the GenRM client contract belong in the flat chat payload.
+            unsupported = sampling.keys() - defaults.keys()
+            if unsupported:
+                raise HTTPException(
+                    status_code=422, detail=f"Unsupported image sampling parameters: {sorted(unsupported)}"
+                )
+            # SGLang's chat handler applies the model's multimodal template and processes the images together.
+            path = "/v1/chat/completions"
+            sampling["max_tokens"] = sampling.pop("max_new_tokens")
+            payload = {"messages": messages, "chat_template_kwargs": chat_template_kwargs, **sampling}
+        else:
+            path = "/generate"
+            input_ids = await self._encode_text_messages(key, messages, chat_template_kwargs)
+            payload = {"input_ids": input_ids, "sampling_params": sampling}
 
         # Retry transient resets (transport-level or 5xx) with short backoff so
         # bursty colocate contention doesn't surface as a 500; 4xx is a client bug
@@ -337,24 +342,30 @@ class GenRM(Base):
         retry_attempts = Envs.GENRM_ENGINE_RETRY_ATTEMPTS
         for _attempt in range(1, retry_attempts + 1):
             try:
-                resp = await self._http_client.post(f"http://{host}:{port}/generate", json=payload)
+                resp = await self._http_client.post(f"http://{host}:{port}{path}", json=payload)
                 resp.raise_for_status()
                 break
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 status = int(getattr(getattr(e, "response", None), "status_code", 0) or 0)
+                if 400 <= status < 500:
+                    # SGLang validation errors can include the original messages or image data.
+                    raise HTTPException(status_code=status, detail="GenRM engine rejected the request") from e
                 if (status == 0 or status >= 500) and _attempt < retry_attempts:
                     # A transport error means this engine may be gone and its
                     # replacement will come back on a different port, so drop the
                     # cache and re-pick — retrying the same dead host is useless.
                     if status == 0:
                         self._engine_caches[key].invalidate()
-                    key, idx, host, port = self._pick_engine(route_key)
+                    key, _, host, port = self._pick_engine(route_key)
                     await asyncio.sleep(0.3 * _attempt)
                     continue
                 raise
-        return resp.json()
+        output = resp.json()
+        if has_image:
+            return output["choices"][0]["message"]["content"] or ""
+        return output.get("text", "")
 
     @app.get("/health")
     async def health(self) -> dict:
