@@ -79,7 +79,7 @@
 
 - **快绑定冷启动**：统一规划按 `(replica_id, pp_rank)` 校验每引擎无缺口均匀覆盖；同构 Rollout 副本布局自动去重，Rank 0 生成紧凑 `int64` 写入数组后由各 Actor rank 并行装箱，配合二进制紧凑 slot 编码与异步并发控制面 RPC 大幅压缩首步绑定耗时。
 - **自适应 RX Lane 与多波次错峰**：根据各发送端去重后的远端字节需求，在 `rx_buf` 内按比例无重叠切分 RX Lane（消除轻发送端空占缓冲）；高扇入多机场景下自动划分多波次（`latin` 主机级拉丁方错峰或 Colocate H2D 主导场景 `sender_grouped` 合并搬运），并限制每槽在途 RDMA 写数量以缓解多对一 Incast。
-- **跨 rank 防死锁与 Fail-Fast**：控制面 RPC 使用有界超时等待并在 rank 间聚合广播异常；准入拦截或模式切换时主动通过 `retire_rollout_engines` 清理旧接收端状态；同步期异常 fail-fast 复位绑定，原生 PP-source 转换错误在锁步同步点传播，避免局部异常导致全集群挂起。
+- **跨 rank 防死锁与错误传播**：控制面 RPC 使用有界超时等待并在 rank 间聚合广播异常；准入拦截或模式切换时主动通过 `retire_rollout_engines` 清理旧接收端状态；检测到同步期异常后复位绑定并抛错（若接收端在完成 scatter 前异常导致缺少槽位 ACK，发送端可能先等待无进展超时，默认 `120 s`，再跨 rank 传播错误）；原生 PP-source 转换错误在锁步同步点传播，避免局部异常导致全集群挂起。
 
 ### 4. SGLang DP Attention 与 VLM / 新架构算子直传
 
@@ -90,12 +90,12 @@
 
 ### Fully Async & Hybrid H20 端到端 A/B 对照
 
-同硬件、同训练配方，仅开关 `--use-shard-p2p-weight-sync` 测得的完整边界稳态中位数（`perf/update_weights_fully_async_time`，排除 `v=1` 审计轮；全部通过 `--check-shard-p2p-weight-consistency` 逐位 0 误差校验）：
+同硬件、同训练配方，仅开关 `--use-shard-p2p-weight-sync` 测得的完整边界稳态中位数（`perf/update_weights_fully_async_time`，Shard P2P 均排除 `v=1` 审计轮且全部通过 `--check-shard-p2p-weight-consistency` 逐位 0 误差校验；注：DP Attention 行原生基线来自 `v=1` 审计基线采集，含参数清零、指纹采集与同步等待，故对应加速比为估算值）：
 
-| 模式与模型 | 拓扑（Actor → Rollout） | 原生稳态 | Shard P2P 稳态（核心推权） | 加速比 | 直传覆盖 / 逐位审计 | Rollout NVML 峰值（优化 vs 基线） |
+| 模式与模型 | 拓扑（Actor → Rollout） | 原生基线 | Shard P2P 稳态（核心推权） | 加速比 | 直传覆盖 / 逐位审计 | Rollout NVML 峰值（优化 vs 基线） |
 | --- | --- | :---: | :---: | :---: | :---: | :---: |
 | **Fully Async · Qwen3.5-35B-A3B** (16×H20 跨机) | `TP4·DP2·EP8` → `4×TP2` | `6.294 s` | **`0.932 s`** (`0.711 s`) | **6.75×** | `99.92%` / `7,248` 项 0 误差 | **`44.82`** vs `46.33 GiB` (`−1.51`) |
-| **Fully Async + DP Attn · Qwen3.5-35B-A3B** (16×H20 跨机) | `TP4·DP2·EP8` → `2×TP4 (DP2·EP4)` | `9.59 s` | **`0.894 s`** (`0.675 s`) | **~10×** | `99.92%` / `7,248` 项 0 误差 | `73.72 GiB`（含审计） |
+| **Fully Async + DP Attn · Qwen3.5-35B-A3B** (16×H20 跨机) | `TP4·DP2·EP8` → `2×TP4 (DP2·EP4)` | `9.59 s`（首轮审计基线） | **`0.894 s`** (`0.675 s`) | **~10×（估算）** | `99.92%` / `7,248` 项 0 误差 | `73.72 GiB`（含审计） |
 | **Fully Async · Qwen3.5-27B** (16×H20 跨机) | `TP4·DP2` → `4×TP2` | `1.923 s` | **`0.751 s`** (`0.549 s`) | **2.56×** | `99.97%` / `7,936` 项 0 误差 | **`63.94`** vs `65.45 GiB` (`−1.51`) |
 | **Fully Async · Gemma-4-31B-it** (16×H20 跨机) | `TP8` → `1×TP8` | `2.293 s` | **`0.871 s`** (`0.411 s`) | **2.63×** | `99.64%` / `4,816` 项 0 误差 | **`31.50`** vs `35.25 GiB` (`−3.75`) |
 | **Hybrid VLM · Qwen3.5-27B** (8×H20 单机) | `TP2·PP3` → `1×TP2` | `2.516 s` | **`0.642 s`** (`0.428 s`) | **3.92×** | `99.97%` / `1,984` 项 0 误差 | **`69.50`** vs `70.42 GiB` (`−0.92`) |
@@ -127,7 +127,7 @@
 ::: warning 显存收益与常驻开销边界
 - 上表 Colocate「推权期间显存降低 `7.4–14.8 GB/卡`」仅指**权重同步窗口内**（省去重建全量训练通信组与整参聚合），**不代表整步训练的峰值显存必然下降**。
 - 固定双缓冲（默认 `128 MiB/槽`：Colocate 单机约 `516 MiB`、跨机 `≤772 MiB`）与 NIXL/UCX 及 CUDA IPC 上下文在训练和 Rollout 全生命周期**常驻不卸载**。如果作业的整步显存峰值原本落在 Actor 训练或 Rollout 阶段，开启 Shard P2P 可能使整步峰值小幅上升约 **`+0.5–1.5 GiB/卡`**。
-- 在 **Fully Async / Hybrid** 场景下，Live GPU 源跳过 `h2d_buf[2]` 且 Host-IPC Relay 纯 Follower 跳过 `rx_buf[2]`，同时免去了 Rollout 侧原生大块接收缓冲与 NCCL 广播峰值，实测 Rollout 节点 NVML 峰值反而普遍降低 **`0.9–3.8 GiB/卡`**（Actor 侧仅增加 `tx_buf[2]` 等少量常驻开销，约 `+0.2–0.3 GB/卡`）。
+- 在 **Fully Async / Hybrid** 场景下，缓冲分配遵循通用规则：仅**无同机 IPC 写入的纯跨机** Live GPU 源可省略 `h2d_buf[2]`（同机 Hybrid 或同时存在本地 IPC 与跨机写入的发送 rank 仍会按需分配 `h2d_buf[2]` 与 `tx_buf[2]`），仅作为 Host-IPC Relay 纯 Follower 的接收 rank 可省略 `rx_buf[2]`。同时因免去了 Rollout 侧原生大块接收缓冲与 NCCL 广播峰值，上述实测中 Rollout 节点 NVML 峰值普遍降低 **`0.9–3.8 GiB/卡`**（Actor 侧增加少量常驻缓冲开销，实测约 `+0.2–0.3 GB/卡`）。
 - 紧显存作业建议将 `--shard-p2p-staging-buffer-size` 调小至 `64` 或 `32`（跨机场景 `64 MiB/槽` 可比默认再省约 `384 MiB/卡`）。
 :::
 
@@ -136,7 +136,7 @@
 | 场景 | 建议 | 原因 |
 | --- | --- | --- |
 | **多机 / 百卡级 BF16 Colocate 或 Fully Async / Hybrid RL**（尤其 30B+ 稠密或 100B+ MoE） | **强烈建议开启** | 原生跨机全参聚合与广播随模型和引擎数快速膨胀；Shard P2P 结合 Host-IPC Relay 与多波次调度，实测可提速 `2.5×–20×`。 |
-| **Actor 与 Rollout 拓扑高度异构或开启 SGLang DP Attention**（如训练开 `PP/CP/TP/EP/ETP`，推理切分为多副本不同 `TP/EP/DP`） | **强烈建议开启** | 只传输重叠逻辑区间并在同机做 `1×` RDMA 去重扇出，消除接收端冗余传输与重切分开销（DP Attention 实测最高提速约 `10×`）。 |
+| **Actor 与 Rollout 拓扑高度异构或开启 SGLang DP Attention**（如训练开 `PP/CP/TP/EP/ETP`，推理切分为多副本不同 `TP/EP/DP`） | **强烈建议开启** | 只传输重叠逻辑区间并在同机做 `1×` RDMA 去重扇出，消除接收端冗余传输与重切分开销（DP Attention 相对首轮审计基线估算提速约 `10×`）。 |
 | **权重同步窗口显存紧张 / 推权期易 OOM** | **建议开启** | Colocate 同步窗口无需拉起全部训练 NCCL 组与整参 AllGather（省 `7–15 GB/卡`）；Fully Async Rollout 节点 NVML 峰值也可下降 `0.9–3.8 GiB/卡`。 |
 | **单机 8 卡小模型（如 ≤7B）或训练阶段已贴近 OOM 红线** | **按需评估** | 小模型原生推权本身耗时很短，常驻 `0.5–1.5 GiB/卡` 缓冲反而可能压缩训练显存余量；如需尝试建议先配 `--shard-p2p-staging-buffer-size 32` 或 `64`。 |
 

@@ -28,7 +28,7 @@ Add `--use-shard-p2p-weight-sync` to an existing CUDA Megatron (Colocate or Full
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--use-shard-p2p-weight-sync` | flag | `False` | Enable Shard P2P weight sync (supports Colocate, Fully Async, and Hybrid). If admission checks fail, Relax logs a warning and falls back to native weight sync automatically. |
-| `--shard-p2p-staging-buffer-size` | int | `128` | Per-slot staging buffer size in MiB (clamped to `>= 1`). Colocate resident staging footprint is roughly `4 × slot_size` intra-node (2-slot `h2d_buf` + 2-slot `rx_buf`) and `6 × slot_size` cross-node (adds 2-slot `tx_buf`); Fully Async cross-node live-GPU sources omit `h2d_buf` and pure Host-IPC Relay followers omit `rx_buf`, further reducing per-GPU footprint. |
+| `--shard-p2p-staging-buffer-size` | int | `128` | Per-slot staging buffer size in MiB (clamped to `>= 1`). Colocate resident staging footprint is roughly `4 × slot_size` intra-node (2-slot `h2d_buf` + 2-slot `rx_buf`) and `6 × slot_size` cross-node (adds 2-slot `tx_buf`); pure cross-node live-GPU sources (no same-host IPC writes) omit `h2d_buf` and pure Host-IPC Relay followers omit `rx_buf`, further reducing per-GPU footprint. |
 | `--check-shard-p2p-weight-consistency` | flag | `False` | On initial sync (`v=1`) only, captures 64-bit bitwise fingerprints from native Bridge export across all CUDA parameters (hybrid-device models skip host CPU tables untouched by direct P2P), releases non-essential NCCL groups before transfer to avoid memory stacking, and verifies zero bit mismatches; switches to the pure hot path from `v=2` onward. Recommended once per new model/topology, then disable for steady-state runs. |
 
 ### Advanced Tuning Environment Variables (Optional)
@@ -79,7 +79,7 @@ All knobs below use adaptive defaults and generally require no manual configurat
 
 - **Fast binding & uniform coverage verification**: Unified planning verifies gap-free coverage per `(replica_id, pp_rank)`, deduplicates homogeneous Rollout replica layouts, packs per-source slots in parallel across all Actor ranks from compact rank-0 `int64` write arrays, and accelerates cold-start binding via compact binary slot encoding and parallel async control RPCs.
 - **Adaptive RX lanes & multi-wave Incast staggering**: Partitions `rx_buf` into non-overlapping demand-weighted RX lanes so light senders do not waste receiver buffer capacity. On high fan-in clusters, splits cross-node transfers into staggered waves (`latin` host-level Latin square or `sender_grouped` H2D batching for Colocate) and caps per-buffer in-flight RDMA writes to prevent many-to-one Incast.
-- **Cross-rank deadlock prevention & fail-fast lifecycle**: Control-plane RPCs use bounded timeouts and broadcast errors across ranks; admission rejection or mode switches actively call `retire_rollout_engines` to release receiver buffers and SHM; mid-sync failures fail fast and reset bindings, while native PP-source conversion errors propagate at lockstep sync points to prevent cluster hangs.
+- **Cross-rank deadlock prevention & error propagation**: Control-plane RPCs use bounded timeouts and broadcast errors across ranks; admission rejection or mode switches actively call `retire_rollout_engines` to release receiver buffers and SHM; upon detecting a sync error, Shard P2P resets bindings and raises (if a receiver fails before completing scatter and drops a slot ACK, senders may first wait up to the no-progress timeout — `120 s` by default — before errors propagate across ranks); native PP-source conversion errors propagate at lockstep sync points to prevent cluster hangs.
 
 ### 4. SGLang DP Attention & VLM / Architecture Adapters
 
@@ -90,12 +90,12 @@ All knobs below use adaptive defaults and generally require no manual configurat
 
 ### Fully Async & Hybrid H20 End-to-End A/B Benchmarks
 
-Same hardware and training recipe, toggling only `--use-shard-p2p-weight-sync`, reporting full-boundary steady-state medians (`perf/update_weights_fully_async_time`, excluding the `v=1` audit step; all verified with `--check-shard-p2p-weight-consistency` with zero mismatches):
+Same hardware and training recipe, toggling only `--use-shard-p2p-weight-sync`, reporting full-boundary steady-state medians (`perf/update_weights_fully_async_time`, excluding the `v=1` audit step for Shard P2P; all verified with `--check-shard-p2p-weight-consistency` with zero mismatches; note: the DP Attention native baseline comes from the `v=1` audit baseline capture, which includes parameter zeroing, fingerprinting, and sync barrier, so its speedup is an estimate):
 
-| Mode & Model | Topology (Actor → Rollout) | Native Steady-State | Shard P2P Steady-State (Core Push) | Speedup | Direct Coverage / Bitwise Audit | Rollout NVML Peak (Opt vs Base) |
+| Mode & Model | Topology (Actor → Rollout) | Native Baseline | Shard P2P Steady-State (Core Push) | Speedup | Direct Coverage / Bitwise Audit | Rollout NVML Peak (Opt vs Base) |
 | --- | --- | :---: | :---: | :---: | :---: | :---: |
 | **Fully Async · Qwen3.5-35B-A3B** (16×H20 cross-node) | `TP4·DP2·EP8` → `4×TP2` | `6.294 s` | **`0.932 s`** (`0.711 s`) | **6.75×** | `99.92%` / `7,248` items, 0 errors | **`44.82`** vs `46.33 GiB` (`−1.51`) |
-| **Fully Async + DP Attn · Qwen3.5-35B-A3B** (16×H20 cross-node) | `TP4·DP2·EP8` → `2×TP4 (DP2·EP4)` | `9.59 s` | **`0.894 s`** (`0.675 s`) | **~10×** | `99.92%` / `7,248` items, 0 errors | `73.72 GiB` (with audit) |
+| **Fully Async + DP Attn · Qwen3.5-35B-A3B** (16×H20 cross-node) | `TP4·DP2·EP8` → `2×TP4 (DP2·EP4)` | `9.59 s` (`v=1` audit baseline) | **`0.894 s`** (`0.675 s`) | **~10× (est.)** | `99.92%` / `7,248` items, 0 errors | `73.72 GiB` (with audit) |
 | **Fully Async · Qwen3.5-27B** (16×H20 cross-node) | `TP4·DP2` → `4×TP2` | `1.923 s` | **`0.751 s`** (`0.549 s`) | **2.56×** | `99.97%` / `7,936` items, 0 errors | **`63.94`** vs `65.45 GiB` (`−1.51`) |
 | **Fully Async · Gemma-4-31B-it** (16×H20 cross-node) | `TP8` → `1×TP8` | `2.293 s` | **`0.871 s`** (`0.411 s`) | **2.63×** | `99.64%` / `4,816` items, 0 errors | **`31.50`** vs `35.25 GiB` (`−3.75`) |
 | **Hybrid VLM · Qwen3.5-27B** (8×H20 single-node) | `TP2·PP3` → `1×TP2` | `2.516 s` | **`0.642 s`** (`0.428 s`) | **3.92×** | `99.97%` / `1,984` items, 0 errors | **`69.50`** vs `70.42 GiB` (`−0.92`) |
@@ -127,7 +127,7 @@ Steady-state **pure weight-sync medians** (native `[Bridge Fast]` vs Shard P2P, 
 ::: warning Memory Savings vs. Resident Footprint Trade-Off
 - The Colocate `7.4–14.8 GB/GPU` reduction above applies **only during the weight-sync window** (by avoiding full training communicator reload and full-parameter AllGathers). It **does not guarantee lower full-step peak GPU memory**.
 - The fixed double buffers (at default `128 MiB/slot`: Colocate `~516 MiB` intra-node, `≤772 MiB` cross-node) plus NIXL/UCX and CUDA IPC contexts remain **resident across both training and Rollout without offloading**. If a job's full-step memory peak already occurs during Actor training or Rollout, enabling Shard P2P can raise peak memory by roughly **`+0.5–1.5 GiB/GPU`**.
-- In **Fully Async / Hybrid** mode, live-GPU sources omit `h2d_buf[2]` and pure Host-IPC Relay followers omit `rx_buf[2]`, while avoiding large native receive buffers and broadcast spikes; measured Rollout NVML peak memory typically drops by **`0.9–3.8 GiB/GPU`** (with only ~`+0.2–0.3 GB/GPU` resident `tx_buf[2]` overhead on Actor).
+- In **Fully Async / Hybrid** mode, staging allocation follows the general rule: only **pure cross-node** live-GPU sources (with no same-host IPC writes) omit `h2d_buf[2]` (single-node Hybrid or sender ranks with both local IPC and remote writes still allocate `h2d_buf[2]` and `tx_buf[2]` as needed), and pure Host-IPC Relay followers omit `rx_buf[2]`. Because Shard P2P also avoids large native receive buffers and broadcast spikes, measured Rollout NVML peaks in the table above dropped by **`0.9–3.8 GiB/GPU`** (with ~`+0.2–0.3 GB/GPU` measured Actor resident overhead).
 - For memory-constrained jobs, lower `--shard-p2p-staging-buffer-size` to `64` or `32` (`64 MiB/slot` saves ~`384 MiB/GPU` cross-node compared to default).
 :::
 
@@ -136,7 +136,7 @@ Steady-state **pure weight-sync medians** (native `[Bridge Fast]` vs Shard P2P, 
 | Scenario | Recommendation | Rationale |
 | --- | --- | --- |
 | **Multi-node / large-scale BF16 Colocate, Fully Async, or Hybrid RL** (especially 30B+ dense or 100B+ MoE) | **Strongly recommended** | Native cross-node AllGather and broadcast scale poorly with model and replica count; Shard P2P with Host-IPC Relay and multi-wave scheduling achieves `2.5×–20×` sync speedups. |
-| **Highly heterogeneous Actor/Rollout parallelism or SGLang DP Attention** (e.g., `PP/CP/TP/EP/ETP` on Actor vs. multi-replica different `TP/EP/DP` on Rollout) | **Strongly recommended** | Transfers only intersecting logical intervals with `1×` cross-node RDMA deduplication per host, eliminating redundant traffic and resharding overhead (~`10×` speedup observed under DP Attention). |
+| **Highly heterogeneous Actor/Rollout parallelism or SGLang DP Attention** (e.g., `PP/CP/TP/EP/ETP` on Actor vs. multi-replica different `TP/EP/DP` on Rollout) | **Strongly recommended** | Transfers only intersecting logical intervals with `1×` cross-node RDMA deduplication per host, eliminating redundant traffic and resharding overhead (~`10×` estimated speedup vs. `v=1` audit baseline under DP Attention). |
 | **OOM-prone or memory-tight sync windows** | **Recommended** | Cuts Colocate sync-window memory by `7–15 GB/GPU` (no full training NCCL reload or full-parameter AllGathers) and lowers Fully Async Rollout NVML peaks by `0.9–3.8 GiB/GPU`. |
 | **Small single-node models (e.g., ≤7B on 8 GPUs) or jobs right at the Actor-training OOM ceiling** | **Evaluate case by case** | Native sync is already fast on small models, while the `0.5–1.5 GiB/GPU` resident staging footprint can tighten training headroom; try `--shard-p2p-staging-buffer-size 32` or `64` if needed. |
 
