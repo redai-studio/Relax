@@ -2342,14 +2342,14 @@ def test_adaptive_rx_lanes_grouped_waves_and_h2d_coalescing() -> None:
     assert "ok" in het.direct_logical_params and "miss" in het.fallback_logical_params
 
 
-def test_multiplexed_shm_ring_and_mid_sync_abort_cascade(monkeypatch) -> None:
-    """Verify `MultiplexedIpcSignalChannel` >4x ring wrap + unlink and
-    `ABORT_SLOT_ID` cascading across receiver, relay follower, and sender."""
-    import time
-    from contextlib import nullcontext
+def test_multiplexed_shm_ring_and_control_sync(monkeypatch) -> None:
+    """Verify `MultiplexedIpcSignalChannel` >4x ring wrap + unlink,
+    `enable_replica_allgather=True` guard, and `control()` TP error sync."""
     from multiprocessing import shared_memory
 
-    from relax.distributed.checkpoint_service.backends.shard_p2p import schedule as sc
+    import torch.distributed as dist
+
+    from relax.backends.sglang import shard_p2p_loader as ldr
     from relax.distributed.checkpoint_service.backends.shard_p2p import staging as st
 
     srcs, name = list(range(0, 16, 2)), f"rmux_{uuid.uuid4().hex[:8]}"
@@ -2368,132 +2368,6 @@ def test_multiplexed_shm_ring_and_mid_sync_abort_cascade(monkeypatch) -> None:
     with pytest.raises(FileNotFoundError):
         shared_memory.SharedMemory(name=name, create=False)
 
-    fst = SimpleNamespace(wait_event=lambda _e: None, synchronize=lambda: None)
-    ev_fn = lambda: SimpleNamespace(record=lambda _s=None: None, query=lambda: True)
-    for attr, fn in (
-        ("Stream", lambda device=None: fst),
-        ("Event", ev_fn),
-        ("current_stream", lambda _d=None: fst),
-        ("stream", lambda _s=None: nullcontext()),
-    ):
-        monkeypatch.setattr(torch.cuda, attr, fn)
-    mk_p = lambda **kw: (
-        p := st.StagingPool(torch.device("cpu"), slot_bytes=1024, **kw),
-        setattr(p, "static_meta", torch.empty((2, 16, 7), dtype=torch.int64)),
-    )[0]
-    srx = sc.TransferSlot(0, 0, sc.SourceChunkSpec(0, (), 0), {}, (), (), {1: ()})
-    stx = sc.TransferSlot(0, 0, sc.SourceChunkSpec(0, (), 0), {1: ()}, (), (), {})
-    pool, f_pool, s_pool = mk_p(allocate_rx=False), mk_p(allocate_rx=False), mk_p(allocate_h2d=True)
-    pool._peer_names[0], inc = "actor-0", {"actor-0": [pack_notif(7, st.ABORT_SLOT_ID)]}
-    pool.agent = SimpleNamespace(
-        get_new_notifs=lambda: (dict(inc), inc.clear())[0],
-        send_notif=lambda *_a: None,
-        remove_remote_agent=lambda _p: None,
-    )
-    ashm = f"rabort_{uuid.uuid4().hex[:8]}"
-    lc = st.MultiplexedIpcSignalChannel(ashm, create=True, src_ranks=[0])
-    fc = st.MultiplexedIpcSignalChannel(ashm, create=False, src_ranks=[0])
-    aborted, t0 = [], time.monotonic()
-    ab_cb = lambda v: (aborted.append(v), lc.signal_ready(0, v, st.ABORT_SLOT_ID))
-    with pytest.raises(RuntimeError, match="aborted at v=7 by sender rank=0"):
-        st.run_receiver_slots_gpu(pool, [srx], 1, {}, version=7, abort_send=ab_cb, timeout_s=60.0)
-    fpoll = lambda: [(s, 1, v, sid) for s, v, sid in fc.poll_ready()]
-    with pytest.raises(RuntimeError, match="aborted at v=7 by relay leader rank=1"):
-        st.run_receiver_slots_gpu(f_pool, [srx], 2, {}, version=7, relay_in_signal_poll=fpoll, timeout_s=60.0)
-    with pytest.raises(RuntimeError, match="aborted at v=7 by local peer dst_rank=1"):
-        st.run_sender_slots_gpu(
-            s_pool, [stx], {}, version=7, local_ack_poll=lambda: [(1, 7, st.ABORT_SLOT_ID)], timeout_s=60.0
-        )
-    assert time.monotonic() - t0 < 2.0 and aborted == [7]
-    for obj in (fc, lc, pool, f_pool, s_pool):
-        obj.close()
-
-
-def test_nixl_poll_exception_rx_taint_shm_reaper_and_control_sync(monkeypatch, tmp_path) -> None:
-    """Regressions: no double-release on NIXL poll exception, RX pool tainted
-    on execute_sync failure, strict SHM reaper matching, and control() error
-    sync across TP ranks."""
-    from contextlib import nullcontext
-
-    import torch.distributed as dist
-
-    from relax.backends.sglang import shard_p2p_loader as ldr
-    from relax.distributed.checkpoint_service.backends.shard_p2p import schedule as sc
-    from relax.distributed.checkpoint_service.backends.shard_p2p import staging as st
-
-    # 1. NIXL poll: handle A DONE (released once), handle B raises -> A never double-released, pool tainted.
-    fst = SimpleNamespace(wait_event=lambda _e: None, synchronize=lambda: None)
-    ev_fn = lambda: SimpleNamespace(record=lambda _s=None: None, query=lambda: True)
-    for attr, fn in (
-        ("Stream", lambda device=None: fst),
-        ("Event", ev_fn),
-        ("current_stream", lambda _d=None: fst),
-        ("stream", lambda _s=None: nullcontext()),
-    ):
-        monkeypatch.setattr(torch.cuda, attr, fn)
-    released: list[str] = []
-    tx_pool = st.StagingPool(torch.device("cpu"), slot_bytes=1024, allocate_h2d=True)
-    tx_pool.static_meta = torch.empty((2, 16, 7), dtype=torch.int64)
-    tx_pool._peer_names = {1: "p1", 2: "p2"}
-    tx_pool.agent = SimpleNamespace(
-        get_new_notifs=lambda: {},
-        check_xfer_state=lambda h: "DONE" if h == "hA" else (_ for _ in ()).throw(RuntimeError("ucx err")),
-        release_xfer_handle=lambda h: released.append(h),
-        remove_remote_agent=lambda _p: None,
-    )
-    handles = iter([("hA", True), ("hB", True)])
-    monkeypatch.setattr(tx_pool, "post_rdma_write", lambda *_a, **_k: next(handles))
-    rw = (sc.PeerWriteOp(0, 1, 0, 0, 16), sc.PeerWriteOp(0, 2, 16, 0, 16))
-    sl = sc.TransferSlot(0, 0, sc.SourceChunkSpec(0, (), 0), {}, (), rw, {})
-    with pytest.raises(RuntimeError, match="ucx err"):
-        st.run_sender_slots_gpu(tx_pool, [sl], {}, version=1, timeout_s=5.0)
-    assert released == ["hA"] and tx_pool.tainted is True
-
-    # 1b. TX post_rdma_write exception during agent.transfer() must taint pool (unknown in-flight DMA).
-    tx2 = st.StagingPool(torch.device("cpu"), slot_bytes=1024, allocate_h2d=True)
-    tx2.tx_bufs = [torch.zeros(64, dtype=torch.uint8), torch.zeros(64, dtype=torch.uint8)]
-    tx2._peer_names, tx2._peer_rx_ptrs = {1: "p1"}, {1: (4096, 8192, 0)}
-    tx2.agent = SimpleNamespace(
-        get_xfer_descs=lambda *_a: "d",
-        initialize_xfer=lambda *_a, **_k: "hT",
-        transfer=lambda _h: (_ for _ in ()).throw(RuntimeError("tx submit err")),
-    )
-    with pytest.raises(RuntimeError, match="tx submit err"):
-        tx2.post_rdma_write(1, 0, 0, 0, 16, version=1, slot_id=0)
-    assert tx2.tainted is True
-
-    # 2. Receiver _handle_execute_sync failure taints RX pool and blocks reuse until rebind.
-    rx_m = torch.nn.Linear(4, 4, bias=False).to(torch.bfloat16)
-    rx_pool = st.StagingPool(torch.device("cpu"), slot_bytes=1024, allocate_rx=True)
-    rx_m._relax_shard_p2p_state = ldr._ShardP2PReceiverState(
-        pool=rx_pool, rollout_rank=0, tp_rank=0, pp_rank=0, replica_id=0, identity={}, slots=(sl,)
-    )
-    monkeypatch.setattr(
-        ldr, "run_receiver_slots_gpu", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("rx fail"))
-    )
-    with pytest.raises(RuntimeError, match="rx fail"):
-        ldr._handle_execute_sync(rx_m, {"version": 1})
-    assert rx_pool.tainted is True
-    with pytest.raises(RuntimeError, match="tainted"):
-        ldr._handle_execute_sync(rx_m, {"version": 2})
-
-    # 3. SHM reaper uses strict rsp_ fullmatch and skips Linux when PID namespace token is unavailable.
-    monkeypatch.setattr(st, "_pidns_token", lambda: "1234abcd")
-    (tmp_path / "rmcache_p99999999_state").write_bytes(b"keep")
-    (tmp_path / "rsp_mabcdef_n00000000_p99999999_0_1").write_bytes(b"other_ns")
-    (tmp_path / "rsp_mabcdef_n1234abcd_p99999999_0_1").write_bytes(b"dead")
-    monkeypatch.setattr(st.os, "kill", lambda _pid, _sig: (_ for _ in ()).throw(ProcessLookupError()))
-    assert st.reap_dead_pid_shm_files(str(tmp_path)) == 1
-    assert (tmp_path / "rmcache_p99999999_state").exists()
-    assert (tmp_path / "rsp_mabcdef_n00000000_p99999999_0_1").exists()
-    assert not (tmp_path / "rsp_mabcdef_n1234abcd_p99999999_0_1").exists()
-    (tmp_path / "rsp_mabcdef_n_p99999999_0_1").write_bytes(b"empty_ns")
-    monkeypatch.setattr(st.sys, "platform", "linux")
-    monkeypatch.setattr(st, "_pidns_token", lambda: "")
-    assert st.reap_dead_pid_shm_files(str(tmp_path)) == 0
-    assert (tmp_path / "rsp_mabcdef_n_p99999999_0_1").exists()
-
-    # 4. control() coordinates worker error across TP ranks via all_gather_object, and replica allgather fails fast.
     drv = ColocateShardP2PDriver(
         rank=0, local_rank=0, world_size=1, gloo_group=None, slot_bytes=1024, device=torch.device("cpu")
     )

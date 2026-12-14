@@ -1,12 +1,10 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""CPU unit tests for Shard P2P `fully_async` / `hybrid`, host-IPC relay, VLM /
-Gemma-4 / DP-Attention adapters, and frozen PLE HF preload."""
+"""CPU unit tests for Shard P2P `fully_async` / `hybrid`, host-IPC relay, and
+VLM / Gemma-4 / DP-Attention adapters."""
 
 from __future__ import annotations
 
 import json
-import re
-import struct
 import sys
 import types
 import uuid
@@ -17,10 +15,6 @@ import pytest
 import torch
 
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
-from relax.backends.megatron.weight_update.qwen_ple_filter import (
-    QWEN_PLE_TABLE_PATTERN,
-    try_preload_frozen_ple_on_rollout,
-)
 from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
 from relax.backends.sglang import shard_p2p_loader as ldr
 from relax.backends.sglang.tp_shard_adapters import needs_native_refresh, target_parameter
@@ -409,57 +403,19 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
 
     assert inspect.signature(device_direct.RolloutEngine.make_request).parameters["timeout"].default is None
 
-    # Consistency audit at v=1 must skip PLE HF preload so native baseline runs cleanly.
-    ple_called = []
-    from relax.backends.megatron.weight_update import qwen_ple_filter as qpf
-
-    monkeypatch.setattr(qpf, "try_preload_frozen_ple_on_rollout", lambda **_k: (ple_called.append(1), True)[1])
-    be.param_filter.patterns.append(re.compile(QWEN_PLE_TABLE_PATTERN))
-    be.args.check_shard_p2p_weight_consistency, be.weight_version = True, 1
-    be._use_shard_p2p, be.rollout_engines = True, {0: _make_engine(info)}
-    be._shard_p2p_bound_signature, be._shard_p2p_active_topology_signature = None, frozenset({"audit"})
-    monkeypatch.setattr(cd, "verify_consistency_fingerprints", noop)
-    be._update_weights_via_shard_p2p(rollout_only=True, pbar=None)
-    assert ple_called == []
-    be.args.check_shard_p2p_weight_consistency = False
-
-    # 1. Timeout during plan_and_bind must fail hard (no retire, no native fallback).
-    nat, et = [], _make_engine({})
+    # plan_and_bind failure resets bound signature and fails fast without silent native fallback.
+    et = _make_engine({})
     be._use_shard_p2p, be._shard_p2p_active_topology_signature, be.rollout_engines = True, frozenset({"t1"}), {0: et}
     monkeypatch.setattr(
         cd.ColocateShardP2PDriver,
         "plan_and_bind",
-        lambda self, **_k: (_ for _ in ()).throw(cd.ShardP2PRpcTimeoutError("rpc timeout")),
+        lambda self, **_k: (_ for _ in ()).throw(RuntimeError("plan boom")),
     )
-    monkeypatch.setattr(be, "_run_distributed_weight_passes", lambda **kw: nat.append(kw))
-    with pytest.raises(cd.ShardP2PRpcTimeoutError, match="rpc timeout"):
+    with pytest.raises(RuntimeError, match="plan boom"):
         be._update_weights_via_shard_p2p(rollout_only=True, pbar=None)
-    assert nat == [] and not any(op_of(pl) == "retire" for _, pl in et.requests_log)
+    assert be._shard_p2p_bound_signature is None
 
-    # 2. Clean non-timeout plan_and_bind error with unconfirmed or empty-ACK retire must fail hard.
-    for e_bad in (_make_engine({}, fail_retire=True), _make_engine({}, empty_retire=True)):
-        e0 = _make_engine({})
-        be._use_shard_p2p, be._shard_p2p_active_topology_signature, be.rollout_engines = (
-            True,
-            frozenset({"s3"}),
-            {0: e0, 1: e_bad},
-        )
-        monkeypatch.setattr(
-            cd.ColocateShardP2PDriver, "plan_and_bind", lambda self, **_k: (_ for _ in ()).throw(RuntimeError("UCX"))
-        )
-        with pytest.raises(RuntimeError, match="retire did not confirm"):
-            be._update_weights_via_shard_p2p(rollout_only=True, pbar=None)
-        assert nat == [] and any(op_of(pl) == "retire" for _, pl in e0.requests_log)
-
-    # 3. Clean non-timeout plan_and_bind error with all engines confirming retire falls back cleanly.
-    e0_ok, e1_ok = _make_engine({}), _make_engine({})
-    be.rollout_engines, be._shard_p2p_active_topology_signature = {0: e0_ok, 1: e1_ok}, frozenset({"s4"})
-    be._update_weights_via_shard_p2p(rollout_only=True, pbar=None)
-    assert be._use_shard_p2p is False and be._shard_p2p_driver is None and len(nat) == 1
-    assert any(op_of(pl) == "retire" for _, pl in e0_ok.requests_log)
-    assert any(op_of(pl) == "retire" for _, pl in e1_ok.requests_log)
-
-    # 4. PP-stage source failure (including deferred convert() error) propagates via _sync_pp_src_action.
+    # PP-stage source failure (including deferred convert() error) propagates via _sync_pp_src_action.
     monkeypatch.undo()
     sync_ctxs: list[str] = []
     be._bridge_converter.convert = lambda _n, _p: (_ for _ in ()).throw(RuntimeError("conv boom"))
@@ -919,102 +875,3 @@ def test_dp_attention_qwen4_exp_disjoint_fused_storage_and_host_dedup() -> None:
         g_sl = [t[ar * (s // atp) : (ar + 1) * (s // atp)] for t, s in zip(gdn, (*qkvz_sz, *ba_sz), strict=True)]
         assert torch.equal(models[r]._fused_in_proj_weight, torch.cat(g_sl, 0))
         assert torch.equal(models[r].lm_head.weight.data, gold["lm_head.weight"][r * lmp : (r + 1) * lmp])
-
-
-def test_frozen_ple_hf_direct_preload_bit_exact_and_mismatch_fallback(tmp_path) -> None:
-    """Verified direct HF safetensors preload for frozen PLE: bit-exact across
-    multi-file shards & pad zeroing, plus preflight mismatch & S3 fallback."""
-    torch.manual_seed(2026)
-    rows, dim, nsh, rtp = 104, 16, 8, 8
-    full = torch.randn((rows, dim), dtype=torch.bfloat16)
-    ssz, rpr, wmap = rows // nsh, rows // rtp, {}
-    for fi in range(2):
-        fn, hdr, blobs, off = f"model-0000{fi + 1}-of-00002.safetensors", {}, [], 0
-        for si in range(fi * 4, (fi + 1) * 4):
-            k = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{si}.weight"
-            raw = full[si * ssz : (si + 1) * ssz].contiguous().view(torch.uint8).numpy().tobytes()
-            hdr[k], wmap[k] = {"dtype": "BF16", "shape": [ssz, dim], "data_offsets": [off, off + len(raw)]}, fn
-            blobs.append(raw)
-            off += len(raw)
-        hb = json.dumps(hdr, separators=(",", ":")).encode()
-        (tmp_path / fn).write_bytes(struct.pack("<Q", len(hb)) + hb + b"".join(blobs))
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wmap}))
-
-    def _ple(s: int, e: int, pad: int = 0) -> torch.nn.Module:
-        emb, wrap, ple, l0, l1, body, m = (torch.nn.Module() for _ in range(7))
-        emb.org_vocab_size, emb.shard_indices = rows, NS(org_vocab_start_index=s, org_vocab_end_index=e)
-        emb.weight = torch.nn.Parameter(
-            torch.full((e - s + pad, dim), -99.0, dtype=torch.bfloat16), requires_grad=False
-        )
-        wrap.ngram_embedding, ple.ple_embedding, l1.ple = emb, wrap, ple
-        body.layers, m.model, m.config = torch.nn.ModuleList([l0, l1]), body, NS(text_config=NS(split_ngram_parts=nsh))
-        return m
-
-    models = [_ple(r * rpr, (r + 1) * rpr, pad=(3 if r == rtp - 1 else 0)) for r in range(rtp)]
-    disp = lambda cmd, _c: [
-        [ldr._handle_load_frozen_ple_from_hf(m, ldr.decode_command(cmd), tp_rank=r) for r, m in enumerate(models)]
-    ]
-    meg = "language_model.decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight"
-
-    def _run(ckpt: str, tbl: torch.Tensor, custom_disp=None):
-        pf = WeightSyncFilter(NS(train_backend="megatron", qwen_ple_skip_frozen_sync=False), [])
-        pf.patterns.append(re.compile(QWEN_PLE_TABLE_PATTERN))
-        kw = dict(param_filter=pf, consumers=("rollout",), hf_checkpoint=ckpt, local_weights=[(meg, tbl)])
-        ok = try_preload_frozen_ple_on_rollout(
-            **kw,
-            tp_rank=0,
-            tp_size=1,
-            rank=0,
-            gloo_group=None,
-            dispatch_control=custom_disp or disp,
-            rollout_tp_size=rtp,
-        )
-        return ok, pf
-
-    # Boundary row mismatch fails fast in preflight without touching target weights.
-    bad = full.clone()
-    bad[0] += 1.0
-    ok_b, pf_b = _run(str(tmp_path), bad)
-    assert ok_b is False and pf_b.active is False
-    assert torch.all(models[0].model.layers[1].ple.ple_embedding.ngram_embedding.weight == -99.0)
-    # Non-boundary interior row flip (row 1) bypasses preflight but is caught by 100% chunk BLAKE2b.
-    bad_mid = full.clone()
-    bad_mid[1] += 1.0
-    ok_mid, pf_mid = _run(str(tmp_path), bad_mid)
-    assert ok_mid is False and pf_mid.active is False and "rollout" not in pf_mid.completed
-    # Unconfirmed control RPC errors (timeout or transport exception) must propagate instead of silently falling back.
-    with pytest.raises(cd.ShardP2PRpcTimeoutError):
-        _run(str(tmp_path), full, custom_disp=lambda _c, _ctx: (_ for _ in ()).throw(cd.ShardP2PRpcTimeoutError("t")))
-    with pytest.raises(RuntimeError, match="conn reset"):
-        _run(str(tmp_path), full, custom_disp=lambda _c, _ctx: (_ for _ in ()).throw(RuntimeError("conn reset")))
-    # Prime-factor row counts must stay bounded in _ple_aligned_spans while preserving Rollout TP alignment.
-    from relax.backends.megatron.weight_update.qwen_ple_filter import _ple_aligned_spans
-
-    prime_rows = 16 * 524287
-    _, p_spans = _ple_aligned_spans(prime_rows, prime_rows, row_bytes=256, rollout_tp_size=8)
-    assert len(p_spans) <= 128 and p_spans[0][0] == 0 and p_spans[-1][1] == prime_rows
-    assert all(p_spans[i][1] == p_spans[i + 1][0] for i in range(len(p_spans) - 1))
-    assert any(hi == prime_rows // 8 for _, hi in p_spans)
-    # Non-uniform HF shard row count (all 8 shards present, shard_0 shortened by 1 row) must be rejected cleanly.
-    bad_dir = tmp_path / "bad_shards"
-    bad_dir.mkdir()
-    bhdr, bblobs, bwmap, boff = {}, [], {}, 0
-    for si in range(nsh):
-        k = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{si}.weight"
-        part = full[: ssz - 1] if si == 0 else full[si * ssz : (si + 1) * ssz]
-        raw = part.contiguous().view(torch.uint8).numpy().tobytes()
-        bhdr[k] = {"dtype": "BF16", "shape": [part.shape[0], dim], "data_offsets": [boff, boff + len(raw)]}
-        bwmap[k] = "bad.safetensors"
-        bblobs.append(raw)
-        boff += len(raw)
-    hb0 = json.dumps(bhdr, separators=(",", ":")).encode()
-    (bad_dir / "bad.safetensors").write_bytes(struct.pack("<Q", len(hb0)) + hb0 + b"".join(bblobs))
-    (bad_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": bwmap}))
-    assert _run(str(bad_dir), full)[0] is False
-    assert _run("s3://bucket/model", full)[0] is False
-    # Bit-exact match activates filter for this step without prematurely committing completed.
-    ok, pf_ok = _run(str(tmp_path), full)
-    assert ok is True and pf_ok.active is True and "rollout" not in pf_ok.completed
-    for r, m in enumerate(models):
-        w = m.model.layers[1].ple.ple_embedding.ngram_embedding.weight.data
-        assert torch.equal(w[:rpr], full[r * rpr : (r + 1) * rpr]) and (r < rtp - 1 or torch.all(w[rpr:] == 0))

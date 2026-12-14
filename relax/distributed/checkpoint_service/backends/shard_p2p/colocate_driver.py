@@ -11,7 +11,7 @@ import time
 import uuid
 import zlib
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -38,12 +38,9 @@ from .schedule import (
     plan_global_writes,
 )
 from .staging import (
-    ABORT_SLOT_ID,
     LocalIpcSignalChannel,
     StagingPool,
     make_shm_name,
-    pack_notif,
-    reap_dead_pid_shm_files,
     run_sender_slots_gpu,
 )
 from .topology import EndpointIdentity
@@ -52,92 +49,28 @@ from .topology import EndpointIdentity
 logger = get_logger(__name__)
 
 
-class ShardP2PRpcTimeoutError(TimeoutError):
-    """Raised uniformly across Actor ranks when a Rollout control RPC times out
-    and engine completion cannot be confirmed."""
-
-
-_TIMEOUT_ERR_PREFIX = "[SHARD_P2P_RPC_TIMEOUT] "
-
-
-def _is_timeout_exception(exc: BaseException) -> bool:
-    cur: BaseException | None = exc
-    seen: set[int] = set()
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if isinstance(cur, TimeoutError) or "timeout" in type(cur).__name__.lower():
-            return True
-        cur = getattr(cur, "cause", None) or cur.__cause__ or cur.__context__
-    return False
-
-
-def _format_rpc_error(exc: BaseException) -> str:
-    msg = str(exc) or type(exc).__name__
-    if msg.startswith(_TIMEOUT_ERR_PREFIX):
-        return msg
-    return f"{_TIMEOUT_ERR_PREFIX}{msg}" if _is_timeout_exception(exc) else msg
-
-
 def _raise_if_any_rank_failed(error: str | None, group: Any, context: str) -> None:
     """Propagate a local failure across all Actor ranks so no peer hangs at a
     collective barrier."""
     if group is None or not dist.is_initialized():
         if error is not None:
-            if error.startswith(_TIMEOUT_ERR_PREFIX):
-                raise ShardP2PRpcTimeoutError(f"{context}: {error[len(_TIMEOUT_ERR_PREFIX) :]}")
             raise RuntimeError(f"{context}: {error}")
         return
     gathered: list[str | None] = [None] * dist.get_world_size(group=group)
     dist.all_gather_object(gathered, error, group=group)
-    is_timeout = any(msg is not None and msg.startswith(_TIMEOUT_ERR_PREFIX) for msg in gathered)
-    failures = [
-        f"rank {rank}: {msg[len(_TIMEOUT_ERR_PREFIX) :] if msg.startswith(_TIMEOUT_ERR_PREFIX) else msg}"
-        for rank, msg in enumerate(gathered)
-        if msg is not None
-    ]
+    failures = [f"rank {rank}: {msg}" for rank, msg in enumerate(gathered) if msg is not None]
     if failures:
-        exc_cls = ShardP2PRpcTimeoutError if is_timeout else RuntimeError
-        raise exc_cls(f"{context}: {'; '.join(failures)}")
+        raise RuntimeError(f"{context}: {'; '.join(failures)}")
 
 
 def _sync_wave_barrier(error: str | None, group: Any) -> bool:
     """Synchronize all Actor ranks between grouped RX waves and return True if
-    any rank hit an error (so callers can abort remaining waves cleanly)."""
+    any rank hit an error."""
     if group is None or not dist.is_initialized():
         return error is not None
     flag = torch.tensor([1 if error is not None else 0], dtype=torch.int32, device="cpu")
     dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
     return bool(flag.item())
-
-
-def _bounded_ray_wait(
-    futures: Sequence[Any],
-    timeout_s: float | None,
-    *,
-    context: str,
-) -> tuple[list[Any], str | None]:
-    """Enforce bounded waiting on Ray ObjectRefs without silently falling back
-    to unbounded `ray.get()` if `ray.wait()` itself fails."""
-    pending = list(futures)
-    if timeout_s is None or not pending:
-        return pending, None
-    try:
-        import ray
-    except Exception:
-        return pending, None
-    if not all(isinstance(fut, ray.ObjectRef) for fut in pending):
-        return pending, None
-    try:
-        ready, timed_out = ray.wait(pending, num_returns=len(pending), timeout=max(0.0, float(timeout_s)))
-    except Exception as exc:
-        return [], f"{_TIMEOUT_ERR_PREFIX}{context} ray.wait failed ({type(exc).__name__}: {exc})"
-    err: str | None = None
-    if timed_out:
-        err = (
-            f"{_TIMEOUT_ERR_PREFIX}Timed out waiting for {len(timed_out)}/{len(futures)} "
-            f"{context} after {timeout_s:.1f}s"
-        )
-    return list(ready), err
 
 
 def _wait_all_futures(
@@ -147,10 +80,20 @@ def _wait_all_futures(
     parse_replies: bool = True,
     timeout_s: float | None = None,
 ) -> tuple[list[list[dict[str, Any]]], str | None]:
-    """Await every submitted future individually so one failure never leaves
-    sibling receivers un-awaited, preserving the first error and enforcing an
-    optional bounded deadline for Ray ObjectRefs."""
-    pending, first_error = _bounded_ray_wait(futures, timeout_s, context="Shard P2P control RPC(s)")
+    """Await submitted futures individually with an optional bounded Ray wait."""
+    pending = list(futures)
+    first_error: str | None = None
+    if timeout_s is not None and pending:
+        try:
+            import ray
+
+            if all(isinstance(fut, ray.ObjectRef) for fut in pending):
+                ready, timed_out = ray.wait(pending, num_returns=len(pending), timeout=max(0.0, float(timeout_s)))
+                pending = list(ready)
+                if timed_out:
+                    first_error = f"Timed out waiting for {len(timed_out)}/{len(futures)} Shard P2P RPC(s) after {timeout_s:.1f}s"
+        except Exception as exc:
+            return [], f"Shard P2P ray.wait failed: {type(exc).__name__}: {exc}"
     replies: list[list[dict[str, Any]]] = []
     for fut in pending:
         try:
@@ -159,11 +102,8 @@ def _wait_all_futures(
                 for item in res:
                     replies.append(_parse_control_reply(item))
         except Exception as exc:
-            err = _format_rpc_error(exc)
-            if first_error is None or (
-                err.startswith(_TIMEOUT_ERR_PREFIX) and not first_error.startswith(_TIMEOUT_ERR_PREFIX)
-            ):
-                first_error = err
+            if first_error is None:
+                first_error = str(exc) or type(exc).__name__
     return replies, first_error
 
 
@@ -175,31 +115,19 @@ def _dispatch_control_rpcs(
     rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]] | None,
     timeout_s: float | None = 300.0,
 ) -> tuple[list[list[dict[str, Any]]], str | None]:
-    """Dispatch `(engine, cmd)` control RPCs concurrently (draining partial
-    futures on launch error) or sequentially when no async launcher is
-    supplied."""
     if async_rpc_launcher is not None and rpc_waiter is not None:
         futures: list[Any] = []
         try:
             for engine, cmd in cmds:
                 futures.append(async_rpc_launcher(engine, cmd))
         except Exception as exc:
-            _, drain_err = _wait_all_futures(
-                futures, rpc_waiter, parse_replies=False, timeout_s=min(15.0, timeout_s or 15.0)
-            )
-            err = _format_rpc_error(exc)
-            if (
-                drain_err is not None
-                and drain_err.startswith(_TIMEOUT_ERR_PREFIX)
-                and not err.startswith(_TIMEOUT_ERR_PREFIX)
-            ):
-                err = f"{_TIMEOUT_ERR_PREFIX}{err}; {drain_err[len(_TIMEOUT_ERR_PREFIX) :]}"
-            return [], err
+            _wait_all_futures(futures, rpc_waiter, parse_replies=False, timeout_s=min(15.0, timeout_s or 15.0))
+            return [], str(exc) or type(exc).__name__
         return _wait_all_futures(futures, rpc_waiter, parse_replies=True, timeout_s=timeout_s)
     try:
         return [_parse_control_reply(rpc_caller(engine, cmd)) for engine, cmd in cmds], None
     except Exception as exc:
-        return [], _format_rpc_error(exc)
+        return [], str(exc) or type(exc).__name__
 
 
 def retire_rollout_engines(
@@ -208,51 +136,21 @@ def retire_rollout_engines(
     rpc_waiter: Callable[[Sequence[Any]], Any],
     *,
     timeout_s: float = 15.0,
-    expected_worker_counts: Sequence[int] | None = None,
-) -> bool:
-    """Bounded-timeout `retire` fan-out releasing Rollout `rx_buf`/SHM before
-    native fallback.
-
-    Returns ``True`` only when every engine was launched, returned before
-    ``timeout_s``, and every worker explicitly acknowledged ``retired=True``
-    (matching ``expected_worker_counts`` when supplied); returns ``False``
-    otherwise (never raises).
-    """
+) -> None:
+    """Best-effort bounded-timeout `retire` fan-out releasing Rollout `rx_buf`/SHM."""
     if not engines:
-        return True
+        return
     retire_cmd = encode_command("retire")
-    refs: list[tuple[Any, int | None]] = []
-    all_ok = True
-    for idx, eng in enumerate(engines):
-        exp_cnt = int(expected_worker_counts[idx]) if expected_worker_counts is not None else None
+    refs = []
+    for eng in engines:
         try:
-            refs.append((rpc_launcher(eng, retire_cmd), exp_cnt))
-        except Exception:
-            all_ok = False
-    if not refs:
-        return False
-    raw_refs = [r for r, _ in refs]
-    exp_by_id = {id(r): exp_cnt for r, exp_cnt in refs}
-    ready_refs, wait_err = _bounded_ray_wait(raw_refs, timeout_s, context="Shard P2P retire RPC(s)")
-    if wait_err is not None:
-        all_ok = False
-        logger.warning("%s; abandoning hung refs", wait_err[len(_TIMEOUT_ERR_PREFIX) :])
-    for ref in ready_refs:
-        try:
-            res = rpc_waiter([ref])
-            if not isinstance(res, Sequence) or not res:
-                all_ok = False
-                continue
-            replies = _parse_control_reply(res[0])
-            exp_cnt = exp_by_id.get(id(ref))
-            if not replies or (exp_cnt is not None and len(replies) != exp_cnt):
-                all_ok = False
-                continue
-            if not all(isinstance(rep, Mapping) and rep.get("retired") is True for rep in replies):
-                all_ok = False
-        except Exception:
-            all_ok = False
-    return all_ok
+            refs.append(rpc_launcher(eng, retire_cmd))
+        except Exception as exc:
+            logger.warning("Shard P2P retire launch failed: %s", exc)
+    if refs:
+        _, err = _wait_all_futures(refs, rpc_waiter, parse_replies=False, timeout_s=timeout_s)
+        if err is not None:
+            logger.warning("Shard P2P retire warning: %s", err)
 
 
 def validate_shard_p2p_server_infos(
@@ -293,120 +191,6 @@ def validate_shard_p2p_server_infos(
     ):
         return f"receiver missing {SHARD_P2P_LOADER} in custom_weight_loader"
     return None
-
-
-def handle_plan_and_bind_failure(
-    exc: Exception,
-    *,
-    engines: Sequence[Any],
-    gpu_counts: Sequence[int],
-    rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any],
-    rpc_waiter: Callable[[Sequence[Any]], Any],
-    rank: int,
-    gloo_group: Any,
-    label: str,
-) -> None:
-    """Coordinate `plan_and_bind` failure across all Actor ranks: fail hard on
-    RPC timeout or unconfirmed Rollout retire; return cleanly only when every
-    engine confirmed retire so caller may fall back to native sync."""
-    if isinstance(exc, ShardP2PRpcTimeoutError):
-        if rank == 0:
-            logger.error(
-                "[%s] plan_and_bind timed out (%s); aborting instead of falling back onto potentially hung engines",
-                label,
-                exc,
-            )
-        raise exc
-    retired_ok = True
-    if rank == 0:
-        logger.warning(
-            "[%s] plan_and_bind failed (%s); retiring Rollout Shard P2P state before native fallback",
-            label,
-            exc,
-        )
-        retired_ok = retire_rollout_engines(
-            engines,
-            rpc_launcher,
-            rpc_waiter,
-            timeout_s=15.0,
-            expected_worker_counts=gpu_counts if len(gpu_counts) == len(engines) else None,
-        )
-    if dist.is_initialized() and gloo_group is not None:
-        retire_box = [retired_ok]
-        dist.broadcast_object_list(retire_box, src=0, group=gloo_group)
-        retired_ok = bool(retire_box[0])
-    if not retired_ok:
-        raise RuntimeError(
-            f"[{label}] plan_and_bind failed ({exc}) and Rollout retire did not confirm on all engines"
-        ) from exc
-
-
-def maybe_preload_frozen_ple(
-    *,
-    args: Any,
-    run_consistency_audit: bool,
-    param_filter: Any,
-    consumers: Sequence[str],
-    local_weights_fn: Callable[[], Iterable[tuple[str, torch.Tensor]]],
-    parallel_coords: tuple[int, ...] | None,
-    engines: Sequence[Any],
-    gpu_counts: Sequence[int],
-    rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any],
-    rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]],
-    rank: int,
-    gloo_group: Any,
-    bridge_converter: Any = None,
-    label: str = "Shard P2P",
-) -> frozenset[str]:
-    """Shared Colocate/Async orchestration for verified full-table frozen PLE
-    HF preload (lazily enumerating local weights only when bootstrap is
-    globally needed)."""
-    if (
-        run_consistency_audit
-        or param_filter is None
-        or not bool(getattr(param_filter, "patterns", ()))
-        or not callable(getattr(param_filter, "needs_bootstrap", None))
-        or getattr(args, "use_megatron_fsdp", False)
-    ):
-        return frozenset()
-
-    from relax.backends.megatron.weight_update.qwen_ple_filter import try_preload_frozen_ple_on_rollout
-
-    ple_timeout_s = float(os.environ.get("RELAX_SHARD_P2P_PLE_LOAD_TIMEOUT_S", "600"))
-
-    def _call_ple_control_all(cmd: list[tuple[str, torch.Tensor]], context: str) -> list[list[dict[str, Any]]]:
-        return dispatch_control_all(
-            engines,
-            cmd,
-            rank=rank,
-            gloo_group=gloo_group,
-            rpc_launcher=rpc_launcher,
-            rpc_waiter=rpc_waiter,
-            context=context,
-            timeout_s=ple_timeout_s,
-        )
-
-    coords = parallel_coords or (0, 0, 0, 0, 1, 0, 1, 0)
-    rollout_tp_size = getattr(args, "sglang_tp_size", None) or getattr(args, "rollout_num_gpus_per_engine", None)
-    preloaded_names: set[str] = set()
-    if try_preload_frozen_ple_on_rollout(
-        param_filter=param_filter,
-        consumers=consumers,
-        hf_checkpoint=getattr(args, "hf_checkpoint", None),
-        local_weights=local_weights_fn,
-        tp_rank=coords[3],
-        tp_size=coords[4],
-        rank=rank,
-        gloo_group=gloo_group,
-        dispatch_control=_call_ple_control_all,
-        bridge_converter=bridge_converter,
-        rollout_tp_size=rollout_tp_size,
-        expected_engine_gpu_counts=gpu_counts if len(gpu_counts) == len(engines) else None,
-        out_preloaded_names=preloaded_names,
-        label=label,
-    ):
-        return frozenset(preloaded_names)
-    return frozenset()
 
 
 def _parse_control_reply(response: Mapping[str, Any] | None) -> list[dict[str, Any]]:
@@ -525,7 +309,7 @@ class ColocateShardP2PDriver:
         if self.pool is not None:
             has_h2d = self.pool.h2d_buf is not None
             has_tx = bool(self.pool.tx_bufs)
-            if not self.pool.tainted and (not need_h2d or has_h2d) and (not need_tx or has_tx):
+            if (not need_h2d or has_h2d) and (not need_tx or has_tx):
                 return self.pool
             need_h2d = need_h2d or has_h2d
             need_tx = need_tx or has_tx
@@ -666,7 +450,7 @@ class ColocateShardP2PDriver:
                         rollout_replies.extend(replies)
                         base_rank += len(replies)
             except Exception as exc:
-                init_error = _format_rpc_error(exc)
+                init_error = str(exc) or type(exc).__name__
 
         _raise_if_any_rank_failed(init_error, self.gloo_group, "Shard P2P init_endpoint failed")
 
@@ -785,10 +569,6 @@ class ColocateShardP2PDriver:
                         rpc_waiter=rpc_waiter,
                     )
                     if prep_err is not None:
-                        if prep_err.startswith(_TIMEOUT_ERR_PREFIX):
-                            raise ShardP2PRpcTimeoutError(
-                                f"prepare_rx_and_relay failed: {prep_err[len(_TIMEOUT_ERR_PREFIX) :]}"
-                            )
                         raise RuntimeError(f"prepare_rx_and_relay failed: {prep_err}")
                     prep_replies = [rep for rep_list in per_eng for rep in rep_list]
                     for rep in prep_replies:
@@ -824,7 +604,7 @@ class ColocateShardP2PDriver:
                 )
                 del global_plan
             except Exception as exc:
-                plan_error = _format_rpc_error(exc)
+                plan_error = str(exc) or type(exc).__name__
 
         _raise_if_any_rank_failed(plan_error, self.gloo_group, "Shard P2P schedule planning failed")
 
@@ -905,7 +685,6 @@ class ColocateShardP2PDriver:
                 if self.device.type == "cuda" and my_local_dsts
                 else {}
             )
-            reap_dead_pid_shm_files()
             my_signal_names: dict[str, str] = {}
             if my_local_dsts:
                 for dst_rank in my_local_dsts:
@@ -1050,7 +829,7 @@ class ColocateShardP2PDriver:
                     rpc_waiter=rpc_waiter,
                 )
             except Exception as exc:
-                bind_error = _format_rpc_error(exc)
+                bind_error = str(exc) or type(exc).__name__
 
         _raise_if_any_rank_failed(bind_error, self.gloo_group, "Shard P2P bind_schedule failed")
 
@@ -1108,29 +887,10 @@ class ColocateShardP2PDriver:
         allocs, 0 NCCL PG reloads)."""
         if self.schedule is None or self.pool is None:
             raise RuntimeError("ColocateShardP2PDriver must call plan_and_bind() before sync_direct_weights()")
-        if self.pool.tainted:
-            raise RuntimeError("StagingPool is tainted after prior aborted RDMA transfer; rebind required")
 
         local_channels = self._local_channels
 
-        def broadcast_actor_abort(ver: int) -> None:
-            if self.pool is not None and self.pool.agent is not None:
-                payload = pack_notif(ver, ABORT_SLOT_ID)
-                for peer_name in list(self.pool._peer_names.values()):
-                    try:
-                        self.pool.agent.send_notif(peer_name, payload)
-                    except Exception:
-                        pass
-            for ch in local_channels.values():
-                try:
-                    ch.signal_ready(ver, ABORT_SLOT_ID)
-                except Exception:
-                    pass
-
         # 1. Rank 0 fires non-blocking `execute_sync` RPC to all Rollout engines concurrently.
-        #    If launch fails partway through, coordinate ABORT across ALL Actor ranks BEFORE
-        #    draining already-launched futures so started receivers exit in <1 ms instead of
-        #    waiting for timeout_s.
         futures: list[Any] = []
         launch_error: str | None = None
         if self.rank == 0:
@@ -1144,17 +904,11 @@ class ColocateShardP2PDriver:
                 launch_error = str(exc) or type(exc).__name__
 
         if _sync_wave_barrier(launch_error, self.gloo_group):
-            broadcast_actor_abort(version)
             if self.rank == 0 and futures:
                 _wait_all_futures(futures, rpc_waiter, parse_replies=False, timeout_s=min(15.0, timeout_s))
-                futures = []
             _raise_if_any_rank_failed(launch_error, self.gloo_group, "Shard P2P execute_sync launch failed")
 
         # 2. All Actor ranks run their non-blocking Ping-Pong sender loop concurrently.
-        #    A fast 1-int CPU Gloo check at wave boundaries (and after single-wave)
-        #    drains Rollout rx_bufs between waves and broadcasts ABORT_SLOT_ID across
-        #    every peer on any mid-sync failure so Rollout exits in <1 ms instead of
-        #    waiting for timeout_s.
         sync_error: str | None = None
         my_slots = self.schedule.slots_by_src.get(self.rank, ())
         num_waves = max(1, self.schedule.num_waves)
@@ -1164,11 +918,7 @@ class ColocateShardP2PDriver:
                 local_channels[dst_r].signal_ready(ver, slot_id)
 
         def poll_local_acks() -> list[tuple[int, int, int]]:
-            acks: list[tuple[int, int, int]] = []
-            for dst_r, ch in local_channels.items():
-                for ver, slot_id in ch.poll_ack():
-                    acks.append((dst_r, ver, slot_id))
-            return acks
+            return [(dst_r, ver, sid) for dst_r, ch in local_channels.items() for ver, sid in ch.poll_ack()]
 
         def _run_wave(wave_slots: Sequence[Any] | None) -> bool:
             nonlocal sync_error
@@ -1181,16 +931,11 @@ class ColocateShardP2PDriver:
                         version=version,
                         local_signal_send=send_local_signal if local_channels else None,
                         local_ack_poll=poll_local_acks if local_channels else None,
-                        abort_send=broadcast_actor_abort,
                         timeout_s=timeout_s,
                     )
                 except Exception as exc:
                     sync_error = str(exc) or type(exc).__name__
-                    broadcast_actor_abort(version)
-            if _sync_wave_barrier(sync_error, self.gloo_group):
-                broadcast_actor_abort(version)
-                return True
-            return False
+            return _sync_wave_barrier(sync_error, self.gloo_group)
 
         if num_waves <= 1:
             _run_wave(my_slots)
@@ -1207,12 +952,7 @@ class ColocateShardP2PDriver:
             rpc_timeout = min(30.0, timeout_s) if sync_error is not None else max(300.0, timeout_s * num_waves + 60.0)
             _, wait_err = _wait_all_futures(futures, rpc_waiter, parse_replies=True, timeout_s=rpc_timeout)
             if wait_err is not None:
-                if sync_error is None:
-                    sync_error = wait_err
-                elif wait_err.startswith(_TIMEOUT_ERR_PREFIX) and not sync_error.startswith(_TIMEOUT_ERR_PREFIX):
-                    sync_error = f"{_TIMEOUT_ERR_PREFIX}{sync_error}; {wait_err[len(_TIMEOUT_ERR_PREFIX) :]}"
-                else:
-                    sync_error = f"{sync_error}; {wait_err}"
+                sync_error = wait_err if sync_error is None else f"{sync_error}; {wait_err}"
 
         _raise_if_any_rank_failed(sync_error, self.gloo_group, "Shard P2P direct weight sync failed")
 

@@ -16,19 +16,14 @@ Hard invariants:
 
 from __future__ import annotations
 
-import atexit
 import base64
 import bisect
 import collections
 import ctypes
-import glob
 import os
-import re
 import struct
-import sys
 import time
 import uuid
-import weakref
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -44,85 +39,16 @@ from .schedule import DEFAULT_SLOT_BYTES, RectOp, TransferSlot
 
 _NOTIF_STRUCT = struct.Struct("<II")  # (version: uint32, slot_id: uint32)
 _DEFAULT_MAX_STATIC_RECTS = 16384  # 16384 * 7 * 8B = 917 KiB pre-allocated GPU meta
-ABORT_SLOT_ID = 0x7FFFFF  # Sentinel slot_id (max 23-bit uint) for fast mid-sync peer abort cascade
 _MUX_VER_BITS = 24
 _MUX_VER_MASK = (1 << _MUX_VER_BITS) - 1
 _MUX_SLOT_BITS = 23
 _MUX_SLOT_MASK = (1 << _MUX_SLOT_BITS) - 1
 _MUX_SRC_BITS = 16
 _MUX_SRC_MASK = (1 << _MUX_SRC_BITS) - 1
-_ACTIVE_OWNED_SHM_CHANNELS: weakref.WeakSet[Any] = weakref.WeakSet()
-_QUARANTINED_TAINTED_POOLS: list[Any] = []
-_DEAD_SHM_PID_RE = re.compile(r"^rsp_[0-9a-zA-Z]{1,16}(?:_n([0-9a-f]{8}))?_p(\d{1,10})_\d+_\d+$")
-
-
-def _pidns_token() -> str:
-    """Short hex tag of the current Linux PID namespace inode (empty on non-
-    Linux)."""
-    try:
-        return f"{os.stat('/proc/self/ns/pid').st_ino & 0xFFFFFFFF:08x}"
-    except OSError:
-        return ""
 
 
 def make_shm_name(prefix: str, tag: str, a: int, b: int) -> str:
-    """Build a POSIX SHM name embedding PID (and PID namespace on Linux) for
-    safe dead-PID reaping without cross-namespace interference."""
-    ns = _pidns_token()
-    ns_part = f"_n{ns}" if ns else ""
-    return f"{prefix}{tag}{ns_part}_p{os.getpid()}_{a}_{b}"
-
-
-def _register_owned_shm(ch: Any) -> None:
-    _ACTIVE_OWNED_SHM_CHANNELS.add(ch)
-
-
-def _cleanup_owned_shm_channels() -> None:
-    for ch in list(_ACTIVE_OWNED_SHM_CHANNELS):
-        try:
-            ch.close()
-        except Exception:
-            pass
-    _ACTIVE_OWNED_SHM_CHANNELS.clear()
-
-
-atexit.register(_cleanup_owned_shm_channels)
-
-
-def reap_dead_pid_shm_files(shm_dir: str = "/dev/shm") -> int:
-    """Opportunistically unlink stale Shard P2P POSIX SHM files in `shm_dir`
-    whose owning PID no longer exists (`ProcessLookupError`), requiring a
-    verified matching Linux PID namespace on Linux."""
-    if not os.path.isdir(shm_dir):
-        return 0
-    cur_ns = _pidns_token()
-    if sys.platform.startswith("linux") and not cur_ns:
-        return 0
-    reaped = 0
-    for path in glob.glob(os.path.join(shm_dir, "rsp_*_p*_*")):
-        base = os.path.basename(path)
-        m = _DEAD_SHM_PID_RE.fullmatch(base)
-        if m is None:
-            continue
-        file_ns, pid_str = m.group(1), m.group(2)
-        if cur_ns and file_ns != cur_ns:
-            continue
-        pid = int(pid_str)
-        if pid <= 0 or pid == os.getpid():
-            continue
-        try:
-            os.kill(pid, 0)
-            continue
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            continue
-        try:
-            os.unlink(path)
-            reaped += 1
-        except OSError:
-            pass
-    return reaped
+    return f"{prefix}{tag}_{a}_{b}"
 
 
 def _tms_disable_ctx() -> AbstractContextManager:
@@ -190,7 +116,6 @@ class _ShmSignalBase:
         if create:
             for i in range(num_words):
                 self._words[i] = 0
-            _register_owned_shm(self)
 
     def close(self) -> None:
         if self._closed:
@@ -262,7 +187,7 @@ class MultiplexedIpcSignalChannel(_ShmSignalBase):
     Each aligned `ctypes.c_uint64` entry packs:
     - bit 63:      wrap phase (`((idx >> cap_shift) & 1) ^ 1`)
     - bits 47..62: `src_idx` (16-bit index into `src_ranks`)
-    - bits 24..46: `slot_id` (23-bit slot id; `ABORT_SLOT_ID = 0x7FFFFF`)
+    - bits 24..46: `slot_id` (23-bit slot id)
     - bits 0..23:  `version & 0xFFFFFF`
     """
 
@@ -601,7 +526,6 @@ class StagingPool:
         self.imported_ipc_bufs: dict[int, torch.Tensor] = {}  # same-host src_rank -> mapped (2, slot_bytes)
         self.imported_relay_ipc_bufs: dict[int, torch.Tensor] = {}  # same-host relay_rank -> mapped (2, slot_bytes)
         self._live_pack_cache: dict[int, tuple[RectOp, ...]] = {}
-        self.tainted: bool = False
 
         with _tms_disable_ctx():
             if device.type == "cuda" and (allocate_h2d or allocate_tx or allocate_rx or allocate_static_meta):
@@ -782,13 +706,7 @@ class StagingPool:
         src_desc = self.agent.get_xfer_descs([(src_ptr, nbytes, self.device.index)], "VRAM")
         dst_desc = self.agent.get_xfer_descs([(dst_ptr, nbytes, rx_dev)], "VRAM")
         hdl = self.agent.initialize_xfer("WRITE", src_desc, dst_desc, peer_name, notif_msg=msg)
-        try:
-            st = self.agent.transfer(hdl)
-        except Exception:
-            # Submission state is unknown (DMA may already be in flight); quarantine
-            # the pool rather than releasing the handle or freeing registered VRAM.
-            self.tainted = True
-            raise
+        st = self.agent.transfer(hdl)
         if st not in ("DONE", "PROC"):
             self.agent.release_xfer_handle(hdl)
             raise RuntimeError(f"NIXL transfer failed with state={st}")
@@ -813,11 +731,6 @@ class StagingPool:
         self._live_pack_cache.clear()
         self.imported_ipc_bufs.clear()
         self.imported_relay_ipc_bufs.clear()
-        if self.tainted:
-            # Unconfirmed in-flight RDMA DMA may still touch registered buffers;
-            # pin this pool in memory until process exit rather than freeing VRAM.
-            _QUARANTINED_TAINTED_POOLS.append(self)
-            return
         for peer_rank in list(self._peer_names):
             try:
                 self.disconnect_peer(peer_rank)
@@ -865,7 +778,6 @@ def run_sender_slots_gpu(
     version: int,
     local_signal_send: Any | None = None,
     local_ack_poll: Any | None = None,
-    abort_send: Any | None = None,
     timeout_s: float = 120.0,
     max_inflight_writes: int | None = None,
 ) -> None:
@@ -935,38 +847,6 @@ def run_sender_slots_gpu(
             if hdl is not None:
                 inflight_xfers[p].append((hdl, owned))
 
-    def _drain_inflight_on_abort() -> None:
-        """Bound-drain active NIXL transfers after an exception; quarantine the
-        pool if any transfer fails to confirm DONE before the grace window."""
-        active = [(hdl, owned) for bucket in inflight_xfers for hdl, owned in bucket]
-        inflight_xfers[0].clear()
-        inflight_xfers[1].clear()
-        pending_writes[0].clear()
-        pending_writes[1].clear()
-        if not active or pool.agent is None:
-            return
-        drain_deadline = time.monotonic() + min(5.0, max(0.5, timeout_s))
-        while active and time.monotonic() < drain_deadline:
-            still: list[tuple[Any, bool]] = []
-            for hdl, owned in active:
-                try:
-                    st = pool.agent.check_xfer_state(hdl)
-                except Exception:
-                    pool.tainted = True
-                    continue
-                if st == "PROC":
-                    still.append((hdl, owned))
-                elif owned:
-                    try:
-                        pool.agent.release_xfer_handle(hdl)
-                    except Exception:
-                        pass
-            active = still
-            if active:
-                time.sleep(0.001)
-        if active:
-            pool.tainted = True
-
     try:
         while (
             unacked_slots > 0
@@ -994,52 +874,29 @@ def run_sender_slots_gpu(
                     for msg in msgs:
                         rver, rslot = unpack_notif(msg)
                         if rver == (version & 0xFFFFFFFF):
-                            if rslot == ABORT_SLOT_ID:
-                                raise RuntimeError(
-                                    f"Shard P2P sender aborted at v={version} by peer dst_rank={dst_rank}"
-                                )
                             mark_ack(rslot, dst_rank)
 
             # 2. Drain same-node IPC ACKs
             if local_ack_poll is not None:
                 for dst_rank, rver, rslot in local_ack_poll():
                     if rver == (version & 0xFFFFFFFF):
-                        if rslot == ABORT_SLOT_ID:
-                            raise RuntimeError(
-                                f"Shard P2P sender aborted at v={version} by local peer dst_rank={dst_rank}"
-                            )
                         mark_ack(rslot, dst_rank)
 
             # 3. Poll in-flight NIXL RDMA transfers and admit paced pending writes
             for p in (0, 1):
                 if inflight_xfers[p]:
-                    batch = inflight_xfers[p]
                     still_running: list[tuple[Any, bool]] = []
-                    for idx_h, (hdl, owned) in enumerate(batch):
-                        try:
-                            st = pool.agent.check_xfer_state(hdl)
-                        except Exception:
-                            pool.tainted = True
-                            inflight_xfers[p] = still_running + batch[idx_h + 1 :]
-                            raise
+                    for hdl, owned in inflight_xfers[p]:
+                        st = pool.agent.check_xfer_state(hdl)
                         if st == "DONE":
                             last_progress = time.monotonic()
                             if owned:
-                                try:
-                                    pool.agent.release_xfer_handle(hdl)
-                                except Exception:
-                                    pool.tainted = True
-                                    inflight_xfers[p] = still_running + batch[idx_h + 1 :]
-                                    raise
+                                pool.agent.release_xfer_handle(hdl)
                         elif st == "PROC":
                             still_running.append((hdl, owned))
                         else:
                             if owned:
-                                try:
-                                    pool.agent.release_xfer_handle(hdl)
-                                except Exception:
-                                    pass
-                            inflight_xfers[p] = still_running + batch[idx_h + 1 :]
+                                pool.agent.release_xfer_handle(hdl)
                             raise RuntimeError(f"NIXL transfer failed with state={st}")
                     inflight_xfers[p] = still_running
                 if pending_writes[p]:
@@ -1114,14 +971,6 @@ def run_sender_slots_gpu(
                             ev = torch.cuda.Event()
                             ev.record(pack_stream)
                     packing[p] = (slot, ev)
-    except Exception:
-        if abort_send is not None:
-            try:
-                abort_send(version)
-            except Exception:
-                pass
-        _drain_inflight_on_abort()
-        raise
     finally:
         for st in (h2d_stream, pack_stream):
             try:
@@ -1143,7 +992,6 @@ def run_receiver_slots_gpu(
     relay_ack_poll: Any | None = None,
     relay_in_signal_poll: Any | None = None,
     relay_in_ack_send: Any | None = None,
-    abort_send: Any | None = None,
     timeout_s: float = 120.0,
     verify: bool = False,
 ) -> None:
@@ -1258,10 +1106,6 @@ def run_receiver_slots_gpu(
                         rver, rslot = unpack_notif(msg)
                         if rver != ver32:
                             continue
-                        if rslot == ABORT_SLOT_ID:
-                            raise RuntimeError(
-                                f"Shard P2P receiver rank={dst_rank} aborted at v={version} by sender rank={src_rank}"
-                            )
                         key = (src_rank, rslot)
                         if key in slot_lookup:
                             last_progress = time.monotonic()
@@ -1286,11 +1130,6 @@ def run_receiver_slots_gpu(
             if relay_ack_poll is not None:
                 for src_rank, follower_rank, rver, rslot in relay_ack_poll():
                     if rver == ver24 or rver == ver32:
-                        if rslot == ABORT_SLOT_ID:
-                            raise RuntimeError(
-                                f"Shard P2P receiver rank={dst_rank} aborted at v={version} "
-                                f"by relay follower rank={follower_rank}"
-                            )
                         key = (src_rank, rslot)
                         rem = pending_relay_acks.get(key)
                         if rem is not None:
@@ -1301,26 +1140,14 @@ def run_receiver_slots_gpu(
             # 4. Poll incoming same-host Actor IPC slot signals (colocate)
             if local_signal_poll is not None:
                 for src_rank, rver, rslot in local_signal_poll():
-                    if rver == ver32:
-                        if rslot == ABORT_SLOT_ID:
-                            raise RuntimeError(
-                                f"Shard P2P receiver rank={dst_rank} aborted at v={version} "
-                                f"by local sender rank={src_rank}"
-                            )
-                        if (src_rank, rslot) in slot_lookup:
-                            launch_slot_scatter(src_rank, rslot, "local")
+                    if rver == ver32 and (src_rank, rslot) in slot_lookup:
+                        launch_slot_scatter(src_rank, rslot, "local")
 
             # 5. Poll incoming same-host Rollout relay IPC slot signals (follower)
             if relay_in_signal_poll is not None:
                 for src_rank, relay_rank, rver, rslot in relay_in_signal_poll():
-                    if rver == ver24 or rver == ver32:
-                        if rslot == ABORT_SLOT_ID:
-                            raise RuntimeError(
-                                f"Shard P2P receiver rank={dst_rank} aborted at v={version} "
-                                f"by relay leader rank={relay_rank}"
-                            )
-                        if (src_rank, rslot) in slot_lookup:
-                            launch_slot_scatter(src_rank, rslot, "relay_in", relay_rank=relay_rank)
+                    if (rver == ver24 or rver == ver32) and (src_rank, rslot) in slot_lookup:
+                        launch_slot_scatter(src_rank, rslot, "relay_in", relay_rank=relay_rank)
 
         scatter_stream.synchronize()
         if verify_failures:
@@ -1328,13 +1155,6 @@ def run_receiver_slots_gpu(
                 f"Shard P2P Triton bit-exact consistency check failed on dst_rank={dst_rank} "
                 f"(v={version}, mismatches={len(verify_failures)}): {verify_failures[:15]}"
             )
-    except Exception:
-        if abort_send is not None:
-            try:
-                abort_send(version)
-            except Exception:
-                pass
-        raise
     finally:
         try:
             scatter_stream.synchronize()

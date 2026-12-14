@@ -106,7 +106,7 @@
 | --- | --- | --- |
 | `--use-direct-gpu-weight-sync` | **互斥（Shard P2P 优先）** | 二者不叠加运行；当 Shard P2P 通过准入时，自动关闭 Actor GPU 权重保留直传（`actor_weight_retention_requested=False`）。 |
 | `--colocate-expert-weight-routing` / 自动 BF16 专家路由 | **互斥（Shard P2P 替代）** | Shard P2P 已统一覆盖普通 TP 与 BF16 路由专家直传；启用时自动抑制原生专家路由路径。 |
-| `--qwen-ple-skip-frozen-sync` | **兼容（支持校验直读）** | 配置本地 `--hf-checkpoint` 且未开启首轮一致性审计时，首轮由各 Rollout 并行直读冻结 CPU PLE 表，并与 Actor 做 **100% 全表分块 BLAKE2b 校验**，校验通过后整轮同步完成才跳过 Rollout PLE 传输；遇任意不匹配或 I/O 失败自动回退原生 `iter_ple_shards`。 |
+| `--qwen-ple-skip-frozen-sync` | **兼容** | Shard P2P 遵循 `param_filter`；首轮 PLE 大表走原生路径逐分片回退（`iter_ple_shards`），后续步同样跳过。 |
 | `--update-weight-buffer-size` | **仅作用于回退参数** | 仅限制局部回退参数的分桶上限（Colocate 使用 `min(128 MiB, --update-weight-buffer-size)`，Fully Async 使用配置值本身）；主力直传缓冲大小由 `--shard-p2p-staging-buffer-size` 控制。 |
 | `UCX_*` 环境变量 | **一般无需手工设置** | Shard P2P 通过 NIXL 局部 `engine_config` 传入 `RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda`，不污染全局 `os.environ`，避免 UCX `rc_gda` 在多卡 Colocate 下每卡多占约 `3.5 GiB` 跨卡 CUDA Context。 |
 
@@ -116,7 +116,7 @@
 
 - 非 BF16 参数、非连续张量，以及量化 / 转置 / 带 bias 的专家权重
 - 开启 **EPLB**（动态专家负载均衡）时的路由专家（常规非专家参数仍直传，回退占比会相应上升）
-- 其余未适配的 VLM 视觉塔权重（Qwen3.5 Vision QKV、Gemma-4 `attention_k_eq_v` 与 `Qwen4Exp` 分离融合 GDN 投影已支持直传）以及未命中校验直读的 Qwen PLE n-gram 大表
+- 其余未适配的 VLM 视觉塔权重（Qwen3.5 Vision QKV、Gemma-4 `attention_k_eq_v` 与 `Qwen4Exp` 分离融合 GDN 投影已支持直传）以及 Qwen PLE n-gram 大表
 - 融合参数（如 QKV、`gate_up`）同一连通分量中存在未完整覆盖的切片时，整组原子回退原生 GPU Bridge，保证全 rank 数值一致
 
 ## 相关文档

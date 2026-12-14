@@ -15,7 +15,6 @@ Features:
 
 import asyncio
 import logging
-import os
 import re
 import socket
 import time
@@ -770,17 +769,12 @@ class DeviceDirectBackend(CommBackend):
         if reject[0] is not None:
             if self._shard_p2p_driver is not None and training_rank == 0 and self.rollout_engines:
                 ordered_engines, ordered_gpu_counts = self._shard_p2p_ordered_engines()
-                retired_ok = retire_rollout_engines(
+                retire_rollout_engines(
                     ordered_engines,
                     self._make_shard_p2p_rpc_launcher(ordered_engines, ordered_gpu_counts, timeout_s=15.0),
                     ray.get,
                     timeout_s=15.0,
-                    expected_worker_counts=ordered_gpu_counts,
                 )
-                if not retired_ok:
-                    logger.warning(
-                        "Shard P2P retire during DeviceDirectBackend receiver validation did not confirm on all engines"
-                    )
             self._use_shard_p2p = False
             self._close_shard_p2p()
             if training_rank == 0:
@@ -1437,8 +1431,6 @@ class DeviceDirectBackend(CommBackend):
             ColocateShardP2PDriver,
             _raise_if_any_rank_failed,
             dispatch_control_all,
-            handle_plan_and_bind_failure,
-            maybe_preload_frozen_ple,
             verify_consistency_fingerprints,
         )
         from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import (
@@ -1484,30 +1476,6 @@ class DeviceDirectBackend(CommBackend):
 
         run_consistency_audit = bool(
             getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
-        )
-        param_filter = getattr(self, "param_filter", None)
-        ple_timeout_s = float(os.environ.get("RELAX_SHARD_P2P_PLE_LOAD_TIMEOUT_S", "600"))
-        preloaded_ple_names = maybe_preload_frozen_ple(
-            args=self.args,
-            run_consistency_audit=run_consistency_audit,
-            param_filter=param_filter,
-            consumers=("rollout",) if rollout_only else ("rollout", "raw"),
-            local_weights_fn=lambda: (
-                (name, tensor)
-                for name, tensor in self._iter_shard_p2p_local_weights()
-                if param_filter is not None and param_filter.matches(name)
-            ),
-            parallel_coords=self._shard_p2p_parallel_coords,
-            engines=ordered_engines,
-            gpu_counts=ordered_gpu_counts,
-            rpc_launcher=self._make_shard_p2p_rpc_launcher(
-                ordered_engines, ordered_gpu_counts, timeout_s=ple_timeout_s
-            ),
-            rpc_waiter=ray.get,
-            rank=rank,
-            gloo_group=gloo_group,
-            bridge_converter=self._bridge_converter if self._use_bridge else None,
-            label="Shard P2P async",
         )
 
         native_fps: list[list[dict[str, Any]]] = []
@@ -1589,35 +1557,9 @@ class DeviceDirectBackend(CommBackend):
                     source_is_live_gpu=source_is_live_gpu,
                     replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
                 )
-            except Exception as exc:
-                try:
-                    handle_plan_and_bind_failure(
-                        exc,
-                        engines=ordered_engines,
-                        gpu_counts=ordered_gpu_counts,
-                        rpc_launcher=self._make_shard_p2p_rpc_launcher(
-                            ordered_engines, ordered_gpu_counts, timeout_s=15.0
-                        ),
-                        rpc_waiter=ray.get,
-                        rank=rank,
-                        gloo_group=gloo_group,
-                        label="Shard P2P async",
-                    )
-                except Exception:
-                    self._shard_p2p_bound_signature = None
-                    raise
-                self._use_shard_p2p = False
-                try:
-                    self._close_shard_p2p()
-                except Exception:
-                    pass
-                self._run_distributed_weight_passes(
-                    rollout_only=rollout_only,
-                    actor_fwd_only=False,
-                    pbar=pbar,
-                    skip_rollout_names=preloaded_ple_names,
-                )
-                return
+            except Exception:
+                self._shard_p2p_bound_signature = None
+                raise
             direct_megatron = resolve_direct_megatron_params(
                 rank=rank,
                 world_size=world_size,
@@ -1706,7 +1648,7 @@ class DeviceDirectBackend(CommBackend):
             rollout_only=rollout_only,
             actor_fwd_only=False,
             pbar=pbar,
-            skip_rollout_names=self._shard_p2p_direct_megatron_params | preloaded_ple_names,
+            skip_rollout_names=self._shard_p2p_direct_megatron_params,
             run_non_experts=(not rollout_only) or self._shard_p2p_has_fallback_non_experts,
             run_experts=(not rollout_only) or self._shard_p2p_has_fallback_experts,
         )
