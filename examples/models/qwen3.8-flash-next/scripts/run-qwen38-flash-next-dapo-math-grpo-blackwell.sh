@@ -141,7 +141,7 @@ export RELAX_QWEN38_FP32_ROUTER=1
 
 MODEL_NAME="${MODEL_NAME:-Qwen3.8-Flash-Next}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/rl/dapo-math}"
-EXP_NAME="${EXP_NAME:-qwen38-flash-next-dapo-math-grpo-${TOTAL_GPUS}xgpu-blackwell-280g-colocate-t4p${PP_SIZE}c${CP_SIZE}e${EP_SIZE}}"
+EXP_NAME="${EXP_NAME:-qwen38-flash-next-dapo-math-grpo-${TOTAL_GPUS}xgpu-blackwell-colocate-t4p${PP_SIZE}c${CP_SIZE}e${EP_SIZE}}"
 NUM_ROLLOUT="${NUM_ROLLOUT:-200}"
 SAVE_INTERVAL="${SAVE_INTERVAL:-${DEFAULT_SAVE_INTERVAL}}"
 now=$(date "+%Y%m%d-%H%M%S")

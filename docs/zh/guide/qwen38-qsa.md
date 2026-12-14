@@ -299,6 +299,38 @@ cuDNN 路线需要兼容的 CUDA 13 Blackwell 环境，以及额外的 NVIDIA cu
 
 CP16 将 GDN 的 48 个 V heads 分到 16 张卡，每卡只有 3 个 heads。FlashQLA 的 chunk64 累加计算要求 head 数为偶数，因此临时补零至偶数个 heads，计算后裁回原始数量。各 head 独立计算，不改变原有 head 的结果。修复以补丁形式纳入 `docker/Dockerfile.cu13`，随镜像构建安装。
 
+## TP4 与静态 CP 下的 PLE 分片训练
+
+在训练 worker 环境设置 `RELAX_QWEN38_PLE_SHARDED=1`，即可在本卡的 token 上计算 PLE 投影、门控和卷积。使用本版本附带的 Megatron 补丁、BF16、TP4 序列并行、静态 CP 和 THD 打包。CP 卡数不再限定为 2；CP 大于 1 时按文档做 zigzag 切分，每个文档的物理长度须能被 `2 * CP` 整除。CP1 保留原始 token 顺序，允许奇数长度的文档。两种情况下，完整物理 pack 长度都须能被 `TP * CP` 整除。关闭 `QWEN38_PLE_INPUT_HALO_CP` 和 `RELAX_QWEN38_PLE_STREAMED`。该选项默认为 `0`。
+
+卷积仅交换边界激活，投影、归一化和卷积权重均可训练。分片会改变浮点梯度的累加顺序，反向结果可能存在逐位差异。
+
+### Qwen4 多模态 SFT 的 64 卡入口
+
+在已有的 8 节点、每节点 8 卡 Ray 集群 head 上使用 [`run-qwen4-35B-A3B-64xh800.sh`](../../../scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh)。所有 worker 需以相同路径访问代码、HF 模型、数据、媒体和持久化输出目录。使用 CUDA 13 Hopper 运行环境、兼容的 TE/DeepEP 和本版本配套 Megatron 补丁（Bridge `137121984`、Core `f78809f6d`），包含 `PerLayerEmbedding.prepare_sharded`。只更新 Relax 不会修补旧镜像。
+
+在仓库根目录执行，替换示例路径和 Jobs HTTP 地址：
+
+```bash
+MODEL_DIR=/path/to/Qwen4-35B-A3B DATA_DIR=/path/to/train.jsonl SAVE_DIR=/path/to/checkpoints EXP_NAME=qwen4-sft-my-data-3ep NUM_STEPS=557 SCHEDULER_STEPS=557 MEGATRON=/path/to/image-patched/Megatron-LM RAY_JOBS_ADDRESS=http://ray-head:8265 bash scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh
+```
+
+`MODEL_DIR` 直接指向初始 HF checkpoint。`DATA_DIR` 是 JSONL 文件或包含 `train.jsonl` 的目录，样本使用 `messages`、可选的 `tools` 和 `images`。脚本保留已有 thinking 内容、关闭 thinking 生成，无效媒体报错，超长样本跳过。数据语义见 [SFT 训练](./sft-training.md)。
+
+| 脚本配置 | 值 |
+| --- | --- |
+| 并行与 batch | DP8 / TP4 / PP1 / CP2 / EP8 / ETP1，静态 zigzag THD，开启 SP；GBS 512、MBS 1；每个 CP rank 32,768 token，逻辑 pack 预算 65,536 |
+| 冻结范围 | Vision、vision projection、QSA indexer 和 CPU PLE lookup；PLE 投影、Norm、卷积继续训练 |
+| 计算路径 | Sharded PLE、`triton_v2` QSA、selective logits；Flex + DeepEP、CUTLASS grouped GEMM；full/uniform/1 重算；关闭 shared expert overlap |
+| MTP 与优化器 | 1 层 MTP，scale 0.1，不 detach；GPU Adam，CPU 状态卸载分块 512 MiB；LR 从 1e-5 余弦降至 1e-6，warmup 比例 0.05 |
+| 保存与评估 | 每 50 次更新保存 native，保留 2 份，结束时保存；留出 512 条样本，每 100 次更新评估 |
+
+本入口不执行显式 MoE 预热，前几步可能包含编译和 autotune。脚本设置 `RELAX_MEGATRON_SCOPED_ATEN_NO_FILL=1`，仅在 Megatron 训练的 forward/backward schedule 和梯度汇总期间开启严格 ATen 模式、关闭未初始化内存填充。后端在 Adam 前恢复两项设置，异常时同样恢复；评估不进入该作用域。开关默认 `0`，其他配方的设置保持原样。这不保证所有自定义 kernel 确定性。无需自定义训练 hook，Profiler 和 record-function 标签关闭。
+
+`--num-epoch 3` 定义数据预算。`NUM_STEPS` 是总目标步数，续训不会额外追加；557 只适用于训练 split 为 95,068 行、GBS 512 且丢弃尾部不足一批的情况。`SCHEDULER_STEPS` 固定 LR horizon，`NUM_STEPS` 默认等于它。短跑时可减小 `NUM_STEPS`，保留完整训练的 horizon。续训保持数据、模型、`SAVE_DIR`、`EXP_NAME`、总目标和 horizon 不变。Load/save 为 `${SAVE_DIR}/${EXP_NAME}/native`，新实验没有有效 native checkpoint 时才从 HF 初始化。更换数据集必须更换实验，重启前确认 checkpoint 与游标配对，不传 `--finetune`、`--no-load-optim` 或其他数据集的 `--load`。
+
+脚本自行初始化 `ray-job.sh`，绑定本 checkout，跳过集群级清理，不释放其他任务的 GPU。默认阻塞跟随日志；`RAY_NO_WAIT=1` 异步提交，非空的 `0` 也会异步；命令前加 `DRY_RUN=1` 仅打印配置，不连接 Ray。每次启动生成新 submission ID 和 ClearML task。默认开启 ClearML、metrics 和 TensorBoard，project 为 `Relax/sft/qwen4`，日志位于 `${SAVE_DIR}/${EXP_NAME}`。可覆盖 `PROJECT_NAME`、`USE_CLEARML`、`SAVE_INTERVAL`、`MAX_ACTOR_CKPT_TO_KEEP`、`EVAL_INTERVAL`。对比 input tokens/s/GPU 时使用相同更新窗口，分别记录 Actor 与端到端耗时。
+
 ## 冻结 PLE 的局部计算
 
 静态 CP、TP1、THD packed 输入且所有 PLE 参数冻结时可启用。下面的 32 卡示例使用 **TP1/PP2/CP8/EP8/ETP1**，序列上限 128K；脚本会把两个 PLE 开关同时传入 Ray job 和训练 Actor，无需修改脚本。使用上述已安装 HybridEP 的镜像，并从仓库根目录运行：

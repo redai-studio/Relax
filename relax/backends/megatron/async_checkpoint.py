@@ -579,7 +579,7 @@ def validate_args(args: Namespace) -> None:
     """Check the optimization hook's static requirements before launching
     actors."""
     if not (
-        getattr(args, "train_backend", "megatron") == "megatron"
+        args.train_backend == "megatron"
         and args.ckpt_format == "torch_dist"
         and args.async_save
         and args.use_persistent_ckpt_worker

@@ -862,12 +862,12 @@ function switchAgenticTab(tab: 'apps' | 'contexts' | 'request') {
   inset: -80px 0;          /* extend above & below to soften edges */
   background: linear-gradient(
     to bottom,
-    rgba(14, 14, 17, 0)    0%,
-    rgba(14, 14, 17, 0.6)  12%,
-    rgba(14, 14, 17, 0.85) 30%,
-    rgba(14, 14, 17, 0.85) 70%,
-    rgba(14, 14, 17, 0.6)  88%,
-    rgba(14, 14, 17, 0)    100%
+    rgba(var(--home-bg), 0)    0%,
+    rgba(var(--home-bg), 0.6)  12%,
+    rgba(var(--home-bg), 0.85) 30%,
+    rgba(var(--home-bg), 0.85) 70%,
+    rgba(var(--home-bg), 0.6)  88%,
+    rgba(var(--home-bg), 0)    100%
   );
   opacity: 0;
   transition: opacity 0.8s cubic-bezier(0.4, 0, 0.2, 1);
@@ -933,11 +933,11 @@ function switchAgenticTab(tab: 'apps' | 'contexts' | 'request') {
   line-height: 1.2;
   letter-spacing: -1px;
   margin-bottom: 40px;
-  color: #ffffff;
+  color: var(--home-text);
 }
 
 .showcase-title-brand {
-  color: #e8384a;
+  color: var(--home-accent);
 }
 
 .showcase-feature-list {
@@ -956,20 +956,20 @@ function switchAgenticTab(tab: 'apps' | 'contexts' | 'request') {
 }
 
 .showcase-feature-item:hover {
-  background-color: rgba(255, 255, 255, 0.04);
-  border-color: rgba(255, 255, 255, 0.06);
+  background-color: rgba(var(--home-ink), 0.04);
+  border-color: rgba(var(--home-ink), 0.06);
 }
 
 .showcase-feature-item.active {
-  background-color: rgba(255, 255, 255, 0.06);
-  border-color: rgba(255, 255, 255, 0.08);
+  background-color: rgba(var(--home-ink), 0.06);
+  border-color: rgba(var(--home-ink), 0.08);
 }
 
 /* Progress bar */
 .progress-container {
   width: 100%;
   height: 4px;
-  background-color: rgba(255, 255, 255, 0.1);
+  background-color: rgba(var(--home-ink), 0.1);
   border-radius: 2px;
   margin-bottom: 20px;
   overflow: hidden;
@@ -982,7 +982,7 @@ function switchAgenticTab(tab: 'apps' | 'contexts' | 'request') {
 
 .progress-bar-fill {
   height: 100%;
-  background-color: #e8384a;
+  background-color: var(--home-accent);
   width: 0%;
 }
 
@@ -995,8 +995,8 @@ function switchAgenticTab(tab: 'apps' | 'contexts' | 'request') {
 .step-number {
   width: 32px;
   height: 32px;
-  background-color: rgba(255, 255, 255, 0.08);
-  color: #9CA3AF;
+  background-color: rgba(var(--home-ink), 0.08);
+  color: var(--home-muted);
   display: flex;
   justify-content: center;
   align-items: center;
@@ -1006,22 +1006,22 @@ function switchAgenticTab(tab: 'apps' | 'contexts' | 'request') {
 }
 
 .showcase-feature-item.active .step-number {
-  color: #e8384a;
+  color: var(--home-accent);
 }
 
 .feature-title {
   font-size: 1.25rem;
   font-weight: 500;
-  color: #9CA3AF;
+  color: var(--home-muted);
 }
 
 .showcase-feature-item.active .feature-title {
-  color: #fff;
+  color: var(--home-text);
 }
 
 .feature-desc {
   margin-top: 12px;
-  color: #9CA3AF;
+  color: var(--home-muted);
   line-height: 1.6;
   display: none;
   padding-left: 48px;
@@ -1037,7 +1037,7 @@ function switchAgenticTab(tab: 'apps' | 'contexts' | 'request') {
 .showcase-display-section {
   position: relative;
   border-radius: 12px;
-  background-color: rgba(255, 255, 255, 0.04);
+  background-color: #19191d;
   border: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.4);
   overflow: hidden;
@@ -1060,7 +1060,7 @@ function switchAgenticTab(tab: 'apps' | 'contexts' | 'request') {
 }
 
 .window-title {
-  color: #666;
+  color: #b7b5bb;
   font-size: 12px;
   margin-left: auto;
   margin-right: auto;
@@ -1490,21 +1490,16 @@ function switchAgenticTab(tab: 'apps' | 'contexts' | 'request') {
 
 .ckpt-text { fill: #6ee7b7; }
 
-.flow-data {
-  fill: none;
-  stroke: #4AADFF;
-  stroke-width: 2;
-  stroke-dasharray: 6 4;
-  animation: flowDataAnim 1.2s linear infinite;
-}
-
+.flow-data,
 .flow-weight {
   fill: none;
-  stroke: #34D399;
   stroke-width: 2;
   stroke-dasharray: 6 4;
-  animation: flowWeightAnim 1.2s linear infinite;
+  animation: flowAlongPath 1.2s linear infinite;
 }
+
+.flow-data { stroke: #4AADFF; }
+.flow-weight { stroke: #34D399; }
 
 .legend-text {
   fill: #9CA3AF;
@@ -1513,14 +1508,9 @@ function switchAgenticTab(tab: 'apps' | 'contexts' | 'request') {
   dominant-baseline: middle;
 }
 
-@keyframes flowDataAnim {
+@keyframes flowAlongPath {
   from { stroke-dashoffset: 20; }
   to   { stroke-dashoffset: 0; }
-}
-
-@keyframes flowWeightAnim {
-  from { stroke-dashoffset: 0; }
-  to   { stroke-dashoffset: 20; }
 }
 
 /* ============================================================

@@ -58,6 +58,7 @@ class GenRMManager(MultiEngineManager):
             nodes_per_engine=nodes_per_engine,
             engine_actor_cls=GenRMEngine,
             skip_init=args.debug_train_only,
+            startup_timeout_s=args.rollout_engine_init_timeout,
             log_prefix="GenRM",
         )
         self.num_new_engines = len(self.engines)

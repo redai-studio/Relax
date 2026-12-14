@@ -111,14 +111,16 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
         ensure_backend(args)
 
     provider = None
-    if not getattr(args, "custom_model_provider_path", None) and args.megatron_to_hf_mode == "bridge":
+    if not args.custom_model_provider_path and args.megatron_to_hf_mode == "bridge":
         from megatron.bridge import AutoBridge
 
         bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
         provider = bridge.to_megatron_provider(load_weights=False)
+    elif Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG and args.context_parallel_size > 1:
+        raise ValueError("Quad zigzag requires the Qwen Bridge provider without --custom-model-provider-path")
     # Resolve once, after provider selection and before model/data setup. A VL
     # checkpoint can produce a text-only provider despite its processor files.
-    args.is_vl_model = resolve_is_vl_model(provider, getattr(args, "hf_checkpoint", None))
+    args.is_vl_model = resolve_is_vl_model(provider, args.hf_checkpoint)
     args.multimodal_input_packer_path = getattr(provider, "relax_multimodal_input_packer_path", None)
     args.first_stage_only_mm_fields = getattr(provider, "relax_first_stage_only_mm_fields", ())
     return provider
@@ -343,7 +345,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     # CLI predates that Bridge rename and exposes ``vision_dp_when_tp``.
     # Without this compatibility mapping the parsed flag is silently
     # ignored, so every CP rank repeats the full vision forward.
-    if getattr(args, "vision_dp_when_tp", False) and hasattr(provider, "vision_dp_when_cp"):
+    if args.vision_dp_when_tp and hasattr(provider, "vision_dp_when_cp"):
         if not provider.vision_dp_when_cp:
             logger.info("Mapping --vision-dp-when-tp to provider.vision_dp_when_cp for Qwen3.5-VL vision sharding.")
         provider.vision_dp_when_cp = True
@@ -460,10 +462,24 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         save_path = args.save or "/tmp/relax"
         _dump_provider_config(provider, save_path)
 
+    if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG and provider.context_parallel_size > 1:
+        if Envs.RELAX_QWEN38_PLE_SHARDED:
+            raise ValueError("RELAX_QWEN38_CP_QUAD_ZIGZAG is incompatible with RELAX_QWEN38_PLE_SHARDED for CP > 1")
+        if (
+            not _is_qwen38_provider(provider)
+            or getattr(args, "qkv_format", "thd") != "thd"
+            or getattr(args, "allgather_cp", False)
+            or getattr(args, "dynamic_context_parallel", False)
+        ):
+            raise ValueError("Quad zigzag requires a Qwen packed THD provider with static per-document CP")
     if _is_qwen38_provider(provider) and provider.context_parallel_size > 1:
         from relax.models.qwen3_8.gdn_cp import install as install_gdn_cp
 
         install_gdn_cp()
+        if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG:
+            from relax.models.qwen3_8.quad_zigzag import install as install_quad_zigzag
+
+            install_quad_zigzag()
     return provider
 
 
@@ -1042,7 +1058,7 @@ def get_bridge_distributed_model(
 ) -> list[torch.nn.Module]:
     if args.megatron_to_hf_mode != "bridge":
         raise ValueError("Megatron-FSDP is only supported with --megatron-to-hf-mode bridge")
-    if getattr(args, "custom_model_provider_path", None):
+    if args.custom_model_provider_path:
         raise ValueError("Megatron-FSDP does not support --custom-model-provider-path; use the Bridge provider")
     if is_lora_enabled(args):
         raise ValueError("Megatron-FSDP does not support Relax LoRA yet; use ordinary Megatron DDP for LoRA training")
@@ -1082,9 +1098,9 @@ def get_bridge_distributed_model(
     ddp_config = get_megatron_ddp_config(args) if wrap_with_ddp else None
     if (
         ddp_config is not None
-        and getattr(args, "loss_type", None) == "sft"
+        and args.loss_type == "sft"
         and args.sft_chunked_logits
-        and getattr(args, "recompute_loss_function", False)
+        and args.recompute_loss_function
         and (
             ddp_config.overlap_grad_reduce
             # MegatronFSDP forces overlap on when gradients are sharded.

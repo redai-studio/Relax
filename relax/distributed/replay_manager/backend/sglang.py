@@ -216,7 +216,7 @@ class SGLangProducer(Producer):
     ) -> list[int] | None:
         """Keep original route row IDs when rollout can replace media
         tokens."""
-        if not self.manager.uses_references or evaluation or not self.kinds:
+        if not self.manager.uses_references or evaluation or not self.kinds.intersection(_CAPTURE_FIELDS):
             return None
         if processor is not None or any(
             hasattr(tokenizer, key) for key in ("image_token_id", "audio_token_id", "video_token_id")
@@ -229,7 +229,7 @@ class SGLangProducer(Producer):
     ) -> None:
         self.manager._ensure_open()
         if self.manager.uses_references:
-            if evaluation or not self.kinds:
+            if evaluation or not self.kinds - {"sampling"}:
                 return
             refs = self.accept_route_refs(meta, args, sample.tokens, captured_tokens)
             if "mm_embedding" in self.kinds:
@@ -252,7 +252,7 @@ class SGLangProducer(Producer):
         refs = {}
         if len(capture) != len(tokens):
             raise ValueError("Replay token normalization must preserve row positions")
-        for kind in self.kinds - {"mm_embedding"}:
+        for kind in self.kinds.intersection(_CAPTURE_FIELDS):
             field = _CAPTURE_FIELDS[kind]
             value = meta[field]
             if isinstance(value, dict) and "replay_pd" in value:
@@ -562,6 +562,8 @@ def _validate_capture_api(kinds: frozenset[str]) -> None:
         from .mm_sglang import validate_capture_api
 
         validate_capture_api()
+    if not kinds.intersection(_CAPTURE_FIELDS):
+        return
     root = Path(importlib.util.find_spec("sglang").origin).parent
     module, classname, prefix = _scheduler_contract()
 
@@ -574,7 +576,7 @@ def _validate_capture_api(kinds: frozenset[str]) -> None:
 
     collectors = methods(root.joinpath(*module.split(".")[1:]).with_suffix(".py"), classname)
     encoders = methods(root / "srt/managers/detokenizer_manager.py", "DetokenizerManager")
-    for kind in kinds - {"mm_embedding"}:
+    for kind in kinds.intersection(_CAPTURE_FIELDS):
         field = _CAPTURE_FIELDS[kind]
         if prefix + "maybe_collect_" + field not in collectors or not (
             "_b64_encode_per_request" in encoders or "_extract_" + field in encoders
@@ -1333,7 +1335,9 @@ def configure_engine_publication(args: Any, server_args: dict, rank: int, *, ext
         return False
     local = not external
     validate_configuration(args, server_args, local_publication=local)
-    if not local:
+    if local or "sampling" in kinds:
+        replay_data_manager.initialize(kinds=kinds, connection=args.tq_config)
+    if not local or kinds == {"sampling"}:
         from relax.utils.logging_utils import get_logger
 
         get_logger(__name__).info(
@@ -1344,7 +1348,6 @@ def configure_engine_publication(args: Any, server_args: dict, rank: int, *, ext
     import ray
 
     # Spawned scheduler processes construct their own clients from this registration.
-    replay_data_manager.initialize(kinds=kinds, connection=args.tq_config)
     context = ray.get_runtime_context()
     registration = replay_data_manager.export_registration()
     registration["metadata_endpoint"] = replay_data_manager.store().scheduler_endpoint()
@@ -1414,7 +1417,7 @@ def apply_sglang_patch(manager: ReplayManager | None = None, *, kinds: frozenset
     """Install the supported scheduler hooks once in the scheduler process."""
     selected = replay_data_manager if manager is None else manager
     if selected.uses_references:
-        ordinary = None if kinds is None else kinds - {"mm_embedding"}
+        ordinary = None if kinds is None else kinds.intersection(_CAPTURE_FIELDS)
         if ordinary is None or ordinary:
             install_scheduler_patch(selected, kinds=ordinary)
         if kinds is not None and "mm_embedding" in kinds:
