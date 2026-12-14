@@ -28,6 +28,7 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
         "RELAX_SKIP_NONFINITE_GRAD",
         "QWEN_LONG_CONTEXT_MODEL",
         "USE_CLEARML",
+        "EVAL_SIZE",
         "LOAD_DIR",
         "DATA_MODE",
         "RESUME",
@@ -85,8 +86,7 @@ def test_checkpoint_path_override_rejected(tmp_path, extra):
     assert not (tmp_path / "save").exists()
 
 
-@pytest.mark.parametrize("no_wait,exit_code", [(None, 0), ("", 0), ("1", 0), (None, 23)])
-def test_submission_wait_and_failure_status(tmp_path, no_wait, exit_code):
+def capture_submission(tmp_path, exit_code=0, **overrides):
     executable = tmp_path / "bin/ray"
     executable.parent.mkdir()
     executable.write_text(
@@ -96,17 +96,36 @@ def test_submission_wait_and_failure_status(tmp_path, no_wait, exit_code):
     )
     executable.chmod(0o755)
     capture = tmp_path / "ray.json"
-    overrides = {} if no_wait is None else {"RAY_NO_WAIT": no_wait}
     result = run_recipe(
         tmp_path,
         DRY_RUN="0",
+        RAY_JOBS_ADDRESS="http://192.0.2.20:8265",
         CAPTURE_RAY=str(capture),
         FAKE_RAY_EXIT=str(exit_code),
         PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
         **overrides,
     )
     assert result.returncode == exit_code, result.stderr
-    submitted = json.loads(capture.read_text())
+    return json.loads(capture.read_text())
+
+
+@pytest.mark.parametrize("setting,enabled", [(None, False), ("0", False), ("1", True)])
+def test_32k_submission_respects_clearml_opt_in(tmp_path, setting, enabled):
+    overrides = {} if setting is None else {"USE_CLEARML": setting}
+    submitted = capture_submission(tmp_path, CONTEXT_LENGTH="32k", **overrides)
+    assert ("--use-clearml" in submitted) is enabled
+
+
+def test_128k_submission_disables_scheduled_eval_without_eval_data(tmp_path):
+    submitted = capture_submission(tmp_path, CONTEXT_LENGTH="128k", EVAL_SIZE="none")
+    assert "--eval-size" not in submitted
+    assert "--eval-interval" not in submitted
+
+
+@pytest.mark.parametrize("no_wait,exit_code", [(None, 0), ("", 0), ("1", 0), (None, 23)])
+def test_submission_wait_and_failure_status(tmp_path, no_wait, exit_code):
+    overrides = {} if no_wait is None else {"RAY_NO_WAIT": no_wait}
+    submitted = capture_submission(tmp_path, exit_code, **overrides)
     assert ("--no-wait" in submitted) == bool(no_wait)
 
 

@@ -63,6 +63,7 @@ case "${QWEN38_BACKEND_PROFILE}" in
             export RELAX_QWEN38_QSA_SELECTOR_BACKEND="${RELAX_QWEN38_QSA_SELECTOR_BACKEND:-radix}"
             export RELAX_QWEN38_RECORD_FUNCTION_TAGS="${RELAX_QWEN38_RECORD_FUNCTION_TAGS:-1}"
             export QWEN38_DOSA_INTERVAL_CONFIG=${QWEN38_DOSA_INTERVAL_CONFIG:-'{}'}
+            export USE_CLEARML="${USE_CLEARML:-0}"
             export NUM_STEPS="${NUM_STEPS:-200}"
             exec bash "${RELAX_ROOT}/examples/models/qwen3.8-flash-next/scripts/run-qwen38-32k-mok-muon.sh" \
                 --moe-megakernel-backend-config '{"shared_expert_mode":"native","fixed_num_local_tokens":32768,"fwd_num_comm_sms":48,"bwd_num_comm_sms":56,"minibatch_size":8192}' "$@"
@@ -473,6 +474,9 @@ EVAL_ARGS=()
 EVAL_SIZE="${EVAL_SIZE:-${default_eval}}"
 if [[ "${EVAL_SIZE}" != none ]]; then
     EVAL_ARGS=(--eval-size "${EVAL_SIZE}")
+    if [[ "${QWEN38_BACKEND_PROFILE}" == qwen38-length && "${CONTEXT_LENGTH}" == 128k ]]; then
+        EVAL_ARGS+=(--eval-interval 100)
+    fi
 fi
 
 CKPT_ARGS=(
@@ -495,7 +499,7 @@ if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 || ( "${QWEN38_BACKEND_PROFILE}" == 
 fi
 if [[ "${QWEN38_BACKEND_PROFILE}" == qwen38-length && "${CONTEXT_LENGTH}" == 128k ]]; then
     filter_args=(--sft-invalid-multimodal-strategy skip --sft-oversize-strategy skip
-        --rollout-max-context-len "${SEQ_LENGTH}" --sft-packing-strategy binpack --eval-interval 100)
+        --rollout-max-context-len "${SEQ_LENGTH}" --sft-packing-strategy binpack)
     media_args=()
 else
     filter_args=(

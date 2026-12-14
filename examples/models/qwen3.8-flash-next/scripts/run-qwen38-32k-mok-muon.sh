@@ -286,11 +286,12 @@ if [[ "${QWEN38_SFT_HEALTH_CHECK:-1}" == 1 ]]; then
 fi
 
 METRICS_ARGS=(
-    --use-clearml
     --use-metrics-service
     --tb-project-name "${PROJECT_NAME}"
     --tb-experiment-name "${EXP_NAME}-${now}"
 )
+
+if [[ "${USE_CLEARML:-1}" == 1 ]]; then METRICS_ARGS+=(--use-clearml); fi
 
 TRAIN_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,32]}'
