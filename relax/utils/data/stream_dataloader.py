@@ -991,7 +991,7 @@ def get_data_from_transfer_queue(
     has_routed_experts = "rollout_routed_experts" in data_fields
     routed_experts_values = None
     routed_experts_offsets = None
-    has_indexer_topk = getattr(args, "use_rollout_indexer_replay", False) and "rollout_indexer_topk" in data_fields
+    has_indexer_topk = args.use_rollout_indexer_replay and "rollout_indexer_topk" in data_fields
     indexer_topk_values = None
     indexer_topk_offsets = None
     indexer_topk_extract_error = None
@@ -1262,6 +1262,8 @@ def get_data_from_transfer_queue(
 
     if post_process:
         post_process_rollout_data(args, rollout_data)
+        if "rollout_replay_refs" in data_fields and args.use_rollout_sampling_replay:
+            rollout_data["sampling_replay_partition"] = [partition_id] * len(rollout_data["tokens"])
     else:
         _add_sft_token_lengths(args, rollout_data)
 
@@ -1320,6 +1322,15 @@ def post_process_rollout_data(args, rollout_data):
         if all(not isinstance(mask, torch.Tensor) or mask.device.type == "cpu" for mask in masks):
             rollout_data["selective_loss_masks_cpu"] = [torch.as_tensor(mask, dtype=torch.int) for mask in masks]
 
+    if getattr(args, "mimo_local_image_cp", False) and rollout_data.get("multimodal_train_inputs") is not None:
+        from relax.backends.megatron.data import mimo_cp_image_rows
+
+        cp_size = mpu.get_context_parallel_world_size()
+        cp_rank = mpu.get_context_parallel_rank()
+        rollout_data["mimo_cp_image_rows"] = [
+            mimo_cp_image_rows(tokens, args.mimo_image_token_id, cp_size, cp_rank) for tokens in rollout_data["tokens"]
+        ]
+
     cuda_dev = device_utils.make_current_torch_device()
     rollout_data["tokens"] = [torch.as_tensor(t, dtype=torch.long, device=cuda_dev) for t in rollout_data["tokens"]]
     rollout_data["loss_masks"] = [
@@ -1349,7 +1360,7 @@ def post_process_rollout_data(args, rollout_data):
         # pad to reduce memory fragmentation and maybe make the computation faster
         tp_size = mpu.get_tensor_model_parallel_world_size() if uses_megatron_cp else 1
         pad_size = tp_size * args.data_pad_size_multiplier
-        if uses_megatron_cp and getattr(args, "allgather_cp", False):
+        if uses_megatron_cp and args.allgather_cp:
             # Finalize BSHD physical length before response fields are CP-sliced.
             pad_size *= 2 * mpu.get_context_parallel_world_size()
         max_seq_len = (max_seq_len + pad_size - 1) // pad_size * pad_size
@@ -1442,7 +1453,7 @@ def post_process_rollout_data(args, rollout_data):
 
     replay_consumer.receive_tensors(rollout_data, device=cuda_dev)
 
-    if getattr(args, "use_rollout_indexer_replay", False) and "rollout_indexer_topk" in rollout_data:
+    if args.use_rollout_indexer_replay and "rollout_indexer_topk" in rollout_data:
         from tensordict.tensorclass import NonTensorData
 
         rollout_data["rollout_indexer_topk"] = [

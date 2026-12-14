@@ -403,6 +403,7 @@ def test_pp1_native_loss_callback_preserves_head_gradients_and_token_count(monke
         opd_teacher_key=None,
         chunkflow_chunk_size=128,
         chunkflow_keep_last_k=1,
+        chunkflow_pack_policy="staggered",
         data_pad_size_multiplier=128,
         qkv_format="thd",
         allgather_cp=False,

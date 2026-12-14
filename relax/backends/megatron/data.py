@@ -20,6 +20,7 @@ from torch.nn.utils.rnn import pad_sequence
 from relax.engine.sft.runtime import is_embedding_sft_mode, is_preference_mode, is_sft_mode
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
+from relax.utils.data import zigzag
 from relax.utils.data.data import get_minimum_num_micro_batch_size
 from relax.utils.data.packing import get_binpack_partitions, padded_document_length, vl_cp_document_alignment
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
@@ -29,6 +30,7 @@ from relax.utils.metrics.metric_utils import compute_rollout_step
 from relax.utils.misc import load_function
 from relax.utils.multimodal.stats import count_images, get_multimodal_token_counts
 from relax.utils.opd.opd_utils import OPD_ROLLOUT_LOG_SKIP_FIELDS
+from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
 from relax.utils.straggler import straggler_rollout_end
 from relax.utils.timer import Timer
 from relax.utils.training import train_metric_utils
@@ -45,6 +47,7 @@ from .cp_utils import (
     slice_bshd_contiguous_cp,
     slice_log_prob_with_cp,
     slice_with_cp,
+    zigzag_cp_bounds,
 )
 from .qsa_layout_metadata import bind_physical_layout, rebind_mapped_layout, valid_physical_layout
 
@@ -212,11 +215,11 @@ def _round_up_to_microbatch_group(num_microbatches: torch.Tensor, microbatch_gro
 
 
 def _get_micro_batch_token_capacity(args: Namespace, max_tokens: int, cp_size: int) -> int:
-    if args.allgather_cp:
+    if args.allgather_cp or getattr(args, "mimo_local_image_cp", False):
         pad_size = mpu.get_tensor_model_parallel_world_size() * args.data_pad_size_multiplier
         if pad_size <= 0 or max_tokens < pad_size:
             raise ValueError(
-                "allgather CP padding must fit within max_tokens_per_gpu: "
+                "CP padding must fit within max_tokens_per_gpu: "
                 f"max_tokens_per_gpu={max_tokens}, local_pad_size={pad_size}"
             )
         return cp_size * (max_tokens // pad_size) * pad_size
@@ -425,6 +428,16 @@ def _build_allgather_thd_metadata(
     return real_cu_seqlens, padded_cu_seqlens, max_seqlen, padding_mask
 
 
+def mimo_cp_image_rows(tokens, image_token_id, cp_size, cp_rank):
+    """Return local feature rows and the full slot count for one CPU
+    document."""
+    tokens = torch.as_tensor(tokens, device="cpu")
+    slots = torch.where(tokens == image_token_id)[0]
+    _, (start, end), (mirror_start, mirror_end) = zigzag_cp_bounds(tokens.numel(), cp_size, cp_rank)
+    rows = torch.where(((start <= slots) & (slots < end)) | ((mirror_start <= slots) & (slots < mirror_end)))[0]
+    return rows, slots.numel()
+
+
 def get_batch(
     data_iterator: "DataIterator",
     keys: Sequence[str],
@@ -456,6 +469,30 @@ def get_batch(
     """
 
     assert "tokens" in keys
+    use_sharded_ple = Envs.RELAX_QWEN38_PLE_SHARDED
+    if use_sharded_ple:
+        from megatron.core.transformer.per_layer_embedding import PerLayerEmbedding
+
+        if not hasattr(PerLayerEmbedding, "prepare_sharded"):
+            raise RuntimeError("RELAX_QWEN38_PLE_SHARDED requires the sharded PLE Megatron patch in this image.")
+        if getattr(get_args(), "dynamic_context_parallel", False) or allgather_cp:
+            raise ValueError("Sharded PLE requires static zigzag context parallelism.")
+
+    sampling_reference = False
+    if "rollout_sampling_mask_ids" in keys and get_args().use_rollout_sampling_replay:
+        from megatron.core.utils import unwrap_model
+
+        from relax.distributed.replay_manager import replay_data_manager
+
+        sampling_reference = replay_data_manager.uses_references and (
+            model_chunk is None or unwrap_model(model_chunk).post_process
+        )
+    if sampling_reference:
+        keys = (
+            *[key for key in keys if key not in SAMPLING_MASK_FIELDS],
+            "rollout_replay_refs",
+            "sampling_replay_partition",
+        )
     replay_mm = False
     if isinstance(data_iterator, DataIterator):
         if getattr(get_args(), "use_rollout_mm_embedding_replay", False):
@@ -465,6 +502,8 @@ def get_batch(
             if replay_mm and "rollout_replay_refs" not in keys:
                 keys = (*keys, "rollout_replay_refs")
         extra_keys = []
+        if "mimo_cp_image_rows" in data_iterator.rollout_data:
+            extra_keys.append("mimo_cp_image_rows")
         if Envs.RELAX_SFT_SELECTIVE_LOGITS:
             extra_keys.append("selective_loss_masks_cpu")
         if "embedding_positions" in data_iterator.rollout_data:
@@ -490,6 +529,12 @@ def get_batch(
     capture_training_input(batch)
     if isinstance(batch, PrepackedBatch):
         return batch
+
+    if sampling_reference:
+        from relax.distributed.replay_manager.sampling import materialize
+
+        batch = dict(batch)
+        materialize(batch, replay_data_manager.region(batch.pop("sampling_replay_partition")[0]))
 
     if pack_device is not None:
         for key, dtype in (
@@ -683,7 +728,11 @@ def get_batch(
             vlm_packed_seq_params.qsa_select_offsets_cpu = tuple(select_offsets)
             if Envs.RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE and not use_dynamic_context_parallel and not allgather_cp:
                 _prebuild_cp_route(vlm_packed_seq_params, select_offsets, cp_size, cp_rank, device)
-            if Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1":
+            if (
+                use_sharded_ple
+                or Envs.RELAX_QWEN38_QSA_CPU_LAYOUT
+                or os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1"
+            ):
                 bind_physical_layout(vlm_packed_seq_params, tuple(select_offsets))
             if qsa_stage2_enabled:
                 # Keep the attention/CP boundaries physical. Stage-2 QSA uses
@@ -797,7 +846,7 @@ def get_batch(
         packed_seq_params.qsa_select_offsets_cpu = tuple(select_offsets)
         if Envs.RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE and not use_dynamic_context_parallel and not allgather_cp:
             _prebuild_cp_route(packed_seq_params, select_offsets, cp_size, cp_rank, batch_device)
-        if Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1":
+        if use_sharded_ple or Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1":
             bind_physical_layout(packed_seq_params, tuple(select_offsets))
         if use_dynamic_context_parallel:
             packed_seq_params.local_cp_size = cp_size
@@ -908,11 +957,9 @@ def get_batch(
             # each MTP depth would supervise the position one past what it predicts.
             mtp_labels_padded = F.pad(t_padded[1:], (0, 1), value=pad_token_id)
             mtp_loss_mask_padded = m_padded
-            chunk = pad_to // (2 * cp_size)
-            s1, e1 = chunk * cp_rank, chunk * (cp_rank + 1)
-            s2, e2 = chunk * (2 * cp_size - cp_rank - 1), chunk * (2 * cp_size - cp_rank)
-            mtp_label_chunks.append(torch.cat([mtp_labels_padded[s1:e1], mtp_labels_padded[s2:e2]]))
-            mtp_loss_chunks.append(torch.cat([mtp_loss_mask_padded[s1:e1], mtp_loss_mask_padded[s2:e2]]))
+            segments = zigzag.ranges(pad_to, cp_size, cp_rank)
+            mtp_label_chunks.extend(mtp_labels_padded[a:b] for a, b in segments)
+            mtp_loss_chunks.extend(mtp_loss_mask_padded[a:b] for a, b in segments)
         batch["unsplit_mtp_labels"] = torch.cat(mtp_label_chunks).unsqueeze(0)
         batch["unsplit_mtp_loss_mask"] = torch.cat(mtp_loss_chunks).unsqueeze(0)
 
@@ -959,6 +1006,15 @@ def get_batch(
                     multimodal_data[key] = torch.cat(tensor_list, dim=0)
                 multimodal_num_items[key] = [t.size(0) for t in tensor_list]
 
+        if getattr(get_args(), "mimo_local_image_cp", False) and "pixel_values" in multimodal_data:
+            image_rows = batch.pop("mimo_cp_image_rows")
+            full_count = 0
+            local_rows = []
+            for rows, count in image_rows:
+                local_rows.append(rows + full_count)
+                full_count += count
+            multimodal_data["image_feature_indices"] = torch.cat(local_rows).to(batch_device, non_blocking=True)
+            multimodal_data["image_slot_count"] = full_count
         if getattr(get_args(), "needs_cpu_image_grid", False):
             grid = multimodal_data.get("image_grid_thw")
             if grid is not None and grid.device.type == "cpu":
@@ -1552,6 +1608,8 @@ def get_data_iterator(
         if args.qkv_format == "thd" and cp_size > 1 and needs_unsplit_input:
             alignment = vl_cp_document_alignment(args, mpu.get_tensor_model_parallel_world_size(), cp_size)
             samples = [padded_document_length(length, alignment) for length in samples]
+        elif getattr(args, "mimo_local_image_cp", False):
+            samples = [padded_document_length(length, 2 * cp_size) for length in samples]
         num_microbatches = []
         step_offsets = np.cumsum([0, *step_local_sample_counts]).tolist()
         for i in range(num_steps_per_rollout):
@@ -1703,6 +1761,8 @@ def log_rollout_data(
                 "agentic_group_ids",
                 "rollout_routed_experts",
                 "rollout_replay_refs",
+                "sampling_replay_partition",
+                *SAMPLING_MASK_FIELDS,
                 "rollout_topk_token_ids",
                 "rollout_topk_log_probs",
                 "rollout_topk_support_complete",
@@ -1994,8 +2054,11 @@ def move_tensors_to_device(data: Any, device: torch.device, *, non_blocking: boo
     if isinstance(data, dict):
         # MoonViT consumes grid_thws as Python geometry. Preserve host metadata
         # instead of copying it to CUDA only to synchronize it back in forward.
+        # Sampling replay also selects CSR rows on CPU before building its GPU mask.
         return {
-            k: v if k == "grid_thws" else move_tensors_to_device(v, device, non_blocking=non_blocking)
+            k: v
+            if k in ("grid_thws", *SAMPLING_MASK_FIELDS)
+            else move_tensors_to_device(v, device, non_blocking=non_blocking)
             for k, v in data.items()
         }
     if isinstance(data, list):

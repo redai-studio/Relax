@@ -19,8 +19,16 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
     for name in (
         "CONTEXT_LENGTH",
         "QWEN38_BACKEND_PROFILE",
+        "MTP_NUM_LAYERS",
+        "OPTIMIZER",
+        "USE_MXFP8",
+        "FP8_PARAM_GATHER",
+        "TRAIN_BACKEND",
+        "PIPELINE_LAYOUT",
+        "RELAX_SKIP_NONFINITE_GRAD",
         "QWEN_LONG_CONTEXT_MODEL",
         "USE_CLEARML",
+        "EVAL_SIZE",
         "LOAD_DIR",
         "DATA_MODE",
         "RESUME",
@@ -78,8 +86,7 @@ def test_checkpoint_path_override_rejected(tmp_path, extra):
     assert not (tmp_path / "save").exists()
 
 
-@pytest.mark.parametrize("no_wait,exit_code", [(None, 0), ("", 0), ("1", 0), (None, 23)])
-def test_submission_wait_and_failure_status(tmp_path, no_wait, exit_code):
+def capture_submission(tmp_path, exit_code=0, **overrides):
     executable = tmp_path / "bin/ray"
     executable.parent.mkdir()
     executable.write_text(
@@ -89,29 +96,50 @@ def test_submission_wait_and_failure_status(tmp_path, no_wait, exit_code):
     )
     executable.chmod(0o755)
     capture = tmp_path / "ray.json"
-    overrides = {} if no_wait is None else {"RAY_NO_WAIT": no_wait}
     result = run_recipe(
         tmp_path,
         DRY_RUN="0",
+        RAY_JOBS_ADDRESS="http://192.0.2.20:8265",
         CAPTURE_RAY=str(capture),
         FAKE_RAY_EXIT=str(exit_code),
         PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
         **overrides,
     )
     assert result.returncode == exit_code, result.stderr
-    submitted = json.loads(capture.read_text())
+    return json.loads(capture.read_text())
+
+
+@pytest.mark.parametrize("setting,enabled", [(None, False), ("0", False), ("1", True)])
+def test_32k_submission_respects_clearml_opt_in(tmp_path, setting, enabled):
+    overrides = {} if setting is None else {"USE_CLEARML": setting}
+    submitted = capture_submission(tmp_path, CONTEXT_LENGTH="32k", **overrides)
+    assert ("--use-clearml" in submitted) is enabled
+
+
+def test_128k_submission_disables_scheduled_eval_without_eval_data(tmp_path):
+    submitted = capture_submission(tmp_path, CONTEXT_LENGTH="128k", EVAL_SIZE="none")
+    assert "--eval-size" not in submitted
+    assert "--eval-interval" not in submitted
+
+
+@pytest.mark.parametrize("no_wait,exit_code", [(None, 0), ("", 0), ("1", 0), (None, 23)])
+def test_submission_wait_and_failure_status(tmp_path, no_wait, exit_code):
+    overrides = {} if no_wait is None else {"RAY_NO_WAIT": no_wait}
+    submitted = capture_submission(tmp_path, exit_code, **overrides)
     assert ("--no-wait" in submitted) == bool(no_wait)
 
 
 @pytest.mark.parametrize(
-    ("core_address", "jobs_address"),
+    ("script", "core_address", "api_address", "jobs_address"),
     [
-        ("192.0.2.20:6379", ""),
-        ("http://192.0.2.20:8265", ""),
-        ("http://192.0.2.20:8265", "http://192.0.2.21:8265"),
+        ("run-qwen38-long-context.sh", "192.0.2.20:6379", "http://192.0.2.20:8265", ""),
+        ("run-qwen38-long-context.sh", "http://192.0.2.20:8265", "http://192.0.2.20:8265", ""),
+        ("run-qwen38-long-context.sh", "http://192.0.2.20:8265", "http://192.0.2.20:8265", "http://192.0.2.21:8265"),
+        ("run-qwen4-35B-A3B-64xh800.sh", "192.0.2.99:6379", "http://192.0.2.99:8265", "http://192.0.2.20:8265"),
+        ("run-qwen4-35B-A3B-64xh800.sh", "http://192.0.2.99:8265", "http://192.0.2.99:8265", "http://192.0.2.20:8265"),
     ],
 )
-def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address, jobs_address):
+def test_node_discovery_and_submission_share_ray_address(tmp_path, script, core_address, api_address, jobs_address):
     # Run the real shared entrypoint; replace only external executables. No Ray
     # service, GPU query, cleanup, or kernel-cache agent is started by this test.
     binary = tmp_path / "bin"
@@ -132,18 +160,19 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address,
     jq.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint('192.0.2.1')\n")
     jq.chmod(0o755)
     capture = tmp_path / "ray.jsonl"
-    address = "http://192.0.2.20:8265"
     probe_capture = tmp_path / "probe.json"
     result = run_recipe(
         tmp_path,
+        script=script,
         DRY_RUN="0",
         RELAX_ENTRYPOINT_MODE="",
         RELAX_SKIP_CLUSTER_CLEANUP="1",
         RELAX_KERNEL_CACHE_DIR="",
         RAY_NO_WAIT="1",
-        RAY_API_SERVER_ADDRESS=address,
+        RAY_API_SERVER_ADDRESS=api_address,
         RAY_JOBS_ADDRESS=jobs_address,
         RAY_ADDRESS=core_address,
+        SCHEDULER_STEPS="557",
         CAPTURE_ARCHITECTURE_PROBE=str(probe_capture),
         CAPTURE_RAY=str(capture),
         PATH=str(binary) + os.pathsep + os.environ["PATH"],
@@ -151,11 +180,20 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address,
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in capture.read_text().splitlines()]
     assert [call["argv"][:2] for call in calls] == [["list", "nodes"], ["job", "submit"]]
-    assert all(call["address"] == (jobs_address or address) for call in calls)
-    assert json.loads(probe_capture.read_text())["address"] == core_address
+    assert all(call["address"] == (jobs_address or api_address) for call in calls)
+    if script == "run-qwen38-long-context.sh":
+        assert json.loads(probe_capture.read_text())["address"] == core_address
 
 
-def test_recipe_resume_rejects_changed_horizon_before_submission(tmp_path):
+@pytest.mark.parametrize(
+    "profile,changed_settings",
+    [
+        ("qwen38-length", {"NUM_STEPS": "210"}),
+        ("native", {"OPTIMIZER": "muon"}),
+        ("native", {"USE_MXFP8": "1"}),
+    ],
+)
+def test_recipe_resume_rejects_changed_training_configuration_before_submission(tmp_path, profile, changed_settings):
     executable = tmp_path / "bin/ray"
     executable.parent.mkdir()
     executable.write_text(
@@ -166,6 +204,7 @@ def test_recipe_resume_rejects_changed_horizon_before_submission(tmp_path):
     capture = tmp_path / "submitted.txt"
     settings = dict(
         DRY_RUN="0",
+        QWEN38_BACKEND_PROFILE=profile,
         NUM_STEPS="200",
         SAVE_INTERVAL="100",
         CAPTURE_RAY=str(capture),
@@ -182,9 +221,36 @@ def test_recipe_resume_rejects_changed_horizon_before_submission(tmp_path):
     assert resumed.returncode == 0, resumed.stderr
     assert capture.read_text().splitlines() == ["submitted", "submitted"]
     changed = run_recipe(
-        tmp_path, RESUME="1", LOAD_DIR=str(source), EXP_NAME="rejected", **dict(settings, NUM_STEPS="210")
+        tmp_path, RESUME="1", LOAD_DIR=str(source), EXP_NAME="rejected", **dict(settings, **changed_settings)
     )
     assert changed.returncode != 0 and "differs from the saved" in changed.stderr
     assert capture.read_text().splitlines() == ["submitted", "submitted"]
     assert not (tmp_path / "save/rejected").exists()
     assert manifest.read_bytes() == original
+
+
+@pytest.mark.parametrize("backend,should_submit", [("ddp", True), ("fsdp", False)])
+def test_nonfinite_skip_uses_selected_backend_before_submission(tmp_path, backend, should_submit):
+    executable = tmp_path / "bin/ray"
+    executable.parent.mkdir()
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport os\nfrom pathlib import Path\n"
+        "Path(os.environ['CAPTURE_RAY']).write_text('submitted\\n')\n"
+    )
+    executable.chmod(0o755)
+    capture = tmp_path / "submitted.txt"
+    result = run_recipe(
+        tmp_path,
+        DRY_RUN="0",
+        TRAIN_BACKEND=backend,
+        RELAX_SKIP_NONFINITE_GRAD="1",
+        CAPTURE_RAY=str(capture),
+        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
+    )
+    if should_submit:
+        assert result.returncode == 0, result.stderr
+        assert capture.read_text() == "submitted\n"
+    else:
+        assert result.returncode != 0 and "incompatible with FSDP" in result.stderr
+        assert not capture.exists()
+        assert not (tmp_path / "save").exists()

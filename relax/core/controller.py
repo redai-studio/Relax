@@ -1966,9 +1966,8 @@ class Controller:
     def _restart_serve(self, role: str, worker: threading.Thread | None = None) -> None:
         """Restart a service after it becomes unhealthy.
 
-        Global restart (full Controller re-initialization from zero) is triggered when:
-        - role is "actor" (actor is the core training service), OR
-        - restart_count >= 3 for any role (too many restarts, need a clean slate)
+        Rebuild all services when they must restore shared state together,
+        or when a role reaches three restarts.
 
         For other cases, delegates to Service.restart() for in-place restart.
 
@@ -2008,6 +2007,7 @@ class Controller:
             ROLES.actor_fwd,
             ROLES.critic,
             ROLES.reference,
+            ROLES.advantages,  # An unacknowledged TQ write may already be readable by the Actor.
             GENRM_ROLE,
         }
         global_restart = role in full_rewire_roles or restart_count >= 3
@@ -2018,9 +2018,6 @@ class Controller:
                 role, self._restart_mode, self.config, self.serve_dict
             )
         if global_restart:
-            # Perform full Controller re-initialization from zero when:
-            # 1. Actor fails (core training service, all other services depend on it)
-            # 2. Any service has been restarted >= 3 times (system is unstable)
             reason = (
                 f"{role} requires cross-service rewiring"
                 if role in full_rewire_roles

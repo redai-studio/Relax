@@ -4085,7 +4085,7 @@ index 6680aab..48e65e5 100644
          # Pass input_ids to decoder for hash-based MoE routing
          decoder_extra_block_kwargs = dict(extra_block_kwargs or {})
          if self.config.moe_n_hash_layers > 0 and input_ids is not None:
-@@ -770,8 +791,56 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -770,8 +791,80 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
              mhc_multistream=mhc_multistream,
              output_processor=output_processor,
              output_processor_context=output_processor_context,
@@ -4133,8 +4133,32 @@ index 6680aab..48e65e5 100644
 +            or getattr(packed_seq_params, "local_cp_size", None) is not None
 +        ):
 +            raise ValueError("Input-halo PLE does not support dynamic context parallelism")
++        from relax.utils.env import Envs
++
++        sharded_bounds = None
++        route = None
++        if Envs.RELAX_QWEN38_PLE_SHARDED:
++            from relax.backends.megatron.qsa_layout_metadata import valid_physical_layout
++
++            if (
++                use_input_halo
++                or Envs.RELAX_QWEN38_PLE_STREAMED
++                or getattr(packed_seq_params, "cp_group", None) is not None
++                or getattr(packed_seq_params, "local_cp_size", None) is not None
++                or getattr(packed_seq_params, "cp_partition_mode", "zigzag") != "zigzag"
++                or cu_seqlens is None
++                or parallel_state.get_tensor_model_parallel_world_size() != 4
++                or not self.config.sequence_parallel
++            ):
++                raise ValueError("Sharded PLE requires static zigzag THD and TP4 with SP")
++            layout = valid_physical_layout(packed_seq_params)
++            if layout is None:
++                raise ValueError("Sharded PLE requires producer-bound physical THD boundaries")
++            sharded_bounds = layout[2]
 +        for module in ple_modules:
 +            module.prepare(input_ids, cu_seqlens=cu_seqlens)
++            if sharded_bounds is not None:
++                route = module.prepare_sharded(sharded_bounds, route)
 +            if use_input_halo and parallel_state.get_context_parallel_world_size() > 1:
 +                from megatron.core.transformer.ple_input_halo_cp import prepare_input_halo_cp
 +                prepare_input_halo_cp(module, packed_seq_params)
@@ -5549,7 +5573,7 @@ index 4d7c69f..c37b215 100644
      multiple = make_vocab_size_divisible_by * tensor_model_parallel_size
      after = int(math.ceil(after / multiple) * multiple)
 diff --git a/megatron/core/transformer/attention.py b/megatron/core/transformer/attention.py
-index aa24e25..4c6e14e 100644
+index aa24e25..91e2dfe 100644
 --- a/megatron/core/transformer/attention.py
 +++ b/megatron/core/transformer/attention.py
 @@ -659,6 +659,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
@@ -5564,7 +5588,20 @@ index aa24e25..4c6e14e 100644
          return apply_module(self.core_attention)(
              query,
              key,
-@@ -1872,7 +1877,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
+@@ -1596,5 +1601,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
+         # Per-layer theta: override the model-level RoPE with this layer's own embedding.
+         if self.rotary_pos_emb is not None and rotary_pos_emb is not None:
+             seq_len = rotary_pos_emb.shape[0]
+-            rotary_pos_emb = self.rotary_pos_emb(seq_len)
++            if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
++                # THD applies document-relative CP offsets when rotating Q/K.
++                rotary_pos_emb = self.rotary_pos_emb(
++                    seq_len, packed_seq=True, cp_group=runtime_cp_group
++                )
++            else:
++                rotary_pos_emb = self.rotary_pos_emb(seq_len)
+
+@@ -1872,7 +1883,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
              if inference_context is None or inference_context.is_static_batching():
                  # Static batching attention kernel.
                  with core_attn_manager as query:
@@ -5573,7 +5610,7 @@ index aa24e25..4c6e14e 100644
                          query,
                          key,
                          value,
-@@ -1961,7 +1966,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
+@@ -1961,7 +1972,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
          nvtx_range_push(suffix="linear_proj")
          attn_proj_manager = off_interface(self.offload_attn_proj, core_attn_out, "attn_proj")
          with attn_proj_manager as core_attn_out:
@@ -5586,7 +5623,7 @@ index aa24e25..4c6e14e 100644
          output = attn_proj_manager.group_offload(output, forced_released_tensors=[core_attn_out])
          nvtx_range_pop(suffix="linear_proj")
  
-@@ -1972,8 +1981,15 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
+@@ -1972,8 +1987,15 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
          """Run core attention followed by the output projection."""
          return self.forward_post_core_attn(self.forward_pre_attn_and_core_attn(*args, **kwargs))
  
@@ -5603,7 +5640,7 @@ index aa24e25..4c6e14e 100644
          gate = gate.contiguous()
          gate = gate.view(*x.shape)
          return apply_attention_output_gate(x, gate, 'elementwise', cast_mode='after')
-@@ -2184,166 +2200,101 @@ class SelfAttention(Attention):
+@@ -2184,166 +2206,101 @@ class SelfAttention(Attention):
                  "TP",
              )
  
@@ -9353,7 +9390,7 @@ new file mode 100644
 index 0000000..45e17ba
 --- /dev/null
 +++ b/megatron/core/transformer/per_layer_embedding.py
-@@ -0,0 +1,617 @@
+@@ -0,0 +1,638 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Per-Layer (hashed n-gram) Embedding of Qwen4-Exp / Qwen3.8-Flash-Next.
@@ -9776,10 +9813,23 @@ index 0000000..45e17ba
 +        self._ngram_ids: Optional[Tensor] = None
 +        self._position_in_segment: Optional[Tensor] = None
 +        self._position_in_sequence: Optional[Tensor] = None
-+        # Set by ``prepare`` when running THD (packed) under CP>1: the layer then
-+        # reconstructs the full causal stream TP/CP-replicated (QSA pattern) instead
-+        # of the sbhd SP-sharded path. None means sbhd / CP=1.
++        # THD CP>1 reconstructs the full stream. Sharded PLE also uses this
++        # metadata at CP1 to preserve each microbatch for recomputation.
++        # None means the non-sharded sbhd / CP1 path.
 +        self._cp_packed_seq_params: Optional["PackedSeqParams"] = None
++
++    def prepare_sharded(self, physical_bounds: tuple[int, ...], route):
++        """Attach this layer's IDs and the shared route to its checkpointed microbatch state."""
++        from relax.models.qwen3_8.ops.ple_sharded import prepare_sharded_ple
++
++        state = prepare_sharded_ple(self, physical_bounds, route)
++        if self._cp_packed_seq_params is None:
++            from megatron.core.packed_seq_params import PackedSeqParams
++
++            # CP1 still needs distinct state for activation recomputation.
++            self._cp_packed_seq_params = PackedSeqParams(qkv_format="thd")
++        self._cp_packed_seq_params.sharded_ple = state
++        return state.route
 +
 +    def capture_checkpoint_state(self) -> Tuple[Optional[Tensor], Optional[Tensor], Optional["PackedSeqParams"]]:
 +        """Keep this microbatch's input references for activation recomputation."""
@@ -9801,11 +9851,11 @@ index 0000000..45e17ba
 +        """
 +        from megatron.core.ssm.mamba_context_parallel import reconstruct_tensor_cp
 +
++        self._cp_packed_seq_params = None
 +        if parallel_state.get_context_parallel_world_size() > 1:
 +            # THD (packed) inputs: thread the sequence boundaries through a
 +            # PackedSeqParams so the reconstruct undoes the same per-sequence zigzag
 +            # partition the data loader applied (sbhd keeps the plain reorder path).
-+            self._cp_packed_seq_params = None
 +            if cu_seqlens is not None:
 +                from megatron.core.packed_seq_params import PackedSeqParams
 +
@@ -9884,10 +9934,18 @@ index 0000000..45e17ba
 +    # ------------------------------------------------------------------ forward
 +    def forward(self, hidden_states: Tensor) -> Tensor:
 +        """[s_local, b, n*C] streams -> [s_local, b, n*C] PLE update (to be added by the layer)."""
++        from relax.utils.env import Envs
++
++        if Envs.RELAX_QWEN38_PLE_SHARDED:
++            from relax.models.qwen3_8.ops.ple_sharded import sharded_forward
++
++            state = getattr(self._cp_packed_seq_params, "sharded_ple", None)
++            if state is None:
++                raise RuntimeError("Sharded PLE requires the matching GPTModel to prepare each microbatch.")
++            return sharded_forward(self, hidden_states, state)
 +        if os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1" and parallel_state.get_context_parallel_world_size() > 1:
 +            from megatron.core.transformer.ple_input_halo_cp import forward_input_halo
 +            return forward_input_halo(self, hidden_states)
-+        from relax.utils.env import Envs
 +        if Envs.RELAX_QWEN38_PLE_STREAMED:
 +            from relax.models.qwen3_8.ops.ple_stream import _streamed_forward
 +            return _streamed_forward(self, hidden_states)
@@ -10025,10 +10083,10 @@ index 0000000..37e3800
 +    return output
 diff --git a/megatron/core/transformer/ple_input_halo_cp.py b/megatron/core/transformer/ple_input_halo_cp.py
 new file mode 100644
-index 0000000..f70f7f9
+index 0000000..4c04db5
 --- /dev/null
 +++ b/megatron/core/transformer/ple_input_halo_cp.py
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,262 @@
 +# Copyright (c) 2026 Relax Authors. All Rights Reserved.
 +"""Frozen TP1 PLE with input halos and owner-preserving backward.
 +
@@ -10081,11 +10139,13 @@ index 0000000..f70f7f9
 +    return mode
 +
 +
-+def forward_input_halo(layer: PerLayerEmbedding, hidden: torch.Tensor) -> torch.Tensor:
-+    lengths = _prepared_lengths(layer)
-+    if any(p.requires_grad for p in layer.parameters()) or layer.tp_group.size() != 1:
-+        raise RuntimeError("Input-halo PLE requires TP1 and all PLE parameters frozen")
-+    group = parallel_state.get_context_parallel_group()
++def _input_halo_windows(
++    layer: PerLayerEmbedding,
++    hidden: torch.Tensor,
++    lengths: tuple[int, ...],
++    group: torch.distributed.ProcessGroup,
++    mode: str,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
 +    rank, size = group.rank(), group.size()
 +    intervals = []
 +    owned = []
@@ -10111,11 +10171,7 @@ index 0000000..f70f7f9
 +    output_indices = torch.tensor(
 +        [mapping[row] for row in owned], device=hidden.device, dtype=torch.long
 +    )
-+    if hidden.shape[0] != sum(lengths) // size:
-+        raise RuntimeError("Input-halo PLE hidden rows do not match physical layout")
-+    transport = _resolve_transport(
-+        os.environ.get("QWEN38_PLE_INPUT_HALO_TRANSPORT", "halo"), lengths, size, layer.halo
-+    )
++    transport = _resolve_transport(mode, lengths, size, layer.halo)
 +    if transport == "full":
 +        # Retain native collective payload/layout while restricting PLE compute.
 +        # Useful when BF16 reductions change order with compact halo placement.
@@ -10129,6 +10185,19 @@ index 0000000..f70f7f9
 +        x = _gather_input_halo(hidden, lengths, rows, layer.halo, group)
 +    else:
 +        raise ValueError("PLE transport must be halo or full")
++    return x, indices, torch.tensor(positions, device=x.device, dtype=torch.long), output_indices
++
++
++def forward_input_halo(layer: PerLayerEmbedding, hidden: torch.Tensor) -> torch.Tensor:
++    lengths = _prepared_lengths(layer)
++    if any(p.requires_grad for p in layer.parameters()) or layer.tp_group.size() != 1:
++        raise RuntimeError("Input-halo PLE requires TP1 and all PLE parameters frozen")
++    group = parallel_state.get_context_parallel_group()
++    if hidden.shape[0] != sum(lengths) // group.size():
++        raise RuntimeError("Input-halo PLE hidden rows do not match physical layout")
++    x, indices, positions, output_indices = _input_halo_windows(
++        layer, hidden, lengths, group, os.environ.get("QWEN38_PLE_INPUT_HALO_TRANSPORT", "halo")
++    )
 +    embeddings = layer.ple_embedding(layer._ngram_ids.index_select(1, indices)).to(x.dtype)
 +    from relax.utils.env import Envs
 +
@@ -10146,8 +10215,7 @@ index 0000000..f70f7f9
 +        )
 +    # Invalid prefix outputs are discarded; each retained output has its complete
 +    # document-bounded halo in the same interval. Document starts retain zero padding.
-+    position_tensor = torch.tensor(positions, device=x.device, dtype=torch.long).view(-1, 1)
-+    conv = layer._causal_dilated_conv(normalized, position_tensor)
++    conv = layer._causal_dilated_conv(normalized, positions.view(-1, 1))
 +    result = gated + F.silu(conv.float()).to(x.dtype)
 +    return result.index_select(0, output_indices)
 +

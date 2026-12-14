@@ -75,6 +75,8 @@ merge=(python scripts/tools/merge_lora_adapter_to_hf.py
 
 需要以 1017 原生混合精度部署训练后的模型时，将上一步的 BF16 HF 导出与对应的官方快照一起交给 `convert_to_native.py`。脚本按原始分片布局重新量化有变化的权重块（稠密权重用 FP8，路由专家用 MXFP4），逐字节校验冻结资产，并从官方快照补回未参与训练的 MTP 权重。[原生格式转换脚本](./convert_to_native.py)
 
+将训练后的 BF16 权重直接量化回原生混合精度格式，可能会损失训练收益。
+
 在已有 GPU Ray 集群上运行，所有 worker 需能访问这些路径，并能导入工具目录、Relax 和 Megatron Bridge。输出目录必须尚未创建。将 `PROVENANCE` 指向另行保存的 BF16 导出校验记录。该 JSON 需要包含 `model_path`（指向 `HF_EXPORT`）、`hashes_verified`（已校验，为 `true`）、`files_sha256["model.safetensors.index.json"]`、`completed_updates` 和 `verification.weights_sha256`。
 
 ```bash
