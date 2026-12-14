@@ -61,26 +61,26 @@ class MiniMaxM31ModelProvider(_MiniMaxM3Provider):
         lora = is_lora_enabled(args)
         language_lora = lora and args.lora_scope == "language"
         frozen_vision = self.freeze_vision_model and self.freeze_vision_projection
-        full_policy = (
-            not lora
-            and frozen_vision
-            and not self.freeze_language_model
-            and args.loss_type in ("policy_loss", "custom_loss")
-        )
-        lora_policy = args.loss_type == "policy_loss" and language_lora and is_lora_merge_mode(args)
-        if args.loss_type != "sft" and not (full_policy or lora_policy):
-            raise ValueError(
-                "MiniMax-M3.1-Flash supports SFT, policy training with merged language LoRA, "
-                "or full-parameter policy training with the vision tower and projection frozen and language model trainable."
-            )
+        if args.loss_type not in ("sft", "policy_loss", "custom_loss"):
+            raise ValueError(f"MiniMax-M3.1-Flash does not support loss type {args.loss_type}.")
+        if args.loss_type != "sft":
+            if not (args.colocate or args.fully_async or args.debug_train_only or args.debug_rollout_only):
+                raise ValueError("MiniMax-M3.1-Flash synchronous policy weight sync requires --colocate.")
+            if lora and not (language_lora and is_lora_merge_mode(args)):
+                raise ValueError("MiniMax-M3.1-Flash policy training requires merged language LoRA.")
+            if not lora and (not frozen_vision or self.freeze_language_model):
+                raise ValueError(
+                    "MiniMax-M3.1-Flash full-parameter policy training requires the vision tower and projection frozen "
+                    "and the language model trainable."
+                )
         if set(args.multimodal_keys or ()) - {"image"}:
             raise ValueError("MiniMax-M3.1-Flash supports text and image inputs.")
         if args.overlap_grad_reduce and not frozen_vision and not language_lora:
             raise ValueError("MiniMax SFT with trainable vision parameters requires overlap-grad-reduce off.")
         if args.qkv_format != "thd" or args.allgather_cp:
             raise ValueError("MiniMax-M3.1-Flash requires regular THD sequence packing.")
-        if args.tensor_model_parallel_size not in (1, 2, 4):
-            raise ValueError("MiniMax-M3.1-Flash supports tensor parallel sizes 1, 2, and 4.")
+        if self.num_query_groups % args.tensor_model_parallel_size:
+            raise ValueError("MiniMax-M3.1-Flash requires tensor parallel size to divide the number of query groups.")
         if args.apply_rope_fusion:
             raise ValueError("MiniMax-M3.1-Flash requires --no-rope-fusion.")
         if args.dynamic_context_parallel:
@@ -88,10 +88,8 @@ class MiniMaxM31ModelProvider(_MiniMaxM3Provider):
         if args.context_parallel_size > 1:
             if args.cp_partition_mode != "zigzag":
                 raise ValueError("MiniMax-M3.1-Flash requires per-document zigzag context parallelism.")
-            if args.enable_mtp_training or (args.loss_type != "sft" and not full_policy):
-                raise ValueError(
-                    "MiniMax-M3.1-Flash context parallelism requires SFT or full-parameter policy training without MTP."
-                )
+            if args.enable_mtp_training:
+                raise ValueError("MiniMax-M3.1-Flash context parallelism requires training without MTP.")
             args.global_packed_thd_cp = True
             args.uses_unsplit_forward = True
         args.multimodal_input_key_map = {"image_grid_thw": "grid_thws"}

@@ -134,6 +134,34 @@ def test_minimax_forward_returns_tensor_when_labels_are_absent():
     torch.testing.assert_close(returned_mask, expected_mask, rtol=0, atol=0)
 
 
+@pytest.fixture
+def minimax_runtime():
+    provider = SimpleNamespace(
+        freeze_language_model=False, freeze_vision_model=True, freeze_vision_projection=True, num_query_groups=4
+    )
+    args = SimpleNamespace(
+        loss_type="custom_loss",
+        colocate=True,
+        fully_async=False,
+        debug_train_only=False,
+        debug_rollout_only=False,
+        lora_rank=0,
+        lora_scope="language",
+        lora_merge_mode=False,
+        multimodal_keys={"image": "images"},
+        overlap_grad_reduce=False,
+        context_parallel_size=8,
+        dynamic_context_parallel=False,
+        enable_mtp_training=False,
+        qkv_format="thd",
+        allgather_cp=False,
+        tensor_model_parallel_size=2,
+        cp_partition_mode="zigzag",
+        apply_rope_fusion=False,
+    )
+    return provider, args
+
+
 @pytest.mark.parametrize(
     "loss_type,multimodal_keys,lora_rank,lora_scope,merge_mode,frozen_vision,error",
     [
@@ -152,27 +180,18 @@ def test_minimax_forward_returns_tensor_when_labels_are_absent():
     ],
 )
 def test_minimax_runtime_checks_training_mode_and_trainable_vision(
-    loss_type, multimodal_keys, lora_rank, lora_scope, merge_mode, frozen_vision, error
+    minimax_runtime, loss_type, multimodal_keys, lora_rank, lora_scope, merge_mode, frozen_vision, error
 ):
-    provider = SimpleNamespace(
-        freeze_language_model=False, freeze_vision_model=frozen_vision, freeze_vision_projection=frozen_vision
-    )
-    args = SimpleNamespace(
-        loss_type=loss_type,
-        lora_merge_mode=merge_mode,
-        multimodal_keys=multimodal_keys,
-        overlap_grad_reduce=True,
-        lora_rank=lora_rank,
-        lora_scope=lora_scope,
-        context_parallel_size=1,
-        pipeline_model_parallel_size=1,
-        dynamic_context_parallel=False,
-        qkv_format="thd",
-        allgather_cp=False,
-        tensor_model_parallel_size=2,
-        cp_partition_mode="zigzag",
-        apply_rope_fusion=False,
-    )
+    provider, args = minimax_runtime
+    provider.freeze_vision_model = provider.freeze_vision_projection = frozen_vision
+    args.loss_type = loss_type
+    args.colocate = loss_type != "sft"
+    args.multimodal_keys = multimodal_keys
+    args.overlap_grad_reduce = True
+    args.lora_rank = lora_rank
+    args.lora_scope = lora_scope
+    args.lora_merge_mode = merge_mode
+    args.context_parallel_size = 1
     if error is None:
         MiniMaxM31ModelProvider.configure_runtime(provider, args)
     else:
@@ -180,30 +199,37 @@ def test_minimax_runtime_checks_training_mode_and_trainable_vision(
             MiniMaxM31ModelProvider.configure_runtime(provider, args)
 
 
-@pytest.mark.parametrize("enable_mtp_training", [False, True])
-def test_minimax_full_image_custom_loss_runs_with_cp8_without_mtp(enable_mtp_training):
-    provider = SimpleNamespace(freeze_language_model=False, freeze_vision_model=True, freeze_vision_projection=True)
-    args = SimpleNamespace(
-        loss_type="custom_loss",
-        lora_rank=0,
-        multimodal_keys={"image": "images"},
-        overlap_grad_reduce=False,
-        context_parallel_size=8,
-        dynamic_context_parallel=False,
-        enable_mtp_training=enable_mtp_training,
-        qkv_format="thd",
-        allgather_cp=False,
-        tensor_model_parallel_size=2,
-        cp_partition_mode="zigzag",
-        apply_rope_fusion=False,
-    )
-    if enable_mtp_training:
-        with pytest.raises(ValueError, match="without MTP"):
-            MiniMaxM31ModelProvider.configure_runtime(provider, args)
-    else:
+@pytest.mark.parametrize("lora_rank", [0, 16])
+def test_minimax_policy_requires_colocation_only_for_synchronous_weight_sync(minimax_runtime, lora_rank):
+    provider, args = minimax_runtime
+    args.context_parallel_size = 1
+    args.loss_type = "policy_loss"
+    args.lora_rank = lora_rank
+    args.lora_merge_mode = lora_rank > 0
+    args.colocate = False
+    with pytest.raises(ValueError, match="--colocate"):
         MiniMaxM31ModelProvider.configure_runtime(provider, args)
-        assert args.multimodal_input_key_map["image_grid_thw"] == "grid_thws"
-        assert args.global_packed_thd_cp
-        provider.freeze_language_model = True
-        with pytest.raises(ValueError, match="language model trainable"):
-            MiniMaxM31ModelProvider.configure_runtime(provider, args)
+    args.fully_async = True
+    MiniMaxM31ModelProvider.configure_runtime(provider, args)
+
+
+@pytest.mark.parametrize("lora_rank", [0, 16])
+def test_minimax_image_custom_loss_sets_up_packed_cp(minimax_runtime, lora_rank):
+    provider, args = minimax_runtime
+    args.lora_rank = lora_rank
+    args.lora_merge_mode = lora_rank > 0
+    MiniMaxM31ModelProvider.configure_runtime(provider, args)
+    assert args.multimodal_input_key_map["image_grid_thw"] == "grid_thws"
+    assert args.global_packed_thd_cp
+    assert args.uses_unsplit_forward
+
+
+def test_minimax_policy_rejects_incompatible_model_settings(minimax_runtime):
+    provider, args = minimax_runtime
+    args.enable_mtp_training = True
+    with pytest.raises(ValueError, match="without MTP"):
+        MiniMaxM31ModelProvider.configure_runtime(provider, args)
+    args.enable_mtp_training = False
+    provider.freeze_language_model = True
+    with pytest.raises(ValueError, match="language model trainable"):
+        MiniMaxM31ModelProvider.configure_runtime(provider, args)
