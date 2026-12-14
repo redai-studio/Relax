@@ -8,7 +8,7 @@ Subject: [PATCH] sglang optimize for qwen3.5 9B&35B
  python/sglang/srt/environ.py                  |  42 ++
  .../npu/attention/ascend_gdn_backend.py       | 190 +++++--
  .../ascend_hybrid_linear_attn_backend.py      |  61 +-
- .../attention/full_attention_fusion_npu.py    | 472 ++++++++++++++++
+ .../attention/full_attention_fusion_npu.py    | 468 ++++++++++++++++
  .../npu/graph_runner/npu_cudagraph_backend.py |  18 +-
  .../srt/hardware_backend/npu/moe/topk.py      |  53 +-
  .../npu/moe_weight_prefetch.py                | 363 ++++++++++++
@@ -35,7 +35,7 @@ Subject: [PATCH] sglang optimize for qwen3.5 9B&35B
  .../srt/utils/torch_memory_saver_adapter.py   |   9 +-
  .../layers/test_conv_weight_cache_refresh.py  | 109 ++++
  .../layers/test_sampler_attach_logprobs.py    | 156 ++++++
- 31 files changed, 3138 insertions(+), 240 deletions(-)
+ 31 files changed, 3134 insertions(+), 240 deletions(-)
  create mode 100644 python/sglang/srt/hardware_backend/npu/attention/full_attention_fusion_npu.py
  create mode 100644 python/sglang/srt/hardware_backend/npu/moe_weight_prefetch.py
  create mode 100644 python/sglang/srt/hardware_backend/npu/tp_ascendc_fusion_npu.py
@@ -495,7 +495,7 @@ new file mode 100644
 index 0000000000..4751217a5e
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/npu/attention/full_attention_fusion_npu.py
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,468 @@
 +# Qwen3.5-35B-A3B NPU decode 全注意力段融合 kernel（full_attention 优化点 A1b/A2/A3a）。
 +#
 +#   A1b split_qkvgate_v4_scatter：split q/gate/k/v + q/k gemma rmsnorm + rope
@@ -640,10 +640,6 @@ index 0000000000..4751217a5e
 +    if attn_output.dtype != torch.bfloat16 or gate.dtype != torch.bfloat16:
 +        return False
 +    if attn_output.shape != gate.shape:
-+        return False
-+    # triton-ascend grid dim0 上限 65535（超限启动报 EE1003 coreDim）；
-+    # 8192-token chunked prefill 的 numel 恰好顶到 65536*512，超出即回退 stock。
-+    if attn_output.numel() > 65535 * 512:
 +        return False
 +    return attn_output.is_contiguous() and gate.is_contiguous()
 +
