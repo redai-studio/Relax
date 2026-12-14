@@ -33,9 +33,14 @@ SFT 通过 `--loss-type sft` 启用。该模式下，Relax 会启动一个 SFT p
 bash scripts/training/sft/run-qwen4-35B-A3B-vl-lora-sft-8xgpu-activation-offload.sh
 ```
 
-在已有的 BF16 LoRA SFT 命令中保留 `--recompute-granularity full --recompute-method uniform --recompute-num-layers 1`，再加 `--checkpoint-offload-mib 65536`。参数默认值为 `0`，沿用原有重计算。正值指定每张卡的主机锁页内存预算（MiB），同时启用卸载和预取。八卡样例共需 512 GiB 锁页内存。
+在 BF16 LoRA SFT 中保留 `--recompute-granularity full`，再加 `--checkpoint-offload-mib 65536`。默认值 `0` 保留原有重计算。正值同时启用卸载和预取，并指定每张卡的主机锁页内存预算（MiB）。八卡样例共需 512 GiB 锁页内存。
 
-启用后，解码器按原分组保存激活，反向提前回载上一层，省去整层重算。门控混合仍在本地重算，放不下的激活留在 GPU。不要叠加其他激活卸载方式。参数更新与常驻训练仍有差异，建议仅用于短程对照。
+| 追加到样例命令的参数 | 解码器激活卸载范围 |
+| --- | --- |
+| `--recompute-method uniform --recompute-num-layers 2` | 所有层，每两层一组，末组可以只有一层。样例默认每层一组。 |
+| `--recompute-method block --recompute-num-layers 20` | 每个流水线阶段的前 20 层，其余层常驻 GPU。 |
+
+反向按层预取，省去卸载范围内的整层重算。门控混合仍有局部重算。超出预算的激活留在 GPU，不自动回退到重算。不要叠加其他激活卸载方式。参数更新与常驻训练仍有差异，建议仅用于短程对照。
 
 ## Qwen3.8 Flash Next：MoE FP8 与 PLE、视觉、MTP 训练
 

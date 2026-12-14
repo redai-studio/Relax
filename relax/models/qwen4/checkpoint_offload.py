@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Opt-in saved-activation offload for width-one Qwen4 language checkpoint
-regions."""
+"""Opt-in saved-activation offload for Qwen4 language checkpoint regions."""
 
 from __future__ import annotations
 
@@ -17,6 +16,19 @@ if TYPE_CHECKING:
     from relax.backends.megatron.checkpoint_saved_tensors import CheckpointActivationOffload
 
 
+def validate_recompute(config: Any) -> None:
+    if (
+        config.recompute_granularity != "full"
+        or config.recompute_method not in ("uniform", "block")
+        or config.recompute_num_layers is None
+        or config.recompute_num_layers < 1
+    ):
+        raise ValueError(
+            "--checkpoint-offload-mib requires --recompute-granularity full, "
+            "--recompute-method uniform or block and a positive --recompute-num-layers"
+        )
+
+
 def run_checkpoint_layer(
     manager: CheckpointActivationOffload, forward: Callable, inputs: tuple, previous: Any
 ) -> tuple[tuple[Tensor, Tensor | None], Any]:
@@ -26,12 +38,9 @@ def run_checkpoint_layer(
     # top-k ordering follows the first forward of the checkpoint it replaces.
     token = checkpoint_first_pass_topk.set(True)
     try:
-        result, handle = manager.run(forward, inputs)
+        return manager.run(forward, inputs, previous)
     finally:
         checkpoint_first_pass_topk.reset(token)
-    if previous is not None:
-        manager.prefetch_after(result[0], previous)
-    return result, handle
 
 
 def install(
@@ -61,8 +70,7 @@ def install(
     if not hasattr(decoder, "_relax_checkpoint_saved_tensors"):
         raise RuntimeError("Qwen4 saved-activation offload requires the patched Megatron Bridge in the Relax image")
     cfg = decoder.config
-    if (cfg.recompute_granularity, cfg.recompute_method, cfg.recompute_num_layers) != ("full", "uniform", 1):
-        raise ValueError("Qwen4 saved-activation offload requires full uniform recomputation with one layer per group")
+    validate_recompute(cfg)
     if (
         not cfg.bf16
         or cfg.fp8
@@ -79,9 +87,10 @@ def install(
         or any(getattr(layer, "_relax_qsa_attention_retained", False) for layer in decoder.layers)
     ):
         raise ValueError("Qwen4 saved-activation offload requires eager BF16 with native layer and router execution")
-    routers = [router for layer in decoder.layers for router in layer.modules() if isinstance(router, TopKRouter)]
+    layers = decoder.layers[: cfg.recompute_num_layers] if cfg.recompute_method == "block" else decoder.layers
+    routers = [router for layer in layers for router in layer.modules() if isinstance(router, TopKRouter)]
     if (
-        len(routers) != len(decoder.layers)
+        len(routers) != len(layers)
         or not routers
         or any(
             router.score_function != "softmax"
@@ -95,12 +104,12 @@ def install(
         )
     ):
         raise ValueError("Qwen4 saved-activation offload requires unfused post-top-k softmax routing in every layer")
-    manager = CheckpointActivationOffload(
-        chunk, capacity_bytes=args.checkpoint_offload_mib << 20, layers=decoder.layers
-    )
-    # Recompute the mixer's FP32 intermediates locally, including the MTP and output mixers.
-    for module in chunk.modules():
-        if isinstance(module, GatedResidualHyperConnection):
-            module._relax_recompute_mix = True
+    manager = CheckpointActivationOffload(chunk, capacity_bytes=args.checkpoint_offload_mib << 20, layers=layers)
+    # Keep the resident tail unchanged in block mode. Uniform also covers MTP and output mixers.
+    mix_roots = layers if cfg.recompute_method == "block" else (chunk,)
+    for root in mix_roots:
+        for module in root.modules():
+            if isinstance(module, GatedResidualHyperConnection):
+                module._relax_recompute_mix = True
     decoder._relax_checkpoint_saved_tensors = manager
     chunk._relax_qwen4_saved_tensors = manager

@@ -33,9 +33,14 @@ Use a single eight-GPU node with Ray running and a Relax image that includes the
 bash scripts/training/sft/run-qwen4-35B-A3B-vl-lora-sft-8xgpu-activation-offload.sh
 ```
 
-Keep `--recompute-granularity full --recompute-method uniform --recompute-num-layers 1` in the BF16 LoRA SFT command and add `--checkpoint-offload-mib 65536`. The default of `0` preserves ordinary recomputation. A positive value enables offload and prefetch and sets the pinned host memory budget in MiB per GPU. The eight-GPU example reserves 512 GiB in total.
+Keep `--recompute-granularity full` in the BF16 LoRA SFT command and add `--checkpoint-offload-mib 65536`. The default of `0` preserves ordinary recomputation. A positive value enables offload and prefetch and sets the pinned host memory budget in MiB per GPU. The eight-GPU example reserves 512 GiB in total.
 
-The decoder saves activations in the existing checkpoint groups and prefetches the previous layer during backward. This avoids replaying entire layers. The gated mixer still uses local recomputation. Activations that do not fit stay on the GPU. Do not combine this with other activation offload modes. Limit use to short comparisons while parameter updates still differ from resident training.
+| Arguments appended to the example | Decoder activation offload scope |
+| --- | --- |
+| `--recompute-method uniform --recompute-num-layers 2` | All layers in groups of two, including a shorter final group. The example defaults to one layer per group. |
+| `--recompute-method block --recompute-num-layers 20` | The first 20 layers on each pipeline stage. Remaining layers stay resident on the GPU. |
+
+Backward prefetches one layer ahead and avoids replaying the selected layers. The gated mixer still uses local recomputation. Activations that exceed the budget stay on the GPU without an automatic fallback to recomputation. Do not combine this with other activation offload modes. Limit use to short comparisons while parameter updates still differ from resident training.
 
 ## Qwen3.8 Flash Next: MoE FP8 with trainable PLE, vision, and MTP
 

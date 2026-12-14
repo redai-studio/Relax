@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Offload the tensors saved by a live, single-layer checkpoint closure."""
+"""Offload the tensors saved by a live checkpoint closure."""
 
 from __future__ import annotations
 
@@ -284,10 +284,10 @@ class _Group:
 
 
 class _Capture:
-    def __init__(self, manager: CheckpointActivationOffload) -> None:
+    def __init__(self, manager: CheckpointActivationOffload, previous: weakref.ReferenceType[_Group] | None) -> None:
         self.manager = manager
         self.group = _Group(manager)
-        self.last: weakref.ReferenceType[_Group] | None = None
+        self.last = previous
 
     def advance(self) -> None:
         self.group.flush()
@@ -346,13 +346,16 @@ class CheckpointActivationOffload:
                     hidden.register_hook(lambda grad: group.reload())
                 self.prefetch_after(hidden, previous)
 
-    def run(self, function: Callable, inputs: tuple) -> tuple[Any, weakref.ReferenceType[_Group] | None]:
+    def run(
+        self, function: Callable, inputs: tuple, previous: weakref.ReferenceType[_Group] | None = None
+    ) -> tuple[Any, weakref.ReferenceType[_Group] | None]:
         if self.capture.get() is not None or not torch.is_grad_enabled():
             raise RuntimeError("Activation offload requires a top-level differentiable checkpoint closure")
         if torch._C._autograd._top_saved_tensors_default_hooks(False) is not None:
             raise RuntimeError("Activation offload cannot replace an active saved-tensor hook")
         self.stats["executed_chunks"] += 1
-        capture = _Capture(self)
+        # Carry prefetch across checkpoint groups at the first layer's backward boundary.
+        capture = _Capture(self, previous)
         token = self.capture.set(capture)
         try:
             with saved_tensors_hooks(capture.pack, _Saved.unpack):
