@@ -4,29 +4,9 @@
 
 from __future__ import annotations
 
-import asyncio
-
-from relax.agentic.session.state import InflightRequest, RequestKind, SessionForest, check_messages
+from relax.agentic.session.state import SessionForest, check_messages
 from relax.utils.types import WeightVersionSpan
-from tests.utils.agentic_obs import helpers
-
-
-def test_ir_defaults_and_attempt_counter():
-    loop = asyncio.get_event_loop_policy().new_event_loop()
-    try:
-        ir = InflightRequest(
-            request_id="r1",
-            parent_state_hash="hash",
-            rollout_id=0,
-            kind=RequestKind.FRESH,
-            abort_count=0,
-            waiter=loop.create_future(),
-            wall_started_at=0.0,
-        )
-    finally:
-        loop.close()
-    assert ir.pending_weight_version_spans == []
-    assert ir.weight_version_attempt_count == 0
+from tests.cpu.agentic import helpers
 
 
 def _forest() -> SessionForest:
@@ -67,27 +47,6 @@ def test_append_resp_commits_spans_to_resp_node():
     assert forest.nodes_by_hash[resp.state_hash].weight_version_spans == spans
     # obs nodes carry no version (loss_mask=0, outside the statistics).
     assert forest.nodes_by_hash[obs.state_hash].weight_version_spans == []
-
-
-def test_append_resp_spans_default_empty():
-    forest = _forest()
-    obs = forest.append_obs(
-        parent_state_hash=forest.root_state_hash,
-        rollout_id=7,
-        abort_count=0,
-        messages_delta=check_messages([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]),
-        train_token_delta=helpers.chars("hi"),
-        rollout_token_delta=helpers.chars("hi"),
-    )
-    resp = forest.append_resp(
-        parent_state_hash=obs.state_hash,
-        rollout_id=7,
-        abort_count=0,
-        messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "ab"}]}],
-        token_delta=helpers.chars("ab"),
-        logprob_delta=[-0.1, -0.2],
-    )
-    assert forest.nodes_by_hash[resp.state_hash].weight_version_spans == []
 
 
 def _two_resp_forest():

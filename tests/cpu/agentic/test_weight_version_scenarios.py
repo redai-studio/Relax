@@ -24,7 +24,7 @@ from relax.agentic.session.service import (
 from relax.agentic.session.state import InflightRequest, RequestKind, SessionForest
 from relax.utils.agentic_obs.version_audit import compute_sample_stats
 from relax.utils.types import WeightVersionSpan
-from tests.utils.agentic_obs import helpers
+from tests.cpu.agentic import helpers
 
 
 def _shard_new():

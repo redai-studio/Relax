@@ -23,7 +23,7 @@ from relax.utils.agentic_obs import (
 )
 from relax.utils.agentic_obs.records import encode_group_ids
 from relax.utils.agentic_obs.writers import close_observation_writers
-from tests.utils.agentic_obs.helpers import read_jsonl
+from tests.cpu.agentic.helpers import read_jsonl
 
 
 @pytest.mark.parametrize("groups", [[], [""], ["group-a", "组-b"]])

@@ -9,8 +9,8 @@ import pytest
 from relax.utils.agentic_obs import train_hooks
 from relax.utils.agentic_obs.config import resolve_agentic_obs_config
 from relax.utils.agentic_obs.writers import close_observation_writers
-from tests.utils.agentic_obs import helpers
-from tests.utils.agentic_obs.helpers import read_jsonl
+from tests.cpu.agentic import helpers
+from tests.cpu.agentic.helpers import read_jsonl
 
 
 @pytest.fixture
@@ -19,7 +19,7 @@ def fake_mpu(monkeypatch):
     GPU."""
 
     def install(**kwargs):
-        from tests.utils.agentic_obs.helpers import install_fake_mpu
+        from tests.cpu.agentic.helpers import install_fake_mpu
 
         return install_fake_mpu(monkeypatch, **kwargs)
 

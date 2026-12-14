@@ -28,8 +28,8 @@ from relax.engine.lora_versions.manager import LoRAVersionManager
 from relax.engine.lora_versions.runtime import LoRAVersionRuntime
 from relax.utils.agentic_obs.version_audit import compute_sample_stats
 from relax.utils.types import WeightVersionSpan
+from tests.cpu.agentic import helpers
 from tests.cpu.engine.lora_versions.test_manager import ENGINES, publish
-from tests.utils.agentic_obs import helpers
 
 
 def _shard_new():

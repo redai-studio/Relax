@@ -22,8 +22,8 @@ import pytest
 from relax.agentic.observability import ShardTrajectoryRecorder
 from relax.utils.agentic_obs import resolve_agentic_obs_config
 from relax.utils.types import WeightVersionSpan
-from tests.utils.agentic_obs import helpers
-from tests.utils.agentic_obs.helpers import read_jsonl
+from tests.cpu.agentic import helpers
+from tests.cpu.agentic.helpers import read_jsonl
 
 
 @pytest.fixture
