@@ -104,14 +104,16 @@ def test_submission_wait_and_failure_status(tmp_path, no_wait, exit_code):
 
 
 @pytest.mark.parametrize(
-    ("core_address", "jobs_address"),
+    ("script", "core_address", "api_address", "jobs_address"),
     [
-        ("192.0.2.20:6379", ""),
-        ("http://192.0.2.20:8265", ""),
-        ("http://192.0.2.20:8265", "http://192.0.2.21:8265"),
+        ("run-qwen38-long-context.sh", "192.0.2.20:6379", "http://192.0.2.20:8265", ""),
+        ("run-qwen38-long-context.sh", "http://192.0.2.20:8265", "http://192.0.2.20:8265", ""),
+        ("run-qwen38-long-context.sh", "http://192.0.2.20:8265", "http://192.0.2.20:8265", "http://192.0.2.21:8265"),
+        ("run-qwen4-35B-A3B-64xh800.sh", "192.0.2.99:6379", "http://192.0.2.99:8265", "http://192.0.2.20:8265"),
+        ("run-qwen4-35B-A3B-64xh800.sh", "http://192.0.2.99:8265", "http://192.0.2.99:8265", "http://192.0.2.20:8265"),
     ],
 )
-def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address, jobs_address):
+def test_node_discovery_and_submission_share_ray_address(tmp_path, script, core_address, api_address, jobs_address):
     # Run the real shared entrypoint; replace only external executables. No Ray
     # service, GPU query, cleanup, or kernel-cache agent is started by this test.
     binary = tmp_path / "bin"
@@ -132,18 +134,19 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address,
     jq.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint('192.0.2.1')\n")
     jq.chmod(0o755)
     capture = tmp_path / "ray.jsonl"
-    address = "http://192.0.2.20:8265"
     probe_capture = tmp_path / "probe.json"
     result = run_recipe(
         tmp_path,
+        script=script,
         DRY_RUN="0",
         RELAX_ENTRYPOINT_MODE="",
         RELAX_SKIP_CLUSTER_CLEANUP="1",
         RELAX_KERNEL_CACHE_DIR="",
         RAY_NO_WAIT="1",
-        RAY_API_SERVER_ADDRESS=address,
+        RAY_API_SERVER_ADDRESS=api_address,
         RAY_JOBS_ADDRESS=jobs_address,
         RAY_ADDRESS=core_address,
+        SCHEDULER_STEPS="557",
         CAPTURE_ARCHITECTURE_PROBE=str(probe_capture),
         CAPTURE_RAY=str(capture),
         PATH=str(binary) + os.pathsep + os.environ["PATH"],
@@ -151,8 +154,9 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address,
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in capture.read_text().splitlines()]
     assert [call["argv"][:2] for call in calls] == [["list", "nodes"], ["job", "submit"]]
-    assert all(call["address"] == (jobs_address or address) for call in calls)
-    assert json.loads(probe_capture.read_text())["address"] == core_address
+    assert all(call["address"] == (jobs_address or api_address) for call in calls)
+    if script == "run-qwen38-long-context.sh":
+        assert json.loads(probe_capture.read_text())["address"] == core_address
 
 
 def test_recipe_resume_rejects_changed_horizon_before_submission(tmp_path):
