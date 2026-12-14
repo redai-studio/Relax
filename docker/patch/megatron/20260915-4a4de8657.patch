@@ -7690,10 +7690,10 @@ index 000000000..282b065bc
 +]
 diff --git a/megatron/core/transformer/experimental_attention_variant/qsa_id_mixed_router.py b/megatron/core/transformer/experimental_attention_variant/qsa_id_mixed_router.py
 new file mode 100644
-index 000000000..5277b117d
+index 000000000..edab207b0
 --- /dev/null
 +++ b/megatron/core/transformer/experimental_attention_variant/qsa_id_mixed_router.py
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,165 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Experimental bounded-memory document-local QSA selected-ID router.
@@ -7736,11 +7736,15 @@ index 000000000..5277b117d
 +        )
 +    )
 +    complete = positions < blocks_per_doc[doc_long] * ratio
-+    destination = block_prefix[doc_long] + positions // ratio
++    # Packed tokens are in document order. Drop each tail before grouping so
++    # adjacent documents never share a block. CUDA index_add_ can reorder FP32 sums.
++    blocks = raw_keys[complete].reshape(-1, ratio, dim)
++    total = blocks[:, 0].float()
++    for offset in range(1, ratio):
++        total = total + blocks[:, offset].float()
 +    upper_bound = tokens // ratio
-+    pooled_fp32 = torch.zeros((upper_bound, dim), dtype=torch.float32, device=raw_keys.device)
-+    pooled_fp32.index_add_(0, destination[complete].long(), raw_keys[complete].float())
-+    pooled = (pooled_fp32 / ratio).to(raw_keys.dtype)
++    pooled = raw_keys.new_zeros((upper_bound, dim))
++    pooled[: blocks.shape[0]] = (total / ratio).to(raw_keys.dtype)
 +    global_block = torch.arange(upper_bound, dtype=torch.int32, device=raw_keys.device)
 +    block_doc = torch.searchsorted(block_prefix[1:].contiguous(), global_block, right=True)
 +    block_doc = block_doc.clamp(max=num_docs - 1)

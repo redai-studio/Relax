@@ -349,3 +349,32 @@ def test_cp1_dosa_fallback_bounds_radix_queries(monkeypatch):
     visible = (torch.arange(rows, device=hidden.device) + 1) // 4
     expected = torch.where(ids < visible[:, None], ids, -1)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA pooling order requires CUDA BF16")
+def test_qsa_mixed_pool_keeps_token_order_and_drops_document_tails():
+    from megatron.core.transformer.experimental_attention_variant.qsa_id_mixed_router import pool_complete_blocks
+
+    # Each 2**-24 rounds away when added last in FP32. Adding them together
+    # first would push the mean past the BF16 midpoint above 0.25.
+    block = torch.tensor([1, 2**-8, 2**-24, 2**-24], device="cuda", dtype=torch.bfloat16)
+    keys = block.repeat(1024).view(-1, 1).expand(-1, 128)
+    tail = keys.new_full((8, 128), 8)
+    tail[3:7] = 2
+    keys = torch.cat((keys, tail)).requires_grad_()
+    positions = torch.cat([torch.arange(n, device="cuda", dtype=torch.int32) for n in (4099, 5)])
+    docs = torch.zeros_like(positions)
+    docs[4099:] = 1
+
+    pooled, _, _, _, _, valid = pool_complete_blocks(keys, docs, positions, num_docs=2, ratio=4)
+    expected = keys.new_full((1026, 128), 0.25)
+    expected[-2] = 2
+    expected[-1] = 0
+    torch.testing.assert_close(pooled, expected, rtol=0, atol=0)
+    assert valid[:-1].all() and not valid[-1]
+
+    pooled.sum().backward()
+    grad = torch.full_like(keys, 0.25)
+    grad[4096:4099] = 0
+    grad[-1] = 0
+    torch.testing.assert_close(keys.grad, grad, rtol=0, atol=0)
