@@ -16,7 +16,7 @@ def validate_embedding_args(args: Namespace) -> None:
         raise ValueError("embedding requires --loss-type sft --train-backend megatron")
     if args.megatron_to_hf_mode != "bridge":
         raise ValueError("embedding requires --megatron-to-hf-mode bridge")
-    if not getattr(args, "custom_dataset_class_path", None):
+    if not args.custom_dataset_class_path:
         raise ValueError("embedding requires a pair-atomic --custom-dataset-class")
     temperature = float(args.contrastive_temperature)
     if not math.isfinite(temperature) or temperature <= 0:

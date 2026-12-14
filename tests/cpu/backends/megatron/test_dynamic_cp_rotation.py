@@ -108,7 +108,12 @@ def test_streaming_forward_preserves_ordinals_and_full_logprobs(monkeypatch, pre
     from relax.backends.megatron import actor as actor_module
 
     actor = object.__new__(actor_module.MegatronTrainRayActor)
-    actor.args = SimpleNamespace(max_tokens_per_gpu=16, dynamic_context_parallel=True, qkv_format="thd")
+    actor.args = SimpleNamespace(
+        max_tokens_per_gpu=16,
+        dynamic_context_parallel=True,
+        qkv_format="thd",
+        streaming_tq_stall_timeout_s=7200,
+    )
     actor.data_system_client = SimpleNamespace(async_put=AsyncMock(), get_meta=Mock())
     mpu = actor_module.mpu
     monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda: 0)

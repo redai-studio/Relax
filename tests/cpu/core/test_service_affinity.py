@@ -241,7 +241,7 @@ def test_sft_data_node_affinity_is_role_specific_and_preserves_resources(monkeyp
     monkeypatch.setenv("RELAX_SFT_DATA_NODE_IP", "10.0.0.1")
     service = object.__new__(Service)
     service.cls = MagicMock()
-    service.config = Namespace()
+    service.config = Namespace(autoscaler_config=None, enable_affinity=True)
     service.runtime_env = None
     service.healthy = MagicMock()
     service.num_gpus = 0

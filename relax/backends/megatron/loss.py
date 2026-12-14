@@ -536,7 +536,7 @@ def get_log_probs_and_entropy(
                 raise ValueError("Chunked SFT recomputation requires deferred head-bucket sync for gradient overlap")
             if getattr(args, "defer_embedding_wgrad_compute", False):
                 raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off")
-        sft_chunk_size = getattr(args, "sft_logits_chunk_size", 1024)
+        sft_chunk_size = args.sft_logits_chunk_size
         if sft_chunk_size <= 0:
             sft_chunk_size = 1024
     resolved_topk_k = topk_k if topk_k is not None else args.opd_log_prob_top_k

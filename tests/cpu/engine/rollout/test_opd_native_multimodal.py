@@ -391,6 +391,7 @@ def native_generate(monkeypatch):
         lora_rank=0,
         lora_adapter_mode=False,
         sglang_router_policy="round_robin",
+        rollout_engine_class_path=None,
         sglang_speculative_algorithm=None,
     )
     state = SimpleNamespace(

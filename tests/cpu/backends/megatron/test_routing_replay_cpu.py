@@ -119,6 +119,7 @@ def _run_fill(
         allgather_cp=layout == "allgather",
         sequence_parallel=sequence_parallel,
         data_pad_size_multiplier=4,
+        qwen38_sft_mok_packing=False,
     )
     actor = SimpleNamespace(args=args, model=models)
     iterators = [_ReplayIterator(data) for _ in spans]
@@ -195,7 +196,13 @@ def test_bshd_routing_replay_interleaves_samples_in_local_sequence_order(replay_
     layer = _RecordedLayer(0)
     router = SimpleNamespace(layer_number=1, routing_replay=layer)
     args = SimpleNamespace(
-        qkv_format="bshd", allgather_cp=True, sequence_parallel=False, num_layers=1, num_experts=32, moe_router_topk=1
+        qkv_format="bshd",
+        allgather_cp=True,
+        sequence_parallel=False,
+        num_layers=1,
+        num_experts=32,
+        moe_router_topk=1,
+        qwen38_sft_mok_packing=False,
     )
     actor = SimpleNamespace(args=args, model=[SimpleNamespace(modules=lambda: iter([router]))])
     batch = {
@@ -277,6 +284,7 @@ def test_dsv4_replay_binds_rollout_columns_on_each_pipeline_stage(
         allgather_cp=False,
         sequence_parallel=False,
         data_pad_size_multiplier=1,
+        qwen38_sft_mok_packing=False,
     )
     model = torch.nn.Module()
     model.decoder = torch.nn.Module()

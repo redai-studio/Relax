@@ -104,12 +104,9 @@ test -d "$SOURCE_DIR/.git"
 bash build/cu129-tools/build.sh base
 ```
 
-得到 `$BASE_IMAGE` 和 `${BASE_IMAGE}-compat`。后续版本继续使用同一基础层时跳过此步；
+得到 `$BASE_IMAGE`。后续版本继续使用同一基础层时跳过此步；
 已经有满足版本和 ABI 要求的基础层，也可以直接将 `BASE_IMAGE` 设为它的镜像名。
 不要把已经包含其他 SGLang 开发版本的成品误当成纯 CUDA / Torch 基础层。
-
-`compat` 变体提供 CUDA forward compatibility 库路径和保守的 NCCL 配置。
-能否在较旧驱动上运行仍取决于 NVIDIA 的驱动、GPU 和兼容库支持，编译成功不等于运行通过。
 
 ## 3. 构建目标 SGLang 镜像
 
@@ -370,7 +367,7 @@ deepep_image="sglang-cu129:deepep-${DEEPEP_REF:0:12}-torch213-nccl2307"
 flashmla_image="sglang-cu129:flashmla-${FLASHMLA_REF:0:12}-torch213"
 extensions_image="${EXTENSIONS_IMAGE:-sglang-cu129:extensions-${short_commit}-torch213}"
 package_image="sglang-cu129:package-${short_commit}-torch213"
-runtime_image="${IMAGE:-sglang-cu129:v${package_version}-torch213-hopper-compat}"
+runtime_image="${IMAGE:-sglang-cu129:v${package_version}-torch213-hopper}"
 
 build() {
     local name="$1"
@@ -411,8 +408,6 @@ build_stage() {
         base)
             build base -f "${script_dir}/Dockerfile.base" --target torch \
                 --build-arg TORCH_BUILD="${TORCH_BUILD:-2.13.0+cu129}" -t "${base_image}"
-            build base-compat -f "${script_dir}/Dockerfile.base" --target compat \
-                --build-arg TORCH_BUILD="${TORCH_BUILD:-2.13.0+cu129}" -t "${base_image}-compat"
             ;;
         deps)
             build deps -f "${script_dir}/Dockerfile.deps" --build-arg BASE_IMAGE="${base_image}" -t "${deps_image}"
@@ -468,7 +463,7 @@ build_stage() {
             if [[ "$1" == extensions ]]; then
                 target=extensions; image="${extensions_image}"
             else
-                target=compat; image="${runtime_image}"
+                target=sglang; image="${runtime_image}"
             fi
             build "$1" -f "${script_dir}/Dockerfile.runtime" --target "${target}" \
                 --build-arg BASE_IMAGE="${deps_image}" \
@@ -482,11 +477,9 @@ build_stage() {
             ;;
         verify)
             docker run --rm --gpus "device=${GPU_DEVICE:-0}" --shm-size=2g \
-                --env LD_LIBRARY_PATH=/usr/local/cuda/compat:/usr/local/cuda/lib64:/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
                 "${runtime_image}" python -u /opt/cu129/verify.py 2>&1 | tee "${build_dir}/logs/verify.log"
             for backend in fa3 flashinfer; do
                 docker run --rm --gpus "device=${GPU_DEVICE:-0}" --shm-size=2g \
-                    --env LD_LIBRARY_PATH=/usr/local/cuda/compat:/usr/local/cuda/lib64:/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
                     "${runtime_image}" python -u /opt/cu129/smoke_inference.py \
                     --attention-backend "${backend}" 2>&1 | tee "${build_dir}/logs/inference-${backend}.log"
             done
@@ -565,12 +558,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && python -c 'import torch; assert torch.version.cuda == "12.9"; print(torch.__version__, torch.version.cuda)'
 
 LABEL org.opencontainers.image.description="CUDA 12.9.1 / Python 3.12 / PyTorch cu129 build base for Hopper; independent of SGLang"
-
-# Kept separate because newer hosts can use the torch image without this layer.
-FROM torch AS compat
-ENV LD_LIBRARY_PATH=/usr/local/cuda/compat:/usr/local/cuda/lib64:/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
-    NCCL_NVLS_ENABLE=0 \
-    NCCL_CUMEM_HOST_ENABLE=0
 ```
 
 </details>
@@ -835,9 +822,7 @@ LABEL org.opencontainers.image.source="https://github.com/sgl-project/sglang" \
     org.opencontainers.image.revision=${SOURCE_COMMIT} \
     org.opencontainers.image.version=${SGLANG_VERSION}
 
-FROM sglang AS compat
-ENV LD_LIBRARY_PATH=/usr/local/cuda/compat:/usr/local/cuda/lib64:/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
-    NCCL_NVLS_ENABLE=0 \
+ENV NCCL_NVLS_ENABLE=0 \
     NCCL_CUMEM_HOST_ENABLE=0 \
     SGLANG_USE_SGL_FA3_KERNEL=1
 
