@@ -481,12 +481,22 @@ def test_gpu_capacity_precheck_allows_elastic_demand(monkeypatch, elastic, accel
             "192.0.2.20",
         ),
         (
+            # Ray filters before returning its first 100 matching nodes.
             [
                 {
                     "state": "DEAD",
                     "is_head_node": False,
-                    "node_ip": "192.0.2.99",
+                    "node_ip": f"192.0.2.{i}",
                     "resources_total": {"CPU": 160, "GPU": 8, "stable_cpu": 160},
+                }
+                for i in range(3, 102)
+            ]
+            + [
+                {
+                    "state": "ALIVE",
+                    "is_head_node": False,
+                    "node_ip": "192.0.2.2",
+                    "resources_total": {"CPU": 40, "GPU": 2},
                 },
                 {
                     "state": "ALIVE",
@@ -495,7 +505,7 @@ def test_gpu_capacity_precheck_allows_elastic_demand(monkeypatch, elastic, accel
                     "resources_total": {"CPU": 0, "GPU": 0},
                 },
             ],
-            "192.0.2.1",
+            "192.0.2.2",
         ),
         (
             [
@@ -522,7 +532,22 @@ def test_ray_job_master_addr_prefers_schedulable_stable_then_baseline_gpu(tmp_pa
 
     entrypoint = Path(__file__).resolve().parents[3] / "scripts/entrypoint/ray-job.sh"
     ray = tmp_path / "ray"
-    ray.write_text('#!/bin/bash\ncat "$TEST_RAY_NODES"\n')
+    ray.write_text(
+        """#!/usr/bin/env python3
+import argparse, json, os
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--filter", action="append", default=[])
+parser.add_argument("--limit", type=int, default=100)
+args, _ = parser.parse_known_args()
+with open(os.environ["TEST_RAY_NODES"]) as f:
+    rows = json.load(f)
+for predicate in args.filter:
+    key, value = predicate.split("=")
+    rows = [row for row in rows if str(row[key]).lower() == value.lower()]
+print(json.dumps(rows[:args.limit]))
+"""
+    )
     ray.chmod(0o755)
     node_file = tmp_path / "nodes.json"
     node_file.write_text(json.dumps(nodes))

@@ -200,17 +200,15 @@ set -x
 # NOTE: assignment is split from `export` on purpose — `export VAR=$(...)`
 # always returns 0 (export's own exit code), which would mask failures of
 # the command substitution and defeat `set -eo pipefail` set above.
-# Keep the launcher's Jobs endpoint on the head; the driver gets the router address.
-_RAY_JOB_NODES=$(ray list nodes --format json)
-MASTER_ADDR=$(jq -r 'map(select(.state == "ALIVE" and .is_head_node)) | .[0].node_ip' <<< "$_RAY_JOB_NODES")
+# Filter before Ray applies its default 100-row limit so churn cannot hide the Jobs head.
+MASTER_ADDR=$(ray list nodes --filter 'state=ALIVE' --filter 'is_head_node=true' --format json | jq -r '.[0].node_ip')
 if [ -z "$MASTER_ADDR" ] || [ "$MASTER_ADDR" = "null" ]; then
     echo "ERROR: failed to resolve Ray head address." >&2
     exit 1
 fi
-_RAY_JOB_ROUTER_ADDR=$(jq -r \
+_RAY_JOB_ROUTER_ADDR=$(ray list nodes --filter 'state=ALIVE' --limit 10000 --format json | jq -r \
   --arg stable "${RELAX_INITIAL_NODE_GROUP:-stable}_cpu" \
   --arg elastic "${RELAX_ELASTIC_NODE_GROUP:-elastic}_cpu" '
-  map(select(.state == "ALIVE")) |
   (map(select((.resources_total[$stable] // 0) > 0)) |
     sort_by([(.resources_total.CPU // 0) == 0, (.is_head_node | not), (.resources_total.GPU // 0) == 0, -(.resources_total.GPU // 0), -(.resources_total.CPU // 0), .node_ip])) as $stable_nodes |
   (map(select((.resources_total.CPU // 0) > 0 and (.is_head_node or (.resources_total.GPU // 0) > 0))) |
@@ -222,7 +220,7 @@ _RAY_JOB_ROUTER_ADDR=$(jq -r \
     end
   ) |
   .[0].node_ip
-' <<< "$_RAY_JOB_NODES")
+')
 if [ -z "$_RAY_JOB_ROUTER_ADDR" ] || [ "$_RAY_JOB_ROUTER_ADDR" = "null" ]; then
     echo "ERROR: failed to resolve MASTER_ADDR (no ALIVE stable, GPU, or Ray head node)." >&2
     exit 1
