@@ -93,7 +93,8 @@ configs/env.yaml         运行时环境配置
 CRITICAL: 以下规则不可违反。
 
 - 禁止通配导入、硬编码密钥/路径/端点
-- 禁止跳过 pre-commit hooks
+- 禁止跳过 pre-commit hooks。Gitleaks、Ruff 等静态检查报错时，优先修复触发问题的代码或文档。
+- 默认禁止添加行内忽略、扩大白名单或放宽检查规则。如果修复涉及兼容性、正确性等取舍，先向用户说明影响并询问，再按确认的方案处理。
 - 禁止猜测集群配置或重建 CUDA/驱动栈
 - 调试时直接修改 `scripts/training/` 下的训练脚本来调整参数，启动入口遵循下方 Configuration & Launching 规则
 - 禁止做与目标无关的代码改动，如 code format 等
@@ -116,12 +117,13 @@ CRITICAL: 以下规则不可违反。
 ```bash
 pip install -e .                    # 以开发模式安装
 pip install -r requirements.txt
+pre-commit install                  # 首次使用时执行
 pre-commit run --all-files           # lint + format（等同 make format）
 make docs-dev                       # 启动 VitePress 文档开发服务器
 ```
 
 - 提交遵循 Conventional Commits（`feat:`, `fix:`, `docs:`），详见 `git-commit` skill
-- 默认仅创建本地 commit；用户授权 push 或创建 PR 时，遵循 `relax-github-workflow` skill
+- 默认仅创建本地 commit。推送或发布须经用户授权。发布或编辑 PR 标题、正文、评论和评审前，按 [relax-github-workflow](skills/relax-github-workflow/SKILL.md#check-github-text) 检查。
 - 测试要求与执行入口统一见下方 Testing。
 
 ## Testing

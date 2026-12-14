@@ -17,7 +17,7 @@ def test_upgrade_backups_and_unknown_source_are_transactional(tmp_path, monkeypa
     spec.loader.exec_module(module)
     fake_script = tmp_path / "repo/scripts/tools/install.py"
     monkeypatch.setattr(module, "__file__", str(fake_script))
-    catalog = tmp_path / "repo/docker/patch/image-compat/qs-20261021.json"
+    catalog = tmp_path / "repo/docker/patch/image-compat/unified-20261021.json"
     catalog.parent.mkdir(parents=True)
     runtime = tmp_path / "runtime"
     runtime.mkdir()

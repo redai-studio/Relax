@@ -40,6 +40,7 @@ def _args(**overrides):
         train_backend="megatron",
         sglang_config=None,
         prefill_num_servers=None,
+        rollout_engine_class_path=None,
     )
     values.update(overrides)
     return SimpleNamespace(**values)

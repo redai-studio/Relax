@@ -68,7 +68,7 @@ class MiMoV2ModelProvider(GPTModelProvider):
         # The model inserts image features into CP-local tokens. The generic VL
         # bridge instead takes unsplit tokens and shards them after embedding.
         args.mimo_local_image_cp = self.enable_image_inputs and self.context_parallel_size > 1
-        args.is_vl_model = self.enable_image_inputs and not args.mimo_local_image_cp
+        args.is_vl_model = self.enable_image_inputs
         args.mimo_image_token_id = self.image_token_id
         if self.enable_image_inputs:
             if not self.hf_model_path or not self.vision_config or self.image_token_id is None:

@@ -144,6 +144,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://${HOST_IP}:8265" \
    -- python3 -m relax.entrypoints.train \
    --resource '{"actor": [1, 8], "rollout": [1, 8]}' \
    --colocate \
+   --use-shard-p2p-weight-sync \
    --max-staleness 0 \
    "${MODEL_ARGS[@]}" \
    "${CKPT_ARGS[@]}" \

@@ -311,7 +311,7 @@ def validate_segment_capacity(args: Any) -> str | None:
     Only used for MooncakeStore. Compares the per-client segment size
     (``global_segment_size``) against the estimated in-flight payload.
     """
-    max_staleness = getattr(args, "max_staleness", 0)
+    max_staleness = args.max_staleness
     capacity_batch = resolve_tq_capacity_batch_size(args)
     payload = estimate_payload_bytes(args)
     needed = payload * (max_staleness + 1)

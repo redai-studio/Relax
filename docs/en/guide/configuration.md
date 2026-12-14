@@ -106,6 +106,10 @@ If the driver and training ranks use different UIDs, provision `.checkpoint-publ
 
 When a native Megatron checkpoint is selected, a missing iteration directory is an error rather than a fallback to HF initialization. DCP shard files are checked for missing or truncated storage before loading. A training resume requires optimizer, scheduler, and RNG state unless the corresponding reset is explicit: use `--no-load-optim` to reset the optimizer and scheduler, `--no-load-rng` to reset RNG, or `--finetune` to start a new run from native model weights. These options do not repair damaged shards. Megatron release checkpoints remain weights-only sources. HF weight initialization remains available through an explicit HF source.
 
+Native training resume is supported for checkpoints saved with the current training runtime, using the same Megatron Core and Bridge versions and compatible model, checkpoint, and optimizer settings. To keep the training state from an older checkpoint, resume with the Relax revision and training image that saved it.
+
+To carry the model weights forward to the current runtime, [export standard Hugging Face weights](./model-conversion.md) using the original runtime. Set both `--hf-checkpoint` and `--load` to the exported HF directory and use a new `--save` directory. This starts a new training run at iteration 0 with fresh optimizer, scheduler, RNG, and data progress.
+
 ---
 
 ## Data Configuration
@@ -197,6 +201,9 @@ When a native Megatron checkpoint is selected, a missing iteration directory is 
 | `--update-weight-buffer-size` | int | 512MB | Buffer size for weight updates in bytes. Updates weights in chunks, useful for MoE models |
 | `--update-weights-interval` | int | 1 | Weight update interval |
 | `--keep-old-actor` | flag | False | Whether to keep Rollout model during training |
+| `--use-shard-p2p-weight-sync` | flag | False | Enable CUDA Megatron Colocate Shard P2P weight sync (falls back to native sync if admission checks fail). See [Shard P2P Colocate Weight Sync](./shard-p2p-weight-sync.md) |
+| `--shard-p2p-staging-buffer-size` | int | 128 | Per-slot fixed double-buffer size in MiB for Shard P2P (try `64` or `32` on memory-tight jobs) |
+| `--check-shard-p2p-weight-consistency` | flag | False | Run a full 64-bit bitwise audit against native Bridge on initial Shard P2P sync (`v=1`) |
 
 ### External Inference Engine
 

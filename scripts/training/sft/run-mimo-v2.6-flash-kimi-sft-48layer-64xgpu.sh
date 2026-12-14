@@ -28,4 +28,4 @@ exec bash "${SCRIPT_DIR}/run-mimo-v2.6-flash-vision-sft.sh" "$checkpoint" "$data
     --sft-logits-chunk-size 1024 --log-probs-chunk-size 4096 --moe-permute-fusion \
     --overlap-cpu-optimizer-d2h-h2d --empty-unused-memory-level 1 \
     --train-env-vars '{"CUDA_DEVICE_MAX_CONNECTIONS":"1","CUBLAS_WORKSPACE_CONFIG":":4096:8","NVTE_ALLOW_NONDETERMINISTIC_ALGO":"1","PYTORCH_CUDA_ALLOC_CONF":"expandable_segments:True,garbage_collection_threshold:0.8"}' \
-    --max-actor-ckpt-to-keep 2 --save-hf "$output/final-hf-{rollout_id}" --save-hf-final-only "$@"
+    --max-actor-ckpt-to-keep 2 "$@"

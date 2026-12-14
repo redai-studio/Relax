@@ -18,6 +18,7 @@ def install(args, model):
     from transformer_engine.pytorch.module import base
 
     from relax.models.qwen3_5.projection_hooks import FIELDS, enable_projection
+    from relax.models.qwen3_5.recompute import layers_per_block
     from relax.models.qwen3_5.userbuffers import initialize
 
     assert len(model) == 1
@@ -35,8 +36,8 @@ def install(args, model):
     while hasattr(root, "module"):
         root = root.module
     root = getattr(root, "language_model", root)
-    assert len(root.decoder.layers) == 40
-    main_ids = {id(layer.self_attention) for layer in root.decoder.layers}
+    decoder = root.decoder
+    main_ids = {id(layer.self_attention) for layer in decoder.layers[:: layers_per_block(decoder)]}
     targets, counts = {}, {"GDN": 0, "FA": 0}
     names = {id(module): name for name, module in root.named_modules()}
     for name, module in root.named_modules():

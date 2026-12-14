@@ -1,11 +1,25 @@
 ---
 name: relax-github-workflow
-description: Prepare and publish Relax GitHub contributions, create or update pull requests, and address review feedback. Use when opening a PR, choosing a contribution branch, publishing changes, following up on a review, or organizing dependent Relax PRs. Connects commit and CI workflows.
+description: Prepare and publish Relax GitHub contributions. Use when choosing a branch, publishing changes, creating or editing PRs, posting comments or reviews, replying to feedback, or organizing dependent PRs.
 ---
 
 # Relax GitHub workflow
 
 Use this workflow for contributions to `redai-studio/Relax`. Publishing stays within the user's request; preparing a change does not itself authorize a push, PR, or merge.
+
+## Check GitHub text
+
+Before sending new or edited text to GitHub, confirm it is safe to share. Check the final Markdown, including quotes, suggestions and signatures.
+
+- For a PR, put the final title and full description in one file, even if only one changes.
+- Check every comment and reply, including issue comments and CI commands.
+- For a PR review, check the summary and each inline comment before uploading them to GitHub. This includes pending reviews.
+
+From the root of a trusted Relax checkout, run Gitleaks on each message file (`$text_file`). Send only the exact text that passed. If a check fails or is skipped, stop. Recheck after any edit.
+
+```bash
+pre-commit run gitleaks-commit-msg --hook-stage commit-msg --commit-msg-filename "$text_file"
+```
 
 ## Identify the repository and branch
 
@@ -40,15 +54,26 @@ Fetch the remote for `redai-studio/Relax` before creating the branch. Use a sepa
 
 1. Implement the requested change and verify the affected behavior. Use [git-commit](../git-commit/SKILL.md) to stage only intended files, run pre-commit, and commit.
 2. Read `.github/PULL_REQUEST_TEMPLATE.md`. Preserve its headings and checkboxes. Explain the background and problem, resulting behavior, and validation in enough detail for a reviewer without the task history. Link relevant PRs, issues, and public documentation; do not include internal or intranet links. Mark only checks actually completed. Use a Conventional Commits title; Relax squash merges use the PR title as the resulting commit subject.
-3. When publication is authorized, push to the selected remote and create the PR with explicit repository, base and head. Prepare a body file so multiline content is passed intact:
+3. Run the [GitHub text check](#check-github-text) on the final title and body together.
+
+   ```bash
+   set -eu
+   text_file=$(mktemp)
+   trap 'rm "$text_file"' EXIT
+   printf '%s\n' "$title" > "$text_file"
+   cat "$body_file" >> "$text_file"
+   pre-commit run gitleaks-commit-msg --hook-stage commit-msg --commit-msg-filename "$text_file"
+   ```
+
+4. When publication is authorized, push to the selected remote and create the PR with the checked title and body.
 
    ```bash
    git push --set-upstream <push-remote> HEAD
    gh pr create --repo redai-studio/Relax --base <base-branch> \
-       --head <head-branch-or-owner:branch> --title '<type>: <description>' --body-file <body-file>
+       --head <head-branch-or-owner:branch> --title "$title" --body-file "$body_file"
    ```
 
-4. Read back the PR title, body, head and base. Check the published diff before advancing review; report the PR URL and verification results. For an update, verify that the remote PR head matches the intended commit.
+5. Read back the PR title, body, head and base. Check the published diff before advancing review; report the PR URL and verification results. For an update, verify that the remote PR head matches the intended commit.
 
 Use a Draft PR while work is still in progress. Mark it ready when it is ready for review. Use [relax-github-ci](../relax-github-ci/SKILL.md) to inspect required checks and investigate failures. Required checks and the repository's review requirements determine merge readiness; an optional check failure does not by itself block merging.
 

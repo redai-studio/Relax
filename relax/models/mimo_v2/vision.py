@@ -10,6 +10,9 @@ from megatron.core.tensor_parallel import scatter_to_sequence_parallel_region
 from torch import Tensor
 
 
+_SUPPORTS_FP32_OUTPUT = "fp32_output" in inspect.signature(GPTModel.forward).parameters
+
+
 class MiMoV2ImageModel(GPTModel):
     """MiMo image encoder and patch merger on the first language pipeline
     stage."""
@@ -98,7 +101,7 @@ class MiMoV2ImageModel(GPTModel):
                     padding_mask.T.contiguous(), group=self.pg_collection.tp
                 ).T.contiguous()
         # Newer MCore versions configure logit dtype on the head; older ones accept it per forward.
-        if fp32_output is not None and "fp32_output" in inspect.signature(GPTModel.forward).parameters:
+        if fp32_output is not None and _SUPPORTS_FP32_OUTPUT:
             kwargs["fp32_output"] = fp32_output
         return super().forward(
             input_ids, position_ids, attention_mask, decoder_input, *args, padding_mask=padding_mask, **kwargs

@@ -156,6 +156,15 @@ def maybe_padded_total_lengths(
     return [padded_document_length(t, align) for t in total_lengths]
 
 
+def zigzag_cp_bounds(length: int, cp_size: int, cp_rank: int) -> tuple[int, tuple[int, int], tuple[int, int]]:
+    """Return the padded chunk size and the two half-open ranges owned by this
+    rank."""
+    chunk_size = (length + 2 * cp_size - 1) // (2 * cp_size)
+    start = cp_rank * chunk_size
+    mirror = (2 * cp_size - 1 - cp_rank) * chunk_size
+    return chunk_size, (start, start + chunk_size), (mirror, mirror + chunk_size)
+
+
 def get_logits_and_tokens_offset_with_cp(
     total_length: int,
     response_length: int,
@@ -176,16 +185,13 @@ def get_logits_and_tokens_offset_with_cp(
         assert padded_total_length % (2 * cp_size) == 0, (
             f"padded_total_length={padded_total_length} not divisible by 2*cp={2 * cp_size}"
         )
-        chunk_size = padded_total_length // (2 * cp_size)
+        length = padded_total_length
     elif qkv_format == "thd":
-        chunk_size = (total_length + 2 * cp_size - 1) // (2 * cp_size)
+        length = total_length
     else:
         assert max_seq_len is not None, "max_seq_len must be provided for qkv_format=bshd"
-        chunk_size = (max_seq_len + 2 * cp_size - 1) // (2 * cp_size)
-
-    # the offset of 2 chunks
-    chunk_0 = (cp_rank * chunk_size, (cp_rank + 1) * chunk_size)
-    chunk_1 = ((2 * cp_size - cp_rank - 1) * chunk_size, (2 * cp_size - cp_rank) * chunk_size)
+        length = max_seq_len
+    chunk_size, chunk_0, chunk_1 = zigzag_cp_bounds(length, cp_size, cp_rank)
 
     # the offset of 2 logits, note that the logits need a "-1".
     logits_0 = (max(chunk_0[0], prompt_length - 1), min(chunk_0[1], total_length - 1))
@@ -548,19 +554,9 @@ def slice_with_cp(
             tokens = pad_tokens(tokens, pad)
         return tokens
 
-    token_len = len(tokens)
-    if qkv_format == "thd":
-        chunk_size = (token_len + 2 * cp_size - 1) // (2 * cp_size)
-    else:
-        chunk_size = (max_seq_len + 2 * cp_size - 1) // (2 * cp_size)
-
-    # pad
-    pad = 2 * cp_size * chunk_size - token_len
-    tokens = pad_tokens(tokens, pad)
-
-    # get 2 chunk for thd cp
-    start_1, end_1 = chunk_size * cp_rank, chunk_size * (cp_rank + 1)
-    start_2, end_2 = chunk_size * (2 * cp_size - cp_rank - 1), chunk_size * (2 * cp_size - cp_rank)
+    length = len(tokens) if qkv_format == "thd" else max_seq_len
+    chunk_size, (start_1, end_1), (start_2, end_2) = zigzag_cp_bounds(length, cp_size, cp_rank)
+    tokens = pad_tokens(tokens, 2 * cp_size * chunk_size - len(tokens))
     return torch.cat([tokens[start_1:end_1], tokens[start_2:end_2]])
 
 

@@ -541,7 +541,12 @@ def test_bshd_allgather_ingestion_and_batch_share_physical_cp_length(monkeypatch
 
     data = _load_data_module(monkeypatch)
     args = Namespace(
-        train_backend="megatron", qkv_format="bshd", data_pad_size_multiplier=1, allgather_cp=True, use_opd=False
+        train_backend="megatron",
+        qkv_format="bshd",
+        data_pad_size_multiplier=1,
+        allgather_cp=True,
+        use_opd=False,
+        use_rollout_indexer_replay=False,
     )
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)

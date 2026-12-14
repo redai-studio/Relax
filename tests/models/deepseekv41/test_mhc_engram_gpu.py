@@ -83,16 +83,18 @@ def _mhc_reference(
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("scale", [1.0, 1e-5])
 def test_mhc_gpu_previous_pre_sinkhorn_and_gradients(dtype: torch.dtype, scale: float) -> None:
-    config = SimpleNamespace(
+    config = TransformerConfig(
+        num_layers=1,
         num_residual_streams=4,
         hidden_size=32,
+        num_attention_heads=4,
+        enable_hyper_connections=True,
         mhc_sinkhorn_iterations=5,
         mhc_init_gating_factor=0.3,
-        sequence_parallel=False,
         use_fused_mhc=False,
         layernorm_epsilon=1e-6,
-        v41_hc_eps=1e-4,
     )
+    config.v41_hc_eps = 1e-4
     runtime = V41Runtime()
     module = V41HyperConnection(config, 1, runtime).cuda()
     with torch.no_grad():

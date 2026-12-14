@@ -71,6 +71,7 @@ def test_iterator_plans_physical_cp_lengths_without_changing_samples(
         balance_data=False,
         allgather_cp=False,
         enable_mtp_training=False,
+        qwen38_sft_mok_packing=False,
         num_steps_per_rollout=None,
         use_dynamic_global_batch_size=False,
     )
@@ -117,6 +118,7 @@ def test_iterator_uses_selected_packing_and_dp_aligned_count(data_module, monkey
         balance_data=False,
         allgather_cp=False,
         enable_mtp_training=False,
+        qwen38_sft_mok_packing=False,
         num_steps_per_rollout=None,
         use_dynamic_global_batch_size=False,
     )
