@@ -35,12 +35,14 @@ bash scripts/training/sft/run-qwen4-35B-A3B-vl-lora-sft-8xgpu-activation-offload
 
 Keep `--recompute-granularity full` in the BF16 LoRA SFT command and add `--checkpoint-offload-mib 65536`. The default of `0` preserves ordinary recomputation. A positive value enables offload and prefetch and sets the pinned host memory budget in MiB per GPU. The eight-GPU example reserves 512 GiB in total.
 
-| Arguments appended to the example | Decoder activation offload scope |
+| Arguments appended to the example | Eligible decoder layers |
 | --- | --- |
 | `--recompute-method uniform --recompute-num-layers 2` | All layers in groups of two, including a shorter final group. The example defaults to one layer per group. |
 | `--recompute-method block --recompute-num-layers 20` | The first 20 layers on each pipeline stage. Remaining layers stay resident on the GPU. |
 
-Backward prefetches one layer ahead and avoids replaying the selected layers. The gated mixer still uses local recomputation. Activations that exceed the budget stay on the GPU without an automatic fallback to recomputation. Do not combine this with other activation offload modes. Limit use to short comparisons while parameter updates still differ from resident training.
+The first few groups provide a pinned memory estimate. All ranks use the same prefix based on the most constrained rank and recompute the remaining eligible groups. During calibration or when sequences grow, some activations in a group already in progress can stay on the GPU. The budget limits pinned host memory only.
+
+Backward prefetches one layer ahead. Offloaded layers skip full replay but still recompute the gated mixer locally. MTP retains its resident graph. Avoid other activation offload modes. Compare parameter updates and step time against a short resident run before scaling up.
 
 ## Qwen3.8 Flash Next: MoE FP8 with trainable PLE, vision, and MTP
 

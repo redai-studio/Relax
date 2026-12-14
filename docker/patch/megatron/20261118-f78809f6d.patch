@@ -2654,7 +2654,7 @@ index e9a5b93..bb74ab8 100644
  
          if _shadow_embedding:
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
-index 7ecba79..c0bc8b6 100644
+index 7ecba79..d6401e6 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 @@ -30,6 +30,7 @@ from megatron.core.fp8_utils import get_fp8_context
@@ -2804,7 +2804,7 @@ index 7ecba79..c0bc8b6 100644
              """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
              if self.config.fp8:
                  return te_checkpoint(
-@@ -590,6 +644,27 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -590,6 +644,34 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                      *deepstack_visual_embeds_tuple,
                  )
 
@@ -2816,13 +2816,20 @@ index 7ecba79..c0bc8b6 100644
 +
 +        def checkpoint_handler(forward_func):
 +            nonlocal previous
-+            if offloader is not None and self.training and torch.is_grad_enabled():
-+                from relax.models.qwen4.checkpoint_offload import run_checkpoint_layer
-+
++            if (offloader is not None and self.training and torch.is_grad_enabled()
++                    and layer_idx < offloader.layer_limit):
 +                inputs = (hidden_states, attention_mask, context, context_mask, rotary_pos_emb,
 +                          padding_mask, visual_pos_masks, *deepstack_visual_embeds_tuple)
-+                result, previous = run_checkpoint_layer(offloader, forward_func, inputs, previous)
++                result, previous = offloader.run(layer_idx, forward_func, inputs, previous)
 +                return result
++            if offloader is not None and self.training and torch.is_grad_enabled():
++                from megatron.core.transformer.moe.moe_utils import checkpoint_sorted_topk
++
++                token = checkpoint_sorted_topk.set(True)
++                try:
++                    return native_checkpoint_handler(forward_func)
++                finally:
++                    checkpoint_sorted_topk.reset(token)
 +            with checkpoint_offload_context(
 +                self, hidden_states, prefetch_state,
 +                has_visual_inputs=visual_pos_masks is not None or bool(deepstack_visual_embeds),
@@ -2832,7 +2839,7 @@ index 7ecba79..c0bc8b6 100644
          if self.config.recompute_method == "uniform":
              # Uniformly divide the total number of Transformer layers and checkpoint
              # the input activation of each divided chunk.
-@@ -613,7 +688,9 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -613,7 +695,9 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                  if self.config.fp8 and not hidden_states.requires_grad:
                      recompute_skip_num_layers += 1
                  if (
@@ -2843,7 +2850,7 @@ index 7ecba79..c0bc8b6 100644
                      and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
                  ):
                      hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
-@@ -714,6 +791,13 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -714,6 +798,13 @@ class Qwen3VLTransformerBlock(TransformerBlock):
          #   is called here to be future-proof and corner-case-proof.
          hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
 
@@ -2857,7 +2864,7 @@ index 7ecba79..c0bc8b6 100644
          if self.config.sequence_parallel:
              rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
          else:
-@@ -786,6 +870,11 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -786,6 +877,11 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                      ):
                          hidden_states = self.group_prefetch_offload_commit_async(hidden_states)
 
@@ -2897,12 +2904,15 @@ index cc3901e..df3f584 100644
      configure_qwen35_hybrid(
          kwargs,
 diff --git a/megatron/bridge/peft/recompute.py b/megatron/bridge/peft/recompute.py
-index 14cdb55..6290796 100644
+index 14cdb55..b263e7f 100644
 --- a/megatron/bridge/peft/recompute.py
 +++ b/megatron/bridge/peft/recompute.py
-@@ -120,6 +120,7 @@ def maybe_enable_recompute_inputs_grad(
+@@ -119,7 +119,10 @@ def maybe_enable_recompute_inputs_grad(
+                         if (
                              torch.is_tensor(hidden_states)
                              and not hidden_states.requires_grad
++                            # A live offloaded layer records its own adapter graph.
++                            and not getattr(getattr(_block, "_relax_checkpoint_saved_tensors", None), "layer_limit", 0)
                              and hidden_states.is_floating_point()
 +                            and any(p.requires_grad for p in _block.parameters())
                              and (block_requires_input_grad is None or block_requires_input_grad(_block))
@@ -8719,7 +8729,7 @@ index 20a5f4e..7e7f70c 100644
 
  def init_hybrid_ep_buffer(
 diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
-index eae1da2..f005c7f 100644
+index eae1da2..4e93252 100644
 --- a/megatron/core/transformer/moe/moe_utils.py
 +++ b/megatron/core/transformer/moe/moe_utils.py
 @@ -1,6 +1,7 @@
@@ -8734,8 +8744,8 @@ index eae1da2..f005c7f 100644
  from megatron.core.utils import deprecated, internal_api, is_te_min_version
  from megatron.core.utils import maybe_move_tensor_to_cpu as _maybe_move_tensor_to_cpu
 
-+# Selected live checkpoint closures keep the native first-forward routing order.
-+checkpoint_first_pass_topk = ContextVar("checkpoint_first_pass_topk", default=False)
++# Keep the resident routing order when an offload group falls back to recomputation.
++checkpoint_sorted_topk = ContextVar("checkpoint_sorted_topk", default=False)
 +
  if HAVE_TE:
      from megatron.core.extensions.transformer_engine import (
@@ -8751,7 +8761,7 @@ index eae1da2..f005c7f 100644
 -                sorted=torch.is_grad_enabled() or is_batch_invariant_mode_enabled(),
 -            )
 +            from relax.utils.env import Envs
-+            sort_topk = (torch.is_grad_enabled() and not checkpoint_first_pass_topk.get()) or is_batch_invariant_mode_enabled()
++            sort_topk = torch.is_grad_enabled() or checkpoint_sorted_topk.get() or is_batch_invariant_mode_enabled()
 +            if Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY:
 +                from relax.models.qwen3_8.ops.router_sorted_replay import use_sorted_topk
 +                sort_topk = sort_topk or use_sorted_topk(logits, topk, use_pre_softmax, num_groups, group_topk, scaling_factor, score_function, expert_bias, fused, router_replay, dense_output, qb_histogram, qb_bin_bounds, topk_indices)
@@ -12917,7 +12927,7 @@ index eccf722..a3d23f0 100644
          nvtx_range_pop(suffix="prepare_input_for_gated_delta_rule")
  
 diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
-index 6d61de8..6326e0e 100644
+index 4e93252..d3cdcb7 100644
 --- a/megatron/core/transformer/moe/moe_utils.py
 +++ b/megatron/core/transformer/moe/moe_utils.py
 @@ -1,7 +1,8 @@
