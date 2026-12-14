@@ -2417,7 +2417,7 @@ def _compute_server_args(
         kwargs["enable_return_indexer_topk"] = True
     if args.fp16:
         kwargs["dtype"] = "float16"
-    skip_weight_sync = getattr(args, "qwen_ple_skip_frozen_sync", False)
+    skip_weight_sync = args.qwen_ple_skip_frozen_sync
     if args.offload_rollout and skip_weight_sync:
         # Training-only env overrides are not visible here. Preserve weights
         # whenever skipping is requested so they survive release/resume.
@@ -2483,9 +2483,9 @@ def _compute_server_args(
         loaders = list(kwargs.get("custom_weight_loader") or [])
         if EXPERT_SLICE_LOADER not in loaders:
             loaders.append(EXPERT_SLICE_LOADER)
-        if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
+        if args.colocate and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
-        if getattr(args, "use_shard_p2p_weight_sync", False):
+        if args.use_shard_p2p_weight_sync:
             from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
 
             if SHARD_P2P_LOADER not in loaders:

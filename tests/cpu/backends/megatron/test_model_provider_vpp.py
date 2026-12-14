@@ -189,10 +189,13 @@ def _load_model_provider(monkeypatch, provider=None):
 def _bridge_args(**overrides):
     values = {
         "megatron_to_hf_mode": "bridge",
+        "custom_megatron_before_train_step_hook_path": None,
+        "allgather_cp": False,
         "sft_chunked_logits": False,
         "sft_async_prepack": False,
         "qwen38_sft_mok_packing": False,
         "task_type": "causal_lm",
+        "loss_type": "policy_loss",
         "hf_checkpoint": "fake-hf",
         "attention_backend": "flash",
         "tensor_model_parallel_size": 2,

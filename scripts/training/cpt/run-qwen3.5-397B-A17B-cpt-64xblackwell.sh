@@ -31,7 +31,7 @@ GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-1600}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/cpt/qwen3.5}"
 INPUT_MODE=text
 [[ "$MULTIMODAL" != 1 ]] || INPUT_MODE=multimodal
-EXP_NAME="${EXP_NAME:-qwen3.5-397b-a17b-cpt-64xb300-$INPUT_MODE}"  # gitleaks:allow -- stable experiment/checkpoint identity
+EXP_NAME="${EXP_NAME:-qwen3.5-397b-a17b-cpt-64xblackwell-$INPUT_MODE}"
 now="$(date +%Y%m%d-%H%M%S)"
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_LOGPROB_CE_IMPL=native RELAX_MTP_CE_IMPL=native RELAX_LOGPROB_FAST_PATH=0

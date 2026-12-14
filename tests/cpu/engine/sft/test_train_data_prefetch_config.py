@@ -37,6 +37,7 @@ def make_args(**overrides):
     )
     values.update(overrides)
     values.setdefault("use_rollout_indexer_replay", False)
+    values.setdefault("custom_megatron_before_train_step_hook_path", None)
     return SimpleNamespace(**values)
 
 
@@ -115,6 +116,7 @@ def test_pipeline_i2i_fsdp_does_not_require_megatron_arguments():
         max_staleness=1,
         multimodal_keys=None,
         sft_wholepack=False,
+        custom_megatron_before_train_step_hook_path=None,
     )
     configure_sft_data_pipeline(args)
     assert not args.per_rank_fetch

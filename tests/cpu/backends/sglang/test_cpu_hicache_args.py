@@ -28,6 +28,7 @@ def test_cpu_cache_is_independent_of_pd_topology(request, monkeypatch, worker_ty
         seed=42,
         offload_rollout=True,
         sglang_pp_size=1,
+        use_shard_p2p_weight_sync=False,
         sglang_dp_size=1,
         sglang_ep_size=1,
         use_rollout_routing_replay=False,
@@ -35,6 +36,7 @@ def test_cpu_cache_is_independent_of_pd_topology(request, monkeypatch, worker_ty
         sglang_enable_hierarchical_cache=True,
         sglang_hicache_storage_backend=None,
         use_rollout_indexer_replay=False,
+        qwen_ple_skip_frozen_sync=False,
     )
     overrides = {} if override is None else {"enable_hierarchical_cache": override}
     actual, _ = module._compute_server_args(

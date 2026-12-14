@@ -13,6 +13,6 @@ def configure_image_preprocessing(args: Namespace, is_sft: bool) -> None:
         and "image" in (args.multimodal_keys or {})
         and args.sft_train_data_prefetch
         and args.per_rank_fetch
-        and getattr(args, "max_staleness", 0) >= 1
+        and args.max_staleness >= 1
         and not args.sft_async_prepack
     )

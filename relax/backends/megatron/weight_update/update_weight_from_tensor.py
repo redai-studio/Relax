@@ -88,7 +88,7 @@ class UpdateWeightFromTensor:
         self.lora_adapter_mode = is_lora_adapter_mode(args) if self.lora_enabled else False
 
         shard_p2p_reject_reason: str | None = "disabled"
-        if getattr(args, "use_shard_p2p_weight_sync", False):
+        if args.use_shard_p2p_weight_sync:
             from relax.distributed.checkpoint_service.backends.shard_p2p.common import shard_p2p_admission_reason
 
             shard_p2p_reject_reason = shard_p2p_admission_reason(
@@ -97,7 +97,7 @@ class UpdateWeightFromTensor:
                 quantization_config=quantization_config,
             )
         self._use_shard_p2p = shard_p2p_reject_reason is None
-        if getattr(args, "use_shard_p2p_weight_sync", False) and shard_p2p_reject_reason is not None:
+        if args.use_shard_p2p_weight_sync and shard_p2p_reject_reason is not None:
             if not dist.is_initialized() or dist.get_rank() == 0:
                 logger.warning(
                     "Shard P2P disabled by admission check (%s); falling back to native weight sync",
@@ -117,9 +117,7 @@ class UpdateWeightFromTensor:
 
         # requested: a consumer needs GPU weights kept until sync completes.
         # enabled: all Actor ranks and SGLang receivers passed the checks.
-        self.actor_weight_retention_requested = (
-            False if self._use_shard_p2p else getattr(args, "use_direct_gpu_weight_sync", False)
-        )
+        self.actor_weight_retention_requested = False if self._use_shard_p2p else args.use_direct_gpu_weight_sync
         self.actor_weight_retention_enabled = False
         self.actor_weight_retention_fallback_reason = "Actor GPU weight retention has not been validated"
         self._ipc_allocator_version: int | None = None
@@ -370,23 +368,23 @@ class UpdateWeightFromTensor:
         if self._ipc_placement not in (None, placement):
             raise ValueError("Weight sync cannot reconnect with changed IPC GPU placement")
 
-        if shard_p2p_disabled and getattr(self.args, "offload_train", False):
+        if shard_p2p_disabled and self.args.offload_train:
             # Reconnect can disable Shard P2P after a prior Shard P2P step destroyed
             # non-retained Megatron NCCL groups (e.g. EP/ETP); wake them before
             # recomputing native Bridge's communicator closure and running native sync.
             reload_process_groups(
-                timeout_minutes=getattr(self.args, "distributed_timeout_minutes", 30),
+                timeout_minutes=self.args.distributed_timeout_minutes,
                 process_groups=None,
             )
         self._configure_sync_process_groups()
         if (
             not shard_p2p_disabled
-            and getattr(self.args, "offload_train", False)
+            and self.args.offload_train
             and prev_sync_pgs is not None
             and self.process_groups_for_update is None
         ):
             reload_process_groups(
-                timeout_minutes=getattr(self.args, "distributed_timeout_minutes", 30),
+                timeout_minutes=self.args.distributed_timeout_minutes,
                 process_groups=None,
             )
         if getattr(self, "_auto_route_candidate", False) and explicit_placement and not self.use_distribute:
@@ -506,7 +504,7 @@ class UpdateWeightFromTensor:
         """Retain the audited iterator's communicator closure, independently of
         whether this receiver supports expert routing."""
         if getattr(self, "_use_shard_p2p", False) and not getattr(self, "use_distribute", False):
-            if getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 0:
+            if self.args.check_shard_p2p_weight_consistency and self.weight_version == 0:
                 # Keep Megatron NCCL PGs active for v=1 ONLY so `--check-shard-p2p-weight-consistency`
                 # can seed golden native Bridge weights once; switched to minimal TP/PP groups after v=1.
                 for group in getattr(self, "process_groups_for_update", None) or ():
@@ -928,9 +926,7 @@ class UpdateWeightFromTensor:
         if self._shard_p2p_parallel_coords is None and mpu.model_parallel_is_initialized():
             self._shard_p2p_parallel_coords = UnifiedMegatronSource._parallel_coords(global_rank=rank)
 
-        run_consistency_audit = bool(
-            getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
-        )
+        run_consistency_audit = bool(self.args.check_shard_p2p_weight_consistency and self.weight_version == 1)
         native_fps: list[list[dict[str, Any]]] = []
         zero_cmd: list[tuple[str, torch.Tensor]] = []
         t_audit0 = monotonic()
@@ -949,9 +945,7 @@ class UpdateWeightFromTensor:
             )
             # Release non-fallback NCCL PGs and allocator cache before NIXL/staging allocation.
             self._retain_shard_p2p_fallback_groups()
-            if getattr(self.args, "offload_train", False) and not getattr(
-                self.args, "keep_train_process_groups", False
-            ):
+            if self.args.offload_train and not self.args.keep_train_process_groups:
                 destroy_process_groups(defer_delay=True)
             if cur_device.type == "cuda":
                 clear_memory()
@@ -965,7 +959,7 @@ class UpdateWeightFromTensor:
         if self._shard_p2p_driver is None or self._shard_p2p_bound_engines != tuple(all_engines):
             if self._shard_p2p_driver is not None:
                 self._shard_p2p_driver.close()
-            slot_bytes = max(1, int(getattr(self.args, "shard_p2p_staging_buffer_size", 128))) * 1024 * 1024
+            slot_bytes = max(1, int(self.args.shard_p2p_staging_buffer_size)) * 1024 * 1024
             self._shard_p2p_source = UnifiedMegatronSource(self._hf_weight_iterator, self.args)
             self._shard_p2p_driver = ColocateShardP2PDriver(
                 rank=rank,
@@ -1060,7 +1054,7 @@ class UpdateWeightFromTensor:
                 or any(getattr(g, "group", object()) is None for g in self.process_groups_for_update)
             ):
                 reload_process_groups(
-                    timeout_minutes=getattr(self.args, "distributed_timeout_minutes", 30),
+                    timeout_minutes=self.args.distributed_timeout_minutes,
                     process_groups=self.process_groups_for_update,
                 )
             fb_iter = self._shard_p2p_source.iter_fallback_hf_chunks_gpu(

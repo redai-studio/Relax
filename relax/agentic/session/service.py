@@ -3444,7 +3444,7 @@ class AgenticSessionShard:
             if session is not None and session.group.rollout_mode == "train":
                 session.replay.apply_response(self.args, ir, result)
             return
-        rollout_routing_replay = getattr(self.args, "use_rollout_routing_replay", False)
+        rollout_routing_replay = self.args.use_rollout_routing_replay
         if (
             rollout_routing_replay
             and not result.new_tokens

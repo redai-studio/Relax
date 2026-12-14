@@ -380,7 +380,7 @@ def _advantage_std_mode(args) -> str:
     mode = args.generative_advantage_std_mode
     if mode is not None:
         return str(mode)
-    return "group" if bool(getattr(args, "grpo_std_normalization", True)) else "none"
+    return "group" if bool(args.grpo_std_normalization) else "none"
 
 
 def _advantage_std_mode_metrics(mode: str) -> Dict[str, float]:
@@ -513,7 +513,7 @@ def _post_process_grpo(args, samples) -> List[float]:
         # Backward-compatible fallback when the explicit generative mode is not
         # present on older args objects: the shared flag is on by default and
         # `--disable-grpo-std-normalization` turns the std divisor OFF.
-        std_normalization=bool(getattr(args, "grpo_std_normalization", True)),
+        std_normalization=bool(args.grpo_std_normalization),
     )
 
     # Raw reward = the primary (highest-weight) component, for logging.

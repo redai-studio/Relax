@@ -78,6 +78,7 @@ def _worker(rank, root):
     try:
         install(
             Namespace(
+                train_backend="megatron",
                 ckpt_format="torch_dist",
                 async_save=True,
                 use_persistent_ckpt_worker=True,

@@ -1178,7 +1178,7 @@ index 6ef213e..f449721 100755
          # First create simple 1:1 parameter mappings using a dictionary for readability
 diff --git a/megatron/bridge/models/qwen/qwen4_exp_bridge.py b/megatron/bridge/models/qwen/qwen4_exp_bridge.py
 new file mode 100644
-index 0000000..b603271
+index 0000000..83a1587
 --- /dev/null
 +++ b/megatron/bridge/models/qwen/qwen4_exp_bridge.py
 @@ -0,0 +1,699 @@
@@ -1245,15 +1245,15 @@ index 0000000..b603271
 +from megatron.bridge.models.qwen.qwen35_bridge import _moe_routed_expert_mappings
 +
 +
-+_LAYER_TYPE_TO_LINEAR = {"linear_attention": 1, "full_attention": 0, "qwen_sparse_attention": 0}
++_LAYER_TYPE_TO_LINEAR = {"linear_attention": 1, "full_attention": 0, "qwen_sparse_attention": 0, "indexed_attention": 0}
 +_PLE_SHARD_RE = re.compile(r"\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
 +
 +
 +def linear_attention_pattern_from_hf(text_config) -> list[int]:
 +    """Per-layer pattern (1 = Gated DeltaNet, 0 = (sparse) softmax attention).
 +
-+    ``Qwen4ExpTextConfig.__post_init__`` rewrites the checkpoint's ``full_attention`` entries to
-+    ``qwen_sparse_attention``, which the generic Qwen3-Next helper does not know about.
++    Transformers rewrites ``full_attention`` to ``qwen_sparse_attention`` (5.16) or
++    ``indexed_attention`` (5.23). Both denote sparse softmax attention.
 +    """
 +    layer_types = getattr(text_config, "layer_types", None)
 +    if isinstance(layer_types, list) and layer_types:
@@ -1883,10 +1883,10 @@ index 0000000..b603271
 +]
 diff --git a/megatron/bridge/models/qwen/qwen4_exp_vl_bridge.py b/megatron/bridge/models/qwen/qwen4_exp_vl_bridge.py
 new file mode 100644
-index 0000000..acdf2bb
+index 0000000..03c80ba
 --- /dev/null
 +++ b/megatron/bridge/models/qwen/qwen4_exp_vl_bridge.py
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,396 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -1943,7 +1943,6 @@ index 0000000..acdf2bb
 +    ReplicatedMapping,
 +)
 +from megatron.bridge.models.conversion.utils import moe_experts_stored_packed
-+from megatron.bridge.models.gpt_provider import mtp_block_spec
 +from megatron.bridge.models.qwen.qwen4_exp_bridge import (
 +    Qwen4ExpBridge,
 +    get_qwen4_exp_hf_lm_prefix,
@@ -1973,38 +1972,62 @@ index 0000000..acdf2bb
 +        """
 +        return get_transformer_block_with_experimental_attention_variant_spec(self, vp_stage=vp_stage, pp_rank=pp_rank)
 +
-+    def build_mtp_spec(self, vp_stage=None):
-+        """Build the single QSA/MoE MTP layer with gated residual stream mixing."""
-+        spec = mtp_block_spec(self, vp_stage=vp_stage)
-+        if spec is not None:
-+            for layer_spec in spec.layer_specs:
-+                layer_spec.submodules.hnorm = GatedResidualMTPHiddenNorm
-+                layer_spec.submodules.e_proj = TEColumnParallelLinear
-+                layer_spec.submodules.h_proj = TEColumnParallelLinear
-+                layer_spec.submodules.layer_norm = GatedResidualOutputMixer
++    def build_mtp_spec(self, vp_stage=None, pp_rank=None):
++        """Build MTP from the last decoder layer, even on an MTP-only pipeline stage."""
++        from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
++            get_transformer_layer_with_experimental_attention_variant_spec,
++        )
++        from megatron.core.models.gpt.gpt_layer_specs import get_gpt_mtp_block_spec
++        from megatron.core.transformer.multi_token_prediction import get_mtp_num_layers_to_build
++
++        if not self.mtp_num_layers or not get_mtp_num_layers_to_build(self, vp_stage=vp_stage, pp_rank=pp_rank):
++            return None
++        last_decoder_layer = get_transformer_layer_with_experimental_attention_variant_spec(self)[-1]
++        spec = get_gpt_mtp_block_spec(
++            self, last_decoder_layer, use_transformer_engine=True, vp_stage=vp_stage, pp_rank=pp_rank
++        )
++        for layer_spec in spec.layer_specs:
++            layer_spec.submodules.hnorm = GatedResidualMTPHiddenNorm
++            layer_spec.submodules.e_proj = TEColumnParallelLinear
++            layer_spec.submodules.h_proj = TEColumnParallelLinear
++            layer_spec.submodules.layer_norm = GatedResidualOutputMixer
 +        return spec
 +
 +    def provide(self, pre_process=None, post_process=None, vp_stage=None) -> Qwen3VLModel:
-+        """Provide a VL model with an MTP HybridStack on its final pipeline stage."""
-+        if not self.mtp_num_layers:
-+            return super().provide(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
++        """Build the Qwen4 decoder with optional MTP on the final pipeline stage."""
++        from megatron.core.pipeline_parallel.utils import (
++            is_pp_first_stage,
++            is_pp_last_stage,
++            is_vp_first_stage,
++            is_vp_last_stage,
++        )
++        from megatron.core.process_groups_config import ProcessGroupCollection
++        from megatron.core.utils import get_pg_rank
++
++        pg = self._pg_collection or ProcessGroupCollection.use_mpu_process_groups()
++        pp_rank = get_pg_rank(pg.pp)
++        vp_size = self.virtual_pipeline_model_parallel_size
++        if pre_process is None:
++            pre_process = is_vp_first_stage(vp_stage, vp_size) and is_pp_first_stage(pg.pp)
++        if post_process is None:
++            post_process = is_vp_last_stage(vp_stage, vp_size) and is_pp_last_stage(pg.pp)
 +
 +        self.vision_config.torch_dtype = self.params_dtype
-+        language_spec = self.build_language_spec(vp_stage=vp_stage)
-+        mtp_spec = self.build_mtp_spec(vp_stage=vp_stage)
-+        # The published MTP layer is one full QSA attention layer followed by MoE.
-+        # Reuse the corresponding decoder spec so HC, QSA and expert dispatch agree.
-+        full_attention_spec = get_transformer_block_with_experimental_attention_variant_spec(self).layer_specs[-1]
++        language_spec = self.build_language_spec(vp_stage=vp_stage, pp_rank=pp_rank)
++        mtp_spec = self.build_mtp_spec(vp_stage=vp_stage, pp_rank=pp_rank)
++        mtp_submodules = None
++        if mtp_spec is not None:
++            mtp_submodules = HybridStackSubmodules(attention_layer=mtp_spec.layer_specs[0].submodules.mtp_model_layer)
 +        model = Qwen3VLModel(
 +            language_transformer_config=self,
 +            language_transformer_layer_spec=language_spec,
 +            vision_transformer_config=self.vision_config,
 +            pre_process=pre_process,
 +            post_process=post_process,
-+            pg_collection=self._pg_collection,
++            pg_collection=pg,
 +            mtp_block_spec=mtp_spec,
-+            mtp_layer_pattern="*",
-+            mtp_hybrid_submodules=HybridStackSubmodules(attention_layer=full_attention_spec),
++            mtp_layer_pattern="*" if mtp_spec is not None else None,
++            mtp_hybrid_submodules=mtp_submodules,
 +            vp_stage=vp_stage,
 +        )
 +        if self.freeze_language_model or self.freeze_vision_model or self.freeze_vision_projection:
@@ -2037,6 +2060,7 @@ index 0000000..acdf2bb
 +        )
 +
 +        provider = Qwen4ExpVLMoEModelProvider(
++            transformer_layer_spec=get_transformer_block_with_experimental_attention_variant_spec,
 +            num_layers=text_config.num_hidden_layers,
 +            hidden_size=text_config.hidden_size,
 +            ffn_hidden_size=text_config.moe_intermediate_size,
