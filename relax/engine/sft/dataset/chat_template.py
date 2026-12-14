@@ -75,11 +75,40 @@ def HAS_GENERATION_MARKER(template_str: str | None) -> bool:  # noqa: N802
     return bool(_GENERATION_MARKER_RE.search(template_str))
 
 
+def _is_mimo_chat_template(template: str | None) -> bool:
+    # MiMo renders its own think block, even when reasoning_content is absent.
+    return (
+        isinstance(template, str)
+        and "'<|im_start|>assistant\\n<think>' ~ reasoning ~ '</think>' ~ content" in template
+    )
+
+
+def _split_mimo_assistant_thinking(
+    content: str | list[dict], reasoning_content: str | None
+) -> tuple[str | list[dict], str | None]:
+    """Move a leading rendered block to MiMo's reasoning field, preserving
+    subsequent media."""
+    first = content[0] if isinstance(content, list) and content else None
+    text_item = first if isinstance(first, dict) and first.get("type") == "text" else None
+    text = text_item.get("text") if text_item is not None else content
+    if not isinstance(text, str):
+        return content, reasoning_content
+    reasoning, answer = split_embedded_thinking(text.lstrip())
+    if reasoning is None:
+        return content, reasoning_content
+    if reasoning_content is not None:
+        raise ValueError("MiMo assistant has both reasoning_content and a leading <think> block")
+    if text_item is not None:
+        return [{**text_item, "text": answer}, *content[1:]], reasoning
+    return answer, reasoning
+
+
 def _to_chat_messages(
     sample: CanonicalSample,
     *,
     normalize_deepseek_reasoning: bool = False,
     normalize_qwen38_reasoning: bool = False,
+    normalize_mimo_reasoning: bool = False,
     include_tool_correlation: bool = True,
     mask_reasoning: bool = False,
 ) -> list[dict[str, Any]]:
@@ -91,6 +120,8 @@ def _to_chat_messages(
         reasoning_content = m.reasoning_content
         if normalize_deepseek_reasoning and m.role == "assistant" and reasoning_content is None:
             reasoning_content, content = split_embedded_thinking(content)
+        if normalize_mimo_reasoning and m.role == "assistant":
+            content, reasoning_content = _split_mimo_assistant_thinking(content, reasoning_content)
         if normalize_qwen38_reasoning and m.role == "assistant":
             # Qwen renders consecutive text blocks together, so the opener can span blocks.
             if (
@@ -211,6 +242,7 @@ def _render_with_assistant_mask(
         last_turn_only=last_turn_only,
         normalize_deepseek_reasoning=normalize_deepseek_reasoning,
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
+        normalize_mimo_reasoning=_is_mimo_chat_template(effective_template),
         mask_reasoning=mask_reasoning,
     )
     result = tokenizer.apply_chat_template(
@@ -753,6 +785,7 @@ def _prepare_chat_messages(
     last_turn_only: bool,
     normalize_deepseek_reasoning: bool = False,
     normalize_qwen38_reasoning: bool = False,
+    normalize_mimo_reasoning: bool = False,
     mask_reasoning: bool = False,
 ) -> tuple[list[dict[str, Any]], dict]:
     """Prepare template input, including the ms-swift non-thinking prefix.
@@ -771,11 +804,11 @@ def _prepare_chat_messages(
         normalize_deepseek_reasoning=normalize_deepseek_reasoning,
         include_tool_correlation=not ms_swift_compat,
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
+        normalize_mimo_reasoning=normalize_mimo_reasoning,
         mask_reasoning=mask_reasoning,
     )
-    if not add_non_thinking_prefix or normalize_qwen38_reasoning:
-        # Qwen3.8's native template renders one think scaffold per assistant
-        # under its preserve gate; inserting another prefix duplicates it.
+    if not add_non_thinking_prefix or normalize_qwen38_reasoning or normalize_mimo_reasoning:
+        # Both native templates render their own think scaffold.
         return messages, template_kwargs
 
     start_index = (
@@ -881,6 +914,7 @@ def _render_per_message_fallback(
     """
     deepseek_dialect = _select_dialect(effective_template)
     qwen38_template = is_qwen38_chat_template(effective_template)
+    mimo_template = _is_mimo_chat_template(effective_template)
     msgs, extra_kwargs = _prepare_chat_messages(
         sample,
         apply_chat_template_kwargs,
@@ -890,6 +924,7 @@ def _render_per_message_fallback(
             and _EMBEDDED_THINK_INDICES_KEY in (apply_chat_template_kwargs or {})
         ),
         normalize_qwen38_reasoning=qwen38_template,
+        normalize_mimo_reasoning=mimo_template,
         mask_reasoning=mask_reasoning,
     )
     rendered_text = tokenizer.apply_chat_template(msgs, tools=sample.tools, tokenize=False, **extra_kwargs)
@@ -1061,6 +1096,10 @@ def _render_per_message_fallback(
                 mask_start = think_end
             elif mask_reasoning and dialect is _CHATML:
                 mask_start = _reasoning_region_end(rendered_text, content_start, span_end, reasoning)
+            elif mimo_template and rendered_text.startswith(_THINK_OPEN_TAG, content_start):
+                # Thinking mode generates the opener. Chat mode prefills the entire empty block.
+                if extra_kwargs.get("enable_thinking") is False:
+                    mask_start = _reasoning_region_end(rendered_text, content_start, span_end, reasoning)
             elif dialect.think_open is not None and rendered_text.startswith(dialect.think_open, content_start):
                 if dialect.think_close is None:
                     # ms-swift's Qwen3.8 ignore_empty_think policy learns the
@@ -1294,6 +1333,14 @@ def _resolve_sft_template_kwargs(
     """Merge template kwargs and apply the unique matching model adapter."""
     merged = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
     effective_template = merged.get("chat_template") or getattr(tokenizer, "chat_template", None)
+    if _is_mimo_chat_template(effective_template) and isinstance(sample.metadata, dict):
+        # MiMo data can specify the mode per row. Explicit row overrides still take precedence.
+        dataset_kwargs = sample.metadata.get("chat_template_kwargs")
+        overrides = sample.metadata.get("apply_chat_template_kwargs") or {}
+        if isinstance(dataset_kwargs, dict) and "enable_thinking" not in overrides:
+            enable_thinking = dataset_kwargs.get("enable_thinking")
+            if isinstance(enable_thinking, bool):
+                merged["enable_thinking"] = enable_thinking
     return apply_chat_template_patchers(
         sample,
         effective_template,
@@ -1570,6 +1617,7 @@ def render_to_text(
         last_turn_only=last_turn_only,
         normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
         normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
+        normalize_mimo_reasoning=_is_mimo_chat_template(patch_result.template),
     )
     return tokenizer.apply_chat_template(
         messages,

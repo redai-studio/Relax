@@ -11,13 +11,15 @@ import pytest
 
 
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
+PRO_BENCHMARK = "pro-opensearch-vl-sft-70layer-128xgpu"
+PRO_LONG_CONTEXT = "pro-vl-sft-128k-70layer-256xgpu"
 
 
 @pytest.fixture
 def launch(tmp_path):
     recipes = tmp_path / "scripts/training/sft"
     recipes.mkdir(parents=True)
-    for recipe in (SCRIPTS / "training/sft").glob("run-mimo-v2.6-flash-*.sh"):
+    for recipe in (SCRIPTS / "training/sft").glob("*mimo-v2.6-*.sh"):
         shutil.copy(recipe, recipes)
     (tmp_path / "scripts/models").symlink_to(SCRIPTS / "models", target_is_directory=True)
     entry = tmp_path / "scripts/entrypoint"
@@ -34,15 +36,32 @@ def launch(tmp_path):
         cmd.chmod(0o755)
     checkpoint = tmp_path / "full checkpoint"
     checkpoint.mkdir()
-    (checkpoint / "config.json").write_text(
-        json.dumps(dict(num_hidden_layers=48, n_routed_experts=256, moe_layer_freq=[1] * 48))
-    )
 
     def run(recipe, **env):
+        config = dict(num_hidden_layers=48, n_routed_experts=256, moe_layer_freq=[1] * 48)
+        if recipe.startswith("pro-"):
+            config = dict(
+                num_hidden_layers=70,
+                hidden_size=6144,
+                intermediate_size=16384,
+                num_attention_heads=128,
+                num_key_value_heads=8,
+                head_dim=192,
+                v_head_dim=128,
+                partial_rotary_factor=0.334,
+                rope_theta=10000000,
+                layernorm_epsilon=1e-5,
+                vocab_size=152576,
+                n_routed_experts=384,
+                moe_intermediate_size=2048,
+                num_experts_per_tok=8,
+                moe_layer_freq=[0] + [1] * 69,
+            )
+        (checkpoint / "config.json").write_text(json.dumps(config))
         return subprocess.run(
             [
                 "bash",
-                recipes / f"run-mimo-v2.6-flash-{recipe}-sft-48layer-64xgpu.sh",
+                recipes / f"run-mimo-v2.6-{recipe}.sh",
                 checkpoint,
                 "input data",
                 "save dir",
@@ -54,15 +73,25 @@ def launch(tmp_path):
                 "PYTHON": sys.executable,
                 **env,
             },
+            cwd=tmp_path,
             text=True,
             capture_output=True,
+            timeout=15,
         )
 
     return run
 
 
-@pytest.mark.parametrize("recipe", ["opensearch-vl", "kimi"])
-def test_multinode_avoids_local_startup(launch, recipe):
+@pytest.mark.parametrize(
+    ("recipe", "actor_gpus"),
+    [
+        ("flash-opensearch-vl-sft-48layer-64xgpu", 64),
+        ("flash-kimi-sft-48layer-64xgpu", 64),
+        (PRO_BENCHMARK, 128),
+        (PRO_LONG_CONTEXT, 256),
+    ],
+)
+def test_multinode_avoids_local_startup(launch, recipe, actor_gpus):
     for env in ({}, {"RAY_ADDRESS": "head:6379", "STATUS": "1"}, {"RELAX_ENTRYPOINT_MODE": "local"}):
         result = launch(recipe, **env)
         assert result.returncode == 1 and "Multi-node MiMo SFT" in result.stderr
@@ -73,6 +102,20 @@ def test_multinode_avoids_local_startup(launch, recipe):
         assert result.returncode == 0, result.stderr
         args = result.stdout.splitlines()
         assert args.count("submit") == 1 and "--address=http://head:8265" in args
-        assert json.loads(args[args.index("--resource") + 1])["actor"] == [1, 64]
+        assert json.loads(args[args.index("--resource") + 1])["actor"] == [1, actor_gpus]
         assert args[args.index("--prompt-data") + 1] == "input data"
         assert args[-2:] == ["--seed", "42"]
+
+
+def test_mimo_pro_existing_ray_job_propagates_driver_failure(launch, tmp_path):
+    # Only replace the training process. The recipe must run it directly inside a Ray Job.
+    driver = tmp_path / "relax/entrypoints/train.py"
+    driver.parent.mkdir(parents=True)
+    (tmp_path / "relax/__init__.py").touch()
+    driver.write_text('import sys\nprint(*sys.argv[1:], sep="\\n")\nsys.exit(17)\n')
+    result = launch(PRO_BENCHMARK, RAY_JOB_CONFIG_JSON_ENV_VAR="{}")
+    assert result.returncode == 17, result.stderr
+    args = result.stdout.splitlines()
+    assert "submit" not in args
+    assert args[args.index("--prompt-data") + 1] == "input data"
+    assert args[-2:] == ["--seed", "42"]

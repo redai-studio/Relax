@@ -25,6 +25,24 @@ The current launch scripts use `ray job submit` and auto-source [`scripts/entryp
 | [`run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh`](../../../examples/seq_cls_sft/run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh) | SST-2, AG News, or GoEmotions | `Qwen3.5-35B-A3B` | 8 GPU actor plus SFT producer | LoRA sequence-classification SFT; defaults to GoEmotions. |
 | [`run-qwen38-flash-next-fp8-32xgpu.sh`](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu.sh) | User-provided messages, tools, and images | `Qwen3.8-Flash-Next` | 32 GPU actor across four nodes plus SFT producer | Backbone MoE MXFP8 with trainable PLE, vision, and MTP. Uses an existing Ray cluster. |
 
+## MiMo-V2.6-Pro BF16 SFT
+
+These recipes train all 70 language layers and freeze the vision tower and projector. Use a trusted BF16 checkpoint with separate Q, K and V projections, the MiMo model code and the tokenizer. The training image needs DeepEP and Transformer Engine with fused router, permutation and cross-entropy support.
+
+On an existing Ray cluster, set `RAY_ADDRESS` to the GCS address and `RAY_DASHBOARD_ADDRESS` to the Jobs HTTP endpoint. Choose one command below. Set `DRY_RUN=1` to inspect the arguments without submitting a job. All nodes need access to the checkpoint, data, images and output directory.
+
+```bash
+bash scripts/training/sft/run-mimo-v2.6-pro-opensearch-vl-sft-70layer-128xgpu.sh \
+    "$MODEL_DIR" "$DATA_DIR/train.jsonl" "$SAVE_DIR"
+
+bash scripts/training/sft/run-mimo-v2.6-pro-vl-sft-128k-70layer-256xgpu.sh \
+    "$MODEL_DIR" "$TRAIN_JSONL" "$SAVE_DIR"
+```
+
+The 128-GPU benchmark uses the standard OpenSearch-VL 32K `train.jsonl` for 50 steps. It supervises all trainable assistant turns and masks empty thinking blocks. The 256-GPU recipe uses TP8, PP4, CP4 with A2A, and EP64. It trains for two epochs on your 128K JSONL and supervises trainable assistant messages after the last user message, including tool calls.
+
+Each row contains `messages`, with `images` and `tools` as needed. For MiMo, supply reasoning in either `reasoning_content` or a leading `<think>…</think>` block. Set `metadata.chat_template_kwargs.enable_thinking` to `false` for rows where the template prefills the empty thinking block. An explicit `metadata.apply_chat_template_kwargs.enable_thinking` takes precedence.
+
 ## Qwen3.8 Flash Next: MoE FP8 with trainable PLE, vision, and MTP
 
 This recipe uses Blackwell MXFP8 for the backbone's routed and shared expert GEMMs. `PARAM_STORAGE=bf16` (default) retains BF16 model parameters; `PARAM_STORAGE=fp8` stores the selected expert parameters as TE MXFP8 tensors. Both modes use FP32 master weights and gradient accumulation. GDN, QSA, PLE, vision, and MTP retain their original compute precision and parameter storage. This boundary matters: a TP4 GDN projection has local width 4120, which does not satisfy MXFP8's 32-element alignment.

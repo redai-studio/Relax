@@ -25,6 +25,24 @@ SFT 通过 `--loss-type sft` 启用。该模式下，Relax 会启动一个 SFT p
 | [`run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh`](../../../examples/seq_cls_sft/run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh) | SST-2、AG News 或 GoEmotions | `Qwen3.5-35B-A3B` | 8 GPU Actor，加 SFT producer | LoRA 序列分类 SFT，默认使用 GoEmotions。 |
 | [`run-qwen38-flash-next-fp8-32xgpu.sh`](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu.sh) | 用户提供的消息、工具与图像数据 | `Qwen3.8-Flash-Next` | 四节点 32 GPU Actor，加 SFT producer | 主干 MoE 使用 MXFP8，PLE、视觉和 MTP 保持可训练；使用已有 Ray 集群。 |
 
+## MiMo-V2.6-Pro BF16 SFT
+
+两套配方均训练全部 70 层语言模型参数，冻结视觉塔和投影层。请使用可信的 BF16 checkpoint，包含分开的 Q、K、V 投影权重、MiMo 模型代码和 tokenizer。训练镜像需提供 DeepEP 和支持路由融合、排列融合与交叉熵算子的 Transformer Engine。
+
+在已有 Ray 集群上，将 `RAY_ADDRESS` 设为 GCS 地址，`RAY_DASHBOARD_ADDRESS` 设为 Jobs HTTP 地址。按任务选择下方一条命令。设 `DRY_RUN=1` 可仅查看训练参数。所有节点都需能访问权重、数据、图片和输出目录。
+
+```bash
+bash scripts/training/sft/run-mimo-v2.6-pro-opensearch-vl-sft-70layer-128xgpu.sh \
+    "$MODEL_DIR" "$DATA_DIR/train.jsonl" "$SAVE_DIR"
+
+bash scripts/training/sft/run-mimo-v2.6-pro-vl-sft-128k-70layer-256xgpu.sh \
+    "$MODEL_DIR" "$TRAIN_JSONL" "$SAVE_DIR"
+```
+
+128 卡 benchmark 使用标准 OpenSearch-VL 32K 的 `train.jsonl`，默认训练 50 步，监督所有可训练的 assistant 轮次，忽略空思考块。256 卡配方使用 TP8、PP4、CP4 A2A 和 EP64，默认对传入的 128K JSONL 训练两个 epoch，监督最后一条 user 消息之后所有可训练的 assistant 消息，包括工具调用。
+
+每行数据包含 `messages`，按需提供 `images` 和 `tools`。MiMo 的思考内容可放在 `reasoning_content` 中，也可放在正文开头的 `<think>…</think>` 块中，二选一。模板预填空思考块的样本应将 `metadata.chat_template_kwargs.enable_thinking` 设为 `false`。样本显式指定的 `metadata.apply_chat_template_kwargs.enable_thinking` 优先。
+
 ## Qwen3.8 Flash Next：MoE FP8 与 PLE、视觉、MTP 训练
 
 该配方在 Blackwell 上对主干 routed/shared expert GEMM 使用 MXFP8。`PARAM_STORAGE=bf16`（默认）保留 BF16 模型参数；`PARAM_STORAGE=fp8` 将选中的专家参数保存为 TE MXFP8 tensor。两种模式的主权重和梯度累积均使用 FP32。GDN、QSA、PLE、视觉和 MTP 保留原有计算精度和参数存储。这个边界有实际形状约束：TP4 下 GDN 投影的本地宽度为 4120，不满足 MXFP8 的 32 元素对齐要求。
