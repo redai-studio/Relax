@@ -242,7 +242,7 @@ watch(() => route.path, () => {
   width: 100%;
   overflow: hidden;
   z-index: 1;
-  background: #0e0e11;
+  background: rgb(var(--home-bg));
   border-top: 1px solid rgba(232, 56, 74, 0.08);
 }
 
@@ -262,6 +262,10 @@ watch(() => route.path, () => {
   pointer-events: none;
   line-height: 1;
   white-space: nowrap;
+}
+
+:root:not(.dark) .ascii-fireworks-pre {
+  filter: brightness(0.65);
 }
 
 .ascii-fireworks-pre {
