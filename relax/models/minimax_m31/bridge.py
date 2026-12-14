@@ -63,9 +63,12 @@ class MiniMaxM31ModelProvider(_MiniMaxM3Provider):
         frozen_vision = self.freeze_vision_model and self.freeze_vision_projection
         if args.loss_type not in ("sft", "policy_loss", "custom_loss"):
             raise ValueError(f"MiniMax-M3.1-Flash does not support loss type {args.loss_type}.")
+        syncs_weights = args.loss_type != "sft" or args.sft_predict_interval is not None
+        if syncs_weights and not (
+            args.colocate or args.fully_async or args.debug_train_only or args.debug_rollout_only
+        ):
+            raise ValueError("MiniMax-M3.1-Flash synchronous weight sync requires --colocate, including SFT Predict.")
         if args.loss_type != "sft":
-            if not (args.colocate or args.fully_async or args.debug_train_only or args.debug_rollout_only):
-                raise ValueError("MiniMax-M3.1-Flash synchronous policy weight sync requires --colocate.")
             if lora and not (language_lora and is_lora_merge_mode(args)):
                 raise ValueError("MiniMax-M3.1-Flash policy training requires merged language LoRA.")
             if not lora and (not frozen_vision or self.freeze_language_model):
@@ -160,7 +163,8 @@ class MiniMaxM31Bridge(MiniMaxM3Bridge):
             return _MiniMaxM3Provider(**provider_values)
         if getattr(hf_config, "quantization_config", None):
             raise ValueError(
-                "MiniMax-M3.1-Flash SFT requires a BF16 checkpoint. Run scripts/tools/convert_minimax_m3_to_bf16.py."
+                "MiniMax-M3.1-Flash requires a BF16 checkpoint. "
+                "Run examples/models/minimax-m3.1-flash/tools/convert_to_bf16.py."
             )
         if (
             not sparse["use_sparse_attention"]

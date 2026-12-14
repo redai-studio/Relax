@@ -3,9 +3,8 @@
 """Render the first prompt or an observation appended to committed tokens."""
 
 import json
+from types import ModuleType
 from typing import Any
-
-from relax.utils.data import minimax
 
 
 # Compiler calibration messages used to measure the chat-template prefix. Their
@@ -34,23 +33,13 @@ def _messages_for_chat_template(messages: list[dict[str, Any]]) -> list[dict[str
     return rendered
 
 
-def _tool_result_suffix(tokenizer: Any, prefix: str, prompt: str, previous_token: int | None) -> str:
-    if not prompt.startswith(prefix):
-        raise ValueError("MiniMax tool results changed the rendered assistant prefix.")
-    # If generation hit its token limit, put the missing EOS in the masked
-    # observation. The sampled tokens and their logprobs are already committed.
-    eos = tokenizer.eos_token
-    if eos and prefix.endswith(eos) and previous_token != tokenizer.eos_token_id:
-        prefix = prefix.removesuffix(eos)
-    return prompt[len(prefix) :]
-
-
 def render_prompt(
     tokenizer: Any,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None,
     template_kwargs: dict[str, Any],
     *,
+    template_adapter: ModuleType | None = None,
     capture_generation_prompt: bool = False,
     observation: bool = False,
     previous_message: dict[str, Any] | None = None,
@@ -58,49 +47,31 @@ def render_prompt(
 ) -> tuple[str, str, str | None]:
     """Return the text to encode, calibration prefix and assistant generation
     suffix."""
-    default = getattr(tokenizer, "chat_template", None)
-    template = template_kwargs.get("chat_template")
-    if isinstance(default, dict):
-        template = tokenizer.get_chat_template(template, tools)
-    elif template is None:
-        template = default
 
-    rendered = _messages_for_chat_template(messages)
-    is_minimax = minimax.is_minimax_chat_template(template)
-    if is_minimax:
-        rendered = [minimax.render_image_slots(message) for message in rendered]
-
-    def render(turns: list[dict[str, Any]], generate: bool) -> str:
+    def apply(messages: list[dict[str, Any]], generate: bool) -> str:
         return tokenizer.apply_chat_template(
-            turns, tools=tools, tokenize=False, add_generation_prompt=generate, **template_kwargs
+            messages, tools=tools, tokenize=False, add_generation_prompt=generate, **template_kwargs
         )
 
-    dummy = ""
-    tool_result = observation and is_minimax and bool(messages) and messages[0]["role"] == "tool"
-    if observation:
-        prefix = _DUMMY_MESSAGES
-        if tool_result:
-            if (
-                not previous_message
-                or previous_message["role"] != "assistant"
-                or not previous_message.get("tool_calls")
-            ):
-                raise ValueError("MiniMax tool results must follow an assistant tool call.")
-            prefix = prefix + _messages_for_chat_template([minimax.render_image_slots(previous_message)])
-        dummy = render(prefix, False).rstrip("\n")
-        rendered = prefix + rendered
+    def render(turns: list[dict[str, Any]], context: list[dict[str, Any]]) -> tuple[str, str, str | None]:
+        prefix = _messages_for_chat_template(context)
+        dummy = apply(prefix, False).rstrip("\n") if prefix else ""
+        rendered = prefix + _messages_for_chat_template(turns)
+        prompt = apply(rendered, True)
+        if capture_generation_prompt:
+            # Only the template-added suffix belongs to the assistant.
+            try:
+                base = apply(rendered, False)
+            except Exception:
+                # Some templates only support rendering for generation.
+                return prompt, dummy, None
+            if isinstance(base, str) and base and not base.isspace() and prompt.startswith(base):
+                return prompt, dummy, prompt[len(base) :] or None
+        return prompt, dummy, None
 
-    prompt = render(rendered, True)
-    generation_prompt = None
-    if capture_generation_prompt:
-        # Only the template-added suffix belongs to the assistant. User or tool text can end in thinking markers.
-        try:
-            base = render(rendered, False)
-        except Exception:
-            # Some templates only support rendering for generation.
-            base = None
-        if isinstance(base, str) and base and not base.isspace() and prompt.startswith(base):
-            generation_prompt = prompt[len(base) :] or None
-    if tool_result:
-        return _tool_result_suffix(tokenizer, dummy, prompt, previous_token), "", generation_prompt
-    return prompt, dummy, generation_prompt
+    context = _DUMMY_MESSAGES if observation else []
+    if template_adapter is not None:
+        return template_adapter.render_agentic_prompt(
+            render, tokenizer, messages, context, previous_message, previous_token
+        )
+    return render(messages, context)

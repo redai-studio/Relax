@@ -54,6 +54,7 @@ from relax.utils.http_utils import (
     router_worker_base_urls,
 )
 from relax.utils.logging_utils import get_logger
+from relax.utils.model_assets import get_local_model_assets
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.score_centering import (
@@ -213,6 +214,8 @@ class SGLangMessageCompiler:
         cpu_executor: Executor,
     ) -> None:
         self.tokenizer = tokenizer
+        assets, _ = get_local_model_assets(getattr(tokenizer, "name_or_path", None))
+        self.template_adapter = getattr(assets, "AGENTIC_CHAT_TEMPLATE", None)
         self.processor = processor
         self.processor_pool = processor_pool
         self.apply_chat_template_kwargs = apply_chat_template_kwargs or {}
@@ -240,6 +243,7 @@ class SGLangMessageCompiler:
             messages,
             tools,
             chat_template_kwargs or {},
+            template_adapter=self.template_adapter,
             capture_generation_prompt=self._capture_generation_prompt,
             observation=observation,
             previous_message=previous_message,
@@ -562,6 +566,7 @@ class SGLangBackendAdapter:
             multimodal_config=MultimodalConfig.from_args(args),
             cpu_executor=self._resources.cpu_executor,
         )
+        self.template_adapter = self.compiler.template_adapter
 
     @property
     def _router_url(self) -> str:

@@ -3,7 +3,7 @@
 
 # Full 60-layer MiniMax-M3.1-Flash LoRA SFT on a running 32-GPU Ray cluster.
 # Convert a complete official checkpoint to BF16:
-# python scripts/tools/convert_minimax_m3_to_bf16.py --model-dir "$MODEL_DIR/MiniMax-M3.1-Flash" \
+# python examples/models/minimax-m3.1-flash/tools/convert_to_bf16.py --model-dir "$MODEL_DIR/MiniMax-M3.1-Flash" \
 #   --save-dir "$MODEL_DIR/MiniMax-M3.1-Flash-BF16" --device cpu
 # TRAIN_FILE is relative to DATA_DIR and defaults to minimax-m3.1-flash-sft.jsonl.
 # JSONL rows use OpenAI messages and optional tools. For tool turns, put calls in

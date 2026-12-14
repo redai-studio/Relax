@@ -16,7 +16,7 @@ and a per-tensor encode scale; w = q * s / g). The output dequantizes both to BF
 `quantization_config`, so the HF remote code, the Megatron bridge and a BF16 SGLang engine read it as-is.
 The vision tower and the `dspark/` draft model are not touched.
 
-python scripts/tools/convert_minimax_m3_to_bf16.py --model-dir <src> --save-dir <dst> [--layers 0,1,3,4]
+python examples/models/minimax-m3.1-flash/tools/convert_to_bf16.py --model-dir <src> --save-dir <dst> [--layers 0,1,3,4]
 """
 
 import copy

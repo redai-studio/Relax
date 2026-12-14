@@ -260,8 +260,7 @@ def check_messages(messages: list[dict[str, Any]] | None) -> list[dict[str, Any]
                 raise ValueError(f"messages[{index}].content must not be empty")
             content = ""
         elif isinstance(content, str):
-            # EOS-only completions replay as an explicit empty assistant string.
-            if not content and role not in {"assistant", "tool"}:
+            if not content and role != "tool" and not assistant_allows_empty_content:
                 raise ValueError(f"messages[{index}].content must not be empty")
         elif isinstance(content, list):
             content = _normalize_content_parts(content, message_index=index, role=role)

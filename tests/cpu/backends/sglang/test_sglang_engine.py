@@ -24,7 +24,11 @@ pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
 @pytest.mark.parametrize(
     ("role", "loss_type", "lora_rank", "merged", "expected"),
     [
+        ("other_model", "policy_loss", 0, False, "1"),
         ("policy", "policy_loss", 0, False, "0"),
+        ("external", "policy_loss", 0, False, "reject"),
+        ("attach", "policy_loss", 0, False, "reject"),
+        ("external", "policy_loss", 8, False, "1"),
         ("policy", "policy_loss", 8, True, "0"),
         ("policy", "policy_loss", 8, False, None),
         ("rollout_only", "policy_loss", 0, False, "1"),
@@ -34,12 +38,17 @@ pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
     ],
 )
 def test_minimax_policy_passes_fusion_override_at_launch(
-    monkeypatch, sglang_engine_module, role, loss_type, lora_rank, merged, expected
+    monkeypatch, sglang_engine_module, tmp_path, role, loss_type, lora_rank, merged, expected
 ):
     module = sglang_engine_module
+    model_type = "qwen3" if role == "other_model" else "minimax_m3_vl"
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     args = SimpleNamespace(
-        hf_checkpoint="/policy",
-        teacher_hf_checkpoint="/teacher",
+        hf_checkpoint=str(tmp_path),
+        teacher_hf_checkpoint=str(tmp_path),
+        sglang_router_ip=None,
+        sglang_router_port=None,
+        rollout_external=role == "external",
         opd_teacher_delta_dir="/bank" if role == "delta_teacher" else None,
         loss_type=loss_type,
         sft_predict_interval=1 if loss_type == "sft" else None,
@@ -51,14 +60,17 @@ def test_minimax_policy_passes_fusion_override_at_launch(
         sglang_external_model_package=None,
         warm_hf_checkpoint_page_cache=False,
     )
-    server_args = {"host": "localhost", "model_path": args.hf_checkpoint, "load_format": "auto", "dp_size": 1}
+    server_args = dict(
+        host="localhost", port=1234, node_rank=0, model_path=args.hf_checkpoint, load_format="auto", dp_size=1
+    )
     if role in ("teacher", "delta_teacher"):
         overrides = build_teacher_overrides(args)
         args = build_teacher_engine_args(args, overrides)
         server_args.update(overrides)
     engine = module.SGLangEngine(args, rank=0)
-    engine.server_host, engine.server_port = "localhost", 1234
-    engine._skip_router_registration = True
+    monkeypatch.setattr(module, "_compute_server_args", lambda *args, **kwargs: (server_args, []))
+    monkeypatch.setattr(engine, "get_pid_and_node_id", lambda: {}, raising=False)
+    monkeypatch.setattr(engine, "_init_external", Mock())
     if expected is None:
         monkeypatch.delenv("SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX", raising=False)
     else:
@@ -72,8 +84,21 @@ def test_minimax_policy_passes_fusion_override_at_launch(
         lambda args, **kwargs: inherited.append(module.os.getenv("SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX")),
     )
 
-    engine._init_normal(server_args)
-    assert inherited == [expected]
+    options = dict(host="localhost", skip_router_registration=True, skip_dcs_registration=True)
+    if role == "attach":
+        options["init_external_kwargs"] = {"external_engine_need_check_fields": ["tp_size"]}
+    if expected == "reject":
+        with pytest.raises(ValueError, match="--rollout-external"):
+            engine.init("localhost:8000", 8001, 8002, **options)
+        engine._init_external.assert_not_called()
+        assert not inherited
+        return
+    engine.init("localhost:8000", 8001, 8002, **options)
+    if args.rollout_external:
+        engine._init_external.assert_called_once()
+        assert os.environ["SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX"] == expected
+    else:
+        assert inherited == [expected]
 
 
 def _shutdown_process_case(module, zombie):

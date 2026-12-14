@@ -192,17 +192,21 @@ async def harness(*, mode="train", **overrides):
 
 
 @pytest.mark.parametrize(
-    ("tokenizer_ids", "tokens", "expected"),
+    ("model_type", "tokenizer_ids", "tokens", "expected"),
     [
-        ({"eos_token": "[e~[", "eos_token_id": 200020}, [97, 200020], "a"),
-        ({"eos_token_id": 1, "eos_token_ids": [1, 2]}, [1, 97, 2], "<eos>a"),
-        ({"eos_token_id": 1}, [1], ""),
-        ({"eos_token_id": 1, "additional_stop_token_ids": [3]}, [97, 3], "a</tool_call>"),
+        ("minimax_m3_vl", {"eos_token": "[e~[", "eos_token_id": 200020}, [97, 200020], "a"),
+        ("qwen3", {"eos_token_id": 1, "eos_token_ids": [1, 2]}, [1, 97, 2], "<eos>a<end>"),
+        ("qwen3", {"eos_token_id": 1}, [1], "<eos>"),
+        ("minimax_m3_vl", {"eos_token_id": 1}, [1], "<eos>"),
+        ("minimax_m3_vl", {"eos_token_id": 1, "additional_stop_token_ids": [3]}, [97, 3], "a</tool_call>"),
     ],
 )
-async def test_terminal_eos_is_hidden_only_from_agent_message(tokenizer_ids, tokens, expected):
+async def test_template_response_preserves_sampled_tokens_and_replay(model_type, tokenizer_ids, tokens, expected):
+    from relax.utils.model_assets import get_model_assets
+
     async with harness(rollout_stop_token_ids=[3]) as h:
         backend = h.shard._generation_backend
+        backend.template_adapter = getattr(get_model_assets(model_type), "AGENTIC_CHAT_TEMPLATE", None)
         pieces = {1: "<eos>", 2: "<end>", 3: "</tool_call>", 97: "a", 112: "p", 200020: "[e~["}
         backend.tokenizer = SimpleNamespace(
             **tokenizer_ids,

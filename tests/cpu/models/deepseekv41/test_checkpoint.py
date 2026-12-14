@@ -99,7 +99,7 @@ import sys
 from argparse import Namespace
 from relax.backends.sglang import model_launch_adapters
 
-for adapter in model_launch_adapters():
+for adapter in model_launch_adapters(hook="configure_policy"):
     adapter.configure_policy(Namespace(hf_checkpoint=None), {"model_path": None})
 
 assert not {"sglang.srt.models.deepseek_v4", "relax.models", "megatron.core", "flash_mla"} & sys.modules.keys()

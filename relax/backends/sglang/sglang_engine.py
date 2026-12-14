@@ -35,7 +35,6 @@ except ImportError:
     _SGLANG_LOAD_FORMAT_CHOICES = None
 
 from relax.backends.sglang import model_launch_adapters
-from relax.backends.sglang.adts import LOADER as ADTS_LOADER
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
@@ -45,11 +44,7 @@ from relax.utils.async_utils import run
 from relax.utils.env import Envs
 from relax.utils.http_utils import get_host_info, router_worker_base_url
 from relax.utils.logging_utils import get_logger
-from relax.utils.megatron_peft_utils import (
-    convert_megatron_to_sglang_target_modules,
-    is_lora_enabled,
-    is_lora_merge_mode,
-)
+from relax.utils.megatron_peft_utils import convert_megatron_to_sglang_target_modules, is_lora_enabled
 from relax.utils.model_source import ModelSource, SGLangLoadPlan
 from relax.utils.s3_model_loader import (
     get_s3_model_cached_path,
@@ -638,7 +633,7 @@ class SGLangEngine(RayActor):
             model_path = self.sglang_overrides.get("model_path", self.args.hf_checkpoint)
             engine_adapters = model_launch_adapters(model_path)
             self.args = copy.copy(self.args)
-            for adapter in model_launch_adapters(self.args.hf_checkpoint):
+            for adapter in model_launch_adapters(self.args.hf_checkpoint, hook="clear_policy_settings"):
                 adapter.clear_policy_settings(self.args, os.environ, keep_model_package=adapter in engine_adapters)
         server_args_dict, external_engine_need_check_fields = _compute_server_args(
             self.args,
@@ -654,6 +649,11 @@ class SGLangEngine(RayActor):
             num_gpus_per_engine=self.num_gpus_per_engine,
             is_policy_engine=self.is_policy_engine,
         )
+        external = bool(init_external_kwargs or self.args.rollout_external)
+        for adapter in model_launch_adapters(server_args_dict.get("model_path"), hook="configure_weight_reload"):
+            adapter.configure_weight_reload(
+                self.args, server_args_dict, is_policy_engine=self.is_policy_engine, external=external
+            )
         extra_cache_config = server_args_dict.get("hicache_storage_backend_extra_config")
         extra_cache_file = isinstance(extra_cache_config, str) and extra_cache_config.startswith("@")
         if isinstance(extra_cache_config, str):
@@ -709,7 +709,7 @@ class SGLangEngine(RayActor):
                 self.args,
                 server_args_dict,
                 self.rank,
-                external=bool(init_external_kwargs or self.args.rollout_external),
+                external=external,
             )
 
         self.node_rank = server_args_dict["node_rank"]
@@ -722,7 +722,7 @@ class SGLangEngine(RayActor):
         # exist, especially for scaled-out engines whose init() runs concurrently
         # with the training loop.
         self.checkpoint_engine_client = None
-        if self.args.rollout_external or init_external_kwargs:
+        if external:
             if not init_external_kwargs:
                 init_external_kwargs = {"external_engine_need_check_fields": external_engine_need_check_fields}
             self._init_external(server_args_dict, **init_external_kwargs)
@@ -774,7 +774,7 @@ class SGLangEngine(RayActor):
             return response.json()
 
         def _sanity_check_server_args(actual_server_args, expect_server_args):
-            for adapter in model_launch_adapters():
+            for adapter in model_launch_adapters(hook="check_external_server_args"):
                 adapter.check_external_server_args(expect_server_args, actual_server_args)
             for name in external_engine_need_check_fields:
                 expect_value = expect_server_args.get(name)
@@ -805,14 +805,6 @@ class SGLangEngine(RayActor):
         self, server_args_dict, *, apply_policy_load_plan: bool = True, reference_publication: bool = False
     ):
         if apply_policy_load_plan:
-            reload_policy = (
-                self.is_policy_engine
-                and not self.args.debug_rollout_only
-                and (not is_lora_enabled(self.args) or is_lora_merge_mode(self.args))
-            )
-            if reload_policy or ADTS_LOADER in (server_args_dict.get("custom_weight_loader") or ()):
-                # Fusing drops the original MiniMax QKV and indexer parameters needed by full-weight reloads.
-                os.environ["SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX"] = "0"
             if self._is_scaled_out:
                 server_args_dict = _materialize_scaled_out_s3_model(server_args_dict, self.args)
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)
@@ -2519,7 +2511,7 @@ def _compute_server_args(
             kwargs.pop(key)
 
     if is_policy_engine:
-        for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"]):
+        for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"], hook="configure_policy"):
             adapter.configure_policy(args, kwargs)
 
     return kwargs, external_engine_need_check_fields

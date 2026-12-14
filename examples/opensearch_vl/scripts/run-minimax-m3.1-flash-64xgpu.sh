@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 # MiniMax-M3.1-Flash full language SFT, frozen vision tower and projector.
-# From the repository root on a running 64-GPU Ray cluster, after data preparation:
+# From the repository root on a running 64-GPU Ray cluster, after prepare_data.py --structured-messages:
 # bash scripts/entrypoint/ray-job.sh examples/opensearch_vl/scripts/run-minimax-m3.1-flash-64xgpu.sh
 set -eo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,8 +34,8 @@ SFT_ARGS=(
     --loss-type sft
     --freeze-vision-model
     --freeze-vision-projection
-    --prompt-data "${DATA_DIR}/opensearch_vl/minimax/train.jsonl"
-    --eval-prompt-data opensearch_val "${DATA_DIR}/opensearch_vl/minimax/val.jsonl"
+    --prompt-data "${DATA_DIR}/opensearch_vl/32k/train.jsonl"
+    --eval-prompt-data opensearch_val "${DATA_DIR}/opensearch_vl/32k/val.jsonl"
     --eval-interval 100
     --input-key messages
     --tool-key tools

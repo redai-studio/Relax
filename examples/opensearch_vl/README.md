@@ -13,12 +13,13 @@
 | Qwen3.5-35B-A3B            | [run-qwen3.5-35B-A3B-8xgpu.sh](scripts/run-qwen3.5-35B-A3B-8xgpu.sh)                       |
 | Qwen3.5-35B-A3B（冻结ViT） | [run-qwen3.5-35B-A3B-freeze-vit-8xgpu.sh](scripts/run-qwen3.5-35B-A3B-freeze-vit-8xgpu.sh) |
 | Qwen3.6-27B                | [run-qwen3.6-27B-8xgpu.sh](scripts/run-qwen3.6-27B-8xgpu.sh)                               |
+| [MiniMax-M3.1-Flash][m3]   | [run-minimax-m3.1-flash-64xgpu.sh](scripts/run-minimax-m3.1-flash-64xgpu.sh)（仅 SFT）     |
 
 Qwen3.5-35B-A3B当前验证通过的配置冻结视觉主干，继续训练merger和语言部分；原全参配置出现视觉退化，详见[实验结果与修复对照](results/qwen3.5-35b-a3b.md)。
 
 ## 环境与目录
 
-先按 [Relax 安装说明](../../README.md) 准备训练环境，并将初始模型的 HF 权重放到 `HF_CHECKPOINT`。以下命令均在仓库根目录执行。Qwen 示例使用 8 GPU Ray 环境，评测可单独部署模型服务。MiniMax 的卡数与数据准备见[专用步骤](#minimax-语言侧全参-sft)。
+先按 [Relax 安装说明](../../README.md) 准备训练环境，并将初始模型的 HF 权重放到 `HF_CHECKPOINT`。以下命令均在仓库根目录执行；训练需要可用的 8 GPU Ray 环境，评测可单独部署模型服务。
 
 ```bash
 export MODEL_DIR=/path/to/models
@@ -59,25 +60,6 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
 ```
 
 模型脚本会先审计数据，再进行完整轨迹 SFT。并行度、重算和 batch 参数可通过脚本支持的环境变量设置。默认每 200 步及最后一步保存 checkpoint，保留最近一份 native 和 HF 导出；最终 HF 权重位于 `${SAVE_DIR}/${EXP_NAME}/final-hf-<step>`。
-
-### MiniMax 语言侧全参 SFT
-
-[64 卡脚本](scripts/run-minimax-m3.1-flash-64xgpu.sh) 使用图文输入，训练 MiniMax-M3.1-Flash 全部 60 层语言模型，冻结视觉塔和投影层。脚本只保存原生检查点，不自动导出 HF 权重或运行 V\*Bench。
-
-完成第 1 步后，将助手消息中的工具调用和推理分别转为 MiniMax 模板需要的 `tool_calls` 和 `reasoning_content`。转换只需执行一次，输出目录必须是新目录。图片仍从原目录读取。
-
-```bash
-python3 examples/opensearch_vl/tools/structure_messages.py \
-  --source "${DATA_DIR}/opensearch_vl/32k" \
-  --output "${DATA_DIR}/opensearch_vl/minimax"
-```
-
-将完整的 BF16 权重放在 `${MODEL_DIR}/MiniMax-M3.1-Flash-BF16`。若使用量化权重，先运行 [BF16 转换脚本](../../scripts/tools/convert_minimax_m3_to_bf16.py)。在 8 台各配 8 张 H800 的 Ray 集群上，将 `RAY_ADDRESS` 设为 Ray Jobs 服务地址，从仓库根目录启动训练。
-
-```bash
-EXP_NAME=minimax-m3.1-flash-opensearch-vl-32k-64xgpu \
-  bash scripts/entrypoint/ray-job.sh examples/opensearch_vl/scripts/run-minimax-m3.1-flash-64xgpu.sh
-```
 
 ## 3. 评测基座与 SFT 模型
 
@@ -149,3 +131,5 @@ bash "$SCRIPT" compare
 | Qwen3.6-27B          | SFT / 1 epoch         | 训练与评测完成 | 2026-11-10 20:26:42 | `6d31774a5b94` | 71.73 / 71.73 | [训练](https://swanlab.cn/@redai-studio/Relax-opensearch-vl/runs/0iblvpvo)                                                                                     | [详情](results/qwen3.6-27b.md)     |
 
 公开实现与协议差异见 [基准参考](benchmark-references.md)。新增模型时使用 [实验记录模板](templates/model-results.md)。
+
+[m3]: ../models/minimax-m3.1-flash/README.md

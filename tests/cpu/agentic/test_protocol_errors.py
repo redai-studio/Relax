@@ -329,6 +329,8 @@ def test_anthropic_rejects_illegal_inputs_with_field_paths(payload: dict[str, An
 
 def test_chat_rejects_empty_string_and_empty_list_content() -> None:
     with pytest.raises(AgenticChatRequestError, match=re.escape("messages[0].content must not be empty")):
+        _normalized_chat_request({"messages": [{"role": "assistant", "content": ""}]})
+    with pytest.raises(AgenticChatRequestError, match=re.escape("messages[0].content must not be empty")):
         _normalized_chat_request({"messages": [{"role": "user", "content": ""}]})
     with pytest.raises(AgenticChatRequestError, match=re.escape("messages[0].content must not be empty")):
         _normalized_chat_request({"messages": [{"role": "user", "content": []}]})

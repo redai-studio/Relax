@@ -141,6 +141,7 @@ def minimax_runtime():
     )
     args = SimpleNamespace(
         loss_type="custom_loss",
+        sft_predict_interval=None,
         colocate=True,
         fully_async=False,
         debug_train_only=False,
@@ -197,6 +198,18 @@ def test_minimax_runtime_checks_training_mode_and_trainable_vision(
     else:
         with pytest.raises(ValueError, match=error):
             MiniMaxM31ModelProvider.configure_runtime(provider, args)
+
+
+def test_minimax_offline_sft_needs_colocation_only_for_predict(minimax_runtime):
+    provider, args = minimax_runtime
+    args.loss_type = "sft"
+    args.colocate = False
+    MiniMaxM31ModelProvider.configure_runtime(provider, args)
+    args.sft_predict_interval = 10
+    with pytest.raises(ValueError, match="--colocate"):
+        MiniMaxM31ModelProvider.configure_runtime(provider, args)
+    args.colocate = True
+    MiniMaxM31ModelProvider.configure_runtime(provider, args)
 
 
 @pytest.mark.parametrize("lora_rank", [0, 16])
