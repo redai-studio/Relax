@@ -203,7 +203,9 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
         fn = triton_mix
     else:
         fn = compiled_mix(fixed_width)
-    if os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") == "1" and torch.is_grad_enabled():
+    if torch.is_grad_enabled() and (
+        getattr(self, "_relax_recompute_mix", False) or os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") == "1"
+    ):
         from megatron.core.tensor_parallel.random import is_checkpointing
         from torch.utils.checkpoint import checkpoint
 

@@ -33,9 +33,9 @@ SFT 通过 `--loss-type sft` 启用。该模式下，Relax 会启动一个 SFT p
 bash scripts/training/sft/run-qwen4-35B-A3B-vl-lora-sft-8xgpu-activation-offload.sh
 ```
 
-脚本使用 BF16 和逐层均匀重算的分组，在前向把符合条件的激活卸载到 CPU，在反向提前回载上一层，保留门控混合的局部重算。请勿叠加其他激活卸载方式。
+在已有的 BF16 LoRA SFT 命令中保留 `--recompute-granularity full --recompute-method uniform --recompute-num-layers 1`，再加 `--checkpoint-offload-mib 65536`。参数默认值为 `0`，沿用原有重计算。正值指定每张卡的主机锁页内存预算（MiB），同时启用卸载和预取。八卡样例共需 512 GiB 锁页内存。
 
-`RELAX_CHECKPOINT_OFFLOAD_MAX_MIB` 控制每张卡的主机锁页内存预算，脚本默认值为 `65536`（八卡合计 512 GiB）。预算不足时，放不下的激活留在 GPU 上。默认运行 12 步，设置 `NUM_STEPS` 可调整步数。参数更新与常驻训练仍有差异，建议仅用于短程对照。
+启用后，解码器按原分组保存激活，反向提前回载上一层，省去整层重算。门控混合仍在本地重算，放不下的激活留在 GPU。不要叠加其他激活卸载方式。参数更新与常驻训练仍有差异，建议仅用于短程对照。
 
 ## Qwen3.8 Flash Next：MoE FP8 与 PLE、视觉、MTP 训练
 

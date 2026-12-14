@@ -33,9 +33,9 @@ Use a single eight-GPU node with Ray running and a Relax image that includes the
 bash scripts/training/sft/run-qwen4-35B-A3B-vl-lora-sft-8xgpu-activation-offload.sh
 ```
 
-The BF16 recipe reuses uniform checkpoint groups of one layer each. It moves eligible activations to the CPU during the forward pass and prefetches the previous layer during backward. The gated mixer still uses local recomputation. Use this recipe without other activation offload modes.
+Keep `--recompute-granularity full --recompute-method uniform --recompute-num-layers 1` in the BF16 LoRA SFT command and add `--checkpoint-offload-mib 65536`. The default of `0` preserves ordinary recomputation. A positive value enables offload and prefetch and sets the pinned host memory budget in MiB per GPU. The eight-GPU example reserves 512 GiB in total.
 
-`RELAX_CHECKPOINT_OFFLOAD_MAX_MIB` sets the pinned host memory budget per GPU. The script defaults to `65536` MiB per GPU (512 GiB across eight GPUs). Activations that do not fit stay on the GPU. Set `NUM_STEPS` to change the default of 12 updates. Use short comparisons only while parameter updates still differ from training with resident activations.
+The decoder saves activations in the existing checkpoint groups and prefetches the previous layer during backward. This avoids replaying entire layers. The gated mixer still uses local recomputation. Activations that do not fit stay on the GPU. Do not combine this with other activation offload modes. Limit use to short comparisons while parameter updates still differ from resident training.
 
 ## Qwen3.8 Flash Next: MoE FP8 with trainable PLE, vision, and MTP
 

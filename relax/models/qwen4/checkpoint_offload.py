@@ -41,6 +41,7 @@ def install(
     optimizer offload."""
     from megatron.bridge.models.qwen.qwen4_exp_vl_bridge import Qwen4ExpVLMoEModelProvider
     from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import Qwen3VLTransformerBlock
+    from megatron.core.transformer.hyper_connection import GatedResidualHyperConnection
     from megatron.core.transformer.moe.router import TopKRouter
 
     from relax.backends.megatron.checkpoint_saved_tensors import CheckpointActivationOffload
@@ -94,9 +95,12 @@ def install(
         )
     ):
         raise ValueError("Qwen4 saved-activation offload requires unfused post-top-k softmax routing in every layer")
-    capacity_mib = Envs.RELAX_CHECKPOINT_OFFLOAD_MAX_MIB
-    if capacity_mib <= 0:
-        raise ValueError("Set RELAX_CHECKPOINT_OFFLOAD_MAX_MIB to the positive pinned host budget per GPU")
-    manager = CheckpointActivationOffload(chunk, capacity_bytes=capacity_mib << 20, layers=decoder.layers)
+    manager = CheckpointActivationOffload(
+        chunk, capacity_bytes=args.checkpoint_offload_mib << 20, layers=decoder.layers
+    )
+    # Recompute the mixer's FP32 intermediates locally, including the MTP and output mixers.
+    for module in chunk.modules():
+        if isinstance(module, GatedResidualHyperConnection):
+            module._relax_recompute_mix = True
     decoder._relax_checkpoint_saved_tensors = manager
     chunk._relax_qwen4_saved_tensors = manager

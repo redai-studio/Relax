@@ -12,7 +12,6 @@ import torch.distributed as dist
 
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
-from relax.utils.env import Envs
 from relax.utils.log_style import format_role_tag
 from relax.utils.logging_utils import get_logger
 
@@ -81,13 +80,11 @@ def collect_manual_gc(args: Namespace, *, final: bool = False) -> None:
         return
     interval = args.manual_gc_interval
     if interval > 0 and _manual_gc_step % interval == 0:
-        full_every = Envs.RELAX_MANUAL_GC_FULL_EVERY
-        if full_every < 1:
-            raise ValueError("RELAX_MANUAL_GC_FULL_EVERY must be positive")
-        if _manual_gc_step // interval % full_every == 0:
-            gc.collect()
-        else:
+        # Offload creates many short-lived saved tensor handles. Bound old-generation pauses.
+        if getattr(args, "checkpoint_offload_mib", 0) and (_manual_gc_step // interval) % 3:
             gc.collect(1)
+        else:
+            gc.collect()
     _manual_gc_step += 1
 
 
