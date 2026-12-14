@@ -92,6 +92,8 @@ def install():
 
     from relax.models.qwen3_8.ops.ple_halo import quad_halo_windows
 
+    # ROCm's 4a4de8657 patch builds PLE windows inline. Remove this guard and the one at installation
+    # once all supported Megatron patches provide _input_halo_windows via an upgrade or backport.
     if os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1" and not hasattr(ple, "_input_halo_windows"):
         raise RuntimeError("Quad zigzag with PLE input halos requires the current Relax Megatron patch")
 
