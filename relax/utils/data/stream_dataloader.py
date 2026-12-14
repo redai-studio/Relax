@@ -1320,6 +1320,15 @@ def post_process_rollout_data(args, rollout_data):
         if all(not isinstance(mask, torch.Tensor) or mask.device.type == "cpu" for mask in masks):
             rollout_data["selective_loss_masks_cpu"] = [torch.as_tensor(mask, dtype=torch.int) for mask in masks]
 
+    if getattr(args, "mimo_local_image_cp", False) and rollout_data.get("multimodal_train_inputs") is not None:
+        from relax.backends.megatron.data import mimo_cp_image_rows
+
+        cp_size = mpu.get_context_parallel_world_size()
+        cp_rank = mpu.get_context_parallel_rank()
+        rollout_data["mimo_cp_image_rows"] = [
+            mimo_cp_image_rows(tokens, args.mimo_image_token_id, cp_size, cp_rank) for tokens in rollout_data["tokens"]
+        ]
+
     cuda_dev = device_utils.make_current_torch_device()
     rollout_data["tokens"] = [torch.as_tensor(t, dtype=torch.long, device=cuda_dev) for t in rollout_data["tokens"]]
     rollout_data["loss_masks"] = [

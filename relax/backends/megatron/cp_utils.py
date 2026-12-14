@@ -17,6 +17,7 @@ except ModuleNotFoundError as exc:
 
 from relax.utils.data import zigzag
 from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.reloadable_process_group import ReloadableProcessGroup
 
@@ -126,6 +127,8 @@ def warmup_static_cp_forward_neighbor_p2p() -> None:
 def needs_unsplit_forward(args: Namespace, has_mm_inputs: bool = False) -> bool:
     """Whether the model packs its own VL inputs and splits them across CP
     ranks."""
+    if getattr(args, "mimo_local_image_cp", False):
+        return False
     return not getattr(args, "multimodal_input_packer_path", None) and (
         has_mm_inputs or getattr(args, "is_vl_model", False) or getattr(args, "uses_unsplit_forward", False)
     )
@@ -155,6 +158,22 @@ def maybe_padded_total_lengths(
     return [padded_document_length(t, align) for t in total_lengths]
 
 
+def zigzag_cp_bounds(length: int, cp_size: int, cp_rank: int) -> tuple[int, tuple[int, int], tuple[int, int]]:
+    """Return the padded chunk size and the two half-open ranges owned by this
+    rank."""
+    chunk_size = (length + 2 * cp_size - 1) // (2 * cp_size)
+    start = cp_rank * chunk_size
+    mirror = (2 * cp_size - 1 - cp_rank) * chunk_size
+    return chunk_size, (start, start + chunk_size), (mirror, mirror + chunk_size)
+
+
+def _zigzag_cp_ranges(length: int, cp_size: int, cp_rank: int) -> tuple[int, tuple[tuple[int, int], ...]]:
+    chunk_size, first, mirror = zigzag_cp_bounds(length, cp_size, cp_rank)
+    if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG:
+        return chunk_size, zigzag.ranges(2 * cp_size * chunk_size, cp_size, cp_rank)
+    return chunk_size, (first, mirror)
+
+
 def get_logits_and_tokens_offset_with_cp(
     total_length: int,
     response_length: int,
@@ -175,14 +194,14 @@ def get_logits_and_tokens_offset_with_cp(
         assert padded_total_length % (2 * cp_size) == 0, (
             f"padded_total_length={padded_total_length} not divisible by 2*cp={2 * cp_size}"
         )
-        chunk_size = padded_total_length // (2 * cp_size)
+        length = padded_total_length
     elif qkv_format == "thd":
-        chunk_size = (total_length + 2 * cp_size - 1) // (2 * cp_size)
+        length = total_length
     else:
         assert max_seq_len is not None, "max_seq_len must be provided for qkv_format=bshd"
-        chunk_size = (max_seq_len + 2 * cp_size - 1) // (2 * cp_size)
+        length = max_seq_len
 
-    chunks = zigzag.ranges(2 * cp_size * chunk_size, cp_size, cp_rank)
+    chunk_size, chunks = _zigzag_cp_ranges(length, cp_size, cp_rank)
     logits = []
     tokens = []
     for start, stop in chunks:
@@ -515,17 +534,10 @@ def slice_with_cp(
             tokens = pad_tokens(tokens, pad)
         return tokens
 
-    token_len = len(tokens)
-    if qkv_format == "thd":
-        chunk_size = (token_len + 2 * cp_size - 1) // (2 * cp_size)
-    else:
-        chunk_size = (max_seq_len + 2 * cp_size - 1) // (2 * cp_size)
-
-    # pad
-    pad = 2 * cp_size * chunk_size - token_len
-    tokens = pad_tokens(tokens, pad)
-
-    return torch.cat([tokens[a:b] for a, b in zigzag.ranges(2 * cp_size * chunk_size, cp_size, cp_rank)])
+    length = len(tokens) if qkv_format == "thd" else max_seq_len
+    chunk_size, chunks = _zigzag_cp_ranges(length, cp_size, cp_rank)
+    tokens = pad_tokens(tokens, 2 * cp_size * chunk_size - len(tokens))
+    return torch.cat([tokens[start:stop] for start, stop in chunks])
 
 
 def slice_log_prob_with_cp(
