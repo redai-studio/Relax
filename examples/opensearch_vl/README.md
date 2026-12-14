@@ -75,8 +75,8 @@ python3 examples/opensearch_vl/tools/structure_messages.py \
 将完整的 BF16 权重放在 `${MODEL_DIR}/MiniMax-M3.1-Flash-BF16`。若使用量化权重，先运行 [BF16 转换脚本](../../scripts/tools/convert_minimax_m3_to_bf16.py)。在 8 台各配 8 张 H800 的 Ray 集群上，将 `RAY_ADDRESS` 设为 Ray Jobs 服务地址，从仓库根目录启动训练。
 
 ```bash
-export EXP_NAME=minimax-m3.1-flash-opensearch-vl-32k-64xgpu
-bash scripts/entrypoint/ray-job.sh examples/opensearch_vl/scripts/run-minimax-m3.1-flash-64xgpu.sh
+EXP_NAME=minimax-m3.1-flash-opensearch-vl-32k-64xgpu \
+  bash scripts/entrypoint/ray-job.sh examples/opensearch_vl/scripts/run-minimax-m3.1-flash-64xgpu.sh
 ```
 
 ## 3. 评测基座与 SFT 模型
