@@ -481,9 +481,6 @@ def _resolve_max_inflight_writes(max_inflight_writes: int | None) -> int:
     """Resolve per-buffer in-flight RDMA write cap (`0` = unlimited)."""
     if max_inflight_writes is not None:
         return max(0, int(max_inflight_writes))
-    env_val = os.environ.get("RELAX_SHARD_P2P_MAX_INFLIGHT_WRITES")
-    if env_val is not None and env_val.strip() != "":
-        return max(0, int(env_val))
     return DEFAULT_MAX_INFLIGHT_RDMA_WRITES
 
 

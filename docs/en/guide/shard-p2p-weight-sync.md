@@ -31,17 +31,6 @@ Add `--use-shard-p2p-weight-sync` to an existing CUDA Megatron (Colocate or Full
 | `--shard-p2p-staging-buffer-size` | int | `128` | Per-slot staging buffer size in MiB (clamped to `>= 1`). Colocate resident staging footprint is roughly `4 × slot_size` intra-node (2-slot `h2d_buf` + 2-slot `rx_buf`) and `6 × slot_size` cross-node (adds 2-slot `tx_buf`); pure cross-node live-GPU sources (no same-host IPC writes) omit `h2d_buf` and pure Host-IPC Relay followers omit `rx_buf`, further reducing per-GPU footprint. |
 | `--check-shard-p2p-weight-consistency` | flag | `False` | On initial sync (`v=1`) only, captures 64-bit bitwise fingerprints from native Bridge export across all CUDA parameters (hybrid-device models skip host CPU tables untouched by direct P2P), releases non-essential NCCL groups before transfer to avoid memory stacking, and verifies zero bit mismatches; switches to the pure hot path from `v=2` onward. Recommended once per new model/topology, then disable for steady-state runs. |
 
-### Advanced Tuning Environment Variables (Optional)
-
-All knobs below use adaptive defaults and generally require no manual configuration unless tuning or debugging specialized cluster topologies:
-
-| Environment Variable | Default | Description |
-| --- | --- | --- |
-| `RELAX_SHARD_P2P_HOST_IPC_RELAY` | Enabled on CUDA | Set to `0`/`false`/`off` to disable Host-IPC Relay and let every Rollout rank receive cross-node RDMA directly. |
-| `RELAX_SHARD_P2P_WAVE_STRATEGY` | `auto` | Multi-wave scheduling strategy for high fan-in clusters: `auto`, `latin`, or `sender_grouped`. `auto` picks `sender_grouped` when CPU-offloaded H2D dominates remote RDMA TX (`max_local_h2d > max_remote_tx`, keeping each Actor at 1.0× H2D), and prefers `latin` (host-level Latin-square staggering that keeps all NICs active) otherwise. |
-| `RELAX_SHARD_P2P_MIN_LANE_MIB` | Auto (`min(8, slot_size / 4)` for large slots) | Minimum target adaptive RX lane size in MiB. Set to `0` to disable multi-wave splitting and run all senders in a single wave. |
-| `RELAX_SHARD_P2P_MAX_INFLIGHT_WRITES` | `4` | Per-buffer cap on concurrent in-flight cross-node RDMA Writes to bound fan-out bursts while saturating high-speed NIC BDP; set to `0` for unlimited. |
-
 ### Verifying Activation in Logs
 
 - **Active**:

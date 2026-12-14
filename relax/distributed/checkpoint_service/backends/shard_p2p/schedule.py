@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import os
 import sys
 import zlib
 from array import array
@@ -66,12 +65,6 @@ def _resolve_min_lane_bytes(slot_bytes: int, min_lane_bytes: int | None) -> int:
     """
     if min_lane_bytes is not None:
         return max(0, min(slot_bytes, int(min_lane_bytes)))
-    env_mib = os.environ.get("RELAX_SHARD_P2P_MIN_LANE_MIB")
-    if env_mib is not None and env_mib.strip() != "":
-        val = int(env_mib)
-        if val <= 0:
-            return 0
-        return min(slot_bytes, val * 1024 * 1024)
     if slot_bytes >= 32 * 1024 * 1024:
         return min(DEFAULT_MIN_LANE_BYTES, slot_bytes // 4)
     if slot_bytes >= 1024 * 1024:
@@ -83,10 +76,9 @@ def _resolve_min_lane_bytes(slot_bytes: int, min_lane_bytes: int | None) -> int:
 def _resolve_wave_strategy(wave_strategy: str | None) -> str:
     """Resolve multi-wave assignment strategy (`auto`, `latin`,
     `sender_grouped`)."""
-    raw = wave_strategy if wave_strategy is not None else os.environ.get("RELAX_SHARD_P2P_WAVE_STRATEGY", "auto")
-    val = (raw or "auto").strip().lower()
+    val = (wave_strategy or "auto").strip().lower()
     if val not in ("auto", "latin", "sender_grouped"):
-        raise ValueError(f"Unsupported RELAX_SHARD_P2P_WAVE_STRATEGY={raw!r}; expected auto|latin|sender_grouped")
+        raise ValueError(f"Unsupported wave_strategy={wave_strategy!r}; expected auto|latin|sender_grouped")
     return val
 
 

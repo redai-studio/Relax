@@ -31,17 +31,6 @@
 | `--shard-p2p-staging-buffer-size` | int | `128` | 固定双缓冲每个槽位的大小（单位 MiB，最小有效值为 `1`）。Colocate 单机常驻约 `4 × slot_size`（`h2d_buf` + `rx_buf` 各 2 槽），跨机常驻约 `6 × slot_size`（额外增加 `tx_buf` 2 槽）；Fully Async 纯跨机实时 GPU 源省略 `h2d_buf`，Host-IPC Relay 纯 Follower 省略 `rx_buf`，单卡常驻进一步降低。 |
 | `--check-shard-p2p-weight-consistency` | flag | `False` | 仅在首轮同步（`v=1`）对全部 CUDA 参数做原生 Bridge 64 位位级指纹校验（混合设备模型跳过未由直传触碰的 CPU 宿主表），并在直传前释放非必要通信组避免首步显存叠加；校验通过后第 2 步起自动切回纯热路径。建议新模型/新拓扑上线前验证一次，稳定运行可关闭。 |
 
-### 高级调优环境变量（一般无需手动配置）
-
-以下环境变量均设有自适应默认值，仅在特殊网络拓扑压测或排障时按需调整：
-
-| 环境变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `RELAX_SHARD_P2P_HOST_IPC_RELAY` | CUDA 下默认开启 | 设为 `0`/`false`/`off` 可关闭 Host-IPC Relay，让每个 Rollout rank 直接接收跨机 RDMA。 |
-| `RELAX_SHARD_P2P_WAVE_STRATEGY` | `auto` | 高扇入多波次调度策略，可选 `auto`、`latin`、`sender_grouped`。`auto` 在 CPU 卸载 H2D 主导（`max_local_h2d > max_remote_tx`）时自动选择 `sender_grouped`（每 Actor 仅发 1 波次，消除跨波次重复 H2D），其余场景优先 `latin`（主机级拉丁方错峰，保持全部节点网卡满载）。 |
-| `RELAX_SHARD_P2P_MIN_LANE_MIB` | 自动（大槽位下为 `min(8, slot_size / 4)`） | 自适应 RX Lane 最小目标容量（单位 MiB）。设为 `0` 可禁用多波次切分，全部发送端单波次并发。 |
-| `RELAX_SHARD_P2P_MAX_INFLIGHT_WRITES` | `4` | 单个发送槽位允许并发在途的跨机 RDMA Write 上限，用于压制瞬时扇出突刺并兼顾高速网卡 BDP；设为 `0` 表示不限制。 |
-
 ### 确认生效与排查日志
 
 - **生效日志**：

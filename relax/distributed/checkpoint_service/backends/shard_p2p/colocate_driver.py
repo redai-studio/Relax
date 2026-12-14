@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 import time
 import uuid
 import zlib
@@ -500,14 +499,7 @@ class ColocateShardP2PDriver:
                         for p_meta in (r.get("params") or {}).values()
                     )
                     eff_replica_total_bytes = rep0_param_bytes if rep0_param_bytes > 0 else None
-                if enable_host_ipc_relay is None:
-                    env_relay = os.environ.get("RELAX_SHARD_P2P_HOST_IPC_RELAY")
-                    if env_relay is not None and env_relay.strip() != "":
-                        use_host_relay = env_relay.strip().lower() not in ("0", "false", "no", "off")
-                    else:
-                        use_host_relay = self.device.type == "cuda"
-                else:
-                    use_host_relay = enable_host_ipc_relay
+                use_host_relay = self.device.type == "cuda" if enable_host_ipc_relay is None else enable_host_ipc_relay
                 global_plan = plan_global_writes(
                     actor_eps,
                     rollout_eps,
