@@ -48,7 +48,7 @@ Use comment commands when direct Actions access is unavailable and the actor is 
 
 `/cherry-pick` is available to contributors who can comment on the source PR; it does not require repository write access or PR authorship. Its single argument must be an existing short branch name other than `main`, using letters, digits, `.`, `_`, `-`, and `/`, starting with a letter or digit and fitting a 50-character `cherry-pick: <branch>` label. Invalid ref components and shell/glob syntax are rejected. The corresponding repository label must already exist with exactly the requested capitalization. The command assigns it with `CHERRY_PICK_BOT_TOKEN`, because `GITHUB_TOKEN` label writes do not start another workflow; it does not create branches or repository labels. The reply confirms only the request, not the resulting cherry-pick PR. This path becomes available after the command action and bot workflow are merged into the default branch.
 
-Targets with a `job` field support rerun only. Use a prepared body file with `gh pr comment <PR> --repo redai-studio/Relax --body-file <FILE>` and retain the returned URL. Editing a comment does not execute rerun/cancel/help again. The command action records source comment IDs to prevent duplicate execution.
+Targets with a `job` field support rerun only. Run the [GitHub text check](../relax-github-workflow/SKILL.md#check-github-text) on the prepared body file before sending it with `gh pr comment <PR> --repo redai-studio/Relax --body-file <FILE>` and retain the returned URL. Editing a comment does not execute rerun/cancel/help again. The command action records source comment IDs to prevent duplicate execution.
 
 ## Verify the result
 

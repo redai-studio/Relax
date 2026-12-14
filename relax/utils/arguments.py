@@ -1183,6 +1183,29 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--use-shard-p2p-weight-sync",
+                action="store_true",
+                help=(
+                    "Enable Shard P2P bounded-staging weight sync (preserves native TMS, "
+                    "uses fixed 2x128 MiB GPU staging buffers, zero per-step target ibv_reg_mr, "
+                    "and skips waking Megatron NCCL process groups during colocate sync)."
+                ),
+            )
+            parser.add_argument(
+                "--check-shard-p2p-weight-consistency",
+                action="store_true",
+                help="Verify Shard P2P synced weights against reference checksums on initial sync.",
+            )
+            parser.add_argument(
+                "--shard-p2p-staging-buffer-size",
+                type=int,
+                default=128,
+                help=(
+                    "Per-slot staging buffer size for Shard P2P weight sync, in MiB "
+                    "(default: 128 MiB per slot for the double-buffered GPU staging ring)."
+                ),
+            )
+            parser.add_argument(
                 "--update-weight-buffer-size",
                 type=int,
                 default=512 * 1024**2,
@@ -4718,7 +4741,7 @@ def relax_validate_args(args):
             cp_size = getattr(args, "context_parallel_size", 1)
             alignment = getattr(args, "tensor_model_parallel_size", 1) * args.data_pad_size_multiplier
             # Ingestion pads the full sequence. Zigzag CP then gives each rank two equal chunks.
-            if getattr(args, "allgather_cp", False):
+            if args.allgather_cp:
                 alignment *= 2 * cp_size
             elif cp_size > 1:
                 alignment = math.lcm(alignment, 2 * cp_size)

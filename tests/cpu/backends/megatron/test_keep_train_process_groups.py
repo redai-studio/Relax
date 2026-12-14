@@ -18,7 +18,9 @@ from relax.backends.megatron.weight_update.train_offload import configure_train_
 def _agreement_worker(rank: int, rendezvous: str) -> None:
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
-        args = SimpleNamespace(colocate=True, offload_train=True, keep_train_process_groups=False)
+        args = SimpleNamespace(
+            colocate=True, offload_train=True, keep_train_process_groups=False, fully_async=False, hybrid=False
+        )
         offloader = SimpleNamespace(uses_tms=rank == 0)
         group = dist.group.WORLD
 

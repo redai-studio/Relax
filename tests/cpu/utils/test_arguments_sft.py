@@ -206,6 +206,7 @@ def static_bshd_sft_args():
         prompt_data=["/train.parquet"],
         use_dynamic_batch_size=False,
         qkv_format="bshd",
+        allgather_cp=False,
         micro_batch_size=1,
         max_tokens_per_gpu=4096,
         sft_oversize_strategy="skip",

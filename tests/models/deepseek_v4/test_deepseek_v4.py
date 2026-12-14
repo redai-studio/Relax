@@ -437,7 +437,8 @@ for precision in (None, 'e4m3'):
     bridge = SimpleNamespace(to_megatron_provider=lambda **kw: provider)
     args = SimpleNamespace(custom_model_provider_path=None, megatron_to_hf_mode='bridge',
         hf_checkpoint='unused', save=None, fp16=False, bf16=True, fp8=precision, vision_dp_when_tp=False,
-        bias_swiglu_fusion=True, fp8_recipe='blockwise' if precision else 'delayed')
+        bias_swiglu_fusion=True, fp8_recipe='blockwise' if precision else 'delayed',
+        custom_megatron_before_train_step_hook_path=None)
     with patch.object(AutoBridge, 'from_hf_pretrained', return_value=bridge), \
          patch.object(model_provider, '_dump_provider_config'):
         selected = model_provider.get_model_provider_func(args)

@@ -57,7 +57,7 @@ def main() -> None:
         "sglang": args.sglang_root or package_root("sglang"),
         "transferqueue": args.transferqueue_root or package_root("transfer_queue"),
     }
-    catalog = Path(__file__).resolve().parents[2] / "docker/patch/image-compat/qs-20261021.json"
+    catalog = Path(__file__).resolve().parents[2] / "docker/patch/image-compat/unified-20261021.json"
     records = json.loads(catalog.read_text())["files"]
     original_manifest = args.manifest.read_bytes()
     manifest = json.loads(original_manifest)

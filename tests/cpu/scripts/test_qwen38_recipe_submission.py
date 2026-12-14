@@ -103,8 +103,15 @@ def test_submission_wait_and_failure_status(tmp_path, no_wait, exit_code):
     assert ("--no-wait" in submitted) == bool(no_wait)
 
 
-@pytest.mark.parametrize("core_address", ["192.0.2.20:6379", "http://192.0.2.20:8265"])
-def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address):
+@pytest.mark.parametrize(
+    ("core_address", "jobs_address"),
+    [
+        ("192.0.2.20:6379", ""),
+        ("http://192.0.2.20:8265", ""),
+        ("http://192.0.2.20:8265", "http://192.0.2.21:8265"),
+    ],
+)
+def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address, jobs_address):
     # Run the real shared entrypoint; replace only external executables. No Ray
     # service, GPU query, cleanup, or kernel-cache agent is started by this test.
     binary = tmp_path / "bin"
@@ -135,6 +142,7 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address)
         RELAX_KERNEL_CACHE_DIR="",
         RAY_NO_WAIT="1",
         RAY_API_SERVER_ADDRESS=address,
+        RAY_JOBS_ADDRESS=jobs_address,
         RAY_ADDRESS=core_address,
         CAPTURE_ARCHITECTURE_PROBE=str(probe_capture),
         CAPTURE_RAY=str(capture),
@@ -143,7 +151,7 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address)
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in capture.read_text().splitlines()]
     assert [call["argv"][:2] for call in calls] == [["list", "nodes"], ["job", "submit"]]
-    assert all(call["address"] == address for call in calls)
+    assert all(call["address"] == (jobs_address or address) for call in calls)
     assert json.loads(probe_capture.read_text())["address"] == core_address
 
 
