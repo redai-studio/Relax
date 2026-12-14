@@ -271,7 +271,7 @@ def test_per_rank_fetch_preserves_model_owned_media_fields(monkeypatch, rank, fi
     fields = {"pixels": torch.zeros(2), "grid": torch.ones(2)}
     payload = {"multimodal_train_inputs": [Namespace(data=fields), Namespace(data=None)]}
     batch, _ = stream.get_data_from_transfer_queue(
-        args=Namespace(first_stage_only_mm_fields=first_stage_fields),
+        args=Namespace(first_stage_only_mm_fields=first_stage_fields, use_rollout_indexer_replay=False),
         tq_client=None,
         data_fields=["multimodal_train_inputs"],
         batch_size=2,
@@ -770,7 +770,7 @@ def _known_tensor_broadcast_worker(rank, rendezvous):
                     batch_size=[3],
                 )
                 result, _ = stream_module.get_data_from_transfer_queue(
-                    args=Namespace(),
+                    args=Namespace(use_rollout_indexer_replay=False),
                     tq_client=None,
                     data_fields=list(source.keys()),
                     batch_size=3,
@@ -791,7 +791,7 @@ def _known_tensor_broadcast_worker(rank, rendezvous):
                 # tensor collective, preventing a malformed producer deadlock.
                 with pytest.raises(RuntimeError, match="Unable to transfer Score Centering Top-K rows"):
                     stream_module.get_data_from_transfer_queue(
-                        args=Namespace(),
+                        args=Namespace(use_rollout_indexer_replay=False),
                         tq_client=None,
                         data_fields=["rollout_topk_token_ids"],
                         batch_size=1,
@@ -843,6 +843,7 @@ def test_sc_topk_stays_host_resident_while_training_fields_move(monkeypatch, dyn
         allgather_cp=False,
         rollout_top_logprobs_num=2,
         train_backend="megatron",
+        use_rollout_indexer_replay=False,
     )
     stream.post_process_rollout_data(args, data)
     assert data["tokens"][0].device.type == "meta"

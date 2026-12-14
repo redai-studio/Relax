@@ -35,7 +35,7 @@ In fully-async mode, the Rollout service coordinates with the Actor for weight u
 
 ## HTTP Endpoints
 
-<SwaggerUI specUrl="/Relax/openapi/rollout.json" />
+<SwaggerUI specUrl="/openapi/rollout.json" />
 
 ## Source
 

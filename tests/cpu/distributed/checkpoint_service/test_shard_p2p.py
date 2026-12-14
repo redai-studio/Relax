@@ -2006,6 +2006,8 @@ def _make_connect_rollout_engines_harness(monkeypatch, uw, *, offload_train: boo
         rollout_num_gpus_per_engine=1,
         use_direct_gpu_weight_sync=False,
         distributed_timeout_minutes=30,
+        check_shard_p2p_weight_consistency=False,
+        shard_p2p_staging_buffer_size=128,
     )
     updater.quantization_config = None
     updater.use_distribute = False

@@ -263,7 +263,7 @@ def _worker(rank: int, master: str, port: int, args: argparse.Namespace) -> dict
         original_hooks(bridge, input_dir, transform)
         # Bridge merges LoRA after mapping. Quantizing inside mapping would
         # therefore attempt to add BF16 deltas to packed MXFP4 tensors.
-        if not getattr(args, "merge_lora", False):
+        if not args.merge_lora:
             if getattr(args, "expert_gather_backend", "gloo") == "nccl":
                 gather = NcclExpertGather()
                 _logger().info("Routed-expert EP all-gather backend: nccl")
@@ -275,7 +275,7 @@ def _worker(rank: int, master: str, port: int, args: argparse.Namespace) -> dict
     started = time.monotonic()
     try:
         summary = baseline._worker(rank, master, port, args)
-        if quantizer.calls == 0 and not getattr(args, "merge_lora", False):
+        if quantizer.calls == 0 and not args.merge_lora:
             raise RuntimeError("Parallel expert quantization was never invoked")
         stats = {
             "rank": rank,

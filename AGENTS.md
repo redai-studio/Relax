@@ -117,12 +117,13 @@ CRITICAL: 以下规则不可违反。
 ```bash
 pip install -e .                    # 以开发模式安装
 pip install -r requirements.txt
+pre-commit install                  # 首次使用时执行
 pre-commit run --all-files           # lint + format（等同 make format）
 make docs-dev                       # 启动 VitePress 文档开发服务器
 ```
 
 - 提交遵循 Conventional Commits（`feat:`, `fix:`, `docs:`），详见 `git-commit` skill
-- 默认仅创建本地 commit；用户授权 push 或创建 PR 时，遵循 `relax-github-workflow` skill
+- 默认仅创建本地 commit。推送或发布须经用户授权。发布或编辑 PR 标题、正文、评论和评审前，按 [relax-github-workflow](skills/relax-github-workflow/SKILL.md#check-github-text) 检查。
 - 测试要求与执行入口统一见下方 Testing。
 
 ## Testing
