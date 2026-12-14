@@ -64,12 +64,11 @@ Add `--use-shard-p2p-weight-sync` to an existing CUDA Megatron (Colocate or Full
 
 ### Fully Async & Hybrid H20 End-to-End A/B Benchmarks
 
-Same hardware and training recipe, toggling only `--use-shard-p2p-weight-sync`, reporting full-boundary steady-state medians (`perf/update_weights_fully_async_time`, excluding the `v=1` audit step for Shard P2P; all verified with `--check-shard-p2p-weight-consistency` with zero mismatches; note: the DP Attention native baseline comes from the `v=1` audit baseline capture, which includes parameter zeroing, fingerprinting, and sync barrier, so its speedup is an estimate):
+Same hardware and training recipe, toggling only `--use-shard-p2p-weight-sync`, reporting full-boundary steady-state medians (`perf/update_weights_fully_async_time`, excluding the `v=1` audit step for Shard P2P; all verified with `--check-shard-p2p-weight-consistency` with zero mismatches):
 
 | Mode & Model | Topology (Actor → Rollout) | Native Baseline | Shard P2P Steady-State (Core Push) | Speedup | Direct Coverage / Bitwise Audit | Rollout NVML Peak (Opt vs Base) |
 | --- | --- | :---: | :---: | :---: | :---: | :---: |
 | **Fully Async · Qwen3.5-35B-A3B** (16×H20 cross-node) | `TP4·DP2·EP8` → `4×TP2` | `6.294 s` | **`0.932 s`** (`0.711 s`) | **6.75×** | `99.92%` / `7,248` items, 0 errors | **`44.82`** vs `46.33 GiB` (`−1.51`) |
-| **Fully Async + DP Attn · Qwen3.5-35B-A3B** (16×H20 cross-node) | `TP4·DP2·EP8` → `2×TP4 (DP2·EP4)` | `9.59 s` (`v=1` audit baseline) | **`0.894 s`** (`0.675 s`) | **~10× (est.)** | `99.92%` / `7,248` items, 0 errors | `73.72 GiB` (with audit) |
 | **Fully Async · Qwen3.5-27B** (16×H20 cross-node) | `TP4·DP2` → `4×TP2` | `1.923 s` | **`0.751 s`** (`0.549 s`) | **2.56×** | `99.97%` / `7,936` items, 0 errors | **`63.94`** vs `65.45 GiB` (`−1.51`) |
 | **Fully Async · Gemma-4-31B-it** (16×H20 cross-node) | `TP8` → `1×TP8` | `2.293 s` | **`0.871 s`** (`0.411 s`) | **2.63×** | `99.64%` / `4,816` items, 0 errors | **`31.50`** vs `35.25 GiB` (`−3.75`) |
 | **Hybrid VLM · Qwen3.5-27B** (8×H20 single-node) | `TP2·PP3` → `1×TP2` | `2.516 s` | **`0.642 s`** (`0.428 s`) | **3.92×** | `99.97%` / `1,984` items, 0 errors | **`69.50`** vs `70.42 GiB` (`−0.92`) |
@@ -99,7 +98,7 @@ Same hardware and training recipe, toggling only `--use-shard-p2p-weight-sync`, 
 | Scenario | Recommendation | Rationale |
 | --- | --- | --- |
 | **Multi-node / large-scale BF16 Colocate, Fully Async, or Hybrid RL** (especially 30B+ dense or 100B+ MoE) | **Strongly recommended** | Native cross-node AllGather and broadcast scale poorly with model and replica count; Shard P2P with Host-IPC Relay and multi-wave scheduling achieves `2×–8.6×` measured sync speedups (with larger gains at higher scale). |
-| **Highly heterogeneous Actor/Rollout parallelism or SGLang DP Attention** (e.g., `PP/CP/TP/EP/ETP` on Actor vs. multi-replica different `TP/EP/DP` on Rollout) | **Strongly recommended** | Transfers only intersecting logical intervals with `1×` cross-node RDMA deduplication per host, eliminating redundant traffic and resharding overhead (~`10×` estimated speedup vs. `v=1` audit baseline under DP Attention). |
+| **Highly heterogeneous Actor/Rollout parallelism or SGLang DP Attention** (e.g., `PP/CP/TP/EP/ETP` on Actor vs. multi-replica different `TP/EP/DP` on Rollout) | **Strongly recommended** | Transfers only intersecting logical intervals with `1×` cross-node RDMA deduplication per host, eliminating redundant traffic and resharding overhead. |
 | **OOM-prone or memory-tight sync windows** | **Recommended** | Cuts Colocate sync-window memory by `7–15 GB/GPU` (no full training NCCL reload or full-parameter AllGathers) and lowers Fully Async Rollout NVML peaks by `0.9–3.8 GiB/GPU`. |
 | **Small single-node models (e.g., ≤7B on 8 GPUs) or jobs right at the Actor-training OOM ceiling** | **Evaluate case by case** | Native sync is already fast on small models, while the `0.5–1.5 GiB/GPU` resident staging footprint can tighten training headroom; try `--shard-p2p-staging-buffer-size 32` or `64` if needed. |
 

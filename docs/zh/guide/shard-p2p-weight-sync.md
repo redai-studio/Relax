@@ -64,12 +64,11 @@
 
 ### Fully Async & Hybrid H20 端到端 A/B 对照
 
-同硬件、同训练配方，仅开关 `--use-shard-p2p-weight-sync` 测得的完整边界稳态中位数（`perf/update_weights_fully_async_time`，Shard P2P 均排除 `v=1` 审计轮且全部通过 `--check-shard-p2p-weight-consistency` 逐位 0 误差校验；注：DP Attention 行原生基线来自 `v=1` 审计基线采集，含参数清零、指纹采集与同步等待，故对应加速比为估算值）：
+同硬件、同训练配方，仅开关 `--use-shard-p2p-weight-sync` 测得的完整边界稳态中位数（`perf/update_weights_fully_async_time`，均排除 `v=1` 审计轮且全部通过 `--check-shard-p2p-weight-consistency` 逐位 0 误差校验）：
 
 | 模式与模型 | 拓扑（Actor → Rollout） | 原生基线 | Shard P2P 稳态（核心推权） | 加速比 | 直传覆盖 / 逐位审计 | Rollout NVML 峰值（优化 vs 基线） |
 | --- | --- | :---: | :---: | :---: | :---: | :---: |
 | **Fully Async · Qwen3.5-35B-A3B** (16×H20 跨机) | `TP4·DP2·EP8` → `4×TP2` | `6.294 s` | **`0.932 s`** (`0.711 s`) | **6.75×** | `99.92%` / `7,248` 项 0 误差 | **`44.82`** vs `46.33 GiB` (`−1.51`) |
-| **Fully Async + DP Attn · Qwen3.5-35B-A3B** (16×H20 跨机) | `TP4·DP2·EP8` → `2×TP4 (DP2·EP4)` | `9.59 s`（首轮审计基线） | **`0.894 s`** (`0.675 s`) | **~10×（估算）** | `99.92%` / `7,248` 项 0 误差 | `73.72 GiB`（含审计） |
 | **Fully Async · Qwen3.5-27B** (16×H20 跨机) | `TP4·DP2` → `4×TP2` | `1.923 s` | **`0.751 s`** (`0.549 s`) | **2.56×** | `99.97%` / `7,936` 项 0 误差 | **`63.94`** vs `65.45 GiB` (`−1.51`) |
 | **Fully Async · Gemma-4-31B-it** (16×H20 跨机) | `TP8` → `1×TP8` | `2.293 s` | **`0.871 s`** (`0.411 s`) | **2.63×** | `99.64%` / `4,816` 项 0 误差 | **`31.50`** vs `35.25 GiB` (`−3.75`) |
 | **Hybrid VLM · Qwen3.5-27B** (8×H20 单机) | `TP2·PP3` → `1×TP2` | `2.516 s` | **`0.642 s`** (`0.428 s`) | **3.92×** | `99.97%` / `1,984` 项 0 误差 | **`69.50`** vs `70.42 GiB` (`−0.92`) |
@@ -99,7 +98,7 @@
 | 场景 | 建议 | 原因 |
 | --- | --- | --- |
 | **多机 / 大规模 BF16 Colocate 或 Fully Async / Hybrid RL**（尤其 30B+ 稠密或 100B+ MoE） | **强烈建议开启** | 原生跨机全参聚合与广播随模型和引擎数快速膨胀；Shard P2P 结合 Host-IPC Relay 与多波次调度，实测可提速 `2×–8.6×`（规模越大收益越显著）。 |
-| **Actor 与 Rollout 拓扑高度异构或开启 SGLang DP Attention**（如训练开 `PP/CP/TP/EP/ETP`，推理切分为多副本不同 `TP/EP/DP`） | **强烈建议开启** | 只传输重叠逻辑区间并在同机做 `1×` RDMA 去重扇出，消除接收端冗余传输与重切分开销（DP Attention 相对首轮审计基线估算提速约 `10×`）。 |
+| **Actor 与 Rollout 拓扑高度异构或开启 SGLang DP Attention**（如训练开 `PP/CP/TP/EP/ETP`，推理切分为多副本不同 `TP/EP/DP`） | **强烈建议开启** | 只传输重叠逻辑区间并在同机做 `1×` RDMA 去重扇出，消除接收端冗余传输与重切分开销。 |
 | **权重同步窗口显存紧张 / 推权期易 OOM** | **建议开启** | Colocate 同步窗口无需拉起全部训练 NCCL 组与整参 AllGather（省 `7–15 GB/卡`）；Fully Async Rollout 节点 NVML 峰值也可下降 `0.9–3.8 GiB/卡`。 |
 | **单机 8 卡小模型（如 ≤7B）或训练阶段已贴近 OOM 红线** | **按需评估** | 小模型原生推权本身耗时很短，常驻 `0.5–1.5 GiB/卡` 缓冲反而可能压缩训练显存余量；如需尝试建议先配 `--shard-p2p-staging-buffer-size 32` 或 `64`。 |
 
