@@ -149,7 +149,10 @@ def _get_train_trace_dir(args):
     """Return the output directory for training profiler traces.
 
     Uses ``./traces/<tb_experiment_name>/train_trace`` as the default location.
+    An explicit --profile-output-dir is the final directory for the gzip files.
     """
+    if args.profile_output_dir:
+        return args.profile_output_dir
     return os.path.join(_get_trace_base_dir(args), "train_trace")
 
 

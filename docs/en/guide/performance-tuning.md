@@ -114,6 +114,7 @@ python scripts/profile/fix_trace_stacks.py rank0.pt.trace.json.gz --trim-merged 
 
 | Flag | Effect |
 |---|---|
+| `--profile-output-dir` | Final directory for training `.pt.trace.json.gz` files. Defaults to `traces/<experiment name or timestamp>/train_trace/`. |
 | `--profile-with-stack` | Record Python call stack in each trace event. Useful for identifying which code path triggers an expensive operation |
 | `--profile-with-memory` | Track CUDA memory allocations/deallocations in the trace. Helps find memory spikes |
 | `--profile-with-flops` | Estimate FLOPs for each operator. Useful for calculating hardware utilization (MFU) |

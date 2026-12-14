@@ -75,8 +75,13 @@ def test_train_profiler_exports_python_operator_call_stacks(monkeypatch, tmp_pat
 
     monkeypatch.setattr(torch.profiler, "profile", cpu_profile)
     monkeypatch.setattr(profile_utils, "_get_trace_ranks", lambda: {"global": 3, "dp": 1, "tp": 0, "pp": 1})
-    monkeypatch.setattr(profile_utils, "_get_train_trace_dir", lambda args: str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    # Explicit "traces" is a final directory even though the default also starts there.
+    output_dir = "traces" if compression is None else None
+    expected_dir = tmp_path / "traces" if output_dir else tmp_path / "traces" / "test-run" / "train_trace"
     args = Namespace(
+        tb_experiment_name="test-run",
+        profile_output_dir=output_dir,
         profile_step_start=0,
         profile_step_end=0,
         profile_with_stack=True,
@@ -92,7 +97,7 @@ def test_train_profiler_exports_python_operator_call_stacks(monkeypatch, tmp_pat
     with profile_utils._create_torch_profiler(args, "stack-test") as profiler:
         _python_stack_probe_leaf(tensor)
         profiler.step()
-    files = list(tmp_path.glob("*.pt.trace.json.gz"))
+    files = list(expected_dir.glob("*.pt.trace.json.gz"))
     assert len(files) == 1
     with gzip.open(files[0], "rt") as stream:
         trace = json.load(stream)

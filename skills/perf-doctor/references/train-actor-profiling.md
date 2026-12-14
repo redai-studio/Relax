@@ -38,7 +38,7 @@ bash scripts/entrypoint/ray-job.sh scripts/training/<实际启动脚本>.sh
 
 ## 2. 找到并收集原始 trace
 
-输出在 **worker 工作目录** 下的 `traces/<tb-experiment-name>/train_trace/`；没有 experiment name 时使用时间戳。`--tensorboard-dir` 不决定这条路径。文件名形如：
+显式传入 `--profile-output-dir` 时，训练 trace 直接写进该目录。省略时，输出在 **worker 工作目录** 下的 `traces/<tb-experiment-name>/train_trace/`；没有 experiment name 时使用时间戳。`--tensorboard-dir` 不决定这条路径。文件名形如：
 
 ```text
 train_overall_rank0_dp0_tp0_pp0.<timestamp>.pt.trace.json.gz

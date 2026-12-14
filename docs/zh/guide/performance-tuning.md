@@ -114,6 +114,7 @@ python scripts/profile/fix_trace_stacks.py rank0.pt.trace.json.gz --trim-merged 
 
 | 标志 | 作用 |
 |---|---|
+| `--profile-output-dir` | 训练 trace 的最终目录，`.pt.trace.json.gz` 直接写入其中。省略时使用 `traces/<实验名或时间戳>/train_trace/`。 |
 | `--profile-with-stack` | 在每个 trace 事件中记录 Python 调用栈。用于定位触发高开销操作的代码路径 |
 | `--profile-with-memory` | 在 trace 中跟踪 CUDA 显存分配/释放。用于发现显存尖峰 |
 | `--profile-with-flops` | 估算每个算子的 FLOPs。用于计算硬件利用率 (MFU) |
