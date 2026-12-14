@@ -11788,6 +11788,359 @@ index 9c6824b1..d9b5980c 100644
 +                logger.exception("Failed to return a cancelled preprocessing IPC slice")
 +            else:
 +                proxy._tokenizer_ipc_lease_closed = True
+diff --git a/python/sglang/srt/parser/reasoning_parser.py b/python/sglang/srt/parser/reasoning_parser.py
+index 4dec02573..28e013ca1 100644
+--- a/python/sglang/srt/parser/reasoning_parser.py
++++ b/python/sglang/srt/parser/reasoning_parser.py
+@@ -1,5 +1,7 @@
+ import inspect
+ import re
++from dataclasses import dataclass
++from functools import lru_cache
+ from typing import Dict, List, Optional, Tuple, Type
+
+ from transformers import PreTrainedTokenizerBase
+@@ -37,6 +39,7 @@
+     partial_marker_len,
+ )
+ from sglang.srt.parser.harmony_parser import HarmonyParser
++from sglang.srt.parser.hunyuan_reasoning import normalize_hunyuan_reasoning_effort
+ from sglang.srt.parser.inkling_tokenizer import (
+     CONTENT_INVOKE_TOOL_JSON,
+     CONTENT_INVOKE_TOOL_TEXT,
+@@ -47,6 +50,11 @@
+     INKLING_CONTROL_TOKENS,
+     INKLING_SPECIAL_TOKEN_IDS,
+     MESSAGE_MODEL,
++)
++
++from sglang.srt.parser.template_detection import (
++    ReasoningToggleConfig,
++    detect_reasoning_pattern,
+ )
+
+
+@@ -2237,6 +2245,237 @@
+             if not normal and promoted:
+                 return StreamingParseResult(normal_text=promoted)
+         return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
++
++
++@dataclass(frozen=True)
++class ReasoningSettings:
++    """SGLang's request-level reasoning policy, shared by chat and raw generation."""
++
++    parser_name: Optional[str]
++    config: Optional[ReasoningToggleConfig]
++    default_mode: Optional[str]
++
++    def toggle_param(self) -> str | None:
++        """Resolve the chat-template kwarg that toggles reasoning, if any."""
++        config = self.config
++        if config is not None:
++            return config.toggle_param
++
++        mode = self.default_mode
++        if mode in ("thinking", "enable_thinking"):
++            return mode
++        if mode in ("explicit_thinking", "explicit_enable_thinking"):
++            return mode.replace("explicit_", "")
++        return None
++
++    def apply_reasoning_enabled(
++        self, request: ChatCompletionRequest, enabled: bool
++    ) -> None:
++        """Force the request into the requested reasoning-on/off mode.
++
++        Mirrors the read-side logic in ``is_enabled``;
++        the two must stay in sync. Always-on models cannot be disabled,
++        so explicit ``enabled=False`` raises rather than silently leaving
++        reasoning on.
++        """
++        if not self.parser_name:
++            if enabled:
++                raise ValueError(
++                    "Anthropic thinking is not supported for models without "
++                    "a reasoning parser"
++                )
++            return
++
++        if self.parser_name == "minimax-m3":
++            request.chat_template_kwargs = {
++                **(request.chat_template_kwargs or {}),
++                "thinking_mode": "enabled" if enabled else "disabled",
++            }
++            return
++
++        if self.parser_name == "hunyuan":
++            config = self.config
++            if config is not None and config.special_case == "hunyuan_effort":
++                request.reasoning_effort = "high" if enabled else "no_think"
++            else:
++                request.reasoning_effort = "medium" if enabled else "no_think"
++            return
++
++        if self.parser_name == "iquest_q1":
++            request.chat_template_kwargs = {
++                **(request.chat_template_kwargs or {}),
++                "thinking": enabled,
++                "enable_thinking": enabled,
++            }
++            return
++
++        if self.parser_name == "inkling":
++            # Effort-conditioned, not toggled: "none" (0.0) is the off switch.
++            if not enabled:
++                request.reasoning_effort = "none"
++                return
++
++        config = self.config
++        is_mistral = (config is not None and config.special_case == "mistral") or (
++            config is None and self.default_mode == "mistral"
++        )
++        if is_mistral:
++            request.reasoning_effort = "medium" if enabled else "none"
++            return
++
++        is_always_on = (config is not None and config.special_case == "always") or (
++            config is None and self.default_mode == "always"
++        )
++        if is_always_on:
++            if not enabled:
++                raise ValueError(
++                    f"Reasoning parser '{self.parser_name}' is always-on "
++                    f"and cannot be disabled via Anthropic thinking"
++                )
++            return
++
++        toggle_param = self.toggle_param()
++        # The read side (``is_enabled``) returns False
++        # whenever ``config.toggle_param is None`` OR
++        # ``config.default_enabled is None``. The write side must mirror
++        # both conditions: if ``default_enabled`` is unset we cannot
++        # actually honor an ``enabled=True`` request even when the toggle
++        # name itself is resolvable, so writing the kwarg would set up the
++        # template to emit reasoning tokens while the parser ignores them
++        # (literal ``<think>`` markers leak into the assistant text).
++        read_side_supported = toggle_param is not None and (
++            config is None or config.default_enabled is not None
++        )
++        if not read_side_supported:
++            if not enabled:
++                return
++            raise ValueError(
++                f"Anthropic thinking is not supported for reasoning parser "
++                f"'{self.parser_name}'"
++            )
++
++        chat_template_kwargs = dict(request.chat_template_kwargs or {})
++        chat_template_kwargs[toggle_param] = enabled
++        request.chat_template_kwargs = chat_template_kwargs
++
++    def is_enabled(self, request: ChatCompletionRequest) -> bool:
++        """Determine whether reasoning mode should be enabled for this request.
++
++        NOTE: This is predefined based on model's chat template
++        """
++        if not self.parser_name:
++            return False
++
++        if self.parser_name == "iquest_q1":
++            return IQuestQ1ReasoningDetector.thinking_enabled(
++                request.chat_template_kwargs or {}
++            )
++
++        if self.parser_name == "minimax-m3":
++            # M3 template prefills <mm:think> for thinking_mode=enabled, so it never
++            # appears in output and reasoning must be forced. Mirrors reasoning_parser.py.
++            return (request.chat_template_kwargs or {}).get(
++                "thinking_mode"
++            ) == "enabled"
++
++        if self.parser_name == "hunyuan":
++            config = self.config
++            if config is not None and config.special_case == "hunyuan_effort":
++                return request.reasoning_effort not in ("none", "no_think")
++            # Hy3-preview template emits no <think> when reasoning_effort is
++            # "no_think" / "none" / unset; forcing reasoning would route all
++            # output into reasoning_content.
++            return request.reasoning_effort not in (None, "none", "no_think")
++
++        config = self.config
++        mode = config.special_case if config is not None else self.default_mode
++        if mode == "always":
++            return True
++        if mode == "mistral":
++            return request.reasoning_effort not in (None, "none")
++
++        toggle = self.toggle_param()
++        if toggle is None:
++            return False
++        default = config.default_enabled if config is not None else mode == toggle
++        value = (request.chat_template_kwargs or {}).get(toggle)
++        return (
++            value is not False
++            if default is True
++            else default is False and value is True
++        )
++
++
++@lru_cache(maxsize=32)
++def _template_reasoning_config(template):
++    return detect_reasoning_pattern(template)[1]
++
++
++def _generation_template(tokenizer, options, tools):
++    template = options.get("chat_template")
++    get_template = getattr(tokenizer, "get_chat_template", None)
++    if get_template is not None:
++        try:
++            template = get_template(chat_template=template, tools=tools)
++        except ValueError:
++            # Raw token callers can supply a prompt without a tokenizer template.
++            pass
++    elif template is None:
++        template = getattr(tokenizer, "chat_template", None)
++    return template if isinstance(template, str) else None
++
++
++def reasoning_template_kwargs(
++    model_type,
++    *,
++    tokenizer,
++    chat_template_kwargs,
++    enabled,
++    reasoning_effort=None,
++    tools=None,
++):
++    """Translate an explicit API thinking setting into the selected template's kwargs."""
++    options = dict(chat_template_kwargs or {})
++    detector = ReasoningParser(
++        model_type, stream_reasoning=False, tokenizer=tokenizer
++    ).detector
++    template = _generation_template(tokenizer, options, tools)
++    config = _template_reasoning_config(template)
++    settings = ReasoningSettings(model_type.lower(), config, detector.reasoning_default)
++    request = ChatCompletionRequest.model_construct(
++        messages=[], chat_template_kwargs=options, reasoning_effort=None
++    )
++    settings.apply_reasoning_enabled(request, enabled)
++    # Keep equivalent boolean toggles canonical across API protocols. Only
++    # carry the effort itself for templates and parsers that actually use it.
++    if reasoning_effort is not None and (
++        request.reasoning_effort is not None
++        or "reasoning_effort" in options
++        or (template and "reasoning_effort" in template)
++        or "reasoning_effort" in inspect.signature(type(detector)).parameters
++    ):
++        request.reasoning_effort = reasoning_effort
++        normalize_hunyuan_reasoning_effort(request, settings.parser_name, config)
++    options = dict(request.chat_template_kwargs or {})
++    if config is not None and config.effort_kwarg and reasoning_effort == "low":
++        options.setdefault(config.effort_kwarg, True)
++    if request.reasoning_effort is not None:
++        options["reasoning_effort"] = request.reasoning_effort
++    return options
++
++
++def _generation_boundary(detector, generation_prompt):
++    # The caller supplies only text appended by the generation template.
++    # User/tool text ending in a delimiter is never evidence of parser state.
++    if generation_prompt:
++        tail = generation_prompt.rstrip()
++        start = (detector.think_start_token + detector.think_start_self_label).rstrip()
++        end = detector.think_end_token.rstrip()
++        if end and tail.endswith(end):
++            return False
++        if start and tail.endswith(start):
++            return True
++    return None
+
+
+ class ReasoningParser:
+@@ -2291,6 +2530,63 @@
+         "cohere_command4": CohereCommand4Detector,
+     }
+
++    @classmethod
++    def for_generation(
++        cls,
++        model_type,
++        *,
++        tokenizer,
++        generation_prompt: Optional[str],
++        output_text: str,
++        chat_template_kwargs,
++        tool_call_parser_active=False,
++        tools=None,
++    ):
++        """Initialize a non-stream parser at the start of a rendered assistant turn."""
++        options = chat_template_kwargs or {}
++        request = ChatCompletionRequest.model_construct(
++            messages=[],
++            chat_template_kwargs=options,
++            reasoning_effort=options.get("reasoning_effort"),
++        )
++        parser_kwargs = dict(
++            model_type=model_type,
++            stream_reasoning=False,
++            request=request,
++            tokenizer=tokenizer,
++            tool_call_parser_active=tool_call_parser_active,
++        )
++        parser = cls(**parser_kwargs)
++        detector = parser.detector
++        boundary = _generation_boundary(detector, generation_prompt)
++        if boundary is None:
++            config = _template_reasoning_config(
++                _generation_template(tokenizer, options, tools)
++            )
++            settings = ReasoningSettings(
++                model_type.lower(), config, detector.reasoning_default
++            )
++            toggle = settings.toggle_param()
++            enabled = settings.is_enabled(request)
++            if toggle in options and options[toggle] is False and not enabled:
++                boundary = False
++            elif (
++                enabled
++                and (config is not None or toggle in options)
++                and detector.thinks_internally
++                and detector.think_end_token
++                and detector.think_end_token in output_text
++                and detector.think_start_token not in output_text
++            ):
++                # Some internal-thinking templates leave no opening marker, but
++                # a generated closing marker still delimits reasoning. A bare
++                # reply has no such evidence and keeps the detector's default.
++                boundary = True
++
++        if boundary is not None and boundary != detector.force_reasoning:
++            return cls(**parser_kwargs, generation_boundary=boundary)
++        return parser
++
+     def __init__(
+         self,
+         model_type: Optional[str] = None,
+@@ -2299,6 +2595,7 @@
+         request: ChatCompletionRequest = None,
+         tokenizer=None,
+         tool_call_parser_active: bool = False,
++        generation_boundary: Optional[bool] = None,
+     ):
+         if not model_type:
+             raise ValueError("Model type must be specified")
+@@ -2328,6 +2625,10 @@
+         # (absent from output → must force); mirror serving_chat's M3 branch.
+         if model_type.lower() == "minimax-m3" and force_reasoning is None:
+             force_reasoning = chat_template_kwargs.get("thinking_mode") == "enabled"
++
++        if generation_boundary is not None:
++            # Raw generation has already resolved the parser state at this boundary.
++            force_reasoning = generation_boundary
+
+         # Only pass force_reasoning if explicitly set, let detectors use their defaults
+         kwargs = {"stream_reasoning": stream_reasoning}
 diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
 index 44f1793..07cc4da 100644
 --- a/python/sglang/srt/multimodal/processors/qwen_vl.py
@@ -12482,10 +12835,20 @@ index 01e18c7..ff1a799 100644
 +            **kwargs,
 +        )
 diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
-index 6845aa4..4f64da5 100644
+index 6845aa493..9a6aeebbf 100644
 --- a/python/sglang/srt/entrypoints/openai/serving_chat.py
 +++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
-@@ -370,7 +370,8 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -107,8 +107,8 @@
+     process_content_for_template_format,
+ )
+ from sglang.srt.parser.reasoning_parser import (
+-    IQuestQ1ReasoningDetector,
+     ReasoningParser,
++    ReasoningSettings,
+ )
+ from sglang.srt.sampling.sampling_params import (
+     set_request_reasoning_end_token_ids,
+@@ -370,7 +370,8 @@
              )
          except Exception:
              self._tokenizer_auto_adds_specials = True
@@ -12495,7 +12858,7 @@ index 6845aa4..4f64da5 100644
          self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
              OrderedDict()
          )
-@@ -1148,6 +1149,7 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -1148,6 +1149,7 @@
              is_multimodal
              and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
              and not prefers_prompt_ids
@@ -12503,17 +12866,221 @@ index 6845aa4..4f64da5 100644
          ):
              return "text", processed_messages.prompt
          if isinstance(processed_messages.prompt_ids, str):
-@@ -1475,7 +1477,9 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -1475,7 +1477,9 @@
          audio_data = []
          modalities = []
- 
+
 -        template_content_format = self.template_manager.jinja_template_content_format
 +        template_content_format = (
 +            "openai" if self._qwen4_tokenizer else self.template_manager.jinja_template_content_format
 +        )
- 
+
          # Try custom encoding first (override in subclass for custom renderers)
          thinking_requested = (request.chat_template_kwargs or {}).get(
+@@ -2803,193 +2807,22 @@
+             f"{reasoning_text}\n{d.think_end_token}"
+         )
+
+-    def _reasoning_default_mode(self) -> str | None:
+-        if self._reasoning_detector is None:
+-            return None
+-        return self._reasoning_detector.reasoning_default
+-
+-    def _get_reasoning_toggle_param(self) -> str | None:
+-        """Resolve the chat-template kwarg that toggles reasoning, if any."""
+-        config = self.template_manager.reasoning_config
+-        if config is not None:
+-            return config.toggle_param
+-
+-        mode = self._reasoning_default_mode()
+-        if mode in ("thinking", "enable_thinking"):
+-            return mode
+-        if mode in ("explicit_thinking", "explicit_enable_thinking"):
+-            return mode.replace("explicit_", "")
+-        return None
++    def _reasoning_settings(self) -> ReasoningSettings:
++        return ReasoningSettings(
++            self.reasoning_parser,
++            getattr(getattr(self, "template_manager", None), "reasoning_config", None),
++            getattr(
++                getattr(self, "_reasoning_detector", None), "reasoning_default", None
++            ),
++        )
+
+     def apply_reasoning_enabled(
+         self, request: ChatCompletionRequest, enabled: bool
+     ) -> None:
+-        """Force the request into the requested reasoning-on/off mode.
+-
+-        Mirrors the read-side logic in ``_get_reasoning_from_request``;
+-        the two must stay in sync. Always-on models cannot be disabled,
+-        so explicit ``enabled=False`` raises rather than silently leaving
+-        reasoning on.
+-        """
+-        if not self.reasoning_parser:
+-            if enabled:
+-                raise ValueError(
+-                    "Anthropic thinking is not supported for models without "
+-                    "a reasoning parser"
+-                )
+-            return
+-
+-        if self.reasoning_parser == "hunyuan":
+-            config = self.template_manager.reasoning_config
+-            if config is not None and config.special_case == "hunyuan_effort":
+-                request.reasoning_effort = "high" if enabled else "no_think"
+-            else:
+-                request.reasoning_effort = "medium" if enabled else "no_think"
+-            return
+-
+-        if self.reasoning_parser == "iquest_q1":
+-            request.chat_template_kwargs = {
+-                **(request.chat_template_kwargs or {}),
+-                "thinking": enabled,
+-                "enable_thinking": enabled,
+-            }
+-            return
+-
+-        if self.reasoning_parser == "inkling":
+-            # Effort-conditioned, not toggled: "none" (0.0) is the off switch.
+-            if not enabled:
+-                request.reasoning_effort = "none"
+-                return
+-
+-        config = self.template_manager.reasoning_config
+-        is_mistral = (config is not None and config.special_case == "mistral") or (
+-            config is None and self._reasoning_default_mode() == "mistral"
+-        )
+-        if is_mistral:
+-            request.reasoning_effort = "medium" if enabled else "none"
+-            return
+-
+-        is_always_on = (config is not None and config.special_case == "always") or (
+-            config is None and self._reasoning_default_mode() == "always"
+-        )
+-        if is_always_on:
+-            if not enabled:
+-                raise ValueError(
+-                    f"Reasoning parser '{self.reasoning_parser}' is always-on "
+-                    f"and cannot be disabled via Anthropic thinking"
+-                )
+-            return
+-
+-        toggle_param = self._get_reasoning_toggle_param()
+-        # The read side (``_get_reasoning_from_request``) returns False
+-        # whenever ``config.toggle_param is None`` OR
+-        # ``config.default_enabled is None``. The write side must mirror
+-        # both conditions: if ``default_enabled`` is unset we cannot
+-        # actually honor an ``enabled=True`` request even when the toggle
+-        # name itself is resolvable, so writing the kwarg would set up the
+-        # template to emit reasoning tokens while the parser ignores them
+-        # (literal ``<think>`` markers leak into the assistant text).
+-        config = self.template_manager.reasoning_config
+-        read_side_supported = toggle_param is not None and (
+-            config is None or config.default_enabled is not None
+-        )
+-        if not read_side_supported:
+-            if not enabled:
+-                return
+-            raise ValueError(
+-                f"Anthropic thinking is not supported for reasoning parser "
+-                f"'{self.reasoning_parser}'"
+-            )
+-
+-        chat_template_kwargs = dict(request.chat_template_kwargs or {})
+-        chat_template_kwargs[toggle_param] = enabled
+-        request.chat_template_kwargs = chat_template_kwargs
++        self._reasoning_settings().apply_reasoning_enabled(request, enabled)
+
+     def _get_reasoning_from_request(self, request: ChatCompletionRequest) -> bool:
+-        """Determine whether reasoning mode should be enabled for this request.
+-
+-        NOTE: This is predefined based on model's chat template
+-        """
+-        if not self.reasoning_parser:
+-            return False
+-
+-        if self.reasoning_parser == "iquest_q1":
+-            return IQuestQ1ReasoningDetector.thinking_enabled(
+-                request.chat_template_kwargs or {}
+-            )
+-
+-        if self.reasoning_parser == "minimax-m3":
+-            # M3 template prefills <mm:think> for thinking_mode=enabled, so it never
+-            # appears in output and reasoning must be forced. Mirrors reasoning_parser.py.
+-            return (request.chat_template_kwargs or {}).get(
+-                "thinking_mode"
+-            ) == "enabled"
+-
+-        if self.reasoning_parser == "hunyuan":
+-            config = self.template_manager.reasoning_config
+-            if config is not None and config.special_case == "hunyuan_effort":
+-                return request.reasoning_effort not in ("none", "no_think")
+-            # Hy3-preview template emits no <think> when reasoning_effort is
+-            # "no_think" / "none" / unset; forcing reasoning would route all
+-            # output into reasoning_content.
+-            return request.reasoning_effort not in (None, "none", "no_think")
+-
+-        config = self.template_manager.reasoning_config
+-        if config is None:
+-            # Fallback to parser-level defaults when template toggle config
+-            # cannot be inferred (e.g., parser-only <think> templates).
+-            mode = (
+-                self._reasoning_detector.reasoning_default
+-                if self._reasoning_detector is not None
+-                else None
+-            )
+-            if mode is None:
+-                return False
+-            if mode == "always":
+-                return True
+-            if mode == "mistral":
+-                return (
+-                    request.reasoning_effort is not None
+-                    and request.reasoning_effort != "none"
+-                )
+-            if mode in ("thinking", "enable_thinking"):
+-                return (
+-                    not request.chat_template_kwargs
+-                    or request.chat_template_kwargs.get(mode) is not False
+-                )
+-            if mode in ("explicit_thinking", "explicit_enable_thinking"):
+-                toggle = mode.replace("explicit_", "")
+-                return (
+-                    request.chat_template_kwargs is not None
+-                    and request.chat_template_kwargs.get(toggle) is True
+-                )
+-            logger.warning(
+-                "Unknown reasoning_default mode '%s', defaulting to reasoning disabled",
+-                mode,
+-            )
+-            return False
+-
+-        if config.special_case == "always":
+-            return True
+-
+-        if config.special_case == "mistral":
+-            return (
+-                request.reasoning_effort is not None
+-                and request.reasoning_effort != "none"
+-            )
+-
+-        if config.toggle_param is None or config.default_enabled is None:
+-            return False
+-
+-        if config.default_enabled:
+-            return (
+-                not request.chat_template_kwargs
+-                or request.chat_template_kwargs.get(config.toggle_param) is not False
+-            )
+-        return (
+-            request.chat_template_kwargs is not None
+-            and request.chat_template_kwargs.get(config.toggle_param) is True
+-        )
++        return self._reasoning_settings().is_enabled(request)
+
+     async def _process_tool_call_stream(
+         self,
 diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
 index 07cc4da..c573c04 100644
 --- a/python/sglang/srt/multimodal/processors/qwen_vl.py

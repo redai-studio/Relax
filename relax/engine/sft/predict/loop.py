@@ -19,7 +19,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from relax.engine.sft.dataset.chat_template import _merge_per_sample_kwargs, _to_chat_messages
+from relax.engine.sft.dataset.chat_template import _to_chat_messages
 from relax.engine.sft.dataset.glm_chat_template_patch import (
     align_glm_tool_media,
     has_reorderable_tool_media,
@@ -29,6 +29,7 @@ from relax.engine.sft.dataset.glm_chat_template_patch import (
 )
 from relax.engine.sft.dataset.sample import CanonicalSample
 from relax.engine.sft.runtime import resolve_sft_split_indices
+from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.data.data_utils import collect_message_multimodal_data
 from relax.utils.logging_utils import get_logger
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
@@ -40,6 +41,12 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+
+
+def _predict_thinking_kwargs(template_kwargs: dict | None) -> dict:
+    # Predict uses the checkpoint's generation template, independent of SFT-only rendering options.
+    keys = (*THINKING_KEYS, "reasoning_effort", "thinking_effort")
+    return {key: value for key, value in (template_kwargs or {}).items() if key in keys}
 
 
 def _build_multimodal_inputs(sample: CanonicalSample) -> dict | None:
@@ -114,6 +121,7 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
     tokenizer = AutoTokenizer.from_pretrained(config.hf_checkpoint, trust_remote_code=True)
     apply_chat_template_kwargs = getattr(config, "apply_chat_template_kwargs", None)
     shared_template_kwargs = apply_chat_template_kwargs or {}
+    thinking_defaults = _predict_thinking_kwargs(shared_template_kwargs)
     shared_template = shared_template_kwargs.get("chat_template") or getattr(tokenizer, "chat_template", None)
     if isinstance(shared_template, str) and patch_glm53_thinking_template(shared_template) is not None:
         validate_glm53_enable_thinking(shared_template_kwargs)
@@ -184,10 +192,11 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
                 continue
             prompt_msgs, reference = split_prompt_and_reference(sample)
             try:
-                sample_kwargs = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
-                template = sample_kwargs.get("chat_template") or getattr(tokenizer, "chat_template", None)
-                patch_result = try_patch_glm53_chat_template(sample, template, sample_kwargs)
-                template_kwargs = {}
+                per_sample = sample.metadata.get("apply_chat_template_kwargs") or {}
+                template = per_sample.get("chat_template", shared_template_kwargs.get("chat_template")) or getattr(
+                    tokenizer, "chat_template", None
+                )
+                patch_result = try_patch_glm53_chat_template(sample, template, shared_template_kwargs)
                 if patch_result is not None:
                     prompt_msgs = _to_chat_messages(sample)[: len(prompt_msgs)]
                     template_kwargs = dict(
@@ -195,6 +204,13 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
                         chat_template=patch_result.template,
                         continue_final_message=False,
                         return_assistant_tokens_mask=False,
+                    )
+                else:
+                    template_kwargs = merge_chat_template_kwargs(
+                        thinking_defaults,
+                        _predict_thinking_kwargs(per_sample),
+                        tokenizer=tokenizer,
+                        tools=sample.tools,
                     )
                 template_kwargs.update(tools=sample.tools, tokenize=False, add_generation_prompt=True)
                 prompt = tokenizer.apply_chat_template(prompt_msgs, **template_kwargs)

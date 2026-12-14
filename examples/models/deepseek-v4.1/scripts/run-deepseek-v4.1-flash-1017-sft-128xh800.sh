@@ -70,7 +70,6 @@ PERF_ARGS=(
     --sequence-parallel
     --allgather-cp
     --cp-partition-mode contiguous
-    --empty-unused-memory-level 1
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 1
