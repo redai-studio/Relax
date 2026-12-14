@@ -43,6 +43,7 @@ def _args(**overrides):
         "rollout_external": False,
         "debug_train_only": False,
         "load_debug_rollout_data": None,
+        "use_rollout_routing_replay": False,
         "use_agentic_rollout": False,
     }
     values.update(overrides)

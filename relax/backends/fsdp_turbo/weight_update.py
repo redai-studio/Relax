@@ -251,7 +251,7 @@ class FSDPTurboUpdateWeight:
         self._call_engines("begin_weight_update")
 
         device = make_current_torch_device()
-        buffer_size_bytes = int(getattr(self.args, "update_weight_buffer_size", 1024**3) or (1024**3))
+        buffer_size_bytes = int(self.args.update_weight_buffer_size or (1024**3))
         hf_config = getattr(getattr(self.model, "model", self.model), "config", None)
         text_config = getattr(hf_config, "text_config", hf_config)
         num_ple_shards = int(getattr(text_config, "split_ngram_parts", getattr(hf_config, "split_ngram_parts", 512)))

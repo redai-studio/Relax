@@ -353,6 +353,7 @@ def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_mod
         seed=1,
         sglang_dp_size=1,
         sglang_pp_size=1,
+        use_shard_p2p_weight_sync=False,
         sglang_ep_size=1,
         sglang_router_ip=None,
         sglang_router_port=None,
@@ -367,6 +368,7 @@ def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_mod
         fp16=False,
         optimize_routing_replay=False,
         warm_hf_checkpoint_page_cache=False,
+        qwen_ple_skip_frozen_sync=False,
     )
     overrides = {"model_path": str(reward)}
     if reward_type == "deepseek_v41":
@@ -520,6 +522,7 @@ def test_skipped_weights_survive_rollout_offload_configuration(monkeypatch, sgla
         seed=42,
         offload_rollout=True,
         sglang_pp_size=1,
+        use_shard_p2p_weight_sync=False,
         sglang_dp_size=1,
         sglang_ep_size=1,
         use_rollout_routing_replay=False,
@@ -886,6 +889,7 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
         seed=42,
         offload_rollout=True,
         sglang_pp_size=1,
+        use_shard_p2p_weight_sync=False,
         sglang_dp_size=1,
         sglang_ep_size=1,
         use_rollout_routing_replay=False,
@@ -893,6 +897,7 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
         sglang_disable_shared_experts_fusion=False,
         sglang_enforce_shared_experts_fusion=enforce,
         use_rollout_indexer_replay=False,
+        qwen_ple_skip_frozen_sync=False,
     )
 
     result, _ = module._compute_server_args(
@@ -922,11 +927,13 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         seed=42,
         offload_rollout=True,
         sglang_pp_size=1,
+        use_shard_p2p_weight_sync=False,
         sglang_dp_size=1,
         sglang_ep_size=1,
         use_rollout_routing_replay=False,
         fp16=False,
         use_rollout_indexer_replay=False,
+        qwen_ple_skip_frozen_sync=False,
         colocate=True,
     )
     result, _ = module._compute_server_args(
@@ -971,12 +978,14 @@ def test_policy_pd_routing_replay_accepts_configured_topology(monkeypatch, sglan
         seed=42,
         offload_rollout=True,
         sglang_pp_size=1,
+        use_shard_p2p_weight_sync=False,
         sglang_dp_size=1,
         sglang_ep_size=1,
         use_rollout_routing_replay=True,
         sglang_disaggregation_mode=None,
         fp16=False,
         use_rollout_indexer_replay=False,
+        qwen_ple_skip_frozen_sync=False,
     )
     result, _ = module._compute_server_args(
         args,
@@ -1110,10 +1119,13 @@ def _compute_engine_server_args(
         seed=42,
         offload_rollout=True,
         sglang_pp_size=1,
+        use_shard_p2p_weight_sync=False,
         sglang_dp_size=1,
         sglang_ep_size=1,
         use_rollout_routing_replay=False,
         fp16=False,
+        qwen_ple_skip_frozen_sync=False,
+        colocate=False,
         sglang_mm_feature_transport=parsed.sglang_mm_feature_transport,
         sglang_device=getattr(parsed, "sglang_device", None),
     )

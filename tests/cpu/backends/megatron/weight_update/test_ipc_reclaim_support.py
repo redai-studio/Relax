@@ -64,7 +64,13 @@ def local_actor(sync, monkeypatch):
     updater.weight_version = 0
     updater.weights_getter = lambda: {}
     updater.rollout_engines, updater.distributed_rollout_engines = [], []
-    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=2, colocate=True, offload_train=False)
+    updater.args = SimpleNamespace(
+        rollout_num_gpus_per_engine=2,
+        colocate=True,
+        offload_train=False,
+        train_backend="megatron",
+        qwen_ple_skip_frozen_sync=False,
+    )
     updater._hf_weight_iterator = SimpleNamespace(
         param_filter=WeightSyncFilter(updater.args, []),
         get_hf_weight_chunks=lambda _: iter([[("weight", object())]]),
@@ -156,6 +162,7 @@ def test_partial_colocate_skips_reclaim_when_an_actor_lacks_cuda(sync, local_act
     "protocol",
     [
         {"use_distribute": True},
+        {"_use_shard_p2p": True},
         {"actor_weight_retention_enabled": True},
         {"_route_experts": True},
         {"lora_enabled": True, "lora_adapter_mode": True},

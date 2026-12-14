@@ -1,0 +1,821 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+"""Bounded double-buffered GPU StagingPool, NIXL link, and 5-stage Ping-Pong
+engine.
+
+Hard invariants:
+1. All staging buffers (`h2d_buf[2]`, `tx_buf[2]`, `rx_buf[2]`) AND the Triton 2D
+   descriptor buffer (`static_meta`) are allocated ONCE inside `TMS.disable()`.
+2. ZERO dynamic GPU tensor allocations inside `TMS.disable()` on steady-state steps
+   (eliminates the +64 MiB/cycle PyTorch CachingAllocator x TMS drift).
+3. ZERO per-tensor `ibv_reg_mr` on SGLang parameters; only `tx_buf[2]` and `rx_buf[2]`
+   are registered once at startup using scoped UCX backend config
+   (`RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda`).
+4. Single-thread non-blocking Ping-Pong state machine driven by CUDA Event `.query()`
+   and 8-byte NIXL `notif` messages (`struct.pack("<II", version, slot_id)`).
+"""
+
+from __future__ import annotations
+
+import base64
+import collections
+import os
+import struct
+import time
+import uuid
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
+from multiprocessing import shared_memory
+from typing import Any
+
+import torch
+from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
+
+from .common import IPC_DTYPES
+from .schedule import DEFAULT_SLOT_BYTES, RectOp, TransferSlot
+
+
+_NOTIF_STRUCT = struct.Struct("<II")  # (version: uint32, slot_id: uint32)
+_DEFAULT_MAX_STATIC_RECTS = 16384  # 16384 * 7 * 8B = 917 KiB pre-allocated GPU meta
+
+
+def _tms_disable_ctx() -> AbstractContextManager:
+    """Return `torch_memory_saver.disable()` only when TMS is actively
+    capturing.
+
+    SGLang allocates weights inside explicit `region()` blocks (so outside
+    `region()`, `tms_get_interesting_region()` is already False), and Actor
+    enters `disable_during_update()` before calling `update_weights()`. Calling
+    `disable()` when already inactive triggers TMS's internal assertion;
+    returning `nullcontext()` cleanly allocates outside TMS.
+    """
+    if "torch_memory_saver" not in os.environ.get("LD_PRELOAD", ""):
+        return nullcontext()
+    from torch_memory_saver import torch_memory_saver
+
+    if not getattr(torch_memory_saver, "enabled", False):
+        return nullcontext()
+    impl = getattr(torch_memory_saver, "_impl", None)
+    if impl is None:
+        return nullcontext()
+    cdll = getattr(getattr(impl, "_binary_wrapper", None), "cdll", None)
+    if cdll is not None and hasattr(cdll, "tms_get_interesting_region"):
+        if not cdll.tms_get_interesting_region():
+            return nullcontext()
+    return torch_memory_saver.disable()
+
+
+def pack_notif(version: int, slot_id: int) -> bytes:
+    return _NOTIF_STRUCT.pack(version & 0xFFFFFFFF, slot_id & 0xFFFFFFFF)
+
+
+def unpack_notif(payload: bytes) -> tuple[int, int]:
+    return _NOTIF_STRUCT.unpack(payload[:8])
+
+
+def _pack_u64(version: int, slot_id: int) -> int:
+    return ((version & 0xFFFFFFFF) << 32) | (slot_id & 0xFFFFFFFF)
+
+
+def _unpack_u64(value: int) -> tuple[int, int]:
+    return (value >> 32) & 0xFFFFFFFF, value & 0xFFFFFFFF
+
+
+class LocalIpcSignalChannel:
+    """Zero-socket, sub-microsecond POSIX shared-memory signal ring for same-
+    host IPC pairs.
+
+    Layout per ``(src_rank, dst_rank)`` link (32 bytes = 2 ping-pong slots, aligned u64):
+    - ``u64[0], u64[1]``: latest ``(version, slot_id)`` signaled ready by Actor for ping 0 / 1
+    - ``u64[2], u64[3]``: latest ``(version, slot_id)`` acknowledged by Rollout for ping 0 / 1
+
+    Because Ping-Pong enforces strict 2-slot backpressure (slot ``s`` never starts until
+    slot ``s - 2`` is ACKed), ping 0 and ping 1 never collide even when Actor issues
+    consecutive slots before Rollout polls.
+    """
+
+    def __init__(self, name: str, *, create: bool) -> None:
+        self.name = name
+        self._owner = create
+        self._shm = shared_memory.SharedMemory(name=name, create=create, size=32)
+        if create:
+            struct.pack_into("<QQQQ", self._shm.buf, 0, 0, 0, 0, 0)
+        self._last_ready_seen = [0, 0]
+        self._last_ack_seen = [0, 0]
+
+    def signal_ready(self, version: int, slot_id: int) -> None:
+        p = slot_id & 1
+        struct.pack_into("<Q", self._shm.buf, p * 8, _pack_u64(version, slot_id + 1))
+
+    def poll_ready(self) -> list[tuple[int, int]]:
+        events: list[tuple[int, int]] = []
+        for p in (0, 1):
+            val = struct.unpack_from("<Q", self._shm.buf, p * 8)[0]
+            if val != 0 and val != self._last_ready_seen[p]:
+                self._last_ready_seen[p] = val
+                ver, sid_plus_one = _unpack_u64(val)
+                events.append((ver, sid_plus_one - 1))
+        return events
+
+    def signal_ack(self, version: int, slot_id: int) -> None:
+        p = slot_id & 1
+        struct.pack_into("<Q", self._shm.buf, 16 + p * 8, _pack_u64(version, slot_id + 1))
+
+    def poll_ack(self) -> list[tuple[int, int]]:
+        events: list[tuple[int, int]] = []
+        for p in (0, 1):
+            val = struct.unpack_from("<Q", self._shm.buf, 16 + p * 8)[0]
+            if val != 0 and val != self._last_ack_seen[p]:
+                self._last_ack_seen[p] = val
+                ver, sid_plus_one = _unpack_u64(val)
+                events.append((ver, sid_plus_one - 1))
+        return events
+
+    def close(self) -> None:
+        self._shm.close()
+        if self._owner:
+            try:
+                self._shm.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def export_ipc_buffer(tensor: torch.Tensor) -> dict[str, Any]:
+    """Export one permanent CUDA IPC handle for a contiguous 2D staging
+    buffer."""
+    if not tensor.is_cuda or not tensor.is_contiguous() or tensor.ndim != 2:
+        raise ValueError("Staging IPC export requires a contiguous 2D CUDA tensor")
+    rebuild, args = reduce_tensor(tensor.detach())
+    if rebuild is not rebuild_cuda_tensor or len(args) != 15 or args[10]:
+        raise RuntimeError("Unsupported PyTorch CUDA IPC reduction protocol")
+    return {
+        "shape": list(args[1]),
+        "stride": list(args[2]),
+        "dtype": str(tensor.dtype),
+        "offset": args[3],
+        "storage_size": args[8],
+        "storage_offset": args[9],
+        "handle": base64.b64encode(args[7]).decode(),
+        "ref_handle": base64.b64encode(args[11]).decode(),
+        "ref_offset": args[12],
+        "event": base64.b64encode(args[13]).decode(),
+        "event_sync": args[14],
+    }
+
+
+def import_ipc_buffer(payload: Mapping[str, Any], device_index: int) -> torch.Tensor:
+    """Map an Actor's permanent staging buffer directly into the consumer GPU
+    context."""
+    dtype = IPC_DTYPES[payload["dtype"]]
+    return rebuild_cuda_tensor(
+        torch.Tensor,
+        tuple(payload["shape"]),
+        tuple(payload["stride"]),
+        payload["offset"],
+        torch.storage.TypedStorage,
+        dtype,
+        device_index,
+        base64.b64decode(payload["handle"]),
+        payload["storage_size"],
+        payload["storage_offset"],
+        False,
+        base64.b64decode(payload["ref_handle"]),
+        payload["ref_offset"],
+        base64.b64decode(payload["event"]),
+        payload["event_sync"],
+    )
+
+
+_UCX_ENGINE_CONFIG = "RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda"
+
+
+def create_nixl_agent(name_prefix: str) -> Any:
+    """Instantiate a NIXL UCX agent with scoped backend config (no `os.environ`
+    mutation).
+
+    Passes ``RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda`` via NIXL's backend
+    ``engine_config`` so other modules in Actor/Rollout are untouched, explicit
+    ``UCX_*`` environment overrides are still respected by NIXL, and UCX's
+    GDAKI (``rc_gda``) transport does not retain primary CUDA contexts on
+    sibling NUMA-local GPUs in multi-GPU colocate processes.
+    """
+    from nixl._api import nixl_agent, nixl_agent_config, nixl_thread_sync_t
+
+    agent = nixl_agent(
+        f"{name_prefix}-{uuid.uuid4().hex[:10]}",
+        nixl_agent_config(backends=[], sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_STRICT),
+    )
+    if "UCX" not in agent.get_plugin_list():
+        raise RuntimeError("NIXL UCX backend is required for Shard P2P")
+    agent.create_backend("UCX", {"engine_config": _UCX_ENGINE_CONFIG})
+    return agent
+
+
+def group_rects_cpu(
+    rects: Sequence[RectOp],
+    src_ptrs: Mapping[str, int],
+    dst_ptrs: Mapping[str, int],
+) -> dict[tuple[int, int, int], torch.Tensor]:
+    """Group RectOps into CPU int64 descriptor tensors ready for
+    `static_meta.copy_()`.
+
+    Grouping by ``(elements, columns, itemsize)`` ensures zero padded
+    rectangles inside `rectangle_kernel.launch()`.
+    """
+    grouped: dict[tuple[int, int, int], list[list[int]]] = defaultdict(list)
+    for op in rects:
+        itemsize = op.itemsize
+        cols = op.row_bytes // itemsize
+        elems = op.rows * cols
+        grouped[(elems, cols, itemsize)].append(
+            [
+                src_ptrs[op.src_key],
+                dst_ptrs[op.dst_key],
+                op.src_offset // itemsize,
+                op.dst_offset // itemsize,
+                cols,
+                op.src_stride // itemsize,
+                op.dst_stride // itemsize,
+            ]
+        )
+    return {key: torch.tensor(rows, dtype=torch.int64, device="cpu") for key, rows in grouped.items()}
+
+
+def launch_static_rects(
+    cpu_groups: Mapping[tuple[int, int, int], torch.Tensor],
+    static_meta: torch.Tensor,
+    stream: torch.cuda.Stream | None = None,
+    *,
+    verify: bool = False,
+    grouped_ops: Mapping[tuple[int, int, int], Sequence[RectOp]] | None = None,
+) -> list[str]:
+    """Execute 2D batched copies using pre-allocated `static_meta` (ZERO GPU
+    allocs in steady state; optional Triton bit-exact `verify=True` audit)."""
+    from .rectangle_kernel import BLOCK_SIZE, launch
+
+    max_rows = static_meta.shape[0]
+    mismatches: list[str] = []
+    ctx = torch.cuda.stream(stream) if stream is not None else nullcontext()
+    with ctx:
+        for key, cpu_desc in cpu_groups.items():
+            elements, columns, itemsize = key
+            total = cpu_desc.shape[0]
+            tiles_per_rect = (elements + BLOCK_SIZE - 1) // BLOCK_SIZE
+            for start in range(0, total, max_rows):
+                end = min(total, start + max_rows)
+                count = end - start
+                view = static_meta[:count]
+                view.copy_(cpu_desc[start:end], non_blocking=False)
+                if not verify:
+                    launch(view, elements, columns, itemsize=itemsize)
+                else:
+                    checks = torch.ones((count, tiles_per_rect), dtype=torch.int32, device=static_meta.device)
+                    launch(view, elements, columns, checks=checks.reshape(-1), itemsize=itemsize)
+                    if checks.any().item():
+                        bad_local = checks.any(dim=1).nonzero(as_tuple=False).flatten().tolist()
+                        ops = grouped_ops.get(key) if grouped_ops is not None else None
+                        for idx in bad_local[:10]:
+                            if ops is not None and start + idx < len(ops):
+                                op = ops[start + idx]
+                                mismatches.append(
+                                    f"{op.dst_key}@off={op.dst_offset}(rows={op.rows},row_bytes={op.row_bytes})"
+                                )
+                            else:
+                                mismatches.append(f"rect[{key}][{start + idx}]")
+    return mismatches
+
+
+def apply_rects_cpu(
+    rects: Sequence[RectOp],
+    src_tensors: Mapping[str, torch.Tensor],
+    dst_tensors: Mapping[str, torch.Tensor],
+) -> None:
+    """Pure-CPU reference implementation of `RectOp` copies (used in CPU unit
+    tests)."""
+    for op in rects:
+        src_u8 = src_tensors[op.src_key].contiguous().reshape(-1).view(torch.uint8)
+        dst_u8 = dst_tensors[op.dst_key].contiguous().reshape(-1).view(torch.uint8)
+        for row in range(op.rows):
+            s0 = op.src_offset + row * op.src_stride
+            d0 = op.dst_offset + row * op.dst_stride
+            dst_u8[d0 : d0 + op.row_bytes].copy_(src_u8[s0 : s0 + op.row_bytes])
+
+
+class StagingPool:
+    """Persistent bounded double-buffered GPU staging memory for one Actor or
+    Rollout rank.
+
+    Allocated ONCE inside `torch_memory_saver.disable()` so:
+    - Actor & Rollout keep native TMS enabled;
+    - SGLang target weights are never registered with `ibv_reg_mr`;
+    - Steady-state weight sync performs ZERO dynamic GPU allocations.
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        *,
+        slot_bytes: int = DEFAULT_SLOT_BYTES,
+        allocate_h2d: bool = False,
+        allocate_tx: bool = False,
+        allocate_rx: bool = False,
+        max_static_rects: int = _DEFAULT_MAX_STATIC_RECTS,
+        agent_prefix: str = "relax-sp2p",
+    ) -> None:
+        self.device = device
+        self.slot_bytes = slot_bytes
+        self.h2d_buf: torch.Tensor | None = None
+        self.tx_bufs: list[torch.Tensor] = []
+        self.rx_bufs: list[torch.Tensor] = []
+        self.static_meta: torch.Tensor | None = None
+        self.agent: Any = None
+        self._registrations: list[Any] = []
+        self._peer_names: dict[int, str] = {}
+        self._peer_meta_b64: dict[int, str] = {}
+        self._peer_rx_ptrs: dict[int, tuple[int, int, int]] = {}  # dst_rank -> (ptr0, ptr1, dev_idx)
+        self._reusable_handles: dict[tuple[int, int, int, int, int], Any] = {}
+        self._handle_reuse_ok: bool | None = None
+        self.imported_ipc_bufs: dict[int, torch.Tensor] = {}  # same-host src_rank -> mapped (2, slot_bytes)
+
+        with _tms_disable_ctx():
+            if device.type == "cuda" and (allocate_h2d or allocate_tx or allocate_rx):
+                torch.cuda.set_device(device)
+                self.static_meta = torch.empty((2, max_static_rects, 7), dtype=torch.int64, device=device)
+            if allocate_h2d:
+                self.h2d_buf = torch.empty((2, slot_bytes), dtype=torch.uint8, device=device)
+            if allocate_tx:
+                self.tx_bufs = [torch.empty(slot_bytes, dtype=torch.uint8, device=device) for _ in range(2)]
+            if allocate_rx:
+                self.rx_bufs = [torch.empty(slot_bytes, dtype=torch.uint8, device=device) for _ in range(2)]
+            if (allocate_tx or allocate_rx) and device.type == "cuda":
+                self.agent = create_nixl_agent(agent_prefix)
+                for buf in self.tx_bufs:
+                    self._registrations.append(self.agent.register_memory(buf))
+                for buf in self.rx_bufs:
+                    self._registrations.append(self.agent.register_memory(buf))
+
+    def endpoint_metadata(self) -> dict[str, Any]:
+        """Serialize fixed buffer metadata once at session setup (never per
+        step)."""
+        return {
+            "slot_bytes": self.slot_bytes,
+            "device_index": self.device.index if self.device.type == "cuda" else -1,
+            "rx_ptrs": [b.data_ptr() for b in self.rx_bufs],
+            "agent_metadata": (
+                base64.b64encode(self.agent.get_agent_metadata()).decode() if self.agent is not None else ""
+            ),
+        }
+
+    def export_h2d_ipc(self) -> dict[str, Any]:
+        """Export one fresh CUDA IPC handle for `h2d_buf` (call once per local
+        consumer)."""
+        if self.h2d_buf is None:
+            raise RuntimeError("StagingPool has no h2d_buf to export")
+        return export_ipc_buffer(self.h2d_buf)
+
+    def import_source_ipc(self, src_rank: int, payload: Mapping[str, Any]) -> None:
+        if self.device.type != "cuda":
+            raise RuntimeError("CUDA IPC import requires a CUDA StagingPool")
+        self.imported_ipc_bufs[src_rank] = import_ipc_buffer(payload, self.device.index)
+
+    def _peer_name_lookup(self) -> dict[Any, int]:
+        """Map both `str` and `bytes` forms of NIXL agent names to peer rank.
+
+        NIXL's `add_remote_agent()` returns `bytes` in some builds while
+        `get_new_notifs()` keys its returned dict by `str`.
+        """
+        lookup: dict[Any, int] = {}
+        for rank, name in self._peer_names.items():
+            lookup[name] = rank
+            if isinstance(name, (bytes, bytearray)):
+                lookup[name.decode("utf-8")] = rank
+            elif isinstance(name, str):
+                lookup[name.encode("utf-8")] = rank
+        return lookup
+
+    def connect_peer(self, peer_rank: int, meta: Mapping[str, Any]) -> None:
+        meta_b64 = meta.get("agent_metadata") or ""
+        if self.agent is None or not meta_b64:
+            return
+        rx_ptrs = meta.get("rx_ptrs") or []
+        new_rx = (int(rx_ptrs[0]), int(rx_ptrs[1]), int(meta["device_index"])) if len(rx_ptrs) == 2 else None
+        if peer_rank in self._peer_names:
+            if self._peer_meta_b64.get(peer_rank) == meta_b64 and self._peer_rx_ptrs.get(peer_rank) == new_rx:
+                return
+            self.disconnect_peer(peer_rank)
+        peer_name = self.agent.add_remote_agent(base64.b64decode(meta_b64))
+        self._peer_names[peer_rank] = peer_name
+        self._peer_meta_b64[peer_rank] = meta_b64
+        if new_rx is not None:
+            self._peer_rx_ptrs[peer_rank] = new_rx
+
+    def disconnect_peer(self, peer_rank: int) -> None:
+        """Isolate and remove a single unhealthy/removed engine without
+        affecting others."""
+        peer_name = self._peer_names.pop(peer_rank, None)
+        self._peer_meta_b64.pop(peer_rank, None)
+        self._peer_rx_ptrs.pop(peer_rank, None)
+        stale_keys = [k for k in self._reusable_handles if k[0] == peer_rank]
+        for key in stale_keys:
+            hdl = self._reusable_handles.pop(key)
+            if self.agent is not None:
+                self.agent.release_xfer_handle(hdl)
+        if peer_name is not None and self.agent is not None:
+            self.agent.remove_remote_agent(peer_name)
+
+    def post_rdma_write(
+        self,
+        dst_rank: int,
+        ping: int,
+        tx_offset: int,
+        rx_offset: int,
+        nbytes: int,
+        *,
+        version: int,
+        slot_id: int,
+    ) -> tuple[Any, bool]:
+        """Post one contiguous NIXL RDMA Write piggybacking the 8-byte
+        `(version, slot_id)` notif."""
+        if self.agent is None:
+            raise RuntimeError("NIXL agent not initialized on StagingPool")
+        peer_name = self._peer_names[dst_rank]
+        rx_ptr0, rx_ptr1, rx_dev = self._peer_rx_ptrs[dst_rank]
+        rx_base = rx_ptr0 if ping == 0 else rx_ptr1
+        src_ptr = self.tx_bufs[ping].data_ptr() + tx_offset
+        dst_ptr = rx_base + rx_offset
+        msg = pack_notif(version, slot_id)
+
+        cache_key = (dst_rank, ping, tx_offset, rx_offset, nbytes)
+        if self._handle_reuse_ok is not False and cache_key in self._reusable_handles:
+            hdl = self._reusable_handles[cache_key]
+            st = self.agent.transfer(hdl, notif_msg=msg)
+            if st not in ("DONE", "PROC"):
+                raise RuntimeError(f"NIXL transfer failed with state={st}")
+            return (None if st == "DONE" else hdl), False
+
+        src_desc = self.agent.get_xfer_descs([(src_ptr, nbytes, self.device.index)], "VRAM")
+        dst_desc = self.agent.get_xfer_descs([(dst_ptr, nbytes, rx_dev)], "VRAM")
+        hdl = self.agent.initialize_xfer("WRITE", src_desc, dst_desc, peer_name, notif_msg=msg)
+        st = self.agent.transfer(hdl)
+        if st not in ("DONE", "PROC"):
+            self.agent.release_xfer_handle(hdl)
+            raise RuntimeError(f"NIXL transfer failed with state={st}")
+        if self._handle_reuse_ok is True:
+            self._reusable_handles[cache_key] = hdl
+            return (None if st == "DONE" else hdl), False
+        if st == "DONE":
+            self.agent.release_xfer_handle(hdl)
+            return None, False
+        return hdl, True
+
+    def close(self) -> None:
+        for peer_rank in list(self._peer_names):
+            self.disconnect_peer(peer_rank)
+        for hdl in self._reusable_handles.values():
+            if self.agent is not None:
+                self.agent.release_xfer_handle(hdl)
+        self._reusable_handles.clear()
+        for reg in self._registrations:
+            if self.agent is not None:
+                self.agent.deregister_memory(reg)
+        self._registrations.clear()
+        self.imported_ipc_bufs.clear()
+
+
+def load_source_chunk_into_buffer(
+    slot: TransferSlot,
+    source_tensors: Mapping[str, torch.Tensor],
+    h2d_view: torch.Tensor,
+    *,
+    stream: torch.cuda.Stream | None = None,
+) -> None:
+    """Copy a slot's contiguous source slices from CPU pinned (or GPU) into
+    `h2d_view`."""
+    ctx = torch.cuda.stream(stream) if stream is not None else nullcontext()
+    with ctx:
+        for param_name, param_off, buf_off, nbytes in slot.source_chunk.param_slices:
+            src_u8 = source_tensors[param_name].contiguous().reshape(-1).view(torch.uint8)
+            h2d_view[buf_off : buf_off + nbytes].copy_(
+                src_u8[param_off : param_off + nbytes],
+                non_blocking=(h2d_view.is_cuda and src_u8.device.type == "cpu"),
+            )
+
+
+def run_sender_slots_gpu(
+    pool: StagingPool,
+    slots: Sequence[TransferSlot],
+    source_tensors: Mapping[str, torch.Tensor],
+    *,
+    version: int,
+    local_signal_send: Any | None = None,
+    local_ack_poll: Any | None = None,
+    timeout_s: float = 120.0,
+) -> None:
+    """Single-thread non-blocking Ping-Pong sender loop (Colocate CPU or Async
+    GPU).
+
+    Maintains strict 2-slot backpressure: slot `s` waits until all local + remote
+    receivers of slot `s - 2` have returned their 8-byte `(version, s - 2)` ACK.
+    """
+    if not slots:
+        return
+    assert pool.static_meta is not None
+    device = pool.device
+    h2d_stream = torch.cuda.Stream(device=device)
+    pack_stream = torch.cuda.Stream(device=device)
+    h2d_done = [torch.cuda.Event() for _ in range(2)]
+
+    # Expected ACKs per slot_id = set of dst_ranks receiving that slot (local + remote)
+    expected_acks: dict[int, set[int]] = {
+        slot.slot_id: set(slot.local_ipc_scatters.keys()) | {w.dst_rank for w in slot.remote_writes} for slot in slots
+    }
+    received_acks: dict[int, set[int]] = defaultdict(set)
+    # Reverse map peer_name -> dst_rank for decoding NIXL ack notifications (handles bytes & str keys)
+    peer_name_to_rank = pool._peer_name_lookup()
+
+    inflight_xfers: list[list[tuple[Any, bool]]] = [[], []]
+    packing: list[tuple[TransferSlot, torch.cuda.Event] | None] = [None, None]
+    next_idx = 0
+    total_slots = len(slots)
+    deadline = time.monotonic() + timeout_s
+
+    def slot_fully_acked(slot_id: int) -> bool:
+        return expected_acks[slot_id].issubset(received_acks[slot_id])
+
+    while any(not slot_fully_acked(s.slot_id) for s in slots) or any(inflight_xfers[0] or inflight_xfers[1]):
+        if time.monotonic() > deadline:
+            pending = [s.slot_id for s in slots if not slot_fully_acked(s.slot_id)]
+            raise TimeoutError(f"Shard P2P sender timed out at v={version}, pending_slots={pending[:8]}")
+
+        # 1. Drain remote 8B NIXL ACKs
+        if pool.agent is not None:
+            for sender_name, msgs in pool.agent.get_new_notifs().items():
+                dst_rank = peer_name_to_rank.get(sender_name)
+                if dst_rank is None:
+                    continue
+                for msg in msgs:
+                    rver, rslot = unpack_notif(msg)
+                    if rver == (version & 0xFFFFFFFF):
+                        received_acks[rslot].add(dst_rank)
+
+        # 2. Drain same-node IPC ACKs
+        if local_ack_poll is not None:
+            for dst_rank, rver, rslot in local_ack_poll():
+                if rver == version:
+                    received_acks[rslot].add(dst_rank)
+
+        # 3. Poll in-flight NIXL RDMA transfers
+        for p in (0, 1):
+            if not inflight_xfers[p]:
+                continue
+            still_running = []
+            for hdl, owned in inflight_xfers[p]:
+                st = pool.agent.check_xfer_state(hdl)
+                if st == "DONE":
+                    if owned:
+                        pool.agent.release_xfer_handle(hdl)
+                elif st == "PROC":
+                    still_running.append((hdl, owned))
+                else:
+                    raise RuntimeError(f"NIXL transfer failed with state={st}")
+            inflight_xfers[p] = still_running
+
+        # 4. If a GPU H2D/Pack finished -> fire local IPC signal + remote NIXL writes
+        for p in (0, 1):
+            if packing[p] is not None and not inflight_xfers[p]:
+                slot, ev = packing[p]
+                if ev.query():
+                    packing[p] = None
+                    if slot.local_ipc_scatters and local_signal_send is not None:
+                        local_signal_send(version, slot.slot_id, sorted(slot.local_ipc_scatters.keys()))
+                    for pw in slot.remote_writes:
+                        hdl, owned = pool.post_rdma_write(
+                            pw.dst_rank,
+                            p,
+                            pw.tx_offset,
+                            pw.rx_offset,
+                            pw.nbytes,
+                            version=version,
+                            slot_id=slot.slot_id,
+                        )
+                        if hdl is not None:
+                            inflight_xfers[p].append((hdl, owned))
+
+        # 5. Launch next slot H2D + Triton 2D Pack when buffer p is free & (s - 2) acked
+        if next_idx < total_slots:
+            slot = slots[next_idx]
+            p = slot.slot_id & 1
+            prev_ready = next_idx < 2 or slot_fully_acked(slots[next_idx - 2].slot_id)
+            if prev_ready and not inflight_xfers[p] and packing[p] is None:
+                next_idx += 1
+                # Determine if any source param in this chunk lives on CPU (Colocate) or GPU (Async)
+                uses_h2d = pool.h2d_buf is not None and (
+                    bool(slot.local_ipc_scatters)
+                    or any(
+                        source_tensors[name].device.type != "cuda" for name, _, _, _ in slot.source_chunk.param_slices
+                    )
+                )
+                if uses_h2d:
+                    load_source_chunk_into_buffer(slot, source_tensors, pool.h2d_buf[p], stream=h2d_stream)
+                    h2d_done[p].record(h2d_stream)
+                    with torch.cuda.stream(pack_stream):
+                        pack_stream.wait_event(h2d_done[p])
+                        if slot.remote_packs:
+                            src_ptrs = {"h2d_buf": pool.h2d_buf[p].data_ptr()}
+                            dst_ptrs = {"tx_buf": pool.tx_bufs[p].data_ptr()}
+                            groups = group_rects_cpu(slot.remote_packs, src_ptrs, dst_ptrs)
+                            launch_static_rects(groups, pool.static_meta[p], stream=pack_stream)
+                        ev = torch.cuda.Event()
+                        ev.record(pack_stream)
+                else:
+                    # Async GPU live source: skip H2D completely, pack directly from live GPU params
+                    with torch.cuda.stream(pack_stream):
+                        if slot.remote_packs:
+                            src_ptrs = {}
+                            remapped: list[RectOp] = []
+                            # Map h2d_buf offsets back to live GPU parameter pointers directly
+                            slice_lookup = slot.source_chunk.param_slices
+                            for op in slot.remote_packs:
+                                matched = None
+                                for pname, poff, boff, nbytes in slice_lookup:
+                                    if boff <= op.src_offset < boff + nbytes:
+                                        matched = (pname, poff + (op.src_offset - boff))
+                                        break
+                                if matched is None:
+                                    raise RuntimeError(f"Could not map live GPU slice for {op}")
+                                pname, live_off = matched
+                                src_ptrs[pname] = source_tensors[pname].data_ptr()
+                                remapped.append(
+                                    RectOp(
+                                        src_key=pname,
+                                        dst_key="tx_buf",
+                                        src_offset=live_off,
+                                        dst_offset=op.dst_offset,
+                                        rows=op.rows,
+                                        row_bytes=op.row_bytes,
+                                        src_stride=op.src_stride,
+                                        dst_stride=op.dst_stride,
+                                        itemsize=op.itemsize,
+                                    )
+                                )
+                            groups = group_rects_cpu(remapped, src_ptrs, {"tx_buf": pool.tx_bufs[p].data_ptr()})
+                            launch_static_rects(groups, pool.static_meta[p], stream=pack_stream)
+                        ev = torch.cuda.Event()
+                        ev.record(pack_stream)
+                packing[p] = (slot, ev)
+
+    pack_stream.synchronize()
+
+
+def run_receiver_slots_gpu(
+    pool: StagingPool,
+    slots: Sequence[TransferSlot],
+    dst_rank: int,
+    target_params: Mapping[str, torch.Tensor],
+    *,
+    version: int,
+    local_signal_poll: Any | None = None,
+    local_ack_send: Any | None = None,
+    timeout_s: float = 120.0,
+    verify: bool = False,
+) -> None:
+    """Single-thread non-blocking receiver loop (0 ibv_reg_mr, 0 dynamic GPU
+    allocs).
+
+    Refreshes current SGLang parameter `data_ptr()` map once (~0.01 ms),
+    receives same-node IPC signals and cross-node 8B NIXL notifs, scatters via
+    pre-allocated `static_meta`, and returns 8B ACKs upon CUDA event
+    completion.
+    """
+    if not slots:
+        return
+    assert pool.static_meta is not None
+    device = pool.device
+    scatter_stream = torch.cuda.Stream(device=device)
+
+    # Refresh live SGLang target data_ptr() ONCE per step (~0.01 ms, 0 ibv_reg_mr!)
+    dst_ptrs = {name: tensor.data_ptr() for name, tensor in target_params.items()}
+    slot_lookup: dict[tuple[int, int], TransferSlot] = {(s.src_rank, s.slot_id): s for s in slots}
+    peer_name_to_rank = pool._peer_name_lookup()
+
+    expected_count = len(slots)
+    completed: set[tuple[int, int]] = set()
+    pending_scatters: collections.deque[tuple[int, int, bool, torch.cuda.Event]] = collections.deque()
+    verify_failures: list[str] = []
+    deadline = time.monotonic() + timeout_s
+
+    def launch_slot_scatter(src_rank: int, slot_id: int, is_local: bool) -> None:
+        slot = slot_lookup[(src_rank, slot_id)]
+        p = slot_id & 1
+        if is_local:
+            rects = slot.local_ipc_scatters[dst_rank]
+            src_ptrs = {"h2d_buf": pool.imported_ipc_bufs[src_rank][p].data_ptr()}
+        else:
+            rects = slot.remote_scatters[dst_rank]
+            src_ptrs = {"rx_buf": pool.rx_bufs[p].data_ptr()}
+        groups = group_rects_cpu(rects, src_ptrs, dst_ptrs)
+        ops_by_key: dict[tuple[int, int, int], list[RectOp]] | None = None
+        if verify:
+            ops_by_key = defaultdict(list)
+            for op in rects:
+                cols = op.row_bytes // op.itemsize
+                ops_by_key[(op.rows * cols, cols, op.itemsize)].append(op)
+        with torch.cuda.stream(scatter_stream):
+            bad = launch_static_rects(
+                groups, pool.static_meta[p], stream=scatter_stream, verify=verify, grouped_ops=ops_by_key
+            )
+            if bad and len(verify_failures) < 32:
+                verify_failures.extend(bad[: 32 - len(verify_failures)])
+            ev = torch.cuda.Event()
+            ev.record(scatter_stream)
+        pending_scatters.append((src_rank, slot_id, is_local, ev))
+
+    while len(completed) < expected_count:
+        if time.monotonic() > deadline:
+            raise TimeoutError(
+                f"Shard P2P receiver rank={dst_rank} timed out at v={version}: {len(completed)}/{expected_count}"
+            )
+
+        # 1. Poll finished GPU scatters -> send 8B ACK immediately
+        while pending_scatters and pending_scatters[0][3].query():
+            src_rank, slot_id, is_local, _ = pending_scatters.popleft()
+            if is_local:
+                if local_ack_send is not None:
+                    local_ack_send(src_rank, dst_rank, version, slot_id)
+            else:
+                pool.agent.send_notif(pool._peer_names[src_rank], pack_notif(version, slot_id))
+            completed.add((src_rank, slot_id))
+
+        # 2. Poll incoming cross-node 8B NIXL notifs
+        if pool.agent is not None:
+            for sender_name, msgs in pool.agent.get_new_notifs().items():
+                src_rank = peer_name_to_rank.get(sender_name)
+                if src_rank is None:
+                    continue
+                for msg in msgs:
+                    rver, rslot = unpack_notif(msg)
+                    if rver == (version & 0xFFFFFFFF) and (src_rank, rslot) in slot_lookup:
+                        launch_slot_scatter(src_rank, rslot, is_local=False)
+
+        # 3. Poll incoming same-node IPC slot signals
+        if local_signal_poll is not None:
+            for src_rank, rver, rslot in local_signal_poll():
+                if rver == version and (src_rank, rslot) in slot_lookup:
+                    launch_slot_scatter(src_rank, rslot, is_local=True)
+
+    scatter_stream.synchronize()
+    if verify_failures:
+        raise RuntimeError(
+            f"Shard P2P Triton bit-exact consistency check failed on dst_rank={dst_rank} "
+            f"(v={version}, mismatches={len(verify_failures)}): {verify_failures[:15]}"
+        )
+
+
+def execute_schedule_cpu_sim(
+    schedule_slots_by_src: Mapping[int, Sequence[TransferSlot]],
+    actor_weights: Mapping[int, Mapping[str, torch.Tensor]],
+    rollout_weights: Mapping[int, Mapping[str, torch.Tensor]],
+    slot_bytes: int,
+) -> None:
+    """Bit-exact CPU simulation of the full 5-stage Ping-Pong pipeline (for CPU
+    unit tests).
+
+    Exercises concurrent multi-sender fan-in into each dst's SHARED `2 * slot_bytes`
+    `rx_buf` ring: all senders write their slot `k` into their exclusive RX lane in
+    `rx_buf[dst][k % 2]` BEFORE receivers scatter slot `k`, directly verifying zero
+    write-write lane collisions across concurrent senders.
+    """
+    max_slots = max((len(slots) for slots in schedule_slots_by_src.values()), default=0)
+    h2d_bufs = {src: [torch.zeros(slot_bytes, dtype=torch.uint8) for _ in range(2)] for src in schedule_slots_by_src}
+    tx_bufs = {src: [torch.zeros(slot_bytes, dtype=torch.uint8) for _ in range(2)] for src in schedule_slots_by_src}
+    rx_bufs: dict[int, list[torch.Tensor]] = {}
+
+    for step in range(max_slots):
+        p = step & 1
+        # Phase A: ALL senders concurrently H2D, Pack, and RDMA-write step `step` into shared rx_buf[dst][p]
+        active_slots: list[TransferSlot] = []
+        for src_rank, slots in sorted(schedule_slots_by_src.items()):
+            if step >= len(slots):
+                continue
+            slot = slots[step]
+            active_slots.append(slot)
+            h2d_bufs[src_rank][p].zero_()
+            tx_bufs[src_rank][p].zero_()
+            load_source_chunk_into_buffer(slot, actor_weights[src_rank], h2d_bufs[src_rank][p])
+            if slot.remote_packs:
+                apply_rects_cpu(
+                    slot.remote_packs, {"h2d_buf": h2d_bufs[src_rank][p]}, {"tx_buf": tx_bufs[src_rank][p]}
+                )
+            for pw in slot.remote_writes:
+                dst_rx = rx_bufs.setdefault(
+                    pw.dst_rank, [torch.zeros(slot_bytes, dtype=torch.uint8) for _ in range(2)]
+                )
+                dst_rx[p][pw.rx_offset : pw.rx_offset + pw.nbytes].copy_(
+                    tx_bufs[src_rank][p][pw.tx_offset : pw.tx_offset + pw.nbytes]
+                )
+        # Phase B: ALL receivers scatter both same-host IPC and shared-rx_buf remote lanes
+        for slot in active_slots:
+            for dst_rank, rects in slot.local_ipc_scatters.items():
+                apply_rects_cpu(rects, {"h2d_buf": h2d_bufs[slot.src_rank][p]}, rollout_weights[dst_rank])
+            for dst_rank, rects in slot.remote_scatters.items():
+                apply_rects_cpu(rects, {"rx_buf": rx_bufs[dst_rank][p]}, rollout_weights[dst_rank])

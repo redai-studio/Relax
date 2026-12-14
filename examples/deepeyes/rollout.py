@@ -232,7 +232,7 @@ async def _run_inference_step(
         "sampling_params": sampling_params,
         "return_logprob": True,
     }
-    if args and getattr(args, "use_rollout_routing_replay", False):
+    if args is not None and args.use_rollout_routing_replay:
         payload["return_routed_experts"] = True
     if image_data:
         payload["image_data"] = image_data

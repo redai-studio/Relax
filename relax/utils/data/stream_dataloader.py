@@ -991,7 +991,7 @@ def get_data_from_transfer_queue(
     has_routed_experts = "rollout_routed_experts" in data_fields
     routed_experts_values = None
     routed_experts_offsets = None
-    has_indexer_topk = getattr(args, "use_rollout_indexer_replay", False) and "rollout_indexer_topk" in data_fields
+    has_indexer_topk = args.use_rollout_indexer_replay and "rollout_indexer_topk" in data_fields
     indexer_topk_values = None
     indexer_topk_offsets = None
     indexer_topk_extract_error = None
@@ -1349,7 +1349,7 @@ def post_process_rollout_data(args, rollout_data):
         # pad to reduce memory fragmentation and maybe make the computation faster
         tp_size = mpu.get_tensor_model_parallel_world_size() if uses_megatron_cp else 1
         pad_size = tp_size * args.data_pad_size_multiplier
-        if uses_megatron_cp and getattr(args, "allgather_cp", False):
+        if uses_megatron_cp and args.allgather_cp:
             # Finalize BSHD physical length before response fields are CP-sliced.
             pad_size *= 2 * mpu.get_context_parallel_world_size()
         max_seq_len = (max_seq_len + pad_size - 1) // pad_size * pad_size
@@ -1442,7 +1442,7 @@ def post_process_rollout_data(args, rollout_data):
 
     replay_consumer.receive_tensors(rollout_data, device=cuda_dev)
 
-    if getattr(args, "use_rollout_indexer_replay", False) and "rollout_indexer_topk" in rollout_data:
+    if args.use_rollout_indexer_replay and "rollout_indexer_topk" in rollout_data:
         from tensordict.tensorclass import NonTensorData
 
         rollout_data["rollout_indexer_topk"] = [

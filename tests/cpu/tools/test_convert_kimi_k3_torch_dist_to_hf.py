@@ -105,6 +105,7 @@ def test_validate_and_publish_preserve_previous_output(tmp_path: Path) -> None:
         ep=1,
         expert_tp=1,
         replace_output=True,
+        merge_lora=False,
     )
     export._publish(args, [summary])
     assert (output / "config.json").read_bytes() == (source / "config.json").read_bytes()

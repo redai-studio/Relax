@@ -76,6 +76,7 @@ def _args(**overrides):
         generative_advantage_std_mode=None,
         autoscaler_config=None,
         load_debug_rollout_data=False,
+        n_samples_per_prompt=1,
     )
     return Namespace(**{**values, **overrides})
 

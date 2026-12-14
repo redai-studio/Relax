@@ -15,11 +15,21 @@ random subset of ``--prompt-data``). Argparse guarantees one of them is set when
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from relax.engine.sft.dataset.chat_template import _merge_per_sample_kwargs, _to_chat_messages
+from relax.engine.sft.dataset.glm_chat_template_patch import (
+    align_glm_tool_media,
+    has_reorderable_tool_media,
+    patch_glm53_thinking_template,
+    try_patch_glm53_chat_template,
+    validate_glm53_enable_thinking,
+)
 from relax.engine.sft.dataset.sample import CanonicalSample
 from relax.engine.sft.runtime import resolve_sft_split_indices
+from relax.utils.data.data_utils import collect_message_multimodal_data
 from relax.utils.logging_utils import get_logger
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.training.eval_config import build_named_prompt_data_configs
@@ -102,6 +112,11 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
 
     prepare_model_maybe_update_args(config, completeness="metadata")
     tokenizer = AutoTokenizer.from_pretrained(config.hf_checkpoint, trust_remote_code=True)
+    apply_chat_template_kwargs = getattr(config, "apply_chat_template_kwargs", None)
+    shared_template_kwargs = apply_chat_template_kwargs or {}
+    shared_template = shared_template_kwargs.get("chat_template") or getattr(tokenizer, "chat_template", None)
+    if isinstance(shared_template, str) and patch_glm53_thinking_template(shared_template) is not None:
+        validate_glm53_enable_thinking(shared_template_kwargs)
     cp_size = max(1, getattr(config, "context_parallel_size", 1) or 1)
     capacity = config.max_tokens_per_gpu * cp_size
     seed = getattr(config, "seed", 42)
@@ -126,10 +141,8 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
             prefetch_max_cached=0,
             pad_token_ids=None,
             invalid_multimodal_strategy=getattr(config, "sft_invalid_multimodal_strategy", "error"),
-            apply_chat_template_kwargs=getattr(config, "apply_chat_template_kwargs", None),
+            apply_chat_template_kwargs=apply_chat_template_kwargs,
         )
-        n_avail = len(dataset)
-        _, eval_indices = resolve_sft_split_indices(n_avail, eval_size_arg, seed)
     elif eval_prompt_data:
         eval_input_key = getattr(config, "eval_input_key", None) or config.input_key
         eval_label_key = getattr(config, "eval_label_key", None) or config.label_key
@@ -152,53 +165,79 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
             prefetch_max_cached=0,
             pad_token_ids=None,
             invalid_multimodal_strategy=getattr(config, "sft_invalid_multimodal_strategy", "error"),
-            apply_chat_template_kwargs=getattr(config, "apply_chat_template_kwargs", None),
+            apply_chat_template_kwargs=apply_chat_template_kwargs,
         )
-        eval_indices = tuple(range(len(dataset)))
     else:
         raise RuntimeError("render_eval_prompts requires --eval-prompt-data or --eval-size")
 
-    if not eval_indices:
-        dataset.stop()
-        return []
+    try:
+        if eval_size_arg is not None:
+            _, eval_indices = resolve_sft_split_indices(len(dataset), eval_size_arg, seed)
+        else:
+            eval_indices = range(len(dataset))
+        out: list[tuple[str, str, dict | None]] = []
+        for idx in eval_indices:
+            try:
+                sample = dataset.get_canonical_sample(idx)
+            except Exception:
+                logger.exception(f"render_eval_prompts: load failed for idx={idx}; skipping.")
+                continue
+            prompt_msgs, reference = split_prompt_and_reference(sample)
+            try:
+                sample_kwargs = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
+                template = sample_kwargs.get("chat_template") or getattr(tokenizer, "chat_template", None)
+                patch_result = try_patch_glm53_chat_template(sample, template, sample_kwargs)
+                template_kwargs = {}
+                if patch_result is not None:
+                    prompt_msgs = _to_chat_messages(sample)[: len(prompt_msgs)]
+                    template_kwargs = dict(
+                        patch_result.kwargs,
+                        chat_template=patch_result.template,
+                        continue_final_message=False,
+                        return_assistant_tokens_mask=False,
+                    )
+                template_kwargs.update(tools=sample.tools, tokenize=False, add_generation_prompt=True)
+                prompt = tokenizer.apply_chat_template(prompt_msgs, **template_kwargs)
+                if sample.images or sample.videos or sample.audios:
+                    # Only send media belonging to the retained prompt turns.
+                    media = collect_message_multimodal_data(prompt_msgs)
+                    sample = replace(
+                        sample,
+                        messages=sample.messages[: len(prompt_msgs)],
+                        images=media["image"],
+                        videos=media["video"],
+                        audios=media["audio"],
+                    )
+                    if patch_result is not None and has_reorderable_tool_media(sample):
+                        sample = align_glm_tool_media(
+                            sample,
+                            prompt_msgs,
+                            tokenizer=tokenizer,
+                            template_kwargs=template_kwargs,
+                            rendered_text=prompt,
+                        )
+            except Exception:
+                logger.exception(f"render_eval_prompts: chat_template failed for idx={idx}; skipping.")
+                continue
+            multimodal_inputs = _build_multimodal_inputs(sample)
+            out.append((prompt, reference, multimodal_inputs))
+            if samples is not None:
+                from relax.utils.types import Sample
 
-    out: list[tuple[str, str, dict | None]] = []
-    for idx in eval_indices:
-        try:
-            sample = dataset.get_canonical_sample(idx)
-        except Exception:
-            logger.exception(f"render_eval_prompts: load failed for idx={idx}; skipping.")
-            continue
-        prompt_msgs, reference = split_prompt_and_reference(sample)
-        try:
-            prompt = tokenizer.apply_chat_template(
-                prompt_msgs,
-                tools=sample.tools,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-        except Exception:
-            logger.exception(f"render_eval_prompts: chat_template failed for idx={idx}; skipping.")
-            continue
-        multimodal_inputs = _build_multimodal_inputs(sample)
-        out.append((prompt, reference, multimodal_inputs))
-        if samples is not None:
-            from relax.utils.types import Sample
-
-            samples.append(
-                Sample(
-                    index=len(samples),
-                    group_index=len(samples),
-                    prompt=prompt,
-                    label=reference,
-                    tokens=tokenizer.encode(prompt, add_special_tokens=False),
-                    multimodal_inputs=multimodal_inputs,
-                    metadata=dict(sample.metadata),
+                samples.append(
+                    Sample(
+                        index=len(samples),
+                        group_index=len(samples),
+                        prompt=prompt,
+                        label=reference,
+                        tokens=tokenizer.encode(prompt, add_special_tokens=False),
+                        multimodal_inputs=multimodal_inputs,
+                        metadata=dict(sample.metadata),
+                    )
                 )
-            )
-
-    dataset.stop()
-    return out
+        return out
+    finally:
+        dataset.stop()
 
 
 async def generate_and_write_predictions(
