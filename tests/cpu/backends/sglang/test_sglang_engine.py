@@ -26,6 +26,7 @@ pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
     [
         ("other_model", "policy_loss", 0, False, "1"),
         ("policy", "policy_loss", 0, False, "0"),
+        ("s3_stream", "policy_loss", 0, False, "0"),
         ("external", "policy_loss", 0, False, "reject"),
         ("attach", "policy_loss", 0, False, "reject"),
         ("external", "policy_loss", 8, False, "1"),
@@ -63,6 +64,15 @@ def test_minimax_policy_passes_fusion_override_at_launch(
     server_args = dict(
         host="localhost", port=1234, node_rank=0, model_path=args.hf_checkpoint, load_format="auto", dp_size=1
     )
+    if role in ("s3_stream", "attach"):
+        args.model_source = module.ModelSource("s3://bucket/policy/")
+        args.hf_checkpoint = args.model_source.uri
+        server_args.update(model_path=args.model_source.uri, load_format="runai_streamer")
+        monkeypatch.setattr(
+            module,
+            "resolve_s3_model_metadata_to_shm",
+            lambda path, args: str(tmp_path) if path == args.model_source.uri else path,
+        )
     if role in ("teacher", "delta_teacher"):
         overrides = build_teacher_overrides(args)
         args = build_teacher_engine_args(args, overrides)
@@ -78,11 +88,14 @@ def test_minimax_policy_passes_fusion_override_at_launch(
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
     inherited = []
-    monkeypatch.setattr(
-        module,
-        "launch_server_process",
-        lambda args, **kwargs: inherited.append(module.os.getenv("SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX")),
-    )
+
+    def launch(server, **kwargs):
+        if role == "s3_stream":
+            assert server.model_path == args.model_source.uri
+            assert server.tokenizer_path == str(tmp_path)
+        inherited.append(os.getenv("SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX"))
+
+    monkeypatch.setattr(module, "launch_server_process", launch)
 
     options = dict(host="localhost", skip_router_registration=True, skip_dcs_registration=True)
     if role == "attach":

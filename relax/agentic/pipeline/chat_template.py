@@ -72,6 +72,12 @@ def render_prompt(
     context = _DUMMY_MESSAGES if observation else []
     if template_adapter is not None:
         return template_adapter.render_agentic_prompt(
-            render, tokenizer, messages, context, previous_message, previous_token
+            render,
+            tokenizer,
+            messages,
+            context,
+            previous_message,
+            previous_token,
+            chat_template=template_kwargs.get("chat_template"),
         )
     return render(messages, context)

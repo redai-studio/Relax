@@ -47,9 +47,17 @@ def render_agentic_prompt(
     context: list[dict[str, Any]],
     previous_message: dict[str, Any] | None,
     previous_token: int | None,
+    *,
+    chat_template: str | None,
 ) -> tuple[str, str, str | None]:
     """Render tool results with the assistant call required by the native
     template."""
+    if chat_template is not None and chat_template != tokenizer.chat_template:
+        prompt, prefix, generation_prompt = render(messages, context)
+        # The prefix's trailing period can merge with a URL scheme during tokenization.
+        if prompt.startswith(prefix):
+            return prompt[len(prefix) :], "", generation_prompt
+        return prompt, prefix, generation_prompt
     turns = [render_image_slots(message) for message in messages]
     if not context or not turns or turns[0]["role"] != "tool":
         return render(turns, context)

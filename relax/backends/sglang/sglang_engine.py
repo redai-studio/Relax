@@ -650,7 +650,9 @@ class SGLangEngine(RayActor):
             is_policy_engine=self.is_policy_engine,
         )
         external = bool(init_external_kwargs or self.args.rollout_external)
-        for adapter in model_launch_adapters(server_args_dict.get("model_path"), hook="configure_weight_reload"):
+        # Streaming keeps the weight URI. Only adapter discovery needs a local config.
+        config_path = resolve_s3_model_metadata_to_shm(server_args_dict.get("model_path"), self.args)
+        for adapter in model_launch_adapters(config_path, hook="configure_weight_reload"):
             adapter.configure_weight_reload(
                 self.args, server_args_dict, is_policy_engine=self.is_policy_engine, external=external
             )

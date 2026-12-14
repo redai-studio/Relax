@@ -158,7 +158,11 @@ async def test_minimax_tool_observation_compiles_with_committed_assistant_contex
         )
         full = await compiler.encode_messages(history, tools=[])
         sample = forest.build_sample(leaf_state_hash=leaf.state_hash, tokenizer=tokenizer)
+        expected = f"{IMAGE_TOKEN}\nassistant>calling search[e~[\nsearch: First result.\n"
+        if len(batch) == 2:
+            expected += f"search: Second. {IMAGE_TOKEN}\n"
         assert sample.rollout_tokens == sample.tokens == full.backend_prompt_ids
+        assert sample.tokens == tokenizer.encode(expected + "assistant>", add_special_tokens=False)
         assert sample.tokens[len(initial.train_prompt_ids) :][: len(committed)] == committed
         assert sample.loss_mask == [1] * len(committed) + [0] * len(encoded.train_prompt_ids)
         assert sample.rollout_log_probs[: len(committed)] == logprobs
@@ -167,16 +171,37 @@ async def test_minimax_tool_observation_compiles_with_committed_assistant_contex
 
 
 @pytest.mark.asyncio
-async def test_tool_observation_uses_active_template_even_with_minimax_image_vocab(image_tokenizer: Any) -> None:
+@pytest.mark.parametrize("override", [False, True])
+async def test_tool_observation_uses_active_template_even_with_minimax_image_vocab(
+    image_tokenizer: Any, tmp_path: Path, override: bool
+) -> None:
     tokenizer = image_tokenizer
-    tokenizer.chat_template = (
+    template = (
         "{% for msg in messages %}{% if msg.role == 'tool' %}{{ msg.content[0].image_url.url }}"
         "{% else %}{{ msg.content }}{% endif %}{% endfor %}"
     )
+    if override:
+        # The MiniMax tokenizer can merge the calibration period with the URL scheme.
+        tokenizer.add_tokens([".https"])
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "minimax_m3_vl"}))
+        tokenizer.name_or_path = str(tmp_path)
+        tokenizer.chat_template = "{{ messages[-1].role }}"
+    else:
+        tokenizer.chat_template = template
     compiler = SGLangMessageCompiler(tokenizer=tokenizer, processor=None, cpu_executor=None)
-    image = {"type": "image_url", "image_url": {"url": "result.png"}}
-    encoded = await compiler.encode_observation_delta([{"role": "tool", "content": [image]}], tools=[])
-    assert encoded.backend_prompt_ids == tokenizer.encode("result.png", add_special_tokens=False)
+    image = {"type": "image_url", "image_url": {"url": "https://example.org/result.png"}}
+    encoded = await compiler.encode_observation_delta(
+        [{"role": "tool", "content": [image]}],
+        tools=[],
+        chat_template_kwargs={"chat_template": template} if override else {},
+        previous_message={
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "call_1", "function": {"name": "search", "arguments": "{}"}}],
+        },
+        previous_token=tokenizer.eos_token_id,
+    )
+    assert encoded.backend_prompt_ids == tokenizer.encode("https://example.org/result.png", add_special_tokens=False)
 
 
 def test_legal_images_unify_to_canonical_image_url_shape() -> None:
