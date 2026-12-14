@@ -1,5 +1,5 @@
 ---
-title: "Sampling Replay in Relax: Stabilizing RL Training under Truncated Sampling with Sparse Transfers"
+title: 'Sampling Replay in Relax: Stabilizing RL Training under Truncated Sampling with Sparse Transfers'
 date: '2026-12-10'
 author:
   name: 聂宇旋
@@ -37,7 +37,7 @@ Previously, Relax introduced two mechanisms to address this mismatch:
 
 With R3 and Score Centering already in place, why add Sampling Replay?
 
-When rollouts use top-$p$ or top-$k$ truncated sampling, tokens are drawn exclusively from a filtered subset of candidates, whereas the training pass typically computes probabilities over the full vocabulary. Even when expert routing is aligned via R3, the active probability support sets between inference and training still diverge.
+When rollouts use top-p or top-k truncated sampling, tokens are drawn exclusively from a filtered subset of candidates, whereas the training pass typically computes probabilities over the full vocabulary. Even when expert routing is aligned via R3, the active probability support sets between inference and training still diverge.
 
 Sampling Replay addresses this directly: it records the active candidate set retained by the sampler during rollout and reuses that exact support set to normalize probabilities during training.
 
@@ -59,7 +59,7 @@ To integrate Sampling Replay seamlessly into our RL pipeline, we introduced thre
 
 We evaluated on-policy GRPO on Qwen3.5-35B-A3B using the OpenR1MM dataset, pairing Megatron BF16 training with SGLang W8A8 Block FP8 rollouts (BF16 KV Cache, FP32 GDN SSM State).
 
-Sampling was configured with `temperature=1.0`, `top_p=0.95`, and `top_k=64`, using a batch of $64 \times 8$ rollouts per step, a 2k response length cap, and `lr=1e-6`. We compared four setups: Vanilla, R3, R3 + Sampling Replay, and R3 + Score Centering.
+Sampling was configured with `temperature=1.0`, `top_p=0.95`, and `top_k=64`, using a batch of 64×8 rollouts per step, a 2k response length cap, and `lr=1e-6`. We compared four setups: Vanilla, R3, R3 + Sampling Replay, and R3 + Score Centering.
 
 ![Training Stability under Truncated Sampling](/images/blog/sampling-replay/training-stability-en.webp)
 
@@ -105,7 +105,7 @@ It is worth noting that these local speedups do not yet translate into end-to-en
 
 ## What's Next
 
-With Routing Replay, Score Centering, and Sampling Replay now integrated, Relax offers flexible alignment strategies across diverse model architectures, inference precisions, and sampling regimes. For workflows using top-$p$ or top-$k$ truncated sampling, Sampling Replay provides a low-overhead alignment path; for untruncated full-vocabulary sampling, Score Centering remains a viable option for mitigating training-inference mismatch.
+With Routing Replay, Score Centering, and Sampling Replay now integrated, Relax offers flexible alignment strategies across diverse model architectures, inference precisions, and sampling regimes. For workflows using top-p or top-k truncated sampling, Sampling Replay provides a low-overhead alignment path; for untruncated full-vocabulary sampling, Score Centering remains a viable option for mitigating training-inference mismatch.
 
 Next, we will focus on optimizing the end-to-end execution efficiency of Sampling Replay and exploring emerging consistency techniques such as [Hidden-State Sampler Replay](https://arxiv.org/pdf/2611.41862v1) to further strengthen Relax for large-scale RL.
 

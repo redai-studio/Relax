@@ -12,7 +12,7 @@ if (!base.startsWith('/') || base.startsWith('//') || !base.endsWith('/')) {
 }
 
 // https://vitepress.dev/reference/site-config
-export default withMermaid({
+const config = withMermaid({
   mermaid: { securityLevel: 'strict' },
   vite: {
     build: {
@@ -576,3 +576,9 @@ export default withMermaid({
   // Default to dark mode to match ASCII art background
   appearance: 'dark',
 })
+
+// withMermaid lists transitive dependencies as top-level packages. Pre-bundle
+// Mermaid itself so Vite can resolve them under pnpm's isolated node_modules.
+config.vite.optimizeDeps.include = ['mermaid']
+
+export default config
