@@ -27,7 +27,11 @@ from relax.agentic.session.service import (
 from relax.algorithms import algorithm_needs_critic
 from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
 from relax.components.recovery import InferenceRecoveryState, inference_recovery_enabled
-from relax.core.node_group_affinity import require_control_plane_resource, with_control_plane_affinity
+from relax.core.node_group_affinity import (
+    elastic_rollout_enabled,
+    require_control_plane_resource,
+    with_control_plane_affinity,
+)
 from relax.core.optional_roles import GENRM_ROLE, register_extra_roles
 from relax.core.registry import ALGOS, ROLES, process_role
 from relax.core.service import Service, create_placement_group
@@ -1196,13 +1200,15 @@ class Controller:
 
         cluster_resources = ray.cluster_resources()
         accel_resource = device_utils.get_ray_accelerator_name()
+        if accel_resource == "CPU":
+            accel_resource = "GPU"
         total_available = int(cluster_resources.get(accel_resource, 0))
 
         logger.info(
             f"Resource validation: required GPUs={total_required}, cluster GPUs={total_available}, colocate={colocate}"
         )
 
-        if total_required > total_available:
+        if total_required > total_available and not elastic_rollout_enabled(self.config):
             role_details = ", ".join(f"{role}={num_gpus}" for role, _, num_gpus, _ in roles_to_create)
             raise RuntimeError(
                 f"Insufficient GPU resources: {total_required} GPUs required but only "
@@ -1301,9 +1307,12 @@ class Controller:
         if teacher_pg is not None:
             shared_pg = teacher_pg
         elif actor_rollout_colocate and not self.config.hybrid:
+            from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S
+
             shared_pg = create_placement_group(
                 num_gpus=self.config.resource[ROLES.actor][1],
                 node_group_affinity=self.config.enable_affinity,
+                timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(self.config) else None,
             )
         else:
             shared_pg = None
