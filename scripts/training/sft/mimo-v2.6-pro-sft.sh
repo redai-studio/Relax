@@ -39,7 +39,7 @@ SFT_ARGS=(
     --sft-oversize-strategy skip
     --sft-invalid-multimodal-strategy skip
     --sft-chunked-logits
-    --train-env-vars '{"RELAX_LOGPROB_CE_IMPL":"te","RELAX_SFT_SELECTIVE_LOGITS":"0"}'
+    --train-env-vars '{"RELAX_LOGPROB_CE_IMPL":"te","RELAX_SFT_SELECTIVE_LOGITS":"0","RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS":"0"}'
     --sft-prefetch-num-workers 16
     --qkv-format thd
     --use-dynamic-batch-size
@@ -49,7 +49,6 @@ SFT_ARGS=(
 
 PERF_ARGS=(
     --tensor-model-parallel-size 8
-    --pipeline-model-parallel-size 4
     --expert-tensor-parallel-size 1
     --moe-token-dispatcher-type flex
     --moe-flex-dispatcher-backend deepep

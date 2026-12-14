@@ -12,7 +12,7 @@ import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 PRO_BENCHMARK = "pro-opensearch-vl-sft-70layer-128xgpu"
-PRO_LONG_CONTEXT = "pro-vl-sft-128k-70layer-256xgpu"
+PRO_LONG_CONTEXT = "pro-vl-sft-128k-70layer-160xgpu"
 
 
 @pytest.fixture
@@ -88,7 +88,7 @@ def launch(tmp_path):
         ("flash-opensearch-vl-sft-48layer-64xgpu", 64),
         ("flash-kimi-sft-48layer-64xgpu", 64),
         (PRO_BENCHMARK, 128),
-        (PRO_LONG_CONTEXT, 256),
+        (PRO_LONG_CONTEXT, 160),
     ],
 )
 def test_multinode_avoids_local_startup(launch, recipe, actor_gpus):

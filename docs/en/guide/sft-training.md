@@ -35,11 +35,13 @@ On an existing Ray cluster, set `RAY_ADDRESS` to the GCS address and `RAY_DASHBO
 bash scripts/training/sft/run-mimo-v2.6-pro-opensearch-vl-sft-70layer-128xgpu.sh \
     "$MODEL_DIR" "$DATA_DIR/train.jsonl" "$SAVE_DIR"
 
-bash scripts/training/sft/run-mimo-v2.6-pro-vl-sft-128k-70layer-256xgpu.sh \
+bash scripts/training/sft/run-mimo-v2.6-pro-vl-sft-128k-70layer-160xgpu.sh \
     "$MODEL_DIR" "$TRAIN_JSONL" "$SAVE_DIR"
 ```
 
-The 128-GPU benchmark trains for one epoch on the standard OpenSearch-VL 32K `train.jsonl` by default and saves a checkpoint every 50 steps. Set `STEPS` to train for a fixed number of steps. It supervises all trainable assistant turns and masks empty thinking blocks. The 256-GPU recipe uses TP8, PP4, CP4 with A2A, and EP64. It trains for two epochs on your 128K JSONL and supervises trainable assistant messages after the last user message, including tool calls.
+The 128-GPU benchmark trains for one epoch on the standard OpenSearch-VL 32K `train.jsonl` by default and saves a checkpoint every 50 steps. Set `STEPS` to train for a fixed number of steps. It supervises all trainable assistant turns and masks empty thinking blocks.
+
+The 160-GPU recipe trains for one epoch on 128K JSONL data with TP8, PP5, CP4 (A2A), and EP32. The five pipeline stages contain 10, 14, 14, 16, and 16 decoder layers. It supervises trainable assistant messages after the last user message, including tool calls. The distributed and TransferQueue timeouts both default to 30 minutes.
 
 Each row contains `messages`, with `images` and `tools` as needed. For MiMo, supply reasoning in either `reasoning_content` or a leading `<think>…</think>` block. Set `metadata.chat_template_kwargs.enable_thinking` to `false` for rows where the template prefills the empty thinking block. An explicit `metadata.apply_chat_template_kwargs.enable_thinking` takes precedence.
 

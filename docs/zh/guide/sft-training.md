@@ -35,11 +35,13 @@ SFT 通过 `--loss-type sft` 启用。该模式下，Relax 会启动一个 SFT p
 bash scripts/training/sft/run-mimo-v2.6-pro-opensearch-vl-sft-70layer-128xgpu.sh \
     "$MODEL_DIR" "$DATA_DIR/train.jsonl" "$SAVE_DIR"
 
-bash scripts/training/sft/run-mimo-v2.6-pro-vl-sft-128k-70layer-256xgpu.sh \
+bash scripts/training/sft/run-mimo-v2.6-pro-vl-sft-128k-70layer-160xgpu.sh \
     "$MODEL_DIR" "$TRAIN_JSONL" "$SAVE_DIR"
 ```
 
-128 卡 benchmark 使用标准 OpenSearch-VL 32K 的 `train.jsonl`，默认训练 1 个 epoch，每 50 步保存一次。设置 `STEPS` 可改为按指定步数训练。该配方监督所有可训练的 assistant 轮次，忽略空思考块。256 卡配方使用 TP8、PP4、CP4 A2A 和 EP64，默认对传入的 128K JSONL 训练两个 epoch，监督最后一条 user 消息之后所有可训练的 assistant 消息，包括工具调用。
+128 卡 benchmark 使用标准 OpenSearch-VL 32K 的 `train.jsonl`，默认训练 1 个 epoch，每 50 步保存一次。设置 `STEPS` 可改为按指定步数训练。该配方监督所有可训练的 assistant 轮次，忽略空思考块。
+
+160 卡配方使用 TP8、PP5、CP4 A2A 和 EP32，五个流水线阶段分别包含 10、14、14、16、16 层。默认对传入的 128K JSONL 训练 1 个 epoch，监督最后一条 user 消息之后所有可训练的 assistant 消息，包括工具调用。分布式通信和 TransferQueue 的超时时间均为 30 分钟。
 
 每行数据包含 `messages`，按需提供 `images` 和 `tools`。MiMo 的思考内容可放在 `reasoning_content` 中，也可放在正文开头的 `<think>…</think>` 块中，二选一。模板预填空思考块的样本应将 `metadata.chat_template_kwargs.enable_thinking` 设为 `false`。样本显式指定的 `metadata.apply_chat_template_kwargs.enable_thinking` 优先。
 

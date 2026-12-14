@@ -14,6 +14,7 @@ fi
 RECIPE_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,128]}'
     --context-parallel-size 1
+    --pipeline-model-parallel-size 4
     --pipeline-model-parallel-layout 'Et*17|t*18|t*18|t*17L'
     --expert-model-parallel-size 32
     --seq-length 32768
