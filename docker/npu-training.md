@@ -2,7 +2,7 @@
 
 ## 概述
 
-本文档介绍了在华为昇腾的算力节点上使用Relax训练框架，对业界主流的开源三方大模型进行训练的详细过程。训练使用的算力资源是910C。
+本文档介绍了在华为昇腾的算力节点上使用Relax训练框架，对业界主流的开源三方大模型进行训练的详细过程。训练支持的算力资源包括 910C 和 950。
 
 ## 模型支持
 
@@ -24,10 +24,10 @@
 
 ### 前置准备
 
-- 资源类型：`Ascend910 Snt9b23`
-- 驱动版本：`Software Version 25.5.1`
-- 固件版本：`Firmware Version 7.8.0.6.201`
-- 基础镜像：`quay.io/ascend/cann:9.0.0-a3-ubuntu22.04-py3.11`
+- 资源类型：`Ascend910 Snt9b23` / `Ascend950`
+- 驱动版本：`Software Version 25.5.1`（910C） / `Software Version 25.7.0+`（950）
+- 固件版本：`Firmware Version 7.8.0.6.201`（910C） / `Firmware Version 7.0.9.202.200+`（950）
+- 基础镜像：`quay.io/ascend/cann:9.0.0-a3-ubuntu22.04-py3.11`（950 需 CANN 9.1.1+）
 
 ### 环境检查
 
