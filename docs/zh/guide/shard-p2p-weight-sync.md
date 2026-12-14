@@ -54,7 +54,7 @@
 
 ## 核心优化机制
 
-- **逻辑坐标求交与固定双缓冲**：首步在统一 HF 逻辑坐标系对两端分片求交并校验全覆盖，生成静态计划供稳态步零规划复用；预分配固定 2 槽中转缓冲与 `static_meta`（热路径零动态分配），同机优先单句柄 CUDA IPC、跨机走 NIXL RDMA Write，接收端由 Triton 2D kernel 无损散写，仅 `<1%` 未适配参数按需回退。
+- **逻辑坐标求交与固定双缓冲**：首步在统一 HF 逻辑坐标系对两端分片求交并校验全覆盖，生成静态计划供稳态步零规划复用；稳态传输复用预分配的 2 槽 GPU 中转缓冲区和 `static_meta`，同机优先单句柄 CUDA IPC、跨机走 NIXL RDMA Write，接收端由 Triton 2D kernel 无损散写，仅 `<1%` 未适配参数按需回退。
 - **Colocate 有界备份与免重建通信组**：Actor 采用上限 `512 MiB` 的 Flat Pinned 分块 CPU 备份，主力权重直接从本地 CPU 备份点对点直推，推权期间免拉起全量 `EP / ETP / DP` 训练 NCCL 组（仅按需保留/唤醒回退维度组）并延迟端口冷却，同步窗口显存降低 `7.4–14.8 GB/卡`。
 - **Fully Async / Hybrid 接入与纯跨机零 H2D**：`DeviceDirectBackend` 复用同一驱动按拓扑指纹绑定（`actor_fwd` / `reference` 保持原生解耦，拓扑变化或重连自动重建）；无同机 IPC 写入的纯跨机 Live GPU 源直接从 GPU 权重 Pack 至 `tx_buf[2]`，省略 `h2d_buf[2]`。
 - **Host-IPC Relay 与多波次防拥塞**：同机多副本共享同一跨机切片时，由 Relay Leader 接收 `1×` 跨机 RDMA 后经零额外显存 CUDA IPC 机内 NVLink 扇出（纯 Follower 延迟跳过 `rx_buf[2]` 与 NIXL Agent）；配合自适应 RX Lane 与多波次错峰缓解多对一 Incast。
