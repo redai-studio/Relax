@@ -62,9 +62,9 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
 
 ### MiniMax 语言侧全参 SFT
 
-[64 卡脚本](scripts/run-minimax-m3.1-flash-64xgpu.sh) 从 MiniMax-M3.1-Flash BF16 基座训练全部 60 层语言模型，不使用 LoRA。视觉塔和投影层冻结，仍使用图片输入。稀疏注意力的离散索引器沿用模型的固定参数。该脚本只运行 SFT，不运行下方的 V\*Bench 评测。
+[64 卡脚本](scripts/run-minimax-m3.1-flash-64xgpu.sh) 使用图文输入，训练 MiniMax-M3.1-Flash 全部 60 层语言模型，冻结视觉塔和投影层。脚本只保存原生检查点，不自动导出 HF 权重或运行 V\*Bench。
 
-使用上面第 1 步准备的七域数据。MiniMax 需要结构化的工具调用。以下转换保留原始切分、样本 ID、图片路径和工具回复，将助手的内联调用和推理分别写入 `tool_calls` 和 `reasoning_content`。输出使用新目录，续训时直接复用。
+完成第 1 步后，将助手消息中的工具调用和推理分别转为 MiniMax 模板需要的 `tool_calls` 和 `reasoning_content`。转换只需执行一次，输出目录必须是新目录。图片仍从原目录读取。
 
 ```bash
 python3 examples/opensearch_vl/tools/structure_messages.py \
@@ -72,16 +72,12 @@ python3 examples/opensearch_vl/tools/structure_messages.py \
   --output "${DATA_DIR}/opensearch_vl/minimax"
 ```
 
-将完整 BF16 模型放在 `${MODEL_DIR}/MiniMax-M3.1-Flash-BF16`。如需转换，请使用 [BF16 转换脚本](../../scripts/tools/convert_minimax_m3_to_bf16.py)。在已启动的 8 台 8 卡 H800 Ray 集群上设置 `RAY_ADDRESS` 为 Ray Jobs 服务地址，从仓库根目录运行。
+将完整的 BF16 权重放在 `${MODEL_DIR}/MiniMax-M3.1-Flash-BF16`。若使用量化权重，先运行 [BF16 转换脚本](../../scripts/tools/convert_minimax_m3_to_bf16.py)。在 8 台各配 8 张 H800 的 Ray 集群上，将 `RAY_ADDRESS` 设为 Ray Jobs 服务地址，从仓库根目录启动训练。
 
 ```bash
 export EXP_NAME=minimax-m3.1-flash-opensearch-vl-32k-64xgpu
 bash scripts/entrypoint/ray-job.sh examples/opensearch_vl/scripts/run-minimax-m3.1-flash-64xgpu.sh
 ```
-
-全局批量为 32，序列上限为 32K。TP4、PP4、CP2、EP16，四段分别分配 16、15、15、14 层，每卡 token 预算为 16K。主梯度使用 BF16 以降低显存占用，Adam 主权重保持 FP32，优化器状态卸载到 CPU。参数和梯度使用默认的 CPU 锁页内存。默认训练 1 个 epoch，每 100 步验证一次，每 200 步和末步保存原生检查点，保留最新一份。复用 `SAVE_DIR` 和 `EXP_NAME` 可从该检查点恢复。
-
-默认记录 TensorBoard 和 ClearML。若各节点已安装 SwanLab 并完成登录，设置 `ENABLE_SWANLAB=1` 和 `SWANLAB_WORKSPACE` 可同步训练标量，项目名由 `SWANLAB_PROJ_NAME` 指定，默认为 `Relax-opensearch-vl`。
 
 ## 3. 评测基座与 SFT 模型
 

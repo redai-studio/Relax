@@ -110,17 +110,6 @@ MISC_ARGS=(
 )
 
 RUNTIME_ENV_JSON=$(jq -c '.env_vars.PYTORCH_ALLOC_CONF = "expandable_segments:True"' <<< "$RUNTIME_ENV_JSON")
-if [[ "${ENABLE_SWANLAB:-0}" == 1 ]]; then
-    # Authenticate on the workers. Keep credentials out of the Ray Jobs payload.
-    RUNTIME_ENV_JSON=$(jq -c \
-        --arg workspace "${SWANLAB_WORKSPACE:?Set SWANLAB_WORKSPACE}" \
-        --arg project "${SWANLAB_PROJ_NAME:-Relax-opensearch-vl}" \
-        --arg experiment "${EXP_NAME}-${now}" \
-        --arg logdir "${SAVE_DIR}/${EXP_NAME}/swanlog" \
-        '.worker_process_setup_hook = "examples.opensearch_vl.tools.swanlab_hook.install" |
-         .env_vars += {SWANLAB_WORKSPACE: $workspace, SWANLAB_PROJ_NAME: $project,
-                       SWANLAB_EXP_NAME: $experiment, SWANLAB_LOG_DIR: $logdir}' <<< "$RUNTIME_ENV_JSON")
-fi
 WORKING_DIR="${WORKING_DIR:-${RELAX_ROOT}}"
 mkdir -p "${SCRIPT_DIR}/log"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
