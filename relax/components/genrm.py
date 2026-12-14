@@ -30,7 +30,6 @@ from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.rollout_judge import JudgeGenerationError, RolloutJudgeBackend, get_judge_weight_state
-from relax.utils.utils import get_serve_url
 
 
 app = FastAPI()
@@ -200,6 +199,8 @@ class GenRM(Base):
         )
 
         if getattr(config, "genrm_backend", "model") == "rollout":
+            from relax.utils.utils import get_serve_url
+
             self.genrm_managers, self.instance_specs, self.tokenizers, self._engine_caches = {}, {}, {}, {}
             self.rollout_backend = RolloutJudgeBackend(
                 self._http_client,
