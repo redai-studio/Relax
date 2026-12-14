@@ -39,7 +39,7 @@ bash scripts/training/sft/run-mimo-v2.6-pro-vl-sft-128k-70layer-256xgpu.sh \
     "$MODEL_DIR" "$TRAIN_JSONL" "$SAVE_DIR"
 ```
 
-The 128-GPU benchmark uses the standard OpenSearch-VL 32K `train.jsonl` for 50 steps. It supervises all trainable assistant turns and masks empty thinking blocks. The 256-GPU recipe uses TP8, PP4, CP4 with A2A, and EP64. It trains for two epochs on your 128K JSONL and supervises trainable assistant messages after the last user message, including tool calls.
+The 128-GPU benchmark trains for one epoch on the standard OpenSearch-VL 32K `train.jsonl` by default and saves a checkpoint every 50 steps. Set `STEPS` to train for a fixed number of steps. It supervises all trainable assistant turns and masks empty thinking blocks. The 256-GPU recipe uses TP8, PP4, CP4 with A2A, and EP64. It trains for two epochs on your 128K JSONL and supervises trainable assistant messages after the last user message, including tool calls.
 
 Each row contains `messages`, with `images` and `tools` as needed. For MiMo, supply reasoning in either `reasoning_content` or a leading `<think>…</think>` block. Set `metadata.chat_template_kwargs.enable_thinking` to `false` for rows where the template prefills the empty thinking block. An explicit `metadata.apply_chat_template_kwargs.enable_thinking` takes precedence.
 

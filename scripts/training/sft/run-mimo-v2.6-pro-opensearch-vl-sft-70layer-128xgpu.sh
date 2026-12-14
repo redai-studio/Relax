@@ -7,7 +7,10 @@ set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 EXP_NAME=${EXP_NAME:-mimo-pro-70l-opensearch-vl-32k-128gpu}
-STEPS=${STEPS:-50}
+TRAIN_LENGTH=(--num-epoch 1)
+if [[ -n "${STEPS:-}" ]]; then
+    TRAIN_LENGTH=(--num-rollout "$STEPS")
+fi
 RECIPE_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,128]}'
     --context-parallel-size 1
@@ -18,13 +21,13 @@ RECIPE_ARGS=(
     --sft-ignore-empty-think
     --sft-max-in-flight-steps 1
     --num-data-storage-units 1
-    --num-rollout "$STEPS"
+    "${TRAIN_LENGTH[@]}"
     --global-batch-size 128
     --seed 42
     --lr-decay-style constant
     --weight-decay 0.01
     --adam-beta2 0.999
-    --save-interval "$STEPS"
+    --save-interval "${STEPS:-50}"
     --max-actor-ckpt-to-keep 2
     --save-hf "${3:?provide the output directory}/$EXP_NAME/hf"
 )

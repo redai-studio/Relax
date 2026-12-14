@@ -39,7 +39,7 @@ bash scripts/training/sft/run-mimo-v2.6-pro-vl-sft-128k-70layer-256xgpu.sh \
     "$MODEL_DIR" "$TRAIN_JSONL" "$SAVE_DIR"
 ```
 
-128 卡 benchmark 使用标准 OpenSearch-VL 32K 的 `train.jsonl`，默认训练 50 步，监督所有可训练的 assistant 轮次，忽略空思考块。256 卡配方使用 TP8、PP4、CP4 A2A 和 EP64，默认对传入的 128K JSONL 训练两个 epoch，监督最后一条 user 消息之后所有可训练的 assistant 消息，包括工具调用。
+128 卡 benchmark 使用标准 OpenSearch-VL 32K 的 `train.jsonl`，默认训练 1 个 epoch，每 50 步保存一次。设置 `STEPS` 可改为按指定步数训练。该配方监督所有可训练的 assistant 轮次，忽略空思考块。256 卡配方使用 TP8、PP4、CP4 A2A 和 EP64，默认对传入的 128K JSONL 训练两个 epoch，监督最后一条 user 消息之后所有可训练的 assistant 消息，包括工具调用。
 
 每行数据包含 `messages`，按需提供 `images` 和 `tools`。MiMo 的思考内容可放在 `reasoning_content` 中，也可放在正文开头的 `<think>…</think>` 块中，二选一。模板预填空思考块的样本应将 `metadata.chat_template_kwargs.enable_thinking` 设为 `false`。样本显式指定的 `metadata.apply_chat_template_kwargs.enable_thinking` 优先。
 
