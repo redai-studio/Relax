@@ -12,8 +12,13 @@ import requests
 from ray import serve
 from ray.util.placement_group import remove_placement_group
 
-from relax.core.node_group_affinity import require_control_plane_resource_on_node, with_control_plane_affinity
+from relax.core.node_group_affinity import (
+    elastic_rollout_enabled,
+    require_control_plane_resource_on_node,
+    with_control_plane_affinity,
+)
 from relax.distributed.ray.placement_group import (
+    ELASTIC_PLACEMENT_TIMEOUT_S,
     _require_node_group_markers,
     create_placement_group,
 )
@@ -79,6 +84,7 @@ class Service:
             pgs = create_placement_group(
                 num_gpus=num_gpus,
                 node_group_affinity=self.config.enable_affinity,
+                timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(self.config) else None,
             )
         self.pgs = pgs
         logger.info(f"[{role}] Placement group initialized: {pgs}")
@@ -404,6 +410,7 @@ class Service:
         new_pgs = create_placement_group(
             num_gpus=self.num_gpus,
             node_group_affinity=self.config.enable_affinity,
+            timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(self.config) else None,
         )
         self.pgs = new_pgs
         logger.info(f"[{self.role}] New placement group created")
