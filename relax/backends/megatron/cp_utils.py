@@ -17,7 +17,6 @@ except ModuleNotFoundError as exc:
 
 from relax.utils.data import zigzag
 from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.reloadable_process_group import ReloadableProcessGroup
 
