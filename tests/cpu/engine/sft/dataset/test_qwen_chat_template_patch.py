@@ -848,7 +848,8 @@ def test_qwen38_compact_thinking_matches_canonical_tokens_and_mask(answer):
         ("<think>\nreason\n</think>\n\nanswer", "reason"),
     ],
 )
-def test_qwen38_native_scaffold_and_loss_are_not_duplicated(content, expected_reason):
+@pytest.mark.parametrize("ignore_empty_think", [False, True])
+def test_qwen38_native_scaffold_and_loss_are_not_duplicated(content, expected_reason, ignore_empty_think):
     tokenizer = _FakeQwen38Tokenizer()
     sample = CanonicalSample(
         messages=[CanonicalMessage("user", "query", False), CanonicalMessage("assistant", content, True)],
@@ -857,14 +858,15 @@ def test_qwen38_native_scaffold_and_loss_are_not_duplicated(content, expected_re
     kwargs = {"enable_thinking": False, "add_non_thinking_prefix": True, "preserve_thinking": False}
     rendered = render_to_text(sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs)
     input_ids, loss_mask = render_with_loss_mask(
-        sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs, ignore_empty_think=True
+        sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs, ignore_empty_think=ignore_empty_think
     )
     learned = _learned_text(input_ids, loss_mask)
 
     assert is_qwen38_chat_template(tokenizer.chat_template)
     assert rendered.count("<think>") == rendered.count("</think>") == 1
     assert f"<think>\n{expected_reason}\n</think>\n\nanswer" in rendered
-    assert learned == (f"<think>\n{expected_reason}\n</think>\n\n" if expected_reason else "") + "answer<|im_end|>\n"
+    expected_prefix = "" if ignore_empty_think and not expected_reason else f"{expected_reason}\n</think>\n\n"
+    assert learned == expected_prefix + "answer<|im_end|>\n"
     assert sample.messages[1].content == content
     assert sample.messages[1].reasoning_content is None
     assert tokenizer.chat_template == _QWEN38_TEMPLATE
@@ -980,7 +982,7 @@ def test_qwen38_real_tokenizer_empty_and_nonempty_think_loss():
     kwargs = {"enable_thinking": False, "add_non_thinking_prefix": True, "preserve_thinking": False}
     for reasoning, answer, expected_learned in [
         ("", "answer", "answer<|im_end|>\n"),
-        ("reason", "answer", "<think>\nreason\n</think>\n\nanswer<|im_end|>\n"),
+        ("reason", "answer", "reason\n</think>\n\nanswer<|im_end|>\n"),
         ("", "The token </think> closes it.", "The token </think> closes it.<|im_end|>\n"),
     ]:
         sample = CanonicalSample(
