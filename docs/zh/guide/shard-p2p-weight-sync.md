@@ -54,26 +54,11 @@
 
 ## 核心优化机制
 
-### 1. Fully Async / Hybrid 分离式接入与 Live GPU 零 H2D
-
-- **复用统一驱动，拓扑指纹稳态零规划**：`DeviceDirectBackend` 接入与 Colocate 共享的 `ColocateShardP2PDriver`，首次按 Actor/Rollout 拓扑指纹完成布局探测与规划绑定，后续稳态步零规划复用；`actor_fwd` 与 `reference` 保持原有原生直传解耦。当拓扑变更或弹性扩缩容/重连时，自动回收旧引擎缓冲与 SHM 并重新绑定。
-- **Live GPU 零 H2D 路径**：当 Actor 权重常驻 GPU（如 Fully Async 分离训练）且不存在同机 IPC 拷贝时，自动跳过 `h2d_buf[2]` 分配与 CPU→GPU 搬运，直接从 live GPU 权重经 Triton 2D kernel 打包到双缓冲 `tx_buf[2]`。
-
-### 2. Host-IPC Relay（跨机 1× 去重 + 机内 NVLink 扇出）
-
-- **跨机流量与副本数解耦**：当同一 Rollout 节点上存在多个需要相同权重切片的副本或 rank（如多副本 `TP2`、`DP Attention`）时，规划器按负载均衡为每组 `(src_rank, dst_host)` 选举 1 个 Relay Leader。跨机 NIXL RDMA Write 仅向该 Leader 传输 **1 份**切片，随后 Leader 通过**零额外显存**的永久 CUDA IPC 共享 `rx_buf[2]` 与复用 POSIX SHM 环形信号槽（`MultiplexedIpcSignalChannel`），经机内 NVLink 扇出给同机 Follower。
-- **纯 Follower 省显存**：若某 Rollout rank 仅作为同机 Follower 接收转发现有切片，会延迟跳过自身 `rx_buf[2]` 与 NIXL Agent 分配，进一步降低 Rollout 常驻显存。
-
-### 3. 多机冷启动加速与多波次防拥塞调度
-
-- **快绑定冷启动**：统一规划按 `(replica_id, pp_rank)` 校验每引擎无缺口均匀覆盖；同构 Rollout 副本布局自动去重，Rank 0 生成紧凑 `int64` 写入数组后由各 Actor rank 并行装箱，配合二进制紧凑 slot 编码与异步并发控制面 RPC 大幅压缩首步绑定耗时。
-- **自适应 RX Lane 与多波次错峰**：根据各发送端去重后的远端字节需求，在 `rx_buf` 内按比例无重叠切分 RX Lane（消除轻发送端空占缓冲）；高扇入多机场景下自动划分多波次（`latin` 主机级拉丁方错峰或 Colocate H2D 主导场景 `sender_grouped` 合并搬运），并限制每槽在途 RDMA 写数量以缓解多对一 Incast。
-- **跨 rank 防死锁与错误传播**：控制面 RPC 使用有界超时等待并在 rank 间聚合广播异常；准入拦截或模式切换时主动通过 `retire_rollout_engines` 清理旧接收端状态；检测到同步期异常后复位绑定并抛错（若接收端在完成 scatter 前异常导致缺少槽位 ACK，发送端可能先等待无进展超时，默认 `120 s`，再跨 rank 传播错误）；原生 PP-source 转换错误在锁步同步点传播，避免局部异常导致全集群挂起。
-
-### 4. SGLang DP Attention 与 VLM / 新架构算子直传
-
-- **SGLang DP Attention**：支持 Rollout 开启 `--sglang-enable-dp-attention`（`PP=1`），按模型实际并行组自动区分并校验 `(attn_tp_rank, attn_tp_size)` 与全局 `(tp_rank, tp_size)`。
-- **扩展模型算子覆盖**：支持 Qwen3.5 Vision Attention QKV（`ConcatenatedQKVMapping`）、Gemma-4 `attention_k_eq_v`、分离融合 GDN 投影存储区间重叠判定，以及基于 `packed_modules_mapping` 的 `gate_up_proj` 切片顺序自动解析。
+- **逻辑坐标求交与固定双缓冲**：首步在统一 HF 逻辑坐标系对两端分片求交并校验全覆盖，生成静态计划供稳态步零规划复用；预分配固定 2 槽中转缓冲与 `static_meta`（热路径零动态分配），同机优先单句柄 CUDA IPC、跨机走 NIXL RDMA Write，接收端由 Triton 2D kernel 无损散写，仅 `<1%` 未适配参数按需回退。
+- **Colocate 有界备份与免重建通信组**：Actor 采用上限 `512 MiB` 的 Flat Pinned 分块 CPU 备份，主力权重直接从本地 CPU 备份点对点直推，推权期间免拉起全量 `EP / ETP / DP` 训练 NCCL 组（仅按需保留/唤醒回退维度组）并延迟端口冷却，同步窗口显存降低 `7.4–14.8 GB/卡`。
+- **Fully Async / Hybrid 接入与纯跨机零 H2D**：`DeviceDirectBackend` 复用同一驱动按拓扑指纹绑定（`actor_fwd` / `reference` 保持原生解耦，拓扑变化或重连自动重建）；无同机 IPC 写入的纯跨机 Live GPU 源直接从 GPU 权重 Pack 至 `tx_buf[2]`，省略 `h2d_buf[2]`。
+- **Host-IPC Relay 与多波次防拥塞**：同机多副本共享同一跨机切片时，由 Relay Leader 接收 `1×` 跨机 RDMA 后经零额外显存 CUDA IPC 机内 NVLink 扇出（纯 Follower 延迟跳过 `rx_buf[2]` 与 NIXL Agent）；配合自适应 RX Lane 与多波次错峰缓解多对一 Incast。
+- **扩展架构覆盖与错误传播**：支持 Rollout `PP=1` 下的 SGLang DP Attention 以及 Qwen3.5 Vision QKV、Gemma-4 `attention_k_eq_v`、分离融合 GDN 直传；检测到同步异常后复位绑定并跨 rank 传播错误（若接收端 scatter 前异常导致缺少槽位 ACK，发送端可能先等待默认 `120 s` 无进展超时）。
 
 ## 实测效果
 
@@ -102,17 +87,6 @@
 
 > 注：在启用 Gemma-4 `attention_k_eq_v` 直传与 Host-IPC Relay 后，8×H20 `Gemma-4-31B` Colocate 稳态同步进一步降至 **`1.352 s`**（**3.29×**，`100.00%` 直传，NVML 峰值 `34.17 GiB`）；16×H20 双机 8 副本 `Qwen3.5-35B-A3B`（`TP2·DP8·EP16` → `8×TP2`）稳态同步由 `4.376 s` 降至 **`1.986 s`**（**2.20×**，核心推权 `0.744 s`）。
 
-### 百卡 H800 大规模集群稳态实测
-
-以下为百卡级 H800 生产集群下**纯推权稳态中位数**对比（原生 `[Bridge Fast]` vs Shard P2P，不含前后约 `10–13 s` 的框架外围固定开销）：
-
-| 模型与规模 | 拓扑（Actor → Rollout） | 原生基线 | Shard P2P | 推权加速比 | 整步端到端加速 | 直传占比与有效带宽 | 推权期间显存 |
-| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **MiMo-V2.6-Pro (1.02T)** (448×H800) | `PP7·TP8·CP4·EP32·DP2` → `11×(TP8·PP5)` | `378.1 s` (占整步 25.4%) | **`18.57 s`** (占 **1.6%**) | **20.4×** | **1.32×** (`−24.2%`) | `20.43 TiB` (99.91%) / `1.42 TB/s` | `67.89` → **`57.24 GB`** (`−10.65 GB`) |
-| **MiniMax-M3.1-Flash (427B)** (256×H800) | `PP4·TP4·CP8·EP32·DP2` → `16×(TP16·EP16)` | `143.0 s` (占整步 8.8%) | **`13.10 s`** (占 **0.9%**) | **10.9×** | **1.09×** (`−8.0%`) | `12.43 TiB` (99.73%) / `1.49 TB/s` | `75.26` → **`63.89 GB`** (`−11.37 GB`) |
-
-> 注：MiMo-V2.6-Pro 含框架外围固定开销的端到端同步耗时由 `389.3 s` 降至 `32.2 s`（**12.1×**），363,968 个分片全量逐位校验 0 误差；MiniMax-M3.1-Flash 未开启逐位校验，训练精度与基线对齐。
-
 ::: warning 显存收益与常驻开销边界
 - 上表 Colocate「推权期间显存降低 `7.4–14.8 GB/卡`」仅指**权重同步窗口内**（省去重建全量训练通信组与整参聚合），**不代表整步训练的峰值显存必然下降**。
 - 固定双缓冲（默认 `128 MiB/槽`：Colocate 单机约 `516 MiB`、跨机 `≤772 MiB`）与 NIXL/UCX 及 CUDA IPC 上下文在训练和 Rollout 全生命周期**常驻不卸载**。如果作业的整步显存峰值原本落在 Actor 训练或 Rollout 阶段，开启 Shard P2P 可能使整步峰值小幅上升约 **`+0.5–1.5 GiB/卡`**。
@@ -124,7 +98,7 @@
 
 | 场景 | 建议 | 原因 |
 | --- | --- | --- |
-| **多机 / 百卡级 BF16 Colocate 或 Fully Async / Hybrid RL**（尤其 30B+ 稠密或 100B+ MoE） | **强烈建议开启** | 原生跨机全参聚合与广播随模型和引擎数快速膨胀；Shard P2P 结合 Host-IPC Relay 与多波次调度，实测可提速 `2.5×–20×`。 |
+| **多机 / 大规模 BF16 Colocate 或 Fully Async / Hybrid RL**（尤其 30B+ 稠密或 100B+ MoE） | **强烈建议开启** | 原生跨机全参聚合与广播随模型和引擎数快速膨胀；Shard P2P 结合 Host-IPC Relay 与多波次调度，实测可提速 `2×–8.6×`（规模越大收益越显著）。 |
 | **Actor 与 Rollout 拓扑高度异构或开启 SGLang DP Attention**（如训练开 `PP/CP/TP/EP/ETP`，推理切分为多副本不同 `TP/EP/DP`） | **强烈建议开启** | 只传输重叠逻辑区间并在同机做 `1×` RDMA 去重扇出，消除接收端冗余传输与重切分开销（DP Attention 相对首轮审计基线估算提速约 `10×`）。 |
 | **权重同步窗口显存紧张 / 推权期易 OOM** | **建议开启** | Colocate 同步窗口无需拉起全部训练 NCCL 组与整参 AllGather（省 `7–15 GB/卡`）；Fully Async Rollout 节点 NVML 峰值也可下降 `0.9–3.8 GiB/卡`。 |
 | **单机 8 卡小模型（如 ≤7B）或训练阶段已贴近 OOM 红线** | **按需评估** | 小模型原生推权本身耗时很短，常驻 `0.5–1.5 GiB/卡` 缓冲反而可能压缩训练显存余量；如需尝试建议先配 `--shard-p2p-staging-buffer-size 32` 或 `64`。 |
