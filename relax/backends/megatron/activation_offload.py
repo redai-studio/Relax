@@ -8,14 +8,14 @@ from contextvars import ContextVar
 from functools import partial, wraps
 from pathlib import Path
 from threading import RLock
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 
 import torch
 
 from relax.utils.activation_transfer import Transfer, TransferQueue
 
 
-_COPY_BYTES = 16 << 20
+_COPY_BYTES = 256 << 20
 
 
 def _host_budget(local_ranks: int) -> int:
@@ -80,8 +80,8 @@ def _resident(t: torch.Tensor) -> tuple[torch.Tensor, int | None]:
 class _Runtime:
     def __init__(self, device: torch.device, local_ranks: int):
         self.device = device
-        self.downloads = TransferQueue(torch.cuda.Stream(device=device), "d2h")
-        self.uploads = TransferQueue(torch.cuda.Stream(device=device), "h2d")
+        self.downloads = TransferQueue.for_device(device, "d2h")
+        self.uploads = TransferQueue.for_device(device, "h2d")
         self.pool = _Pool(_host_budget(local_ranks))
         # Sample the CUDA driver once. Layer decisions only read CPU-side allocator counters.
         free, total = torch.cuda.mem_get_info(device)
@@ -218,31 +218,6 @@ def _on_gradient(output: Any, saves: _LayerSaves) -> None:
         hidden.register_hook(saves.prefetch)
 
 
-def _prioritize_metadata(model: torch.nn.Module, get_runtime: Callable[[], _Runtime | None]) -> None:
-    """Let the MoE dispatcher submit its existing metadata read before another
-    chunk."""
-
-    def wrap_dispatch(dispatcher: Any) -> None:
-        native = dispatcher._maybe_dtoh_and_synchronize
-
-        @wraps(native)
-        def dispatch(point: str, *args: Any, **kwargs: Any) -> Any:
-            rt = get_runtime()
-            if rt is None or dispatcher.drop_and_pad or point != dispatcher.cuda_dtoh_point:
-                return native(point, *args, **kwargs)
-            with rt.downloads.priority(lambda: dispatcher.d2h_event):
-                return native(point, *args, **kwargs)
-
-        dispatcher._maybe_dtoh_and_synchronize = dispatch
-
-    seen = set()
-    for module in model.modules():
-        dispatcher = getattr(module, "token_dispatcher", None)
-        if id(dispatcher) not in seen and callable(getattr(dispatcher, "_maybe_dtoh_and_synchronize", None)):
-            wrap_dispatch(dispatcher)
-            seen.add(id(dispatcher))
-
-
 def checkpoint_ranges(layers: torch.nn.ModuleList, start: int, end: int) -> Iterator[tuple[int, int, bool]]:
     """Keep contiguous unselected stretches inside their original checkpoint
     group."""
@@ -301,9 +276,8 @@ def install(
             if not whole and not callable(getattr(layer, "_relax_native_forward_mlp", None)):
                 raise ValueError(f"Layer {layer.layer_number} lacks the attention/MLP checkpoint boundary")
             target = layer if whole else attention
-            label = {"QwenSparseSelfAttention": "QSA", "GatedDeltaNet": "GDN"}.get(
-                type(target).__name__, type(target).__name__
-            )
+            name = type(target).__name__
+            label = next((alias.upper() for alias, cls in aliases.items() if cls == name), name)
             targets.append((layer, target, label))
 
     if cfg.pipeline_model_parallel_size > 1:
@@ -357,8 +331,6 @@ def install(
         if target is layer:
             layer._relax_qsa_full_layer_retained = True
         wrap_module(target, layer.layer_number, kind)
-
-    _prioritize_metadata(model, lambda: runtime)
 
     original = decoder.forward
 

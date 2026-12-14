@@ -40,9 +40,8 @@ def test_activation_offload_restores_saved_values_and_gradients_on_consumer_stre
 
 def test_offload_priority_allows_metadata_before_bulk_and_promotes_waiting_consumer():
     device = torch.device("cuda", torch.cuda.current_device())
-    stream = torch.cuda.Stream(device=device)
+    queue = offload._Runtime(device, 1).downloads
     urgent = torch.cuda.Stream(device=device)
-    queue = offload.TransferQueue(stream, "d2h")
     src = torch.arange(65536, device=device)
     host = torch.empty_like(src, device="cpu", pin_memory=True)
     other = torch.empty_like(host, pin_memory=True)
@@ -52,7 +51,9 @@ def test_offload_priority_allows_metadata_before_bulk_and_promotes_waiting_consu
     first = torch.cuda.Event(enable_timing=True)
     with priority_transfers(device, "d2h", lambda: first):
         bulk = queue.submit(host, src, 4096, (producer,), "test/D2H/bulk")
-        needed = queue.submit(other, src, 4096, (producer,), "test/D2H/needed")
+        # A decoder created after the pause must join the same admission gate.
+        peer = offload._Runtime(device, 1)
+        needed = peer.downloads.submit(other, src, 4096, (producer,), "test/D2H/needed")
         queue.promote(needed)
         with torch.cuda.stream(urgent):
             urgent.wait_event(producer)
@@ -76,8 +77,7 @@ def test_native_priority_from_another_thread_only_pauses_matching_direction():
     from threading import Event
 
     device = torch.device("cuda", torch.cuda.current_device())
-    uploads = offload.TransferQueue(torch.cuda.Stream(device=device), "h2d")
-    downloads = offload.TransferQueue(torch.cuda.Stream(device=device), "d2h")
+    runtime = offload._Runtime(device, 1)
     host = torch.arange(8192, dtype=torch.int32, pin_memory=True)
     src = host.to(device)
     producer = torch.cuda.current_stream(device).record_event()
@@ -86,7 +86,7 @@ def test_native_priority_from_another_thread_only_pauses_matching_direction():
     entered, release = Event(), Event()
 
     def urgent_input() -> None:
-        with priority_transfers(device, "h2d"):
+        with torch.cuda.device(device), priority_transfers(torch.device("cuda"), "h2d"):
             entered.set()
             if not release.wait(timeout=10):
                 raise TimeoutError("test did not release native input transfer")
@@ -96,8 +96,8 @@ def test_native_priority_from_another_thread_only_pauses_matching_direction():
         native = executor.submit(urgent_input)
         try:
             assert entered.wait(timeout=10)
-            upload = uploads.submit(dest, host, 4096, (), "test/H2D")
-            download = downloads.submit(copyback, src, 4096, (producer,), "test/D2H")
+            upload = runtime.uploads.submit(dest, host, 4096, (), "test/H2D")
+            download = runtime.downloads.submit(copyback, src, 4096, (producer,), "test/D2H")
             download.result(timeout=10).synchronize()
             torch.testing.assert_close(copyback, host)
             assert not upload.done()
@@ -108,7 +108,7 @@ def test_native_priority_from_another_thread_only_pauses_matching_direction():
     torch.testing.assert_close(dest.cpu(), host)
 
 
-def test_qsa_releases_source_before_layer_exit_and_defers_prefetch_storage() -> None:
+def test_offload_releases_source_and_accounts_for_prefetch_across_decoders() -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     rt = offload._Runtime(device, 1)
     rt.limit = 1 << 50
@@ -116,8 +116,8 @@ def test_qsa_releases_source_before_layer_exit_and_defers_prefetch_storage() -> 
     marker = torch.ones(1, device=device)
     target = torch.empty(1, pin_memory=True)
     initial = torch.cuda.memory_allocated(device)
-    with rt.uploads.priority(lambda: None):
-        with rt.downloads.priority(lambda: None):
+    with rt.uploads.priority():
+        with rt.downloads.priority():
             x = torch.arange(1 << 20, dtype=torch.float32, device=device)
             saved = layer.pack(x)
             assert layer.pack(x) is saved
@@ -132,10 +132,11 @@ def test_qsa_releases_source_before_layer_exit_and_defers_prefetch_storage() -> 
         layer.prefetch(None)
         assert saved.ready is not None and not saved.ready.done()
         assert torch.cuda.memory_allocated(device) <= initial
-        # A second layer cannot spend the same headroom while H2D is paused.
-        second = offload._LayerSaves(rt, torch.nn.Module(), 8, "QSA")
+        # A second decoder cannot spend the same headroom while H2D is paused.
+        peer = offload._Runtime(device, 1)
+        second = offload._LayerSaves(peer, torch.nn.Module(), 8)
         other = second.pack(marker)
-        rt.limit = torch.cuda.memory_allocated(device) + (4 << 20)
+        peer.limit = torch.cuda.memory_allocated(device) + (4 << 20)
         second.prefetch(None)
         assert other.ready is None
     restored = layer.unpack(saved)

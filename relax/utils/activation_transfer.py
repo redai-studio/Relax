@@ -5,11 +5,12 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from threading import Condition, Lock, Thread
+from time import sleep
 from typing import Callable, ContextManager, Iterator, Literal
-from weakref import WeakSet
+from weakref import WeakValueDictionary
 
 import torch
 
@@ -34,7 +35,7 @@ class TransferRequest:
 
 
 Direction = Literal["d2h", "h2d"]
-_queues: WeakSet[TransferQueue] = WeakSet()
+_queues: WeakValueDictionary[tuple[int, Direction], TransferQueue] = WeakValueDictionary()
 _queues_lock = Lock()
 
 
@@ -51,31 +52,30 @@ def priority_transfers(
     """
     if not _queues or device.type != "cuda":
         return nullcontext()
-    if device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+    index = torch.cuda.current_device() if device.index is None else device.index
     with _queues_lock:
-        queues = [q for q in _queues if q.stream.device == device and q.direction == direction]
-    if not queues:
-        return nullcontext()
-
-    @contextmanager
-    def hold() -> Iterator[None]:
-        fence = None
-        with ExitStack() as stack:
-            for queue in queues:
-                stack.enter_context(queue.priority(lambda: fence))
-            try:
-                yield
-            finally:
-                if completion is not None:
-                    fence = completion()
-
-    return hold()
+        queue = _queues.get((index, direction))
+    return nullcontext() if queue is None else queue.priority(completion)
 
 
 class TransferQueue:
-    """Admit one chunk at a time in one direction, outside the training
-    thread."""
+    """One background stream and one in-flight chunk per CUDA device and
+    direction in this process."""
+
+    @classmethod
+    def for_device(cls, device: torch.device, direction: Direction) -> TransferQueue:
+        """Share admission across decoder instances, including concurrent first
+        use."""
+        if device.type != "cuda":
+            raise ValueError("Activation transfers require a CUDA device")
+        index = torch.cuda.current_device() if device.index is None else device.index
+        key = (index, direction)
+        with _queues_lock:
+            queue = _queues.get(key)
+            if queue is None:
+                queue = cls(torch.cuda.Stream(device=index), direction)
+                _queues[key] = queue
+            return queue
 
     def __init__(self, stream: torch.cuda.Stream, direction: Direction):
         self.stream = stream
@@ -86,8 +86,6 @@ class TransferQueue:
         self.running = False
         self.error: Exception | None = None
         self.direction = direction
-        with _queues_lock:
-            _queues.add(self)
 
     def deferred_bytes(self) -> int:
         """Count queued destinations that the CUDA allocator cannot see yet."""
@@ -110,7 +108,8 @@ class TransferQueue:
             if not self.running:
                 self.running = True
                 try:
-                    Thread(target=self._run, name=f"activation-copy-{self.stream.device.index}", daemon=True).start()
+                    name = f"activation-{self.direction}-{self.stream.device.index}"
+                    Thread(target=self._run, name=name, daemon=True).start()
                 except Exception as exc:
                     self._fail(exc)
                     raise
@@ -135,7 +134,7 @@ class TransferQueue:
                     break
 
     @contextmanager
-    def priority(self, completion: Callable[[], torch.cuda.Event | None]) -> Iterator[None]:
+    def priority(self, completion: Callable[[], torch.cuda.Event | None] | None = None) -> Iterator[None]:
         """Let native metadata issue on its original stream before admitting
         more bulk copies."""
         with self.cv:
@@ -145,7 +144,8 @@ class TransferQueue:
             yield
         finally:
             try:
-                fence = completion()
+                if completion is not None:
+                    fence = completion()
             finally:
                 with self.cv:
                     self.priority_depth -= 1
@@ -158,21 +158,14 @@ class TransferQueue:
         # A worker retires on idle. No model reference or CUDA context lives in a permanent service thread.
         try:
             with torch.cuda.device(self.stream.device), torch.cuda.stream(self.stream), torch.no_grad():
-                inflight: torch.cuda.Event | None = None
                 while True:
                     with self.cv:
-                        if not self.pending:
-                            if not self.cv.wait_for(lambda: self.pending, timeout=0.5):
-                                # Preserve the in-flight bound across worker retirement and restart.
-                                if inflight is not None and not inflight.query():
-                                    continue
-                                self.running = False
-                                return
-                        if inflight is not None and inflight.query():
-                            inflight = None
+                        if not self.cv.wait_for(lambda: self.pending, timeout=0.5):
+                            self.running = False
+                            return
                         self.fences = [event for event in self.fences if not event.query()]
                         job = None
-                        if not self.priority_depth and not self.fences and inflight is None:
+                        if not self.priority_depth and not self.fences:
                             job = next((j for j in self.pending if all(d.query() for d in j.dependencies)), None)
                         if job is None:
                             self.cv.wait(timeout=0.0002)
@@ -189,13 +182,18 @@ class TransferQueue:
                             job.dst = job.dst()
                         job.dst[start:end].copy_(job.src[start:end], non_blocking=True)
                         event = self.stream.record_event()
-                    inflight = event
                     with self.cv:
                         job.offset = end
                         if end == job.src.numel():
                             self.pending.remove(job)
                             job.ticket.set_result(event)
                     del job
+                    # Yield the worker while polling and once after completion.
+                    # Other streams can submit copies without a module-specific hook.
+                    finished = False
+                    while not finished:
+                        finished = event.query()
+                        sleep(0)
         except Exception as exc:
             with self.cv:
                 self._fail(exc)
