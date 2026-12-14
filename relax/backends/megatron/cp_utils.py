@@ -168,10 +168,8 @@ def zigzag_cp_bounds(length: int, cp_size: int, cp_rank: int) -> tuple[int, tupl
 
 
 def _zigzag_cp_ranges(length: int, cp_size: int, cp_rank: int) -> tuple[int, tuple[tuple[int, int], ...]]:
-    chunk_size, first, mirror = zigzag_cp_bounds(length, cp_size, cp_rank)
-    if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG:
-        return chunk_size, zigzag.ranges(2 * cp_size * chunk_size, cp_size, cp_rank)
-    return chunk_size, (first, mirror)
+    padded = padded_document_length(length, 2 * cp_size)
+    return padded // (2 * cp_size), zigzag.ranges(padded, cp_size, cp_rank)
 
 
 def get_logits_and_tokens_offset_with_cp(
