@@ -1,6 +1,6 @@
 # CPT 持续预训练
 
-Relax 在现有 SFT 管线中提供纯文本 CPT 模式，优先面向 Qwen3.5 Dense / MoE 的 Megatron 后端。使用现有模型配置与权重转换，不增加新的训练服务。
+Relax 在现有 SFT 管线中提供文本篇章和多模态对话 CPT。使用现有模型配置与权重转换，不增加新的训练服务。
 
 ```bash
 --loss-type sft \
@@ -26,7 +26,7 @@ bash scripts/training/cpt/run-qwen3.5-35B-A3B-cpt-8xgpu.sh
 
 双机 16 卡使用同目录的 `run-qwen3.5-35B-A3B-cpt-16xgpu.sh`，并提供已有 Ray 集群的 `RAY_ADDRESS` 与 rank-0 GPU 节点的 `MASTER_ADDR`。交付镜像默认从 `/root/Megatron-LM` 加载 Megatron，并在启动前检查 expert grad norm 修复；不需要额外挂载运行时补丁。
 
-## 数据和监督语义
+## 纯文本数据和监督语义
 
 一行是一篇文档，支持现有 JSONL / Parquet 读取方式。例如：
 
@@ -51,6 +51,28 @@ bash scripts/training/cpt/run-qwen3.5-35B-A3B-cpt-8xgpu.sh
 
 纯文本 CPT 不接受图像、视频、音频、工具调用、多轮对话、分类标签、自定义数据集类或选择性 loss 设置。发现空文本、无 EOS 的 tokenizer、错误列名等会报错。`--sft-predict-interval` 属于对话生成评估，本模式暂不支持；使用 loss/PPL 评估。
 
+## 多模态对话与工具
+
+`--sft-cpt-template multimodal` 保留对话模板、工具定义和 processor 展开的图片。默认所有角色的文本及聊天分隔符参与 loss，媒体 token 和 padding 不参与。工具调用是历史监督目标；预处理不会执行工具或与环境交互。
+
+下面的行使用 `--input-key messages --tool-key tools --multimodal-keys '{"image":"images"}'`：
+
+```json
+{
+  "messages": [
+    {"role":"system","content":"Use the available evidence."},
+    {"role":"user","content":"Describe <image> and check the record."},
+    {"role":"tool_call","content":"{\"name\":\"lookup\",\"arguments\":{}}"},
+    {"role":"tool_response","content":"The record is available."},
+    {"role":"assistant","content":"Here is the result."}
+  ],
+  "tools": [{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}],
+  "images": ["/path/to/image.png"]
+}
+```
+
+现有读取器也支持 JSON 字符串形式的 `tools`，以及规范的 assistant `tool_calls` / `tool` 消息。Qwen4 使用 checkpoint 原生编码器，直接将 token ID 交给 processor，保留正文中字面控制标记的文本语义。
+
 ## 与 ms-swift 基线的关系
 
 参考相邻 ms-swift 仓库的 `PretrainArguments` 和生成模板：CPT 关闭 chat template。Qwen3.5 的参数初始化还会自动把 `all` 调整为 `all+ignore_empty_think`。选择 `qwen3_5` 模板可匹配此默认行为；Relax 训练运行时无需依赖或安装 ms-swift。
@@ -65,10 +87,10 @@ bash scripts/training/cpt/run-qwen3.5-35B-A3B-cpt-8xgpu.sh
 | 超长文档 | 支持现有 `keep`、`skip`、`truncate_left`、`truncate_right` |
 | ms-swift 的 `truncation_strategy=split` | 暂未实现；请提前离线切分长文档，每行一个片段 |
 | ms-swift 的 `cached_dataset` 导出格式 | 不直接读取；使用 Relax 支持的 JSONL/Parquet |
-| 多模态 CPT | 暂未实现 |
+| 多模态 CPT | 保留 chat/processor 布局并监督全文本 |
 
 `capacity = max_tokens_per_gpu × context_parallel_size`。示例使用右侧截断；因此超长文档会丢弃尾部，尾部 EOS 也可能被截掉。需要保留全部语料时，应离线切分并留出 EOS 的位置。`keep` 可能超出动态批处理容量；`skip` 会改变实际消耗的行数，断点恢复时可能重读或跳过部分数据。稳定续训建议使用预先切分的数据，保持一行对应一个训练样本。
 
-显式单消息 `loss_scale=1` 会按 ms-swift 规则覆盖空 think 屏蔽；其他非单位权重仍不支持。Qwen3.5 截断保留原生 image/video pad token，并重置截断后的首位标签；这只是编码边界兼容，不代表支持多模态 CPT。
+显式单消息 `loss_scale=1` 会按 ms-swift 规则覆盖空 think 屏蔽；其他非单位权重仍不支持。Qwen3.5 截断保留原生 image/video pad token，并重置截断后的首位标签；这只是编码边界兼容，不代表 `qwen3_5` 模板能读取媒体；含媒体的对话使用 `multimodal` 模板。
 
 Qwen3.5 模板只应显式用于相应模型。不要将 Gemma 的 thinking scaffold 或 SFT 的 assistant-only mask 直接套到 CPT 上。当前兼容实现也保留 ms-swift 的边界行为：`<think>` 之前的正文可能在规范化时被丢弃；连续空 think 块可能使后续答案也被屏蔽。这些行为由基线的首个结束标签切分、正则分段后二次匹配造成，应在数据准备时检查。

@@ -3589,7 +3589,13 @@ def _validate_cpt_args(args) -> None:
         "--sft-oversize-strategy custom": args.sft_oversize_strategy == "custom",
     }
     if args.sft_cpt_template == "multimodal":
-        for name in ("--multimodal-keys", "--conversation-key-map", "--apply-chat-template-kwargs"):
+        for name in (
+            "--multimodal-keys",
+            "--conversation-key-map",
+            "--apply-chat-template-kwargs",
+            "--tool-key",
+            "--eval-tool-key",
+        ):
             incompatible.pop(name)
     enabled = [name for name, value in incompatible.items() if value]
     if enabled:
