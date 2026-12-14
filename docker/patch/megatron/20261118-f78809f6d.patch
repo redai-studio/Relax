@@ -10025,10 +10025,10 @@ index 0000000..37e3800
 +    return output
 diff --git a/megatron/core/transformer/ple_input_halo_cp.py b/megatron/core/transformer/ple_input_halo_cp.py
 new file mode 100644
-index 0000000..f70f7f9
+index 0000000..4c04db5
 --- /dev/null
 +++ b/megatron/core/transformer/ple_input_halo_cp.py
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,262 @@
 +# Copyright (c) 2026 Relax Authors. All Rights Reserved.
 +"""Frozen TP1 PLE with input halos and owner-preserving backward.
 +
@@ -10081,11 +10081,13 @@ index 0000000..f70f7f9
 +    return mode
 +
 +
-+def forward_input_halo(layer: PerLayerEmbedding, hidden: torch.Tensor) -> torch.Tensor:
-+    lengths = _prepared_lengths(layer)
-+    if any(p.requires_grad for p in layer.parameters()) or layer.tp_group.size() != 1:
-+        raise RuntimeError("Input-halo PLE requires TP1 and all PLE parameters frozen")
-+    group = parallel_state.get_context_parallel_group()
++def _input_halo_windows(
++    layer: PerLayerEmbedding,
++    hidden: torch.Tensor,
++    lengths: tuple[int, ...],
++    group: torch.distributed.ProcessGroup,
++    mode: str,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
 +    rank, size = group.rank(), group.size()
 +    intervals = []
 +    owned = []
@@ -10111,11 +10113,7 @@ index 0000000..f70f7f9
 +    output_indices = torch.tensor(
 +        [mapping[row] for row in owned], device=hidden.device, dtype=torch.long
 +    )
-+    if hidden.shape[0] != sum(lengths) // size:
-+        raise RuntimeError("Input-halo PLE hidden rows do not match physical layout")
-+    transport = _resolve_transport(
-+        os.environ.get("QWEN38_PLE_INPUT_HALO_TRANSPORT", "halo"), lengths, size, layer.halo
-+    )
++    transport = _resolve_transport(mode, lengths, size, layer.halo)
 +    if transport == "full":
 +        # Retain native collective payload/layout while restricting PLE compute.
 +        # Useful when BF16 reductions change order with compact halo placement.
@@ -10129,6 +10127,19 @@ index 0000000..f70f7f9
 +        x = _gather_input_halo(hidden, lengths, rows, layer.halo, group)
 +    else:
 +        raise ValueError("PLE transport must be halo or full")
++    return x, indices, torch.tensor(positions, device=x.device, dtype=torch.long), output_indices
++
++
++def forward_input_halo(layer: PerLayerEmbedding, hidden: torch.Tensor) -> torch.Tensor:
++    lengths = _prepared_lengths(layer)
++    if any(p.requires_grad for p in layer.parameters()) or layer.tp_group.size() != 1:
++        raise RuntimeError("Input-halo PLE requires TP1 and all PLE parameters frozen")
++    group = parallel_state.get_context_parallel_group()
++    if hidden.shape[0] != sum(lengths) // group.size():
++        raise RuntimeError("Input-halo PLE hidden rows do not match physical layout")
++    x, indices, positions, output_indices = _input_halo_windows(
++        layer, hidden, lengths, group, os.environ.get("QWEN38_PLE_INPUT_HALO_TRANSPORT", "halo")
++    )
 +    embeddings = layer.ple_embedding(layer._ngram_ids.index_select(1, indices)).to(x.dtype)
 +    from relax.utils.env import Envs
 +
@@ -10146,8 +10157,7 @@ index 0000000..f70f7f9
 +        )
 +    # Invalid prefix outputs are discarded; each retained output has its complete
 +    # document-bounded halo in the same interval. Document starts retain zero padding.
-+    position_tensor = torch.tensor(positions, device=x.device, dtype=torch.long).view(-1, 1)
-+    conv = layer._causal_dilated_conv(normalized, position_tensor)
++    conv = layer._causal_dilated_conv(normalized, positions.view(-1, 1))
 +    result = gated + F.silu(conv.float()).to(x.dtype)
 +    return result.index_select(0, output_indices)
 +

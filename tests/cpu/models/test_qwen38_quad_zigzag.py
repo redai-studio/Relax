@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -64,6 +65,42 @@ def test_1m_ordinal_causal_width(monkeypatch):
             assert len(oracle) == width // 8
             for batch in _batches(len(oracle), width // 4, rank, 8):
                 assert batch.blocks == (oracle[batch.end - 1].item() + 1) // 4
+
+
+def _check_ple(group, widths, cu, rows):
+    from megatron.core import parallel_state
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.transformer.ple_input_halo_cp import prepare_input_halo_cp
+
+    from relax.backends.megatron.qsa_layout_metadata import bind_physical_layout
+    from tests.cpu.backends.megatron.test_ple_input_halo_collectives import _model
+
+    torch.manual_seed(43)
+    layer = _model(widths)
+    hidden = torch.randn(sum(widths), 1, 8, requires_grad=True)
+    grad = torch.randn_like(hidden)
+    with patch.object(parallel_state, "get_context_parallel_world_size", return_value=1):
+        expected = layer(hidden)
+        expected.backward(grad)
+
+    packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu)
+    bind_physical_layout(packed, tuple(cu.tolist()))
+    layer._cp_packed_seq_params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu)
+    with (
+        patch.object(parallel_state, "get_context_parallel_world_size", return_value=group.size()),
+        patch.object(parallel_state, "get_context_parallel_rank", return_value=group.rank()),
+        patch.object(parallel_state, "get_context_parallel_group", return_value=group),
+        patch("torch.cuda.current_device", return_value="cpu"),
+    ):
+        prepare_input_halo_cp(layer, packed)
+        # Short quarters force adaptive transport to gather the full sequence.
+        for mode in ("halo", "adaptive"):
+            with patch.dict("os.environ", QWEN38_PLE_INPUT_HALO_TRANSPORT=mode):
+                local = hidden.detach()[rows].requires_grad_()
+                actual = layer(local)
+                actual.backward(grad[rows])
+                torch.testing.assert_close(actual, expected[rows], rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(local.grad, hidden.grad[rows], rtol=1e-5, atol=1e-6)
 
 
 def _worker(rank, size, store):
@@ -129,22 +166,7 @@ def _worker(rank, size, store):
             )
             assert torch.equal(rolled[0], reference[rows])
 
-        halo = 3
-        h = full[rows].double().unsqueeze(1).requires_grad_()
-        x, ids, positions, keep = quad_zigzag._halo_inputs(h, widths, group, halo, "halo", None)
-        assert torch.equal(x[:, 0], full[ids])
-        assert torch.equal(ids[keep], rows)
-
-        def causal(values, pos):
-            return sum(torch.where(pos >= d, values.roll(d), 0.0) for d in range(halo + 1))
-
-        actual = causal(x[:, 0], positions)[keep]
-        ref_input = full.double().requires_grad_()
-        expected = causal(ref_input, torch.cat([torch.arange(n) for n in widths]))
-        assert torch.equal(actual, expected[rows])
-        actual.sum().backward()
-        expected.sum().backward()
-        assert torch.equal(h.grad[:, 0], ref_input.grad[rows])
+        _check_ple(group, widths, cu, rows)
     finally:
         dist.destroy_process_group()
 
@@ -152,6 +174,7 @@ def _worker(rank, size, store):
 @pytest.mark.parametrize("size", [2, 4, 8])
 def test_gloo_gdn_mtp_and_ple(size, tmp_path, monkeypatch):
     monkeypatch.setenv("RELAX_QWEN38_CP_QUAD_ZIGZAG", "1")
+    monkeypatch.setenv("QWEN38_PLE_INPUT_HALO_CP", "1")
     torch.multiprocessing.start_processes(
         _worker, (size, (tmp_path / "store").as_uri()), nprocs=size, start_method="fork"
     )

@@ -2,8 +2,8 @@
 
 """Four-way Zigzag CP adapters for the packed Qwen long-context recipe."""
 
+import os
 from functools import wraps
-from itertools import accumulate
 
 import torch
 import torch.nn.functional as F
@@ -79,120 +79,6 @@ def _mtp_roll(native):
     return roll
 
 
-def _halo_inputs(hidden, lengths, group, halo, mode, packed):
-    """Construct document-bounded convolution windows and their gradient-
-    preserving inputs."""
-    from megatron.core.ssm.mamba_context_parallel import reconstruct_tensor_cp
-    from torch.distributed.nn.functional import all_gather
-
-    size, rank = group.size(), group.rank()
-    device = hidden.device
-    # (global start, global end, owner, local offset, offset in owner's halo payload)
-    segments = []
-    send = []
-    windows = []
-    offset = 0
-    halo_width = 0
-    for base, length in zip(accumulate((0, *lengths)), lengths, strict=False):
-        doc = []
-        for peer in range(size):
-            local = offset
-            slot = halo_width
-            for lo, hi in zigzag.ranges(length, size, peer):
-                n = hi - lo
-                if not n:
-                    continue
-                tail = min(halo, n)
-                doc.append((base + lo, base + hi, peer, local, slot))
-                if peer == rank:
-                    send.append(hidden.narrow(0, local + n - tail, tail))
-                    windows.append((base, base + lo, base + hi))
-                local += n
-                slot += tail
-        segments.extend(sorted(doc))
-        offset = local
-        halo_width = slot
-    if mode == "adaptive":
-        mode = "halo" if all(hi - lo >= halo for lo, hi, *_ in segments) else "full"
-
-    def indices(intervals):
-        return torch.cat([torch.arange(a, b, device=device, dtype=torch.long) for a, b in intervals])
-
-    rows = [(max(base, lo - halo), hi) for base, lo, hi in windows]
-    ids = indices(rows)
-    positions = indices([(a - base, hi - base) for (a, hi), (base, _, _) in zip(rows, windows, strict=True)])
-    keeps = []
-    end = 0
-    for (a, hi), (_, lo, _) in zip(rows, windows, strict=True):
-        keeps.append((end + lo - a, end + hi - a))
-        end += hi - a
-    if mode == "full":
-        source = reconstruct_tensor_cp(hidden, packed, dim=0, differentiable=True)
-        return source.index_select(0, ids), ids, positions, indices(keeps)
-    if mode != "halo":
-        raise ValueError(f"Invalid PLE input halo transport {mode!r}")
-    if halo_width:
-        boundaries = all_gather(torch.cat(send), group=group)
-        source = torch.cat((hidden, *boundaries))
-    else:
-        source = hidden
-    # Each remote intersection is a suffix of its owner's segment.
-    from bisect import bisect_right
-
-    ends = [item[1] for item in segments]
-    reads = []
-    for a, b in rows:
-        i = bisect_right(ends, a)
-        while a < b:
-            lo, hi, peer, local, slot = segments[i]
-            stop = min(b, hi)
-            if peer == rank:
-                start = local + a - lo
-            else:
-                tail = min(halo, hi - lo)
-                start = len(hidden) + peer * halo_width + slot + a - (hi - tail)
-            reads.append((start, start + stop - a))
-            a, i = stop, i + 1
-    return source.index_select(0, indices(reads)), ids, positions, indices(keeps)
-
-
-def _ple(layer, hidden):
-    import os
-
-    from megatron.core import parallel_state
-    from megatron.core.transformer import ple_input_halo_cp as ple
-
-    if any(p.requires_grad for p in layer.parameters()) or layer.tp_group.size() != 1:
-        raise RuntimeError("Input-halo PLE requires TP1 and frozen PLE parameters")
-    group = parallel_state.get_context_parallel_group()
-    lengths = ple._prepared_lengths(layer)
-    mode = os.environ.get("QWEN38_PLE_INPUT_HALO_TRANSPORT", "halo")
-    x, ids, positions, keep = _halo_inputs(hidden, lengths, group, layer.halo, mode, layer._cp_packed_seq_params)
-    embeddings = layer.ple_embedding(layer._ngram_ids.index_select(1, ids)).to(x.dtype)
-    key, value = layer.key_proj(embeddings), layer.value_proj(embeddings)
-    from relax.utils.env import Envs
-
-    rows = Envs.RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS
-    if rows < 0:
-        raise ValueError("PLE pointwise chunk rows must be nonnegative")
-    if rows:
-        gated, normalized = ple._chunked_pointwise(layer, x, key, value, rows)
-    else:
-        gated, normalized = ple._pointwise(
-            x,
-            key,
-            value,
-            layer.norm_key.weight,
-            layer.norm_query.weight,
-            layer.norm_conv.weight,
-            layer.n,
-            layer.hidden_size,
-            layer.norm_eps,
-        )
-    conv = layer._causal_dilated_conv(normalized, positions.view(-1, 1))
-    return (gated + F.silu(conv.float()).to(x.dtype)).index_select(0, keep)
-
-
 def install():
     """Bind the new partition to the same Python consumers used by the pinned
     recipe."""
@@ -203,6 +89,11 @@ def install():
     from megatron.core.ssm.gated_delta_net import common as gdn
     from megatron.core.transformer import multi_token_prediction as mtp
     from megatron.core.transformer import ple_input_halo_cp as ple
+
+    from relax.models.qwen3_8.ops.ple_halo import quad_halo_windows
+
+    if os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1" and not hasattr(ple, "_input_halo_windows"):
+        raise RuntimeError("Quad zigzag with PLE input halos requires the current Relax Megatron patch")
 
     if bridge.preprocess_packed_seqs is _preprocess:
         return
@@ -243,4 +134,5 @@ def install():
 
     routes._build_thd_layout_segments = route_segments
     mtp._roll_tensor_packed_seq_zigzag_cp = _mtp_roll(mtp._roll_tensor_packed_seq_zigzag_cp)
-    ple.forward_input_halo = _ple
+    if hasattr(ple, "_input_halo_windows"):
+        ple._input_halo_windows = quad_halo_windows

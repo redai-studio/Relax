@@ -116,6 +116,8 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
 
         bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
         provider = bridge.to_megatron_provider(load_weights=False)
+    elif Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG and args.context_parallel_size > 1:
+        raise ValueError("Quad zigzag requires the Qwen Bridge provider without --custom-model-provider-path")
     # Resolve once, after provider selection and before model/data setup. A VL
     # checkpoint can produce a text-only provider despite its processor files.
     args.is_vl_model = resolve_is_vl_model(provider, args.hf_checkpoint)

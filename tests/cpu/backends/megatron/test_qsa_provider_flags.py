@@ -5,6 +5,16 @@ import pytest
 from tests.cpu.backends.megatron.test_model_provider_vpp import _bridge_args, _load_model_provider
 
 
+@pytest.mark.parametrize(
+    "overrides", [{"custom_model_provider_path": "custom.provider"}, {"megatron_to_hf_mode": "raw"}]
+)
+def test_quad_zigzag_rejects_non_bridge_providers(monkeypatch, overrides):
+    module, _ = _load_model_provider(monkeypatch)
+    monkeypatch.setenv("RELAX_QWEN38_CP_QUAD_ZIGZAG", "1")
+    with pytest.raises(ValueError, match="Quad zigzag requires.*Bridge"):
+        module.get_model_provider_func(_bridge_args(context_parallel_size=2, **overrides))
+
+
 @pytest.mark.parametrize("force_sparse", [False, True])
 def test_bridge_forwards_qsa_force_sparse(monkeypatch, force_sparse):
     module, provider = _load_model_provider(monkeypatch)
