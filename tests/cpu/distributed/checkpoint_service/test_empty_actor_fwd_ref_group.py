@@ -34,7 +34,9 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
             )
         )
         be._model_update_groups_for_actor_fwd_ref = None
-        be.param_filter = WeightSyncFilter(SimpleNamespace(qwen_ple_skip_frozen_sync=False), [])
+        be.param_filter = WeightSyncFilter(
+            SimpleNamespace(train_backend="megatron", qwen_ple_skip_frozen_sync=False), []
+        )
         be._raw_sync_world_size = 1
         be._skip_empty_actor_fwd_ref_sync = False
         be.coordinator_url = "http://coordinator"

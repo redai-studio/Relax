@@ -56,9 +56,7 @@ def validate_actor_weight_retention(args, *, role: str, with_ref: bool, with_tea
         return "selective offload releases Megatron-FSDP shard storage before GPU weight sync"
     if args.megatron_to_hf_mode != "bridge":
         return "raw export uses different snapshot keys from the retained-weight getter"
-    if (is_lora_enabled(args) and is_lora_adapter_mode(args)) or getattr(
-        args, "colocate_expert_weight_routing", False
-    ):
+    if (is_lora_enabled(args) and is_lora_adapter_mode(args)) or args.colocate_expert_weight_routing:
         return "adapter and expert-routing protocols resume generation before Actor weight release"
     if is_managed_opd_teacher_enabled(args):
         return "managed teacher onload is not connected to the retained-weight lifecycle"

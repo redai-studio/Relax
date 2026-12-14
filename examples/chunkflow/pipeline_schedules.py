@@ -98,8 +98,8 @@ def chunkflow_forward_backward_pipelining_without_interleaving(
 
     args = get_args()
     chunk_size = int(args.chunkflow_chunk_size)
-    policy = getattr(args, "chunkflow_pack_policy", "staggered")
-    keep_last_k = getattr(args, "chunkflow_keep_last_k", 0) or 1 << 30
+    policy = args.chunkflow_pack_policy
+    keep_last_k = args.chunkflow_keep_last_k or 1 << 30
     runtime = require_runtime(model)
     parent_window = int(os.environ.get("RELAX_CHUNKFLOW_PARENT_WINDOW", "0"))
     if parent_window < 0:

@@ -996,7 +996,7 @@ def cleanup_s3_model_weights_from_shm(args) -> tuple[int, int]:
     Returns:
         A ``(removed_files, removed_bytes)`` tuple.
     """
-    if getattr(args, "disable_s3_model_cleanup", False):
+    if args.disable_s3_model_cleanup:
         return 0, 0
     config = getattr(args, "model_source", None)
     if config is None or not is_s3_uri(config.uri):

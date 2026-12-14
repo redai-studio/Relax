@@ -52,6 +52,7 @@ def test_param_filter_bootstraps_each_consumer(arguments_module, monkeypatch, wr
     parser = ArgumentParser()
     arguments_module.get_slime_extra_args_provider()(parser)
     args = parser.parse_args(["--qwen-ple-skip-frozen-sync"])
+    args.train_backend = "megatron"
     monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
     model = _table_model(buffer=True)
     prefix = ""
@@ -83,7 +84,7 @@ def test_default_filter_needs_no_extra_collectives(monkeypatch):
         pytest.fail("the default synchronization path must not add a collective")
 
     monkeypatch.setattr(torch.distributed, "all_reduce", unexpected)
-    policy = WeightSyncFilter(Namespace(qwen_ple_skip_frozen_sync=False), [])
+    policy = WeightSyncFilter(Namespace(train_backend="megatron", qwen_ple_skip_frozen_sync=False), [])
     policy.begin(("rollout",), object())
     assert not policy.should_skip("anything")
 
@@ -127,7 +128,7 @@ def _ple_hf_gloo_worker(rank: int, init_method: str, ckpt_dir: str) -> None:
             rows = local.clone()
             if bad and rank == 1:
                 rows[-1] += 1.0
-            pf = WeightSyncFilter(Namespace(qwen_ple_skip_frozen_sync=False), [])
+            pf = WeightSyncFilter(Namespace(train_backend="megatron", qwen_ple_skip_frozen_sync=False), [])
             pf.patterns.append(re.compile(QWEN_PLE_TABLE_PATTERN))
             if asym_completed and rank == 0:
                 pf.complete(("rollout",))

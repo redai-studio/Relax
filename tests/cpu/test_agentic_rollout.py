@@ -1054,6 +1054,7 @@ def _backend_adapter() -> SGLangBackendAdapter:
         prefill_num_servers=None,
         rollout_external=False,
         sglang_config=None,
+        rollout_engine_class_path=None,
     )
     adapter._managed_http = MagicMock(spec=httpx.AsyncClient)
     adapter._requests = {}

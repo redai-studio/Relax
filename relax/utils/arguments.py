@@ -4741,7 +4741,7 @@ def relax_validate_args(args):
             cp_size = getattr(args, "context_parallel_size", 1)
             alignment = getattr(args, "tensor_model_parallel_size", 1) * args.data_pad_size_multiplier
             # Ingestion pads the full sequence. Zigzag CP then gives each rank two equal chunks.
-            if getattr(args, "allgather_cp", False):
+            if args.allgather_cp:
                 alignment *= 2 * cp_size
             elif cp_size > 1:
                 alignment = math.lcm(alignment, 2 * cp_size)

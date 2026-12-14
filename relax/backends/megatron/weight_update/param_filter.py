@@ -16,7 +16,7 @@ class WeightSyncFilter:
         self.patterns: list[re.Pattern[str]] = []
         self._frozen_qwen_ple = args.qwen_ple_skip_frozen_sync
         self._model = model
-        self._fsdp_turbo = getattr(args, "train_backend", "megatron") == "fsdp_turbo"
+        self._fsdp_turbo = args.train_backend == "fsdp_turbo"
         self.completed: set[str] = set()
         self.active = False
 

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Run gitleaks against a snapshot of all git-tracked files."""
+"""Scan tracked files or text supplied through Gitleaks stdin."""
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
@@ -67,15 +68,24 @@ def _relay(output: str, stream, snapshot_root: Path) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    if argv:
-        print("gitleaks-tracked does not accept filename arguments", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stdin", nargs="?", const="-", metavar="FILE", help="Read text from stdin or FILE")
+    args = parser.parse_args(argv)
 
     if shutil.which("gitleaks") is None:
         print("gitleaks executable was not found in PATH", file=sys.stderr)
         return 1
 
     repo_root = _repo_root()
+    flags = ["--config", str(repo_root / ".gitleaks.toml"), "--redact", "--verbose"]
+    if args.stdin is not None:
+        # Feed the contents directly so path exclusions don't skip .git/COMMIT_EDITMSG.
+        command = ["gitleaks", "stdin", *flags, "--ignore-gitleaks-allow"]
+        if args.stdin == "-":
+            return subprocess.run(command).returncode
+        with open(args.stdin, "rb") as stream:
+            return subprocess.run(command, stdin=stream).returncode
+
     tracked_files = _tracked_files(repo_root)
     if not tracked_files:
         return 0
@@ -101,7 +111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Relative scan paths keep native .gitleaksignore fingerprints stable.
         for scan_root in (snapshot_root, names_root):
             result = subprocess.run(
-                ["gitleaks", "dir", "--config", str(repo_root / ".gitleaks.toml"), "--redact", "--verbose", "."],
+                ["gitleaks", "dir", *flags, "."],
                 cwd=scan_root,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
