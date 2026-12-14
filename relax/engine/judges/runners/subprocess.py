@@ -285,7 +285,19 @@ class ProcessSupervisor:
         job_dir = Path(output_dir).resolve() / f"process-{uuid4().hex}"
         job_dir.mkdir(parents=True, mode=0o700, exist_ok=False)
         run = _Run(time.monotonic(), job_dir / "stdout.log", job_dir / "stderr.log")
-        command = [str(interpreter), "-m", BOOTSTRAP_MODULE, "--parent-pid", str(os.getpid()), "--module", module]
+        command = [
+            str(interpreter),
+            "-m",
+            BOOTSTRAP_MODULE,
+            "--parent-pid",
+            str(os.getpid()),
+            "--module",
+            module,
+            "--term-grace",
+            str(self._grace),
+            "--kill-wait",
+            str(self._kill_wait),
+        ]
         if self._development:
             command.append("--development-no-parent-death-protection")
         command.extend(["--", *args])

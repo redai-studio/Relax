@@ -166,3 +166,32 @@ async def test_rollout_proxied_control_abort_retries_original_request():
 
     assert seen[0] == seen[1]
     assert output["choices"][0]["message"]["content"] == "retried"
+
+
+@pytest.mark.parametrize(
+    ("backend", "router_host"),
+    [("rollout", "policy-router"), ("model", "default-router")],
+)
+@pytest.mark.asyncio
+async def test_rollout_judge_proxy_resolves_named_policy_router(backend, router_host):
+    from relax.components.rollout import Rollout
+    from relax.distributed.ray.rollout import RolloutManager
+
+    manager = object.__new__(RolloutManager.__ray_metadata__.modified_class)
+    manager.servers = {
+        "actor": SimpleNamespace(router_ip="policy-router", router_port=8000),
+        "default": SimpleNamespace(router_ip="default-router", router_port=8000),
+    }
+
+    async def get_router_address(*args, **kwargs):
+        return manager.get_router_address(*args, **kwargs)
+
+    rollout = object.__new__(Rollout.func_or_class)
+    Base.__init__(rollout)
+    rollout.config = SimpleNamespace(genrm_backend=backend)
+    rollout.rollout_manager = SimpleNamespace(get_router_address=SimpleNamespace(remote=get_router_address))
+    rollout._sglang_base_url = None
+
+    url = await rollout._get_sglang_url("/v1/chat/completions")
+    assert url == f"http://{router_host}:8000/v1/chat/completions"
+    assert manager.get_router_address(model_name="default") == {"router_ip": "default-router", "router_port": 8000}

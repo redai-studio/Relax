@@ -984,7 +984,10 @@ class Rollout(Base):
     async def _ensure_sglang_base_url(self) -> str:
         if self._sglang_base_url is not None:
             return self._sglang_base_url
-        addr = await self.rollout_manager.get_router_address.remote()
+        if getattr(self.config, "genrm_backend", "model") == "rollout":
+            addr = await self.rollout_manager.get_router_address.remote(model_name=None)
+        else:
+            addr = await self.rollout_manager.get_router_address.remote()
         router_ip, router_port = addr.get("router_ip"), addr.get("router_port")
         if not router_ip or not router_port:
             raise HTTPException(

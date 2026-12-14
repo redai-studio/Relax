@@ -254,6 +254,11 @@ class GenRM(Base):
         try:
             messages = [m if isinstance(m, dict) else m.model_dump() for m in request.messages]
             if self.rollout_backend is not None:
+                if request.route_key not in (None, _DEFAULT_INSTANCE_KEY):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Omit route_key or use {_DEFAULT_INSTANCE_KEY!r} with rollout GenRM.",
+                    )
                 try:
                     payload = self.rollout_backend.generation_payload(messages, request.sampling_params)
                 except ValueError as error:

@@ -607,8 +607,9 @@ payload 字典。回调未显式处理被拒绝的组时，训练奖励入口会
 
 使用框架管理的 Rollout 时，可以在 Megatron 全异步训练中设置 `--genrm-backend rollout`。
 在 `--resource` 中配置 `"genrm": [1, 0]`，专用 GenRM 模型和引擎配置留空。
-该模式使用 Rollout 模型提供 `/generate` 和非流式 `/v1/chat/completions`，图片输入能力取决于模型。
+该模式使用首个配置的 Rollout 策略模型提供 `/generate` 和非流式 `/v1/chat/completions`，图片输入能力取决于模型。
 权重发布成功后开放评分，支持全量权重和合并后的 LoRA 更新。
+`/generate` 请求可省略 `route_key` 或使用 `__default__`。其他键返回 HTTP 422。
 
 训练 rollout 为标准 GenRM 客户端和 Partial GenRM 记录 `perf/genrm_calls/sum`、
 `perf/genrm_attempts/sum` 和 `perf/genrm_time/{sum,mean,max}`。耗时单位为秒，包含重试和退避。

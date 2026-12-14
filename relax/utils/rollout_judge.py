@@ -31,7 +31,7 @@ class JudgeWeightState:
         if epoch <= 0 or epoch != self.epoch or self.ready or not version:
             raise RuntimeError("Invalid rollout judge weight publication")
         if not expected or not expected.issubset(recipients):
-            raise RuntimeError("Rollout Judge weights did not reach every default engine")
+            raise RuntimeError("Rollout Judge weights did not reach every policy engine")
         self.version = version
         self.ready = True
 

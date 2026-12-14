@@ -3980,8 +3980,8 @@ class RolloutManager(ReloadableMixin):
         logger.info(f"Scale-out request {request_id} cancelled (was in {previous_status} state)")
         return request.to_dict()
 
-    def get_router_address(self, model_name: str = "default") -> dict:
-        srv = self.servers.get(model_name)
+    def get_router_address(self, model_name: str | None = "default") -> dict:
+        srv = self._get_server(model_name)
         if srv is None:
             return {"router_ip": None, "router_port": None}
         return {"router_ip": srv.router_ip, "router_port": srv.router_port}

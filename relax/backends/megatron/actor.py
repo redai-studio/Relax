@@ -3255,11 +3255,11 @@ class MegatronTrainRayActor(TrainRayActor):
                     timeout = self.args.rollout_http_timeout
                     epoch = ray.get(judge_state.begin_update.remote(), timeout=timeout)
                     engines, *_ = ray.get(
-                        self.rollout_manager.get_rollout_engines_and_lock.remote(model_name="default"),
+                        self.rollout_manager.get_rollout_engines_and_lock.remote(),
                         timeout=timeout,
                     )
                     if not engines or any(engine is None for engine in engines):
-                        raise RuntimeError("Rollout Judge requires a complete default engine set")
+                        raise RuntimeError("Rollout Judge requires a complete policy engine set")
                     judge_recipients = {engine._actor_id.hex() for engine in engines}
                     return epoch
 

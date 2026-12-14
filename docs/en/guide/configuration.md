@@ -609,8 +609,9 @@ A rejected group raises `RewardExecutionError` unless the hook handles that outc
 Set `--genrm-backend rollout` for a fully asynchronous Megatron job with a managed Rollout service.
 Include the GenRM role as `"genrm": [1, 0]` in `--resource` and leave dedicated model and engine settings
 unset. This mode serves generation through `/generate` and non-streaming `/v1/chat/completions` using the
-Rollout model, including image messages supported by that model. Shared scoring resumes after successful
-weight publication. This supports full-weight updates and merged LoRA.
+first configured Rollout policy model, including image messages supported by that model. Shared scoring
+resumes after successful weight publication. This supports full-weight updates and merged LoRA.
+On `/generate`, omit `route_key` or use `__default__`. Other keys return HTTP 422.
 
 Training rollout reports `perf/genrm_calls/sum`, `perf/genrm_attempts/sum`, and
 `perf/genrm_time/{sum,mean,max}` for the standard GenRM client and Partial GenRM.

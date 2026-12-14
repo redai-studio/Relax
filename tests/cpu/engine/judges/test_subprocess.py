@@ -29,6 +29,22 @@ elif mode == 'normal':
     sys.exit(int(sys.argv[3]))
 elif mode == 'signal':
     os.kill(os.getpid(), signal.SIGTERM)
+elif mode in ('exit-tree', 'signal-tree'):
+    worker = (
+        "import os, signal, time\\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n"
+        "descendant = os.fork()\\n"
+        "if descendant:\\n"
+        "    print(descendant, flush=True)\\n"
+        "time.sleep(3600)\\n"
+    )
+    child = subprocess.Popen([sys.executable, '-c', worker], stdout=subprocess.PIPE, text=True)
+    descendant = int(child.stdout.readline())
+    Path(ready).write_text(json.dumps({
+        'child': child.pid, 'descendant': descendant, 'group': os.getpgrp(),
+    }))
+    if mode == 'signal-tree':
+        os.kill(os.getpid(), signal.SIGTERM)
 else:
     child=None
     if mode == 'tree':
@@ -157,6 +173,20 @@ class TestSupervisor(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(first.stdout_path.parent, second.stdout_path.parent)
         self.assertEqual(first.stdout_path.read_text(), "PRIVATE stdout body\n")
         self.assertEqual(first.stderr_path.read_text(), "PRIVATE stderr body\n")
+
+    @unittest.skipUnless(sys.platform == "linux", "production guardian requires Linux")
+    async def test_target_exit_reaps_term_resistant_descendant_and_preserves_status(self) -> None:
+        for mode, returncode in (("exit-tree", 0), ("signal-tree", -signal.SIGTERM)):
+            with self.subTest(mode=mode):
+                path = self.root / f"{mode}.ready.json"
+                task = self.start(mode, ready=path)
+                pids = await self.ready(path)
+                result = await task
+
+                self.assertEqual(result.returncode, returncode)
+                self.assertEqual(result.pid, pids["group"])
+                for pid in (pids["child"], pids["descendant"]):
+                    self.assertFalse(Path(f"/proc/{pid}").exists(), f"descendant {pid} still exists")
 
     async def test_target_signal_preserves_negative_returncode(self) -> None:
         result = await self.start("signal")
