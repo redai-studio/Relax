@@ -348,10 +348,11 @@ class TestMergeContract:
         direct.args = SimpleNamespace(lora_alpha=2, lora_rank=2)
         direct.model = None
         direct._megatron = _load_megatron_dependencies()
-        direct._megatron.named_params_and_buffers = lambda args, model: [
+        params = [
             (f"{prefix}.adapter.linear_in.weight", local_a),
             (f"{prefix}.adapter.linear_out.weight", local_b),
         ]
+        monkeypatch.setattr(direct._megatron, "named_params_and_buffers", lambda args, model: params)
         direct._lora_adapter_full = direct._collect_full_adapter_tensors()
         base = torch.arange(8, dtype=torch.float32).view(4, 2)
         expected = base + b @ a
