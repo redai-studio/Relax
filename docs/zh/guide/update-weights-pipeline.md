@@ -121,5 +121,5 @@ ______________________________________________________________________
 
 ## 下一步
 
-- [Shard P2P Colocate 权重同步](./shard-p2p-weight-sync.md) — 通过固定双缓冲分片点对点直传进一步加速多机/大规模 BF16 Colocate 同步
+- [Shard P2P 权重同步](./shard-p2p-weight-sync.md) — 通过固定双缓冲分片点对点直传与 Host-IPC Relay 进一步加速 Colocate 与 Fully Async / Hybrid 同步
 - [Distributed Checkpoint](./distributed-checkpoint.md) — 非 Colocate 部署中使用的 DCS 权重同步机制
