@@ -43,6 +43,8 @@ The 128-GPU benchmark uses the standard OpenSearch-VL 32K `train.jsonl` for 50 s
 
 Each row contains `messages`, with `images` and `tools` as needed. For MiMo, supply reasoning in either `reasoning_content` or a leading `<think>…</think>` block. Set `metadata.chat_template_kwargs.enable_thinking` to `false` for rows where the template prefills the empty thinking block. An explicit `metadata.apply_chat_template_kwargs.enable_thinking` takes precedence.
 
+The training log reports estimated TFLOP/s per GPU in `perf/actor_train_tflops` and its ratio to device peak throughput in `perf/mfu/actor_train`. MiMo V2 counts full and sliding-window attention separately for each sample length and counts only the selected experts in each MoE feed-forward layer. Both recipes count a single forward pass through the frozen vision tower and projector. The estimate excludes padding, recomputation and work duplicated across parallel ranks.
+
 ## Qwen3.8 Flash Next: MoE FP8 with trainable PLE, vision, and MTP
 
 This recipe uses Blackwell MXFP8 for the backbone's routed and shared expert GEMMs. `PARAM_STORAGE=bf16` (default) retains BF16 model parameters; `PARAM_STORAGE=fp8` stores the selected expert parameters as TE MXFP8 tensors. Both modes use FP32 master weights and gradient accumulation. GDN, QSA, PLE, vision, and MTP retain their original compute precision and parameter storage. This boundary matters: a TP4 GDN projection has local width 4120, which does not satisfy MXFP8's 32-element alignment.

@@ -43,6 +43,8 @@ bash scripts/training/sft/run-mimo-v2.6-pro-vl-sft-128k-70layer-256xgpu.sh \
 
 每行数据包含 `messages`，按需提供 `images` 和 `tools`。MiMo 的思考内容可放在 `reasoning_content` 中，也可放在正文开头的 `<think>…</think>` 块中，二选一。模板预填空思考块的样本应将 `metadata.chat_template_kwargs.enable_thinking` 设为 `false`。样本显式指定的 `metadata.apply_chat_template_kwargs.enable_thinking` 优先。
 
+训练日志中的 `perf/actor_train_tflops` 是每张卡的估算吞吐量，`perf/mfu/actor_train` 是该值与设备理论峰值的比值。MiMo V2 按每条样本的实际长度分别计算全注意力和滑窗注意力，并按路由器选中的专家数计算 MoE 前馈层。两套配方都只计视觉塔和投影层的前向计算，不计填充、重计算或并行副本的额外开销。
+
 ## Qwen3.8 Flash Next：MoE FP8 与 PLE、视觉、MTP 训练
 
 该配方在 Blackwell 上对主干 routed/shared expert GEMM 使用 MXFP8。`PARAM_STORAGE=bf16`（默认）保留 BF16 模型参数；`PARAM_STORAGE=fp8` 将选中的专家参数保存为 TE MXFP8 tensor。两种模式的主权重和梯度累积均使用 FP32。GDN、QSA、PLE、视觉和 MTP 保留原有计算精度和参数存储。这个边界有实际形状约束：TP4 下 GDN 投影的本地宽度为 4120，不满足 MXFP8 的 32 元素对齐要求。
