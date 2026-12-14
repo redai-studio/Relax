@@ -129,6 +129,7 @@ def _handoff_rank(rank, directory):
             patch.setattr(checkpoint, "_write_cpu_snapshot", unexpected_write)
             checkpoint.install(
                 Namespace(
+                    train_backend="megatron",
                     ckpt_format="torch_dist",
                     async_save=True,
                     use_persistent_ckpt_worker=True,

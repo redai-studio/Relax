@@ -179,10 +179,10 @@ def build_manifest(args: Namespace, config: AgenticObsConfig, *, cp_size: int | 
         "dynamic_context_parallel": bool(getattr(args, "dynamic_context_parallel", False)),
         "dump_media": config.dump_media,
         "n_samples_per_prompt": getattr(args, "n_samples_per_prompt", None),
-        "rollout_batch_size": getattr(args, "rollout_batch_size", None),
+        "rollout_batch_size": args.rollout_batch_size,
         "advantage_estimator": getattr(args, "advantage_estimator", None),
-        "agentic_custom_advantage_path": getattr(args, "agentic_custom_advantage_path", None),
-        "reward_key": getattr(args, "reward_key", None),
+        "agentic_custom_advantage_path": args.agentic_custom_advantage_path,
+        "reward_key": args.reward_key,
     }
 
 

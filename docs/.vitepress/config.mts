@@ -3,6 +3,13 @@ import { fileURLToPath } from 'node:url'
 import { withMermaid } from 'vitepress-plugin-mermaid'
 import sourceLinks from './plugins/source-links'
 
+const base = process.env.DOCS_BASE || '/Relax/'
+if (!base.startsWith('/') || base.startsWith('//') || !base.endsWith('/')) {
+  throw new Error(
+    'DOCS_BASE must be a site path starting and ending with "/", such as "/" or "/docs/".'
+  )
+}
+
 // https://vitepress.dev/reference/site-config
 export default withMermaid({
   mermaid: { securityLevel: 'strict' },
@@ -204,8 +211,7 @@ export default withMermaid({
   title: 'Relax',
   description: 'Towards Async, Omni-Modal RL at Scale, Just Relax.',
 
-  // Base path for deployment under a sub-directory
-  base: '/Relax/',
+  base,
 
   // Ignore dead links for source code references and placeholder pages
   ignoreDeadLinks: true,
@@ -296,6 +302,7 @@ export default withMermaid({
                 { text: 'Metrics Service', link: '/en/guide/metrics-service-detailed' },
                 { text: 'Notification System', link: '/en/guide/notification-system' },
                 { text: 'Update Weights Pipeline', link: '/en/guide/update-weights-pipeline' },
+                { text: 'Shard P2P Colocate Weight Sync', link: '/en/guide/shard-p2p-weight-sync' },
                 { text: 'Weight Sync Parameter Filtering', link: '/en/guide/weight-sync-filter' },
                 {
                   text: 'Low-Rank Adaptation (LoRA) Training',
@@ -442,6 +449,7 @@ export default withMermaid({
                 { text: 'Metrics 服务', link: '/zh/guide/metrics-service-detailed' },
                 { text: '通知系统', link: '/zh/guide/notification-system' },
                 { text: '权重更新流水线优化', link: '/zh/guide/update-weights-pipeline' },
+                { text: 'Shard P2P Colocate 权重同步', link: '/zh/guide/shard-p2p-weight-sync' },
                 { text: '权重同步参数过滤', link: '/zh/guide/weight-sync-filter' },
                 { text: '低秩适配（LoRA）训练', link: '/zh/guide/low-rank-adaptation-training' },
                 { text: '扩散生成式 RL', link: '/zh/guide/diffusion-generative-rl' },
@@ -544,8 +552,8 @@ export default withMermaid({
   },
 
   head: [
-    ['link', { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/Relax/favicon-32.png' }],
-    ['link', { rel: 'icon', type: 'image/png', sizes: '16x16', href: '/Relax/favicon-16.png' }],
+    ['link', { rel: 'icon', type: 'image/png', sizes: '32x32', href: `${base}favicon-32.png` }],
+    ['link', { rel: 'icon', type: 'image/png', sizes: '16x16', href: `${base}favicon-16.png` }],
     ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
     [

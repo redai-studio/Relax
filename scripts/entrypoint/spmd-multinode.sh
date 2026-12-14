@@ -66,11 +66,6 @@ export RELAX=${RELAX:-${DIR}/../../}
 export PYTHONPATH=${RELAX}:$MEGATRON:$RELAX:${PYTHONPATH:-}
 export MODEL_CONFIG_DIR="${DIR}/../models"
 
-# Each raylet inherits its own driver path, including on mixed-driver clusters.
-LD_LIBRARY_PATH=$(python3 "${DIR}/cuda_compat.py")
-NVSHMEM_LIB_PATH="${NVSHMEM_LIB_PATH:-/usr/local/lib/python3.12/dist-packages/nvidia/nvshmem/lib}"
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${NVSHMEM_LIB_PATH}"
-
 relax_kernel_cache_configure "${RUN_SCRIPT}" "$@"
 relax_kernel_cache_prepare_local
 
@@ -131,7 +126,9 @@ if [ "$MASTER_ADDR" = "$POD_NAME" ]; then
     echo "=== Launching training script: $RUN_SCRIPT ==="
     export RELAX_ENTRYPOINT_MODE="spmd-multinode"
 
-    # Let Ray expand LD_LIBRARY_PATH from each worker node's environment.
+    NVSHMEM_LIB_PATH="${NVSHMEM_LIB_PATH:-/usr/local/lib/python3.12/dist-packages/nvidia/nvshmem/lib}"
+    CURRENT_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${NVSHMEM_LIB_PATH}"
+
     # Cap OMP/MKL/OpenBLAS threads (default 24) to avoid CPU oversubscription when colocating multiple Ray actors per node.
     export RUNTIME_ENV_JSON="{
 \"worker_process_setup_hook\": \"relax.utils.logging_utils.install_asyncio_noise_filter\",
@@ -152,7 +149,7 @@ if [ "$MASTER_ADDR" = "$POD_NAME" ]; then
    \"NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME\": \"${NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME:-${NCCL_SOCKET_IFNAME}}\",
    \"NVTE_USE_CUTLASS_GROUPED_GEMM\": \"${NVTE_USE_CUTLASS_GROUPED_GEMM:-0}\",
    \"NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK\": \"${NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK:-1}\",
-   \"LD_LIBRARY_PATH\": \"\${LD_LIBRARY_PATH}\"
+   \"LD_LIBRARY_PATH\": \"${CURRENT_LD_LIBRARY_PATH}\"
 }
 }"
     relax_kernel_cache_inject_runtime_env
