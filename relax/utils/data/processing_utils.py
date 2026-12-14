@@ -169,9 +169,7 @@ def image_pixels_for_ipc(processor: object, pixels: torch.Tensor) -> torch.Tenso
     Processors with FP32 image stems opt in with
     ``_relax_keep_fp32_image_pixels = True``. Others retain BF16 transport.
     """
-    # MiniMax's pretrained patch projection remains FP32 in BF16 training.
-    keep_fp32 = is_minimax_processor(processor) or getattr(processor, "_relax_keep_fp32_image_pixels", False)
-    if pixels.dtype == torch.float32 and not keep_fp32:
+    if pixels.dtype == torch.float32 and not getattr(processor, "_relax_keep_fp32_image_pixels", False):
         return pixels.to(torch.bfloat16)
     return pixels
 
@@ -422,7 +420,11 @@ def load_processor(name_or_path: str, **kwargs):
 
     # If HF returned a tokenizer, discard it.
     if isinstance(proc, PreTrainedTokenizerBase) or not isinstance(proc, ProcessorMixin):
-        proc = None
+        return None
+
+    # MiniMax's pretrained patch projection remains FP32 in BF16 training.
+    if is_minimax_processor(proc):
+        proc._relax_keep_fp32_image_pixels = True
 
     return proc
 
