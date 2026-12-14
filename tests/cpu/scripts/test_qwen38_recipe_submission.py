@@ -179,7 +179,8 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, script, core_
     )
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in capture.read_text().splitlines()]
-    assert [call["argv"][:2] for call in calls] == [["list", "nodes"], ["job", "submit"]]
+    # The launcher discovers the Jobs head and Router candidates separately.
+    assert [call["argv"][:2] for call in calls] == [["list", "nodes"], ["list", "nodes"], ["job", "submit"]]
     assert all(call["address"] == (jobs_address or api_address) for call in calls)
     if script == "run-qwen38-long-context.sh":
         assert json.loads(probe_capture.read_text())["address"] == core_address
