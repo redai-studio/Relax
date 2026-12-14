@@ -98,7 +98,7 @@ def default_reference_r3(args: Any) -> bool:
     from relax.engine.sft.runtime import is_offline_mode
 
     return (
-        getattr(args, "use_rollout_routing_replay", False)
+        args.use_rollout_routing_replay
         and not os.environ.get("RELAX_REPLAY_REFERENCES", "").strip()
         and _supports_reference_training(args, rollout_kinds(args))
         and _r3_unsupported_layout(args) is None

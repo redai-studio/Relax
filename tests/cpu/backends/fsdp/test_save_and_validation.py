@@ -298,6 +298,7 @@ def _valid_args(**over):
         fsdp_activation_checkpointing=False,
         model_revision=None,
         eps_clip=0.2,
+        max_staleness=0,
         debug_train_only=False,
         weight_sync_wire_dtype="bf16",
         rollout_num_gpus_per_engine=1,

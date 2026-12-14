@@ -33,6 +33,8 @@ def _config(**overrides: Any) -> SimpleNamespace:
         "partial_rollout": False,
         "use_dynamic_global_batch_size": False,
         "over_sampling_batch_size": 0,
+        "autoscaler_config": None,
+        "enable_affinity": True,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -421,7 +423,9 @@ def test_constructor_and_repeated_cleanup_preserve_owner_boundary(monkeypatch: p
     monkeypatch.setattr(controller.Controller, "_initialize_data_system", fail_init)
     monkeypatch.setattr(controller.Controller, "_close_data_system", close)
     with pytest.raises(RuntimeError, match="initialization failed"):
-        controller.Controller(SimpleNamespace(use_health_check=False, max_global_restart=3))
+        controller.Controller(
+            SimpleNamespace(use_health_check=False, max_global_restart=3, autoscaler_config=None, enable_affinity=True)
+        )
     assert events == ["owner"]
 
     monkeypatch.setattr(controller.Controller, "_close_data_system", close_data_system)
