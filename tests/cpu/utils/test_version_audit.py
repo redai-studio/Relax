@@ -411,9 +411,11 @@ def _write_committed_stage(root: Path, update_id: str = "actor:3:2", *, status: 
 def test_cli_joins_streams_and_emits_report(tmp_path, capsys):
     root = tmp_path / "run-1"
     _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    # The mask keeps only the first resp node's tokens [0,2): the v3 span
+    # [6,8) is entirely masked out and must contribute no token weighting.
     _write_jsonl(
         root / "train" / "step_00000003_dp_000.jsonl",
-        [{**TRAIN_ROW, "samples": [{**TRAIN_ROW["samples"][0], "loss_mask": _aligned_mask_ranges(8)}]}],
+        [{**TRAIN_ROW, "samples": [{**TRAIN_ROW["samples"][0], "loss_mask": {"ranges": [[0, 2, 1]]}}]}],
     )
     _write_committed_stage(root)
 
@@ -433,6 +435,11 @@ def test_cli_joins_streams_and_emits_report(tmp_path, capsys):
     assert summary["oldest_lag_max"] == 6
     assert summary["span_missing_rate"] == 0.0
     assert summary["unconfirmed_sample_count"] == 0
+    # Non-empty mask scope rides on the token counters: only the v1 span's two
+    # tokens are kept, so the count is 2 (not 0 or 4) and the run-level
+    # weighting averages the v1 lag (7-1) over those tokens alone.
+    assert summary["effective_token_count"] == 2
+    assert summary["token_weighted_lag_mean"] == 6.0
     # Detail lines carry the traceback chain and consumption age.
     assert "sess-1" in out
     assert "tokens=[0,2)" in out and "tokens=[6,8)" in out
