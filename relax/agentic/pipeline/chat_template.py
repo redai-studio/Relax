@@ -17,29 +17,20 @@ _DUMMY_MESSAGES = [
 ]
 
 
-# OpenAI stores historical function.arguments as JSON text, while current
-# Hugging Face tool-use templates such as Qwen3.5 expect a mapping. Match
-# SGLang serving_chat by decoding arguments only in this rendering copy.
 def _messages_for_chat_template(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Decode session-validated tool arguments in the rendering copy."""
     rendered = []
     for message in messages:
         calls = message.get("tool_calls")
-        if calls:
-            rendered_calls = []
-            for call in calls:
-                function = call["function"]
-                arguments = function.get("arguments")
-                if isinstance(arguments, str):
-                    try:
-                        arguments = json.loads(arguments)
-                    except json.JSONDecodeError as exc:
-                        raise ValueError("Assistant tool call function.arguments must be valid JSON.") from exc
-                    if not isinstance(arguments, dict):
-                        raise ValueError("Assistant tool call function.arguments must be a JSON object.")
-                    call = {**call, "function": {**function, "arguments": arguments}}
-                rendered_calls.append(call)
-            message = {**message, "tool_calls": rendered_calls}
-        rendered.append(message)
+        if not calls:
+            rendered.append(message)
+            continue
+        rendered_calls = []
+        for call in calls:
+            function = call["function"]
+            arguments = json.loads(function["arguments"])
+            rendered_calls.append({**call, "function": {**function, "arguments": arguments}})
+        rendered.append({**message, "tool_calls": rendered_calls})
     return rendered
 
 
