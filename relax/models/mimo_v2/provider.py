@@ -53,8 +53,8 @@ class MiMoV2ModelProvider(GPTModelProvider):
     def configure_runtime(self, args: Namespace) -> None:
         self.enable_image_inputs = "image" in (getattr(args, "multimodal_keys", None) or {})
         if self.context_parallel_size > 1:
-            if self.context_parallel_size not in (2, 4) or self.tensor_model_parallel_size != 2:
-                raise ValueError("MiMo context parallelism requires TP=2 with CP=2 or CP=4.")
+            if self.context_parallel_size not in (2, 4, 8) or self.tensor_model_parallel_size != 2:
+                raise ValueError("MiMo context parallelism requires TP=2 with CP=2, CP=4 or CP=8.")
             if (
                 args.qkv_format != "thd"
                 or args.allgather_cp
