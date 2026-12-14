@@ -20,6 +20,7 @@ def mtp_loss(monkeypatch):
     from relax.models.common import chunked_mtp_loss
 
     # The CPU head computes complete logits and has no vocabulary-parallel group.
+    monkeypatch.setattr(chunked_mtp_loss, "ce_implementation", lambda _: "native")
     monkeypatch.setattr(chunked_mtp_loss, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", None)
     return chunked_mtp_loss
 

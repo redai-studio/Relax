@@ -141,9 +141,14 @@ def _graceful_shutdown(sig=None, frame=None, exit_code: int | None = None):
                 logger.warning(f"Serve shutdown error during {sig_name}: {e}")
                 exit_code = failure_code
             try:
+                from ray._private import auto_init_hook
+
                 from relax.utils.async_utils import shutdown_async_loop
 
                 shutdown_async_loop(timeout=None)
+                # Ray marks the driver disconnected before destroying its core worker.
+                # Prevent a late callback from reconnecting this exiting driver.
+                auto_init_hook.enable_auto_connect = False
                 ray.shutdown()
                 logger.info("Ray shutdown successfully")
             except Exception as e:

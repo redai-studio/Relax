@@ -1991,6 +1991,7 @@ def _make_connect_rollout_engines_harness(monkeypatch, uw, *, offload_train: boo
     monkeypatch.setattr(uw.dist, "get_rank", lambda group=None: 0)
     monkeypatch.setattr(uw.dist, "get_world_size", lambda group=None: 1)
     monkeypatch.setattr(uw.dist, "all_gather_object", lambda out, obj, group=None: out.__setitem__(0, obj))
+    monkeypatch.setattr(uw.dist, "all_reduce", lambda *_a, **_k: None)
     monkeypatch.setattr(uw.dist, "new_group", lambda ranks, backend=None: object())
     monkeypatch.setattr(uw.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "node-0"))
     monkeypatch.setattr(uw.ray, "get", lambda refs: [{"node_id": "node-0"} for _ in refs])

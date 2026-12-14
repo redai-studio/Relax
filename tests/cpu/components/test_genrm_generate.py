@@ -5,7 +5,8 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from ray.exceptions import RayError, RayTaskError
 
 from relax.components.base import Base
 from relax.components.genrm import GenerateRequest, GenRM
@@ -64,14 +65,44 @@ async def test_invalid_image_reaches_client_without_retry(status: int):
     app.post("/generate")(replica.generate)
 
     engine = Mock(return_value=httpx.Response(status, json={"error": {"message": "Missing image URL"}}))
-    client = object.__new__(GenRMClient)
-    client.service_url = "http://genrm.example.org"
     messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]
-    async with (
-        httpx.AsyncClient(transport=httpx.MockTransport(engine)) as replica._http_client,
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False)) as client._async_client,
-    ):
-        with pytest.raises(httpx.HTTPStatusError) as error:
-            await client.generate(messages, route_key="vision")
+    with GenRMClient(service_url="http://genrm.example.org") as client:
+        async with (
+            client._async_client,
+            httpx.AsyncClient(transport=httpx.MockTransport(engine)) as replica._http_client,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, raise_app_exceptions=False)
+            ) as client._async_client,
+        ):
+            with pytest.raises(httpx.HTTPStatusError) as error:
+                await client.generate(messages, route_key="vision")
 
     assert (error.value.response.status_code, engine.call_count) == (status, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsupported_sampling", [False, True], ids=["engine_rejection", "sampling_rejection"])
+async def test_genrm_generate_rejection_survives_ray_serialization(unsupported_sampling: bool):
+    replica = object.__new__(GenRM.func_or_class)
+    Base.__init__(replica)
+    replica._pick_engine = lambda key: (key, 0, "judge.example.org", 80)
+    replica.instance_specs = {"vision": {"sampling_config": {}}}
+    messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]
+    request = GenerateRequest(
+        messages=messages,
+        sampling_params={"unsupported": True} if unsupported_sampling else None,
+        route_key="vision",
+    )
+    engine = Mock(return_value=httpx.Response(400, json={"error": {"message": "Missing image URL"}}))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(engine)) as replica._http_client:
+        with pytest.raises(HTTPException) as rejected:
+            await replica.generate(request)
+
+    # Exercise Ray's actual exception wire format, including the exception constructor on decode.
+    remote_error = RayTaskError("GenRM.generate", "", rejected.value, ip="test-worker")
+    restored = RayError.from_bytes(remote_error.to_bytes())
+    assert isinstance(restored, RayTaskError)
+    assert isinstance(restored.cause, HTTPException)
+    assert restored.cause.status_code == (422 if unsupported_sampling else 400)
+    assert engine.call_count == (0 if unsupported_sampling else 1)
