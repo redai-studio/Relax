@@ -3,74 +3,39 @@ import pytest
 import torch
 
 from relax.backends.megatron import activation_offload as offload
-from relax.utils.activation_transfer import TransferRequest, priority_transfers
+from relax.utils.activation_transfer import priority_transfers
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU for async pinned DMA")
 
 
-@pytest.mark.parametrize("ready", [True, False])
-def test_activation_replay_hit_and_late_copy_preserve_gradients(monkeypatch, ready):
-    from contextlib import nullcontext
-    from functools import partial
-
-    from torch.utils.checkpoint import checkpoint
-
-    from relax.utils.activation_replay import active_replay, replay_or_run
-
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_activation_offload_restores_saved_values_and_gradients_on_consumer_stream(monkeypatch, prefetch):
+    # Use a small representative pressure budget; copies and allocator events are real.
     monkeypatch.setattr(offload, "_COPY_BYTES", 1 << 14)
     device = torch.device("cuda", torch.cuda.current_device())
     rt = offload._Runtime(device, 1)
-    rt.steps, rt.peak, rt.budget = 2, 1 << 40, 1 << 24
-    key = (1, "square", 0)
-    x = torch.linspace(-2, 2, 65536, device=device, requires_grad=True)
-    rt.plan[key] = x.nbytes * 2
-    rt.slots[key] = torch.empty(x.nbytes * 2, device="cpu", pin_memory=True, dtype=torch.uint8)
-    group = offload._Group(rt, 0, None)
-    calls = []
-
-    class Square(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, value):
-            def build(capture):
-                calls.append(capture)
-                return value.square(), value * 2
-
-            y, slope = replay_or_run("square", (value.shape,), build)
-            ctx.save_for_backward(slope)
-            return y
-
-        @staticmethod
-        def backward(ctx, grad):
-            return grad * ctx.saved_tensors[0]
-
-    def run(value):
-        token = active_replay.set(partial(group.invoke, 1))
-        try:
-            return Square.apply(value)
-        finally:
-            active_replay.reset(token)
-
-    y = checkpoint(partial(group.run, run), x, use_reentrant=True)
-    entry = rt.leases[key]
-    for copy in entry.tickets:
-        copy.result(timeout=15).synchronize()
-    with nullcontext() if ready else priority_transfers(device, "h2d"):
-        group.prefetch()
-        if ready:
-            for copy in entry.tickets:
-                copy.result(timeout=15).synchronize()
-        y.sum().backward()
-        if not ready:
-            assert not any(copy.done() for copy in entry.tickets)
-            assert not rt.room(rt.budget)
-    for copy in entry.tickets:
-        copy.result(timeout=15).synchronize()
-    assert rt.room(rt.budget)
-    assert key not in rt.leases
-    assert calls == ([True] if ready else [True, False])
-    torch.testing.assert_close(y, x.detach().square())
-    torch.testing.assert_close(x.grad, 2 * x.detach())
+    layer = torch.nn.Module()
+    x = torch.linspace(-1, 1, 65536, device=device, requires_grad=True)
+    forward = offload._LayerSaves(rt, layer, 40)
+    with priority_transfers(device, "d2h"):
+        with torch.autograd.graph.saved_tensors_hooks(forward.pack, forward.unpack):
+            hidden = (x * 3).reshape(256, 256).T
+            other = (x * 2 + 1).reshape(256, 256).T
+            out = hidden.square() + other.square()
+        del hidden, other
+        # Both saves outlive their original Python views while the worker is
+        # paused. Exercise reuse of same-sized blocks on the producer stream.
+        torch.empty_like(x).fill_(123)
+    if prefetch:
+        rt.limit = 1 << 50
+        forward.prefetch(x.detach())
+    consumer = torch.cuda.Stream(device=device)
+    consumer.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(consumer):
+        actual = torch.autograd.grad(out.sum(), x)[0]
+    torch.cuda.current_stream(device).wait_stream(consumer)
+    torch.testing.assert_close(actual, 26 * x + 4)
 
 
 def test_offload_priority_allows_metadata_before_bulk_and_promotes_waiting_consumer():
@@ -86,11 +51,8 @@ def test_offload_priority_allows_metadata_before_bulk_and_promotes_waiting_consu
     # A recorded metadata event must precede any subsequently admitted bulk chunks.
     first = torch.cuda.Event(enable_timing=True)
     with priority_transfers(device, "d2h", lambda: first):
-        bulk_request = TransferRequest(host, src, 4096, (producer,), "test/D2H/bulk")
-        needed_request = TransferRequest(other, src, 4096, (producer,), "test/D2H/needed")
-        with queue.batch() as batch:
-            batch.extend((bulk_request, needed_request))
-        bulk, needed = bulk_request.ticket, needed_request.ticket
+        bulk = queue.submit(host, src, 4096, (producer,), "test/D2H/bulk")
+        needed = queue.submit(other, src, 4096, (producer,), "test/D2H/needed")
         queue.promote(needed)
         with torch.cuda.stream(urgent):
             urgent.wait_event(producer)
@@ -144,3 +106,38 @@ def test_native_priority_from_another_thread_only_pauses_matching_direction():
         native.result(timeout=10)
     upload.result(timeout=10).synchronize()
     torch.testing.assert_close(dest.cpu(), host)
+
+
+def test_qsa_releases_source_before_layer_exit_and_defers_prefetch_storage() -> None:
+    device = torch.device("cuda", torch.cuda.current_device())
+    rt = offload._Runtime(device, 1)
+    rt.limit = 1 << 50
+    layer = offload._LayerSaves(rt, torch.nn.Module(), 4, "QSA")
+    marker = torch.ones(1, device=device)
+    target = torch.empty(1, pin_memory=True)
+    initial = torch.cuda.memory_allocated(device)
+    with rt.uploads.priority(lambda: None):
+        with rt.downloads.priority(lambda: None):
+            x = torch.arange(1 << 20, dtype=torch.float32, device=device)
+            saved = layer.pack(x)
+            assert layer.pack(x) is saved
+            assert saved.done is not None and not saved.done.done()
+            assert saved.value is None
+            del x
+        saved.done.result(timeout=15).synchronize()
+        # Advance the same worker past its last local reference before leaving the layer.
+        gate = torch.cuda.current_stream().record_event()
+        rt.downloads.submit(target, marker, 4096, (gate,), "marker").result(timeout=15).synchronize()
+        assert torch.cuda.memory_allocated(device) <= initial
+        layer.prefetch(None)
+        assert saved.ready is not None and not saved.ready.done()
+        assert torch.cuda.memory_allocated(device) <= initial
+        # A second layer cannot spend the same headroom while H2D is paused.
+        second = offload._LayerSaves(rt, torch.nn.Module(), 8, "QSA")
+        other = second.pack(marker)
+        rt.limit = torch.cuda.memory_allocated(device) + (4 << 20)
+        second.prefetch(None)
+        assert other.ready is None
+    restored = layer.unpack(saved)
+    torch.testing.assert_close(restored, torch.arange(1 << 20, dtype=torch.float32, device=device), rtol=0, atol=0)
+    torch.testing.assert_close(second.unpack(other), marker)

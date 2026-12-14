@@ -2654,7 +2654,7 @@ index e9a5b93..bb74ab8 100644
  
          if _shadow_embedding:
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
-index 7ecba79..c30b49a 100644
+index 7ecba79..f75f257 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 @@ -30,6 +30,7 @@ from megatron.core.fp8_utils import get_fp8_context
@@ -2685,7 +2685,7 @@ index 7ecba79..c30b49a 100644
          deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
 +    ):
 +        from relax.utils.env import Envs
-+        if any(getattr(layer, "_relax_qsa_attention_retained", False) for layer in self.layers):
++        if not hasattr(self, "_relax_activation_checkpoint_ranges") and any(getattr(layer, "_relax_qsa_attention_retained", False) for layer in self.layers):
 +            if Envs.RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD:
 +                raise ValueError("Checkpoint CPU offload requires native full-layer recomputation")
 +            from relax.models.qwen3_8.qsa_bridge_recompute import qsa_bridge_checkpointed_forward
@@ -2813,7 +2813,26 @@ index 7ecba79..c30b49a 100644
          if self.config.recompute_method == "uniform":
              # Uniformly divide the total number of Transformer layers and checkpoint
              # the input activation of each divided chunk.
-@@ -613,7 +676,9 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -597,7 +660,17 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+             layer_idx = 0
+             while layer_idx < self.num_layers_per_pipeline_rank:
+                 chunk_end = min(layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank)
+-                hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
++                ranges = getattr(self, "_relax_activation_checkpoint_ranges", None)
++                segments = ((layer_idx, chunk_end, True),) if ranges is None else ranges(layer_idx, chunk_end)
++                for first, last, checkpoint in segments:
++                    run = custom(first, last)
++                    if checkpoint:
++                        hidden_states, context = checkpoint_handler(run)
++                    else:
++                        hidden_states, context = run(
++                            hidden_states, attention_mask, context, context_mask, rotary_pos_emb,
++                            padding_mask, visual_pos_masks, *deepstack_visual_embeds_tuple,
++                        )
+
+                 layer_idx += self.config.recompute_num_layers
+
+@@ -613,7 +686,9 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                  if self.config.fp8 and not hidden_states.requires_grad:
                      recompute_skip_num_layers += 1
                  if (
@@ -2824,7 +2843,16 @@ index 7ecba79..c30b49a 100644
                      and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
                  ):
                      hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
-@@ -714,6 +779,13 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -633,6 +708,8 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+
+         return hidden_states
+
++    _relax_native_checkpointed_forward.supports_activation_checkpoint_ranges = True
++
+     def forward(
+         self,
+         hidden_states: Union[Tensor, WrappedTensor],
+@@ -714,6 +791,13 @@ class Qwen3VLTransformerBlock(TransformerBlock):
          #   is called here to be future-proof and corner-case-proof.
          hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
 
@@ -2838,7 +2866,7 @@ index 7ecba79..c30b49a 100644
          if self.config.sequence_parallel:
              rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
          else:
-@@ -786,6 +858,11 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -786,6 +870,11 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                      ):
                          hidden_states = self.group_prefetch_offload_commit_async(hidden_states)
 
@@ -4736,7 +4764,7 @@ index 41fb343..81ac69d 100644
              DSAIndexerLossAutoScaler,
          )
 diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
-index 0ee01f0..b0f8e13 100644
+index 0ee01f0..7287166 100644
 --- a/megatron/core/recompute.py
 +++ b/megatron/core/recompute.py
 @@ -1,5 +1,5 @@
@@ -4787,8 +4815,12 @@ index 0ee01f0..b0f8e13 100644
                      if isinstance(layer, TransformerLayer):
                          hidden_states, context = layer(**layer_kwargs)
                      elif getattr(layer, "supports_hybrid_recompute_kwargs", False):
-@@ -185,6 +204,9 @@ def checkpointed_forward(
-     def chunk_runner(start: int, end: int, use_checkpoint: bool):
+@@ -182,9 +201,12 @@ def checkpointed_forward(
+
+         return custom_forward
+
+-    def chunk_runner(start: int, end: int, use_checkpoint: bool):
++    def chunk_runner(start: int, end: int, use_checkpoint: bool, extract: bool = True):
          nonlocal hidden_states, context
          cf = custom(start, end)
 +        if end == start + 1 and getattr(self.layers[start], "_relax_qsa_attention_retained", False):
@@ -4797,7 +4829,7 @@ index 0ee01f0..b0f8e13 100644
          if use_checkpoint and self.config.enable_mhc_connections:
              # mHC expands the block input and its zero-dropout BDA path can return views.
              # Distributed activation checkpointing replaces the first input's .data, which
-@@ -203,13 +225,14 @@ def checkpointed_forward(
+@@ -203,20 +225,21 @@ def checkpointed_forward(
              input_ids,
          )
          if use_checkpoint:
@@ -4819,7 +4851,29 @@ index 0ee01f0..b0f8e13 100644
          else:
              # Note: original block-branch no-checkpoint path omitted padding_mask
              # (relied on its default=None); restored here for consistency.
-@@ -246,6 +269,8 @@ def checkpointed_forward(
+             hidden_states, context = cf(*args)
+
+         if self.config.recompute_method == "uniform":
+-            if (end - 1 + layer_offset) in extract_layer_indices:
++            if extract and (end - 1 + layer_offset) in extract_layer_indices:
+                 intermediate_hidden_states.append(hidden_states)
+         else:
+             if (start + layer_offset) in extract_layer_indices:
+@@ -230,7 +253,12 @@ def checkpointed_forward(
+             chunk_end = min(
+                 layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank
+             )
+-            chunk_runner(layer_idx, chunk_end, True)
++            ranges = getattr(self, "_relax_activation_checkpoint_ranges", None)
++            if ranges is None:
++                chunk_runner(layer_idx, chunk_end, True)
++            else:
++                for first, last, checkpoint in ranges(layer_idx, chunk_end):
++                    chunk_runner(first, last, checkpoint, extract=last == chunk_end)
+             layer_idx += self.config.recompute_num_layers
+     elif self.config.recompute_method == 'block':
+         # Checkpoint the input activation of only a set number of individual
+@@ -246,6 +274,8 @@ def checkpointed_forward(
                  layer_idx >= recompute_skip_num_layers
                  and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
              )
@@ -4828,6 +4882,13 @@ index 0ee01f0..b0f8e13 100644
              chunk_runner(layer_idx, layer_idx + 1, use_checkpoint)
      else:
          raise ValueError("Invalid activation recompute method.")
+@@ -255,3 +285,6 @@ def checkpointed_forward(
+         return hidden_states, intermediate_hidden_states
+
+     return hidden_states
++
++
++checkpointed_forward.supports_activation_checkpoint_ranges = True
 diff --git a/megatron/core/safe_globals.py b/megatron/core/safe_globals.py
 index 38c274c..a181fbb 100755
 --- a/megatron/core/safe_globals.py
@@ -5916,10 +5977,10 @@ index c28f28d..ca8f22d 100644
                  indexer_topk_idxs_for_loss = indexer_topk_idxs.masked_fill(
 diff --git a/megatron/core/transformer/experimental_attention_variant/qsa.py b/megatron/core/transformer/experimental_attention_variant/qsa.py
 new file mode 100644
-index 0000000..def77fc
+index 0000000..282b065
 --- /dev/null
 +++ b/megatron/core/transformer/experimental_attention_variant/qsa.py
-@@ -0,0 +1,1499 @@
+@@ -0,0 +1,1494 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Qwen Sparse Attention (QSA) of Qwen4-Exp / Qwen3.8-Flash-Next.
@@ -5986,11 +6047,6 @@ index 0000000..def77fc
 +    HAVE_FLEX_ATTENTION = False
 +
 +_QSA_SELECT_TILE_BYTES = 64 << 20
-+
-+
-+def _read_host_scalar(value: Tensor):
-+    """Scalar readback hook for an optional host-transfer scheduler."""
-+    return value.item()
 +
 +
 +@dataclass
@@ -6144,7 +6200,7 @@ index 0000000..def77fc
 +        doc = doc.clamp_min(0)
 +        positions = arange - starts[doc]
 +        max_doc_len = (
-+            int(_read_host_scalar((cu[1:] - cu[:-1]).max()))
++            int((cu[1:] - cu[:-1]).max().item())
 +            if stage2_max_doc_len is None
 +            else stage2_max_doc_len
 +        )
@@ -6282,7 +6338,7 @@ index 0000000..def77fc
 +            block_valid [n_docs, n_blocks_max])``. Only complete blocks are valid.
 +        """
 +        R = self.compress_ratio
-+        n_docs = int(_read_host_scalar(doc_ids.max())) + 1
++        n_docs = int(doc_ids.max().item()) + 1
 +        n_blocks_max = max_doc_len // R
 +        D = raw_keys.shape[-1]
 +        block_of_token = positions.long() // R
@@ -6429,7 +6485,7 @@ index 0000000..def77fc
 +        else:
 +            selected = torch.empty(T, nbytes, dtype=torch.uint8, device=q.device)
 +        visible = ((positions.long() + 1) // R).clamp_max(n_blocks_max)  # complete blocks per query
-+        all_selected = bool(_read_host_scalar((visible <= self.block_topk).all()))
++        all_selected = bool((visible <= self.block_topk).all().item())
 +        block_ids = torch.arange(n_blocks_max, device=q.device)
 +        # Bound scores, converted queries and the temporary scatter buffer together. The
 +        # selected-ID output remains O(T * block_topk) when requested.
@@ -12259,37 +12315,6 @@ index 24d2db1..72263ab 100644
      diagnostics[:, RouterDiagnosticChannel.AUX_ACTUAL_OVERLAP, 0] = overlap
      diagnostics[:, RouterDiagnosticChannel.VALID_TOKEN_COUNT, 0] = valid_token_count
      diagnostics[:, RouterDiagnosticChannel.TOPK_BOUNDARY_RELATIVE_MARGIN, 0] = (
-diff --git a/megatron/core/rerun_state_machine.py b/megatron/core/rerun_state_machine.py
-index cf408967bf87..5b93f1fccd4e 100644
---- a/megatron/core/rerun_state_machine.py
-+++ b/megatron/core/rerun_state_machine.py
-@@ -31,6 +31,8 @@
- """
-
- logger = logging.getLogger(__name__)
-+# Optional scheduler hook for validation predicates that read back a CUDA scalar.
-+_validation_rejected = bool
-
- _GLOBAL_RERUN_STATE_MACHINE: Optional["RerunStateMachine"] = None
-
-@@ -568,7 +570,7 @@
-         # rejected when fatal. This is a backward-compatible behavior for infs and NaNs.
-         if self.mode == RerunMode.DISABLED:
-             result_rejected: bool = rejection_func(result)
--            if result_rejected:
-+            if _validation_rejected(result_rejected):
-                 self._log_validation_error_to_file(
-                     status=RerunValidationStatus.RERUN_DISABLED, result=result, message=message
-                 )
-@@ -645,7 +647,7 @@
-                 return
-
-             result_rejected = self.error_injector.maybe_inject() or rejection_func(result)
--            if result_rejected:
-+            if _validation_rejected(result_rejected):
-                 self.failed_validation_call = validation_call
-                 self.initial_result = result
-                 self.rerun_requested = True
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py

@@ -18,15 +18,13 @@ class Transfer(Future[torch.cuda.Event]):
     """The future resolves only after the completion event has been
     recorded."""
 
-    start: torch.cuda.Event | None = None
-
     def query(self) -> bool:
         return self.done() and self.result().query()
 
 
 @dataclass(eq=False)
 class TransferRequest:
-    dst: torch.Tensor
+    dst: torch.Tensor | Callable[[], torch.Tensor]
     src: torch.Tensor
     chunk_bytes: int
     dependencies: tuple[torch.cuda.Event | Transfer, ...]
@@ -75,17 +73,11 @@ def priority_transfers(
     return hold()
 
 
-def priority_scalar(value: torch.Tensor) -> bool | int | float | complex:
-    """Read a native control scalar with priority over background D2H."""
-    with priority_transfers(value.device, "d2h"):
-        return value.item()
-
-
 class TransferQueue:
     """Admit one chunk at a time in one direction, outside the training
     thread."""
 
-    def __init__(self, stream: torch.cuda.Stream, direction: Direction | None = None):
+    def __init__(self, stream: torch.cuda.Stream, direction: Direction):
         self.stream = stream
         self.cv = Condition()
         self.pending: deque[TransferRequest] = deque()
@@ -94,31 +86,27 @@ class TransferQueue:
         self.running = False
         self.error: Exception | None = None
         self.direction = direction
-        if direction is not None:
-            with _queues_lock:
-                _queues.add(self)
+        with _queues_lock:
+            _queues.add(self)
+
+    def deferred_bytes(self) -> int:
+        """Count queued destinations that the CUDA allocator cannot see yet."""
+        with self.cv:
+            return sum(job.src.nbytes for job in self.pending if not isinstance(job.dst, torch.Tensor))
 
     def submit(
         self,
-        dst: torch.Tensor,
+        dst: torch.Tensor | Callable[[], torch.Tensor],
         src: torch.Tensor,
         chunk_bytes: int,
         dependencies: tuple[torch.cuda.Event | Transfer, ...],
         label: str,
     ) -> Transfer:
         request = TransferRequest(dst, src, chunk_bytes, dependencies, label)
-        self.submit_many([request])
-        return request.ticket
-
-    def submit_many(self, requests: list[TransferRequest]) -> None:
-        if not requests:
-            return
         with self.cv:
             if self.error is not None:
-                for request in requests:
-                    request.ticket.set_exception(self.error)
                 raise RuntimeError("Activation copy worker failed") from self.error
-            self.pending.extend(requests)
+            self.pending.append(request)
             if not self.running:
                 self.running = True
                 try:
@@ -127,20 +115,7 @@ class TransferQueue:
                     self._fail(exc)
                     raise
             self.cv.notify_all()
-
-    @contextmanager
-    def batch(self) -> Iterator[list[TransferRequest]]:
-        """Publish a layer once.
-
-        Every prepared ticket must eventually resolve.
-        """
-        requests: list[TransferRequest] = []
-        try:
-            yield requests
-        finally:
-            # Even if packing a later save raises, earlier saves already own
-            # tickets and buffer leases. Let their transfers finish normally.
-            self.submit_many(requests)
+        return request.ticket
 
     def _fail(self, exc: Exception) -> None:
         self.error = exc
@@ -204,20 +179,16 @@ class TransferQueue:
                             continue
                         # Reserve one slot. Native submissions never wait for the CUDA call or a DMA.
                         start = job.offset
-                        end = min(start + job.chunk_bytes // job.src.element_size(), job.src.numel())
+                        end = min(start + max(1, job.chunk_bytes // job.src.element_size()), job.src.numel())
                     with torch.profiler.record_function(job.label):
                         if start == 0 and job.src.is_cuda:
                             # The pending request owns the source until this stream
                             # is registered, including time spent waiting for a gate.
                             job.src.record_stream(self.stream)
-                        if start == 0 and job.dst.is_cuda:
-                            job.dst.record_stream(self.stream)
-                        if start == 0 and job.src.nbytes >= 1 << 20:
-                            job.ticket.start = torch.cuda.Event(enable_timing=True)
-                            job.ticket.start.record(self.stream)
+                        if not isinstance(job.dst, torch.Tensor):
+                            job.dst = job.dst()
                         job.dst[start:end].copy_(job.src[start:end], non_blocking=True)
-                        event = torch.cuda.Event(enable_timing=job.ticket.start is not None and end == job.src.numel())
-                        event.record(self.stream)
+                        event = self.stream.record_event()
                     inflight = event
                     with self.cv:
                         job.offset = end
