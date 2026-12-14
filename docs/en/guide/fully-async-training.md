@@ -530,14 +530,9 @@ ______________________________________________________________________
 
 ### Restart Strategy
 
-| Failed Role       | Strategy         | Reason                                                      |
-| ----------------- | ---------------- | ----------------------------------------------------------- |
-| Actor             | Global Restart   | Actor is the core training service; all others depend on it |
-| Rollout           | Global Restart   | Complex engine state, difficult to recover in-place         |
-| ActorFwd          | Global Restart   | Weight communication group state is hard to recover         |
-| Reference         | In-place Restart | Similar to Advantages, safe to redeploy                     |
-| Advantages        | In-place Restart | Stateless service, safe to redeploy                         |
-| Any role ≥3 times | Global Restart   | System unstable, full re-initialization needed              |
+The Controller follows the [health check manager's recovery policy](./health-check-manager.md#two-tier-recovery). Rollout and a standalone ActorFwd can use [local recovery](./inference-recovery.md) when eligible.
+
+If an Advantages replica exits after it starts a step, the shared inference recovery state may still reserve that step for the lost replica. A global restart rebuilds this state. Without shared recovery state, Advantages can restart in place.
 
 ### Fault Tolerance During Weight Update
 

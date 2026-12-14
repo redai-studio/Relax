@@ -86,7 +86,7 @@ def test_image_sft_capacity_still_limits_current_attempt(producer):
     producer.client.async_put.assert_not_awaited()
     assert producer.step == 10
     assert not producer._healthy
-    assert producer.healthy.report_error.remote.call_args.kwargs == {"fatal": True}
+    producer.healthy.report_error.remote.assert_not_called()
 
 
 def test_image_sft_waits_until_current_attempt_is_drained(producer, monkeypatch):

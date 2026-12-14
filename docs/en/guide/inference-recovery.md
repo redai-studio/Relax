@@ -2,9 +2,9 @@
 
 **Local recovery discards samples that have been read but not yet trained, as well as partially generated Rollout samples. Batches and policy versions may change after recovery, so this feature is intended for off-policy training and does not guarantee strict on-policy behavior. If your job is sensitive to on-policy behavior, do not add `--use-fault-tolerance` to the training command.**
 
-Relax supports rebuilding a failed Rollout or standalone ActorFwd service after it raises an exception, then continuing training. During recovery, the framework pauses new data production and consumption, waits for old operations to finish, and synchronizes the original training Actor's current weights to the new instance. Successful local recovery preserves the training Actor, optimizer, and scheduler without a Controller global restart.
+Relax supports rebuilding a failed Rollout or standalone ActorFwd service after a service failure, then continuing training. During recovery, the framework pauses new data production and consumption, waits for old operations to finish, and synchronizes the original training Actor's current weights to the new instance. Successful local recovery preserves the training Actor, optimizer, and scheduler without a Controller global restart.
 
-This handles explicit exceptions that have returned, such as an HTTP error after request retries are exhausted. It adds no hang detection and does not make every inference failure locally recoverable. Unsafe recovery, recovery failure, or an exhausted budget falls back to the existing global restart path.
+Recovery requires evidence of service failure, such as a lost Ray worker, a failed connection to the generation service or an SGLang router that still has no available workers. Checkpoint, dataset, scoring and other application errors propagate without consuming a recovery attempt. Unsafe recovery, a failed rebuild or an exhausted budget escalates to global restart.
 
 ## Configuration
 
@@ -109,17 +109,17 @@ These fields refer to the final parsed configuration. When requirements are not 
 
 ## Recovery flow
 
-1. When Rollout or standalone ActorFwd raises a run exception, the Controller checks the remaining recovery budget and pauses new work.
+1. When Rollout or standalone ActorFwd reports a service failure, the Controller checks the remaining recovery budget and pauses new work.
 2. It waits for in-flight training and old inference operations to finish, so an old instance cannot keep writing data or be removed during an unfinished weight transfer.
 3. It uses the original training Actor's next training position to clear untrained data. The default buffered data source discards pending samples and keeps its input cursor. A custom data source selected with `--data-source-path` must implement `discard_pending()` to clear pending samples and preserve the cursor. If the method is missing or raises an exception, the Controller escalates to global restart.
 4. It confirms that old inference children have exited, then rebuilds the failed inference service on the same resource group. The healthy training Actor and other services remain.
 5. It transfers the original training Actor's current weights to the replacement and waits for weight synchronization and required memory restoration before resuming generation and training.
 
-Before replacement, the old Rollout stops accepting evaluations and waits for every accepted request to settle. Recovery can discard an evaluation whose generation failed. For evaluations that produced results, it waits for scoring and reporting. If the Controller observes a scoring or reporting error before global restart takes over, the job fails. Evaluation and active operations share the `RELAX_INFERENCE_RECOVERY_DRAIN_TIMEOUT` deadline. When it expires, global restart takes over before partition cleanup. When a run with component recovery enabled enters its normal shutdown path, it checks for known scoring or reporting errors before propagating a generation error. If only generation has failed, the job reports that error without waiting for an unfinished judge.
+Before replacement, the old Rollout stops accepting evaluations and waits for every accepted request to settle. Recovery can discard an evaluation whose generation failed. For evaluations that produced results, it waits for scoring and reporting. If the Controller observes a scoring or reporting error during recovery, the job fails. Evaluation and active operations share the `RELAX_INFERENCE_RECOVERY_DRAIN_TIMEOUT` deadline. When it expires, global restart takes over before partition cleanup. When a run with component recovery enabled enters its normal shutdown path, it checks for known scoring or reporting errors before propagating a generation error. If only generation has failed, the job reports that error without waiting for an unfinished judge.
 
 In fully-async and hybrid training, a Rollout failure triggers global restart if the Actor has already committed its final step or if a consumer needed to rebuild an untrained partition has finished its run. A dataset fingerprint mismatch when loading a saved cursor fails the job immediately.
 
-The budget counts attempts, and successful recovery does not reset it. With a budget of `3`, one Rollout recovery, one ActorFwd recovery, and another Rollout recovery use the entire budget; the next exception falls back to global restart. A failed recovery attempt also falls back immediately rather than repeatedly rebuilding until the remaining budget is consumed. Global restart creates a fresh recovery state and resets the local budget.
+The budget counts attempts, and successful recovery does not reset it. With a budget of `3`, one Rollout recovery, one ActorFwd recovery, and another Rollout recovery use the entire budget; the next service failure falls back to global restart. A failed recovery attempt also falls back immediately rather than repeatedly rebuilding until the remaining budget is consumed. Global restart creates a fresh recovery state and resets the local budget.
 
 ::: warning Data and policy behavior
 Recovery may discard partially generated samples and batches that have finished generation but have not been trained. It does not promise zero data loss. Data order, batches, and policy versions can change after recovery; strict on-policy behavior and step-by-step equivalence to a fault-free run are not guaranteed. Jobs sensitive to these changes should not enable `--use-fault-tolerance`.

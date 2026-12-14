@@ -152,8 +152,14 @@ def cpu_controller_class(ray_adapter, serve_adapter, *, native=False):
     async def noop(*args, **kwargs):
         return None
 
+    from relax.core.service_failure import is_service_cancellation, is_service_failure
+    from relax.engine.rollout.base_types import EvalJudgeError
+
     namespace = dict(globals())
     namespace.update(
+        EvalJudgeError=EvalJudgeError,
+        is_service_cancellation=is_service_cancellation,
+        is_service_failure=is_service_failure,
         checkpoint_saving_enabled=checkpoint_saving_enabled,
         GlobalStartup=recovery.GlobalStartup,
         RecoveryEvidence=RecoveryEvidence,

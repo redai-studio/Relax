@@ -97,9 +97,7 @@ def test_actor_failure_pauses_before_leaving_and_is_not_swallowed_by_health_chec
 
     events = []
     monkeypatch.setattr("relax.utils.tq.lifecycle.detach_tq_client", Mock())
-    report_ack = Mock()
     cls = Actor.func_or_class.__mro__[1]
-    monkeypatch.setitem(cls._background_run.__globals__, "ray", SimpleNamespace(get=report_ack))
     monkeypatch.setitem(
         cls._background_run.__globals__, "build_async_train_data_fields", lambda config: ["advantages"]
     )
@@ -120,8 +118,8 @@ def test_actor_failure_pauses_before_leaving_and_is_not_swallowed_by_health_chec
         actor._background_run()
 
     assert events == ["admit", ("failure", "training-failed"), "leave"]
-    report_ack.assert_called_once()
-    actor._stop_event.wait.assert_called_once_with()
+    actor.healthy.report_error.remote.assert_not_called()
+    actor._stop_event.wait.assert_not_called()
     assert actor.step == 0
     actor.data_system_client.async_clear_partition.assert_not_called()
 

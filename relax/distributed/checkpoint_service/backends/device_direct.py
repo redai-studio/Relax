@@ -38,6 +38,7 @@ from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.checkpoint_service.backends.base import CommBackend, TensorFusion
 from relax.distributed.checkpoint_service.config import BackendType, RoleInfo
+from relax.distributed.settlement import InferenceUnavailableError
 from relax.utils.device import device_module
 from relax.utils.distributed_utils import get_gloo_group, init_process_group
 from relax.utils.env import Envs
@@ -548,7 +549,7 @@ class DeviceDirectBackend(CommBackend):
             self._remove_failed_engines(final_failed)
 
         if not self.rollout_engines:
-            raise RuntimeError(f"No healthy rollout engines available after {max_retries} retries")
+            raise InferenceUnavailableError(f"No healthy rollout engines available after {max_retries} retries")
 
         if final_failed:
             logger.warning(
@@ -630,17 +631,19 @@ class DeviceDirectBackend(CommBackend):
                 if initial_failed:
                     self._update_rollout_engines()
                 if not self.rollout_engines:
-                    raise RuntimeError("No healthy rollout engines available")
+                    raise InferenceUnavailableError("No healthy rollout engines available")
                 decision[0] = {
                     "error": None,
                     "rebuild": bool(initial_failed) or not all(item["reuse"] for item in sources),
                     "topology": self.rollout_topology,
                 }
             except Exception as error:
-                decision[0] = {"error": f"{type(error).__name__}: {error}"}
+                # All ranks must agree on service loss before the first failed rank reaches the Controller.
+                failure = InferenceUnavailableError if isinstance(error, InferenceUnavailableError) else RuntimeError
+                decision[0] = {"error": failure(f"Rollout weight group health check failed: {error}")}
         dist.broadcast_object_list(decision, src=health_source, group=group)
         if decision[0]["error"] is not None:
-            raise RuntimeError(f"Rollout weight group health check failed: {decision[0]['error']}")
+            raise decision[0]["error"]
         if not decision[0]["rebuild"]:
             if self._is_pp_src_rank:
                 logger.info("Reusing rollout weight-update group (topology unchanged).")

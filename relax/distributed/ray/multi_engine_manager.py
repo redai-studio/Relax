@@ -22,6 +22,7 @@ import ray
 import requests
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
+from relax.distributed.settlement import InferenceUnavailableError
 from relax.utils.logging_utils import get_logger
 
 
@@ -370,7 +371,7 @@ class MultiEngineManager:
             # Degrade rather than escalate: running on N-1 engines beats a
             # global restart. Only a total wipeout is unrecoverable here.
             if all(engine is None for engine in self.all_engines):
-                raise RuntimeError(f"All engines are dead and could not be rebuilt (ranks={still_dead})")
+                raise InferenceUnavailableError(f"All engines are dead and could not be rebuilt (ranks={still_dead})")
             logger.error(
                 f"{self._log_prefix} engines still dead after recovery, continuing degraded: ranks={still_dead}"
             )

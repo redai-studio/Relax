@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from relax.distributed.settlement import InferenceUnavailableError
+
 
 try:
     from relax.core import controller as controller_module
@@ -101,7 +103,7 @@ def test_unhealthy_inference_defers_only_same_live_local_worker():
         controller._restart_serve.assert_called_once_with("actor", worker)
         controller._consume_restart_cycle()
         controller._restart_serve.reset_mock()
-        controller.restart_serve("rollout", expected_state=controller._inference_recovery)
+        controller.restart_serve("rollout", source="response", expected_state=controller._inference_recovery)
         controller._restart_serve.assert_called_once_with("rollout", worker)
     finally:
         release.set()
@@ -128,7 +130,7 @@ def test_restart_requests_claim_only_one_cycle(monkeypatch):
     first.start()
     try:
         assert entered.wait(2)
-        controller.restart_serve("rollout", expected_state=controller._inference_recovery)
+        controller.restart_serve("rollout", source="response", expected_state=controller._inference_recovery)
         controller._restart_serve.assert_called_once_with("actor", None)
         assert not controller._restart_done_event.is_set()
     finally:
@@ -144,7 +146,7 @@ def test_restart_rejects_previous_recovery_state(monkeypatch):
     controller._inference_recovery = object()
     controller._restart_serve = Mock()
 
-    controller.restart_serve("rollout", expected_state=object())
+    controller.restart_serve("rollout", source="response", expected_state=object())
 
     controller._restart_serve.assert_not_called()
     assert not controller._restarting
@@ -258,10 +260,10 @@ async def test_supervisor_failure_requests_global_outside_async_loop():
     controller.restart_serve = Mock()
 
     async def failed_response():
-        raise ValueError("inference failed")
+        raise InferenceUnavailableError("inference failed")
 
-    with pytest.raises(controller_module.GlobalRestartRequired) as raised:
-        await controller._supervise_inference("rollout", failed_response(), asyncio.Lock())
+    with pytest.raises(controller_module.ServiceRecoveryRequired) as raised:
+        await controller._supervise_service("rollout", failed_response(), asyncio.Lock())
 
     assert raised.value.role == "rollout"
     assert raised.value.state is controller._inference_recovery
@@ -292,7 +294,7 @@ def test_training_loop_preserves_terminal_inference_errors(failure):
         rollout_error = RayTaskError("load", str(error), error).as_instanceof_cause()
     else:
         error = EvalJudgeError("rollout 3: scoring failed")
-        rollout_error = RuntimeError("inference failed")
+        rollout_error = InferenceUnavailableError("inference failed")
     controller.serve_dict = {"rollout": SimpleNamespace(role="rollout", run=AsyncMock(side_effect=rollout_error))}
     controller._recover_inference = Mock(side_effect=error)
 
@@ -313,7 +315,9 @@ def test_health_callback_cannot_overwrite_terminal_eval_outcome(monkeypatch, act
     controller._cleanup_s3_model_weights_after_init = Mock()
     controller._report_error_to_metrics_service = Mock()
     controller.serve_dict = {
-        "rollout": SimpleNamespace(role="rollout", run=AsyncMock(side_effect=RuntimeError("generation failed")))
+        "rollout": SimpleNamespace(
+            role="rollout", run=AsyncMock(side_effect=InferenceUnavailableError("generation failed"))
+        )
     }
     controller._restart_serve = Mock(side_effect=lambda role, worker: controller.serve_dict.clear())
     scoring_error = EvalJudgeError("rollout 1: scoring failed")
@@ -333,14 +337,11 @@ def test_health_callback_cannot_overwrite_terminal_eval_outcome(monkeypatch, act
 
     controller._recover_inference = recover
     monkeypatch.setattr(controller_module, "run", service_wait)
-    if actor_already_failed:
+    with pytest.raises(EvalJudgeError) as caught:
         controller.training_loop()
-        assert [call.args[0] for call in controller._restart_serve.call_args_list] == ["actor"]
-    else:
-        with pytest.raises(EvalJudgeError) as caught:
-            controller.training_loop()
-        assert caught.value is scoring_error
-        controller._restart_serve.assert_not_called()
+    assert caught.value is scoring_error
+    assert controller._restart_consumed_event.is_set()
+    assert controller._restart_serve.call_count == int(actor_already_failed)
 
 
 @pytest.mark.parametrize("reported_role", ["rollout", "actor"])
@@ -372,7 +373,7 @@ def test_pending_health_callback_observes_current_recovery_owner(monkeypatch, re
         "actor": SimpleNamespace(run=lambda: None, get_step=AsyncMock(return_value=0)),
         "rollout": SimpleNamespace(
             role="rollout",
-            run=AsyncMock(side_effect=RuntimeError("generation failed")),
+            run=AsyncMock(side_effect=InferenceUnavailableError("generation failed")),
             handle=SimpleNamespace(drain_eval_judges=SimpleNamespace(remote=old_eval)),
         ),
     }
@@ -406,9 +407,10 @@ def test_training_loop_requests_global_after_service_wait_returns(monkeypatch):
         coroutine.close()
         stages.append("wait")
         if len(stages) == 1:
-            raise controller_module.GlobalRestartRequired("rollout", state)
+            raise controller_module.ServiceRecoveryRequired("rollout", state)
 
-    def restart(role, *, expected_state):
+    def restart(role, *, source, expected_state):
+        assert source == "response"
         assert controller._training_wait_done.is_set()
         assert expected_state is state
         stages.append("global")
@@ -470,7 +472,7 @@ def test_forward_recovery_falls_back_before_clearing_a_final_rollout(
         return None
 
     async def failed():
-        raise ValueError("explicit forward error")
+        raise InferenceUnavailableError("explicit forward error")
 
     def service(role):
         return SimpleNamespace(role=role, run=lambda: asyncio.create_task(completed()), set_step=AsyncMock())
@@ -658,7 +660,7 @@ async def test_rollout_recovery_settles_old_evaluation_before_clearing(monkeypat
         await generation.wait()
         if outcome == "scoring_error":
             # This evaluation failed during generation while an older judge was still running.
-            raise RuntimeError("generation failed")
+            raise InferenceUnavailableError("generation failed")
         await submit_scoring()
 
     if outcome == "scoring_error":

@@ -241,7 +241,7 @@ def test_recover_raises_on_total_wipeout(_patch_ray, monkeypatch):
 
     monkeypatch.setattr(mem.ray, "remote", lambda cls: _FailingActor)
 
-    with pytest.raises(RuntimeError, match="could not be rebuilt"):
+    with pytest.raises(mem.InferenceUnavailableError, match="could not be rebuilt"):
         manager.recover()
 
 

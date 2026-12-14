@@ -26,6 +26,7 @@ from relax.distributed.replay_manager.backend.sglang import (
     post_generation_request,
     track_custom_replay_outputs,
 )
+from relax.distributed.settlement import InferenceUnavailableError
 from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter
 from relax.engine.rewards import async_rm, batched_async_rm
 from relax.engine.rewards.async_eval import (
@@ -59,6 +60,7 @@ from relax.utils.data.processing_utils import (
 )
 from relax.utils.data.processor_pool import ProcessorPool, prepare_mm_inputs_for_ipc, process_sample_in_worker
 from relax.utils.http_utils import (
+    generation_transport,
     get_router_worker_urls,
     is_expected_sglang_499,
     is_router_no_available_workers,
@@ -375,24 +377,27 @@ async def _post_generation(
         if attempt and state.abort_event.is_set():
             raise GenerationAborted
         try:
-            return await post_generation_request(
-                replay_data_manager,
-                post,
-                url,
-                payload,
-                headers=headers,
-                fail_fast_no_workers=router_recovery_enabled,
-                retry_after_no_workers=bool(attempt),
-            )
+            with generation_transport(retry_no_workers=router_recovery_enabled):
+                return await post_generation_request(
+                    replay_data_manager,
+                    post,
+                    url,
+                    payload,
+                    headers=headers,
+                    fail_fast_no_workers=router_recovery_enabled,
+                    retry_after_no_workers=bool(attempt),
+                )
         except httpx.HTTPStatusError as error:
             if not evaluation and is_expected_sglang_499(error):
                 raise GenerationAborted from error
-            if not router_recovery_enabled or not is_router_no_available_workers(error):
+            if not is_router_no_available_workers(error):
                 raise
             if state.abort_event.is_set():
                 raise GenerationAborted from error
             if attempt:
-                raise RuntimeError("SGLang router still has no available workers after recovery wait") from error
+                raise InferenceUnavailableError(
+                    "SGLang router still has no available workers after recovery wait"
+                ) from error
             wait_s = float(getattr(args, "router_cb_timeout_duration_secs", 60)) + 2
             logger.warning("SGLang router has no available workers; retrying generation once after %.1fs", wait_s)
             try:

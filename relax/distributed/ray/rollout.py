@@ -53,6 +53,7 @@ from relax.utils.health_monitor import RolloutHealthMonitor
 from relax.utils.http_utils import (
     _wrap_ipv6,
     find_available_port,
+    generation_transport,
     get_host_info,
     get_router_worker_urls,
     init_http_client,
@@ -1784,7 +1785,8 @@ class RolloutManager(ReloadableMixin):
         self.health_monitoring_resume()
 
         router_base = f"http://{self.args.sglang_router_ip}:{self.args.sglang_router_port}"
-        worker_urls = await get_router_worker_urls(router_base)
+        with generation_transport():
+            worker_urls = await get_router_worker_urls(router_base)
         if not worker_urls:
             worker_urls = [router_base]
 
@@ -1818,7 +1820,8 @@ class RolloutManager(ReloadableMixin):
             if mm:
                 encoded_mm, _ = await _encode_multimodal_inputs(mm)
                 payload.update(encoded_mm)
-            output = await post(url, payload)
+            with generation_transport():
+                output = await post(url, payload)
             if samples is not None:
                 sample = samples[idx]
                 sample.response = output["text"]

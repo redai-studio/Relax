@@ -2,7 +2,10 @@
 
 """Settlement of distributed operations before resources can be reused."""
 
-import ray
+
+class InferenceUnavailableError(RuntimeError):
+    """Generation cannot proceed because the inference service is
+    unavailable."""
 
 
 class UnsafeInferenceError(RuntimeError):
@@ -11,6 +14,8 @@ class UnsafeInferenceError(RuntimeError):
 
 def wait_all(refs: list, timeout: float = 600) -> list:
     """An exception from one rank does not prove its peers have stopped."""
+    import ray
+
     if not refs:
         return []
     ready, pending = ray.wait(refs, num_returns=len(refs), timeout=timeout)

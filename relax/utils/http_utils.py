@@ -9,12 +9,14 @@ import re
 import socket
 from argparse import Namespace
 from collections.abc import Iterable
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import httpx
 
+from relax.distributed.settlement import InferenceUnavailableError
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
@@ -108,6 +110,24 @@ def is_router_no_available_workers(error: httpx.HTTPStatusError) -> bool:
         and isinstance(body.get("error"), dict)
         and body["error"].get("code") == "no_available_workers"
     )
+
+
+@contextmanager
+def generation_transport(
+    *, retry_no_workers: bool = False, error_type: type[InferenceUnavailableError] = InferenceUnavailableError
+):
+    """Classify only generation I/O.
+
+    Leave pre-dispatch retries to the caller.
+    """
+    try:
+        yield
+    except (httpx.NetworkError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as error:
+        raise error_type("SGLang generation connection failed") from error
+    except httpx.HTTPStatusError as error:
+        if retry_no_workers or not is_router_no_available_workers(error):
+            raise
+        raise error_type("SGLang router has no available workers") from error
 
 
 def find_available_port(base_port: int):

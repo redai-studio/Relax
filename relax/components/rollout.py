@@ -16,6 +16,7 @@ from ray import serve
 
 from relax.components.base import Base
 from relax.components.recovery import RecoveryGate
+from relax.core.service_failure import is_service_failure
 from relax.distributed.coordination import PeerStepBarrier
 from relax.distributed.ray.placement_group import create_rollout_manager
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
@@ -440,12 +441,11 @@ class Rollout(Base):
         del rollout
         self._peer_barrier = peers
 
-    def _start_eval(self, rollout_id: int) -> asyncio.Future:
+    def _start_eval(self, rollout_id: int) -> None:
         ref = self.rollout_manager.eval.remote(rollout_id=rollout_id)
         task = asyncio.ensure_future(ref)
         self._eval_handlers[task] = ref
         task.add_done_callback(self._finish_eval)
-        return task
 
     def _finish_eval(self, task: asyncio.Future) -> None:
         self._eval_handlers.pop(task)
@@ -453,6 +453,17 @@ class Rollout(Base):
             error = task.exception()
             if self._eval_error is None or isinstance(error, EvalJudgeError):
                 self._eval_error = error
+
+    async def _wait_for_eval(self) -> None:
+        try:
+            if self._eval_error is not None:
+                raise self._eval_error
+            if self._eval_handlers:
+                await asyncio.gather(*(asyncio.shield(task) for task in self._eval_handlers))
+        except Exception as exc:
+            if is_service_failure(exc):
+                self._recovery_gate.fail(exc)
+            raise
 
     async def _async_run(self) -> None:
         from relax.engine.sft.runtime import is_offline_mode
@@ -463,15 +474,12 @@ class Rollout(Base):
             return
         try:
             if self.config.eval_interval is not None and self.step == 0 and not self.config.skip_eval_before_train:
-                await asyncio.shield(self._start_eval(rollout_id=0))
+                self._start_eval(rollout_id=0)
             partition_complete = None
             while True:
                 local_step = self.step
 
-                if self._eval_error is not None:
-                    raise self._eval_error
-                if self._eval_handlers:
-                    await asyncio.gather(*(asyncio.shield(task) for task in self._eval_handlers))
+                await self._wait_for_eval()
 
                 if self._stop_event.is_set():
                     self._logger.info("Rollout loop stopping by request")
@@ -508,15 +516,8 @@ class Rollout(Base):
                     if self.config.offload_rollout:
                         await self.rollout_manager.offload.remote()
                 except Exception as e:
-                    error_msg = f"Rollout generation failed at step {local_step}: {type(e).__name__}: {str(e)}"
-                    self._logger.exception(error_msg)
                     self._recovery_gate.fail(e)
-                    self.healthy.report_error.remote("rollout", error_msg)
-                    if getattr(self.config, "inference_recovery", False) or not getattr(
-                        self.config, "use_health_check", False
-                    ):
-                        raise
-                    break
+                    raise
                 finally:
                     self._recovery_gate.leave()
                 self._logger.info(f"Finish rollout {local_step}/{self.config.num_rollout}")
@@ -592,16 +593,8 @@ class Rollout(Base):
                     self._logger.info("All rollouts finished")
                     break
         except Exception as e:
-            if isinstance(e, EvalJudgeError) and getattr(self.config, "inference_recovery", False):
-                raise
-            error_msg = f"Rollout failed at step {self.step}: {type(e).__name__}: {str(e)}"
-            self._logger.exception(error_msg)
-            self._recovery_gate.fail(e)
-            self.healthy.report_error.remote("rollout", error_msg)
-            if getattr(self.config, "inference_recovery", False) or not getattr(
-                self.config, "use_health_check", False
-            ):
-                raise
+            self._logger.exception(f"Rollout failed at step {self.step}: {e}")
+            raise
 
     async def _maybe_save_data(self, local_step) -> None:
         if self.config.save is None or self.config.save_interval is None:
@@ -660,7 +653,8 @@ class Rollout(Base):
         except Exception as e:
             error_msg = f"Evaluation failed for train_step {train_step}: {type(e).__name__}: {str(e)}"
             self._logger.exception(error_msg)
-            self.healthy.report_error.remote("rollout", error_msg)
+            if is_service_failure(e):
+                self.healthy.report_error.remote("rollout", error_msg)
             return {"status": "error", "message": error_msg}
 
     @app.get("/predict")
