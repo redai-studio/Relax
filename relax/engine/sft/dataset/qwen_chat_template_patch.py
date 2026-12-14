@@ -335,11 +335,8 @@ def _patch_qwen_tool_call_content(template: str) -> tuple[str, bool]:
 
 @lru_cache(maxsize=32)
 def prefills_empty_think(template: str | None) -> bool:
-    """Check Qwen's actual prompt once, keeping the existing policy for other
-    ChatML templates."""
-    if not template or "ns.last_query_index" not in template:
-        return True
-    if "add_generation_prompt" not in template or "enable_thinking" not in template:
+    """Check whether Qwen's generation prompt supplies the full empty block."""
+    if not template or "add_generation_prompt" not in template or "enable_thinking" not in template:
         return False
     from transformers.utils.chat_template_utils import render_jinja_template
 

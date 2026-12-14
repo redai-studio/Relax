@@ -140,7 +140,9 @@ def test_minimax_disabled_thinking_prefills_only_the_prompt(tmp_path, minimax_to
     ]
     metadata = {"apply_chat_template_kwargs": {"enable_thinking": False}}
     data = tmp_path / "eval.jsonl"
-    data.write_text(json.dumps({"messages": messages, "metadata": metadata}) + "\n")
+    history = [messages[0], {**messages[1], "role": "function_call"}, messages[2]]
+    rows = [messages, history, [*history, {"role": "user", "content": "Continue"}]]
+    data.write_text("".join(json.dumps({"messages": row, "metadata": metadata}) + "\n" for row in rows))
     config = SimpleNamespace(
         hf_checkpoint=str(tmp_path),
         max_tokens_per_gpu=512,
@@ -153,12 +155,16 @@ def test_minimax_disabled_thinking_prefills_only_the_prompt(tmp_path, minimax_to
         system_prompt=None,
         apply_chat_template_kwargs={"enable_thinking": True},
     )
-    [(prompt, reference, _)] = render_eval_prompts(config)
-    assert reference == "Answer"
-    assert prompt == (
-        "user\nQ<eos>]~b]ai\n</mm:think>]<]minimax[>[<tool_call>crop]<]minimax[>[</tool_call><eos>\n"
-        "tool\nresult<eos>]~b]ai\n</mm:think>"
+    context = (
+        "user\nQ<eos>]~b]ai\n</mm:think>]<]minimax[>[<tool_call>crop]<]minimax[>[</tool_call><eos>\ntool\nresult<eos>"
     )
+    cue = "]~b]ai\n</mm:think>"
+    prompt = context + cue
+    assert render_eval_prompts(config) == [
+        (prompt, "Answer", None),
+        (prompt, "", None),
+        (context + "user\nContinue<eos>" + cue, "", None),
+    ]
     sample = CanonicalSample(
         messages=[CanonicalMessage(**msg, learn=msg["role"] in ("assistant", "function_call")) for msg in messages],
         metadata={**metadata, "source_dataset": "test", "row_index": 0},

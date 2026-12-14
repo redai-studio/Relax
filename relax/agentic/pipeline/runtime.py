@@ -223,7 +223,6 @@ class SGLangMessageCompiler:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None,
-        *,
         observation: bool = False,
         previous_message: dict[str, Any] | None = None,
         previous_token: int | None = None,
@@ -372,26 +371,28 @@ class SGLangMessageCompiler:
         audio_data = list(results[offset:])
         return image_data, audio_data, video_data, {"media_encode_elapsed_s": time.monotonic() - started_at}
 
-    async def _encode_with_prompt_builder(
+    async def _encode(
         self,
         messages: list[dict[str, Any]],
         *,
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None,
         multimodal_inputs: dict[str, Any] | None,
-        prompt_builder: Callable[
-            [list[dict[str, Any]], list[dict[str, Any]] | None, dict[str, Any] | None],
-            tuple[str, list[int], int, dict[str, float]],
-        ],
+        observation: bool = False,
+        previous_message: dict[str, Any] | None = None,
+        previous_token: int | None = None,
     ) -> EncodedMessages:
         total_started_at = time.monotonic()
         loop = asyncio.get_running_loop()
         prompt_future = loop.run_in_executor(
             self.cpu_executor,
-            prompt_builder,
+            self._build_prompt_sync,
             messages,
             tools,
             chat_template_kwargs,
+            observation,
+            previous_message,
+            previous_token,
         )
         if multimodal_inputs is not None:
             multimodal_future = loop.run_in_executor(
@@ -457,12 +458,11 @@ class SGLangMessageCompiler:
         chat_template_kwargs: dict[str, Any] | None = None,
         multimodal_inputs: dict[str, Any] | None = None,
     ) -> EncodedMessages:
-        return await self._encode_with_prompt_builder(
+        return await self._encode(
             messages,
             tools=tools,
             chat_template_kwargs=chat_template_kwargs,
             multimodal_inputs=multimodal_inputs,
-            prompt_builder=self._build_prompt_sync,
         )
 
     async def encode_observation_delta(
@@ -475,17 +475,14 @@ class SGLangMessageCompiler:
         previous_message: dict[str, Any] | None = None,
         previous_token: int | None = None,
     ) -> EncodedMessages:
-        return await self._encode_with_prompt_builder(
+        return await self._encode(
             messages_delta,
             tools=tools,
             chat_template_kwargs=chat_template_kwargs,
             multimodal_inputs=multimodal_inputs,
-            prompt_builder=partial(
-                self._build_prompt_sync,
-                observation=True,
-                previous_message=previous_message,
-                previous_token=previous_token,
-            ),
+            observation=True,
+            previous_message=previous_message,
+            previous_token=previous_token,
         )
 
 

@@ -205,21 +205,36 @@ def test_mask_composes_with_step_exclusion_and_last_round(native, last_only):
     assert "OLD_REASON" in tokenizer.decode(ids) and "EXCLUDED" in tokenizer.decode(ids)
 
 
-@pytest.mark.parametrize("reasoning", ["", "</think> hidden"])
-def test_chatml_disabled_thinking_preserves_answer_whitespace(reasoning):
+@pytest.mark.parametrize(
+    ("reasoning", "prefill", "expected"),
+    [
+        ("", "", "<think></think>\nANSWER"),
+        ("", "<think></think>", "\nANSWER"),
+        ("</think> hidden", "<think></think>", "\nANSWER"),
+    ],
+)
+def test_chatml_disabled_thinking_preserves_answer_whitespace(reasoning, prefill, expected):
     tokenizer = _tokenizer()
     tokenizer.chat_template = (
-        "{% for m in messages %}<|im_start|>assistant\n"
-        "<think>{{ m.reasoning_content }}</think>{{ m.content }}<|im_end|>{% endfor %}"
+        "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+        "{% if m.role == 'assistant' %}<think>{{ m.reasoning_content }}</think>{% endif %}"
+        "{{ m.content }}<|im_end|>{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n"
+        "{% if enable_thinking is false %}" + prefill + "{% endif %}{% endif %}"
     )
-    sample = _sample([{"role": "assistant", "content": "\nANSWER", "reasoning_content": reasoning}])
+    sample = _sample(
+        [
+            {"role": "user", "content": "Q"},
+            {"role": "assistant", "content": "\nANSWER", "reasoning_content": reasoning},
+        ]
+    )
     ids, mask = render_with_loss_mask(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs={"enable_thinking": False},
         mask_reasoning=bool(reasoning),
     )
-    assert tokenizer.decode(ids[mask.bool()]) == "\nANSWER<|im_end|>"
+    assert tokenizer.decode(ids[mask.bool()]) == expected + "<|im_end|>"
 
 
 @pytest.mark.parametrize("ignore_empty", [False, True])

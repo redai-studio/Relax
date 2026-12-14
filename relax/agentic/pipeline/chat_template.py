@@ -34,6 +34,17 @@ def _messages_for_chat_template(messages: list[dict[str, Any]]) -> list[dict[str
     return rendered
 
 
+def _tool_result_suffix(tokenizer: Any, prefix: str, prompt: str, previous_token: int | None) -> str:
+    if not prompt.startswith(prefix):
+        raise ValueError("MiniMax tool results changed the rendered assistant prefix.")
+    # If generation hit its token limit, put the missing EOS in the masked
+    # observation. The sampled tokens and their logprobs are already committed.
+    eos = tokenizer.eos_token
+    if eos and prefix.endswith(eos) and previous_token != tokenizer.eos_token_id:
+        prefix = prefix.removesuffix(eos)
+    return prompt[len(prefix) :]
+
+
 def render_prompt(
     tokenizer: Any,
     messages: list[dict[str, Any]],
@@ -54,11 +65,9 @@ def render_prompt(
         template = default
 
     rendered = _messages_for_chat_template(messages)
-    call = None
-    if minimax.is_minimax_chat_template(template):
+    is_minimax = minimax.is_minimax_chat_template(template)
+    if is_minimax:
         rendered = [minimax.render_image_slots(message) for message in rendered]
-        if observation:
-            call = minimax.tool_call_for_observation(messages, previous_message)
 
     def render(turns: list[dict[str, Any]], generate: bool) -> str:
         return tokenizer.apply_chat_template(
@@ -69,12 +78,13 @@ def render_prompt(
         return render(rendered, True), ""
 
     prefix = _DUMMY_MESSAGES
-    if call is not None:
-        prefix = prefix + _messages_for_chat_template([minimax.render_image_slots(call)])
+    tool_result = is_minimax and bool(messages) and messages[0]["role"] == "tool"
+    if tool_result:
+        if not previous_message or previous_message["role"] != "assistant" or not previous_message.get("tool_calls"):
+            raise ValueError("MiniMax tool results must follow an assistant tool call.")
+        prefix = prefix + _messages_for_chat_template([minimax.render_image_slots(previous_message)])
     dummy = render(prefix, False).rstrip("\n")
     prompt = render(prefix + rendered, True)
-    if call is not None:
-        # The assistant tokens already exist. Only the observation may go through
-        # the multimodal processor, including a missing end-of-turn token.
-        return minimax.tool_result_suffix(tokenizer, dummy, prompt, previous_token), ""
+    if tool_result:
+        return _tool_result_suffix(tokenizer, dummy, prompt, previous_token), ""
     return prompt, dummy

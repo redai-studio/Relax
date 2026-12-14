@@ -45,7 +45,6 @@ from relax.engine.sft.dataset.glm_chat_template_patch import (
 from relax.engine.sft.dataset.minimax_chat_template_patch import _ASSISTANT_LEARN, try_patch_minimax_chat_template
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     is_qwen38_chat_template,
-    prefills_empty_think,
     split_qwen38_leading_thinking,
     supports_batched_qwen_chat_template,
     try_patch_qwen_chat_template,
@@ -1052,12 +1051,20 @@ def _render_per_message_fallback(
             if dialect is _CHATML and not (mask_reasoning and reasoning and reasoning.strip()):
                 if ignore_empty_think:
                     think_end = _empty_think_region_end(rendered_text, content_start, span_end)
-                elif extra_kwargs.get("enable_thinking") is False and prefills_empty_think(effective_template):
-                    # Preserve whitespace belonging to the answer after the exact prefill.
+                elif extra_kwargs.get("enable_thinking") is False and msg_idx:
+                    # Custom ChatML templates can ignore enable_thinking. Only exclude an exact prompt suffix.
                     for prefix in (_NON_THINKING_PREFIX, "<think></think>"):
-                        if rendered_text.startswith(prefix, content_start):
+                        if not rendered_text.startswith(prefix, content_start):
+                            continue
+                        prompt = tokenizer.apply_chat_template(
+                            msgs[:msg_idx],
+                            tools=sample.tools,
+                            tokenize=False,
+                            **{**extra_kwargs, "add_generation_prompt": True},
+                        )
+                        if prompt.endswith(header + prefix):
                             think_end = content_start + len(prefix)
-                            break
+                        break
             if think_end >= 0:
                 # empty `<think>…</think>` region (plus trailing whitespace)
                 # stays out of the loss.
@@ -1608,12 +1615,12 @@ def align_glm_sft_media(
 ) -> CanonicalSample:
     if not has_reorderable_tool_media(sample):
         return sample
-    patch = _resolve_sft_template_kwargs(
-        sample, tokenizer=tokenizer, apply_chat_template_kwargs=apply_chat_template_kwargs
+    messages, template_kwargs = _prepare_sft_chat(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+        last_turn_only=last_turn_only,
     )
-    if not is_glm_chat_template(patch.template):
-        return sample
-    messages, template_kwargs = _prepare_chat_messages(sample, patch.kwargs, last_turn_only=last_turn_only)
     return align_glm_tool_media(
         sample, messages, tokenizer=tokenizer, template_kwargs=template_kwargs, rendered_text=rendered_text
     )

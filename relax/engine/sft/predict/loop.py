@@ -22,8 +22,6 @@ from typing import TYPE_CHECKING, Any
 from relax.engine.sft.dataset.chat_template import _ASSISTANT_MASKED_ROLES, _prepare_sft_chat, _to_chat_messages
 from relax.engine.sft.dataset.glm_chat_template_patch import (
     align_glm_tool_media,
-    has_reorderable_tool_media,
-    is_glm_chat_template,
     patch_glm53_thinking_template,
     validate_glm53_enable_thinking,
 )
@@ -71,13 +69,11 @@ def _build_multimodal_inputs(sample: CanonicalSample) -> dict | None:
 
 def _split_eval_sample(sample: CanonicalSample) -> tuple[CanonicalSample, str]:
     """Drop the target before resolving options from the history."""
-    for index in range(len(sample.messages) - 1, -1, -1):
-        message = sample.messages[index]
-        if message.role in _ASSISTANT_MASKED_ROLES:
-            content = message.content
-            reference = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-            return replace(sample, messages=sample.messages[:index]), reference
-    return sample, ""
+    if not sample.messages or sample.messages[-1].role not in _ASSISTANT_MASKED_ROLES:
+        return sample, ""
+    content = sample.messages[-1].content
+    reference = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+    return replace(sample, messages=sample.messages[:-1]), reference
 
 
 def split_prompt_and_reference(sample: CanonicalSample) -> tuple[list[dict], str]:
@@ -198,16 +194,13 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
                         videos=media["video"],
                         audios=media["audio"],
                     )
-                    if has_reorderable_tool_media(sample) and is_glm_chat_template(
-                        template_kwargs.get("chat_template") or getattr(tokenizer, "chat_template", None)
-                    ):
-                        sample = align_glm_tool_media(
-                            sample,
-                            prompt_msgs,
-                            tokenizer=tokenizer,
-                            template_kwargs=template_kwargs,
-                            rendered_text=prompt,
-                        )
+                    sample = align_glm_tool_media(
+                        sample,
+                        prompt_msgs,
+                        tokenizer=tokenizer,
+                        template_kwargs=template_kwargs,
+                        rendered_text=prompt,
+                    )
             except Exception:
                 logger.exception(f"render_eval_prompts: chat_template failed for idx={idx}; skipping.")
                 continue

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""MiniMax image placeholders and tool-turn rendering."""
+"""MiniMax image placeholders and processor detection."""
 
 from typing import Any
 
@@ -37,25 +37,3 @@ def render_image_slots(message: dict[str, Any]) -> dict[str, Any]:
         **message,
         "content": [{"type": "image"} if part.get("type") == "image_url" else part for part in content],
     }
-
-
-def tool_call_for_observation(
-    messages: list[dict[str, Any]], previous: dict[str, Any] | None
-) -> dict[str, Any] | None:
-    """Resolve tool results against the committed assistant call."""
-    if not messages or messages[0]["role"] != "tool":
-        return None
-    if previous is None or previous["role"] != "assistant" or not previous.get("tool_calls"):
-        raise ValueError("MiniMax tool results must follow an assistant tool call.")
-    return previous
-
-
-def tool_result_suffix(tokenizer: Any, prefix: str, prompt: str, previous_token: int | None) -> str:
-    if not prompt.startswith(prefix):
-        raise ValueError("MiniMax tool results changed the rendered assistant prefix.")
-    # If generation hit its token limit, put the missing EOS in the masked
-    # observation. The sampled tokens and their logprobs are already committed.
-    eos = tokenizer.eos_token
-    if eos and prefix.endswith(eos) and previous_token != tokenizer.eos_token_id:
-        prefix = prefix.removesuffix(eos)
-    return prompt[len(prefix) :]
