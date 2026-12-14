@@ -1262,6 +1262,8 @@ def get_data_from_transfer_queue(
 
     if post_process:
         post_process_rollout_data(args, rollout_data)
+        if "rollout_replay_refs" in data_fields and args.use_rollout_sampling_replay:
+            rollout_data["sampling_replay_partition"] = [partition_id] * len(rollout_data["tokens"])
     else:
         _add_sft_token_lengths(args, rollout_data)
 

@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import json
 import multiprocessing
+import os
 import random
 import re
 import socket
@@ -246,7 +247,14 @@ async def get_router_worker_urls(router_base: str) -> list[str]:
 
 
 def run_router(args):
+    # The native router only contacts cluster workers. Isolate its child
+    # process from proxies configured for external services in the parent.
+    proxy_vars = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+    saved = {key: value for key, value in os.environ.items() if key.lower() in proxy_vars}
     try:
+        for key in saved:
+            del os.environ[key]
+        os.environ["no_proxy"] = os.environ["NO_PROXY"] = "*"
         from sglang_router.launch_router import launch_router
 
         router = launch_router(args)
@@ -256,6 +264,10 @@ def run_router(args):
     except Exception as e:
         logger.info(e)
         return 1
+    finally:
+        os.environ.pop("no_proxy", None)
+        os.environ.pop("NO_PROXY", None)
+        os.environ.update(saved)
 
 
 def terminate_process(process: multiprocessing.Process, timeout: float = 1.0) -> None:
@@ -369,6 +381,7 @@ def init_http_client(args):
         _http_client = httpx.AsyncClient(
             limits=httpx.Limits(max_connections=_client_concurrency),
             timeout=httpx.Timeout(None),
+            trust_env=False,
         )
 
     # Optionally initialize distributed POST via Ray without changing interfaces
@@ -403,6 +416,7 @@ def _init_ray_distributed_post(args):
             self._client = httpx.AsyncClient(
                 limits=httpx.Limits(max_connections=max(1, concurrency)),
                 timeout=httpx.Timeout(None),
+                trust_env=False,
             )
 
         async def do_post(self, url, payload, max_retries=MAX_RETRIES, headers=None, fail_fast_no_workers=False):

@@ -418,6 +418,7 @@ PPO 当前支持同步 colocate 模式，并要求在 `--resource` 中包含 `cr
 |------|------|--------|------|
 | `--use-routing-replay` | flag | False | 启用 Routing Replay（[论文](https://arxiv.org/abs/2507.18071)） |
 | `--use-rollout-routing-replay` | flag | False | 启用 Rollout Routing Replay（[论文](https://arxiv.org/abs/2510.11370)）。启用后会自动开启 `--use-routing-replay` |
+| `--use-rollout-sampling-replay` | flag | False | 启用 Sampling Replay，在 rollout 记录的 sampling mask 上计算 Actor logprob（要求 Megatron `policy_loss`、正整数 `--rollout-top-k` 和 `--sglang-sampling-backend pytorch`）。详见 [Sampling Replay](../examples/algorithms.md#sampling-replay) 和 [Replay Manager](./replay-manager.md)。 |
 | `--use-opsm` | flag | False | 启用 Off-Policy Sequence Masking (OPSM) |
 | `--opsm-delta` | float | 1e-4 | OPSM 阈值 |
 

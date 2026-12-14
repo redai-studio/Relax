@@ -27,6 +27,7 @@ from relax.engine.sft.dataset.glm_chat_template_patch import (
 )
 from relax.engine.sft.dataset.sample import CanonicalSample
 from relax.engine.sft.runtime import resolve_sft_split_indices
+from relax.utils.chat_template import THINKING_KEYS
 from relax.utils.data.data_utils import collect_message_multimodal_data
 from relax.utils.logging_utils import get_logger
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
@@ -38,6 +39,12 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+
+
+def _predict_thinking_kwargs(template_kwargs: dict | None) -> dict:
+    # Predict uses the checkpoint's generation template, independent of SFT-only rendering options.
+    keys = (*THINKING_KEYS, "reasoning_effort", "thinking_effort")
+    return {key: value for key, value in (template_kwargs or {}).items() if key in keys}
 
 
 def _build_multimodal_inputs(sample: CanonicalSample) -> dict | None:
@@ -177,13 +184,11 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
                     apply_chat_template_kwargs=apply_chat_template_kwargs,
                     last_turn_only=getattr(config, "sft_loss_last_turn_only", False),
                 )
-                template_kwargs.update(
-                    tools=sample.tools,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    continue_final_message=False,
-                    return_assistant_tokens_mask=False,
-                )
+                if "chat_template" in template_kwargs:
+                    template_kwargs.update(continue_final_message=False, return_assistant_tokens_mask=False)
+                else:
+                    template_kwargs = _predict_thinking_kwargs(template_kwargs)
+                template_kwargs.update(tools=sample.tools, tokenize=False, add_generation_prompt=True)
                 prompt = tokenizer.apply_chat_template(prompt_msgs, **template_kwargs)
                 if sample.images or sample.videos or sample.audios:
                     # Only send media belonging to the retained prompt turns.

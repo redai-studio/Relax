@@ -9,13 +9,13 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from relax.utils.data import zigzag
+
 
 def build_zigzag_cp_local_positions(total: int, size: int, rank: int, device: torch.device) -> Tensor:
     if size < 1 or not 0 <= rank < size or total % (2 * size):
         raise ValueError("Zigzag CP requires a valid rank and a length divisible by 2 * CP")
-    half = total // (2 * size)
-    offsets = torch.arange(half, device=device, dtype=torch.long)
-    return torch.cat((offsets + rank * half, offsets + total - (rank + 1) * half))
+    return torch.cat([torch.arange(a, b, device=device) for a, b in zigzag.ranges(total, size, rank)])
 
 
 def validate_bounds(bounds: tuple[int, ...], total: int, cp_size: int = 1, layout: str = "per_document") -> None:

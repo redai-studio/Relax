@@ -338,6 +338,7 @@ def manager(monkeypatch):
         draft_worker=object(),
         _observe_weight_load=lambda _: nullcontext(),
         flush_cache_after_weight_update=lambda _: None,
+        clear_mm_embedding_cache_after_update=lambda: None,
         record_weight_version_after_update=lambda _: None,
         events=events,
         runners=runners,

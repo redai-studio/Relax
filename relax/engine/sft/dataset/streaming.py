@@ -1334,9 +1334,10 @@ class SFTStreamingDataset:
         # A capped prefix may end at a user EOS or in the middle of the reply.
         # Re-render only when it can have been truncated, including exact-fit rows.
         sample = rendered.sample
+        per_sample = sample.metadata.get("apply_chat_template_kwargs") or {}
         untruncated = replace(
             sample,
-            metadata={**sample.metadata, "apply_chat_template_kwargs": {**template_kwargs, "truncation": False}},
+            metadata={**sample.metadata, "apply_chat_template_kwargs": {**per_sample, "truncation": False}},
         )
         full_ids, _ = render_with_loss_mask(
             untruncated,
@@ -1385,7 +1386,9 @@ class SFTStreamingDataset:
                 require_media_wrappers=bool(self._minimax_image_wrappers),
             )
         if self.require_response and self.task_type == "causal_lm" and not raw_text_concat_enabled():
-            template_kwargs = _merge_per_sample_kwargs(rendered.sample, self.apply_chat_template_kwargs)
+            template_kwargs = _merge_per_sample_kwargs(
+                rendered.sample, self.apply_chat_template_kwargs, self.tokenizer
+            )
             template = template_kwargs.get("chat_template") or getattr(self.tokenizer, "chat_template", None)
             if (
                 is_glm_chat_template(template)

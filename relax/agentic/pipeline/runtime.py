@@ -175,6 +175,7 @@ class EncodedMessages:
     backend_video_data: list[str] = field(default_factory=list)
     multimodal_train_inputs: dict[str, Any] | None = None
     timing: dict[str, float] = field(default_factory=dict)
+    generation_prompt: str | None = None
 
 
 @dataclass
@@ -206,6 +207,7 @@ class SGLangMessageCompiler:
         processor: Any,
         processor_pool: Any | None = None,
         apply_chat_template_kwargs: dict[str, Any] | None = None,
+        reasoning_parser: str | None = None,
         use_audio_in_video: bool = False,
         multimodal_config: Any | None = None,
         cpu_executor: Executor,
@@ -217,6 +219,11 @@ class SGLangMessageCompiler:
         self.use_audio_in_video = use_audio_in_video
         self.multimodal_config = multimodal_config
         self.cpu_executor = cpu_executor
+        self._capture_generation_prompt = False
+        if reasoning_parser:
+            from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+            self._capture_generation_prompt = hasattr(ReasoningParser, "for_generation")
 
     def _build_prompt_sync(
         self,
@@ -226,13 +233,14 @@ class SGLangMessageCompiler:
         observation: bool = False,
         previous_message: dict[str, Any] | None = None,
         previous_token: int | None = None,
-    ) -> tuple[str, list[int], int, dict[str, float]]:
+    ) -> tuple[str, list[int], int, dict[str, float], str | None]:
         template_started_at = time.monotonic()
-        prompt_text, prefix = render_prompt(
+        prompt_text, prefix, generation_prompt = render_prompt(
             self.tokenizer,
             messages,
             tools,
             chat_template_kwargs or {},
+            capture_generation_prompt=self._capture_generation_prompt,
             observation=observation,
             previous_message=previous_message,
             previous_token=previous_token,
@@ -244,6 +252,11 @@ class SGLangMessageCompiler:
         backend_prompt_ids = list(self.tokenizer.encode(prompt_text, add_special_tokens=False))
         if trim_length:
             backend_prompt_ids = backend_prompt_ids[trim_length:]
+        if observation and generation_prompt:
+            # The delta compiler drops the dummy prefix before sending this turn.
+            header_start = len(prompt_text) - len(generation_prompt)
+            if not backend_prompt_ids or not prompt_text.startswith(prefix, 0, header_start):
+                generation_prompt = None
         return (
             prompt_text,
             backend_prompt_ids,
@@ -252,6 +265,7 @@ class SGLangMessageCompiler:
                 "apply_chat_template_elapsed_s": template_elapsed_s,
                 "tokenizer_encode_elapsed_s": time.monotonic() - tokenize_started_at,
             },
+            generation_prompt,
         )
 
     async def _run_processor_async(
@@ -409,11 +423,11 @@ class SGLangMessageCompiler:
         normalized_multimodal_inputs = None
         multimodal_timing: dict[str, float] = {}
         if multimodal_future is None:
-            prompt_text, backend_prompt_ids, trim_length, prompt_timing = await prompt_future
+            prompt_result = await prompt_future
         else:
             prompt_result, multimodal_result = await asyncio.gather(prompt_future, multimodal_future)
-            prompt_text, backend_prompt_ids, trim_length, prompt_timing = prompt_result
             normalized_multimodal_inputs, multimodal_timing = multimodal_result
+        prompt_text, backend_prompt_ids, trim_length, prompt_timing, generation_prompt = prompt_result
         has_media = normalized_multimodal_inputs is not None and any(
             normalized_multimodal_inputs.get(key) for key in ("images", "videos", "audio")
         )
@@ -448,6 +462,7 @@ class SGLangMessageCompiler:
             backend_video_data=video_data,
             multimodal_train_inputs=multimodal_train_inputs,
             timing=timing,
+            generation_prompt=generation_prompt,
         )
 
     async def encode_messages(
@@ -533,13 +548,16 @@ class SGLangBackendAdapter:
         self._requests: dict[str, _BackendAttempt] = {}
         # Worker discovery and cleanup must not queue behind routed generation.
         # Managed generation also uses this client and is already bounded by request permits.
-        self._managed_http = httpx.AsyncClient(timeout=None, limits=httpx.Limits(max_connections=None))
+        self._managed_http = httpx.AsyncClient(
+            timeout=None, limits=httpx.Limits(max_connections=None), trust_env=False
+        )
         self.tokenizer = self._resources.tokenizer
         self.compiler = SGLangMessageCompiler(
             tokenizer=self._resources.tokenizer,
             processor=self._resources.processor,
             processor_pool=self._resources.processor_pool,
             apply_chat_template_kwargs=args.apply_chat_template_kwargs,
+            reasoning_parser=getattr(args, "agentic_reasoning_parser", None),
             use_audio_in_video=args.use_audio_in_video,
             multimodal_config=MultimodalConfig.from_args(args),
             cpu_executor=self._resources.cpu_executor,

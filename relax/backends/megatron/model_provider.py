@@ -152,6 +152,8 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
         if _MINIMAX_IMPORT_ERROR is not None and bridge.hf_pretrained.config.model_type == "minimax_m3_vl":
             raise ImportError("Failed to register the Relax MiniMax Bridge.") from _MINIMAX_IMPORT_ERROR
         provider = bridge.to_megatron_provider(load_weights=False)
+    elif Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG and args.context_parallel_size > 1:
+        raise ValueError("Quad zigzag requires the Qwen Bridge provider without --custom-model-provider-path")
     # Resolve once, after provider selection and before model/data setup. A VL
     # checkpoint can produce a text-only provider despite its processor files.
     args.is_vl_model = resolve_is_vl_model(provider, args.hf_checkpoint)
@@ -497,10 +499,24 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         save_path = args.save or "/tmp/relax"
         _dump_provider_config(provider, save_path)
 
+    if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG and provider.context_parallel_size > 1:
+        if Envs.RELAX_QWEN38_PLE_SHARDED:
+            raise ValueError("RELAX_QWEN38_CP_QUAD_ZIGZAG is incompatible with RELAX_QWEN38_PLE_SHARDED for CP > 1")
+        if (
+            not _is_qwen38_provider(provider)
+            or getattr(args, "qkv_format", "thd") != "thd"
+            or getattr(args, "allgather_cp", False)
+            or getattr(args, "dynamic_context_parallel", False)
+        ):
+            raise ValueError("Quad zigzag requires a Qwen packed THD provider with static per-document CP")
     if _is_qwen38_provider(provider) and provider.context_parallel_size > 1:
         from relax.models.qwen3_8.gdn_cp import install as install_gdn_cp
 
         install_gdn_cp()
+        if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG:
+            from relax.models.qwen3_8.quad_zigzag import install as install_quad_zigzag
+
+            install_quad_zigzag()
     return provider
 
 

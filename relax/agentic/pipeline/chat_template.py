@@ -51,12 +51,13 @@ def render_prompt(
     tools: list[dict[str, Any]] | None,
     template_kwargs: dict[str, Any],
     *,
+    capture_generation_prompt: bool = False,
     observation: bool = False,
     previous_message: dict[str, Any] | None = None,
     previous_token: int | None = None,
-) -> tuple[str, str]:
-    """Return the text to encode and any calibration prefix to trim in token
-    space."""
+) -> tuple[str, str, str | None]:
+    """Return the text to encode, calibration prefix and assistant generation
+    suffix."""
     default = getattr(tokenizer, "chat_template", None)
     template = template_kwargs.get("chat_template")
     if isinstance(default, dict):
@@ -74,17 +75,32 @@ def render_prompt(
             turns, tools=tools, tokenize=False, add_generation_prompt=generate, **template_kwargs
         )
 
-    if not observation:
-        return render(rendered, True), ""
+    dummy = ""
+    tool_result = observation and is_minimax and bool(messages) and messages[0]["role"] == "tool"
+    if observation:
+        prefix = _DUMMY_MESSAGES
+        if tool_result:
+            if (
+                not previous_message
+                or previous_message["role"] != "assistant"
+                or not previous_message.get("tool_calls")
+            ):
+                raise ValueError("MiniMax tool results must follow an assistant tool call.")
+            prefix = prefix + _messages_for_chat_template([minimax.render_image_slots(previous_message)])
+        dummy = render(prefix, False).rstrip("\n")
+        rendered = prefix + rendered
 
-    prefix = _DUMMY_MESSAGES
-    tool_result = is_minimax and bool(messages) and messages[0]["role"] == "tool"
+    prompt = render(rendered, True)
+    generation_prompt = None
+    if capture_generation_prompt:
+        # Only the template-added suffix belongs to the assistant. User or tool text can end in thinking markers.
+        try:
+            base = render(rendered, False)
+        except Exception:
+            # Some templates only support rendering for generation.
+            base = None
+        if isinstance(base, str) and base and not base.isspace() and prompt.startswith(base):
+            generation_prompt = prompt[len(base) :] or None
     if tool_result:
-        if not previous_message or previous_message["role"] != "assistant" or not previous_message.get("tool_calls"):
-            raise ValueError("MiniMax tool results must follow an assistant tool call.")
-        prefix = prefix + _messages_for_chat_template([minimax.render_image_slots(previous_message)])
-    dummy = render(prefix, False).rstrip("\n")
-    prompt = render(prefix + rendered, True)
-    if tool_result:
-        return _tool_result_suffix(tokenizer, dummy, prompt, previous_token), ""
-    return prompt, dummy
+        return _tool_result_suffix(tokenizer, dummy, prompt, previous_token), "", generation_prompt
+    return prompt, dummy, generation_prompt
