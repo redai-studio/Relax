@@ -27,25 +27,20 @@ SFT 通过 `--loss-type sft` 启用。该模式下，Relax 会启动一个 SFT p
 
 ## MiMo-V2.6-Pro BF16 SFT
 
-两套配方均训练全部 70 层语言模型参数，冻结视觉塔和投影层。请使用可信的 BF16 checkpoint，包含分开的 Q、K、V 投影权重、MiMo 模型代码和 tokenizer。训练镜像需提供 DeepEP 和支持路由融合、排列融合与交叉熵算子的 Transformer Engine。
+该配方训练语言模型全部 70 层的参数，冻结视觉塔和投影层。请使用可信的 BF16 checkpoint，包含分开的 Q、K、V 投影权重、MiMo 模型代码和 tokenizer。训练镜像需提供 DeepEP 和支持路由融合、排列融合与交叉熵算子的 Transformer Engine。
 
-在已有 Ray 集群上，将 `RAY_ADDRESS` 设为 GCS 地址，`RAY_DASHBOARD_ADDRESS` 设为 Jobs HTTP 地址。按任务选择下方一条命令。设 `DRY_RUN=1` 可仅查看训练参数。所有节点都需能访问权重、数据、图片和输出目录。
+在已有 Ray 集群上，将 `RAY_ADDRESS` 设为 GCS 地址，`RAY_DASHBOARD_ADDRESS` 设为 Jobs HTTP 地址。设 `DRY_RUN=1` 可仅查看训练参数。所有节点都需能访问权重、数据、图片和输出目录。
 
 ```bash
-bash scripts/training/sft/run-mimo-v2.6-pro-sft-32k-128xgpu.sh \
-    "$MODEL_DIR" "$DATA_DIR/train.jsonl" "$SAVE_DIR"
-
 bash scripts/training/sft/run-mimo-v2.6-pro-sft-128k-160xgpu.sh \
     "$MODEL_DIR" "$TRAIN_JSONL" "$SAVE_DIR"
 ```
 
-128 卡 benchmark 使用标准 OpenSearch-VL 32K 的 `train.jsonl`，默认训练 1 个 epoch，每 50 步保存一次。设置 `STEPS` 可改为按指定步数训练。该配方监督所有可训练的 assistant 轮次，忽略空思考块。
-
-160 卡配方使用 TP8、PP5、CP4 A2A 和 EP32，五个流水线阶段分别包含 10、14、14、16、16 层。默认对传入的 128K JSONL 训练 1 个 epoch，监督最后一条 user 消息之后所有可训练的 assistant 消息，包括工具调用。分布式通信和 TransferQueue 的超时时间均为 30 分钟。
+160 卡配方使用 TP8、PP5、CP4 A2A 和 EP32，五个流水线阶段分别包含 10、14、14、16、16 层。上下文长度为 128K，默认训练 1 个 epoch，监督最后一条 user 消息之后所有可训练的 assistant 消息，包括工具调用。分布式通信和 TransferQueue 的超时时间均为 30 分钟。
 
 每行数据包含 `messages`，按需提供 `images` 和 `tools`。MiMo 的思考内容可放在 `reasoning_content` 中，也可放在正文开头的 `<think>…</think>` 块中，二选一。模板预填空思考块的样本应将 `metadata.chat_template_kwargs.enable_thinking` 设为 `false`。样本显式指定的 `metadata.apply_chat_template_kwargs.enable_thinking` 优先。
 
-训练日志中的 `perf/actor_train_tflops` 是每张卡的估算吞吐量，`perf/mfu/actor_train` 是该值与设备理论峰值的比值。MiMo V2 按每条样本的实际长度分别计算全注意力和滑窗注意力，并按路由器选中的专家数计算 MoE 前馈层。两套配方都只计视觉塔和投影层的前向计算，不计填充、重计算或并行副本的额外开销。
+训练日志中的 `perf/actor_train_tflops` 是每张卡的估算吞吐量，`perf/mfu/actor_train` 是该值与设备理论峰值的比值。MiMo V2 按每条样本的实际长度分别计算全注意力和滑窗注意力，并按路由器选中的专家数计算 MoE 前馈层。冻结的视觉塔和投影层只计前向计算，不计填充、重计算或并行副本的额外开销。
 
 ## Qwen3.8 Flash Next：MoE FP8 与 PLE、视觉、MTP 训练
 

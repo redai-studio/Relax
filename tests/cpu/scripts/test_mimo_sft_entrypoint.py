@@ -11,7 +11,6 @@ import pytest
 
 
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
-PRO_BENCHMARK = "pro-sft-32k-128xgpu"
 PRO_LONG_CONTEXT = "pro-sft-128k-160xgpu"
 
 
@@ -89,7 +88,6 @@ def launch(tmp_path):
     [
         ("flash-opensearch-vl-sft-48layer-64xgpu", 64),
         ("flash-kimi-sft-48layer-64xgpu", 64),
-        (PRO_BENCHMARK, 128),
         (PRO_LONG_CONTEXT, 160),
     ],
 )
@@ -132,7 +130,7 @@ def test_mimo_pro_existing_ray_job_propagates_driver_failure(launch, tmp_path):
     driver.parent.mkdir(parents=True)
     (tmp_path / "relax/__init__.py").touch()
     driver.write_text('import sys\nprint(*sys.argv[1:], sep="\\n")\nsys.exit(17)\n')
-    result = launch(PRO_BENCHMARK, RAY_JOB_CONFIG_JSON_ENV_VAR="{}")
+    result = launch(PRO_LONG_CONTEXT, RAY_JOB_CONFIG_JSON_ENV_VAR="{}")
     assert result.returncode == 17, result.stderr
     args = result.stdout.splitlines()
     assert "submit" not in args

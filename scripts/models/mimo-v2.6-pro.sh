@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-# Both Pro SFT recipes use the dimensions of the BF16 checkpoint.
+# Read the Pro model dimensions from the BF16 checkpoint.
 read -r layers hidden ffn q_heads kv_heads qk v rotary rope epsilon vocab experts moe_ffn topk moe_freq < <(
     "${PYTHON:-python3}" - "$HF_CHECKPOINT/config.json" <<'PY'
 import json
