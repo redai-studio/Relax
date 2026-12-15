@@ -186,3 +186,40 @@ def test_lpt_shards_share_one_step_despite_unequal_counts(data_module, monkeypat
     assert "__lpt_dummy_peer__" not in first
     assert last.get("__is_dummy__", False) == bool(expected_dummy)
     assert last.get("__lpt_dummy_peer__", False) == (not expected_dummy)
+
+
+def test_cp2_soft_pack_budget_keeps_full_context_singleton(data_module, monkeypatch):
+    data_module.mpu.get_context_parallel_world_size = lambda: 2
+    data_module.mpu.get_tensor_model_parallel_world_size = lambda: 1
+    monkeypatch.setattr(data_module.dist, "all_reduce", lambda *a, **kw: None)
+    args = SimpleNamespace(
+        global_batch_size=4,
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=16384,
+        sft_packing_strategy="balanced",
+        qkv_format="thd",
+        dynamic_context_parallel=False,
+        partial_rollout=False,
+        balance_data=False,
+        allgather_cp=False,
+        enable_mtp_training=False,
+        num_steps_per_rollout=None,
+        use_dynamic_global_batch_size=False,
+        is_vl_model=True,
+    )
+    lengths = [65536, 8193, 16383, 1]
+    tokens = [torch.arange(n) for n in lengths]
+    rollout = {"total_lengths": lengths, "tokens": tokens}
+    iterators, counts = data_module.get_data_iterator(args, [], rollout)
+    packs = iterators[0].micro_batch_indices
+    assert counts == [2]
+    assert [0] in packs
+    assert sorted(i for pack in packs for i in pack) == [0, 1, 2, 3]
+    for pack in packs:
+        if pack != [0]:
+            assert sum(((lengths[i] + 3) // 4) * 4 for i in pack) <= 32768
+    assert rollout["total_lengths"] is lengths
+    assert lengths == [65536, 8193, 16383, 1]
+    assert rollout["tokens"] is tokens
+    for row, n in zip(tokens, lengths, strict=True):
+        assert torch.equal(row, torch.arange(n))

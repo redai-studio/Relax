@@ -79,6 +79,14 @@ def test_sglang_native_qwen4_loads_without_rewriting_checkpoint(
         "split_ngram_parts",
     ):
         assert getattr(config.text_config, key) == text[key]
+    # Layers receive the nested release-text identity, not the outer VL identity.
+    from sglang.srt.layers.attention.qwen4_bitwise_tp import uses_qwen4_bitwise_tp
+    from sglang.srt.runtime_context import get_context
+
+    with get_context().override_server_args(tp_size=4, enable_deterministic_inference=True):
+        assert uses_qwen4_bitwise_tp(config.text_config)
+    with get_context().override_server_args(tp_size=4, enable_deterministic_inference=False):
+        assert not uses_qwen4_bitwise_tp(config.text_config)
     assert config.text_config.layers_block_type == (["linear_attention"] * 3 + ["attention"]) * 10
     assert config.text_config.rope_theta == 10000000
     assert config.text_config.partial_rotary_factor == 0.25

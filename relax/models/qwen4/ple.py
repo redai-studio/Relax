@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 from megatron.core import parallel_state
+from megatron.core.ssm.mamba_context_parallel import reconstruct_tensor_cp, split_tensor_cp
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.per_layer_embedding import PerLayerEmbedding
 from megatron.core.transformer.spec_utils import ModuleSpec
@@ -37,15 +38,25 @@ class _GroupedNorm(torch.autograd.Function):
     def backward(ctx: Any, dy: Tensor) -> tuple[Tensor, Tensor, None, None]:
         x, weight = ctx.saved_tensors
         shape = x.shape
-        xg = x.float().reshape(-1, shape[-1] // ctx.group_size, ctx.group_size)
-        dg = dy.float().reshape_as(xg)
+        # Bound FP32 row temporaries; norm statistics reduce only within each group.
+        rows = x.reshape(-1, shape[-1])
+        grad_rows = dy.reshape_as(rows)
+        dx = torch.empty_like(rows)
+        dw = torch.zeros_like(weight, dtype=torch.float32)
         gain = (1.0 + weight.float()).reshape(1, -1, ctx.group_size)
-        rstd = torch.rsqrt(xg.square().mean(-1, keepdim=True) + ctx.eps)
-        normed = xg * rstd
-        grad_normed = dg * gain
-        dx = rstd * (grad_normed - normed * (grad_normed * normed).mean(-1, keepdim=True))
-        dw = (dg * normed).sum(0).reshape_as(weight)
-        return dx.reshape(shape).to(x.dtype), dw.to(weight.dtype), None, None
+        for begin in range(0, rows.shape[0], 8192):
+            end = begin + 8192
+            xg = rows[begin:end].float().reshape(-1, shape[-1] // ctx.group_size, ctx.group_size)
+            dg = grad_rows[begin:end].float().reshape_as(xg)
+            rstd = torch.rsqrt(xg.square().mean(-1, keepdim=True) + ctx.eps)
+            normed = xg * rstd
+            grad_normed = dg * gain
+            grad_x = rstd * (grad_normed - normed * (grad_normed * normed).mean(-1, keepdim=True))
+            dx[begin:end].copy_(grad_x.reshape(-1, shape[-1]))
+            # Keep partial sums in FP32 and round to the parameter dtype only once.
+            dw.add_((dg * normed).sum(0).reshape_as(weight))
+            del xg, dg, rstd, normed, grad_normed, grad_x
+        return dx.reshape(shape), dw.to(weight.dtype), None, None
 
 
 def grouped_norm(x: Tensor, weight: Tensor, group_size: int, eps: float) -> Tensor:
@@ -60,12 +71,18 @@ def gated_value(key: Tensor, query: Tensor, value: Tensor) -> Tensor:
 
 class Qwen4SharedPLE(PerLayerEmbedding):
     def forward(self, hidden_states: Tensor) -> Tensor:
-        if parallel_state.get_context_parallel_world_size() != 1 or self.tp_group.size() != 1:
-            raise NotImplementedError("Qwen4 shared PLE qualifies TP1/CP1 only")
+        cp_size = parallel_state.get_context_parallel_world_size()
+        if cp_size not in (1, 2) or self.tp_group.size() != 1:
+            raise NotImplementedError("Qwen4 shared PLE requires TP1/CP1-or-2")
         if self._ngram_ids is None:
             raise RuntimeError("PerLayerEmbedding.prepare must precede forward")
         if hidden_states.ndim != 3 or hidden_states.dtype != torch.bfloat16:
             raise ValueError("Qwen4 shared PLE requires BF16 [tokens,batch,streams*hidden]")
+        if cp_size > 1:
+            packed = self._cp_packed_seq_params
+            if packed is None or packed.qkv_format != "thd":
+                raise ValueError("Qwen4 shared PLE CP requires packed THD metadata")
+            hidden_states = reconstruct_tensor_cp(hidden_states, packed, dim=0, differentiable=True)
         tokens, batch, width = hidden_states.shape
         if width != self.n * self.hidden_size:
             raise ValueError("Qwen4 PLE stream width mismatch")
@@ -78,8 +95,10 @@ class Qwen4SharedPLE(PerLayerEmbedding):
         streams = (tokens, batch, self.n, self.hidden_size)
         gated = gated_value(key.reshape(streams), query.reshape(streams), value).reshape(tokens, batch, width)
         normed = grouped_norm(gated, self.norm_conv.weight, self.hidden_size, self.norm_eps)
-        conv = self._causal_dilated_conv(normed, self._local_positions(tokens))
-        return gated + torch.nn.functional.silu(conv.float()).to(hidden_states.dtype)
+        from relax.models.qwen3_8.ops.ple_fused_conv import cp_convolution
+
+        output = cp_convolution(self, normed, gated, self._local_positions(tokens))
+        return split_tensor_cp(output, packed, dim=0) if cp_size > 1 else output
 
 
 def bind_ple(spec: Any) -> None:

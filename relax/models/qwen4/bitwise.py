@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Load via RELAX_EXTRA_MODULES before Megatron enables --batch-invariant-mode.
+"""Bind the shared programs before Megatron enables batch-invariant mode.
 
 Qwen4's provider binds shared modules and its policy scorer only after
 Megatron's explicit BI mode has been enabled. The release model's FP4 KV round

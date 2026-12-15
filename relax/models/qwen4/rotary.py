@@ -89,7 +89,7 @@ def rotary_program(
     if (
         cu_seqlens is None
         or max_seqlen is None
-        or cp_group.size() != 1
+        or cp_group.size() not in (1, 2)
         or config.tensor_model_parallel_size != 1
         or config.rotary_interleaved
         or mscale != 1.0
@@ -97,5 +97,9 @@ def rotary_program(
         or inverse
         or mla_output_remove_interleaving
     ):
-        raise NotImplementedError("Qwen4 shared main RoPE qualifies TP1/CP1 NeoX packed THD only")
+        raise NotImplementedError("Qwen4 shared main RoPE requires TP1/CP1-or-2 NeoX packed THD")
+    # The VLM producer already selects each CP rank's absolute multimodal
+    # frequencies. Applying the THD CP permutation again would rotate wrong rows.
+    if freqs.shape != (t.shape[0], 1, 1, 64):
+        raise ValueError("Qwen4 shared main RoPE requires rank-local per-token frequencies")
     return serving_rotary(t, freqs)

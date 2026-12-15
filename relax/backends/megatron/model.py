@@ -1247,10 +1247,13 @@ def forward_only(
         if getattr(args, "_qwen4_shared_policy_scores", False) and (args.bf16 or args.fp16):
             forward_kwargs["fp32_output"] = False
         if getattr(args, "_qwen4_shared_policy_scores", False):
-            from relax.models.qwen4.policy_scores import attach_response_only_head
+            from relax.models.qwen4.policy_scores import attach_response_only_head, uses_chunked_response_head
 
             attach_response_only_head(args, batch, forward_kwargs)
-        response_head = f is get_log_probs_and_entropy and _use_score_centering_response_head(args)
+        response_head = f is get_log_probs_and_entropy and (
+            _use_score_centering_response_head(args)
+            or (getattr(args, "_qwen4_shared_policy_scores", False) and uses_chunked_response_head(args))
+        )
         score = f
         if response_head:
             if args.bf16 or args.fp16:
@@ -1496,7 +1499,12 @@ def train_one_step(
     """
     args = get_args()
     # Validate before combined-1F1B can bypass the ordinary model forward.
-    response_head = _use_score_centering_response_head(args)
+    if getattr(args, "_qwen4_shared_policy_scores", False):
+        from relax.models.qwen4.policy_scores import uses_chunked_response_head
+
+    response_head = _use_score_centering_response_head(args) or (
+        getattr(args, "_qwen4_shared_policy_scores", False) and uses_chunked_response_head(args)
+    )
     from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
     from relax.distributed.replay_manager.backend.megatron import RoutingReplay
 

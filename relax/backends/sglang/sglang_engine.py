@@ -1227,6 +1227,7 @@ class SGLangEngine(RayActor):
             "enforce_shared_experts_fusion",
             "kt_weight_path",
             "custom_weight_loader",
+            "expert_down_proj_sharding",
         )
         layout = {key: info[key] for key in keys if key in info}
         # Scheduler-side load-time overrides may differ from the HTTP process's

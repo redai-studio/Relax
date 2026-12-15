@@ -34,6 +34,7 @@ class DirectExpertLayout:
     ep_size: int = 1
     moe_dp_size: int = 1
     supports_expert_slices: bool = False
+    down_proj_sharding: str = "intermediate"
 
     def __post_init__(self) -> None:
         dimensions = (
@@ -50,6 +51,12 @@ class DirectExpertLayout:
             raise ValueError("Receiver TP size must be divisible by MoE EP * DP")
         if self.num_experts % self.ep_size:
             raise ValueError("Expert count must be divisible by receiver EP size")
+        if self.down_proj_sharding not in ("intermediate", "output"):
+            raise ValueError("Unknown receiver expert down-projection sharding")
+        if self.down_proj_sharding == "output" and (
+            self.ep_size != 1 or self.moe_dp_size != 1 or self.tp_size != 4 or self.hidden_size % self.moe_tp_size
+        ):
+            raise ValueError("Output-sharded expert receivers require TP4/EP1/DP1 and divisible hidden size")
         if self.intermediate_size % self.moe_tp_size:
             raise ValueError("Expert intermediate size must be divisible by receiver MoE TP size")
 
@@ -67,6 +74,8 @@ class DirectExpertLayout:
         if any(config.get(key) != value for key, value in required.items()):
             raise ValueError("Direct experts require BF16, PP1 and unfused shared experts")
         backend = config.get("moe_runner_backend")
+        if config.get("expert_down_proj_sharding") == "output" and backend != "triton":
+            raise ValueError("Output-sharded direct experts require the resolved Triton receiver")
         if backend not in ("triton", "deep_gemm", "flashinfer_cutlass"):
             raise ValueError("Unsupported direct expert runner layout")
         if config.get("is_cuda") is not True:
@@ -98,6 +107,7 @@ class DirectExpertLayout:
             ep_size=config.get("ep_size"),
             moe_dp_size=config.get("moe_dp_size"),
             supports_expert_slices=EXPERT_SLICE_LOADER in (config.get("custom_weight_loader") or []),
+            down_proj_sharding=config.get("expert_down_proj_sharding", "intermediate"),
         )
 
     def shard(
@@ -135,6 +145,10 @@ class DirectExpertLayout:
             up = tensor[:, i + start : i + start + width]
             # Match UnquantizedFusedMoEMethod.load_up_proj_weight_first.
             return torch.cat((up, gate) if self.up_proj_first else (gate, up), dim=1)
+        if self.down_proj_sharding == "output":
+            width = h // self.moe_tp_size
+            start = tp_rank % self.moe_tp_size * width
+            return tensor[:, start : start + width, :].contiguous()
         return tensor[:, :, start : start + width].contiguous()
 
 

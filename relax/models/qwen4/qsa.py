@@ -21,7 +21,7 @@ from relax.models.qwen4.quantization import fp4_kv_roundtrip
 
 class _ServingQSA(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, slots, selection, plan, scale):
+    def forward(ctx, q, k, v, slots, selection, plan, scale, query_ids):
         from sglang.kernels.ops.attention.qsa_invariant import sparse_attention
 
         from relax.models.qwen3_8.ops import qsa_triton_v2
@@ -29,7 +29,7 @@ class _ServingQSA(torch.autograd.Function):
         out, output_fp32, lse = sparse_attention(q, k, v, slots, scale, aux=True)
         ctx.save_for_backward(q, k, v, output_fp32, lse)
         config = qsa_triton_v2._select_config(q.shape[-1], torch.cuda.get_device_capability(q.device), q.dtype)
-        ctx.args = selection, plan, None, scale, config
+        ctx.args = selection, plan, query_ids, scale, config
         return out
 
     @staticmethod
@@ -44,16 +44,25 @@ class _ServingQSA(torch.autograd.Function):
         args = q, k, v, *ctx.args
         qsa_triton_v2.launch("dq", *args, lse=lse, do=grad, delta=delta, dq=dq)
         qsa_triton_v2.launch("dkv", *args, lse=lse, do=grad, delta=delta, dk=dk, dv=dv)
-        return dq, dk, dv, None, None, None, None
+        return dq, dk, dv, None, None, None, None, None
 
 
-def serving_qsa(q: Tensor, k: Tensor, v: Tensor, slots: Tensor, selection, plan, scale: float) -> Tensor:
+def serving_qsa(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    slots: Tensor,
+    selection,
+    plan,
+    scale: float,
+    query_ids: Tensor | None = None,
+) -> Tensor:
     """THD Q/K/V and two representations of the same frozen R4 selection."""
     if selection.compress_ratio != 4 or selection.selected_bits is None:
         raise ValueError("Qwen4 shared QSA backward requires an R4 bitset selection")
     if q.shape[0] != plan.q_len or k.shape != v.shape or q.shape[-1] != k.shape[-1]:
         raise ValueError("Qwen4 QSA plan and input geometry do not match")
-    return _ServingQSA.apply(q.contiguous(), k.contiguous(), v.contiguous(), slots, selection, plan, scale)
+    return _ServingQSA.apply(q.contiguous(), k.contiguous(), v.contiguous(), slots, selection, plan, scale, query_ids)
 
 
 def _selection_representations(selection, packed, budget: int):
@@ -127,8 +136,10 @@ class Qwen4SharedCoreAttention(QSACoreAttention):
         from relax.models.qwen3_8.ops.qsa_mixed_ops.routes import token_routes
         from relax.models.qwen3_8.ops.qsa_triton_v2 import build_plan
 
-        if self.config.tensor_model_parallel_size != 1 or get_pg_size(self.pg_collection.cp) != 1:
-            raise NotImplementedError("Qwen4 shared QSA currently qualifies TP1/CP1")
+        cp_group = self.pg_collection.cp
+        cp_size = get_pg_size(cp_group)
+        if self.config.tensor_model_parallel_size != 1 or cp_size not in (1, 2):
+            raise NotImplementedError("Qwen4 shared QSA requires TP1/CP1-or-2")
         if packed_seq_params is None or packed_seq_params.qkv_format != "thd" or query.ndim != 3:
             raise ValueError("Qwen4 shared QSA requires packed THD input")
         if attention_mask is not None or attention_bias is not None:
@@ -141,15 +152,38 @@ class Qwen4SharedCoreAttention(QSACoreAttention):
         if qsa_index_query is not None or qsa_compressed_key is not None:
             raise NotImplementedError("Qwen4 shared QSA does not qualify indexer auxiliary training")
         selection = qsa_selection if qsa_selection is not None else self._selection
-        if selection is None or selection.positions.shape != (1, query.shape[0]):
+        global_rows = query.shape[0] * cp_size
+        if selection is None or selection.positions.shape != (1, global_rows):
             raise ValueError("Qwen4 shared QSA needs its owning indexer's selection")
         selection = _selection_representations(
             selection,
             packed_seq_params,
             self.config.qsa_indexer_budget,
         )
-        slots = token_routes(selection, 1, query.shape[0])[0]
-        plan = build_plan(selection, key.shape[0])
+        query_ids = None
+        if cp_size > 1:
+            from megatron.core.ssm.mamba_context_parallel import (
+                _thd_partitioned_indices,
+                _undo_attention_load_balancing,
+            )
+            from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+
+            cu = packed_seq_params.cu_seqlens_q_padded
+            if cu is None:
+                cu = packed_seq_params.cu_seqlens_q
+            query_ids = _thd_partitioned_indices(cu, global_rows, cp_size, torch.distributed.get_rank(cp_group))
+            if query_ids.numel() != query.shape[0]:
+                raise ValueError("Qwen4 local QSA query rows do not match packed CP ownership")
+            kv_heads = key.shape[-2]
+            kv = gather_from_sequence_parallel_region(
+                torch.cat((key, value), dim=-2),
+                tensor_parallel_output_grad=True,
+                group=cp_group,
+            )
+            kv = _undo_attention_load_balancing(kv, cp_size, packed_seq_params)
+            key, value = kv.split(kv_heads, dim=-2)
+        slots = token_routes(selection, 1, global_rows, query_ids=query_ids)[0]
+        plan = build_plan(selection, key.shape[0], query_ids=query_ids)
         output = serving_qsa(
             query,
             fp4_kv_roundtrip(key).contiguous(),
@@ -158,6 +192,7 @@ class Qwen4SharedCoreAttention(QSACoreAttention):
             selection,
             plan,
             self.softmax_scale,
+            query_ids,
         )
         return output.reshape(query.shape[0], -1)
 
@@ -195,15 +230,55 @@ def serving_indexer_ids(q: Tensor, keys: Tensor, positions: Tensor, ratio: int, 
     return selected
 
 
+def _pool_qsa_keys(raw_keys: Tensor, starts: Tensor) -> Tensor:
+    """Sum four keys in FP32 order and round once, as in SGLang."""
+    pooled = raw_keys.index_select(0, starts).float()
+    for offset in (1, 2, 3):
+        pooled.add_(raw_keys.index_select(0, starts + offset))
+    return pooled.mul_(0.25).to(raw_keys.dtype)
+
+
 class Qwen4SharedIndexer(QSAIndexer):
     """Keep native parameters, pooling, RoPE and replay; share score
     selection."""
 
+    def forward(self, *args, **kwargs):
+        if get_pg_size(self.pg_collection.cp) == 1:
+            return super().forward(*args, **kwargs)
+        from relax.models.qwen3_8.qsa_cp import _cached
+
+        self._check_shared_selection()
+
+        def build():
+            # The native CP path reconstructs full document metadata and calls
+            # our shared selector. The mixed dispatch ahead of it is CP1-only.
+            with torch.no_grad():
+                return QSAIndexer._relax_native_forward(self, *args, **kwargs)
+
+        return _cached("indexer", self, build)
+
     def _check_shared_selection(self) -> None:
-        if self.config.tensor_model_parallel_size != 1 or get_pg_size(self.pg_collection.cp) != 1:
-            raise NotImplementedError("Qwen4 shared indexer currently qualifies TP1/CP1")
+        if self.config.tensor_model_parallel_size != 1 or get_pg_size(self.pg_collection.cp) not in (1, 2):
+            raise NotImplementedError("Qwen4 shared indexer requires TP1/CP1-or-2")
         if self.config.qsa_indexer_loss_coeff != 0 or any(p.requires_grad for p in self.parameters()):
             raise NotImplementedError("Qwen4 shared indexer requires frozen parameters and zero auxiliary loss")
+
+    def _pool_keys(self, raw_keys, doc_ids, positions, max_doc_len):
+        # Non-packed inputs have uniform documents. Packed multi-document
+        # selection is handled separately below.
+        self._check_shared_selection()
+        if self.compress_ratio != 4 or max_doc_len <= 0 or raw_keys.shape[0] % max_doc_len:
+            raise ValueError("Qwen4 uniform QSA pooling expects complete document boundaries and R4")
+        docs = raw_keys.shape[0] // max_doc_len
+        local = torch.arange(max_doc_len // 4, device=raw_keys.device) * 4
+        block_positions = local.expand(docs, -1)
+        starts = torch.arange(docs, device=raw_keys.device)[:, None] * max_doc_len + local
+        pooled = _pool_qsa_keys(raw_keys, starts.flatten())
+        return (
+            pooled.view(docs, local.numel(), raw_keys.shape[-1]),
+            block_positions,
+            torch.ones_like(block_positions, dtype=torch.bool),
+        )
 
     def _select_mixed_packed_ids(
         self,
@@ -217,8 +292,6 @@ class Qwen4SharedIndexer(QSAIndexer):
         is_absolute_mrope: bool,
         stage2_physical_cu: Tensor | None = None,
     ) -> tuple[Tensor, bool, Tensor, Tensor, Tensor]:
-        from megatron.core.transformer.experimental_attention_variant.qsa_id_mixed_router import pool_complete_blocks
-
         self._check_shared_selection()
         if stage2_physical_cu is not None:
             raise NotImplementedError("Qwen4 shared indexer does not qualify auxiliary Stage-2 selection")
@@ -232,15 +305,17 @@ class Qwen4SharedIndexer(QSAIndexer):
             cu = packed_seq_params.cu_seqlens_q
         if len(bounds) != cu.numel():
             raise ValueError("Qwen4 indexer host and device document layouts disagree")
-        pooled, prefix, counts, block_doc, block_relative, block_valid = pool_complete_blocks(
-            raw_keys, doc_ids, positions, num_docs=len(bounds) - 1, ratio=self.compress_ratio
-        )
-        starts = cu[:-1].to(device=block_relative.device, dtype=torch.long)
-        block_starts = torch.where(
-            block_valid,
-            starts[block_doc] + block_relative.long() * self.compress_ratio,
-            torch.zeros_like(block_relative, dtype=torch.long),
-        )
+        if self.compress_ratio != 4:
+            raise ValueError("Qwen4 shared QSA pooling requires R4")
+        counts = ((cu[1:] - cu[:-1]) // 4).to(device=raw_keys.device, dtype=torch.int32)
+        prefix = torch.cat((counts.new_zeros(1), counts.cumsum(0, dtype=torch.int32)))
+        rows = torch.arange(raw_keys.shape[0] // 4, dtype=torch.int32, device=raw_keys.device)
+        block_doc = torch.searchsorted(prefix[1:], rows, right=True).clamp_max(len(bounds) - 2)
+        block_valid = rows < prefix[-1]
+        block_relative = torch.where(block_valid, rows - prefix[block_doc], 0)
+        starts = cu[:-1].to(device=raw_keys.device, dtype=torch.long)
+        block_starts = torch.where(block_valid, starts[block_doc] + block_relative.long() * 4, 0)
+        pooled = _pool_qsa_keys(raw_keys, block_starts).masked_fill_(~block_valid[:, None], 0)
         if pooled.numel():
             pooled = self.k_layernorm(pooled)
             rope_positions = block_relative.long() * self.compress_ratio

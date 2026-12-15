@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Qwen4 shared expert forward with native grouped backward and EP4 transport.
+"""Qwen4 shared expert forward with native grouped backward and EP transport.
 
 Preserves native expert parameters and uses the serving batch-invariant
 program. Expanded transport reduces weighted BF16 slots once in original router
@@ -38,7 +38,7 @@ from transformer_engine.pytorch.module.base import get_dummy_wgrad
 from relax.utils.logging_utils import get_logger
 
 
-E_LOCAL, E_TOTAL, H, I, TOPK = 64, 256, 2048, 512, 8
+E_TOTAL, H, I, TOPK = 256, 2048, 512, 8
 SG_CONFIG = dict(BLOCK_SIZE_M=64, BLOCK_SIZE_N=64, BLOCK_SIZE_K=32, GROUP_SIZE_M=8)
 # Set before any GPU result; never widened automatically.
 GRAD_TOLERANCE = dict(relative_l2=0.01, normalized_linf=0.02, absolute_floor=1e-5)
@@ -50,7 +50,7 @@ def _counts(values, rows):
         assert values.device.type == "cpu", "Reuse DeepEP's CPU counts; no hidden GPU sync."
         values = values.tolist()
     values = tuple(int(v) for v in values)
-    assert len(values) == E_LOCAL and min(values) >= 0 and sum(values) == rows
+    assert values and min(values) >= 0 and sum(values) == rows
     return values
 
 
@@ -65,14 +65,14 @@ def _weight_pack(weights):
     uniform = (
         abs(step) >= weights[0].numel()
         and all(w.untyped_storage().data_ptr() == storage for w in weights)
-        and all(offsets[j] == offsets[0] + j * step for j in range(E_LOCAL))
+        and all(offsets[j] == offsets[0] + j * step for j in range(len(weights)))
     )
     if uniform:
         if step > 0:
-            return weights[0].as_strided((E_LOCAL, *shape), (step, shape[1], 1), offsets[0]), "view"
+            return weights[0].as_strided((len(weights), *shape), (step, shape[1], 1), offsets[0]), "view"
         # Torch prohibits negative strides. Read physical order from the last
-        # logical expert; the caller maps IDs E_LOCAL-1-e for this weight group.
-        return weights[-1].as_strided((E_LOCAL, *shape), (-step, shape[1], 1), offsets[-1]), "reverse_view"
+        # logical expert; the caller maps IDs num_local_experts-1-e for this weight group.
+        return weights[-1].as_strided((len(weights), *shape), (-step, shape[1], 1), offsets[-1]), "reverse_view"
     return torch.stack(weights, dim=0), "stack"
 
 
@@ -118,7 +118,7 @@ def _dgrad(weights, gradient, counts, output_dtype):
         list(weights),
         list(torch.split(gradient, counts)),
         [out],
-        [None] * E_LOCAL,
+        [None] * len(weights),
         output_dtype,
         layout="NN",
         m_splits=list(counts),
@@ -144,7 +144,7 @@ def _wgrad(inputs, gradient, weights, counts, fused):
         list(torch.split(inputs, counts)),
         list(torch.split(gradient, counts)),
         output,
-        [None] * E_LOCAL,
+        [None] * len(weights),
         torch.float32,
         layout="NT",
         m_splits=list(counts),
@@ -160,13 +160,14 @@ def _wgrad(inputs, gradient, weights, counts, fused):
     return tuple(returned)
 
 
-def _activation_backward_chunks(da_unweighted, probabilities, gateup, dy):
+def _activation_backward_chunks(da_unweighted, probabilities, gateup, activated):
     """Bound FP32 scratch while preserving the native BF16 operand
     boundaries."""
     dgateup = torch.empty_like(gateup)
-    weighted_dy = torch.empty_like(dy)
-    for start in range(0, dy.shape[0], 8192):
-        end = min(start + 8192, dy.shape[0])
+    dprob = torch.empty_like(probabilities)
+    for start in range(0, gateup.shape[0], 8192):
+        end = min(start + 8192, gateup.shape[0])
+        dprob[start:end].copy_((da_unweighted[start:end] * activated[start:end].float()).sum(dim=-1))
         probs = probabilities[start:end, None]
         da = (da_unweighted[start:end] * probs).to(torch.bfloat16).float()
         gate, up = gateup[start:end].float().chunk(2, dim=-1)
@@ -176,19 +177,22 @@ def _activation_backward_chunks(da_unweighted, probabilities, gateup, dy):
         dgateup[start:end, :I].copy_(dgate)
         dgateup[start:end, I:].copy_(dup)
         del da, gate, up, sigmoid, dgate, dup
-        weighted_dy[start:end].copy_(dy[start:end].float() * probs)
-    return dgateup, weighted_dy
+    return dgateup, dprob
 
 
 class _SGExpandedExpertsFn(torch.autograd.Function):
+    # Release consumed output gradients before allocating the input gradient.
+    boxed_grads_call = True
+
     @staticmethod
     def forward(ctx, x, probabilities, counts, fuse_wgrad, *weights):
         assert x.dtype == torch.bfloat16 and x.is_contiguous() and x.shape[1] == H
         assert probabilities.dtype == torch.float32
         assert probabilities.shape == (x.shape[0],) and probabilities.is_contiguous()
         assert all(w.device == x.device for w in weights)
-        assert len(weights) == 2 * E_LOCAL
-        w1, w2 = weights[:E_LOCAL], weights[E_LOCAL:]
+        local_experts = len(counts)
+        assert len(weights) == 2 * local_experts
+        w1, w2 = weights[:local_experts], weights[local_experts:]
         assert all(w.shape == (2 * I, H) and w.dtype == torch.bfloat16 for w in w1)
         assert all(w.shape == (H, I) and w.dtype == torch.bfloat16 for w in w2)
         assert all(w.requires_grad for w in weights), "Do not freeze or detach experts."
@@ -199,35 +203,38 @@ class _SGExpandedExpertsFn(torch.autograd.Function):
             ctx.save_for_backward(x, probabilities, *weights)
             return torch.empty_like(x)
         ids = torch.repeat_interleave(
-            torch.arange(E_LOCAL, device=x.device, dtype=torch.int64),
+            torch.arange(local_experts, device=x.device, dtype=torch.int64),
             torch.tensor(counts, device=x.device),
             output_size=x.shape[0],
         ).view(-1, 1)
         packed1, mode1 = _weight_pack(w1)
         packed2, mode2 = _weight_pack(w2)
         reverse1, reverse2 = mode1 == "reverse_view", mode2 == "reverse_view"
-        ids1 = E_LOCAL - 1 - ids if reverse1 else ids
-        metadata1 = moe_align_block_size(ids1, SG_CONFIG["BLOCK_SIZE_M"], E_LOCAL)
+        ids1 = local_experts - 1 - ids if reverse1 else ids
+        metadata1 = moe_align_block_size(ids1, SG_CONFIG["BLOCK_SIZE_M"], local_experts)
         # FC1 and FC2 may occupy buffers with different physical expert order.
         # Reuse sort metadata only when their logical-to-physical maps agree.
         if reverse1 == reverse2:
             ids2, metadata2 = ids1, metadata1
         else:
-            ids2 = E_LOCAL - 1 - ids if reverse2 else ids
-            metadata2 = moe_align_block_size(ids2, SG_CONFIG["BLOCK_SIZE_M"], E_LOCAL)
+            ids2 = local_experts - 1 - ids if reverse2 else ids
+            metadata2 = moe_align_block_size(ids2, SG_CONFIG["BLOCK_SIZE_M"], local_experts)
         gateup = torch.empty((x.shape[0], 2 * I), device=x.device, dtype=x.dtype)
         activated = torch.empty((x.shape[0], I), device=x.device, dtype=x.dtype)
-        output = torch.empty_like(x)
         probs = probabilities.view(-1, 1)
         _invoke(x, packed1, gateup, probs, ids1, metadata1, False)
         silu_and_mul(gateup, activated)
+        # Rebuild these activations in backward instead of retaining them across layers.
+        del gateup
+        output = torch.empty_like(x)
         # Match actual default SG: FP32 FC2 accumulator * FP32 probability, THEN BF16.
         _invoke(activated, packed2, output, probs, ids2, metadata2, True)
-        ctx.save_for_backward(x, probabilities, gateup, activated, *weights)
+        ctx.save_for_backward(x, probabilities, *weights)
         return output
 
     @staticmethod
-    def backward(ctx, grad_output):
+    def backward(ctx, grad_outputs):
+        grad_output = grad_outputs.pop()
         if ctx.empty:
             x, probabilities, *weights = ctx.saved_tensors
             grads = []
@@ -239,17 +246,56 @@ class _SGExpandedExpertsFn(torch.autograd.Function):
                 else:
                     grads.append(torch.zeros_like(w))
             return torch.empty_like(x), torch.empty_like(probabilities), None, None, *grads
-        x, probabilities, gateup, activated, *weights = ctx.saved_tensors
-        w1, w2 = weights[:E_LOCAL], weights[E_LOCAL:]
+        x, probabilities, *weights = ctx.saved_tensors
+        local_experts = len(ctx.counts)
+        w1, w2 = weights[:local_experts], weights[local_experts:]
+        # Replay the same serving FC1 and SiLU program at the saved inputs/weights.
+        # This does not write main_grad; the native grouped wgrad path below owns it.
+        ids = torch.repeat_interleave(
+            torch.arange(local_experts, device=x.device, dtype=torch.int64),
+            torch.tensor(ctx.counts, device=x.device),
+            output_size=x.shape[0],
+        ).view(-1, 1)
+        packed1, mode1 = _weight_pack(w1)
+        if mode1 == "reverse_view":
+            ids = local_experts - 1 - ids
+        metadata = moe_align_block_size(ids, SG_CONFIG["BLOCK_SIZE_M"], local_experts)
+        gateup = torch.empty((x.shape[0], 2 * I), device=x.device, dtype=x.dtype)
+        activated = torch.empty((x.shape[0], I), device=x.device, dtype=x.dtype)
+        _invoke(x, packed1, gateup, probabilities.view(-1, 1), ids, metadata, False)
+        silu_and_mul(gateup, activated)
+        del packed1, ids, metadata
         dy = grad_output.contiguous()
         assert dy.dtype == torch.bfloat16
         # One grouped GEMM. This is the unweighted derivative, before probability scaling.
         da_unweighted = _dgrad(w2, dy, ctx.counts, torch.float32)
-        dprob = (da_unweighted * activated.float()).sum(dim=-1)
-        dgateup, weighted_dy = _activation_backward_chunks(da_unweighted, probabilities, gateup, dy)
-        del da_unweighted
-        g2 = _wgrad(activated, weighted_dy, w2, ctx.counts, ctx.fuse_wgrad)
-        del weighted_dy
+        dgateup, dprob = _activation_backward_chunks(da_unweighted, probabilities, gateup, activated)
+        del da_unweighted, gateup
+        # Bound FC2 scratch by grouping whole experts, preserving each GEMM's
+        # complete row interval and its single main_grad accumulation.
+        g2 = []
+        row_start = 0
+        for expert_start in range(0, local_experts, 8):
+            counts = ctx.counts[expert_start : expert_start + 8]
+            row_end = row_start + sum(counts)
+            weighted_dy = torch.empty_like(dy[row_start:row_end])
+            for start in range(row_start, row_end, 8192):
+                end = min(start + 8192, row_end)
+                weighted_dy[start - row_start : end - row_start].copy_(
+                    dy[start:end].float() * probabilities[start:end, None]
+                )
+            g2.extend(
+                _wgrad(
+                    activated[row_start:row_end],
+                    weighted_dy,
+                    w2[expert_start : expert_start + 8],
+                    counts,
+                    ctx.fuse_wgrad,
+                )
+            )
+            del weighted_dy
+            row_start = row_end
+        del activated, dy, grad_output
         dx = _dgrad(w1, dgateup, ctx.counts, torch.bfloat16)
         g1 = _wgrad(x, dgateup, w1, ctx.counts, ctx.fuse_wgrad)
         return dx, dprob, None, None, *g1, *g2
@@ -263,13 +309,10 @@ class Qwen4SGExpandedExperts(TEGroupedMLP):
         c = self.config
         assert is_batch_invariant_mode_enabled(), "Select this class only for Qwen4 BI1."
         assert os.getenv("RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT", "0").lower() not in ("1", "true", "yes", "on")
-        assert (
-            c.tensor_model_parallel_size,
-            c.context_parallel_size,
-            c.pipeline_model_parallel_size,
-            c.expert_model_parallel_size,
-        ) == (1, 1, 1, 4)
-        assert self.num_local_experts == E_LOCAL and self.ep_group.size() == 4
+        assert c.tensor_model_parallel_size == c.pipeline_model_parallel_size == 1
+        assert c.context_parallel_size in (1, 2)
+        assert c.expert_model_parallel_size == self.ep_group.size() and self.ep_group.size() in (4, 8)
+        assert self.num_local_experts * self.ep_group.size() == E_TOTAL
         assert self.tp_group.size() == 1
         assert c.num_moe_experts == E_TOTAL and c.hidden_size == H
         assert c.moe_ffn_hidden_size == I and c.moe_router_topk == TOPK
@@ -281,8 +324,8 @@ class Qwen4SGExpandedExperts(TEGroupedMLP):
         assert not getattr(self, "_qwen_expert_checkpoint_state", None), (
             "Expert-specific recompute state needs explicit integration review."
         )
-        w1 = tuple(getattr(self.linear_fc1, f"weight{i}") for i in range(E_LOCAL))
-        w2 = tuple(getattr(self.linear_fc2, f"weight{i}") for i in range(E_LOCAL))
+        w1 = tuple(getattr(self.linear_fc1, f"weight{i}") for i in range(self.num_local_experts))
+        w2 = tuple(getattr(self.linear_fc2, f"weight{i}") for i in range(self.num_local_experts))
         output = _SGExpandedExpertsFn.apply(
             permuted_local_hidden_states,
             permuted_probs,
@@ -312,37 +355,51 @@ def _event_args(buffer, asynchronous, allocate):
     )
 
 
-def get_buffer_pair(group, device):
+def get_buffer_pair(group, device, capacity=CAPACITY):
     device = torch.device(device)
-    key = (group, device, CAPACITY, H, TOPK, False, True)
+    key = (group, device, capacity, H, TOPK, False, True)
     cached = _PAIR_CACHE.get(key)
     if cached is not None:
         return cached
-    assert group.size() == 4 and device.type == "cuda"
+    ep_size = group.size()
+    assert ep_size in (4, 8) and device.type == "cuda"
     assert device.index == torch.cuda.current_device()
     assert os.environ.get("EP_DISABLE_GIN") == "1"
     # One-time subgroup materialization. No GPU scalar is read on cache hits.
+    from relax.utils.distributed_utils import get_gloo_group
+    from relax.utils.memory_saver import unmanaged_tms_allocations
+    from relax.utils.reloadable_process_group import ReloadableProcessGroup, retain_process_groups
+
     free_before = torch.cuda.mem_get_info(device)[0]
-    warmup = torch.zeros(1, device=device)
-    dist.all_reduce(warmup, group=group)
-    dist.barrier(group=group, device_ids=[device.index])
-    comm_pointer = int(group._get_backend(device)._comm_ptr())
-    assert comm_pointer != 0
+    # DeepEP caches a borrowed raw NCCL handle across train-state sleep/wake.
+    # Materialize its communicator outside TMS, and retain the owning group.
+    with unmanaged_tms_allocations():
+        warmup = torch.zeros(1, device=device)
+        dist.all_reduce(warmup, group=group)
+        dist.barrier(group=group, device_ids=[device.index])
+        torch.cuda.synchronize(device)
+        comm_pointer = int(group._get_backend(device)._comm_ptr())
+        assert comm_pointer != 0
+        del warmup
+    if isinstance(group, ReloadableProcessGroup):
+        retained = retain_process_groups([group], metadata_group=get_gloo_group())
+        if retained is None:
+            raise RuntimeError("Qwen4 DeepEP could not retain its borrowed NCCL communicator")
     free_after_comm = torch.cuda.mem_get_info(device)[0]
-    common = dict(num_max_tokens_per_rank=CAPACITY, hidden=H, num_topk=TOPK)
+    common = dict(num_max_tokens_per_rank=capacity, hidden=H, num_topk=TOPK)
     # Keep ElasticBuffer's native defaults: CPU/GPU timeouts 300/100 seconds,
     # hybrid=True, deterministic=False, prefer_overlap_with_compute=True.
     single = ElasticBuffer(group, allow_multiple_reduction=False, **common)
     multiple = ElasticBuffer(group, allow_multiple_reduction=True, **common)
-    assert tuple(single.get_physical_domain_size()) == (1, 4)
-    assert tuple(single.get_logical_domain_size()) == (1, 4)
-    assert tuple(multiple.get_logical_domain_size()) == (1, 4)
+    assert tuple(single.get_physical_domain_size()) == (1, ep_size)
+    assert tuple(single.get_logical_domain_size()) == (1, ep_size)
+    assert tuple(multiple.get_logical_domain_size()) == (1, ep_size)
     free_after_buffers = torch.cuda.mem_get_info(device)[0]
     receipt = dict(
-        capacity=CAPACITY,
+        capacity=capacity,
         hidden=H,
         topk=TOPK,
-        ep_size=4,
+        ep_size=ep_size,
         device=str(device),
         single_num_bytes=single.num_bytes,
         multiple_num_bytes=multiple.num_bytes,
@@ -363,8 +420,8 @@ class ExpandedDispatch(torch.autograd.Function):
     @staticmethod
     def forward(ctx, single, multiple, x, ids, probabilities, capacity, sms, asynchronous, allocate):
         assert not single.allow_multiple_reduction and multiple.allow_multiple_reduction
-        assert single.group.size() == multiple.group.size() == 4
-        assert x.shape[1] == H and x.shape[0] <= capacity == CAPACITY
+        assert single.group.size() == multiple.group.size() and single.group.size() in (4, 8)
+        assert x.shape[1] == H and x.shape[0] <= capacity
         assert x.dtype == torch.bfloat16 and probabilities.dtype == torch.float32
         assert ids.shape == probabilities.shape == (x.shape[0], TOPK)
         rx, _, rp, handle, event = single.dispatch(
@@ -383,7 +440,7 @@ class ExpandedDispatch(torch.autograd.Function):
         if asynchronous:
             event.current_stream_wait()
         counts = tuple(handle.num_recv_tokens_per_expert_list)
-        assert len(counts) == E_LOCAL and sum(counts) == rx.shape[0]
+        assert len(counts) * single.group.size() == E_TOTAL and sum(counts) == rx.shape[0]
         # Keep copied routing metadata for backward. Like native fused_a2a,
         # event/input references are local and expire after the stream wait.
         ctx.single, ctx.multiple, ctx.handle = single, multiple, handle
@@ -441,27 +498,30 @@ class Qwen4ExpandedManager(_DeepepV2Manager):
     """Existing native manager interface, expanded rows and canonical slot
     combine."""
 
-    def __init__(self, group, num_local_experts, router_topk, num_experts, config):
+    def __init__(self, group, num_local_experts, router_topk, num_experts, config, capacity=CAPACITY):
         assert is_batch_invariant_mode_enabled()
-        assert group.size() == 4 and num_local_experts == E_LOCAL
+        assert group.size() in (4, 8) and num_local_experts * group.size() == num_experts
         assert router_topk == TOPK and num_experts == E_TOTAL
         assert config.hidden_size == H and config.moe_router_dtype == "fp32"
         assert not config.fp8 and not config.fp4
         assert config.moe_expert_capacity_factor is None
         assert not config.moe_apply_probs_on_input
         super().__init__(group, num_local_experts, router_topk, num_experts, config)
+        self.capacity = capacity
         self.backward_buffer = None
         self.cache_receipt = None
 
     def dispatch(self, hidden_states, async_finish=False, allocate_on_comm_stream=False):
-        self.buffer, self.backward_buffer, self.cache_receipt = get_buffer_pair(self.group, hidden_states.device)
+        self.buffer, self.backward_buffer, self.cache_receipt = get_buffer_pair(
+            self.group, hidden_states.device, self.capacity
+        )
         hidden, self.dispatched_probs, self.handle, counts = ExpandedDispatch.apply(
             self.buffer,
             self.backward_buffer,
             hidden_states,
             self.token_indices,
             self.token_probs,
-            CAPACITY,
+            self.capacity,
             self.num_sms,
             async_finish,
             allocate_on_comm_stream,
@@ -490,6 +550,8 @@ class Qwen4ExpandedManager(_DeepepV2Manager):
         # Both autograd contexts independently retain copied handle metadata.
         self.handle = None
         self.dispatched_probs = None
+        # Autograd owns the routing edge; the manager must not retain its graph.
+        self.token_probs = None
         return output
 
 
@@ -506,6 +568,7 @@ class Qwen4SharedMoELayer(MoELayer):
         is_mtp_layer=False,
         hash_moe_layer_threshold=None,
         name=None,
+        dispatch_capacity=CAPACITY,
     ):
         assert is_batch_invariant_mode_enabled()
         assert config.moe_token_dispatcher_type == "flex"
@@ -541,7 +604,7 @@ class Qwen4SharedMoELayer(MoELayer):
         assert self.shared_experts.use_shared_expert_gate and self.shared_experts.gate_weight is not None
         dispatcher = self.token_dispatcher
         assert isinstance(dispatcher, MoEFlexTokenDispatcher)
-        assert dispatcher.tp_size == 1 and dispatcher.ep_size == 4
+        assert dispatcher.tp_size == 1 and dispatcher.ep_size in (4, 8)
         assert not hasattr(self, "_inference_token_dispatcher")
         # An explicit component selection during construction, not method patching.
         # The original dispatcher retains shared-expert and CUDA-graph hooks.
@@ -555,6 +618,7 @@ class Qwen4SharedMoELayer(MoELayer):
             router_topk=config.moe_router_topk,
             num_experts=config.num_moe_experts,
             config=config,
+            capacity=dispatch_capacity,
         )
 
     def forward(
@@ -590,7 +654,7 @@ class Qwen4SharedMoELayer(MoELayer):
         return SharedGateAdd.apply(hidden, self.shared_experts.gate_weight, raw, routed)
 
 
-def bind_moe(spec):
+def bind_moe(spec, dispatch_capacity=CAPACITY):
     """Called only by the release Qwen4 provider's existing BI1 spec branch."""
     if not is_batch_invariant_mode_enabled():
         return
@@ -615,4 +679,5 @@ def bind_moe(spec):
             raise TypeError("Unexpected Qwen4 shared-expert specification")
         modules.shared_experts = partial(Qwen4RawSharedExpertMLP, *shared.args, **dict(shared.keywords or {}))
         kwargs["submodules"] = modules
+        kwargs["dispatch_capacity"] = dispatch_capacity
         layer.submodules.mlp = partial(Qwen4SharedMoELayer, *mlp.args, **kwargs)

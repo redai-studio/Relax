@@ -57,12 +57,9 @@ class Qwen4SharedTopKRouter(TopKRouter):
     ) -> tuple[Tensor, Tensor]:
         c = self.config
         assert is_batch_invariant_mode_enabled()
-        assert (
-            c.tensor_model_parallel_size,
-            c.context_parallel_size,
-            c.pipeline_model_parallel_size,
-            c.expert_model_parallel_size,
-        ) == (1, 1, 1, 4)
+        assert c.tensor_model_parallel_size == c.pipeline_model_parallel_size == 1
+        assert c.context_parallel_size in (1, 2)
+        assert c.expert_model_parallel_size in (4, 8)
         assert c.hidden_size == 2048 and c.num_moe_experts == 256 and self.topk == 8
         assert c.moe_router_dtype == "fp32" and self.score_function == "softmax"
         assert c.moe_router_pre_softmax is False

@@ -2,6 +2,7 @@
 
 """Shared serving normalization with PyTorch's log-softmax VJP for TP1."""
 
+import os
 from argparse import Namespace
 from collections.abc import Callable
 from typing import Any
@@ -10,6 +11,12 @@ import torch
 from torch import Tensor
 
 from relax.utils.training.ppo_utils import _get_vocab_parallel_rank_size
+
+
+if os.environ.get("QWEN4_STAGE_EVIDENCE_DIR"):
+    import qwen4_score_probe as score_probe
+else:
+    score_probe = None
 
 
 class _ServingLogSoftmax(torch.autograd.Function):
@@ -42,6 +49,8 @@ class _ServingSelectedScores(torch.autograd.Function):
 
         log_probs = log_softmax(logits.float(), dim=-1)
         chosen = log_probs.gather(1, targets)
+        if score_probe is not None:
+            score_probe.observe(logits, log_probs, targets)
         entropy = None
         if with_entropy:
             # This Function has no entropy VJP. Reuse its temporary product buffer.
@@ -112,6 +121,8 @@ def policy_scores(
         masked = masked.scatter(1, targets, logits.gather(1, targets))
         log_probs = _ServingLogSoftmax.apply(masked)
     chosen = log_probs.gather(1, targets)
+    if score_probe is not None:
+        score_probe.observe(logits, log_probs, targets)
 
     entropy = None
     if with_entropy:
@@ -122,6 +133,114 @@ def policy_scores(
 
 def uses_response_only_head(args: Namespace) -> bool:
     return args.advantage_estimator == "grpo" and args.loss_type in ("policy_loss", "custom_loss")
+
+
+def uses_chunked_response_head(args: Namespace) -> bool:
+    if not getattr(args, "_qwen4_shared_policy_scores", False) or not uses_response_only_head(args):
+        return False
+    for option in ("use_mup", "overlap_grad_reduce", "defer_embedding_wgrad_compute"):
+        if getattr(args, option, False):
+            raise ValueError(f"Qwen4 chunked response head requires {option} off")
+    if args.log_probs_chunk_size <= 0:
+        raise ValueError("Qwen4 chunked response head requires a positive log_probs_chunk_size")
+    return True
+
+
+def project_policy_scores(
+    hidden: Tensor,
+    targets: Tensor,
+    *,
+    lm_head_forward: Callable,
+    tp_group: Any,
+    chunk_size: int,
+    temperature: float,
+    with_entropy: bool,
+    with_entropy_grad: bool,
+) -> tuple[Tensor, Tensor | None]:
+    """Keep vocabulary activations inside one head-plus-scorer checkpoint."""
+    from torch.utils.checkpoint import checkpoint
+
+    from relax.utils.training.ppo_utils import calculate_log_probs_and_entropy
+
+    def project(block: Tensor, labels: Tensor) -> tuple[Tensor, Tensor | None]:
+        logits, _ = lm_head_forward(block.unsqueeze(1))
+        logits = logits[:, 0]
+        if logits.size(0) == 0:
+            # The dispatcher bypasses the shared scorer for empty tensors.
+            # Preserve its FP32 score contract without detaching the native head.
+            logits = logits.float()
+        if temperature != 1.0:
+            logits = logits.float() / temperature
+        if score_probe is not None:
+            score_probe.head_input(block)
+        scores, entropy = calculate_log_probs_and_entropy(
+            logits,
+            labels,
+            tp_group,
+            with_entropy=with_entropy,
+            with_entropy_grad=with_entropy_grad,
+        )
+        return scores.squeeze(-1), entropy
+
+    values, entropies = [], []
+    # Run the native empty head as well: its weight-gradient hook and the
+    # decoder's CP backward collectives must still participate on empty shards.
+    # Match the existing scorer's balanced torch.chunk boundaries, including
+    # the native entropy reduction's row geometry. Every block is <= chunk_size.
+    chunks = max(1, (hidden.size(0) + chunk_size - 1) // chunk_size)
+    for block, labels in zip(hidden.chunk(chunks), targets.chunk(chunks), strict=True):
+        if torch.is_grad_enabled():
+            if not block.requires_grad:
+                block = block.detach().requires_grad_()
+            scores, entropy = checkpoint(project, block, labels, use_reentrant=True)
+        else:
+            scores, entropy = project(block, labels)
+        values.append(scores)
+        if entropy is not None:
+            entropies.append(entropy if with_entropy_grad else entropy.detach())
+    return torch.cat(values), torch.cat(entropies) if with_entropy else None
+
+
+def response_layout(total_lengths, response_lengths, padded_total_lengths, cp_size: int, cp_rank: int):
+    """Local prediction-row spans and their global target-token ranges.
+
+    Keep the native THD zigzag convention, including per-document padding. The
+    head and the scorer must consume the same ordered response rows.
+    """
+    from relax.backends.megatron.cp_utils import get_logits_and_tokens_offset_with_cp
+
+    if cp_size not in (1, 2) or not 0 <= cp_rank < cp_size:
+        raise ValueError("Qwen4 response layout requires static CP1 or CP2")
+    physical_lengths = total_lengths if padded_total_lengths is None else padded_total_lengths
+    spans, target_ranges = [], []
+    base = 0
+    for length, response, physical in zip(total_lengths, response_lengths, physical_lengths, strict=True):
+        if not 0 <= response < length or physical < length:
+            raise ValueError("Qwen4 GRPO response needs a preceding prompt and valid physical padding")
+        if cp_size == 1:
+            if response:
+                spans.append((base + length - response - 1, base + length - 1))
+            target_ranges.append(((length - response, length),))
+            base += physical
+            continue
+        if physical % (2 * cp_size):
+            raise ValueError("Qwen4 CP response layout requires complete zigzag chunks")
+        chunk, chunks, predictions, targets = get_logits_and_tokens_offset_with_cp(
+            length,
+            response,
+            "thd",
+            padded_total_length=physical,
+            dynamic_cp_size=cp_size,
+            dynamic_cp_rank=cp_rank,
+        )
+        for half, (start, end) in enumerate(predictions):
+            if end > start:
+                spans.append(
+                    (base + half * chunk + start - chunks[half][0], base + half * chunk + end - chunks[half][0])
+                )
+        target_ranges.append(tuple(targets))
+        base += 2 * chunk
+    return tuple(spans), base, tuple(target_ranges)
 
 
 def attach_response_only_head(args: Namespace, batch: dict, forward_kwargs: dict) -> None:
@@ -135,29 +254,27 @@ def attach_response_only_head(args: Namespace, batch: dict, forward_kwargs: dict
     if (
         args.qkv_format != "thd"
         or mpu.get_tensor_model_parallel_world_size() != 1
-        or mpu.get_context_parallel_world_size() != 1
+        or mpu.get_context_parallel_world_size() not in (1, 2)
         or mpu.get_pipeline_model_parallel_world_size() != 1
         or getattr(args, "enable_mtp_training", False)
         or batch.get("unconcat_pre_shifted_labels") is not None
-        or batch.get("dynamic_cp_size", 1) not in (None, 1)
+        or getattr(args, "dynamic_context_parallel", False)
+        or (
+            mpu.get_context_parallel_world_size() > 1
+            and args.allgather_cp
+            and not batch.get("cp_output_is_zigzag", False)
+        )
     ):
-        raise NotImplementedError("Qwen4 response head requires THD GRPO with TP1/CP1/PP1 and no MTP")
-    total_lengths = batch["total_lengths"]
-    padded = batch.get("padded_total_lengths")
-    if padded is not None and list(padded) != list(total_lengths):
-        raise ValueError("Qwen4 response head requires contiguous document packing")
-    spans = []
-    end = 0
-    for length, response in zip(total_lengths, batch["response_lengths"], strict=True):
-        if not 0 <= response < length:
-            raise ValueError("Qwen4 GRPO response must have a nonempty preceding prompt")
-        end += length
-        if response:
-            spans.append((end - response - 1, end - 1))
-    if not spans:
-        return
+        raise NotImplementedError("Qwen4 response head requires static THD TP1/CP1-or-2/PP1 without MTP")
+    spans, rows, _ = response_layout(
+        batch["total_lengths"],
+        batch["response_lengths"],
+        batch.get("padded_total_lengths"),
+        mpu.get_context_parallel_world_size(),
+        mpu.get_context_parallel_rank(),
+    )
     forward_kwargs["output_processor"] = _response_only_head
-    forward_kwargs["output_processor_context"] = (tuple(spans), end)
+    forward_kwargs["output_processor_context"] = (spans, rows)
     batch["_qwen4_response_only_logits"] = True
 
 
@@ -178,6 +295,6 @@ def _response_only_head(
     if hidden_states.size(0) < total:
         raise ValueError("Qwen4 response rows exceed the packed hidden states")
     # Select the prediction row immediately before each response token.
-    selected = torch.cat([hidden_states[start:end] for start, end in spans], dim=0)
+    selected = torch.cat([hidden_states[start:end] for start, end in spans], dim=0) if spans else hidden_states[:0]
     logits, _ = output_layer(selected, weight=output_weight, runtime_gather_output=runtime_gather_output)
     return scale_logits(logits).transpose(0, 1).contiguous()

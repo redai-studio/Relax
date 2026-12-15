@@ -79,6 +79,12 @@ def _initialize_distributed(args, get_embedding_ranks=None, get_position_embeddi
 def init(args):
     global_vars.set_args(args)
 
+    if getattr(args, "train_infer_bitwise", False):
+        # Bind the paired programs in each fresh worker before enabling BI.
+        import importlib
+
+        importlib.import_module("relax.models.qwen4.bitwise")
+
     # Relax owns initialization, so it must honor Megatron's BI switch here.
     if args.batch_invariant_mode:
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import enable_batch_invariant_mode

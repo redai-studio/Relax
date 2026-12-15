@@ -2,7 +2,8 @@
 
 """Native Qwen4 GDN parameters with serving forward and same-math backward.
 
-Whole packed documents start from zero state (TP1/CP1). Forward keeps serving's
+Whole packed documents start from zero state. CP2 redistributes sequence shards
+to disjoint head shards through native GDN all-to-all. Forward keeps serving's
 BF16 beta rounding and fixed chunk-64 program. Backward recomputes FLA's saved
 intermediates from the actual forward inputs; it is not claimed bitwise equal
 to native training gradients.
@@ -11,6 +12,7 @@ to native training gradients.
 from itertools import accumulate
 
 import torch
+from megatron.core.ssm.gated_delta_net.common import a2a_cp_to_hp, a2a_hp_to_cp, get_parameter_local_cp
 from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
 from torch import Tensor
 
@@ -254,8 +256,8 @@ class Qwen4SharedGDN(GatedDeltaNet):
         packed_seq_params,
         chunkwise_cp_context,
     ):
-        if self.tp_size != 1 or cp_size_headwise != 1 or cp_size_chunkwise != 1 or self.sp_size != 1:
-            raise NotImplementedError("Qwen4 shared GDN qualifies TP1/CP1 without sequence parallelism")
+        if self.tp_size != 1 or cp_size_headwise not in (1, 2) or cp_size_chunkwise != 1 or self.sp_size != 1:
+            raise NotImplementedError("Qwen4 shared GDN requires TP1 and headwise CP1-or-2 without SP")
         if batch != 1 or packed_seq_params is None or packed_seq_params.qkv_format != "thd":
             raise ValueError("Qwen4 shared GDN requires whole documents in packed THD")
         if self.bias or self.conv_bias or not self.use_qk_l2norm or self.conv_kernel_dim != 4:
@@ -268,25 +270,50 @@ class Qwen4SharedGDN(GatedDeltaNet):
         if offsets is None:
             raise ValueError("Qwen4 shared GDN needs producer-owned host document boundaries")
         lengths = tuple(end - start for start, end in zip(offsets, offsets[1:]))
-        if not lengths or offsets[0] != 0 or offsets[-1] != hidden_states.shape[0]:
+        if not lengths or offsets[0] != 0 or offsets[-1] != seq_len_post_headwise:
             raise ValueError("Qwen4 GDN physical document boundaries must cover the packed rows")
+        if cp_size_headwise > 1 and any(length % (2 * cp_size_headwise) for length in lengths):
+            raise ValueError("Qwen4 GDN CP requires each physical document to divide into zigzag chunks")
         projected, bias = self.in_proj(hidden_states)
         if bias is not None:
             raise NotImplementedError("Qwen4 shared GDN does not qualify a projection bias")
-        qkv, z, beta, alpha = projected[:, 0].split(
-            (self.conv_dim, self.v_dim, self.num_value_heads, self.num_value_heads),
-            dim=-1,
+        projected, inverse = a2a_cp_to_hp(
+            projected,
+            self.in_proj_split_sections,
+            cp_size_headwise,
+            cp_group_headwise,
+            cu_seqlens_q,
+            seq_len_post_headwise,
+            packed_seq_params,
         )
-        qkv = serving_conv(qkv.contiguous(), self.conv1d.weight[:, 0], cu_seqlens_q, lengths)
+        qkv, z, beta, alpha = projected[:, 0].split(self._get_feat_dim_split(cp_size_headwise), dim=-1)
+        # Saved narrow gate views would retain the entire projected buffer.
+        # Each consumer owns only its slice; preserve values and autograd.
+        z, beta, alpha = z.contiguous(), beta.contiguous(), alpha.contiguous()
+        del projected
+        conv_weight = get_parameter_local_cp(
+            self.conv1d.weight,
+            dim=0,
+            cp_group=cp_group_headwise,
+            split_sections=[self.qk_dim_local_tp, self.qk_dim_local_tp, self.v_dim_local_tp],
+        )
+        a_log = get_parameter_local_cp(self.A_log, dim=0, cp_group=cp_group_headwise)
+        dt_bias = get_parameter_local_cp(self.dt_bias, dim=0, cp_group=cp_group_headwise)
+        qkv = serving_conv(qkv.contiguous(), conv_weight[:, 0], cu_seqlens_q, lengths)
         core = serving_gdn(
             qkv,
             alpha,
             beta,
-            self.A_log,
-            self.dt_bias,
+            a_log,
+            dt_bias,
             cu_seqlens_q,
             lengths,
-            (self.num_key_heads, self.key_head_dim, self.num_value_heads, self.value_head_dim),
+            (
+                self.num_key_heads // cp_size_headwise,
+                self.key_head_dim,
+                self.num_value_heads // cp_size_headwise,
+                self.value_head_dim,
+            ),
         )
         # Bridge stores an offset for this ordinary HF RMS gain. Match the
         # BF16 value that native HF export passes to serving.
@@ -305,7 +332,14 @@ class Qwen4SharedGDN(GatedDeltaNet):
                 else self.config.linear_attention_output_gate_activation
             ),
         )
-        return self.out_proj(normed.reshape(seq_len_post_headwise, 1, self.v_dim))
+        normed = a2a_hp_to_cp(
+            normed.reshape(seq_len_post_headwise, 1, self.v_dim // cp_size_headwise),
+            cp_size_headwise,
+            cp_group_headwise,
+            packed_seq_params,
+            inverse,
+        )
+        return self.out_proj(normed)
 
 
 def bind_gdn(spec) -> None:

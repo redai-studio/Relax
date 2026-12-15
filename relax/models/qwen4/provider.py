@@ -33,6 +33,18 @@ class Qwen4MoeVLMoEModelProvider(Qwen4ExpVLMoEModelProvider):
             mapping = dict(getattr(args, "multimodal_input_key_map", None) or {})
             mapping["image_grid_thw"] = "grid_thws"
             args.multimodal_input_key_map = mapping
+            if self.context_parallel_size == 2:
+                from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
+
+                # Dispatch sees CP-local rows, including a possibly over-budget
+                # singleton. Cover both packing budgets and the padded context.
+                alignment = vl_cp_document_alignment(args, 1, 2)
+                context = max(args.seq_length, args.rollout_max_context_len or args.seq_length)
+                self._dispatch_capacity = max(
+                    args.max_tokens_per_gpu or 65536,
+                    args.log_probs_max_tokens_per_gpu or args.max_tokens_per_gpu or 65536,
+                    padded_document_length(context, alignment) // 2,
+                )
 
     def build_vision_encoder_spec(self):
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import is_batch_invariant_mode_enabled
@@ -61,10 +73,10 @@ class Qwen4MoeVLMoEModelProvider(Qwen4ExpVLMoEModelProvider):
         if is_batch_invariant_mode_enabled():
             if (
                 self.tensor_model_parallel_size != 1
-                or self.context_parallel_size != 1
+                or self.context_parallel_size not in (1, 2)
                 or self.pipeline_model_parallel_size != 1
             ):
-                raise NotImplementedError("Qwen4 shared training currently qualifies TP1/CP1/PP1 only")
+                raise NotImplementedError("Qwen4 shared training requires TP1/CP1-or-2/PP1")
             from relax.models.qwen4.gdn import bind_gdn
             from relax.models.qwen4.hyper_connection import bind_hyper_connections
             from relax.models.qwen4.moe import bind_moe
@@ -77,7 +89,7 @@ class Qwen4MoeVLMoEModelProvider(Qwen4ExpVLMoEModelProvider):
             bind_ple(spec)
             bind_hyper_connections(spec)
             bind_gdn(spec)
-            bind_moe(spec)
+            bind_moe(spec, dispatch_capacity=getattr(self, "_dispatch_capacity", 65536))
             configure_policy_score_backend(
                 partial(policy_scores, save_input_view=getattr(self, "_response_only_policy_scores", False))
             )

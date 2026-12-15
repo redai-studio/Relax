@@ -165,13 +165,26 @@ def get_responses(
 
     cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
     if response_only_logits:
-        if not getattr(args, "_qwen4_shared_policy_scores", False) or cp_size != 1 or qkv_format != "thd":
-            raise ValueError("Compact response logits require Qwen4 THD CP1")
-        if pre_shifted_labels is not None or logits.size(0) != sum(response_lengths):
+        if not getattr(args, "_qwen4_shared_policy_scores", False) or cp_size not in (1, 2) or qkv_format != "thd":
+            raise ValueError("Compact response logits require Qwen4 THD CP1 or CP2")
+        if cp_size > 1 and args.allgather_cp and not cp_output_is_zigzag:
+            raise ValueError("Compact response logits require native zigzag CP ownership")
+        from relax.models.qwen4.policy_scores import response_layout
+
+        cp_rank = dynamic_cp_rank if dynamic_cp_rank is not None else mpu.get_context_parallel_rank()
+        _, _, response_target_ranges = response_layout(
+            total_lengths,
+            response_lengths,
+            padded_total_lengths,
+            cp_size,
+            cp_rank,
+        )
+        local_response_lengths = [sum(end - start for start, end in ranges) for ranges in response_target_ranges]
+        if pre_shifted_labels is not None or logits.size(0) != sum(local_response_lengths):
             raise ValueError("Compact response logits do not match response lengths")
         # One split shares a single backward concat. Independent slices each
         # allocate and accumulate a full [sum(response_lengths), V] gradient.
-        response_chunks = torch.split(logits, response_lengths, dim=0)
+        response_chunks = torch.split(logits, local_response_lengths, dim=0)
     end = 0
     seq_start = 0
     if pre_shifted_labels is not None and cp_size != 1:
@@ -186,7 +199,7 @@ def get_responses(
 
         if response_only_logits:
             logits_chunk = response_chunks[i]
-            tokens_chunk = tokens[total_length - response_length : total_length]
+            tokens_chunk = torch.cat([tokens[start:end] for start, end in response_target_ranges[i]])
         elif cp_size == 1:
             if qkv_format == "bshd":
                 end = max_seq_len * i + total_length
@@ -555,7 +568,10 @@ def get_log_probs_and_entropy(
             dynamic_cp_size=dynamic_cp_size,
             dynamic_cp_rank=dynamic_cp_rank,
         )
-    if lm_head_forward is not None and not is_score_centering:
+    qwen4_chunked_head = (
+        lm_head_forward is not None and response_only_logits and getattr(args, "_qwen4_shared_policy_scores", False)
+    )
+    if lm_head_forward is not None and not is_score_centering and not qwen4_chunked_head:
         assert not with_entropy and not with_topk, (
             "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."
         )
@@ -588,7 +604,7 @@ def get_log_probs_and_entropy(
         max_seq_lens=max_seq_lens,
         padded_total_lengths=padded_total_lengths,
         cp_output_is_zigzag=cp_output_is_zigzag,
-        apply_temperature=not is_score_centering,
+        apply_temperature=not is_score_centering and not qwen4_chunked_head,
         dynamic_cp_size=dynamic_cp_size,
         dynamic_cp_rank=dynamic_cp_rank,
         response_only_logits=response_only_logits,
@@ -610,6 +626,28 @@ def get_log_probs_and_entropy(
             topk_k=resolved_topk_k,
             lm_head_forward=lm_head_forward,
         )
+    elif qwen4_chunked_head:
+        from relax.models.qwen4.policy_scores import project_policy_scores
+
+        if with_topk or gather_topk_token_ids is not None:
+            raise ValueError("Qwen4 chunked GRPO head does not support top-k collection")
+        res = {"log_probs": []}
+        if with_entropy:
+            res["entropy"] = []
+        for hidden, tokens in responses:
+            log_prob, entropy = project_policy_scores(
+                hidden,
+                tokens,
+                lm_head_forward=lm_head_forward,
+                tp_group=tp_group,
+                chunk_size=args.log_probs_chunk_size,
+                temperature=args.rollout_temperature,
+                with_entropy=with_entropy,
+                with_entropy_grad=with_entropy_grad,
+            )
+            res["log_probs"].append(log_prob)
+            if with_entropy:
+                res["entropy"].append(entropy)
     elif lm_head_forward is not None:
         res = {"log_probs": []}
         if gather_topk_token_ids is not None:
@@ -1980,7 +2018,10 @@ def _compute_loss_and_metrics(
     else:
         match args.loss_type:
             case "policy_loss":
-                if lm_head_forward is not None and args.advantage_estimator == "score_centering":
+                if lm_head_forward is not None and (
+                    args.advantage_estimator == "score_centering"
+                    or getattr(args, "_qwen4_shared_policy_scores", False)
+                ):
                     # Each bounded head projection and score calculation share a checkpoint.
                     return policy_loss_function(
                         args, batch, logits, sum_of_sample_mean, lm_head_forward=lm_head_forward
@@ -2006,6 +2047,8 @@ def _compute_loss_and_metrics(
                 func = sft_loss_function
             case "custom_loss":
                 func = load_function(args.custom_loss_function_path)
+                if lm_head_forward is not None and getattr(args, "_qwen4_shared_policy_scores", False):
+                    return func(args, batch, logits, sum_of_sample_mean, lm_head_forward=lm_head_forward)
             case _:
                 raise ValueError(f"Unknown loss type: {args.loss_type}")
 

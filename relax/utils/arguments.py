@@ -438,6 +438,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     help="QSA Stage-2 indexer KL coefficient; positive values require the opt-in selected-ID sparse backend.",
                 )
             parser.add_argument(
+                "--train-infer-bitwise",
+                action="store_true",
+                default=False,
+                help="Enable paired Qwen4 training/rollout numerical programs; reject unsupported layouts.",
+            )
+            parser.add_argument(
                 "--true-on-policy-mode",
                 action="store_true",
                 default=False,
@@ -3405,6 +3411,9 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     if args.train_backend == "fsdp_turbo" and args.lora_rank > 0:
         raise ValueError("fsdp_turbo does not support LoRA; --lora-rank must be 0")
 
+    from relax.utils.train_infer_bitwise import configure_train_infer_bitwise
+
+    configure_train_infer_bitwise(args)
     relax_validate_args(args)
 
     if args.train_backend != "megatron" and args.keep_train_process_groups:
@@ -4830,15 +4839,28 @@ def relax_validate_args(args):
 
         # The token-budget sampler always emits at least one sample per micro-batch,
         # even if that single sample exceeds the budget (otherwise the stream stalls).
-        # So the per-GPU token budget (max_tokens_per_gpu * context_parallel_size,
-        # since a sequence is split across CP ranks) must be able to hold the longest
+        # Unless a model explicitly reserves capacity for oversized singletons,
+        # the token budget (max_tokens_per_gpu * context_parallel_size) must hold the longest
         # possible single sample (rollout_max_context_len). Otherwise an over-long
         # sample produces an oversized micro-batch that OOMs mid-training.
         max_ctx_len = args.rollout_max_context_len
         if max_ctx_len is not None:
             cp_size = getattr(args, "context_parallel_size", 1)
             token_budget = args.max_tokens_per_gpu * cp_size
-            if token_budget < max_ctx_len and not getattr(args, "dynamic_context_parallel", False):
+            # Qwen4 bitwise CP2 has a capacity-safe packer and reserves dispatch
+            # space for a full-context singleton independently of the pack budget.
+            allow_oversized_singleton = (
+                getattr(args, "train_infer_bitwise", False)
+                and args.train_backend == "megatron"
+                and cp_size == 2
+                and args.qkv_format == "thd"
+                and not args.allgather_cp
+            )
+            if (
+                token_budget < max_ctx_len
+                and not getattr(args, "dynamic_context_parallel", False)
+                and not allow_oversized_singleton
+            ):
                 raise ValueError(
                     f"max_tokens_per_gpu * context_parallel_size ({args.max_tokens_per_gpu} * {cp_size} = "
                     f"{token_budget}) must be >= rollout_max_context_len ({max_ctx_len}); otherwise a single "

@@ -298,3 +298,26 @@ def test_partial_dispatch_retains_readers_if_empty_serialization_fails(failure, 
     )
     assert refs == ["reader"] and errors == [message]
     assert len(calls) == 1 and len(held) == 2
+
+
+def test_output_sharded_experts_match_native_loader_and_reconstruct_full_weights():
+    """Protect DCS from reverting FC2 to input-column sharding after HF
+    load."""
+    tp_module = pytest.importorskip("sglang.srt.layers.attention.qwen4_bitwise_tp", exc_type=ImportError)
+    layout = DirectExpertLayout.from_receiver(receiver(tp_size=4, hidden_size=12, expert_down_proj_sharding="output"))
+    # Distinct output/input widths expose a wrong axis; values remain exact in BF16.
+    down = torch.arange(4 * 12 * 8).reshape(4, 12, 8).to(torch.bfloat16)
+    chunks = []
+    for rank in range(4):
+        resident = torch.nn.Parameter(torch.empty(4, 3, 8, dtype=torch.bfloat16), requires_grad=False)
+        owner = SimpleNamespace(hidden_size=12, moe_tp_size=4, moe_tp_rank=rank)
+        for expert in range(4):
+            tp_module.Qwen4OutputParallelExperts.weight_loader(
+                owner, resident, down[expert], "down_proj", "w2", expert
+            )
+        [(name, payload)] = direct_expert_chunk([("model.layers.0.mlp.experts.down_proj", down)], layout, rank)
+        assert name == "model.layers.0.mlp.experts.w2_weight"
+        assert payload.is_contiguous() and torch.equal(payload, resident)
+        chunks.append(payload)
+    assert torch.equal(torch.cat(chunks, dim=1), down)
+    assert layout != DirectExpertLayout.from_receiver(receiver(tp_size=4, hidden_size=12))

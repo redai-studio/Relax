@@ -608,10 +608,18 @@ class EngineGroup:
                 }.items()
             }
             # Rollout-only CANN/HCCL performance knobs can hang FSDP backward if training actors inherit them.
+            required_env = {}
+            if getattr(self.args, "train_infer_bitwise", False):
+                from relax.utils.train_infer_bitwise import QWEN4_ROLLOUT_ENV
+
+                required_env = QWEN4_ROLLOUT_ENV
             for spec in Envs.RELAX_ROLLOUT_EXTRA_ENV_VARS.split(","):
                 name, sep, value = spec.strip().partition("=")
                 if name:
+                    if name in required_env and value != required_env[name]:
+                        raise ValueError(f"--train-infer-bitwise requires {name}={required_env[name]}")
                     env_vars[name] = value
+            env_vars.update(required_env)
             from relax.distributed.replay_manager import reference_environment
 
             env_vars.update(reference_environment())
