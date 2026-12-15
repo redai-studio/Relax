@@ -68,7 +68,7 @@ Ulysses CP 目前仅支持 SFT。Qwen4 Exp SFT 可以组合 CP 与 `memory.chunk
 Turbo 使用独立的镜像标签：
 
 ```bash
-docker build -f docker/Dockerfile.npu_turbo_cann92 -t relax-turbo:cann92 .
+docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
 ```
 
 若通过 Makefile 选择此 Dockerfile，也需在命令行指定独立的 `ASCEND_DEV_IMAGE`，避免复用默认 NPU 镜像标签。
