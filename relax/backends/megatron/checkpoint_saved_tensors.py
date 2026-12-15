@@ -23,6 +23,8 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 _ALIGNMENT = 256
 _MIN_ELEMENTS = 128 * 1024
+_STRIDED = torch.strided
+_PARAM = nn.Parameter
 
 
 def _pinned_pool(size: int, device: torch.device) -> Tensor:
@@ -108,35 +110,59 @@ class _Arena:
 
 
 class _Slab:
+    __slots__ = ("host", "gpu", "events", "consumers", "__weakref__")
+
     def __init__(self, host: Tensor) -> None:
         self.host = host
         self.gpu: Tensor | None = None
         self.events: list[torch.cuda.Event] = []
+        self.consumers: set[tuple[int, int, int]] = set()
 
 
 class _Saved:
+    __slots__ = ("source", "version", "shape", "stride", "span", "offset", "slab", "group")
+
     def __init__(self, tensor: Tensor) -> None:
         self.source = tensor.detach()
         self.version = None if tensor.is_inference() else tensor._version
         self.shape = tensor.shape
-        self.stride = tensor.stride() if tensor.layout == torch.strided else ()
+        self.stride = tensor.stride() if tensor.layout is _STRIDED else ()
         self.span = 0
         self.offset = 0
         self.slab: _Slab | None = None
         self.group: _Group | None = None
 
-    @torch.compiler.disable
     def unpack(self) -> Tensor:
         if self.version is not None and self.source._version != self.version:
             raise RuntimeError("A tensor saved for backward was modified in-place")
-        if self.slab is None:
+        slab = self.slab
+        if slab is None:
             return self.source
-        self.group.reload()
-        stream = torch.cuda.current_stream(self.group.manager.device)
-        stream.wait_event(self.group.ready)
-        gpu = self.slab.gpu
-        gpu.record_stream(stream)
+        group = self.group
+        if group.ready is None:
+            group.reload()
+        # Wait for and protect each reloaded slab once per consumer stream.
+        key = torch._C._cuda_getCurrentStream(group.manager.device_index)
+        gpu = slab.gpu
+        if key not in slab.consumers:
+            stream = torch.cuda.Stream(stream_id=key[0], device_index=key[1], device_type=key[2])
+            if key not in group.consumers:
+                stream.wait_event(group.ready)
+                group.consumers.add(key)
+            gpu.record_stream(stream)
+            slab.consumers.add(key)
         return gpu.as_strided(self.shape, self.stride, self.offset)
+
+
+def _unpack(saved: Any) -> Tensor:
+    if type(saved) is tuple:
+        tensor, version = saved
+        if tensor._version != version:
+            raise RuntimeError("A tensor saved for backward was modified in-place")
+        return tensor
+    if type(saved) is _Saved:
+        return saved.unpack()
+    return saved
 
 
 def _backend_owned(tensor: Tensor) -> bool:
@@ -149,42 +175,41 @@ class _Group:
         self.pending: dict[tuple, _Saved] = {}
         self.originals: list[tuple[int, weakref.ReferenceType[Tensor]]] = []
         self.excluded: set[int] = set()
-        self.producers: set[torch.cuda.Stream] = set()
+        self.producers: set[tuple[int, int, int]] = set()
+        self.consumers: set[tuple[int, int, int]] = set()
         self.slabs: list[weakref.ReferenceType[_Slab]] = []
         self.written: torch.cuda.Event | None = None
         self.ready: torch.cuda.Event | None = None
         self.reload_lock = threading.Lock()
 
-    def pack(self, tensor: Tensor) -> _Saved:
-        if (
-            tensor.device != self.manager.device
-            or tensor.layout != torch.strided
-            or type(tensor) is not Tensor
-            or tensor.is_conj()
-            or tensor.is_neg()
-            or tensor.is_quantized
-            or tensor.is_inference()
-        ):
-            return _Saved(tensor)
-        storage = tensor.untyped_storage()._cdata
+    def _pack_candidate(self, tensor: Tensor, storage: int) -> Any:
+        if tensor.is_inference():
+            return tensor
+        if tensor.is_conj() or tensor.is_neg() or tensor.is_quantized:
+            return (tensor if tensor._grad_fn is None else tensor.detach()), tensor._version
         if _backend_owned(tensor) or self.manager.is_discarded(tensor):
             self.excluded.add(storage)
-            return _Saved(tensor)
-        if tensor.numel() < _MIN_ELEMENTS or storage in self.manager.persistent:
-            return _Saved(tensor)
-        span = 1 + sum((n - 1) * stride for n, stride in zip(tensor.shape, tensor.stride(), strict=True))
-        if span * tensor.element_size() > max(2 * tensor.nbytes, 4096):
-            return _Saved(tensor)
-        key = (storage, tensor.storage_offset(), tensor.dtype, tensor.shape, tensor.stride(), tensor._version)
+            return (tensor if tensor._grad_fn is None else tensor.detach()), tensor._version
+        shape = tensor.shape
+        stride = tensor.stride()
+        if tensor.is_contiguous():
+            span = tensor.numel()
+        else:
+            span = 1 + sum((n - 1) * s for n, s in zip(shape, stride, strict=True))
+            if span * tensor.element_size() > max(2 * tensor.nbytes, 4096):
+                return (tensor if tensor._grad_fn is None else tensor.detach()), tensor._version
+        key = (storage, tensor.storage_offset(), tensor.dtype, shape, stride, tensor._version)
         self.originals.append((storage, weakref.ref(tensor)))
-        if tensor._base is not None:
-            self.originals.append((storage, weakref.ref(tensor._base)))
-        if key not in self.pending:
+        base = tensor._base
+        if base is not None:
+            self.originals.append((storage, weakref.ref(base)))
+        saved = self.pending.get(key)
+        if saved is None:
             saved = _Saved(tensor)
             saved.span = span
             self.pending[key] = saved
-        self.producers.add(torch.cuda.current_stream(tensor.device))
-        return self.pending[key]
+        self.producers.add(torch._C._cuda_getCurrentStream(self.manager.device_index))
+        return saved
 
     def flush(self) -> None:
         if not self.pending:
@@ -192,8 +217,10 @@ class _Group:
         manager = self.manager
         manager.arena.collect()
         compute = torch.cuda.current_stream(manager.device)
-        for producer in self.producers:
-            if producer != compute:
+        cur_id = compute.stream_id
+        for stream_id, device_index, device_type in self.producers:
+            if stream_id != cur_id:
+                producer = torch.cuda.Stream(stream_id=stream_id, device_index=device_index, device_type=device_type)
                 compute.wait_stream(producer)
         for storage, ref in self.originals:
             original = ref()
@@ -293,16 +320,52 @@ class _Capture:
         self.manager = manager
         self.group = _Group(manager)
         self.last = previous
+        self._box = [self.group]
+        # Bind hot-path globals as locals to keep the per-tensor saved-tensors hook minimal.
+        box = self._box
+        persistent = manager.persistent
+        dev_idx = manager.device_index
+        min_elems = _MIN_ELEMENTS
+        tensor_cls = Tensor
+        param_cls = _PARAM
+        strided = _STRIDED
+        get_attr = getattr
+
+        def pack(tensor: Tensor) -> Any:
+            tp = type(tensor)
+            if tp is not tensor_cls:
+                if tp is param_cls and not tensor.is_inference():
+                    return tensor, tensor._version
+                if tensor.is_inference():
+                    return tensor
+                return (tensor if tensor._grad_fn is None else tensor.detach()), tensor._version
+            if tensor.numel() < min_elems:
+                if (
+                    get_attr(tensor, "_TE_do_not_offload", False) or get_attr(tensor, "_do_not_offload", False)
+                ) and tensor.layout is strided:
+                    box[0].excluded.add(tensor.untyped_storage()._cdata)
+                if tensor.is_inference():
+                    return tensor
+                return (tensor if tensor._grad_fn is None else tensor.detach()), tensor._version
+            if tensor.layout is not strided or not tensor.is_cuda or tensor.device.index != dev_idx:
+                if tensor.is_inference():
+                    return tensor
+                return (tensor if tensor._grad_fn is None else tensor.detach()), tensor._version
+            storage = tensor.untyped_storage()._cdata
+            if storage in persistent:
+                if tensor.is_inference():
+                    return tensor
+                return (tensor if tensor._grad_fn is None else tensor.detach()), tensor._version
+            return box[0]._pack_candidate(tensor, storage)
+
+        self.pack = pack
 
     def advance(self) -> None:
         self.group.flush()
         if self.group.written is not None:
             self.last = weakref.ref(self.group)
         self.group = _Group(self.manager)
-
-    @torch.compiler.disable
-    def pack(self, tensor: Tensor) -> _Saved:
-        return self.group.pack(tensor)
+        self._box[0] = self.group
 
 
 class CheckpointActivationOffload:
@@ -315,7 +378,8 @@ class CheckpointActivationOffload:
             raise ValueError("Pinned activation capacity must be positive")
         self.is_discarded = is_checkpoint_without_output_tensor
         self.stats: Counter[str] = Counter()
-        self.device = torch.device("cuda", torch.cuda.current_device())
+        self.device_index = torch.cuda.current_device()
+        self.device = torch.device("cuda", self.device_index)
         self.arena = _Arena(capacity_bytes, self.device)
         self.h2d = torch.cuda.Stream(device=self.device)
         self.d2h = torch.cuda.Stream(device=self.device)
@@ -363,7 +427,7 @@ class CheckpointActivationOffload:
         capture = _Capture(self, previous)
         token = self.capture.set(capture)
         try:
-            with saved_tensors_hooks(capture.pack, _Saved.unpack):
+            with saved_tensors_hooks(capture.pack, _unpack):
                 result = function(*inputs)
                 capture.advance()
         finally:
