@@ -245,7 +245,10 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     lag_token_sum = sum(row.get("lag_token_sum") or 0 for row in masked)
     lag_token_count = sum(row.get("lag_token_count", 0) for row in masked)
     all_unknown = [
-        row for row in rows if row.get("spans_count", 0) > 0 and row.get("unknown_spans", 0) == row.get("spans_count")
+        row
+        for row in rows
+        if row.get("trajectory_missing")
+        or (row.get("spans_count", 0) > 0 and row.get("unknown_spans", 0) == row.get("spans_count"))
     ]
     zero_effective = [
         row for row in masked if row.get("spans_count", 0) > 0 and row.get("effective_token_count", 0) == 0

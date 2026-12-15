@@ -519,6 +519,9 @@ def test_cli_keeps_consumed_sample_whose_trajectory_was_dropped(tmp_path, capsys
     summary = json.loads(out.split("sample=")[0])
     assert summary["sample_count"] == 2  # the dropped-trajectory sample is in the population
     assert summary["trajectory_missing_sample_count"] == 1
+    # Its version source is unknown, so it counts toward sample_missing_rate
+    # alongside samples whose spans are all unknown.
+    assert summary["sample_missing_rate"] == 0.5
     assert "trajectory_missing=true" in out and "consumed_version=5" in out
 
 
