@@ -197,10 +197,10 @@ index 0000000..a0479d9
 +"""Opt-in coherent-log2 GDN prefill kernels; default SG paths stay unchanged."""
 diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk.py
 new file mode 100644
-index 0000000..ed1c17c
+index 0000000..1098b91
 --- /dev/null
 +++ b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk.py
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,280 @@
 +# Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/gated_delta_rule/chunk.py
 +# -*- coding: utf-8 -*-
 +# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
@@ -290,7 +290,8 @@ index 0000000..ed1c17c
 +
 +class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
 +    @staticmethod
-+    @input_guard
++    # Preserve the pool view so final states reach slots with inter-slot padding.
++    @input_guard(keep_strides=("initial_state",))
 +    @autocast_custom_fwd
 +    def forward(
 +        ctx,
@@ -482,16 +483,17 @@ index 0000000..ed1c17c
 +    return o, None, h
 diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_delta_h.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_delta_h.py
 new file mode 100644
-index 0000000..62f9360
+index 0000000..3718586
 --- /dev/null
 +++ b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_delta_h.py
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,96 @@
 +"""Opt-in native FLA prefill state with the SG h/pool contract."""
 +from typing import Optional
 +import torch
 +import triton
 +import triton.language as tl
 +from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h as FLA_STATE
++from ..chunk import _has_packed_slots
 +
 +
 +def require(value, message):
@@ -551,7 +553,7 @@ index 0000000..62f9360
 +    require(k.dtype == w.dtype == u.dtype == torch.bfloat16 and g.dtype == torch.float32, 'Native BF16/F32 boundaries required')
 +    require(initial_state is not None and initial_state.dtype == torch.float32, 'Complete FP32 initial pool required')
 +    require(initial_state.ndim == 4 and initial_state.shape[1:] == (H,V,K), 'Native V,K pool layout')
-+    require(initial_state.stride()[1:] == (V*K,K,1), 'Inner pool layout must be contiguous; envelope slot stride is supported')
++    require(_has_packed_slots(initial_state), 'Inner pool slots must be contiguous and non-overlapping')
 +    require(initial_state_indices is not None and initial_state_indices.ndim == 1, 'Actual per-sequence slot indices required')
 +    require(initial_state_indices.dtype in (torch.int32,torch.int64), 'Actual integer slots required')
 +    require(cu_seqlens is not None and cu_seqlens.ndim == 1 and cu_seqlens.numel() == initial_state_indices.numel()+1, 'Actual packed cu_seqlens required')

@@ -52,3 +52,39 @@ def test_qwen38_decode_matches_materialized_bf16_qk(monkeypatch: pytest.MonkeyPa
         errors.append((output[:, 0].float() - expected.float()).abs().mean().item())
     assert errors[1] < 1e-7
     assert errors[1] < errors[0] * 0.01
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None or not torch.cuda.is_bf16_supported(),
+    reason="Fullcore GDN prefill requires a BF16 CUDA GPU",
+)
+def test_qwen38_fullcore_prefill_updates_padded_pool_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+
+    monkeypatch.setenv("RELAX_GDN_PREFILL_FULLCORE", "1")
+    monkeypatch.setenv("RELAX_GDN_PREFILL_BETA_BF16", "1")
+    heads, dim = 2, 128
+    width = heads * dim * dim
+    backing = torch.full((3, width + 32), -1.0, device="cuda", dtype=torch.float32)
+    pool = backing[:, :width].view(3, heads, dim, dim)
+    pool[1].zero_()
+    expected = backing.clone()
+
+    # One token, zero initial state, unit beta and k=e0. The update writes
+    # the value vector to column zero of the live slot only.
+    expected[1, :width:dim] = 1
+    k = torch.zeros(1, 1, heads, dim, device="cuda", dtype=torch.bfloat16)
+    k[..., 0] = 1
+    gate = torch.zeros(1, 1, heads, device="cuda")
+    chunk_gated_delta_rule(
+        q=k,
+        k=k,
+        v=torch.ones_like(k),
+        g=gate,
+        beta=torch.ones_like(gate),
+        initial_state=pool,
+        initial_state_indices=torch.tensor([1], device="cuda", dtype=torch.int32),
+        cu_seqlens=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+        inplace_update=True,
+    )
+    assert torch.equal(backing, expected)
