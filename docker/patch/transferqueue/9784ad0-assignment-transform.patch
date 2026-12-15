@@ -903,7 +903,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
              logger.info(f"[{self.controller_id}]: restored from {path}")
          except Exception as e:
 diff --git a/transfer_queue/storage/managers/base.py b/transfer_queue/storage/managers/base.py
-index 640c8e618a4cc793698d3d275ff577f80777ca8c..4b8b043274c47c195cfc42425b8c8c815b9dd709 100644
+index 640c8e618a4cc793698d3d275ff577f80777ca8c..fd6d58bee85feb8be4409485a337ff0e81de5aba 100644
 --- a/transfer_queue/storage/managers/base.py
 +++ b/transfer_queue/storage/managers/base.py
 @@ -45,6 +45,7 @@ TQ_STORAGE_HANDSHAKE_TIMEOUT = int(os.environ.get("TQ_STORAGE_HANDSHAKE_TIMEOUT"
@@ -1021,6 +1021,22 @@ index 640c8e618a4cc793698d3d275ff577f80777ca8c..4b8b043274c47c195cfc42425b8c8c81
          finally:
              try:
                  if sock is not None and not sock.closed:
+@@ -708,12 +748,15 @@ class KVStorageManager(StorageManager):
+                 if user_custom_meta_list[i]
+             }
+
++        replay_update_id = metadata.extra_info.get("replay_update_id")
++        replay_args = {"replay_update_id": replay_update_id} if replay_update_id is not None else {}
+         await self.notify_data_update(
+             partition_id,
+             metadata.global_indexes,
+             field_schema,
+             per_field_custom_backend_meta,
+             user_custom_meta,
++            **replay_args,
+         )
+
+     async def get_data(self, metadata: BatchMeta) -> TensorDict:
 diff --git a/transfer_queue/storage/managers/simple_storage_manager.py b/transfer_queue/storage/managers/simple_storage_manager.py
 index 319fb96c0d832a12b291ca24276c694c0aff60bd..14a682ad3bb0c1557802a2e1ed8712dbe1fb6dbf 100644
 --- a/transfer_queue/storage/managers/simple_storage_manager.py
