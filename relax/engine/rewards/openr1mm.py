@@ -15,27 +15,13 @@ _ANSWER = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
 
 
 def get_openr1mm_rule_based_reward(response: str, label: str) -> float:
-    """Preserve the original symbolic verification and XML string fallback."""
+    """Check mathematical equivalence, then fall back to string matching."""
     if response.count("</think>") > 1 or response.count("<answer>") > 1 or response.count("</answer>") > 1:
         return 0.0
 
-    from math_verify import parse, verify
+    if _symbolic_match(response, label):
+        return 1.0
 
-    # -------------------------
-    # 1. symbolic verification
-    # -------------------------
-    try:
-        answer = parse(response)
-        solution = parse(label)
-        # math_verify is asymmetric: the reference must be its gold argument.
-        if verify(solution, answer):
-            return 1.0
-    except Exception:
-        logger.exception("OpenR1-MM symbolic verification failed")
-
-    # -------------------------
-    # 2. string-based matching
-    # -------------------------
     try:
         # extract ground truth
         sol_match = _ANSWER.search(label)
@@ -48,6 +34,19 @@ def get_openr1mm_rule_based_reward(response: str, label: str) -> float:
     except Exception:
         logger.exception("OpenR1-MM answer matching failed")
         return 0.0
+
+
+def _symbolic_match(response: str, label: str) -> bool:
+    from math_verify import parse, verify
+
+    try:
+        answer = parse(response)
+        solution = parse(label)
+        # math_verify is asymmetric: the reference must be its gold argument.
+        return bool(verify(solution, answer))
+    except Exception:
+        logger.exception("OpenR1-MM symbolic verification failed")
+        return False
 
 
 def MiniR1Format(response, label):
