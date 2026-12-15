@@ -1,0 +1,113 @@
+diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/__init__.py b/fsdp_turbo/distributed/fine_grained_fully_shard/__init__.py
+index c1fac24..e411b11 100644
+--- a/fsdp_turbo/distributed/fine_grained_fully_shard/__init__.py
++++ b/fsdp_turbo/distributed/fine_grained_fully_shard/__init__.py
+@@ -12,7 +12,6 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+
+-from fsdp_turbo.distributed.fine_grained_fully_shard.fully_shard import fully_shard
+ from fsdp_turbo.distributed.fine_grained_fully_shard.strategy import (
+     FSDPStrategy,
+     CustomFSDPStrategy,
+@@ -21,6 +20,13 @@ from fsdp_turbo.distributed.fine_grained_fully_shard.strategy import (
+ )
+
+
++def fully_shard(*args, **kwargs):
++    # Torch 2.13 changed private FSDP imports. Native FSDP does not need this implementation.
++    from fsdp_turbo.distributed.fine_grained_fully_shard.fully_shard import fully_shard as impl
++
++    return impl(*args, **kwargs)
++
++
+ __all__ = [
+     'fully_shard',
+     'FSDPStrategy',
+diff --git a/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py b/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py
+index b45be05..1794aea 100644
+--- a/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py
++++ b/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py
+@@ -40,6 +40,17 @@ from .modeling_kimi_linear import (
+ from .moe import FSDPTurboKimiSparseMoeBlock
+
+
++def _kimi_sparse_attention(query, key, value, indices, scale, *, query_rope, **kwargs):
++    # 910C SFA needs a power-of-two number of query heads per shared KV head.
++    if query.shape[-2] != 96:
++        return sparse_flash_attention(query, key, value, indices, scale, query_rope=query_rope, **kwargs)
++    groups = [
++        sparse_flash_attention(q.contiguous(), key, value, indices, scale, query_rope=rope.contiguous(), **kwargs)
++        for q, rope in zip(query.split(32, dim=-2), query_rope.split(32, dim=-2))
++    ]
++    return tuple(torch.cat(parts, dim=axis) for parts, axis in zip(zip(*groups), (-2, -1, -1)))
++
++
+ class LightningIndexer(nn.Module):
+     """Score causal keys with weighted ReLU dot products shared by all MLA heads."""
+
+@@ -290,7 +301,7 @@ class KimiDSAAttention(KimiMLAAttention):
+                 self.indexer.topk,
+                 cu_seqlens,
+             )
+-            output, maximum, denominator = sparse_flash_attention(
++            output, maximum, denominator = _kimi_sparse_attention(
+                 query_part,
+                 key_part,
+                 key_part,
+diff --git a/fsdp_turbo/ops/config.py b/fsdp_turbo/ops/config.py
+index 2b9b434..744bcc3 100644
+--- a/fsdp_turbo/ops/config.py
++++ b/fsdp_turbo/ops/config.py
+@@ -33,6 +33,7 @@ class OpsConfig:
+     add_rms_norm: Backend | None = None
+     block_sparse_attention: Backend | None = None
+     block_sparse_attention_tnd: Backend | None = None
++    chunk_kda: Backend | None = None
+     clipped_swiglu: Backend | None = None
+     compressor: Backend | None = None
+     csa_compress_regions: Backend | None = None
+diff --git a/fsdp_turbo/ops/kda/chunk_kda_ascendc.py b/fsdp_turbo/ops/kda/chunk_kda_ascendc.py
+index 0a23d54..f1fc393 100644
+--- a/fsdp_turbo/ops/kda/chunk_kda_ascendc.py
++++ b/fsdp_turbo/ops/kda/chunk_kda_ascendc.py
+@@ -26,7 +26,7 @@ from functools import cache
+ import torch
+ from fla_npu.ops.ascendc import chunk_kda_bwd as ascendc_chunk_kda_bwd
+ from fla_npu.ops.ascendc import chunk_kda_fwd as ascendc_chunk_kda_fwd
+-from triton_ascend_kernels.attention.fla.kda.chunk import (
++from fla.ops.kda.chunk import (
+     autocast_custom_bwd,
+     autocast_custom_fwd,
+     chunk_kda_fwd,
+@@ -35,7 +35,7 @@ from triton_ascend_kernels.attention.fla.kda.chunk import (
+     l2norm_fwd,
+     prepare_chunk_indices,
+ )
+-from triton_ascend_kernels.attention.fla.kda.chunk import (
++from fla.ops.kda.chunk import (
+     chunk_kda_bwd as triton_chunk_kda_bwd,
+ )
+
+@@ -53,7 +53,7 @@ def _platform_from_name(name):
+ @cache
+ def _ascend_platform(device):
+     # Key by the input device, not the process's current device.
+-    return _platform_from_name(torch.accelerator.get_device_name(device))
++    return _platform_from_name(torch.npu.get_device_name(device))
+
+
+ @cache
+@@ -99,9 +99,9 @@ def _a2a3_recompute(
+     # the model's Triton small operators, then the AscendC state recurrence.
+     # Imports are lazy so the A5 dependency surface remains unchanged.
+     from fla_npu.ops.ascendc import chunk_fwd_h
+-    from triton_ascend_kernels.attention.fla.kda.cumsum_kda import chunk_local_cumsum
+-    from triton_ascend_kernels.attention.fla.kda.gate import kda_gate_chunk_cumsum
+-    from triton_ascend_kernels.attention.fla.kda.wy_fast import recompute_w_u_fwd
++    from fla.ops.utils import chunk_local_cumsum
++    from fla.ops.kda.gate import kda_gate_chunk_cumsum
++    from fla.ops.kda.wy_fast import recompute_w_u_fwd
+
+     cu = None if cu_seqlens is None else torch.tensor(cu_seqlens, dtype=torch.int64, device=q.device)
+     indices = (

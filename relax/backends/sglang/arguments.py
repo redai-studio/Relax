@@ -367,6 +367,10 @@ def validate_args(args):
     else:
         args.sglang_tp_size = args.rollout_num_gpus_per_engine
 
+    # The NPU image's SGLang exposes --attn-dp-size instead of --enable-dp-attention.
+    if not hasattr(args, "sglang_enable_dp_attention"):
+        args.sglang_enable_dp_attention = (getattr(args, "sglang_attn_dp_size", None) or 1) > 1
+
     if args.sglang_dp_size > 1:
         assert args.sglang_enable_dp_attention
 

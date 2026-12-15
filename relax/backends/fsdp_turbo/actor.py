@@ -152,7 +152,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self.tokenizer = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
 
         self.turbo = build_turbo_model(args, turbo_config, self.hf_config)
-        self._has_trainable_visual = any(
+        # Kimi shards both vision tower and projector even with frozen vision parameters.
+        self._kimi_sft = getattr(self.turbo.model, "_relax_kimi_sft", False)
+        self._requires_visual_alignment = self._kimi_sft or any(
             param.requires_grad and "visual" in name.split(".") for name, param in self.turbo.named_parameters()
         )
 
@@ -164,8 +166,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             if mtp_depth > 0
             else None
         )
-        # Enable HF activation checkpointing for training; no_grad eval and logprob forwards are unaffected.
-        if hasattr(self.turbo.model, "gradient_checkpointing_enable"):
+        # Kimi uses the Turbo recompute plan with DSA replay, not the HF checkpointing hook.
+        if not self._kimi_sft and hasattr(self.turbo.model, "gradient_checkpointing_enable"):
             self.turbo.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         self.turbo.train()
         self._init_optimizer(args, turbo_config)
@@ -345,6 +347,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 batch_index,
                 broadcast_pp=False,
                 per_rank_fetch=True,
+                post_process=not self._kimi_sft,
                 synchronize_per_rank_fetch=False,
             )
             return rollout_data
@@ -379,7 +382,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             rollout_data = get_debug_data(
                 self.args, rollout_id, self.args.global_batch_size // self._dp_size, dp_rank=self._dp_rank
             )
-            post_process_rollout_data(self.args, rollout_data)
+            if not self._kimi_sft:
+                post_process_rollout_data(self.args, rollout_data)
             self._train_actor(rollout_id, rollout_data)
             return
 
@@ -429,7 +433,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         return float(count.item()) / self._dp_size
 
     def _validate_visual_microbatches(self, rollout_data: dict, microbatches: list[list[int]]) -> None:
-        if not self._has_trainable_visual:
+        if not self._requires_visual_alignment:
             return
         inputs = rollout_data.get("multimodal_train_inputs") or []
         schedule = [
