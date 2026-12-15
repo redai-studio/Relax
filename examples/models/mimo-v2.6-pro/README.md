@@ -34,7 +34,7 @@ bash scripts/training/multimodal/run-mimo-v2.6-pro-rl-128k-224xgpu.sh \
     "$BF16_CHECKPOINT" "$PROMPTS_JSONL" "$CHECKPOINT_DIR"
 ```
 
-The script writes the rollout layout to `$CHECKPOINT_DIR/.relax/sglang-224xgpu.yaml` on shared storage, including during a dry run.
+The script writes the rollout layout to `$CHECKPOINT_DIR/.relax/sglang-224xgpu.yaml` on shared storage, including during a dry run. The submission log goes to `$CHECKPOINT_DIR/log`.
 
 The agent returns rewards. Pass additional agent settings with `--agent-env KEY=VALUE`. If your hooks use answer spans, set `HARNESS_RESPONSE_SPANS` to the extractor for visible answers. The converter and loss must support CP4 and the same reward and token-mask conventions.
 

@@ -2640,9 +2640,7 @@ async def test_agentic_qwen_response_uses_assistant_generation_prompt(parser, te
         ("assistant\n", "42", {"content": "42"}),
     ],
 )
-async def test_agentic_mimo_legacy_parser_uses_assistant_prefix(monkeypatch, suffix, output, expected):
-    parser = pytest.importorskip("sglang.srt.parser.reasoning_parser")
-    monkeypatch.delattr(parser.ReasoningParser, "for_generation", raising=False)
+async def test_agentic_mimo_parser_uses_assistant_prefix(suffix, output, expected):
     template = "{{ messages[-1].content }}{% if add_generation_prompt %}" + suffix + "{% endif %}"
     normalized = _normalized_chat_request({"messages": [{"role": "user", "content": "explain <think>"}]})
     _, message, _ = await _run_reasoning_request("mimo", template, normalized, [output])

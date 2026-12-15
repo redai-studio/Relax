@@ -242,9 +242,7 @@ class SGLangMessageCompiler:
         if reasoning_parser:
             from sglang.srt.parser.reasoning_parser import ReasoningParser
 
-            self._capture_generation_prompt = reasoning_parser.lower() == "mimo" or hasattr(
-                ReasoningParser, "for_generation"
-            )
+            self._capture_generation_prompt = hasattr(ReasoningParser, "for_generation")
 
     def _build_prompt_sync(
         self,

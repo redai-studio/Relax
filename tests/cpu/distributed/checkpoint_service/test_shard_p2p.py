@@ -1873,8 +1873,8 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
     from unittest.mock import Mock
 
     import torch.distributed as dist
-    from sglang.srt.managers import scheduler, scheduler_pp_mixin
-    from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+    from sglang.srt.managers import scheduler, scheduler_pp_mixin, tp_worker
+    from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput, UpdateWeightsFromTensorReqOutput
     from sglang.srt.utils.common import MultiprocessingSerializer, point_to_point_pyobj
 
     from relax.backends.sglang import shard_p2p_loader as loader
@@ -1886,6 +1886,7 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
     parallel = SimpleNamespace(
         pp_rank=rank,
         pp_size=2,
+        tp_rank=0,
         tp_size=1,
         attn_tp_rank=0,
         attn_cp_rank=0,
@@ -1893,6 +1894,7 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
         attn_cp_size=1,
         attn_tp_size=1,
     )
+    worker = SimpleNamespace(model_runner=parallel)
     model = torch.nn.Linear(2, 2, bias=False)
 
     def receive(*, local_reqs):
@@ -1903,12 +1905,21 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
             serialized_named_tensors=[MultiprocessingSerializer.serialize(command)] * 2,
             load_format=loader.SHARD_P2P_LOADER,
         )
-        return [request]
+        # Native fallback buckets bypass the Shard P2P loader's own error aggregation.
+        fallback = UpdateWeightsFromTensorReqInput(
+            serialized_named_tensors=[MultiprocessingSerializer.serialize(i) for i in range(2)],
+        )
+        return [request, fallback]
 
     def dispatch(req):
-        assert req.load_format == loader.SHARD_P2P_LOADER
-        loader.control(model, MultiprocessingSerializer.deserialize(req.serialized_named_tensors[rank]))
-        return json.loads(model._relax_shard_p2p_reply)
+        payload = tp_worker.BaseTpWorker.deserialize_own_rank(worker, req.serialized_named_tensors)
+        if req.load_format == loader.SHARD_P2P_LOADER:
+            loader.control(model, payload)
+            return UpdateWeightsFromTensorReqOutput(success=True, message=model._relax_shard_p2p_reply)
+        assert payload == rank
+        if rank == 1:
+            return UpdateWeightsFromTensorReqOutput(success=False, message="injected load failure")
+        return UpdateWeightsFromTensorReqOutput(success=True, message="Success")
 
     # A dispatch before the relay would leave stage 0 in all_gather_object
     # while stage 1 is still waiting in receive(). Bound that failure.
@@ -1917,6 +1928,7 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
         with pytest.MonkeyPatch.context() as patch:
             for module in (scheduler, scheduler_pp_mixin):
                 patch.setattr(module, "get_parallel", lambda: parallel)
+            patch.setattr(tp_worker, "monkey_patch_torch_reductions", lambda: None)
             patch.setattr(scheduler, "get_mm", lambda: SimpleNamespace(mm_feature_transport="cpu"))
             patch.setattr(scheduler, "get_disagg", lambda: SimpleNamespace(enable_pd_role_switch=False))
             patch.setattr(loader, "_get_worker_context", lambda: (0, rank, rank, dist.group.WORLD))
@@ -1946,8 +1958,11 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
                 stage.event_loop_pp()
             stage._pp_commit_comm_work(stage.send_req_work)
             send = stage.ipc_channels.send_to_tokenizer.send_output
-            send.assert_called_once()
-            assert [reply["pp_rank"] for reply in send.call_args.args[0]["replies"]] == [0, 1]
+            endpoint, failure = [call.args[0] for call in send.call_args_list]
+            assert endpoint.success and endpoint.message == model._relax_shard_p2p_reply
+            assert [reply["pp_rank"] for reply in json.loads(endpoint.message)["replies"]] == [0, 1]
+            assert not failure.success
+            assert "rank 1: injected load failure" in failure.message
     finally:
         if hasattr(model, "_relax_shard_p2p_state"):
             model._relax_shard_p2p_state.pool.close()
@@ -1963,6 +1978,18 @@ def test_shard_p2p_forwards_request_before_pp_collective(tmp_path) -> None:
         pytest.skip("SGLang is required for the PP scheduler")
 
     mp.spawn(_gloo_pp_control_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
+
+
+def test_deserialize_own_rank_selects_pp_major_or_tp_only_payload(monkeypatch) -> None:
+    pytest.importorskip("sglang")
+    from sglang.srt.managers import tp_worker
+    from sglang.srt.utils.common import MultiprocessingSerializer
+
+    monkeypatch.setattr(tp_worker, "monkey_patch_torch_reductions", lambda: None)
+    worker = SimpleNamespace(model_runner=SimpleNamespace(pp_size=2, pp_rank=1, tp_size=3, tp_rank=1))
+    payloads = [MultiprocessingSerializer.serialize(i) for i in range(6)]
+    assert tp_worker.BaseTpWorker.deserialize_own_rank(worker, payloads) == 4
+    assert tp_worker.BaseTpWorker.deserialize_own_rank(worker, payloads[:3]) == 1
 
 
 def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(monkeypatch) -> None:
