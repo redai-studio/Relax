@@ -34,6 +34,8 @@ bash scripts/training/multimodal/run-mimo-v2.6-pro-rl-128k-224xgpu.sh \
     "$BF16_CHECKPOINT" "$PROMPTS_JSONL" "$CHECKPOINT_DIR"
 ```
 
+The script writes the rollout layout to `$CHECKPOINT_DIR/.relax/sglang-224xgpu.yaml` on shared storage, including during a dry run.
+
 The agent returns rewards. Pass additional agent settings with `--agent-env KEY=VALUE`. If your hooks use answer spans, set `HARNESS_RESPONSE_SPANS` to the extractor for visible answers. The converter and loss must support CP4 and the same reward and token-mask conventions.
 
 The actor uses TP8, CP4, PP7, EP32 and DP1 with the vision tower and projection frozen. Five rollout engines share 200 GPUs with the actor. The remaining 24 GPUs run training only. Each update samples four responses per prompt for 64 prompts, with up to 122,880 prompt tokens and 8,192 response tokens. The default is 332 rollouts. The recipe saves every ten updates, retains two checkpoints and resumes from the supplied checkpoint directory when available.

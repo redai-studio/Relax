@@ -187,8 +187,15 @@ fi
 
 # Propagate the same partition and IPC-compatible allocator to every Ray worker.
 export SGLANG_PP_LAYER_PARTITION=14,14,14,14,14
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
-export RELAX_PROPAGATE_ENV_VARS="${RELAX_PROPAGATE_ENV_VARS:+$RELAX_PROPAGATE_ENV_VARS,}SGLANG_PP_LAYER_PARTITION,PYTORCH_CUDA_ALLOC_CONF"
+export RELAX_PROPAGATE_ENV_VARS="${RELAX_PROPAGATE_ENV_VARS:+$RELAX_PROPAGATE_ENV_VARS,}SGLANG_PP_LAYER_PARTITION"
+for name in PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF; do
+    [[ "$name" == PYTORCH_CUDA_ALLOC_CONF || -v "$name" ]] || continue
+    # Preserve other allocator options, including lists with embedded commas.
+    options=$(sed -E 's/,[[:space:]]*expandable_segments[[:space:]]*:[^,]*//g' <<< ",${!name:-}")
+    options=${options#,}
+    export "$name=${options:+$options,}expandable_segments:False"
+    RELAX_PROPAGATE_ENV_VARS+=",$name"
+done
 if [[ -n "${RAY_JOB_CONFIG_JSON_ENV_VAR:-}" ]]; then
     exec "${TRAIN_CMD[@]}"
 fi
@@ -199,7 +206,8 @@ import os
 
 env = json.loads(os.environ["RUNTIME_ENV_JSON"])
 for key in ("RELAX_PROPAGATE_ENV_VARS", *os.environ["RELAX_PROPAGATE_ENV_VARS"].split(",")):
-    if key in os.environ:
+    key = key.strip()
+    if key and key in os.environ:
         env.setdefault("env_vars", {})[key] = os.environ[key]
 print(json.dumps(env))
 PY

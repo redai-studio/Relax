@@ -100,10 +100,11 @@ OPTIMIZER_ARGS=(
 
 # Each rollout engine uses TP8 x PP5. Five engines share the actor pool,
 # with the remaining 24 GPUs reserved for the actor only.
+SGLANG_CONFIG="$SAVE_DIR/.relax/sglang-224xgpu.yaml"
 SGLANG_ARGS=(
     --rollout-num-gpus 224
     --rollout-num-gpus-per-engine 40
-    --sglang-config "$SCRIPT_DIR/configs/mimo-v2.6-pro-224xgpu.yaml"
+    --sglang-config "$SGLANG_CONFIG"
     --sglang-hf-checkpoint "${ROLLOUT_MODEL_DIR:-$HF_CHECKPOINT}"
     --sglang-pp-size 5
     --sglang-load-format auto
@@ -201,13 +202,7 @@ TRAIN_CMD=(
     "$@"
 )
 
-if [[ "${DRY_RUN:-0}" == 1 ]]; then
-    printf '%q ' "${TRAIN_CMD[@]}"
-    printf '\n'
-    exit 0
-fi
-
-if [[ -z "${RAY_JOB_CONFIG_JSON_ENV_VAR:-}" && -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
+if [[ "${DRY_RUN:-0}" != 1 && -z "${RAY_JOB_CONFIG_JSON_ENV_VAR:-}" && -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     if [[ -z "${RAY_ADDRESS:-}" ]] || ! timeout 5 ray status --address="$RAY_ADDRESS" >/dev/null 2>&1; then
         echo "Multi-node MiMo RL requires a running Ray cluster. Set RAY_ADDRESS or use scripts/entrypoint/spmd-multinode.sh." >&2
         exit 1
@@ -215,15 +210,43 @@ if [[ -z "${RAY_JOB_CONFIG_JSON_ENV_VAR:-}" && -z "${RELAX_ENTRYPOINT_MODE:-}" ]
     export RELAX_SKIP_CLUSTER_CLEANUP=${RELAX_SKIP_CLUSTER_CLEANUP:-1}
     exec bash "$SCRIPT_DIR/../../entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$HF_CHECKPOINT" "$PROMPT_DATA" "$SAVE_DIR" "$@"
 fi
-if [[ "${RELAX_ENTRYPOINT_MODE:-}" == local ]]; then
+if [[ "${DRY_RUN:-0}" != 1 && "${RELAX_ENTRYPOINT_MODE:-}" == local ]]; then
     echo "Multi-node MiMo RL requires a multi-node entrypoint." >&2
     exit 1
 fi
 
+# Ray workers need the layout on shared storage even after a no-wait submission.
+mkdir -p "$SAVE_DIR/.relax"
+layout_tmp=$(mktemp "$SGLANG_CONFIG.XXXXXX")
+cat > "$layout_tmp" <<'YAML'
+sglang:
+  - name: actor
+    num_gpus_per_engine: 40
+    engine_groups:
+      - worker_type: regular
+        num_gpus: 200
+      - worker_type: placeholder
+        num_gpus: 24
+YAML
+mv -f "$layout_tmp" "$SGLANG_CONFIG"
+
+if [[ "${DRY_RUN:-0}" == 1 ]]; then
+    printf '%q ' "${TRAIN_CMD[@]}"
+    printf '\n'
+    exit 0
+fi
+
 # Propagate the same partition and IPC-compatible allocator to every Ray worker.
 export SGLANG_PP_LAYER_PARTITION=14,14,14,14,14
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
-export RELAX_PROPAGATE_ENV_VARS="${RELAX_PROPAGATE_ENV_VARS:+$RELAX_PROPAGATE_ENV_VARS,}SGLANG_PP_LAYER_PARTITION,PYTORCH_CUDA_ALLOC_CONF"
+export RELAX_PROPAGATE_ENV_VARS="${RELAX_PROPAGATE_ENV_VARS:+$RELAX_PROPAGATE_ENV_VARS,}SGLANG_PP_LAYER_PARTITION"
+for name in PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF; do
+    [[ "$name" == PYTORCH_CUDA_ALLOC_CONF || -v "$name" ]] || continue
+    # Preserve other allocator options, including lists with embedded commas.
+    options=$(sed -E 's/,[[:space:]]*expandable_segments[[:space:]]*:[^,]*//g' <<< ",${!name:-}")
+    options=${options#,}
+    export "$name=${options:+$options,}expandable_segments:False"
+    RELAX_PROPAGATE_ENV_VARS+=",$name"
+done
 if [[ -n "${HARNESS_RESPONSE_SPANS:-}" ]]; then
     export RELAX_PROPAGATE_ENV_VARS="$RELAX_PROPAGATE_ENV_VARS,HARNESS_RESPONSE_SPANS"
 fi
@@ -237,7 +260,8 @@ import os
 
 env = json.loads(os.environ["RUNTIME_ENV_JSON"])
 for key in ("RELAX_PROPAGATE_ENV_VARS", *os.environ["RELAX_PROPAGATE_ENV_VARS"].split(",")):
-    if key in os.environ:
+    key = key.strip()
+    if key and key in os.environ:
         env.setdefault("env_vars", {})[key] = os.environ[key]
 print(json.dumps(env))
 PY
