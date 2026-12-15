@@ -27,6 +27,23 @@ class RuntimeGroupError(RuntimeError):
     """Failure of one actor-local resident Group."""
 
 
+class UnconfirmedSessionResources(RuntimeGroupError):
+    """Physical cleanup is still running and can produce a receipt."""
+
+
+class MissingSessionResourceReceipt(RuntimeGroupError):
+    """Physical cleanup ended without proof of release."""
+
+
+class RecoverableSessionFailure(RuntimeError):
+    """Session infrastructure failure contained by retry or whole-group
+    drop."""
+
+
+class UnconfirmedPrefillTransport(RecoverableSessionFailure):
+    """A dispatched PD request failed with its backend cleanup unconfirmed."""
+
+
 @dataclass(frozen=True)
 class SessionGroupProgress:
     """Latest barrier state for one changed resident Group."""

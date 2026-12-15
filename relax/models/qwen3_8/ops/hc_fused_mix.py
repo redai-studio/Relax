@@ -119,12 +119,33 @@ def _supported(hc: Any, x: torch.Tensor, ensure_ready: Callable | None) -> bool:
     return True
 
 
-@lru_cache(maxsize=2)
-def compiled_mix(fixed_width: bool) -> Callable:
+def _qwen38_decoder_mix(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    inject_weight: torch.Tensor,
+    n: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    # Dynamo caches by code object. Keep output-head variants off the long decoder's replay path.
+    return _qwen38_mix(x, norm_weight, down_weight, up_weight, inject_weight, n, eps)
+
+
+@lru_cache(maxsize=3)
+def compiled_mix(fixed_width: bool, recompute_activations: bool = False) -> Callable:
     # Other models and CPU fallbacks need not initialize Inductor at all.
     options = {"emulate_precision_casts": True}
     if fixed_width:
         options.update(shape_padding=False, unroll_reductions_threshold=0)
+    if recompute_activations:
+        from torch._functorch import config as aot_config
+
+        def backend(graph: torch.fx.GraphModule, inputs: list) -> Callable:
+            with aot_config.patch(activation_memory_budget=0.0):
+                return torch._inductor.compile(graph, inputs, options=options)
+
+        return torch.compile(_qwen38_decoder_mix, dynamic=True, fullgraph=True, backend=backend)
     return torch.compile(
         _qwen38_mix if fixed_width else gated_residual_mix,
         dynamic=True,
@@ -201,6 +222,16 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
         from relax.models.qwen3_8.ops.hc_triton_mix import triton_mix
 
         fn = triton_mix
+    elif fixed_width and inject is not None and Envs.RELAX_QWEN38_HC_RECOMPUTE_ACTIVATIONS:
+        # Reentrant checkpoint inputs can be views in forward and detached tensors in replay.
+        # Normalize compiler guards without copying the wide stream or cutting its gradient edge.
+        if torch.is_grad_enabled():
+            hidden_states = mcore_utils.make_viewless_tensor(
+                hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True
+            )
+        else:
+            hidden_states = hidden_states.detach()
+        fn = compiled_mix(True, recompute_activations=True)
     else:
         fn = compiled_mix(fixed_width)
     if os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") == "1" and torch.is_grad_enabled():

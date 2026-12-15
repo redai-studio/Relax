@@ -90,6 +90,8 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "agentic_native_replay_dir": None,
         "agentic_program_admission": False,
         "num_rollout": 10,
+        "rollout_batch_size": None,
+        "agentic_custom_advantage_path": None,
         "reward_key": None,
         "use_rollout_routing_replay": False,
         "use_rollout_indexer_replay": False,
@@ -108,6 +110,8 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "kl_coef": 0.0,
         "true_on_policy_mode": False,
         "use_rollout_logprobs": False,
+        "use_dynamic_batch_size": False,
+        "custom_reward_post_process_path": None,
     }
     args.update(overrides)
     return Namespace(**args)
@@ -973,7 +977,10 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
     group_id = f"{rollout_mode}:dataset_a:7:prepare_group_0"
     session = SimpleNamespace(
-        forest=forest, group=SimpleNamespace(group_id=group_id, rollout_mode=rollout_mode), observation=None
+        forest=forest,
+        group=SimpleNamespace(group_id=group_id, rollout_mode=rollout_mode),
+        observation=None,
+        result_session_id="original-session",
     )
 
     async def scenario():
@@ -989,7 +996,140 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     (record,) = _read_jsonl(resolve_agentic_obs_config(args).trajectory_path(3))
     assert record["group_id"] == group_id
     assert record["rollout_mode"] == rollout_mode
+    assert transport.exports[0]["sample_payload"]["session_id"] == "original-session"
     assert record["sample_export_id"] == str(transport.exports[0]["sample_payload"]["sample_export_id"])
+
+
+def _read_session_pair(args, session_id):
+    root = resolve_agentic_obs_config(args).root
+    (member,) = [row for path in (root / "sessions").glob("*.jsonl") for row in _read_jsonl(path)]
+    stages = [row for path in (root / "stages").glob("*.jsonl") for row in _read_jsonl(path)]
+    start, end = sorted(stages, key=lambda row: row["event_seq"])
+    assert start["status"] == "start" and end["is_terminal"]
+    assert start["stage_id"] == end["stage_id"]
+    assert start["session_id"] == end["session_id"] == member["session_id"] == session_id
+    return end
+
+
+async def _start_observed_retry(h):
+    import httpx
+
+    from relax.agentic.pipeline import GroupInput
+
+    h.shard._closed = False
+    h.shard._lora_runtime = None
+    stream = await h.runtime.prepare_group(GroupInput("g", [Sample(prompt="p", index=0)]))
+    group = h.shard._groups[stream.group_id]
+    (old,) = group.sessions
+    await h.runtime.resume_generation(0)
+    await h.runtime.lease_group(stream, 0)
+    backend = h.shard._generation_backend
+    generate = backend.generate
+
+    async def fail_first(**kwargs):
+        if kwargs["session_id"] == old.session_id:
+            httpx.Response(
+                502,
+                request=httpx.Request("POST", "http://router/generate"),
+                headers={"x-smg-error-code": "prefill_server_error", "x-sglang-pd-cleanup": "unconfirmed"},
+            ).raise_for_status()
+        return await generate(**kwargs)
+
+    backend.generate = fail_first
+    return stream, group, old
+
+
+@pytest.mark.asyncio
+async def test_session_retry_pairs_one_terminal_with_inventory_and_export(tmp_path):
+    from tests.cpu.agentic.test_eager_session_generation import eventually, harness
+
+    args = _obs_args(
+        tmp_path,
+        fully_async=True,
+        n_samples_per_prompt=1,
+        rollout_max_response_len=8,
+        router_decode_policy="session_least_load",
+    )
+    async with harness(**vars(args)) as h:
+        stream, group, old = await _start_observed_retry(h)
+        initial_process = h.processes[old.session_id]
+        initial_process.active_ms = 11
+        # Keep the old backend cleanup pending past the replacement's successful export.
+        release = asyncio.Event()
+
+        async def release_key(session_id, **_kwargs):
+            if session_id == old.session_id:
+                await release.wait()
+                raise RuntimeError("routing seal unavailable")
+
+        h.shard._generation_backend.release_routing_key = release_key
+        try:
+            assert "error" in await asyncio.wait_for(h.chat(old), 3)
+            await eventually(lambda: group.sessions[0] is not old)
+            (replacement,) = group.sessions
+            assert (await asyncio.wait_for(h.chat(replacement), 3))["message"]["content"] == "a"
+            process = h.processes[replacement.session_id]
+            process.active_ms = 17
+            process.exit.set()
+            result = await asyncio.wait_for(h.runtime.collect_group(stream), 3)
+            await eventually(lambda: replacement.cleanup_task is not None and replacement.cleanup_task.done())
+        finally:
+            release.set()
+
+    end = _read_session_pair(args, old.session_id)
+    assert end["status"] == "completed"
+    (trajectory,) = _read_jsonl(resolve_agentic_obs_config(args).trajectory_path(0))
+    (sample,) = result.samples
+    trace = trajectory["agentic_trace"]
+    assert trajectory["session_id"] == sample.session_id == old.session_id
+    assert trace["session_id"] == sample.metadata["agentic_trace"]["session_id"] == old.session_id
+    assert trace["attempt_session_id"] == replacement.session_id != old.session_id
+    assert end["export_ids"] == [trajectory["sample_export_id"]] == [str(sample.sample_export_id)]
+    assert end["active_ms"] == 28 and end["log_ref"] == process.observation_log_ref
+    assert end["request_count"] == end["attempt_count"] == 2 and end["llm_calls_complete"]
+    failed, completed = end["llm_calls"]
+    assert failed["status"] == "failed" and completed["status"] == "completed"
+    assert completed["request_id"] == trace["turns"][0]["request_id"]
+    assert not end["token_count_complete"]
+    assert any(
+        item.get("log_ref") == initial_process.observation_log_ref
+        and item["replacement_session_id"] == replacement.session_id
+        for item in end["diagnostics"]
+    )
+    assert any(item["reason_code"] == "routing_key_release_failed" for item in end["diagnostics"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_receipt", [False, True], ids=["group-drop", "unconfirmed-release"])
+async def test_session_abandoned_retry_closes_the_original_stage(tmp_path, monkeypatch, missing_receipt):
+    from relax.agentic.session import service
+    from tests.cpu.agentic.test_eager_session_generation import eventually, harness
+
+    args = _obs_args(tmp_path, fully_async=True, n_samples_per_prompt=1, rollout_max_response_len=8)
+    if missing_receipt:
+        args.agent_env = ["AGENT_REQUIRE_RESOURCE_RELEASE=1"]
+        monkeypatch.setattr(service, "_RESOURCE_CLEANUP_TIMEOUT_S", 0.1)
+    async with harness(**vars(args)) as h:
+        stream, group, old = await _start_observed_retry(h)
+        process = h.processes[old.session_id]
+        process.cleanup.clear()
+        assert "error" in await asyncio.wait_for(h.chat(old), 3)
+        async with h.shard._generation_gate_lock:
+            process.cleanup.set()
+            await eventually(lambda: old.cleanup_task is not None and old.cleanup_task.done())
+            if not missing_receipt:
+                await asyncio.wait_for(h.runtime.drop_group(stream), 3)
+                await eventually(lambda: group.drop_task is not None)
+        if missing_receipt:
+            assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
+            assert not group.resource_released_session_ids
+        else:
+            await eventually(lambda: stream.group_id not in h.shard._groups)
+        assert len(h.processes) == 1
+
+    end = _read_session_pair(args, old.session_id)
+    assert end["status"] == "failed" and end["reason_code"] == "prefill_transport_unconfirmed"
+    assert end["export_ids"] == []
 
 
 def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, monkeypatch):
@@ -1412,7 +1552,9 @@ def test_multiple_exports_publish_only_after_all_payloads_succeed(
     shard._generation_backend = SimpleNamespace(
         tokenizer=_FakeTokenizer(), compiler=SimpleNamespace(apply_chat_template_kwargs={})
     )
-    session = SimpleNamespace(forest=forest, group=SimpleNamespace(group_id="g", rollout_mode="train"))
+    session = SimpleNamespace(
+        forest=forest, group=SimpleNamespace(group_id="g", rollout_mode="train"), result_session_id=forest.session_id
+    )
     hashes = iter([leaf_hash, "missing" if failure_phase == "validation" else leaf_hash])
     monkeypatch.setattr(service, "_messages_tools_template_state_hash", lambda *a: next(hashes))
     original_payload = shard._export_payload

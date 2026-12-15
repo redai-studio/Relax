@@ -68,7 +68,7 @@ Ulysses CP 目前仅支持 SFT。Qwen4 Exp SFT 可以组合 CP 与 `memory.chunk
 Turbo 使用独立的镜像标签：
 
 ```bash
-docker build -f docker/Dockerfile.npu_turbo_cann92 -t relax-turbo:cann92 .
+docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
 ```
 
 若通过 Makefile 选择此 Dockerfile，也需在命令行指定独立的 `ASCEND_DEV_IMAGE`，避免复用默认 NPU 镜像标签。
@@ -105,6 +105,10 @@ driver 与训练 rank 使用不同 UID 时，应在启动前预置共享组可�
 | `--critic-save` | str | None | Critic 模型保存路径 |
 
 选中原生 Megatron 检查点后，缺失对应 iteration 目录会直接报错，不再回退到 HF 初始化。加载 DCP 前会检查分片文件是否缺失或被截断。续训需要优化器、scheduler 和 RNG 状态；有意重置时，使用 `--no-load-optim` 重置优化器与 scheduler、`--no-load-rng` 重置 RNG，或使用 `--finetune` 从原生模型权重开始新训练。这些选项不会修复损坏的分片。Megatron release 检查点仍按仅加载权重处理。从 HF 权重初始化时，请明确指定 HF 来源。
+
+原生续训仅支持当前训练运行时保存的检查点，要求 Megatron Core 和 Bridge 版本一致，且模型、检查点和优化器配置兼容。如果要保留旧检查点的训练状态，请使用保存它时的 Relax 代码版本和训练镜像续训。
+
+如果要在新版中接着训练这些权重，请先在原运行时[导出标准 Hugging Face 权重](./model-conversion.md)。启动新版训练时，将 `--hf-checkpoint` 和 `--load` 都指向导出的 HF 目录，并指定新的 `--save` 目录。新训练从第 0 步开始，重新初始化优化器、scheduler、随机数状态和数据进度。
 
 ---
 
@@ -197,6 +201,9 @@ driver 与训练 rank 使用不同 UID 时，应在启动前预置共享组可�
 | `--update-weight-buffer-size` | int | 512MB | 权重更新的缓冲区大小（字节）。分块更新权重，对 MoE 模型有用 |
 | `--update-weights-interval` | int | 1 | 权重更新间隔 |
 | `--keep-old-actor` | flag | False | 是否在训练过程中保留 Rollout 模型 |
+| `--use-shard-p2p-weight-sync` | flag | False | 开启 CUDA Megatron Colocate Shard P2P 权重同步（不满足准入条件时自动回退原生路径）。详见 [Shard P2P Colocate 权重同步](./shard-p2p-weight-sync.md) |
+| `--shard-p2p-staging-buffer-size` | int | 128 | Shard P2P 固定双缓冲单槽大小（MiB）；紧显存场景可调小至 `64` 或 `32` |
+| `--check-shard-p2p-weight-consistency` | flag | False | Shard P2P 首轮同步（`v=1`）与原生 Bridge 做全量 64 位逐位校验 |
 
 ### 外部推理引擎
 
@@ -411,6 +418,7 @@ PPO 当前支持同步 colocate 模式，并要求在 `--resource` 中包含 `cr
 |------|------|--------|------|
 | `--use-routing-replay` | flag | False | 启用 Routing Replay（[论文](https://arxiv.org/abs/2507.18071)） |
 | `--use-rollout-routing-replay` | flag | False | 启用 Rollout Routing Replay（[论文](https://arxiv.org/abs/2510.11370)）。启用后会自动开启 `--use-routing-replay` |
+| `--use-rollout-sampling-replay` | flag | False | 启用 Sampling Replay，在 rollout 记录的 sampling mask 上计算 Actor logprob（要求 Megatron `policy_loss`、正整数 `--rollout-top-k` 和 `--sglang-sampling-backend pytorch`）。详见 [Sampling Replay](../examples/algorithms.md#sampling-replay) 和 [Replay Manager](./replay-manager.md)。 |
 | `--use-opsm` | flag | False | 启用 Off-Policy Sequence Masking (OPSM) |
 | `--opsm-delta` | float | 1e-4 | OPSM 阈值 |
 
@@ -578,17 +586,37 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 | `--custom-reward-post-process-path` | str | None | 自定义 reward 后处理函数路径。默认是 GRPO 的归一化处理 |
 | `--custom-convert-samples-to-train-data-path` | str | None | 自定义样本到训练数据的转换函数。签名：`def convert_samples_to_train_data(args, samples) -> dict` |
 
+Agent Judge 可通过 `--group-rm --custom-rm-path package.module.score_group` 接入训练。
+异步回调按收到的样本顺序构建 `GroupRequest`，为每条记录分配唯一的候选 ID，并返回 `relax.engine.judges.BridgeRuntime`
+的 `await runtime.evaluate(request)`。回调负责配置 provider、聚合策略并在结束时关闭 runtime。
+有效结果的每条候选 payload 须提供数值 `reward`；配置 `--reward-key` 时，使用指定字段并保留整个
+payload 字典。回调未显式处理被拒绝的组时，训练奖励入口会抛出 `RewardExecutionError`。
+
 ---
 
 ## GenRM（生成式奖励模型）
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
+| `--genrm-backend` | str | `model` | 使用独立模型，或设为 `rollout` 复用框架管理的 Rollout 引擎 |
 | `--genrm-model-path` | str | None | GenRM 模型路径。设置后启用 GenRM |
 | `--genrm-num-gpus` | int | 1 | GenRM 使用的总 GPU 数 |
 | `--genrm-num-gpus-per-engine` | int | 1 | 每个 GenRM 引擎实例的 GPU 数 |
 | `--genrm-engine-config` | json | None | GenRM 引擎初始化参数。示例：`'{"dp_size": 1, "pp_size": 1, "max_total_tokens": 8192}'` |
 | `--genrm-sampling-config` | json | None | GenRM 采样参数。可用 key：`temperature`（默认 0.1）、`top_p`（默认 1.0）、`top_k`（默认 -1）、`max_response_len`（默认 4096） |
+
+使用框架管理的 Rollout 时，可以在 Megatron 全异步训练中设置 `--genrm-backend rollout`。
+在 `--resource` 中配置 `"genrm": [1, 0]`，专用 GenRM 模型和引擎配置留空。
+该模式使用首个配置的 Rollout 策略模型提供 `/generate` 和非流式 `/v1/chat/completions`，图片输入能力取决于模型。
+权重发布成功后开放评分，支持全量权重和合并后的 LoRA 更新。
+`/generate` 请求可省略 `route_key` 或使用 `__default__`。其他键返回 HTTP 422。
+共享评分要求所有策略引擎都收到已发布的权重。使用该后端时请关闭自动扩容，手工扩容请求会返回 HTTP 409。
+
+标准和 Agentic 训练 rollout 记录本进程中 GenRM 客户端的调用次数 `perf/genrm_calls/sum`、
+HTTP 尝试次数 `perf/genrm_attempts/sum` 和耗时 `perf/genrm_time/{sum,mean,max}`。
+每次调用结束时计数一次，耗时以秒为单位，包含重试和退避。跨步的 Agentic 调用计入结束时所在的统计窗口。
+评测请求和独立 Ray RewardWorker 进程内的调用不计入这些指标。OpenAI 格式的评分请求可通过
+`GenRMClient.chat_completions()` 纳入统计。Partial GenRM 只统计实际发出的分段请求，跳过重放结果。
 
 ---
 

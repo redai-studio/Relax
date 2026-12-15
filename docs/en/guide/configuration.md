@@ -68,7 +68,7 @@ For the eight-node recipe, set `MASTER_ADDR` to the head node name, `POD_NAME` t
 Use a distinct image tag for Turbo:
 
 ```bash
-docker build -f docker/Dockerfile.npu_turbo_cann92 -t relax-turbo:cann92 .
+docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
 ```
 
 If selecting this Dockerfile through Makefile, also specify a distinct `ASCEND_DEV_IMAGE` on the command line to avoid reusing the default NPU image tag.
@@ -105,6 +105,10 @@ If the driver and training ranks use different UIDs, provision `.checkpoint-publ
 | `--critic-save` | str | None | Critic model save path |
 
 When a native Megatron checkpoint is selected, a missing iteration directory is an error rather than a fallback to HF initialization. DCP shard files are checked for missing or truncated storage before loading. A training resume requires optimizer, scheduler, and RNG state unless the corresponding reset is explicit: use `--no-load-optim` to reset the optimizer and scheduler, `--no-load-rng` to reset RNG, or `--finetune` to start a new run from native model weights. These options do not repair damaged shards. Megatron release checkpoints remain weights-only sources. HF weight initialization remains available through an explicit HF source.
+
+Native training resume is supported for checkpoints saved with the current training runtime, using the same Megatron Core and Bridge versions and compatible model, checkpoint, and optimizer settings. To keep the training state from an older checkpoint, resume with the Relax revision and training image that saved it.
+
+To carry the model weights forward to the current runtime, [export standard Hugging Face weights](./model-conversion.md) using the original runtime. Set both `--hf-checkpoint` and `--load` to the exported HF directory and use a new `--save` directory. This starts a new training run at iteration 0 with fresh optimizer, scheduler, RNG, and data progress.
 
 ---
 
@@ -197,6 +201,9 @@ When a native Megatron checkpoint is selected, a missing iteration directory is 
 | `--update-weight-buffer-size` | int | 512MB | Buffer size for weight updates in bytes. Updates weights in chunks, useful for MoE models |
 | `--update-weights-interval` | int | 1 | Weight update interval |
 | `--keep-old-actor` | flag | False | Whether to keep Rollout model during training |
+| `--use-shard-p2p-weight-sync` | flag | False | Enable CUDA Megatron Colocate Shard P2P weight sync (falls back to native sync if admission checks fail). See [Shard P2P Colocate Weight Sync](./shard-p2p-weight-sync.md) |
+| `--shard-p2p-staging-buffer-size` | int | 128 | Per-slot fixed double-buffer size in MiB for Shard P2P (try `64` or `32` on memory-tight jobs) |
+| `--check-shard-p2p-weight-consistency` | flag | False | Run a full 64-bit bitwise audit against native Bridge on initial Shard P2P sync (`v=1`) |
 
 ### External Inference Engine
 
@@ -411,6 +418,7 @@ PPO currently supports synchronous colocate mode and requires `critic` and `adva
 |-----------|------|---------|-------------|
 | `--use-routing-replay` | flag | False | Enable Routing Replay ([paper](https://arxiv.org/abs/2507.18071)) |
 | `--use-rollout-routing-replay` | flag | False | Enable Rollout Routing Replay ([paper](https://arxiv.org/abs/2510.11370)). Automatically enables `--use-routing-replay` |
+| `--use-rollout-sampling-replay` | flag | False | Enable Sampling Replay to compute Actor logprobs over the sampling mask recorded at rollout. Requires Megatron `policy_loss`, a positive `--rollout-top-k`, and `--sglang-sampling-backend pytorch`. See [Sampling Replay](../examples/algorithms.md#sampling-replay) and [Replay Manager](./replay-manager.md). |
 | `--use-opsm` | flag | False | Enable Off-Policy Sequence Masking (OPSM) |
 | `--opsm-delta` | float | 1e-4 | OPSM threshold |
 
@@ -578,17 +586,41 @@ These flags configure reward computation for generated rollout samples. Use `--l
 | `--custom-reward-post-process-path` | str | None | Custom reward postprocessing function path. Default is GRPO normalization |
 | `--custom-convert-samples-to-train-data-path` | str | None | Custom function to convert samples to training data. Signature: `def convert_samples_to_train_data(args, samples) -> dict` |
 
+For an agent-backed group reward, set `--group-rm --custom-rm-path package.module.score_group`.
+The async hook receives the sample list. Build a `GroupRequest` in that order with a unique candidate ID for each row. Return
+`await runtime.evaluate(request)` from a `relax.engine.judges.BridgeRuntime`. The hook owns its
+providers, aggregation policy and runtime lifetime. Each accepted candidate payload must have
+a numeric `reward` field, or the configured `--reward-key` (preserving the payload as a dict).
+A rejected group raises `RewardExecutionError` unless the hook handles that outcome explicitly.
+
 ---
 
 ## GenRM (Generative Reward Model)
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
+| `--genrm-backend` | str | `model` | Use a dedicated model or reuse the managed Rollout engine with `rollout` |
 | `--genrm-model-path` | str | None | GenRM model path. Enables GenRM when set |
 | `--genrm-num-gpus` | int | 1 | Total GPUs for GenRM |
 | `--genrm-num-gpus-per-engine` | int | 1 | GPUs per GenRM engine instance |
 | `--genrm-engine-config` | json | None | GenRM engine initialization parameters. Example: `'{"dp_size": 1, "pp_size": 1, "max_total_tokens": 8192}'` |
 | `--genrm-sampling-config` | json | None | GenRM sampling parameters. Available keys: `temperature` (default 0.1), `top_p` (default 1.0), `top_k` (default -1), `max_response_len` (default 4096) |
+
+Set `--genrm-backend rollout` for a fully asynchronous Megatron job with a managed Rollout service.
+Include the GenRM role as `"genrm": [1, 0]` in `--resource` and leave dedicated model and engine settings
+unset. This mode serves generation through `/generate` and non-streaming `/v1/chat/completions` using the
+first configured Rollout policy model, including image messages supported by that model. Shared scoring
+resumes after successful weight publication. This supports full-weight updates and merged LoRA.
+On `/generate`, omit `route_key` or use `__default__`. Other keys return HTTP 422.
+Shared scoring requires every policy engine to receive the published weights. Disable the autoscaler
+when using this backend. Manual scale-out requests return HTTP 409.
+
+Standard and Agentic training rollouts report `perf/genrm_calls/sum`, `perf/genrm_attempts/sum`, and
+`perf/genrm_time/{sum,mean,max}` for client calls in the rollout process. Each completed call counts once,
+including all HTTP attempts and backoff time in its duration (seconds). An Agentic call that spans steps
+counts in the window in which it finishes. Evaluation and calls made inside separate Ray reward workers
+are excluded. Use `GenRMClient.chat_completions()` to include OpenAI-style Judge requests.
+Partial GenRM counts each dispatched chunk and skips replayed results.
 
 ---
 

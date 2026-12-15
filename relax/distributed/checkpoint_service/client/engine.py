@@ -333,6 +333,11 @@ class CheckpointEngineClient:
             return
         self._backend.recv_weight()
 
+    @property
+    def rollout_weight_version(self) -> str:
+        """Weight version sent by the current DCS update."""
+        return str(self._backend.weight_version)
+
     async def update_weights_for_rollout(
         self, rollout_only=False, actor_fwd_only=False, expected_rollout_actor_ids: list[str] | None = None
     ) -> list[str]:

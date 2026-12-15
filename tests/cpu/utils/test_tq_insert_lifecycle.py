@@ -1,7 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Exercise the pinned TransferQueue metadata implementation without
-storage."""
+"""Test the pinned TransferQueue without physical storage."""
+
+import asyncio
+from contextlib import suppress
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -42,6 +46,115 @@ def test_insert_retry_returns_original_allocation(controller_factory):
     with pytest.raises(RuntimeError, match="different arguments"):
         _insert(controller, "lost-reply", count=2)
     assert controller.partitions["train"].actual_sample_count == 1
+
+
+def test_replay_create_retry_preserves_pending_and_committed_updates(controller_factory):
+    import torch
+
+    controller = controller_factory()
+    partition = "__replay_body__:run"
+    keys = ["layer-0", "layer-1"]
+    first = controller.kv_retrieve_meta(keys, partition, create=True)
+    update = {
+        "partition_id": partition,
+        "global_indexes": first.global_indexes,
+        "replay_update_id": first.extra_info["replay_update_id"],
+        "field_schema": {
+            "replay_body": {"dtype": torch.uint8, "shape": (2,), "is_nested": False, "is_non_tensor": False}
+        },
+    }
+
+    # A timed-out socket's create can arrive after the retry returned its ticket.
+    controller.kv_retrieve_meta(keys, partition, create=True)
+    assert controller._replay_update_status(update) == (True, False, True)
+    # A lost ACK must still be recoverable after a late create, without a second mutation.
+    retry = controller.kv_retrieve_meta(keys, partition, create=True)
+    assert retry.extra_info["replay_update_id"] == update["replay_update_id"]
+    assert controller._replay_update_status({**update, "replay_status_only": True}) == (True, False, False)
+    assert controller._replay_update_status(update) == (True, False, False)
+
+    controller.clear_meta(first.global_indexes, first.partition_ids)
+    replacement = controller.kv_retrieve_meta(keys, partition, create=True)
+    assert replacement.extra_info["replay_update_id"] != update["replay_update_id"]
+    assert controller._replay_update_status(update) == (False, False, False)
+    assert not controller.kv_retrieve_meta(keys, partition).is_ready
+
+
+def test_replay_create_rejects_conflicts_before_allocating_or_replacing_tickets(controller_factory):
+    from transfer_queue.controller import InsertReplayError
+
+    controller = controller_factory()
+    partition = "__replay_body__:run"
+    keys = ["layer-0", "layer-1"]
+    first = controller.kv_retrieve_meta(keys, partition, create=True)
+    for conflict in (["new", "new"], ["new", "layer-1"], list(reversed(keys))):
+        with pytest.raises(InsertReplayError):
+            controller.kv_retrieve_meta(conflict, partition, create=True)
+    assert controller.kv_retrieve_meta(["new"], partition).size == 0
+    retry = controller.kv_retrieve_meta(keys, partition, create=True)
+    assert retry.extra_info["replay_update_id"] == first.extra_info["replay_update_id"]
+
+
+@pytest.mark.asyncio
+async def test_mooncake_replay_recovers_lost_ack_without_rewriting_data(controller_factory, monkeypatch) -> None:
+    import torch
+    import zmq
+    from tensordict import TensorDict
+    from transfer_queue.client import AsyncTransferQueueClient
+    from transfer_queue.storage.managers import base
+    from transfer_queue.utils.enum_utils import Role
+    from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQServerInfo
+
+    controller = controller_factory()
+    partition = "__replay_body__:mooncake"
+    meta = controller.kv_retrieve_meta(["layer-0"], partition, create=True)
+    data = TensorDict({"replay_body": torch.tensor([[1, 2]], dtype=torch.uint8)}, batch_size=[1])
+    storage = Mock()
+    storage.put.return_value = [{"offset": 17}]
+    monkeypatch.setattr(base.StorageClientFactory, "create", lambda *_args: storage)
+    monkeypatch.setattr(base.StorageManager, "_connect_to_controller", lambda _self: None)
+    monkeypatch.setattr(base, "TQ_DATA_UPDATE_RESPONSE_TIMEOUT", 0.5)
+
+    # Run the real notification and Controller request loops on an in-process socket.
+    address = f"inproc://{controller.controller_id}"
+    info = ZMQServerInfo(Role.CONTROLLER, controller.controller_id, ip="", ports={})
+    monkeypatch.setattr(info, "to_addr", lambda _name: address)
+    client = AsyncTransferQueueClient("writer", info)
+    client.initialize_storage_manager("MooncakeStore", {})
+    context = zmq.Context.shadow(client.storage_manager.zmq_context.underlying)
+    acks = []
+
+    def serve() -> None:
+        with context.socket(zmq.ROUTER) as socket:
+            socket.bind(address)
+
+            def drop_first_ack(frames: list) -> None:
+                acks.append(ZMQMessage.deserialize(frames[1:]).body)
+                if len(acks) > 1:
+                    socket.send_multipart(frames)
+
+            controller.request_handle_socket = SimpleNamespace(
+                recv_multipart=socket.recv_multipart, send_multipart=drop_first_ack
+            )
+            with suppress(zmq.ContextTerminated):
+                controller._process_request()
+
+    server = asyncio.get_running_loop().run_in_executor(None, serve)
+    try:
+        await asyncio.wait_for(client.async_put(data, metadata=meta, custom_meta=[{"chunk": 3}]), timeout=4)
+    finally:
+        client.close()  # Terminating the shared context also unblocks the Controller's recv.
+        await asyncio.wait_for(server, timeout=2)
+
+    storage.put.assert_called_once()
+    assert len(acks) == 2
+    assert all(ack["success"] and ack["replay_update_id"] == meta.extra_info["replay_update_id"] for ack in acks)
+    current = controller.kv_retrieve_meta(["layer-0"], partition)
+    assert current.is_ready
+    assert current.get_all_custom_meta() == [{"chunk": 3}]
+    assert controller.partitions[partition].get_field_custom_backend_meta(current.global_indexes, ["replay_body"]) == {
+        current.global_indexes[0]: {"replay_body": {"offset": 17}}
+    }
 
 
 def test_completed_partition_retains_terminal_state_and_rejects_old_insert(controller_factory, tmp_path):

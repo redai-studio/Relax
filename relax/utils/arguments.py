@@ -30,6 +30,7 @@ from relax.utils.opd.opd_utils import (
     validate_managed_opd_teacher_colocate_args,
     validate_opd_args,
 )
+from relax.utils.sampling_replay import validate_sampling_replay_args
 from relax.utils.training.eval_config import (
     EvalDatasetConfig,
     build_eval_dataset_configs,
@@ -1183,6 +1184,29 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--use-shard-p2p-weight-sync",
+                action="store_true",
+                help=(
+                    "Enable Shard P2P bounded-staging weight sync (preserves native TMS, "
+                    "uses fixed 2x128 MiB GPU staging buffers, zero per-step target ibv_reg_mr, "
+                    "and skips waking Megatron NCCL process groups during colocate sync)."
+                ),
+            )
+            parser.add_argument(
+                "--check-shard-p2p-weight-consistency",
+                action="store_true",
+                help="Verify Shard P2P synced weights against reference checksums on initial sync.",
+            )
+            parser.add_argument(
+                "--shard-p2p-staging-buffer-size",
+                type=int,
+                default=128,
+                help=(
+                    "Per-slot staging buffer size for Shard P2P weight sync, in MiB "
+                    "(default: 128 MiB per slot for the double-buffered GPU staging ring)."
+                ),
+            )
+            parser.add_argument(
                 "--update-weight-buffer-size",
                 type=int,
                 default=512 * 1024**2,
@@ -1799,6 +1823,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--agentic-session-shard-count",
+                type=int,
+                default=None,
+                help=(
+                    "SessionShard and Serve replica count. When set, requires exactly one Shard per alive GPU "
+                    "worker and verifies node coverage. If unset, preserves the legacy 16-Shard SPREAD placement."
+                ),
+            )
+            parser.add_argument(
                 "--agentic-runtime-groups",
                 type=int,
                 default=None,
@@ -2337,6 +2370,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="The rollout routing replay technique from https://arxiv.org/abs/2510.11370",
             )
             parser.add_argument(
+                "--use-rollout-sampling-replay",
+                action="store_true",
+                help="Replay SGLang's truncated sampling support when scoring tokens with the Megatron actor.",
+            )
+            parser.add_argument(
                 "--use-rollout-indexer-replay",
                 action="store_true",
                 default=False,
@@ -2788,6 +2826,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
               top_k (int, -1) — top-k sampling (-1 disables)
               max_response_len (int, 4096) — maximum response length
             """
+            parser.add_argument(
+                "--genrm-backend",
+                choices=("model", "rollout"),
+                default="model",
+                help="Use a dedicated GenRM model or reuse the fully-async Rollout model.",
+            )
             parser.add_argument(
                 "--genrm-model-path",
                 type=str,
@@ -3361,6 +3405,18 @@ def _resolve_genrm_instances(args) -> dict:
     ``sampling_config``.
     """
     instances = args.genrm_instances
+    if getattr(args, "genrm_backend", "model") == "rollout":
+        if instances is not None or args.genrm_model_path is not None or args.genrm_engine_config is not None:
+            raise ValueError("--genrm-backend rollout cannot configure a dedicated GenRM engine.")
+        if not args.fully_async or args.hybrid or args.train_backend != "megatron":
+            raise ValueError("--genrm-backend rollout requires pure fully-async Megatron training.")
+        if args.rollout_external or args.debug_train_only or args.debug_rollout_only:
+            raise ValueError("--genrm-backend rollout requires managed training and Rollout services.")
+        if args.lora_rank > 0 and args.lora_adapter_mode:
+            raise ValueError("--genrm-backend rollout requires merged weights when training with LoRA.")
+        args._genrm_rollout_state_name = f"rollout-judge-{uuid.uuid4().hex}"
+        args.genrm_num_gpus = 0
+        return {}
     if instances is not None:
         if not isinstance(instances, dict) or not instances:
             raise ValueError("--genrm-instances must be a non-empty JSON object.")
@@ -3413,6 +3469,11 @@ def _resolve_genrm_instances(args) -> dict:
 
 def _validate_genrm_resource_config(args, instance_specs: dict) -> None:
     """Require the GenRM placement-group budget to match all instances."""
+    if getattr(args, "genrm_backend", "model") == "rollout":
+        resource = (args.resource or {}).get("genrm")
+        if resource is None or tuple(resource) != (1, 0):
+            raise ValueError("--genrm-backend rollout requires --resource['genrm'] = [1, 0].")
+        return
     if not instance_specs:
         return
     resource = args.resource or {}
@@ -3513,13 +3574,13 @@ def _validate_sft_epoch_eval_args(args) -> None:
 
     if not is_sft_mode(args) or is_i2i_sft(args) or args.train_backend != "megatron":
         raise ValueError("Epoch intervals require native Megatron SFT.")
-    if getattr(args, "custom_dataset_class_path", None):
+    if args.custom_dataset_class_path:
         raise ValueError("Epoch intervals require the native dataset.")
     if epoch_interval and args.rotate_ckpt:
         raise ValueError("Epoch intervals cannot be combined with --rotate-ckpt.")
     if epoch_interval and getattr(args, "save_retain_interval", None):
         raise ValueError("Epoch intervals cannot be combined with --save-retain-interval.")
-    if epoch_interval and getattr(args, "global_batch_size", None) != args.rollout_batch_size:
+    if epoch_interval and args.global_batch_size != args.rollout_batch_size:
         raise ValueError("Epoch intervals require rollout_batch_size == global_batch_size for SFT.")
     if (
         args.sft_predict_interval
@@ -3537,7 +3598,7 @@ def _validate_sft_mask_reasoning_args(args) -> None:
         not is_sft_mode(args)
         or args.task_type != "causal_lm"
         or args.sft_training_mode != "sft"
-        or getattr(args, "custom_dataset_class_path", None)
+        or args.custom_dataset_class_path
     ):
         raise ValueError("--sft-mask-reasoning requires native causal-LM SFT without --custom-dataset-class")
 
@@ -3552,7 +3613,7 @@ def _validate_cpt_args(args) -> None:
     incompatible = {
         "--label-key": args.label_key,
         "--eval-label-key": args.eval_label_key,
-        "--multimodal-keys": getattr(args, "multimodal_keys", None),
+        "--multimodal-keys": args.multimodal_keys,
         "--conversation-key-map": args.conversation_key_map,
         "--system-prompt": args.system_prompt,
         "--tool-key": args.tool_key,
@@ -3562,7 +3623,7 @@ def _validate_cpt_args(args) -> None:
         "--sft-ignore-empty-think": args.sft_ignore_empty_think,
         "--sft-mask-reasoning": args.sft_mask_reasoning,
         "--sft-predict-interval": args.sft_predict_interval,
-        "--custom-dataset-class": getattr(args, "custom_dataset_class_path", None),
+        "--custom-dataset-class": args.custom_dataset_class_path,
         "--sft-oversize-strategy custom": args.sft_oversize_strategy == "custom",
     }
     if args.sft_cpt_template == "multimodal":
@@ -3683,6 +3744,9 @@ def _validate_agentic_rollout_args(args) -> None:
             raise ValueError(f"--agent-env entry must include a non-empty key, got {item!r}.")
         if key.startswith("RELAX_"):
             raise ValueError(f"--agent-env does not allow reserved key {key!r}.")
+    shard_count = getattr(args, "agentic_session_shard_count", None)
+    if shard_count is not None and shard_count <= 0:
+        raise ValueError("--agentic-session-shard-count must be > 0.")
     runtime_groups = args.agentic_runtime_groups
     if runtime_groups is not None:
         prepare_groups = args.agentic_prepare_groups
@@ -3896,16 +3960,15 @@ def _validate_score_centering_args(args: argparse.Namespace) -> None:
         return
     if args.loss_type != "policy_loss":
         raise ValueError("score_centering requires --loss-type policy_loss.")
-    keys = getattr(args, "multimodal_keys", None)
+    keys = args.multimodal_keys
     if keys:
         if set(keys) != {"image"}:
             raise ValueError("Image policy capture supports images only")
         if (
-            getattr(args, "use_agentic_rollout", False)
-            or getattr(args, "custom_generate_function_path", None)
-            or getattr(args, "custom_convert_samples_to_train_data_path", None)
-            or getattr(args, "rollout_function_path", None)
-            not in (None, "relax.engine.rollout.sglang_rollout.generate_rollout")
+            args.use_agentic_rollout
+            or args.custom_generate_function_path
+            or args.custom_convert_samples_to_train_data_path
+            or args.rollout_function_path not in (None, "relax.engine.rollout.sglang_rollout.generate_rollout")
         ):
             raise ValueError("Image policy capture requires the standard SGLang rollout and data conversion")
     if args.train_backend == "fsdp":
@@ -4151,6 +4214,7 @@ def apply_custom_config_overrides(args) -> None:
     # Check before normalization, as on the CLI path: conflicting coefficients
     # must not become valid merely because sync PPO later disables reward KL.
     validate_kl_coefficients(args)
+    validate_sampling_replay_args(args)
 
     if is_offline_mode(args):
         return
@@ -4385,7 +4449,7 @@ def relax_validate_args(args):
             unsupported.append(f"offline training ({args.loss_type})")
         if args.train_backend != "megatron":
             unsupported.append(f"train_backend={args.train_backend}")
-        if getattr(args, "multimodal_keys", None) is not None:
+        if args.multimodal_keys is not None:
             unsupported.append("multimodal model")
         if not args.colocate:
             unsupported.append("non-colocated deployment")
@@ -4464,7 +4528,7 @@ def relax_validate_args(args):
                         args.finetune = True
                         args.no_load_optim = True
                         args.no_load_rng = True
-                        if getattr(args, "ref_ckpt_step", None) is not None:
+                        if args.ref_ckpt_step is not None:
                             args.ckpt_step = args.ref_ckpt_step
                 # If is a HF checkpoint, set start_rollout_id to 0 here.
                 args.start_rollout_id = 0
@@ -4490,7 +4554,7 @@ def relax_validate_args(args):
                     f"Under --loss-type {args.loss_type} with --eval-interval set, at most one of "
                     "--eval-prompt-data or --eval-size may be configured."
                 )
-            elif not getattr(args, "custom_dataset_class_path", None):
+            elif not args.custom_dataset_class_path:
                 raise ValueError(
                     f"Under --loss-type {args.loss_type} with --eval-interval set, exactly one of "
                     "--eval-prompt-data or --eval-size must be configured."
@@ -4516,6 +4580,7 @@ def relax_validate_args(args):
         )
 
     validate_kl_coefficients(args)
+    validate_sampling_replay_args(args)
 
     _validate_reinforce_plus_plus_args(args, is_offline)
 
@@ -4719,7 +4784,7 @@ def relax_validate_args(args):
             cp_size = getattr(args, "context_parallel_size", 1)
             alignment = getattr(args, "tensor_model_parallel_size", 1) * args.data_pad_size_multiplier
             # Ingestion pads the full sequence. Zigzag CP then gives each rank two equal chunks.
-            if getattr(args, "allgather_cp", False):
+            if args.allgather_cp:
                 alignment *= 2 * cp_size
             elif cp_size > 1:
                 alignment = math.lcm(alignment, 2 * cp_size)
@@ -5027,7 +5092,7 @@ def relax_validate_args(args):
     validate_save_lora_only_args(args)
     if (
         not args.debug_rollout_only
-        and getattr(args, "custom_megatron_init_path", None) == "relax.backends.megatron.async_checkpoint.install"
+        and args.custom_megatron_init_path == "relax.backends.megatron.async_checkpoint.install"
     ):
         from relax.backends.megatron.async_checkpoint import validate_args as validate_async_checkpoint_args
 

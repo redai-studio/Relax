@@ -51,11 +51,16 @@ class V41HyperConnection(HyperConnectionModule):
         self.sinkhorn_eps = config.v41_hc_eps
 
     def forward(
-        self, hidden_states: torch.Tensor, mhc_recompute_manager: Any = None, output_slot: Any = None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        self,
+        hidden_states: torch.Tensor,
+        mhc_recompute_manager: Any = None,
+        output_slot: Any = None,
+        return_residual: bool = True,
+    ) -> tuple[torch.Tensor, ...]:
         if mhc_recompute_manager is not None or output_slot is not None:
             raise NotImplementedError("DeepSeek V4.1 does not support selective mHC recompute.")
-        return self._forward_normal(hidden_states)
+        result = self._forward_normal(hidden_states)
+        return result if return_residual else result[:3]
 
     def _forward_normal(
         self, hidden_states: torch.Tensor
@@ -143,12 +148,8 @@ class V41TransformerLayer(HyperConnectionTransformerLayer):
                     hidden_states, self.v41_runtime.input_ids, thd_layout=self.v41_runtime.thd_layout
                 )
         if getattr(packed_seq_params, "v41_has_images", False):
-            ids = self.v41_runtime.input_ids
-            if self.config.sequence_parallel:
-                local = hidden_states.shape[0]
-                ids = ids.narrow(1, self.pg_collection.tp.rank() * local, local)
-            # Explicit arguments are retained by Core's MoE recomputation closure.
-            kwargs["input_ids"] = ids.transpose(0, 1).contiguous()
+            # Core slices batch-first token metadata alongside the router activations.
+            kwargs["input_ids"] = self.v41_runtime.input_ids
         output, context = super().forward(hidden_states, *args, **kwargs)
         if self.v41_is_last:
             output = v41_aggregate(output, self.v41_runtime.pre, self.config.num_residual_streams)

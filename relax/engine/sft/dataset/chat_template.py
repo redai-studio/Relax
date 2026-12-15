@@ -14,13 +14,18 @@ import hashlib
 import os
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Any, Protocol
 
 import torch
 
-from relax.engine.sft.dataset.chat_template_patch import TemplatePatchResult, apply_chat_template_patchers
+from relax.engine.sft.dataset.chat_template_patch import (
+    HAS_GENERATION_MARKER,
+    TemplatePatchResult,
+    apply_chat_template_patchers,
+)
 from relax.engine.sft.dataset.deepseek_chat_template_patch import (
     _EMBEDDED_THINK_INDICES_KEY,
     split_embedded_thinking,
@@ -31,6 +36,13 @@ from relax.engine.sft.dataset.gemma4_chat_template_patch import (
     GEMMA4_SFT_TOOL_TURN_BOUNDARY_SENTINEL,
     try_patch_gemma4_thinking,
 )
+from relax.engine.sft.dataset.glm_chat_template_patch import (
+    align_glm_tool_media,
+    has_reorderable_tool_media,
+    is_glm_chat_template,
+    try_patch_glm53_chat_template,
+)
+from relax.engine.sft.dataset.minimax_chat_template_patch import _ASSISTANT_LEARN, try_patch_minimax_chat_template
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     is_qwen38_chat_template,
     split_qwen38_leading_thinking,
@@ -39,28 +51,63 @@ from relax.engine.sft.dataset.qwen_chat_template_patch import (
 )
 from relax.engine.sft.dataset.raw_text import _render_raw_text_concat, raw_text_concat_enabled
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
+from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.data.kimi_k3 import encode_kimi_k3_sft, is_kimi_k3_tokenizer, make_kimi_k3_sft_request
 from relax.utils.data.qwen4 import encode_qwen4_sft, qwen4_chat_encoder
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-# `-?` accepts the dashed-whitespace-control variants `{%- generation -%}` and
-# `{%-generation-%}` that Jinja allows. The dashes only suppress surrounding
-# whitespace and are semantically identical to the plain `{% generation %}`
-# form for the purpose of marking assistant-token spans, so they should be
-# recognised as the same marker.
-_GENERATION_MARKER_RE = re.compile(r"{%-?\s*generation\s*-?%}")
-_CHAT_TEMPLATE_PATCHERS = (try_patch_qwen_chat_template, try_patch_deepseek_chat_template, try_patch_gemma4_thinking)
+_CHAT_TEMPLATE_PATCHERS = (
+    try_patch_qwen_chat_template,
+    try_patch_deepseek_chat_template,
+    try_patch_gemma4_thinking,
+    try_patch_glm53_chat_template,
+    try_patch_minimax_chat_template,
+)
 _FALLBACK_WARNED: set[int] = set()  # tokenizer id → warned once
 _EMPTY_THINK_UNSUPPORTED_WARNED: set[int] = set()  # tokenizer id → warned once
 _TEMPLATE_LOGGED: set[tuple[int, int, str]] = set()  # tokenizer id + template hash + preserve mode
 
 
-def HAS_GENERATION_MARKER(template_str: str | None) -> bool:  # noqa: N802
-    if not template_str:
-        return False
-    return bool(_GENERATION_MARKER_RE.search(template_str))
+def _is_mimo_chat_template(template: str | None) -> bool:
+    # MiMo renders its own think block, even when reasoning_content is absent.
+    return (
+        isinstance(template, str)
+        and "'<|im_start|>assistant\\n<think>' ~ reasoning ~ '</think>' ~ content" in template
+    )
+
+
+def _split_mimo_assistant_thinking(
+    content: str | list[dict], reasoning_content: str | None
+) -> tuple[str | list[dict], str | None]:
+    """Move a leading rendered block to MiMo's reasoning field, preserving
+    subsequent media."""
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        # MiMo renders adjacent text parts without separators, even inside a tag.
+        leading = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+                break
+            leading.append(part["text"])
+        text = "".join(leading)
+    else:
+        return content, reasoning_content
+    reasoning, answer = split_embedded_thinking(text.lstrip())
+    if reasoning is None:
+        return content, reasoning_content
+    if reasoning_content is not None:
+        raise ValueError("MiMo assistant has both reasoning_content and a leading <think> block")
+    if isinstance(content, list):
+        # Trim only the consumed prefix. Keep the answer's part metadata and all later media.
+        remaining = len(text) - len(answer)
+        for i, segment in enumerate(leading):
+            if remaining <= len(segment):
+                return [{**content[i], "text": segment[remaining:]}, *content[i + 1 :]], reasoning
+            remaining -= len(segment)
+    return answer, reasoning
 
 
 def _to_chat_messages(
@@ -68,6 +115,7 @@ def _to_chat_messages(
     *,
     normalize_deepseek_reasoning: bool = False,
     normalize_qwen38_reasoning: bool = False,
+    normalize_mimo_reasoning: bool = False,
     include_tool_correlation: bool = True,
     mask_reasoning: bool = False,
 ) -> list[dict[str, Any]]:
@@ -79,6 +127,8 @@ def _to_chat_messages(
         reasoning_content = m.reasoning_content
         if normalize_deepseek_reasoning and m.role == "assistant" and reasoning_content is None:
             reasoning_content, content = split_embedded_thinking(content)
+        if normalize_mimo_reasoning and m.role == "assistant":
+            content, reasoning_content = _split_mimo_assistant_thinking(content, reasoning_content)
         if normalize_qwen38_reasoning and m.role == "assistant":
             # Qwen renders consecutive text blocks together, so the opener can span blocks.
             if (
@@ -199,6 +249,7 @@ def _render_with_assistant_mask(
         last_turn_only=last_turn_only,
         normalize_deepseek_reasoning=normalize_deepseek_reasoning,
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
+        normalize_mimo_reasoning=_is_mimo_chat_template(effective_template),
         mask_reasoning=mask_reasoning,
     )
     result = tokenizer.apply_chat_template(
@@ -222,7 +273,7 @@ def _render_with_assistant_mask(
     last_user_index = max((i for i, msg in enumerate(sample.messages) if msg.role == "user"), default=-1)
     # Last-turn masking already excludes all earlier rounds. Only exclusions
     # inside the retained round need additional per-message span projection.
-    needs_message_exclusions = any(
+    needs_message_exclusions = _ASSISTANT_LEARN not in template_kwargs and any(
         not msg.learn and msg.role in _ASSISTANT_MASKED_ROLES and (not last_turn_only or i > last_user_index)
         for i, msg in enumerate(sample.messages)
     )
@@ -470,10 +521,203 @@ class _DeepSeekV4Dialect:
         return _MsgSpan(learn_start=cursor, span_end=cursor, next_cursor=cursor)
 
 
+class _GLMDialect:
+    """GLM role tokens delimit turns without a separate end-of-message
+    token."""
+
+    name = "glm"
+    _observation = "<|observation|>"
+    _user = "<|user|>"
+    _headers = ("<|system|>", _user, "<|assistant|>", _observation)
+
+    def matches(self, template: str | None) -> bool:
+        return is_glm_chat_template(template)
+
+    _probe_marker = re.compile(r"\x00relax-glm-mask:(\d+):\d+\x00")
+
+    _boundary_marker = "\x00relax-glm-boundary\x00"
+    _delimiters = (*_headers, "<tool_response>", "</tool_response>")
+    _delimiter_pattern = "|".join(map(re.escape, _delimiters))
+    _tagged_delimiters = re.compile(f"({re.escape(_boundary_marker)})?({_delimiter_pattern})")
+
+    def _mark_delimiters(self, text: str) -> str:
+        return re.sub(self._delimiter_pattern, lambda match: self._boundary_marker + match[0], text)
+
+    def _mark_output_expression(self, environment, tokens: list[tuple[str, str]]) -> str:
+        from jinja2 import nodes
+
+        # Tag candidate literals in an AST-only probe. Walk expressions that
+        # produce output, leaving predicate and function argument literals alone.
+        literals = {
+            index: f"\x00{index}\x00"
+            for index, (kind, value) in enumerate(tokens)
+            if kind == "string" and (value[1:-1] == "<|" or re.search(self._delimiter_pattern, value))
+        }
+        if not literals:
+            return "".join(value for _, value in tokens)
+        probe = "".join(
+            value[:1] + literals[index] + value[1:] if index in literals else value
+            for index, (_, value) in enumerate(tokens)
+        )
+        output = environment.parse("{{" + probe + "}}").body[0]
+        pending = list(output.nodes)
+        emitted = []
+        dynamic_starts = set()
+        while pending:
+            node = pending.pop()
+            if isinstance(node, nodes.Const) and isinstance(node.value, str):
+                emitted.append(node.value)
+            elif isinstance(node, nodes.Concat):
+                # The opening literal can be emitted as part of a dynamically
+                # assembled role header, e.g. '<|' ~ message.role ~ '|>'.
+                for start, role, end in zip(node.nodes, node.nodes[1:], node.nodes[2:], strict=False):
+                    if (
+                        isinstance(start, nodes.Const)
+                        and isinstance(start.value, str)
+                        and start.value.endswith("<|")
+                        and isinstance(end, nodes.Const)
+                        and isinstance(end.value, str)
+                        and end.value.startswith("|>")
+                        and (
+                            isinstance(role, nodes.Getattr)
+                            and role.attr == "role"
+                            or isinstance(role, nodes.Getitem)
+                            and isinstance(role.arg, nodes.Const)
+                            and role.arg.value == "role"
+                        )
+                    ):
+                        dynamic_starts.add(start.value.removesuffix("<|"))
+                pending.extend(node.nodes)
+            elif isinstance(node, nodes.Add):
+                pending.extend((node.left, node.right))
+            elif isinstance(node, nodes.CondExpr):
+                pending.extend((node.expr1, node.expr2))
+        marked = []
+        for index, (_, value) in enumerate(tokens):
+            literal = literals.get(index)
+            if literal in dynamic_starts:
+                value = value[:1] + self._boundary_marker + value[1:]
+            elif literal is not None and any(text.startswith(literal) for text in emitted):
+                value = self._mark_delimiters(value)
+            marked.append(value)
+        return "".join(marked)
+
+    @lru_cache(maxsize=128)
+    def marked_template(self, template: str) -> str:
+        from jinja2 import Environment
+
+        environment = Environment(keep_trailing_newline=True)
+        rendered = []
+        expression = None
+        for _, kind, value in environment.lex(template):
+            if kind == "variable_begin":
+                rendered.append(value)
+                expression = []
+            elif kind == "variable_end":
+                rendered.extend((self._mark_output_expression(environment, expression), value))
+                expression = None
+            elif expression is not None:
+                expression.append((kind, value))
+            else:
+                rendered.append(self._mark_delimiters(value) if kind == "data" else value)
+        return "".join(rendered)
+
+    def mask_text(self, marked_text: str) -> str:
+        # Keep only delimiters emitted by the template. Payload positions
+        # still index the original rendering, including any literal delimiters.
+        shadow = self._tagged_delimiters.sub(lambda match: match[2] if match[1] else " " * len(match[2]), marked_text)
+        return shadow.replace(self._boundary_marker, "")
+
+    def locate_nonassistant_spans(
+        self, text: str, messages: list[dict[str, Any]], render: Callable[[list[dict[str, Any]]], str]
+    ) -> dict[int, list[_MsgSpan]]:
+        """Trace system and tool payloads through the native template's
+        rendering order."""
+        tagged_messages = list(messages)
+        expected_markers = set()
+        if self._probe_marker.search(text):
+            raise ValueError("GLM message contains a reserved supervision marker")
+
+        for index, message in enumerate(messages):
+            role = message["role"]
+            if role not in ("system", "tool"):
+                continue
+            content = message["content"]
+            grouped = (
+                role == "tool"
+                and isinstance(content, list)
+                and content
+                and isinstance(content[0], dict)
+                and "output" in content[0]
+            )
+            markers = [f"\x00relax-glm-mask:{index}:{part}\x00" for part in range(len(content) if grouped else 1)]
+            expected_markers.update(markers)
+            tagged_content = (
+                [{**entry, "output": marker} for entry, marker in zip(content, markers, strict=True)]
+                if grouped
+                else markers[0]
+            )
+            tagged_messages[index] = {**message, "content": tagged_content}
+
+        probe = render(tagged_messages)
+        matches = list(self._probe_marker.finditer(probe))
+        if len(matches) != len(expected_markers) or {match[0] for match in matches} != expected_markers:
+            raise ValueError("GLM chat template did not render each system or tool payload exactly once")
+        if any(text.count(tag) != probe.count(tag) for tag in self._delimiters):
+            raise ValueError("GLM template changed the boundaries while tracing system or tool payloads")
+
+        prefix = probe[: matches[0].start()]
+        if not text.startswith(prefix):
+            raise ValueError("Cannot align GLM system and tool payloads with rendered messages")
+        spans: dict[int, list[_MsgSpan]] = {}
+        start = len(prefix)
+        for position, match in enumerate(matches):
+            index = int(match[1])
+            last = position + 1 == len(matches)
+            boundary = probe[match.end() : len(probe) if last else matches[position + 1].start()]
+            end = len(text) - len(boundary) if last else text.find(boundary, start)
+            if end < start or not text.startswith(boundary, end):
+                raise ValueError("Cannot align GLM system and tool payloads with rendered messages")
+            closing_tag = "</tool_response>"
+            next_cursor = end + (len(closing_tag) if boundary.startswith(closing_tag) else 0)
+            spans.setdefault(index, []).append(_MsgSpan(start, end, next_cursor))
+            start = end + len(boundary)
+        return spans
+
+    def locate(self, text: str, cursor: int, msg: CanonicalMessage) -> _MsgSpan:
+        if msg.role == "tool":
+            opener, closer = "<tool_response>", "</tool_response>"
+            start = text.find(opener, cursor)
+            end = text.find(closer, start + len(opener)) if start >= 0 else -1
+            if start < 0 or end < 0:
+                raise RuntimeError(f"could not locate GLM tool response after cursor {cursor}")
+            return _MsgSpan(start + len(opener), end, end + len(closer))
+        header = f"<|{msg.role}|>"
+        start = text.find(header, cursor)
+        if start < 0:
+            raise RuntimeError(f"could not locate GLM {msg.role!r} message after cursor {cursor}")
+        start += len(header)
+        ends = [pos for marker in self._headers if (pos := text.find(marker, start)) >= 0]
+        end = min(ends, default=len(text))
+        learn_end = end
+        if msg.role == "assistant":
+            if text.startswith(_THINK_OPEN_TAG, start):
+                start += len(_THINK_OPEN_TAG)
+            elif text.startswith(_THINK_CLOSE_TAG, start):
+                # A bare close tag selects non-thinking mode in the prompt.
+                start += len(_THINK_CLOSE_TAG)
+            # GLM can end a completed assistant turn by handing off to the
+            # tool or user. The next message's payload is outside this span.
+            handoff = self._observation if msg.tool_calls else self._user
+            if (msg.tool_calls or msg.content) and text.startswith(handoff, end):
+                learn_end += len(handoff)
+        return _MsgSpan(start, learn_end, end)
+
+
 # ChatML is the implicit default: unknown non-ChatML templates degrade to it
 # rather than mis-parsing. Non-default dialects are sniffed from the effective
 # template first.
-_NON_DEFAULT_DIALECTS: tuple[_ChatTemplateDialect, ...] = (_DeepSeekV4Dialect(),)
+_NON_DEFAULT_DIALECTS: tuple[_ChatTemplateDialect, ...] = (_DeepSeekV4Dialect(), _GLMDialect())
 _DEFAULT_DIALECT: _ChatTemplateDialect = _ChatMLDialect()
 
 
@@ -548,6 +792,7 @@ def _prepare_chat_messages(
     last_turn_only: bool,
     normalize_deepseek_reasoning: bool = False,
     normalize_qwen38_reasoning: bool = False,
+    normalize_mimo_reasoning: bool = False,
     mask_reasoning: bool = False,
 ) -> tuple[list[dict[str, Any]], dict]:
     """Prepare template input, including the ms-swift non-thinking prefix.
@@ -566,11 +811,16 @@ def _prepare_chat_messages(
         normalize_deepseek_reasoning=normalize_deepseek_reasoning,
         include_tool_correlation=not ms_swift_compat,
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
+        normalize_mimo_reasoning=normalize_mimo_reasoning,
         mask_reasoning=mask_reasoning,
     )
-    if not add_non_thinking_prefix or normalize_qwen38_reasoning:
-        # Qwen3.8's native template renders one think scaffold per assistant
-        # under its preserve gate; inserting another prefix duplicates it.
+    if _ASSISTANT_LEARN in template_kwargs:
+        # MiniMax renders only assistant turns, including legacy function calls.
+        for message in messages:
+            if message["role"] == "function_call":
+                message["role"] = "assistant"
+    if not add_non_thinking_prefix or normalize_qwen38_reasoning or normalize_mimo_reasoning:
+        # Both native templates render their own think scaffold.
         return messages, template_kwargs
 
     start_index = (
@@ -671,11 +921,12 @@ def _render_per_message_fallback(
       5. project char-mask → token-mask via a prefix-sum on ``offset_mapping``
 
     Requires a fast tokenizer; raises ``ValueError`` otherwise. Templates
-    outside the supported ChatML, DeepSeek-V4, and Gemma4 dialects should expose
+    outside the supported ChatML, DeepSeek-V4, GLM, and Gemma4 dialects should expose
     ``{% generation %}`` markers so Path 1 handles them natively.
     """
     deepseek_dialect = _select_dialect(effective_template)
     qwen38_template = is_qwen38_chat_template(effective_template)
+    mimo_template = _is_mimo_chat_template(effective_template)
     msgs, extra_kwargs = _prepare_chat_messages(
         sample,
         apply_chat_template_kwargs,
@@ -685,11 +936,35 @@ def _render_per_message_fallback(
             and _EMBEDDED_THINK_INDICES_KEY in (apply_chat_template_kwargs or {})
         ),
         normalize_qwen38_reasoning=qwen38_template,
+        normalize_mimo_reasoning=mimo_template,
         mask_reasoning=mask_reasoning,
     )
     rendered_text = tokenizer.apply_chat_template(msgs, tools=sample.tools, tokenize=False, **extra_kwargs)
+    boundary_text = rendered_text
+    glm = deepseek_dialect if isinstance(deepseek_dialect, _GLMDialect) else None
+    if glm is not None:
+        assert effective_template is not None
+        marked_kwargs = {**extra_kwargs, "chat_template": glm.marked_template(effective_template)}
 
-    tokenized = tokenizer(rendered_text, add_special_tokens=False, return_offsets_mapping=True)
+        def render_marked(messages: list[dict[str, Any]]) -> str:
+            return tokenizer.apply_chat_template(messages, tools=sample.tools, tokenize=False, **marked_kwargs)
+
+        marked_text = render_marked(msgs)
+        if marked_text.replace(glm._boundary_marker, "") != rendered_text:
+            raise ValueError("GLM template boundary probe changed the original rendering")
+        boundary_text = glm.mask_text(marked_text)
+
+    # Match HF apply_chat_template's encoding options. In particular, it
+    # defaults truncation to False, while tokenizer(text, max_length=N) can truncate.
+    offset_kwargs = dict(extra_kwargs.get("tokenizer_kwargs") or {})
+    offset_kwargs.update(
+        add_special_tokens=False,
+        return_offsets_mapping=True,
+        padding=extra_kwargs.get("padding", False),
+        truncation=extra_kwargs.get("truncation", False),
+        max_length=extra_kwargs.get("max_length"),
+    )
+    tokenized = tokenizer(rendered_text, **offset_kwargs)
     token_ids = tokenized["input_ids"]
     offset_mapping = tokenized.get("offset_mapping")
     if offset_mapping is None:
@@ -737,21 +1012,46 @@ def _render_per_message_fallback(
 
     last_round_learn_indices = _last_round_learn_indices(sample) if last_turn_only else set()
     char_mask = bytearray(len(rendered_text))  # zeros
+    glm_spans = {}
+    skip_glm_empty_think = glm is not None and ignore_empty_think and not message_selection_only
+    if glm is not None and any(msg.learn and msg.role in ("system", "tool") for msg in sample.messages):
+        glm_spans = glm.locate_nonassistant_spans(
+            boundary_text, msgs, lambda messages: glm.mask_text(render_marked(messages))
+        )
     cursor = 0
     for msg_idx, msg in enumerate(sample.messages):
-        if deepseek_dialect.name == "deepseek_v4":
-            span = deepseek_dialect.locate(rendered_text, cursor, msg)
+        if msg_idx in glm_spans:
+            for span in glm_spans[msg_idx]:
+                if msg.learn and (not last_turn_only or msg_idx in last_round_learn_indices):
+                    char_mask[span.learn_start : span.span_end] = b"\x01" * (span.span_end - span.learn_start)
+                cursor = max(cursor, span.next_cursor)
+            continue
+        if deepseek_dialect.name in ("deepseek_v4", "glm"):
+            span = deepseek_dialect.locate(boundary_text, cursor, msg)
             if msg.learn and (not last_turn_only or msg_idx in last_round_learn_indices):
                 mask_start = cursor if message_selection_only else span.learn_start
-                if mask_reasoning and msg.role == "assistant":
+                if msg.role == "assistant" and (mask_reasoning or skip_glm_empty_think):
                     # The dialect skips the opener by default; recover its
                     # start to locate the complete leading reasoning block.
+                    reasoning = msgs[msg_idx].get("reasoning_content")
                     for opener in (_THINK_OPEN, _THINK_OPEN_TAG):
                         start = span.learn_start - len(opener)
                         if start >= cursor and rendered_text[start : span.learn_start] == opener:
-                            mask_start = _reasoning_region_end(
-                                rendered_text, start, span.span_end, msgs[msg_idx].get("reasoning_content")
-                            )
+                            if mask_reasoning:
+                                mask_start = _reasoning_region_end(rendered_text, start, span.span_end, reasoning)
+                            elif (empty_end := _empty_think_region_end(rendered_text, start, span.span_end)) >= 0:
+                                # A literal </think> at the start of structured reasoning
+                                # looks identical to an empty rendered block. Check whether
+                                # this field survived the template's history-clearing gate.
+                                if reasoning and reasoning.lstrip().startswith(_THINK_CLOSE_TAG):
+                                    probe = list(msgs)
+                                    probe[msg_idx] = {
+                                        **msgs[msg_idx],
+                                        "reasoning_content": reasoning.replace(_THINK_CLOSE_TAG, "", 1),
+                                    }
+                                    if render_marked(probe) != marked_text:
+                                        break
+                                mask_start = empty_end
                             break
                 for pos in range(mask_start, span.span_end):
                     char_mask[pos] = 1
@@ -795,19 +1095,34 @@ def _render_per_message_fallback(
         if msg.role == "assistant" and not message_selection_only:
             reasoning = msgs[msg_idx].get("reasoning_content")
             # A literal closing tag at the start of structured reasoning can look like an empty block.
-            think_end = (
-                _empty_think_region_end(rendered_text, content_start, span_end)
-                if ignore_empty_think
-                and dialect is _CHATML
-                and not (mask_reasoning and reasoning and reasoning.strip())
-                else -1
-            )
+            think_end = -1
+            if dialect is _CHATML and not (mask_reasoning and reasoning and reasoning.strip()):
+                if ignore_empty_think:
+                    think_end = _empty_think_region_end(rendered_text, content_start, span_end)
+                elif extra_kwargs.get("enable_thinking") is False and msg_idx:
+                    # Custom ChatML templates can ignore enable_thinking. Only exclude an exact prompt suffix.
+                    for prefix in (_NON_THINKING_PREFIX, "<think></think>"):
+                        if not rendered_text.startswith(prefix, content_start):
+                            continue
+                        prompt = tokenizer.apply_chat_template(
+                            msgs[:msg_idx],
+                            tools=sample.tools,
+                            tokenize=False,
+                            **{**extra_kwargs, "add_generation_prompt": True},
+                        )
+                        if prompt.endswith(header + prefix):
+                            think_end = content_start + len(prefix)
+                        break
             if think_end >= 0:
                 # empty `<think>…</think>` region (plus trailing whitespace)
                 # stays out of the loss.
                 mask_start = think_end
             elif mask_reasoning and dialect is _CHATML:
                 mask_start = _reasoning_region_end(rendered_text, content_start, span_end, reasoning)
+            elif mimo_template and rendered_text.startswith(_THINK_OPEN_TAG, content_start):
+                # Thinking mode generates the opener. Chat mode prefills the entire empty block.
+                if extra_kwargs.get("enable_thinking") is False:
+                    mask_start = _reasoning_region_end(rendered_text, content_start, span_end, reasoning)
             elif dialect.think_open is not None and rendered_text.startswith(dialect.think_open, content_start):
                 if dialect.think_close is None:
                     # ms-swift's Qwen3.8 ignore_empty_think policy learns the
@@ -1017,19 +1332,26 @@ def _project_char_mask(
     return torch.tensor(token_ids, dtype=torch.long), torch.tensor(loss_mask, dtype=torch.long)
 
 
-def _merge_per_sample_kwargs(sample: CanonicalSample, apply_chat_template_kwargs: dict | None) -> dict:
-    """Merge global apply_chat_template_kwargs with any per-sample override in
-    ``sample.metadata['apply_chat_template_kwargs']``. Per-sample wins.
-
-    Mirrors the pattern in ``relax/utils/data/data_utils.py`` so a sample can
-    override (e.g.) ``chat_template`` or ``enable_thinking`` on the fly. Most
-    callers leave this empty and rely on the launcher-supplied ``--apply-chat-
-    template-kwargs`` global.
-    """
-    per_sample = None
-    if sample.metadata is not None and isinstance(sample.metadata, dict):
-        per_sample = sample.metadata.get("apply_chat_template_kwargs")
-    return {**(apply_chat_template_kwargs or {}), **(per_sample or {})}
+def _merge_per_sample_kwargs(
+    sample: CanonicalSample,
+    apply_chat_template_kwargs: dict | None,
+    tokenizer: Any,
+    *,
+    thinking_key: str | None = None,
+) -> dict:
+    metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
+    per_sample = metadata.get("apply_chat_template_kwargs") or {}
+    dataset_kwargs = metadata.get("chat_template_kwargs")
+    if isinstance(dataset_kwargs, dict) and isinstance(dataset_kwargs.get("enable_thinking"), bool):
+        # MiMo's dataset flag overrides recipe defaults, but never an explicit row switch or alias.
+        template = per_sample.get("chat_template", (apply_chat_template_kwargs or {}).get("chat_template"))
+        if _is_mimo_chat_template(template or getattr(tokenizer, "chat_template", None)) and not any(
+            per_sample.get(key) is not None for key in THINKING_KEYS
+        ):
+            per_sample = {**per_sample, "enable_thinking": dataset_kwargs["enable_thinking"]}
+    return merge_chat_template_kwargs(
+        apply_chat_template_kwargs, per_sample, tokenizer=tokenizer, tools=sample.tools, thinking_key=thinking_key
+    )
 
 
 def _resolve_sft_template_kwargs(
@@ -1039,7 +1361,7 @@ def _resolve_sft_template_kwargs(
     apply_chat_template_kwargs: dict | None,
 ) -> TemplatePatchResult:
     """Merge template kwargs and apply the unique matching model adapter."""
-    merged = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
+    merged = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs, tokenizer)
     effective_template = merged.get("chat_template") or getattr(tokenizer, "chat_template", None)
     return apply_chat_template_patchers(
         sample,
@@ -1197,7 +1519,9 @@ def render_with_loss_mask(
             raise ValueError("Reasoning masking is unsupported with raw-text concatenation")
         return _render_raw_text_concat(sample, tokenizer=tokenizer)
     if qwen4_chat_encoder(tokenizer) is not None:
-        kwargs = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
+        kwargs = _merge_per_sample_kwargs(
+            sample, apply_chat_template_kwargs, tokenizer, thinking_key="enable_thinking"
+        )
         if kwargs.pop("add_generation_prompt", False):
             raise ValueError("Qwen4 SFT expects complete messages, without a generation prompt")
         last_round = _last_round_learn_indices(sample) if last_turn_only else None
@@ -1287,6 +1611,29 @@ def render_with_loss_mask(
     )
 
 
+def _prepare_sft_chat(
+    sample: CanonicalSample,
+    *,
+    tokenizer: Any,
+    apply_chat_template_kwargs: dict | None,
+    last_turn_only: bool,
+) -> tuple[list[dict[str, Any]], dict]:
+    """Prepare SFT history and template options for training or prediction."""
+    patch_result = _resolve_sft_template_kwargs(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+    )
+    return _prepare_chat_messages(
+        sample,
+        patch_result.kwargs,
+        last_turn_only=last_turn_only,
+        normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
+        normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
+        normalize_mimo_reasoning=_is_mimo_chat_template(patch_result.template),
+    )
+
+
 def render_to_text(
     sample: CanonicalSample,
     *,
@@ -1306,21 +1653,36 @@ def render_to_text(
         return tokenizer.apply_chat_template(
             request["messages"], tools=request["tools"], tokenize=False, **request["kwargs"]
         )
-    patch_result = _resolve_sft_template_kwargs(
+    messages, template_kwargs = _prepare_sft_chat(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
-    )
-    messages, template_kwargs = _prepare_chat_messages(
-        sample,
-        patch_result.kwargs,
         last_turn_only=last_turn_only,
-        normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
-        normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
     )
     return tokenizer.apply_chat_template(
         messages,
         tools=sample.tools,
         tokenize=False,
         **template_kwargs,
+    )
+
+
+def align_glm_sft_media(
+    sample: CanonicalSample,
+    *,
+    tokenizer: Any,
+    apply_chat_template_kwargs: dict | None,
+    last_turn_only: bool,
+    rendered_text: str,
+) -> CanonicalSample:
+    if not has_reorderable_tool_media(sample):
+        return sample
+    messages, template_kwargs = _prepare_sft_chat(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+        last_turn_only=last_turn_only,
+    )
+    return align_glm_tool_media(
+        sample, messages, tokenizer=tokenizer, template_kwargs=template_kwargs, rendered_text=rendered_text
     )

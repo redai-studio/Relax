@@ -141,7 +141,7 @@ def _validate_linear_cp_mode(args: Namespace, config: Optional[object] = None) -
     model_config = config if config is not None else args
     mode = getattr(model_config, "linear_cp_mode", "chunkwise")
     allowed_modes = {"headwise", "chunkwise", "all_gather"}
-    if mode not in allowed_modes:
+    if (mode is not None or config is not None) and mode not in allowed_modes:
         raise ValueError(
             f"--linear-cp-mode must be one of {sorted(allowed_modes)!r}; got {mode!r}. Resolve 'auto' before construction."
         )
@@ -154,7 +154,7 @@ def _validate_linear_cp_mode(args: Namespace, config: Optional[object] = None) -
     cp_may_exceed_one = (
         getattr(args, "dynamic_context_parallel", False) or getattr(model_config, "context_parallel_size", 1) > 1
     )
-    if cp_may_exceed_one and getattr(args, "allgather_cp", False):
+    if cp_may_exceed_one and args.allgather_cp:
         raise ValueError(
             "GDN CP requires zig-zag THD packing in every linear_cp_mode; --allgather-cp uses "
             "contiguous per-rank packing and is incompatible with GDN CP>1. --allgather-cp is a "

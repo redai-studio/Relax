@@ -105,7 +105,7 @@ trial YAML 读取 recipe 参数。脚本文件名保留历史名称，实际拓�
 | 配置                     | 默认入口 | P/D 引擎 | rollout / 总 GPU | prompt 组 × group_size | Runtime / Prepare | 逻辑 Session 上限 | TQ 单元 |
 | ------------------------ | -------- | -------- | ---------------- | ---------------------- | ----------------- | ----------------- | ------- |
 | `scripts/trial_104.yaml` | 默认     | 2P3D     | 40 / 104         | 32 × 16 = GBS512       | 32 / 2            | 544               | 13      |
-| `scripts/trial_192.yaml` | 显式选择 | 8P8D     | 128 / 192        | 64 × 8 = GBS512        | 128 / 8           | 1088              | 24      |
+| `scripts/trial_192.yaml` | 显式选择 | 8P8D     | 128 / 192        | 64 × 16 = GBS1024      | 80 / 4            | 1344              | 24      |
 
 两份 P/D YAML 都使用 TP8、Attention DP2、Prefill HiCache 144 GB/rank、
 Decode HiCache 128 GB/rank。这里 GB 为十进制，单个 rank 的预算由 KV、Mamba 和
@@ -117,7 +117,7 @@ Decode KV 保持 FP8，默认不启用 L3，P→D 使用 Mooncake RDMA。
 本脚本显式开启 GDN stable softplus、Prefill BF16 beta 与 coherent fullcore 路径（`RELAX_GDN_STABLE_SOFTPLUS=1`、`RELAX_GDN_PREFILL_BETA_BF16=1`、`RELAX_GDN_PREFILL_FULLCORE=1`；fullcore 要求 beta 同时开启），并开启 PLE FP32 gate、HC fixed down 和 MCore weighted activation（`RELAX_QWEN38_PLE_MCORE_GATE=1`、`RELAX_QWEN38_HC_FIXED_DOWN=1`、`RELAX_MOE_MCORE_WEIGHTED_ACTIVATION=1`）。这些开关经 Ray runtime env 和 worker 传播名单传入实际推理进程。HC precision scope 保持 `both`，旧 HC / routed / shared 匹配分支保持关闭；attention TP FP32 reduction 默认关闭（`RELAX_SG_ATTN_TP_FP32_REDUCE=0`）。
 
 `config.yaml` 的 `claude_code.max_context_tokens` 设为 131072，脚本统一用于训练、
-rollout 和 SGLang context length。每次更新收集所选 trial 对应的完整有效组，共 512 个逻辑训练样本。
+rollout 和 SGLang context length。每次更新收集所选 trial 对应的完整有效组，104 卡为 512、192 卡为 1024 个逻辑训练样本。
 `--dynamic-sampling-filter-path examples.claude_code_harbor.filters.check_outcome_reward_nonzero_std`
 过滤零方差组（全成功或全失败），由现有流水线继续补采；被拒绝的组不占训练批次名额。
 过滤器读取导出的 `outcome_reward` metadata，兼容同一 Session 的多个导出。
@@ -125,19 +125,19 @@ SC advantage 只减组内均值，不除以标准差，也不拒绝组；移除�
 
 R3 路由回放默认开启，全局预算固定为 512 GiB（`RELAX_REPLAY_CAPACITY_MB=524288`），
 由 trial 指定的 13 或 24 个 TQ 存储单元分担，不是每个单元各有 512 GiB。
-使用当前仓库构建的 TransferQueue（当前为 `0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready2`），
-以包含稀疏 readiness 扫描修复；仅更新共享 Relax 源码不会更新镜像内的 TQ 包。
+使用当前仓库构建的 TransferQueue（当前为 `0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4.replayack3`），
+以支持稀疏 readiness 扫描、CLEAR_META 增量 shape 清理及 R3 写入 ACK 恢复。仅更新共享 Relax 源码不会更新镜像内的 TQ 包。
 TQ 按行索引分片并使用 Ray `SPREAD` 放置；启动后核对实际宿主和 NUMA 内存余量，
 因为分片不保证各单元字节数相等，`SPREAD` 也不是硬性的一节点一单元约束。
 
-104 卡配置为 Runtime32 / Prepare2，192 卡配置为 Runtime128 / Prepare8；
+104 卡配置为 Runtime32 / Prepare2，192 卡配置为 Runtime80 / Prepare4；
 `AGENTIC_CONCURRENCY` 由两者之和派生，不在 YAML 重复设置。
 Runtime 只计算已放行且尚未完成的组，Prepare、Reward 和完成缓冲不计入 Runtime 目标。
 组完成或受控失败后补位；每个训练 batch 收集 trial 对应数量的完整有效组，
 未完成组和 FIFO 完成缓冲交给后续 batch。
 
 Runtime、Reward、完成缓冲和在途交付共同使用有界输出预算：104 卡为 `32 + 32 = 64` 组，
-192 卡为 `128 + 64 = 192` 组；驻留上限分别为 34 和 136。
+192 卡为 `80 + 64 = 144` 组；驻留上限分别为 34 和 84。
 普通 batch 边界在 TQ 和 staleness 条件允许时保持生成开启；权重更新、`max_staleness=2`、
 下游背压和最终收尾仍会限制补位或暂停。最后一个 batch 和 final backfill 只补足训练欠账。
 未设置 `--agentic-runtime-groups` 的其他 recipe 保持原调度行为。
@@ -212,7 +212,7 @@ bash examples/claude_code_harbor/scripts/start.sh
 ```
 
 该示例保留 104 卡拓扑和 group_size16，每步 2 组、GBS32；若改为复制 `trial_192.yaml`，
-则保留 192 卡拓扑和 group_size8、GBS16。无需 oversampling 配置。
+则保留 192 卡拓扑和 group_size16、GBS32。无需 oversampling 配置。
 验收应确认至少完成 2 次真实 optimizer update、Harbor 评分、权重同步，以及新实验目录成功写入
 checkpoint。正式运行重新选择原 trial：默认 200 step，每 20 step 保存，最多保留 2 个 actor checkpoint。
 
@@ -239,9 +239,9 @@ GPU 占卡进程由外部实验运维流程管理，按集群约定在运行前�
 可保留较大的逻辑 Group 窗口，同时单独限制每节点实际运行的 Harbor trial。
 
 两份 trial 均设置 `HARBOR_SESSION_CAPACITY_PER_NODE=56`，通过 `session_command.py`
-限制每节点最多 56 个物理 Session。任务先在节点本地 FIFO 中等候，获得槽位后才启动原有
+限制每节点同时授予最多 56 个 Session 槽位。任务先在节点本地 FIFO 中等候，获得槽位后才启动原有
 Harbor agent。设为 0 可关闭物理池并使用原入口；逻辑 Group 窗口由上述参数单独控制。
-每个 Session 物理资源释放后即可归还槽位，不等待其同组其他 Session 结束。Train 和 Eval
+每个 Session 确认物理资源释放后即可正常归还槽位，不等待其同组其他 Session 结束。Train 和 Eval
 共享同一节点池，Prepare 中已启动的 trial 也占物理槽位。启动监视器分别限制
 排队到物理槽位授予为 1800 秒、获得槽位到首个可用 IR 注册为 1800 秒，
 从 Session 启动监视器开始到首个 IR 注册的总上限为 3600 秒。
@@ -253,21 +253,22 @@ Harbor agent。设为 0 可关闭物理池并使用原入口；逻辑 Group 窗�
 `agentic/startup/first_ir_waiting_max_s`、超时计数和节点 pending 数检查实际等待。
 
 配额和 Runtime / Prepare 组数在所选 trial 的 `env` 中修改。例如，以下入口使用
-`trial_192.yaml` 的 Runtime128 / Prepare8 和每节点 56 槽：
+`trial_192.yaml` 的 Runtime80 / Prepare4 和每节点 56 槽：
 
 ```bash
 TRIAL_CONFIG=examples/claude_code_harbor/scripts/trial_192.yaml \
 bash examples/claude_code_harbor/scripts/start.sh
 ```
 
-56 是本 recipe 的配额，尚未证明适合任意节点和任务。当前 SessionShard 可能只分布在部分 Ray 节点；
-先核对实际宿主数量、每节点 CPU／祖先 cgroup 内存余量、任务峰值及 P/D HiCache。
+56 是本 recipe 的配额，尚未证明适合任意节点和任务。两份 trial 分别显式设置 13 / 24 个 SessionShard，
+按存活 GPU worker 一台一个硬绑定，并在启动时校验实际宿主完整覆盖；节点数不匹配即拒绝启动。
+仍需核对每节点 CPU／祖先 cgroup 内存余量、任务峰值及 P/D HiCache。
 预启动的 Prepare 也会等待首个模型请求，不能让它耗尽某个宿主的全部物理槽位。
-两份生产 trial 保持各自的 group_size、GBS512、SC、128K、decode FP8 KV 和 P/D 拓扑。
+两份生产 trial 都使用 group_size16，GBS 分别为 512 / 1024；SC、128K、decode FP8 KV 和各自 P/D 拓扑保持不变。
 
 池状态位于节点本地 `${HARBOR_SIF_CACHE_ROOT}/session-pools/<run-scope-hash>/`，
 作用域由本轮 submission ID 传入；所有参与进程必须使用相同配额。
-槽位复用要求现有 `ResourceReleaseGuard` 对精确 Session/nonce 发布 `released`：
+正常槽位复用由现有 `ResourceReleaseGuard` 对精确 Session/nonce 发布 `released`：
 已确认独立 supervisor 退出，且其 subreaper 通过 `waitpid` 的 `ECHILD` 确认全部后代已回收。
 清理凭据还须匹配 Session、nonce、启动 attempt 和 supervisor PID；根进程退出、超时或逻辑完成不能替代证明。
 释放链路不读取 cgroup 文件；CPU／内存／PID 限额仍由 Apptainer 执行。
@@ -275,8 +276,14 @@ Agent 入口先持有资源证明，再由唯一 Environment 接管；在 Admiss
 环境的阶段失败，也会发布未分配资源的释放证明。IPC 收到 owner 校验后的 `release_ack`
 才删除 Session 目录；断连不代表确认，未确认的凭据与诊断保留。该 ACK 使用独立的 v3
 Launcher 协议和 socket 命名空间，不与运行中的旧 Launcher 混用。
-清理不确定时槽位保持隔离，不因 TTL 自动回收，也不撤销已成功导出的结果；应检查相应
-资源证明和诊断文件，而不是删除活跃池状态。新代码应先在真实 Harbor 沙箱验证该释放链，
+清理预算固定为内部 20 秒（TERM 10 秒、KILL 后 5 秒、剩余时间处理收养后代），adapter 等待 25 秒。
+清理不确定时先隔离 60 秒；之后在原 owner 已退出且槽位锁空闲的条件下，后续申请自动归还该
+槽位配额。旧记录缺少隔离时间时，从首次发现开始计满 60 秒。计时使用同 boot 的单调时钟，
+不增加配置项、定时服务或清理重试。活 owner、锁仍占用或身份读取不明时不强退。
+这种到期回收不代表物理资源已确认释放；原 `unknown` 凭据保留，池状态的 `forced_reclaims`
+保存旧 owner 和回收原因，明确标记 `physical_release_confirmed=false`，不替代核心的回执或 ACK。
+该策略接受残留资源叠加占用的风险，也不撤销已成功导出的结果；应检查资源证明和诊断文件，
+而不是删除活跃池状态。新代码应先在真实 Harbor 沙箱验证该释放链，
 再验收完整训练步、权重同步和有效组吞吐；CPU 槽位测试不代表端到端提速。
 
 `session_least_load` 独立管理 Router 路由绑定，Session 结束时释放该绑定；Router 的 seal ACK

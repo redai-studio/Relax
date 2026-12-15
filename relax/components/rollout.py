@@ -361,7 +361,7 @@ class Rollout(Base):
         self._eval_draining = False
         self.status = "running"
 
-        self._sglang_base_url: Optional[str] = None
+        self._sglang_base_urls: dict[str | None, str] = {}
         self._proxy_client: Optional[httpx.AsyncClient] = None
 
         # Wired by controller in colocate: rollout must wait for all sharing
@@ -761,6 +761,11 @@ class Rollout(Base):
             raise HTTPException(
                 status_code=409, detail="The Controller owns recovery while component recovery is enabled."
             )
+        if state_name := getattr(self.config, "_genrm_rollout_state_name", None):
+            from relax.distributed.ray.judge_weight_state import get_judge_weight_state
+
+            state = get_judge_weight_state(state_name)
+            await asyncio.wait_for(state.begin_update.remote(), timeout=self.config.rollout_http_timeout)
         self._logger.info("Recovering rollout engines")
         await self.rollout_manager.recover_rollout_engines.remote()
         return {"status": "ok"}
@@ -976,33 +981,32 @@ class Rollout(Base):
             )
         return self._proxy_client
 
-    async def _ensure_sglang_base_url(self) -> str:
-        if self._sglang_base_url is not None:
-            return self._sglang_base_url
-        addr = await self.rollout_manager.get_router_address.remote()
-        router_ip, router_port = addr.get("router_ip"), addr.get("router_port")
-        if not router_ip or not router_port:
-            raise HTTPException(
-                status_code=503,
-                detail="SGLang router is not available. No router_ip/router_port found on RolloutManager.",
-            )
-        self._sglang_base_url = f"http://{_wrap_ipv6(router_ip)}:{router_port}"
-        self._logger.info(f"Resolved SGLang router URL: {self._sglang_base_url}")
-        return self._sglang_base_url
-
-    async def _get_sglang_url(self, path: str) -> str:
-        base = await self._ensure_sglang_base_url()
-        return f"{base}{path}"
+    async def _get_sglang_url(self, path: str, *, model_name: str | None = "default") -> str:
+        if model_name not in self._sglang_base_urls:
+            addr = await self.rollout_manager.get_router_address.remote(model_name=model_name)
+            router_ip, router_port = addr.get("router_ip"), addr.get("router_port")
+            if not router_ip or not router_port:
+                raise HTTPException(
+                    status_code=503,
+                    detail="SGLang router is not available. No router_ip/router_port found on RolloutManager.",
+                )
+            base = f"http://{_wrap_ipv6(router_ip)}:{router_port}"
+            self._sglang_base_urls[model_name] = base
+            self._logger.info(f"Resolved SGLang router URL for {model_name!r}: {base}")
+        return f"{self._sglang_base_urls[model_name]}{path}"
 
     @app.post("/v1/chat/completions")
-    async def chat_completions(self, request: Request):
+    async def chat_completions(self, request: Request, use_policy_model: bool = False):
         body = await request.body()
         try:
             payload = ChatCompletionRequest.model_validate_json(body)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Invalid request body: {e}")
 
-        sglang_url = await self._get_sglang_url("/v1/chat/completions")
+        # A policy request selects the first deployment, independently of the OpenAI model alias.
+        sglang_url = await self._get_sglang_url(
+            "/v1/chat/completions", model_name=None if use_policy_model else "default"
+        )
         client = self._get_proxy_client()
 
         if payload.stream:

@@ -120,11 +120,48 @@ def test_prepare_cli_retains_long_rows_without_a_model(tmp_path, prepare, archiv
     assert long["messages"][3]["content"] == "long observation " * 40000
     assert all(Path(path).is_file() for row in prepared for path in row["images"])
     assert [m["role"] for m in long["messages"]] == ["system", "user", "assistant", "tool", "assistant"]
+    assert long["messages"][2] == {"role": "assistant", "content": rows[0]["conversations"][1]["value"]}
     assert isinstance(long["tools"], list)
     manifest = json.loads((output / "manifest.json").read_text())
     assert manifest["max_length"] is None and manifest["rejected_count"] == 0
     assert len(list((output / "images").glob("*.png"))) == 24
     assert (domain / "images").exists() is not archived
+
+
+def test_structured_trajectory_keeps_preamble_tool_results_and_image_order(tmp_path, prepare):
+    for name, color in (("first", "red"), ("second", "blue")):
+        Image.new("RGB", (32, 32), color).save(tmp_path / f"{name}.png")
+    row = {
+        "system": "Use tools.",
+        "conversations": [
+            {"from": "human", "value": "<image>question"},
+            {
+                "from": "gpt",
+                "value": '<think>Look up.</think><tool_call>{"name":"search","parameters":{"q":"a"}}</tool_call>',
+            },
+            {"from": "observation", "value": "<image> <think>quoted text</think>"},
+            {"from": "gpt", "value": "Found. <think>Check.</think>\n<response>A</response>"},
+        ],
+        "images": ["first.png", "second.png"],
+        "tools": [],
+    }
+    raw = prepare.normalize(row, tmp_path, tmp_path, "fvqa")
+    result = prepare.normalize(row, tmp_path, tmp_path, "fvqa", structured_messages=True)
+    assert result["id"] == raw["id"]
+    assert result["metadata"] == raw["metadata"]
+    assert result["images"] == raw["images"]
+    with Image.open(result["images"][0]) as first, Image.open(result["images"][1]) as second:
+        assert (first.getpixel((0, 0)), second.getpixel((0, 0))) == ((255, 0, 0), (0, 0, 255))
+    assert result["messages"][2:] == [
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "Look up.",
+            "tool_calls": [{"type": "function", "function": {"name": "search", "arguments": {"q": "a"}}}],
+        },
+        {"role": "tool", "content": "<image> <think>quoted text</think>"},
+        {"role": "assistant", "content": "Found. \n<response>A</response>", "reasoning_content": "Check."},
+    ]
 
 
 def test_zip_and_file_images_have_identical_normalized_pixels(tmp_path, prepare):

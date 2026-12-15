@@ -98,6 +98,9 @@ def validate_recipe_identity(
         saved_identity = json.loads(manifest.read_text())
         if identity.get("profile") and saved_identity.get("profile"):
             saved_identity["extra_args"] = _without_save_interval(saved_identity.get("extra_args", []))
+            if saved_identity["profile"].get("backend_profile") == "mok-bf16-ddp":
+                # Earlier DDP recipes recorded an unused LCE environment variable.
+                saved_identity["profile"].get("features", {}).pop("RELAX_SFT_FUSED_LCE_CHUNK_SIZE", None)
         if saved_identity != identity:
             raise ValueError(
                 "Resume recipe differs from the saved configuration; keep context length, data and training settings unchanged"

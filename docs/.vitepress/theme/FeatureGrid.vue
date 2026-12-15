@@ -151,7 +151,7 @@ function featureHref(feature: Feature): string | undefined {
 }
 
 .feature-card {
-  background: rgba(19, 19, 22, 0.6);
+  background: var(--home-surface);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   padding: 32px;
@@ -165,12 +165,12 @@ function featureHref(feature: Feature): string | undefined {
 }
 
 .feature-card[href]:focus-visible {
-  outline: 2px solid #e8384a;
+  outline: 2px solid var(--home-accent);
   outline-offset: 4px;
 }
 
 .feature-card:hover {
-  background: rgba(31, 31, 35, 0.8);
+  background: var(--home-hover);
   transform: translateY(-5px);
 }
 
@@ -191,12 +191,12 @@ function featureHref(feature: Feature): string | undefined {
 
 .feature-icon--primary {
   background: rgba(232, 56, 74, 0.1);
-  color: #e8384a;
+  color: var(--home-accent);
 }
 
 .feature-icon--tertiary {
   background: rgba(189, 162, 255, 0.1);
-  color: #bda2ff;
+  color: var(--home-purple);
 }
 
 .feature-title {
@@ -204,14 +204,14 @@ function featureHref(feature: Feature): string | undefined {
   font-size: 1.2rem;
   font-weight: 700;
   margin-bottom: 12px;
-  color: #f0edf1;
+  color: var(--home-text);
 }
 
 .feature-desc {
   font-family: "Manrope", sans-serif;
   font-size: 0.875rem;
   line-height: 1.6;
-  color: #acaaae;
+  color: var(--home-muted);
   margin: 0;
 }
 </style>

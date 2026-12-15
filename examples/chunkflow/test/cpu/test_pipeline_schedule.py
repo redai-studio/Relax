@@ -217,6 +217,8 @@ def test_executor_routes_planned_shapes_for_ragged_units(monkeypatch, stage, kee
         monkeypatch.setenv("RELAX_CHUNKFLOW_PARENT_WINDOW", str(parent_window))
     config = SimpleNamespace(
         variable_seq_lengths=True,
+        pipeline_p2p_fixed_shape=False,
+        pipeline_model_parallel_size=4,
         batch_p2p_comm=True,
         sequence_parallel=True,
         hidden_size=4,
@@ -396,6 +398,7 @@ def test_single_stage_prepacked_step_preserves_scaled_gradients(monkeypatch, kee
     args = SimpleNamespace(
         chunkflow_chunk_size=128,
         chunkflow_keep_last_k=keep_last_k,
+        chunkflow_pack_policy="staggered",
         data_pad_size_multiplier=128,
         qkv_format="thd",
         allgather_cp=False,
