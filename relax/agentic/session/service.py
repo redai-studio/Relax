@@ -82,6 +82,7 @@ from relax.utils.agentic_obs.writers import best_effort
 from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.http_utils import is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
+from relax.utils.megatron_peft_utils import is_lora_adapter_mode
 from relax.utils.types import WeightVersionSpan, get_spec_token_counts
 
 
@@ -3177,6 +3178,14 @@ class AgenticSessionShard:
                         observation_attempt = (
                             observation.begin_attempt(ir.request_id, ir.rollout_id) if observation else None
                         )
+                        # Allocate the span ordinal before dispatch, at the same
+                        # point the observation timeline numbers this attempt.
+                        # A router 503 retry then yields timeline [(0, failed),
+                        # (1, completed)] for the same request, and the committed
+                        # span must say attempt 1 — reading a post-result counter
+                        # would attribute the kept tokens to the failed attempt.
+                        attempt_seq = ir.weight_version_attempt_count
+                        ir.weight_version_attempt_count += 1
                         try:
                             result = await self._generation_backend.generate(
                                 input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
@@ -3206,6 +3215,15 @@ class AgenticSessionShard:
                             if session.lora_binding is not None:
                                 result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
                                 result.meta_info["weight_version"] = str(session.lora_binding.version_id)
+                            elif is_lora_adapter_mode(self.args):
+                                # Traditional adapter mode sends no ``lora_path``, so
+                                # SGLang 0.5.21 serves the frozen base for this request
+                                # while the engine's counter still advances with every
+                                # adapter publish. That counter cannot prove this request
+                                # used the adapter, so the span version must stay unknown;
+                                # the engine's own label is kept for diagnostics only.
+                                result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
+                                result.meta_info["weight_version"] = None
                             if observation is not None:
                                 # Count each returned delta before cleanup or a
                                 # superseding generation gate can discard it.
@@ -3355,7 +3373,7 @@ class AgenticSessionShard:
             ir.runner_task = None
             ir.backend_started = False
             try:
-                self._apply_generate_result(ir, result, session=session)
+                self._apply_generate_result(ir, result, session=session, attempt_seq=attempt_seq)
                 finish_type = result.finish_type
                 if _last_token_is_stop_token(
                     token_ids=result.new_tokens,
@@ -3430,9 +3448,19 @@ class AgenticSessionShard:
         result: Any,
         *,
         session: _SessionRecord | None = None,
+        attempt_seq: int | None = None,
     ) -> None:
-        """Accumulate one backend attempt on the stable IR ref."""
+        """Accumulate one backend attempt on the stable IR ref.
 
+        ``attempt_seq`` is the ordinal allocated at dispatch (before
+        ``generate``), so the span names the attempt the result came from even
+        after a router 503 retry. ``None`` (direct callers and older tests)
+        allocates one here for compatibility.
+        """
+
+        if attempt_seq is None:
+            attempt_seq = ir.weight_version_attempt_count
+            ir.weight_version_attempt_count += 1
         token_start = len(ir.pending_token_delta)
         ir.pending_token_delta.extend(result.new_tokens)
         token_end = len(ir.pending_token_delta)
@@ -3453,10 +3481,9 @@ class AgenticSessionShard:
                     version=str(weight_version) if weight_version is not None else None,
                     token_start=token_start,
                     token_end=token_end,
-                    attempt_seq=ir.weight_version_attempt_count,
+                    attempt_seq=attempt_seq,
                 )
             )
-        ir.weight_version_attempt_count += 1
         self._accumulate_request_meta(ir, meta_info=result.meta_info)
         if replay_manager.replay_data_manager.uses_references and replay_manager.rollout_kinds(self.args):
             if session is not None and session.group.rollout_mode == "train":
@@ -3712,12 +3739,20 @@ class AgenticSessionShard:
         finalize_arrive_at = time.time()
         outcome: _SessionResultPayload
         failure = None
-        completion_version = await self._completion_weight_version(session)
+        # Close the Session's commit window before the stamp query: the query
+        # is a bounded await, and while it is in flight a late reply (an agent
+        # exiting on the first round's result while the second round's response
+        # lands) must be rejected by the existing ``is_current`` checks rather
+        # than being able to commit into the Forest past the finalize marker.
+        # The finalize timestamps still bracket the whole window: the stamp
+        # query sits between them on the same path.
         async with session.lock:
             finalize_lock_acquired_at = time.time()
             if session.phase is not SessionPhase.ACTIVE:
                 return
             session.phase = SessionPhase.FINALIZING
+        completion_version = await self._completion_weight_version(session)
+        async with session.lock:
             try:
                 output = cast(SessionResources, session.resources).process.output
                 # The completion stamp rides with the finalize timestamps: both
@@ -3757,10 +3792,11 @@ class AgenticSessionShard:
     async def _completion_weight_version(self, session: _SessionRecord) -> str | None:
         """Confirmed release read where the completion marker meets the ledger.
 
-        Read once at the start of finalize — the point on the completion path
-        closest to the completion event itself — and only from a publication
-        ledger carrying confirmed releases in the same version-id space the
-        span labels use. On the managed LoRA path that ledger is the runtime's
+        Read once after the Session's commit window is closed (FINALIZING) —
+        the point on the completion path closest to the completion event itself
+        — and only from a publication ledger carrying confirmed releases in the
+        same version-id space the span labels use. On the managed LoRA path
+        that ledger is the runtime's
         ``default_version`` (``LoRAVersionManager.commit`` advances it, and
         only then), so a release that landed while the Session's last tool call
         was still returning is included. The finalize marker arrives at the

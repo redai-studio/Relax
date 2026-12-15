@@ -18,6 +18,7 @@ from relax.agentic.session.service import (
     AgenticSessionShard,
     GroupOwnership,
     ResidentGroup,
+    SessionPhase,
     _SessionRecord,
     _SessionResultCell,
 )
@@ -186,3 +187,84 @@ async def test_cancelled_ir_spans_never_reach_any_stream():
             assert node.weight_version_spans == committed_spans
         else:
             assert node.weight_version_spans == []
+
+
+async def test_late_reply_during_finalize_query_is_rejected_by_finalizing_phase():
+    """The completion-stamp query must not keep the Session's commit window
+    open.
+
+    owner (yuanlehome, 2026-12-14, P1): while ``_finalize_terminal_session`` was
+    awaiting the bounded stamp RPC the Session stayed ACTIVE, so a second round's
+    response landing during that wait still passed ``is_current`` and committed
+    into the Forest — with observation on, the export could flip from the agent's
+    truncated first-round outcome to ``completed`` with the second round's tokens.
+    The window must close (FINALIZING) before the query goes out, under the lock.
+
+    Reproduces the owner's controlled interleaving: the stamp query hangs at a
+    gate while the late reply runs the real result-processing path; with the fix
+    it is rejected, and the exported token/mask/final state are identical with
+    observation on or off.
+    """
+    shard, _group, session, ir = _router_recovery_shard()
+    shard.args.agentic_reasoning_parser = None
+    shard.args.agentic_tool_call_parser = None
+    shard._generation_backend = SimpleNamespace(tokenizer=helpers.FakeTokenizer())
+    forest, observation = helpers.forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    session.forest = forest
+    ir.parent_state_hash = observation.state_hash
+    ir.pending_token_delta = []
+    shard._apply_generate_result(ir, _result([97], "stop", "2"))
+    ir.pending_status = "completed"
+    shard._terminal_response_locked(session=session, ir=ir, finish_type="stop")
+    leaf = session.resp_state_hash_by_request_id[ir.request_id]
+
+    # The stamp RPC hangs at a gate while finalize is inside it.
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hanging_status():
+        entered.set()
+        await release.wait()
+        return {}
+
+    shard._trajectory_recorder = SimpleNamespace(enabled=True)
+    shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=hanging_status))
+
+    async def publish_only(session, outcome, failure=None):
+        # This fixture has no agent process; the publish-once edge is what the
+        # assertions read, and cleanup plumbing is covered elsewhere.
+        session.result_cell.publish(outcome)
+
+    shard._finish_session = publish_only
+    finalize_task = asyncio.ensure_future(shard._finalize_terminal_session(session))
+    await asyncio.wait_for(entered.wait(), 2)
+
+    # The commit window is provably closed while the query is in flight.
+    async with session.lock:
+        assert session.phase is SessionPhase.FINALIZING
+
+    # A late second-round reply lands on the stable IR ref: the real result
+    # path must reject it instead of committing it into the Forest. The
+    # rejection lives in the ``is_current`` gate of the runner result path,
+    # which owns the only call into ``_apply_generate_result``; drive that
+    # real path so the phase check itself is what is under test.
+    committed_spans = list(ir.pending_weight_version_spans)
+    ir.runner_task = asyncio.current_task()
+    session.live_irs.add(ir)
+    rejected = await shard._run_ir(session, ir)
+    assert rejected is None  # the runner bailed at its phase check
+    assert ir.pending_weight_version_spans == committed_spans  # nothing new accepted
+
+    release.set()
+    await asyncio.wait_for(finalize_task, 2)
+    node = session.forest.nodes_by_hash[leaf]
+    # Observation stays off in this shard; the export is the first-round outcome
+    # either way: one truncated turn, mask [1], and the terminal export carried it.
+    assert ir.pending_status == "completed" and ir.pending_token_delta == [97]
+    assert node.weight_version_spans == [WeightVersionSpan(version="2", token_start=0, token_end=1, attempt_seq=0)]
+    assert session.result_cell.terminal  # the finalize outcome was published

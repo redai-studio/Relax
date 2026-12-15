@@ -294,6 +294,74 @@ async def test_apply_generate_result_records_unknown_version_as_none():
     assert ir.pending_weight_version_delta == []
 
 
+async def test_traditional_adapter_mode_does_not_claim_the_engine_version():
+    """Unmanaged adapter mode sends no ``lora_path``, so the engine's counter
+    cannot prove this request used the adapter.
+
+    owner (yuanlehome, 2026-12-14, P1): ``--use-agentic-rollout`` with
+    ``--lora-adapter-mode`` but no managed binding builds the request without
+    ``lora_path``, so SGLang 0.5.21 serves the frozen base while the engine's
+    weight counter still advances on every adapter publish. Stamping the span
+    with that counter would attribute base-generated tokens to the new policy
+    and read lag 0 for them. The span must record ``None`` (unknown), while the
+    engine's own label stays available as ``engine_weight_version``.
+    """
+    shard, _group, session, ir = _router_recovery_shard()
+    shard.args.lora_adapter_mode = True
+    shard.args.agentic_reasoning_parser = None
+    shard.args.agentic_tool_call_parser = None
+    shard._generation_backend = SimpleNamespace(tokenizer=helpers.FakeTokenizer())
+
+    async def generate(**_kwargs):
+        return _result([97], "stop", "2")
+
+    shard._generation_backend.generate = generate
+
+    forest, observation = helpers.forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    session.forest = forest
+    ir.parent_state_hash = observation.state_hash
+    ir.pending_token_delta = []
+
+    task = asyncio.create_task(shard._run_ir(session, ir))
+    ir.runner_task = task
+    await task
+
+    assert session.lora_binding is None  # unmanaged: no adapter binding exists
+    assert ir.latest_backend_meta.get("engine_weight_version") == "2"
+    assert ir.latest_backend_meta.get("weight_version") is None
+    assert ir.pending_weight_version_spans == [
+        WeightVersionSpan(version=None, token_start=0, token_end=1, attempt_seq=0)
+    ]
+
+
+async def test_managed_binding_still_claims_the_publisher_version():
+    # The managed branch must keep stamping the confirmed publisher version.
+    shard, _group, session, ir = _router_recovery_shard()
+    from relax.engine.lora_versions.identity import VersionIdentity
+
+    shard.args.lora_adapter_mode = True
+    session.lora_binding = VersionIdentity(version_id=7, digest="0" * 64)
+    forest, observation = helpers.forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    session.forest = forest
+    ir.parent_state_hash = observation.state_hash
+    ir.pending_token_delta = []
+    ir.latest_backend_meta = {"weight_version": "7", "engine_weight_version": "mutable"}
+    shard._apply_generate_result(ir, _result([97], "stop", "7"))
+    assert ir.pending_weight_version_spans == [
+        WeightVersionSpan(version="7", token_start=0, token_end=1, attempt_seq=0)
+    ]
+
+
 async def test_apply_generate_result_skips_empty_attempts():
     shard, _group, session, ir = _router_recovery_shard()
     ir.pending_token_delta = []
@@ -397,3 +465,59 @@ async def test_committed_sample_keeps_an_unknown_terminal_attempt_unknown():
         WeightVersionSpan(version="1", token_start=0, token_end=1, attempt_seq=0),
         WeightVersionSpan(version=None, token_start=1, token_end=2, attempt_seq=1),
     ]
+
+
+async def test_router_503_retry_span_names_the_completed_attempt(monkeypatch):
+    """A retried attempt numbers its span with the dispatch ordinal.
+
+    owner (yuanlehome, 2026-12-14, P2): the observation timeline allocates an
+    attempt index on every entry into ``backend.generate`` (a 503 yields ``[(0,
+    failed), (1, completed)]``), but spans read a counter that only moved once
+    a result arrived — so the kept tokens were labeled attempt 0, the failed
+    one. The span must name attempt 1: allocated at dispatch, on the same path
+    the timeline numbers.
+    """
+    import httpx
+
+    shard, _group, session, ir = _router_recovery_shard()
+    shard.args.agentic_reasoning_parser = None
+    shard.args.agentic_tool_call_parser = None
+    shard._generation_backend = SimpleNamespace(tokenizer=helpers.FakeTokenizer())
+    forest, observation = helpers.forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    session.forest = forest
+    ir.parent_state_hash = observation.state_hash
+    ir.pending_token_delta = []
+
+    calls = []
+
+    async def generate(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            request = httpx.Request("POST", "http://router/generate")
+            raise httpx.HTTPStatusError(
+                "no workers",
+                request=request,
+                response=httpx.Response(503, request=request, json={"error": {"code": "no_available_workers"}}),
+            )
+        return _result([97], "stop", "3")
+
+    async def sleep(_seconds):
+        return None
+
+    shard._generation_backend = SimpleNamespace(generate=generate, tokenizer=helpers.FakeTokenizer())
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    task = asyncio.create_task(shard._run_ir(session, ir))
+    ir.runner_task = task
+    await task
+
+    assert len(calls) == 2  # the router rejection was retried once
+    assert ir.pending_weight_version_spans == [
+        WeightVersionSpan(version="3", token_start=0, token_end=1, attempt_seq=1)
+    ]
+    # The span ordinal matches the dispatch ordinal the timeline would see.
+    assert ir.weight_version_attempt_count == 2
