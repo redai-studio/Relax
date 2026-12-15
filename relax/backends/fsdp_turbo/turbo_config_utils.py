@@ -246,18 +246,17 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
 def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, native_cp: bool = False) -> None:
     """Reject unsupported FSDPTurbo plans.
 
-    Ulysses CP is SFT-only: Relax feeds whole batches and the model forward
-    must shard internally, either natively (``native_cp``) or via
-    ``module_patches``. Qwen4 SFT chunked projection also supports Ulysses,
-    with TP=1 and MTP disabled. GRPO, KCP and KV-allgather CP remain
-    unsupported.
+    SFT and packed GRPO feed whole batches. The model forward must shard
+    internally, either natively (``native_cp``) or via ``module_patches``.
+    Qwen4 chunked projection requires TP=1 and supports MTP for document
+    packing. KCP and KV-allgather CP remain unsupported.
     """
     distributed = config.distributed
     if int(getattr(distributed, "kda_p2p_parallel_size", 1) or 1) > 1:
         raise ValueError("fsdp_turbo does not support KDA P2P; keep distributed.kda_p2p_parallel_size=1.")
     if getattr(config.memory, "chunk_loss", False):
         if not (allow_cp or config.relax_performance.use_packing) or not native_cp:
-            raise ValueError("Relax chunk loss currently requires Qwen4 Exp SFT.")
+            raise ValueError("Relax chunk loss requires Qwen4 Exp SFT or packed GRPO.")
         if any(
             int(getattr(distributed, field, 1) or 1) != 1
             for field in (
@@ -267,8 +266,8 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
             )
         ):
             raise ValueError("Relax chunk loss requires TP=1 and supports only Ulysses CP.")
-        if int(getattr(config.model, "mtp_num_layers", 0) or 0):
-            raise ValueError("Relax chunk loss requires MTP disabled.")
+        if int(getattr(config.model, "mtp_num_layers", 0) or 0) and not config.relax_performance.use_packing:
+            raise ValueError("Without document packing, Relax chunk loss requires MTP disabled.")
     if not allow_cp:
         for field in ("data_parallel_size", "tensor_parallel_size"):
             if int(getattr(distributed, field, 1) or 1) != 1:

@@ -315,7 +315,8 @@ def test_sft_loss_uses_unpacked_forward_by_default():
 
 
 @pytest.mark.parametrize(("cp_size", "rank"), [(1, 0), (2, 0), (2, 1)])
-def test_grpo_empty_response_pack_backpropagates_zero(monkeypatch, cp_size, rank):
+@pytest.mark.parametrize("indices", [[0], [0, 2]])
+def test_grpo_empty_response_pack_backpropagates_zero(monkeypatch, cp_size, rank, indices):
     from relax.backends.fsdp_turbo import model_utils
 
     class TinyChunkedLM(nn.Module):
@@ -328,8 +329,11 @@ def test_grpo_empty_response_pack_backpropagates_zero(monkeypatch, cp_size, rank
             )
             self.logits = nn.Parameter(torch.zeros(2))
 
-        def forward(self, input_ids, attention_mask, sft_targets, sft_packing_layout, **kwargs):
-            targets = sft_packing_layout.shard(sft_targets, fill=-100)
+        def forward(self, input_ids, attention_mask, sft_targets, sft_packing_layout=None, **kwargs):
+            if sft_packing_layout is None:
+                targets = sft_targets.chunk(cp_size, dim=1)[rank]
+            else:
+                targets = sft_packing_layout.shard(sft_targets, fill=-100)
             return nn.functional.cross_entropy(
                 self.logits.expand(targets.numel(), -1), targets.flatten(), reduction="none"
             ).view_as(targets)
@@ -357,8 +361,10 @@ def test_grpo_empty_response_pack_backpropagates_zero(monkeypatch, cp_size, rank
         "advantages": [torch.empty(0), torch.ones(1)],
         "log_probs": [torch.empty(0), -torch.tensor([2.0]).log()],
     }
-    # The second pack contributes a token to the step, but this pack has none.
-    loss, _ = model_utils.grpo_microbatch_loss(model, args, data, [0], torch.device("cpu"), step_token_count=1)
+    # Sample 1 contributes a token to the step, but this microbatch has none.
+    for values in data.values():
+        values.append(values[0].clone() if torch.is_tensor(values[0]) else values[0])
+    loss, _ = model_utils.grpo_microbatch_loss(model, args, data, indices, torch.device("cpu"), step_token_count=1)
     torch.testing.assert_close(loss, torch.tensor(0.0))
     loss.backward()
     torch.testing.assert_close(model.logits.grad, torch.zeros(2))
@@ -425,3 +431,49 @@ def test_packed_forward_passes_non_unit_temperature_to_head():
     )
     assert result is hidden
     assert seen["temperature"] == 0.65
+
+
+def test_rl_singleton_uses_native_head_for_recompute_and_training():
+    from relax.backends.fsdp_turbo.model_utils import compute_rollout_log_probs
+    from relax.backends.fsdp_turbo.packed_rl import packed_response_log_probs
+
+    class NativeHead(nn.Module):
+        sft_chunk_rows = 2
+        config = SimpleNamespace(relax_performance=PerformanceConfig(use_packing=True))
+
+        def forward(self, input_ids, attention_mask, sft_targets, sft_temperature, **kwargs):
+            assert "sft_packing_layout" not in kwargs
+            torch.testing.assert_close(sft_targets, torch.tensor([[1, 0, 1]]))
+            if torch.is_grad_enabled():
+                torch.testing.assert_close(kwargs["labels"], input_ids)
+                torch.testing.assert_close(kwargs["mtp_loss_mask"], torch.tensor([[False, True, False, False]]))
+            else:
+                assert "labels" not in kwargs
+            return torch.tensor([[1.0, 2.0, 3.0]]) / sft_temperature
+
+    model = NativeHead()
+    data = dict(
+        tokens=[torch.tensor([0, 1, 0, 1])], total_lengths=[4], response_lengths=[2], loss_masks=[torch.tensor([1, 0])]
+    )
+    device = torch.device("cpu")
+    old = compute_rollout_log_probs(model, data, [[0]], device, temperature=0.5)
+    new, _ = packed_response_log_probs(model, data, [0], device, temperature=0.5, with_mtp=True)
+    torch.testing.assert_close(old[0], torch.tensor([-4.0, -6.0]))
+    torch.testing.assert_close(new[0], old[0])
+
+
+@pytest.mark.parametrize("sft", [True, False])
+def test_packed_chunk_loss_accepts_mtp_with_ulysses(sft):
+    from relax.backends.fsdp_turbo.turbo_config_utils import validate_turbo_config
+
+    config = SimpleNamespace(
+        distributed=SimpleNamespace(ulysses_parallel_size=4),
+        module_patches=None,
+        model=SimpleNamespace(mtp_num_layers=1),
+        memory=SimpleNamespace(chunk_loss=True),
+        relax_performance=PerformanceConfig(use_packing=True),
+    )
+    validate_turbo_config(config, allow_cp=sft, native_cp=True)
+    config.distributed.tensor_parallel_size = 2
+    with pytest.raises(ValueError, match="TP=1"):
+        validate_turbo_config(config, allow_cp=sft, native_cp=True)

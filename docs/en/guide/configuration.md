@@ -65,6 +65,8 @@ Set `relax_performance.use_packing: true` for opt-in Qwen4 Exp SFT document pack
 
 `sft_length_sorted_rounds` enables synchronous length rounds. With packing enabled, `sft_greedy_packing` also enables global greedy assignment. For Qwen4 Exp RL, `use_packing` enables the identity-aware global packing plan when chunk loss is available. Each packed response is scored in its original document frame. Non-unit rollout temperature requires the temperature-aware Turbo chunk-loss head.
 
+SFT and GRPO use the native chunked forward for a single document. For multiple documents, setting both `gdn_implementation` and `causal_conv1d_implementation` to `ascendc` runs a segmented GDN scan. Select `attention_implementation: ascendc_grouped` with `qsa_indexer_implementation: ascendc` and `skip_flash_attn_recompute: false` to run grouped QSA with document boundaries. Other backends process each document separately. Packed training supports MTP with the matching Turbo chunk-loss head.
+
 The full-layer 128-NPU SFT recipe is `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`, using `configs/turbo_config/qwen3_8_flash_next.yaml`. Set `HF_CHECKPOINT` to the model directory and `DATA_DIR` to the directory containing training parquet files. Use `LOAD_PATH` to resume and `SAVE_INTERVAL` to override the default checkpoint interval of 5000. Per-token loss is always enabled.
 
 For the eight-node recipe, set `MASTER_ADDR` to the head node name, `POD_NAME` to the local node name, and `HOST_IP` to the local communication IP on each node.

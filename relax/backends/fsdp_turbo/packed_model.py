@@ -3,10 +3,9 @@
 boundaries.
 
 Tokenwise layers, MoE, FSDP boundaries and chunked projections run once per
-pack. Sequence-dependent operations execute on the original document shards
-*inside* their module forward, so neither cross-document attention nor
-additional FSDP collectives are introduced. No upstream chunk-loss
-implementation is replaced.
+pack. AscendC GDN and grouped QSA use document boundaries inside a single
+packed call. Other backends retain per-document execution. No upstream chunk-
+loss implementation is replaced.
 """
 
 import inspect
@@ -107,6 +106,10 @@ def _gdn_forward(self, original, hidden_states, cache_params=None, attention_mas
     layout = kwargs.get("sft_packing_layout")
     if layout is None:
         return original(hidden_states, cache_params=cache_params, attention_mask=attention_mask, **kwargs)
+    if getattr(self, "_relax_varlen", False) and cache_params is None:
+        from .performance_ops.packed_attention import packed_gdn
+
+        return packed_gdn(self, hidden_states, attention_mask, layout)
     outputs = []
     for index, (a, b) in enumerate(zip(layout.local_offsets[:-1], layout.local_offsets[1:])):
         outputs.append(
@@ -124,6 +127,14 @@ def _qsa_forward(self, original, hidden_states, position_embeddings, attention_m
     layout = kwargs.get("sft_packing_layout")
     if layout is None:
         return original(hidden_states, position_embeddings, attention_mask=attention_mask, **kwargs)
+    if getattr(self, "_relax_varlen", False) and kwargs.get("past_key_values") is None:
+        from .model_utils import _ulysses_cp_context
+        from .performance_ops.context_parallel import qsa_grouped_forward
+
+        group, _, _ = _ulysses_cp_context()
+        return qsa_grouped_forward(
+            self, hidden_states, position_embeddings, attention_mask, ulysses_group=group, packed_layout=layout
+        )
     outputs = []
     for index, (a, b, length, padded) in enumerate(
         zip(
@@ -419,8 +430,16 @@ def install_packing(turbo, args):
             for child_name, child in module.named_modules():
                 if child_name and isinstance(child, FSDPModule):
                     raise ValueError(f"Packing cannot loop over nested FSDP boundary {name}.{child_name}")
+    options = config.relax_performance
     for layer in layers:
         if hasattr(layer, "linear_attn"):
+            layer.linear_attn._relax_varlen = (
+                options.gdn_implementation == "ascendc" and options.causal_conv1d_implementation == "ascendc"
+            )
             _bind(layer.linear_attn, _gdn_forward)
         if hasattr(layer, "self_attn"):
+            layer.self_attn._relax_varlen = (
+                options.attention_implementation == "ascendc_grouped"
+                and options.qsa_indexer_implementation == "ascendc"
+            )
             _bind(layer.self_attn, _qsa_forward)

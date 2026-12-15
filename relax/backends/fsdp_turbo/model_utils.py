@@ -193,10 +193,10 @@ def _forward_token_nll(
     mtp_loss_mask = model_kwargs.pop("mtp_loss_mask", None)
     forward_kwargs = {"use_cache": False, **model_kwargs}
     if sft_targets is not None:
-        if "sft_packing_layout" in forward_kwargs:
+        if labels is not None:
             forward_kwargs.update(labels=labels, mtp_loss_mask=mtp_loss_mask)
-            if temperature != 1.0:
-                forward_kwargs["sft_temperature"] = temperature
+        if temperature != 1.0:
+            forward_kwargs["sft_temperature"] = temperature
         return model(input_ids=input_ids, attention_mask=attention_mask, sft_targets=sft_targets, **forward_kwargs)
     # MTP-patched models (Qwen3.8/qwen4_exp) consume the final hidden states
     # in their forward hook; without this the MTP loss silently never runs.

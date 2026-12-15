@@ -54,7 +54,7 @@ class PerformanceConfig:
             "causal_conv1d_implementation": ("auto", "triton", "ascendc"),
             "qsa_indexer_implementation": ("triton", "ascendc"),
             "qsa_id2mask_implementation": ("eager", "triton"),
-            "attention_implementation": ("native", "npu"),
+            "attention_implementation": ("native", "npu", "ascendc_grouped"),
         }
         for name, values in choices.items():
             if getattr(options, name) not in values:
@@ -89,6 +89,13 @@ class PerformanceConfig:
             raise ValueError(
                 "Triton QHC already includes grouped RMSNorm; select either QHC or standalone grouped RMSNorm"
             )
+        if options.attention_implementation == "ascendc_grouped":
+            if (
+                not options.use_packing
+                or options.qsa_indexer_implementation != "ascendc"
+                or options.skip_flash_attn_recompute
+            ):
+                raise ValueError("Grouped QSA requires packing, AscendC indexer and normal attention recomputation")
         if options.sft_greedy_packing and not options.use_packing:
             raise ValueError("sft_greedy_packing requires use_packing")
         return options

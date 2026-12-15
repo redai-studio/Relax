@@ -15,6 +15,40 @@ import torch
 from .packed_sft import DocumentLayout, _document_positions
 
 
+def _singleton_response(model, data, index, device, temperature, with_mtp):
+    """Use the native chunked head and its actual CP shard width for one
+    document."""
+    from .model_utils import (
+        _collate_multimodal_inputs,
+        _forward_token_log_probs,
+        _gather_fragments,
+        _ulysses_cp_context,
+    )
+
+    length = int(data["total_lengths"][index])
+    response = int(data["response_lengths"][index])
+    ids = data["tokens"][index][:length].reshape(1, -1).to(device=device, dtype=torch.long)
+    start, stop = length - response - 1, length - 1
+    if start < 0 or response < 1:
+        start = stop = 0
+    mm = _collate_multimodal_inputs(data.get("multimodal_train_inputs"), [index], device)
+    if with_mtp and stop > start:
+        mask = torch.zeros_like(ids, dtype=torch.bool)
+        mask[:, start:stop] = data["loss_masks"][index].to(device=device, dtype=torch.bool)
+        mm.update(labels=ids, mtp_loss_mask=mask)
+    row = _forward_token_log_probs(
+        model, ids, torch.ones_like(ids), temperature=temperature, sft_targets=ids[:, 1:], **mm
+    )[0]
+    group, rank, size = _ulysses_cp_context()
+    if size == 1:
+        return row[start:stop]
+    width = row.numel()
+    sizes = [[max(0, min(stop, (r + 1) * width) - max(start, r * width))] for r in range(size)]
+    local = max(0, start - rank * width)
+    fragment = row[local : local + sizes[rank][0]]
+    return torch.cat(_gather_fragments(fragment, sizes, group))
+
+
 def packed_response_log_probs(
     model: torch.nn.Module,
     data: dict,
@@ -56,6 +90,8 @@ def packed_response_log_probs(
     if not getattr(inner, "sft_chunk_rows", 0):
         raise ValueError("RL document packing requires chunk loss (memory.chunk_loss)")
     group, rank, size = _ulysses_cp_context()
+    if len(indices) == 1 and not with_entropy and not (routing_replay is not None and size > 1):
+        return [_singleton_response(model, data, indices[0], device, temperature, with_mtp)], None
     lengths = tuple(int(data["total_lengths"][i]) for i in indices)
     layout = DocumentLayout(lengths, size, rank, int(inner.config.text_config.indexer_compress_ratio))
     ids = torch.cat(

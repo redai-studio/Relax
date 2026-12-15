@@ -65,6 +65,8 @@ Qwen4 Exp SFT 可通过 `relax_performance.use_packing: true` 显式开启文档
 
 `sft_length_sorted_rounds` 开启同步长度分轮，装包时可同时用 `sft_greedy_packing` 启用全局贪心分配。Qwen4 Exp RL 在具备 chunk loss 时，可通过 `use_packing` 启用按身份窗口生成的全局装包计划。响应 log-prob 按各自的文档边界计算。非 1.0 的 rollout temperature 依赖支持温度参数的 Turbo chunk-loss head。
 
+SFT 和 GRPO 的单文档微批使用原生 chunk loss 前向。多文档微批将 `gdn_implementation` 和 `causal_conv1d_implementation` 同时设为 `ascendc` 后，GDN 按文档边界执行分段扫描。启用 `attention_implementation: ascendc_grouped`、`qsa_indexer_implementation: ascendc` 和 `skip_flash_attn_recompute: false` 可按文档边界批量执行 QSA。其他后端继续逐文档计算。使用配套的 Turbo chunk loss 输出头时，装包训练支持 MTP。
+
 全层 128-NPU SFT 脚本为 `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`，使用 `configs/turbo_config/qwen3_8_flash_next.yaml`。通过 `HF_CHECKPOINT` 指定模型目录、`DATA_DIR` 指定训练 parquet 所在目录；`LOAD_PATH` 用于续训，`SAVE_INTERVAL` 可覆盖默认的 5000 步保存间隔。始终开启 per-token loss。
 
 八机配方需在各节点设置 `MASTER_ADDR` 为头节点名称、`POD_NAME` 为本节点名称、`HOST_IP` 为本节点通信 IP。
