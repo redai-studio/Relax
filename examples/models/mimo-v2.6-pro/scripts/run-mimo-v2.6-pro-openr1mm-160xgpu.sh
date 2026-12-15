@@ -172,6 +172,9 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
     exit 0
 fi
 
+if [[ -n "${RAY_DASHBOARD_ADDRESS:-}" && -z "${RAY_API_SERVER_ADDRESS:-}" ]]; then
+    export RAY_API_SERVER_ADDRESS="$RAY_DASHBOARD_ADDRESS"
+fi
 if [[ -z "${RAY_JOB_CONFIG_JSON_ENV_VAR:-}" && -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     if [[ -z "${RAY_ADDRESS:-}" ]] || ! timeout 5 ray status --address="$RAY_ADDRESS" >/dev/null 2>&1; then
         echo "Multi-node MiMo RL requires a running Ray cluster. Set RAY_ADDRESS or use scripts/entrypoint/spmd-multinode.sh." >&2
@@ -193,6 +196,7 @@ for name in PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF; do
     # Preserve other allocator options, including lists with embedded commas.
     options=$(sed -E 's/,[[:space:]]*expandable_segments[[:space:]]*:[^,]*//g' <<< ",${!name:-}")
     options=${options#,}
+    options=${options%,}
     export "$name=${options:+$options,}expandable_segments:False"
     RELAX_PROPAGATE_ENV_VARS+=",$name"
 done
@@ -212,9 +216,6 @@ for key in ("RELAX_PROPAGATE_ENV_VARS", *os.environ["RELAX_PROPAGATE_ENV_VARS"].
 print(json.dumps(env))
 PY
 )
-if [[ -n "${RAY_DASHBOARD_ADDRESS:-}" && -z "${RAY_API_SERVER_ADDRESS:-}" ]]; then
-    export RAY_API_SERVER_ADDRESS="$RAY_DASHBOARD_ADDRESS"
-fi
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 mkdir -p "$SAVE_DIR/log"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \

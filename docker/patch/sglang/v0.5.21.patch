@@ -19623,30 +19623,8 @@ index 511e6de..4fce2d9 100644
              "or unset."
          )
 
-diff --git a/python/sglang/srt/layers/attention/triton_backend.py b/python/sglang/srt/layers/attention/triton_backend.py
-index 914def7..a44165d 100644
---- a/python/sglang/srt/layers/attention/triton_backend.py
-+++ b/python/sglang/srt/layers/attention/triton_backend.py
-@@ -284,12 +284,11 @@ class TritonAttnBackend(AttentionBackend):
-         if self.sliding_window_size is not None and swa_v_head_dim != full_v_head_dim:
-             self.v_head_dim = full_v_head_dim
-             self.swa_v_head_dim = swa_v_head_dim
--        elif mambaish_config(model_runner.model_config) is not None:
--            # For hybrid linear models, layer_id = 0 may not be full attention
--            # (e.g. NemotronH's full-attn layers are [5,12,19,...]). mambaish_config
--            # unions mamba2 (NemotronH/FalconH1/...), hybrid-GDN, kimi-linear, and
--            # linear-attn specs, so we ask get_v_head_dim() instead of indexing
--            # layer 0, which is not guaranteed to be a full-attention layer.
-+        elif (
-+            self.use_sliding_window_kv_pool and model_runner.pp_size > 1
-+        ) or mambaish_config(model_runner.model_config) is not None:
-+            # A hybrid pool knows the value dimension of its stage-local
-+            # full-attention layers, even when this stage does not own layer 0.
-             self.v_head_dim = model_runner.token_to_kv_pool.get_v_head_dim()
-             self.swa_v_head_dim = None
-         else:
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 1ebd900..3d9bcb6 100644
+index 1ebd900..fd62cfc 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -2072,7 +2072,7 @@ class Scheduler(
@@ -19658,7 +19636,7 @@ index 1ebd900..3d9bcb6 100644
          """Receive, broadcast and dispatch this iteration's external input.
 
          The one place a new per-iteration input source belongs; the return
-@@ -2088,11 +2088,28 @@ class Scheduler(
+@@ -2088,11 +2088,51 @@ class Scheduler(
          recv_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
          if recv_reqs:
              self.metrics_reporter.record_scheduler_active()
@@ -19669,6 +19647,7 @@ index 1ebd900..3d9bcb6 100644
 
 +    @staticmethod
 +    def _is_pp_weight_control(recv_req) -> bool:
++        # Colocated weight updates and memory management in the regular PP loop.
 +        return isinstance(
 +            recv_req,
 +            (
@@ -19680,6 +19659,28 @@ index 1ebd900..3d9bcb6 100644
 +            ),
 +        )
 +
++    def _sync_pp_weight_control(self, output) -> None:
++        # Only the first stage can reply. Wait for all TP and PP ranks before
++        # the caller reuses IPC buffers. Memory operations return empty ACKs.
++        group = self.world_group.cpu_group
++        failed = not getattr(output, "success", True)
++        failures = torch.tensor([int(failed)], dtype=torch.int32, device="cpu")
++        torch.distributed.all_reduce(failures, group=group)
++        if not failures.item():
++            # Preserve the original message, including Shard P2P endpoint data.
++            return
++
++        errors = [None] * torch.distributed.get_world_size(group=group)
++        torch.distributed.all_gather_object(
++            errors, output.message if failed else None, group=group
++        )
++        output.success = False
++        output.message = "; ".join(
++            f"rank {rank}: {error}"
++            for rank, error in enumerate(errors)
++            if error is not None
++        )
++
      @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
 -    def process_input_requests(self, recv_reqs: List):
 +    def process_input_requests(
@@ -19688,41 +19689,36 @@ index 1ebd900..3d9bcb6 100644
          now = time.monotonic()
          self.session_controller.maybe_reap(now)
 
-@@ -2115,6 +2132,15 @@ class Scheduler(
+@@ -2115,6 +2155,8 @@ class Scheduler(
                  continue
 
              output = self._request_dispatcher(recv_req)
 +            if sync_pp_weight_controls and self._is_pp_weight_control(recv_req):
-+                # The caller can reuse IPC buffers or GPU memory after the ACK.
-+                # Weight handlers already synchronize TP. Memory handlers do not.
-+                if isinstance(
-+                    recv_req,
-+                    (ReleaseMemoryOccupationReqInput, ResumeMemoryOccupationReqInput),
-+                ):
-+                    torch.distributed.barrier(group=self.tp_cpu_group)
-+                torch.distributed.barrier(group=self.pp_group.cpu_group)
++                self._sync_pp_weight_control(output)
              if output is not None:
                  if self.rust_server is not None:
                      # Embedded Rust server: every control-request response goes
 diff --git a/python/sglang/srt/managers/scheduler_pp_mixin.py b/python/sglang/srt/managers/scheduler_pp_mixin.py
-index 08edd72..19d9da6 100644
+index 08edd72..944dbd3 100644
 --- a/python/sglang/srt/managers/scheduler_pp_mixin.py
 +++ b/python/sglang/srt/managers/scheduler_pp_mixin.py
-@@ -136,7 +136,7 @@ class SchedulerPPMixin:
+@@ -136,14 +136,20 @@ class SchedulerPPMixin:
                  ) % self.pp_loop_size
                  next_mb_id = (mb_id + 1) % self.pp_loop_size
                  with torch.profiler.record_function("recv_requests"):
 -                    recv_reqs = self.ingest_requests()
 +                    recv_reqs = self.ingest_requests(defer_pp_weight_controls=True)
++                has_control = any(map(self._is_pp_weight_control, recv_reqs))
                  if not self.pp_group.is_last_rank:
                      self._pp_commit_comm_work(self.send_req_work)
                      with torch.profiler.record_function("send_reqs_to_next_stage"):
-@@ -144,6 +144,11 @@ class SchedulerPPMixin:
+                         self.send_req_work = self._pp_send_pyobj_to_next_stage(
                              recv_reqs,
-                             async_send=True,
+-                            async_send=True,
++                            async_send=not has_control,
                          )
-+                if any(map(self._is_pp_weight_control, recv_reqs)):
-+                    # Forward before the control handler waits for downstream stages.
++                if has_control:
++                    # Finish the relay before entering collectives on the same CPU group.
 +                    self.process_input_requests(
 +                        recv_reqs, sync_pp_weight_controls=True
 +                    )
@@ -19758,6 +19754,22 @@ index 86729a8..149d8f0 100644
 
      def get_weights_by_name(self, recv_req: GetWeightsByNameReqInput):
          parameter = self.model_runner.weight_exporter.get_weights_by_name(
+diff --git a/python/sglang/srt/mem_cache/swa_memory_pool.py b/python/sglang/srt/mem_cache/swa_memory_pool.py
+index 93db9fe..0721e54 100644
+--- a/python/sglang/srt/mem_cache/swa_memory_pool.py
++++ b/python/sglang/srt/mem_cache/swa_memory_pool.py
+@@ -53,7 +53,10 @@ class SWAKVPool(BaseSWAKVPool):
+         self.swa_layer_nums = len(swa_attention_layer_ids)
+         self.full_layer_nums = len(full_attention_layer_ids)
+         self.layer_num = self.full_layer_nums + self.swa_layer_nums
+-        self.start_layer = 0
++        # Layer ids are global under pipeline parallelism; start at this stage's first.
++        self.start_layer = min(
++            [*swa_attention_layer_ids, *full_attention_layer_ids], default=0
++        )
+         self.page_size = page_size
+         self.layer_transfer_counter = None
+
 diff --git a/python/sglang/srt/models/mimo_v2.py b/python/sglang/srt/models/mimo_v2.py
 index de9bc0b..6f0aead 100644
 --- a/python/sglang/srt/models/mimo_v2.py
