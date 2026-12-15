@@ -5,70 +5,11 @@ Only layout-preserving local views qualify. Model-specific numerical or packed
 conversions keep the native exporter; the receiver qualifies its own loader.
 """
 
-import re
 from math import prod
 
 import torch
 
-
-_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
-
-
-def _gemma4_is_sliding_layer(config, layer_index: int) -> bool | None:
-    """Match Megatron-Bridge's Gemma-4 sliding vs full-attention layer rule.
-
-    Returns ``None`` if neither Dense (``window_size`` /
-    ``window_attn_skip_freq``) nor MoE (``interleaved_attn_pattern``) layer
-    pattern metadata is present.
-    """
-    layer_number = layer_index + 1
-    pattern = getattr(config, "interleaved_attn_pattern", None)
-    if pattern:
-        if isinstance(pattern[0], str):
-            if layer_index < len(pattern):
-                return pattern[layer_index] == "sliding_attention"
-            return None
-        local_count = int(pattern[0])
-        full_count = int(pattern[1])
-        cycle = local_count + full_count
-        if cycle > 0:
-            return layer_index % cycle < local_count
-        return None
-    if not getattr(config, "window_size", None):
-        return None
-    skip_freq = getattr(config, "window_attn_skip_freq", None)
-    if skip_freq is None:
-        return True
-    if isinstance(skip_freq, int) and skip_freq > 0:
-        return layer_number % skip_freq != 0
-    if isinstance(skip_freq, (list, tuple)) and layer_index < len(skip_freq):
-        layer_type = skip_freq[layer_index]
-        if isinstance(layer_type, str):
-            return layer_type == "sliding_attention"
-        return bool(layer_type)
-    return None
-
-
-def gemma4_omits_v_proj(mapping, megatron_module) -> bool | None:
-    """Return whether a Gemma-4 QKV mapping omits ``v_proj``
-    (``attention_k_eq_v`` on a non-sliding layer), ``False`` when V is
-    independent or not Gemma-4 QKV, or ``None`` if Gemma-4 ``attention_k_eq_v``
-    is enabled but the layer type cannot be resolved."""
-    if type(mapping).__name__ not in ("_Gemma4QKVMapping", "_Gemma4DenseQKVMapping"):
-        return False
-    config = mapping._get_config(megatron_module)
-    if not getattr(config, "attention_k_eq_v", False):
-        return False
-    names = getattr(mapping, "hf_param", None)
-    if not isinstance(names, dict) or not isinstance(names.get("q"), str):
-        return None
-    match = _LAYER_INDEX_RE.search(names["q"])
-    if match is None:
-        return None
-    is_sliding = _gemma4_is_sliding_layer(config, int(match.group(1)))
-    if is_sliding is None:
-        return None
-    return not is_sliding
+from relax.models.gemma4.attention import gemma4_layer_index, gemma4_omits_v_proj
 
 
 def _gdn_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size: int) -> list[dict] | None:
@@ -169,10 +110,9 @@ def _qkv_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size
             raise NotImplementedError("Gemma-4 gated QKV is not supported for direct sync")
         if not isinstance(names, dict) or not isinstance(names.get("q"), str):
             raise NotImplementedError("Gemma-4 QKV requires dict hf_param with 'q' entry")
-        match = _LAYER_INDEX_RE.search(names["q"])
-        if match is None:
+        layer_index = gemma4_layer_index(names["q"])
+        if layer_index is None:
             raise NotImplementedError("Gemma-4 QKV requires layer index in hf_param['q']")
-        layer_index = int(match.group(1))
         num_kv_shared = getattr(config, "num_kv_shared_layers", 0) or 0
         if num_kv_shared > 0:
             num_layers = getattr(config, "num_layers", 0) or 0

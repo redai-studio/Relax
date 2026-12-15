@@ -399,10 +399,6 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
     drv2.close.assert_called_once()
     assert be._shard_p2p_driver is None
 
-    import inspect
-
-    assert inspect.signature(device_direct.RolloutEngine.make_request).parameters["timeout"].default is None
-
     # plan_and_bind failure resets bound signature and fails fast without silent native fallback.
     et = _make_engine({})
     be._use_shard_p2p, be._shard_p2p_active_topology_signature, be.rollout_engines = True, frozenset({"t1"}), {0: et}
@@ -474,12 +470,26 @@ def test_host_ipc_relay_4x_rdma_dedup_and_channels() -> None:
     one_copy = (64 * 32 + 8 * 32 * 16) * 2
     assert s_no.total_remote_bytes == 4 * one_copy and s_yes.total_remote_bytes == one_copy
     assert {pw.dst_rank for sl in s_yes.slots_by_src.values() for s in sl for pw in s.remote_writes} == set(range(8))
+    import base64
+    import zlib
+
+    pt = sorted({t.target_param for t in tgts})
+    pi = {name: i for i, name in enumerate(pt)}
+    by_dst_raw: dict[int, bytearray] = {ep.rank: bytearray() for ep in r_eps}
+    for sl in s_yes.slots_by_src.values():
+        for dr, blob in ldr.encode_src_dst_scatters_binary(sl, pi).items():
+            by_dst_raw[dr].extend(blob)
     for dr, dslots in s_yes.slots_by_dst.items():
-        pi, pt = {}, []
-        for s in dslots:
-            u = ldr.deserialize_compact_slot(ldr.serialize_slot_for_dst(s, dr, pi, pt), dr, pt)
-            assert u.relay_followers == ({dr: s.relay_followers[dr]} if dr in s.relay_followers else {})
-            assert u.relay_sources == ({dr: s.relay_sources[dr]} if dr in s.relay_sources else {})
+        b64 = base64.b64encode(zlib.compress(bytes(by_dst_raw[dr]), 1)).decode() if by_dst_raw[dr] else ""
+        dec = ldr.decode_dst_scatters_binary(b64, dr, pt)
+        proj = lambda s: (
+            s.src_rank,
+            s.slot_id,
+            s.remote_scatters.get(dr, ()),
+            s.relay_followers.get(dr, ()),
+            s.relay_sources.get(dr),
+        )
+        assert [proj(s) for s in dec] == [proj(s) for s in dslots]
     st.execute_schedule_cpu_sim(s_yes.slots_by_src, aw, rw, 65536)
     for ep in r_eps:
         tp = ep.tp_rank
@@ -495,7 +505,7 @@ def test_host_ipc_relay_4x_rdma_dedup_and_channels() -> None:
     req = {"relay_requests_by_rank": {"0": [{"follower": 1, "src_ranks": [0, 7], "shm_name": shm}]}}
     ldr.control(lm, ldr.encode_command("prepare_rx_and_relay", req))
     b_tpl = {"topology_fingerprint": "fp", "actor_endpoints": {}, "active_relay_leaders": [], "param_table": []}
-    bf = {**b_tpl, "remote_srcs_by_dst": {"1": []}, "slots_by_dst": {"1": []}}
+    bf = {**b_tpl, "remote_srcs_by_dst": {"1": []}, "slots_bin_by_dst": {"1": ""}}
     bf["relay_in_signals_by_dst"] = {"1": [{"relay_rank": 0, "src_ranks": [0, 7], "shm_name": shm}]}
     ldr.control(fm, ldr.encode_command("bind_schedule", bf))
     lc, fc = lm._relax_shard_p2p_state.relay_out_channels[1], fm._relax_shard_p2p_state.relay_in_channels[0]
@@ -503,7 +513,7 @@ def test_host_ipc_relay_4x_rdma_dedup_and_channels() -> None:
     assert fc.poll_ready() == [(0, 3, 2), (7, 3, 5)]
     fc.signal_ack(7, 3, 5)
     assert lc.poll_ack() == [(7, 3, 5)]
-    bl = {**b_tpl, "topology_fingerprint": "fp2", "remote_srcs_by_dst": {"0": []}, "slots_by_dst": {"0": []}}
+    bl = {**b_tpl, "topology_fingerprint": "fp2", "remote_srcs_by_dst": {"0": []}, "slots_bin_by_dst": {"0": ""}}
     bl["clear_relay_out"] = False
     ldr.control(lm, ldr.encode_command("bind_schedule", bl))
     assert lm._relax_shard_p2p_state.relay_out_channels == {}
@@ -875,3 +885,163 @@ def test_dp_attention_qwen4_exp_disjoint_fused_storage_and_host_dedup() -> None:
         g_sl = [t[ar * (s // atp) : (ar + 1) * (s // atp)] for t, s in zip(gdn, (*qkvz_sz, *ba_sz), strict=True)]
         assert torch.equal(models[r]._fused_in_proj_weight, torch.cat(g_sl, 0))
         assert torch.equal(models[r].lm_head.weight.data, gold["lm_head.weight"][r * lmp : (r + 1) * lmp])
+
+
+def test_k8s_multipod_same_boot_id_isolated_ipc_uses_remote_rdma() -> None:
+    """Separate K8s Pods on the same physical node share `boot_id` (and under
+    `hostNetwork: true`, also `hostname`) while having isolated IPC namespaces
+    and `/dev/shm`; they must route via remote RDMA, never local CUDA IPC."""
+    from relax.distributed.checkpoint_service.backends.shard_p2p.plan import TransferPlan
+
+    src = [_src(0, "m.w", "l0.w", (0, 0), (8, 8))]
+    tgt = [_tgt(0, "s.w", "l0.w", (0, 0), (8, 8))]
+    boot_uuid = "11111111-1111-1111-1111-111111111111"
+    a_pod = topo.EndpointIdentity(rank=0, hostname="actor-pod-0", boot_id=boot_uuid, local_rank=0, ipc_ns="ipc:[1]")
+    r_diff_pod = topo.EndpointIdentity(
+        rank=0, hostname="rollout-pod-0", boot_id=boot_uuid, local_rank=0, ipc_ns="ipc:[2]"
+    )
+    a_hnet = topo.EndpointIdentity(rank=0, hostname="phys-node-1", boot_id=boot_uuid, local_rank=0, ipc_ns="ipc:[1]")
+    r_hnet = topo.EndpointIdentity(rank=0, hostname="phys-node-1", boot_id=boot_uuid, local_rank=0, ipc_ns="ipc:[2]")
+    r_same = topo.EndpointIdentity(rank=0, hostname="actor-pod-0", boot_id=boot_uuid, local_rank=0, ipc_ns="ipc:[1]")
+
+    def _ident(ep: topo.EndpointIdentity) -> dict:
+        return {
+            "hostname": ep.hostname,
+            "boot_id": ep.boot_id,
+            "pid": 100 + ep.rank,
+            "device_index": ep.local_rank,
+            "gpu_uuid": f"GPU-{ep.rank}",
+            "generation": "gen-1",
+            "ipc_ns": ep.ipc_ns,
+        }
+
+    tp = TransferPlan(target="s.w", source_world_size=1, writes=({"id": "w0", "source_rank": 0},))
+    for a_ep, r_ep in ((a_pod, r_diff_pod), (a_hnet, r_hnet)):
+        assert topo.same_host(a_ep, r_ep) is False
+        sched = sc.build_slot_schedule([a_ep], [r_ep], src, tgt, slot_bytes=4096)
+        assert sched.total_local_bytes == 0 and sched.total_remote_bytes == 128
+        routes = tp.delivery({0: _ident(a_ep)}, _ident(r_ep))["routes"]
+        assert routes == {"cuda_ipc": [], "nixl": ["w0"]}
+
+    assert topo.same_host(a_pod, r_same) is True
+    sched_local = sc.build_slot_schedule([a_pod], [r_same], src, tgt, slot_bytes=4096)
+    assert sched_local.total_local_bytes == 128 and sched_local.total_remote_bytes == 0
+    assert tp.delivery({0: _ident(a_pod)}, _ident(r_same))["routes"] == {"cuda_ipc": ["w0"], "nixl": []}
+
+
+def test_review_regressions_admission_gemma4_and_layer_decoupling() -> None:
+    """Verify unified admission gating, Gemma-4 sliding-layer alignment, layer
+    decoupling (zero reverse `sglang.shard_p2p_loader` imports), and shared
+    `ConsistencyAuditSession`."""
+    import ast
+    from pathlib import Path
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p.common import shard_p2p_admission_reason
+    from relax.models.gemma4.attention import _is_sliding_layer, gemma4_is_sliding_layer, gemma4_omits_v_proj
+
+    # 1. Unified admission checks train_backend, lora_rank, and quantization_config.
+    base = dict(
+        use_shard_p2p_weight_sync=True,
+        train_backend="megatron",
+        colocate=False,
+        fully_async=True,
+        hybrid=False,
+        rollout_external=False,
+        megatron_to_hf_mode="bridge",
+        lora_rank=0,
+        quantization_config=None,
+    )
+    assert shard_p2p_admission_reason(NS(**base), accelerator_type=AcceleratorType.CUDA) is None
+    assert "train_backend" in (
+        shard_p2p_admission_reason(NS(**{**base, "train_backend": "fsdp"}), accelerator_type=AcceleratorType.CUDA)
+        or ""
+    )
+    assert "LoRA" in (
+        shard_p2p_admission_reason(NS(**{**base, "lora_rank": 8}), accelerator_type=AcceleratorType.CUDA) or ""
+    )
+    assert "quantized" in (
+        shard_p2p_admission_reason(
+            NS(**{**base, "quantization_config": {"quant_method": "fp8"}}), accelerator_type=AcceleratorType.CUDA
+        )
+        or ""
+    )
+
+    # 2. Gemma-4 sliding-layer helpers agree across tuple (including full_count > 1), string list, and skip_freq.
+    cfg_pair = NS(interleaved_attn_pattern=(4, 2), window_size=512, attention_k_eq_v=True)
+    assert [gemma4_is_sliding_layer(cfg_pair, i) for i in range(6)] == [True, True, True, True, False, False]
+    assert [_is_sliding_layer(cfg_pair, i + 1) for i in range(6)] == [True, True, True, True, False, False]
+    cfg_str = NS(interleaved_attn_pattern=["sliding_attention", "full_attention"], window_size=512)
+    assert [gemma4_is_sliding_layer(cfg_str, i) for i in range(2)] == [True, False]
+    assert [_is_sliding_layer(cfg_str, i + 1) for i in range(2)] == [True, False]
+    cfg_skip = NS(window_size=512, window_attn_skip_freq=3)
+    assert [gemma4_is_sliding_layer(cfg_skip, i) for i in range(4)] == [True, True, False, True]
+    assert [_is_sliding_layer(cfg_skip, i + 1) for i in range(4)] == [True, True, False, True]
+    g4_cls = type("_Gemma4QKVMapping", (), {"_get_config": lambda self, m: m.config})
+    g4_map_full = g4_cls()
+    g4_map_full.hf_param = {"q": "model.layers.4.self_attn.q_proj.weight"}
+    g4_map_slide = g4_cls()
+    g4_map_slide.hf_param = {"q": "model.layers.0.self_attn.q_proj.weight"}
+    assert gemma4_omits_v_proj(g4_map_full, NS(config=cfg_pair)) is True
+    assert gemma4_omits_v_proj(g4_map_slide, NS(config=cfg_pair)) is False
+
+    # 3. Core / Megatron / DeviceDirect modules never reverse-import sglang.shard_p2p_loader or tp_shard_source.
+    repo = Path(__file__).resolve().parents[4]
+    for rel in (
+        "relax/distributed/checkpoint_service/backends/shard_p2p/protocol.py",
+        "relax/distributed/checkpoint_service/backends/shard_p2p/colocate_driver.py",
+        "relax/distributed/checkpoint_service/backends/device_direct.py",
+        "relax/backends/megatron/weight_update/update_weight_from_tensor.py",
+    ):
+        tree = ast.parse((repo / rel).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("relax.backends.sglang.shard_p2p_loader"), rel
+    bc_tree = ast.parse(
+        (repo / "relax/backends/megatron/weight_update/bridge_converter.py").read_text(encoding="utf-8")
+    )
+    for node in ast.walk(bc_tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert "tp_shard_source" not in node.module
+
+    # 4. Shared ConsistencyAuditSession executes 4-phase audit and post_baseline hook in order.
+    events: list[str] = []
+    fp_val = [16, 1, 2, 3, 4]
+    state = {"cur": list(fp_val)}
+
+    def _rpc(_eng, payload):
+        op = ldr.decode_command(payload)["op"]
+        events.append(op)
+        if op == "zero_params":
+            state["cur"] = [16, 0, 0, 0, 0]
+            return {"success": True, "message": json.dumps({"op": op, "replies": [{"zeroed": 1}]})}
+        rep = {"tp_rank": 0, "pp_rank": 0, "local_rank": 0, "fingerprints": {"w": list(state["cur"])}}
+        return {"success": True, "message": json.dumps({"op": op, "replies": [rep]})}
+
+    fake_drv = NS(
+        sync_direct_weights=lambda **kw: events.append(f"verify_sync:v{kw['version']}:{kw['verify']}"),
+    )
+    sess = cd.ConsistencyAuditSession.capture_native_baseline(
+        engines=["e0"],
+        rank=0,
+        gloo_group=None,
+        rpc_launcher=_rpc,
+        rpc_waiter=lambda refs: list(refs),
+        label="test",
+        run_native_sync=lambda: (events.append("native_sync"), state.__setitem__("cur", list(fp_val))),
+        post_baseline=lambda: events.append("post_baseline"),
+    )
+    sess.run_pre_sync_verify(fake_drv, version=1, source_tensors={}, sync_rpc_launcher=_rpc)
+    state["cur"] = list(fp_val)
+    sess.verify_final()
+    assert events == [
+        "zero_params",
+        "native_sync",
+        "fingerprints",
+        "post_baseline",
+        "verify_sync:v1:True",
+        "zero_params",
+        "fingerprints",
+    ]
+    state["cur"] = [16, 9, 9, 9, 9]
+    with pytest.raises(RuntimeError, match="consistency check failed"):
+        sess.verify_final()

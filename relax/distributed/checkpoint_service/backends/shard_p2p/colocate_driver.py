@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Colocate Shard P2P driver: preserves native TMS, wakes ZERO Megatron NCCL
-groups."""
+"""Shard P2P driver: preserves native TMS, wakes ZERO Megatron NCCL groups."""
 
 from __future__ import annotations
 
@@ -12,12 +11,16 @@ import zlib
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
-from relax.backends.sglang.shard_p2p_loader import (
+from relax.utils.logging_utils import get_logger
+
+from .common import SHARD_P2P_LOADER, endpoint_identity_dict
+from .protocol import (
     compare_weight_fingerprints,
     deserialize_target_regions,
     encode_command,
@@ -25,9 +28,6 @@ from relax.backends.sglang.shard_p2p_loader import (
     pack_rank_dst_chunks,
     unpack_rank_dst_chunks,
 )
-from relax.utils.logging_utils import get_logger
-
-from .common import endpoint_identity_dict
 from .schedule import (
     DEFAULT_SLOT_BYTES,
     SlotSchedule,
@@ -161,8 +161,6 @@ def validate_shard_p2p_server_infos(
 ) -> str | None:
     """Validate live SGLang receiver server_info dicts uniformly across
     Colocate and Fully Async / Hybrid admission checks."""
-    from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
-
     spec_algos = sorted(
         {
             str(cfg.get("speculative_algorithm") or cfg.get("speculative_draft_model_path"))
@@ -258,19 +256,142 @@ def verify_consistency_fingerprints(
     _raise_if_any_rank_failed(audit_err, gloo_group, f"{label} weight consistency check failed")
 
 
-class ColocateShardP2PDriver:
-    """Actor-side Colocate / Async driver for Shard P2P.
+@dataclass
+class ConsistencyAuditSession:
+    """Shared 4-phase bitwise consistency audit orchestrator for Colocate and
+    Fully Async / Hybrid Shard P2P weight sync."""
+
+    engines: Sequence[Any]
+    rank: int
+    gloo_group: Any
+    rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any]
+    rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]]
+    label: str
+    zero_cmd: list[tuple[str, torch.Tensor]]
+    native_fps: list[list[dict[str, Any]]]
+    t_audit0: float
+
+    @classmethod
+    def capture_native_baseline(
+        cls,
+        *,
+        engines: Sequence[Any],
+        rank: int,
+        gloo_group: Any,
+        rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any],
+        rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]],
+        label: str,
+        run_native_sync: Callable[[], None],
+        post_baseline: Callable[[], None] | None = None,
+        baseline_log_suffix: str = "",
+    ) -> ConsistencyAuditSession:
+        t_audit0 = time.monotonic()
+        zero_cmd = encode_command("zero_params")
+        dispatch_control_all(
+            engines,
+            zero_cmd,
+            rank=rank,
+            gloo_group=gloo_group,
+            rpc_launcher=rpc_launcher,
+            rpc_waiter=rpc_waiter,
+            context=f"{label} consistency audit pre-native zero_params failed",
+        )
+        run_native_sync()
+        native_fps = dispatch_control_all(
+            engines,
+            encode_command("fingerprints"),
+            rank=rank,
+            gloo_group=gloo_group,
+            rpc_launcher=rpc_launcher,
+            rpc_waiter=rpc_waiter,
+            context=f"{label} consistency audit native fingerprints RPC failed",
+        )
+        if post_baseline is not None:
+            post_baseline()
+        if gloo_group is not None and dist.is_initialized():
+            dist.barrier(group=gloo_group)
+        if rank == 0:
+            logger.info(
+                "[%s] consistency_check native baseline captured in %.2fs%s",
+                label,
+                time.monotonic() - t_audit0,
+                baseline_log_suffix,
+            )
+        return cls(
+            engines=engines,
+            rank=rank,
+            gloo_group=gloo_group,
+            rpc_launcher=rpc_launcher,
+            rpc_waiter=rpc_waiter,
+            label=label,
+            zero_cmd=zero_cmd,
+            native_fps=native_fps,
+            t_audit0=t_audit0,
+        )
+
+    def run_pre_sync_verify(
+        self,
+        driver: ShardP2PDriver,
+        *,
+        version: int,
+        source_tensors: Mapping[str, torch.Tensor],
+        sync_rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any],
+        on_error: Callable[[], None] | None = None,
+    ) -> None:
+        try:
+            driver.sync_direct_weights(
+                version=version,
+                source_tensors=source_tensors,
+                rollout_engines=self.engines,
+                async_rpc_launcher=sync_rpc_launcher,
+                rpc_waiter=self.rpc_waiter,
+                verify=True,
+            )
+        except Exception:
+            if on_error is not None:
+                on_error()
+            raise
+        dispatch_control_all(
+            self.engines,
+            self.zero_cmd,
+            rank=self.rank,
+            gloo_group=self.gloo_group,
+            rpc_launcher=self.rpc_launcher,
+            rpc_waiter=self.rpc_waiter,
+            context=f"{self.label} consistency audit pre-p2p zero_params failed",
+        )
+
+    def verify_final(self) -> None:
+        p2p_fps = dispatch_control_all(
+            self.engines,
+            encode_command("fingerprints"),
+            rank=self.rank,
+            gloo_group=self.gloo_group,
+            rpc_launcher=self.rpc_launcher,
+            rpc_waiter=self.rpc_waiter,
+            context=f"{self.label} consistency audit final fingerprints RPC failed",
+        )
+        verify_consistency_fingerprints(
+            self.native_fps,
+            p2p_fps,
+            rank=self.rank,
+            gloo_group=self.gloo_group,
+            label=self.label,
+            audit_start_t=self.t_audit0,
+        )
+
+
+class ShardP2PDriver:
+    """Actor-side Colocate / Fully Async / Hybrid driver for Shard P2P.
 
     Hard invariants:
     1. Native TMS stays 100% enabled on both Actor and Rollout.
-    2. `process_groups_for_update` is empty `()` so Actor skips `reload_process_groups()`
-       and `destroy_process_groups()` during weight sync (0 Megatron NCCL groups woken).
-    3. StagingPool (`2 x slot_bytes`) + `static_meta` are allocated ONCE inside
+    2. StagingPool (`2 x slot_bytes`) + `static_meta` are allocated ONCE inside
        `TMS.disable()` and reused across all steps with 0 per-step `ibv_reg_mr`.
        Rollout `rx_buf` + NIXL agents are allocated lazily ONLY on ranks that
        actually receive cross-host RDMA (saving 256 MiB/GPU on single-node ranks
        and multi-node relay followers).
-    4. Reads directly from `weights_backuper.get("actor")` (flat pinned CPU tensors)
+    3. Reads directly from `weights_backuper.get("actor")` (flat pinned CPU tensors)
        or live GPU tensors (async mode) after Actor has released GPU weights.
     """
 
@@ -299,12 +420,6 @@ class ColocateShardP2PDriver:
         self._actor_identity = endpoint_identity_dict(self.device)
         self._local_channels: dict[int, LocalIpcSignalChannel] = {}
         self._session_tag = ""
-
-    @property
-    def process_groups_for_update(self) -> tuple:
-        """Empty tuple tells `actor.py` to wake ZERO Megatron NCCL process
-        groups."""
-        return ()
 
     def ensure_pool(self, *, need_h2d: bool, need_tx: bool) -> StagingPool:
         if self.pool is not None:
@@ -360,6 +475,7 @@ class ColocateShardP2PDriver:
             boot_id=self._actor_identity["boot_id"],
             local_rank=self.local_rank,
             gpu_uuid=self._actor_identity.get("gpu_uuid", ""),
+            ipc_ns=self._actor_identity.get("ipc_ns", ""),
         )
         local_specs = dict(candidate_specs) if candidate_specs else {}
         actor_eps: list[EndpointIdentity] = []
@@ -479,6 +595,7 @@ class ColocateShardP2PDriver:
                         replica_id=int(r.get("replica_id", 0)),
                         tp_rank=int(r.get("tp_rank", 0)),
                         pp_rank=int(r.get("pp_rank", 0)),
+                        ipc_ns=r["identity"].get("ipc_ns", ""),
                     )
                     for r in rollout_replies
                 ]
@@ -950,23 +1067,6 @@ class ColocateShardP2PDriver:
 
         _raise_if_any_rank_failed(sync_error, self.gloo_group, "Shard P2P direct weight sync failed")
 
-    def gather_fallback_params_cpu(
-        self,
-        local_fallback_tensors: Mapping[str, torch.Tensor],
-    ) -> dict[str, torch.Tensor]:
-        """Gather `<1%` unmapped small fallback parameters purely on CPU via
-        Gloo (0 GPU NCCL PGs)."""
-        cpu_local = {name: t.detach().to("cpu", non_blocking=False) for name, t in local_fallback_tensors.items()}
-        if self.gloo_group is None or not dist.is_initialized() or self.world_size <= 1:
-            return cpu_local
-        gathered = [None] * self.world_size
-        dist.all_gather_object(gathered, cpu_local, group=self.gloo_group)
-        merged: dict[str, torch.Tensor] = {}
-        for part in gathered:
-            for name, tensor in part.items():
-                merged.setdefault(name, tensor)
-        return merged
-
     def close(self) -> None:
         for ch in list(self._local_channels.values()):
             try:
@@ -981,3 +1081,6 @@ class ColocateShardP2PDriver:
                 pass
             self.pool = None
         self.schedule = None
+
+
+ColocateShardP2PDriver = ShardP2PDriver

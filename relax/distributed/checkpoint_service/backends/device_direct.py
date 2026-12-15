@@ -787,7 +787,7 @@ class DeviceDirectBackend(CommBackend):
         *,
         timeout_s: float | None = 300.0,
     ) -> Callable[[Any, list[tuple[str, torch.Tensor]]], Any]:
-        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+        from relax.distributed.checkpoint_service.backends.shard_p2p.common import SHARD_P2P_LOADER
 
         count_by_engine = {id(eng): cnt for eng, cnt in zip(engines, gpu_counts, strict=True)}
 
@@ -1330,13 +1330,12 @@ class DeviceDirectBackend(CommBackend):
                 gloo_group is not None
                 and hasattr(dist, "is_initialized")
                 and dist.is_initialized()
+                and hasattr(dist, "all_reduce")
                 and hasattr(dist, "all_gather_object")
             ):
-                from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
-                    _raise_if_any_rank_failed,
-                )
+                from relax.backends.megatron.weight_update.utils import raise_if_any_rank_failed
 
-                _raise_if_any_rank_failed(pass_err, gloo_group, context)
+                raise_if_any_rank_failed(pass_err, gloo_group, context)
                 return
             if pass_err is not None:
                 raise RuntimeError(f"{context}: {pass_err}")
@@ -1426,12 +1425,10 @@ class DeviceDirectBackend(CommBackend):
         """Disaggregated/Hybrid Shard P2P direct weight sync (`Actor ->
         Rollout`) with native fallback and decoupled `actor_fwd`/`reference`
         raw broadcast."""
-        from relax.backends.sglang.shard_p2p_loader import encode_command
         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
-            ColocateShardP2PDriver,
+            ConsistencyAuditSession,
+            ShardP2PDriver,
             _raise_if_any_rank_failed,
-            dispatch_control_all,
-            verify_consistency_fingerprints,
         )
         from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import (
             UnifiedMegatronSource,
@@ -1457,45 +1454,24 @@ class DeviceDirectBackend(CommBackend):
         def _call_shard_p2p_rpc(engine: Any, payload: list[tuple[str, torch.Tensor]]) -> Mapping[str, Any]:
             return ray.get(_launch_shard_p2p_rpc(engine, payload))
 
-        def _call_shard_p2p_control_all(
-            cmd: list[tuple[str, torch.Tensor]], context: str
-        ) -> list[list[dict[str, Any]]]:
-            return dispatch_control_all(
-                ordered_engines,
-                cmd,
-                rank=rank,
-                gloo_group=gloo_group,
-                rpc_launcher=_launch_shard_p2p_rpc,
-                rpc_waiter=ray.get,
-                context=context,
-            )
-
         mpu = getattr(getattr(self, "_megatron", None), "mpu", None)
         if self._shard_p2p_parallel_coords is None and mpu is not None and mpu.model_parallel_is_initialized():
             self._shard_p2p_parallel_coords = UnifiedMegatronSource._parallel_coords(global_rank=rank)
 
-        run_consistency_audit = bool(
-            getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1
-        )
-
-        native_fps: list[list[dict[str, Any]]] = []
-        zero_cmd: list[tuple[str, torch.Tensor]] = []
-        t_audit0 = time.monotonic()
-        if run_consistency_audit:
-            zero_cmd = encode_command("zero_params")
-            _call_shard_p2p_control_all(zero_cmd, "Shard P2P async consistency audit pre-native zero_params failed")
-            self._run_distributed_weight_passes(rollout_only=True, actor_fwd_only=False, pbar=pbar)
-            fp_cmd = encode_command("fingerprints")
-            native_fps = _call_shard_p2p_control_all(
-                fp_cmd, "Shard P2P async consistency audit native fingerprints RPC failed"
+        audit: ConsistencyAuditSession | None = None
+        if getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1:
+            audit = ConsistencyAuditSession.capture_native_baseline(
+                engines=ordered_engines,
+                rank=rank,
+                gloo_group=gloo_group,
+                rpc_launcher=_launch_shard_p2p_rpc,
+                rpc_waiter=ray.get,
+                label="Shard P2P async",
+                run_native_sync=lambda: self._run_distributed_weight_passes(
+                    rollout_only=True, actor_fwd_only=False, pbar=pbar
+                ),
+                post_baseline=device_module.empty_cache,
             )
-            device_module.empty_cache()
-            dist.barrier(group=gloo_group)
-            if rank == 0:
-                logger.info(
-                    "[Shard P2P async] consistency_check native baseline captured in %.2fs",
-                    time.monotonic() - t_audit0,
-                )
 
         need_bind = (
             self._shard_p2p_driver is None
@@ -1514,7 +1490,7 @@ class DeviceDirectBackend(CommBackend):
                     if self._shard_p2p_driver is None or self._shard_p2p_driver.slot_bytes != slot_bytes:
                         if self._shard_p2p_driver is not None:
                             self._shard_p2p_driver.close()
-                        self._shard_p2p_driver = ColocateShardP2PDriver(
+                        self._shard_p2p_driver = ShardP2PDriver(
                             rank=rank,
                             local_rank=cur_device.index or 0,
                             world_size=world_size,
@@ -1611,21 +1587,18 @@ class DeviceDirectBackend(CommBackend):
                 name: tensor.detach() for name, tensor in self._iter_shard_p2p_local_weights() if name in needed_params
             }
 
-        if run_consistency_audit:
+        def _reset_bound_signature() -> None:
+            self._shard_p2p_bound_signature = None
+
+        if audit is not None:
             self._shard_p2p_sync_seq += 1
-            try:
-                self._shard_p2p_driver.sync_direct_weights(
-                    version=self._shard_p2p_sync_seq,
-                    source_tensors=source_tensors,
-                    rollout_engines=ordered_engines,
-                    async_rpc_launcher=_launch_sync_rpc,
-                    rpc_waiter=ray.get,
-                    verify=True,
-                )
-            except Exception:
-                self._shard_p2p_bound_signature = None
-                raise
-            _call_shard_p2p_control_all(zero_cmd, "Shard P2P async consistency audit pre-p2p zero_params failed")
+            audit.run_pre_sync_verify(
+                self._shard_p2p_driver,
+                version=self._shard_p2p_sync_seq,
+                source_tensors=source_tensors,
+                sync_rpc_launcher=_launch_sync_rpc,
+                on_error=_reset_bound_signature,
+            )
 
         t_direct0 = time.monotonic()
         self._shard_p2p_sync_seq += 1
@@ -1654,13 +1627,8 @@ class DeviceDirectBackend(CommBackend):
         )
         t_fb = time.monotonic() - t_fb0
 
-        if run_consistency_audit:
-            p2p_fps = _call_shard_p2p_control_all(
-                encode_command("fingerprints"), "Shard P2P async consistency audit final fingerprints RPC failed"
-            )
-            verify_consistency_fingerprints(
-                native_fps, p2p_fps, rank=rank, gloo_group=gloo_group, label="Shard P2P async", audit_start_t=t_audit0
-            )
+        if audit is not None:
+            audit.verify_final()
 
         if rank == 0:
             logger.info(
@@ -1705,7 +1673,6 @@ class DeviceDirectBackend(CommBackend):
         param = self._megatron.all_gather_param(self.args, name, param)
         buffer_size = 0 if buffer_size is None else buffer_size
         param_size = param.numel() * param.element_size()
-        sync_fn = getattr(self, "_sync_pp_src_action", None)
         if buffer_size > 0 and buffer_size + param_size > self.args.update_weight_buffer_size:
 
             def _flush_bucket() -> int:
@@ -1726,13 +1693,8 @@ class DeviceDirectBackend(CommBackend):
                 origin_named_tensors.clear()
                 return sum(tensor.numel() * tensor.element_size() for _, tensor in pending)
 
-            if sync_fn is not None:
-                next_size = sync_fn(_flush_bucket, context=f"weight bucket flush before {name}")
-                buffer_size = 0 if next_size is None else int(next_size)
-            elif self._is_pp_src_rank:
-                buffer_size = _flush_bucket()
-            else:
-                buffer_size = 0
+            next_size = self._sync_pp_src_action(_flush_bucket, context=f"weight bucket flush before {name}")
+            buffer_size = 0 if next_size is None else int(next_size)
         if not self._is_pp_src_rank:
             return buffer_size + param_size
         origin_named_tensors += [(name, param)]
@@ -1754,7 +1716,7 @@ class DeviceDirectBackend(CommBackend):
                             self.args, self.model_name, name, convert_param, self.quantization_config
                         )
                 except Exception as exc:
-                    if src_err_box is not None and sync_fn is not None:
+                    if src_err_box is not None:
                         src_err_box[0] = exc
                     else:
                         raise

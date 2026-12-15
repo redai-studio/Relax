@@ -270,18 +270,17 @@ class _FallbackPlanItem:
 _TP_ATTR_NAMES = ("tensor_model_parallel", "partition_dim", "partition_stride", "parallel_mode")
 
 
-def collect_direct_local_sources(
+def _collect_direct_sources_core(
     rank: int,
-    named_weights: Iterable[tuple[str, torch.Tensor]],
+    items_iter: Iterable[tuple[str, torch.Tensor, tuple[int, ...] | None, Mapping[str, Any] | None]],
     *,
     bridge_converter: Any,
     args: Any,
     parallel_coords: tuple[int, ...] | None = None,
 ) -> tuple[list[SourceRegionSpec], dict[str, set[str]], dict[str, dict[str, Any]], dict[str, torch.Tensor]]:
-    """Collect direct-capable `SourceRegionSpec`s directly from `(global_name,
-    tensor)` pairs using a `BridgeConverter` (no `HfWeightIteratorBridge`
-    required; supports both live GPU weights in `fully_async` and CPU/GPU
-    snapshots in `hybrid`)."""
+    """Shared Megatron-to-HF direct source projection core used by both
+    Colocate (`UnifiedMegatronSource`) and Fully Async / Hybrid
+    (`collect_direct_local_sources`)."""
     coords = (
         parallel_coords if parallel_coords is not None else UnifiedMegatronSource._parallel_coords(global_rank=rank)
     )
@@ -331,7 +330,7 @@ def collect_direct_local_sources(
                 )
             )
 
-    for info_name, raw_tensor in named_weights:
+    for info_name, raw_tensor, expected_shape, extra_attrs in items_iter:
         value = raw_tensor.detach()
         if value.dtype != torch.bfloat16 or not value.is_contiguous() or value.numel() == 0:
             continue
@@ -358,11 +357,17 @@ def collect_direct_local_sources(
 
         if re.search(QWEN_PLE_TABLE_PATTERN, info_name):
             continue
+        if expected_shape is not None and tuple(value.shape) != expected_shape:
+            continue
         if local_tp_regions is None:
             continue
-        for attr_name in _TP_ATTR_NAMES:
-            if hasattr(raw_tensor, attr_name):
-                setattr(value, attr_name, getattr(raw_tensor, attr_name))
+        if extra_attrs is not None:
+            for attr_name, attr in extra_attrs.items():
+                setattr(value, attr_name, attr)
+        else:
+            for attr_name in _TP_ATTR_NAMES:
+                if hasattr(raw_tensor, attr_name):
+                    setattr(value, attr_name, getattr(raw_tensor, attr_name))
         _, task = bridge_converter._lookup_task(_normalize_global_name(info_name))
         if task is None:
             continue
@@ -374,6 +379,55 @@ def collect_direct_local_sources(
             _register_items(info_name, value, items)
 
     return source_regions, megatron_to_logical, candidate_specs, source_tensors
+
+
+def collect_direct_local_sources(
+    rank: int,
+    named_weights: Iterable[tuple[str, torch.Tensor]],
+    *,
+    bridge_converter: Any,
+    args: Any,
+    parallel_coords: tuple[int, ...] | None = None,
+) -> tuple[list[SourceRegionSpec], dict[str, set[str]], dict[str, dict[str, Any]], dict[str, torch.Tensor]]:
+    """Collect direct-capable `SourceRegionSpec`s directly from `(global_name,
+    tensor)` pairs using a `BridgeConverter` (supports live GPU weights in
+    `fully_async` and CPU/GPU snapshots in `hybrid`)."""
+    return _collect_direct_sources_core(
+        rank,
+        ((name, tensor, None, None) for name, tensor in named_weights),
+        bridge_converter=bridge_converter,
+        args=args,
+        parallel_coords=parallel_coords,
+    )
+
+
+def _gather_global_direct_megatron(
+    *,
+    gloo_group: Any,
+    world_size: int,
+    local_megatron_to_logical: Mapping[str, set[str]],
+    direct_logical_params: frozenset[str],
+    extra_payload: Any = None,
+) -> tuple[frozenset[str], list[Any]]:
+    """All-gather per-rank `(megatron -> logical)` mappings (plus an optional
+    caller payload) and return the globally covered Megatron parameter set."""
+    local_m2l = {k: sorted(v) for k, v in local_megatron_to_logical.items()}
+    my_entry = (local_m2l, extra_payload)
+    if gloo_group is not None and dist.is_initialized() and world_size > 1:
+        gathered: list[Any] = [None] * world_size
+        dist.all_gather_object(gathered, my_entry, group=gloo_group)
+    else:
+        gathered = [my_entry]
+    global_m2l: dict[str, set[str]] = {}
+    extras: list[Any] = []
+    for part_m2l, extra in gathered:
+        for k, vals in part_m2l.items():
+            global_m2l.setdefault(k, set()).update(vals)
+        extras.append(extra)
+    direct_megatron = frozenset(
+        m_name for m_name, logicals in global_m2l.items() if logicals and logicals.issubset(direct_logical_params)
+    )
+    return direct_megatron, extras
 
 
 def _iter_dedup_local_param_sizes(
@@ -475,7 +529,6 @@ def resolve_direct_megatron_params(
     parameters on rank 0 using the same `log_fallback_param_summary` format as
     Colocate (`UnifiedMegatronSource.finalize_fallback_plan`).
     """
-    local_m2l = {k: sorted(v) for k, v in local_megatron_to_logical.items()}
     local_specs: list[tuple[str, int, bool]] | None = None
     if local_weights is not None:
         coords = (
@@ -484,23 +537,17 @@ def resolve_direct_megatron_params(
             else UnifiedMegatronSource._parallel_coords(global_rank=rank)
         )
         local_specs = list(_iter_dedup_local_param_sizes(local_weights, coords))
-    my_entry = (local_m2l, local_specs)
-    if gloo_group is not None and dist.is_initialized() and world_size > 1:
-        gathered: list[Any] = [None] * world_size
-        dist.all_gather_object(gathered, my_entry, group=gloo_group)
-    else:
-        gathered = [my_entry]
-    global_m2l: dict[str, set[str]] = {}
-    for part_m2l, _ in gathered:
-        for k, vals in part_m2l.items():
-            global_m2l.setdefault(k, set()).update(vals)
-    direct_megatron = frozenset(
-        m_name for m_name, logicals in global_m2l.items() if logicals and logicals.issubset(direct_logical_params)
+    direct_megatron, gathered_specs = _gather_global_direct_megatron(
+        gloo_group=gloo_group,
+        world_size=world_size,
+        local_megatron_to_logical=local_megatron_to_logical,
+        direct_logical_params=direct_logical_params,
+        extra_payload=local_specs,
     )
     if rank == 0 and local_weights is not None:
         fb_sizes: dict[str, int] = {}
         fb_is_tp: dict[str, bool] = {}
-        for _, part_specs in gathered:
+        for part_specs in gathered_specs:
             if not part_specs:
                 continue
             for name, nbytes, is_tp in part_specs:
@@ -629,108 +676,28 @@ class UnifiedMegatronSource:
     ) -> tuple[list[SourceRegionSpec], dict[str, set[str]], dict[str, dict[str, Any]], dict[str, torch.Tensor]]:
         """Collect all direct-capable `SourceRegionSpec`s owned locally by this
         Actor rank."""
-        coords = parallel_coords if parallel_coords is not None else self._parallel_coords(global_rank=rank)
-        _pp_r, _ep_r, _dp_r, tp_rank, tp_size, etp_rank, etp_size = coords[:7]
-        converter = self.iterator._bridge_converter
-        converter.init_tasks()
-        vocab_size = getattr(self.args, "vocab_size", None)
-        use_fsdp = bool(getattr(self.args, "use_megatron_fsdp", False))
-        transposes_down = bool(getattr(converter, "_bridge_expert_transposes_down", False))
 
-        source_regions: list[SourceRegionSpec] = []
-        megatron_to_logical: dict[str, set[str]] = {}
-        candidate_specs: dict[str, dict[str, Any]] = {}
-        source_tensors: dict[str, torch.Tensor] = {}
-
-        def _register_items(info_name: str, tensor: torch.Tensor, items: Sequence[dict[str, Any]]) -> None:
-            valid: list[dict[str, Any]] = []
-            for raw in items:
-                clipped = clip_vocab_region(info_name, raw, vocab_size)
-                if clipped is not None:
-                    valid.append(clipped)
-            if not valid:
-                return
-            source_tensors[info_name] = tensor
-            logicals = megatron_to_logical.setdefault(info_name, set())
-            for item in valid:
-                hf = item["hf"]
-                logicals.add(hf)
-                candidate_specs.setdefault(hf, {"shape": list(item["global_shape"]), "dtype": item["dtype"]})
-                source_regions.append(
-                    SourceRegionSpec(
-                        source_rank=rank,
-                        source_param=info_name,
-                        logical_param=hf,
-                        region=TensorRegion.from_descriptor(item, itemsize=item["itemsize"]),
-                        dtype=item["dtype"],
-                    )
-                )
-
-        if not use_fsdp:
-            # 1. Non-expert ordinary TP / GDN / QKV / Embed / LMHead
-            if any(bucket for bucket in self.iterator._non_expert_buckets):
-                from relax.backends.megatron.weight_update.qwen_ple_filter import QWEN_PLE_TABLE_PATTERN
-
-                try:
-                    from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
-                except ImportError as exc:
-                    logger.warning("Shard P2P ordinary TP source disabled due to import error: %s", exc)
-                    local_tp_regions = None
-
-                for bucket in self.iterator._non_expert_buckets:
-                    for info in bucket:
-                        vanilla_key = self.iterator._vanilla_key_map.get(info.name)
-                        if vanilla_key is None or vanilla_key not in weights:
-                            continue
-                        raw_tensor = weights[vanilla_key]
-                        if re.search(QWEN_PLE_TABLE_PATTERN, info.name):
-                            continue
-                        value = raw_tensor.detach()
-                        if value.dtype != torch.bfloat16 or not value.is_contiguous() or value.numel() == 0:
-                            continue
-                        if tuple(value.shape) != tuple(info.shape):
-                            continue
-                        for attr_name, attr in info.attrs.items():
-                            setattr(value, attr_name, attr)
-                        _, task = converter._lookup_task(_normalize_global_name(info.name))
-                        if task is None or local_tp_regions is None:
-                            continue
-                        try:
-                            items = local_tp_regions(info.name, value, task, tp_rank, tp_size)
-                        except (NotImplementedError, ValueError):
-                            items = []
-                        if items:
-                            _register_items(info.name, value, items)
-
-            # 2. BF16 Routed MoE experts (arbitrary PP / EP / ETP / CP / DP)
+        def _iter_bucket_items() -> Iterator[
+            tuple[str, torch.Tensor, tuple[int, ...] | None, Mapping[str, Any] | None]
+        ]:
+            for bucket in self.iterator._non_expert_buckets:
+                for info in bucket:
+                    vkey = self.iterator._vanilla_key_map.get(info.name)
+                    if vkey is not None and vkey in weights:
+                        yield info.name, weights[vkey], tuple(info.shape), info.attrs
             for bucket in self.iterator._expert_buckets:
                 for info in bucket:
-                    vanilla_key = self.iterator._vanilla_key_map.get(info.name)
-                    if vanilla_key is None or vanilla_key not in weights:
-                        continue
-                    value = weights[vanilla_key].detach()
-                    if value.dtype != torch.bfloat16 or not value.is_contiguous() or value.numel() == 0:
-                        continue
-                    _, task = converter._lookup_task(_normalize_global_name(info.name))
-                    mapping = (
-                        task.mapping
-                        if task is not None
-                        else converter._lookup_mapping(_normalize_global_name(info.name))[1]
-                    )
-                    if mapping is None:
-                        continue
-                    items = extract_bf16_expert_regions(
-                        info.name,
-                        value,
-                        mapping,
-                        etp_rank=etp_rank,
-                        etp_size=etp_size,
-                        transposes_down=transposes_down,
-                    )
-                    if items:
-                        _register_items(info.name, value, items)
+                    vkey = self.iterator._vanilla_key_map.get(info.name)
+                    if vkey is not None and vkey in weights:
+                        yield info.name, weights[vkey], None, None
 
-        return source_regions, megatron_to_logical, candidate_specs, source_tensors
+        return _collect_direct_sources_core(
+            rank,
+            _iter_bucket_items(),
+            bridge_converter=self.iterator._bridge_converter,
+            args=self.args,
+            parallel_coords=parallel_coords,
+        )
 
     def finalize_fallback_plan(
         self,
@@ -748,26 +715,17 @@ class UnifiedMegatronSource:
         self._world_size = world_size
         coords = parallel_coords if parallel_coords is not None else self._parallel_coords(global_rank=rank)
         local_owned = sorted(self.iterator._vanilla_key_map.keys())
-        local_m2l = {k: sorted(v) for k, v in local_megatron_to_logical.items()}
-        my_entry = (rank, coords, local_owned, local_m2l)
-
-        if gloo_group is not None and dist.is_initialized():
-            gathered = [None] * world_size
-            dist.all_gather_object(gathered, my_entry, group=gloo_group)
-        else:
-            gathered = [my_entry]
-
-        global_m2l: dict[str, set[str]] = {}
+        direct_megatron, gathered_owners = _gather_global_direct_megatron(
+            gloo_group=gloo_group,
+            world_size=world_size,
+            local_megatron_to_logical=local_megatron_to_logical,
+            direct_logical_params=direct_logical_params,
+            extra_payload=(rank, coords, local_owned),
+        )
         owners_by_param: dict[str, list[tuple[int, tuple[int, ...]]]] = {}
-        for r, r_coords, owned_names, r_m2l in gathered:
-            for k, vals in r_m2l.items():
-                global_m2l.setdefault(k, set()).update(vals)
+        for r, r_coords, owned_names in gathered_owners:
             for name in owned_names:
                 owners_by_param.setdefault(name, []).append((r, r_coords))
-
-        direct_megatron = frozenset(
-            m_name for m_name, logicals in global_m2l.items() if logicals and logicals.issubset(direct_logical_params)
-        )
         self._direct_megatron_params = direct_megatron
 
         all_infos = [info for bucket in self.iterator._non_expert_buckets for info in bucket] + [

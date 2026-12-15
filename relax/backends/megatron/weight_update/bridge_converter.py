@@ -18,7 +18,7 @@ from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.megatron.weight_conversion.processors import quantize_params, remove_padding
 from relax.backends.megatron.weight_update.common import named_params_and_buffers
 from relax.backends.megatron.weight_update.expert_routing import bf16_expert_projection
-from relax.backends.megatron.weight_update.tp_shard_source import gemma4_omits_v_proj
+from relax.models.gemma4.attention import gemma4_omits_v_proj
 from relax.utils import device as device_utils
 from relax.utils.logging_utils import get_logger
 

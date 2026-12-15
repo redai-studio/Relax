@@ -22,10 +22,11 @@ class EndpointIdentity:
     replica_id: int = 0
     tp_rank: int = 0
     pp_rank: int = 0
+    ipc_ns: str = ""
 
     @property
-    def host_key(self) -> tuple[str, str]:
-        return (self.hostname, self.boot_id)
+    def host_key(self) -> tuple[str, str, str]:
+        return (self.hostname, self.boot_id, self.ipc_ns)
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,11 +36,11 @@ class HostAllGatherGroup:
 
     Unlike V1 (which disabled AllGather globally whenever rollout spanned >1
     host), Shard P2P groups replicas independently per physical ``(hostname,
-    boot_id)`` so multi-node rollout clusters still slash cross-node traffic by
-    ``len(member_ranks)`` per host.
+    boot_id, ipc_ns)`` so multi-node rollout clusters still slash cross-node
+    traffic by ``len(member_ranks)`` per host.
     """
 
-    host_key: tuple[str, str]
+    host_key: tuple[str, str, str]
     tp_rank: int
     pp_rank: int
     leader_rank: int
@@ -51,8 +52,10 @@ class HostAllGatherGroup:
 
 
 def same_host(a: EndpointIdentity, b: EndpointIdentity) -> bool:
-    """Return True when two workers share the same physical OS boot."""
-    return a.boot_id == b.boot_id and bool(a.boot_id)
+    """Return True when two workers share the same OS boot, container/host
+    name, and IPC namespace so POSIX `/dev/shm` and CUDA IPC are mutually
+    reachable."""
+    return bool(a.boot_id) and a.host_key == b.host_key
 
 
 def select_source_owner(
@@ -82,7 +85,10 @@ def select_source_owner(
     pool = local if local else ordered
     if len(pool) == 1:
         return pool[0]
-    scope = f"{dst.hostname}:{dst.boot_id}" if (group_remote_by_host and not local) else str(dst.rank)
+    if group_remote_by_host and not local:
+        scope = f"{dst.hostname}:{dst.boot_id}:{dst.ipc_ns}" if dst.ipc_ns else f"{dst.hostname}:{dst.boot_id}"
+    else:
+        scope = str(dst.rank)
     digest = hashlib.blake2b(f"{shard_key}:{scope}".encode(), digest_size=8).digest()
     index = int.from_bytes(digest, "little") % len(pool)
     return pool[index]

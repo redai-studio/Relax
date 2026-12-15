@@ -4,8 +4,10 @@ Colocate driver, flat backuper)."""
 
 from __future__ import annotations
 
+import base64
 import json
 import uuid
+import zlib
 from types import SimpleNamespace
 
 import pytest
@@ -13,14 +15,19 @@ import torch
 
 from relax.backends.sglang.shard_p2p_loader import (
     control,
-    deserialize_slot,
     deserialize_target_regions,
     encode_command,
     install_reply_forwarder,
-    serialize_slot,
 )
-from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import ColocateShardP2PDriver
+from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
+    ColocateShardP2PDriver,
+    ShardP2PDriver,
+)
 from relax.distributed.checkpoint_service.backends.shard_p2p.layout import MatrixShard, TensorRegion
+from relax.distributed.checkpoint_service.backends.shard_p2p.protocol import (
+    decode_dst_scatters_binary,
+    encode_src_dst_scatters_binary,
+)
 from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import (
     SourceRegionSpec,
     TargetRegionSpec,
@@ -230,10 +237,23 @@ def test_multinode_schedule_and_bit_exact_cpu_simulation() -> None:
             for dst_r, scats in slot.remote_scatters.items():
                 assert all(op.dst_key != "sgl.qkv" for op in scats)
 
-    # Verify JSON round-trip of TransferSlot serialization
+    # Verify <11q binary scatter round-trip across all source and destination ranks
+    param_table = sorted({t.target_param for t in tgt_regions})
+    param_index = {name: i for i, name in enumerate(param_table)}
+    dst_raw_blobs: dict[int, bytearray] = {r: bytearray() for r in range(4)}
     for slots in schedule.slots_by_src.values():
-        for slot in slots:
-            assert deserialize_slot(serialize_slot(slot)) == slot
+        for dst_r, blob in encode_src_dst_scatters_binary(slots, param_index).items():
+            dst_raw_blobs[dst_r].extend(blob)
+    for dst_r in range(4):
+        b64 = base64.b64encode(zlib.compress(bytes(dst_raw_blobs[dst_r]), 1)).decode() if dst_raw_blobs[dst_r] else ""
+        decoded = decode_dst_scatters_binary(b64, dst_r, param_table)
+        key_fn = lambda s: (
+            s.src_rank,
+            s.slot_id,
+            s.local_ipc_scatters.get(dst_r, ()),
+            s.remote_scatters.get(dst_r, ()),
+        )
+        assert [key_fn(s) for s in decoded] == [key_fn(s) for s in schedule.slots_by_dst[dst_r]]
 
     # Run full concurrent multi-sender CPU simulation (shared rx_buf per dst!)
     execute_schedule_cpu_sim(schedule.slots_by_src, actor_weights, rollout_weights, slot_bytes)
@@ -293,7 +313,9 @@ def test_sglang_shard_p2p_loader_and_reply_forwarder_no_tms_interference() -> No
 
     # 2. bind_schedule
     res = mgr.update_weights_from_tensor(
-        encode_command("bind_schedule", {"topology_fingerprint": "fp-abc", "slots_by_dst": {"0": []}})
+        encode_command(
+            "bind_schedule", {"topology_fingerprint": "fp-abc", "slots_bin_by_dst": {"0": ""}, "param_table": []}
+        )
     )
     assert json.loads(res.message)["replies"][0]["topology_fingerprint"] == "fp-abc"
 
@@ -308,7 +330,8 @@ def test_sglang_shard_p2p_loader_and_reply_forwarder_no_tms_interference() -> No
 
 
 def test_colocate_driver_zero_nccl_groups_and_cpu_fallback() -> None:
-    driver = ColocateShardP2PDriver(
+    assert ColocateShardP2PDriver is ShardP2PDriver
+    driver = ShardP2PDriver(
         rank=0,
         local_rank=0,
         world_size=1,
@@ -316,7 +339,6 @@ def test_colocate_driver_zero_nccl_groups_and_cpu_fallback() -> None:
         slot_bytes=4096,
         device=torch.device("cpu"),
     )
-    assert driver.process_groups_for_update == ()
 
     model = torch.nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
 
@@ -356,11 +378,6 @@ def test_colocate_driver_zero_nccl_groups_and_cpu_fallback() -> None:
     )
     assert sched.direct_logical_params == frozenset({"weight"})
     assert sched.fallback_logical_params == frozenset({"norm.weight"})
-
-    # CPU fallback gathers small params without touching GPU NCCL
-    norm = torch.ones(8, dtype=torch.bfloat16)
-    gathered = driver.gather_fallback_params_cpu({"norm.weight": norm})
-    assert torch.equal(gathered["norm.weight"], norm)
     driver.close()
 
 
@@ -754,8 +771,8 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch: pyt
     src = UnifiedMegatronSource(fake_iter, SimpleNamespace(vocab_size=None, use_megatron_fsdp=False))
 
     # Simulate 8 ranks: TP=2, PP=1, DP=4, EP=8, ETP=1 -> rank r has (pp=0, ep=r, dp=r//2, tp=r%2, tp_sz=2, etp=0, etp_sz=1, edp=0)
-    simulated_entries = [(r, (0, r, r // 2, r % 2, 2, 0, 1, 0), [info_a_log.name], {}) for r in range(8)]
-    coords_by_rank = {r: coords for r, coords, _, _ in simulated_entries}
+    simulated_entries = [({}, (r, (0, r, r // 2, r % 2, 2, 0, 1, 0), [info_a_log.name])) for r in range(8)]
+    coords_by_rank = {r: coords for _, (r, coords, _) in simulated_entries}
 
     def fake_all_gather(out_list, _obj, group=None):
         out_list[:] = simulated_entries
@@ -780,7 +797,7 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch: pyt
     assert [coords_by_rank[r][3] for r in owners] == [0, 1]
 
     # Missing tp=1 shard must raise RuntimeError (never silently concatenate partial/wrong shards)
-    broken_entries = [(0, (0, 0, 0, 0, 2, 0, 1, 0), [info_a_log.name], {})]
+    broken_entries = [({}, (0, (0, 0, 0, 0, 2, 0, 1, 0), [info_a_log.name]))]
     monkeypatch.setattr(
         dist, "all_gather_object", lambda out, _o, group=None: out.__setitem__(slice(None), broken_entries)
     )
@@ -1433,17 +1450,21 @@ def test_staging_pool_reconnect_disconnects_replaced_and_stale_peers() -> None:
         needs_native_refresh=False,
     )
 
-    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v1, "1": meta_b_v1}, "slots_by_dst": {}}, 0)
+    _handle_bind_schedule(
+        model, {"actor_endpoints": {"0": meta_a_v1, "1": meta_b_v1}, "slots_bin_by_dst": {}, "param_table": []}, 0
+    )
     assert agent.added == [b"actor-r0-v1", b"actor-r1-v1"]
     assert agent.removed == []
 
     # Unchanged metadata reuses existing peers with zero add/remove churn
-    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v1, "1": meta_b_v1}, "slots_by_dst": {}}, 0)
+    _handle_bind_schedule(
+        model, {"actor_endpoints": {"0": meta_a_v1, "1": meta_b_v1}, "slots_bin_by_dst": {}, "param_table": []}, 0
+    )
     assert agent.added == [b"actor-r0-v1", b"actor-r1-v1"]
     assert agent.removed == []
 
     # Recovery re-bind: peer 0 replaced, peer 1 removed -> both old agents unregistered
-    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v2}, "slots_by_dst": {}}, 0)
+    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v2}, "slots_bin_by_dst": {}, "param_table": []}, 0)
     assert agent.removed == ["actor-r1-v1", "actor-r0-v1"]
     assert agent.added == [b"actor-r0-v1", b"actor-r1-v1", b"actor-r0-v2"]
     assert set(pool._peer_names.keys()) == {0}

@@ -678,6 +678,20 @@ class MegatronTrainRayActor(TrainRayActor):
                 for module in chunk.modules()
                 if isinstance(module, PinnedVocabParallelEmbedding)
             )
+        pack_host_tags: tuple[str, ...] = ()
+        if args.use_shard_p2p_weight_sync and (
+            args.colocate or (args.hybrid and not args.hybrid_weights_backuper_on_gpu)
+        ):
+            from relax.distributed.checkpoint_service.backends.shard_p2p.common import shard_p2p_admission_reason
+
+            if (
+                shard_p2p_admission_reason(
+                    args,
+                    quantization_config=getattr(self, "quantization_config", None),
+                )
+                is None
+            ):
+                pack_host_tags = ("actor",)
         self.weights_backuper = TensorBackuper.create(
             source_getter=lambda: named_params_and_buffers(
                 self.args,
@@ -691,13 +705,7 @@ class MegatronTrainRayActor(TrainRayActor):
             ),
             single_tag=None if args.enable_weights_backuper else "actor",
             shared_cpu_buffers=shared_cpu_buffers,
-            pack_host_tags=(
-                ("actor",)
-                if args.use_shard_p2p_weight_sync
-                and (args.colocate or (args.hybrid and not args.hybrid_weights_backuper_on_gpu))
-                and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA
-                else ()
-            ),
+            pack_host_tags=pack_host_tags,
         )
         self._active_model_tag: str | None = "actor"
         # Only the DCS actor snapshot may stay on device; other roles stay on host.

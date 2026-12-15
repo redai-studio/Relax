@@ -327,7 +327,7 @@ class GlobalWritePlan:
 @dataclass(frozen=True, slots=True)
 class _ShardReplicaGroup:
     ordered_entries: tuple[tuple[SourceRegionSpec, int], ...]  # (spec, src_param_idx)
-    by_boot: dict[str, tuple[tuple[SourceRegionSpec, int], ...]]
+    by_host_key: dict[tuple[str, str, str], tuple[tuple[SourceRegionSpec, int], ...]]
     key_str: str
     rep0: SourceRegionSpec
     uniform_region: bool
@@ -624,9 +624,13 @@ def plan_global_writes(
         ag_groups = []
     leader_ranks = set(rank_to_leader.values())
 
+    actor_host_key_by_rank = {ep.rank: ep.host_key for ep in actor_endpoints}
     actor_boot_by_rank = {ep.rank: ep.boot_id for ep in actor_endpoints}
     rollout_boot_by_rank = {ep.rank: ep.boot_id for ep in rollout_endpoints}
-    rollout_host_scope_by_rank = {ep.rank: f"{ep.hostname}:{ep.boot_id}" for ep in rollout_endpoints}
+    rollout_host_scope_by_rank = {
+        ep.rank: f"{ep.hostname}:{ep.boot_id}:{ep.ipc_ns}" if ep.ipc_ns else f"{ep.hostname}:{ep.boot_id}"
+        for ep in rollout_endpoints
+    }
     rollout_host_key_by_rank = {ep.rank: ep.host_key for ep in rollout_endpoints}
 
     # 1. Index Actor sources by logical_param, pre-intern per-rank src_param_idx, and pre-group replicas
@@ -657,16 +661,16 @@ def plan_global_writes(
         groups: list[_ShardReplicaGroup] = []
         for shard_key, entries in sorted(replicas_by_shard.items()):
             ordered = tuple(sorted(entries, key=lambda item: item[0].source_rank))
-            by_boot_lists: dict[str, list[tuple[SourceRegionSpec, int]]] = defaultdict(list)
+            by_host_lists: dict[tuple[str, str, str], list[tuple[SourceRegionSpec, int]]] = defaultdict(list)
             for item in ordered:
-                b = actor_boot_by_rank[item[0].source_rank]
-                if b:
-                    by_boot_lists[b].append(item)
+                sr = item[0].source_rank
+                if actor_boot_by_rank[sr]:
+                    by_host_lists[actor_host_key_by_rank[sr]].append(item)
             rep0 = ordered[0][0]
             groups.append(
                 _ShardReplicaGroup(
                     ordered_entries=ordered,
-                    by_boot={b: tuple(v) for b, v in by_boot_lists.items()},
+                    by_host_key={hk: tuple(v) for hk, v in by_host_lists.items()},
                     key_str=f"{logical_param}:{shard_key[0]}:{shard_key[1]}",
                     rep0=rep0,
                     uniform_region=all(s.region == rep0.region for s, _ in ordered),
@@ -896,7 +900,7 @@ def plan_global_writes(
         dsts_key = tuple(sorted(raw_dsts))
         host_groups = host_groups_cache.get(dsts_key)
         if host_groups is None:
-            by_host: dict[tuple[str, str, tuple[str, str]], list[int]] = {}
+            by_host: dict[tuple[str, str, tuple[str, str, str]], list[int]] = {}
             for dr in dsts_key:
                 hk_trip = (rollout_boot_by_rank[dr], rollout_host_scope_by_rank[dr], rollout_host_key_by_rank[dr])
                 by_host.setdefault(hk_trip, []).append(dr)
@@ -909,7 +913,7 @@ def plan_global_writes(
 
         for dst_boot, dst_scope, dst_hkey, host_dsts in host_groups:
             for sg, t_spec, src_off, src_stride, dst_off, dst_stride, rows, row_bytes, itemsize, q_idx in tmpl_entries:
-                local_pool = sg.by_boot.get(dst_boot) if dst_boot else None
+                local_pool = sg.by_host_key.get(dst_hkey) if dst_boot else None
                 is_local_pool = bool(local_pool)
                 pool = local_pool if is_local_pool else sg.ordered_entries
                 pool_len = len(pool)
@@ -952,7 +956,7 @@ def plan_global_writes(
 
                     src_r = chosen.source_rank
                     nbytes = c_rows * c_row_bytes
-                    if bool(dst_boot) and actor_boot_by_rank[src_r] == dst_boot:
+                    if bool(dst_boot) and actor_host_key_by_rank[src_r] == dst_hkey:
                         src_local_bytes_est[src_r] += nbytes
                     else:
                         remote_dsts_by_src_host[(src_r, dst_hkey)].update(target_dsts)

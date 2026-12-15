@@ -17,16 +17,11 @@ intercepted, leased, or poisoned.
 
 from __future__ import annotations
 
-import base64
 import json
 import re
-import struct
-import sys
-import zlib
-from array import array
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from functools import wraps
 from typing import Any
 
@@ -35,16 +30,21 @@ import torch.distributed as dist
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from relax.distributed.checkpoint_service.backends.shard_p2p.common import (
-    IPC_DTYPES,
+    SHARD_P2P_LOADER,
     endpoint_identity_dict,
 )
-from relax.distributed.checkpoint_service.backends.shard_p2p.layout import TensorRegion
+from relax.distributed.checkpoint_service.backends.shard_p2p.protocol import (
+    compare_weight_fingerprints,
+    decode_command,
+    decode_dst_scatters_binary,
+    deserialize_target_regions,
+    encode_command,
+    encode_src_dst_scatters_binary,
+    pack_rank_dst_chunks,
+    unpack_rank_dst_chunks,
+)
 from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import (
     DEFAULT_SLOT_BYTES,
-    PeerWriteOp,
-    RectOp,
-    SourceChunkSpec,
-    TargetRegionSpec,
     TransferSlot,
 )
 from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
@@ -63,13 +63,25 @@ from .tp_shard_layout import _linear_module, _target_regions
 
 logger = get_logger(__name__)
 
-SHARD_P2P_LOADER = "relax.backends.sglang.shard_p2p_loader.control"
-_CMD_PREFIX = "relax.shard_p2p:"
 _BF16_EXPERT_RE = re.compile(
     r"(?P<module>.*\.experts)\.(?P<expert>\d+)\."
     r"(?P<projection>w[123]|gate_proj|down_proj|up_proj)\.weight"
 )
 _PROJ_MAP = {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"}
+
+__all__ = [
+    "SHARD_P2P_LOADER",
+    "compare_weight_fingerprints",
+    "control",
+    "decode_command",
+    "decode_dst_scatters_binary",
+    "deserialize_target_regions",
+    "encode_command",
+    "encode_src_dst_scatters_binary",
+    "install_reply_forwarder",
+    "pack_rank_dst_chunks",
+    "unpack_rank_dst_chunks",
+]
 
 
 @dataclass
@@ -89,349 +101,6 @@ class _ShardP2PReceiverState:
     local_channels: dict[int, LocalIpcSignalChannel] = field(default_factory=dict)
     relay_out_channels: dict[int, MultiplexedIpcSignalChannel] = field(default_factory=dict)
     relay_in_channels: dict[int, MultiplexedIpcSignalChannel] = field(default_factory=dict)
-
-
-def encode_command(
-    op: str, payload: Mapping[str, Any] | None = None, *, compress: bool = True
-) -> list[tuple[str, torch.Tensor]]:
-    """Encode a control RPC into SGLang's `(name, empty_tensor)` convention.
-
-    Payloads > 64 KiB are fast zlib-compressed and base64-encoded inside the
-    command string (unless `compress=False`, e.g. when inner fields already
-    carry pre-compressed binary blobs) while keeping the tensor empty (avoiding
-    cross-process CPU storage FD sharing over HTTP).
-    """
-    body = json.dumps({"op": op, **(dict(payload) if payload else {})}, separators=(",", ":"))
-    if compress and len(body) > 65536:
-        b64 = base64.b64encode(zlib.compress(body.encode("utf-8"), level=1)).decode("ascii")
-        return [(_CMD_PREFIX + "z:" + b64, torch.empty(0, dtype=torch.uint8))]
-    return [(_CMD_PREFIX + body, torch.empty(0, dtype=torch.uint8))]
-
-
-def decode_command(weights: Sequence[tuple[str, torch.Tensor]]) -> dict[str, Any]:
-    if len(weights) != 1 or not weights[0][0].startswith(_CMD_PREFIX):
-        raise ValueError("Invalid Shard P2P control command payload")
-    payload = weights[0][0][len(_CMD_PREFIX) :]
-    if payload.startswith("z:"):
-        raw = zlib.decompress(base64.b64decode(payload[2:]))
-        return json.loads(raw.decode("utf-8"))
-    return json.loads(payload)
-
-
-def _pack_rect_compact(op: RectOp, param_index: dict[str, int], param_table: list[str]) -> list[Any]:
-    dst_idx = param_index.get(op.dst_key)
-    if dst_idx is None:
-        dst_idx = len(param_table)
-        param_index[op.dst_key] = dst_idx
-        param_table.append(op.dst_key)
-    return [
-        op.src_key,
-        dst_idx,
-        op.src_offset,
-        op.dst_offset,
-        op.rows,
-        op.row_bytes,
-        op.src_stride,
-        op.dst_stride,
-        op.itemsize,
-    ]
-
-
-def serialize_slot_for_dst(
-    slot: TransferSlot, dst_rank: int, param_index: dict[str, int], param_table: list[str]
-) -> list[Any]:
-    """Serialize only the receiver-side scatters and relay metadata for
-    `dst_rank` in compact interned tuple form (~250x smaller than raw full-slot
-    JSON)."""
-    local_ops = [_pack_rect_compact(op, param_index, param_table) for op in slot.local_ipc_scatters.get(dst_rank, ())]
-    remote_ops = [_pack_rect_compact(op, param_index, param_table) for op in slot.remote_scatters.get(dst_rank, ())]
-    followers = list(slot.relay_followers.get(dst_rank, ()))
-    relay_src = slot.relay_sources.get(dst_rank, -1)
-    if followers or relay_src >= 0:
-        return [slot.slot_id, slot.src_rank, local_ops, remote_ops, followers, relay_src]
-    return [slot.slot_id, slot.src_rank, local_ops, remote_ops]
-
-
-def deserialize_compact_slot(raw: Sequence[Any], dst_rank: int, param_table: Sequence[str]) -> TransferSlot:
-    slot_id, src_rank, local_raw, remote_raw = raw[:4]
-    followers_raw = raw[4] if len(raw) > 4 else ()
-    relay_src_raw = int(raw[5]) if len(raw) > 5 else -1
-
-    def _unpack(items: Sequence[Sequence[Any]]) -> tuple[RectOp, ...]:
-        return tuple(
-            RectOp(
-                src_key=str(it[0]),
-                dst_key=param_table[int(it[1])],
-                src_offset=int(it[2]),
-                dst_offset=int(it[3]),
-                rows=int(it[4]),
-                row_bytes=int(it[5]),
-                src_stride=int(it[6]),
-                dst_stride=int(it[7]),
-                itemsize=int(it[8]),
-            )
-            for it in items
-        )
-
-    local_scatters = {dst_rank: _unpack(local_raw)} if local_raw else {}
-    remote_scatters = {dst_rank: _unpack(remote_raw)} if remote_raw else {}
-    relay_followers = {dst_rank: tuple(int(f) for f in followers_raw)} if followers_raw else {}
-    relay_sources = {dst_rank: relay_src_raw} if relay_src_raw >= 0 else {}
-    return TransferSlot(
-        slot_id=int(slot_id),
-        src_rank=int(src_rank),
-        source_chunk=SourceChunkSpec(chunk_id=int(slot_id), param_slices=(), total_bytes=0),
-        local_ipc_scatters=local_scatters,
-        remote_packs=(),
-        remote_writes=(),
-        remote_scatters=remote_scatters,
-        relay_followers=relay_followers,
-        relay_sources=relay_sources,
-    )
-
-
-_SCATTER_BIN_STRUCT = struct.Struct("<11q")
-_CHUNK_HDR_STRUCT = struct.Struct("<II")
-# Record kinds inside flat little-endian `<11q` binary scatter buffers:
-#   0 = local_ipc_scatter RectOp
-#   1 = remote_scatter RectOp
-#   2 = relay_follower metadata (arg0 = follower_rank; ensures leader-only relay slots round-trip)
-#   3 = relay_source metadata (arg0 = relay_rank)
-_BIN_KIND_LOCAL = 0
-_BIN_KIND_REMOTE = 1
-_BIN_KIND_RELAY_FOLLOWER = 2
-_BIN_KIND_RELAY_SOURCE = 3
-
-
-def encode_src_dst_scatters_binary(
-    slots: Sequence[TransferSlot], dst_param_index: Mapping[str, int]
-) -> dict[int, bytes]:
-    """Pack one Actor rank's receiver-side scatters and relay metadata into
-    flat little-endian `<11q` byte buffers grouped by `dst_rank`."""
-    by_dst: dict[int, array] = {}
-
-    def _get_buf(dst_rank: int) -> array:
-        buf = by_dst.get(dst_rank)
-        if buf is None:
-            buf = array("q")
-            by_dst[dst_rank] = buf
-        return buf
-
-    for slot in slots:
-        slot_id, src_rank = slot.slot_id, slot.src_rank
-        for kind, mapping in ((_BIN_KIND_LOCAL, slot.local_ipc_scatters), (_BIN_KIND_REMOTE, slot.remote_scatters)):
-            for dst_rank, ops in mapping.items():
-                if not ops:
-                    continue
-                buf = _get_buf(dst_rank)
-                for op in ops:
-                    buf.extend(
-                        (
-                            slot_id,
-                            src_rank,
-                            kind,
-                            dst_param_index[op.dst_key],
-                            op.src_offset,
-                            op.dst_offset,
-                            op.rows,
-                            op.row_bytes,
-                            op.src_stride,
-                            op.dst_stride,
-                            op.itemsize,
-                        )
-                    )
-        for relay_rank, followers in slot.relay_followers.items():
-            if followers:
-                buf = _get_buf(relay_rank)
-                for follower_r in followers:
-                    buf.extend((slot_id, src_rank, _BIN_KIND_RELAY_FOLLOWER, follower_r, 0, 0, 0, 0, 0, 0, 0))
-        for dst_rank, relay_rank in slot.relay_sources.items():
-            _get_buf(dst_rank).extend((slot_id, src_rank, _BIN_KIND_RELAY_SOURCE, relay_rank, 0, 0, 0, 0, 0, 0, 0))
-
-    need_swap = sys.byteorder != "little"
-    out: dict[int, bytes] = {}
-    for dst_rank, buf in by_dst.items():
-        if need_swap:
-            buf.byteswap()
-        out[dst_rank] = buf.tobytes()
-    return out
-
-
-def pack_rank_dst_chunks(dst_blobs: Mapping[int, bytes]) -> bytes:
-    """Frame and zlib-compress one Actor rank's per-dst binary scatter blobs
-    for compact `gather_object` transport."""
-    if not dst_blobs:
-        return b""
-    parts: list[bytes] = []
-    pack_hdr = _CHUNK_HDR_STRUCT.pack
-    for dst_rank in sorted(dst_blobs):
-        raw = dst_blobs[dst_rank]
-        if raw:
-            parts.append(pack_hdr(dst_rank, len(raw)))
-            parts.append(raw)
-    return zlib.compress(b"".join(parts), level=1) if parts else b""
-
-
-def unpack_rank_dst_chunks(blob: bytes) -> list[tuple[int, bytes]]:
-    """Unpack one Actor rank's compressed `(dst_rank, raw_int64_bytes)`
-    list."""
-    if not blob:
-        return []
-    raw = zlib.decompress(blob)
-    mv = memoryview(raw)
-    pos = 0
-    total = len(raw)
-    unpack_hdr = _CHUNK_HDR_STRUCT.unpack_from
-    hdr_size = _CHUNK_HDR_STRUCT.size
-    out: list[tuple[int, bytes]] = []
-    while pos < total:
-        dst_rank, nbytes = unpack_hdr(mv, pos)
-        pos += hdr_size
-        out.append((dst_rank, raw[pos : pos + nbytes]))
-        pos += nbytes
-    return out
-
-
-def decode_dst_scatters_binary(b64_blob: str, dst_rank: int, param_table: Sequence[str]) -> tuple[TransferSlot, ...]:
-    """Decode one Rollout rank's zlib+base64 `<11q` binary scatter blob into
-    `TransferSlot`s (runs in parallel across all SGLang workers)."""
-    if not b64_blob:
-        return ()
-    raw = zlib.decompress(base64.b64decode(b64_blob))
-    if not raw:
-        return ()
-    if len(raw) % _SCATTER_BIN_STRUCT.size != 0:
-        raise ValueError(f"Corrupted binary scatter payload ({len(raw)} bytes) for dst_rank={dst_rank}")
-
-    local_by_key: dict[tuple[int, int], list[RectOp]] = defaultdict(list)
-    remote_by_key: dict[tuple[int, int], list[RectOp]] = defaultdict(list)
-    followers_by_key: dict[tuple[int, int], list[int]] = defaultdict(list)
-    relay_src_by_key: dict[tuple[int, int], int] = {}
-    all_keys: set[tuple[int, int]] = set()
-    for (
-        slot_id,
-        src_rank,
-        kind,
-        arg0,
-        src_off,
-        dst_off,
-        rows,
-        row_bytes,
-        src_stride,
-        dst_stride,
-        itemsize,
-    ) in _SCATTER_BIN_STRUCT.iter_unpack(raw):
-        key = (src_rank, slot_id)
-        all_keys.add(key)
-        if kind in (_BIN_KIND_REMOTE, _BIN_KIND_LOCAL):
-            is_remote = kind == _BIN_KIND_REMOTE
-            (remote_by_key if is_remote else local_by_key)[key].append(
-                RectOp(
-                    src_key="rx_buf" if is_remote else "h2d_buf",
-                    dst_key=param_table[arg0],
-                    src_offset=src_off,
-                    dst_offset=dst_off,
-                    rows=rows,
-                    row_bytes=row_bytes,
-                    src_stride=src_stride,
-                    dst_stride=dst_stride,
-                    itemsize=itemsize,
-                )
-            )
-        elif kind == _BIN_KIND_RELAY_FOLLOWER:
-            followers_by_key[key].append(arg0)
-        elif kind == _BIN_KIND_RELAY_SOURCE:
-            relay_src_by_key[key] = arg0
-        else:
-            raise ValueError(f"Unknown binary scatter record kind={kind} for dst_rank={dst_rank}")
-
-    slots: list[TransferSlot] = []
-    for src_rank, slot_id in sorted(all_keys):
-        key = (src_rank, slot_id)
-        loc = local_by_key.get(key)
-        rem = remote_by_key.get(key)
-        fol = followers_by_key.get(key)
-        rsrc = relay_src_by_key.get(key)
-        slots.append(
-            TransferSlot(
-                slot_id=slot_id,
-                src_rank=src_rank,
-                source_chunk=SourceChunkSpec(chunk_id=slot_id, param_slices=(), total_bytes=0),
-                local_ipc_scatters={dst_rank: tuple(loc)} if loc else {},
-                remote_packs=(),
-                remote_writes=(),
-                remote_scatters={dst_rank: tuple(rem)} if rem else {},
-                relay_followers={dst_rank: tuple(fol)} if fol else {},
-                relay_sources={dst_rank: rsrc} if rsrc is not None else {},
-            )
-        )
-    return tuple(slots)
-
-
-def serialize_slot(slot: TransferSlot) -> dict[str, Any]:
-    return {
-        "slot_id": slot.slot_id,
-        "src_rank": slot.src_rank,
-        "source_chunk": {
-            "chunk_id": slot.source_chunk.chunk_id,
-            "param_slices": [list(item) for item in slot.source_chunk.param_slices],
-            "total_bytes": slot.source_chunk.total_bytes,
-            "quant_mode": slot.source_chunk.quant_mode,
-        },
-        "local_ipc_scatters": {str(r): [asdict(op) for op in ops] for r, ops in slot.local_ipc_scatters.items()},
-        "remote_packs": [asdict(op) for op in slot.remote_packs],
-        "remote_writes": [asdict(pw) for pw in slot.remote_writes],
-        "remote_scatters": {str(r): [asdict(op) for op in ops] for r, ops in slot.remote_scatters.items()},
-        "relay_followers": {str(r): list(fs) for r, fs in slot.relay_followers.items()},
-        "relay_sources": {str(r): int(src) for r, src in slot.relay_sources.items()},
-        "wave_id": slot.wave_id,
-    }
-
-
-def deserialize_slot(raw: Mapping[str, Any]) -> TransferSlot:
-    sc = raw["source_chunk"]
-    return TransferSlot(
-        slot_id=int(raw["slot_id"]),
-        src_rank=int(raw["src_rank"]),
-        source_chunk=SourceChunkSpec(
-            chunk_id=int(sc["chunk_id"]),
-            param_slices=tuple(tuple(item) for item in sc["param_slices"]),
-            total_bytes=int(sc["total_bytes"]),
-            quant_mode=sc.get("quant_mode"),
-        ),
-        local_ipc_scatters={
-            int(r): tuple(RectOp(**op) for op in ops) for r, ops in raw.get("local_ipc_scatters", {}).items()
-        },
-        remote_packs=tuple(RectOp(**op) for op in raw.get("remote_packs", ())),
-        remote_writes=tuple(PeerWriteOp(**pw) for pw in raw.get("remote_writes", ())),
-        remote_scatters={
-            int(r): tuple(RectOp(**op) for op in ops) for r, ops in raw.get("remote_scatters", {}).items()
-        },
-        relay_followers={int(r): tuple(int(f) for f in fs) for r, fs in raw.get("relay_followers", {}).items()},
-        relay_sources={int(r): int(src) for r, src in raw.get("relay_sources", {}).items()},
-        wave_id=int(raw.get("wave_id", 0)),
-    )
-
-
-def deserialize_target_regions(rollout_replies: Sequence[Mapping[str, Any]]) -> list[TargetRegionSpec]:
-    """Convert `target_regions` payloads returned by `init_endpoint` into
-    `TargetRegionSpec`s."""
-    specs: list[TargetRegionSpec] = []
-    for reply in rollout_replies:
-        rank = int(reply["rollout_rank"])
-        for raw in reply.get("target_regions", ()):
-            itemsize = int(raw.get("itemsize") or IPC_DTYPES[raw["dtype"]].itemsize)
-            specs.append(
-                TargetRegionSpec(
-                    target_rank=rank,
-                    target_param=raw["param"],
-                    logical_param=raw["hf"],
-                    region=TensorRegion.from_descriptor(raw, itemsize=itemsize),
-                    dtype=raw["dtype"],
-                    nbytes=int(raw["nbytes"]),
-                )
-            )
-    return specs
 
 
 def _describe_model_params(model: torch.nn.Module) -> dict[str, dict[str, Any]]:
@@ -959,16 +628,9 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
         needed_srcs = {str(s) for s in remote_srcs_by_dst.get(my_key, ())}
         actor_endpoints = {k: v for k, v in actor_endpoints.items() if k in needed_srcs}
     state.pool.sync_peers({int(src_rank_str): peer_meta for src_rank_str, peer_meta in actor_endpoints.items()})
-    slots_bin_by_dst = cmd.get("slots_bin_by_dst")
-    param_table = cmd.get("param_table")
-    if slots_bin_by_dst is not None and param_table is not None:
-        state.slots = decode_dst_scatters_binary(slots_bin_by_dst.get(my_key, ""), state.rollout_rank, param_table)
-    else:
-        raw_slots = cmd.get("slots_by_dst", {}).get(my_key, [])
-        if param_table is not None:
-            state.slots = tuple(deserialize_compact_slot(item, state.rollout_rank, param_table) for item in raw_slots)
-        else:
-            state.slots = tuple(deserialize_slot(item) for item in raw_slots)
+    slots_bin_by_dst = cmd.get("slots_bin_by_dst") or {}
+    param_table = cmd.get("param_table") or ()
+    state.slots = decode_dst_scatters_binary(slots_bin_by_dst.get(my_key, ""), state.rollout_rank, param_table)
     state.topology_fingerprint = str(cmd.get("topology_fingerprint", ""))
     state.allgather_leader_rank = int(cmd.get("rank_to_leader", {}).get(my_key, state.rollout_rank))
     state.allgather_params = tuple(cmd.get("allgather_params", ()))
@@ -1080,57 +742,6 @@ def tensor_bitwise_fingerprint(tensor: torch.Tensor) -> list[int]:
         s1 = (s1 + int((((w ^ 0x9E3779B9) * idx) & 0xFFFFFFFFFFFF).sum(dtype=torch.int64).item())) & 0xFFFFFFFFFFFFFFFF
         s2 = (s2 + int((((w * w) ^ (w >> 13)) & 0xFFFFFFFFFFFF).sum(dtype=torch.int64).item())) & 0xFFFFFFFFFFFFFFFF
     return [nbytes, s0, s1, s2, tail_val]
-
-
-def compare_weight_fingerprints(
-    native_fps: Sequence[Sequence[Mapping[str, Any]]],
-    p2p_fps: Sequence[Sequence[Mapping[str, Any]]],
-) -> tuple[int, list[str]]:
-    """Compare native vs Shard P2P bitwise fingerprints across all engines and
-    workers, returning `(checked_count, mismatch_descriptions)`."""
-    if not native_fps or len(native_fps) != len(p2p_fps):
-        raise ValueError(f"Invalid fingerprint engine counts: native={len(native_fps)} p2p={len(p2p_fps)}")
-    checked = 0
-    mismatches: list[str] = []
-    for eng_idx, (nat_eng, p2p_eng) in enumerate(zip(native_fps, p2p_fps, strict=True)):
-        if not nat_eng or len(nat_eng) != len(p2p_eng):
-            raise ValueError(
-                f"Engine {eng_idx} worker fingerprint reply count mismatch: native={len(nat_eng)} p2p={len(p2p_eng)}"
-            )
-
-        def _worker_key(entry: Mapping[str, Any]) -> tuple[int, int, int]:
-            tp_r = int(entry["tp_rank"])
-            return (int(entry.get("pp_rank", 0)), tp_r, int(entry.get("local_rank", tp_r)))
-
-        nat_by_worker = {_worker_key(e): e for e in nat_eng}
-        p2p_by_worker = {_worker_key(e): e for e in p2p_eng}
-        if len(nat_by_worker) != len(nat_eng) or set(nat_by_worker) != set(p2p_by_worker):
-            raise ValueError(
-                f"Engine {eng_idx} worker identity mismatch: native={sorted(nat_by_worker)} p2p={sorted(p2p_by_worker)}"
-            )
-        for wkey in sorted(nat_by_worker):
-            pp_r, tp_r, _ = wkey
-            nat_map = nat_by_worker[wkey]["fingerprints"]
-            p2p_map = p2p_by_worker[wkey]["fingerprints"]
-            for pname in sorted(set(nat_map) | set(p2p_map)):
-                checked += 1
-                nat_fp = nat_map.get(pname)
-                cur_fp = p2p_map.get(pname)
-                if cur_fp != nat_fp:
-                    if nat_fp is None:
-                        tag = "EXTRA"
-                        nbytes = cur_fp[0] if cur_fp else 0
-                    elif cur_fp is None:
-                        tag = "MISSING"
-                        nbytes = nat_fp[0]
-                    else:
-                        is_zero = cur_fp[1] == 0 and cur_fp[3] == 0 and cur_fp[4] == 0
-                        tag = "ZERO" if is_zero else "DIFF"
-                        nbytes = nat_fp[0]
-                    mismatches.append(f"{tag}:eng{eng_idx}.pp{pp_r}.tp{tp_r}.{pname}(bytes={nbytes})")
-    if checked == 0:
-        raise ValueError("Empty fingerprint comparison (checked=0)")
-    return checked, mismatches
 
 
 def _handle_fingerprints(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
