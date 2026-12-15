@@ -132,7 +132,12 @@ def packed_sft_loss(model, data, indices, device, mtp_scaling, per_token_loss, s
         mtp_mask[:, start : start + length - 1] = data["loss_masks"][i][1:length].to(device, dtype=torch.bool)
         positions.append(_document_positions(model, data, i, length))
     weights = torch.stack([doc.sum() for doc in layout.documents(mask)])
-    mm = _collate_multimodal_inputs(multimodal, indices, device)
+    mm = _collate_multimodal_inputs(
+        multimodal,
+        indices,
+        device,
+        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+    )
     nll = _forward_token_nll(
         model,
         ids,

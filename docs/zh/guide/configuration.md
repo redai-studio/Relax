@@ -59,13 +59,13 @@ SFT 使用可训练视觉塔时，各 rank 每个 microbatch 必须进入相同�
 
 优化器和学习率以 Turbo YAML/JSON 的 `optimizer` 为准，Megatron CLI 优化器参数不会覆盖它。显式 `warmup_steps`（包括 `0`）优先于 `warmup_ratio`。batch size 和数据路径仍通过 CLI 设置。
 
-Ulysses CP 目前仅支持 SFT。Qwen4 Exp SFT 可以组合 CP 与 `memory.chunk_loss: true`，通过 `memory.chunk_loss_size` 指定分块行数；要求 TP=1、MTP 关闭，且保持 `memory.chunk_batch: false`。`chunk_batch` 与 `chunk_loss` 是不同配置，不能用前者替代后者。
+未装包时，Ulysses CP 仅支持 SFT，Qwen4 Exp 的 chunk loss 要求关闭 MTP。开启 `relax_performance.use_packing: true` 后，Qwen4 Exp SFT 和 GRPO 均支持 Ulysses CP 和 MTP。设置 TP=1、`memory.chunk_loss: true`、`memory.chunk_batch: false`，通过 `memory.chunk_loss_size` 指定分块行数。
 
-Qwen4 Exp SFT 可通过 `relax_performance.use_packing: true` 显式开启文档装包。原生路径要求 TP1、MBS1、正数 token 预算、逐 token loss 和 chunk loss。继续遵循现有 chunk loss 限制，每篇文档保留各自的注意力和监督边界。
+本地 SFT 装包要求 MBS=1、正数 token 预算和逐 token loss。长度分轮允许每个微批包含多个包。每篇文档保留独立的注意力和监督边界。
 
 `sft_length_sorted_rounds` 开启同步长度分轮，装包时可同时用 `sft_greedy_packing` 启用全局贪心分配。Qwen4 Exp RL 在具备 chunk loss 时，可通过 `use_packing` 启用按身份窗口生成的全局装包计划。响应 log-prob 按各自的文档边界计算。非 1.0 的 rollout temperature 依赖支持温度参数的 Turbo chunk-loss head。
 
-SFT 和 GRPO 的单文档微批使用原生 chunk loss 前向。多文档微批将 `gdn_implementation` 和 `causal_conv1d_implementation` 同时设为 `ascendc` 后，GDN 按文档边界执行分段扫描。启用 `attention_implementation: ascendc_grouped`、`qsa_indexer_implementation: ascendc` 和 `skip_flash_attn_recompute: false` 可按文档边界批量执行 QSA。其他后端继续逐文档计算。使用配套的 Turbo chunk loss 输出头时，装包训练支持 MTP。
+SFT 和 GRPO 的单文档微批使用原生 chunk loss 前向。多文档微批将 `gdn_implementation` 和 `causal_conv1d_implementation` 同时设为 `ascendc`，并设置 `skip_gdn_recompute: false` 后，GDN 按文档边界执行分段扫描。启用 `attention_implementation: ascendc_grouped`、`qsa_indexer_implementation: ascendc` 和 `skip_flash_attn_recompute: false` 可按文档边界批量执行 QSA。其他后端继续逐文档计算。使用配套的 Turbo chunk loss 输出头时，装包训练支持 MTP。
 
 全层 128-NPU SFT 脚本为 `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`，使用 `configs/turbo_config/qwen3_8_flash_next.yaml`。通过 `HF_CHECKPOINT` 指定模型目录、`DATA_DIR` 指定训练 parquet 所在目录；`LOAD_PATH` 用于续训，`SAVE_INTERVAL` 可覆盖默认的 5000 步保存间隔。始终开启 per-token loss。
 

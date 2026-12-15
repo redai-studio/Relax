@@ -120,7 +120,8 @@ def test_cp_pairs_nonadjacent_short_documents_without_raising_budget():
     assert document_packs([24, 32, 24, 32], 64, cp_size=2) == [[0], [1], [2], [3]]
 
 
-def test_nonadjacent_pack_preserves_tokens_targets_mtp_and_modality_indices(monkeypatch):
+@pytest.mark.parametrize("vision_balance", [False, True])
+def test_nonadjacent_pack_preserves_tokens_targets_mtp_and_modality_indices(monkeypatch, vision_balance):
     from relax.backends.fsdp_turbo import model_utils
     from relax.backends.fsdp_turbo.packed_sft import packed_sft_loss
 
@@ -138,6 +139,17 @@ def test_nonadjacent_pack_preserves_tokens_targets_mtp_and_modality_indices(monk
         "multimodal_train_inputs": [{"pixel_values": torch.tensor([[i]])} for i in (10, 20, 30)],
     }
 
+    if vision_balance:
+        model.model._relax_vision_metadata = True
+        model.model.model = SimpleNamespace(
+            get_rope_index=lambda input_ids, **kw: (
+                torch.arange(input_ids.size(1)).view(1, 1, -1).expand(3, 1, -1),
+                None,
+            )
+        )
+        data["multimodal_train_inputs"][0]["image_grid_thw"] = torch.tensor([[1, 1, 1]])
+        data["multimodal_train_inputs"][2] = None
+
     def capture_forward(model, ids, attention_mask, **kwargs):
         assert ids.tolist() == [[10, 11, 12, 30, 31, 32, 33]]
         assert kwargs["labels"] is ids
@@ -146,7 +158,12 @@ def test_nonadjacent_pack_preserves_tokens_targets_mtp_and_modality_indices(monk
         assert kwargs["sft_packing_layout"].lengths == (3, 4)
         assert kwargs["sft_doc_weights"].tolist() == [2.0, 2.0]
         assert kwargs["sft_backbone_positions"][0].tolist() == [[0, 1, 2, 0, 1, 2, 3]]
-        assert kwargs["pixel_values"].tolist() == [[10], [30]]
+        if vision_balance:
+            assert kwargs["pixel_values"].tolist() == [[10]]
+            assert kwargs["_relax_vision_grids"] == {"image": [[1, 1, 1]]}
+        else:
+            assert kwargs["pixel_values"].tolist() == [[10], [30]]
+            assert "_relax_vision_grids" not in kwargs
         return torch.ones_like(ids, dtype=torch.float32) * scale
 
     monkeypatch.setattr(model_utils, "_forward_token_nll", capture_forward)
@@ -328,8 +345,12 @@ def test_grpo_empty_response_pack_backpropagates_zero(monkeypatch, cp_size, rank
                 text_config=SimpleNamespace(indexer_compress_ratio=2),
             )
             self.logits = nn.Parameter(torch.zeros(2))
+            self.mtp_weight = nn.Parameter(torch.tensor(1.0))
 
         def forward(self, input_ids, attention_mask, sft_targets, sft_packing_layout=None, **kwargs):
+            torch.testing.assert_close(kwargs["labels"], input_ids)
+            assert not kwargs["mtp_loss_mask"].any()
+            self._last_mtp_loss = self.mtp_weight * kwargs["mtp_loss_mask"].float().sum()
             if sft_packing_layout is None:
                 targets = sft_targets.chunk(cp_size, dim=1)[rank]
             else:
@@ -364,10 +385,13 @@ def test_grpo_empty_response_pack_backpropagates_zero(monkeypatch, cp_size, rank
     # Sample 1 contributes a token to the step, but this microbatch has none.
     for values in data.values():
         values.append(values[0].clone() if torch.is_tensor(values[0]) else values[0])
-    loss, _ = model_utils.grpo_microbatch_loss(model, args, data, indices, torch.device("cpu"), step_token_count=1)
+    loss, _ = model_utils.grpo_microbatch_loss(
+        model, args, data, indices, torch.device("cpu"), step_token_count=1, mtp_loss_scaling=0.1
+    )
     torch.testing.assert_close(loss, torch.tensor(0.0))
     loss.backward()
     torch.testing.assert_close(model.logits.grad, torch.zeros(2))
+    torch.testing.assert_close(model.mtp_weight.grad, torch.tensor(0.0))
 
 
 def _distributed_mtp_worker(rank, world_size, rendezvous):

@@ -6,8 +6,13 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import torch
-from qwen38_fused_train_ops.grouped_qsa import binding
 from torch.autograd.function import once_differentiable
+
+
+def binding():
+    from qwen38_fused_train_ops.grouped_qsa import binding as native_binding
+
+    return native_binding()
 
 
 def qsa_group_plan(*args):

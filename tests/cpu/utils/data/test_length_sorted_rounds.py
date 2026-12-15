@@ -96,6 +96,7 @@ def test_controller_factory_uses_turbo_geometry_and_opt_in():
         global_batch_size=512,
         n_samples_per_prompt=1,
         loss_type="sft",
+        generation_task=None,
         use_dynamic_batch_size=True,
     )
     sampler = length_round_sampler(args, "sft", get_turbo_dp_size(args))

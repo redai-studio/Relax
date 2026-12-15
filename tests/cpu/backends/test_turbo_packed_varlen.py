@@ -114,29 +114,44 @@ def test_tnd_indexer_resets_blocks(monkeypatch):
 
 
 def test_packed_grouped_qsa_matches_documents(monkeypatch):
-    pytest.importorskip("fsdp_turbo")
-    calls = []
+    from relax.backends.fsdp_turbo.performance_ops import qsa_grouped_ascendc as ops
+    from relax.backends.fsdp_turbo.performance_ops.qsa_grouped_local import qsa_grouped_local_forward
 
-    def grouped(q, k, v, carrier, rows, cu_q, cu_k, offsets, kv_offsets, scale):
-        assert tuple(cu_q.tolist()) == tuple(cu_k.tolist()) == offsets == kv_offsets
-        assert rows.tolist() == [list(range(q.size(0)))]
-        calls.append(offsets)
-        parts = []
-        for a, b in zip(offsets, offsets[1:]):
-            scores = torch.einsum("thd,shd->hts", q[a:b], k[a:b]) * scale
-            weights = scores.masked_fill(torch.ones(b - a, b - a, dtype=torch.bool).triu(1), -torch.inf).softmax(-1)
-            parts.append(torch.einsum("hts,shd->thd", weights, v[a:b]))
-        return torch.cat(parts)
+    plans = []
+
+    def plan(carrier, rows, descriptors, group_size, capacity, max_blocks):
+        assert rows.tolist() == [list(range(carrier.size(0)))]
+        plans.append((carrier.tolist(), descriptors.tolist()))
+        return carrier, rows, descriptors
+
+    def attention(q, k, v, blocks, scale):
+        # The test documents fit in two four-token blocks. Use the actual
+        # planner input to select keys instead of rebuilding document slices.
+        keys = torch.arange(k.size(0))
+        delta = keys - blocks.unsqueeze(-1)
+        chosen = ((blocks.unsqueeze(-1) >= 0) & (delta >= 0) & (delta < 4)).any(1)
+        chosen &= keys <= torch.arange(q.size(0))[:, None]
+        scores = torch.einsum("thd,shd->hts", q, k) * scale
+        weights = scores.masked_fill(~chosen, -torch.inf).softmax(-1)
+        return torch.einsum("hts,shd->thd", weights, v)
+
+    def forward(q, k, v, blocks, rows, desc, cu_q, cu_k, used, group_size, max_q, max_k, scale):
+        assert cu_q.tolist() == cu_k.tolist() == [*desc[:, 0].tolist(), q.size(0)]
+        assert used.tolist() == desc[:, 1].tolist()
+        return attention(q, k, v, blocks, scale), q.new_empty(0)
+
+    def backward(q, k, v, dout, out, lse, blocks, rows, desc, cu_q, cu_k, used, group_size, scale):
+        with torch.enable_grad():
+            inputs = tuple(t.detach().requires_grad_() for t in (q, k, v))
+            return torch.autograd.grad(attention(*inputs, blocks[0], scale), inputs, dout)
+
+    native = SimpleNamespace(plan=plan, forward_fp32=forward, backward=backward)
+    monkeypatch.setattr(ops, "binding", lambda: native)
 
     monkeypatch.setitem(
         sys.modules,
         "transformers.models.qwen4_exp.modeling_qwen4_exp",
         SimpleNamespace(apply_rotary_pos_emb=lambda q, k, cos, sin: (q * cos[:, None], k * cos[:, None])),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "relax.backends.fsdp_turbo.performance_ops.qsa_grouped_ascendc",
-        SimpleNamespace(grouped_attention=grouped),
     )
     layer = nn.Module()
     layer.config = SimpleNamespace(num_attention_heads=2, num_key_value_heads=1)
@@ -144,7 +159,18 @@ def test_packed_grouped_qsa_matches_documents(monkeypatch):
     layer.q_proj, layer.k_proj, layer.v_proj = nn.Linear(3, 1024), nn.Linear(3, 256), nn.Linear(3, 256)
     layer.o_proj = nn.Linear(512, 3)
     layer.q_norm, layer.k_norm = nn.Identity(), nn.Identity()
-    layer.indexer = Mock(return_value=None)
+
+    def index(hidden, positions, mask, *, packed_lengths):
+        assert mask is None
+        blocks = []
+        start = 0
+        for length in packed_lengths:
+            blocks.extend([[start, start + 4 if row >= 4 else -1] for row in range(length)])
+            start += length
+        return torch.tensor(blocks, dtype=torch.int32)
+
+    layer.indexer = Mock(side_effect=index)
+    layer.indexer.qsa_triton_validate_prefix_mask = True
     lengths = (3, 1, 7)
     x = torch.randn(1, sum(lengths), 3, requires_grad=True)
     pos = torch.randn(1, sum(lengths), 256)
@@ -153,9 +179,15 @@ def test_packed_grouped_qsa_matches_documents(monkeypatch):
         return packed_model._qsa_forward(layer, None, x, (pos, pos), sft_packing_layout=DocumentLayout(lengths))[0]
 
     out = run(x, pos, lengths)
-    assert calls == [(0, 3, 4, 11)]
+    assert plans == [
+        ([[0, -1]] * 3 + [[3, -1]] + [[4, -1]] * 4 + [[4, 8]] * 3, [[0, 3, 0, 1], [3, 1, 0, 1], [4, 7, 0, 2]])
+    ]
     assert layer.indexer.call_count == 1 and layer.indexer.call_args.kwargs["packed_lengths"] == lengths
-    ref = torch.cat([run(h, p, (h.size(1),)) for h, p in zip(x.split(lengths, 1), pos.split(lengths, 1))], 1)
+    parts = []
+    for h, p in zip(x.split(lengths, 1), pos.split(lengths, 1)):
+        causal = torch.ones(1, 1, h.size(1), h.size(1), dtype=torch.bool).tril()
+        parts.append(qsa_grouped_local_forward(layer, h, (p, p), causal)[0])
+    ref = torch.cat(parts, 1)
     torch.testing.assert_close(out, ref)
     params = (x, *layer.parameters())
     torch.testing.assert_close(torch.autograd.grad(out.sum(), params), torch.autograd.grad(ref.sum(), params))

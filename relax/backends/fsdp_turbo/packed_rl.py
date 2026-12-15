@@ -31,10 +31,17 @@ def _singleton_response(model, data, index, device, temperature, with_mtp):
     start, stop = length - response - 1, length - 1
     if start < 0 or response < 1:
         start = stop = 0
-    mm = _collate_multimodal_inputs(data.get("multimodal_train_inputs"), [index], device)
-    if with_mtp and stop > start:
+    mm = _collate_multimodal_inputs(
+        data.get("multimodal_train_inputs"),
+        [index],
+        device,
+        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+    )
+    # Every shard must enter the same MTP collectives, even with zero supervision.
+    if with_mtp:
         mask = torch.zeros_like(ids, dtype=torch.bool)
-        mask[:, start:stop] = data["loss_masks"][index].to(device=device, dtype=torch.bool)
+        if stop > start:
+            mask[:, start:stop] = data["loss_masks"][index].to(device=device, dtype=torch.bool)
         mm.update(labels=ids, mtp_loss_mask=mask)
     row = _forward_token_log_probs(
         model, ids, torch.ones_like(ids), temperature=temperature, sft_targets=ids[:, 1:], **mm
@@ -110,7 +117,6 @@ def packed_response_log_probs(
         )
     targets = torch.full_like(ids, -100)
     mtp_mask = torch.zeros_like(ids, dtype=torch.bool)
-    has_mtp = False
     positions = []
     for index, start, length in zip(indices, layout.offsets, layout.lengths):
         targets[:, start : start + length - 1] = ids[:, start + 1 : start + length]
@@ -125,9 +131,13 @@ def packed_response_log_probs(
             mtp_mask[:, start + prompt_length - 1 : start + length - 1] = response_mask.to(
                 device=device, dtype=torch.bool
             )
-            has_mtp = True
         positions.append(_document_positions(model, data, index, length))
-    mm = _collate_multimodal_inputs(data.get("multimodal_train_inputs"), indices, device)
+    mm = _collate_multimodal_inputs(
+        data.get("multimodal_train_inputs"),
+        indices,
+        device,
+        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+    )
     entropy_stash = {} if with_entropy else None
     nll = _forward_token_nll(
         model,
@@ -135,8 +145,8 @@ def packed_response_log_probs(
         torch.ones_like(ids),
         temperature=temperature,
         sft_targets=targets,
-        labels=ids if with_mtp and has_mtp else None,
-        mtp_loss_mask=mtp_mask if with_mtp and has_mtp else None,
+        labels=ids if with_mtp else None,
+        mtp_loss_mask=mtp_mask if with_mtp else None,
         entropy_stash=entropy_stash,
         sft_packing_layout=layout,
         sft_doc_weights=torch.stack([doc.sum() for doc in layout.documents(mtp_mask.to(torch.float32))]),

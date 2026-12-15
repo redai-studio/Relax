@@ -90,9 +90,6 @@ def qsa_forward(self, hidden_states, position_embeddings, attention_mask, *, uly
 def qsa_grouped_forward(
     self, hidden_states, position_embeddings, attention_mask, *, ulysses_group, packed_layout=None, **kwargs
 ):
-    from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import kv_allgather
-    from fsdp_turbo.distributed.context_parallel.ulysses.ulysses_attention import _gather_sequence
-    from fsdp_turbo.distributed.context_parallel.ulysses.utils import ulysses_all_to_all
     from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
 
     from .packed_attention import pack_rows, restore_rows
@@ -110,6 +107,10 @@ def qsa_grouped_forward(
         length = kwargs["cp_sequence_length"]
         if not 0 < length <= padded_length or attention_mask.shape != (batch, padded_length):
             raise ValueError("Ulysses QSA requires original sequence length and full padded validity")
+        if self.indexer.qsa_triton_validate_prefix_mask:
+            expected = torch.arange(padded_length, device=hidden_states.device) < length
+            if not torch.equal(attention_mask[0].bool(), expected):
+                raise ValueError("Grouped QSA requires a valid prefix matching cp_sequence_length")
         offsets = (0, length)
     else:
         if (rank, size) != (packed_layout.cp_rank, packed_layout.cp_size):
@@ -128,6 +129,10 @@ def qsa_grouped_forward(
     if padded_heads != heads:
         query = F.pad(query, (0, 0, 0, 0, 0, padded_heads - heads))
     if size > 1:
+        from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import kv_allgather
+        from fsdp_turbo.distributed.context_parallel.ulysses.ulysses_attention import _gather_sequence
+        from fsdp_turbo.distributed.context_parallel.ulysses.utils import ulysses_all_to_all
+
         query = ulysses_all_to_all(query, ulysses_group, scatter_dim=1, gather_dim=2)
         key = kv_allgather(key, ulysses_group, gather_dim=2)
         value = kv_allgather(value, ulysses_group, gather_dim=2)
@@ -147,24 +152,10 @@ def qsa_grouped_forward(
 
         full_hidden = gather(hidden_states)
         full_positions = tuple(gather(x) for x in position_embeddings)
-        if packed_layout is not None:
-            if self.head_dim != 256:
-                raise ValueError("Grouped QSA requires head_dim=256")
-            carrier = self.indexer(full_hidden, full_positions, None, packed_lengths=packed_layout.lengths)
-        else:
-            validity = attention_mask[:, :length].bool()
-            mask = torch.ones((length, length), dtype=torch.bool, device=hidden_states.device).tril()
-            mask = mask[None, None] & validity[:, None, None, :]
-            selected = self.indexer(full_hidden, full_positions, mask, return_block_ids=True)
-            budget, block = self.indexer.token_budget, self.indexer.compress_ratio
-            if block != 4 or self.head_dim != 256:
-                raise ValueError("Grouped QSA requires block_size=4 and head_dim=256")
-            prefix = min(length, budget + block - 1)
-            slots = torch.arange(budget // block + 1, dtype=torch.int32, device=hidden_states.device)
-            rows = torch.arange(prefix, dtype=torch.int32, device=hidden_states.device)
-            dense = torch.where(slots[None, :] <= rows[:, None] // block, slots[None, :], -1)
-            blocks = torch.cat((dense, selected[0]), dim=0)
-            carrier = torch.where(blocks >= 0, blocks * block, -1).contiguous()
+        if self.head_dim != 256:
+            raise ValueError("Grouped QSA requires head_dim=256")
+        lengths = packed_layout.lengths if packed_layout is not None else (length,)
+        carrier = self.indexer(full_hidden, full_positions, None, packed_lengths=lengths)
         cu = torch.tensor(offsets, dtype=torch.int64, device=hidden_states.device)
         row_ids = torch.arange(length, dtype=torch.int32, device=hidden_states.device).view(1, -1)
     if self.training and self.attention_dropout:
