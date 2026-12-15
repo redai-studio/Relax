@@ -13,6 +13,10 @@ Target versions and commit pins are the `ARG *_COMMIT` values in `Dockerfile.npu
 | `sgl-kernel-npu.patch`             | sgl-kernel-npu 2026.11.0.post4                     | unchanged from the 920 image                                                                                                                                                                                                                                                                                                                                                                                     |
 | `hyper-multicore-ready-init.patch` | hyper-multicore 530be72 (`moonep` branch snapshot) | ready-state initialization race fix                                                                                                                                                                                                                                                                                                                                                                              |
 
+The NPU image installs `megatron-energon==7.2.2` and
+`multi-storage-client==0.25.0` with MindSpeed-Bridge. These releases support
+`psutil==6.0.0` and `filelock==3.32.7` without changes to package metadata.
+
 The NPU image applies `sglang-npu-kv-offload.patch` after `sglang-npu.patch`.
 It clears and synchronizes KV caches before offload, skips redundant flushes
 while offloaded, and allows 1800 seconds for unbalanced model loading.
