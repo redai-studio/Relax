@@ -10,8 +10,6 @@ from .qhc_triton import _grouped_rmsnorm_backward_kernel, _grouped_rmsnorm_forwa
 class _GroupedRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, group_size, eps):
-        if x.device.type not in ("npu", "privateuseone") or x.shape[-1] % group_size:
-            raise ValueError("Triton grouped RMSNorm requires NPU tensors and complete groups")
         x = x.contiguous()
         width, rows = x.shape[-1], x.numel() // x.shape[-1]
         groups = width // group_size

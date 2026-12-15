@@ -59,6 +59,15 @@ Trainable visual towers require matching image/video branches across ranks in ea
 
 The Turbo YAML/JSON `optimizer` section controls optimizer and LR settings; Megatron CLI optimizer flags do not override it. Explicit `warmup_steps`, including `0`, overrides `warmup_ratio`. Batch size and data paths remain CLI settings.
 
+The following `relax_performance` selectors control Qwen4 Exp attention and gated residuals. AscendC QHC and grouped QSA require the NPU training operators packaged in the Turbo image from #928.
+
+| Selector | Default | Other choices |
+| --- | --- | --- |
+| `qhc_implementation` | `native` | `triton`, `ascendc`. Both include grouped RMSNorm, so leave `grouped_rmsnorm_implementation` at `native`. |
+| `qsa_indexer_implementation` | `triton` | `ascendc` selects LightningIndexer. |
+| `qsa_id2mask_implementation` | `eager` | `triton` requires the AscendC indexer. Grouped QSA consumes block IDs directly. |
+| `attention_implementation` | `native` | `npu` or `ascendc_grouped`. Grouped QSA requires TP=1, one sequence per forward, the AscendC indexer and `skip_flash_attn_recompute: false`. Only Ulysses CP is supported. |
+
 Qwen4 Exp SFT supports MTP with chunked loss (`memory.chunk_loss: true`). Chunked loss requires TP=1 and `memory.chunk_batch: false`. Use CP=1 or Ulysses CP (SFT only). Set `memory.chunk_loss_size` to a positive integer to specify the number of rows per chunk.
 
 The full-layer 128-NPU SFT recipe is `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`, using `configs/turbo_config/qwen3_8_flash_next.yaml`. Set `HF_CHECKPOINT` to the model directory and `DATA_DIR` to the directory containing training parquet files. Use `LOAD_PATH` to resume and `SAVE_INTERVAL` to override the default checkpoint interval of 5000. Per-token loss is always enabled.
