@@ -262,14 +262,14 @@ def test_empty_frozen_shard_keeps_backward_without_projecting(cpu_loss):
     def head(_):
         pytest.fail("An empty shard has no rows to project")
 
-    lp, entropy = cpu_loss._response_head_scores(
+    lp, entropy = cpu_loss._chunked_response_head(
         torch.empty(0, 3),
-        torch.empty(0, dtype=torch.long),
+        torch.empty(0, 1, dtype=torch.long),
         head,
         _args(response_only=True),
         None,
         with_entropy=True,
-        with_entropy_grad=False,
+        is_score_centering=False,
     )
     lp.sum().backward()
     assert not entropy.requires_grad
@@ -287,14 +287,14 @@ def test_checkpoint_recomputes_only_loss_entropy(cpu_loss, monkeypatch, entropy_
     monkeypatch.setattr(cpu_loss, "calculate_log_probs_and_entropy", record)
     hidden = torch.randn(2, 4, requires_grad=True)
     weight = torch.randn(7, 4, requires_grad=True)
-    lp, entropy = cpu_loss._response_head_scores(
+    lp, entropy = cpu_loss._chunked_response_head(
         hidden,
-        torch.tensor([1, 2]),
+        torch.tensor([[1], [2]]),
         lambda rows: (F.linear(rows, weight), None),
-        _args(response_only=True, checkpoint_mode="reentrant"),
+        _args(response_only=True, entropy_coef=0.03 if entropy_grad else 0.0, checkpoint_mode="reentrant"),
         None,
         with_entropy=True,
-        with_entropy_grad=entropy_grad,
+        is_score_centering=False,
     )
     (lp.sum() + entropy.sum()).backward()
     assert scored_entropy == [True, entropy_grad]
