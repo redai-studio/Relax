@@ -2305,7 +2305,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--get-mismatch-metrics",
                 action="store_true",
                 default=False,
-                help="Whether to calculate the mismatch metrics.",
+                help="Report train/rollout mismatch metrics. Only --use-tis applies the callback's loss and masks.",
             )
             parser.add_argument(
                 "--reset-optimizer-states",
@@ -4733,19 +4733,10 @@ def relax_validate_args(args):
         if args.use_rollout_logprobs:
             assert not args.use_tis, "use_rollout_logprobs and use_tis cannot be set at the same time."
 
-        if args.get_mismatch_metrics and args.advantage_estimator != "score_centering":
-            # Only the Megatron loss computes mismatch/TIS metrics through the
-            # TIS callback path. fsdp_turbo compares train and rollout
-            # log-probs directly in grpo_microbatch_loss and needs no callback.
-            if args.train_backend == "megatron":
-                assert args.custom_tis_function_path is not None, (
-                    "custom_tis_function_path must be set when get_mismatch_metrics is set"
-                )
-
-            if args.use_rollout_logprobs:
-                logger.info(
-                    "get_mismatch_metrics is set; For metrics calculation, the log probs will still be recomputed by training engine. One more forward pass will be applied."
-                )
+        if args.get_mismatch_metrics and args.use_rollout_logprobs and args.advantage_estimator != "score_centering":
+            logger.info(
+                "Computing mismatch metrics with --use-rollout-logprobs requires an extra training forward pass."
+            )
 
     if args.use_dynamic_batch_size:
         assert args.max_tokens_per_gpu is not None, "max_tokens_per_gpu must be set when use_dynamic_batch_size is set"

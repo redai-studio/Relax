@@ -428,7 +428,7 @@ PPO 当前支持同步 colocate 模式，并要求在 `--resource` 中包含 `cr
 |------|------|--------|------|
 | `--reset-optimizer-states` | flag | False | 每次 Rollout 后是否重置优化器状态 |
 | `--use-rollout-entropy` | flag | False | 计算 logprobs 时是否同时计算熵。用于特殊 loss mask |
-| `--get-mismatch-metrics` | flag | False | 是否计算 mismatch 指标。需要同时设置 `--custom-tis-function-path` |
+| `--get-mismatch-metrics` | flag | False | 记录训推差异。默认使用内置指标，可通过 `--custom-tis-function-path` 自定义。只有启用 `--use-tis` 才会应用回调返回的损失和掩码 |
 
 ---
 

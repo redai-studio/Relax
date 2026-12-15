@@ -41,7 +41,26 @@ def _load_loss_module():
 loss_module = _load_loss_module()
 
 
-def test_streamed_grpo_inline_old_logprobs_match_frozen_pretrain_forward_with_tis(monkeypatch):
+def _reject_in_place(*, pg_loss, loss_masks, **kwargs):
+    """A custom callback may edit inputs as well as return replacement
+    masks."""
+    pg_loss.zero_()
+    loss_masks[0].zero_()
+    return pg_loss, [torch.zeros_like(mask) for mask in loss_masks], {"rejected": torch.ones_like(pg_loss)}
+
+
+@pytest.mark.parametrize(
+    ("use_tis", "get_mismatch_metrics", "callback"),
+    [
+        (True, False, None),
+        (False, True, None),
+        (True, True, "relax.backends.megatron.loss.vanilla_tis_function"),
+        (False, True, f"{__name__}._reject_in_place"),
+    ],
+)
+def test_streamed_grpo_inline_old_logprobs_match_frozen_pretrain_forward_with_tis(
+    monkeypatch, use_tis, get_mismatch_metrics, callback
+):
     """One update per partition retains the objective for mixed-version
     behavior tokens; observations remain masked and TIS stays detached."""
     pretrain = torch.tensor([-1.2, -2.0, -1.8, -3.0, -2.4, -2.2], dtype=torch.float64)
@@ -68,11 +87,11 @@ def test_streamed_grpo_inline_old_logprobs_match_frozen_pretrain_forward_with_ti
             true_on_policy_mode=inline,
             use_rollout_logprobs=False,
             use_opsm=False,
-            get_mismatch_metrics=False,
-            use_tis=True,
+            get_mismatch_metrics=get_mismatch_metrics,
+            use_tis=use_tis,
             tis_clip=2.0,
             tis_clip_low=0.5,
-            custom_tis_function_path=None,
+            custom_tis_function_path=callback,
             custom_pg_loss_reducer_function_path=None,
             calculate_per_token_loss=True,
             qkv_format="thd",
@@ -99,9 +118,15 @@ def test_streamed_grpo_inline_old_logprobs_match_frozen_pretrain_forward_with_ti
         )
         loss.backward()
         results.append((loss.detach(), current.grad, metrics))
-    expected_weights = (pretrain - behavior).exp().clamp(0.5, 2.0)
-    expected_gradient = -advantages * expected_weights * flat_mask
+    expected_gradient = -advantages * flat_mask
+    if use_tis:
+        expected_gradient = expected_gradient * (pretrain - behavior).exp().clamp(0.5, 2.0)
     for loss, gradient, metrics in results:
+        if callback and not use_tis:
+            assert metrics["rejected"] == flat_mask.sum()
+            assert torch.equal(torch.cat(masks), flat_mask)
+        else:
+            torch.testing.assert_close(metrics["mismatch_kl"], ((behavior - pretrain) * flat_mask).sum())
         torch.testing.assert_close(loss, expected_gradient.sum(), rtol=0, atol=0)
         torch.testing.assert_close(gradient, expected_gradient, rtol=0, atol=0)
         assert metrics["ppo_kl"] == 0
