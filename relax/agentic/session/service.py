@@ -3922,6 +3922,16 @@ class AgenticSessionShard:
             session.phase = SessionPhase.FINALIZING
         completion_version = await self._completion_weight_version(session)
         async with session.lock:
+            # The stamp query released the lock, and a controlled group drop
+            # during that window may already have published the Session's
+            # result (``_finish_session`` saw no finish task and the Session
+            # still in its group) and scheduled cleanup that clears
+            # ``resources`` / ``forest``. Exporting here would either crash on
+            # the cleared resources (turning a normal drop into a fatal
+            # RuntimeGroupError in eager mode) or write an orphan trajectory
+            # no later drop can mark failed.
+            if session.finish_task is not None or session not in session.group.sessions:
+                return
             try:
                 output = cast(SessionResources, session.resources).process.output
                 # The completion stamp rides with the finalize timestamps: both

@@ -13,7 +13,10 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 
+from relax.agentic.observability import SessionObservation
+from relax.agentic.pipeline import SessionExportTransport
 from relax.agentic.pipeline.runtime import BackendGenerateResult
+from relax.agentic.runner.ipc import SessionOutput
 from relax.agentic.session.service import (
     AgenticSessionShard,
     GroupOwnership,
@@ -83,6 +86,59 @@ def _router_recovery_shard():
     ir.sampling_params = {"max_new_tokens": 8}
     session.live_irs.add(ir)
     return shard, group, session, ir
+
+
+def _finalize_fixture():
+    """Shard wired for ``_finalize_terminal_session``: recorder, session
+    records, and a Session whose first-round response is already committed.
+
+    The agent-process stand-in carries the terminal ``SessionOutput`` the
+    finalize path reads; the trajectory recorder counts real records so an
+    orphan export (the P1 regression) is observable as a non-empty list.
+    """
+
+    shard, group, session, _ = _router_recovery_shard()
+    shard.args.agentic_reasoning_parser = None
+    shard.args.agentic_tool_call_parser = None
+    shard.args.agentic_native_replay_dir = None
+    shard._generation_backend = SimpleNamespace(tokenizer=helpers.FakeTokenizer())
+    session.observation = SessionObservation()
+    recorded: list[dict] = []
+    shard._trajectory_recorder = SimpleNamespace(
+        enabled=True,
+        next_sample_export_id=lambda: 1,
+        record=lambda **kwargs: recorded.append(kwargs),
+    )
+    shard._session_records = {session.session_id: session}
+    shard._schedule_agent_cleanup = lambda _session, _outcome=None: None
+
+    forest, observation = helpers.forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    session.forest = forest
+    first = InflightRequest(
+        request_id="r1",
+        parent_state_hash=observation.state_hash,
+        rollout_id=0,
+        kind=RequestKind.FRESH,
+        abort_count=0,
+        waiter=asyncio.get_running_loop().create_future(),
+        wall_started_at=0.0,
+        pending_token_delta=[],
+    )
+    first.sampling_params = {"max_new_tokens": 8}
+    session.live_irs.add(first)
+    session.observation.begin_call("r1")
+    shard._apply_generate_result(first, _result([97], "stop", "2"))
+    first.pending_status = "completed"
+    shard._terminal_response_locked(session=session, ir=first, finish_type="stop")
+    session.resources = SimpleNamespace(
+        process=SimpleNamespace(output=SessionOutput(metadata={}, reward=0.5, records=()))
+    )
+    return shard, group, session, first, recorded
 
 
 def _result(tokens, finish_type, weight_version):
@@ -200,47 +256,53 @@ async def test_late_reply_during_finalize_query_is_rejected_by_finalizing_phase(
     truncated first-round outcome to ``completed`` with the second round's tokens.
     The window must close (FINALIZING) before the query goes out, under the lock.
 
-    Reproduces the owner's controlled interleaving: the stamp query hangs at a
-    gate while the late reply runs the real result-processing path; with the fix
-    it is rejected, and the exported token/mask/final state are identical with
-    observation on or off.
+    The second round starts while the Session is ACTIVE and parks inside a real
+    ``generate`` call; finalize closes the window and hangs in the stamp query;
+    the parked reply then lands and must be rejected on the runner's
+    ``is_current`` path. The exported tokens/mask/final state are the
+    first-round outcome, proven through the real ``SessionExportTransport``.
     """
-    shard, _group, session, ir = _router_recovery_shard()
-    shard.args.agentic_reasoning_parser = None
-    shard.args.agentic_tool_call_parser = None
-    shard._generation_backend = SimpleNamespace(tokenizer=helpers.FakeTokenizer())
-    forest, observation = helpers.forest_with_initial_obs(
-        session_id=session.session_id,
-        messages=[{"role": "user", "content": "p"}],
-        train_token_delta=[112],
-        rollout_token_delta=[112],
-    )
-    session.forest = forest
-    ir.parent_state_hash = observation.state_hash
-    ir.pending_token_delta = []
-    shard._apply_generate_result(ir, _result([97], "stop", "2"))
-    ir.pending_status = "completed"
-    shard._terminal_response_locked(session=session, ir=ir, finish_type="stop")
-    leaf = session.resp_state_hash_by_request_id[ir.request_id]
+    shard, _group, session, first, recorded = _finalize_fixture()
+    leaf = session.resp_state_hash_by_request_id[first.request_id]
 
-    # The stamp RPC hangs at a gate while finalize is inside it.
+    # A second-round IR starts now, while the Session is still ACTIVE, and
+    # parks inside a real backend generate call.
+    second = InflightRequest(
+        request_id="r2",
+        parent_state_hash=leaf,
+        rollout_id=0,
+        kind=RequestKind.FRESH,
+        abort_count=0,
+        waiter=asyncio.get_running_loop().create_future(),
+        wall_started_at=0.0,
+        pending_token_delta=[],
+    )
+    second.sampling_params = {"max_new_tokens": 8}
+    session.live_irs.add(second)
+    session.observation.begin_call("r2")
+    generate_entered = asyncio.Event()
+    generate_release = asyncio.Event()
+
+    async def generate(**_kwargs):
+        generate_entered.set()
+        await generate_release.wait()
+        return _result([98, 99], "stop", "9")
+
+    shard._generation_backend = SimpleNamespace(generate=generate, tokenizer=helpers.FakeTokenizer())
+    second_task = asyncio.create_task(shard._run_ir(session, second))
+    second.runner_task = second_task
+    await asyncio.wait_for(generate_entered.wait(), 2)
+
+    # Finalize closes the commit window, then hangs in the stamp query.
     entered = asyncio.Event()
     release = asyncio.Event()
 
     async def hanging_status():
         entered.set()
         await release.wait()
-        return {}
+        return {"default_version": "4"}
 
-    shard._trajectory_recorder = SimpleNamespace(enabled=True)
     shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=hanging_status))
-
-    async def publish_only(session, outcome, failure=None):
-        # This fixture has no agent process; the publish-once edge is what the
-        # assertions read, and cleanup plumbing is covered elsewhere.
-        session.result_cell.publish(outcome)
-
-    shard._finish_session = publish_only
     finalize_task = asyncio.ensure_future(shard._finalize_terminal_session(session))
     await asyncio.wait_for(entered.wait(), 2)
 
@@ -248,23 +310,66 @@ async def test_late_reply_during_finalize_query_is_rejected_by_finalizing_phase(
     async with session.lock:
         assert session.phase is SessionPhase.FINALIZING
 
-    # A late second-round reply lands on the stable IR ref: the real result
-    # path must reject it instead of committing it into the Forest. The
-    # rejection lives in the ``is_current`` gate of the runner result path,
-    # which owns the only call into ``_apply_generate_result``; drive that
-    # real path so the phase check itself is what is under test.
-    committed_spans = list(ir.pending_weight_version_spans)
-    ir.runner_task = asyncio.current_task()
-    session.live_irs.add(ir)
-    rejected = await shard._run_ir(session, ir)
-    assert rejected is None  # the runner bailed at its phase check
-    assert ir.pending_weight_version_spans == committed_spans  # nothing new accepted
+    # The parked second-round reply lands on the real runner result path; it
+    # must be rejected instead of committing the second round's tokens.
+    generate_release.set()
+    assert await asyncio.wait_for(second_task, 2) is None  # the runner bailed at its phase check
+    assert second.pending_weight_version_spans == []  # the v9 reply was never accepted
 
     release.set()
     await asyncio.wait_for(finalize_task, 2)
+
+    # The export is the first-round outcome, through the real publish path.
+    payload = session.result_cell.payload
+    assert isinstance(payload, SessionExportTransport)
+    sample_payload = payload.exports[0]["sample_payload"]
+    assert list(sample_payload["tokens"]) == [112, 97]
+    assert list(sample_payload["loss_mask"]) == [1]
+    assert sample_payload["weight_versions"] == ["2"]
+    assert sample_payload["metadata"]["agentic_trace"]["terminal_status"] == "completed"
+    assert len(recorded) == 1  # one trajectory for the first round only
     node = session.forest.nodes_by_hash[leaf]
-    # Observation stays off in this shard; the export is the first-round outcome
-    # either way: one truncated turn, mask [1], and the terminal export carried it.
-    assert ir.pending_status == "completed" and ir.pending_token_delta == [97]
     assert node.weight_version_spans == [WeightVersionSpan(version="2", token_start=0, token_end=1, attempt_seq=0)]
-    assert session.result_cell.terminal  # the finalize outcome was published
+
+
+async def test_finalize_after_group_drop_during_stamp_query_keeps_the_dropped_result():
+    """A group drop racing the stamp query must own the Session's result.
+
+    owner review (2026-12-15, P1): the stamp query releases ``session.lock``,
+    and while it is in flight ``_drop_group`` can finish the Session (publish
+    ``None``, detach it from the group, start its finish task) and schedule
+    cleanup that clears ``resources`` and ``forest``. Re-acquiring the lock
+    without re-checking that terminal state let finalize crash on the cleared
+    resources (turning a normal controlled drop into a fatal
+    ``RuntimeGroupError`` in eager mode) or write an orphan trajectory no
+    later drop could mark failed.
+    """
+
+    shard, group, session, _first, recorded = _finalize_fixture()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hanging_status():
+        entered.set()
+        await release.wait()
+        return {"default_version": "4"}
+
+    shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=hanging_status))
+    finalize_task = asyncio.ensure_future(shard._finalize_terminal_session(session))
+    await asyncio.wait_for(entered.wait(), 2)
+    assert session.phase is SessionPhase.FINALIZING
+
+    # A controlled drop finishes the Session while finalize is parked in the
+    # stamp query: the drop publishes its own result and detaches the Session.
+    await shard._finish_session(session, None, failure=("group_discarded", "selection", "dropped"))
+    assert session.result_cell.terminal
+    assert session not in group.sessions
+    assert session.finish_task is not None
+
+    release.set()
+    await asyncio.wait_for(finalize_task, 2)
+
+    # The drop's result stands: no second publish, no orphan trajectory, and
+    # no export crash on the drop's state.
+    assert session.result_cell.dropped
+    assert len(recorded) == 0
