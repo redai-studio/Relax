@@ -2,7 +2,7 @@
 
 Run these commands from the repository root on a Ray cluster with eight GPUs per node. Set `RAY_ADDRESS` to the cluster GCS address and `RAY_DASHBOARD_ADDRESS` to the Ray Jobs URL. Use absolute paths visible at the same locations on all nodes. Both recipes use the same 70-layer BF16 Hugging Face checkpoint with separate Q, K and V projections for training and rollout. Set `ROLLOUT_MODEL_DIR` only if the SGLang hosts have an identical local copy.
 
-Use a Relax image built with the [SGLang 0.5.21 patch](../../../docker/patch/sglang/v0.5.21.patch) for MiMo pipeline parallelism and colocated weight updates. Both recipes enable [Shard P2P weight sync](../../../docs/en/guide/shard-p2p-weight-sync.md), which requires NIXL with UCX. Each rollout engine uses TP8 and PP5, with 14 layers per stage. Both recipes use CUDA graphs for decode and eager execution for prefill. Set `DRY_RUN=1` to print the training command without submitting a job.
+Use a Relax image with the [SGLang 0.5.21 patch](../../../docker/patch/sglang/v0.5.21.patch) and NIXL with UCX. Each rollout engine uses TP8 and PP5, with 14 layers per stage. Both recipes use CUDA graphs for decode and eager execution for prefill. Set `DRY_RUN=1` to print the training command without submitting a job.
 
 ## OpenR1MM on 160 GPUs
 
