@@ -48,7 +48,7 @@ from relax.engine.rewards.async_eval import (
 )
 from relax.engine.rollout.base_types import DatasetStateMismatchError, call_rollout_fn
 from relax.utils import device as device_utils
-from relax.utils import scale_utils, tracking_utils
+from relax.utils import scale_utils, tracing, tracking_utils
 from relax.utils.env import Envs
 from relax.utils.health_monitor import RolloutHealthMonitor
 from relax.utils.http_utils import (
@@ -1041,6 +1041,7 @@ class RolloutManager(ReloadableMixin):
     def __init__(self, args, pg, data_source=None):
         if getattr(args, "_genrm_rollout_state_name", None) and elastic_rollout_enabled(args):
             raise ValueError("--genrm-backend rollout is incompatible with an enabled --autoscaler-config.")
+        tracing.set_process_role("rollout_manager", group="rollout")
         self.pg = pg
         self.args = args
         self._engine_actor_states = _get_engine_actor_states()
@@ -1619,7 +1620,12 @@ class RolloutManager(ReloadableMixin):
         finally:
             self._recovery_generate_active = False
 
-    async def generate(self, rollout_id):
+    @tracing.traced(
+        tracing.stages.rollout_generate,
+        step="rollout_id",
+        parent_headers="trace_headers",
+    )
+    async def generate(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> bool | None:
         self._begin_generation()
         self.rollout_id = rollout_id
         self.health_monitoring_resume()
@@ -1866,7 +1872,11 @@ class RolloutManager(ReloadableMixin):
             if isinstance(e, DatasetStateMismatchError) or (self.args.sampling_config or {}).get("algorithm") == "art":
                 raise
 
-    async def offload(self):
+    @tracing.traced(
+        "relax.rollout.offload",
+        parent_headers="trace_headers",
+    )
+    async def offload(self, *, trace_headers: dict[str, str] | None = None):
         self._offload_local()
 
     def _offload_local(self):

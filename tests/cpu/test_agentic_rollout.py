@@ -18,6 +18,7 @@ import httpx
 import numpy as np
 import pytest
 
+from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder
 from relax.agentic.pipeline import (
     GroupExport,
     GroupInput,
@@ -931,7 +932,7 @@ def test_streaming_transfer_backfills_previous_partition_before_current() -> Non
 
 async def test_streaming_eos_waits_for_prior_write_before_entering_transfer(monkeypatch) -> None:
     pipeline = object.__new__(AgenticResidentPipeline)
-    pipeline._stage_recorder = SimpleNamespace(enabled=False)
+    pipeline.args = _transfer_args()
     pipeline._changed = asyncio.Event()
     entered = []
     release_first = asyncio.Event()
@@ -2746,6 +2747,9 @@ async def test_score_centering_partial_attempts_commit_aligned_candidates() -> N
 @pytest.mark.parametrize("capacity_limit", ["budget", "backend_error", "zero_decode"])
 async def test_agentic_context_exhaustion_preserves_partial_generation(capacity_limit: str) -> None:
     shard, _group, session, ir = _router_recovery_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    session.observation = SessionObservation()
+    session.observation.begin_call(ir.request_id)
     shard.args.agentic_reasoning_parser = None
     shard.args.agentic_tool_call_parser = None
     shard._max_context_len = lambda _group: 100
@@ -2803,6 +2807,10 @@ async def test_agentic_context_exhaustion_preserves_partial_generation(capacity_
     assert payload["finish_reason"] == "length"
     assert payload["message"]["content"] == "ab"
     assert payload["usage"]["completion_tokens"] == 2
+    assert (
+        session.observation.calls[ir.request_id]["resp_state_hash"]
+        == session.resp_state_hash_by_request_id[ir.request_id]
+    )
     assert ir not in session.live_irs and not session.queued_irs
     sample = forest.build_sample(
         leaf_state_hash=session.resp_state_hash_by_request_id[ir.request_id], tokenizer=_FakeTokenizer()
@@ -2814,9 +2822,43 @@ async def test_agentic_context_exhaustion_preserves_partial_generation(capacity_
     np.testing.assert_array_equal(sample.rollout_topk_log_probs, [[-1.0, -2.0], [-0.5, -2.0]])
 
 
+async def test_agentic_observation_preserves_tool_call_finish_reason(monkeypatch) -> None:
+    shard, _, session, ir = _router_recovery_shard()
+    shard.args.agentic_reasoning_parser = None
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    session.observation = SessionObservation()
+    session.observation.begin_call(ir.request_id)
+    session.forest, prompt = _forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    ir.parent_state_hash = prompt.state_hash
+    ir.pending_token_delta = []
+    shard._generation_backend = SimpleNamespace(
+        tokenizer=_FakeTokenizer(),
+        generate=AsyncMock(return_value=BackendGenerateResult([97], [-0.1], "stop", {}, 0.1)),
+    )
+    tool_call = {"id": "call-1", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+    message = {"role": "assistant", "content": "", "tool_calls": [tool_call]}
+    monkeypatch.setattr(service_mod, "_decode_response_payload", lambda **_: ([message], True))
+
+    ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
+    await ir.runner_task
+
+    assert ir.waiter.result()["finish_reason"] == "tool_calls"
+    call = session.observation.calls[ir.request_id]
+    assert call["finish_reason"] == "tool_calls"
+    assert call["attempts"][0]["finish_reason"] == "stop"
+
+
 @pytest.mark.parametrize("backend_error", [False, True])
 async def test_agentic_no_decode_capacity_returns_context_error_without_commit(backend_error: bool) -> None:
     shard, _group, session, ir = _router_recovery_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    session.observation = SessionObservation()
+    session.observation.begin_call(ir.request_id)
     shard._max_context_len = lambda _group: 100
     ir.pending_token_delta = []
     ir.history_train_token_prefix = [112]
@@ -2847,6 +2889,8 @@ async def test_agentic_no_decode_capacity_returns_context_error_without_commit(b
 
     payload = ir.waiter.result()
     assert payload["error"]["code"] == "context_length_exceeded"
+    if not backend_error:
+        assert session.observation.calls[ir.request_id]["finish_reason"] == "length"
     assert ir not in session.live_irs and not session.queued_irs
     assert forest.nodes_by_hash == initial_nodes
     assert session.resp_state_hash_by_request_id == {}
@@ -4218,3 +4262,112 @@ def test_streaming_transfer_preserves_batch_wide_custom_reward_processing():
     assert partition == 0 and batch == groups and is_last
     samples = [sample for group in batch for sample in group.samples]
     assert post_process_rewards(args, samples) == [-0.5, -0.5, 0.5, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_agentic_backend_requests_use_their_chat_headers(monkeypatch, tmp_path):
+    from rl_lens import Stage
+    from rl_lens import tracing as sdk_tracing
+
+    from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder
+    from relax.utils import tracing as tracing
+
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    monkeypatch.setenv("RL_LENS_RUN_ID", "agent-parent-test")
+    monkeypatch.setenv("OTEL_EXPORTER_FILE_DIR", str(tmp_path))
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PID", None)
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    parents = [Stage("relax.agentic_chatapi") for _ in range(2)]
+    ready = asyncio.Event()
+    entered = 0
+    headers_by_prompt_token = {}
+    recorders = []
+
+    async def post(url, payload, headers=None, **kwargs):
+        nonlocal entered
+        entered += 1
+        if entered == 2:
+            ready.set()
+        await ready.wait()
+        headers_by_prompt_token[payload["input_ids"][0]] = dict(headers)
+        return {
+            "output_ids": [7],
+            "meta_info": {"id": payload["rid"], "weight_version": "7", "finish_reason": {"type": "stop"}},
+        }
+
+    monkeypatch.setattr(runtime_mod, "post", post)
+    tasks = []
+    try:
+        for index, parent in enumerate(parents):
+            shard, group, session, ir = _router_recovery_shard()
+            session.session_id = f"session-{index}"
+            ir.request_id = f"request-{index}"
+            ir.history_rollout_token_prefix = [index]
+            session.observation = SessionObservation()
+            ir.trace_headers = parent.headers()
+            shard._trajectory_recorder = ShardTrajectoryRecorder(
+                Namespace(
+                    dump_agentic_obs=str(tmp_path / str(index)),
+                    agentic_obs_run_id="retry",
+                    dump_agentic_obs_media=False,
+                ),
+                shard_ordinal=index,
+            )
+            recorders.append(shard._trajectory_recorder)
+            adapter = _backend_adapter()
+            adapter._args.sglang_router_policy = "consistent_hashing"
+            shard._generation_backend = adapter
+            shard._terminal_response_locked = lambda **kwargs: {"ok": True}
+            task = asyncio.create_task(shard._run_ir(session, ir))
+            ir.runner_task = task
+            tasks.extend((task, ir.waiter))
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+        headers = {}
+        tracing.inject_context(headers)
+        assert headers == {}
+        assert entered == len(parents)
+        for index, parent in enumerate(parents):
+            headers = headers_by_prompt_token[index]
+            context = parent.context()
+            assert (
+                headers["traceparent"] == f"00-{context['trace_id']}-{context['span_id']}-{context['trace_flags']:02x}"
+            )
+            assert headers["X-SMG-Routing-Key"] == f"session-{index}"
+    finally:
+        for parent in parents:
+            parent.end()
+        for recorder in recorders:
+            await recorder.aclose()
+
+
+async def test_chat_api_without_tracing_sends_no_trace_headers(monkeypatch) -> None:
+    from ray import serve
+
+    monkeypatch.setenv("RL_LENS_ENABLED", "false")
+    service_cls = service_mod.AgenticChatAPIService.func_or_class
+    shard = MagicMock()
+    shard.chat.remote = AsyncMock(
+        return_value={
+            "request_id": "r1",
+            "message": {"role": "assistant", "content": "4"},
+            "finish_reason": "stop",
+            "logprobs": None,
+            "usage": {},
+        }
+    )
+    shard.mark_chat_service_response_ready.remote = AsyncMock()
+    service = SimpleNamespace(_session_shards={"s": shard})
+    for name in ("_handle_generation_request", "_shard_handle", "_complete_generation"):
+        setattr(service, name, getattr(service_cls, name).__get__(service))
+    monkeypatch.setattr(serve, "get_replica_context", lambda: SimpleNamespace(servable_object=service))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=service_mod.app), base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "2+2?"}]},
+            headers={"authorization": "Bearer s.session-A", "traceparent": "00-" + "1" * 32 + "-" + "2" * 16 + "-01"},
+        )
+    assert response.status_code == 200
+    kwargs = shard.chat.remote.await_args.kwargs
+    assert kwargs["session_id"] == "s.session-A"
+    assert "trace_headers" not in kwargs

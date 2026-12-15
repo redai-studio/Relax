@@ -6,11 +6,14 @@ dependencies."""
 import ast
 import asyncio
 import threading
+from inspect import unwrap
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+
+from relax.utils import tracing
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -28,7 +31,7 @@ def component_methods(file: str, name: str, methods: list[str], **bindings):
         body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls],
         type_ignores=[],
     )
-    env = {"asyncio": asyncio, "threading": threading, **bindings}
+    env = {"asyncio": asyncio, "threading": threading, "tracing": tracing, **bindings}
     exec(compile(ast.fix_missing_locations(module), str(ROOT / "relax" / "components" / file), "exec"), env)
     return env[name]()
 
@@ -447,7 +450,7 @@ def test_rollout_replacement_reselects_router_endpoint(monkeypatch, paused):
     state = SimpleNamespace(snapshot=remote(lambda: {"paused": paused}))
     # Serve copies the ingress class; patch its external boundaries directly.
     component_type = rollout_module.Rollout.func_or_class.__mro__[1]
-    bindings = component_type.__init__.__globals__
+    bindings = unwrap(component_type.__init__).__globals__
     monkeypatch.setitem(bindings, "RecoveryGate", lambda *_args: SimpleNamespace(state=state))
     monkeypatch.setitem(bindings, "ray", SimpleNamespace(get=lambda value, **kwargs: value))
     monkeypatch.setitem(bindings, "attach_tq_client", lambda *_args, **kwargs: None)
