@@ -72,6 +72,25 @@ def test_empty_sample_round_trip_can_accumulate_spec_counts():
     assert result["spec_accept_length"] == 2
 
 
+def test_zero_token_abort_preserves_spec_metrics_on_retry():
+    sample = Sample()
+    sample.update_from_meta_info(ARGS, {"finish_reason": {"type": "abort"}, "completion_tokens": 0})
+    assert sample.status == Sample.Status.ABORTED
+    sample.update_from_meta_info(
+        ARGS,
+        {
+            "finish_reason": {"type": "stop"},
+            "spec_num_correct_drafts": 1,
+            "spec_num_proposed_drafts": 2,
+            "spec_verify_ct": 1,
+            "completion_tokens": 2,
+        },
+    )
+    result = compute_spec_metrics(ARGS, [sample])
+    assert result["spec_accept_rate"] == 0.5
+    assert result["spec_accept_length"] == 2
+
+
 def test_partial_attempts_stay_partial_after_more_updates_and_serialization():
     info = make_sample().spec_info
     info.add({"spec_num_proposed_drafts": 4, "spec_verify_ct": 1, "completion_tokens": 3})

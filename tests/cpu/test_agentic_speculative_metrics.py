@@ -173,6 +173,21 @@ async def test_sessions_do_not_share_generation_identity():
     assert result["spec_accept_rate"] == pytest.approx(10 / 12)
 
 
+async def test_empty_abort_preserves_spec_metrics_on_resume():
+    shard, session, root = setup_session()
+    ir = request(root, "resumed")
+    shard._apply_generate_result(
+        ir, SimpleNamespace(new_tokens=[], new_log_probs=[], finish_type="abort", meta_info={}, elapsed=0.1)
+    )
+    ir.abort_count += 1
+    ir.kind = RequestKind.RESUMED
+    apply(shard, ir, "second", (1, 2, 1, 2))
+    samples = export(shard, session, [commit(shard, session, ir)])
+    result = compute_spec_metrics(shard.args, samples)
+    assert result["spec_accept_rate"] == 0.5
+    assert result["spec_accept_length"] == 2
+
+
 @pytest.mark.parametrize("accepted", [9, None])
 async def test_resumed_ir_is_committed_once_with_complete_attempt_coverage(accepted):
     shard, session, root = setup_session()

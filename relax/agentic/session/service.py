@@ -1807,7 +1807,6 @@ class AgenticSessionShard:
         weight_version = meta_info.get("weight_version")
         if weight_version is not None:
             request.pending_weight_version_delta.append(str(weight_version))
-        request.pending_spec_info.add(meta_info)
         request.pending_prefix_cache_delta["cached_tokens"] += int(meta_info.get("cached_tokens", 0) or 0)
         request.pending_prefix_cache_delta["total_prompt_tokens"] += int(meta_info.get("prompt_tokens", 0) or 0)
 
@@ -3069,6 +3068,8 @@ class AgenticSessionShard:
         ir.pending_generation_elapsed_s += result.elapsed
         ir.latest_backend_meta = dict(result.meta_info)
         self._accumulate_request_meta(ir, meta_info=result.meta_info)
+        if result.new_tokens or result.finish_type != "abort":
+            ir.pending_spec_info.add(result.meta_info)
         if replay_manager.replay_data_manager.uses_references and replay_manager.rollout_kinds(self.args):
             if session is not None and session.group.rollout_mode == "train":
                 session.replay.apply_response(self.args, ir, result)

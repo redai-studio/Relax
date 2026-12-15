@@ -40,7 +40,7 @@ def get_spec_counts(meta_info: dict[str, Any]) -> dict[str, int | None]:
         meta_info.get("completion_tokens"),
     )
     return {
-        key: value if type(value) is int and value >= 0 else None
+        key: value if isinstance(value, int) and value >= 0 else None
         for key, value in zip(_SPEC_FIELDS, values, strict=True)
     }
 
@@ -194,7 +194,7 @@ class Sample:
             missing = data.get("missing_fields")
             for key in _SPEC_FIELDS:
                 value = data.get(key)
-                if type(value) is int and value >= 0:
+                if isinstance(value, int) and value >= 0:
                     setattr(info, key, value)
                 elif missing is not None:
                     missing = [*missing, key]
@@ -273,7 +273,9 @@ class Sample:
 
         And extract
         """
-        if args.sglang_speculative_algorithm:
+        finish_type = meta_info["finish_reason"]["type"]
+        empty_abort = finish_type == "abort" and meta_info.get("completion_tokens") == 0
+        if args.sglang_speculative_algorithm and not empty_abort:
             # cannot directly use spec info from sglang because of partial rollout.
             self.spec_info.add(meta_info=meta_info)
 
@@ -283,7 +285,7 @@ class Sample:
         if "weight_version" in meta_info:
             self.weight_versions.append(meta_info["weight_version"])
 
-        match meta_info["finish_reason"]["type"]:
+        match finish_type:
             case "length":
                 self.status = Sample.Status.TRUNCATED
             case "abort":
