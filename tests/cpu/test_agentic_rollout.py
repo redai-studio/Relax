@@ -2372,7 +2372,9 @@ async def test_score_centering_reserved_tokens_survive_partial_resume_and_export
     np.testing.assert_array_equal(sample.rollout_topk_support_complete, [False] * 4)
 
 
-async def _run_reasoning_request(parser, template, normalized, chunks, *, defaults=None, sample_kwargs=None):
+async def _run_reasoning_request(
+    parser, template, normalized, chunks, *, defaults=None, sample_kwargs=None, tool_parser=None
+):
     pytest.importorskip("sglang.srt.parser.reasoning_parser")
     from jinja2 import Template
 
@@ -2387,10 +2389,17 @@ async def _run_reasoning_request(parser, template, normalized, chunks, *, defaul
     async def generate(*, input_ids, **kwargs):
         chunk = chunks[len(sent_prompts)]
         sent_prompts.append(tokenizer.decode(input_ids))
-        finish = "length" if len(sent_prompts) == len(chunks) else "abort"
+        finish = "stop" if tool_parser else "length"
+        if len(sent_prompts) < len(chunks):
+            finish = "abort"
         return BackendGenerateResult(_chars(chunk), [-0.5] * len(chunk), finish, {}, 0.01)
 
-    async with harness(agentic_reasoning_parser=parser, rollout_max_response_len=32) as h:
+    async with harness(
+        agentic_reasoning_parser=parser,
+        agentic_tool_call_parser=tool_parser,
+        rollout_max_context_len=1024,
+        rollout_max_response_len=512,
+    ) as h:
         backend = h.shard._generation_backend
         backend.tokenizer = tokenizer
         backend.compiler = runtime_mod.SGLangMessageCompiler(
@@ -2417,6 +2426,8 @@ async def _run_reasoning_request(parser, template, normalized, chunks, *, defaul
             ),
             timeout=5,
         )
+        if tool_parser:
+            assert response["finish_reason"] == ("tool_calls" if response["message"].get("tool_calls") else "stop")
         records = ()
         if normalized["reasoning"] is None:
             # An agent reuses its original request arguments to export a Chat Completions branch.
@@ -2535,6 +2546,61 @@ async def test_agentic_reasoning_request_controls_generation_and_resumed_respons
     output = "".join(chunks)
     assert sample.tokens == _chars(prompt + output)
     assert sample.rollout_log_probs == [-0.5] * len(output)
+
+
+async def _run_deepseek_tool_request(output: str) -> tuple[dict[str, Any], Sample]:
+    function = {
+        "name": "search",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+            "required": ["query"],
+        },
+    }
+    normalized = _normalized_chat_request(
+        {"messages": [{"role": "user", "content": "p"}], "tools": [{"type": "function", "function": function}]}
+    )
+    template = "{{ messages[-1].content }}{% if add_generation_prompt %}<think>{% endif %}"
+    raw = "why</think>" + output
+    _, message, sample = await _run_reasoning_request(
+        "deepseek-v4", template, normalized, [raw], tool_parser="deepseekv4"
+    )
+    assert message["reasoning_content"] == "why"
+    assert sample.tokens == _chars("p<think>" + raw)
+    assert sample.rollout_log_probs == [-0.5] * len(raw)
+    return message, sample
+
+
+async def test_agentic_deepseek_repairs_dsml_for_execution_only() -> None:
+    message, _ = await _run_deepseek_tool_request(
+        'before<｜DSML｜tool_calls><tool_search><parameter name="query">001 &amp; 上海</parameter>'
+        '<parameter name="limit">3</parameter></tool_search></｜DSML｜tool_calls>\n'
+        '<｜DSML｜tool_calls><｜DSML｜invoke name="search">{"query":"\\u003c/｜DSML｜invoke>"}</｜DSML｜invoke></｜DSML｜tool_calls>'
+    )
+    assert message["content"] == "before"
+    assert [json.loads(call["function"]["arguments"]) for call in message["tool_calls"]] == [
+        {"query": "001 &amp; 上海", "limit": 3},
+        {"query": "</｜DSML｜invoke>"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_call",
+    [
+        pytest.param('{"query":"unfinished', id="truncated"),
+        pytest.param('{"query":"a","query":"b"}</｜DSML｜invoke></｜DSML｜tool_calls>', id="duplicate-key"),
+    ],
+)
+async def test_agentic_deepseek_invalid_dsml_preserves_text_without_partial_execution(bad_call: str) -> None:
+    output = (
+        '<｜DSML｜tool_calls><｜DSML｜invoke name="search">{"query":"first"}</｜DSML｜invoke>'
+        '<｜DSML｜invoke name="search">' + bad_call
+    )
+    message, sample = await _run_deepseek_tool_request(output)
+    assert message["content"] == output
+    assert "tool_calls" not in message
+    assert sample.metadata["response_parser"]["tool_calls_executed"] is False
+    assert sample.metadata["response_parser"]["tool_parse_error"]
 
 
 async def test_score_centering_partial_attempts_commit_aligned_candidates() -> None:

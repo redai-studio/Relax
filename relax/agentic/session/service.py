@@ -246,6 +246,7 @@ def _decode_response_payload(
     token_ids: list[int],
     tools: list[dict[str, Any]],
     parent_state_hash: str,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
@@ -282,7 +283,20 @@ def _decode_response_payload(
             [Tool.model_validate(tool) for tool in tools],
             str(tool_call_parser_name),
         )
-        parsed_text, call_items = parser.parse_non_stream(text)
+        # Repair only the parser input. Training tokens and call IDs use the original generation.
+        parser_text = text
+        if tool_call_parser_name == "deepseekv4":
+            from relax.agentic.parsers.deepseek_v4 import normalize_deepseek_tool_calls
+
+            try:
+                parser_text = normalize_deepseek_tool_calls(text, tools)
+            except (ValueError, RecursionError) as error:
+                # Keep invalid actions scoreable without executing a partially parsed batch.
+                parser_text = None
+                if diagnostics is not None:
+                    diagnostics.update(tool_parse_error=str(error), tool_calls_executed=False)
+                logger.warning("Preserving invalid DeepSeek tool output without execution: %s", error)
+        parsed_text, call_items = parser.parse_non_stream(parser_text) if parser_text is not None else (text, [])
         text = parsed_text if isinstance(parsed_text, str) else ""
         for call_index, call_item in enumerate(call_items):
             call_payload = json.dumps(
@@ -3518,6 +3532,7 @@ class AgenticSessionShard:
             }
         )
         forest = cast(SessionForest, session.forest)
+        parser_diagnostics: dict[str, Any] = {}
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
@@ -3528,7 +3543,10 @@ class AgenticSessionShard:
             token_ids=ir.pending_token_delta,
             tools=forest.subtree_tools(ir.parent_state_hash),
             parent_state_hash=ir.parent_state_hash,
+            diagnostics=parser_diagnostics,
         )
+        if parser_diagnostics:
+            ir.pending_export_metadata_patch["response_parser"] = parser_diagnostics
         response_node = forest.append_resp(
             parent_state_hash=ir.parent_state_hash,
             rollout_id=ir.rollout_id,
