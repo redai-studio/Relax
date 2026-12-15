@@ -505,14 +505,12 @@ RUN --mount=type=bind,source=docker/patch/fla/0.4.2-legacy-runtime.patch,target=
         --patch /tmp/relax-docker/patch/fla/0.4.2-legacy-runtime.patch --manifest /etc/relax-fla042-runtime.json
 
 # Install native runtime prerequisites and the separately namespaced v2 wheel.
-# Preserve pip check before overriding Torch's NCCL metadata pin.
-RUN --mount=type=bind,source=docker/scripts/record_qwen35_runtime.py,target=/tmp/relax-docker/scripts/record_qwen35_runtime.py \
-    --mount=type=bind,source=docker/scripts/validate_blackwell_runtime.py,target=/tmp/relax-docker/scripts/validate_blackwell_runtime.py \
+RUN --mount=type=bind,source=docker/scripts/validate_blackwell_runtime.py,target=/tmp/relax-docker/scripts/validate_blackwell_runtime.py \
     --mount=type=bind,source=docker/patch/flash-attention/fa4-source-pins.json,target=/tmp/relax-docker/patch/flash-attention/fa4-source-pins.json \
     --mount=type=bind,source=docker/patch/cublas/13.3.0.5-library-pins.json,target=/tmp/relax-docker/patch/cublas/13.3.0.5-library-pins.json \
     --mount=type=bind,from=deepep_v2_builder,source=/opt/ep-wheels,target=/tmp/ep-wheels \
     --mount=type=cache,target=/root/.cache/pip \
-    install -m 644 /tmp/relax-docker/scripts/record_qwen35_runtime.py /tmp/relax-docker/scripts/validate_blackwell_runtime.py /opt/relax/ && \
+    install -m 644 /tmp/relax-docker/scripts/validate_blackwell_runtime.py /opt/relax/ && \
     cp /tmp/relax-docker/patch/flash-attention/fa4-source-pins.json /tmp/fa4-source-pins.json && \
     cp /tmp/relax-docker/patch/cublas/13.3.0.5-library-pins.json /tmp/cublas-library-pins.json && \
     sed -i '/^nvidia-cutlass-dsl==/d' "$PIP_CONSTRAINT" && \
@@ -520,7 +518,6 @@ RUN --mount=type=bind,source=docker/scripts/record_qwen35_runtime.py,target=/tmp
     pip install --no-cache-dir 'nvidia-cutlass-dsl[cu13]==4.8.0' && \
     pip install --no-cache-dir --no-deps --target /opt/relax/cublas13.3 'nvidia-cublas==13.3.0.5' && \
     python -m pip check && \
-    pip install --force-reinstall --no-deps nvidia-nccl-cu13==2.30.7 && \
     pip install --force-reinstall --no-deps /tmp/ep-wheels/*.whl
 
 # Fetch the pinned FA4/FlashQLA sources, patch, install and remove build trees
@@ -584,15 +581,10 @@ RUN . /etc/relax_build.env && \
     HADAMARD_SO="$(python -c 'import torch, fast_hadamard_transform_cuda as m; print(m.__file__)')" && \
     /usr/local/cuda/bin/cuobjdump --list-elf "$HADAMARD_SO" | grep -q "sm_${RELAX_EXPECT_SM}"
 
-# Restore the unified image runtime after all dependency resolution.
-# Its DeepEP binaries require NCCL 2.30.7; Torch metadata still pins 2.29.7.
-# pip check above validates every other dependency before this explicit override.
 # SM90 can share DSA backward signatures after making the length clamp dynamic;
 # SM100 kernels retain width-dependent compile-time tuning.
 # The Blackwell Muon recipes use the delivery wheel with the image's existing Torch and Triton.
 RUN --mount=type=bind,source=docker/patch/cudnn/1.32.0-dsa-sm90-signature-cache.patch,target=/tmp/cudnn-dsa.patch \
-    pip install --no-cache-dir --force-reinstall --no-deps nvidia-nccl-cu13==2.30.7 && \
-    python -c "import importlib.metadata as m; assert m.version('nvidia-nccl-cu13') == '2.30.7'" && \
     if [ "$RELAX_GPU_ARCH" = "hopper" ]; then \
         CUDNN_SITE="$(python -c 'import importlib.metadata as m; \
             assert m.version("nvidia-cudnn-frontend") == "1.32.0", "DSA SM90 patch requires cuDNN Frontend 1.32.0"; \

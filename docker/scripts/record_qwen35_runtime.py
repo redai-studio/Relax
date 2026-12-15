@@ -57,31 +57,8 @@ def validate_source_dependencies(pyproject: Path) -> None:
 
 
 def validate_pip_check(check: subprocess.CompletedProcess[str]) -> None:
-    """Accept only Torch's known NCCL metadata override, including markers."""
-    from packaging.requirements import InvalidRequirement, Requirement
-    from packaging.utils import canonicalize_name
-
-    if check.returncode == 0:
-        return
-    issues = check.stdout.strip().splitlines()
-    allowed = check.returncode == 1 and bool(issues)
-    for line in issues:
-        owner, separator, detail = line.partition(" has requirement ")
-        requirement, mismatch, installed = detail.partition(", but you have ")
-        try:
-            parsed = Requirement(requirement)
-            known = (
-                owner.split()[0] == "torch"
-                and bool(separator)
-                and bool(mismatch)
-                and canonicalize_name(parsed.name) == "nvidia-nccl-cu13"
-                and str(parsed.specifier) == "==2.29.7"
-                and installed == "nvidia-nccl-cu13 2.30.7."
-            )
-        except (InvalidRequirement, IndexError):
-            known = False
-        allowed = allowed and known
-    if not allowed:
+    """Reject all conflicts, including stale Torch and NCCL pins."""
+    if check.returncode:
         raise RuntimeError(check.stdout + check.stderr)
 
 
@@ -111,8 +88,6 @@ def main() -> None:
     assert (site / "_relax_hybrid_ep/hybrid_ep_buffer.py").is_file()
     flashqla_cumsum_sha256 = hashlib.sha256((site / "flash_qla/ops/utils/cumsum.py").read_bytes()).hexdigest()
     assert flashqla_cumsum_sha256 == "c633788d4b1fc0f672d6bf4f72262b0144fef800c76c842b68ffd47d0d350df7"
-    # Torch's metadata pins the older NCCL; accept only this documented base-image
-    # override. A missing dependency or any other version conflict still fails.
     check = subprocess.run([sys.executable, "-m", "pip", "check"], capture_output=True, text=True)
     validate_pip_check(check)
     protected_sources = (
