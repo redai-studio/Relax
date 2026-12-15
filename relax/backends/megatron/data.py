@@ -20,6 +20,7 @@ from torch.nn.utils.rnn import pad_sequence
 from relax.engine.sft.runtime import is_embedding_sft_mode, is_preference_mode, is_sft_mode
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
+from relax.utils.data import zigzag
 from relax.utils.data.data import get_minimum_num_micro_batch_size
 from relax.utils.data.packing import get_binpack_partitions, padded_document_length, vl_cp_document_alignment
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
@@ -29,6 +30,7 @@ from relax.utils.metrics.metric_utils import compute_rollout_step
 from relax.utils.misc import load_function
 from relax.utils.multimodal.stats import count_images, get_multimodal_token_counts
 from relax.utils.opd.opd_utils import OPD_ROLLOUT_LOG_SKIP_FIELDS
+from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
 from relax.utils.straggler import straggler_rollout_end
 from relax.utils.timer import Timer
 from relax.utils.training import train_metric_utils
@@ -476,6 +478,21 @@ def get_batch(
         if getattr(get_args(), "dynamic_context_parallel", False) or allgather_cp:
             raise ValueError("Sharded PLE requires static zigzag context parallelism.")
 
+    sampling_reference = False
+    if "rollout_sampling_mask_ids" in keys and get_args().use_rollout_sampling_replay:
+        from megatron.core.utils import unwrap_model
+
+        from relax.distributed.replay_manager import replay_data_manager
+
+        sampling_reference = replay_data_manager.uses_references and (
+            model_chunk is None or unwrap_model(model_chunk).post_process
+        )
+    if sampling_reference:
+        keys = (
+            *[key for key in keys if key not in SAMPLING_MASK_FIELDS],
+            "rollout_replay_refs",
+            "sampling_replay_partition",
+        )
     replay_mm = False
     if isinstance(data_iterator, DataIterator):
         if getattr(get_args(), "use_rollout_mm_embedding_replay", False):
@@ -512,6 +529,12 @@ def get_batch(
     capture_training_input(batch)
     if isinstance(batch, PrepackedBatch):
         return batch
+
+    if sampling_reference:
+        from relax.distributed.replay_manager.sampling import materialize
+
+        batch = dict(batch)
+        materialize(batch, replay_data_manager.region(batch.pop("sampling_replay_partition")[0]))
 
     if pack_device is not None:
         for key, dtype in (
@@ -934,11 +957,9 @@ def get_batch(
             # each MTP depth would supervise the position one past what it predicts.
             mtp_labels_padded = F.pad(t_padded[1:], (0, 1), value=pad_token_id)
             mtp_loss_mask_padded = m_padded
-            chunk = pad_to // (2 * cp_size)
-            s1, e1 = chunk * cp_rank, chunk * (cp_rank + 1)
-            s2, e2 = chunk * (2 * cp_size - cp_rank - 1), chunk * (2 * cp_size - cp_rank)
-            mtp_label_chunks.append(torch.cat([mtp_labels_padded[s1:e1], mtp_labels_padded[s2:e2]]))
-            mtp_loss_chunks.append(torch.cat([mtp_loss_mask_padded[s1:e1], mtp_loss_mask_padded[s2:e2]]))
+            segments = zigzag.ranges(pad_to, cp_size, cp_rank)
+            mtp_label_chunks.extend(mtp_labels_padded[a:b] for a, b in segments)
+            mtp_loss_chunks.extend(mtp_loss_mask_padded[a:b] for a, b in segments)
         batch["unsplit_mtp_labels"] = torch.cat(mtp_label_chunks).unsqueeze(0)
         batch["unsplit_mtp_loss_mask"] = torch.cat(mtp_loss_chunks).unsqueeze(0)
 
@@ -1740,6 +1761,8 @@ def log_rollout_data(
                 "agentic_group_ids",
                 "rollout_routed_experts",
                 "rollout_replay_refs",
+                "sampling_replay_partition",
+                *SAMPLING_MASK_FIELDS,
                 "rollout_topk_token_ids",
                 "rollout_topk_log_probs",
                 "rollout_topk_support_complete",
@@ -2031,8 +2054,11 @@ def move_tensors_to_device(data: Any, device: torch.device, *, non_blocking: boo
     if isinstance(data, dict):
         # MoonViT consumes grid_thws as Python geometry. Preserve host metadata
         # instead of copying it to CUDA only to synchronize it back in forward.
+        # Sampling replay also selects CSR rows on CPU before building its GPU mask.
         return {
-            k: v if k == "grid_thws" else move_tensors_to_device(v, device, non_blocking=non_blocking)
+            k: v
+            if k in ("grid_thws", *SAMPLING_MASK_FIELDS)
+            else move_tensors_to_device(v, device, non_blocking=non_blocking)
             for k, v in data.items()
         }
     if isinstance(data, list):

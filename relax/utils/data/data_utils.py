@@ -38,6 +38,7 @@ try:
 except ImportError:
     pq = None
 
+from relax.utils.chat_template import merge_chat_template_kwargs
 from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.opd.opd_utils import build_opd_teacher_sample_fields
@@ -417,13 +418,11 @@ def process_raw_sample(
         assert isinstance(tools, list), f"tools must be a list, got {type(tools)} instead"
         metadata["tools"] = tools
 
-    # Apply chat template if needed.
-    # Per-sample override: a sample may carry its own ``apply_chat_template_kwargs``
-    # in ``metadata`` (e.g. per-sample ``enable_thinking``). It is merged on top of
-    # the global kwargs so the global value is the default and the per-sample value
-    # wins. Samples without this metadata key keep the global behavior unchanged.
-    per_sample_kwargs = metadata.get("apply_chat_template_kwargs") if isinstance(metadata, dict) else None
-    merged_chat_template_kwargs = {**(apply_chat_template_kwargs or {}), **(per_sample_kwargs or {})}
+    if apply_chat_template:
+        per_sample_kwargs = metadata.get("apply_chat_template_kwargs") if isinstance(metadata, dict) else None
+        merged_chat_template_kwargs = merge_chat_template_kwargs(
+            apply_chat_template_kwargs, per_sample_kwargs, tokenizer=tokenizer, tools=tools
+        )
     prompt_token_ids = None
     if (
         apply_chat_template
@@ -543,12 +542,6 @@ def check_sample_length(
         return len(token_ids) <= max_length
     try:
         tools = sample.metadata.get("tools") if isinstance(sample.metadata, dict) else None
-        # Honor per-sample apply_chat_template_kwargs (same merge as process_raw_sample)
-        # so length filtering renders the prompt exactly as the rollout will.
-        per_sample_kwargs = (
-            sample.metadata.get("apply_chat_template_kwargs") if isinstance(sample.metadata, dict) else None
-        )
-        merged_chat_template_kwargs = {**(apply_chat_template_kwargs or {}), **(per_sample_kwargs or {})}
         input_ids = sample.prompt_token_ids
         if isinstance(sample.prompt, str):
             prompt_text = sample.prompt
@@ -556,6 +549,12 @@ def check_sample_length(
             if not hasattr(tokenizer, "apply_chat_template"):
                 logger.warning("Skipping max_length check for list prompt because tokenizer has no chat template.")
                 return True
+            per_sample_kwargs = (
+                sample.metadata.get("apply_chat_template_kwargs") if isinstance(sample.metadata, dict) else None
+            )
+            merged_chat_template_kwargs = merge_chat_template_kwargs(
+                apply_chat_template_kwargs, per_sample_kwargs, tokenizer=tokenizer, tools=tools
+            )
             prompt_text = tokenizer.apply_chat_template(
                 sample.prompt,
                 tools=tools,

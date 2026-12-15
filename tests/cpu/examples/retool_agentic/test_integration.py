@@ -101,8 +101,7 @@ class ForestBackend:
         if not initial:
             assert parent == self.last, "History must extend the exact previous response"
             assert len(delta) == 1 and delta[0]["role"] == "tool"
-        build = self.compiler._build_prompt_sync if initial else self.compiler._build_observation_prompt_sync
-        _, ids, _, _ = build(delta, [], kwargs)
+        _, ids, *_ = self.compiler._build_prompt_sync(delta, [], kwargs, observation=not initial)
         obs = self.forest.append_obs(
             parent_state_hash=parent.state_hash,
             rollout_id=0,

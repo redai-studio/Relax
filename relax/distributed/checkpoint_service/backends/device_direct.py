@@ -1577,11 +1577,14 @@ class DeviceDirectBackend(CommBackend):
         for name, param in self._megatron.named_params_and_buffers(self.args, self.model):
             if not is_lora_adapter_param(name):
                 continue
+            prefix = self._megatron.adapter_base_prefix(name)
             if ".experts." in name or not getattr(param, "tensor_model_parallel", False):
                 full = param.data
             else:
-                full = self._megatron.all_gather_param(self.args, name, param)
-            slot = adapter_full.setdefault(self._megatron.adapter_base_prefix(name), {})
+                # For the merge only, gather LoRA B in the same gate/up row order as its FC1 base.
+                gather_name = f"{prefix}.weight" if name.endswith(".linear_fc1.adapter.linear_out.weight") else name
+                full = self._megatron.all_gather_param(self.args, gather_name, param)
+            slot = adapter_full.setdefault(prefix, {})
             slot["in" if ".linear_in." in name else "out"] = full
         return adapter_full
 

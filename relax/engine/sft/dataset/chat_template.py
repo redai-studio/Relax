@@ -21,7 +21,11 @@ from typing import Any, Protocol
 
 import torch
 
-from relax.engine.sft.dataset.chat_template_patch import TemplatePatchResult, apply_chat_template_patchers
+from relax.engine.sft.dataset.chat_template_patch import (
+    HAS_GENERATION_MARKER,
+    TemplatePatchResult,
+    apply_chat_template_patchers,
+)
 from relax.engine.sft.dataset.deepseek_chat_template_patch import (
     _EMBEDDED_THINK_INDICES_KEY,
     split_embedded_thinking,
@@ -38,6 +42,7 @@ from relax.engine.sft.dataset.glm_chat_template_patch import (
     is_glm_chat_template,
     try_patch_glm53_chat_template,
 )
+from relax.engine.sft.dataset.minimax_chat_template_patch import _ASSISTANT_LEARN, try_patch_minimax_chat_template
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     is_qwen38_chat_template,
     split_qwen38_leading_thinking,
@@ -46,33 +51,23 @@ from relax.engine.sft.dataset.qwen_chat_template_patch import (
 )
 from relax.engine.sft.dataset.raw_text import _render_raw_text_concat, raw_text_concat_enabled
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
+from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.data.kimi_k3 import encode_kimi_k3_sft, is_kimi_k3_tokenizer, make_kimi_k3_sft_request
 from relax.utils.data.qwen4 import encode_qwen4_sft, qwen4_chat_encoder
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-# `-?` accepts the dashed-whitespace-control variants `{%- generation -%}` and
-# `{%-generation-%}` that Jinja allows. The dashes only suppress surrounding
-# whitespace and are semantically identical to the plain `{% generation %}`
-# form for the purpose of marking assistant-token spans, so they should be
-# recognised as the same marker.
-_GENERATION_MARKER_RE = re.compile(r"{%-?\s*generation\s*-?%}")
 _CHAT_TEMPLATE_PATCHERS = (
     try_patch_qwen_chat_template,
     try_patch_deepseek_chat_template,
     try_patch_gemma4_thinking,
     try_patch_glm53_chat_template,
+    try_patch_minimax_chat_template,
 )
 _FALLBACK_WARNED: set[int] = set()  # tokenizer id → warned once
 _EMPTY_THINK_UNSUPPORTED_WARNED: set[int] = set()  # tokenizer id → warned once
 _TEMPLATE_LOGGED: set[tuple[int, int, str]] = set()  # tokenizer id + template hash + preserve mode
-
-
-def HAS_GENERATION_MARKER(template_str: str | None) -> bool:  # noqa: N802
-    if not template_str:
-        return False
-    return bool(_GENERATION_MARKER_RE.search(template_str))
 
 
 def _is_mimo_chat_template(template: str | None) -> bool:
@@ -278,7 +273,7 @@ def _render_with_assistant_mask(
     last_user_index = max((i for i, msg in enumerate(sample.messages) if msg.role == "user"), default=-1)
     # Last-turn masking already excludes all earlier rounds. Only exclusions
     # inside the retained round need additional per-message span projection.
-    needs_message_exclusions = any(
+    needs_message_exclusions = _ASSISTANT_LEARN not in template_kwargs and any(
         not msg.learn and msg.role in _ASSISTANT_MASKED_ROLES and (not last_turn_only or i > last_user_index)
         for i, msg in enumerate(sample.messages)
     )
@@ -819,6 +814,11 @@ def _prepare_chat_messages(
         normalize_mimo_reasoning=normalize_mimo_reasoning,
         mask_reasoning=mask_reasoning,
     )
+    if _ASSISTANT_LEARN in template_kwargs:
+        # MiniMax renders only assistant turns, including legacy function calls.
+        for message in messages:
+            if message["role"] == "function_call":
+                message["role"] = "assistant"
     if not add_non_thinking_prefix or normalize_qwen38_reasoning or normalize_mimo_reasoning:
         # Both native templates render their own think scaffold.
         return messages, template_kwargs
@@ -1095,13 +1095,24 @@ def _render_per_message_fallback(
         if msg.role == "assistant" and not message_selection_only:
             reasoning = msgs[msg_idx].get("reasoning_content")
             # A literal closing tag at the start of structured reasoning can look like an empty block.
-            think_end = (
-                _empty_think_region_end(rendered_text, content_start, span_end)
-                if ignore_empty_think
-                and dialect is _CHATML
-                and not (mask_reasoning and reasoning and reasoning.strip())
-                else -1
-            )
+            think_end = -1
+            if dialect is _CHATML and not (mask_reasoning and reasoning and reasoning.strip()):
+                if ignore_empty_think:
+                    think_end = _empty_think_region_end(rendered_text, content_start, span_end)
+                elif extra_kwargs.get("enable_thinking") is False and msg_idx:
+                    # Custom ChatML templates can ignore enable_thinking. Only exclude an exact prompt suffix.
+                    for prefix in (_NON_THINKING_PREFIX, "<think></think>"):
+                        if not rendered_text.startswith(prefix, content_start):
+                            continue
+                        prompt = tokenizer.apply_chat_template(
+                            msgs[:msg_idx],
+                            tools=sample.tools,
+                            tokenize=False,
+                            **{**extra_kwargs, "add_generation_prompt": True},
+                        )
+                        if prompt.endswith(header + prefix):
+                            think_end = content_start + len(prefix)
+                        break
             if think_end >= 0:
                 # empty `<think>…</think>` region (plus trailing whitespace)
                 # stays out of the loss.
@@ -1321,19 +1332,26 @@ def _project_char_mask(
     return torch.tensor(token_ids, dtype=torch.long), torch.tensor(loss_mask, dtype=torch.long)
 
 
-def _merge_per_sample_kwargs(sample: CanonicalSample, apply_chat_template_kwargs: dict | None) -> dict:
-    """Merge global apply_chat_template_kwargs with any per-sample override in
-    ``sample.metadata['apply_chat_template_kwargs']``. Per-sample wins.
-
-    Mirrors the pattern in ``relax/utils/data/data_utils.py`` so a sample can
-    override (e.g.) ``chat_template`` or ``enable_thinking`` on the fly. Most
-    callers leave this empty and rely on the launcher-supplied ``--apply-chat-
-    template-kwargs`` global.
-    """
-    per_sample = None
-    if sample.metadata is not None and isinstance(sample.metadata, dict):
-        per_sample = sample.metadata.get("apply_chat_template_kwargs")
-    return {**(apply_chat_template_kwargs or {}), **(per_sample or {})}
+def _merge_per_sample_kwargs(
+    sample: CanonicalSample,
+    apply_chat_template_kwargs: dict | None,
+    tokenizer: Any,
+    *,
+    thinking_key: str | None = None,
+) -> dict:
+    metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
+    per_sample = metadata.get("apply_chat_template_kwargs") or {}
+    dataset_kwargs = metadata.get("chat_template_kwargs")
+    if isinstance(dataset_kwargs, dict) and isinstance(dataset_kwargs.get("enable_thinking"), bool):
+        # MiMo's dataset flag overrides recipe defaults, but never an explicit row switch or alias.
+        template = per_sample.get("chat_template", (apply_chat_template_kwargs or {}).get("chat_template"))
+        if _is_mimo_chat_template(template or getattr(tokenizer, "chat_template", None)) and not any(
+            per_sample.get(key) is not None for key in THINKING_KEYS
+        ):
+            per_sample = {**per_sample, "enable_thinking": dataset_kwargs["enable_thinking"]}
+    return merge_chat_template_kwargs(
+        apply_chat_template_kwargs, per_sample, tokenizer=tokenizer, tools=sample.tools, thinking_key=thinking_key
+    )
 
 
 def _resolve_sft_template_kwargs(
@@ -1343,16 +1361,8 @@ def _resolve_sft_template_kwargs(
     apply_chat_template_kwargs: dict | None,
 ) -> TemplatePatchResult:
     """Merge template kwargs and apply the unique matching model adapter."""
-    merged = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
+    merged = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs, tokenizer)
     effective_template = merged.get("chat_template") or getattr(tokenizer, "chat_template", None)
-    if _is_mimo_chat_template(effective_template) and isinstance(sample.metadata, dict):
-        # MiMo data can specify the mode per row. Explicit row overrides still take precedence.
-        dataset_kwargs = sample.metadata.get("chat_template_kwargs")
-        overrides = sample.metadata.get("apply_chat_template_kwargs") or {}
-        if isinstance(dataset_kwargs, dict) and "enable_thinking" not in overrides:
-            enable_thinking = dataset_kwargs.get("enable_thinking")
-            if isinstance(enable_thinking, bool):
-                merged["enable_thinking"] = enable_thinking
     return apply_chat_template_patchers(
         sample,
         effective_template,
@@ -1509,7 +1519,9 @@ def render_with_loss_mask(
             raise ValueError("Reasoning masking is unsupported with raw-text concatenation")
         return _render_raw_text_concat(sample, tokenizer=tokenizer)
     if qwen4_chat_encoder(tokenizer) is not None:
-        kwargs = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
+        kwargs = _merge_per_sample_kwargs(
+            sample, apply_chat_template_kwargs, tokenizer, thinking_key="enable_thinking"
+        )
         if kwargs.pop("add_generation_prompt", False):
             raise ValueError("Qwen4 SFT expects complete messages, without a generation prompt")
         last_round = _last_round_learn_indices(sample) if last_turn_only else None
@@ -1599,6 +1611,29 @@ def render_with_loss_mask(
     )
 
 
+def _prepare_sft_chat(
+    sample: CanonicalSample,
+    *,
+    tokenizer: Any,
+    apply_chat_template_kwargs: dict | None,
+    last_turn_only: bool,
+) -> tuple[list[dict[str, Any]], dict]:
+    """Prepare SFT history and template options for training or prediction."""
+    patch_result = _resolve_sft_template_kwargs(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+    )
+    return _prepare_chat_messages(
+        sample,
+        patch_result.kwargs,
+        last_turn_only=last_turn_only,
+        normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
+        normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
+        normalize_mimo_reasoning=_is_mimo_chat_template(patch_result.template),
+    )
+
+
 def render_to_text(
     sample: CanonicalSample,
     *,
@@ -1618,18 +1653,11 @@ def render_to_text(
         return tokenizer.apply_chat_template(
             request["messages"], tools=request["tools"], tokenize=False, **request["kwargs"]
         )
-    patch_result = _resolve_sft_template_kwargs(
+    messages, template_kwargs = _prepare_sft_chat(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
-    )
-    messages, template_kwargs = _prepare_chat_messages(
-        sample,
-        patch_result.kwargs,
         last_turn_only=last_turn_only,
-        normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
-        normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
-        normalize_mimo_reasoning=_is_mimo_chat_template(patch_result.template),
     )
     return tokenizer.apply_chat_template(
         messages,
@@ -1649,12 +1677,12 @@ def align_glm_sft_media(
 ) -> CanonicalSample:
     if not has_reorderable_tool_media(sample):
         return sample
-    patch = _resolve_sft_template_kwargs(
-        sample, tokenizer=tokenizer, apply_chat_template_kwargs=apply_chat_template_kwargs
+    messages, template_kwargs = _prepare_sft_chat(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+        last_turn_only=last_turn_only,
     )
-    if not is_glm_chat_template(patch.template):
-        return sample
-    messages, template_kwargs = _prepare_chat_messages(sample, patch.kwargs, last_turn_only=last_turn_only)
     return align_glm_tool_media(
         sample, messages, tokenizer=tokenizer, template_kwargs=template_kwargs, rendered_text=rendered_text
     )
