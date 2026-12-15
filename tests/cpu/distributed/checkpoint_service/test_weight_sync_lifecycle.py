@@ -266,6 +266,9 @@ def _wire_adapter_publish(backend, monkeypatch, *, adapter_loaded, fail_receipt=
         # The lock spin loop reads this result, so pass every value through.
         if isinstance(refs, list) and refs and isinstance(refs[0], tuple) and refs[0][0] == "receipt":
             awaited = refs[0][1]
+        elif isinstance(refs, list) and refs and refs[0] == "flush_cache":
+            # The flush fans out concurrently and is awaited as one batch.
+            awaited = "flush_cache"
         else:
             awaited = refs
         timeline.append(("await", awaited))
