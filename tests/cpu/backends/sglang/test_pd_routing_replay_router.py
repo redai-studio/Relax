@@ -66,13 +66,13 @@ class Handler(BaseHTTPRequestHandler):
             {
                 "model_path": self.server.model_path,
                 "is_generation": True,
-                "dp_size": getattr(self.server, "dp_size", 1),
-                "tp_size": 1,
-                "enable_dp_attention": getattr(self.server, "dp_size", 1) > 1,
+                **self.server.parallel_info,
+                "tp_size": self.server.num_ranks,
+                "enable_dp_attention": self.server.num_ranks > 1,
                 "disaggregation_mode": self.server.role,
                 "max_total_num_tokens": 65536,
-                "internal_states": [{}] * getattr(self.server, "dp_size", 1),
-                "version": "0.5.21",
+                "internal_states": [{}] * self.server.num_ranks,
+                "version": "1.0.0" if "attn_dp_size" in self.server.parallel_info else "0.5.21",
             }
         )
 
@@ -156,7 +156,9 @@ def router(tmp_path, request):
     for role in ("null", "null") if regular else ("prefill", "decode"):
         worker = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         worker.daemon_threads = True
-        worker.dp_size = 2 if pd_retry else 1
+        worker.num_ranks = 2 if pd_retry else 1
+        # Exercise both server_info contracts in the existing DP routing tests.
+        worker.parallel_info = {"dp_size": 1, "attn_dp_size": 2} if session_policy else {"dp_size": worker.num_ranks}
         worker.session_policy = session_policy
         worker.response_finished = threading.Event()
         worker.close_connections = regular

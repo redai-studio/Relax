@@ -3624,3 +3624,37 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          let mut response = http::Response::new(body);
          *response.status_mut() = status;
          *response.headers_mut() = headers;
+diff --git a/src/core/steps/worker/local/discover_dp.rs b/src/core/steps/worker/local/discover_dp.rs
+index 58d1a85..cb84bb6 100644
+--- a/src/core/steps/worker/local/discover_dp.rs
++++ b/src/core/steps/worker/local/discover_dp.rs
+@@ -22,6 +22,17 @@ pub async fn get_dp_info(url: &str, api_key: Option<&str>) -> Result<DpInfo, Str
+         .dp_size
+         .ok_or_else(|| format!("No dp_size in response from {}", url))?;
+
++    // SGLang v1 separates independent replicas from attention-DP groups.
++    // Earlier versions report their full routing width in dp_size alone.
++    let dp_size = match (dp_size, info.attn_dp_size.unwrap_or(1)) {
++        (1, width) | (width, 1) if width > 0 => width,
++        (replicas, attention) => {
++            return Err(format!(
++                "Unsupported DP widths from {url}: dp_size={replicas}, attn_dp_size={attention}"
++            ));
++        }
++    };
++
+     let model_id = info
+         .model_id
+         .filter(|s| !s.is_empty())
+diff --git a/src/core/steps/worker/local/discover_metadata.rs b/src/core/steps/worker/local/discover_metadata.rs
+index 1e10506..71c8924 100644
+--- a/src/core/steps/worker/local/discover_metadata.rs
++++ b/src/core/steps/worker/local/discover_metadata.rs
+@@ -29,6 +29,7 @@ pub struct ServerInfo {
+     pub served_model_name: Option<String>,
+     pub tp_size: Option<usize>,
+     pub dp_size: Option<usize>,
++    pub attn_dp_size: Option<usize>,
+     pub load_balance_method: Option<String>,
+     pub disaggregation_mode: Option<String>,
+     pub version: Option<String>,
