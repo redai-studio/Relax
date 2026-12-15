@@ -277,6 +277,13 @@ def _decode_response_payload(
                 tools=tools,
                 tool_call_parser_active=bool(args.agentic_tool_call_parser and tools),
             )
+        elif str(args.agentic_reasoning_parser).lower() == "mimo":
+            # Older SGLang parsers do not see the opening tag prefilled by MiMo.
+            parser = ReasoningParser(
+                model_type="mimo",
+                stream_reasoning=False,
+                force_reasoning=(generation_prompt or "").rstrip().endswith("<think>"),
+            )
         else:
             parser = ReasoningParser(model_type=str(args.agentic_reasoning_parser), stream_reasoning=False)
         parsed_reasoning, parsed_text = parser.parse_non_stream(text)

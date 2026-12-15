@@ -2633,6 +2633,22 @@ async def test_agentic_qwen_response_uses_assistant_generation_prompt(parser, te
     assert message == {"role": "assistant", **expected}
 
 
+@pytest.mark.parametrize(
+    "suffix, output, expected",
+    [
+        ("assistant\n<think>", "why</think>42", {"content": "42", "reasoning_content": "why"}),
+        ("assistant\n", "42", {"content": "42"}),
+    ],
+)
+async def test_agentic_mimo_legacy_parser_uses_assistant_prefix(monkeypatch, suffix, output, expected):
+    parser = pytest.importorskip("sglang.srt.parser.reasoning_parser")
+    monkeypatch.delattr(parser.ReasoningParser, "for_generation", raising=False)
+    template = "{{ messages[-1].content }}{% if add_generation_prompt %}" + suffix + "{% endif %}"
+    normalized = _normalized_chat_request({"messages": [{"role": "user", "content": "explain <think>"}]})
+    _, message, _ = await _run_reasoning_request("mimo", template, normalized, [output])
+    assert message == {"role": "assistant", **expected}
+
+
 @pytest.mark.parametrize("protocol", ["messages", "chat"])
 async def test_agentic_minimax_disables_thinking_with_native_mode(protocol):
     # MiniMax-M3 prefills a closer for disabled, an opener for enabled and neither for adaptive.

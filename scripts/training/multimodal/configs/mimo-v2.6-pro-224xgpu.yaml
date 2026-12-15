@@ -1,0 +1,8 @@
+sglang:
+  - name: actor
+    num_gpus_per_engine: 40
+    engine_groups:
+      - worker_type: regular
+        num_gpus: 200
+      - worker_type: placeholder
+        num_gpus: 24
