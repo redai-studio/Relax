@@ -94,10 +94,13 @@ def _make_sgl(cls_name: str, r: int, sz: int, **kw) -> torch.nn.Module:
     mp = "sglang.srt.layers.vocab_parallel_embedding" if "vocab" in kw else "sglang.srt.layers.linear"
     m = type(cls_name, (torch.nn.Module,), {"__module__": mp, "weight_loader": lambda self, *_a, **_k: None})()
     torch.nn.Module.__init__(m)
-    m.tp_rank, m.tp_size = r, sz
+    if "vocab" in kw:
+        m.tp_rank, m.tp_size = r, sz
+    else:
+        m.tp_group = NS(rank_in_group=r, world_size=sz) if sz > 1 else None
     if cls_name == "QKVParallelLinear":
         h, g, hd, c = kw["heads"], kw["groups"], kw["hd"], kw["cols"]
-        m.kv_tp_rank, m.kv_tp_size, m.use_presharded_weights = r, sz, False
+        m.kv_tp_group, m.use_presharded_weights = m.tp_group, False
         m.quant_method, m.total_num_heads, m.total_num_kv_heads = UnquantizedLinearMethod(), h, g
         m.head_size, m.v_head_size, m.num_kv_head_replicas = hd, hd, max(1, sz // g)
         m.q_proj_shard_size = (h // sz) * hd
@@ -596,13 +599,22 @@ def test_vision_and_gemma4_qkv_direct_bit_exact_sim(monkeypatch: pytest.MonkeyPa
     with pytest.raises(NotImplementedError):
         local_tp_regions("b", bias, NS(mapping=bmap, global_param_name="b", megatron_module=NS(config=vcfg)), 0, 4)
 
-    def _vis(tp_r: int, th: int = h) -> torch.nn.Module:
+    def _vis(tp_r: int, th: int = h, *, tp_size: int = 2) -> torch.nn.Module:
         m = type("Qwen3_5ForConditionalGeneration", (torch.nn.Module,), {"__module__": "sglang.srt.models.qwen3_5"})()
         torch.nn.Module.__init__(m)
         m.visual, blk, attn = torch.nn.Module(), torch.nn.Module(), torch.nn.Module()
-        attn.qkv_proj = _make_sgl("QKVParallelLinear", tp_r, 2, heads=th, groups=th, hd=hd, cols=hid)
+        attn.qkv_proj = _make_sgl("QKVParallelLinear", tp_r, tp_size, heads=th, groups=th, hd=hd, cols=hid)
         blk.attn, m.visual.blocks = attn, torch.nn.ModuleList([blk])
         return m
+
+    # A replicated vision block on TP rank 1 still needs all three complete projections.
+    regions, rejected = ldr.describe_target_regions_with_rejections(
+        _vis(0, tp_size=1), 1, v_cand, valid_tp_pairs={(1, 2), (0, 1)}
+    )
+    assert not rejected
+    assert [(r["offset"], r["shape"], r["storage_offset"]) for r in regions] == [
+        ([i * h * hd, 0], [h * hd, hid], i * h * hd * hid) for i in range(3)
+    ]
 
     vmods, vreps, vre = {}, [], []
     for rep in range(2):
@@ -892,11 +904,20 @@ def test_dp_attention_qwen4_exp_disjoint_fused_storage_and_host_dedup() -> None:
             for c, sz in (("q", qr), ("k", kvr), ("v", kvr))
         ]
         assert torch.equal(models[r].model.layers[0].qkv_proj.weight.data, torch.cat(qkv_p, 0))
+        o_weight = gold[f"{p}.self_attn.o_proj.weight"]
+        assert torch.equal(models[r].model.layers[0].o_proj.weight, o_weight.chunk(atp, dim=1)[ar])
         g_qkv = torch.split(gold[f"{p}.linear_attn.in_proj_qkv.weight"], qkvz_sz[:3], 0)
         gdn = (*g_qkv, *(gold[f"{p}.linear_attn.in_proj_{c}.weight"] for c in ("z", "b", "a")))
         g_sl = [t[ar * (s // atp) : (ar + 1) * (s // atp)] for t, s in zip(gdn, (*qkvz_sz, *ba_sz), strict=True)]
         assert torch.equal(models[r]._fused_in_proj_weight, torch.cat(g_sl, 0))
         assert torch.equal(models[r].lm_head.weight.data, gold["lm_head.weight"][r * lmp : (r + 1) * lmp])
+
+    # A KV shard owned by a different subgroup rank must use the native loader.
+    models[0].model.layers[0].qkv_proj.kv_tp_group = NS(rank_in_group=1, world_size=atp)
+    k_name = f"{p}.self_attn.k_proj.weight"
+    assert ldr.describe_target_regions_with_rejections(
+        models[0], 0, {k_name: cand[k_name]}, valid_tp_pairs={(0, atp)}
+    ) == ([], [k_name])
 
 
 def test_shard_p2p_v1_receiver_distinguishes_replicas_and_attention_groups() -> None:
