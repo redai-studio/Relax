@@ -273,7 +273,12 @@ class _Group:
                 try:
                     for slab in slabs:
                         if slab.gpu is None:
-                            slab.gpu = slab.host.to(self.manager.device, non_blocking=True)
+                            # This contiguous slab is entirely overwritten before any consumer can see it.
+                            host = slab.host
+                            storage = torch.UntypedStorage(host.nbytes, device=self.manager.device)
+                            dst = torch.empty(0, dtype=host.dtype, device=self.manager.device)
+                            dst.set_(storage, 0, host.shape, host.stride())
+                            slab.gpu = dst.copy_(host, non_blocking=True)
                             self.manager.stats["h2d_bytes"] += slab.host.nbytes
                 finally:
                     # Protect every pinned lease even if only part of the group was submitted.

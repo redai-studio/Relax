@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Opt-in Qwen4 LoRA activation offload. See the SFT guide for host memory requirements.
+# Optional fixed-shape pooling for packed QSA inputs:
+# export RELAX_QWEN38_QSA_CPU_LAYOUT=1
+# Optional parallel host registration. Merge with any existing PyTorch allocator settings.
+# export PYTORCH_ALLOC_CONF=pinned_use_cuda_host_register:True,pinned_num_register_threads:8
 set -euo pipefail
 
 export SEQ_LENGTH=${SEQ_LENGTH:-8192}
