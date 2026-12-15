@@ -749,7 +749,13 @@ class MegatronTrainRayActor(TrainRayActor):
             )
             return
 
-        update_weight_cls = UpdateWeightFromTensor if self.args.colocate else UpdateWeightFromDistributed
+        # MiMo needs Bridge's layer-specific QKV layout even on remote rollout engines.
+        mimo_bridge = (
+            self.args.megatron_to_hf_mode == "bridge" and getattr(self.hf_config, "model_type", None) == "mimo_v2"
+        )
+        update_weight_cls = (
+            UpdateWeightFromTensor if self.args.colocate or mimo_bridge else UpdateWeightFromDistributed
+        )
         # Push-side repack uses the effective rollout config: FP8 auto-routes
         # through quantize_params_fp8, a compressed-tensors release through
         # quantize_params_compressed_tensors, an unquantized BF16 dir is passed
