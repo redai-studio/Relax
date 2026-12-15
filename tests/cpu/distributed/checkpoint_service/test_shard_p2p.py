@@ -620,6 +620,41 @@ def test_vocab_padding_clip_and_bf16_expert_extraction_with_flat_storage(monkeyp
     assert r_fc2[0]["global_shape"] == [16, 16]
 
 
+@pytest.mark.parametrize("backend", ["flashinfer_trtllm", "flashinfer_cutlass", "triton"])
+def test_shard_p2p_bf16_expert_targets_match_native_loader(backend: str) -> None:
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend
+    from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+
+    from relax.backends.sglang.shard_p2p_loader import describe_target_regions_with_rejections
+
+    with (
+        get_context().override_server_args(device="cpu"),
+        get_parallel().override(moe_ep_rank=0, moe_tp_rank=0),
+        get_flags().moe.override(runner_backend=MoeRunnerBackend(backend)),
+    ):
+        model = torch.nn.Module()
+        model.mlp = torch.nn.Module()
+        model.mlp.experts = FusedMoE(
+            num_experts=2, hidden_size=128, intermediate_size=128, layer_id=0, top_k=1, params_dtype=torch.bfloat16
+        )
+        assert model.mlp.experts.runner_backend == MoeRunnerBackend(backend)
+        weight = model.mlp.experts.w13_weight
+        # Enter through weight_loader so TRT-LLM's shard remapping runs before the row copy.
+        gate = torch.ones((128, 128), dtype=torch.bfloat16)
+        up = -gate
+        weight.weight_loader(weight, gate, "mlp.experts.w13_weight", "w1", 1)
+        weight.weight_loader(weight, up, "mlp.experts.w13_weight", "w3", 1)
+        sources = {"mlp.experts.1.gate_proj.weight": gate, "mlp.experts.1.up_proj.weight": up}
+        specs = {key: {"shape": list(t.shape), "dtype": str(t.dtype)} for key, t in sources.items()}
+        regions, rejected = describe_target_regions_with_rejections(model, 0, specs)
+        assert not rejected
+        assert {r["hf"] for r in regions} == sources.keys()
+        for region in regions:
+            target = weight.as_strided(region["shape"], (region["stride"], 1), region["storage_offset"])
+            torch.testing.assert_close(target, sources[region["hf"]], atol=0, rtol=0)
+
+
 def test_unified_source_zero_nccl_gloo_fallback_and_target_deser() -> None:
     """Verify UnifiedMegatronSource skips direct params and exports only `<1%`
     fallback without NCCL."""

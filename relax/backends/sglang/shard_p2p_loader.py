@@ -311,7 +311,11 @@ def _bf16_fused_moe_targets(
             continue
         offset = [0, 0]
         offset[axis] = module.moe_tp_rank * shape[axis]
-        swap = bool(getattr(method, "load_up_proj_weight_first", False))
+        # FusedMoE swaps w1/w3 for TRT-LLM before _load_w13 applies the
+        # method's own ordering. The direct path bypasses both steps.
+        swap = bool(getattr(module, "use_flashinfer_trtllm_moe", False)) ^ bool(
+            getattr(method, "load_up_proj_weight_first", False)
+        )
         dest_row = (projection == ("w1" if swap else "w3")) * shape[0] if gate_or_up else 0
         results.append(
             {
