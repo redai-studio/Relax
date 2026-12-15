@@ -14,11 +14,14 @@
 
 ## 特性支持
 
-| 模型            | 训练场景 | 多模态 | MTP | CP  | 训练所需最小卡数 | 参考脚本                                                       |
-| --------------- | -------- | ------ | --- | --- | ---------------- | -------------------------------------------------------------- |
-| Qwen3.5-9B      | DAPO     | -      | -   | √   | 910C 8卡         | `scripts/training/text/run-qwen35-9B-16xnpu-cp.sh`             |
-| Qwen3.5-9B      | DAPO     | -      | √   | -   | 910C 4卡         | `scripts/training/text/run_qwen35_9B_mtp_8xnpu_thd.sh`         |
-| Qwen3.5-35B-A3B | SFT      | √      | √   | -   | 910C 4卡         | `scripts/training/sft/run_qwen35-35B-pokemon-sft-mtp-8xnpu.sh` |
+| 模型               | 训练场景 | 后端        | 多模态 | MTP | CP  | EP  | 训练所需最小卡数   | 参考脚本 / 配置                                                     |
+| ------------------ | -------- | ----------- | ------ | --- | --- | --- | ------------------ | ------------------------------------------------------------------- |
+| Qwen3-4B           | SFT/GRPO | FSDPTurbo   | -      | -   | -   | -   | 910C / 950 2~8卡   | `--train-backend fsdp_turbo`                                        |
+| Qwen3.5-0.8B / 4B  | SFT      | FSDPTurbo   | √      | -   | √   | -   | 910C / 950 2~8卡   | `--train-backend fsdp_turbo` (`use_fused_causal_conv1d` / `gdn`)    |
+| Qwen3.5-9B         | DAPO     | Megatron    | -      | -   | √   | -   | 910C 8卡           | `scripts/training/text/run-qwen35-9B-16xnpu-cp.sh`                  |
+| Qwen3.5-9B         | DAPO     | Megatron    | -      | √   | -   | -   | 910C 4卡           | `scripts/training/text/run_qwen35_9B_mtp_8xnpu_thd.sh`              |
+| Qwen3.5-35B-A3B    | SFT      | Megatron    | √      | √   | -   | √   | 910C 4卡           | `scripts/training/sft/run_qwen35-35B-pokemon-sft-mtp-8xnpu.sh`      |
+| Qwen3.8-Flash-Next | SFT      | FSDPTurbo   | √      | √   | √   | √   | 910C / 950 8~128卡 | `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh` |
 
 ## 环境准备
 
@@ -28,6 +31,9 @@
 - 驱动版本：`Software Version 25.5.1`（910C） / `Software Version 25.7.0+`（950）
 - 固件版本：`Firmware Version 7.8.0.6.201`（910C） / `Firmware Version 7.0.9.202.200+`（950）
 - 基础镜像：`quay.io/ascend/cann:9.0.0-a3-ubuntu22.04-py3.11`（950 需 CANN 9.1.1+）
+- Ascend 950 原生线性注意力与 Triton 算子依赖（使用 `FSDPTurbo` 训练 `Qwen3.5` / `Qwen3.8` 等包含 GatedDeltaNet、QSA 的模型时）：
+  - `triton-ascend>=3.2.1`（配合 CANN 9.1.1 `bishengir-compile` 即时编译昇腾 950 核函数，启用 `causal_conv1d` 与 `qsa_indexer` 原生 Triton 算子）
+  - `flash-linear-attention>=0.6.1`（提供 GatedDeltaNet `chunk_gated_delta_rule` 前反向融合算子）
 
 ### 环境检查
 
