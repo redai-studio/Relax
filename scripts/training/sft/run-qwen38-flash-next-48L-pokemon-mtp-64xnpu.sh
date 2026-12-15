@@ -499,14 +499,11 @@ fi
 # The 48L run has one more OOM-adjacent knob than the 8L one: the order the
 # rows of the table are pinned versus the model's own buffers. It is not a knob.
 #
-# Freezing, aligned with the reference but NOT spelled the same way, because on
-# the qwen4_exp path two of the reference's three mechanisms do nothing:
+# Freeze the vision tower and PLE by parameter name.
 #
-#   --freeze-vision-model / --freeze-vision-projection are declared (they are in
-#   the Bridge `bridge_keys`) but implemented only by the glm_vl and qwen_vl
-#   models. Nothing under models/qwen4_exp reads them, so passing them here
-#   would be a silent no-op. The vision tower is instead named `visual.*`
-#   (modelling_qwen4_exp/vl_model.py:114-123) and is frozen by the regex below.
+#   MindSpeed-Bridge registers the tower as `vision_model` and exposes
+#   `visual` as a property. Keep both patterns for implementations that
+#   register the tower under either name.
 #   At PP=1 the tower (0.449e9 parameters) is built on every rank.
 #
 #   `per_layer_embedding` does not exist on this path at all.  The PLE table is
@@ -517,21 +514,14 @@ fi
 #   of the optimizer: at EP64 its row shard is 0.8e9 elements (1.6 GB bf16),
 #   and no fp32 master/Adam state is allocated for it while frozen.
 #
-# `--freeze-params-name-list` is nargs="*" (relax/utils/arguments.py:553-571), so it
-# takes a *list* of independent re.search patterns. That is what lets this script
-# dodge a real landmine: `ray job submit` does not quote -- it space-joins the argv
-# and hands it to `/bin/sh -c`, so shell metacharacters inside a value are acted on
-# by dash. The single-pattern form that expresses the same thing,
-# `'(^|\.)visual\.|self_attention\.indexer\.'`, died with
-# `/bin/sh: 1: Syntax error: "(" unexpected`; backslash-escaping is not a way out
-# either, because dash eats the backslash in `\.` (verified through job submission).
-# Three plain-substring patterns carry no shell metacharacters and select exactly
-# the same tensors; `ple.` is a plain regex dot, not an escaped one.
+# Each entry is a separate re.search pattern. Ray joins the arguments
+# into a shell command, so keep the names separate to avoid shell operators
+# such as pipes and parentheses in a combined pattern.
 # `indexer` is intentionally absent: the QSA selector is trained by its
 # auxiliary block-KL loss (RELAX_QSA_INDEXER_LOSS_COEFF, exported in the 8L/48L
 # recipes); keeping the name here would freeze away that only gradient path.
 TRAINABLE_ARGS=(
-   --freeze-params-name-list visual ple.
+   --freeze-params-name-list visual vision_model ple.
 )
 
 WANDB_ARGS=(

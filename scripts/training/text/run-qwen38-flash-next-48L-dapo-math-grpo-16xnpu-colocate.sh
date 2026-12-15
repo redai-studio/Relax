@@ -267,7 +267,7 @@ else
 fi
 
 TRAINABLE_ARGS=(
-    --freeze-params-name-list visual ple. indexer
+    --freeze-params-name-list visual vision_model ple. indexer
 )
 
 mkdir -p "${SCRIPT_DIR}/log"

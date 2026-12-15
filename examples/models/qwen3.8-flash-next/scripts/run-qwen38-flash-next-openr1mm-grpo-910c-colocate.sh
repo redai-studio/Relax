@@ -136,7 +136,7 @@ PERF_ARGS=(
     --recompute-num-layers 1
     --freeze-vision-model
     --freeze-vision-projection
-    --freeze-params-name-list visual indexer '[.]ple[.]' per_layer_embedding
+    --freeze-params-name-list visual vision_model indexer '[.]ple[.]' per_layer_embedding
     --no-rope-fusion
     --seq-length 10240
     --log-probs-max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-10240}"
