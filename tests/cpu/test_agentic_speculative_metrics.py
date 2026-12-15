@@ -14,6 +14,7 @@ from relax.agentic.pipeline import TrainingFieldArtifact
 from relax.agentic.session.service import AgenticSessionShard
 from relax.agentic.session.state import InflightRequest, RequestKind, SessionForest, check_messages
 from relax.utils.metrics.speculative import compute_spec_metrics
+from relax.utils.tracing.agentic import SessionTrace
 from relax.utils.types import Sample
 
 
@@ -51,6 +52,7 @@ def setup_session(session_id="session-1"):
         resp_state_hash_by_request_id={},
         group=SimpleNamespace(group_id=session_id, rollout_mode="train"),
         observation=None,
+        trace=SessionTrace(),
     )
     return shard, session, root
 

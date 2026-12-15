@@ -18,7 +18,9 @@ from relax.agentic.pipeline.runtime import RuntimeGroupStream, finish_before_can
 from relax.agentic.profile import mark_sample_agentic_event
 from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter
 from relax.engine.rewards import async_rm, batched_async_rm
+from relax.utils import tracing
 from relax.utils.logging_utils import get_logger
+from relax.utils.tracing.advantage import record_custom_advantage_results
 from relax.utils.types import Sample
 
 
@@ -152,27 +154,31 @@ class RewardDomain:
         """Write per-export custom advantage values or reject the whole
         Group."""
 
-        payload = [
-            {export.name: copy.deepcopy(export.sample.metadata) for export in session.exports}
-            for session in group.sessions
-        ]
-        result = self.custom_advantage_func(payload)
-        if asyncio.iscoroutine(result):
-            result = await result
-        if result is None:
-            self._log_filtered_group()
-            return False
-        for session_result, session in zip(result, group.sessions, strict=True):
-            for export in session.exports:
-                value = session_result[export.name]
-                if not isinstance(value, list):
-                    export.sample.custom_advantage = float(value)
-                    continue
-                expanded = [0.0] * export.sample.response_length
-                for turn_value, (start, end) in zip(value, export.sample.custom_advantage, strict=True):
-                    expanded[start:end] = [float(turn_value)] * (end - start)
-                export.sample.custom_advantage = expanded
-        return True
+        with tracing.stages.advantage_compute(estimator=self.args.agentic_custom_advantage_path) as span:
+            payload = [
+                {export.name: copy.deepcopy(export.sample.metadata) for export in session.exports}
+                for session in group.sessions
+            ]
+            result = self.custom_advantage_func(payload)
+            if asyncio.iscoroutine(result):
+                result = await result
+            accepted = result is not None
+            if not accepted:
+                self._log_filtered_group()
+            else:
+                for session_result, session in zip(result, group.sessions, strict=True):
+                    for export in session.exports:
+                        value = session_result[export.name]
+                        if not isinstance(value, list):
+                            export.sample.custom_advantage = float(value)
+                            continue
+                        expanded = [0.0] * export.sample.response_length
+                        for turn_value, (start, end) in zip(value, export.sample.custom_advantage, strict=True):
+                            expanded[start:end] = [float(turn_value)] * (end - start)
+                        export.sample.custom_advantage = expanded
+            span.freeze_end()
+            record_custom_advantage_results(span, group, accepted)
+            return accepted
 
     def finalize_group(self, group: GroupExport) -> GroupExport | None:
         """Apply the final global filter and expose complete Sample refs."""

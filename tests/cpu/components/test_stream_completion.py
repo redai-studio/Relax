@@ -42,6 +42,7 @@ def test_advantages_empty_polling_is_bounded_and_ready_data_runs_once(monkeypatc
     monkeypatch.setattr(advantages_module, "run_", run_immediate)
     worker = SimpleNamespace(
         config=Namespace(
+            advantage_estimator="grpo",
             fully_async=True,
             use_dynamic_batch_size=True,
             global_batch_size=1,

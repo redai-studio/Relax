@@ -3,6 +3,7 @@
 """components/actor.py module-level helpers for SFT-aware partition naming."""
 
 from argparse import Namespace
+from inspect import unwrap
 from unittest.mock import MagicMock
 
 import pytest
@@ -91,7 +92,7 @@ def test_actor_initialization_preserves_reference_requirements(
     client = MagicMock()
     actor_class = actor_module.Actor.func_or_class.__mro__[1]
     # Ray Serve serializes the ingress class with its own globals.
-    init_globals = actor_class.__init__.__globals__
+    init_globals = unwrap(actor_class.__init__).__globals__
     monkeypatch.setitem(init_globals, "allocate_train_group", lambda **_: group)
     monkeypatch.setitem(init_globals, "attach_tq_client", lambda *_args, **_kwargs: client)
 

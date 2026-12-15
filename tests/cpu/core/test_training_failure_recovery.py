@@ -151,6 +151,7 @@ async def test_advantages_reports_worker_failure_before_recovery(monkeypatch, fa
         num_rollout=2,
         global_batch_size=1,
         num_iters_per_train_update=1,
+        advantage_estimator="grpo",
         kl_coef=0,
         use_kl_loss=False,
         use_opd=False,

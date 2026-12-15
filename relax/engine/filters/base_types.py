@@ -23,6 +23,12 @@ def call_dynamic_filter(fn, *args, **kwargs):
     return output
 
 
+def unpack_dynamic_filter_result(result: DynamicFilterOutput | bool) -> tuple[bool, str | None]:
+    if isinstance(result, DynamicFilterOutput):
+        return bool(result.keep), result.reason
+    return bool(result), None
+
+
 class MetricGatherer:
     """Collect completed logical Group selection decisions in one reporting
     window."""
