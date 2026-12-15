@@ -80,7 +80,7 @@ def log_runtime_config(actor: FSDPTurboTrainRayActor, scheduler_steps: int, warm
         "run.max_steps": "num_rollout",
         "run.num_train_epochs": "num_epoch",
     }.items():
-        record(path, getattr(args, name, None), f"Relax.{name}")
+        record(path, getattr(args, name), f"Relax.{name}")
     record("model.tokenizer_name_or_path", actor.tokenizer.name_or_path, "actor.tokenizer.name_or_path")
     for field in (
         "num_hidden_layers",
