@@ -655,7 +655,7 @@ def get_batch(
         packed_seq_params.cu_seqlens_q_cpu = offsets
         packed_seq_params.valid_seqlens_q_cpu = valid_lengths
         packed_seq_params.num_valid_tokens = sum(valid_lengths)
-        if getattr(get_args(), "linear_cp_mode", None) == "chunkwise" and not use_dynamic_context_parallel:
+        if _should_prebuild_cp_route(get_args()) and not use_dynamic_context_parallel:
             _prebuild_cp_route(packed_seq_params, offsets, cp_size, cp_rank, batch_device)
         batch["unsplit_tokens"] = torch.cat(padded_tokens).unsqueeze(0)
         batch["vlm_packed_seq_params"] = packed_seq_params
@@ -726,11 +726,7 @@ def get_batch(
                 select_offsets.append(select_offsets[-1] + length)
             vlm_packed_seq_params.cu_seqlens_q_cpu = select_offsets
             vlm_packed_seq_params.qsa_select_offsets_cpu = tuple(select_offsets)
-            if (
-                getattr(args, "linear_cp_mode", None) == "chunkwise"
-                and not use_dynamic_context_parallel
-                and not allgather_cp
-            ):
+            if _should_prebuild_cp_route(args) and not use_dynamic_context_parallel and not allgather_cp:
                 _prebuild_cp_route(vlm_packed_seq_params, select_offsets, cp_size, cp_rank, device)
             if (
                 use_sharded_ple
@@ -848,11 +844,7 @@ def get_batch(
         # Packed model layouts need physical endpoints without a device read.
         packed_seq_params.cu_seqlens_q_padded_cpu = tuple(select_offsets)
         packed_seq_params.qsa_select_offsets_cpu = tuple(select_offsets)
-        if (
-            getattr(get_args(), "linear_cp_mode", None) == "chunkwise"
-            and not use_dynamic_context_parallel
-            and not allgather_cp
-        ):
+        if _should_prebuild_cp_route(get_args()) and not use_dynamic_context_parallel and not allgather_cp:
             _prebuild_cp_route(packed_seq_params, select_offsets, cp_size, cp_rank, batch_device)
         if use_sharded_ple or Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1":
             bind_physical_layout(packed_seq_params, tuple(select_offsets))
@@ -2022,6 +2014,16 @@ def sync_actor_critic_data(
     )
 
 
+def _should_prebuild_cp_route(args: Any) -> bool:
+    """Return True when the effective linear CP mode uses chunkwise routes.
+
+    Omitting ``--linear-cp-mode`` leaves ``args.linear_cp_mode`` as ``None``,
+    which Megatron/Bridge resolves to ``"chunkwise"``.
+    """
+    mode = getattr(args, "linear_cp_mode", None)
+    return mode is None or mode == "chunkwise"
+
+
 def _prebuild_cp_route(
     packed: PackedSeqParams, offsets: Sequence[int], cp_size: int, cp_rank: int, device: torch.device
 ) -> None:
@@ -2029,7 +2031,10 @@ def _prebuild_cp_route(
     copy."""
     if cp_size <= 1:
         return
-    from megatron.core.context_parallel_layout.routes import build_thd_cp_partition_route
+    try:
+        from megatron.core.context_parallel_layout.routes import build_thd_cp_partition_route
+    except ImportError:
+        return
 
     packed.cp_partition_route = build_thd_cp_partition_route(
         torch.tensor(offsets, dtype=torch.int64, device="cpu"), cp_size, cp_rank, device=device

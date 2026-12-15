@@ -21,18 +21,16 @@ def mixed_dispatcher(monkeypatch):
     monkeypatch.delenv("RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN", raising=False)
     monkeypatch.setenv("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND", "grouped")
     prefix = "relax.models.qwen3_8.ops.qsa_mixed_ops"
-    flex = ModuleType(f"{prefix}.flex")
     grouped = ModuleType(f"{prefix}.grouped")
 
     def no_kernel(*_args, **_kwargs):
         pytest.fail("A dispatch-only test must replace GPU execution")
 
-    flex.attention = flex.attention_auto = grouped.attention_bf16 = no_kernel
+    grouped.attention_bf16 = no_kernel
     path = Path(__file__).resolve().parents[4] / "relax/models/qwen3_8/ops/qsa_mixed_ops/mixed.py"
     spec = importlib.util.spec_from_file_location("qsa_mixed_dispatch_under_test", path)
     mixed = importlib.util.module_from_spec(spec)
     with monkeypatch.context() as imports:
-        imports.setitem(sys.modules, flex.__name__, flex)
         imports.setitem(sys.modules, grouped.__name__, grouped)
         geometry_spec = importlib.util.spec_from_file_location(f"{prefix}.geometry", path.with_name("geometry.py"))
         geometry = importlib.util.module_from_spec(geometry_spec)
@@ -91,7 +89,7 @@ def test_mixed_threshold_keeps_dense_short_and_routes_sparse(monkeypatch, mixed_
 
         return forward
 
-    monkeypatch.setattr(mixed, "attention_auto", call("auto"))
+    monkeypatch.setattr(mixed, "short_attention", call("auto"))
     monkeypatch.setattr(mixed, "long_attention", call("grouped"))
     q = torch.empty(length, 12, 256, device="meta")
     kv = torch.empty(length, 1, 256, device="meta")
@@ -114,7 +112,7 @@ def test_explicit_flash_boundary_controls_legacy_long_branch(monkeypatch, mixed_
 
         return call
 
-    monkeypatch.setattr(mixed, "attention_auto", route("flash"))
+    monkeypatch.setattr(mixed, "short_attention", route("flash"))
     monkeypatch.setattr(mixed, "long_attention", route("grouped"))
     q = torch.empty(length, 12, 256, device="meta")
     kv = torch.empty(length, 1, 256, device="meta")

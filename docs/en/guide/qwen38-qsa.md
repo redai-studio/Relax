@@ -170,14 +170,14 @@ The framework defaults to `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped`. The NV 
 Passing the local geometry check does not establish GPU output/gradient correctness or validate a complete TP/CP/EP training topology. Megatron and HybridEP topology constraints still apply. Packed inputs require the producer's CPU document boundaries; token positions and the incomplete causal tail remain local to each document.
 
 
-The framework defaults are `MIXED_LONG_BACKEND=grouped`, `MIXED_FLASH_MAX_LEN=-1`, and `MIXED_FLEX_MAX_LEN=16384` (all with prefix `RELAX_QWEN38_QSA_`). Let `K` be ID columns and `B=4*K` the complete-token budget after expansion:
+The framework defaults are `MIXED_LONG_BACKEND=grouped` and `MIXED_FLASH_MAX_LEN=-1` (all with prefix `RELAX_QWEN38_QSA_`). There is no intermediate Flex branch. Let `K` be ID columns and `B=4*K` the complete-token budget after expansion:
 
-| Mixed route | Short / intermediate / long documents | Configurable boundary |
+| Mixed route | Short / long documents | Configurable boundary |
 | --- | --- | --- |
-| Flash/Flex/Grouped | At production `K=512`: typically Flash through 2051, Flex from 2052 through 16384, Grouped above 16384 | Automatic Flash limit is **B+3**; Flex maximum is 0..16384. Explicit Flash limit must be 0..B+3 and requires Flex maximum 0 |
-| Flash/cuDNN | At mandatory `K=512`: Flash through 2051, NV from 2052, with no Flex branch | Flash limit `-1` resolves to 2051; explicit range 0..2051. `NV_MAX_PACK_TOKENS=0` calls NV once per long document; 0..16384 permits bounded mini-packs |
+| Flash/Grouped | At production `K=512`: Flash through 2051, Grouped from 2052 | Automatic Flash limit is **B+3**; explicit Flash limit must be `0..B+3` |
+| Flash/cuDNN | At mandatory `K=512`: Flash through 2051, NV from 2052 | Flash limit `-1` resolves to 2051; explicit range 0..2051. `NV_MAX_PACK_TOKENS=0` calls NV once per long document; 0..16384 permits bounded mini-packs |
 
-These are per-document lengths, not concatenated pack sizes. The Grouped composition rebases selections and restores output order; Flex subsets can be padded to 16384 internally. NV constructs a document-local byte mask from native IDs and includes the partial tail. See [Grouped dispatcher][mixed-dispatch], `flex.attention`, [NV adapter][nv] and `routes.token_routes`. The common QSA training script sets Flex maximum to **0**, so even its Grouped recipe differs from the framework's three-way default. NV wrappers further set Flash maximum to 2051; the table later in this guide lists those recipe values.
+These are per-document lengths, not concatenated pack sizes. The Grouped composition rebases selections and restores output order. NV constructs a document-local byte mask from native IDs and includes the partial tail. See [Grouped dispatcher][mixed-dispatch], [NV adapter][nv] and `routes.token_routes`. NV wrappers explicitly set Flash maximum to 2051; the table later in this guide lists those recipe values.
 
 ## Evidence and validation boundaries
 

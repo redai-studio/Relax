@@ -201,7 +201,7 @@ export RELAX_QWEN38_QSA_FUSED_ATTENTION=0
 | 算子 | 具体做法 | 并行配置条件 | 主要限制 | 开启方式 |
 | --- | --- | --- | --- | --- |
 | cuDNN PR1765 | 将选中的块转换为 byte mask，调用 NVIDIA QSA 算子 | **要求 CP1**，接受 TP1 的 24Q/2KV/D256 和 TP2 的 12Q/1KV/D256 | CUDA BF16；冻结 indexer、indexer loss 为 0；R4、512 列 int32 块 ID；需要额外依赖 | 通过 Mixed 设置 `MIXED_LONG_BACKEND=cudnn_pr1765`，完整配置见下文；`MIXED_FLASH_MAX_LEN=0` 可使所有文档使用 cuDNN |
-| Grouped | 对共享同一 KV 头的 Q 头进行分组计算，将选中的块展开为 token 索引，仅访问这些 token | **要求 CP1**；本地 Q 头数能被 KV 头数整除，D256。本模型 TP1/2/4/8 的本地布局均满足头数条件，不固定要求 TP2 | 通过 Mixed 接入；CUDA BF16、冻结 indexer；反向用 FP32 atomic 累加 K/V 梯度 | Mixed 公共配置 + `MIXED_LONG_BACKEND=grouped`，将 Flash 和 Flex 上限都设为 `0` |
+| Grouped | 对共享同一 KV 头的 Q 头进行分组计算，将选中的块展开为 token 索引，仅访问这些 token | **要求 CP1**；本地 Q 头数能被 KV 头数整除，D256。本模型 TP1/2/4/8 的本地布局均满足头数条件，不固定要求 TP2 | 通过 Mixed 接入；CUDA BF16、冻结 indexer；反向用 FP32 atomic 累加 K/V 梯度 | Mixed 公共配置 + `MIXED_LONG_BACKEND=grouped`，将 Flash 上限设为 `0` 可使所有文档走 Grouped |
 | Flash | 对短文档直接执行完整的因果 attention | **要求 CP1**。Grouped 路线接受本模型的 TP1/2/4/8，cuDNN 路线接受 TP1/2。所有文档都走 Flash 时也会检查所选路线的头数 | 仅作为 Mixed 内部分支；不能用它替代长文档的稀疏选择；需要 Flash Attention | 通过 Mixed 的 `MIXED_FLASH_MAX_LEN` 控制，默认自动取选择预算 + 3 |
 | Triton v1 | 按 bitset 标记的稀疏块计算 attention，复用 selector 结果 | 本地 Q 头数能被 KV 头数整除，本模型 TP1/2/4/8 满足头数条件；CP1 直接计算，CP>1 由原生框架收集 Q/K/V 后计算，再切分本地输出 | CUDA、R4、D 为 64/128/256；selection 为单行；非 THD 输入要求 batch=1；不满足条件时回退到 Flex | `MCORE_QSA_SPARSE_BACKEND=flex`、`FUSED_ATTENTION=triton` |
 | Triton v2 | 沿用 v1 的选择结果，调整循环、tile 和反向计算 | TP 和 CP 条件与 v1 相同：不固定为 TP2；CP>1 通过框架处理通信 | 同 v1 | `MCORE_QSA_SPARSE_BACKEND=flex`、`FUSED_ATTENTION=triton_v2` |
@@ -220,13 +220,13 @@ export RELAX_QWEN38_QSA_FUSED_ATTENTION=0
 
 ### Mixed 几何与文档长度分流
 
-**Mixed 是按单篇文档的 token 长度选择 attention 算子的分流机制，本身不是独立的计算算子。** 当前有两条路线：**Flash/Flex/Grouped** 和 **Flash/cuDNN**。
+**Mixed 是按单篇文档的 token 长度选择 attention 算子的分流机制，本身不是独立的计算算子。** 当前有两条两段式分流路线（无 Flex 中间分支）：**Flash/Grouped** 和 **Flash/cuDNN**。
 
-第一条路线中，`mixed0` 和 `mixed16k` 是两种配置名称：分别表示关闭 Flex 分支、将 Flex 分支上限设为 16K。Grouped 是该路线中实际执行长文档计算的算子。两种配置使用相同的并行条件，仅分流边界不同。
+第一条路线在短文档走 Flash，长文档走 Grouped（设置 `COMMUNITY_BACKEND=mixed`、`MIXED_LONG_BACKEND=grouped`）。
 
-第二条路线将长文档后端替换为 `cudnn_pr1765`：将 selector 选出的块转换为 byte mask，交给 NVIDIA cuDNN Frontend PR1765 的 QSA 实现计算；短文档仍使用 Flash，没有 Flex 中间分支。它与 Grouped 使用相同的选择结果，区别在于稀疏数据的表示与计算实现。
+第二条路线将长文档后端替换为 `cudnn_pr1765`：将 selector 选出的块转换为 byte mask，交给 NVIDIA cuDNN Frontend PR1765 的 QSA 实现计算；短文档仍使用 Flash。它与 Grouped 使用相同的选择结果，区别在于稀疏数据的表示与计算实现。
 
-`mixed0` / `mixed16k` 不是 backend 可选值，两者均设置 `COMMUNITY_BACKEND=mixed`、`MIXED_LONG_BACKEND=grouped`。两条路线都要求 CUDA BF16、CP1、冻结的 Stage-1 indexer，且 indexer loss 为 0。Packed 输入需要携带 producer 提供的准确文档边界，每篇文档各自计算位置和因果尾块。
+两条路线都要求 CUDA BF16、CP1、冻结的 Stage-1 indexer，且 indexer loss 为 0。Packed 输入需要携带 producer 提供的准确文档边界，每篇文档各自计算位置和因果尾块。
 
 #### 本地头数与 TP
 
@@ -242,11 +242,10 @@ TP4/8 时，模型投影层会在 TP rank 之间共享 KV 组。TP4 的 6Q/1KV �
 
 以常用的 **2048-token 选择预算（512 个 R4 块）**为例：
 
-| 路线 | ≤2051 token | 2052～16384 token | >16384 token |
-| --- | --- | --- | --- |
-| mixed16k：Flash/Flex/Grouped，Flex 上限 16K | Flash | Flex | Grouped |
-| mixed0：Flash/Grouped，Flex 上限 0 | Flash | Grouped | Grouped |
-| Flash/cuDNN | Flash | cuDNN PR1765 | cuDNN PR1765 |
+| 路线 | ≤2051 token | ≥2052 token |
+| --- | --- | --- |
+| Flash/Grouped | Flash | Grouped |
+| Flash/cuDNN | Flash | cuDNN PR1765 |
 
 2051 = 2048 个选中 token + 最多 3 个因果尾部 token。在这个范围内，不需要丢弃可见历史，因而可用完整的因果 Flash attention。长度按**单篇文档**计算：例如 32K 的 pack 里装了多篇 1K 文档，这些文档仍各自走 Flash。
 
