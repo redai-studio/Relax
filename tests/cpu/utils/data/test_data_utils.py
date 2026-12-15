@@ -304,19 +304,22 @@ def test_process_raw_sample_keeps_native_ids_after_custom_prompt(monkeypatch):
         def decode(self, ids, **kwargs):
             return bytes(ids[:-1]).decode()
 
+    def custom_prompt(prompt: str, data: dict) -> str:
+        data["extra_info"] = {"conversation_id": "updated", "apply_chat_template_kwargs": {"thinking_mode": "chat"}}
+        return prompt + " Respond in JSON."
+
     monkeypatch.setattr(data_utils, "qwen4_chat_encoder", lambda tokenizer: object())
     sample = data_utils.process_raw_sample(
-        {
-            "text": "question",
-            "metadata": {"apply_chat_template_kwargs": {"thinking_mode": "chat"}},
-        },
+        {"text": "question", "extra_info": {"conversation_id": "original"}},
         Tokenizer(),
         None,
+        metadata_key="extra_info",
         apply_chat_template=True,
         apply_chat_template_kwargs={"enable_thinking": True},
-        custom_prompt_func=lambda prompt, data: prompt + " Respond in JSON.",
+        custom_prompt_func=custom_prompt,
     )
 
+    assert sample.metadata["conversation_id"] == "updated"
     assert sample.prompt == "question Respond in JSON."
     assert sample.prompt_token_ids == [*b"question Respond in JSON.", 256]
 
