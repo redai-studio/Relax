@@ -6,48 +6,10 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from relax.utils.logging_utils import get_logger
-
-
-logger = get_logger(__name__)
-
-_ANSWER = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
-
 
 def get_openr1mm_rule_based_reward(response: str, label: str) -> float:
-    """Preserve the original symbolic verification and XML string fallback."""
-    if response.count("</think>") > 1 or response.count("<answer>") > 1 or response.count("</answer>") > 1:
-        return 0.0
-
-    from math_verify import parse, verify
-
-    # -------------------------
-    # 1. symbolic verification
-    # -------------------------
-    try:
-        answer = parse(response)
-        solution = parse(label)
-        # math_verify is asymmetric: the reference must be its gold argument.
-        if verify(solution, answer):
-            return 1.0
-    except Exception:
-        logger.exception("OpenR1-MM symbolic verification failed")
-
-    # -------------------------
-    # 2. string-based matching
-    # -------------------------
-    try:
-        # extract ground truth
-        sol_match = _ANSWER.search(label)
-        ground_truth = sol_match.group(1).strip() if sol_match else label.strip()
-        # extract model answer
-        content_match = _ANSWER.search(response)
-        student_answer = content_match.group(1).strip() if content_match else response.strip()
-
-        return float(bool(student_answer) and student_answer == ground_truth)
-    except Exception:
-        logger.exception("OpenR1-MM answer matching failed")
-        return 0.0
+    """Score final-answer accuracy only, without a format bonus."""
+    return _accuracy_reward(response, label)
 
 
 def MiniR1Format(response, label):
@@ -74,40 +36,76 @@ def ensure_think_prefix(s):
     return s
 
 
-_ACCURACY_CHOICE_MARKER = r"(?:^|\s)(?:\([A-Z]\)(?=\s|$)|[A-Z][.:)](?=\s|$)|(?i:option|choice)\s+[A-Z]\b)"
+_ACCURACY_CHOICE_MARKER = r"(?:^|\s)(?:\([A-Z]\)(?=\s|$)|[A-Z][.,:)](?=\s|$)|[A-Z]\s+\(|(?i:option|choice)\s+[A-Z]\b)"
 
 
-def _accuracy_final_answer(text: str) -> str | None:
-    # Allow a prompt-prefilled <think>, but reject repeated or unfinished blocks.
-    if any(text.count(tag) > 1 for tag in ("<think>", "</think>", "<answer>", "</answer>")):
+def _accuracy_final_answer(text: str, *, require_tag: bool = False) -> str | None:
+    text = text.strip().removesuffix("<|im_end|>").rstrip().replace("−", "-")
+    # The opening <think> may be part of the prompt. Draft answer tags carry no evidence.
+    if text.count("<think>") > 1 or text.count("</think>") > 1:
         return None
-    if "</think>" in text:
-        text = text.split("</think>", 1)[1]
+    text = text.rpartition("</think>")[2]
     if "<think>" in text:
         return None
-    answer = re.search(r"<answer>(.*?)</answer>", text, re.DOTALL)
-    if answer:
-        return answer.group(1).strip()
-    if "<answer>" in text or "</answer>" in text:
+    if "<answer>" not in text and "</answer>" not in text:
+        return None if require_tag else (text.strip() or None)
+    if text.count("<answer>") != 1 or text.count("</answer>") != 1:
         return None
-    return text.strip()
+    answer = re.search(
+        r"<answer>(.*?)</answer>\s*(?:\((?:exactly|approximately)\s+[^()]+\))?[.。]?\s*$", text, re.DOTALL
+    )
+    return (answer[1].strip() or None) if answer else None
+
+
+def _accuracy_gold_answer(text: str) -> str:
+    """Unwrap complete reference statements, never search for a number in
+    prose."""
+    text = re.sub(r"^(?:therefore|so|thus),?\s+", "", text, flags=re.I).removesuffix(".").strip()
+    text = re.sub(r"^(?:the )?(?:correct |final )?(?:answer|choice|option) is:?\s+", "", text, flags=re.I)
+    # Preserve the value as well as the option so a conflicting pair cannot pass.
+    choice = re.fullmatch(
+        r"(.+?)(?:(?i:,\s*which corresponds to |(?:,\s*so |[.]\s+(?:therefore,\s*)?)"
+        r"(?:the )?(?:correct )?(?:answer|option|choice) is )(?i:option |choice )?|\s+(?=\())"
+        r"(\([A-Z]\)|[A-Z])",
+        text,
+    )
+    value = choice[1] if choice else text
+    statement = re.fullmatch(r"the [^,;.!?=]+? (?:is|equals) (?:approximately )?(.+)", value, re.I)
+    if statement:
+        value = statement[1]
+    # A label can specify a single result missing from the offered options.
+    value = re.sub(
+        r", which is not listed in the choices(?:\. (?:Therefore, )?[^0-9,;.!?]+ (?:option|choice))?$",
+        "",
+        value,
+        flags=re.I,
+    )
+    # Preserve units and percentages. Multi-part results must still match as a whole.
+    if not re.fullmatch(
+        r"(?:\$?[-+√]?\d+(?:\.\d+)?|\\\(.+?\\\)|\$[^$]+\$)"
+        r"(?:[%°]|\s*(?:(?:square|cubic) )?(?:[cmk]?m|units?|inches|degrees?|meters?|minutes?)(?:[²³]|\^[23])?)?",
+        value,
+        re.I,
+    ):
+        return text
+    return f"{choice[2].strip('()')}: {value}" if choice else value
 
 
 def _accuracy_choice_answer(text: str) -> tuple[str, str] | None:
     # Only explicit final-answer forms, never letters occurring in prose/reasoning.
     text = text.strip()
+    text = re.sub(r"^(?i:(?:the )?(?:correct |final )?answer is )", "", text)
     bare = re.fullmatch(r"([A-Z])|\(([A-Z])\)", text)
     if bare:
         return bare[1] or bare[2], ""
     match = re.fullmatch(
-        r"(?:[Tt]he answer is\s+)?(?:(?i:option|choice)\s+)?"
-        r"([A-Z])(?:[.:)]\s+(.+)|[.]?)",
+        r"(?:(?i:option|choice)\s+)?([A-Z])(?:(?:[.,)]\s+|:\s*)(.+)|\s+\((.+)\)|[.]?)",
         text,
         re.DOTALL,
     )
     if match is None:
         return None
-    payload = (match[2] or "").strip()
+    payload = (match[2] or match[3] or "").strip()
     # Reject a list of alternatives instead of accepting its first option.
     if re.search(_ACCURACY_CHOICE_MARKER, payload):
         return None
@@ -115,15 +113,23 @@ def _accuracy_choice_answer(text: str) -> tuple[str, str] | None:
 
 
 def _accuracy_reward(response: str, label: str) -> float:
-    # Both sides can include reasoning. Never let an intermediate boxed number
-    # override the final answer, including in a reasoning-bearing dataset label.
-    student_answer, ground_truth = _accuracy_final_answer(response), _accuracy_final_answer(label)
-    if student_answer is None or ground_truth is None:
+    # Tagged OpenR1-MM references use a prompt-prefilled <think>. An unfinished
+    # draft may itself end in a well-formed example answer. Keep bare-label callers.
+    tagged = "<answer>" in label.rpartition("</think>")[2]
+    if tagged and "</think>" not in response and not response.lstrip().startswith("<answer>"):
         return 0.0
-    if len(re.findall(_ACCURACY_CHOICE_MARKER, student_answer)) > 1:
+    student_answer = _accuracy_final_answer(response, require_tag=tagged)
+    ground_truth = _accuracy_final_answer(label)
+    if not student_answer or not ground_truth:
         return 0.0
+    # A literal multi-part reference (e.g. "O, B, C") is not a list of guesses.
     if student_answer == ground_truth:
         return 1.0
+    ground_truth = _accuracy_gold_answer(ground_truth)
+    if student_answer == ground_truth:
+        return 1.0
+    if not ground_truth or len(re.findall(_ACCURACY_CHOICE_MARKER, student_answer)) > 1:
+        return 0.0
 
     student_choice, gold_choice = _accuracy_choice_answer(student_answer), _accuracy_choice_answer(ground_truth)
     if gold_choice is not None and student_choice is None and re.search(_ACCURACY_CHOICE_MARKER, student_answer):
@@ -141,16 +147,38 @@ def _accuracy_reward(response: str, label: str) -> float:
     if student_answer == ground_truth:
         return 1.0
 
-    from math_verify import parse, verify
+    from math_verify import verify
 
     try:
-        answer = parse(student_answer)
-        solution = parse(ground_truth)
+        answer = _accuracy_parse_math(student_answer)
+        solution = _accuracy_parse_math(ground_truth)
         if verify(solution, answer):
             return 1.0
     except Exception:
         pass
     return 0.0
+
+
+def _accuracy_parse_math(text: str) -> list[Any]:
+    """Reject partial numeric matches in prose or multi-part answers."""
+    from math_verify import parse
+
+    text = re.sub(r"^(?:[Tt]he )?(?:final )?answer is\s+", "", text).strip().removesuffix(".").rstrip()
+    # A terminal degree unit is conventional on angular answers; do not strip
+    # arbitrary units or text, which could hide a different answer.
+    text = re.sub(r"(?<=\d)\s*(?:°|degrees?)$", "", text).rstrip()
+    parsed = parse(text)
+    # math_verify's first_match fallback contains the extracted source expression.
+    # It must cover the whole answer, apart from mathematical display wrappers.
+    expression = text.strip("$").strip()
+    for left, right in ((r"\(", r"\)"), (r"\[", r"\]"), (r"\boxed{", "}"), (r"\fbox{", "}")):
+        if expression.startswith(left) and expression.endswith(right):
+            expression = expression[len(left) : -len(right)].strip()
+    if not parsed or not isinstance(parsed[-1], str):
+        return []
+    # Numeric extraction removes thousands separators and insignificant spaces.
+    normalize = lambda value: re.sub(r"[\s,]", "", value)
+    return parsed if normalize(parsed[-1]) == normalize(expression) else []
 
 
 def _accuracy_format(response: str, label: str) -> float:
@@ -178,17 +206,7 @@ def _accuracy_think_prefix(s: str) -> str:
 
 
 def _benchmark_final_answer(response: str) -> str | None:
-    text = response.replace("<|im_end|>", "").strip()
-    if text.count("<answer>") == text.count("</answer>") == 1:
-        match = re.search(r"<answer>(.*?)</answer>\s*$", text, re.S)
-        return match[1].strip() if match else None
-    if "<answer>" in text or "</answer>" in text:
-        return None
-    if "</think>" in text:
-        text = text.rsplit("</think>", 1)[1].strip()
-    if "<think>" in text:
-        return None
-    return text or None
+    return _accuracy_final_answer(response)
 
 
 def _benchmark_normalized(text: Any) -> str:

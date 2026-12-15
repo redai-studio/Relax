@@ -32,15 +32,13 @@ SYSTEM_PROMPT = (
     "Solve the problem using the image. Put only the final answer inside <answer>...</answer>. "
     "For multiple-choice questions, give the option letter."
 )
-SCORER_VERSION = "final_answer_rule_v2"
+SCORER_VERSION = "final_answer_rule_v3"
 
 
 def extract_answer(text: str) -> str | None:
-    matches = re.findall(r"<answer>(.*?)</answer>", text, flags=re.DOTALL)
-    if len(matches) != 1 or text.count("<answer>") != 1 or text.count("</answer>") != 1:
-        return None
-    answer = matches[0].strip()
-    return answer or None
+    from relax.engine.rewards.openr1mm import _accuracy_final_answer
+
+    return _accuracy_final_answer(text, require_tag=True)
 
 
 def canonical_answer(text: str) -> tuple[str, str]:
@@ -78,6 +76,11 @@ def score_answer(content: str, gold: str) -> dict[str, Any]:
         return {"correct": False, "answer": None, "method": "missing_or_ambiguous_answer"}
     if " ".join(pred.split()) == " ".join(gold.split()):
         return {"correct": True, "answer": pred, "method": "exact"}
+    from relax.engine.rewards.openr1mm import _accuracy_choice_answer, _accuracy_gold_answer, _accuracy_reward
+
+    gold = _accuracy_gold_answer(gold)
+    if _accuracy_choice_answer(gold) or _accuracy_choice_answer(pred):
+        return {"correct": bool(_accuracy_reward(pred, gold)), "answer": pred, "method": "choice"}
     gold_kind, gold_value = canonical_answer(gold)
     pred_kind, pred_value = canonical_answer(pred)
     if gold_kind == pred_kind and gold_value == pred_value:

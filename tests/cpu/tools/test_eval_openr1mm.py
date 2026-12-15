@@ -52,6 +52,10 @@ def test_messages_remove_reference_and_replace_image_marker() -> None:
         ("<answer>A</answer><answer>B</answer>", "B", False),
         ("The answer is B", "B", False),
         ("<answer>2</answer>", "3", False),
+        ("draft <answer>B</answer></think><answer>37</answer>", "The total number of swings is 37.", True),
+        ("draft <answer>B</answer></think><answer>C</answer>", "B", False),
+        ("<think>draft <answer>B</answer>", "B", False),
+        ("<answer>A: 61</answer>", "The height of the flagpole is 60.0, so the correct answer is A.", False),
     ],
 )
 def test_score_only_matches_complete_final_answers(pred: str, gold: str, correct: bool) -> None:

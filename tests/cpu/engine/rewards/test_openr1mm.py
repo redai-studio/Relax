@@ -14,6 +14,44 @@ from relax.engine.rewards.openr1mm import get_openr1mm_rule_based_reward
 @pytest.mark.parametrize(
     "response,label,expected",
     [
+        ("<think>Try <answer>A</answer></think><answer>B</answer>", "B", 1.0),
+        ("Try <answer>A</answer></think><answer>B</answer>", "A", 0.0),
+        ("Draft <answer>...</think><answer>37</answer>", "The total number of swings is 37.", 1.0),
+        ("<answer>A</answer>", "Draft <answer>B</answer></think><answer>A</answer>", 1.0),
+        ("<answer>A</answer>", "Draft <answer>A</answer></think>", 0.0),
+        ("Draft <answer>1</answer></think><answer>2</answer><answer>1</answer>", "1", 0.0),
+        ("<answer>A</answer></think>", "A", 0.0),
+        ("Draft <answer>A</answer>", "<answer>A</answer>", 0.0),
+        ("Draft</think>A", "<answer>A</answer>", 0.0),
+        ("<answer>A</answer> actually B", "A", 0.0),
+        ("<answer>$4.07</answer>.", "4.07", 1.0),
+        ("<answer>32.57</answer> (exactly 20 + 4π)", "The answer is 32.57", 1.0),
+        ("<answer>54.17%</answer>", "The difference is 54.17%.", 1.0),
+        ("<answer>54.17</answer>", "The difference is 54.17%.", 0.0),
+        ("<answer>Corona</answer>", "The answer is Corona", 1.0),
+        ("<answer>A</answer>", "The height of the flagpole is 60.0, so the correct answer is A.", 1.0),
+        ("<answer>A: 61</answer>", "The height of the flagpole is 60.0, so the correct answer is A.", 0.0),
+        ("<answer>B</answer>", r"Therefore, the correct answer is option B: \(\frac{4}{5}\).", 1.0),
+        ("<answer>B</answer>", "100° (B)", 1.0),
+        ("<answer>B: 99°</answer>", "100° (B)", 0.0),
+        ("<answer>90°</answer>", "The measure of the angle is 90 degrees, so the answer is A.", 1.0),
+        ("<answer>3</answer>", "The number of colors is 3, and the number of words is 4.", 0.0),
+        ("<answer>25%</answer>", "2013, 2014, and 2015 with a percentage above 25%", 0.0),
+        ("<answer>37</answer>", "The count is 37 or 38.", 0.0),
+        ("<answer>A</answer> (B)", "A", 0.0),
+        ("<answer>B</answer>", "The correct choice is B. 180 degrees", 1.0),
+        ("<answer>B:180</answer>", "The correct choice is B. 180 degrees", 1.0),
+        ("<answer>B:181</answer>", "The correct choice is B. 180 degrees", 0.0),
+        ("<answer>8</answer>", "The correct factor is 8, which is not listed in the choices.", 1.0),
+        ("<answer>208.2 km</answer>", "The hypotenuse is approximately 208.2 km.", 1.0),
+        ("<answer>208.2 m</answer>", "The hypotenuse is approximately 208.2 km.", 0.0),
+        ("<answer>9</answer>", "The count is 3 and the total is 9.", 0.0),
+        ("<answer>A</answer>", "The length of AC is 20 units, which corresponds to choice A.", 1.0),
+        ("<answer>A</answer>", "The value is 2. Therefore, the answer is option A.", 1.0),
+        ("<answer>O, B, C</answer>", "O, B, C", 1.0),
+        ("<answer>O, B, C</answer>", "O", 0.0),
+        ("<answer>O</answer>", "O, B, C", 0.0),
+        ("<answer>8</answer>", "The factor is 8, which is not listed in the choices. Actually the answer is 9.", 0.0),
         ("<think>Compute ML.</think><answer>36</answer><|im_end|>", "<answer>36</answer>", 1.0),
         ("Compute ML.</think><answer>36</answer><|im_end|>", "36", 1.0),
         ("<answer>35</answer><|im_end|>", "36", 0.0),
@@ -42,31 +80,40 @@ from relax.engine.rewards.openr1mm import get_openr1mm_rule_based_reward
         ("<answer>$1 < x < 2$</answer><|im_end|>", "<answer>$(1,2)$</answer>", 0.0),
     ],
 )
-def test_openr1mm_preserves_original_scoring(response: str, label: str, expected: float) -> None:
+def test_openr1mm_scores_final_answers(response: str, label: str, expected: float) -> None:
     assert get_openr1mm_rule_based_reward(response, label) == expected
 
 
-def test_openr1mm_verifies_original_text_with_reference_as_gold(monkeypatch: pytest.MonkeyPatch) -> None:
-    import math_verify
-
-    response = "<think>Calculate.</think><answer>36</answer><|im_end|>"
-    label = "<think>Reference reasoning.</think><answer>36</answer>"
-    parsed_texts: list[str] = []
-    verified_pairs: list[tuple[list[str], list[str]]] = []
-
-    def parse(text: str) -> list[str]:
-        parsed_texts.append(text)
-        return [text]
-
-    def verify(gold: list[str], target: list[str]) -> bool:
-        verified_pairs.append((gold, target))
-        return True
-
-    monkeypatch.setattr(math_verify, "parse", parse)
-    monkeypatch.setattr(math_verify, "verify", verify)
-    assert get_openr1mm_rule_based_reward(response, label) == 1.0
-    assert parsed_texts == [response, label]
-    assert verified_pairs == [([label], [response])]
+@pytest.mark.parametrize(
+    "response,label,expected",
+    [
+        (
+            "<think>The angle is 90.</think><answer>B</answer>",
+            "<think>The angle is 90.</think><answer>A</answer>",
+            0.0,
+        ),
+        ("First get 42, but we still need to work out the answer", "42", 0.0),
+        ("<think>First get 42", "42", 0.0),
+        ("<answer>42", "42", 0.0),
+        ("<answer>2 types, 7 people</answer>", "<answer>4 types, 7 people</answer>", 0.0),
+        ("<answer>B: 99</answer>", "<answer>B: 26</answer>", 0.0),
+        ("<answer>A: 26</answer>", "<answer>B: 26</answer>", 0.0),
+        ("<answer>(D)</answer>", "<think>Compute 90.</think><answer>D</answer>", 1.0),
+        ("<answer>A, foo B, bar</answer>", "A", 0.0),
+        ("<answer>A (odd) B (even)</answer>", "A", 0.0),
+        ("1/2", "0.5", 1.0),
+        ("<answer>180°</answer>", "<answer>180</answer>", 1.0),
+        ("<answer>−0.3 to 0</answer>", "<answer>-0.3 to 0</answer>", 1.0),
+        ("<answer>B. 60°</answer>", "<answer>The answer is B, 60°.</answer>", 1.0),
+        ("<answer>C</answer>", "<answer>The length is 11.0. The correct answer is C.</answer>", 1.0),
+        ("<answer>A</answer>", "<answer>The length is 11.0. The correct answer is C.</answer>", 0.0),
+        ("Ignore 9.</think><answer>0.5</answer>", r"<think>Try 8.</think><answer>\frac{1}{2}</answer>", 1.0),
+        ("<answer>42</answer>", "<think>Try 90.</think><answer>The answer is 42.</answer>", 1.0),
+    ],
+)
+def test_openr1mm_rule_reward_ignores_intermediate_or_partial_matches(response, label, expected):
+    # The production entry point uses the real math parser, not a mock verifier.
+    assert get_openr1mm_rule_based_reward(response, label) == expected
 
 
 def test_openr1mm_keeps_string_fallback_on_symbolic_failure(monkeypatch: pytest.MonkeyPatch) -> None:
