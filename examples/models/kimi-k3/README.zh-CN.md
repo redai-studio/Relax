@@ -221,7 +221,7 @@ python examples/models/kimi-k3/tools/validate_kimi_k3_sglang.py \
 
 Kimi K3 支持共卡 GRPO，rollout 使用原生 MXFP4 权重。训练保留 BF16 专家参数；每次更新后，Bridge 将路由专家转换为成对的 `weight_packed` / E8M0 `weight_scale` 张量。Dense、共享专家和视觉权重保留配置要求的未量化格式。量化配置同时支持顶层和 `text_config` 嵌套结构。
 
-**所有 rollout 节点**都必须安装仓库提供的 SGLang v0.5.17 patch。重载钩子在更新 MXFP4 重打包、融合 decode buffer、MLA 投影和 AttnRes 缓存时保持已捕获的运行时存储地址。Router 支持注销和重新注册 worker，旧请求和健康检查不会影响同 URL 的新 worker。PP 权重转换广播清理后的配置副本，避免权重已收集后再次执行 TP/EP 集合通信。
+**所有 rollout 节点**都必须安装仓库提供的 SGLang v1.0.0 patch。重载钩子在更新 MXFP4 重打包、融合 decode buffer、MLA 投影和 AttnRes 缓存时保持已捕获的运行时存储地址。Router 支持注销和重新注册 worker，旧请求和健康检查不会影响同 URL 的新 worker。PP 权重转换广播清理后的配置副本，避免权重已收集后再次执行 TP/EP 集合通信。
 
 | 脚本                                                                         | 布局                                           | 用途                                                    |
 | ---------------------------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------- |
