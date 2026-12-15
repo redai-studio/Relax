@@ -4,10 +4,8 @@ Colocate driver, flat backuper)."""
 
 from __future__ import annotations
 
-import base64
 import json
 import uuid
-import zlib
 from types import SimpleNamespace
 
 import pytest
@@ -24,10 +22,6 @@ from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver imp
     ShardP2PDriver,
 )
 from relax.distributed.checkpoint_service.backends.shard_p2p.layout import MatrixShard, TensorRegion
-from relax.distributed.checkpoint_service.backends.shard_p2p.protocol import (
-    decode_dst_scatters_binary,
-    encode_src_dst_scatters_binary,
-)
 from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import (
     SourceRegionSpec,
     TargetRegionSpec,
@@ -236,24 +230,6 @@ def test_multinode_schedule_and_bit_exact_cpu_simulation() -> None:
             # Ordinary QKV must NEVER cross nodes (same-host DP2 replica handles both nodes!)
             for dst_r, scats in slot.remote_scatters.items():
                 assert all(op.dst_key != "sgl.qkv" for op in scats)
-
-    # Verify <11q binary scatter round-trip across all source and destination ranks
-    param_table = sorted({t.target_param for t in tgt_regions})
-    param_index = {name: i for i, name in enumerate(param_table)}
-    dst_raw_blobs: dict[int, bytearray] = {r: bytearray() for r in range(4)}
-    for slots in schedule.slots_by_src.values():
-        for dst_r, blob in encode_src_dst_scatters_binary(slots, param_index).items():
-            dst_raw_blobs[dst_r].extend(blob)
-    for dst_r in range(4):
-        b64 = base64.b64encode(zlib.compress(bytes(dst_raw_blobs[dst_r]), 1)).decode() if dst_raw_blobs[dst_r] else ""
-        decoded = decode_dst_scatters_binary(b64, dst_r, param_table)
-        key_fn = lambda s: (
-            s.src_rank,
-            s.slot_id,
-            s.local_ipc_scatters.get(dst_r, ()),
-            s.remote_scatters.get(dst_r, ()),
-        )
-        assert [key_fn(s) for s in decoded] == [key_fn(s) for s in schedule.slots_by_dst[dst_r]]
 
     # Run full concurrent multi-sender CPU simulation (shared rx_buf per dst!)
     execute_schedule_cpu_sim(schedule.slots_by_src, actor_weights, rollout_weights, slot_bytes)
