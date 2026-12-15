@@ -6721,7 +6721,7 @@ index 8327540..8c5e81e 100644
 +        )
      return getattr(config, "num_indexer_layers", 0)
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index dc88037..41332f1 100644
+index dc88037..6854f61 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
 @@ -25,2 +25,3 @@ import hashlib
@@ -6736,7 +6736,7 @@ index dc88037..41332f1 100644
 +            os.environ.get("SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT", "600")
 +        )
 +        now = time.perf_counter()
-+        for decode_req in self.queue:
++        for decode_req in self.queue.items():
 +            entry_time = decode_req.req.time_stats.decode_prealloc_queue_entry_time
 +            if (
 +                entry_time > 0
