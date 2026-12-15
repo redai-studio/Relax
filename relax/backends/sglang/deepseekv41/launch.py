@@ -19,12 +19,10 @@ MODEL_CONFIG_FIELDS = ("engram_config",)
 
 
 def _engram_layout(raw: dict | str, nnodes: int):
-    from sglang.srt.arg_groups import engram_config
+    from sglang.srt.arg_groups.engram_config import EngramConfig
 
-    if not hasattr(engram_config, "EngramConfig"):
-        return engram_config.engram_host_table_layout(raw, nnodes)
     # In v1 CPU tables default to rank-local shards even on a single node.
-    config = engram_config.EngramConfig.from_dict(json.loads(raw) if isinstance(raw, str) else raw)
+    config = EngramConfig.from_dict(json.loads(raw) if isinstance(raw, str) else raw)
     if config.replication == "per_node" and nnodes > 1:
         raise ValueError("engram_config replication 'per_node' requires a single node.")
     return config.placement, config.replication, config.group_size, config.group_store

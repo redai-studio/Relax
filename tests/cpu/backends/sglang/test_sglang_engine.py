@@ -1221,7 +1221,7 @@ def test_external_pd_routing_replay_registers_native_worker(
     [
         (4, {"placement": "cpu", "replication": "none"}, 4, {"placement": "cpu"}, True),
         (1, {"placement": "cpu", "replication": "per_node"}, 1, {"placement": "cpu", "replication": "none"}, False),
-        (1, {"placement": "cpu"}, 4, {"placement": "cpu"}, None),
+        (1, {"placement": "cpu"}, 4, {"placement": "cpu"}, True),
         (1, {"placement": "gpu"}, 1, None, False),
         (1, None, 1, {"placement": "cpu"}, True),
     ],
@@ -1241,11 +1241,6 @@ def test_external_engram_layout_registration(
     monkeypatch.setattr(sglang_engine.requests, "get", Mock(return_value=response))
     monkeypatch.setattr(sglang_engine, "_wait_server_healthy", Mock())
     expected = {"nnodes": client_nodes, "engram_config": client_config}
-    if accepted is None:
-        from sglang.srt.arg_groups import engram_config
-
-        # Only the 0.5.21 backport inferred shared CPU tables on one node.
-        accepted = hasattr(engram_config, "EngramConfig")
     if accepted:
         engine._init_external(expected, external_engine_need_check_fields=[])
         engine.register_to_router.assert_called_once_with()

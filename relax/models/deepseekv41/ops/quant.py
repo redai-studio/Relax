@@ -41,12 +41,7 @@ def _cache_roundtrip(
         locations = torch.arange(batch * seqlen, dtype=torch.int64, device=values.device)
         fused_store_cache(input=flat, cache=cache, indices=locations, page_size=page_size, type="flashmla")
     else:
-        try:
-            from sglang.kernels.ops.attention.dsv4.norm_rope import fused_k_norm_rope_flashmla
-        except ModuleNotFoundError as exc:
-            if exc.name != "sglang.kernels.ops.attention.dsv4.norm_rope":
-                raise
-            from sglang.kernels.ops.attention.dsv4.elementwise import fused_k_norm_rope_flashmla
+        from sglang.kernels.ops.attention.dsv4 import fused_k_norm_rope_flashmla
 
         locations = torch.arange(batch * seqlen, dtype=torch.int32, device=values.device)
         positions = torch.arange(seqlen, dtype=torch.int32, device=values.device).repeat(batch)

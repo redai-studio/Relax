@@ -232,7 +232,7 @@ async def test_qwen_uncached_image_prefill_preserves_sampled_ids(
     processor._tokenizer = tokenizer
     processor._processor = SimpleNamespace(tokenizer=tokenizer)
     # __new__ skips the constructor's Qwen4 processor capability detection.
-    processor._qwen4_tokenized_input = qwen4_tokenized_input
+    processor.prefer_tokenized_input = qwen4_tokenized_input
     # Model features are CPU-only in this fixture, including cache cleanup.
     processor._fast_image_processor_device = lambda _: "cpu"
     processor.skip_tokenizer_init = False

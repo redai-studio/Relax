@@ -6009,29 +6009,32 @@ index f9e2d49..ffb0d55 100644
 +            and not envs.SGLANG_QSA_DETERMINISTIC_TOPK.get()
          )
 diff --git a/python/sglang/srt/layers/attention/qsa/sparse_attn.py b/python/sglang/srt/layers/attention/qsa/sparse_attn.py
-index 07ad1ae..c128d68 100644
+index 07ad1ae..8f81bc6 100644
 --- a/python/sglang/srt/layers/attention/qsa/sparse_attn.py
 +++ b/python/sglang/srt/layers/attention/qsa/sparse_attn.py
 @@ -2,2 +2,3 @@
 
 +import os
  from typing import Optional
-@@ -26,2 +27,4 @@ _L20_CONFIGS = [
+@@ -26,3 +27,6 @@ _L20_CONFIGS = [
  def _get_best_config(total_q: int):
-+    if os.environ.get("RELAX_QSA_FIXED_KERNEL_CONFIG") == "1":
-+        return (32, 4, 2)
-     if is_batch_invariant_mode_enabled():
-@@ -62,2 +65,3 @@ def _sparse_gqa_prefill(
+-    if is_batch_invariant_mode_enabled():
++    if (
++        os.environ.get("RELAX_QSA_FIXED_KERNEL_CONFIG") == "1"
++        or is_batch_invariant_mode_enabled()
++    ):
+         return (32, 4, 2)
+@@ -62,2 +66,3 @@ def _sparse_gqa_prefill(
      HEAD_DIM: tl.constexpr,
 +    MATCH_TRAINING_SCALE: tl.constexpr,
  ):
-@@ -86,3 +90,4 @@ def _sparse_gqa_prefill(
+@@ -86,3 +91,4 @@ def _sparse_gqa_prefill(
      )
 -    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
 +    if not MATCH_TRAINING_SCALE:
 +        q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
      k_base = k + seq_start * sk_n + group * sk_h
-@@ -108,3 +113,7 @@ def _sparse_gqa_prefill(
+@@ -108,3 +114,7 @@ def _sparse_gqa_prefill(
          )
 -        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
 +        scores = tl.dot(q_values, keys)
@@ -6040,21 +6043,21 @@ index 07ad1ae..c128d68 100644
 +            scores = (scores * scale) * 1.4426950408
 +        scores = tl.where(valid[None, :], scores, -float("inf"))
          next_max = tl.maximum(max_value, tl.max(scores, 1))
-@@ -164,2 +173,3 @@ def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens,
+@@ -164,2 +174,3 @@ def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens,
          HEAD_DIM=head_dim,
 +        MATCH_TRAINING_SCALE=os.environ.get("RELAX_QSA_MATCH_TRAINING_SCALE") == "1",
          num_warps=warps,
-@@ -202,2 +212,3 @@ def _sparse_gqa_chunk_prefill(
+@@ -202,2 +213,3 @@ def _sparse_gqa_chunk_prefill(
      HEAD_DIM: tl.constexpr,
 +    MATCH_TRAINING_SCALE: tl.constexpr,
      SLOT_INDICES: tl.constexpr,
-@@ -236,3 +247,4 @@ def _sparse_gqa_chunk_prefill(
+@@ -236,3 +248,4 @@ def _sparse_gqa_chunk_prefill(
      )
 -    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
 +    if not MATCH_TRAINING_SCALE:
 +        q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
      k_base = k + k_start * sk_n + group * sk_h
-@@ -265,3 +277,7 @@ def _sparse_gqa_chunk_prefill(
+@@ -265,3 +278,7 @@ def _sparse_gqa_chunk_prefill(
          values = values.to(q_values.dtype)
 -        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
 +        scores = tl.dot(q_values, keys)
@@ -6063,15 +6066,15 @@ index 07ad1ae..c128d68 100644
 +            scores = (scores * scale) * 1.4426950408
 +        scores = tl.where(valid[None, :], scores, -float("inf"))
          next_max = tl.maximum(max_value, tl.max(scores, 1))
-@@ -429,2 +445,3 @@ def sparse_gqa_fwd_interface_triton_ck(
+@@ -429,2 +446,3 @@ def sparse_gqa_fwd_interface_triton_ck(
          HEAD_DIM=head_dim,
 +        MATCH_TRAINING_SCALE=os.environ.get("RELAX_QSA_MATCH_TRAINING_SCALE") == "1",
          SLOT_INDICES=False,
-@@ -482,2 +499,3 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
+@@ -482,2 +500,3 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
          HEAD_DIM=head_dim,
 +        MATCH_TRAINING_SCALE=os.environ.get("RELAX_QSA_MATCH_TRAINING_SCALE") == "1",
          SLOT_INDICES=False,
-@@ -594,2 +612,3 @@ def sparse_gqa_paged_prefill_triton(
+@@ -594,2 +613,3 @@ def sparse_gqa_paged_prefill_triton(
          HEAD_DIM=head_dim,
 +        MATCH_TRAINING_SCALE=os.environ.get("RELAX_QSA_MATCH_TRAINING_SCALE") == "1",
          SLOT_INDICES=True,
@@ -6587,21 +6590,20 @@ index 0000000..ddf52ed
 +    _require(output.dtype == torch.bfloat16 and output.shape == cache2.shape, "weighted activation BF16 shape")
 +    cache2.copy_(output)
 diff --git a/python/sglang/srt/layers/moe/topk.py b/python/sglang/srt/layers/moe/topk.py
-index feda753..8b75605 100644
+index feda753..634db91 100644
 --- a/python/sglang/srt/layers/moe/topk.py
 +++ b/python/sglang/srt/layers/moe/topk.py
 @@ -2547,2 +2547,3 @@ def capture_routed_experts_if_allowed(
      topk_ids: torch.Tensor,
 +    num_token_non_padded: Optional[torch.Tensor] = None,
  ) -> None:
-@@ -2552,2 +2553,6 @@ def capture_routed_experts_if_allowed(
+@@ -2552,2 +2553,5 @@ def capture_routed_experts_if_allowed(
      bypassed by an inlined capturer call.
 +
-+    Capture runs ahead of every padded-region mask in ``_post_process_topk_ids``
-+    (and ROCm's masks to 0, a valid expert id), so mask a copy here: replay skips
-+    -1 rows but reads a padded one as a real selection.
++    Replay skips -1 rows. Unless the router already wrote -1, mask a copy
++    before dispatch can map padding to a valid expert (e.g. 0 on ROCm).
      """
-@@ -2555,7 +2560,12 @@ def capture_routed_experts_if_allowed(
+@@ -2555,7 +2559,12 @@ def capture_routed_experts_if_allowed(
          return
 -    if (cap := get_global_experts_capturer()) is not None:
 -        cap.capture(
@@ -6619,11 +6621,14 @@ index feda753..8b75605 100644
 +        topk_indices=topk_ids,
 +    )
 
-@@ -2588,3 +2598,5 @@ def _post_process_topk_ids(
+@@ -2588,3 +2597,8 @@ def _post_process_topk_ids(
      )
 -    capture_routed_experts_if_allowed(topk_config, layer_id, routed_topk_ids)
 +    capture_routed_experts_if_allowed(
-+        topk_config, layer_id, routed_topk_ids, num_token_non_padded
++        topk_config,
++        layer_id,
++        routed_topk_ids,
++        None if padded_rows_masked else num_token_non_padded,
 +    )
      recorder_topk_ids = None
 diff --git a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py b/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
@@ -7659,18 +7664,6 @@ index 5f74aed..cca4a2c 100644
 -) = LoRAUpdateOutput
 +) = UpdateLoRAFromDistributedReqOutput = LoRAUpdateOutput
 
-diff --git a/python/sglang/srt/managers/mm_schedule.py b/python/sglang/srt/managers/mm_schedule.py
-index 45d3c87..81f8cb3 100644
---- a/python/sglang/srt/managers/mm_schedule.py
-+++ b/python/sglang/srt/managers/mm_schedule.py
-@@ -32,2 +32,7 @@ def init_mm_embedding_cache(max_size: int = 0):
-
-+def clear_mm_embedding_cache() -> None:
-+    if embedding_cache is not None:
-+        embedding_cache.clear()
-+
-+
- def get_embedding_chunk(
 diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
 index 0a285fd..8697fb7 100644
 --- a/python/sglang/srt/managers/schedule_batch.py
@@ -7909,7 +7902,7 @@ index dcad49d..37f7ac1 100644
 +            elif batch.forward_mode.is_decode() or batch.forward_mode.is_prebuilt():
                  if self.profiler_decode_ct == 0:
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 5338ede..c3235cd 100644
+index 5338ede..d210d48 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -43,2 +43,4 @@ from sglang.srt.managers.io_struct import (
@@ -7927,21 +7920,21 @@ index 5338ede..c3235cd 100644
      _plugin_state: Dict[str, Any] = field(default_factory=dict)
 +    _legacy_weight_update_runners: Dict[int, Any] = field(default_factory=dict)
      tp_cpu_group: Any = field(init=False)
-@@ -158,2 +163,7 @@ class SchedulerWeightUpdaterManager:
+@@ -158,2 +163,6 @@ class SchedulerWeightUpdaterManager:
          requests are still running or queued fails the update call."""
-+        # Buckets can arrive with flush_cache=False while generation is paused.
-+        # Defer invalidation until the complete update is published or resumed.
++        # Bucket updates defer invalidation until publication or resume.
 +        self._mm_embedding_cache_dirty = True
 +        if self._session is None and not self.scheduler.pause_state.paused:
 +            self.clear_mm_embedding_cache_after_update()
          if recv_req.flush_cache and not self.flush_cache(
-@@ -168,2 +178,9 @@ class SchedulerWeightUpdaterManager:
+@@ -168,2 +177,10 @@ class SchedulerWeightUpdaterManager:
 
 +    def clear_mm_embedding_cache_after_update(self) -> None:
 +        if self._mm_embedding_cache_dirty:
-+            from sglang.srt.managers.mm_schedule import clear_mm_embedding_cache
++            from sglang.srt.managers.mm_schedule import embedding_cache
 +
-+            clear_mm_embedding_cache()
++            if embedding_cache is not None:
++                embedding_cache.clear()
 +            self._mm_embedding_cache_dirty = False
 +
      def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
@@ -8063,7 +8056,7 @@ index 5338ede..c3235cd 100644
 +            for _, runner in self._select_runners(self._session.selector):
 +                runner.weight_updater.end_weight_update(run_post_load=run_post_load)
          self._session = None
-+        # P2P/RDMA may write parameters without passing through a bucket loader.
++        # P2P/RDMA may write directly, without going through the bucket loader.
 +        self._mm_embedding_cache_dirty = True
 +        self.clear_mm_embedding_cache_after_update()
          torch.distributed.barrier(group=self.tp_cpu_group)
@@ -8150,7 +8143,7 @@ index 5338ede..c3235cd 100644
 
 @@ -515,5 +651,5 @@ class SchedulerWeightUpdaterManager:
                          queue.release_memory_occupation()
-+            # Cache-clearing kernels must finish before KV memory is unmapped.
++            # Pool clears must finish before their backing storage is unmapped.
 +            torch.get_device_module().synchronize()
              self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
 -            # Cannot be refused: its idle gate is the check at the top.
