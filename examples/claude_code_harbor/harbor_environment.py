@@ -23,7 +23,7 @@ from harbor.environments.singularity import SingularityEnvironment
 
 from examples.claude_code_harbor.loop_devices import restore_missing_loop_device
 from examples.claude_code_harbor.resource_release import ResourceReleaseGuard
-from examples.claude_code_harbor.sif_cache import SifCache, _resource_release_termination_profile
+from examples.claude_code_harbor.sif_cache import SifCache, _resource_release_termination_profile, select_visible_cpus
 
 
 def _shutdown_process_snapshot(pid: int, *, task_owner_pid: int | None = None) -> dict[str, Any]:
@@ -316,11 +316,21 @@ class BoundedApptainerEnvironment(SingularityEnvironment):
                 bind_mounts.extend(["-B", f"{mount['source']}:{mount['target']}{mode}"])
 
         no_mount_args = ["--no-mount", "home", "--no-mount", "tmp", "--no-mount", "bind-paths"]
+        visible_cpus = select_visible_cpus(
+            self._effective_cpus,
+            os.sched_getaffinity(0),
+            os.environ.get("RELAX_SESSION_ID", str(self.trial_paths.trial_dir)),
+        )
         resource_args = [
             "--pids-limit",
             str(self._pids_limit),
             "--cpus",
             str(self._effective_cpus),
+            # Joining an unrestricted cpuset can reset the supervisor's affinity.
+            "--cpuset-cpus",
+            ",".join(map(str, sorted(visible_cpus))),
+            "--env",
+            f"PYTEST_XDIST_AUTO_NUM_WORKERS={len(visible_cpus)}",
             "--memory",
             f"{self._effective_memory_mb}M",
             "--memory-swap",

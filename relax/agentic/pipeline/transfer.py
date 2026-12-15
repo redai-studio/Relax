@@ -15,12 +15,14 @@ from typing import Any, Callable, List, Optional, Tuple, cast
 
 from relax.agentic.pipeline import GroupExport
 from relax.agentic.profile import mark_sample_agentic_event, mark_sample_agentic_event_once
+from relax.utils.tracing.decorators import trace_transfer
 from relax.utils.types import Sample
 
 
 TransferBatch = Tuple[int, Tuple[GroupExport, ...], bool]
 
 
+@trace_transfer(samples_arg="batch_samples", partition_arg="partition_id")
 async def _transfer_batch_to_data_system(
     *,
     args: Namespace,
@@ -95,11 +97,7 @@ class TransferDomain:
                 "Agentic dynamic global batch size requires partial rollout and over-sampling "
                 "(over_sampling_batch_size > rollout_batch_size), and is incompatible with fully-async mode."
             )
-        if (
-            args.fully_async
-            and getattr(args, "use_dynamic_batch_size", False)
-            and not getattr(args, "custom_reward_post_process_path", None)
-        ):
+        if args.fully_async and args.use_dynamic_batch_size and not args.custom_reward_post_process_path:
             # The training iterator owns the update quota. Publish each complete
             # Group as soon as it is ready, unless a custom reward hook needs the
             # original complete update batch for cross-Group processing.

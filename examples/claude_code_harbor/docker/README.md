@@ -19,7 +19,7 @@ bash examples/claude_code_harbor/docker/build.sh \
 安装前会验证底座内 TransferQueue 的 `_relax_build.json`：版本与安装包相符，patch SHA256
 与当前 `docker/patch/transferqueue/9784ad0-assignment-transform.patch` 一致，且已安装源码
 与构建记录相符。缺少记录或 patch 过旧时直接失败，需重建训练镜像。
-当前 TQ 版本为 `0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4`，包含稀疏 readiness 扫描及 CLEAR_META 增量 shape 清理修复。
+当前 TQ 版本为 `0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4.replayack3`，支持稀疏 readiness 扫描、CLEAR_META 增量 shape 清理及 R3 写入 ACK 恢复。
 
 资产目录包含 `harbor-wheelhouse-0.24.0/` 与
 `claude-code-runtime-2.1.308-srt-0.0.77.tar.gz`；文件及 SHA256 由 `assets.lock.json` 固定。
@@ -99,7 +99,7 @@ bash /root/Relax/examples/claude_code_harbor/scripts/start.sh
 | trial            | actor / rollout GPU | prompt 组 × group_size | Runtime / Prepare | TQ 单元 |
 | ---------------- | ------------------- | ---------------------- | ----------------- | ------- |
 | `trial_104.yaml` | 64 / 40             | 32 × 16 = GBS512       | 32 / 2            | 13      |
-| `trial_192.yaml` | 64 / 128            | 64 × 8 = GBS512        | 128 / 8           | 24      |
+| `trial_192.yaml` | 64 / 128            | 64 × 16 = GBS1024      | 80 / 4            | 24      |
 
 两份配置均为 P HiCache 144 GB/rank、D HiCache 128 GB/rank，每节点最多 56 个物理 Session。
 脚本先确认 trial 文件存在，再通过既有逐节点工具初始化 namespace/cache，最后委托给

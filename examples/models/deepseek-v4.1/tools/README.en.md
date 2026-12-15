@@ -75,6 +75,8 @@ merge=(python scripts/tools/merge_lora_adapter_to_hf.py
 
 To deploy a trained model in the original 1017 mixed-precision format, pass the BF16 HF export from the previous step and the matching official snapshot to `convert_to_native.py`. It writes the original shard layout, requantizes changed blocks to FP8 for dense weights and MXFP4 for routed experts, verifies frozen assets byte for byte, and restores the untrained MTP weights from the official snapshot. [Native converter](./convert_to_native.py)
 
+Directly requantizing the trained BF16 weights to the native mixed-precision format may reduce the gains from training.
+
 Run on an existing Ray GPU cluster. Every worker needs access to the paths and must be able to import modules from the tools directory, Relax and Megatron Bridge. Choose an output directory that does not yet exist. Set `PROVENANCE` to a separately verified record of the BF16 export. The JSON record must supply `model_path` (pointing to `HF_EXPORT`), `hashes_verified` (set to `true` after verification), `files_sha256["model.safetensors.index.json"]`, `completed_updates` and `verification.weights_sha256`.
 
 ```bash

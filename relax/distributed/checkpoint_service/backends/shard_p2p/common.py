@@ -98,7 +98,7 @@ def shard_p2p_admission_reason(
 ) -> str | None:
     """Return None when Shard P2P colocate weight sync is admitted, else a
     short rejection reason."""
-    if not getattr(args, "use_shard_p2p_weight_sync", False):
+    if not args.use_shard_p2p_weight_sync:
         return "disabled"
     if accelerator_type is None:
         from relax.utils import device as device_utils
@@ -107,12 +107,12 @@ def shard_p2p_admission_reason(
     accel_val = getattr(accelerator_type, "value", str(accelerator_type))
     if accel_val != "cuda":
         return f"non-CUDA accelerator ({accel_val})"
-    if not getattr(args, "colocate", False):
+    if not args.colocate:
         return "non-colocate mode"
-    if getattr(args, "rollout_external", False):
+    if args.rollout_external:
         return "rollout_external enabled"
-    if getattr(args, "megatron_to_hf_mode", None) != "bridge":
-        return f"megatron_to_hf_mode={getattr(args, 'megatron_to_hf_mode', None)!r}"
+    if args.megatron_to_hf_mode != "bridge":
+        return f"megatron_to_hf_mode={args.megatron_to_hf_mode!r}"
     if lora_enabled:
         return "LoRA enabled"
     if quantization_config:
@@ -123,6 +123,6 @@ def shard_p2p_admission_reason(
         return "speculative decoding enabled"
     if getattr(args, "sglang_enable_dp_attention", False):
         return "DP attention enabled"
-    if getattr(args, "enable_mtp_training", False):
+    if args.enable_mtp_training:
         return "MTP training enabled"
     return None

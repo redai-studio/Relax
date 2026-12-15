@@ -38,6 +38,7 @@ from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.checkpoint_service.backends.base import CommBackend, TensorFusion
 from relax.distributed.checkpoint_service.config import BackendType, RoleInfo
+from relax.utils import tracing
 from relax.utils.device import device_module
 from relax.utils.distributed_utils import get_gloo_group, init_process_group
 from relax.utils.env import Envs
@@ -833,6 +834,7 @@ class DeviceDirectBackend(CommBackend):
                 )
 
     @torch.no_grad()
+    @tracing.traced(tracing.stages.actor_publish_weights)
     def update_weights_for_rollout(self, rollout_only=False, actor_fwd_only=False) -> None:
         """Update weights used by rollout nodes.
 
@@ -1577,11 +1579,14 @@ class DeviceDirectBackend(CommBackend):
         for name, param in self._megatron.named_params_and_buffers(self.args, self.model):
             if not is_lora_adapter_param(name):
                 continue
+            prefix = self._megatron.adapter_base_prefix(name)
             if ".experts." in name or not getattr(param, "tensor_model_parallel", False):
                 full = param.data
             else:
-                full = self._megatron.all_gather_param(self.args, name, param)
-            slot = adapter_full.setdefault(self._megatron.adapter_base_prefix(name), {})
+                # For the merge only, gather LoRA B in the same gate/up row order as its FC1 base.
+                gather_name = f"{prefix}.weight" if name.endswith(".linear_fc1.adapter.linear_out.weight") else name
+                full = self._megatron.all_gather_param(self.args, gather_name, param)
+            slot = adapter_full.setdefault(prefix, {})
             slot["in" if ".linear_in." in name else "out"] = full
         return adapter_full
 

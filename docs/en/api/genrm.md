@@ -45,7 +45,7 @@ A single GenRM deployment can host several independent judge models at once (con
 
 ## HTTP Endpoints
 
-<SwaggerUI specUrl="/Relax/openapi/genrm.json" />
+<SwaggerUI specUrl="/openapi/genrm.json" />
 
 ## Source
 

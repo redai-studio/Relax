@@ -13,6 +13,7 @@ import torch.distributed as dist
 import relax.utils.training.eval_config
 from relax.distributed.ray.ray_actor import RayActor
 from relax.utils import device as device_utils
+from relax.utils import tracing
 from relax.utils.device import device_module, ray_get_device_ids
 from relax.utils.distributed_utils import init_gloo_group
 from relax.utils.env import Envs
@@ -58,6 +59,7 @@ class TrainRayActor(RayActor):
         self.args = args
         self.role = role
         set_memory_role(role)
+        tracing.set_process_role(f"{role}_rank", group=role)
         self.with_ref = with_ref
         self.with_opd_teacher = with_opd_teacher
 

@@ -19,12 +19,13 @@ from typing import Any, List, Optional, Union
 
 import httpx
 import ray
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 from ray import serve
 from ray.serve.schema import LoggingConfig
 
 from relax.components.base import Base
+from relax.components.rollout_judge_backend import JudgeGenerationError, RolloutJudgeBackend
 from relax.distributed.ray.placement_group import create_genrm_managers
 from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.env import Envs
@@ -97,6 +98,8 @@ class GenerateResponse(BaseModel):
     """
 
     response: str
+    weight_version: str | None = None
+    weight_epoch: int | None = None
 
 
 class _EngineCacheState:
@@ -149,6 +152,8 @@ class GenRM(Base):
     one or more genRM instances (models/configs), routed by ``route_key``.
     """
 
+    rollout_backend: RolloutJudgeBackend | None = None
+
     def __init__(
         self,
         healthy: Any,
@@ -179,25 +184,41 @@ class GenRM(Base):
         self.healthy = healthy
         self.role = role
 
-        # {route_key: GenRMManager handle}. Single-instance configs (the legacy
-        # --genrm-model-path path) resolve to exactly {"__default__": manager}.
-        self.genrm_managers = create_genrm_managers(config, pg, runtime_env=runtime_env)
-        self.instance_specs = config._genrm_instances_resolved
-
-        self._engine_caches: dict[str, _EngineCacheState] = {key: _EngineCacheState() for key in self.genrm_managers}
-        self._logger.info(f"GenRM service initialized successfully: instances={list(self.genrm_managers)}")
         # Shared HTTP client for engine calls (avoids per-request connection overhead).
         # Raise pool limits well above httpx's default 100 so one replica can fan out
         # many concurrent engine requests; keepalive_expiry >> the default 5s so
         # idle-then-reused connections aren't reaped mid-burst (avoids ReadError/500).
         self._http_client = httpx.AsyncClient(
             timeout=1800,
+            trust_env=False,
             limits=httpx.Limits(
                 max_connections=_GENRM_HTTP_MAX_CONNECTIONS,
                 max_keepalive_connections=_GENRM_HTTP_MAX_CONNECTIONS,
                 keepalive_expiry=600,
             ),
         )
+
+        if getattr(config, "genrm_backend", "model") == "rollout":
+            from relax.distributed.ray.judge_weight_state import get_judge_weight_state
+            from relax.utils.utils import get_serve_url
+
+            self.genrm_managers, self.instance_specs, self.tokenizers, self._engine_caches = {}, {}, {}, {}
+            self.rollout_backend = RolloutJudgeBackend(
+                self._http_client,
+                get_judge_weight_state(config._genrm_rollout_state_name),
+                get_serve_url("rollout"),
+                getattr(config, "sglang_served_model_name", None) or config.hf_checkpoint,
+                config.genrm_sampling_config or {},
+                attempts=Envs.GENRM_ENGINE_RETRY_ATTEMPTS,
+                timeout=config.rollout_http_timeout,
+            )
+            return
+
+        # Legacy single-instance configurations resolve to the sole default manager.
+        self.genrm_managers = create_genrm_managers(config, pg, runtime_env=runtime_env)
+        self.instance_specs = config._genrm_instances_resolved
+        self._engine_caches: dict[str, _EngineCacheState] = {key: _EngineCacheState() for key in self.genrm_managers}
+        self._logger.info(f"GenRM service initialized successfully: instances={list(self.genrm_managers)}")
 
         # Load one tokenizer per instance -- distinct instances may be distinct
         # models with distinct tokenizers/chat templates.
@@ -215,7 +236,7 @@ class GenRM(Base):
         """
         return None
 
-    @app.post("/generate")
+    @app.post("/generate", response_model_exclude_none=True)
     async def generate(self, request: GenerateRequest) -> GenerateResponse:
         """Generate response for given chat messages.
 
@@ -233,12 +254,54 @@ class GenRM(Base):
         """
         try:
             messages = [m if isinstance(m, dict) else m.model_dump() for m in request.messages]
+            if self.rollout_backend is not None:
+                if request.route_key not in (None, _DEFAULT_INSTANCE_KEY):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Omit route_key or use {_DEFAULT_INSTANCE_KEY!r} with rollout GenRM.",
+                    )
+                try:
+                    payload = self.rollout_backend.generation_payload(messages, request.sampling_params)
+                except ValueError as error:
+                    raise HTTPException(status_code=422, detail=str(error)) from error
+                output = await self._rollout_chat(payload)
+                return GenerateResponse(
+                    response=(output["choices"][0]["message"].get("content") or "").strip(),
+                    weight_version=output["relax_judge_weight_version"],
+                    weight_epoch=output["relax_judge_weight_epoch"],
+                )
             text = await self._call_engine(request.route_key, messages, request.sampling_params)
             return GenerateResponse(response=text.strip())
 
         except Exception as e:
             self._logger.error(f"GenRM generation failed (route_key={request.route_key}): {e}")
             raise
+
+    async def _rollout_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.rollout_backend is None:
+            raise HTTPException(status_code=404, detail="OpenAI Judge forwarding requires the rollout backend")
+        try:
+            return await self.rollout_backend.chat(payload)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail="Invalid rollout Judge request") from error
+        except httpx.HTTPStatusError as error:
+            raise HTTPException(
+                status_code=error.response.status_code, detail="Rollout Judge engine rejected the request"
+            ) from error
+        except asyncio.TimeoutError as error:
+            raise HTTPException(status_code=504, detail="Rollout Judge timed out") from error
+        except JudgeGenerationError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(self, request: Request) -> dict[str, Any]:
+        if self.rollout_backend is None:
+            raise HTTPException(status_code=404, detail="OpenAI Judge forwarding requires the rollout backend")
+        try:
+            payload = await request.json()
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail="Invalid rollout Judge request") from error
+        return await self._rollout_chat(payload)
 
     def _resolve_instance_key(self, route_key: Optional[str]) -> str:
         if route_key is None and len(self.genrm_managers) == 1:
@@ -370,6 +433,9 @@ class GenRM(Base):
     @app.get("/health")
     async def health(self) -> dict:
         """Health check endpoint; reports per-instance status."""
+        if self.rollout_backend is not None:
+            state = await self.rollout_backend.state.snapshot.remote()
+            return {"status": "healthy", "service": "genrm", "backend": "rollout", **state}
         instances = {}
         for key, manager in self.genrm_managers.items():
             try:
@@ -389,6 +455,14 @@ class GenRM(Base):
     @app.get("/metrics")
     async def metrics(self) -> dict:
         """Metrics endpoint; reports per-instance stats."""
+        if self.rollout_backend is not None:
+            return {
+                "service": "genrm",
+                "backend": "rollout",
+                "num_gpus": 0,
+                "num_engines": 0,
+                **await self.rollout_backend.state.snapshot.remote(),
+            }
         instances = {
             key: {
                 "model_path": spec["model_path"],

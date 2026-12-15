@@ -1,15 +1,16 @@
 # Replay Manager
 
-Replay Manager 让 Megatron 在训练时复用 SGLang 在 rollout 中产生的 MoE 专家路由和冻结视觉模型的 embedding。当前内置两种 replay 类型：`moe`（R3）和 `mm_embedding`。下图沿在线 **reference 模式** 展示一次生成请求的数据如何进入实际消费它的训练 microbatch。离线复现训练步骤见[轨迹重放](./trajectory-replay.md)。
+Replay Manager 让 Megatron 在训练时复用 SGLang 在 rollout 中记录的 MoE 专家路由（`moe`，R3）、冻结视觉模型的 embedding（`mm_embedding`）和 sampling mask（`sampling`，Sampling Replay）。下图展示在线 **reference 模式** 下，一次生成请求的数据如何进入训练 microbatch。离线复现训练步骤见[轨迹重放](./trajectory-replay.md)。
 
 ## 架构与所有权
 
 ```mermaid
 flowchart TB
-    S["SGLang 采集<br/>MoE 路由、merger 后的视觉输出"]
+    S["SGLang 采集<br/>MoE 路由、视觉 embedding、sampling mask"]
     P["SGLangProducer<br/>写完不可变数据后发布引用"]
     S --> P
     P -->|引用| N["Native rollout<br/>一次请求可返回多行"]
+    S -->|每个 response token 的候选 ID| N
     P -->|引用| A["Agentic Session<br/>接受的 token 区间和选中的分支"]
     N --> W["共用样本写入入口<br/>put_rollout_batch / ReplayRegion.put"]
     A -->|选中的样本及图像 lease| W
@@ -22,11 +23,13 @@ flowchart TB
         Q["训练分区<br/>样本字段及 rollout_replay_refs"]
     end
     P -->|数据块| B
+    W -->|sampling mask 的 CSR 数据块| B
     W -->|先关联分区，再写入样本| Q
     Q -->|样本引用| C["MegatronConsumer"]
     B -->|持有 lease 读取| C
     C --> R["本 rank 的 MoE 层<br/>按 microbatch 的 token 顺序绑定路由"]
     C --> M["输入 PP stage<br/>复用冻结的视觉输出"]
+    C --> V["Actor 输出 stage<br/>在 sampling mask 上计算 logprob"]
     K["ReplayKind 注册接口<br/>QSA / DSA indexer · 未实现"]
     K -. 预留采集适配器 .-> P
     K -. 预留模型绑定接口 .-> C
@@ -45,6 +48,14 @@ SGLang 按 token 和层采集专家编号，在视觉 merger 之后采集 embedd
 | Colocated | 收齐 batch 后，在训练前准备路由和视觉输入。 |
 | Hybrid | 按已排定的 microbatch 准备 R3。子批次合并后，只需把视觉输入重新绑定到合并后的 batch。 |
 | Fully async | 调度器取到实际 microbatch 时，绑定当前模型 chunk 的路由，并在需要时绑定视觉输入。MM 的 PP 限制见下文。 |
+
+### Sampling Replay 的数据传递
+
+开启 `--use-rollout-sampling-replay` 后，标准 rollout 用 CSR 记录每个 response token 的 sampling mask。`ids`（`int32`）依次存放候选 token ID，`offsets`（`int64`）标出每个位置的候选范围。在 reference 模式下，rollout 在样本入队前将 CSR 按最大 1 MiB 分块写入 `ReplayRegion`。队列中只保留 sampling mask 的引用 `rollout_replay_refs["sampling"]`，同一份 manifest 也可以包含 `moe` 引用。
+
+在 dynamic batching 确定每个 microbatch 的样本顺序后，Actor 对引用去重，批量读取对应的数据块，再按样本顺序还原为 CPU 上的 CSR 张量。CPU prepack 也沿用这一流程。Critic 不请求 sampling mask。训练分区释放且最后一个 reader 归还 lease 后，Replay Manager 自动回收数据块。
+
+Sampling Replay 默认使用 reference 模式的条件与 R3 一致：在线 Megatron 训练（colocated、hybrid 或 fully async）满足 packed THD、静态 CP、SGLang `PP=1` 且关闭 combined 1F1B MoE overlap 时默认走 reference 模式。设置 `RELAX_REPLAY_REFERENCES=0` 可切回 full 模式，队列中直接携带 `rollout_sampling_mask_ids` 和 `rollout_sampling_mask_offsets`。采样参数见 [Sampling Replay](../examples/algorithms.md#sampling-replay)。
 
 ### 相比原有 R3 路径的两处变化
 

@@ -36,11 +36,12 @@ from relax.utils.agentic_obs import (
     AsyncJsonlAppender,
     ExportTrajectoryRecord,
     LineageNode,
+    collect_agentic_observations,
     pack_sample_export_id,
     resolve_agentic_obs_config,
     strip_media,
 )
-from relax.utils.agentic_obs.config import agentic_obs_enabled, write_manifest
+from relax.utils.agentic_obs.config import write_manifest
 from relax.utils.agentic_obs.records import SHARD_ORDINAL_SHIFT, ExportStageRecord, utc_now
 from relax.utils.agentic_obs.writers import CLOSE_TIMEOUT, best_effort, close_background
 from relax.utils.logging_utils import get_logger
@@ -61,7 +62,7 @@ _SHARD_GENERATIONS = iter(range((1 << SHARD_ORDINAL_SHIFT) // _EXPORTS_PER_GENER
 def shard_generation_args(args: Namespace) -> Namespace:
     """Allocate a fleet range in the driver, which survives Controller
     recovery."""
-    if not agentic_obs_enabled(args):
+    if not collect_agentic_observations(args):
         return args
     observed = copy(args)
     observed.agentic_obs_shard_generation = next(_SHARD_GENERATIONS)
@@ -85,6 +86,33 @@ class SessionObservation:
     failure: tuple[str, str, str] | None = None
     calls: dict[str, dict[str, Any]] = field(default_factory=dict)
     diagnostics: list[dict[str, Any]] = field(default_factory=list)
+
+    @best_effort
+    def finish_process(self, process: Any) -> None:
+        self.active_ms += getattr(process, "active_ms", 0.0)
+        self.log_ref = getattr(process, "observation_log_ref", None)
+
+    @best_effort
+    def begin_retry(self, attempt_id: str, replacement_id: str) -> None:
+        """Keep the driver's open stage and the calls from the retired
+        process."""
+        if self.failure is not None:
+            code, category, reason = self.failure
+            self.diagnostics.append(
+                {
+                    "reason_code": code,
+                    "category": category,
+                    "reason": reason,
+                    "attempt_session_id": attempt_id,
+                    "replacement_session_id": replacement_id,
+                    "log_ref": self.log_ref,
+                }
+            )
+        self.failure = None
+        self.log_ref = None
+        for call in self.calls.values():
+            if call["finished_at"] is None:
+                self.finish_call(call["request_id"], "cancelled", reason_code="session_retried")
 
     def begin_call(self, request_id: str) -> None:
         if request_id in self.calls:
@@ -132,12 +160,13 @@ class SessionObservation:
         if call is not None and call["finished_at"] is None:
             call.update(status=status, finished_at=utc_now(), **fields)
 
-    def begin_attempt(self, request_id: str, rollout_id: int) -> dict[str, Any]:
+    def begin_attempt(self, request_id: str, rollout_id: int, *, backend_request_id: str) -> dict[str, Any]:
         self.begin_call(request_id)
         attempts = self.calls[request_id]["attempts"]
         attempt = {
             "attempt_index": len(attempts),
             "rollout_id": rollout_id,
+            "backend_request_id": backend_request_id,
             "started_at": utc_now(),
             "finished_at": None,
             "status": "running",
@@ -174,11 +203,8 @@ def resolve_shard_ordinal(default: int = 0) -> int:
 
 
 class ShardTrajectoryRecorder:
-    """Allocate export ids and queue trajectory records for one shard.
-
-    Disabled unless ``--dump-agentic-obs`` names a directory, in which case
-    both entry points are a single ``None`` check.
-    """
+    """Allocate export IDs for one shard and queue explicitly requested
+    dumps."""
 
     def __init__(self, args: Namespace, *, shard_ordinal: Optional[int] = None) -> None:
         self._config: Optional[AgenticObsConfig] = resolve_agentic_obs_config(args)
@@ -187,12 +213,13 @@ class ShardTrajectoryRecorder:
         self._counter: Iterator[int] = itertools.count()
         self._writer: Optional[AsyncJsonlAppender] = None
         self._stage_writer: Optional[AsyncJsonlAppender] = None
-        if self._config is not None:
+        if collect_agentic_observations(args):
             generation = getattr(args, "agentic_obs_shard_generation", None)
             if generation is None:
                 generation = next(_SHARD_GENERATIONS)
             start = generation * _EXPORTS_PER_GENERATION
             self._counter = iter(range(start, start + _EXPORTS_PER_GENERATION))
+        if self._config is not None:
             write_manifest(args, self._config)
             self._stage_writer = AsyncJsonlAppender(self._config.stages_dir / f"shard_{self._shard_ordinal:02d}.jsonl")
             self._writer = AsyncJsonlAppender(
@@ -236,7 +263,7 @@ class ShardTrajectoryRecorder:
         request_id: str | None = None,
         sampling_config: dict[str, Any] | None = None,
     ) -> None:
-        if self._config is None or self._stage_writer is None or observation.terminal:
+        if observation.terminal:
             return
         # Request/cleanup hooks update the local ledger, never the session stream.
         if stage == "request" and request_id is not None:
@@ -252,7 +279,9 @@ class ShardTrajectoryRecorder:
             if call["finished_at"] is None:
                 observation.finish_call(call["request_id"], "cancelled", reason_code=reason_code or "session_ended")
         observation.event_seq += 1
-        observation.terminal = is_terminal
+        observation.terminal = True
+        if self._stage_writer is None or self._config is None:
+            return
         self._stage_writer.submit(
             ExportStageRecord(
                 None,
@@ -305,6 +334,7 @@ class ShardTrajectoryRecorder:
         sample_export_id: int,
         metadata: dict[str, Any],
         export_name: Optional[str],
+        result_session_id: str | None = None,
         group_id: Optional[str] = None,
         rollout_mode: Optional[str] = None,
     ) -> None:
@@ -322,6 +352,7 @@ class ShardTrajectoryRecorder:
             media: dict[str, str] = {}
             record = build_trajectory_record(
                 forest=forest,
+                result_session_id=result_session_id,
                 state_hash=state_hash,
                 sample_export_id=sample_export_id,
                 metadata=metadata,
@@ -398,6 +429,7 @@ def build_trajectory_record(
     metadata: dict[str, Any],
     export_name: Optional[str],
     config: AgenticObsConfig,
+    result_session_id: str | None = None,
     media_sink: Optional[dict[str, str]] = None,
     group_id: Optional[str] = None,
     rollout_mode: Optional[str] = None,
@@ -432,7 +464,7 @@ def build_trajectory_record(
 
     return ExportTrajectoryRecord(
         sample_export_id=sample_export_id,
-        session_id=forest.session_id,
+        session_id=result_session_id or forest.session_id,
         export_name=export_name,
         group_index=forest.group_index,
         index=forest.index,

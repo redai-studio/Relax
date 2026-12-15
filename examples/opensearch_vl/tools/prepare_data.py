@@ -10,6 +10,7 @@ import math
 import multiprocessing
 import os
 import random
+import re
 import time
 import zipfile
 from collections import Counter
@@ -70,7 +71,7 @@ def prepare_image(path: Path, output: Path, directory: Path) -> tuple[str, str]:
     return str(target.resolve()), pixel_hash
 
 
-def normalize(row: dict, directory: Path, output: Path, domain: str) -> dict:
+def normalize(row: dict, directory: Path, output: Path, domain: str, *, structured_messages: bool = False) -> dict:
     roles = {"human": "user", "gpt": "assistant", "observation": "tool"}
     messages = [{"role": "system", "content": row["system"]}]
     for message in row["conversations"]:
@@ -81,7 +82,8 @@ def normalize(row: dict, directory: Path, output: Path, domain: str) -> dict:
         messages.append({"role": role, "content": content})
     if len(messages) < 3 or messages[1]["role"] != "user" or messages[-1]["role"] != "assistant":
         raise ValueError("Expected user-first, assistant-last trajectory")
-    calls = sum(len(extract_calls(m["content"])) for m in messages if m["role"] == "assistant")
+    turns = [(m, extract_calls(m["content"])) for m in messages if m["role"] == "assistant"]
+    calls = sum(len(parsed) for _, parsed in turns)
     if not calls or extract_answer(messages[-1]["content"]) is None:
         raise ValueError("Expected a tool trajectory ending in one <response> answer")
     if sum(m["content"].count("<image>") for m in messages) != len(row["images"]):
@@ -95,7 +97,18 @@ def normalize(row: dict, directory: Path, output: Path, domain: str) -> dict:
         prepared, image_hash = prepare_image(path, output, directory)
         paths.append(prepared)
         hashes.append(image_hash)
+    # Keep sample IDs and splits independent of the output format.
     identity = digest([messages, hashes, tools])
+    if structured_messages:
+        for message, parsed in turns:
+            content = message["content"]
+            if parsed:
+                message["tool_calls"] = [{"type": "function", "function": call} for call in parsed]
+                content = re.sub(r"<tool_call>.*?</tool_call>", "", content, flags=re.DOTALL)
+            if thought := re.search(r"<think>(.*?)</think>", content, re.DOTALL):
+                message["reasoning_content"] = thought[1].strip()
+                content = content[: thought.start()] + content[thought.end() :]
+            message["content"] = content.strip()
     return {
         "id": identity,
         "messages": messages,
@@ -152,9 +165,9 @@ def select_splits(rows: list[dict], sizes: list[int], seed: int) -> dict[str, li
 
 
 def prepare_row(task: tuple) -> tuple[dict | None, dict | None]:
-    index, source, directory, output, domain = task
+    index, source, directory, output, domain, structured = task
     try:
-        return normalize(source, directory, output, domain), None
+        return normalize(source, directory, output, domain, structured_messages=structured), None
     except (ValueError, KeyError, OSError) as exc:
         return None, {"domain": domain, "index": index, "reason": str(exc)}
 
@@ -167,6 +180,9 @@ def main() -> None:
     parser.add_argument("--model", type=Path, help="Legacy argument; model tokenization is deferred to training")
     parser.add_argument("--domains", nargs="+", choices=list(SOURCE_FILES), default=list(SOURCE_FILES))
     parser.add_argument("--download", action="store_true")
+    parser.add_argument(
+        "--structured-messages", action="store_true", help="Emit assistant tool_calls and reasoning_content fields"
+    )
     parser.add_argument("--train-size", type=int, default=0, help="0 keeps all training trajectories (default)")
     parser.add_argument("--val-size", type=int, default=32)
     parser.add_argument("--test-size", type=int, default=32)
@@ -205,7 +221,10 @@ def main() -> None:
             directory = args.source / domain
             raw = json.loads((directory / SOURCE_FILES[domain]).read_text())
             counters["source_rows"] += len(raw)
-            tasks = ((index, source, directory, args.output, domain) for index, source in enumerate(raw))
+            tasks = (
+                (index, source, directory, args.output, domain, args.structured_messages)
+                for index, source in enumerate(raw)
+            )
             for row, rejection in pool.map(prepare_row, tasks, chunksize=32):
                 if rejection is not None:
                     rejected.append(rejection)
@@ -225,7 +244,11 @@ def main() -> None:
                     for r in selected
                     for m in r["messages"]
                     if m["role"] == "assistant"
-                    for call in extract_calls(m["content"])
+                    for call in (
+                        (tool["function"] for tool in m.get("tool_calls", ()))
+                        if args.structured_messages
+                        else extract_calls(m["content"])
+                    )
                 )
             ),
             "domain_counts": dict(Counter(row["metadata"]["domain"] for row in selected)),

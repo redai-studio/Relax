@@ -19,6 +19,7 @@ import ray
 import torch
 from tqdm import tqdm
 
+from relax.backends.sglang.admin_auth import get_engine_admin_headers
 from relax.distributed.ray.rollout import _log_rollout_data
 from relax.distributed.replay_manager import references_enabled, replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import (
@@ -39,6 +40,7 @@ from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainO
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
+from relax.utils import tracing
 from relax.utils.async_utils import run
 from relax.utils.data.data import Dataset
 from relax.utils.data.data_utils import get_preencoded_text_prompt_ids
@@ -58,6 +60,7 @@ from relax.utils.data.processing_utils import (
     load_tokenizer,
 )
 from relax.utils.data.processor_pool import ProcessorPool, prepare_mm_inputs_for_ipc, process_sample_in_worker
+from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics
 from relax.utils.http_utils import (
     get_router_worker_urls,
     is_expected_sglang_499,
@@ -69,6 +72,12 @@ from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
 from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
+from relax.utils.sampling_mask import RolloutSamplingMask
+from relax.utils.sampling_replay import (
+    configure_sampling_replay_request,
+    parse_sampling_replay_response,
+    sampling_replay_prefix,
+)
 from relax.utils.score_centering import (
     append_score_centering_candidates,
     configure_score_centering_request,
@@ -78,6 +87,8 @@ from relax.utils.score_centering import (
 )
 from relax.utils.timer import Timer
 from relax.utils.tq.lifecycle import clear_training_partition
+from relax.utils.tracing.decorators import trace_filter_function
+from relax.utils.tracing.rollout import record_sample_mode, trace_rollout_sample
 from relax.utils.training.eval_config import EvalDatasetConfig
 from relax.utils.training.train_dump_utils import save_debug_rollout_data
 from relax.utils.types import Sample
@@ -204,7 +215,7 @@ class GenerateState(metaclass=SingletonMeta):
         if rollout abort has been signalled by the time the permit is acquired.
         """
         async with self.inference_permit():
-            return await post(url, payload, headers=headers)
+            return await post(url, payload, headers=tracing.inject_context(headers))
 
     def reset(self) -> None:
         self.remaining_batch_size = 0
@@ -370,6 +381,7 @@ def _decode_rollout_indexer_topk(meta_info: dict[str, Any], num_rows: int) -> np
 async def _post_generation(
     args: Namespace, state: "GenerateState", url: str, payload: dict, headers: dict | None, evaluation: bool
 ) -> Any:
+    headers = tracing.inject_context(headers)
     router_recovery_enabled = not evaluation and args.fully_async
     for attempt in range(2):
         if attempt and state.abort_event.is_set():
@@ -419,6 +431,10 @@ async def _generate(
 
     preencoded_prompt_ids = None if sample.prompt_token_ids is not None else get_preencoded_text_prompt_ids(sample)
     state = GenerateState(args)
+    sr_enabled = not evaluation and getattr(args, "use_rollout_sampling_replay", False)
+    if sr_enabled and state.partial_genrm is not None:
+        raise ValueError("sampling replay does not support Partial GenRM token rewriting")
+    prefix = sampling_replay_prefix(sample) if sr_enabled else None
     opd_enabled = opd.is_opd_enabled(args, evaluation=evaluation)
     url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
 
@@ -435,10 +451,10 @@ async def _generate(
     _has_media = sample.multimodal_inputs is not None and any(
         sample.multimodal_inputs.get(k) for k in ("images", "videos", "audio")
     )
-    image_sc = _has_media and not evaluation and score_centering_enabled(args)
-    if image_sc and (not getattr(args, "multimodal_keys", None) or state.processor is None):
-        raise ValueError("Image Score Centering requires image keys and a training processor")
-    verify_image_prefix = (opd_enabled and _has_media) or image_sc
+    image_policy = _has_media and not evaluation and (sr_enabled or score_centering_enabled(args))
+    if image_policy and (not args.multimodal_keys or state.processor is None):
+        raise ValueError("Image policy capture requires image keys and a training processor")
+    verify_image_prefix = (opd_enabled and _has_media) or image_policy
     if verify_image_prefix:
         image_inputs(sample.multimodal_inputs)
     from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
@@ -462,7 +478,7 @@ async def _generate(
         )
     else:
         processor_prompt_ids = tokenizer_prompt_ids
-    if image_sc:
+    if image_policy or sr_enabled:
         validate_image_features(sample.multimodal_inputs, sample.multimodal_train_inputs)
 
     # Generated tokens count even when detokenization produces no text.
@@ -473,6 +489,11 @@ async def _generate(
         f"max_new_tokens: {sampling_params['max_new_tokens']} should not be less than 0"
     )
     if sampling_params["max_new_tokens"] == 0:
+        if sr_enabled:
+            sample.tokens = sample.tokens or processor_prompt_ids
+            sample.rollout_tokens = sample.rollout_tokens or tokenizer_prompt_ids
+            sample.rollout_log_probs = sample.rollout_log_probs or []
+            sample.rollout_sampling_mask = prefix
         sample.status = Sample.Status.TRUNCATED
         return sample
 
@@ -490,6 +511,8 @@ async def _generate(
     if opd_enabled:
         state.opd_manager.before_rollout(payload)
     sc_sampling_mode = configure_score_centering_request(args, payload) if not evaluation else None
+    if sr_enabled:
+        configure_sampling_replay_request(args, payload)
     # LoRA adapter mode: route generation through the trained adapter registered on the engine
     # (see UpdateWeightFromTensor._push_lora_adapter). Without lora_path the engine serves the
     # base model only and rollouts would not reflect the trained policy.
@@ -573,7 +596,12 @@ async def _generate(
 
     captured_replay_tokens = None
     _t_post_generate_start = monotonic()
-    if "output_token_logprobs" in output["meta_info"]:
+    if sr_enabled:
+        sampled_tokens, new_response_log_probs, support = parse_sampling_replay_response(
+            output, top_k=args.rollout_top_k
+        )
+        new_response_tokens = sampled_tokens.copy()
+    elif "output_token_logprobs" in output["meta_info"]:
         new_response_tokens = [item[1] for item in output["meta_info"]["output_token_logprobs"]]
         new_response_log_probs = [item[0] for item in output["meta_info"]["output_token_logprobs"]]
     else:
@@ -646,6 +674,10 @@ async def _generate(
     # Update sample with tokens directly - avoiding re-tokenization
     if sc_result is not None and new_response_tokens != sc_tokens_before_sanitization:
         raise ValueError("Score Centering requires unchanged generated token IDs to preserve behavior probabilities")
+    if sr_enabled:
+        if new_response_tokens != sampled_tokens:
+            raise ValueError("sampling replay requires unchanged generated token IDs")
+        sample.rollout_sampling_mask = RolloutSamplingMask.concatenate([prefix, support]) if len(prefix) else support
     sample.tokens = sample.tokens + new_response_tokens
     sample.rollout_tokens = sample.rollout_tokens + new_response_tokens
     sample.response_length += len(new_response_tokens)
@@ -711,6 +743,8 @@ async def _dispatch_generate(
     unfinished response without failing the group call.
     """
     custom_func_path = getattr(sample, "generate_function_path", None) or args.custom_generate_function_path
+    if custom_func_path and not evaluation and getattr(args, "use_rollout_sampling_replay", False):
+        raise ValueError("sampling replay requires standard SGLang generation")
     custom_generate_func = load_function(custom_func_path) if custom_func_path is not None else None
     manages_permit = bool(getattr(custom_generate_func, "manages_inference_permit", False))
 
@@ -719,6 +753,7 @@ async def _dispatch_generate(
             sample.status = Sample.Status.ABORTED
             return sample
         with state.dp_rank_context() as _:
+            record_sample_mode("resume_generate" if sample.response_length > 0 else "generate")
             if custom_generate_func is None:
                 return await generate(args, sample, sampling_params, evaluation=evaluation)
             if "evaluation" in inspect.signature(custom_generate_func).parameters:
@@ -743,6 +778,7 @@ async def _dispatch_generate(
         _dispatch_evaluation.reset(mode_token)
 
 
+@trace_rollout_sample(args_arg="args", sample_arg="sample")
 @track_custom_replay_outputs
 async def generate_and_rm(
     args: Namespace,
@@ -761,8 +797,11 @@ async def generate_and_rm(
         assert sample.response is not None
         if not args.group_rm:
             assert sample.reward is not None
+        record_sample_mode("reuse")
         return sample
 
+    if resume_judge_only:
+        record_sample_mode("resume_reward")
     teacher_routing_enabled = opd.is_teacher_routing_enabled(args, evaluation=evaluation)
     if teacher_routing_enabled and not args.group_rm:
         state.opd_manager.response_stats.admit(sample.response_key, sample.metadata["teacher_id"])
@@ -1002,7 +1041,9 @@ async def abort(args: Namespace, rollout_id: int) -> tuple[list[list[Sample]], l
 
     urls = await get_router_worker_urls(f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
     logger.info(f"Abort request for {urls}")
-    abort_tasks = [post(f"{url}/abort_request", {"abort_all": True}) for url in urls]
+    # SGLang requires the admin key on /abort_request once the engine has one.
+    abort_headers = get_engine_admin_headers(args)
+    abort_tasks = [post(f"{url}/abort_request", {"abort_all": True}, headers=abort_headers) for url in urls]
     partial_genrm = getattr(state, "partial_genrm", None)
     if partial_genrm is not None:
         abort_tasks.append(asyncio.wait_for(partial_genrm.abort_engines(), timeout=60))
@@ -1064,6 +1105,7 @@ def reset_data_window(timeout: float = 30.0) -> None:
     CURRENT_ROLLOUT_BATCH.clear()
 
 
+@tracing.trace_iteration
 async def generate_rollout_async(
     args: Namespace, rollout_id: int, data_source: Callable[[int], list[list[Sample]]], data_system_client: Any
 ) -> tuple[RolloutFnTrainOutput, list[list[Sample]]]:
@@ -1071,7 +1113,8 @@ async def generate_rollout_async(
     recovery = getattr(args, "inference_recovery", False)
     state.recovery_transfers = []
     try:
-        return await _generate_rollout_async(args, rollout_id, data_source, data_system_client)
+        with collect_genrm_metrics() as genrm_metrics:
+            return await _generate_rollout_async(args, rollout_id, data_source, data_system_client, genrm_metrics)
     except BaseException as error:
         state.aborted = True
         state.abort_event.set()
@@ -1089,7 +1132,11 @@ async def generate_rollout_async(
 
 
 async def _generate_rollout_async(
-    args: Namespace, rollout_id: int, data_source: Callable[[int], list[list[Sample]]], data_system_client: Any
+    args: Namespace,
+    rollout_id: int,
+    data_source: Callable[[int], list[list[Sample]]],
+    data_system_client: Any,
+    genrm_metrics: GenRMMetrics,
 ) -> tuple[RolloutFnTrainOutput, list[list[Sample]]]:
     """An example to implement the generate_rollout function for an rule based
     rm rollout generation.
@@ -1119,7 +1166,9 @@ async def _generate_rollout_async(
 
     # instantiate data filters
     dynamic_filter = (
-        load_function(args.dynamic_sampling_filter_path) if args.dynamic_sampling_filter_path is not None else None
+        trace_filter_function(load_function(args.dynamic_sampling_filter_path))
+        if args.dynamic_sampling_filter_path is not None
+        else None
     )
 
     metric_gatherer = MetricGatherer()
@@ -1516,6 +1565,7 @@ async def _generate_rollout_async(
     global CURRENT_ROLLOUT_BATCH
     filter_metrics = metric_gatherer.collect()
     filter_metrics["rollout/groups_delivered"] = delivered_groups
+    filter_metrics.update(genrm_metrics.metrics())
     if teacher_routing_enabled:
         filter_metrics.update(state.opd_manager.response_stats.metrics())
     if CURRENT_ROLLOUT_BATCH:
@@ -1548,7 +1598,6 @@ EVAL_PROMPT_DATASET = {}
 
 
 async def eval_rollout(args: Namespace, rollout_id: int) -> tuple[RolloutFnEvalOutput, list[list[Sample]]]:
-
     state = GenerateState(args)
     # Increment evaluating counter so that abort() knows to wait for eval to finish.
     # This prevents abort_all from killing in-flight eval requests on SGLang workers.

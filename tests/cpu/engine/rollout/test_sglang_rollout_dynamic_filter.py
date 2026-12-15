@@ -6,13 +6,16 @@ stubbed."""
 import asyncio
 from argparse import Namespace
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from relax.engine.filters.dynamic_sampling_filters import check_reward_nonzero_std
+from relax.utils import genrm_client, genrm_metrics
+from relax.utils.genrm_client import GenRMClient
 from relax.utils.types import Sample
 
 
@@ -63,6 +66,7 @@ def run_rollout(monkeypatch: pytest.MonkeyPatch) -> Callable:
         filter_fn: Callable | None = check_reward_nonzero_std,
         rollout_batch_size: int = 1,
         dp_size: int = 1,
+        generate_group: Callable[[Group], Awaitable[Group]] | None = None,
     ) -> SimpleNamespace:
         args = Namespace(
             rollout_global_dataset=True,
@@ -100,7 +104,8 @@ def run_rollout(monkeypatch: pytest.MonkeyPatch) -> Callable:
 
         def submit(groups: list[Group]) -> None:
             state.remaining_batch_size += len(groups)
-            state.pendings.update(asyncio.create_task(completed(group)) for group in groups)
+            generate = generate_group or completed
+            state.pendings.update(asyncio.create_task(generate(group)) for group in groups)
 
         state.submit_generate_tasks = submit
         current_batch = []
@@ -147,6 +152,56 @@ def run_rollout(monkeypatch: pytest.MonkeyPatch) -> Callable:
         )
 
     return run
+
+
+async def test_rollout_logs_genrm_invocations_without_consuming_reward_metadata(
+    run_rollout: Callable, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(genrm_client, "_GENRM_INITIAL_BACKOFF_SEC", 0.0)
+    clock = iter((10.0, 14.0, 20.0, 22.0))
+    monkeypatch.setattr(genrm_metrics, "monotonic", lambda: next(clock))
+    responses = iter((httpx.Response(503), httpx.Response(200, json={"response": "1"}), httpx.Response(422)))
+    request_paths = []
+
+    def judge_endpoint(request: httpx.Request) -> httpx.Response:
+        request_paths.append(request.url.path)
+        return next(responses)
+
+    transport = httpx.MockTransport(judge_endpoint)
+    client = GenRMClient(service_url="http://judge.test")
+    await client._async_client.aclose()
+    messages = [{"role": "user", "content": "Score this trajectory."}]
+
+    async def generate_group(group: Group) -> Group:
+        score = float(await client.generate(messages))
+        group[0].reward = {"score": score, "_perf_genrm_time": 500.0, "_perf_genrm_calls": 999}
+        with pytest.raises(httpx.HTTPStatusError) as error:
+            await client.chat_completions({"messages": messages})
+        assert error.value.response.status_code == 422
+        return group
+
+    try:
+        async with httpx.AsyncClient(transport=transport) as transport_client:
+            client._async_client = transport_client
+            result = await run_rollout(
+                [[_group(0, (0.0, 2.0), reward_key="score")]], reward_key="score", generate_group=generate_group
+            )
+    finally:
+        client._sync_client.close()
+
+    expected = {
+        "perf/genrm_calls/sum": 2,
+        "perf/genrm_attempts/sum": 3,
+        "perf/genrm_time/sum": 6.0,
+        "perf/genrm_time/mean": 3.0,
+        "perf/genrm_time/max": 4.0,
+    }
+    assert request_paths == ["/generate", "/generate", "/v1/chat/completions"]
+    assert result.output.metrics.items() >= expected.items()
+    assert result.logged_metrics.items() >= expected.items()
+    assert result.output.samples[0][0].reward == {"score": 1.0, "_perf_genrm_time": 500.0, "_perf_genrm_calls": 999}
+    next_window = await run_rollout([[_group(1)]])
+    assert expected.keys().isdisjoint(next_window.logged_metrics)
 
 
 @pytest.mark.parametrize("fully_async", [False, True])

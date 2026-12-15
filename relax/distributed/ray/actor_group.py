@@ -3,7 +3,7 @@
 import os
 import re
 from copy import copy
-from typing import Any
+from typing import Any, Optional
 
 import ray
 from ray.util.placement_group import PlacementGroup
@@ -104,17 +104,13 @@ class RayTrainGroup:
 
         # Select before workers start: TMS preload cannot be switched safely later.
         self._selective_offload_for_weight_sync = False
-        if (
-            self.role == "actor"
-            and self.args.train_backend == "megatron"
-            and getattr(self.args, "use_direct_gpu_weight_sync", False)
-        ):
+        if self.role == "actor" and self.args.train_backend == "megatron" and self.args.use_direct_gpu_weight_sync:
             from relax.backends.megatron.weight_update.utils import validate_actor_weight_retention
 
             reason = validate_actor_weight_retention(
                 self.args,
                 role=self.role,
-                with_ref=bool(getattr(self.args, "kl_coef", 0) or getattr(self.args, "use_kl_loss", False)),
+                with_ref=bool(self.args.kl_coef or self.args.use_kl_loss),
                 with_teacher=bool(self.args.opd_teacher_load),
             )
             if reason is None:
@@ -130,7 +126,7 @@ class RayTrainGroup:
                 logger.info(
                     "Colocate weight-sync overlap: %sselective offload before Actor startup; "
                     "TMS preload disabled. Unsupported receivers will use ordinary selective offload and weight sync.",
-                    "automatically selecting " if not getattr(self.args, "selective_offload", False) else "using ",
+                    "automatically selecting " if not self.args.selective_offload else "using ",
                 )
 
         # Only preload the torch_memory_saver hook when it is actually the offload
@@ -294,9 +290,10 @@ class RayTrainGroup:
 
         self._actor_handlers = []
 
-    def async_train(self, rollout_id):
+    def async_train(self, rollout_id: int, *, trace_headers: Optional[dict[str, str]] = None) -> list:
         """Do one rollout training."""
-        return [actor.train.remote(rollout_id) for actor in self._actor_handlers]
+        kwargs = {"trace_headers": trace_headers} if trace_headers else {}
+        return [actor.train.remote(rollout_id, **kwargs) for actor in self._actor_handlers]
 
     def get_recovery_children(self) -> list[Any]:
         """Owned workers and lock; placement groups belong to the Service."""
@@ -318,31 +315,46 @@ class RayTrainGroup:
         """Compute actor log prob for routing replay."""
         return [actor.compute_actor_log_prob.remote(rollout_id) for actor in self._actor_handlers]
 
-    def train_fully_async(self, rollout_id):
+    def train_fully_async(self, rollout_id: int, *, trace_headers: Optional[dict[str, str]] = None) -> list:
         """Do one rollout training without ref log prob computation."""
-        return [actor.train_async.remote(rollout_id) for actor in self._actor_handlers]
+        kwargs = {"trace_headers": trace_headers} if trace_headers else {}
+        return [actor.train_async.remote(rollout_id, **kwargs) for actor in self._actor_handlers]
 
-    def train_hybrid(self, rollout_id):
+    def train_hybrid(self, rollout_id: int, *, trace_headers: Optional[dict[str, str]] = None) -> list:
         """Hybrid mode: actor handles ref/actor_fwd/adv internally."""
-        return [actor.train_hybrid.remote(rollout_id) for actor in self._actor_handlers]
+        kwargs = {"trace_headers": trace_headers} if trace_headers else {}
+        return [actor.train_hybrid.remote(rollout_id, **kwargs) for actor in self._actor_handlers]
 
     def save_model(self, rollout_id, force_sync=False):
         """Save actor model."""
         ray.get([actor.save_model.remote(rollout_id, force_sync=force_sync) for actor in self._actor_handlers])
 
-    def async_update_weights(self) -> list[ray.ObjectRef]:
-        return [actor.update_weights.remote() for actor in self._actor_handlers]
+    def async_update_weights(
+        self, *, trace_step: int | None = None, trace_headers: dict[str, str] | None = None
+    ) -> list[ray.ObjectRef]:
+        trace_options = {}
+        if trace_step is not None:
+            trace_options["trace_step"] = trace_step
+        if trace_headers:
+            trace_options["trace_headers"] = trace_headers
+        return [actor.update_weights.remote(**trace_options) for actor in self._actor_handlers]
 
     def update_weights(self) -> None:
         """Broadcast weights from rank 0 to all other ranks."""
         ray.get(self.async_update_weights())
 
     def async_update_weights_fully_async(
-        self, rollout_id: int, rollout_only: bool = False, actor_fwd_only: bool = False
+        self,
+        rollout_id: int,
+        rollout_only: bool = False,
+        actor_fwd_only: bool = False,
+        *,
+        trace_headers: dict[str, str] | None = None,
     ) -> list[ray.ObjectRef]:
+        trace_options = {"trace_headers": trace_headers} if trace_headers else {}
         return [
             actor.update_weights_fully_async.remote(
-                rollout_id, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only
+                rollout_id, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, **trace_options
             )
             for actor in self._actor_handlers
         ]

@@ -11,8 +11,10 @@ import aiohttp
 import ray
 
 from relax.backends.sglang.sglang_engine import SGLangEngine
+from relax.core.node_group_affinity import elastic_rollout_enabled
+from relax.distributed.ray.engine_env import finalize_engine_env
 from relax.distributed.ray.multi_engine_manager import MultiEngineManager
-from relax.distributed.ray.placement_group import create_placement_group
+from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S, create_placement_group
 from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from relax.utils.env import Envs
@@ -49,14 +51,13 @@ def _build_teacher_engine_env(args) -> dict[str, str]:
         "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
         "SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
         "SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
-        "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
         "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
         "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
         "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
     }
     if getattr(args, "fp16", False):
         env_vars["SGLANG_MAMBA_CONV_DTYPE"] = "float16"
-    return env_vars
+    return finalize_engine_env(env_vars)
 
 
 @ray.remote
@@ -167,7 +168,8 @@ class TeacherManager(MultiEngineManager):
         if owns_pg:
             pg_tuple = create_placement_group(
                 num_gpus=self.gpus_per_replica,
-                node_group_affinity=getattr(self.args, "enable_affinity", True),
+                node_group_affinity=self.args.enable_affinity,
+                timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(self.args) else None,
             )
         else:
             pg_tuple = self._engine_placements[replica * self.nodes_per_engine][0]
