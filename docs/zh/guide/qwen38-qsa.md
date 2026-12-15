@@ -220,7 +220,7 @@ export RELAX_QWEN38_QSA_FUSED_ATTENTION=0
 
 ### Mixed 几何与文档长度分流
 
-**Mixed 是按单篇文档的 token 长度选择 attention 算子的分流机制，本身不是独立的计算算子。** 当前有两条两段式分流路线（无 Flex 中间分支）：**Flash/Grouped** 和 **Flash/cuDNN**。
+**Mixed 在 CP1 下按单篇文档长度分流。** 短文档使用 Flash，长文档可用 Grouped、CuTe 或 cuDNN PR1765。CuTe 的配置见[可选 CuTe Attention 与静态 CP](#可选-cute-attention-与静态-cp)。下文对比 Grouped 和 cuDNN 两条路线。
 
 第一条路线在短文档走 Flash，长文档走 Grouped（设置 `COMMUNITY_BACKEND=mixed`、`MIXED_LONG_BACKEND=grouped`）。
 
@@ -245,11 +245,12 @@ TP4/8 时，模型投影层会在 TP rank 之间共享 KV 组。TP4 的 6Q/1KV �
 | 路线 | ≤2051 token | ≥2052 token |
 | --- | --- | --- |
 | Flash/Grouped | Flash | Grouped |
+| Flash/CuTe（CP1） | Flash | CuTe |
 | Flash/cuDNN | Flash | cuDNN PR1765 |
 
 2051 = 2048 个选中 token + 最多 3 个因果尾部 token。在这个范围内，不需要丢弃可见历史，因而可用完整的因果 Flash attention。长度按**单篇文档**计算：例如 32K 的 pack 里装了多篇 1K 文档，这些文档仍各自走 Flash。
 
-Grouped 路线的自动 Flash 边界随选择预算变化，为 `4 × 块 ID 列数 + 3`；cuDNN 路线固定要求 512 列块 ID，自动边界为 2051。
+Grouped 和 CuTe 在 CP1 下的自动 Flash 边界随选择预算变化，为 `4 × 块 ID 列数 + 3`；cuDNN 路线固定要求 512 列块 ID，自动边界为 2051。
 
 #### 开启方式
 

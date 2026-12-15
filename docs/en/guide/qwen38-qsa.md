@@ -65,7 +65,8 @@ Model projections / TP-SP-CP layout
        -> flex -> optional fused candidate -> Triton / triton_v2 / triton_v3
                -> otherwise native Flex / optimized BlockMask Flex
        -> id_sparse -> native selected-ID Triton
-                    -> community=mixed -> Flash / Flex / Grouped
+                    -> community=mixed -> Flash / Grouped
+                                       -> Flash / CuTe (CP1)
                                        -> Flash / cuDNN PR1765
 ```
 
@@ -84,7 +85,7 @@ Defaults below refer to the framework, before model/recipe scripts export overri
 | Native selected-ID kernel | Empty community; `MCORE_QSA_SPARSE_BACKEND=id_sparse` | `_relax_native_id_sparse_forward`; opt-in |
 | Mixed composition | `RELAX_QWEN38_QSA_COMMUNITY_BACKEND=mixed`, fused attention off, native backend `id_sparse` | `qsa_community` and `qsa_mixed_ops`; nonempty community selects `id_sparse` by default and rejects a conflicting explicit backend |
 
-The [shared model script][model-script] defaults BlockMask, local-query, replay, fused selector and fused attention **on**; these differ from [environment registry][env] defaults. It disables fused selector when community is nonempty, but does not also disable fused attention. Consequently, setting only community to `mixed` while inheriting fused attention `1` triggers the mixed producer's explicit rejection. Use the complete mixed recipe, or explicitly set the combination below before model construction:
+The [shared model script][model-script] defaults BlockMask, local-query, fused selector and fused attention **on**. The [environment registry][env] enables QSA recompute replay by default. When a community backend is selected, the script disables the fused selector and leaves fused attention enabled by default. Mixed QSA rejects fused attention. Use the complete mixed recipe or set the following values before model construction.
 
 ```bash
 export RELAX_QWEN38_QSA_COMMUNITY_BACKEND=mixed
@@ -106,7 +107,7 @@ This selects the route only; model, frozen-indexer, layout and parallel prerequi
 | Native Flex / BlockMask Flex | GQA via `enable_gqa`; bitset with document IDs and positions; no Relax 12/1 specialization | PyTorch FlexAttention/Torch compilation support required. Optimized BlockMask requires CUDA, nonempty R4 bitset; otherwise native Flex. Small (`S<=4096`) Dynamo compile failures can use dense-masked fallback |
 | Native `id_sparse` Triton | Integer GQA, power-of-two `D<=256`; int32 IDs/positions; positive top-k; ratio divides 32 and is at most 32 | Contiguous CUDA Q/K/V, matching shapes. IDs must be distinct visible complete blocks, fill `min(visible,K)` slots, and use `-1` padding. No explicit dtype whitelist in this prototype; this is not arbitrary-dtype numerical validation |
 | Fused Triton v1 / v2 / v3 | Shared `supports`: CUDA, native `flex`, one selection row, nonempty R4 bitset, `D` in `{64,128,256}`, integer GQA | THD kernel input; non-THD adapter accepts batch 1, otherwise returns to Flex. Plan carries forward/reverse 128-token tiles and optional global `query_ids`. `supports` has no dtype or Blackwell-only whitelist; compilation/numerical portability is separate |
-| Mixed Flash / Flex / Grouped | R4 native IDs, expanded to tokens with document offsets and partial tail; geometry below | CUDA BF16, CP1, frozen Stage-1 indexer and zero indexer loss. Grouped uses BF16 products and FP32 K/V atomic accumulation; do not transfer fused deterministic-backward claims to it |
+| Mixed Flash / Grouped | R4 native IDs, expanded to tokens with document offsets and partial tail; geometry below | CUDA BF16, CP1, frozen Stage-1 indexer and zero indexer loss. Grouped uses BF16 products and FP32 K/V atomic accumulation; do not transfer fused deterministic-backward claims to it |
 | Mixed Flash / cuDNN | R4 int32 IDs, exactly 512 columns per token (2048-token selection budget); geometry below | CUDA BF16; same mixed producer requirements. Long branch imports the optional pinned package; short branch still obeys NV adapter geometry. See NV runtime requirements below |
 
 The [fused v2][v2]/[v3][v3] implementations reuse the base `supports()` and plan. SM103/BF16/D256 tile choices are specializations, not a universal Blackwell requirement. The v3 **shared-dS backward optimization** has narrower guards: SM103, BF16, D256, R4, no local `query_ids`, positive Q/K lengths at most 131072 and bounded int32 addressing. Its workspace policy caps shared scratch at 24 GiB; ineligible inputs or insufficient scratch retain the regular backward. These guards do not prohibit all CP use of v3. See `_can_share_ds` in [v3][v3] and its `shared_backward.py`.
@@ -175,6 +176,7 @@ The framework defaults are `MIXED_LONG_BACKEND=grouped` and `MIXED_FLASH_MAX_LEN
 | Mixed route | Short / long documents | Configurable boundary |
 | --- | --- | --- |
 | Flash/Grouped | At production `K=512`: Flash through 2051, Grouped from 2052 | Automatic Flash limit is **B+3**; explicit Flash limit must be `0..B+3` |
+| Flash/CuTe (CP1) | At `K=512`: Flash through 2051, CuTe from 2052 | Same Flash boundary as Grouped |
 | Flash/cuDNN | At mandatory `K=512`: Flash through 2051, NV from 2052 | Flash limit `-1` resolves to 2051; explicit range 0..2051. `NV_MAX_PACK_TOKENS=0` calls NV once per long document; 0..16384 permits bounded mini-packs |
 
 These are per-document lengths, not concatenated pack sizes. The Grouped composition rebases selections and restores output order. NV constructs a document-local byte mask from native IDs and includes the partial tail. See [Grouped dispatcher][mixed-dispatch], [NV adapter][nv] and `routes.token_routes`. NV wrappers explicitly set Flash maximum to 2051; the table later in this guide lists those recipe values.

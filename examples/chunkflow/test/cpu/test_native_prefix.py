@@ -83,6 +83,7 @@ def native(monkeypatch):
         "QSA_FUSED_SELECTOR",
         "QSA_FUSED_ATTENTION",
         "QSA_CPU_LAYOUT",
+        "QSA_RECOMPUTE_REPLAY",
         "QSA_FIXED_POOL",
         "QSA_TP_SELECTOR",
         "RETAIN_QSA_ATTENTION",
@@ -295,6 +296,10 @@ def test_prefix_rejects_unsupported_modes_before_installing(native, monkeypatch)
     with pytest.raises(NotImplementedError, match="context_parallel_size"):
         install(current, 5)
     current.config.context_parallel_size = 1
+    with monkeypatch.context() as patch:
+        patch.delenv("RELAX_QWEN38_QSA_RECOMPUTE_REPLAY")
+        with pytest.raises(NotImplementedError, match="QSA_RECOMPUTE_REPLAY"):
+            install(current, 5)
     monkeypatch.setenv("RELAX_QWEN38_PLE_STREAMED", "1")
     with pytest.raises(NotImplementedError, match="PLE_STREAMED"):
         install(current, 5)
