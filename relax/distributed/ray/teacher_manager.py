@@ -10,6 +10,7 @@ from time import monotonic
 import aiohttp
 import ray
 
+from relax.backends.sglang.admin_auth import admin_request_headers, get_engine_admin_headers
 from relax.backends.sglang.sglang_engine import SGLangEngine
 from relax.core.node_group_affinity import elastic_rollout_enabled
 from relax.distributed.ray.engine_env import finalize_engine_env
@@ -257,6 +258,8 @@ class SharedTeacherManager:
     def __init__(self, args, manager, urls, *, initial_teacher, teacher_to_adts_id, tp_size):
         self.manager = manager
         self.urls = urls
+        teacher_key = getattr(args, "teacher_sglang_admin_api_key", None)
+        self._admin_headers = admin_request_headers(teacher_key) if teacher_key else get_engine_admin_headers(args)
         self._package_dir = args.opd_teacher_delta_dir
         self._teacher_ids = teacher_to_adts_id
         self._base = teacher_to_adts_id[initial_teacher]
@@ -319,7 +322,9 @@ class SharedTeacherManager:
         endpoint = url.removesuffix("/generate")
         target = self._package_dir if operation == "prepare" else teacher
         payload = control_payload(operation, target, self._tp_size, weight_version=teacher)
-        async with self._session.post(endpoint + "/update_weights_from_tensor", json=payload) as response:
+        async with self._session.post(
+            endpoint + "/update_weights_from_tensor", json=payload, headers=self._admin_headers
+        ) as response:
             response.raise_for_status()
             result = await response.json()
         if not result["success"]:

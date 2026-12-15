@@ -411,7 +411,7 @@ def test_genrm_launch_respects_instance_config(
         (judge / "config.json").write_text(json.dumps({"model_type": judge_type}))
     monkeypatch.setattr(os, "environ", os.environ.copy())
     fields = (
-        "model_path node_rank host port dp_size load_format tokenizer_path enable_return_routed_experts "
+        "model_path node_rank host port dp_size admin_api_key load_format tokenizer_path enable_return_routed_experts "
         "enable_memory_saver enable_weights_cpu_backup engram_config"
     )
     server_args_type = make_dataclass("ServerArgs", [(name, object, None) for name in fields.split()])
@@ -496,7 +496,7 @@ def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_mod
     monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", package)
     monkeypatch.setenv("SGLANG_DSV4_FP4_EXPERTS", "0")
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
-    fields = "model_path node_rank host port dp_size load_format engram_config"
+    fields = "model_path node_rank host port dp_size admin_api_key load_format engram_config"
     monkeypatch.setattr(
         module, "ServerArgs", make_dataclass("ServerArgs", [(name, object, None) for name in fields.split()])
     )
@@ -595,10 +595,11 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
     assert engine.process is process
     effective = http_server.launch_server.call_args.args[0]
-    assert effective.admin_api_key == "genrm-test-key" if admin_auth else not hasattr(effective, "admin_api_key")
-    assert engine._admin_request_kwargs == (
-        {"headers": {"Authorization": "Bearer genrm-test-key"}} if admin_auth else {}
-    )
+    if admin_auth:
+        assert effective.admin_api_key == "genrm-test-key"
+    else:
+        assert effective.admin_api_key and effective.admin_api_key != "genrm-test-key"
+    assert engine._admin_request_kwargs == {"headers": {"Authorization": f"Bearer {effective.admin_api_key}"}}
 
 
 @pytest.fixture
@@ -1407,7 +1408,7 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
     engine = module.SGLangEngine(SimpleNamespace(), 0)
     engine.server_host, engine.server_port = "worker", 8000
     engine._skip_router_registration = True
-    expected = {"admin_api_key": secret, "model_path": "expected"}
+    expected = {"admin_api_key": secret, "api_key": actual_secret, "model_path": "expected"}
     actual = {"api_key": actual_secret, "model_path": "different" if mismatch else "expected"}
     response = Mock()
     response.json.return_value = actual
@@ -1423,7 +1424,7 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
             engine._init_external(expected, ["model_path"])
     assert secret not in caplog.text and actual_secret not in caplog.text
     assert health.call_args.kwargs["api_key"] == secret
-    assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {secret}"}
+    assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {actual_secret}"}
 
 
 @pytest.mark.parametrize("colocate", [True, False])
@@ -1433,7 +1434,6 @@ def test_rollout_and_engine_share_the_launch_key_for_admin_requests(monkeypatch,
     from relax.backends.sglang.admin_auth import get_engine_admin_headers, prepare_rollout_admin_key
 
     module = sglang_engine_module
-    monkeypatch.setattr(module.sglang, "__version__", "1.0.0", raising=False)
     monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
     server_args = {"node_rank": 0, "host": "worker", "port": 8000}
     monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
@@ -1450,6 +1450,10 @@ def test_rollout_and_engine_share_the_launch_key_for_admin_requests(monkeypatch,
     monkeypatch.setattr(module.requests, "get", Mock(return_value=Mock(status_code=200)))
     engine.flush_cache(timeout_s=2)
     assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {key}"}
+
+    # A standalone manager must never forward its generated key to a new external peer.
+    with pytest.raises(ValueError, match="shared SGLang admin key"):
+        engine._configure_admin_auth({}, external=True)
 
 
 @pytest.mark.parametrize("suffix", [".json", ".yaml", ".toml", ".yaml-date"])

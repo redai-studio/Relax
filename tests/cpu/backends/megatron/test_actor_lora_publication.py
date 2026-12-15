@@ -193,8 +193,8 @@ def test_single_rank_actor_fwd_initialization_failure_exits_all_trainers(monkeyp
     assert [call.args for call in manager.set_weight_updating.remote.call_args_list] == [(True,), (False,)]
 
 
-@pytest.mark.parametrize("managed", [False, True])
-def test_manager_assignment_configures_publication_on_every_training_rank(monkeypatch, managed):
+@pytest.mark.parametrize("managed,shared_key", [(False, False), (True, False), (True, True)])
+def test_manager_assignment_configures_publication_on_every_training_rank(monkeypatch, managed, shared_key):
     monkeypatch.setattr(actor_module.ray, "get", lambda value, **kwargs: value)
     config = object() if managed else None
     lock = object()
@@ -215,12 +215,17 @@ def test_manager_assignment_configures_publication_on_every_training_rank(monkey
             offload_rollout=False,
             lora_adapter_mode=True,
         )
+        if shared_key:
+            actor.args._sglang_admin_key_ref = object()
         actor.train_parallel_config = {}
         backend = SimpleNamespace(configure_lora_publication=Mock())
         actor.checkpoint_engine_client = SimpleNamespace(backend=backend)
         actor.set_rollout_manager(manager)
         assert actor._managed_lora_publication is managed
-        assert backend.rollout_admin_headers == {"Authorization": "Bearer unit-test"}
+        if shared_key:
+            manager.get_rollout_admin_headers.remote.assert_not_called()
+        else:
+            assert backend.rollout_admin_headers == {"Authorization": "Bearer unit-test"}
         assert actor._weight_sync_lock is lock
         if managed:
             backend.configure_lora_publication.assert_called_once_with(config, manager)

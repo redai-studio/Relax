@@ -19,7 +19,6 @@ from urllib.parse import quote, urlsplit
 
 import ray
 import requests
-import sglang
 import sglang_router
 from packaging.version import parse
 from requests.exceptions import ConnectTimeout
@@ -591,6 +590,35 @@ class SGLangEngine(RayActor):
         """Check whether this engine has received a SIGTERM eviction signal."""
         return self._evicted.is_set()
 
+    def _configure_admin_auth(self, server_args: dict[str, Any], *, external: bool) -> None:
+        """Configure the same control key for the engine and its HTTP
+        client."""
+        from relax.backends.sglang.admin_auth import (
+            admin_request_headers,
+            get_engine_admin_key,
+            prepare_rollout_admin_key,
+        )
+
+        admin_key = server_args.get("admin_api_key")
+        if getattr(self, "_weight_versioned_hicache", False):
+            from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
+
+            hicache_key = load_hicache_admin_key()
+            if admin_key not in (None, hicache_key):
+                raise ValueError("Versioned HiCache requires a shared admin API key")
+            admin_key = hicache_key
+        elif external and getattr(self.args, "_sglang_admin_key_generated", False):
+            raise ValueError("External engines require a shared SGLang admin key configured before training")
+        elif not admin_key:
+            if not external:
+                prepare_rollout_admin_key(self.args)
+            admin_key = get_engine_admin_key(self.args)
+        if admin_key:
+            server_args["admin_api_key"] = admin_key
+            self._admin_request_kwargs = {"headers": admin_request_headers(admin_key)}
+        else:
+            self._admin_request_kwargs = {}
+
     def init(
         self,
         dist_init_addr,
@@ -700,31 +728,7 @@ class SGLangEngine(RayActor):
                 # Mooncake converts this field with str(), including YAML/TOML dates.
                 normalized_cache_config["extra_backend_tag"] = str(normalized_cache_config["extra_backend_tag"])
             server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
-        admin_key = server_args_dict.get("admin_api_key")
-        if self._weight_versioned_hicache:
-            from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
-
-            admin_key = load_hicache_admin_key()
-            if server_args_dict.get("admin_api_key") not in (None, admin_key):
-                raise ValueError("Versioned HiCache requires a shared admin API key")
-        elif not admin_key and parse(getattr(sglang, "__version__", "0")).major >= 1:
-            if not external:
-                from relax.backends.sglang.admin_auth import prepare_rollout_admin_key
-
-                prepare_rollout_admin_key(self.args)
-                admin_key = getattr(self.args, "_rollout_admin_key", None)
-            else:
-                admin_key = os.environ.get("SGLANG_ADMIN_API_KEY")
-        self._admin_request_kwargs = {}
-        if admin_key:
-            from relax.backends.sglang.admin_auth import admin_request_headers
-
-            server_args_dict["admin_api_key"] = admin_key
-            self._admin_request_kwargs = {"headers": admin_request_headers(admin_key)}
-        if not self._admin_request_kwargs:
-            from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_auth
-
-            self._admin_request_kwargs = get_turbo_admin_auth(self.args, server_args_dict)
+        self._configure_admin_auth(server_args_dict, external=external)
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
@@ -787,7 +791,14 @@ class SGLangEngine(RayActor):
     def _init_external(self, expect_server_args, external_engine_need_check_fields, timeout: float = 300):
         logger.info(f"Use external SGLang engine (rank={self.rank})")
 
-        api_key = expect_server_args.get("admin_api_key") or expect_server_args.get("api_key")
+        control_key = (
+            expect_server_args.get("admin_api_key")
+            or os.getenv("SGLANG_ADMIN_API_KEY")
+            or expect_server_args.get("api_key")
+        )
+        # /get_server_info is a normal API endpoint even when the admin
+        # credential differs from the client key used for generation.
+        api_key = expect_server_args.get("api_key")
         request_kwargs = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
 
         def _get_actual_server_args():
@@ -807,7 +818,7 @@ class SGLangEngine(RayActor):
 
         _wait_server_healthy(
             base_url=f"http://{self.server_host}:{self.server_port}",
-            api_key=api_key,
+            api_key=control_key,
             is_process_alive=lambda: True,
             timeout=timeout,
         )
@@ -2043,9 +2054,7 @@ class GenRMEngine(SGLangEngine):
             base_gpu_id=self.base_gpu_id,
         )
 
-        from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_auth
-
-        self._admin_request_kwargs = get_turbo_admin_auth(self.args, server_args_dict)
+        self._configure_admin_auth(server_args_dict, external=self.args.rollout_external)
 
         self.node_rank = server_args_dict["node_rank"]
         self.server_host = server_args_dict["host"]  # with [] if ipv6
@@ -2353,7 +2362,7 @@ def _compute_genrm_server_args(
                 f"installed SGLang; dropping."
             )
             continue
-        if key in kwargs and kwargs[key] != value:
+        if key not in ("admin_api_key", "api_key") and key in kwargs and kwargs[key] != value:
             logger.info(f"genrm_engine_config: overriding {key}={kwargs[key]} -> {value} (rank={rank})")
         kwargs[key] = value
         unused_keys.discard(key)
@@ -2495,7 +2504,7 @@ def _compute_server_args(
     # Applied after base args so they take highest priority.
     if sglang_overrides:
         for key, value in sglang_overrides.items():
-            if key in kwargs:
+            if key in kwargs and key not in ("admin_api_key", "api_key"):
                 logger.info(f"sglang_overrides: overriding {key}={kwargs[key]} -> {value} (rank={rank})")
             kwargs[key] = value
             unused_keys.discard(key)
