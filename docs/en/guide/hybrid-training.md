@@ -250,3 +250,4 @@ Related docs:
 - [Fully Async Training Pipeline](./fully-async-training.md) — the streaming-data engine hybrid borrows
 - [Architecture](./architecture.md) — overview of Relax's service layering
 - [Update Weights Pipeline](./update-weights-pipeline.md) — how `UpdateWeightFromTensor` and DCS differ
+- [Shard P2P Weight Sync](./shard-p2p-weight-sync.md) — accelerate Hybrid (DCS) Actor → Rollout weight sync with `--use-shard-p2p-weight-sync`

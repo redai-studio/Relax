@@ -278,8 +278,8 @@ Internal flow of `update_weights_for_rollout` (`DeviceDirectBackend`):
 1. **Pause Rollout inference**: HTTP request to SGLang engine `/pause_generation`
 2. **Flush KV Cache**: HTTP request `/flush_cache`
 3. **Distribute weights**:
-   - **Non-expert parameters**: `all_gather` TP shards → full parameters, then PP source rank broadcasts to Rollout (HF format) and ActorFwd/Reference (raw format)
-   - **Expert parameters**: additional EP `all_gather`, then same as above
+   - **Default native path**: `all_gather` TP shards for non-expert parameters (plus EP `all_gather` for experts), then PP source ranks broadcast to Rollout (HF format) and ActorFwd/Reference (raw format)
+   - **Optional Shard P2P direct transfer (`--use-shard-p2p-weight-sync`)**: For CUDA Megatron + Bridge runs, Actor → Rollout can stream overlapping shards directly via fixed double-buffered NIXL RDMA + intra-node Host-IPC Relay (live-GPU zero-H2D, SGLang DP Attention supported) without full-parameter AllGather and broadcast, while ActorFwd/Reference remain on the native path. See [Shard P2P Weight Sync](./shard-p2p-weight-sync.md)
 4. **Resume Rollout inference**: HTTP request `/continue_generation`
 
 #### Actor → ActorFwd/Reference
