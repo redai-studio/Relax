@@ -32,6 +32,7 @@ def test_checkpoint_sender_uses_effective_rollout_quantization(monkeypatch, tmp_
     actor.args = SimpleNamespace(
         sglang_json_model_override_args=None if overrides is None else json.dumps(overrides),
         sglang_hf_checkpoint=None,
+        sglang_dtype="bfloat16",
         hf_checkpoint=str(tmp_path),
         coordinator_url="http://coordinator.test",
         model_name="test-model",
@@ -53,7 +54,11 @@ def test_checkpoint_sender_uses_effective_rollout_quantization(monkeypatch, tmp_
 
     actual = actor._create_checkpoint_engine_client("actor")
 
-    expected = checkpoint_quantization if overrides is None else overrides["quantization_config"]
+    expected = (
+        {**checkpoint_quantization, "_sglang_receivers": [{"dtype": "bfloat16"}]}
+        if overrides is None
+        else overrides["quantization_config"]
+    )
     assert actual is client.return_value
     assert client.call_args.kwargs["quantization_config"] == expected
 

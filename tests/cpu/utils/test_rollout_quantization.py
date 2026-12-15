@@ -120,6 +120,7 @@ def quantization_args(tmp_path):
     return Namespace(
         hf_checkpoint=str(checkpoint),
         sglang_hf_checkpoint=None,
+        sglang_dtype="auto",
         sglang_json_model_override_args=None,
         sglang_config=None,
         sglang_quantization=None,
@@ -188,6 +189,7 @@ def test_rollout_quantization_matches_receiver_text_config(
         [("receiver", str(path), json.dumps(overrides), requested_quantization)],
     )
     assert (actual["quant_method"] if actual else None) == receiver.quantization == ("fp8" if keeps_fp8 else None)
+    expected["_sglang_receivers"] = [{"dtype": str(receiver.dtype).removeprefix("torch.")}]
     assert actual == (expected if keeps_fp8 else None)
 
 
@@ -257,4 +259,5 @@ def test_receiver_mode_names_preserve_dense_block_fp8_layout(quantization_args, 
     actual = resolve_receiver_quantization_config(
         quantization_args, SimpleNamespace(), [("receiver", str(path), None, method)]
     )
+    expected["_sglang_receivers"] = [{"dtype": str(receiver.dtype).removeprefix("torch.")}]
     assert actual == expected
