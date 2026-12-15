@@ -111,6 +111,7 @@ def test_mimo_empty_think_mask_preserves_nonempty_reasoning_and_rendered_text(mi
         (False, {"enable_thinking": True}, True),
         (True, {"enable_thinking": False}, False),
         (False, {"thinking": True}, True),
+        (False, {"thinking_mode": "thinking"}, True),
         (True, {"thinking_mode": "chat"}, False),
     ],
 )
