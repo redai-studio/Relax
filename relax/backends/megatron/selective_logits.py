@@ -3,9 +3,13 @@
 """CPU-owned selection plans for chunked SFT heads (not vocabulary pruning)."""
 
 from argparse import Namespace
+from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
+
+from relax.utils.env import Envs
+from relax.utils.sft_utils import align_sample_mask
 
 
 def supports_selective_head_rows(output_layer: torch.nn.Module) -> bool:
@@ -16,6 +20,22 @@ def supports_selective_head_rows(output_layer: torch.nn.Module) -> bool:
     except ImportError:
         return True  # Older Megatron builds do not have this output head.
     return not isinstance(output_layer, TELMHeadColumnParallelLinear)
+
+
+def plan_sft_rows(batch: dict, args: Namespace, cp_size: int, cp_rank: int, *, packed_on_cpu: bool) -> None:
+    """Use the masks available on the host.
+
+    Never read masks back from an accelerator.
+    """
+    # CPU packing already aligned the masks. Device packing retains the raw CPU copy.
+    if not packed_on_cpu and batch.get("selective_loss_masks_cpu") is None:
+        return
+    if cp_size > 1:
+        prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, masks_aligned=packed_on_cpu)
+    elif packed_on_cpu:
+        prepare_selective_logits(batch, args)
+    else:
+        prepare_selective_logits_from_cpu_masks(batch, args)
 
 
 def prepare_selective_logits(batch: dict, args: Namespace) -> None:
@@ -55,8 +75,6 @@ def prepare_selective_logits_from_cpu_masks(batch: dict, args: Namespace) -> Non
     training."""
     from copy import copy
 
-    from relax.utils.sft_utils import align_loss_mask_for_sft
-
     packed = batch["packed_seq_params"]
     cpu_packed = copy(packed)
     cpu_packed.cu_seqlens_q = torch.tensor(packed.cu_seqlens_q_cpu, dtype=torch.int32)
@@ -69,8 +87,7 @@ def prepare_selective_logits_from_cpu_masks(batch: dict, args: Namespace) -> Non
     for i, (mask, total, response) in enumerate(samples):
         if mask.device.type != "cpu":
             raise ValueError("Selective logits masks must stay on CPU")
-        if not pre_shifted and total == response:
-            mask = align_loss_mask_for_sft(mask)
+        mask = align_sample_mask(mask, total, response, pre_shifted)
         masks.append(mask)
         if total != response:
             mask = F.pad(mask, (total - response - 1, 1))
@@ -96,7 +113,6 @@ def prepare_selective_logits_zigzag(
     """Plan CP-local head rows using CPU masks and the model's document
     boundaries."""
     from relax.utils.data import zigzag
-    from relax.utils.sft_utils import align_loss_mask_for_sft
 
     from .cp_utils import _slice_loss_mask_with_cp
 
@@ -113,8 +129,8 @@ def prepare_selective_logits_zigzag(
     for i, (mask, total, response, padded) in enumerate(samples):
         if mask.device.type != "cpu":
             raise ValueError("Selective logits plans must be prepared on CPU")
-        if not masks_aligned and total == response:
-            mask = align_loss_mask_for_sft(mask)
+        if not masks_aligned:
+            mask = align_sample_mask(mask, total, response, pre_shifted=False)
         local_mask = _slice_loss_mask_with_cp(mask, total, response, "thd", None, padded, cp_size, cp_rank)
         main_rows.append((local_mask.numel(), local_mask.nonzero(as_tuple=True)[0]))
         if not mtp_depth:
@@ -136,3 +152,27 @@ def prepare_selective_logits_zigzag(
     packed.relax_sft_selective_mtp_rows = tuple(torch.cat(parts).nonzero(as_tuple=True)[0] for parts in mtp_masks)
     packed.relax_sft_selective_full_rows = offsets[-1] // cp_size
     packed.relax_sft_selective_mtp_cp_size = cp_size
+
+
+def main_head_rows(batch: dict, lm_head_forward: Callable) -> list[tuple[int, torch.Tensor]] | None:
+    """Use the batch plan only with the head and CP group it was prepared
+    for."""
+    from megatron.core import mpu
+
+    plans = batch.get("selective_logit_rows")
+    cp_size = batch.get("dynamic_cp_size") or mpu.get_context_parallel_world_size()
+    if batch.get("selective_logit_rows_cp_size", 1) != cp_size:
+        return None
+    if not getattr(lm_head_forward, "_relax_supports_selective_rows", True):
+        return None
+    if plans and cp_size == 1 and Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
+        # Multimodal expansion can change which rows the final mask supervises.
+        coverage = []
+        for mask, (full_rows, indices) in zip(batch["loss_masks"], plans, strict=True):
+            flat = mask.reshape(-1)
+            if flat.numel() != full_rows or flat.device != indices.device:
+                raise ValueError("Selective SFT logits metadata does not match the loss mask")
+            kept = torch.zeros_like(flat, dtype=torch.bool).index_fill_(0, indices, True)
+            coverage.append(((flat == 0) | kept).all())
+        torch._assert_async(torch.stack(coverage).all(), "Selective SFT logits omit supervised rows")
+    return plans

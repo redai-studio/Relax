@@ -72,6 +72,7 @@ from .score_centering import (
     build_score_centering_context,
     get_score_centering_batch,
 )
+from .selective_logits import main_head_rows
 
 
 def normalize_reduced_loss_metrics(keys: list[str], values: list[float]) -> dict[str, float]:
@@ -144,7 +145,8 @@ def get_responses(
     raw_score_centering = (
         not apply_temperature and algorithm is not None and algorithm.policy_loss_fn == "score_centering"
     )
-    if raw_score_centering or should_use_sft_chunked(args):
+    deferred_projection = raw_score_centering or should_use_sft_chunked(args)
+    if deferred_projection:
         assert logits.dtype in (torch.float32, torch.bfloat16, torch.float16), f"{logits.dtype}"
     else:
         assert logits.dtype == torch.float32, f"{logits.dtype}"
@@ -247,7 +249,7 @@ def get_responses(
             seq_start += total_length
 
         # Chunked SFT passes hidden states here and applies temperature after projection.
-        if apply_temperature and args.rollout_temperature != 1.0 and not should_use_sft_chunked(args):
+        if apply_temperature and args.rollout_temperature != 1.0 and not deferred_projection:
             logits_chunk = logits_chunk / args.rollout_temperature
 
         yield logits_chunk, tokens_chunk
@@ -411,6 +413,72 @@ def _chunked_sft_log_probs(
     return torch.cat(log_probs, dim=0)
 
 
+def _score_sft_responses(
+    responses: Iterator[tuple[torch.Tensor, torch.Tensor]],
+    args: Namespace,
+    lm_head_forward: Callable,
+    tp_group: dist.ProcessGroup | None,
+    selective_logit_rows: list[tuple[int, torch.Tensor]] | None,
+    gather_topk_token_ids: list[torch.Tensor] | None,
+) -> dict[str, list[torch.Tensor]]:
+    """Project supervised rows, then return log probabilities in the original
+    sample layout."""
+    unfused_wgrad = getattr(lm_head_forward, "_relax_unfused_head_wgrad", False)
+    if args.recompute_loss_function and not unfused_wgrad:
+        if not args.recompute_loss_function_use_reentrant:
+            raise ValueError("Chunked SFT recomputation requires reentrant checkpointing to preserve main_grad")
+        if getattr(args, "overlap_grad_reduce", False) and not getattr(
+            lm_head_forward, "_relax_chunked_grad_overlap_safe", False
+        ):
+            raise ValueError("Chunked SFT recomputation requires deferred head-bucket sync for gradient overlap")
+        if getattr(args, "defer_embedding_wgrad_compute", False):
+            raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off")
+    sft_chunk_size = args.sft_logits_chunk_size
+    if sft_chunk_size <= 0:
+        sft_chunk_size = 1024
+
+    res = {"log_probs": []}
+    if gather_topk_token_ids is not None:
+        res["topk_log_probs"] = []
+    if not Envs.RELAX_SFT_SELECTIVE_LOGITS:
+        selective_logit_rows = None
+    for sample_idx, (hidden, tokens) in enumerate(responses):
+        full_rows = hidden.size(0)
+        selected_rows = None
+        dummy_row = False
+        if selective_logit_rows is not None:
+            expected_rows, indices = selective_logit_rows[sample_idx]
+            if expected_rows != full_rows:
+                raise ValueError("Selective logits metadata does not match response length")
+            dummy_row = indices.numel() == 0 and full_rows > 0 and gather_topk_token_ids is None
+            if dummy_row:
+                # Keep TP collectives and weight-gradient hooks active on fully masked shards.
+                hidden, tokens = hidden[:1], tokens.new_zeros(1)
+            elif 0 < indices.numel() < full_rows:
+                selected_rows = indices
+                hidden = hidden.index_select(0, indices)
+                tokens = tokens.index_select(0, indices)
+
+        record_head_rows("lm", hidden.size(0))
+        log_prob = _chunked_sft_log_probs(
+            hidden,
+            tokens,
+            args=args,
+            lm_head_forward=lm_head_forward,
+            tp_group=tp_group,
+            chunk_size=sft_chunk_size,
+            unfused_wgrad=unfused_wgrad,
+        )
+        if dummy_row:
+            log_prob = log_prob.new_zeros(full_rows) + log_prob.sum() * 0
+        elif selected_rows is not None:
+            log_prob = log_prob.new_zeros(full_rows).index_copy(0, selected_rows, log_prob)
+        res["log_probs"].append(log_prob)
+        if gather_topk_token_ids is not None:
+            res["topk_log_probs"].append(compute_opd_topk_log_probs(hidden, gather_topk_token_ids, sample_idx))
+    return res
+
+
 def get_log_probs_and_entropy(
     logits: torch.Tensor,
     *,
@@ -524,23 +592,6 @@ def get_log_probs_and_entropy(
             dynamic_cp_size=dynamic_cp_size,
             dynamic_cp_rank=dynamic_cp_rank,
         )
-    if lm_head_forward is not None and not is_score_centering:
-        assert not with_entropy and not with_topk, (
-            "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."
-        )
-        unfused_wgrad = getattr(lm_head_forward, "_relax_unfused_head_wgrad", False)
-        if args.recompute_loss_function and not unfused_wgrad:
-            if not args.recompute_loss_function_use_reentrant:
-                raise ValueError("Chunked SFT recomputation requires reentrant checkpointing to preserve main_grad")
-            if getattr(args, "overlap_grad_reduce", False) and not getattr(
-                lm_head_forward, "_relax_chunked_grad_overlap_safe", False
-            ):
-                raise ValueError("Chunked SFT recomputation requires deferred head-bucket sync for gradient overlap")
-            if getattr(args, "defer_embedding_wgrad_compute", False):
-                raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off")
-        sft_chunk_size = args.sft_logits_chunk_size
-        if sft_chunk_size <= 0:
-            sft_chunk_size = 1024
     resolved_topk_k = topk_k if topk_k is not None else args.opd_log_prob_top_k
     tp_group = mpu.get_tensor_model_parallel_group()
 
@@ -579,43 +630,12 @@ def get_log_probs_and_entropy(
             lm_head_forward=lm_head_forward,
         )
     elif lm_head_forward is not None:
-        res = {"log_probs": []}
-        if gather_topk_token_ids is not None:
-            res["topk_log_probs"] = []
-        for sample_idx, (hidden, tokens) in enumerate(responses):
-            full_rows = hidden.size(0)
-            selected_rows = None
-            dummy_row = False
-            if Envs.RELAX_SFT_SELECTIVE_LOGITS and selective_logit_rows is not None:
-                expected_rows, indices = selective_logit_rows[sample_idx]
-                if expected_rows != full_rows:
-                    raise ValueError("Selective logits metadata does not match response length")
-                dummy_row = indices.numel() == 0 and full_rows > 0 and gather_topk_token_ids is None
-                if dummy_row:
-                    # Keep TP collectives and weight-gradient hooks active on fully masked shards.
-                    hidden, tokens = hidden[:1], tokens.new_zeros(1)
-                elif 0 < indices.numel() < full_rows:
-                    selected_rows = indices
-                    hidden = hidden.index_select(0, indices)
-                    tokens = tokens.index_select(0, indices)
-
-            record_head_rows("lm", hidden.size(0))
-            log_prob = _chunked_sft_log_probs(
-                hidden,
-                tokens,
-                args=args,
-                lm_head_forward=lm_head_forward,
-                tp_group=tp_group,
-                chunk_size=sft_chunk_size,
-                unfused_wgrad=unfused_wgrad,
-            )
-            if dummy_row:
-                log_prob = log_prob.new_zeros(full_rows) + log_prob.sum() * 0
-            elif selected_rows is not None:
-                log_prob = log_prob.new_zeros(full_rows).index_copy(0, selected_rows, log_prob)
-            res["log_probs"].append(log_prob)
-            if gather_topk_token_ids is not None:
-                res["topk_log_probs"].append(compute_opd_topk_log_probs(hidden, gather_topk_token_ids, sample_idx))
+        assert not with_entropy and not with_topk, (
+            "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."
+        )
+        res = _score_sft_responses(
+            responses, args, lm_head_forward, tp_group, selective_logit_rows, gather_topk_token_ids
+        )
     else:
         res = {"log_probs": []}
         if with_entropy:
@@ -1856,23 +1876,7 @@ def sft_loss_function_chunked(
     With sequence parallelism, forward_step gathers the full sequence before
     passing [B, S, H] hidden states and the original output_layer.forward.
     """
-    plans = batch.get("selective_logit_rows")
-    cp_size = batch.get("dynamic_cp_size") or mpu.get_context_parallel_world_size()
-    if batch.get("selective_logit_rows_cp_size", 1) != cp_size or not getattr(
-        lm_head_forward, "_relax_supports_selective_rows", True
-    ):
-        plans = None
-    if plans and cp_size == 1 and Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
-        # Compare the CPU-built plan against the actual supervision mask
-        # after multimodal expansion and alignment.
-        coverage = []
-        for mask, (full_rows, indices) in zip(batch["loss_masks"], plans, strict=True):
-            flat = mask.reshape(-1)
-            if flat.numel() != full_rows or flat.device != indices.device:
-                raise ValueError("Selective SFT logits metadata does not match the loss mask")
-            kept = torch.zeros_like(flat, dtype=torch.bool).index_fill_(0, indices, True)
-            coverage.append(((flat == 0) | kept).all())
-        torch._assert_async(torch.stack(coverage).all(), "Selective SFT logits omit supervised rows")
+    plans = main_head_rows(batch, lm_head_forward)
 
     if not getattr(args, "_qwen_fused_head", False) or not getattr(
         lm_head_forward, "_relax_supports_fused_head", True
