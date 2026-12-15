@@ -1823,6 +1823,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--agentic-session-shard-count",
+                type=int,
+                default=None,
+                help=(
+                    "SessionShard and Serve replica count. When set, requires exactly one Shard per alive GPU "
+                    "worker and verifies node coverage. If unset, preserves the legacy 16-Shard SPREAD placement."
+                ),
+            )
+            parser.add_argument(
                 "--agentic-runtime-groups",
                 type=int,
                 default=None,
@@ -3712,6 +3721,9 @@ def _validate_agentic_rollout_args(args) -> None:
             raise ValueError(f"--agent-env entry must include a non-empty key, got {item!r}.")
         if key.startswith("RELAX_"):
             raise ValueError(f"--agent-env does not allow reserved key {key!r}.")
+    shard_count = getattr(args, "agentic_session_shard_count", None)
+    if shard_count is not None and shard_count <= 0:
+        raise ValueError("--agentic-session-shard-count must be > 0.")
     runtime_groups = args.agentic_runtime_groups
     if runtime_groups is not None:
         prepare_groups = args.agentic_prepare_groups

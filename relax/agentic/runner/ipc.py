@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import copy
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -51,8 +52,8 @@ _LAUNCHER_BOOTSTRAP_TIMEOUT_SECONDS = 30.0
 # Wire-format version shared by LauncherClient and the daemon. A mismatch is a
 # hard compatibility break and must be rolled out atomically.
 _LAUNCHER_PROTOCOL_VERSION = 3
-# Keep explicit-ACK connections separate from already running receipt-aware daemons.
-_LAUNCHER_IMPLEMENTATION_REVISION = "resource-release-ack-v3"
+# Older daemons cannot confirm that a failed supervisor spawn never ran the agent.
+_LAUNCHER_IMPLEMENTATION_REVISION = "spawn-status-v3"
 # Four-byte network-order length prefix. Changing it makes every existing
 # launcher connection undecodable.
 _LAUNCHER_MESSAGE_SIZE = struct.Struct("!I")
@@ -75,6 +76,10 @@ class AgentExecutionError(RuntimeError):
 
 class LauncherProtocolError(RuntimeError):
     """The node-local launcher returned an invalid message."""
+
+
+class SupervisorSpawnUnavailable(RuntimeError):
+    """EAGAIN before the launcher could send the command to a supervisor."""
 
 
 def _encode_launcher_message(payload: Mapping[str, Any]) -> bytes:
@@ -225,6 +230,8 @@ class LauncherClient:
             response = await _read_launcher_message(reader)
             error = response.get("error")
             if isinstance(error, str):
+                if response == {"error": error, "code": "supervisor_spawn_eagain"}:
+                    raise SupervisorSpawnUnavailable(error)
                 raise RuntimeError(error)
             if response != {"op": "started"}:
                 raise LauncherProtocolError(f"launcher expected a started message, got {response!r}")
@@ -596,13 +603,18 @@ class ManagedAgentProcess:
                 mark_agentic_event(process_events, "managed_launch_start_at")
                 mark_agentic_event(process_events, "managed_process_start_at")
                 launch_attempted = True
-                self._process = await self._launcher.launch(
-                    command=self._spec.command,
-                    cwd=self._spec.cwd,
-                    env=env,
-                    log_path=str(log_path),
-                    session_dir=session_dir,
-                )
+                try:
+                    self._process = await self._launcher.launch(
+                        command=self._spec.command,
+                        cwd=self._spec.cwd,
+                        env=env,
+                        log_path=str(log_path),
+                        session_dir=session_dir,
+                    )
+                except SupervisorSpawnUnavailable:
+                    # No agent could have acquired resources or written a receipt.
+                    self.resource_released = True
+                    raise
                 mark_agentic_event(process_events, "managed_process_spawn_return_at")
                 mark_agentic_event(process_events, "managed_launch_return_at")
                 self._launch_finished.set()
@@ -965,8 +977,10 @@ class _SessionSupervisor:
             process.stdin.close()
             _cleanup_session_dir(Path(request["session_dir"]))
             raise
-        except OSError:
+        except OSError as error:
             _cleanup_session_dir(Path(request["session_dir"]))
+            if error.errno == errno.EAGAIN:
+                raise SupervisorSpawnUnavailable(str(error)) from error
             raise
         try:
             process.stdin.write((json.dumps(request) + "\n").encode())
@@ -1143,7 +1157,10 @@ async def _handle_launcher_client(reader: asyncio.StreamReader, writer: asyncio.
         pass
     except Exception as error:
         try:
-            await _write_launcher_message(writer, {"error": str(error)})
+            response = {"error": str(error)}
+            if isinstance(error, SupervisorSpawnUnavailable):
+                response["code"] = "supervisor_spawn_eagain"
+            await _write_launcher_message(writer, response)
         except (BrokenPipeError, ConnectionResetError):
             pass
     finally:

@@ -79,7 +79,12 @@ def test_session_export_compacts_incrementally_before_publishing(observe, failur
 
     shard._build_sample, shard._export_payload = build_sample, compact
     shard._trajectory_recorder = NS(next_sample_export_id=lambda: len(payloads), record=record)
-    session = NS(forest=forest, group=NS(group_id="g", rollout_mode="train"), observation=NS())
+    session = NS(
+        forest=forest,
+        group=NS(group_id="g", rollout_mode="train"),
+        observation=NS(),
+        result_session_id="original-session",
+    )
     records = tuple({"name": str(i), "metadata": {"export": i}, "messages": messages} for i in range(4))
     if failure == "validation":
         records[1]["messages"] = [{"role": "assistant", "content": "uncommitted"}]
@@ -101,6 +106,7 @@ def test_session_export_compacts_incrementally_before_publishing(observe, failur
     else:
         transport = export()
         assert len(transport.exports) == 4
+        assert all(row["sample_payload"]["session_id"] == "original-session" for row in transport.exports)
         assert session.observation.export_ids == list(range(4))
         assert [row["metadata"]["export"] for row in recorded] == (list(range(4)) if observe else [])
 

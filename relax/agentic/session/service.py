@@ -26,25 +26,32 @@ import ray
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from ray import serve
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from starlette.requests import ClientDisconnect
 
 from relax.agentic import AGENTIC_CHAT_API_ROUTE_PREFIX, AGENTIC_CHAT_API_SERVICE_NAME
 from relax.agentic.inventory import session_sampling_config
 from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder, shard_generation_args
 from relax.agentic.pipeline import (
+    MissingSessionResourceReceipt,
+    RecoverableSessionFailure,
     RuntimeGroupError,
     SessionExportTransport,
     SessionGroupProgress,
     SessionShardProgress,
     SessionSpec,
     TrainingFieldArtifact,
+    UnconfirmedPrefillTransport,
+    UnconfirmedSessionResources,
 )
 from relax.agentic.pipeline.runtime import (
     BackendContextLengthExceededError,
     SGLangBackendAdapter,
     finish_before_cancellation,
+    is_unconfirmed_pd_transport,
 )
 from relax.agentic.profile import (
+    TRACE_KEY,
     agentic_trace_events,
     mark_agentic_event,
     mark_agentic_event_once,
@@ -55,6 +62,7 @@ from relax.agentic.runner import (
     ManagedAgentLauncher,
     ManagedAgentProcess,
     SessionInput,
+    SupervisorSpawnUnavailable,
     load_agent_app_spec_from_args,
 )
 from relax.agentic.session.admission import compute_reservation_tokens
@@ -88,10 +96,10 @@ from relax.utils.logging_utils import get_logger
 # Stable actor-name prefix embedded in opaque Session route tokens. Renaming it
 # invalidates every live token and therefore requires a fleet-wide restart.
 AGENTIC_SESSION_SHARD_NAME_PREFIX = "agentic_session_shard"
-# Fixed fleet topology: one Serve replica per Session Shard.
-# Changing it alters Ray placement and Serve capacity and requires an
-# explicit deployment-level validation.
+# Legacy fleet topology for callers that do not configure a Shard count.
 _DEFAULT_SESSION_SHARD_COUNT = 16
+_SESSION_SHARD_NUM_CPUS = 0.25
+_SESSION_SHARD_STARTUP_TIMEOUT_S = 180.0
 # Per-replica transport admission ceiling for agentic chat requests. Keep this
 # wider than expected concurrent and pre-lease IR fanout so Ray Serve admission
 # does not participate in Session first-request barriers. Runtime residency and
@@ -139,6 +147,7 @@ _TAKEN = object()
 app = FastAPI()
 logger = get_logger(__name__)
 _DEPLOYED_ADMISSION_COORDINATOR: Optional[Any] = None
+_DEPLOYED_SESSION_SHARDS: Optional[Tuple[Any, ...]] = None
 
 
 def agentic_session_shard_name(index: int) -> str:
@@ -1387,7 +1396,7 @@ class GroupOwnership(Enum):
     RUNTIME = auto()
 
 
-_SessionResultPayload = SessionExportTransport | RuntimeGroupError | None
+_SessionResultPayload = SessionExportTransport | RuntimeGroupError | RecoverableSessionFailure | None
 
 
 @dataclass(eq=False)
@@ -1543,8 +1552,18 @@ class _SessionRecord:
     lora_binding: Optional[VersionIdentity] = None
     lora_bind_task: Optional[asyncio.Task] = None
     observation: SessionObservation | None = None
+    previous_observation_cleanup: asyncio.Task[None] | None = None
     first_ir_ready: asyncio.Event = field(default_factory=asyncio.Event)
     replay: ReplayHoldings = field(default_factory=ReplayHoldings)
+    restart_spec: SessionSpec | None = None
+    original_session_id: str | None = None
+    retry_count: int = 0
+    retrying: bool = False
+    process_released: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def result_session_id(self) -> str:
+        return self.original_session_id or self.session_id
 
     @property
     def interrupted(self) -> bool:
@@ -1589,6 +1608,7 @@ class AgenticSessionShard:
         self._lora_pending_releases: set[SessionKey] = set()
         self._lora_release_lock = asyncio.Lock()
         self._train_generation_open = False
+        self._train_rollout_id = 0
         self._generation_gate_lock = asyncio.Lock()
         self._agent_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._pending_backend_cleanups: dict[str, _SessionRecord] = {}
@@ -1900,6 +1920,8 @@ class AgenticSessionShard:
                 session = self._session_records[session_id]
                 sample_position = tuple(group.result_cells).index(session_id)
                 session.session_sampling_params = self._session_sampling_params(session_spec, sample_position)
+                if group.rollout_mode == "train" and self.args.fully_async and self._lora_runtime is None:
+                    session.restart_spec = session_spec
                 session.forest = SessionForest.create_empty(
                     session_id=session.session_id,
                     group_index=session_spec.group_index,
@@ -1942,13 +1964,15 @@ class AgenticSessionShard:
         observation = session.observation
         if observation is None:
             return
-        if session.resources is not None:
-            process = session.resources.process
-            observation.active_ms = getattr(process, "active_ms", observation.active_ms)
-            observation.log_ref = getattr(process, "observation_log_ref", None)
+        # The replacement may finish before the first attempt's backend drains.
+        # Delay only the terminal snapshot so it includes late calls and diagnostics.
+        previous = session.previous_observation_cleanup
+        if fields.get("is_terminal") and previous is not None and not previous.done():
+            previous.add_done_callback(lambda _: self._observe_session(session, stage, status, **fields))
+            return
         self._trajectory_recorder.record_session(
             observation,
-            session_id=session.session_id,
+            session_id=session.result_session_id,
             group_id=session.group.group_id,
             rollout_mode=session.group.rollout_mode,
             rollout_id=session.rollout_id if session.group.ownership is GroupOwnership.RUNTIME else None,
@@ -2033,7 +2057,7 @@ class AgenticSessionShard:
                     or group.ownership is not GroupOwnership.RUNTIME
                     or group.leased_rollout_id != 0
                     or not self._group_generation_open(group)
-                    or session.session_id not in group.first_ir_seen_session_ids
+                    or session.result_session_id not in group.first_ir_seen_session_ids
                     or session.phase is not SessionPhase.ACTIVE
                     or session.result_cell.terminal
                 ):
@@ -2081,7 +2105,7 @@ class AgenticSessionShard:
                     or group.ownership is not GroupOwnership.RUNTIME
                     or group.dropped
                     or group.first_error() is not None
-                    or session.session_id not in group.first_ir_seen_session_ids
+                    or session.result_session_id not in group.first_ir_seen_session_ids
                     or (not self._group_generation_open(group) and not session.protected_until_finalize)
                 ):
                     return
@@ -2195,6 +2219,7 @@ class AgenticSessionShard:
                 for group in self._groups.values()
                 if group.rollout_mode == "train" and group.ownership is GroupOwnership.RUNTIME
             )
+            self._train_rollout_id = rollout_id
             self._train_generation_open = True
         for group in runtime_groups:
             await self._open_group(group)
@@ -2223,7 +2248,7 @@ class AgenticSessionShard:
                 if session.phase is SessionPhase.ACTIVE
                 and session.resources is not None
                 and not session.result_cell.terminal
-                and session.session_id in group.first_ir_seen_session_ids
+                and session.result_session_id in group.first_ir_seen_session_ids
                 and (active or not session.protected_until_finalize)
             )
         )
@@ -2268,14 +2293,26 @@ class AgenticSessionShard:
 
         if not group.requires_resource_release:
             return ()
-        tasks = tuple(group.resource_cleanup_tasks)
-        if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=_RESOURCE_CLEANUP_TIMEOUT_S)
-            if pending:
-                raise RuntimeGroupError(f"Task resource cleanup did not settle for {group.group_id}")
+        if group.resource_cleanup_tasks:
+            await asyncio.wait(tuple(group.resource_cleanup_tasks), timeout=_RESOURCE_CLEANUP_TIMEOUT_S)
         missing = group.result_cells.keys() - group.resource_released_session_ids
+        # A join may outlive the cleanup task that started it. Recheck all
+        # owners after waiting, giving an independent hard failure priority.
+        pending = 0
+        for task in group.resource_cleanup_tasks:
+            if not task.done():
+                pending += 1
+            elif not task.cancelled() and (error := task.exception()) is not None:
+                raise error
+        if pending:
+            raise UnconfirmedSessionResources(
+                f"Unconfirmed task resources for {group.group_id}: {len(missing)} Session(s), "
+                f"{pending} cleanup task(s) pending"
+            )
         if missing:
-            raise RuntimeGroupError(f"Unconfirmed task resources for {group.group_id}: {len(missing)} Session(s)")
+            raise MissingSessionResourceReceipt(
+                f"Cleanup ended without release receipts for {group.group_id}: {sorted(missing)}"
+            )
         receipt = tuple(sorted(group.resource_released_session_ids))
         self._resource_release_receipts[group.group_id] = receipt
         return receipt
@@ -2724,7 +2761,7 @@ class AgenticSessionShard:
             mark_agentic_event(profile, "ir_created_at")
             session.live_irs.add(ir)
             session.queued_irs.append(ir)
-            group.first_ir_seen_session_ids.add(session.session_id)
+            group.first_ir_seen_session_ids.add(session.result_session_id)
             session.first_ir_ready.set()
             self._record_startup_event(session, "arrive")
             if session.observation is not None:
@@ -2861,17 +2898,12 @@ class AgenticSessionShard:
     ) -> None:
         """Attach a record-owned process to one Session."""
 
-        session.process_launch_attempted = True
         process = (
             self._agent_launcher.start_agent(session_input, require_resource_release=True)
             if require_resource_release
             else self._agent_launcher.start_agent(session_input)
         )
-        self._record_startup_event(session, "start")
-        if session.observation is not None:
-            log_path = self._trajectory_recorder.session_log_path(session.session_id)
-            if log_path is not None:
-                process.configure_observability(log_path)
+        session.process_launch_attempted = True
         process_wait = asyncio.create_task(
             _wait_process(process),
             name=f"agent-process-wait:{session.session_id}",
@@ -2885,6 +2917,11 @@ class AgenticSessionShard:
             process_wait=process_wait,
             watcher_task=watcher_task,
         )
+        self._record_startup_event(session, "start")
+        if session.observation is not None:
+            log_path = self._trajectory_recorder.session_log_path(session.session_id)
+            if log_path is not None:
+                process.configure_observability(log_path)
 
     @staticmethod
     def _raise_group_error(group: ResidentGroup) -> None:
@@ -3171,6 +3208,7 @@ class AgenticSessionShard:
                         observation_attempt = (
                             observation.begin_attempt(ir.request_id, ir.rollout_id) if observation else None
                         )
+                        generation_complete = False
                         try:
                             result = await self._generation_backend.generate(
                                 input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
@@ -3187,6 +3225,7 @@ class AgenticSessionShard:
                                 fail_fast_no_workers=router_recovery_enabled,
                                 **managed_kwargs,
                             )
+                            generation_complete = True
                             # Capture ownership before releasing the generate permit,
                             # which can await while a Session is being finalized.
                             if group.rollout_mode == "train" and not await session.replay.adopt_response(
@@ -3242,6 +3281,25 @@ class AgenticSessionShard:
                                     reason_code=type(error).__name__,
                                 )
                             if not router_unavailable:
+                                if (
+                                    group.rollout_mode == "train"
+                                    and self.args.fully_async
+                                    and not managed_kwargs
+                                    and isinstance(error, httpx.HTTPStatusError)
+                                    and not generation_complete
+                                    and is_unconfirmed_pd_transport(error)
+                                ):
+                                    raise UnconfirmedPrefillTransport("Unconfirmed PD transport failure") from error
+                                # Contain a second backend failure at the generation boundary.
+                                # RuntimeGroupError and post-generation failures must propagate.
+                                if (
+                                    session.retry_count
+                                    and not generation_complete
+                                    and (type(error) is RuntimeError or isinstance(error, httpx.TransportError))
+                                ):
+                                    raise RecoverableSessionFailure(
+                                        f"Replacement generation failed: {error}"
+                                    ) from error
                                 if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 400:
                                     # A definitive parameter rejection owns no live
                                     # generation and must only fail this IR.
@@ -3649,6 +3707,8 @@ class AgenticSessionShard:
                 f"session-finalize:{session.session_id}",
             )
             return
+        if not session.first_ir_ready.is_set() and isinstance(process_error, SupervisorSpawnUnavailable):
+            process_error = RecoverableSessionFailure(f"Agent launcher resource unavailable: {process_error}")
         if not isinstance(process_error, Exception):
             process_error = RuntimeGroupError(f"agent session task cancelled unexpectedly for {session.session_id}")
         await self._handle_infra_failure(session, process_error)
@@ -3663,7 +3723,7 @@ class AgenticSessionShard:
         await finish_before_cancellation(
             self._finish_session(
                 session,
-                None,
+                RecoverableSessionFailure(f"Replacement agent failed: {error}") if session.retry_count else None,
                 failure=(
                     getattr(error, "reason_code", "agent_execution_failed"),
                     "execution",
@@ -3678,7 +3738,20 @@ class AgenticSessionShard:
         session: _SessionRecord,
         error: Exception,
     ) -> None:
-        """Map process or transport failure to a Runtime group error."""
+        """Contain a recoverable Session failure or preserve the existing hard
+        failure."""
+        if isinstance(error, RecoverableSessionFailure):
+            if isinstance(error, UnconfirmedPrefillTransport):
+                reason = "prefill_transport_unconfirmed"
+            elif session.retry_count:
+                reason = "session_retry_failed"
+            else:
+                reason = "agent_launch_resource_unavailable"
+            await finish_before_cancellation(
+                self._finish_session(session, error, failure=(reason, "infra", str(error))),
+                f"dropped-session:{session.session_id}",
+            )
+            return
 
         wrapped = (
             error
@@ -3773,6 +3846,7 @@ class AgenticSessionShard:
                 )
                 sample.sample_export_id = self._trajectory_recorder.next_sample_export_id()
                 sample.agentic_group_id = session.group.group_id
+                sample.session_id = session.result_session_id
                 prepared.append((state_hash, self._export_payload(name=output_record["name"], sample=sample)))
         else:
             state_hash = self._implicit_export_state_hash(forest)
@@ -3786,6 +3860,7 @@ class AgenticSessionShard:
             )
             sample.sample_export_id = self._trajectory_recorder.next_sample_export_id()
             sample.agentic_group_id = session.group.group_id
+            sample.session_id = session.result_session_id
             prepared.append((state_hash, self._export_payload(name=None, sample=sample)))
         # Retain only compact payloads; full Samples contain long training arrays.
         del sample
@@ -3809,11 +3884,16 @@ class AgenticSessionShard:
         # Publish trajectories only after every export has passed validation.
         for state_hash, export_payload in prepared:
             sample_payload = export_payload["sample_payload"]
+            metadata = sample_payload.get("metadata") or {}
+            trace = metadata.get(TRACE_KEY)
+            if session.result_session_id != forest.session_id and isinstance(trace, dict):
+                trace.update(session_id=session.result_session_id, attempt_session_id=forest.session_id)
             self._trajectory_recorder.record(
                 forest=forest,
+                result_session_id=session.result_session_id,
                 state_hash=state_hash,
                 sample_export_id=sample_payload["sample_export_id"],
-                metadata=sample_payload["metadata"],
+                metadata=metadata,
                 export_name=export_payload["name"],
                 group_id=session.group.group_id,
                 rollout_mode=session.group.rollout_mode,
@@ -3939,14 +4019,118 @@ class AgenticSessionShard:
             if recorder is not None:
                 recorder.record_gap(error)
 
+    async def _restart_failed_session(self, session: _SessionRecord, error: RecoverableSessionFailure) -> bool:
+        """Replace one failed attempt while retaining its logical result and
+        host credit."""
+
+        group = session.group
+        spec = cast(SessionSpec, session.restart_spec)
+        session.restart_spec = None
+        session.retrying = True
+        session.protected_until_finalize = False
+        session.protection_pending_until_resume = False
+        self._session_records.pop(session.session_id, None)
+        for ir in session.live_irs:
+            if not ir.waiter.done():
+                ir.waiter.set_result(_error_from_exception(_session_discarded_error(session.session_id)))
+            if ir.runner_task is not None and not ir.backend_started:
+                ir.runner_task.cancel()
+        self._record_startup_event(session, "discard")
+        self._schedule_agent_cleanup(session, error)
+        self._notify_state_change(group)
+        try:
+            await asyncio.wait_for(session.process_released.wait(), timeout=_RESOURCE_CLEANUP_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning("Session retry could not reclaim agent resources session_id=%s", session.session_id)
+        except BaseException:
+            session.retrying = False
+            if session.process_released.is_set() and group.requires_resource_release:
+                group.resource_released_session_ids.add(session.result_session_id)
+            raise
+        launch_failure = None
+        async with self._generation_gate_lock:
+            if (
+                not session.process_released.is_set()
+                or self._closed
+                or group.closing
+                or group.drop_task is not None
+                or group.dropped
+                or group.first_error() is not None
+            ):
+                session.retrying = False
+                if session.process_released.is_set() and group.requires_resource_release:
+                    group.resource_released_session_ids.add(session.result_session_id)
+                return False
+
+            session_id = f"{session.session_id}.retry-{uuid4().hex}"
+            replacement = _SessionRecord(
+                group=group,
+                session_id=session_id,
+                session_sampling_params=dict(session.session_sampling_params),
+                result_cell=session.result_cell,
+                rollout_id=getattr(self, "_train_rollout_id", session.rollout_id),
+                original_session_id=session.result_session_id,
+                retry_count=1,
+                forest=SessionForest.create_empty(
+                    session_id=session_id,
+                    group_index=spec.group_index,
+                    index=spec.index,
+                    label=spec.label,
+                    train_metadata=spec.train_metadata,
+                    metadata=spec.metadata,
+                ),
+                observation=session.observation,
+            )
+            if replacement.observation is not None:
+                replacement.observation.begin_retry(session.session_id, session_id)
+                replacement.previous_observation_cleanup = session.cleanup_task
+            group.sessions[group.sessions.index(session)] = replacement
+            group.first_ir_seen_session_ids.discard(session.result_session_id)
+            self._session_records[session_id] = replacement
+            logger.warning(
+                "Restarting failed session group_id=%s member=%s old_session=%s new_session=%s retry=1",
+                group.group_id,
+                session.result_session_id,
+                session.session_id,
+                session_id,
+            )
+            try:
+                self._start_session(
+                    replacement,
+                    SessionInput(
+                        session_id=session_id,
+                        group_id=group.group_id,
+                        rollout_mode=group.rollout_mode,
+                        input_payload=spec.input_payload,
+                    ),
+                    require_resource_release=spec.require_resource_release,
+                )
+            except Exception as launch_error:
+                launch_failure = launch_error
+        if launch_failure is not None:
+            # A rejected launch can end the retry. Preserve invariant failures
+            # and errors attaching an already-started process.
+            if not replacement.process_launch_attempted and (
+                type(launch_failure) is RuntimeError
+                or isinstance(launch_failure, (OSError, SupervisorSpawnUnavailable, AgentExecutionError))
+            ):
+                launch_failure = RecoverableSessionFailure(f"Replacement session launch failed: {launch_failure}")
+            await self._handle_infra_failure(replacement, launch_failure)
+        self._notify_state_change(group)
+        return True
+
     async def _finish_session_once(self, session: _SessionRecord, outcome: _SessionResultPayload) -> None:
         group = session.group
+        if isinstance(outcome, RecoverableSessionFailure) and session.restart_spec is not None:
+            if await self._restart_failed_session(session, outcome):
+                return
+        session.restart_spec = None
         if session.replay and isinstance(outcome, SessionExportTransport):
             session.replay.transfer_exports(group.replay, outcome.exports)
         group.sessions.remove(session)
         self._session_records.pop(session.session_id, None)
         self._record_startup_event(session, "discard")
-        if outcome is None or isinstance(outcome, RuntimeGroupError):
+        if outcome is None or isinstance(outcome, (RuntimeGroupError, RecoverableSessionFailure)):
             group.drop_committed = True
         session.protected_until_finalize = False
         for ir in session.live_irs:
@@ -3956,9 +4140,9 @@ class AgenticSessionShard:
             # A worker can ACK an abort before it receives the generation request.
             if ir.runner_task is not None and not ir.backend_started:
                 ir.runner_task.cancel()
-        group.pending_session_specs.pop(session.session_id, None)
+        group.pending_session_specs.pop(session.result_session_id, None)
         if session.resources is None and not session.process_launch_attempted:
-            group.resource_released_session_ids.add(session.session_id)
+            group.resource_released_session_ids.add(session.result_session_id)
         session.result_cell.publish(outcome)
         self._schedule_agent_cleanup(session, outcome)
         self._notify_state_change(group)
@@ -4022,6 +4206,8 @@ class AgenticSessionShard:
         runner_tasks = tuple(ir.runner_task for ir in irs if ir.runner_task is not None)
         if resources is not None:
             resources.watcher_task.cancel()
+        elif not session.process_launch_attempted:
+            session.process_released.set()
 
         async def cleanup_backend() -> None:
             abort_outcomes = await asyncio.gather(
@@ -4062,16 +4248,27 @@ class AgenticSessionShard:
         async def cleanup_process() -> None:
             try:
                 await resources.process.terminate_and_join()
+                if (
+                    not group.requires_resource_release
+                    or getattr(resources.process, "resource_released", False) is True
+                ):
+                    session.process_released.set()
             finally:
-                # External task credits depend on the process-tree and nonce
-                # receipt proof. A separate backend retry must not erase it.
+                if session.observation is not None:
+                    session.observation.finish_process(resources.process)
+                # A retry keeps this member's credit until its replacement exits.
                 if group.requires_resource_release and getattr(resources.process, "resource_released", False) is True:
-                    group.resource_released_session_ids.add(session.session_id)
-                    self._notify_state_change(group)
+                    session.process_released.set()
+                    if not session.retrying:
+                        group.resource_released_session_ids.add(session.result_session_id)
+                        self._notify_state_change(group)
 
         operations = [asyncio.create_task(cleanup_backend(), name=f"backend-cleanup:{session.session_id}")]
         if resources is not None:
-            operations.append(asyncio.create_task(cleanup_process(), name=f"process-cleanup:{session.session_id}"))
+            join = asyncio.create_task(cleanup_process(), name=f"process-cleanup:{session.session_id}")
+            operations.append(join)
+            if group.requires_resource_release:
+                group.resource_cleanup_tasks.add(join)
         for operation in operations:
             self._agent_cleanup_tasks.add(operation)
             operation.add_done_callback(self._agent_cleanup_done)
@@ -4104,10 +4301,7 @@ class AgenticSessionShard:
             session.forest = None
             session.resp_state_hash_by_request_id.clear()
             session.resources = None
-            if resources is not None and session.observation is not None:
-                session.observation.active_ms = getattr(resources.process, "active_ms", 0.0)
-                session.observation.log_ref = getattr(resources.process, "observation_log_ref", None)
-            if not session.cleanup_observed:
+            if not session.retrying and not session.cleanup_observed:
                 session.cleanup_observed = True
                 if session.cleanup_succeeded:
                     self._observe_session(session, "rollout", "completed", is_terminal=True)
@@ -4167,6 +4361,33 @@ class AgenticSessionShard:
             raise group.eager_failure
 
 
+def _session_shard_count(config: Namespace) -> int:
+    count = getattr(config, "agentic_session_shard_count", None)
+    if count is None:
+        return _DEFAULT_SESSION_SHARD_COUNT
+    if type(count) is not int or count <= 0:
+        raise ValueError("--agentic-session-shard-count must be a positive integer.")
+    return count
+
+
+def _session_shard_worker_node_ids(shard_count: int) -> Tuple[str, ...]:
+    # Use total resources: training placement groups may already own the GPUs.
+    # A GPU-bearing head is also a compute worker and must not be omitted.
+    workers = [node for node in ray.nodes() if node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0]
+    if len(workers) != shard_count:
+        raise RuntimeError(
+            f"Configured {shard_count} SessionShards but found {len(workers)} alive GPU workers; "
+            "explicit Shard placement requires one Shard per worker."
+        )
+    for node in workers:
+        if node["Resources"].get("CPU", 0) < _SESSION_SHARD_NUM_CPUS:
+            raise RuntimeError(
+                f"GPU worker {node['NodeID']} cannot host a SessionShard: "
+                f"requires {_SESSION_SHARD_NUM_CPUS} total CPUs."
+            )
+    return tuple(sorted(node["NodeID"] for node in workers))
+
+
 def create_agentic_session_shards(
     config: Namespace,
     admission_coordinator: Any,
@@ -4177,25 +4398,47 @@ def create_agentic_session_shards(
     lived Session records and agent processes.
     """
 
+    shard_count = _session_shard_count(config)
+    worker_node_ids = (
+        _session_shard_worker_node_ids(shard_count)
+        if getattr(config, "agentic_session_shard_count", None) is not None
+        else None
+    )
     shard_entries: list[tuple[str, Any]] = []
     shard_config = shard_generation_args(config)
     # The driver can join an existing Ray job before choosing its replay run.
     shard_env = {**_AGENTIC_SHARD_ALLOCATOR_ENV, **replay_manager.reference_environment()}
     try:
-        for placement in range(_DEFAULT_SESSION_SHARD_COUNT):
+        for placement in range(shard_count):
             actor_name = agentic_session_shard_name(placement)
             shard = AgenticSessionShard.options(
                 name=actor_name,
-                # The head advertises zero CPU; this positive reservation keeps process owners on workers.
-                num_cpus=0.25,
+                # Pure control-plane heads advertise zero CPU and cannot host process owners.
+                num_cpus=_SESSION_SHARD_NUM_CPUS,
                 max_restarts=0,
-                scheduling_strategy="SPREAD",
+                scheduling_strategy=(
+                    NodeAffinitySchedulingStrategy(node_id=worker_node_ids[placement], soft=False)
+                    if worker_node_ids is not None
+                    else "SPREAD"
+                ),
                 runtime_env={"env_vars": shard_env},
             ).remote(
                 shard_config,
                 admission_coordinator,
             )
             shard_entries.append((actor_name, shard))
+        if worker_node_ids is not None:
+            actual_node_ids = tuple(
+                ray.get(
+                    [shard.runtime_node_id.remote() for _name, shard in shard_entries],
+                    timeout=_SESSION_SHARD_STARTUP_TIMEOUT_S,
+                )
+            )
+            if actual_node_ids != worker_node_ids or len(set(actual_node_ids)) != shard_count:
+                raise RuntimeError(
+                    f"SessionShard worker coverage mismatch: expected {worker_node_ids}, actual {actual_node_ids}."
+                )
+            logger.info("Agentic SessionShards cover all %s GPU workers: %s", shard_count, actual_node_ids)
     except BaseException:
         _shutdown_agentic_session_shards(tuple(handle for _name, handle in shard_entries))
         raise
@@ -4457,7 +4700,7 @@ def deploy_agentic_chat_api_services(
         config.sglang_router_ip = router_ip
         config.sglang_router_port = router_port
 
-    global _DEPLOYED_ADMISSION_COORDINATOR
+    global _DEPLOYED_ADMISSION_COORDINATOR, _DEPLOYED_SESSION_SHARDS
 
     shard_entries: Tuple[Tuple[str, Any], ...] = ()
     admission_coordinator = None
@@ -4469,7 +4712,7 @@ def deploy_agentic_chat_api_services(
             admission_coordinator=admission_coordinator,
         )
         deployment = AgenticChatAPIService.options(
-            num_replicas=_DEFAULT_SESSION_SHARD_COUNT,
+            num_replicas=_session_shard_count(config),
             max_ongoing_requests=_AGENTIC_CHAT_MAX_ONGOING_REQUESTS,
             ray_actor_options={"runtime_env": runtime_env},
         )
@@ -4479,6 +4722,7 @@ def deploy_agentic_chat_api_services(
             route_prefix=AGENTIC_CHAT_API_ROUTE_PREFIX,
         )
         _DEPLOYED_ADMISSION_COORDINATOR = admission_coordinator
+        _DEPLOYED_SESSION_SHARDS = tuple(handle for _name, handle in shard_entries)
     except BaseException:
         _shutdown_agentic_session_shards(tuple(handle for _name, handle in shard_entries))
         _shutdown_admission_coordinator(admission_coordinator)
@@ -4488,21 +4732,24 @@ def deploy_agentic_chat_api_services(
 def shutdown_agentic_chat_api_services() -> None:
     """Delete Serve ingress and join Shards after Runtime borrowers stop."""
 
-    global _DEPLOYED_ADMISSION_COORDINATOR
+    global _DEPLOYED_ADMISSION_COORDINATOR, _DEPLOYED_SESSION_SHARDS
 
     admission_coordinator = _DEPLOYED_ADMISSION_COORDINATOR
     _DEPLOYED_ADMISSION_COORDINATOR = None
+    deployed_shards = _DEPLOYED_SESSION_SHARDS
+    _DEPLOYED_SESSION_SHARDS = None
     try:
         serve.delete(AGENTIC_CHAT_API_SERVICE_NAME)
     except Exception as error:
         logger.warning("Failed to delete Agentic Serve ingress during shutdown: %s", error)
     finally:
-        shards = []
-        for index in range(_DEFAULT_SESSION_SHARD_COUNT):
-            try:
-                shards.append(ray.get_actor(agentic_session_shard_name(index)))
-            except Exception:
-                continue
+        shards = list(deployed_shards) if deployed_shards is not None else []
+        if deployed_shards is None:
+            for index in range(_DEFAULT_SESSION_SHARD_COUNT):
+                try:
+                    shards.append(ray.get_actor(agentic_session_shard_name(index)))
+                except Exception:
+                    continue
         _shutdown_agentic_session_shards(tuple(shards))
         _shutdown_admission_coordinator(admission_coordinator)
 
