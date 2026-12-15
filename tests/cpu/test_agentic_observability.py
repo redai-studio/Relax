@@ -969,7 +969,10 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     from relax.agentic.session.service import AgenticSessionShard
 
     args = _obs_args(tmp_path)
-    forest, _ = _two_turn_forest()
+    forest, leaf_hash = _two_turn_forest()
+    first_response = next(node for node in forest.lineage(leaf_hash) if node.kind == "resp")
+    diagnostics = {"tool_parse_error": "Incomplete tool call", "tool_calls_executed": False}
+    first_response.export_metadata_patch["response_parser"] = diagnostics
     shard_type = AgenticSessionShard.__ray_metadata__.modified_class
     shard = object.__new__(shard_type)
     shard.args = args
@@ -994,6 +997,10 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     assert record["group_id"] == group_id
     assert record["rollout_mode"] == rollout_mode
     assert record["sample_export_id"] == str(transport.exports[0]["sample_payload"]["sample_export_id"])
+    first_turn, last_turn = record["agentic_trace"]["turns"]
+    assert first_turn["response_parser"] == diagnostics
+    assert "response_parser" not in last_turn
+    assert "response_parser" not in transport.exports[0]["sample_payload"]["metadata"]
 
 
 def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, monkeypatch):

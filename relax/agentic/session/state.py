@@ -781,7 +781,7 @@ class SessionForest:
         patch = copy.deepcopy(node.export_metadata_patch)
         patch_trace = patch.get(TRACE_KEY)
         events = merge_agentic_trace(None, patch_trace).get("events") if patch_trace is not None else None
-        return {
+        turn: dict[str, Any] = {
             "turn_idx": turn_idx,
             "resp_state_hash": node.state_hash,
             "parent_state_hash": node.parent_state_hash,
@@ -797,6 +797,9 @@ class SessionForest:
             "generation_elapsed_s": float(node.generation_elapsed_s),
             "events": copy.deepcopy(events) if isinstance(events, dict) else {},
         }
+        if patch.get("response_parser"):
+            turn["response_parser"] = patch["response_parser"]
+        return turn
 
     def build_sample(
         self,

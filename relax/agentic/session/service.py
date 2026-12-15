@@ -31,7 +31,6 @@ from starlette.requests import ClientDisconnect
 from relax.agentic import AGENTIC_CHAT_API_ROUTE_PREFIX, AGENTIC_CHAT_API_SERVICE_NAME
 from relax.agentic.inventory import session_sampling_config
 from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder, shard_generation_args
-from relax.agentic.parsers import parse_tool_calls
 from relax.agentic.pipeline import (
     RuntimeGroupError,
     SessionExportTransport,
@@ -248,6 +247,7 @@ def _decode_response_payload(
     tools: list[dict[str, Any]],
     parent_state_hash: str,
     template_adapter: ModuleType | None = None,
+    tool_parser_adapter: ModuleType | None = None,
     diagnostics: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
@@ -279,9 +279,30 @@ def _decode_response_payload(
     tool_calls: list[dict[str, Any]] = []
     tool_call_parser_name = args.agentic_tool_call_parser
     if tool_call_parser_name and tools:
-        text, call_items = parse_tool_calls(
-            text, parser_name=str(tool_call_parser_name), tools=tools, diagnostics=diagnostics
-        )
+        from sglang.srt.entrypoints.openai.protocol import Tool
+        from sglang.srt.function_call.function_call_parser import FunctionCallParser
+
+        parser_name = str(tool_call_parser_name)
+        parser = FunctionCallParser([Tool.model_validate(tool) for tool in tools], parser_name)
+        parser_input, expected_calls = text, None
+        parse_error = None
+        if tool_parser_adapter is not None:
+            try:
+                parser_input, expected_calls = tool_parser_adapter.normalize_tool_calls(text, tools, parser_name)
+            except (ValueError, RecursionError) as error:
+                parse_error = str(error)
+        if parse_error is None:
+            parsed_text, call_items = parser.parse_non_stream(parser_input)
+            if expected_calls is not None and len(call_items) != expected_calls:
+                parse_error = f"Expected {expected_calls} tool calls, parsed {len(call_items)}"
+            else:
+                text = parsed_text if isinstance(parsed_text, str) else ""
+        if parse_error is not None:
+            # Keep the original response scoreable without executing a partial batch.
+            call_items = []
+            if diagnostics is not None:
+                diagnostics.update(tool_parse_error=parse_error, tool_calls_executed=False)
+            logger.warning("Preserving invalid %s tool output without execution: %s", parser_name, parse_error)
         for call_index, call_item in enumerate(call_items):
             call_payload = json.dumps(
                 {
@@ -3520,6 +3541,7 @@ class AgenticSessionShard:
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
             template_adapter=getattr(self._generation_backend, "template_adapter", None),
+            tool_parser_adapter=getattr(self._generation_backend, "tool_parser_adapter", None),
             generation_prompt=forest.nodes_by_hash[ir.parent_state_hash].generation_prompt,
             chat_template_kwargs=(
                 forest.subtree_chat_template_kwargs(ir.parent_state_hash) if self.args.agentic_reasoning_parser else {}
