@@ -181,7 +181,11 @@ RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org
     cd /root/MindSpeed-Ops && git checkout ${MINDSPEED_OPS_COMMIT} && pip_install regex && pip_install -e . --no-build-isolation --no-deps && \
     cd /root/MindSpeed-Bridge && git checkout ${MINDSPEED_BRIDGE_COMMIT} && \
     git apply /tmp/mindspeed-bridge-qwen3-vl-gdn-backend.patch && \
-    pip install -r requirements.txt megatron-energon==7.2.2 multi-storage-client==0.25.0 && \
+    pip install -r requirements.txt \
+        megatron-energon==7.2.2 \
+        multi-storage-client==0.25.0 \
+        flash-linear-attention==0.5.2 \
+        fla-core==0.5.2 && \
     pip install -e . --no-deps
 
 # Keep Relax code changes out of the dependency cache.
@@ -317,13 +321,14 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router
     rm -rf /tmp/router-wheels
 
 COPY requirements.txt /tmp/requirements.txt
-# Keep the final resolver consistent with the pinned NPU stack. grpcio's
-# reflection/health packages require protobuf >=7.35.1; datasets 2.21 raises
-# the shared PyArrow baseline to 15 and needs fsspec 2024.3.1; Energon requires
+# Ray Serve 2.55.1 uses FieldDescriptor.label, which protobuf 7 removed.
+# Pin both gRPC extensions to releases that support protobuf 6.
+# datasets 2.21 raises the PyArrow baseline to 15 and needs fsspec 2024.3.1; Energon requires
 # s3fs; pin the s3fs/aiobotocore/boto set together; triton-ascend pins psutil;
 # pyvers caps packaging; profiler/FLA imports need their runtime deps.
 RUN pip install -r /tmp/requirements.txt --no-cache-dir --constraint /tmp/constraint.txt && \
-    pip install ray==2.55.1 protobuf==7.35.1 fastokens==0.3.1 transformers==5.16.1 tokenizers==0.23.3 \
+    pip install ray==2.55.1 protobuf==6.33.6 grpcio-reflection==1.81.2 grpcio-health-checking==1.81.2 \
+        fastokens==0.3.1 transformers==5.16.1 tokenizers==0.23.3 \
         pyarrow==15.0.0 datasets==2.21.0 fsspec==2024.3.1 s3fs==2024.3.1 aiobotocore==2.7.0 \
         boto3==1.28.64 botocore==1.31.64 packaging==25.0 psutil==6.0.0 filelock==3.32.7 \
         virtualenv==20.35.4 ipython==8.39.0 \
