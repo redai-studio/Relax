@@ -337,8 +337,8 @@ class SGLangNativeGenerationEngine(RayActor):
     def init(self, host: Optional[str] = None, port: Optional[int] = None, **engine_args) -> Dict[str, Any]:
         """Launch the actor-local diffusion server and wait until healthy.
 
-        The manager supplies the node address for placement. Remote callers
-        use this Ray actor, which owns the HTTP client and server.
+        The manager supplies the node address for placement. Remote callers use
+        this Ray actor, which owns the HTTP client and server.
         """
         self._url = self._launch_server(port, engine_args)
         self._wait_healthy(timeout=_HEALTH_TIMEOUT_S)

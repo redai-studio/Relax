@@ -1284,7 +1284,8 @@ class RolloutManager(ReloadableMixin):
         return config
 
     def get_rollout_admin_headers(self) -> dict[str, str] | None:
-        """Give async weight senders the engine credentials without publishing them in the DCS topology."""
+        """Give async weight senders the engine credentials without publishing
+        them in the DCS topology."""
         return get_engine_admin_headers(self.args)
 
     def get_lora_training_config(self) -> Any:

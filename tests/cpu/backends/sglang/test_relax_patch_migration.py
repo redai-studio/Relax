@@ -91,7 +91,8 @@ def _v1_tree(backend):
 
 
 def _check_v1_tail(backend):
-    """A level-2 Mamba checkpoint is held until finish, then counted once per request."""
+    """A level-2 Mamba checkpoint is held until finish, then counted once per
+    request."""
     from array import array
 
     from sglang.srt.managers.schedule_batch import ReqKvInfo

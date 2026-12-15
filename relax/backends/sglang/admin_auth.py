@@ -44,7 +44,8 @@ def load_turbo_admin_key(args: Any) -> str | None:
 
 
 def prepare_rollout_admin_key(args: Any) -> None:
-    """Share one SGLang v1 control key across a manager and its local engines."""
+    """Share one SGLang v1 control key across a manager and its local
+    engines."""
     if (
         getattr(args, "debug_train_only", False)
         or getattr(args, "rollout_engine_class_path", None)

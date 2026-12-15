@@ -10,7 +10,8 @@ import torch
 )
 @pytest.mark.parametrize(("topk", "scale"), [(1, None), (2, 0.9375)])
 def test_qwen38_routed_reduction_weights_bf16_slots_in_fp32(monkeypatch, topk, scale):
-    """Check the rounding boundary independently of the activation and two expert GEMMs."""
+    """Check the rounding boundary independently of the activation and two
+    expert GEMMs."""
     pytest.importorskip("sglang")
     from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_experts_impl
     from sglang.srt.runtime_context import create_context, use_context

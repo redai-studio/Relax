@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Check the diffusion scheduler's control routing without starting GPU workers."""
+"""Check the diffusion scheduler's control routing without starting GPU
+workers."""
 
 import asyncio
 from types import SimpleNamespace
