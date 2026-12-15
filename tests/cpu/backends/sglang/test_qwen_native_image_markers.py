@@ -72,7 +72,7 @@ def test_qwen_media_loading_preserves_text_and_legacy_inputs(media_loader, text,
 def test_qwen_media_loading_still_rejects_missing_image(media_loader):
     processor, tokens = media_loader
     prompt = processor._tokenizer.encode(NATIVE + NATIVE, add_special_tokens=False)
-    with pytest.raises(RuntimeError, match="loading multimodal data"):
+    with pytest.raises(ValueError, match="2 image placeholders but 1 image inputs"):
         asyncio.run(
             processor.load_mm_data(prompt=prompt, multimodal_tokens=tokens, image_data=[Image.new("RGB", (28, 28))])
         )

@@ -20,10 +20,11 @@ pytest.importorskip("sglang")
 
 @pytest.fixture
 def lifecycle(monkeypatch):
-    from sglang.srt.disaggregation.utils import DisaggregationMode
+    from sglang.srt.disaggregation.mode import DisaggregationMode
     from sglang.srt.managers import mm_schedule
     from sglang.srt.managers.scheduler import Scheduler
-    from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
+    from sglang.srt.managers.scheduler_components import weight_updater
+    from sglang.srt.managers.scheduler_components.pause_state import PauseState
     from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 
     cache = MultiModalStaticCache(4096)
@@ -39,19 +40,26 @@ def lifecycle(monkeypatch):
     runner = SimpleNamespace(
         model=encoder,
         weight_updater=SimpleNamespace(
-            begin_weight_update=Mock(), end_weight_update=Mock(), update_weights_from_tensor=load
+            get_model=lambda: encoder,
+            begin_weight_update=Mock(),
+            end_weight_update=Mock(),
+            update_weights_from_tensor=load,
         ),
     )
     scheduler = Scheduler.__new__(Scheduler)
-    scheduler._engine_paused = True
+    scheduler.pause_state = PauseState()
+    scheduler.pause_state.pause()
+    scheduler.wait_for_launched_forward = Mock()
+    monkeypatch.setattr(
+        weight_updater, "get_parallel", lambda: SimpleNamespace(tp_group=SimpleNamespace(cpu_group=object()))
+    )
     scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.record_weight_version_change = Mock()
-    updater = SchedulerWeightUpdaterManager(
+    updater = weight_updater.SchedulerWeightUpdaterManager(
         tp_worker=SimpleNamespace(
             weight_update_runners=lambda: [("target", runner)], deserialize_own_rank=lambda tensors: tensors
         ),
         draft_worker=None,
-        tp_cpu_group=object(),
         memory_saver_adapter=None,
         flush_cache=Mock(return_value=True),
         is_fully_idle=lambda **_kwargs: True,
@@ -92,7 +100,7 @@ def test_weight_update_invalidates_vision_features_at_publish(lifecycle, explici
     # not depend on touching an unmapped KV pool or on a supplied version label.
     s.updater.offload_tags.add("kv_cache")
     for scale in (2, 3):
-        s.scheduler._engine_paused = True
+        s.scheduler.pause_state.pause()
         warm = s.image()
         if explicit_session:
             assert s.updater.begin_weight_update(SimpleNamespace(selector="target")).success
@@ -108,7 +116,7 @@ def test_weight_update_invalidates_vision_features_at_publish(lifecycle, explici
         fresh = s.image()
         torch.testing.assert_close(fresh, torch.tensor([[scale, 2 * scale]], dtype=torch.float32), rtol=0, atol=0)
         assert s.image() is fresh, "Same-version image reuse must remain enabled"
-        s.scheduler._engine_paused = True
+        s.scheduler.pause_state.pause()
         s.scheduler.continue_generation(SimpleNamespace(torch_empty_cache=False))
         assert s.image() is fresh, "A pause without a weight write must preserve the cache"
     s.updater.flush_cache.assert_not_called()
@@ -128,7 +136,7 @@ def test_weight_update_direct_transfer_invalidates_without_bucket_callback(lifec
 def test_unpaused_weight_update_invalidates_before_next_request(lifecycle):
     s = lifecycle
     s.image()
-    s.scheduler._engine_paused = False
+    s.scheduler.pause_state.resume()
     s.update(5)
     assert len(s.cache) == 0
     torch.testing.assert_close(s.image(), torch.tensor([[5.0, 10.0]]), rtol=0, atol=0)
@@ -138,5 +146,5 @@ def test_text_only_weight_update_does_not_require_vision_cache(lifecycle, monkey
     from sglang.srt.managers import mm_schedule
 
     monkeypatch.setattr(mm_schedule, "embedding_cache", None)
-    lifecycle.scheduler._engine_paused = False
+    lifecycle.scheduler.pause_state.resume()
     lifecycle.update(2)

@@ -62,6 +62,7 @@ def test_deepseek_sink_refresh_keeps_existing_views(kernel_heads):
 
 def _deferred_tree(backend, *, enabled=True):
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN, TreeSlot
     from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
     from sglang.srt.mem_cache.rust_tree_core.adapter import RustUnifiedTreeCore
     from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -79,15 +80,18 @@ def _deferred_tree(backend, *, enabled=True):
             token_to_kv_pool_allocator=None,
             page_size=64,
             enable_mamba_extra_buffer=True,
-            tree_components=(ComponentType.FULL, ComponentType.MAMBA),
+            tree_slots=(
+                TreeSlot(component="FULL", family=TREE_TOKEN),
+                TreeSlot(component="MAMBA", family=TREE_STATE, checkpoint_interval=256),
+            ),
         )
         if backend == "rust":
             core = RustUnifiedTreeCore(params)
         else:
             cache = SimpleNamespace(enable_session_radix_cache=False, token_to_kv_pool_allocator=None)
             components = {
-                ComponentType.FULL: FullComponent(cache, params),
-                ComponentType.MAMBA: MambaComponent(cache, params),
+                ComponentType.FULL: FullComponent(cache, params, params.tree_slots[0]),
+                ComponentType.MAMBA: MambaComponent(cache, params, params.tree_slots[1]),
             }
             core = UnifiedTreeCore(params, components)
             cache.tree_core = core
@@ -97,20 +101,20 @@ def _deferred_tree(backend, *, enabled=True):
     return core
 
 
-def _chunked_checkpoint(core, length=256, *, prefix_len=0, tokens=None, mamba_slot=None, value_offset=1000):
+def _insert_checkpoint(core, *, inserted_len=0):
     from array import array
 
     from sglang.srt.mem_cache.base_prefix_cache import InsertParams
     from sglang.srt.mem_cache.radix_cache import RadixKey
 
-    key = RadixKey(array("q", range(length) if tokens is None else tokens), extra_key="adapter", cache_salt="tenant")
+    key = RadixKey(array("q", range(256)), extra_key="adapter", cache_salt="tenant")
     step = core.begin_insert(
         InsertParams(
             key=key,
-            value=torch.arange(value_offset, value_offset + length, dtype=torch.int64),
-            mamba_value=torch.tensor([length if mamba_slot is None else mamba_slot], dtype=torch.int64),
-            prev_prefix_len=prefix_len,
-            chunked=True,
+            value=torch.arange(1000, 1256),
+            mamba_value=torch.tensor([256]),
+            prev_prefix_len=inserted_len,
+            inserted_len=inserted_len,
         )
     )
     actions = list(step.actions)
@@ -118,8 +122,7 @@ def _chunked_checkpoint(core, length=256, *, prefix_len=0, tokens=None, mamba_sl
         step = core.resume_insert()
         actions.extend(step.actions)
     actions.extend(core.end_insert())
-    assert actions == []
-    return core.match_full_device_prefix(key)[1]
+    return core.match_full_device_prefix(key)[1], actions
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
@@ -129,7 +132,8 @@ def test_real_deferred_checkpoint_respects_namespace_and_cache_salt(backend):
     from sglang.srt.mem_cache.radix_cache import RadixKey
 
     core = _deferred_tree(backend)
-    node = _chunked_checkpoint(core)
+    node, actions = _insert_checkpoint(core)
+    assert actions == []
     assert not core.is_root(node)
     for extra_key, cache_salt, expected in [
         ("adapter", "tenant", 256),
@@ -140,91 +144,21 @@ def test_real_deferred_checkpoint_respects_namespace_and_cache_salt(backend):
         assert core.match_full_device_prefix(key)[0] == expected
 
 
-@pytest.mark.parametrize("backend,condition", [("rust", "finished")])
-def test_real_tree_final_short_tail_uses_backend_neutral_identity_and_clears_once(backend, condition):
-    from sglang.srt.managers.schedule_batch import FINISH_ABORT
-    from sglang.srt.mem_cache.base_prefix_cache import InsertParams, InsertResult
-    from sglang.srt.mem_cache.radix_cache import RadixKey
+def test_real_tree_reinserting_checkpoint_does_not_repeat_backup():
     from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
 
-    core = _deferred_tree(backend)
+    core = _deferred_tree("rust")
     core.write_through_threshold = 1
-    node = _chunked_checkpoint(core)
-    receipt = core.inc_lock_ref(node).to_dec_params()
-    root = core.root_node_handle("adapter")
-    marker = (root, node, 256)
-    if condition == "stale_root":
-        core.reset()
-        node = _chunked_checkpoint(core)
-        receipt = core.inc_lock_ref(node).to_dec_params()
-    elif condition == "stale_node":
-        marker = (root, root, 256)
-    elif condition == "stale_length":
-        marker = (root, node, 192)
-    request = SimpleNamespace(
-        _hicache_deferred_chunked_backup=marker,
-        origin_input_ids=list(range(256)),
-        output_ids=[1],
-        kv=SimpleNamespace(req_pool_idx=0, cache_protected_len=256),
-        last_node=node,
-        priority=0,
-        session_id=None,
-        kv_rotation_base=None,
-        extra_key="adapter",
-        cache_salt="tenant",
-        finished_reason=FINISH_ABORT() if condition == "abort" else None if condition == "unfinished" else object(),
-    )
-    actions = []
-    events = []
-
-    def apply_actions(pending):
-        assert not events and request.kv.cache_protected_len == 256
-        actions.extend(pending)
-
-    cache = SimpleNamespace(
-        disable=False,
-        cache_controller=object(),
-        enable_mamba_extra_buffer=True,
-        enable_session_radix_cache=False,
-        page_size=64,
-        req_to_token_pool=SimpleNamespace(req_to_token=torch.arange(512).reshape(1, 512)),
-        tree_core=core,
-        _components_tuple=[
-            SimpleNamespace(
-                component_type="mamba",
-                prepare_for_caching_req=lambda **kwargs: 0,
-                floor_cache_len=lambda size: size,
-                cleanup_after_caching_req=lambda *args, **kwargs: events.append("cleanup"),
-            )
-        ],
-        insert=lambda params: InsertResult(prefix_len=0, last_device_node=core.root_node_handle("adapter")),
-        _apply_cache_actions=apply_actions,
-    )
-    operation = _load(
-        "srt/mem_cache/unified_radix_cache.py",
-        "UnifiedRadixCache",
-        "insert_req",
-        RadixKey=RadixKey,
-        InsertParams=InsertParams,
-        BASE_COMPONENT_TYPE="full",
-        torch=torch,
-    )
-    try:
-        operation(cache, request, up_to=257)
-        assert request._hicache_deferred_chunked_backup is None
-        assert len(actions) == (1 if condition == "finished" else 0)
-        if actions:
-            assert isinstance(actions[0], BackupKV) and actions[0].node_ids == [node]
-        operation(cache, request, up_to=257)
-        assert len(actions) == (1 if condition == "finished" else 0)
-        assert events == ["cleanup", "cleanup"]
-    finally:
-        core.dec_lock_ref(node, receipt)
+    node, actions = _insert_checkpoint(core)
+    assert [action.node_ids for action in actions if isinstance(action, BackupKV)] == [[node]]
+    same_node, repeated = _insert_checkpoint(core, inserted_len=256)
+    assert same_node == node
+    assert not any(isinstance(action, BackupKV) for action in repeated)
 
 
 @pytest.mark.parametrize("kind,output_str", [("named", False)])
 def test_relax_weight_payloads_use_native_safe_pickle_types(monkeypatch, record_property, kind, output_str):
-    from sglang.srt.utils.common import MultiprocessingSerializer, SafeUnpickler
+    from sglang.srt.utils import MultiprocessingSerializer, SafeUnpickler
     from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
     named = [("bf16", torch.arange(4, dtype=torch.bfloat16)), ("fp32", torch.arange(4.0)), ("ids", torch.arange(2))]

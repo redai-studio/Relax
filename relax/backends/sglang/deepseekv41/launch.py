@@ -27,10 +27,16 @@ def check_external_server_args(expected: dict, actual: dict) -> None:
         # An external service may have selected its layout through its own environment.
         raise AssertionError("External SGLang engine must report engram_config and nnodes to verify the layout.")
 
-    from sglang.srt.arg_groups.engram_config import engram_host_table_layout
+    from sglang.srt.arg_groups import engram_config
 
-    expected_layout = engram_host_table_layout(expected_config, expected["nnodes"])
-    actual_layout = engram_host_table_layout(actual_config, actual["nnodes"])
+    def layout(config: dict | str, nnodes: int) -> tuple | str | None:
+        if not hasattr(engram_config, "EngramConfig"):
+            return engram_config.engram_host_table_layout(config, nnodes)
+        parsed = engram_config.EngramConfig.from_dict(json.loads(config) if isinstance(config, str) else config)
+        return parsed.placement, parsed.replication, parsed.group_size, parsed.group_store
+
+    expected_layout = layout(expected_config, expected["nnodes"])
+    actual_layout = layout(actual_config, actual["nnodes"])
     if actual_layout != expected_layout:
         raise AssertionError(
             f"External SGLang engine argument differs: engram_config "

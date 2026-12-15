@@ -326,7 +326,7 @@ class SharedTeacherManager:
         if not result["success"]:
             raise RuntimeError(f"Teacher {operation} failed at {url}: {result.get('message')}")
 
-        async with self._session.get(endpoint + "/get_weight_version") as response:
+        async with self._session.get(endpoint + "/model_info") as response:
             response.raise_for_status()
             info = await response.json()
         if info.get("weight_version") != teacher:

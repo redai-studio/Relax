@@ -817,6 +817,8 @@ def test_expert_sync_layout_uses_sglang_config(monkeypatch, expert_sync_engine_m
     if native_qwen4:
         misc.get_hf_config.side_effect = ValueError("Transformers does not recognize `qwen4_moe`")
 
+    # Exercise the legacy fallback even if another test already imported the v1 module.
+    monkeypatch.setitem(sys.modules, "sglang.srt.hf_transformers.config", None)
     config_module = ModuleType("sglang.srt.utils.hf_transformers_utils")
     text_config = SimpleNamespace(num_experts=256, hidden_size=2048, moe_intermediate_size=512)
     config_module.get_config = Mock(return_value=SimpleNamespace(text_config=text_config))
@@ -1220,12 +1222,12 @@ def test_external_pd_routing_replay_registers_native_worker(
     "client_nodes,client_config,server_nodes,server_config,accepted",
     [
         (4, {"placement": "cpu", "replication": "none"}, 4, {"placement": "cpu"}, True),
-        (1, {"placement": "cpu"}, 1, {"placement": "cpu", "replication": "none"}, False),
-        (1, {"placement": "cpu"}, 4, {"placement": "cpu"}, False),
+        (1, {"placement": "cpu", "replication": "per_node"}, 1, {"placement": "cpu", "replication": "none"}, False),
+        (1, {"placement": "cpu"}, 4, {"placement": "cpu"}, True),
         (1, {"placement": "gpu"}, 1, None, False),
         (1, None, 1, {"placement": "cpu"}, True),
     ],
-    ids=["same-shards", "shared-vs-sharded", "different-node-defaults", "unreported-layout", "no-requirement"],
+    ids=["same-shards", "shared-vs-sharded", "same-default-across-node-counts", "unreported-layout", "no-requirement"],
 )
 def test_external_engram_layout_registration(
     monkeypatch, client_nodes, client_config, server_nodes, server_config, accepted
@@ -1277,6 +1279,12 @@ def test_external_engram_layout_registration(
 def test_transport_respects_engine_topology_and_native_validation(
     request, monkeypatch, engine, worker, gpus, engine_gpus, cli, overrides, expected
 ):
+    # Import the real resolver before the engine fixture replaces the SGLang package.
+    from relax.backends.sglang.arguments import ServerArgs
+
+    if not hasattr(ServerArgs, "_handle_multimodal_feature_transport"):
+        from sglang.srt.arg_groups import serving_hook  # noqa: F401
+
     actual = _compute_engine_server_args(request, monkeypatch, engine, worker, gpus, engine_gpus, cli, overrides)
     assert actual["mm_feature_transport"] == expected
     _check_native_transport_validation(monkeypatch, actual, expected)

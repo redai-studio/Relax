@@ -53,7 +53,7 @@ def processor_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[str
 @pytest.fixture
 def cpu_jpeg_backend(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     import torchvision.io as image_io
-    from sglang.srt.utils import common
+    from sglang.srt.multimodal import media_io
 
     # Exercise the GPU JPEG dispatch but execute the requested color conversion on CPU.
     native_decode = image_io.decode_jpeg
@@ -64,7 +64,7 @@ def cpu_jpeg_backend(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         calls.append(mode)
         return native_decode(encoded, mode=mode, device="cpu")
 
-    monkeypatch.setattr(common, "is_cuda", lambda: True)
+    monkeypatch.setattr(media_io, "is_cuda", lambda: True)
     monkeypatch.setattr(image_io, "decode_jpeg", decode_on_cpu)
     return calls
 
@@ -121,9 +121,9 @@ def test_other_model_sharing_qwen_processor_keeps_native_jpeg_mode(
 def test_qwen_pil_fallback_converts_gray_to_rgb(
     processor_factory: Callable[[str], Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from sglang.srt.utils import common
+    from sglang.srt.multimodal import media_io
 
-    monkeypatch.setattr(common, "is_cuda", lambda: False)
+    monkeypatch.setattr(media_io, "is_cuda", lambda: False)
     (gray,) = load_images(processor_factory("qwen4_exp"), [jpeg("L", (32, 32))], "fast")
     assert isinstance(gray, Image.Image)
     assert gray.mode == "RGB"

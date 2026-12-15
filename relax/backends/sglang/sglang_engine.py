@@ -701,7 +701,6 @@ class SGLangEngine(RayActor):
                 # Mooncake converts this field with str(), including YAML/TOML dates.
                 normalized_cache_config["extra_backend_tag"] = str(normalized_cache_config["extra_backend_tag"])
             server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
-        admin_key = server_args_dict.get("admin_api_key")
         if self._weight_versioned_hicache:
             from relax.backends.sglang.admin_auth import admin_request_headers
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
@@ -709,23 +708,22 @@ class SGLangEngine(RayActor):
             admin_key = load_hicache_admin_key()
             if server_args_dict.get("admin_api_key") not in (None, admin_key):
                 raise ValueError("Versioned HiCache requires a shared admin API key")
-        elif not admin_key and parse(getattr(sglang, "__version__", "0")).major >= 1:
-            admin_key = os.environ.get("SGLANG_ADMIN_API_KEY")
-            if (
-                not admin_key
-                and getattr(self.args, "colocate", False)
-                and not (self.args.rollout_external or init_external_kwargs)
-            ):
-                # SGLang 1.0 requires an admin key for colocated sleep and weight updates.
-                admin_key = secrets.token_urlsafe(32)
-        self._admin_request_kwargs = {}
-        if admin_key:
             server_args_dict["admin_api_key"] = admin_key
             self._admin_request_kwargs = {"headers": admin_request_headers(admin_key)}
-        if not self._admin_request_kwargs:
+        else:
             from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_auth
 
             self._admin_request_kwargs = get_turbo_admin_auth(self.args, server_args_dict)
+        if not self._admin_request_kwargs and parse(getattr(sglang, "__version__", "0")).major >= 1:
+            from sglang.srt.utils.auth import admin_auth_headers
+
+            headers = admin_auth_headers(server_args_dict.get("admin_api_key"))
+            if not headers and getattr(self.args, "colocate", False) and not external:
+                # Local colocated engines need a shared key for sleep and weight updates.
+                server_args_dict["admin_api_key"] = secrets.token_urlsafe(32)
+                headers = admin_auth_headers(server_args_dict["admin_api_key"])
+            if headers:
+                self._admin_request_kwargs = {"headers": headers}
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
@@ -1604,7 +1602,7 @@ class SGLangEngine(RayActor):
     def get_weight_version(self) -> Optional[str]:
         if self.node_rank != 0:
             return
-        url = f"http://{self.server_host}:{self.server_port}/get_weight_version"
+        url = f"http://{self.server_host}:{self.server_port}/model_info"
         response = requests.get(url)
         response.raise_for_status()
         return response.json()["weight_version"]

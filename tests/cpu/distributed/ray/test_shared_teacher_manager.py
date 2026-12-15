@@ -82,7 +82,7 @@ async def pool(monkeypatch, unused_tcp_port_factory):
         app.add_routes(
             [
                 web.post("/update_weights_from_tensor", update),
-                web.get("/get_weight_version", version),
+                web.get("/model_info", version),
                 web.post("/generate", score),
             ]
         )

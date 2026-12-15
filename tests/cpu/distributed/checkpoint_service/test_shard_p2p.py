@@ -1875,7 +1875,7 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
     import torch.distributed as dist
     from sglang.srt.managers import scheduler, scheduler_pp_mixin, tp_worker
     from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput, UpdateWeightsFromTensorReqOutput
-    from sglang.srt.utils.common import MultiprocessingSerializer, point_to_point_pyobj
+    from sglang.srt.utils import MultiprocessingSerializer, point_to_point_pyobj
 
     from relax.backends.sglang import shard_p2p_loader as loader
 
@@ -1926,7 +1926,7 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
     try:
         with pytest.MonkeyPatch.context() as patch:
-            for module in (scheduler, scheduler_pp_mixin):
+            for module in (scheduler, scheduler_pp_mixin, tp_worker):
                 patch.setattr(module, "get_parallel", lambda: parallel)
             patch.setattr(tp_worker, "monkey_patch_torch_reductions", lambda: None)
             patch.setattr(scheduler, "get_mm", lambda: SimpleNamespace(mm_feature_transport="cpu"))
@@ -1934,6 +1934,15 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
             patch.setattr(loader, "_get_worker_context", lambda: (0, rank, rank, dist.group.WORLD))
 
             stage = scheduler.Scheduler.__new__(scheduler.Scheduler)
+            from sglang.srt.managers.scheduler_components.pause_state import PauseState
+
+            stage.pause_state = PauseState()
+            stage.uocr_runtime = None
+            stage._pp_checked_allocator = None
+            stage._pp_capacity_digest = None
+            stage._pp_release_verdict_send_work = []
+            stage.increment_scheduler_iterations = Mock()
+            stage.mbs = [None]
             stage.init_pp_loop_state = Mock()
             stage.pp_loop_size = 1
             stage.running_mbs = [None]
@@ -1983,10 +1992,11 @@ def test_shard_p2p_forwards_request_before_pp_collective(tmp_path) -> None:
 def test_deserialize_own_rank_selects_pp_major_or_tp_only_payload(monkeypatch) -> None:
     pytest.importorskip("sglang")
     from sglang.srt.managers import tp_worker
-    from sglang.srt.utils.common import MultiprocessingSerializer
+    from sglang.srt.utils import MultiprocessingSerializer
 
     monkeypatch.setattr(tp_worker, "monkey_patch_torch_reductions", lambda: None)
     worker = SimpleNamespace(model_runner=SimpleNamespace(pp_size=2, pp_rank=1, tp_size=3, tp_rank=1))
+    monkeypatch.setattr(tp_worker, "get_parallel", lambda: worker.model_runner)
     payloads = [MultiprocessingSerializer.serialize(i) for i in range(6)]
     assert tp_worker.BaseTpWorker.deserialize_own_rank(worker, payloads) == 4
     assert tp_worker.BaseTpWorker.deserialize_own_rank(worker, payloads[:3]) == 1

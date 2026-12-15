@@ -136,9 +136,8 @@ OPTIMIZER_ARGS=(
 SGLANG_ARGS=(
    --rollout-num-gpus-per-engine 64
    --sglang-mem-fraction-static 0.7
-   --sglang-enable-dp-attention
    --sglang-ep-size 64
-   --sglang-dp-size 64
+   --sglang-attn-dp-size 64
    --sglang-moe-dense-tp-size 1
    --sglang-enable-dp-lm-head
 
