@@ -355,9 +355,7 @@ class AgenticResidentPipeline:
             metrics.update(_aggregate_agentic_timing(samples))
             metrics.update(self.reward_domain.collect_metrics())
             metrics.update(await self.runtime_domain.collect_first_request_metrics())
-            collect_infra_metrics = getattr(self.runtime_domain, "collect_infra_failure_metrics", None)
-            if collect_infra_metrics is not None:
-                metrics.update(collect_infra_metrics())
+            metrics.update(self.runtime_domain.collect_infra_failure_metrics())
             metrics["rollout/groups_delivered"] = len(output.samples)
             if self.runtime_domain.teacher_routing_enabled:
                 metrics.update(self._opd_manager.response_stats.metrics())
@@ -430,11 +428,8 @@ class AgenticResidentPipeline:
     def _report_aborted_step_recovery_metrics(self, rollout_id: int) -> None:
         """Flush failure counts when rollout exits before its normal metrics
         report."""
-        collect_metrics = getattr(self.runtime_domain, "collect_infra_failure_metrics", None)
-        if collect_metrics is None:
-            return
         try:
-            metrics = collect_metrics()
+            metrics = self.runtime_domain.collect_infra_failure_metrics()
             if not metrics.get("agentic/recovery/infra_failed_groups"):
                 return
             step = compute_rollout_step(self.args, rollout_id)

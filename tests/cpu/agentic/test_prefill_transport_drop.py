@@ -17,7 +17,7 @@ from relax.agentic.pipeline import (
 )
 from relax.agentic.pipeline import runtime as runtime_module
 from relax.agentic.pipeline.session_capacity import SessionCapacity
-from relax.agentic.runner import AgentExecutionError
+from relax.agentic.runner import AgentExecutionError, SupervisorSpawnUnavailable
 from relax.agentic.session import service as service_module
 from relax.agentic.session.service import SessionPhase
 from relax.distributed.ray import rollout as rollout_log
@@ -212,7 +212,7 @@ async def test_pd_retry_waits_for_old_process_and_preserves_the_logical_member(f
 
         assert len(h.launches) == 2
         assert not result_cell.terminal
-        assert not stream.prefill_transport_failed
+        assert not stream.recoverable_infra_failed
         assert not old_process.resource_released
         assert old.session_id not in group.resource_released_session_ids
         assert len(old_forest.nodes_by_hash) > 1
@@ -272,8 +272,7 @@ async def test_startup_eagain_retries_only_failed_member_after_physical_cleanup(
 
         old_process.cleanup.clear()
         try:
-            # Launcher IPC surfaces this real startup failure as a string RuntimeError.
-            old_process.error = RuntimeError("[Errno 11] Resource temporarily unavailable")
+            old_process.error = SupervisorSpawnUnavailable("supervisor could not start")
             old_process.exit.set()
             await asyncio.wait_for(h.cleanup_started[old.session_id].wait(), 3)
 
@@ -319,7 +318,7 @@ async def test_startup_eagain_on_replacement_drops_once_without_a_second_retry(i
             failed_chat = h.start_task(h.chat(old))
         else:
             process = h.processes[old.session_id]
-            process.error = RuntimeError("[Errno 11] Resource temporarily unavailable")
+            process.error = SupervisorSpawnUnavailable("supervisor could not start")
             process.exit.set()
 
         await eventually(lambda: h.replacement_started.is_set() or old.result_cell.terminal)
@@ -331,7 +330,7 @@ async def test_startup_eagain_on_replacement_drops_once_without_a_second_retry(i
         replacement = h.shard._session_records[h.launches[-1].session_id]
         assert not replacement.first_ir_ready.is_set()
         process = h.processes[replacement.session_id]
-        process.error = RuntimeError("[Errno 11] Resource temporarily unavailable")
+        process.error = SupervisorSpawnUnavailable("supervisor could not start")
         process.exit.set()
 
         assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
@@ -343,13 +342,14 @@ async def test_startup_eagain_on_replacement_drops_once_without_a_second_retry(i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "after_first_ir,error_message",
+    "after_first_ir,error",
     [
-        pytest.param(False, "ordinary launch failure", id="ordinary-runtime-error"),
-        pytest.param(True, "[Errno 11] Resource temporarily unavailable", id="eagain-after-first-ir"),
+        pytest.param(False, RuntimeError("ordinary launch failure"), id="ordinary-runtime-error"),
+        pytest.param(False, RuntimeError("[Errno 11] Resource temporarily unavailable"), id="untyped-eagain"),
+        pytest.param(True, SupervisorSpawnUnavailable("Resource temporarily unavailable"), id="eagain-after-first-ir"),
     ],
 )
-async def test_process_errors_outside_startup_eagain_remain_hard_failures(after_first_ir, error_message):
+async def test_process_errors_outside_startup_eagain_remain_hard_failures(after_first_ir, error):
     async with _session_retry_harness() as h:
         stream, group = await _start_retry_group(h)
         session = group.sessions[0]
@@ -357,7 +357,7 @@ async def test_process_errors_outside_startup_eagain_remain_hard_failures(after_
             assert (await h.chat(session))["message"]["content"] == "a"
         assert session.first_ir_ready.is_set() is after_first_ir
         process = h.processes[session.session_id]
-        process.error = RuntimeError(error_message)
+        process.error = error
         process.exit.set()
 
         with pytest.raises(RuntimeGroupError, match="ordinary launch failure|Resource temporarily unavailable"):
@@ -459,7 +459,7 @@ async def test_failed_pd_replacement_drops_the_group_and_counts_one_window(initi
             h.failing_sessions[replacement.session_id] = failure
             assert "error" in await asyncio.wait_for(h.chat(replacement), 3)
         assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
-        assert stream.prefill_transport_failed
+        assert stream.recoverable_infra_failed
         await h.runtime.drop_group(stream)
         assert len(h.launches) == 3
         assert h.runtime.collect_infra_failure_metrics()["agentic/recovery/infra_failed_groups"] == 1
@@ -467,7 +467,28 @@ async def test_failed_pd_replacement_drops_the_group_and_counts_one_window(initi
 
 
 @pytest.mark.asyncio
-async def test_prefill_replacement_launch_failure_releases_logical_resources():
+async def test_replacement_export_error_reaches_the_runtime():
+    async with _session_retry_harness() as h:
+        stream, group = await _start_retry_group(h)
+        old = group.sessions[0]
+        h.failing_sessions[old.session_id] = "prefill"
+        failed_chat = h.start_task(h.chat(old))
+        await asyncio.wait_for(h.replacement_started.wait(), 3)
+        assert "error" in await asyncio.wait_for(failed_chat, 3)
+        replacement = h.shard._session_records[h.launches[-1].session_id]
+        assert (await h.chat(replacement))["message"]["content"] == "a"
+        process = h.processes[replacement.session_id]
+        # A successful exit with a missing output violates the export contract.
+        process.output = None
+        process.exit.set()
+        with pytest.raises(RuntimeGroupError, match="agent export failed"):
+            await asyncio.wait_for(h.runtime.collect_group(stream), 3)
+        assert h.runtime.collect_infra_failure_metrics()["agentic/recovery/infra_failed_groups"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hard_failure", [False, True], ids=["rejected", "invariant-failure"])
+async def test_prefill_replacement_launch_failure_releases_logical_resources(hard_failure):
     async with _session_retry_harness() as h:
         stream, group = await _start_retry_group(h)
         old, sibling = group.sessions
@@ -476,19 +497,28 @@ async def test_prefill_replacement_launch_failure_releases_logical_resources():
         def fail_launch(session_input, *, require_resource_release=False):
             assert require_resource_release
             attempted.append(session_input.session_id)
+            if hard_failure:
+                raise RuntimeGroupError("invalid replacement state")
             raise RuntimeError("replacement launch failed before acquiring resources")
 
         h.shard._agent_launcher.start_agent = fail_launch
         h.failing_sessions[old.session_id] = "prefill"
         assert "error" in await asyncio.wait_for(h.chat(old), 3)
-        await eventually(lambda: stream.prefill_transport_failed)
+        await eventually(lambda: any(ref.completion.done() for ref in stream.session_results))
+        assert stream.recoverable_infra_failed is not hard_failure
         assert len(attempted) == 1 and attempted[0] != old.session_id
         assert len(h.launches) == 2
         receipt = await asyncio.wait_for(h.shard.drop_group(stream.group_id), 3)
         assert receipt == tuple(sorted((old.session_id, sibling.session_id)))
-        assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
+        if hard_failure:
+            with pytest.raises(RuntimeGroupError, match="invalid replacement state"):
+                await asyncio.wait_for(h.runtime.collect_group(stream), 3)
+        else:
+            assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
         assert h.runtime.resident_group_count == 0
-        assert h.runtime.collect_infra_failure_metrics()["agentic/recovery/infra_failed_groups"] == 1
+        assert h.runtime.collect_infra_failure_metrics()["agentic/recovery/infra_failed_groups"] == int(
+            not hard_failure
+        )
 
 
 @pytest.mark.asyncio
@@ -516,7 +546,8 @@ async def test_group_drop_during_prefill_retry_wait_returns_original_resource_re
 
 
 @pytest.mark.asyncio
-async def test_startup_eagain_without_cleanup_receipt_keeps_debit_and_allows_other_work(monkeypatch):
+@pytest.mark.parametrize("join_pending", [True, False], ids=["pending-join", "missing-receipt"])
+async def test_prefill_unconfirmed_cleanup_keeps_debit_and_allows_other_work(monkeypatch, join_pending):
     monkeypatch.setattr(service_module, "_RESOURCE_CLEANUP_TIMEOUT_S", 0.05)
     async with _session_retry_harness() as h:
         # Keep actual physical accounting enabled, with spare slots for healthy work.
@@ -527,7 +558,8 @@ async def test_startup_eagain_without_cleanup_receipt_keeps_debit_and_allows_oth
         process = h.processes[old.session_id]
         original_cleanup = process.terminate_and_join
         original_resources = old.resources
-        cleanup_finished = asyncio.Event()
+        release_join = asyncio.Event()
+        first_cleanup_attempt = asyncio.Event()
         fourth_cleanup_attempt = asyncio.Event()
         drop_calls = 0
         drop_rpc = h.runtime._shards[0].handle.drop_group.remote
@@ -539,6 +571,7 @@ async def test_startup_eagain_without_cleanup_receipt_keeps_debit_and_allows_oth
             finally:
                 if args[0] == stream.group_id:
                     drop_calls += 1
+                    first_cleanup_attempt.set()
                     if drop_calls >= 4:
                         fourth_cleanup_attempt.set()
 
@@ -549,23 +582,38 @@ async def test_startup_eagain_without_cleanup_receipt_keeps_debit_and_allows_oth
 
         async def cleanup_without_resource_receipt():
             h.cleanup_started[old.session_id].set()
-            cleanup_finished.set()
-            # A completed launcher join without an external receipt remains unconfirmed.
+            if join_pending:
+                # A real process join can outlive the Shard cleanup deadline.
+                try:
+                    await release_join.wait()
+                except asyncio.CancelledError:
+                    await release_join.wait()
+                await original_cleanup()
 
         process.terminate_and_join = cleanup_without_resource_receipt
         try:
-            assert not old.first_ir_ready.is_set()
-            process.error = RuntimeError("[Errno 11] Resource temporarily unavailable")
-            process.exit.set()
-            await asyncio.wait_for(cleanup_finished.wait(), 3)
+            h.failing_sessions[old.session_id] = "prefill"
+            assert "error" in await asyncio.wait_for(h.chat(old), 3)
             assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
             await asyncio.wait_for(h.runtime.drop_group(stream), 3)
-            cleanup_task = h.runtime._group_cleanup_tasks[stream.group_id]
-
-            # The fourth actual RPC distinguishes quarantine from the old three-try fatal path.
-            await asyncio.wait_for(fourth_cleanup_attempt.wait(), 15)
-            assert h.runtime._group_cleanup_tasks[stream.group_id] is cleanup_task
-            assert not cleanup_task.done()
+            await asyncio.wait_for(first_cleanup_attempt.wait(), 3)
+            if join_pending:
+                cleanup_task = h.runtime._group_cleanup_tasks[stream.group_id]
+                # Only a live join can still produce proof after the first three RPCs.
+                await asyncio.wait_for(fourth_cleanup_attempt.wait(), 15)
+                assert h.runtime._group_cleanup_tasks[stream.group_id] is cleanup_task
+                assert not cleanup_task.done()
+            else:
+                await eventually(lambda: stream.group_id not in h.runtime._group_cleanup_tasks)
+                assert drop_calls == 1
+                assert stream.group_id in h.runtime._pending_capacity_cleanup
+                with pytest.raises(RuntimeGroupError, match="missing release receipts"):
+                    await asyncio.wait_for(
+                        h.runtime.prepare_group(
+                            GroupInput("too-large", [Sample(prompt="p", index=i) for i in range(3)])
+                        ),
+                        3,
+                    )
             assert len(h.launches) == 2
             assert not h.replacement_started.is_set()
             assert not process.resource_released
@@ -592,17 +640,18 @@ async def test_startup_eagain_without_cleanup_receipt_keeps_debit_and_allows_oth
             assert len(result.samples) == 2
             assert len(h.launches) == 4
             await eventually(lambda: h.runtime.session_capacity_snapshot()["outstanding"] == 2)
-            assert not cleanup_task.done()
+            if join_pending:
+                assert not cleanup_task.done()
+            else:
+                assert drop_calls == 1
             assert h.runtime.collect_infra_failure_metrics()["agentic/recovery/infra_failed_groups"] == 0
         finally:
-            # Restore a real matching ACK during teardown; do not abandon the retained owner.
-            # The prior assertions cover an unconfirmed return, not spontaneous future ACKs.
-            process.terminate_and_join = original_cleanup
-            process.cleanup.set()
-            # Cleanup retired the handle; restore it only to obtain a real teardown ACK.
-            # This is not a claim that production can spontaneously rejoin it later.
-            old.resources = original_resources
-            h.shard._schedule_agent_cleanup(old)
+            release_join.set()
+            if not join_pending:
+                # Restore a matching ACK only for the final shutdown check.
+                process.terminate_and_join = original_cleanup
+                old.resources = original_resources
+                h.shard._schedule_agent_cleanup(old)
             await asyncio.wait_for(old.process_released.wait(), 3)
             task = h.runtime._group_cleanup_tasks.get(stream.group_id)
             if task is not None:
@@ -640,7 +689,7 @@ async def test_soft_resource_debt_does_not_mask_an_independent_hard_cleanup_fail
         h.runtime._shards[0].node_id = "cpu-node"
         h.runtime._session_capacity = SessionCapacity({"cpu-node"}, 4)
         soft, _group = await _start_retry_group(h)
-        soft.prefill_transport_failed = True
+        soft.recoverable_infra_failed = True
         handle = h.runtime._shards[0].handle
         original_drop = handle.drop_group.remote
         attempts = {soft.group_id: 0}
@@ -662,7 +711,7 @@ async def test_soft_resource_debt_does_not_mask_an_independent_hard_cleanup_fail
                 GroupInput("hard-cleanup", [Sample(prompt="p", index=i) for i in range(2)])
             )
             # Even a recoverable Session failure must not soften an independent cleanup error.
-            hard.prefill_transport_failed = True
+            hard.recoverable_infra_failed = True
             await h.runtime.drop_group(hard)
             hard_cleanup = h.runtime._group_cleanup_tasks[hard.group_id]
             await asyncio.wait_for(hard_cleanup, 3)
@@ -689,7 +738,7 @@ async def test_cancelled_cleanup_keeps_the_physical_credit_until_a_real_receipt(
         h.runtime._shards[0].node_id = "cpu-node"
         h.runtime._session_capacity = SessionCapacity({"cpu-node"}, 2)
         stream, _group = await _start_retry_group(h)
-        stream.prefill_transport_failed = True
+        stream.recoverable_infra_failed = True
         handle = h.runtime._shards[0].handle
         original_drop = handle.drop_group.remote
         original_forget = handle.forget_resource_receipt.remote
@@ -740,20 +789,21 @@ async def test_cancelled_cleanup_keeps_the_physical_credit_until_a_real_receipt(
                 await asyncio.wait_for(asyncio.gather(*tuple(h.runtime._group_cleanup_tasks.values())), 5)
 
 
-def test_unconfirmed_resource_error_keeps_its_type_across_ray_transport():
+@pytest.mark.parametrize(
+    "error_type", [runtime_module.UnconfirmedSessionResources, runtime_module.MissingSessionResourceReceipt]
+)
+def test_unconfirmed_resource_error_keeps_its_type_across_ray_transport(error_type):
     from ray import cloudpickle
     from ray.exceptions import RayTaskError
-
-    from relax.agentic.pipeline import UnconfirmedSessionResources
 
     wrapped = RayTaskError(
         "drop_group",
         "controlled cleanup traceback",
-        UnconfirmedSessionResources("cleanup receipt missing"),
+        error_type("cleanup receipt missing"),
         proctitle="cpu-test",
         pid=1,
         ip="127.0.0.1",
     ).as_instanceof_cause()
     restored = cloudpickle.loads(cloudpickle.dumps(wrapped))
-    assert isinstance(restored, UnconfirmedSessionResources)
+    assert isinstance(restored, error_type)
     assert isinstance(restored, RayTaskError)

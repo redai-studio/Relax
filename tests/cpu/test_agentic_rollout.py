@@ -2308,11 +2308,11 @@ async def test_unconfirmed_pd_without_restart_spec_drops_group_and_releases_requ
             await runtime_mod._take_session_results(stream, results)
 
             if drop:
-                assert stream.prefill_transport_failed
+                assert stream.recoverable_infra_failed
                 assert stream.first_request_barrier.result() is False
                 assert results[0].completion.result() is None
             else:
-                assert not stream.prefill_transport_failed
+                assert not stream.recoverable_infra_failed
                 with pytest.raises(RuntimeGroupError):
                     stream.first_request_barrier.result()
                 with pytest.raises(RuntimeGroupError):

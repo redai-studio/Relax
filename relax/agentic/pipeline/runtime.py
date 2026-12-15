@@ -26,6 +26,7 @@ from relax.agentic.inventory import InventoryRecorder
 from relax.agentic.pipeline import (
     GroupExport,
     GroupInput,
+    MissingSessionResourceReceipt,
     RecoverableSessionFailure,
     RuntimeGroupError,
     SampleExport,
@@ -71,6 +72,19 @@ from relax.utils.types import Sample
 
 logger = get_logger(__name__)
 _CLEANUP_GRACE_S = 5.0
+_PD_TRANSPORT_CODES = ("prefill_server_error", "decode_server_error")
+
+
+def _pd_failure_headers(response: httpx.Response) -> tuple[str, str]:
+    cleanup = "unconfirmed" if response.headers.get("x-sglang-pd-cleanup") == "unconfirmed" else "unknown"
+    code = response.headers.get("x-smg-error-code")
+    return cleanup, code if code in _PD_TRANSPORT_CODES else "unknown"
+
+
+def is_unconfirmed_pd_transport(error: httpx.HTTPStatusError) -> bool:
+    """Only router headers on a 502 establish an unconfirmed dispatch."""
+    cleanup, code = _pd_failure_headers(error.response)
+    return error.response.status_code == 502 and cleanup == "unconfirmed" and code in _PD_TRANSPORT_CODES
 
 
 def _http_failure_metadata(error: httpx.HTTPStatusError) -> tuple[str, str]:
@@ -79,18 +93,12 @@ def _http_failure_metadata(error: httpx.HTTPStatusError) -> tuple[str, str]:
     cleanup = "unknown"
     code = "unknown"
     try:
-        if error.response.headers.get("x-sglang-pd-cleanup") == "unconfirmed":
-            cleanup = "unconfirmed"
+        cleanup, code = _pd_failure_headers(error.response)
         if len(error.response.content) <= 16384:
             body = error.response.json()
             detail = body.get("error") if isinstance(body, dict) else None
             value = detail.get("code") if isinstance(detail, dict) else None
-            if value in (
-                "decode_server_error",
-                "prefill_internal_error",
-                "prefill_server_error",
-                "no_available_workers",
-            ):
+            if value in (*_PD_TRANSPORT_CODES, "prefill_internal_error", "no_available_workers"):
                 code = value
             elif error.response.status_code == 424 and value == "pd_cancellation_unconfirmed":
                 # This router response does not carry the cleanup header.
@@ -1048,6 +1056,7 @@ class _GroupShardReservation:
     launch_decision: Optional[asyncio.Future[bool]]
     released: asyncio.Event = field(default_factory=asyncio.Event)
     session_capacity: SessionReservation | None = None
+    missing_release_receipt: bool = False
 
 
 @dataclass(eq=False)
@@ -1070,7 +1079,7 @@ class RuntimeGroupStream:
     preparation_task: Optional["asyncio.Task[None]"] = None
     closing: bool = False
     runtime_admitted: bool = False
-    prefill_transport_failed: bool = False
+    recoverable_infra_failed: bool = False
 
 
 def agentic_eval_concurrency_from_args(args: Namespace, eval_group_size: int) -> int:
@@ -1459,6 +1468,10 @@ class RuntimeDomain:
                 ]
                 if candidates:
                     break
+                if self._reserved_group_shards and all(
+                    owner.missing_release_receipt for owner in self._reserved_group_shards.values()
+                ):
+                    raise RuntimeGroupError("Cannot admit the Group because of missing release receipts")
                 for shard in self._shards:
                     if shard.observer_task is not None and shard.observer_task.done():
                         shard.observer_task.result()
@@ -1752,7 +1765,7 @@ class RuntimeDomain:
         return {"agentic/recovery/infra_failed_groups": count}
 
     async def _drop_group_and_release(self, stream: RuntimeGroupStream) -> None:
-        if stream.prefill_transport_failed and not stream.dropping:
+        if stream.recoverable_infra_failed and not stream.dropping:
             self._infra_failed_groups += 1
         stream.dropping = True
         # Keep announced exports attributable while their logical transfer ends.
@@ -1844,7 +1857,16 @@ class RuntimeDomain:
                     self._capacity_cleanup_error = None
                 return
             except Exception as error:
-                if stream.prefill_transport_failed and isinstance(error, UnconfirmedSessionResources):
+                if stream.recoverable_infra_failed and isinstance(error, MissingSessionResourceReceipt):
+                    # No join can supply new proof. Keep the debit and the final
+                    # shutdown check, but do not poll a retired process forever.
+                    reservation = self._reserved_group_shards.get(stream.group_id)
+                    if reservation is not None:
+                        reservation.missing_release_receipt = True
+                        self._state_changed.set()
+                    logger.error("Retaining unresolved Session capacity for group_id=%s: %s", stream.group_id, error)
+                    return
+                if stream.recoverable_infra_failed and isinstance(error, UnconfirmedSessionResources):
                     # Keep the physical debit and this single cleanup owner. Other
                     # Groups can continue while real release receipts are pending.
                     logger.warning("Retaining unconfirmed Group resources group_id=%s: %s", stream.group_id, error)
@@ -2036,7 +2058,7 @@ async def _take_session_results(
         export_error: Exception | None = None
         for result, session_result in result_pairs:
             if isinstance(session_result, RecoverableSessionFailure):
-                stream.prefill_transport_failed = True
+                stream.recoverable_infra_failed = True
                 session_result = None
             try:
                 _resolve_session_export(result, session_result)
@@ -2049,7 +2071,7 @@ async def _take_session_results(
                 stream.first_request_barrier.set_exception(group_error)
             elif export_error is not None:
                 stream.first_request_barrier.set_exception(export_error)
-            elif stream.prefill_transport_failed or any(
+            elif stream.recoverable_infra_failed or any(
                 session_result is None for _result, session_result in result_pairs
             ):
                 stream.first_request_barrier.set_result(False)

@@ -33,6 +33,7 @@ from relax.agentic import AGENTIC_CHAT_API_ROUTE_PREFIX, AGENTIC_CHAT_API_SERVIC
 from relax.agentic.inventory import session_sampling_config
 from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder, shard_generation_args
 from relax.agentic.pipeline import (
+    MissingSessionResourceReceipt,
     RecoverableSessionFailure,
     RuntimeGroupError,
     SessionExportTransport,
@@ -47,8 +48,10 @@ from relax.agentic.pipeline.runtime import (
     BackendContextLengthExceededError,
     SGLangBackendAdapter,
     finish_before_cancellation,
+    is_unconfirmed_pd_transport,
 )
 from relax.agentic.profile import (
+    TRACE_KEY,
     agentic_trace_events,
     mark_agentic_event,
     mark_agentic_event_once,
@@ -1550,6 +1553,7 @@ class _SessionRecord:
     lora_binding: Optional[VersionIdentity] = None
     lora_bind_task: Optional[asyncio.Task] = None
     observation: SessionObservation | None = None
+    previous_observation_cleanup: asyncio.Task[None] | None = None
     first_ir_ready: asyncio.Event = field(default_factory=asyncio.Event)
     replay: ReplayHoldings = field(default_factory=ReplayHoldings)
     restart_spec: SessionSpec | None = None
@@ -1961,13 +1965,15 @@ class AgenticSessionShard:
         observation = session.observation
         if observation is None:
             return
-        if session.resources is not None:
-            process = session.resources.process
-            observation.active_ms = getattr(process, "active_ms", observation.active_ms)
-            observation.log_ref = getattr(process, "observation_log_ref", None)
+        # The replacement may finish before the first attempt's backend drains.
+        # Delay only the terminal snapshot so it includes late calls and diagnostics.
+        previous = session.previous_observation_cleanup
+        if fields.get("is_terminal") and previous is not None and not previous.done():
+            previous.add_done_callback(lambda _: self._observe_session(session, stage, status, **fields))
+            return
         self._trajectory_recorder.record_session(
             observation,
-            session_id=session.session_id,
+            session_id=session.result_session_id,
             group_id=session.group.group_id,
             rollout_mode=session.group.rollout_mode,
             rollout_id=session.rollout_id if session.group.ownership is GroupOwnership.RUNTIME else None,
@@ -2293,19 +2299,25 @@ class AgenticSessionShard:
 
         if not group.requires_resource_release:
             return ()
-        tasks = tuple(group.resource_cleanup_tasks)
-        pending: set[asyncio.Task[None]] = set()
-        if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=_RESOURCE_CLEANUP_TIMEOUT_S)
+        if group.resource_cleanup_tasks:
+            await asyncio.wait(tuple(group.resource_cleanup_tasks), timeout=_RESOURCE_CLEANUP_TIMEOUT_S)
         missing = group.result_cells.keys() - group.resource_released_session_ids
-        # Physical receipts must not hide an independent cleanup failure.
-        for task in tasks:
-            if task.done() and not task.cancelled() and (error := task.exception()) is not None:
+        # A join may outlive the cleanup task that started it. Recheck all
+        # owners after waiting, giving an independent hard failure priority.
+        pending = 0
+        for task in group.resource_cleanup_tasks:
+            if not task.done():
+                pending += 1
+            elif not task.cancelled() and (error := task.exception()) is not None:
                 raise error
-        if pending or missing:
+        if pending:
             raise UnconfirmedSessionResources(
                 f"Unconfirmed task resources for {group.group_id}: {len(missing)} Session(s), "
-                f"{len(pending)} cleanup task(s) pending"
+                f"{pending} cleanup task(s) pending"
+            )
+        if missing:
+            raise MissingSessionResourceReceipt(
+                f"Cleanup ended without release receipts for {group.group_id}: {sorted(missing)}"
             )
         receipt = tuple(sorted(group.resource_released_session_ids))
         self._resource_release_receipts[group.group_id] = receipt
@@ -3202,6 +3214,7 @@ class AgenticSessionShard:
                         observation_attempt = (
                             observation.begin_attempt(ir.request_id, ir.rollout_id) if observation else None
                         )
+                        generation_complete = False
                         try:
                             result = await self._generation_backend.generate(
                                 input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
@@ -3218,6 +3231,7 @@ class AgenticSessionShard:
                                 fail_fast_no_workers=router_recovery_enabled,
                                 **managed_kwargs,
                             )
+                            generation_complete = True
                             # Capture ownership before releasing the generate permit,
                             # which can await while a Session is being finalized.
                             if group.rollout_mode == "train" and not await session.replay.adopt_response(
@@ -3278,12 +3292,20 @@ class AgenticSessionShard:
                                     and self.args.fully_async
                                     and not managed_kwargs
                                     and isinstance(error, httpx.HTTPStatusError)
-                                    and error.response.status_code == 502
-                                    and error.response.headers.get("x-smg-error-code")
-                                    in ("prefill_server_error", "decode_server_error")
-                                    and error.response.headers.get("x-sglang-pd-cleanup") == "unconfirmed"
+                                    and not generation_complete
+                                    and is_unconfirmed_pd_transport(error)
                                 ):
                                     raise UnconfirmedPrefillTransport("Unconfirmed PD transport failure") from error
+                                # Contain a second backend failure at the generation boundary.
+                                # RuntimeGroupError and post-generation failures must propagate.
+                                if (
+                                    session.retry_count
+                                    and not generation_complete
+                                    and (type(error) is RuntimeError or isinstance(error, httpx.TransportError))
+                                ):
+                                    raise RecoverableSessionFailure(
+                                        f"Replacement generation failed: {error}"
+                                    ) from error
                                 if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 400:
                                     # A definitive parameter rejection owns no live
                                     # generation and must only fail this IR.
@@ -3688,14 +3710,7 @@ class AgenticSessionShard:
                 f"session-finalize:{session.session_id}",
             )
             return
-        # Legacy launcher errors still require independent cleanup confirmation.
-        if not session.first_ir_ready.is_set() and (
-            isinstance(process_error, SupervisorSpawnUnavailable)
-            or (
-                type(process_error) is RuntimeError
-                and str(process_error) == "[Errno 11] Resource temporarily unavailable"
-            )
-        ):
+        if not session.first_ir_ready.is_set() and isinstance(process_error, SupervisorSpawnUnavailable):
             process_error = RecoverableSessionFailure(f"Agent launcher resource unavailable: {process_error}")
         if not isinstance(process_error, Exception):
             process_error = RuntimeGroupError(f"agent session task cancelled unexpectedly for {session.session_id}")
@@ -3711,7 +3726,7 @@ class AgenticSessionShard:
         await finish_before_cancellation(
             self._finish_session(
                 session,
-                None,
+                RecoverableSessionFailure(f"Replacement agent failed: {error}") if session.retry_count else None,
                 failure=(
                     getattr(error, "reason_code", "agent_execution_failed"),
                     "execution",
@@ -3729,11 +3744,12 @@ class AgenticSessionShard:
         """Contain a recoverable Session failure or preserve the existing hard
         failure."""
         if isinstance(error, RecoverableSessionFailure):
-            reason = (
-                "prefill_transport_unconfirmed"
-                if isinstance(error, UnconfirmedPrefillTransport)
-                else "agent_launch_resource_unavailable"
-            )
+            if isinstance(error, UnconfirmedPrefillTransport):
+                reason = "prefill_transport_unconfirmed"
+            elif session.retry_count:
+                reason = "session_retry_failed"
+            else:
+                reason = "agent_launch_resource_unavailable"
             await finish_before_cancellation(
                 self._finish_session(session, error, failure=(reason, "infra", str(error))),
                 f"dropped-session:{session.session_id}",
@@ -3871,11 +3887,16 @@ class AgenticSessionShard:
         # Publish trajectories only after every export has passed validation.
         for state_hash, export_payload in prepared:
             sample_payload = export_payload["sample_payload"]
+            metadata = sample_payload.get("metadata") or {}
+            trace = metadata.get(TRACE_KEY)
+            if session.result_session_id != forest.session_id and isinstance(trace, dict):
+                trace.update(session_id=session.result_session_id, attempt_session_id=forest.session_id)
             self._trajectory_recorder.record(
                 forest=forest,
+                result_session_id=session.result_session_id,
                 state_hash=state_hash,
                 sample_export_id=sample_payload["sample_export_id"],
-                metadata=sample_payload["metadata"],
+                metadata=metadata,
                 export_name=export_payload["name"],
                 group_id=session.group.group_id,
                 rollout_mode=session.group.rollout_mode,
@@ -4061,15 +4082,16 @@ class AgenticSessionShard:
                     train_metadata=spec.train_metadata,
                     metadata=spec.metadata,
                 ),
-                observation=(
-                    SessionObservation(stage_id=f"session:{session_id}:rollout") if session.observation else None
-                ),
+                observation=session.observation,
             )
+            if replacement.observation is not None:
+                replacement.observation.begin_retry(session.session_id, session_id)
+                replacement.previous_observation_cleanup = session.cleanup_task
             group.sessions[group.sessions.index(session)] = replacement
             group.first_ir_seen_session_ids.discard(session.result_session_id)
             self._session_records[session_id] = replacement
             logger.warning(
-                "Restarting failed Prefill session group_id=%s member=%s old_session=%s new_session=%s retry=1",
+                "Restarting failed session group_id=%s member=%s old_session=%s new_session=%s retry=1",
                 group.group_id,
                 session.result_session_id,
                 session.session_id,
@@ -4089,12 +4111,14 @@ class AgenticSessionShard:
             except Exception as launch_error:
                 launch_failure = launch_error
         if launch_failure is not None:
-            # No further retry; keep normal cleanup and whole-group drop semantics.
-            await self._finish_session(
-                replacement,
-                RecoverableSessionFailure(f"Replacement session launch failed: {launch_failure}"),
-                failure=("session_retry_failed", "infra", str(launch_failure)),
-            )
+            # A rejected launch can end the retry. Preserve invariant failures
+            # and errors attaching an already-started process.
+            if not replacement.process_launch_attempted and (
+                type(launch_failure) is RuntimeError
+                or isinstance(launch_failure, (OSError, SupervisorSpawnUnavailable, AgentExecutionError))
+            ):
+                launch_failure = RecoverableSessionFailure(f"Replacement session launch failed: {launch_failure}")
+            await self._handle_infra_failure(replacement, launch_failure)
         self._notify_state_change(group)
         return True
 
@@ -4103,8 +4127,6 @@ class AgenticSessionShard:
         if isinstance(outcome, RecoverableSessionFailure) and session.restart_spec is not None:
             if await self._restart_failed_session(session, outcome):
                 return
-        if session.retry_count and (outcome is None or isinstance(outcome, RuntimeGroupError)):
-            outcome = RecoverableSessionFailure(f"Replacement session did not complete: {outcome}")
         session.restart_spec = None
         if session.replay and isinstance(outcome, SessionExportTransport):
             session.replay.transfer_exports(group.replay, outcome.exports)
@@ -4235,6 +4257,8 @@ class AgenticSessionShard:
                 ):
                     session.process_released.set()
             finally:
+                if session.observation is not None:
+                    session.observation.finish_process(resources.process)
                 # A retry keeps this member's credit until its replacement exits.
                 if group.requires_resource_release and getattr(resources.process, "resource_released", False) is True:
                     session.process_released.set()
@@ -4244,7 +4268,10 @@ class AgenticSessionShard:
 
         operations = [asyncio.create_task(cleanup_backend(), name=f"backend-cleanup:{session.session_id}")]
         if resources is not None:
-            operations.append(asyncio.create_task(cleanup_process(), name=f"process-cleanup:{session.session_id}"))
+            join = asyncio.create_task(cleanup_process(), name=f"process-cleanup:{session.session_id}")
+            operations.append(join)
+            if group.requires_resource_release:
+                group.resource_cleanup_tasks.add(join)
         for operation in operations:
             self._agent_cleanup_tasks.add(operation)
             operation.add_done_callback(self._agent_cleanup_done)
@@ -4277,10 +4304,7 @@ class AgenticSessionShard:
             session.forest = None
             session.resp_state_hash_by_request_id.clear()
             session.resources = None
-            if resources is not None and session.observation is not None:
-                session.observation.active_ms = getattr(resources.process, "active_ms", 0.0)
-                session.observation.log_ref = getattr(resources.process, "observation_log_ref", None)
-            if not session.cleanup_observed:
+            if not session.retrying and not session.cleanup_observed:
                 session.cleanup_observed = True
                 if session.cleanup_succeeded:
                     self._observe_session(session, "rollout", "completed", is_terminal=True)

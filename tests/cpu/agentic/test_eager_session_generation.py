@@ -104,13 +104,18 @@ async def harness(*, mode="train", **overrides):
         async def set_timeout_active(self, active):
             self.timeout_events.append(active)
 
+        def configure_observability(self, path):
+            self.observation_log_ref = f"logs/{path.name}"
+
         async def terminate_and_join(self):
             await self.cleanup.wait()
             if self.cleanup_error is not None:
                 raise self.cleanup_error
             self.exit.set()
 
-    shard._agent_launcher = SimpleNamespace(start_agent=lambda spec: Process(spec.session_id))
+    shard._agent_launcher = SimpleNamespace(
+        start_agent=lambda spec, *, require_resource_release=False: Process(spec.session_id)
+    )
 
     async def encode(*_args, **_kwargs):
         return EncodedMessages(train_prompt_ids=[112], backend_prompt_ids=[112])

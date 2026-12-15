@@ -28,7 +28,11 @@ class RuntimeGroupError(RuntimeError):
 
 
 class UnconfirmedSessionResources(RuntimeGroupError):
-    """Physical Session owners remain unconfirmed after logical retirement."""
+    """Physical cleanup is still running and can produce a receipt."""
+
+
+class MissingSessionResourceReceipt(RuntimeGroupError):
+    """Physical cleanup ended without proof of release."""
 
 
 class RecoverableSessionFailure(RuntimeError):
