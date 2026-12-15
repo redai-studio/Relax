@@ -58,7 +58,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 | 有效 token 数 `effective_token_count` | 所有 span 落在 loss mask 内的 token 数；无 mask 证据时为 `null`。汇总以 `mask_space: "training_input"` 标明口径 |
 | 缺失率（span 级） | 未知版本 span 数 / 总 span 数 |
 | 缺失率（token 加权） | 未知版本有效 token 数 / 有效 token 数 |
-| 缺失率（sample 级） | 全部 span 均未知的样本数 / 总样本数 |
+| 缺失率（sample 级） | 全部 span 均未知的样本数（含 `trajectory_missing` 的丢轨迹样本）/ 总样本数 |
 
 口径要点：
 
