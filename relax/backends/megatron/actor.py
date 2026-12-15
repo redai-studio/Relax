@@ -373,6 +373,10 @@ class _SFTPrepackedDeviceIterator:
 class MegatronTrainRayActor(TrainRayActor):
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         super().set_rollout_manager(rollout_manager)
+        if self.args.fully_async and not self.args.hybrid:
+            self.checkpoint_engine_client.backend.rollout_admin_headers = ray.get(
+                rollout_manager.get_rollout_admin_headers.remote()
+            )
         config = ray.get(rollout_manager.get_lora_training_config.remote())
         self._managed_lora_publication = config is not None
         if config is not None:

@@ -800,10 +800,9 @@ class SGLangBackendAdapter:
         return response.json()
 
     async def _abort_control_headers(self, targets: set[str]) -> dict[str, dict[str, str]]:
+        control_headers = get_engine_admin_headers(self._args)
         if not os.environ.get("RELAX_HICACHE_ADMIN_KEY_FILE"):
-            # Turbo engines reject /abort_request unless it carries the admin key.
-            turbo_headers = get_engine_admin_headers(self._args)
-            return {url: turbo_headers for url in targets} if turbo_headers else {}
+            return {url: control_headers for url in targets} if control_headers else {}
 
         # The admin credential is only for confirmed P control endpoints. The
         # legacy URL-only discovery cannot establish a worker's role.
@@ -826,15 +825,16 @@ class SGLangBackendAdapter:
             raise RuntimeError("Cannot authenticate backend abort for an unknown worker")
 
         prefill_targets = {url for url in targets if roles[url] == "prefill"}
+        result = {url: control_headers for url in targets - prefill_targets} if control_headers else {}
         if not prefill_targets:
-            return {}
+            return result
         headers = getattr(self, "_hicache_abort_headers", None)
         if headers is None:
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
             headers = admin_request_headers(load_hicache_admin_key())
             self._hicache_abort_headers = headers
-        return {url: headers for url in prefill_targets}
+        return result | {url: headers for url in prefill_targets}
 
     async def abort_request(self, request_id: str, *, retain_request: bool = False) -> None:
         attempt = self._requests.get(request_id)

@@ -7,7 +7,6 @@ import ipaddress
 import json
 import multiprocessing
 import os
-import secrets
 import signal
 import subprocess
 import sys
@@ -701,29 +700,31 @@ class SGLangEngine(RayActor):
                 # Mooncake converts this field with str(), including YAML/TOML dates.
                 normalized_cache_config["extra_backend_tag"] = str(normalized_cache_config["extra_backend_tag"])
             server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
+        admin_key = server_args_dict.get("admin_api_key")
         if self._weight_versioned_hicache:
-            from relax.backends.sglang.admin_auth import admin_request_headers
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
             admin_key = load_hicache_admin_key()
             if server_args_dict.get("admin_api_key") not in (None, admin_key):
                 raise ValueError("Versioned HiCache requires a shared admin API key")
+        elif not admin_key and parse(getattr(sglang, "__version__", "0")).major >= 1:
+            if not external:
+                from relax.backends.sglang.admin_auth import prepare_rollout_admin_key
+
+                prepare_rollout_admin_key(self.args)
+                admin_key = getattr(self.args, "_rollout_admin_key", None)
+            else:
+                admin_key = os.environ.get("SGLANG_ADMIN_API_KEY")
+        self._admin_request_kwargs = {}
+        if admin_key:
+            from relax.backends.sglang.admin_auth import admin_request_headers
+
             server_args_dict["admin_api_key"] = admin_key
             self._admin_request_kwargs = {"headers": admin_request_headers(admin_key)}
-        else:
+        if not self._admin_request_kwargs:
             from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_auth
 
             self._admin_request_kwargs = get_turbo_admin_auth(self.args, server_args_dict)
-        if not self._admin_request_kwargs and parse(getattr(sglang, "__version__", "0")).major >= 1:
-            from sglang.srt.utils.auth import admin_auth_headers
-
-            headers = admin_auth_headers(server_args_dict.get("admin_api_key"))
-            if not headers and getattr(self.args, "colocate", False) and not external:
-                # Local colocated engines need a shared key for sleep and weight updates.
-                server_args_dict["admin_api_key"] = secrets.token_urlsafe(32)
-                headers = admin_auth_headers(server_args_dict["admin_api_key"])
-            if headers:
-                self._admin_request_kwargs = {"headers": headers}
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
@@ -2210,6 +2211,29 @@ def _server_arg_field_names() -> tuple[str, ...]:
     return tuple(field.name for field in msgspec.structs.fields(ServerArgs))
 
 
+def _server_parallel_args(args, gpus_per_engine, overrides, server_fields, *, genrm=False):
+    # The judge owns its topology. Policy groups may override the CLI per group.
+    def size(name):
+        return overrides.get(name, 1 if genrm else getattr(args, f"sglang_{name}", 1))
+
+    pp = size("pp_size")
+    if pp < 1 or gpus_per_engine % pp:
+        raise ValueError(f"GPUs per engine ({gpus_per_engine}) must be divisible by pp_size ({pp})")
+    parallel = dict(tp_size=gpus_per_engine // pp, pp_size=pp, dp_size=size("dp_size"), ep_size=size("ep_size"))
+    if "attn_dp_size" in server_fields:
+        if "tp_size" in overrides and overrides["tp_size"] != parallel["tp_size"]:
+            raise ValueError(
+                f"tp_size ({overrides['tp_size']}) must match GPUs per engine ({gpus_per_engine}) / pp_size ({pp})"
+            )
+        if parallel["dp_size"] != 1:
+            raise ValueError("Relax manages independent replicas. Use dp_size=1 and attn_dp_size for attention DP.")
+        attn_dp = size("attn_dp_size")
+        if attn_dp < 1 or parallel["tp_size"] % attn_dp:
+            raise ValueError(f"tp_size ({parallel['tp_size']}) must be divisible by attn_dp_size ({attn_dp})")
+        parallel["attn_dp_size"] = attn_dp
+    return parallel
+
+
 def _compute_genrm_server_args(
     args,
     rank,
@@ -2238,6 +2262,7 @@ def _compute_genrm_server_args(
     base = _to_local_gpu_id(base)
 
     hf_model_path = args.genrm_model_path
+    server_arg_fields = set(_server_arg_field_names())
     kwargs = {
         "model_path": hf_model_path if is_s3_uri(hf_model_path) else os.path.normpath(hf_model_path),
         "trust_remote_code": True,
@@ -2254,10 +2279,7 @@ def _compute_genrm_server_args(
         "gpu_id_step": 1,
         "base_gpu_id": base,
         # parallel
-        "tp_size": args.genrm_num_gpus_per_engine,
-        "dp_size": engine_config.get("dp_size", 1),
-        "pp_size": engine_config.get("pp_size", 1),
-        "ep_size": engine_config.get("ep_size", 1),
+        **_server_parallel_args(args, args.genrm_num_gpus_per_engine, engine_config, server_arg_fields, genrm=True),
         # Pin moe_dense_tp_size for the genRM so it does NOT inherit the global
         # --sglang-moe-dense-tp-size (set to 1 for the MoE actor/rollout). The genRM
         # is a standalone dense model at tp_size>1; inheriting moe_dense_tp_size=1
@@ -2291,7 +2313,8 @@ def _compute_genrm_server_args(
         kwargs["disaggregation_bootstrap_port"] = disaggregation_bootstrap_port
     elif worker_type == "decode":
         kwargs["disaggregation_mode"] = "decode"
-        kwargs["prefill_round_robin_balance"] = True
+        if "prefill_round_robin_balance" in server_arg_fields:
+            kwargs["prefill_round_robin_balance"] = True
 
     if not inherit_rollout_config:
         kwargs["enable_return_routed_experts"] = False
@@ -2302,7 +2325,7 @@ def _compute_genrm_server_args(
     external_engine_need_check_fields = [k for k in kwargs.keys() if k not in _EXTERNAL_ENGINE_SKIP_CHECK_FIELDS]
 
     unused_keys = set(kwargs.keys())
-    for name in _server_arg_field_names():
+    for name in server_arg_fields:
         if worker_type == "decode" and name == "enable_hierarchical_cache":
             continue
         if inherit_rollout_config and hasattr(args, f"sglang_{name}") and name not in kwargs:
@@ -2321,7 +2344,6 @@ def _compute_genrm_server_args(
     # and sglang_* defaults so user-supplied keys take highest priority. Keys
     # not recognized by the installed SGLang ServerArgs are dropped with a
     # warning rather than causing a TypeError at ServerArgs(**kwargs).
-    server_arg_fields = set(_server_arg_field_names())
     for key, value in engine_config.items():
         if key in ("env_vars", "inherit_rollout_config"):
             continue
@@ -2387,6 +2409,7 @@ def _compute_server_args(
     base = _to_local_gpu_id(base)
 
     hf_model_path = args.hf_checkpoint
+    server_arg_fields = _server_arg_field_names()
     kwargs = {
         "model_path": hf_model_path if is_s3_uri(hf_model_path) else os.path.normpath(hf_model_path),
         "trust_remote_code": True,
@@ -2403,10 +2426,7 @@ def _compute_server_args(
         "gpu_id_step": 1,
         "base_gpu_id": base,
         # parallel
-        "tp_size": _gpus_per_engine // args.sglang_pp_size,
-        "dp_size": args.sglang_dp_size,
-        "pp_size": args.sglang_pp_size,
-        "ep_size": args.sglang_ep_size,
+        **_server_parallel_args(args, _gpus_per_engine, sglang_overrides or {}, server_arg_fields),
         # always skip warmup to prevent warmup timeout.
         "skip_server_warmup": True,
         # MTP training syncs draft weights from the actor; otherwise only speculative
@@ -2447,7 +2467,8 @@ def _compute_server_args(
         kwargs["disaggregation_bootstrap_port"] = disaggregation_bootstrap_port
     elif worker_type == "decode":
         kwargs["disaggregation_mode"] = "decode"
-        kwargs["prefill_round_robin_balance"] = True
+        if "prefill_round_robin_balance" in server_arg_fields:
+            kwargs["prefill_round_robin_balance"] = True
 
     if args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True
@@ -2462,9 +2483,8 @@ def _compute_server_args(
         kwargs["enable_weights_cpu_backup"] = True
     external_engine_need_check_fields = [k for k in kwargs.keys() if k not in _EXTERNAL_ENGINE_SKIP_CHECK_FIELDS]
 
-    server_arg_field_names = _server_arg_field_names()
     unused_keys = set(kwargs.keys())
-    for name in server_arg_field_names:
+    for name in server_arg_fields:
         if worker_type == "decode" and name == "enable_hierarchical_cache":
             continue
         if hasattr(args, f"sglang_{name}") and name not in kwargs:
@@ -2495,7 +2515,7 @@ def _compute_server_args(
     # retain SGLang's auto policy, including CUDA VMM where supported. SGLang
     # rejects CUDA IPC on ROCm, so ROCm engines always keep the auto policy.
     if (
-        "mm_feature_transport" in server_arg_field_names
+        "mm_feature_transport" in server_arg_fields
         and "mm_feature_transport" not in (sglang_overrides or {})
         and kwargs.get("mm_feature_transport") is None
         and kwargs["nnodes"] == 1
@@ -2507,13 +2527,13 @@ def _compute_server_args(
     # Repeated policy updates benefit from keeping shared and routed experts
     # separate. Explicit per-engine settings or enforced fusion take precedence.
     if (
-        "disable_shared_experts_fusion" in server_arg_field_names
+        "disable_shared_experts_fusion" in server_arg_fields
         and "disable_shared_experts_fusion" not in (sglang_overrides or {})
         and not kwargs.get("enforce_shared_experts_fusion", False)
     ):
         kwargs["disable_shared_experts_fusion"] = True
 
-    if "custom_weight_loader" in server_arg_field_names:
+    if "custom_weight_loader" in server_arg_fields:
         from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 
         # Register alongside user loaders. The sender negotiates this exact
@@ -2537,7 +2557,7 @@ def _compute_server_args(
                 loaders.append(SHARD_P2P_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
-        "cuda_graph_backend_prefill" in server_arg_field_names
+        "cuda_graph_backend_prefill" in server_arg_fields
         and kwargs.get("enable_memory_saver")
         and kwargs.get("cuda_graph_backend_prefill") is None
     ):

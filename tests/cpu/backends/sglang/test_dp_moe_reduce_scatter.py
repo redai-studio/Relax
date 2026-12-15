@@ -3,23 +3,37 @@
 """Check cancellation, buffer dtypes and owner layout of the shipped SGLang
 patch."""
 
-from collections.abc import Iterator
+import ast
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from types import MethodType, SimpleNamespace
+from typing import Optional
 
 import pytest
+
+from tests.backends.sglang.source_utils import sglang_source_path
 
 
 torch = pytest.importorskip("torch")
 
 
-def _reduce_scatterv(group, value, *, output, sizes, deterministic=False):
-    from sglang.srt.distributed.parallel_state import GroupCoordinator
-    from sglang.srt.environ import envs
-
-    with envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(deterministic):
-        return GroupCoordinator.reduce_scatterv(group, value, output=output, sizes=sizes)
+def _load_reduce_scatterv(name: str = "reduce_scatterv", *, deterministic: bool = False) -> Callable[..., object]:
+    path = sglang_source_path("srt/distributed/parallel_state.py")
+    group = next(
+        node
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "GroupCoordinator"
+    )
+    function = next(node for node in group.body if isinstance(node, ast.FunctionDef) and node.name == name)
+    namespace = {
+        "torch": torch,
+        "Optional": Optional,
+        "List": list,
+        "envs": SimpleNamespace(SGLANG_ENABLE_DETERMINISTIC_INFERENCE=SimpleNamespace(get=lambda: deterministic)),
+    }
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+    return namespace[name]
 
 
 def _check_deterministic_reduce_scatterv(rank: int, init_method: str) -> None:
@@ -34,9 +48,10 @@ def _check_deterministic_reduce_scatterv(rank: int, init_method: str) -> None:
             return value
 
         group = SimpleNamespace(world_size=4, rank_in_group=rank, pynccl_comm=None, all_reduce=all_reduce)
-        from sglang.srt.distributed.parallel_state import GroupCoordinator
-
-        group._deterministic_reduce_scatterv = MethodType(GroupCoordinator._deterministic_reduce_scatterv, group)
+        group._deterministic_reduce_scatterv = MethodType(
+            _load_reduce_scatterv("_deterministic_reduce_scatterv"), group
+        )
+        reduce_scatter = MethodType(_load_reduce_scatterv(deterministic=True), group)
         # Check real cancellation, an empty owner, caller-owned storage and aliasing.
         for sizes, output_mode in [([0, 1, 3, 4], "provided"), (None, "alias"), (None, "allocated")]:
             counts = sizes if sizes is not None else [2] * 4
@@ -48,7 +63,7 @@ def _check_deterministic_reduce_scatterv(rank: int, init_method: str) -> None:
                 output = torch.empty((count, 4), dtype=source.dtype)
             elif output_mode == "alias":
                 output = source.narrow(0, offset, count)
-            result = _reduce_scatterv(group, source, output=output, sizes=sizes, deterministic=True)
+            result = reduce_scatter(source, output=output, sizes=sizes)
             assert result.dtype == source.dtype
             if output is not None:
                 assert result is output
@@ -61,7 +76,12 @@ def _check_deterministic_reduce_scatterv(rank: int, init_method: str) -> None:
 
 
 def test_deterministic_bf16_reduce_scatterv_uses_fp32_accumulation(tmp_path) -> None:
-    pytest.importorskip("sglang")
+    source = ast.parse(sglang_source_path("srt/distributed/parallel_state.py").read_text())
+    if not any(
+        isinstance(node, ast.FunctionDef) and node.name == "_deterministic_reduce_scatterv"
+        for node in ast.walk(source)
+    ):
+        pytest.skip("This SGLang version has no deterministic reduce_scatterv path")
     torch.multiprocessing.spawn(
         _check_deterministic_reduce_scatterv, args=(f"file://{tmp_path / 'gloo-init'}",), nprocs=4, join=True
     )
@@ -114,8 +134,8 @@ def _combine(rank: int, dp_size: int, dtype, *, variable: bool = False):
         tp.pynccl_comm = SimpleNamespace(
             disabled=False, change_state=lambda **_: nullcontext(), reduce_scatter=reduce_scatterv
         )
-        tp.require_pynccl_comm = lambda _: tp.pynccl_comm
-        tp.reduce_scatterv = MethodType(_reduce_scatterv, tp)
+        tp.require_pynccl_comm = lambda operation: tp.pynccl_comm
+        tp.reduce_scatterv = MethodType(_load_reduce_scatterv(), tp)
     attn = SimpleNamespace(all_gather_into_tensor=all_gather)
 
     @contextmanager
@@ -124,21 +144,31 @@ def _combine(rank: int, dp_size: int, dtype, *, variable: bool = False):
         allocations.append(group)
         yield
 
-    from sglang.srt.layers import dp_attention
-    from sglang.srt.runtime_context import get_parallel
-
+    namespace = {
+        "torch": torch,
+        "_note_dp_gather_in_prefill_graph": lambda: None,
+        "is_dp_gatherv_active": lambda: variable,
+        "get_dp_global_num_tokens": lambda: sizes,
+        "get_tensor_model_parallel_world_size": lambda: tp_size,
+        "get_tensor_model_parallel_rank": lambda: rank,
+        "get_attention_dp_size": lambda: dp_size,
+        "get_tp_group": lambda: tp,
+        "get_attn_tp_group": lambda: attn,
+        "use_symmetric_memory": symmetric_memory,
+        "is_dp_max_padding": lambda: True,
+    }
+    namespace["get_parallel"] = lambda: SimpleNamespace(
+        tp_size=tp_size, tp_rank=rank, attn_dp_size=dp_size, attn_cp_size=1, tp_group=tp, attn_tp_group=attn
+    )
+    path = sglang_source_path("srt/layers/dp_attention.py")
+    function = next(
+        node
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "dp_reduce_scatter_tensor"
+    )
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
     pointer = output.data_ptr()
-    with (
-        pytest.MonkeyPatch.context() as patch,
-        get_parallel().override(
-            tp_size=tp_size, tp_rank=rank, attn_dp_size=dp_size, attn_cp_size=1, tp_group=tp, attn_tp_group=attn
-        ),
-    ):
-        patch.setattr(dp_attention, "is_dp_gatherv_active", lambda: variable)
-        patch.setattr(dp_attention, "get_dp_global_num_tokens", lambda: sizes)
-        patch.setattr(dp_attention, "use_symmetric_memory", symmetric_memory)
-        patch.setattr(dp_attention, "is_dp_max_padding", lambda: True)
-        result = dp_attention.dp_reduce_scatter_tensor(output, source)
+    result = namespace["dp_reduce_scatter_tensor"](output, source)
     assert result is None and output.data_ptr() == pointer and output.dtype == dtype
     return output, calls, allocations, tp, attn
 
@@ -232,8 +262,10 @@ def test_reduce_scatterv_preserves_owner_values_and_buffers(
 
     comm.change_state = change_state
     comm.reduce_scatter = reduce_scatter
-    group = SimpleNamespace(world_size=4, rank_in_group=rank, pynccl_comm=comm, require_pynccl_comm=lambda _: comm)
-    result = _reduce_scatterv(group, source, output=output, sizes=sizes)
+    group = SimpleNamespace(
+        world_size=4, rank_in_group=rank, pynccl_comm=comm, require_pynccl_comm=lambda operation: comm
+    )
+    result = _load_reduce_scatterv()(group, source, output=output, sizes=sizes)
     expected = (row_values + 1.5).to(dtype).narrow(0, offset, count)
     assert calls == [True] and comm.disabled
     assert result.dtype == dtype and result.shape == (count, width)

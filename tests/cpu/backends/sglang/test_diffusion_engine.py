@@ -433,14 +433,34 @@ def test_cuda_visible_devices_rejects_a_block_off_the_end_of_the_node():
         SGLangNativeGenerationEngine._cuda_visible_devices(2, 4, 4)
 
 
-def test_launch_server_requires_a_node_width(monkeypatch):
+def test_launch_server_requires_a_node_width():
     args = SimpleNamespace(
         model_path="/models/Qwen-Image", model_revision=None, num_gpus_per_node=0, lora_adapter_mode=False
     )
     eng = SGLangNativeGenerationEngine(args=args, rank=0, base_gpu_id=0, num_gpus_per_engine=1)
-    monkeypatch.setattr(eng, "_get_current_node_ip_and_free_port", lambda start_port: ("127.0.0.1", 21000))
     with pytest.raises(RuntimeError, match="num_gpus_per_node"):
-        eng._launch_server("127.0.0.1", 21000, {})
+        eng._launch_server(21000, {})
+
+
+def test_diffusion_scheduler_uses_loopback_for_cuda_ipc(monkeypatch):
+    import multiprocessing
+    from unittest.mock import Mock
+
+    args = SimpleNamespace(
+        model_path="/models/Qwen-Image", model_revision=None, num_gpus_per_node=8, lora_adapter_mode=False
+    )
+    engine = SGLangNativeGenerationEngine(args=args, rank=0, base_gpu_id=0, num_gpus_per_engine=1)
+    context = Mock()
+    monkeypatch.setattr(multiprocessing, "get_context", lambda method: context)
+    monkeypatch.setattr(engine, "_wait_healthy", lambda timeout: None)
+    try:
+        info = engine.init(host="192.0.2.1", port=23000, nccl_port=23002, dist_init_addr="192.0.2.1:23003")
+        launched = context.Process.call_args.kwargs["args"][0]
+        assert launched["host"] == "127.0.0.1"
+        assert info["url"] == "http://127.0.0.1:23000"
+        assert launched["scheduler_port"] == 23003
+    finally:
+        engine.process = None
 
 
 def test_compute_server_args_maps_model_ports_and_overrides():
@@ -469,6 +489,23 @@ def test_compute_server_args_maps_model_ports_and_overrides():
     assert "revision" not in sa
     assert "ulysses_degree" not in sa
     assert "text_encoder_cpu_offload" not in sa and "vae_cpu_offload" not in sa
+
+
+def test_qwen_image_lora_targets_cover_packed_text_qkv():
+    targets = ["attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj", "attn.to_out.0"]
+    args = SimpleNamespace(
+        model_path="/models/Qwen-Image",
+        model_revision=None,
+        rollout_num_gpus_per_engine=1,
+        lora_adapter_mode=True,
+        lora_target_modules=targets,
+    )
+    eng = SGLangNativeGenerationEngine(args=args, rank=0)
+    result = eng._compute_server_args("127.0.0.1", 30010, num_gpus=1, engine_args={})
+    assert result["lora_target_modules"] == sorted([*targets, "attn.to_added_qkv"])
+    args.lora_target_modules = ["attn.to_out.0"]
+    result = eng._compute_server_args("127.0.0.1", 30010, num_gpus=1, engine_args={})
+    assert result["lora_target_modules"] == ["attn.to_out.0"]
 
 
 def test_compute_server_args_rejects_an_invalid_scheduler_rendezvous_address():

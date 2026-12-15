@@ -86,7 +86,7 @@ SGLANG_ARGS=(
     --sglang-load-format auto
     --sglang-kv-cache-dtype bfloat16
     --sglang-cuda-graph-max-bs-decode 16
-    --sglang-cuda-graph-backend-prefill disabled
+    --sglang-disable-prefill-cuda-graph
     --sglang-mm-enable-dp-encoder
     --update-weights-interval 1
     --update-weight-buffer-size "${UPDATE_WEIGHT_BUFFER_SIZE:-268435456}"

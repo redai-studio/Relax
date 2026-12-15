@@ -36,7 +36,13 @@ def _method(backend: str):
     method = namespace["Mxfp4MoEMethod"]()
     method.use_mega_moe = backend == "megamoe"
     method.use_deep_gemm = backend in ("deep_gemm", "megamoe")
-    method.use_triton_kernels = backend == "triton"
+    if backend == "triton":
+        dequant = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_dequant_mxfp4_to_bf16_torch"
+        )
+        exec(compile(ast.Module(body=[dequant], type_ignores=[]), "<sglang-mxfp4-dequant>", "exec"), namespace)
     method.use_flashinfer = backend == "sm90"
 
     def pack(layer):
@@ -50,10 +56,10 @@ def _method(backend: str):
                 if backend == "megamoe":
                     weight.data = weight.transpose(1, 2).contiguous()
             elif backend == "triton":
-                wrap = lambda tensor: SimpleNamespace(storage=SimpleNamespace(data=tensor))
-                setattr(method, f"{prefix}_weight_triton_tensor", wrap(weight.float() * 2))
-                setattr(method, f"{prefix}_precision_config", SimpleNamespace(weight_scale=wrap(scale.clone())))
-                delattr(layer, f"{prefix}_weight")
+                # The v1 BF16 fallback consumes one scale per 32 unpacked values.
+                unpacked = namespace["_dequant_mxfp4_to_bf16_torch"](weight, scale[..., :1])
+                delattr(layer, f"{prefix}_weight_scale")
+                setattr(layer, f"{prefix}_weight", torch.nn.Parameter(unpacked, requires_grad=False))
             else:
                 # SM90/Marlin replace Parameters; AITER also mutates bytes.
                 weight.add_(1)
@@ -106,14 +112,9 @@ def test_mxfp4_reload_preserves_runtime_storage_and_updates_values(backend: str)
     runtime = dict(layer.named_parameters())
     pointers = {name: param.data_ptr() for name, param in runtime.items()}
     workspace = layer.workspace
-    triton = getattr(method, "_mxfp4_runtime_triton", None)
     for prefix in ("w13", "w2"):
         loader_weight = layer._mxfp4_pristine_params[f"{prefix}_weight"]
-        target = (
-            getattr(method, f"{prefix}_weight_triton_tensor").storage.data
-            if backend == "triton"
-            else runtime[f"{prefix}_weight"]
-        )
+        target = runtime[f"{prefix}_weight"]
         assert loader_weight.data_ptr() == target.data_ptr()
         assert loader_weight is not target
 
@@ -127,10 +128,12 @@ def test_mxfp4_reload_preserves_runtime_storage_and_updates_values(backend: str)
         assert layer.workspace is workspace
         assert torch.all(layer.w13_weight_bias == 0)
         if backend == "triton":
-            assert method.w13_weight_triton_tensor is triton[0][0]
-            assert method.w13_precision_config is triton[0][1]
-            assert torch.all(triton[0][0].storage.data == value * 2)
-            assert torch.all(triton[0][1].weight_scale.storage.data == 128 + value)
+            assert layer.w13_weight.dtype == torch.bfloat16
+            assert not hasattr(layer, "w13_weight_scale")
+            # The high nibble is zero. The low nibble is 1.5 or 3 scaled by 2**(scale - 127).
+            expected = {3: 24, 5: 192}[value]
+            assert torch.all(layer.w13_weight[..., 0::2] == expected)
+            assert torch.all(layer.w13_weight[..., 1::2] == 0)
         else:
             expected = value if method.use_deep_gemm else (value + 1) * 2
             assert torch.all(layer.w13_weight == expected)
@@ -220,8 +223,7 @@ def test_mxfp4_reload_cuda_graph_observes_updated_weights(backend: str) -> None:
 
     def forward():
         if backend == "triton":
-            weight = method.w13_weight_triton_tensor.storage.data
-            scale = method.w13_precision_config.weight_scale.storage.data
+            return layer.w13_weight.float().sum() + layer.swiglu_alpha.sum() + layer.workspace.sum()
         elif backend == "megamoe":
             weight, scale = layer.mega_l1_weights
         else:

@@ -131,7 +131,7 @@ K3.1 保留 93 层主干、KDA、latent MoE、AttnRes 和图像处理流程，�
 
 当前固定的 Megatron-Bridge 已提供可复用的 K3 主干。Bridge `v0.7.0` 和 main 的 `20874c8db` 均未实现 K3.1，单独升级 Bridge 无法获得支持，因此本次保留依赖版本。可参考[官方模型配置](https://huggingface.co/moonshotai/Kimi-K3.1-Pro/blob/main/config.json)和 [Bridge 版本差异](https://github.com/NVIDIA-NeMo/Megatron-Bridge/compare/6862ee170a2569607e8ebc5dde91f119779093ca...20874c8dbf87af6eafa8c93c0f44586ddc47fe5a)。
 
-RL rollout 或 serving 需要包含 [SGLang #48415](https://github.com/sgl-project/sglang/pull/48415)（`61a3c7f2`，K3.1 支持）的运行环境，并移植、验证 Relax 的权重重载 patch；仓库当前的 SGLang `v0.5.21` 基础版本尚不支持。本次没有升级或验证该推理环境。下文 K3 专用的离线导出与 streaming LoRA 工具也尚未扩展到 K3.1。GPU 数值、分布式 checkpoint 和在线 rollout 权重重载仍需在目标训练镜像及集群验证。
+K3.1 的 RL rollout 和推理服务使用 SGLang `v1.0.0` 及 `docker/patch/sglang/v1.0.0.patch` 构建 CUDA 镜像，其中包含 [K3.1 支持](https://github.com/sgl-project/sglang/pull/48415) 和 Relax 在线权重重载适配。下文 K3 专用的离线导出与 streaming LoRA 工具尚未扩展到 K3.1。GPU 数值、分布式 checkpoint 和在线 rollout 权重重载仍需在目标训练镜像及集群验证。
 
 ## 训练
 

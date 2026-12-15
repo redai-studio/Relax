@@ -113,7 +113,8 @@ def test_qwen38_dummy_restores_scale_and_preserves_projection_storage(dummy_life
     model._finalize_fused_in_proj()
     assert qkvz.data_ptr() == old_pointer
     assert torch.equal(captured_storage, torch.full_like(captured_storage, 2))
-    assert torch.equal(model.gdn._fused_in_proj_weight[:8], captured_storage)
+    # CPU-offloaded parameters stay separate. The GPU graph test below checks fused storage.
+    assert model.gdn._fused_in_proj_weight is None
 
 
 @pytest.mark.parametrize("load_format", ["auto", "safetensors", "sharded_state", "remote_instance"])
@@ -196,7 +197,7 @@ def test_qwen38_mtp_post_load_initializes_hc_and_reload_preserves_storage(dummy_
     # permutation kernel is replaced with a CPU allocation of equivalent dtype.
     monkeypatch.setitem(
         sys.modules,
-        "sglang.kernels.ops.elementwise.hc_mix",
+        "sglang.kernels.ops.gemm.hc_mix_splitk",
         SimpleNamespace(permute_pad_up_weight=lambda weight, count: weight.detach().clone()),
     )
 
@@ -275,13 +276,18 @@ def test_eagle_v2_post_process_uses_native_runner_selection(dummy_lifecycle, res
             calls.append((role, kwargs))
             return (False, "repacking failed") if role == "draft" and fail_draft else (True, role + " processed")
 
-        return SimpleNamespace(post_process_weights=process_weights)
+        return SimpleNamespace(
+            model=torch.nn.Module(),
+            weight_updater=SimpleNamespace(_assert_weight_cache_inactive=lambda op: calls.append((role, op))),
+            post_process_weights=process_weights,
+        )
 
     target, draft = hook("target"), hook("draft")
     worker = spec_type()
     worker._draft_worker = SimpleNamespace(draft_runners=[draft]) if has_draft else None
     manager = SimpleNamespace(
         _session=None,
+        _legacy_weight_update_runners={},
         tp_worker=SimpleNamespace(weight_update_runners=lambda: [("target", target)]),
         draft_worker=worker,
         tp_cpu_group=object(),
@@ -290,7 +296,10 @@ def test_eagle_v2_post_process_uses_native_runner_selection(dummy_lifecycle, res
     request = SimpleNamespace(restore_weights_before_load=restore, post_process_quantization=process)
     result = post_process(manager, request)
     options = {"restore_weights_before_load": restore, "post_process_quantization": process}
-    expected = [("target", options)]
+    expected = [("target", "post_process_weights")]
+    if has_draft:
+        expected.append(("draft", "post_process_weights"))
+    expected.append(("target", options))
     if has_draft:
         expected.append(("draft", options))
     if fail_draft:

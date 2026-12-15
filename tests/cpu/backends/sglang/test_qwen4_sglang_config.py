@@ -3,6 +3,7 @@
 """Exercise the installed SGLang parser, including its registry reload pass."""
 
 import copy
+import importlib.util
 import json
 import os
 import subprocess
@@ -18,13 +19,13 @@ def config_module():
 
     names = ("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
     registered = {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING}
-    pytest.importorskip("sglang")
-    try:
-        from sglang.srt.hf_transformers import config as module
-    except ModuleNotFoundError as exc:
-        if exc.name != "sglang.srt.hf_transformers":
-            raise
-        from sglang.srt.utils.hf_transformers import config as module
+    pytest.importorskip("sglang", exc_type=ImportError)
+    prefix = (
+        "sglang.srt.hf_transformers"
+        if importlib.util.find_spec("sglang.srt.hf_transformers")
+        else "sglang.srt.utils.hf_transformers"
+    )
+    module = pytest.importorskip(f"{prefix}.config", exc_type=ImportError)
     assert {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING} == registered
     return module
 
@@ -120,10 +121,9 @@ assert json.loads(original)["model_type"] == "qwen4_moe"
 names = ("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
 registered = {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING}
 
-from importlib import import_module
-
-get_config = import_module(sys.argv[2] + ".config").get_config
-get_processor = import_module(sys.argv[2] + ".processor").get_processor
+import importlib
+get_config = importlib.import_module(sys.argv[2] + ".config").get_config
+get_processor = importlib.import_module(sys.argv[2] + ".processor").get_processor
 
 config = get_config(str(model), trust_remote_code=True)
 processor = get_processor(str(model), model_name=str(model), trust_remote_code=True)

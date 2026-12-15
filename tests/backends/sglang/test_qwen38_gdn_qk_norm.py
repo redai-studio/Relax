@@ -1,7 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import inspect
-
 import pytest
 import torch
 import torch.nn.functional as F
@@ -12,8 +10,6 @@ def test_qwen38_decode_matches_materialized_bf16_qk(monkeypatch: pytest.MonkeyPa
     l2norm = pytest.importorskip("fla.modules.l2norm").l2norm
     module = pytest.importorskip("sglang.kernels.ops.attention.fla.fused_recurrent")
     decode = module.fused_recurrent_gated_delta_rule_packed_decode
-    if "RELAX_GDN_MATCH_TRAINING_QK_NORM" not in inspect.getsource(decode):
-        pytest.skip("Requires the Qwen3.8 SGLang numerical parity patch")
 
     batch, heads, value_heads, key_dim, value_dim = 8, 2, 4, 128, 128
     torch.manual_seed(123)

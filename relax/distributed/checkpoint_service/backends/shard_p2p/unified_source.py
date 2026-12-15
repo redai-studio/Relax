@@ -23,7 +23,6 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.utils.logging_utils import get_logger
 
 from .common import IPC_DTYPES
@@ -82,6 +81,8 @@ def _gloo_gather_named_tensors(
 
 
 def _normalize_global_name(name: str) -> str:
+    from relax.backends.megatron.misc_utils import strip_param_name_prefix
+
     global_name = strip_param_name_prefix(name)
     if global_name.startswith("vp_stages."):
         parts = global_name.split(".", 2)

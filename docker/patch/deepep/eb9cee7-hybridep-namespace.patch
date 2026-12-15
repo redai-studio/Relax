@@ -1,6 +1,15 @@
 diff --git a/setup.py b/setup.py
 --- a/setup.py
 +++ b/setup.py
+@@ -52,7 +52,7 @@
+     # Basic compile arguments
+     compile_args = {
+         "nvcc": [
+-            "-std=c++17",
++            f"-std={os.getenv('RELAX_CXX_STANDARD', 'c++17')}",
+             "-Xcompiler",
+             "-fPIC",
+             "--expt-relaxed-constexpr",
 @@ -150,7 +150,7 @@
      print()
 

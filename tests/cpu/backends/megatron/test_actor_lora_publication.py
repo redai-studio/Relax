@@ -202,6 +202,7 @@ def test_manager_assignment_configures_publication_on_every_training_rank(monkey
         set_train_parallel_config=SimpleNamespace(remote=Mock()),
         get_weight_sync_lock=SimpleNamespace(remote=Mock(return_value=lock)),
         get_lora_training_config=SimpleNamespace(remote=Mock(return_value=config)),
+        get_rollout_admin_headers=SimpleNamespace(remote=Mock(return_value={"Authorization": "Bearer unit-test"})),
     )
     for rank in (0, 1):
         actor = object.__new__(actor_module.MegatronTrainRayActor)
@@ -219,6 +220,7 @@ def test_manager_assignment_configures_publication_on_every_training_rank(monkey
         actor.checkpoint_engine_client = SimpleNamespace(backend=backend)
         actor.set_rollout_manager(manager)
         assert actor._managed_lora_publication is managed
+        assert backend.rollout_admin_headers == {"Authorization": "Bearer unit-test"}
         assert actor._weight_sync_lock is lock
         if managed:
             backend.configure_lora_publication.assert_called_once_with(config, manager)

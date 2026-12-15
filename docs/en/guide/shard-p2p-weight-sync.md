@@ -118,7 +118,7 @@ When any condition below holds, Shard P2P logs a warning during startup admissio
 | **LoRA training** (merge or adapter mode) | Startup admission | LoRA uses its own merge/incremental sync protocol. |
 | **Megatron FSDP** (`--use-megatron-fsdp`) | Startup admission | Direct shard transfer does not yet support Megatron FSDP parameter sharding. |
 | **Speculative decoding / draft runners** (`--sglang-speculative-algorithm` or draft model in `--sglang-config` YAML) | Startup admission & receiver probe | Rejected whether configured via CLI flags or YAML overrides. |
-| **SGLang DP Attention + PP > 1** (`--sglang-enable-dp-attention` combined with `--sglang-pp-size > 1`, including YAML overrides) | Startup admission & receiver probe | DP Attention is supported when Rollout `PP=1`; combining it with Rollout `PP>1` falls back to native sync (standalone Rollout `PP>1` follows baseline admission and is not guaranteed on current upstream SGLang). |
+| **SGLang DP Attention + PP > 1** (`--sglang-attn-dp-size > 1` combined with `--sglang-pp-size > 1`, including YAML overrides) | Startup admission & receiver probe | DP Attention is supported when Rollout `PP=1`; combining it with Rollout `PP>1` falls back to native sync (standalone Rollout `PP>1` follows baseline admission and is not guaranteed on current upstream SGLang). |
 | **MTP training** (`--enable-mtp-training`) | Startup admission | Automatically falls back to native sync when MTP training is enabled. |
 | **Receiver layout query failure on reconnect** | Reconnect | Disables Shard P2P, retires old receiver state (and in Colocate clears restricted group retention and reloads destroyed Megatron NCCL process groups), and restores native sync cleanly. |
 

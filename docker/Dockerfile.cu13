@@ -87,8 +87,14 @@ RUN python -c "import torch; assert torch.backends.cudnn.version() is not None"
 
 # FA2 is retained as a comparison backend. Build against this image's Torch/CUDA ABI.
 # Hopper-only FA3 is built in fa3_builder below, outside the Blackwell stage chain.
-RUN . /etc/relax_build.env && FLASH_ATTENTION_FORCE_BUILD=TRUE MAX_JOBS=32 \
-    pip -v install flash-attn==2.7.4.post1 --no-build-isolation --no-cache-dir && \
+RUN --mount=type=bind,source=docker/patch/flash-attention/2.7.4.post1-cxx20.patch,target=/tmp/fa2-cxx20.patch \
+    . /etc/relax_build.env && \
+    mkdir /tmp/fa2-src && \
+    pip download --no-deps --no-binary=flash-attn --no-build-isolation --no-cache-dir -d /tmp/fa2-src flash-attn==2.7.4.post1 && \
+    tar -xzf /tmp/fa2-src/*.tar.gz -C /tmp/fa2-src --strip-components=1 && \
+    patch --batch --forward --fuzz=0 -d /tmp/fa2-src -p1 < /tmp/fa2-cxx20.patch && \
+    FLASH_ATTENTION_FORCE_BUILD=TRUE MAX_JOBS=32 pip -v install /tmp/fa2-src --no-build-isolation --no-cache-dir && \
+    rm -rf /tmp/fa2-src && \
     pip install --no-cache-dir flash-linear-attention==0.4.1
 
 # No cu128 nightly wheel in a cu130 build. Compile the pinned TileLang source.
@@ -118,7 +124,7 @@ WORKDIR /root
 COPY relax/backends/megatron/kernels/int4_qat /tmp/int4_qat
 RUN . /etc/relax_build.env && \
     cd /tmp/int4_qat && \
-    CUDA_VISIBLE_DEVICES="" pip install . --no-build-isolation --no-cache-dir && \
+    CUDA_VISIBLE_DEVICES="" RELAX_CXX_STANDARD=c++20 pip install . --no-build-isolation --no-cache-dir && \
     cd / && \
     INT4_SO="$(python -c 'import importlib.util as u; print(u.find_spec("fake_int4_quant_cuda").origin)')" && \
     test -n "$INT4_SO" && \
@@ -167,7 +173,7 @@ RUN . /etc/relax_build.env && \
     cd /tmp/HybridEP && git checkout --detach "$HYBRID_EP_COMMIT" && \
     test "$(git rev-parse HEAD)" = "$HYBRID_EP_COMMIT" && \
     patch --batch --forward --fuzz=0 -p1 < /tmp/hybridep-namespace.patch && \
-    CUDA_VISIBLE_DEVICES="" HYBRID_EP_MULTINODE=0 \
+    CUDA_VISIBLE_DEVICES="" RELAX_CXX_STANDARD=c++20 HYBRID_EP_MULTINODE=0 \
         CPATH="/usr/local/cuda/include/cccl${CPATH:+:$CPATH}" \
         LIBRARY_PATH="/usr/local/cuda/lib64/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}" \
         MAX_JOBS=16 pip wheel --no-build-isolation --no-deps --wheel-dir /opt/ep-wheels . && \
@@ -273,6 +279,11 @@ RUN --mount=type=bind,source=docker/scripts/ensure_sgl_kernel_sm103.py,target=/t
     python -c "import importlib.metadata as m; \
 import os; assert m.version('sglang') == os.environ['RELAX_SGLANG_VERSION'] and m.version('tilelang') == '0.1.12', \
 'Build the train target from this Dockerfile before reusing TRAIN_IMAGE'" && \
+    if [ "$GPU_ARCH" = hopper ]; then \
+        sed -i '/^nvidia-cudnn-frontend==/d' "$PIP_CONSTRAINT" && \
+        printf '%s\n' 'nvidia-cudnn-frontend==1.32.0' >> "$PIP_CONSTRAINT" && \
+        pip install --no-cache-dir nvidia-cudnn-frontend==1.32.0; \
+    fi && \
     sed -i '/^protobuf[<=>!~]/d' "$PIP_CONSTRAINT" && \
     printf '%s\n' 'protobuf>=6.33.5,<7' >> "$PIP_CONSTRAINT" && \
     pip install --no-cache-dir 'protobuf>=6.33.5,<7' && \
@@ -405,6 +416,7 @@ RUN NIXL_VERSION=$(python -c 'import importlib.metadata as m; print(m.version("n
     pip install --no-cache-dir "hydra-core==1.3.2" \
         "nixl-cu12==$NIXL_VERSION" "nixl-cu13==$NIXL_VERSION" \
         "opentelemetry-sdk==1.45.1" "opentelemetry-exporter-otlp==1.45.1" \
+        "opentelemetry-exporter-prometheus==0.66b1" "pyyaml==6.0.3" \
         "s3fs==2025.3.0" "fsspec==2025.3.0" "boto3==1.41.5" "botocore==1.41.5" \
         "packaging==25.0" "pillow==11.3.0" "audioread==3.1.0" "cuda-pathfinder==1.5.4" \
         "grpcio-tools==1.81.1" "grpcio-health-checking==1.81.1" "grpcio-reflection==1.81.1" \

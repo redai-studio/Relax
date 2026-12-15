@@ -817,9 +817,7 @@ def test_expert_sync_layout_uses_sglang_config(monkeypatch, expert_sync_engine_m
     if native_qwen4:
         misc.get_hf_config.side_effect = ValueError("Transformers does not recognize `qwen4_moe`")
 
-    # Exercise the legacy fallback even if another test already imported the v1 module.
-    monkeypatch.setitem(sys.modules, "sglang.srt.hf_transformers.config", None)
-    config_module = ModuleType("sglang.srt.utils.hf_transformers_utils")
+    config_module = ModuleType("sglang.srt.hf_transformers.config")
     text_config = SimpleNamespace(num_experts=256, hidden_size=2048, moe_intermediate_size=512)
     config_module.get_config = Mock(return_value=SimpleNamespace(text_config=text_config))
     monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
@@ -1223,11 +1221,11 @@ def test_external_pd_routing_replay_registers_native_worker(
     [
         (4, {"placement": "cpu", "replication": "none"}, 4, {"placement": "cpu"}, True),
         (1, {"placement": "cpu", "replication": "per_node"}, 1, {"placement": "cpu", "replication": "none"}, False),
-        (1, {"placement": "cpu"}, 4, {"placement": "cpu"}, True),
+        (1, {"placement": "cpu"}, 4, {"placement": "cpu"}, None),
         (1, {"placement": "gpu"}, 1, None, False),
         (1, None, 1, {"placement": "cpu"}, True),
     ],
-    ids=["same-shards", "shared-vs-sharded", "same-default-across-node-counts", "unreported-layout", "no-requirement"],
+    ids=["same-shards", "shared-vs-sharded", "different-node-defaults", "unreported-layout", "no-requirement"],
 )
 def test_external_engram_layout_registration(
     monkeypatch, client_nodes, client_config, server_nodes, server_config, accepted
@@ -1243,6 +1241,11 @@ def test_external_engram_layout_registration(
     monkeypatch.setattr(sglang_engine.requests, "get", Mock(return_value=response))
     monkeypatch.setattr(sglang_engine, "_wait_server_healthy", Mock())
     expected = {"nnodes": client_nodes, "engram_config": client_config}
+    if accepted is None:
+        from sglang.srt.arg_groups import engram_config
+
+        # Only the 0.5.21 backport inferred shared CPU tables on one node.
+        accepted = hasattr(engram_config, "EngramConfig")
     if accepted:
         engine._init_external(expected, external_engine_need_check_fields=[])
         engine.register_to_router.assert_called_once_with()
@@ -1279,12 +1282,6 @@ def test_external_engram_layout_registration(
 def test_transport_respects_engine_topology_and_native_validation(
     request, monkeypatch, engine, worker, gpus, engine_gpus, cli, overrides, expected
 ):
-    # Import the real resolver before the engine fixture replaces the SGLang package.
-    from relax.backends.sglang.arguments import ServerArgs
-
-    if not hasattr(ServerArgs, "_handle_multimodal_feature_transport"):
-        from sglang.srt.arg_groups import serving_hook  # noqa: F401
-
     actual = _compute_engine_server_args(request, monkeypatch, engine, worker, gpus, engine_gpus, cli, overrides)
     assert actual["mm_feature_transport"] == expected
     _check_native_transport_validation(monkeypatch, actual, expected)
@@ -1301,6 +1298,10 @@ def _compute_engine_server_args(
     request, monkeypatch, engine, worker, gpus, engine_gpus, cli, overrides, is_rocm=False
 ):
     from relax.backends.sglang.arguments import ServerArgs, add_sglang_arguments
+
+    # Load the native validator and its imports before the engine fixture stubs sglang.srt.
+    if not hasattr(ServerArgs, "_handle_multimodal_feature_transport"):
+        from sglang.srt.arg_groups import serving_hook  # noqa: F401
 
     # Keep the real CLI and SGLang validation; isolate only hardware/model discovery.
     parser = add_sglang_arguments(argparse.ArgumentParser(add_help=False))
@@ -1349,6 +1350,27 @@ def _compute_engine_server_args(
         **options,
     )
     return actual
+
+
+def test_v1_attention_dp_splits_within_tp_and_genrm_has_independent_topology(sglang_engine_module):
+    args = SimpleNamespace(sglang_attn_dp_size=2, sglang_dp_size=1, sglang_pp_size=1, sglang_ep_size=4)
+    parallel = sglang_engine_module._server_parallel_args
+    fields = {"attn_dp_size"}
+    policy = parallel(args, 8, {"pp_size": 2}, fields)
+    assert policy == {"tp_size": 4, "pp_size": 2, "ep_size": 4, "dp_size": 1, "attn_dp_size": 2}
+    assert parallel(args, 1, {}, fields, genrm=True)["attn_dp_size"] == 1
+    assert parallel(args, 8, {"pp_size": 2, "attn_dp_size": 4}, fields, genrm=True)["tp_size"] == 4
+    for genrm in (False, True):
+        topology = {"tp_size": 4, "pp_size": 2, "attn_dp_size": 4}
+        assert parallel(args, 8, topology, fields, genrm=genrm)["tp_size"] == 4
+        with pytest.raises(ValueError, match="tp_size.*must match"):
+            parallel(args, 8, {**topology, "tp_size": 2}, fields, genrm=genrm)
+    with pytest.raises(ValueError, match="attn_dp_size"):
+        parallel(args, 4, {"attn_dp_size": 3}, fields)
+    with pytest.raises(ValueError, match="dp_size=1"):
+        parallel(args, 4, {"dp_size": 2}, fields)
+    with pytest.raises(ValueError, match="pp_size"):
+        parallel(args, 4, {"pp_size": 3}, fields)
 
 
 def _check_native_transport_validation(monkeypatch, actual, expected):
@@ -1407,6 +1429,32 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
     assert secret not in caplog.text and actual_secret not in caplog.text
     assert health.call_args.kwargs["api_key"] == secret
     assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {secret}"}
+
+
+@pytest.mark.parametrize("colocate", [True, False])
+def test_rollout_and_engine_share_the_launch_key_for_admin_requests(monkeypatch, sglang_engine_module, colocate):
+    import copy
+
+    from relax.backends.sglang.admin_auth import get_engine_admin_headers, prepare_rollout_admin_key
+
+    module = sglang_engine_module
+    monkeypatch.setattr(module.sglang, "__version__", "1.0.0", raising=False)
+    monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    server_args = {"node_rank": 0, "host": "worker", "port": 8000}
+    monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
+    args = SimpleNamespace(colocate=colocate, rollout_external=False, sglang_router_ip=None, sglang_router_port=None)
+    prepare_rollout_admin_key(args)
+    engine = module.SGLangEngine(copy.copy(args), 0)
+    engine._init_normal = Mock()
+    engine.get_pid_and_node_id = lambda: {}
+    engine.init("worker:8001", 8000, 8002, host="worker", skip_dcs_registration=True)
+
+    key = engine._init_normal.call_args.args[0]["admin_api_key"]
+    assert key
+    assert get_engine_admin_headers(args) == {"Authorization": f"Bearer {key}"}
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=Mock(status_code=200)))
+    engine.flush_cache(timeout_s=2)
+    assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {key}"}
 
 
 @pytest.mark.parametrize("suffix", [".json", ".yaml", ".toml", ".yaml-date"])

@@ -1875,6 +1875,8 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
     import torch.distributed as dist
     from sglang.srt.managers import scheduler, scheduler_pp_mixin, tp_worker
     from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput, UpdateWeightsFromTensorReqOutput
+    from sglang.srt.runtime_context import publish
+    from sglang.srt.server_args import ServerArgs
     from sglang.srt.utils import MultiprocessingSerializer, point_to_point_pyobj
 
     from relax.backends.sglang import shard_p2p_loader as loader
@@ -1882,6 +1884,7 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
     class StepComplete(Exception):
         pass
 
+    publish(ServerArgs(model_path="dummy"), role="scheduler")
     # TP1 x PP2. Only the first stage receives the original control request.
     parallel = SimpleNamespace(
         pp_rank=rank,
@@ -1934,17 +1937,11 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
             patch.setattr(loader, "_get_worker_context", lambda: (0, rank, rank, dist.group.WORLD))
 
             stage = scheduler.Scheduler.__new__(scheduler.Scheduler)
-            from sglang.srt.managers.scheduler_components.pause_state import PauseState
-
-            stage.pause_state = PauseState()
-            stage.uocr_runtime = None
-            stage._pp_checked_allocator = None
-            stage._pp_capacity_digest = None
-            stage._pp_release_verdict_send_work = []
-            stage.increment_scheduler_iterations = Mock()
-            stage.mbs = [None]
             stage.init_pp_loop_state = Mock()
             stage.pp_loop_size = 1
+            stage.mbs = [None]
+            stage.pause_state = scheduler.PauseState()
+            stage._pp_release_verdict_send_work = []
             stage.running_mbs = [None]
             stage.last_mbs = [None]
             stage.pp_group = SimpleNamespace(is_last_rank=rank == 1, cpu_group=dist.group.WORLD)

@@ -148,6 +148,9 @@ def test_admission_fused_rejection_and_live_gpu_h2d_skip() -> None:
         adm() is None and adm(fully_async=False, hybrid=True) is None and adm(sglang_enable_dp_attention=True) is None
     )
     assert adm(fully_async=False) is not None
+    assert adm(sglang_attn_dp_size=2, sglang_dp_size=1) is None
+    assert "pipeline parallelism" in (adm(sglang_attn_dp_size=2, sglang_pp_size=2) or "")
+    assert adm(sglang_attn_dp_size=2, sglang_dp_size=2, sglang_enable_dp_attention=True) is not None
     a_pod = topo.EndpointIdentity(rank=0, hostname="n0", boot_id="b0", local_rank=0, ipc_ns="ipc:[1]")
     r_pod = topo.EndpointIdentity(rank=0, hostname="n0", boot_id="b0", local_rank=0, ipc_ns="ipc:[2]")
     assert not topo.same_host(a_pod, r_pod)
@@ -894,3 +897,14 @@ def test_dp_attention_qwen4_exp_disjoint_fused_storage_and_host_dedup() -> None:
         g_sl = [t[ar * (s // atp) : (ar + 1) * (s // atp)] for t, s in zip(gdn, (*qkvz_sz, *ba_sz), strict=True)]
         assert torch.equal(models[r]._fused_in_proj_weight, torch.cat(g_sl, 0))
         assert torch.equal(models[r].lm_head.weight.data, gold["lm_head.weight"][r * lmp : (r + 1) * lmp])
+
+
+def test_shard_p2p_v1_receiver_distinguishes_replicas_and_attention_groups() -> None:
+    from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import validate_shard_p2p_server_infos
+
+    info = {"attn_dp_size": 2, "pp_size": 1, "dp_size": 1, "device": "cuda"}
+    assert validate_shard_p2p_server_infos([info], require_loader=False) is None
+    combined = {**info, "pp_size": 2}
+    assert "pipeline parallelism" in (validate_shard_p2p_server_infos([combined], require_loader=False) or "")
+    replicas = {**info, "dp_size": 2, "enable_dp_attention": True}
+    assert validate_shard_p2p_server_infos([replicas], require_loader=False) is not None

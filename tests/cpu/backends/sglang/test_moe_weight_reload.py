@@ -2,10 +2,13 @@
 
 """MoE weight reloads and native/legacy weight update sessions."""
 
+from __future__ import annotations
+
 import ast
+import sys
+from contextlib import nullcontext
 from importlib import metadata
-from types import SimpleNamespace
-from unittest.mock import Mock
+from types import MethodType, ModuleType, SimpleNamespace
 
 import pytest
 from packaging.version import Version
@@ -24,12 +27,46 @@ pytestmark = pytest.mark.skipif(
 
 
 def _restore(backend: str):
-    from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-
-    method = object.__new__(UnquantizedFusedMoEMethod)
-    method.use_flashinfer_trtllm_moe = backend.startswith("flashinfer_trtllm")
-    method._cache_permute_indices = {}
-    return method.maybe_restore_flashinfer_trtllm_bf16_weight_shape_for_load
+    path = sglang_source_path("srt/layers/quantization/unquant.py")
+    tree = ast.parse(path.read_text())
+    cls = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "UnquantizedFusedMoEMethod"
+    )
+    function = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "maybe_restore_flashinfer_trtllm_bf16_weight_shape_for_load"
+    )
+    namespace = {
+        "torch": torch,
+        "get_moe_runner_backend": lambda: SimpleNamespace(
+            is_flashinfer_trtllm_routed=lambda: backend == "flashinfer_trtllm_routed",
+            is_flashinfer_trtllm=lambda: backend == "flashinfer_trtllm",
+        ),
+    }
+    # v1 undoes FlashInfer's block and row permutations before the first bucket.
+    helpers = [
+        node
+        for node in tree.body
+        if (isinstance(node, ast.FunctionDef) and node.name == "_fused_expert_weight_name")
+        or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "_FUSED_EXPERT_WEIGHT_NAMES")
+    ]
+    methods = [
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {"_canonical_expert_weight_shape", "_restore_trtllm_bf16_canonical_layout"}
+    ]
+    exec(compile(ast.Module(body=[*helpers, *methods, function], type_ignores=[]), str(path), "exec"), namespace)
+    method = SimpleNamespace(
+        use_flashinfer_trtllm_moe=backend.startswith("flashinfer_trtllm"),
+        _cache_permute_indices={},
+        _trtllm_bf16_row_permutation=lambda layer, name, tile: torch.arange(tile.shape[0]).roll(1),
+    )
+    for node in methods:
+        setattr(method, node.name, MethodType(namespace[node.name], method))
+    return namespace[function.name], method
 
 
 @pytest.mark.parametrize(
@@ -37,7 +74,7 @@ def _restore(backend: str):
     [("flashinfer_trtllm", "w13_weight", True), ("flashinfer_trtllm_routed", "w2_weight", False)],
 )
 def test_bf16_moe_hot_copy_preserves_storage(backend: str, weight_name: str, is_gated: bool) -> None:
-    restore = _restore(backend)
+    restore, method = _restore(backend)
     layer = SimpleNamespace(
         num_local_experts=2,
         hidden_size=128,
@@ -48,27 +85,55 @@ def test_bf16_moe_hot_copy_preserves_storage(backend: str, weight_name: str, is_
         shape = (2, 256 * (2 if is_gated else 1), 128)
     else:
         shape = (2, 128, 256)
-    expected = torch.arange(shape[0] * shape[1] * shape[2], dtype=torch.float32).reshape(shape).to(torch.bfloat16)
-    blocked_shape = (shape[0], shape[2] // 64, shape[1], 64)
-    param = torch.nn.Parameter(torch.zeros_like(expected).reshape(blocked_shape), requires_grad=False)
+    expected = torch.arange(shape[0] * shape[1] * shape[2]).reshape(shape).remainder(127).to(torch.bfloat16)
+
+    def blocked(tensor):
+        if hasattr(method, "_restore_trtllm_bf16_canonical_layout"):
+            # One non-self-inverse row rotation, then 128-byte column blocks.
+            return torch.stack(tensor.roll(1, dims=1).split(64, dim=2), dim=1)
+        return tensor.reshape(shape[0], -1, 64)
+
+    param = torch.nn.Parameter(blocked(expected.clone()), requires_grad=False)
     pointer = param.data_ptr()
+    previous = expected
     for value in (1, 3):
-        restore(layer, param, f"model.layers.0.mlp.experts.{weight_name}")
+        restore(method, layer, param, f"model.layers.0.mlp.experts.{weight_name}")
+        assert layer._relax_trtllm_bf16_needs_repack
         assert tuple(param.shape) == shape
         assert param.data_ptr() == pointer
+        torch.testing.assert_close(param, previous, rtol=0, atol=0)
         param.copy_(expected + value)
         # Later buckets must not reinterpret or overwrite the values already copied.
-        restore(layer, param, f"model.layers.0.mlp.experts.{weight_name}")
+        restore(method, layer, param, f"model.layers.0.mlp.experts.{weight_name}")
         torch.testing.assert_close(param, expected + value, rtol=0, atol=0)
         assert param.data_ptr() == pointer
-        param.data = param.data.reshape(blocked_shape)
+        previous = expected + value
+        packed = blocked(previous)
+        param.data = param.data.reshape_as(packed)
+        param.copy_(packed)
+
+
+def _lifecycle_method(relative_path: str, class_name: str, method_name: str):
+    path = sglang_source_path(relative_path)
+    tree = ast.parse(path.read_text())
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
+    function = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == method_name)
+    namespace = {
+        "torch": torch,
+        "ContinueGenerationReqInput": object,
+        "DisaggregationMode": SimpleNamespace(DECODE="decode"),
+    }
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+    return namespace[method_name]
 
 
 @pytest.mark.parametrize("explicit_postprocess", [False])
 def test_bf16_moe_legacy_resume_repacks_once(explicit_postprocess: bool) -> None:
-    from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
-
-    finalize = SchedulerWeightUpdaterManager.finalize_pending_bf16_weights
+    finalize = _lifecycle_method(
+        "srt/managers/scheduler_components/weight_updater.py",
+        "SchedulerWeightUpdaterManager",
+        "finalize_pending_bf16_weights",
+    )
     layer = torch.nn.Module()
     layer._relax_trtllm_bf16_needs_repack = True
     layer.register_parameter("weight", torch.nn.Parameter(torch.arange(64.0).reshape(1, 8, 8), requires_grad=False))
@@ -225,19 +290,47 @@ def test_mxint4_conversion_failure_keeps_serialized_state_for_retry(initial: boo
 
 @pytest.fixture
 def manager(monkeypatch):
-    from sglang.srt.managers.scheduler_components import weight_updater
-    from sglang.srt.model_loader import loader
-
-    events = []
-    monkeypatch.setattr(
-        weight_updater, "get_parallel", lambda: SimpleNamespace(tp_group=SimpleNamespace(cpu_group=object()))
+    msgspec = pytest.importorskip("msgspec")
+    path = sglang_source_path("srt/managers/scheduler_components/weight_updater.py")
+    tree = ast.parse(path.read_text())
+    sessions = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "_WeightUpdateSession"]
+    if not sessions:
+        pytest.skip("Requires SGLang 0.5.21 weight update sessions")
+    cls = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SchedulerWeightUpdaterManager"
     )
-    monkeypatch.setattr(torch.distributed, "barrier", lambda **_: None)
-    monkeypatch.setattr(loader, "post_load_weights", lambda model: events.append((model.role, "post_load")))
+    names = {"begin_weight_update", "end_weight_update", "post_process_weights", "update_weights_from_tensor"}
+    # v1 starts a deferred legacy session only outside a native update.
+    if any(isinstance(node, ast.FunctionDef) and node.name == "_begin_legacy_weight_update" for node in cls.body):
+        names.add("_begin_legacy_weight_update")
+    nodes = sessions + [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    events = []
+    loader = ModuleType("sglang.srt.model_loader.loader")
+    loader.post_load_weights = lambda model: events.append((model.role, "post_load"))
+    monkeypatch.setitem(sys.modules, loader.__name__, loader)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.model_executor.model_runner_components.weight_updater",
+        SimpleNamespace(_unsupported_derived_weight_cache_error=lambda model: None),
+    )
+    namespace = {
+        "msgspec": msgspec,
+        "logger": SimpleNamespace(error=lambda *_: None),
+        "torch": SimpleNamespace(distributed=SimpleNamespace(barrier=lambda **_: None)),
+        **{
+            f"{name}ReqOutput": SimpleNamespace
+            for name in ("BeginWeightUpdate", "EndWeightUpdate", "PostProcessWeights", "UpdateWeightsFromTensor")
+        },
+    }
+    module = ast.Module(
+        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *nodes],
+        type_ignores=[],
+    )
+    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
+
     runners = []
     for role in ("target", "draft"):
-        model = torch.nn.Module()
-        model.role, model.packed, model.fail = role, False, False
+        model = SimpleNamespace(role=role, packed=False, fail=False)
 
         def restore(model=model):
             model.packed = False
@@ -273,32 +366,34 @@ def manager(monkeypatch):
             model=model,
             post_process_weights=post,
             weight_updater=SimpleNamespace(
-                get_model=lambda model=model: model,
-                _assert_weight_cache_inactive=lambda op: None,
                 begin_weight_update=restore,
                 end_weight_update=end,
                 update_weights_from_tensor=load,
+                get_model=lambda model=model: model,
+                _assert_weight_cache_inactive=lambda op: None,
             ),
         )
         runners.append((role, runner))
 
-    class TestManager(weight_updater.SchedulerWeightUpdaterManager):
-        pass
-
-    obj = TestManager(
-        tp_worker=SimpleNamespace(weight_update_runners=lambda: runners[:1], deserialize_own_rank=lambda value: value),
-        draft_worker=SimpleNamespace(weight_update_runners=lambda: runners[1:]),
-        scheduler=SimpleNamespace(
-            wait_for_launched_forward=Mock(),
-            record_weight_version_change=Mock(),
-            pause_state=SimpleNamespace(paused=True),
-        ),
-        flush_cache=Mock(return_value=True),
-        is_fully_idle=lambda **_: True,
-        memory_saver_adapter=None,
+    obj = SimpleNamespace(
+        _session=None,
+        _legacy_weight_update_runners={},
+        scheduler=SimpleNamespace(wait_for_launched_forward=lambda: None),
+        _select_runners=lambda selector="all": [
+            (role, runner) for role, runner in runners if selector in ("all", role)
+        ],
+        tp_cpu_group=object(),
+        tp_worker=SimpleNamespace(deserialize_own_rank=lambda value: value),
+        draft_worker=object(),
+        _observe_weight_load=lambda _: nullcontext(),
+        flush_cache_after_weight_update=lambda req, success=True, message="Success": (success, message),
+        clear_mm_embedding_cache_after_update=lambda: None,
+        record_weight_version_after_update=lambda _: None,
+        events=events,
+        runners=runners,
     )
-    obj.events = events
-    obj.runners = runners
+    for name in names:
+        setattr(obj, name, MethodType(namespace[name], obj))
     return obj
 
 
@@ -312,7 +407,6 @@ def _load(manager):
     return manager.update_weights_from_tensor(
         SimpleNamespace(
             serialized_named_tensors=[],
-            flush_cache=False,
             selector="all",
             disable_draft_model=None,
             load_format=None,
@@ -377,6 +471,8 @@ def test_tensor_update_finishes_copy_before_sender_reuses_storage(monkeypatch, l
     monkeypatch.setattr(torch.cpu, "synchronize", finish_copies)
     monkeypatch.setattr(updater_module, "get_model", lambda: SimpleNamespace(weight_cache_mode="off"))
     monkeypatch.setattr(updater_module, "monkey_patch_torch_reductions", lambda: None)
+    if hasattr(updater_module, "get_parallel"):
+        monkeypatch.setattr(updater_module, "get_parallel", lambda: SimpleNamespace(tp_rank=0))
     updater = updater_module.WeightUpdater(
         tp_rank=0,
         device="cpu",
@@ -393,8 +489,7 @@ def test_tensor_update_finishes_copy_before_sender_reuses_storage(monkeypatch, l
         bucket = updater_module.FlattenedTensorBucket(named_tensors=payload)
         source = bucket.get_flattened_tensor()
         payload = {"flattened_tensor": source, "metadata": bucket.get_metadata()}
-    with updater_module.get_parallel().override(tp_rank=0):
-        success, _ = updater.update_weights_from_tensor(payload, load_format=load_format)
+    success, _ = updater.update_weights_from_tensor(payload, load_format=load_format)
     assert success
     source.fill_(-1)
     finish_copies()
