@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -348,6 +349,39 @@ def test_adapter_publish_with_actor_fwd_advances_once(rollout_backend, monkeypat
 
     assert requests["/update_weight_version"] == {"new_version": "4", "abort_all_requests": False}
     assert backend.weight_version == 4  # one publish: 3 -> 4, not 3 -> 5
+
+
+def test_adapter_publish_with_param_filter_active_stamps_only_once(rollout_backend, monkeypatch):
+    """``param_filter.active`` (Qwen frozen-PLE skip) must not add a second
+    stamp to the adapter publish path (owner review, 2026-12-15, P3).
+
+    ``_broadcast_adapter`` is the single confirmed stamp for an adapter
+    publish, and a delta-skip stamps nothing — the generic explicit-version
+    stamp keyed only on ``param_filter.active`` would re-send the same ordinal
+    after every push and also fire on a skipped one, sending control requests
+    the publish path already accounted for.
+    """
+    backend, _, _ = rollout_backend
+    backend.weight_version = 3
+    backend._lora_moe_etp_checked = True
+    backend.coordinator_url = "http://dcs"
+    backend.http_client = SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(raise_for_status=lambda: None))
+    timeline, requests = _wire_adapter_publish(backend, monkeypatch, adapter_loaded=True)
+    # The frozen-PLE pattern with both consumers already completed: the
+    # entry's ``param_filter.begin`` re-evaluates it and lands on active=True
+    # (the all_reduce inside begin is patched to a no-op, leaving ready=1).
+    backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
+    backend.param_filter.completed.update(("rollout", "raw"))
+    with patch.object(device_direct.dist, "broadcast"):
+        with patch.object(device_direct.dist, "all_reduce", lambda *a, **kw: None):
+            backend.update_weights_for_rollout(rollout_only=False)
+
+    # Exactly one stamp for the publish, inside _broadcast_adapter; the
+    # generic explicit-version branch stayed out of the adapter path.
+    stamps = [payload for endpoint, payload in requests.items() if endpoint == "/update_weight_version"]
+    assert stamps == [{"new_version": "4", "abort_all_requests": False}]
+    assert timeline.count(("request", "/update_weight_version")) == 1
+    assert backend.weight_version == 4
 
 
 def test_adapter_stamp_receipt_failure_keeps_generation_paused(rollout_backend, monkeypatch):

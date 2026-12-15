@@ -1299,7 +1299,10 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
-            needs_explicit_version = self.param_filter.active
+            # Adapter mode stamps the served ordinal inside _broadcast_adapter
+            # (one confirmed stamp per publish, and none on a delta-skip), so
+            # the generic explicit stamp below must not re-send it here.
+            needs_explicit_version = self.param_filter.active and not self._lora_adapter_mode
             if use_shard_p2p_step and not needs_explicit_version:
                 updated_local = int(getattr(self, "_rollout_version_updated_by_bucket", False))
                 if dist.is_initialized():
