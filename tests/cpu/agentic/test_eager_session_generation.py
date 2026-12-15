@@ -466,6 +466,8 @@ async def test_first_ir_timeout_drops_group_and_releases_capacity(monkeypatch, m
         assert h.runtime.resident_group_count == 0
         # Group capacity is released before the shard finishes discarding sibling sessions.
         await eventually(lambda: not h.shard._session_records)
+        await eventually(lambda: all(session.result_cell.terminal for session in sessions))
+        assert all(not h.processes[session.session_id].cleanup.is_set() for session in sessions)
         metrics = await h.runtime.collect_first_request_metrics()
         assert metrics["agentic/startup/first_ir_timeout_count"] >= 1
         assert metrics["agentic/startup/first_ir_waiting_count"] == 0

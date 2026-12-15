@@ -1834,6 +1834,7 @@ def test_agentic_ingress_keeps_requested_port_while_deferring_router(monkeypatch
     monkeypatch.setattr(service.ray, "get", lambda _ref: None)
     monkeypatch.setattr(service.serve, "run", MagicMock())
     monkeypatch.setattr(service, "_DEPLOYED_ADMISSION_COORDINATOR", None)
+    monkeypatch.setattr(service, "_DEPLOYED_SESSION_SHARDS", None)
     args = Namespace(sglang_router_ip=None, sglang_router_port=3131)
 
     service.deploy_agentic_chat_api_services(config=args, runtime_env={})
@@ -2227,6 +2228,113 @@ def _router_recovery_shard():
     ir.sampling_params = {"max_new_tokens": 8}
     session.live_irs.add(ir)
     return shard, group, session, ir
+
+
+@pytest.mark.parametrize(
+    "status,code,cleanup,drop",
+    [
+        pytest.param(502, "prefill_server_error", "unconfirmed", True, id="prefill-send-failure"),
+        pytest.param(502, "prefill_server_error", None, False, id="missing-cleanup-header"),
+        pytest.param(502, "decode_server_error", "unconfirmed", True, id="decode-send-failure"),
+        pytest.param(502, "decode_server_error", None, False, id="decode-missing-cleanup-header"),
+        pytest.param(502, "router_error", "unconfirmed", False, id="unrelated-router-error"),
+        pytest.param(502, None, "unconfirmed", False, id="only-body-error-code"),
+        pytest.param(503, "prefill_server_error", "unconfirmed", False, id="different-status"),
+    ],
+)
+async def test_unconfirmed_pd_without_restart_spec_drops_group_and_releases_request_permit(
+    monkeypatch, status, code, cleanup, drop
+):
+    from relax.utils import http_utils
+
+    monkeypatch.delenv("RELAX_HICACHE_ADMIN_KEY_FILE", raising=False)
+    shard, group, session, ir = _router_recovery_shard()
+    del shard._admission_lease, shard._sglang_request_permit
+    shard.args.agentic_admission_scope = "all"
+    shard._admission_client = None
+    shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
+
+    adapter = _backend_adapter()
+    adapter._args.prefill_num_servers = 1
+    shard._generation_backend = adapter
+    coordinator_cls = AdmissionCoordinator.__ray_metadata__.modified_class
+    coordinator = coordinator_cls(
+        Namespace(
+            agentic_program_admission=False,
+            sglang_router_ip=adapter._args.sglang_router_ip,
+            sglang_router_port=adapter._args.sglang_router_port,
+            agentic_admission_max_wait_s=5,
+            agentic_admission_headroom=1.0,
+            agentic_admission_pressure_threshold=1.0,
+            sglang_server_concurrency=1,
+            rollout_num_gpus=1,
+            rollout_num_gpus_per_engine=1,
+        )
+    )
+    acquire = AsyncMock(wraps=coordinator.acquire_request_permit)
+    release = AsyncMock(wraps=coordinator.release_request_permit)
+    shard._sglang_request_limiter = SimpleNamespace(
+        acquire_request_permit=SimpleNamespace(remote=acquire),
+        release_request_permit=SimpleNamespace(remote=release),
+        cancel_request_permit=SimpleNamespace(remote=coordinator.cancel_request_permit),
+    )
+    generate_rids, abort_rids = [], []
+    headers = {"x-smg-error-code": code} if code is not None else {}
+    if cleanup is not None:
+        headers["x-sglang-pd-cleanup"] = cleanup
+
+    def respond(request):
+        if request.url.path == "/generate":
+            assert request.method == "POST" and request.url.host == adapter._args.sglang_router_ip
+            generate_rids.append(json.loads(request.content)["rid"])
+            return httpx.Response(status, headers=headers, json={"error": {"code": code or "prefill_server_error"}})
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": [{"url": "http://prefill:8000"}]})
+        assert request.url.path == "/abort_request" and request.url.host == "prefill"
+        abort_rids.append(json.loads(request.content)["rid"])
+        return httpx.Response(200, json={"success": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        adapter._managed_http = client
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+        ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
+        try:
+            await asyncio.wait_for(ir.runner_task, 3)
+            assert len(generate_rids) == 1
+            assert group.drop_committed and session.result_cell.terminal
+            stream, results, take = _runtime_result_stream(session.session_id)
+            take.return_value = (session.result_cell.take(),)
+            await runtime_mod._take_session_results(stream, results)
+
+            if drop:
+                assert stream.prefill_transport_failed
+                assert stream.first_request_barrier.result() is False
+                assert results[0].completion.result() is None
+            else:
+                assert not stream.prefill_transport_failed
+                with pytest.raises(RuntimeGroupError):
+                    stream.first_request_barrier.result()
+                with pytest.raises(RuntimeGroupError):
+                    results[0].completion.result()
+            release.assert_awaited_once_with(acquire.await_args.args[0])
+            assert await asyncio.wait_for(coordinator.acquire_request_permit("next-group"), 1)
+            assert coordinator._request_permits.locked()
+            await coordinator.release_request_permit("next-group")
+
+            shard._closed = True
+            await asyncio.wait_for(asyncio.gather(session.cleanup_task, return_exceptions=True), 3)
+            assert abort_rids == generate_rids
+            assert not adapter._requests
+        finally:
+            shard._closed = True
+            if session.cleanup_retry is not None:
+                session.cleanup_retry.cancel()
+            pending = tuple(shard._agent_cleanup_tasks)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await coordinator.shutdown()
 
 
 @pytest.mark.asyncio

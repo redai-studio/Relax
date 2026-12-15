@@ -99,7 +99,7 @@ bash /root/Relax/examples/claude_code_harbor/scripts/start.sh
 | trial            | actor / rollout GPU | prompt 组 × group_size | Runtime / Prepare | TQ 单元 |
 | ---------------- | ------------------- | ---------------------- | ----------------- | ------- |
 | `trial_104.yaml` | 64 / 40             | 32 × 16 = GBS512       | 32 / 2            | 13      |
-| `trial_192.yaml` | 64 / 128            | 64 × 8 = GBS512        | 128 / 8           | 24      |
+| `trial_192.yaml` | 64 / 128            | 64 × 16 = GBS1024      | 80 / 4            | 24      |
 
 两份配置均为 P HiCache 144 GB/rank、D HiCache 128 GB/rank，每节点最多 56 个物理 Session。
 脚本先确认 trial 文件存在，再通过既有逐节点工具初始化 namespace/cache，最后委托给
