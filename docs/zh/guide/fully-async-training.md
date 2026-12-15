@@ -278,8 +278,8 @@ def update_weights_fully_async(self, rollout_id, rollout_only=False, actor_fwd_o
 1. **暂停 Rollout 推理**：HTTP 请求 SGLang 引擎 `/pause_generation`
 2. **刷新 KV Cache**：HTTP 请求 `/flush_cache`
 3. **分发权重**：
-   - **非专家参数**：`all_gather` TP 分片 → 完整参数，PP 源 rank 广播到 Rollout（HF 格式）和 ActorFwd/Reference（原始格式）
-   - **专家参数**：额外 EP `all_gather`，然后同上
+   - **默认原生路径**：非专家参数 `all_gather` TP 分片、专家参数额外 `all_gather` EP 分片后，由 PP 源 rank 广播到 Rollout（HF 格式）和 ActorFwd/Reference（原始格式）
+   - **可选 Shard P2P 直传（`--use-shard-p2p-weight-sync`）**：在 CUDA Megatron + Bridge 场景下，Actor → Rollout 可直接通过固定双缓冲 NIXL RDMA + 同机 Host-IPC Relay 点对点直传重叠分片（Live GPU 零 H2D，支持 SGLang DP Attention），无需全量 AllGather 与广播；ActorFwd / Reference 保持原生直传解耦。详见 [Shard P2P 权重同步](./shard-p2p-weight-sync.md)
 4. **恢复 Rollout 推理**：HTTP 请求 `/continue_generation`
 
 #### Actor → ActorFwd/Reference

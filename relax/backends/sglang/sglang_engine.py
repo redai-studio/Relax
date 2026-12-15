@@ -2507,10 +2507,17 @@ def _compute_server_args(
             loaders.append(EXPERT_SLICE_LOADER)
         if args.colocate and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
-        if args.use_shard_p2p_weight_sync:
-            from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+        if getattr(args, "use_shard_p2p_weight_sync", False):
+            from relax.distributed.checkpoint_service.backends.shard_p2p.common import (
+                SHARD_P2P_LOADER,
+                shard_p2p_admission_reason,
+            )
 
-            if SHARD_P2P_LOADER not in loaders:
+            quant_cfg = kwargs.get("quantization") or getattr(args, "quantization_config", None)
+            if (
+                shard_p2p_admission_reason(args, quantization_config=quant_cfg) is None
+                and SHARD_P2P_LOADER not in loaders
+            ):
                 loaders.append(SHARD_P2P_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (

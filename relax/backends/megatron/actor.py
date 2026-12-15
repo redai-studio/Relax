@@ -689,6 +689,18 @@ class MegatronTrainRayActor(TrainRayActor):
                 for module in chunk.modules()
                 if isinstance(module, PinnedVocabParallelEmbedding)
             )
+        pack_host_tags: tuple[str, ...] = ()
+        push_quant_config: dict | None = None
+        push_quant_resolved = False
+        if args.use_shard_p2p_weight_sync and (
+            args.colocate or (args.hybrid and not args.hybrid_weights_backuper_on_gpu)
+        ):
+            from relax.distributed.checkpoint_service.backends.shard_p2p.common import shard_p2p_admission_reason
+
+            push_quant_config = self._resolve_push_quantization_config()
+            push_quant_resolved = True
+            if shard_p2p_admission_reason(args, quantization_config=push_quant_config) is None:
+                pack_host_tags = ("actor",)
         self.weights_backuper = TensorBackuper.create(
             source_getter=lambda: named_params_and_buffers(
                 self.args,
@@ -702,14 +714,7 @@ class MegatronTrainRayActor(TrainRayActor):
             ),
             single_tag=None if args.enable_weights_backuper else "actor",
             shared_cpu_buffers=shared_cpu_buffers,
-            pack_host_tags=(
-                ("actor",)
-                if args.use_shard_p2p_weight_sync
-                and args.colocate
-                and not getattr(args, "sglang_enable_dp_attention", False)
-                and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA
-                else ()
-            ),
+            pack_host_tags=pack_host_tags,
         )
         self._active_model_tag: str | None = "actor"
         # Only the DCS actor snapshot may stay on device; other roles stay on host.
@@ -755,7 +760,8 @@ class MegatronTrainRayActor(TrainRayActor):
         # mm_projector — without augment_compressed_tensors_ignore the bridge
         # would try to INT4-pack those BF16 tensors and SGLang would reject
         # them with "weight_packed not found in params_dict".
-        push_quant_config = self._resolve_push_quantization_config()
+        if not push_quant_resolved:
+            push_quant_config = self._resolve_push_quantization_config()
         self.weight_updater = update_weight_cls(
             self.args,
             self.model,

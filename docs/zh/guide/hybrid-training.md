@@ -252,3 +252,4 @@ Hybrid 模式计划推进的工作：
 - [全异步训练流水线](./fully-async-training.md) —— Hybrid 借用的流式数据引擎
 - [架构设计](./architecture.md) —— Relax 服务分层总览
 - [权重更新流水线优化](./update-weights-pipeline.md) —— `UpdateWeightFromTensor` 与 DCS 的差异
+- [Shard P2P 权重同步](./shard-p2p-weight-sync.md) —— 通过 `--use-shard-p2p-weight-sync` 加速 Hybrid（DCS）Actor → Rollout 权重同步
