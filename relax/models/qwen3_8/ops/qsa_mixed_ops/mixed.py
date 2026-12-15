@@ -6,12 +6,25 @@
 
 """Dispatch Flash/Grouped sparse GQA by document length."""
 
+from collections.abc import Sequence
+
 import torch
 
-from relax.models.qwen3_8.ops.qsa_mixed_ops.flex import attention_auto
 from relax.models.qwen3_8.ops.qsa_mixed_ops.geometry import validate_geometry
 from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped import attention_bf16
 from relax.utils.env import Envs
+
+
+def short_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bounds: Sequence[int], scale: float
+) -> torch.Tensor:
+    from flash_attn import flash_attn_varlen_func
+
+    cu = torch.tensor(bounds, device=q.device, dtype=torch.int32)
+    maximum = max(b - a for a, b in zip(bounds, bounds[1:]))
+    return flash_attn_varlen_func(
+        q.contiguous(), k.contiguous(), v.contiguous(), cu, cu, maximum, maximum, softmax_scale=scale, causal=True
+    )
 
 
 def long_attention(
@@ -43,7 +56,7 @@ def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torch.
     if sum(bool(group) for group in groups) <= 1:
         if groups[1]:
             return long_attention(q, k, v, indices, scale)
-        return attention_auto(q, k, v, indices, scale)
+        return short_attention(q, k, v, bounds, scale)
 
     outputs, order = [], []
     for kind, group in enumerate(groups):
@@ -55,11 +68,7 @@ def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torch.
             local_bounds.append(local_bounds[-1] + b - a)
         local = [tensor.index_select(0, rows) for tensor in (q, k, v)]
         if kind == 0:
-            from flash_attn import flash_attn_varlen_func
-
-            cu = torch.tensor(local_bounds, device=q.device, dtype=torch.int32)
-            maximum = max(b - a for a, b in group)
-            output = flash_attn_varlen_func(*local, cu, cu, maximum, maximum, softmax_scale=scale, causal=True)
+            output = short_attention(*local, local_bounds, scale)
         else:
             selected = indices.index_select(0, rows)
             offsets = torch.cat(

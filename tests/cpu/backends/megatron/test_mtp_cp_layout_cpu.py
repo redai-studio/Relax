@@ -51,20 +51,24 @@ def make_batch(pack_batch, cp_size, rank, lengths):
     return pack_batch(cp_size, rank, raw)
 
 
-def test_static_cp_producer_prebuilds_both_physical_routes(monkeypatch, pack_batch):
+@pytest.mark.parametrize("linear_cp_mode,expect_route", [(None, True), ("chunkwise", True), ("headwise", False)])
+def test_static_cp_producer_prebuilds_both_physical_routes(monkeypatch, pack_batch, linear_cp_mode, expect_route):
     from megatron.core.context_parallel_layout.routes import build_thd_cp_partition_route
     from relax.backends.megatron import data
 
-    monkeypatch.setattr(
-        data,
-        "get_args",
-        lambda: Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False, linear_cp_mode="chunkwise"),
-    )
+    args = Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False)
+    if linear_cp_mode is not None:
+        args.linear_cp_mode = linear_cp_mode
+    monkeypatch.setattr(data, "get_args", lambda: args)
     batch = make_batch(pack_batch, 2, 0, [17, 25])
     for key in ("packed_seq_params", "vlm_packed_seq_params"):
         packed = batch[key]
+        actual = getattr(packed, "cp_partition_route", None)
+        if not expect_route:
+            assert actual is None
+            continue
         expected = build_thd_cp_partition_route(torch.tensor(packed.qsa_select_offsets_cpu), 2, 0)
-        actual = packed.cp_partition_route
+        assert actual is not None
         assert actual.zigzag_split_sizes == expected.zigzag_split_sizes
         assert actual.contiguous_split_sizes == expected.contiguous_split_sizes
         torch.testing.assert_close(actual.zigzag_index, expected.zigzag_index)
