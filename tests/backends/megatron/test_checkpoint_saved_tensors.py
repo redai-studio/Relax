@@ -5,12 +5,15 @@ transfer."""
 from __future__ import annotations
 
 import gc
+import types
 import weakref
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
 
+from relax.backends.megatron import checkpoint_metadata_transfer as meta_mod
 from relax.backends.megatron.checkpoint_saved_tensors import (
     _MIN_ELEMENTS,
     CheckpointActivationOffload,
@@ -164,3 +167,89 @@ def test_checkpoint_saved_tensors_multi_stream_unpack_and_reload():
     x_ref = x.detach().clone().requires_grad_(True)
     (layer(x_ref) * 0.5).sum().backward()
     torch.testing.assert_close(x.grad, x_ref.grad, rtol=0, atol=0)
+
+
+def test_checkpoint_metadata_transfer_zero_copy_and_wraparound(monkeypatch):
+    def fallback(tensor, as_numpy=False, record_stream=False):
+        if tensor is None or not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
+            return tensor
+        if record_stream:
+            tensor.record_stream(torch.cuda.current_stream())
+        cpu = tensor.to("cpu", non_blocking=True)
+        return cpu.numpy() if as_numpy else cpu
+
+    class _FakeDispatcher:
+        def __init__(self) -> None:
+            self.drop_and_pad = False
+            self.cuda_dtoh_point = "before_permutation_1"
+            self.cuda_sync_point = "before_ep_alltoall"
+            self.cuda_dtoh_stream = torch.cuda.Stream()
+            self.num_local_experts = 32
+            self.config = types.SimpleNamespace(moe_permute_fusion=True)
+            self.tokens_per_expert = None
+            self.input_splits = None
+            self.output_splits = None
+            self.output_splits_tp = None
+            self.num_out_tokens = None
+            self.num_global_tokens_per_local_expert = None
+            self.d2h_event = None
+
+        def _maybe_dtoh_and_synchronize(self, point, tokens_per_expert=None):
+            raise AssertionError("Expected install() to patch _maybe_dtoh_and_synchronize")
+
+    fake_mod = types.SimpleNamespace(
+        MoEAlltoAllTokenDispatcher=_FakeDispatcher,
+        maybe_move_tensor_to_cpu=fallback,
+    )
+    import sys
+
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer.moe.token_dispatcher", fake_mod)
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core.transformer.moe",
+        types.SimpleNamespace(token_dispatcher=fake_mod),
+    )
+
+    dense = nn.Linear(8, 8).cuda()
+    assert meta_mod.install(model=dense) is False
+
+    moe = nn.Module()
+    disp = _FakeDispatcher()
+    moe.token_dispatcher = disp
+    assert meta_mod.install(model=moe) is True
+
+    # Saturate the D2H copy engine concurrently to verify kernel writes stay exact.
+    bulk_gpu = torch.randn(64 * 1024 * 1024, dtype=torch.bfloat16, device="cuda")
+    bulk_cpu = torch.empty_like(bulk_gpu, device="cpu", pin_memory=True)
+    d2h = torch.cuda.Stream()
+    with torch.cuda.stream(d2h):
+        bulk_cpu.copy_(bulk_gpu, non_blocking=True)
+
+    retained = []
+    for step in range(meta_mod._RING_SLOTS + 16):
+        # Odd-length int32 followed by int64 checks 8-byte alignment inside the slot.
+        tpe_gpu = torch.arange(step, step + 3, dtype=torch.int32, device="cuda")
+        in_gpu = torch.arange(step * 10, step * 10 + 8, dtype=torch.int64, device="cuda")
+        out_gpu = torch.tensor(step * 100 + 7, dtype=torch.int64, device="cuda")  # 0-d scalar
+        tp_gpu = torch.arange(step, step + 512, dtype=torch.int64, device="cuda")  # 4096 B -> fallback
+        disp.tokens_per_expert = tpe_gpu
+        disp.input_splits = in_gpu
+        disp.output_splits = out_gpu
+        disp.output_splits_tp = tp_gpu
+        disp.num_out_tokens = None
+
+        disp.tokens_per_expert = disp._maybe_dtoh_and_synchronize("before_permutation_1", disp.tokens_per_expert)
+        disp.tokens_per_expert = disp._maybe_dtoh_and_synchronize("before_ep_alltoall", disp.tokens_per_expert)
+
+        if step < 4:
+            retained.append(
+                (step, disp.tokens_per_expert, disp.input_splits, disp.output_splits, disp.output_splits_tp)
+            )
+        assert disp.num_out_tokens is None
+
+    d2h.synchronize()
+    for step, tpe, inp, outp, tp in retained:
+        assert torch.equal(tpe, torch.arange(step, step + 3, dtype=torch.int32))
+        assert isinstance(inp, np.ndarray) and np.array_equal(inp, np.arange(step * 10, step * 10 + 8, dtype=np.int64))
+        assert isinstance(outp, np.ndarray) and outp.shape == () and int(outp) == step * 100 + 7
+        assert isinstance(tp, np.ndarray) and np.array_equal(tp, np.arange(step, step + 512, dtype=np.int64))

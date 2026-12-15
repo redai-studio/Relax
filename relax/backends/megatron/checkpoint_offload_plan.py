@@ -213,13 +213,18 @@ def install(
     )
     _keep_mtp_resident(chunk)
     mixers = _recompute_hyper_connection_mix(layers)
+    from relax.backends.megatron.checkpoint_metadata_transfer import install as install_metadata_transfer
+
+    meta_direct = install_metadata_transfer(device=manager.device, model=chunk)
     plan = CheckpointOffloadPlan(manager, cfg, len(layers))
     setattr(decoder, _ATTR, plan)
     setattr(chunk, _ATTR, plan)
     logger.info(
-        "Saved-activation offload: %s with %d candidate layers, %d hyper-connection mixers replayed, %d MiB pinned",
+        "Saved-activation offload: %s with %d candidate layers, %d hyper-connection mixers replayed, "
+        "%d MiB pinned (zero-copy MoE metadata=%s)",
         type(decoder).__name__,
         len(layers),
         mixers,
         args.checkpoint_offload_mib,
+        meta_direct,
     )
