@@ -125,16 +125,32 @@ def test_flops_counter_qwen38_reference_and_mtp_golden(qwen38_config, mtp_on, ex
     assert doubled == pytest.approx(2 * result)  # No attention across packed document boundaries.
 
 
-def test_flops_counter_qwen38_frozen_vision_forward_cost(qwen38_config):
+@pytest.mark.parametrize(
+    "freeze_vision,freeze_merger,patch_passes,block_passes,merger_passes",
+    [
+        (True, True, 1, 1, 1),  # Forward only.
+        (True, False, 1, 1, 3),  # Both merger FCs backpropagate to the trainable input norm.
+        (False, True, 2, 3, 2),  # The frozen merger still propagates gradients to the ViT.
+        (False, False, 2, 3, 3),  # Only the pixel input needs no gradient.
+    ],
+)
+def test_flops_counter_qwen38_vision_cost(
+    qwen38_config: Config,
+    freeze_vision: bool,
+    freeze_merger: bool,
+    patch_passes: int,
+    block_passes: int,
+    merger_passes: int,
+) -> None:
     counter = FlopsCounter(qwen38_config)
-    baseline, _ = counter.estimate([1024], 1.0, **_QWEN38_POLICY)
-    with_image, _ = counter.estimate([1024], 1.0, images_seqlens=[256], **_QWEN38_POLICY)
-    # Frozen ViT: patch projection + 27 full-attention/GELU blocks + one merger.
-    expected = (
-        2 * 256 * 1152 * 3 * 2 * 16**2
-        + 27 * (2 * 256 * (4 * 1152**2 + 2 * 1152 * 4304) + 4 * 256**2 * 1152)
-        + 2 * 64 * ((4 * 1152) ** 2 + 4 * 1152 * 2560)
-    ) / 1e12
+    policy = {**_QWEN38_POLICY, "freeze_vision_model": freeze_vision, "freeze_vision_projection": freeze_merger}
+    baseline, _ = counter.estimate([1024], 1.0, **policy)
+    with_image, _ = counter.estimate([1024], 1.0, images_seqlens=[256], **policy)
+    # One forward pass over 256 patches, 27 full-attention blocks and 64 merged tokens.
+    patch = 2 * 256 * 1152 * 3 * 2 * 16**2
+    blocks = 27 * (2 * 256 * (4 * 1152**2 + 2 * 1152 * 4304) + 4 * 256**2 * 1152)
+    merger = 2 * 64 * ((4 * 1152) ** 2 + 4 * 1152 * 2560)
+    expected = (patch_passes * patch + block_passes * blocks + merger_passes * merger) / 1e12
     assert with_image - baseline == pytest.approx(expected)
 
 

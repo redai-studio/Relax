@@ -16,7 +16,7 @@ import time
 import uuid
 from argparse import Namespace
 from collections import deque
-from contextlib import nullcontext
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Deque, List, Optional, Tuple, cast
 
@@ -49,11 +49,14 @@ from relax.distributed.replay_manager import replay_data_manager
 from relax.distributed.replay_manager.producer import PendingSampleWrite
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
-from relax.utils.agentic_obs import agentic_obs_enabled
+from relax.utils import tracing, tracking_utils
+from relax.utils.agentic_obs import agentic_obs_enabled, collect_agentic_observations
+from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics
 from relax.utils.logging_utils import get_logger
-from relax.utils.metrics.metric_utils import finalize_rollout_explicit_metric_values
+from relax.utils.metrics.metric_utils import compute_rollout_step, finalize_rollout_explicit_metric_values
 from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
 from relax.utils.tq.lifecycle import clear_training_partition, training_partition_steps
+from relax.utils.tracing.decorators import trace_filter_function
 from relax.utils.training.eval_config import EvalDatasetConfig
 from relax.utils.training.train_dump_utils import save_debug_rollout_data
 from relax.utils.types import Sample
@@ -124,26 +127,39 @@ async def _run_group(
 
     requires_complete_group = reward_domain.group_rm or reward_domain.custom_advantage_func is not None
 
-    def observe_reward(samples: list[Sample]):
-        return stage_recorder.observe(
-            samples,
-            rollout_id=current_rollout_id(),
-            group_id=stream.group_id,
-            stage="reward",
-            operation="provided_reward" if all(s.reward is not None for s in samples) else "rm",
-        )
+    @asynccontextmanager
+    async def observe_reward(samples: list[Sample]):
+        current = current_rollout_id()
+        with tracing.iteration_context(current):
+            if stage_recorder is None:
+                yield
+                return
+            async with stage_recorder.observe(
+                samples,
+                rollout_id=current,
+                group_id=stream.group_id,
+                stage="reward",
+                operation="provided_reward" if all(s.reward is not None for s in samples) else "rm",
+            ) as result:
+                yield result
 
-    def observe_filter(group: GroupExport, operation: str):
-        if stage_recorder is None:
-            return nullcontext({})
-        return stage_recorder.observe(
-            group.samples,
-            rollout_id=current_rollout_id(),
-            group_id=group.group_id,
-            stage="filter",
-            operation=operation,
-        )
+    @asynccontextmanager
+    async def observe_filter(group: GroupExport, operation: str):
+        current = current_rollout_id()
+        with tracing.iteration_context(current):
+            if stage_recorder is None:
+                yield {}
+                return
+            async with stage_recorder.observe(
+                group.samples,
+                rollout_id=current,
+                group_id=group.group_id,
+                stage="filter",
+                operation=operation,
+            ) as result:
+                yield result
 
+    reward_observer = observe_reward if stage_recorder is not None or tracing.enabled() else None
     collect = asyncio.create_task(runtime_domain.collect_group(stream))
     handed_off = False
     try:
@@ -152,11 +168,7 @@ async def _run_group(
         else:
             tasks = (
                 collect,
-                asyncio.create_task(
-                    reward_domain.score_sessions(stream, observe_reward=observe_reward)
-                    if stage_recorder is not None
-                    else reward_domain.score_sessions(stream)
-                ),
+                asyncio.create_task(reward_domain.score_sessions(stream, observe_reward=reward_observer)),
             )
             try:
                 group, _ = await asyncio.gather(*tasks)
@@ -183,10 +195,7 @@ async def _run_group(
             return None
 
         if reward_domain.group_rm:
-            if stage_recorder is not None:
-                await reward_domain.score_group(group, observe_reward=observe_reward)
-            else:
-                await reward_domain.score_group(group)
+            await reward_domain.score_group(group, observe_reward=reward_observer)
         elif reward_domain.custom_advantage_func is not None and stage_recorder is not None:
             for sample in group.samples:
                 if sample.reward is not None:
@@ -278,6 +287,8 @@ class AgenticResidentPipeline:
         self.transfer_domain = transfer_domain
         self._data_system_client = data_system_client
         self._opd_manager = opd.OpdManager(args) if opd.is_opd_enabled(args) else None
+        # Resident tasks inherit this collector and can finish between steps.
+        self._genrm_metrics = GenRMMetrics()
 
         self._changed = asyncio.Event()
         self.prepare_domain.set_progress_callback(self._changed.set)
@@ -315,6 +326,7 @@ class AgenticResidentPipeline:
             snapshot["teacher_responses"] = self._opd_manager.response_stats.metrics()
         return snapshot
 
+    @tracing.trace_iteration
     async def run_step(self, rollout_id: int) -> RolloutFnTrainOutput:
         """Generate one rollout step while resident Group refs may cross
         steps."""
@@ -334,7 +346,7 @@ class AgenticResidentPipeline:
         if self.runtime_domain.teacher_routing_enabled:
             self._opd_manager.response_stats.new_window()
         try:
-            if self._stage_recorder.enabled:
+            if collect_agentic_observations(self.args):
                 context.observed_group_ids.update(group.group_id for group in self._finalized_groups)
                 for item in self._group_observations.values():
                     context.observed_group_ids.add(item.stream.group_id)
@@ -343,7 +355,8 @@ class AgenticResidentPipeline:
             self.prepare_domain.open_step(
                 prelaunch_next_step=self.args.agentic_prelaunch and rollout_id + 1 < self.args.num_rollout
             )
-            output = await self._run_rollout_step(context)
+            with collect_genrm_metrics(self._genrm_metrics):
+                output = await self._run_rollout_step(context)
             self._finish_step_progress(context)
             step_progress_finished = True
 
@@ -353,7 +366,9 @@ class AgenticResidentPipeline:
                 metrics.update(self._scheduler_metrics())
             metrics.update(_aggregate_agentic_timing(samples))
             metrics.update(self.reward_domain.collect_metrics())
+            metrics.update(self._genrm_metrics.metrics(reset=True))
             metrics.update(await self.runtime_domain.collect_first_request_metrics())
+            metrics.update(self.runtime_domain.collect_infra_failure_metrics())
             metrics["rollout/groups_delivered"] = len(output.samples)
             if self.runtime_domain.teacher_routing_enabled:
                 metrics.update(self._opd_manager.response_stats.metrics())
@@ -404,6 +419,8 @@ class AgenticResidentPipeline:
             context.terminal_recorded = True
             await self._record_rollout(context, status="completed", groups_finalized=True)
         except BaseException as error:
+            if isinstance(error, Exception) and not step_progress_finished:
+                self._report_aborted_step_recovery_metrics(rollout_id)
             if not context.terminal_recorded:
                 context.terminal_recorded = True
                 await self._record_rollout(
@@ -420,6 +437,20 @@ class AgenticResidentPipeline:
                 await stop_sglang_profile(self.args, rollout_id)
         self._active_step = None
         return output
+
+    def _report_aborted_step_recovery_metrics(self, rollout_id: int) -> None:
+        """Flush failure counts when rollout exits before its normal metrics
+        report."""
+        try:
+            metrics = self.runtime_domain.collect_infra_failure_metrics()
+            if not metrics.get("agentic/recovery/infra_failed_groups"):
+                return
+            step = compute_rollout_step(self.args, rollout_id)
+            metrics["rollout/step"] = step
+            tracking_utils.log(self.args, metrics, step_key="rollout/step")
+            tracking_utils.flush_metrics(self.args, step)
+        except Exception:
+            logger.exception("Failed to report recovery metrics for aborted rollout %s", rollout_id)
 
     async def _record_rollout(
         self,
@@ -573,7 +604,7 @@ class AgenticResidentPipeline:
         """Create one TQ transfer call owned by the active step."""
 
         partition_id, groups, is_last = batch
-        if self._stage_recorder.enabled:
+        if collect_agentic_observations(self.args):
             context.observed_group_ids.update(group.group_id for group in groups)
         pending_groups = list(groups)
         # EOS must not overtake an earlier write that is still converting or
@@ -810,7 +841,7 @@ class AgenticResidentPipeline:
             await self.runtime_domain.lease_group(stream, context.rollout_id)
             observation = (
                 _GroupObservation(stream, observed_rollout_id=context.rollout_id)
-                if self._stage_recorder.enabled
+                if collect_agentic_observations(self.args)
                 else None
             )
             group_task = asyncio.create_task(
@@ -1069,7 +1100,7 @@ async def _init_agentic_resident_pipeline_async(
     else:
         from relax.utils.utils import load_function
 
-        filter_function = load_function(filter_path)
+        filter_function = trace_filter_function(load_function(filter_path))
 
         def group_filter(samples: list[Sample]) -> Any:
             return filter_function(args, samples)

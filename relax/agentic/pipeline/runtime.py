@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import os
 import time
 import uuid
@@ -27,6 +26,8 @@ from relax.agentic.inventory import InventoryRecorder
 from relax.agentic.pipeline import (
     GroupExport,
     GroupInput,
+    MissingSessionResourceReceipt,
+    RecoverableSessionFailure,
     RuntimeGroupError,
     SampleExport,
     SessionExport,
@@ -34,14 +35,18 @@ from relax.agentic.pipeline import (
     SessionShardProgress,
     SessionSpec,
     TrainingFieldArtifact,
+    UnconfirmedSessionResources,
 )
+from relax.agentic.pipeline.chat_template import render_prompt
 from relax.agentic.pipeline.session_capacity import SessionCapacity, SessionReservation
 from relax.agentic.profile import mark_sample_agentic_event
 from relax.agentic.session.state import check_messages
 from relax.agentic.startup_metrics import aggregate_first_request_metrics
+from relax.backends.sglang.admin_auth import admin_request_headers, get_engine_admin_headers
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import post_generation_request
 from relax.engine.rollout import on_policy_distillation as opd
+from relax.utils import tracing
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.async_utils import finish_before_cancellation
 from relax.utils.http_utils import (
@@ -54,6 +59,7 @@ from relax.utils.http_utils import (
     router_worker_base_urls,
 )
 from relax.utils.logging_utils import get_logger
+from relax.utils.model_assets import get_local_model_assets, load_model_assets
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.score_centering import (
@@ -68,6 +74,19 @@ from relax.utils.types import Sample
 
 logger = get_logger(__name__)
 _CLEANUP_GRACE_S = 5.0
+_PD_TRANSPORT_CODES = ("prefill_server_error", "decode_server_error")
+
+
+def _pd_failure_headers(response: httpx.Response) -> tuple[str, str]:
+    cleanup = "unconfirmed" if response.headers.get("x-sglang-pd-cleanup") == "unconfirmed" else "unknown"
+    code = response.headers.get("x-smg-error-code")
+    return cleanup, code if code in _PD_TRANSPORT_CODES else "unknown"
+
+
+def is_unconfirmed_pd_transport(error: httpx.HTTPStatusError) -> bool:
+    """Only router headers on a 502 establish an unconfirmed dispatch."""
+    cleanup, code = _pd_failure_headers(error.response)
+    return error.response.status_code == 502 and cleanup == "unconfirmed" and code in _PD_TRANSPORT_CODES
 
 
 def _http_failure_metadata(error: httpx.HTTPStatusError) -> tuple[str, str]:
@@ -76,13 +95,12 @@ def _http_failure_metadata(error: httpx.HTTPStatusError) -> tuple[str, str]:
     cleanup = "unknown"
     code = "unknown"
     try:
-        if error.response.headers.get("x-sglang-pd-cleanup") == "unconfirmed":
-            cleanup = "unconfirmed"
+        cleanup, code = _pd_failure_headers(error.response)
         if len(error.response.content) <= 16384:
             body = error.response.json()
             detail = body.get("error") if isinstance(body, dict) else None
             value = detail.get("code") if isinstance(detail, dict) else None
-            if value in ("decode_server_error", "prefill_internal_error", "no_available_workers"):
+            if value in (*_PD_TRANSPORT_CODES, "prefill_internal_error", "no_available_workers"):
                 code = value
             elif error.response.status_code == 424 and value == "pd_cancellation_unconfirmed":
                 # This router response does not carry the cleanup header.
@@ -92,47 +110,6 @@ def _http_failure_metadata(error: httpx.HTTPStatusError) -> tuple[str, str]:
         # Diagnostics must not replace the original HTTP error.
         pass
     return cleanup, code
-
-
-# Compiler calibration messages used to measure the chat-template prefix. Their
-# exact roles and text affect prefix subtraction, so changes require tokenizer
-# and template coverage rather than cosmetic editing.
-_DUMMY_MESSAGES = [
-    {"role": "system", "content": "You are a helpful assistant."},
-    {"role": "user", "content": "I am a user."},
-]
-
-
-# OpenAI stores historical function.arguments as JSON text, while current
-# Hugging Face tool-use templates such as Qwen3.5 expect a mapping. Match
-# SGLang serving_chat by decoding arguments only in this rendering copy.
-def _messages_for_chat_template(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    rendered_messages = list(messages)
-    for message_index, message in enumerate(messages):
-        tool_calls = message.get("tool_calls") or ()
-        rendered_tool_calls = list(tool_calls)
-        changed = False
-        for call_index, tool_call in enumerate(tool_calls):
-            function = tool_call["function"]
-            arguments = function.get("arguments")
-            if isinstance(arguments, str):
-                try:
-                    arguments = json.loads(arguments)
-                except json.JSONDecodeError as exc:
-                    raise ValueError("Assistant tool call function.arguments must be valid JSON.") from exc
-                if not isinstance(arguments, dict):
-                    raise ValueError("Assistant tool call function.arguments must be a JSON object.")
-                rendered_function = dict(function)
-                rendered_function["arguments"] = arguments
-                rendered_tool_call = dict(tool_call)
-                rendered_tool_call["function"] = rendered_function
-                rendered_tool_calls[call_index] = rendered_tool_call
-                changed = True
-        if changed:
-            rendered_message = dict(message)
-            rendered_message["tool_calls"] = rendered_tool_calls
-            rendered_messages[message_index] = rendered_message
-    return rendered_messages
 
 
 @dataclass(frozen=True)
@@ -254,6 +231,10 @@ class SGLangMessageCompiler:
         cpu_executor: Executor,
     ) -> None:
         self.tokenizer = tokenizer
+        assets, _ = get_local_model_assets(getattr(tokenizer, "name_or_path", None))
+        self.template_adapter = getattr(assets, "AGENTIC_CHAT_TEMPLATE", None)
+        tool_parser = getattr(assets, "AGENTIC_TOOL_PARSER", None)
+        self.tool_parser_adapter = load_model_assets(*tool_parser) if tool_parser else None
         self.processor = processor
         self.processor_pool = processor_pool
         self.apply_chat_template_kwargs = apply_chat_template_kwargs or {}
@@ -266,93 +247,46 @@ class SGLangMessageCompiler:
 
             self._capture_generation_prompt = hasattr(ReasoningParser, "for_generation")
 
-    def _render_generation_prompt(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None,
-        chat_template_kwargs: dict[str, Any],
-    ) -> tuple[str, str | None]:
-        render = self.tokenizer.apply_chat_template
-        prompt = render(messages, tools=tools, tokenize=False, add_generation_prompt=True, **chat_template_kwargs)
-        if self._capture_generation_prompt:
-            # Only a suffix appended by the template belongs to the assistant.
-            # The prompt itself may end with reasoning markers from a user or tool.
-            try:
-                base = render(
-                    messages, tools=tools, tokenize=False, add_generation_prompt=False, **chat_template_kwargs
-                )
-            except Exception:
-                # Some templates only support rendering for generation.
-                return prompt, None
-            if isinstance(base, str) and base and not base.isspace() and prompt.startswith(base):
-                return prompt, prompt[len(base) :] or None
-        return prompt, None
-
     def _build_prompt_sync(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None,
+        observation: bool = False,
+        previous_message: dict[str, Any] | None = None,
+        previous_token: int | None = None,
     ) -> tuple[str, list[int], int, dict[str, float], str | None]:
         template_started_at = time.monotonic()
-        prompt_text, generation_prompt = self._render_generation_prompt(
-            _messages_for_chat_template(messages), tools, chat_template_kwargs or {}
+        prompt_text, prefix, generation_prompt = render_prompt(
+            self.tokenizer,
+            messages,
+            tools,
+            chat_template_kwargs or {},
+            template_adapter=self.template_adapter,
+            capture_generation_prompt=self._capture_generation_prompt,
+            observation=observation,
+            previous_message=previous_message,
+            previous_token=previous_token,
         )
         template_elapsed_s = time.monotonic() - template_started_at
 
         tokenize_started_at = time.monotonic()
+        trim_length = len(self.tokenizer.encode(prefix, add_special_tokens=False)) if prefix else 0
         backend_prompt_ids = list(self.tokenizer.encode(prompt_text, add_special_tokens=False))
-        tokenize_elapsed_s = time.monotonic() - tokenize_started_at
-        return (
-            prompt_text,
-            backend_prompt_ids,
-            0,
-            {
-                "apply_chat_template_elapsed_s": template_elapsed_s,
-                "tokenizer_encode_elapsed_s": tokenize_elapsed_s,
-            },
-            generation_prompt,
-        )
-
-    def _build_observation_prompt_sync(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None,
-        chat_template_kwargs: dict[str, Any] | None,
-    ) -> tuple[str, list[int], int, dict[str, float], str | None]:
-        template_kwargs = chat_template_kwargs or {}
-        rendered_messages = _messages_for_chat_template(messages)
-        template_started_at = time.monotonic()
-        dummy_prompt = self.tokenizer.apply_chat_template(
-            _DUMMY_MESSAGES,
-            tools=tools,
-            tokenize=False,
-            add_generation_prompt=False,
-            **template_kwargs,
-        ).rstrip("\n")
-        formatted_prompt, generation_prompt = self._render_generation_prompt(
-            _DUMMY_MESSAGES + rendered_messages, tools, template_kwargs
-        )
-        template_elapsed_s = time.monotonic() - template_started_at
-
-        tokenize_started_at = time.monotonic()
-        trim_length = len(self.tokenizer.encode(dummy_prompt, add_special_tokens=False))
-        backend_prompt_ids = list(self.tokenizer.encode(formatted_prompt, add_special_tokens=False))
-        tokenize_elapsed_s = time.monotonic() - tokenize_started_at
         if trim_length:
             backend_prompt_ids = backend_prompt_ids[trim_length:]
-        if generation_prompt:
+        if observation and generation_prompt:
             # The delta compiler drops the dummy prefix before sending this turn.
-            header_start = len(formatted_prompt) - len(generation_prompt)
-            if not backend_prompt_ids or not formatted_prompt.startswith(dummy_prompt, 0, header_start):
+            header_start = len(prompt_text) - len(generation_prompt)
+            if not backend_prompt_ids or not prompt_text.startswith(prefix, 0, header_start):
                 generation_prompt = None
         return (
-            formatted_prompt,
+            prompt_text,
             backend_prompt_ids,
             trim_length,
             {
                 "apply_chat_template_elapsed_s": template_elapsed_s,
-                "tokenizer_encode_elapsed_s": tokenize_elapsed_s,
+                "tokenizer_encode_elapsed_s": time.monotonic() - tokenize_started_at,
             },
             generation_prompt,
         )
@@ -474,26 +408,28 @@ class SGLangMessageCompiler:
         audio_data = list(results[offset:])
         return image_data, audio_data, video_data, {"media_encode_elapsed_s": time.monotonic() - started_at}
 
-    async def _encode_with_prompt_builder(
+    async def _encode(
         self,
         messages: list[dict[str, Any]],
         *,
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None,
         multimodal_inputs: dict[str, Any] | None,
-        prompt_builder: Callable[
-            [list[dict[str, Any]], list[dict[str, Any]] | None, dict[str, Any] | None],
-            tuple[str, list[int], int, dict[str, float], str | None],
-        ],
+        observation: bool = False,
+        previous_message: dict[str, Any] | None = None,
+        previous_token: int | None = None,
     ) -> EncodedMessages:
         total_started_at = time.monotonic()
         loop = asyncio.get_running_loop()
         prompt_future = loop.run_in_executor(
             self.cpu_executor,
-            prompt_builder,
+            self._build_prompt_sync,
             messages,
             tools,
             chat_template_kwargs,
+            observation,
+            previous_message,
+            previous_token,
         )
         if multimodal_inputs is not None:
             multimodal_future = loop.run_in_executor(
@@ -560,12 +496,11 @@ class SGLangMessageCompiler:
         chat_template_kwargs: dict[str, Any] | None = None,
         multimodal_inputs: dict[str, Any] | None = None,
     ) -> EncodedMessages:
-        return await self._encode_with_prompt_builder(
+        return await self._encode(
             messages,
             tools=tools,
             chat_template_kwargs=chat_template_kwargs,
             multimodal_inputs=multimodal_inputs,
-            prompt_builder=self._build_prompt_sync,
         )
 
     async def encode_observation_delta(
@@ -575,13 +510,17 @@ class SGLangMessageCompiler:
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None = None,
         multimodal_inputs: dict[str, Any] | None = None,
+        previous_message: dict[str, Any] | None = None,
+        previous_token: int | None = None,
     ) -> EncodedMessages:
-        return await self._encode_with_prompt_builder(
+        return await self._encode(
             messages_delta,
             tools=tools,
             chat_template_kwargs=chat_template_kwargs,
             multimodal_inputs=multimodal_inputs,
-            prompt_builder=self._build_observation_prompt_sync,
+            observation=True,
+            previous_message=previous_message,
+            previous_token=previous_token,
         )
 
 
@@ -646,6 +585,8 @@ class SGLangBackendAdapter:
             multimodal_config=MultimodalConfig.from_args(args),
             cpu_executor=self._resources.cpu_executor,
         )
+        self.template_adapter = self.compiler.template_adapter
+        self.tool_parser_adapter = self.compiler.tool_parser_adapter
 
     @property
     def _router_url(self) -> str:
@@ -668,6 +609,7 @@ class SGLangBackendAdapter:
         fail_fast_no_workers: bool = False,
         lora_path: str | None = None,
         engine_url: str | None = None,
+        headers: dict[str, str] | None = None,
     ) -> BackendGenerateResult:
         if (lora_path is None) != (engine_url is None):
             raise ValueError("managed generation requires both a version and an engine endpoint")
@@ -693,15 +635,16 @@ class SGLangBackendAdapter:
             payload["video_data"] = video_data
         if lora_path is not None:
             payload["lora_path"] = lora_path
-        headers = None
         if session_id and any(
             policy in ("consistent_hashing", "manual", "session_least_load")
             for policy in router_routing_policies(self._args)
         ):
-            headers = {"X-SMG-Routing-Key": session_id}
+            headers = {**(headers or {}), "X-SMG-Routing-Key": session_id}
         recorder = getattr(self, "_native_replay", None)
         capture_seq = (
-            recorder.record_request(payload, session_id=session_id, routing_key=session_id if headers else None)
+            recorder.record_request(
+                payload, session_id=session_id, routing_key=(headers or {}).get("X-SMG-Routing-Key")
+            )
             if recorder is not None
             else None
         )
@@ -858,7 +801,9 @@ class SGLangBackendAdapter:
 
     async def _abort_control_headers(self, targets: set[str]) -> dict[str, dict[str, str]]:
         if not os.environ.get("RELAX_HICACHE_ADMIN_KEY_FILE"):
-            return {}
+            # Turbo engines reject /abort_request unless it carries the admin key.
+            turbo_headers = get_engine_admin_headers(self._args)
+            return {url: turbo_headers for url in targets} if turbo_headers else {}
 
         # The admin credential is only for confirmed P control endpoints. The
         # legacy URL-only discovery cannot establish a worker's role.
@@ -887,7 +832,7 @@ class SGLangBackendAdapter:
         if headers is None:
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
-            headers = {"Authorization": f"Bearer {load_hicache_admin_key()}"}
+            headers = admin_request_headers(load_hicache_admin_key())
             self._hicache_abort_headers = headers
         return {url: headers for url in prefill_targets}
 
@@ -1120,6 +1065,7 @@ class _GroupShardReservation:
     launch_decision: Optional[asyncio.Future[bool]]
     released: asyncio.Event = field(default_factory=asyncio.Event)
     session_capacity: SessionReservation | None = None
+    missing_release_receipt: bool = False
 
 
 @dataclass(eq=False)
@@ -1142,6 +1088,7 @@ class RuntimeGroupStream:
     preparation_task: Optional["asyncio.Task[None]"] = None
     closing: bool = False
     runtime_admitted: bool = False
+    recoverable_infra_failed: bool = False
 
 
 def agentic_eval_concurrency_from_args(args: Namespace, eval_group_size: int) -> int:
@@ -1185,6 +1132,7 @@ class RuntimeDomain:
         self.concurrency = concurrency
         self._admission_coordinator = admission_coordinator
         self._resident_group_permits = asyncio.Semaphore(concurrency)
+        self._infra_failed_groups = 0
         per_node = getattr(args, "agentic_session_capacity_per_node", None)
         incremental = getattr(args, "agentic_incremental_session_start", False)
         if type(standalone_eager_session_generation) is not bool:
@@ -1393,7 +1341,9 @@ class RuntimeDomain:
             self._inventory.preparation_failed(group_id, session_ids, error, started_at=prepare_started_at)
             raise
         self._inventory.record_group(group_id, group_input.samples, session_ids, started_at=prepare_started_at_utc)
+        trace_headers = tracing.current_headers()
         for spec in session_specs:
+            spec.trace_headers = trace_headers
             spec.observation_stage_id = f"session:{spec.session_id}:rollout"
             spec.observation_started_at = prepare_started_at_utc
         shard.group_streams[group_id] = stream
@@ -1529,6 +1479,10 @@ class RuntimeDomain:
                 ]
                 if candidates:
                     break
+                if self._reserved_group_shards and all(
+                    owner.missing_release_receipt for owner in self._reserved_group_shards.values()
+                ):
+                    raise RuntimeGroupError("Cannot admit the Group because of missing release receipts")
                 for shard in self._shards:
                     if shard.observer_task is not None and shard.observer_task.done():
                         shard.observer_task.result()
@@ -1817,7 +1771,13 @@ class RuntimeDomain:
             return
         await finish_before_cancellation(self._drop_group_and_release(stream), f"runtime-drop:{stream.group_id}")
 
+    def collect_infra_failure_metrics(self) -> dict[str, int]:
+        count, self._infra_failed_groups = self._infra_failed_groups, 0
+        return {"agentic/recovery/infra_failed_groups": count}
+
     async def _drop_group_and_release(self, stream: RuntimeGroupStream) -> None:
+        if stream.recoverable_infra_failed and not stream.dropping:
+            self._infra_failed_groups += 1
         stream.dropping = True
         # Keep announced exports attributable while their logical transfer ends.
         # Logical Group capacity is released before joining driver-local transfers.
@@ -1880,7 +1840,9 @@ class RuntimeDomain:
         """Replay resource receipts on transport failure; never silently lose
         credits."""
         attempts = 3 if self._session_capacity is not None else 1
-        for attempt in range(attempts):
+        attempt = 0
+        unconfirmed_retry_delay = 1.0
+        while attempt < attempts:
             try:
                 ref = (
                     stream.shard.handle.drop_group.remote(stream.group_id, reason=stream.stop_reason)
@@ -1906,8 +1868,25 @@ class RuntimeDomain:
                     self._capacity_cleanup_error = None
                 return
             except Exception as error:
-                if attempt + 1 < attempts:
-                    await asyncio.sleep(0.1 * (attempt + 1))
+                if stream.recoverable_infra_failed and isinstance(error, MissingSessionResourceReceipt):
+                    # No join can supply new proof. Keep the debit and the final
+                    # shutdown check, but do not poll a retired process forever.
+                    reservation = self._reserved_group_shards.get(stream.group_id)
+                    if reservation is not None:
+                        reservation.missing_release_receipt = True
+                        self._state_changed.set()
+                    logger.error("Retaining unresolved Session capacity for group_id=%s: %s", stream.group_id, error)
+                    return
+                if stream.recoverable_infra_failed and isinstance(error, UnconfirmedSessionResources):
+                    # Keep the physical debit and this single cleanup owner. Other
+                    # Groups can continue while real release receipts are pending.
+                    logger.warning("Retaining unconfirmed Group resources group_id=%s: %s", stream.group_id, error)
+                    await asyncio.sleep(unconfirmed_retry_delay)
+                    unconfirmed_retry_delay = min(2 * unconfirmed_retry_delay, 30.0)
+                    continue
+                attempt += 1
+                if attempt < attempts:
+                    await asyncio.sleep(0.1 * attempt)
                     continue
                 if self._session_capacity is not None:
                     self._capacity_cleanup_error = RuntimeGroupError(
@@ -2089,6 +2068,9 @@ async def _take_session_results(
         )
         export_error: Exception | None = None
         for result, session_result in result_pairs:
+            if isinstance(session_result, RecoverableSessionFailure):
+                stream.recoverable_infra_failed = True
+                session_result = None
             try:
                 _resolve_session_export(result, session_result)
             except Exception as error:
@@ -2100,7 +2082,9 @@ async def _take_session_results(
                 stream.first_request_barrier.set_exception(group_error)
             elif export_error is not None:
                 stream.first_request_barrier.set_exception(export_error)
-            elif any(session_result is None for _result, session_result in result_pairs):
+            elif stream.recoverable_infra_failed or any(
+                session_result is None for _result, session_result in result_pairs
+            ):
                 stream.first_request_barrier.set_result(False)
     except Exception as error:
         for result in results:

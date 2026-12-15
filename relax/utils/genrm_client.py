@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 
 import httpx
 
+from relax.utils.genrm_metrics import observe_genrm_invocation
 from relax.utils.logging_utils import get_logger
 from relax.utils.utils import get_serve_url
 
@@ -88,7 +89,6 @@ class GenRMClient:
         Returns:
             Raw response string from the GenRM model
         """
-        url = f"{self.service_url}/generate"
         payload: Dict = {
             "messages": messages,
         }
@@ -97,39 +97,56 @@ class GenRMClient:
         if route_key is not None:
             payload["route_key"] = route_key
 
-        backoff = _GENRM_INITIAL_BACKOFF_SEC
-        for attempt in range(1, _GENRM_MAX_ATTEMPTS + 1):
-            try:
-                resp = await self._async_client.post(url, json=payload)
-                resp.raise_for_status()
-                result = resp.json()
-                return result.get("response", "")
-            except httpx.HTTPStatusError as e:
-                # 4xx is a client bug — don't retry.
-                if e.response.status_code < 500:
-                    logger.error(f"GenRM generate 4xx (not retrying): {e}")
-                    raise
-                if attempt >= _GENRM_MAX_ATTEMPTS:
-                    logger.error(f"GenRM generate 5xx after {attempt} attempts: {e}")
-                    raise
-                logger.warning(
-                    f"GenRM generate 5xx attempt {attempt}/{_GENRM_MAX_ATTEMPTS}, retrying in {backoff:.2f}s: {e}"
-                )
-            except httpx.HTTPError as e:
-                # Transport-level errors (ReadError, ConnectError, timeouts, ...).
-                if attempt >= _GENRM_MAX_ATTEMPTS:
-                    logger.error(f"GenRM generate transport error after {attempt} attempts ({type(e).__name__}): {e}")
-                    raise
-                logger.warning(
-                    f"GenRM generate transport error attempt {attempt}/{_GENRM_MAX_ATTEMPTS} "
-                    f"({type(e).__name__}), retrying in {backoff:.2f}s: {e}"
-                )
-            except Exception as e:
-                logger.error(f"Unexpected error in GenRM generate: {e}")
-                raise
+        result = await self._post_json("generate", payload)
+        return result.get("response", "")
 
-            await asyncio.sleep(backoff)
-            backoff *= 2
+    async def chat_completions(self, payload: dict) -> dict:
+        """Send a non-streaming OpenAI request to the rollout-backed GenRM
+        gateway."""
+        return await self._post_json("v1/chat/completions", payload)
+
+    async def _post_json(self, endpoint: str, payload: dict) -> dict:
+        url = f"{self.service_url}/{endpoint}"
+        with observe_genrm_invocation() as invocation:
+            backoff = _GENRM_INITIAL_BACKOFF_SEC
+            for attempt in range(1, _GENRM_MAX_ATTEMPTS + 1):
+                try:
+                    if invocation is not None:
+                        invocation.attempts += 1
+                    resp = await self._async_client.post(url, json=payload)
+                    resp.raise_for_status()
+                    result = resp.json()
+                    if not isinstance(result, dict):
+                        raise ValueError("GenRM response must be a JSON object")
+                    return result
+                except httpx.HTTPStatusError as e:
+                    # 4xx is a client bug — don't retry.
+                    if e.response.status_code < 500:
+                        logger.error(f"GenRM {endpoint} 4xx (not retrying): {e}")
+                        raise
+                    if attempt >= _GENRM_MAX_ATTEMPTS:
+                        logger.error(f"GenRM {endpoint} 5xx after {attempt} attempts: {e}")
+                        raise
+                    logger.warning(
+                        f"GenRM {endpoint} 5xx attempt {attempt}/{_GENRM_MAX_ATTEMPTS}, retrying in {backoff:.2f}s: {e}"
+                    )
+                except httpx.HTTPError as e:
+                    # Transport-level errors (ReadError, ConnectError, timeouts, ...).
+                    if attempt >= _GENRM_MAX_ATTEMPTS:
+                        logger.error(
+                            f"GenRM {endpoint} transport error after {attempt} attempts ({type(e).__name__}): {e}"
+                        )
+                        raise
+                    logger.warning(
+                        f"GenRM {endpoint} transport error attempt {attempt}/{_GENRM_MAX_ATTEMPTS} "
+                        f"({type(e).__name__}), retrying in {backoff:.2f}s: {e}"
+                    )
+                except Exception as e:
+                    logger.error(f"Unexpected error in GenRM {endpoint}: {e}")
+                    raise
+
+                await asyncio.sleep(backoff)
+                backoff *= 2
 
     def health_check(self) -> Dict:
         """Check health status of GenRM service (sync, safe to call at init).

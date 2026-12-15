@@ -13,6 +13,8 @@ from typing import Any
 import httpx
 import ray
 
+from relax.backends.sglang.admin_auth import get_engine_admin_headers
+from relax.utils.genrm_metrics import observe_genrm_invocation
 from relax.utils.http_utils import _post, is_expected_sglang_499
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
@@ -215,7 +217,11 @@ class PartialGenRM:
             try:
                 # Judge traffic must not consume the policy HTTP pool or the
                 # distributed poster actors' execution slots.
-                output = await _post(self._client, f"{url}/generate", payload, max_retries=1)
+                # Count each dispatched chunk; replayed checkpoints perform no request.
+                with observe_genrm_invocation() as invocation:
+                    if invocation is not None:
+                        invocation.attempts += 1
+                    output = await _post(self._client, f"{url}/generate", payload, max_retries=1)
             except httpx.HTTPStatusError as error:
                 if is_expected_sglang_499(error):
                     raise PartialGenRMAborted from error
@@ -273,12 +279,19 @@ class PartialGenRM:
         # Repeat until drained: abort_all may reach a worker before an in-flight
         # HTTP generate has reached its scheduler. No new training requests can
         # enter after the rollout abort event is set.
+        abort_headers = get_engine_admin_headers(self.args)
         async with httpx.AsyncClient(timeout=10, trust_env=False) as control_client:
             while self.active:
                 urls = list(self.active)
                 results = await asyncio.gather(
                     *(
-                        _post(control_client, f"{url}/abort_request", {"abort_all": True}, max_retries=1)
+                        _post(
+                            control_client,
+                            f"{url}/abort_request",
+                            {"abort_all": True},
+                            max_retries=1,
+                            headers=abort_headers,
+                        )
                         for url in urls
                     ),
                     return_exceptions=True,

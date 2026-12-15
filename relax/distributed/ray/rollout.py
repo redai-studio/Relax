@@ -30,6 +30,7 @@ from relax.core.node_group_affinity import (
     get_scale_out_node_group,
     with_control_plane_affinity,
 )
+from relax.distributed.ray.engine_env import finalize_engine_env
 from relax.distributed.ray.rollout_scale_types import (
     ScaleInRequest,
     ScaleInStatus,
@@ -47,7 +48,7 @@ from relax.engine.rewards.async_eval import (
 )
 from relax.engine.rollout.base_types import DatasetStateMismatchError, call_rollout_fn
 from relax.utils import device as device_utils
-from relax.utils import scale_utils, tracking_utils
+from relax.utils import scale_utils, tracing, tracking_utils
 from relax.utils.env import Envs
 from relax.utils.health_monitor import RolloutHealthMonitor
 from relax.utils.http_utils import (
@@ -593,7 +594,6 @@ class EngineGroup:
                     # deprecation shim value-copies SGL_DISABLE_* into the ENABLE var,
                     # so setting them re-enables the check. Set ENABLE=false directly.
                     "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "false",
-                    "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
                     "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
                     "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
                     "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
@@ -625,6 +625,7 @@ class EngineGroup:
             if getattr(self.args, "fp16", False):
                 env_vars["SGLANG_MAMBA_CONV_DTYPE"] = "float16"
 
+            finalize_engine_env(env_vars)
             accelerator_kwargs = get_ray_accelerator_kwargs(num_gpus)
             rollout_engine = RolloutRayActor.options(
                 num_cpus=num_cpus,
@@ -1038,6 +1039,9 @@ class RolloutManager(ReloadableMixin):
     _WEIGHT_SYNC_MAX_INIT_ATTEMPTS = Envs.RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS
 
     def __init__(self, args, pg, data_source=None):
+        if getattr(args, "_genrm_rollout_state_name", None) and elastic_rollout_enabled(args):
+            raise ValueError("--genrm-backend rollout is incompatible with an enabled --autoscaler-config.")
+        tracing.set_process_role("rollout_manager", group="rollout")
         self.pg = pg
         self.args = args
         self._engine_actor_states = _get_engine_actor_states()
@@ -1616,7 +1620,12 @@ class RolloutManager(ReloadableMixin):
         finally:
             self._recovery_generate_active = False
 
-    async def generate(self, rollout_id):
+    @tracing.traced(
+        tracing.stages.rollout_generate,
+        step="rollout_id",
+        parent_headers="trace_headers",
+    )
+    async def generate(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> bool | None:
         self._begin_generation()
         self.rollout_id = rollout_id
         self.health_monitoring_resume()
@@ -1863,7 +1872,11 @@ class RolloutManager(ReloadableMixin):
             if isinstance(e, DatasetStateMismatchError) or (self.args.sampling_config or {}).get("algorithm") == "art":
                 raise
 
-    async def offload(self):
+    @tracing.traced(
+        "relax.rollout.offload",
+        parent_headers="trace_headers",
+    )
+    async def offload(self, *, trace_headers: dict[str, str] | None = None):
         self._offload_local()
 
     def _offload_local(self):
@@ -2241,6 +2254,14 @@ class RolloutManager(ReloadableMixin):
                 "request_id": str(uuid.uuid4()),
                 "status": "CONFLICT",
                 "message": "Component recovery uses the engine pool allocated at startup; scale-out is unavailable.",
+            }
+        if getattr(self.args, "_genrm_rollout_state_name", None):
+            # Scale-out releases the weight lock before DCS and Router registration.
+            # A late engine could miss a publication and serve an older policy.
+            return {
+                "request_id": str(uuid.uuid4()),
+                "status": "CONFLICT",
+                "message": "Scale-out is unavailable with --genrm-backend rollout.",
             }
 
         # Mutual exclusion: reject if any scale operation is in progress
@@ -3979,8 +4000,8 @@ class RolloutManager(ReloadableMixin):
         logger.info(f"Scale-out request {request_id} cancelled (was in {previous_status} state)")
         return request.to_dict()
 
-    def get_router_address(self, model_name: str = "default") -> dict:
-        srv = self.servers.get(model_name)
+    def get_router_address(self, model_name: str | None = "default") -> dict:
+        srv = self._get_server(model_name)
         if srv is None:
             return {"router_ip": None, "router_port": None}
         return {"router_ip": srv.router_ip, "router_port": srv.router_port}

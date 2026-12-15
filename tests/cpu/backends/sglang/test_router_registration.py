@@ -14,6 +14,8 @@ from relax.utils.http_utils import router_worker_base_url
 
 @pytest.fixture()
 def sglang_engine_module(monkeypatch):
+    from relax.utils import megatron_peft_utils
+
     # Publication adapters share process-global configuration. Load them before
     # substituting the server/process boundaries so no dependency caches test Envs.
     importlib.import_module("relax.distributed.replay_manager.backend.sglang")
@@ -72,9 +74,6 @@ def sglang_engine_module(monkeypatch):
     logging_utils.get_logger = logging.getLogger
     monkeypatch.setitem(sys.modules, "relax.utils.logging_utils", logging_utils)
 
-    megatron_peft_utils = ModuleType("relax.utils.megatron_peft_utils")
-    megatron_peft_utils.convert_megatron_to_sglang_target_modules = lambda value: value
-    megatron_peft_utils.is_lora_enabled = lambda _args: False
     monkeypatch.setitem(sys.modules, "relax.utils.megatron_peft_utils", megatron_peft_utils)
 
     # Track both import caches before re-importing with the test dependencies.

@@ -13,6 +13,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from relax.utils import tracing
+
 
 pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
 
@@ -25,7 +27,13 @@ def _method(filename: str, class_name: str, name: str):
     method = next(
         node for node in cls.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
     )
-    namespace = {"Any": Any, "asyncio": asyncio, "GPU_MEMORY_TYPE_KV_CACHE": "kv", "GPU_MEMORY_TYPE_CUDA_GRAPH": "cg"}
+    namespace = {
+        "Any": Any,
+        "asyncio": asyncio,
+        "tracing": tracing,
+        "GPU_MEMORY_TYPE_KV_CACHE": "kv",
+        "GPU_MEMORY_TYPE_CUDA_GRAPH": "cg",
+    }
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
     return namespace[name]
 

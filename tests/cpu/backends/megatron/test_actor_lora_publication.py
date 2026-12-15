@@ -101,6 +101,54 @@ def test_managed_weight_sync_releases_topology_lease_on_all_exit_paths(monkeypat
     assert lock.release.remote.call_count == (0 if failure == "acquire" else 1)
 
 
+def test_rollout_judge_publishes_weights_for_named_policy_model(monkeypatch):
+    from relax.distributed.ray import judge_weight_state
+    from relax.distributed.ray.rollout import RolloutManager
+
+    ranks = ThreadRanks(monkeypatch)
+    monkeypatch.setattr(actor_module, "get_gloo_group", lambda: ranks)
+    monkeypatch.setattr(actor_module, "print_memory", lambda *args, **kwargs: None)
+    monkeypatch.setattr(actor_module, "run", asyncio.run)
+    monkeypatch.setattr(actor_module.ray, "get", lambda value, **kwargs: value)
+
+    manager = object.__new__(RolloutManager.__ray_metadata__.modified_class)
+    manager.rollout_engine_lock = None
+    engine = SimpleNamespace(_actor_id=SimpleNamespace(hex=lambda: "policy-engine"))
+    manager.servers = {
+        "actor": SimpleNamespace(engines=[engine], engine_gpu_counts=[1], engine_gpu_offsets=[0], num_new_engines=0)
+    }
+    rollout_manager = SimpleNamespace(
+        get_rollout_engines_and_lock=SimpleNamespace(remote=manager.get_rollout_engines_and_lock),
+        register_recovered_engines=SimpleNamespace(remote=Mock()),
+    )
+    state = judge_weight_state.JudgeWeightState()
+    state_handle = SimpleNamespace(
+        begin_update=SimpleNamespace(remote=state.begin_update),
+        publish=SimpleNamespace(remote=state.publish),
+    )
+    monkeypatch.setattr(judge_weight_state, "get_judge_weight_state", lambda name: state_handle)
+
+    actors = []
+    for rank in range(2):
+        actor = object.__new__(actor_module.MegatronTrainRayActor)
+        actor.args = SimpleNamespace(_genrm_rollout_state_name="job", rollout_http_timeout=10)
+        actor.rollout_manager = rollout_manager
+        actor.checkpoint_engine_client = SimpleNamespace(
+            update_weights_for_rollout=AsyncMock(return_value=["policy-engine"] if rank == 0 else []),
+            rollout_weight_version="17",
+        )
+        actors.append(actor)
+
+    result = ranks.run(
+        lambda rank: actor_module.MegatronTrainRayActor.update_weights_fully_async.__wrapped__(
+            actors[rank], 1, rollout_only=True
+        )
+    )
+    assert result == [None, None]
+    snapshot = state.snapshot()
+    assert snapshot["ready"] and snapshot["version"] == "17"
+
+
 @pytest.mark.parametrize("failure", ["lookup", "group_init"])
 def test_single_rank_actor_fwd_initialization_failure_exits_all_trainers(monkeypatch, failure):
     ranks = ThreadRanks(monkeypatch)
@@ -129,6 +177,7 @@ def test_single_rank_actor_fwd_initialization_failure_exits_all_trainers(monkeyp
             else:
                 client._backend.init_process_groups_for_actor_fwd_ref.side_effect = RuntimeError("one rank failed")
         actor = object.__new__(actor_module.MegatronTrainRayActor)
+        actor.args = client.args
         actor._managed_lora_publication = True
         actor.rollout_manager, actor._weight_sync_lock = manager, lock
         actor.checkpoint_engine_client = client

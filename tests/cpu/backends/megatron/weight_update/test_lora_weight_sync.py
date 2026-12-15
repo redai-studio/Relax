@@ -314,7 +314,50 @@ class TestTargetModuleExpansion:
 
 
 class TestMergeContract:
-    """The TP=1 merge-mode fold must equal base + alpha/dim*(B @ A)."""
+    """The merge-mode fold must equal base + alpha/dim*(B @ A)."""
+
+    def test_fully_async_fc1_merge_preserves_gate_up_rows(self, monkeypatch):
+        from relax.backends.megatron.weight_update import common
+        from relax.distributed.checkpoint_service.backends.device_direct import (
+            DeviceDirectBackend,
+            _load_megatron_dependencies,
+        )
+
+        prefix = "decoder.layers.0.mlp.linear_fc1"
+        a = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        b = torch.tensor([[1.0, 0.0], [0.0, 2.0], [3.0, 0.0], [0.0, 4.0]])
+        # Each TP rank owns one gate row and one up row of B. A is split along the LoRA rank.
+        local_a, peer_a = a.chunk(2)
+        local_b, peer_b = b[[0, 2]], b[[1, 3]]
+        for shard in (local_a, local_b):
+            shard.tensor_model_parallel = True
+            shard.partition_dim = 0
+        peers = {local_a.data_ptr(): peer_a, local_b.data_ptr(): peer_b}
+
+        def gather(outputs, shard, *, group, async_op):
+            if isinstance(outputs, torch.Tensor):
+                outputs = outputs.chunk(2)
+            outputs[0].copy_(shard)
+            outputs[1].copy_(peers[shard.data_ptr()])
+
+        monkeypatch.setattr(common.mpu, "get_tensor_model_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(common.mpu, "get_tensor_model_parallel_group", lambda: "tp")
+        monkeypatch.setattr(common.dist, "all_gather", gather)
+        monkeypatch.setattr(common.dist, "all_gather_into_tensor", gather)
+        direct = DeviceDirectBackend.__new__(DeviceDirectBackend)
+        direct.args = SimpleNamespace(lora_alpha=2, lora_rank=2)
+        direct.model = None
+        direct._megatron = _load_megatron_dependencies()
+        params = [
+            (f"{prefix}.adapter.linear_in.weight", local_a),
+            (f"{prefix}.adapter.linear_out.weight", local_b),
+        ]
+        monkeypatch.setattr(direct._megatron, "named_params_and_buffers", lambda args, model: params)
+        direct._lora_adapter_full = direct._collect_full_adapter_tensors()
+        base = torch.arange(8, dtype=torch.float32).view(4, 2)
+        expected = base + b @ a
+        merged = direct._merge_full_base(f"{prefix}.to_wrap.weight", base)
+        torch.testing.assert_close(merged, expected)
 
     def test_tp1_matches_real_loramerge(self):
         from megatron.bridge.peft.lora_merge import LoRAMerge

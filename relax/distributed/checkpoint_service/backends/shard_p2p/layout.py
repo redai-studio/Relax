@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MatrixShard:
     """Logical matrix coordinates, independent of rank and transport."""
 
@@ -16,7 +16,7 @@ class MatrixShard:
     storage_offset: tuple[int, int] = (0, 0)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TensorRegion:
     """A logical shard mapped to a row-strided local view, in elements.
 
@@ -50,7 +50,7 @@ class TensorRegion:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ExpertGeometry:
     """Canonical expert matrices and native TP storage, without live bindings.
 

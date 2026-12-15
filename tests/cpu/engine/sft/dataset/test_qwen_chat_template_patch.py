@@ -12,7 +12,12 @@ import threading
 import pytest
 import torch
 
-from relax.engine.sft.dataset.chat_template import _to_chat_messages, render_to_text, render_with_loss_mask
+from relax.engine.sft.dataset.chat_template import (
+    _to_chat_messages,
+    render_text_chat_batch,
+    render_to_text,
+    render_with_loss_mask,
+)
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     _QWEN38_PRESERVE_HISTORY_GATE,
     _QWEN_ASSISTANT_TOOL_CALL,
@@ -848,7 +853,8 @@ def test_qwen38_compact_thinking_matches_canonical_tokens_and_mask(answer):
         ("<think>\nreason\n</think>\n\nanswer", "reason"),
     ],
 )
-def test_qwen38_native_scaffold_and_loss_are_not_duplicated(content, expected_reason):
+@pytest.mark.parametrize("ignore_empty_think", [False, True])
+def test_qwen38_native_scaffold_and_loss_are_not_duplicated(content, expected_reason, ignore_empty_think):
     tokenizer = _FakeQwen38Tokenizer()
     sample = CanonicalSample(
         messages=[CanonicalMessage("user", "query", False), CanonicalMessage("assistant", content, True)],
@@ -857,14 +863,15 @@ def test_qwen38_native_scaffold_and_loss_are_not_duplicated(content, expected_re
     kwargs = {"enable_thinking": False, "add_non_thinking_prefix": True, "preserve_thinking": False}
     rendered = render_to_text(sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs)
     input_ids, loss_mask = render_with_loss_mask(
-        sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs, ignore_empty_think=True
+        sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs, ignore_empty_think=ignore_empty_think
     )
     learned = _learned_text(input_ids, loss_mask)
 
     assert is_qwen38_chat_template(tokenizer.chat_template)
     assert rendered.count("<think>") == rendered.count("</think>") == 1
     assert f"<think>\n{expected_reason}\n</think>\n\nanswer" in rendered
-    assert learned == (f"<think>\n{expected_reason}\n</think>\n\n" if expected_reason else "") + "answer<|im_end|>\n"
+    expected_prefix = "" if ignore_empty_think and not expected_reason else f"{expected_reason}\n</think>\n\n"
+    assert learned == expected_prefix + "answer<|im_end|>\n"
     assert sample.messages[1].content == content
     assert sample.messages[1].reasoning_content is None
     assert tokenizer.chat_template == _QWEN38_TEMPLATE
@@ -980,7 +987,7 @@ def test_qwen38_real_tokenizer_empty_and_nonempty_think_loss():
     kwargs = {"enable_thinking": False, "add_non_thinking_prefix": True, "preserve_thinking": False}
     for reasoning, answer, expected_learned in [
         ("", "answer", "answer<|im_end|>\n"),
-        ("reason", "answer", "<think>\nreason\n</think>\n\nanswer<|im_end|>\n"),
+        ("reason", "answer", "reason\n</think>\n\nanswer<|im_end|>\n"),
         ("", "The token </think> closes it.", "The token </think> closes it.<|im_end|>\n"),
     ]:
         sample = CanonicalSample(
@@ -1035,3 +1042,95 @@ def test_qwen_legacy_tool_call_content_requires_boolean():
     template = "\n".join(("reasoning_content", _QWEN_HISTORY_GATE))
     with pytest.raises(ValueError, match="legacy_tool_call_content"):
         try_patch_qwen_chat_template(_make_sample(), template, {"legacy_tool_call_content": "true"})
+
+
+_QWEN_SWITCHABLE_PROMPT = r"""
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is false %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- else %}
+        {{- '<think>\n' }}
+    {%- endif %}
+{%- endif %}"""
+
+
+def test_qwen_disabled_thinking_excludes_only_prefill_in_mixed_batch():
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(models.BPE(vocab={chr(i): i for i in range(128)}, merges=[]))
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, chat_template=_QWEN35_RENDER_TEMPLATE + _QWEN_SWITCHABLE_PROMPT
+    )
+    samples = [
+        CanonicalSample(
+            messages=[CanonicalMessage("user", "Q", False), CanonicalMessage("assistant", "A<|im_end|>B", True)],
+            metadata={
+                "source_dataset": "mixed",
+                "row_index": i,
+                "apply_chat_template_kwargs": {"enable_thinking": enabled},
+            },
+        )
+        for i, enabled in enumerate((False, True, False, True))
+    ]
+    results = render_text_chat_batch(
+        samples, tokenizer=tokenizer, apply_chat_template_kwargs={"preserve_thinking": True, "enable_thinking": True}
+    )
+    answer = "A<|im_end|>B<|im_end|>\n"
+    learned = [_learned_text(*result) for result in results]
+    assert learned == [answer, "\n</think>\n\n" + answer] * 2
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["thinking-only", "native-generation"])
+def test_qwen_disabled_thinking_starts_loss_at_generation_boundary(native):
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    # The compact VL template ignores enable_thinking. Qwen3.6 supplies the full
+    # empty block, but includes it inside its native generation markers.
+    if native:
+        template = (
+            r"""
+{%- set ns = namespace(last_query_index=0) %}
+{%- for message in messages %}
+    {%- set content = message.content %}
+    {%- if message.role == "assistant" %}
+        {%- set reasoning_content = '' %}
+        {{- '<|im_start|>' + message.role + '\n' }}
+        {%- generation %}
+        {%- if (preserve_thinking is defined and preserve_thinking is true) or (loop.index0 > ns.last_query_index) %}
+            {{- '<think>\n' + reasoning_content + '\n</think>\n\n' + content }}
+        {%- else %}
+            {{- content }}
+        {%- endif %}
+        {{- '<|im_end|>' }}
+        {%- endgeneration %}
+        {{- '\n' }}
+    {%- else %}
+        {{- '<|im_start|>user\n' + content + '<|im_end|>\n' }}
+    {%- endif %}
+{%- endfor %}"""
+            + _QWEN_SWITCHABLE_PROMPT
+        )
+    else:
+        template = _QWEN3_COMPACT_RENDER_TEMPLATE.replace(
+            '    {%- if message.role == "assistant" %}',
+            r"""    {%- if message.role == "user" %}
+        {{- '<|im_start|>user\n' + content + '<|im_end|>\n' }}
+    {%- elif message.role == "assistant" %}""",
+        ).replace(
+            "template-end", r"{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n<think>\n' }}{%- endif %}"
+        )
+    backend = Tokenizer(models.BPE(vocab={chr(i): i for i in range(128)}, merges=[]))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, chat_template=template)
+    kwargs = {"enable_thinking": False, "preserve_thinking": True}
+    for history in ([], [CanonicalMessage("user", "old", False), CanonicalMessage("assistant", "old answer", False)]):
+        messages = [*history, CanonicalMessage("user", "Q", False), CanonicalMessage("assistant", "A", True)]
+        sample = CanonicalSample(messages=messages, metadata={"source_dataset": "test", "row_index": 0})
+        prompt = tokenizer.apply_chat_template(
+            [vars(m) for m in messages[:-1]], add_generation_prompt=True, tokenize=False, **kwargs
+        )
+        ids, mask = render_with_loss_mask(sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs)
+        assert "".join(map(chr, ids.tolist())) == prompt + ("A" if native else "\n</think>\n\nA") + "<|im_end|>\n"
+        assert _learned_text(ids, mask) == ("A<|im_end|>" if native else "\n</think>\n\nA<|im_end|>\n")

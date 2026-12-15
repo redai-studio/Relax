@@ -1823,6 +1823,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--agentic-session-shard-count",
+                type=int,
+                default=None,
+                help=(
+                    "SessionShard and Serve replica count. When set, requires exactly one Shard per alive GPU "
+                    "worker and verifies node coverage. If unset, preserves the legacy 16-Shard SPREAD placement."
+                ),
+            )
+            parser.add_argument(
                 "--agentic-runtime-groups",
                 type=int,
                 default=None,
@@ -2296,7 +2305,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--get-mismatch-metrics",
                 action="store_true",
                 default=False,
-                help="Whether to calculate the mismatch metrics.",
+                help="Report train/rollout mismatch metrics. Only --use-tis applies the callback's loss and masks.",
             )
             parser.add_argument(
                 "--reset-optimizer-states",
@@ -2364,6 +2373,43 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--use-rollout-sampling-replay",
                 action="store_true",
                 help="Replay SGLang's truncated sampling support when scoring tokens with the Megatron actor.",
+            )
+            parser.add_argument(
+                "--routing-replay-allow-mismatch",
+                action="store_true",
+                default=False,
+                help="fsdp_turbo rollout routing replay: when the recorded and training "
+                "token layouts disagree, log a warning and fall back to the router's own "
+                "top-k instead of raising. Default is strict.",
+            )
+            parser.add_argument(
+                "--routing-replay-log-steps",
+                type=int,
+                default=0,
+                help="fsdp_turbo rollout routing replay: log the replay shape for the "
+                "first N replay setups/microbatches (0 disables).",
+            )
+            parser.add_argument(
+                "--routing-replay-dump-dir",
+                type=str,
+                default=None,
+                help="fsdp_turbo rollout routing replay: dump the first microbatch's "
+                "per-layer routing ids to this directory for debugging.",
+            )
+            parser.add_argument(
+                "--routing-replay-num-layers",
+                type=int,
+                default=None,
+                help="fsdp_turbo rollout routing replay: override the decoder layer "
+                "count used to validate routed-expert shapes (default: read the "
+                "HF text_config; set this for layer-reduced smoke runs).",
+            )
+            parser.add_argument(
+                "--routing-replay-topk",
+                type=int,
+                default=None,
+                help="fsdp_turbo rollout routing replay: override the MoE top-k used "
+                "to validate routed-expert shapes (default: read the HF text_config).",
             )
             parser.add_argument(
                 "--use-rollout-indexer-replay",
@@ -2817,6 +2863,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
               top_k (int, -1) — top-k sampling (-1 disables)
               max_response_len (int, 4096) — maximum response length
             """
+            parser.add_argument(
+                "--genrm-backend",
+                choices=("model", "rollout"),
+                default="model",
+                help="Use a dedicated GenRM model or reuse the fully-async Rollout model.",
+            )
             parser.add_argument(
                 "--genrm-model-path",
                 type=str,
@@ -3390,6 +3442,18 @@ def _resolve_genrm_instances(args) -> dict:
     ``sampling_config``.
     """
     instances = args.genrm_instances
+    if getattr(args, "genrm_backend", "model") == "rollout":
+        if instances is not None or args.genrm_model_path is not None or args.genrm_engine_config is not None:
+            raise ValueError("--genrm-backend rollout cannot configure a dedicated GenRM engine.")
+        if not args.fully_async or args.hybrid or args.train_backend != "megatron":
+            raise ValueError("--genrm-backend rollout requires pure fully-async Megatron training.")
+        if args.rollout_external or args.debug_train_only or args.debug_rollout_only:
+            raise ValueError("--genrm-backend rollout requires managed training and Rollout services.")
+        if args.lora_rank > 0 and args.lora_adapter_mode:
+            raise ValueError("--genrm-backend rollout requires merged weights when training with LoRA.")
+        args._genrm_rollout_state_name = f"rollout-judge-{uuid.uuid4().hex}"
+        args.genrm_num_gpus = 0
+        return {}
     if instances is not None:
         if not isinstance(instances, dict) or not instances:
             raise ValueError("--genrm-instances must be a non-empty JSON object.")
@@ -3442,6 +3506,11 @@ def _resolve_genrm_instances(args) -> dict:
 
 def _validate_genrm_resource_config(args, instance_specs: dict) -> None:
     """Require the GenRM placement-group budget to match all instances."""
+    if getattr(args, "genrm_backend", "model") == "rollout":
+        resource = (args.resource or {}).get("genrm")
+        if resource is None or tuple(resource) != (1, 0):
+            raise ValueError("--genrm-backend rollout requires --resource['genrm'] = [1, 0].")
+        return
     if not instance_specs:
         return
     resource = args.resource or {}
@@ -3486,6 +3555,46 @@ def _supports_mtp_repeated_layer(args) -> bool:
     return hasattr(TransformerConfig, "mtp_use_repeated_layer") and (
         build_layers_code is not None and "mtp_use_repeated_layer" in build_layers_code.co_names
     )
+
+
+def _normalize_routing_replay_model_shape(args) -> None:
+    """Fill ``num_layers``/``moe_router_topk`` for backends whose parser lacks
+    them.
+
+    SGLang's routed-experts decoder (``sglang_rollout.py``) needs the model
+    shape to validate ``meta_info["routed_experts"]``.  The Megatron parser
+    defines these flags; fsdp_turbo does not, so read them from the HF config
+    when rollout routing replay is enabled.  Layer-reduced smoke runs can pass
+    ``--routing-replay-num-layers``/``--routing-replay-topk`` explicitly.
+    """
+    if not getattr(args, "use_rollout_routing_replay", False):
+        return
+    num_layers = getattr(args, "routing_replay_num_layers", None) or getattr(args, "num_layers", None)
+    topk = getattr(args, "routing_replay_topk", None) or getattr(args, "moe_router_topk", None)
+    if num_layers and topk:
+        # Megatron already parsed both; keep the CLI values (and honor explicit
+        # routing-replay overrides) instead of replacing them from the config.
+        args.num_layers = int(num_layers)
+        args.moe_router_topk = int(topk)
+        return
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
+    text_config = getattr(config, "text_config", config)
+    if not num_layers:
+        num_layers = getattr(text_config, "num_hidden_layers", None)
+    if not topk:
+        topk = getattr(text_config, "num_experts_per_tok", None)
+        if topk is None:
+            topk = getattr(text_config, "moe_router_topk", None)
+    if not num_layers or not topk:
+        raise ValueError(
+            "--use-rollout-routing-replay needs num_layers and moe_router_topk; "
+            f"cannot infer them from {args.hf_checkpoint} text_config. "
+            "Pass --routing-replay-num-layers/--routing-replay-topk explicitly."
+        )
+    args.num_layers = int(num_layers)
+    args.moe_router_topk = int(topk)
 
 
 def _normalize_mtp_only_training_args(args) -> None:
@@ -3712,6 +3821,9 @@ def _validate_agentic_rollout_args(args) -> None:
             raise ValueError(f"--agent-env entry must include a non-empty key, got {item!r}.")
         if key.startswith("RELAX_"):
             raise ValueError(f"--agent-env does not allow reserved key {key!r}.")
+    shard_count = getattr(args, "agentic_session_shard_count", None)
+    if shard_count is not None and shard_count <= 0:
+        raise ValueError("--agentic-session-shard-count must be > 0.")
     runtime_groups = args.agentic_runtime_groups
     if runtime_groups is not None:
         prepare_groups = args.agentic_prepare_groups
@@ -4621,15 +4733,10 @@ def relax_validate_args(args):
         if args.use_rollout_logprobs:
             assert not args.use_tis, "use_rollout_logprobs and use_tis cannot be set at the same time."
 
-        if args.get_mismatch_metrics and args.advantage_estimator != "score_centering":
-            assert args.custom_tis_function_path is not None, (
-                "custom_tis_function_path must be set when get_mismatch_metrics is set"
+        if args.get_mismatch_metrics and args.use_rollout_logprobs and args.advantage_estimator != "score_centering":
+            logger.info(
+                "Computing mismatch metrics with --use-rollout-logprobs requires an extra training forward pass."
             )
-
-            if args.use_rollout_logprobs:
-                logger.info(
-                    "get_mismatch_metrics is set; For metrics calculation, the log probs will still be recomputed by training engine. One more forward pass will be applied."
-                )
 
     if args.use_dynamic_batch_size:
         assert args.max_tokens_per_gpu is not None, "max_tokens_per_gpu must be set when use_dynamic_batch_size is set"
@@ -5043,6 +5150,8 @@ def relax_validate_args(args):
             raise ValueError(
                 "sft_metric_groups requires the built-in dataset. Remove --custom-dataset-class or disable grouping."
             )
+    if args.use_rollout_routing_replay:
+        _normalize_routing_replay_model_shape(args)
     if args.task_type == "embedding":
         from relax.utils.training.embedding import validate_embedding_args
 

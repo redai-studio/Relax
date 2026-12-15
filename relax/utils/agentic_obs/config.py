@@ -1,10 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Resolve the agentic observability output layout from parsed args.
+"""Configure Agentic observation collection and optional file output.
 
-Disabled unless ``--dump-agentic-obs`` names a directory, so every producer
-starts with one ``None`` check and does no further work. The path doubles as
-the switch, matching ``--dump-details``.
+Tracing uses in-memory observations. File writers require an explicit
+``--dump-agentic-obs`` directory.
 
 ``run_id`` is stamped once during argument post-processing and travels inside
 the args Namespace to every Ray actor, so the SessionShards, the rollout driver
@@ -17,6 +16,8 @@ from argparse import Namespace
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+
+from relax.utils.agentic_obs.records import OBSERVATION_DATA_FIELDS
 
 
 @dataclass(frozen=True)
@@ -82,15 +83,23 @@ class AgenticObsConfig:
 
 
 def agentic_obs_enabled(args: Optional[Namespace]) -> bool:
-    """Report whether observability is on, without building a config.
+    """Whether the caller requested Agentic observation files."""
+    return bool(getattr(args, "dump_agentic_obs", False))
 
-    The producer of the ``sample_export_ids`` TransferQueue column and the
-    consumer-side field whitelist must agree exactly: a column requested but
-    never written makes ``async_get_meta`` wait forever. Both sides call this,
-    so they cannot drift.
-    """
 
-    return bool(getattr(args, "dump_agentic_obs", False)) if args is not None else False
+def collect_agentic_observations(args: Namespace) -> bool:
+    """Whether session requests and export identities have a consumer."""
+    from relax.utils import tracing
+
+    return agentic_obs_enabled(args) or (getattr(args, "use_agentic_rollout", False) and tracing.enabled())
+
+
+def observation_data_fields(args: Namespace) -> tuple[str, ...]:
+    """Columns shared by rollout conversion, TransferQueue readers and
+    Megatron."""
+    if not collect_agentic_observations(args):
+        return ()
+    return OBSERVATION_DATA_FIELDS if agentic_obs_enabled(args) else ("sample_export_ids",)
 
 
 def train_generation_args(args: Namespace) -> Namespace:
@@ -100,7 +109,9 @@ def train_generation_args(args: Namespace) -> Namespace:
     intact. This does not communicate with workers or touch distributed
     initialization.
     """
-    if not agentic_obs_enabled(args):
+    from relax.utils import tracing
+
+    if not agentic_obs_enabled(args) and not tracing.enabled():
         return args
     import copy
     import uuid
@@ -117,7 +128,7 @@ def train_generation_args(args: Namespace) -> Namespace:
 
 
 def resolve_agentic_obs_config(args: Optional[Namespace]) -> Optional[AgenticObsConfig]:
-    """Build the config, or return ``None`` when observability is off."""
+    """Build the file output config when a dump directory was requested."""
 
     if not agentic_obs_enabled(args):
         return None
@@ -200,4 +211,12 @@ def write_manifest(args: Namespace, config: AgenticObsConfig) -> None:
         get_logger(__name__).warning("agentic_obs: manifest snapshot failed: %s", error)
 
 
-__all__ = ["AgenticObsConfig", "agentic_obs_enabled", "build_manifest", "resolve_agentic_obs_config", "write_manifest"]
+__all__ = [
+    "AgenticObsConfig",
+    "agentic_obs_enabled",
+    "build_manifest",
+    "collect_agentic_observations",
+    "observation_data_fields",
+    "resolve_agentic_obs_config",
+    "write_manifest",
+]

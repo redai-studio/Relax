@@ -127,6 +127,13 @@ jobs:
       - name: Prepare workspace
         run: docker exec "$CI_CONTAINER_NAME" cp -a --no-preserve=ownership /source/. /workspace/Relax/
 
+      - name: Install test dependencies
+        run: |
+          docker exec "$CI_CONTAINER_NAME" sh -c '
+            uv pip install --python "$(command -v python)" \
+              -c "$PIP_CONSTRAINT" --group test
+          '
+
       - name: Show GPUs
         if: matrix.gpus > 0
         run: docker exec "$CI_CONTAINER_NAME" nvidia-smi
