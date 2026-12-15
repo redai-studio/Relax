@@ -977,7 +977,10 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
     group_id = f"{rollout_mode}:dataset_a:7:prepare_group_0"
     session = SimpleNamespace(
-        forest=forest, group=SimpleNamespace(group_id=group_id, rollout_mode=rollout_mode), observation=None
+        forest=forest,
+        group=SimpleNamespace(group_id=group_id, rollout_mode=rollout_mode),
+        observation=None,
+        result_session_id="original-session",
     )
 
     async def scenario():
@@ -993,6 +996,7 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     (record,) = _read_jsonl(resolve_agentic_obs_config(args).trajectory_path(3))
     assert record["group_id"] == group_id
     assert record["rollout_mode"] == rollout_mode
+    assert transport.exports[0]["sample_payload"]["session_id"] == "original-session"
     assert record["sample_export_id"] == str(transport.exports[0]["sample_payload"]["sample_export_id"])
 
 
@@ -1416,7 +1420,9 @@ def test_multiple_exports_publish_only_after_all_payloads_succeed(
     shard._generation_backend = SimpleNamespace(
         tokenizer=_FakeTokenizer(), compiler=SimpleNamespace(apply_chat_template_kwargs={})
     )
-    session = SimpleNamespace(forest=forest, group=SimpleNamespace(group_id="g", rollout_mode="train"))
+    session = SimpleNamespace(
+        forest=forest, group=SimpleNamespace(group_id="g", rollout_mode="train"), result_session_id=forest.session_id
+    )
     hashes = iter([leaf_hash, "missing" if failure_phase == "validation" else leaf_hash])
     monkeypatch.setattr(service, "_messages_tools_template_state_hash", lambda *a: next(hashes))
     original_payload = shard._export_payload
