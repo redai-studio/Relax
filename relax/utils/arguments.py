@@ -593,8 +593,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--checkpoint-offload-mib",
                 type=int,
                 default=0,
-                help="Pinned CPU memory per GPU in MiB for Qwen4 LoRA SFT activation offload and prefetch. "
-                "Requires full recomputation with the uniform or block method. Zero disables offload.",
+                help="Pinned CPU memory per GPU in MiB for saved-activation offload and prefetch of Megatron "
+                "full-recompute groups. Requires BF16 and full recomputation with the uniform or block method. "
+                "Zero disables offload.",
             )
             parser.add_argument(
                 "--recompute-loss-function",
@@ -5183,14 +5184,11 @@ def relax_validate_args(args):
     if getattr(args, "checkpoint_offload_mib", 0):
         if args.checkpoint_offload_mib < 0:
             raise ValueError("--checkpoint-offload-mib must be nonnegative")
-        if args.train_backend != "megatron" or not is_sft_mode(args) or args.lora_rank <= 0 or not args.bf16:
-            raise ValueError("--checkpoint-offload-mib requires Megatron BF16 Qwen4 LoRA SFT")
-        from relax.models.qwen4.checkpoint_offload import validate_recompute
+        if args.train_backend != "megatron" or not args.bf16:
+            raise ValueError("--checkpoint-offload-mib requires the Megatron backend with BF16")
+        from relax.backends.megatron.checkpoint_offload_plan import validate_recompute
 
         validate_recompute(args)
-        if args.custom_megatron_before_train_step_hook_path:
-            raise ValueError("--checkpoint-offload-mib conflicts with --custom-megatron-before-train-step-hook-path")
-        args.custom_megatron_before_train_step_hook_path = "relax.models.qwen4.checkpoint_offload.install"
     if (
         not args.debug_rollout_only
         and args.custom_megatron_init_path == "relax.backends.megatron.async_checkpoint.install"

@@ -1505,6 +1505,11 @@ def train_one_step(
 
     collect_manual_gc(args)
 
+    if getattr(args, "checkpoint_offload_mib", 0):
+        from relax.backends.megatron.checkpoint_offload_plan import install as install_checkpoint_offload
+
+        install_checkpoint_offload(args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
+
     if args.custom_megatron_before_train_step_hook_path:
         from relax.utils.misc import load_function
 

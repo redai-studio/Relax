@@ -12996,6 +12996,137 @@ index 3e5ff2f..ca6a720 100644
          if self.moe_single_grouped_weight or self.moe_single_grouped_bias:
              if not self.moe_grouped_gemm:
                  raise ValueError(
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+index f143c10..d7efe55 100644
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+@@ -656,20 +656,13 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+                 from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
+ 
+                 forward_func = with_checkpoint_placements(forward_func)
+-            if (offloader is not None and self.training and torch.is_grad_enabled()
+-                    and layer_idx < offloader.layer_limit):
++            if offloader is not None:
+                 inputs = (hidden_states, attention_mask, context, context_mask, rotary_pos_emb,
+                           padding_mask, visual_pos_masks, *deepstack_visual_embeds_tuple)
+-                result, previous = offloader.run(layer_idx, forward_func, inputs, previous)
++                result, previous = offloader.checkpoint(
++                    self, layer_idx, forward_func, inputs, previous, lambda: native_checkpoint_handler(forward_func)
++                )
+                 return result
+-            if offloader is not None and self.training and torch.is_grad_enabled():
+-                from megatron.core.transformer.moe.moe_utils import checkpoint_sorted_topk
+-
+-                token = checkpoint_sorted_topk.set(True)
+-                try:
+-                    return native_checkpoint_handler(forward_func)
+-                finally:
+-                    checkpoint_sorted_topk.reset(token)
+             with checkpoint_offload_context(
+                 self, hidden_states, prefetch_state,
+                 has_visual_inputs=visual_pos_masks is not None or bool(deepstack_visual_embeds),
+@@ -716,6 +709,9 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+                         visual_pos_masks,
+                         *deepstack_visual_embeds_tuple,
+                     )
++                    if offloader is not None and previous is not None:
++                        offloader.manager.prefetch_after(hidden_states, previous)
++                        previous = None
+         else:
+             raise ValueError("Invalid activation recompute method.")
+ 
+diff --git a/megatron/core/models/hybrid/hybrid_block.py b/megatron/core/models/hybrid/hybrid_block.py
+index 4b7e857..eca085a 100644
+--- a/megatron/core/models/hybrid/hybrid_block.py
++++ b/megatron/core/models/hybrid/hybrid_block.py
+@@ -125,6 +125,8 @@ class HybridStack(MegatronModule):
+             to select hash-routed MoE layers.
+     """
+ 
++    _relax_checkpoint_saved_tensors = None
++
+     def __init__(
+         self,
+         config: TransformerConfig,
+diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
+index 94956f7..ccd03e5 100644
+--- a/megatron/core/recompute.py
++++ b/megatron/core/recompute.py
+@@ -59,6 +59,8 @@ def checkpointed_forward(
+     from relax.models.qwen3_8.checkpoint_offload import CheckpointPrefetchState, checkpoint_offload_context
+ 
+     prefetch_state = CheckpointPrefetchState()
++    offloader = getattr(self, "_relax_checkpoint_saved_tensors", None)
++    previous = None
+ 
+     # Wrap non-dual RoPE to tuple to unify custom_forward interface.
+     is_dual_rope = isinstance(rotary_pos_emb, (tuple, list))
+@@ -202,7 +204,7 @@ def checkpointed_forward(
+         return custom_forward
+ 
+     def chunk_runner(start: int, end: int, use_checkpoint: bool):
+-        nonlocal hidden_states, context
++        nonlocal hidden_states, context, previous
+         cf = custom(start, end)
+         if end == start + 1 and getattr(self.layers[start], "_relax_qsa_attention_retained", False):
+             # The layer retains attention and controls its own MLP recomputation.
+@@ -229,18 +231,37 @@ def checkpointed_forward(
+                 from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
+ 
+                 cf = with_checkpoint_placements(cf)
+-            with checkpoint_offload_context(self, hidden_states, prefetch_state):
+-                hidden_states, context = precision_aware_checkpoint(
++            if offloader is not None:
++                (hidden_states, context), previous = offloader.checkpoint(
++                    self,
++                    start,
+                     cf,
+-                    self.config,
+-                    self.pg_collection.tp,
+-                    *args,
+-                    distribute_saved_activations=self.config.distribute_saved_activations,
++                    args,
++                    previous,
++                    lambda: precision_aware_checkpoint(
++                        cf,
++                        self.config,
++                        self.pg_collection.tp,
++                        *args,
++                        distribute_saved_activations=self.config.distribute_saved_activations,
++                    ),
+                 )
++            else:
++                with checkpoint_offload_context(self, hidden_states, prefetch_state):
++                    hidden_states, context = precision_aware_checkpoint(
++                        cf,
++                        self.config,
++                        self.pg_collection.tp,
++                        *args,
++                        distribute_saved_activations=self.config.distribute_saved_activations,
++                    )
+         else:
+             # Note: original block-branch no-checkpoint path omitted padding_mask
+             # (relied on its default=None); restored here for consistency.
+             hidden_states, context = cf(*args)
++            if offloader is not None and previous is not None:
++                offloader.manager.prefetch_after(hidden_states, previous)
++                previous = None
+ 
+         if self.config.recompute_method == "uniform":
+             if (end - 1 + layer_offset) in extract_layer_indices:
+diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/transformer/transformer_block.py
+index de21feb..813040a 100755
+--- a/megatron/core/transformer/transformer_block.py
++++ b/megatron/core/transformer/transformer_block.py
+@@ -276,6 +276,8 @@ def _get_block_submodules(
+ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+     """Transformer class."""
+ 
++    _relax_checkpoint_saved_tensors = None
++
+     def __init__(
+         self,
+         config: TransformerConfig,
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
