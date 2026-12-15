@@ -59,6 +59,7 @@ from relax.agentic.runner import (
     ManagedAgentLauncher,
     ManagedAgentProcess,
     SessionInput,
+    SupervisorSpawnUnavailable,
     load_agent_app_spec_from_args,
 )
 from relax.agentic.session.admission import compute_reservation_tokens
@@ -3687,12 +3688,13 @@ class AgenticSessionShard:
                 f"session-finalize:{session.session_id}",
             )
             return
-        # The node-local launcher sends this startup OSError as a plain RuntimeError.
-        # Keep other agent/runtime errors on their existing failure paths.
-        if (
-            not session.first_ir_ready.is_set()
-            and type(process_error) is RuntimeError
-            and str(process_error) == "[Errno 11] Resource temporarily unavailable"
+        # Legacy launcher errors still require independent cleanup confirmation.
+        if not session.first_ir_ready.is_set() and (
+            isinstance(process_error, SupervisorSpawnUnavailable)
+            or (
+                type(process_error) is RuntimeError
+                and str(process_error) == "[Errno 11] Resource temporarily unavailable"
+            )
         ):
             process_error = RecoverableSessionFailure(f"Agent launcher resource unavailable: {process_error}")
         if not isinstance(process_error, Exception):

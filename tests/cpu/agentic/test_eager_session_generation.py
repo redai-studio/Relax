@@ -5,6 +5,7 @@ Only external process, generation HTTP and Ray transport are substituted.
 """
 
 import asyncio
+import errno
 from argparse import Namespace
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from relax.agentic.pipeline import GroupInput
 from relax.agentic.pipeline import runtime as runtime_module
 from relax.agentic.pipeline.prepare import PrepareDomain
 from relax.agentic.pipeline.runtime import BackendGenerateResult, EncodedMessages, RuntimeDomain, _SessionShardBinding
-from relax.agentic.runner import AgentExecutionError, SessionOutput
+from relax.agentic.runner import AgentExecutionError, SessionOutput, ipc
 from relax.agentic.session import service as service_module
 from relax.agentic.session.service import AgenticSessionShard, SessionPhase
 from relax.agentic.startup_metrics import FirstRequestMetrics
@@ -238,6 +239,33 @@ async def test_template_response_preserves_sampled_tokens_and_replay(model_type,
         assert sample["tokens"][-len(tokens) :].tolist() == tokens
         assert sample["loss_mask"].tolist() == [1] * len(tokens)
         assert sample["rollout_log_probs"] == pytest.approx(logprobs)
+
+
+async def test_supervisor_spawn_eagain_retries_once_and_retires_the_group(tmp_path, monkeypatch):
+    # Run the real launcher protocol and process cleanup. Only the OS spawn fails.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ipc, "ensure_local_launcher_daemon", lambda: "launcher.sock")
+    spawn = AsyncMock(side_effect=BlockingIOError(errno.EAGAIN, "supervisor spawn unavailable"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(service_module, "_RESOURCE_CLEANUP_TIMEOUT_S", 1.0)
+    async with await asyncio.start_unix_server(ipc._handle_launcher_client, path="launcher.sock"):
+        async with harness(
+            fully_async=True, n_samples_per_prompt=1, agent_env=["AGENT_REQUIRE_RESOURCE_RELEASE=1"]
+        ) as h:
+            h.shard._closed = False
+            h.shard._lora_runtime = None
+            h.shard._resource_release_receipts = {}
+            h.shard._agent_launcher = ipc.ManagedAgentLauncher(
+                ipc.ManagedCommandAppSpec(command="unused", cwd=str(tmp_path)), base_url=""
+            )
+            stream = await h.runtime.prepare_group(GroupInput("g", [Sample(prompt="p", index=0)]))
+            group = h.shard._groups[stream.group_id]
+            assert group.requires_resource_release
+            assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
+            await eventually(lambda: stream.group_id not in h.shard._groups)
+            assert spawn.await_count == 2
+            assert group.resource_released_session_ids == {stream.session_results[0].session_id}
+            assert h.runtime.collect_infra_failure_metrics()["agentic/recovery/infra_failed_groups"] == 1
 
 
 async def test_unconfirmed_routing_release_keeps_owner_and_retries_without_blocking_exports(monkeypatch):
