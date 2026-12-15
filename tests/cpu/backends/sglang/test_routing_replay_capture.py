@@ -271,6 +271,27 @@ def test_graph_routing_reaches_only_real_local_host_cache_rows(monkeypatch, mode
     assert result.can_run_graph == graph
 
 
+def test_fused_replay_skips_autotune_and_resumes_for_real_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
+    from sglang.srt.state_capturer import routed_experts
+    from sglang.srt.state_capturer.base import BaseDeviceCache
+
+    cache = BaseDeviceCache(max_batch_size=3, num_layers=1, topk_size=2, device="cpu", name="routes")
+    monkeypatch.setattr(routed_experts, "get_global_experts_capturer", lambda: cache)
+    config = SimpleNamespace(allow_routed_experts_capture=True, top_k=2)
+    cache.buffer.fill_(-1)
+    # FlashInfer may profile four rows on a three-token dummy forward.
+    with autotune_dummy_run_mode(run_lm_head=False):
+        with routed_experts.capture_fused_routed_experts(config, 0, 3, torch.device("cpu")) as routes:
+            assert routes is None
+    assert torch.equal(cache.buffer, torch.full_like(cache.buffer, -1))
+
+    expected = torch.tensor([[0, 7], [4, 5], [3, 1]], dtype=torch.int32)
+    with routed_experts.capture_fused_routed_experts(config, 0, 3, torch.device("cpu")) as routes:
+        routes.copy_(expected)
+    torch.testing.assert_close(cache.buffer[:, 0], expected)
+
+
 @pytest.mark.parametrize("backend,mode", [("mxint4", "enabled"), ("bf16", "enabled")])
 def test_fused_kernel_routes_reach_native_cache(monkeypatch, backend, mode):
     tokens, topk, layer_id = 3, 2, 1
@@ -296,6 +317,7 @@ def test_fused_kernel_routes_reach_native_cache(monkeypatch, backend, mode):
         module.__dict__.update(attrs)
         monkeypatch.setitem(sys.modules, name, module)
 
+    install("sglang.srt.layers.logits_processor", get_in_autotune_dummy_run=lambda: False)
     install("sglang.srt.state_capturer.routed_experts", capture_fused_routed_experts=helper)
     install("sglang.srt.layers.moe.token_dispatcher", StandardCombineInput=lambda **kwargs: SimpleNamespace(**kwargs))
     install(

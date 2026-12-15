@@ -10855,7 +10855,7 @@ index 4487156..41fa349 100644
 +        out_cache_loc = out_cache_loc[: slice_gpu.shape[0]]
          if no_copy_to_cpu:
 diff --git a/python/sglang/srt/state_capturer/routed_experts.py b/python/sglang/srt/state_capturer/routed_experts.py
-index fb23743..dcfefb5 100644
+index fb23743..f9dabc2 100644
 --- a/python/sglang/srt/state_capturer/routed_experts.py
 +++ b/python/sglang/srt/state_capturer/routed_experts.py
 @@ -1 +1,3 @@
@@ -10894,7 +10894,7 @@ index fb23743..dcfefb5 100644
 +        # DP-local routing and attention-TP gathered rows both start at zero.
 +        if is_dp_attention_enabled() and not is_moe_input_scattered_across_dp_ranks():
              # GPU->CPU sync would break overlap; operate on CPU directly.
-@@ -268,2 +275,28 @@ def get_global_experts_capturer() -> Optional[RoutedExpertsCapturer]:
+@@ -268,2 +275,32 @@ def get_global_experts_capturer() -> Optional[RoutedExpertsCapturer]:
 
 +@contextmanager
 +def capture_fused_routed_experts(
@@ -10904,9 +10904,13 @@ index fb23743..dcfefb5 100644
 +    device: torch.device,
 +) -> Iterator[Optional[torch.Tensor]]:
 +    """Publish the fused kernel's actual routes, including under CUDA graphs."""
++    from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
++
++    # FlashInfer profiles larger token buckets than the dummy input. These
++    # synthetic routes must never write to the live replay cache.
 +    capturer = (
 +        get_global_experts_capturer()
-+        if topk_config.allow_routed_experts_capture
++        if topk_config.allow_routed_experts_capture and not get_in_autotune_dummy_run()
 +        else None
 +    )
 +    # FlashInfer requires contiguous int16 output. The layer slice of the
