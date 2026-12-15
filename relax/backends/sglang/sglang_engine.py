@@ -418,6 +418,11 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
                 _run_scheduler_with_shard_p2p,
                 scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
             )
+    endpoint = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+    if endpoint and getattr(server_args, "enable_trace", False):
+        server_args.otlp_traces_endpoint = endpoint
+        if protocol := os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL"):
+            os.environ.setdefault("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", protocol)
     launch_server(server_args, **launch_kwargs)
 
 

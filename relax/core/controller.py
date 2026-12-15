@@ -1710,6 +1710,9 @@ class Controller:
             # weights have been synchronized. Remove source weight shards
             # before any service starts its training/rollout loop.
             if not resume_existing:
+                from relax.utils import tracing
+
+                tracing.record_job_setup(self.config)
                 self._cleanup_s3_model_weights_after_init()
 
             task_refs = []

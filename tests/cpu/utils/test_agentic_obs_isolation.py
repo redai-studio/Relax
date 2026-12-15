@@ -84,6 +84,7 @@ def test_session_export_compacts_incrementally_before_publishing(observe, failur
         group=NS(group_id="g", rollout_mode="train"),
         observation=NS(),
         result_session_id="original-session",
+        trace=NS(record_exports=lambda prepared, start_time: None),
     )
     records = tuple({"name": str(i), "metadata": {"export": i}, "messages": messages} for i in range(4))
     if failure == "validation":

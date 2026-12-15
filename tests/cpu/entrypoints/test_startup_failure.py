@@ -65,6 +65,7 @@ def _train_namespace():
         "RunRecorder": RunRecorder,
         "post_process_env": lambda args, env: env,
         "init_tracking": Mock(),
+        "tracing": SimpleNamespace(initialize_run=Mock(), flush=Mock()),
         "maybe_pin_baseline_to_stable": Mock(),
         "_ctrl": None,
         "_shutdown_done": False,

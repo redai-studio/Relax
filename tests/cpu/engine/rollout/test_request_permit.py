@@ -62,6 +62,7 @@ class _StubSample:
     def __init__(self) -> None:
         self.status = Sample.Status.PENDING
         self.generate_function_path = None
+        self.response_length = 0
 
 
 # --------------------------------------------------------------------------- #
