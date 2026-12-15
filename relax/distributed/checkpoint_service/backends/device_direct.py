@@ -952,6 +952,29 @@ class DeviceDirectBackend(CommBackend):
         )
 
         pause_rollout = not actor_fwd_only and (not managed or not self._lora_sync.base_sync_done)
+        # An adapter delta publish (base already synced) advances the ordinal
+        # only after its confirmed push, but the pause/flush below runs first.
+        # Prepare the versioned HiCache namespace for the ordinal this call
+        # will actually publish; otherwise the namespace is set up one version
+        # behind the weights the engines are stamped with, and generation
+        # resumes against a namespace that does not match (owner, 2026-12-14,
+        # P2). The peek repeats the same collective delta decision the push
+        # makes; a skipped publish keeps the current version on both sides.
+        flush_version = self.weight_version
+        if (
+            pause_rollout
+            and not managed
+            and self._lora_adapter_mode
+            and self._lora_sync.base_sync_done
+            and self._lora_sync.adapter_loaded
+            and hasattr(self, "_megatron")
+        ):
+            peek_params = dict(
+                self._megatron.named_params_and_buffers(self.args, self.model, convert_to_global_name=False)
+            )
+            unchanged, _peek_state = self._lora_sync.should_skip(peek_params)
+            if not unchanged:
+                flush_version = self.weight_version + 1
         if pause_rollout:
 
             def pause_and_flush() -> None:
@@ -966,7 +989,7 @@ class DeviceDirectBackend(CommBackend):
                     info = topology.get(rank, topology.get(str(rank), {}))
                     kwargs = {}
                     if (info.get("metadata") or {}).get("weight_versioned_hicache"):
-                        kwargs["weight_version"] = str(self.weight_version)
+                        kwargs["weight_version"] = str(flush_version)
                     ray.get(engine.flush_cache.remote(**kwargs))
 
             if managed:

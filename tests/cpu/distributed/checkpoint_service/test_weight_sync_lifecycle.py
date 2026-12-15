@@ -241,11 +241,14 @@ def _wire_adapter_publish(backend, monkeypatch, *, adapter_loaded, fail_receipt=
     backend.lock.acquire.remote.return_value = "lock_acquired"
     backend.lock.release.remote.return_value = "lock_released"
 
+    # The versioned-hicache namespace must be prepared for the ordinal this
+    # call installs, not the pre-publish counter: a first-sync push rides the
+    # already-advanced base ordinal, a later adapter publish installs the next
+    # one (owner, 2026-12-14, P2).
+    published_ordinal = backend.weight_version if not adapter_loaded else backend.weight_version + 1
+
     def flush_cache(**kwargs):
-        # The versioned-hicache topology makes the producer stamp every flush
-        # with the version it flushed for; the adapter-publish path flushes
-        # before the stamp advances, so this stays the pre-publish version.
-        assert kwargs == {"weight_version": str(backend.weight_version)}
+        assert kwargs == {"weight_version": str(published_ordinal)}
         return "flush_cache"
 
     backend.rollout_engines[0].flush_cache.remote.side_effect = flush_cache

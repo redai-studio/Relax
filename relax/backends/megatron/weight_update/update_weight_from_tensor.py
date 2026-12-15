@@ -1326,8 +1326,6 @@ class UpdateWeightFromTensor:
         load_lora_adapter under a fixed name. The sync is skipped entirely when
         no adapter parameter changed beyond the delta threshold.
         """
-        self.weight_version += 1
-
         all_params = self.weights_getter()
 
         # The skip decision MUST be collective: each rank owns different adapter params, so a
@@ -1347,14 +1345,24 @@ class UpdateWeightFromTensor:
             ray.get([engine.flush_cache.remote() for engine in self.rollout_engines])
         dist.barrier(group=get_gloo_group())
 
+        # The ordinal advances only for a sync that actually reaches the
+        # engines. The adapter payload carries no version, so after the engine
+        # confirms the load, rank 0 stamps this ordinal explicitly; advancing
+        # before the push (or without the stamp) would make the consumption
+        # side read a version newer than the one generation samples from
+        # (owner, 2026-12-14, P2).
+        next_ordinal = self.weight_version + 1
         push_error: Exception | None = None
         try:
             self._push_lora_adapter(all_params, first_sync=not self._lora_sync.adapter_loaded)
+            if rank == 0:
+                ray.get([engine.update_weight_version.remote(str(next_ordinal)) for engine in self.rollout_engines])
         except Exception as e:  # noqa: BLE001 - re-raised by the resume helper, on every rank
             logger.exception("LoRA adapter push failed; resuming generation before aborting")
             push_error = e
         else:
             self._lora_sync.adapter_loaded = True
+            self.weight_version = next_ordinal
 
         dist.barrier(group=get_gloo_group())
         self._resume_generation_after_adapter_push(push_error)
