@@ -14,14 +14,14 @@
 
 ## 特性支持
 
-| 模型               | 训练场景 | 后端        | 多模态 | MTP | CP  | EP  | 训练所需最小卡数   | 参考脚本 / 配置                                                     |
-| ------------------ | -------- | ----------- | ------ | --- | --- | --- | ------------------ | ------------------------------------------------------------------- |
-| Qwen3-4B           | SFT/GRPO | FSDPTurbo   | -      | -   | -   | -   | 910C / 950 2~8卡   | `--train-backend fsdp_turbo`                                        |
-| Qwen3.5-0.8B / 4B  | SFT      | FSDPTurbo   | √      | -   | √   | -   | 910C / 950 2~8卡   | `--train-backend fsdp_turbo` (`use_fused_causal_conv1d` / `gdn`)    |
-| Qwen3.5-9B         | DAPO     | Megatron    | -      | -   | √   | -   | 910C 8卡           | `scripts/training/text/run-qwen35-9B-16xnpu-cp.sh`                  |
-| Qwen3.5-9B         | DAPO     | Megatron    | -      | √   | -   | -   | 910C 4卡           | `scripts/training/text/run_qwen35_9B_mtp_8xnpu_thd.sh`              |
-| Qwen3.5-35B-A3B    | SFT      | Megatron    | √      | √   | -   | √   | 910C 4卡           | `scripts/training/sft/run_qwen35-35B-pokemon-sft-mtp-8xnpu.sh`      |
-| Qwen3.8-Flash-Next | SFT      | FSDPTurbo   | √      | √   | √   | √   | 910C / 950 8~128卡 | `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh` |
+| 模型               | 训练场景 | 后端      | 多模态 | MTP | CP  | EP  | 训练所需最小卡数   | 参考脚本 / 配置                                                         |
+| ------------------ | -------- | --------- | ------ | --- | --- | --- | ------------------ | ----------------------------------------------------------------------- |
+| Qwen3-4B           | SFT/GRPO | FSDPTurbo | -      | -   | -   | -   | 910C / 950 2~8卡   | `--train-backend fsdp_turbo`                                            |
+| Qwen3.5-0.8B / 4B  | SFT      | FSDPTurbo | √      | -   | √   | -   | 910C / 950 2~8卡   | `--train-backend fsdp_turbo` (`use_fused_causal_conv1d` / `gdn`)        |
+| Qwen3.5-9B         | DAPO     | Megatron  | -      | -   | √   | -   | 910C 8卡           | `scripts/training/text/run-qwen35-9B-16xnpu-cp.sh`                      |
+| Qwen3.5-9B         | DAPO     | Megatron  | -      | √   | -   | -   | 910C 4卡           | `scripts/training/text/run_qwen35_9B_mtp_8xnpu_thd.sh`                  |
+| Qwen3.5-35B-A3B    | SFT      | Megatron  | √      | √   | -   | √   | 910C 4卡           | `scripts/training/sft/run_qwen35-35B-pokemon-sft-mtp-8xnpu.sh`          |
+| Qwen3.8-Flash-Next | SFT      | FSDPTurbo | √      | √   | √   | √   | 910C / 950 8~128卡 | `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh` |
 
 ## 环境准备
 
