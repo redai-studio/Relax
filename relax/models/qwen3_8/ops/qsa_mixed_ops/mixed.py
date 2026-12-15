@@ -4,11 +4,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted for Relax.
 
-"""Dispatch Flash/Flex/Grouped sparse GQA by document length."""
+"""Dispatch Flash/Grouped sparse GQA by document length."""
 
 import torch
 
-from relax.models.qwen3_8.ops.qsa_mixed_ops.flex import attention as flex
 from relax.models.qwen3_8.ops.qsa_mixed_ops.flex import attention_auto
 from relax.models.qwen3_8.ops.qsa_mixed_ops.geometry import validate_geometry
 from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped import attention_bf16
@@ -30,25 +29,19 @@ def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torch.
     bounds = getattr(indices, "_qsa_bounds", (0, q.shape[0]))
     budget = indices.shape[1] - 4
     flash_max_len = Envs.RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN
-    explicit_flash_boundary = flash_max_len != -1
-    if not explicit_flash_boundary:
+    if flash_max_len == -1:
         flash_max_len = budget + 3
     if not 0 <= flash_max_len <= budget + 3:
         raise ValueError("Mixed QSA Flash maximum length exceeds the dense selector budget")
-    flex_max_len = Envs.RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN
-    if not 0 <= flex_max_len <= 16384:
-        raise ValueError("Mixed QSA Flex maximum length must be in [0, 16384]")
-    if explicit_flash_boundary and flex_max_len:
-        raise ValueError("An explicit mixed Flash boundary requires Flex maximum length zero")
-    groups = [[], [], []]
+    groups = [[], []]
     for start, end in zip(bounds, bounds[1:]):
         length = end - start
         if length == 0:
             continue
-        kind = 0 if length <= flash_max_len else (1 if length <= flex_max_len else 2)
+        kind = 0 if length <= flash_max_len else 1
         groups[kind].append((start, end))
     if sum(bool(group) for group in groups) <= 1:
-        if groups[2]:
+        if groups[1]:
             return long_attention(q, k, v, indices, scale)
         return attention_auto(q, k, v, indices, scale)
 
@@ -76,20 +69,8 @@ def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torch.
                 ]
             )
             selected = torch.where(selected >= 0, selected + offsets, selected)
-            valid_tokens = local_bounds[-1]
-            if kind == 1:
-                padding = (-valid_tokens) % 16384
-                if padding:
-                    local = [torch.nn.functional.pad(x, (0, 0, 0, 0, 0, padding)) for x in local]
-                    selected = torch.nn.functional.pad(selected, (0, 0, 0, padding), value=-1)
-                    local_bounds.append(valid_tokens + padding)
-                from relax.models.qwen3_8.ops.qsa_mixed_ops.flex import layout
-
-                metadata = layout(local_bounds, q.device)
-                selected._qsa_layout = (*metadata[:3], 16384)
             selected._qsa_bounds = tuple(local_bounds)
-            output = (flex if kind == 1 else long_attention)(*local, selected, scale)
-            output = output[:valid_tokens]
+            output = long_attention(*local, selected, scale)
         outputs.append(output)
         order.append(rows)
     permutation = torch.cat(order)

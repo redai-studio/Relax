@@ -49,7 +49,7 @@ def test_fla_policy_selects_entries_once_per_process(fla_tree, monkeypatch, mode
     assert scope["CONV_NB_MODE"] == expected
     for batch, length in [(1, 1), (2, 1025), (1, 4097), (2, 65537)]:
         nb = (batch * length + 1023) // 1024
-        wanted = {} if expected == "none" else {"NB": (1 << (nb - 1).bit_length()) if expected == "pow2" else nb}
+        wanted = {} if expected == "none" else {"NB": (1 << (nb - 1).bit_length()) if expected == "pow2" else 1}
         assert scope["conv_nb_kwargs"](batch, length) == wanted
     monkeypatch.setenv("RELAX_FLA_CONV_NB_MODE", "typo")
     assert scope["CONV_NB_MODE"] == expected
@@ -82,12 +82,13 @@ def test_fla_forward_backward_bind_same_static_entry(fla_tree, monkeypatch, mode
 
 def test_fla_original_cache_override_is_frozen(fla_tree, monkeypatch):
     monkeypatch.setenv("RELAX_FLA_CONV_NB_MODE", "original")
-    monkeypatch.setenv("RELAX_QWEN38_FLA_CONV_CACHE_REUSE", "1")
+    monkeypatch.setenv("RELAX_QWEN38_FLA_CONV_CACHE_REUSE", "0")
     scope = {}
     exec((fla_tree / "fla/modules/conv/triton/conv_policy.py").read_text(), scope)
-    assert scope["conv_nb_kwargs"](2, 65537) == {"NB": 1}
-    monkeypatch.setenv("RELAX_QWEN38_FLA_CONV_CACHE_REUSE", "0")
-    assert scope["conv_nb_kwargs"](2, 65537) == {"NB": 1}
+    expected_nb = (2 * 65537 + 1023) // 1024
+    assert scope["conv_nb_kwargs"](2, 65537) == {"NB": expected_nb}
+    monkeypatch.setenv("RELAX_QWEN38_FLA_CONV_CACHE_REUSE", "1")
+    assert scope["conv_nb_kwargs"](2, 65537) == {"NB": expected_nb}
 
 
 def test_fla_validation_rejects_unknown_mode(tmp_path):

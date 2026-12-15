@@ -37,11 +37,11 @@ def router(env, monkeypatch):
     return module, torch
 
 
-def test_router_flag_defaults_off(env, monkeypatch):
+def test_router_flag_defaults_on(env, monkeypatch):
     monkeypatch.delenv("RELAX_QWEN38_ROUTER_SORTED_REPLAY", raising=False)
-    assert env.Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY is False
-    monkeypatch.setenv("RELAX_QWEN38_ROUTER_SORTED_REPLAY", "true")
     assert env.Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY is True
+    monkeypatch.setenv("RELAX_QWEN38_ROUTER_SORTED_REPLAY", "false")
+    assert env.Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY is False
 
 
 @pytest.mark.parametrize("case", ["supported", "grad", "cpu", "dtype", "shape", "topk", "replay", "fused", "aux"])

@@ -27,7 +27,6 @@ bash examples/models/qwen3.8-flash-next/scripts/run-qwen38-qsa-sft-32xgpu-blackw
 ```bash
 export QWEN38_CP_SIZE=2
 export RELAX_QWEN38_QSA_CP=1
-export RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE=1
 export RELAX_QWEN38_PLE_CP_FUSED_CONV=1
 export RELAX_QWEN38_QSA_CP_TP_SELECTOR=1
 export RELAX_QWEN38_QSA_SELECTOR_BACKEND=torch
@@ -42,7 +41,6 @@ CP4 使用 `QWEN38_CP_SIZE=4`，并换一个实验名。在 32 卡 TP2/PP4 下�
 | `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND` | `grouped` | 显式选择 `cute`；保留 `grouped` 作为 CP1 对照 |
 | `QWEN38_CP_SIZE` | 本配方为 `1` | 设置静态 CP 度数；单独设置不会启用 CuTe CP |
 | `RELAX_QWEN38_QSA_CP` | `0` | CP>1 时使用本地 Q 的 CuTe attention 及配套 selector |
-| `RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE` | `0` | 从 producer CPU 文档边界构建每个 microbatch 的 GDN 布局路由并跨层复用；保留原生 FLA 计算 |
 | `RELAX_QWEN38_PLE_CP_FUSED_CONV` | `0` | 在原生 CP 重建之后融合 PLE 卷积尾部；不改变 gather 和输出切片 |
 | `RELAX_QWEN38_QSA_CP_TP_SELECTOR` | `0` | 将 CP selector 的查询 tile 分给 TP ranks，再汇集 selected IDs；要求 `torch` selector |
 | `RELAX_QWEN38_QSA_SELECTOR_BACKEND` | `torch` | 可为长文档选择 `radix`；CP1 走 TP-selector 路径，radix 不能与 CP TP 分摊同时开启 |
@@ -155,7 +153,6 @@ DRY_RUN=1 \
 | RELAX_QWEN38_QSA_COMMUNITY_BACKEND | mixed | 沿用现有 selector 和 packed 输入路径 |
 | RELAX_QWEN38_QSA_MIXED_LONG_BACKEND | cudnn_pr1765 | 长文档使用 NV |
 | RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN | 2051 | 不超过 2051 token 的文档使用 Flash |
-| RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN | 0 | 关闭中间的 Flex 分支 |
 | RELAX_QWEN38_QSA_NV_MAX_PACK_TOKENS | 0 | 每篇长文档分别调用 NV |
 | NVTE_USE_CUTLASS_GROUPED_GEMM | 0 | 默认关闭独立的 MoE GEMM 选项 |
 | CUDA_DEVICE_MAX_CONNECTIONS | 1 | 对齐 TP/sequence-parallel 运行时 |
@@ -266,20 +263,18 @@ export RELAX_QWEN38_QSA_FUSED_ATTENTION=0
 export RELAX_QWEN38_QSA_FUSED_SELECTOR=0
 ```
 
-**路线一：Flash/Flex/Grouped。** 以下为 mixed16k 配置，在 16K 以内保留 Flex 中间分支；将 `MIXED_FLEX_MAX_LEN` 改为 `0` 即为 mixed0，采用 Flash/Grouped 两段分流。
+**路线一：Flash/Grouped。** 超过 Flash 边界（默认自动取选择预算 + 3）的文档直接走稀疏 Grouped 计算。
 
 ```bash
 export RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped
 export RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN=-1
-export RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN=16384
 ```
 
-**路线二：Flash/cuDNN。** 没有 Flex 中间分支；超过 Flash 边界后使用 cuDNN。
+**路线二：Flash/cuDNN。** 超过 Flash 边界后使用 cuDNN。
 
 ```bash
 export RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=cudnn_pr1765
 export RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN=-1
-export RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN=0
 export RELAX_QWEN38_QSA_NV_MAX_PACK_TOKENS=0
 ```
 
@@ -287,8 +282,7 @@ cuDNN 路线需要兼容的 CUDA 13 Blackwell 环境，以及额外的 NVIDIA cu
 
 默认值与配置说明：
 
-- 框架默认长后端是 `grouped`，Flash 上限为 `-1`（自动），Flex 上限为 `16384`；公共 QSA 训练脚本会把 Flex 上限设为 `0`，实际以启动脚本为准。
-- Grouped 路线的 Flex 上限范围是 `0..16384`。若显式设置 Flash 上限，必须同时将 Flex 上限设为 `0`；保留 Flex 中间分支时，Flash 上限用 `-1`。
+- 框架默认长后端是 `grouped`，Flash 上限为 `-1`（自动，取选择预算 + 3）。
 - 公共模型脚本默认开启 fused attention，Mixed 不能与它同时使用，所以公共配置中的 `FUSED_ATTENTION=0` 必须显式设置。
 
 实现入口：[Mixed 分发](https://github.com/fxsc03/Relax/blob/fit/fengxiaoshi/QSA/relax/models/qwen3_8/ops/qsa_mixed_ops/mixed.py)、[几何检查](https://github.com/fxsc03/Relax/blob/fit/fengxiaoshi/QSA/relax/models/qwen3_8/ops/qsa_mixed_ops/geometry.py)、[cuDNN 适配](https://github.com/fxsc03/Relax/blob/fit/fengxiaoshi/QSA/relax/models/qwen3_8/ops/qsa_mixed_ops/cudnn.py)、[Triton 选择](https://github.com/fxsc03/Relax/blob/fit/fengxiaoshi/QSA/relax/models/qwen3_8/qsa_fused.py)。
