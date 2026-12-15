@@ -6,14 +6,18 @@ import pytest
 import torch
 
 
-@pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="HC CuTe decode kernels require a Blackwell GPU",
 )
+
+
 def test_qwen38_hc_reload_refreshes_captured_cache_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
     from sglang.srt.layers import hyperconnection as hc_module
 
     monkeypatch.delenv("RELAX_HC_MATCH_TRAINING", raising=False)
+    monkeypatch.delenv("RELAX_HC_MCORE_PRECISION", raising=False)
+    monkeypatch.delenv("RELAX_QWEN38_HC_FIXED_DOWN", raising=False)
     config = hc_module.HyperConnectionConfig(hidden_size=2560, hc_count=4, hc_lowrank=320, hc_per_branch_norm=True)
     with torch.device("cuda"):
         model = hc_module.GatedResidual(config, use_combine=False).to(dtype=torch.bfloat16)
@@ -58,3 +62,30 @@ def test_qwen38_hc_reload_refreshes_captured_cache_in_place(monkeypatch: pytest.
         torch.cuda.synchronize()
         assert model._mix_up_weight_padded.data_ptr() == pointer
         assert torch.equal(output, expected)
+
+
+@torch.no_grad()
+def test_qwen38_hc_mcore_mix_reloads_without_split_k_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+
+    monkeypatch.delenv("RELAX_HC_MATCH_TRAINING", raising=False)
+    monkeypatch.delenv("RELAX_QWEN38_HC_FIXED_DOWN", raising=False)
+    monkeypatch.setenv("RELAX_HC_MCORE_PRECISION", "1")
+    monkeypatch.setenv("RELAX_HC_MCORE_PRECISION_SCOPE", "mix")
+    config = HyperConnectionConfig(hidden_size=2560, hc_count=4, hc_lowrank=320, hc_per_branch_norm=True)
+    with torch.device("cuda"):
+        model = GatedResidual(config, use_combine=False)
+    model.input_mix_weight_down.weight.fill_(1)
+    up = model.input_mix_weight_up.weight
+    up.fill_(1)
+    model.finalize_mix_weights()
+    assert model._mix_up_weight_padded is None
+
+    # All four branches have value one. The positive gate saturates, then
+    # replacing the up projection with zeros sets the sigmoid to exactly 1/2.
+    x = torch.ones(1, 10240, device="cuda", dtype=torch.bfloat16)
+    assert torch.equal(model.mix(x, normalized_input=x)[0], x[:, :2560])
+    up.weight_loader(up, torch.zeros_like(up))
+    model.finalize_mix_weights()
+    assert torch.equal(model.mix(x, normalized_input=x)[0], x[:, :2560] * 0.5)
+    assert model._mix_up_weight_padded is None
