@@ -74,27 +74,57 @@ def _reap_children(signaled: set[int]) -> bool:
         signaled.discard(pid)
 
 
+def _direct_children() -> list[int]:
+    parent = os.getpid()
+    try:
+        children = Path(f"/proc/self/task/{parent}/children").read_bytes()
+        return [int(pid) for pid in children.split()]
+    except OSError:
+        # Some Linux kernels omit the optional per-task children file.
+        pass
+
+    pids = []
+    parent_id = str(parent).encode()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            stat = (entry / "stat").read_bytes()
+        except OSError:
+            # Processes may disappear or be hidden from this user.
+            continue
+        # comm can contain spaces, parentheses and non-UTF-8 bytes.
+        _, separator, tail = stat.rpartition(b")")
+        fields = tail.split(maxsplit=2)
+        if not separator or len(fields) < 2 or fields[1] != parent_id:
+            continue
+        pid = int(entry.name)
+        # A mounted procfs may use another PID namespace. Confirm ownership
+        # with the kernel without reaping a PID that we may still signal.
+        try:
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            continue
+        pids.append(pid)
+    return pids
+
+
 def _drain_descendants(watched: set[signal.Signals], term_grace: float, kill_wait: float) -> bool:
-    children_file = Path(f"/proc/self/task/{os.getpid()}/children")
     signaled: set[int] = set()
     for signum, timeout in ((signal.SIGTERM, term_grace), (signal.SIGKILL, kill_wait)):
         signaled.clear()
         deadline = time.monotonic() + timeout
         while _reap_children(signaled):
-            try:
-                for child in children_file.read_text().split():
-                    pid = int(child)
-                    if pid in signaled:
-                        continue
-                    # This guardian is their sole reaper. Child PIDs cannot
-                    # be recycled between the snapshot and these signals.
-                    try:
-                        os.kill(pid, signum)
-                    except ProcessLookupError:
-                        continue
-                    signaled.add(pid)
-            except OSError:
-                return False
+            for pid in _direct_children():
+                if pid in signaled:
+                    continue
+                # This guardian is their sole reaper. Child PIDs cannot
+                # be recycled between the snapshot and these signals.
+                try:
+                    os.kill(pid, signum)
+                except ProcessLookupError:
+                    continue
+                signaled.add(pid)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -106,10 +136,14 @@ def _drain_descendants(watched: set[signal.Signals], term_grace: float, kill_wai
                     return False
         else:
             return True
-    return not _reap_children(signaled)
+    if _reap_children(signaled):
+        raise TimeoutError("judge_descendant_cleanup_timeout")
+    return True
 
 
-def _guard(module: str, args: list[str], expected_parent: int, term_grace: float, kill_wait: float) -> int:
+def _guard(
+    module: str, args: list[str], expected_parent: int, term_grace: float, kill_wait: float, cleanup_failure: Path
+) -> int:
     if os.getpgrp() != os.getpid():
         raise RuntimeError("bootstrap_requires_a_new_process_group")
     watched = {signal.SIGUSR1, signal.SIGCHLD, signal.SIGTERM}
@@ -134,11 +168,17 @@ def _guard(module: str, args: list[str], expected_parent: int, term_grace: float
         if signal.SIGTERM in signal.sigpending():
             closing = True
         if child_status is not None and not closing:
-            drained = _drain_descendants(watched, term_grace, kill_wait)
+            try:
+                drained = _drain_descendants(watched, term_grace, kill_wait)
+            except OSError:
+                # Distinguish a failed drain from a target that exited by
+                # SIGKILL. Kill our own group while we still own its ID.
+                try:
+                    cleanup_failure.touch()
+                finally:
+                    _kill_group()
             if drained and signal.SIGTERM not in signal.sigpending():
                 return _propagate_status(child_status)
-            # The supervisor owns the fallback if an exit cannot be confirmed
-            # by the local deadline or if it requests cancellation.
             closing = True
         # During supervisor TERM cleanup, hold the group leader/PID until its
         # final KILL, so an ignoring descendant cannot outlive a quick parent.
@@ -157,6 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--module", required=True)
     parser.add_argument("--term-grace", type=float, required=True)
     parser.add_argument("--kill-wait", type=float, required=True)
+    parser.add_argument("--cleanup-failure", type=Path, required=True)
     parser.add_argument("--development-no-parent-death-protection", action="store_true")
     parser.add_argument("args", nargs=argparse.REMAINDER)
     options = parser.parse_args(argv)
@@ -167,7 +208,9 @@ def main(argv: list[str] | None = None) -> int:
         if not options.development_no_parent_death_protection:
             return 125
         return _run_target(options.module, args)
-    return _guard(options.module, args, options.parent_pid, options.term_grace, options.kill_wait)
+    return _guard(
+        options.module, args, options.parent_pid, options.term_grace, options.kill_wait, options.cleanup_failure
+    )
 
 
 if __name__ == "__main__":

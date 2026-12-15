@@ -279,7 +279,7 @@ class Controller:
 
         try:
             if state_name := getattr(config, "_genrm_rollout_state_name", None):
-                from relax.utils.rollout_judge import create_judge_weight_state
+                from relax.distributed.ray.judge_weight_state import create_judge_weight_state
 
                 self._judge_weight_state = create_judge_weight_state(state_name)
                 ray.get(self._judge_weight_state.begin_update.remote(), timeout=config.rollout_http_timeout)

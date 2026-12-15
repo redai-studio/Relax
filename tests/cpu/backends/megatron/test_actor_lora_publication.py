@@ -102,8 +102,8 @@ def test_managed_weight_sync_releases_topology_lease_on_all_exit_paths(monkeypat
 
 
 def test_rollout_judge_publishes_weights_for_named_policy_model(monkeypatch):
+    from relax.distributed.ray import judge_weight_state
     from relax.distributed.ray.rollout import RolloutManager
-    from relax.utils import rollout_judge
 
     ranks = ThreadRanks(monkeypatch)
     monkeypatch.setattr(actor_module, "get_gloo_group", lambda: ranks)
@@ -121,12 +121,12 @@ def test_rollout_judge_publishes_weights_for_named_policy_model(monkeypatch):
         get_rollout_engines_and_lock=SimpleNamespace(remote=manager.get_rollout_engines_and_lock),
         register_recovered_engines=SimpleNamespace(remote=Mock()),
     )
-    state = rollout_judge.JudgeWeightState()
+    state = judge_weight_state.JudgeWeightState()
     state_handle = SimpleNamespace(
         begin_update=SimpleNamespace(remote=state.begin_update),
         publish=SimpleNamespace(remote=state.publish),
     )
-    monkeypatch.setattr(rollout_judge, "get_judge_weight_state", lambda name: state_handle)
+    monkeypatch.setattr(judge_weight_state, "get_judge_weight_state", lambda name: state_handle)
 
     actors = []
     for rank in range(2):

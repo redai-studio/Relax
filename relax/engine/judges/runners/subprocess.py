@@ -69,6 +69,10 @@ class _Run:
     cleanup: asyncio.Task[Any] | None = None
     reap_timeout: tuple[Any, asyncio.Task[Any], int] | None = None
 
+    @property
+    def cleanup_failure(self) -> Path:
+        return self.stderr_path.with_name("cleanup-failed")
+
 
 def _positive_seconds(value: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
@@ -130,6 +134,8 @@ class ProcessSupervisor:
     def _signal_group(process: asyncio.subprocess.Process, signum: int) -> None:
         # start_new_session makes the child PID its own session/group ID. Never
         # target the caller's group or look up processes by executable/name.
+        if sys.platform == "linux" and process.returncode is not None:
+            return
         if process.pid <= 1 or process.pid == os.getpgrp():
             raise ProcessCleanupError()
         try:
@@ -243,6 +249,8 @@ class ProcessSupervisor:
     def _result(self, run: _Run) -> ProcessResult:
         if run.process is None or run.process.returncode is None:
             raise ProcessCleanupError()
+        if run.process.returncode == -signal.SIGKILL and run.cleanup_failure.exists():
+            raise ProcessCleanupError()
         return ProcessResult(
             run.process.returncode, run.process.pid, time.monotonic() - run.started, run.stdout_path, run.stderr_path
         )
@@ -297,6 +305,8 @@ class ProcessSupervisor:
             str(self._grace),
             "--kill-wait",
             str(self._kill_wait),
+            "--cleanup-failure",
+            str(run.cleanup_failure),
         ]
         if self._development:
             command.append("--development-no-parent-death-protection")

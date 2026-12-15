@@ -3246,8 +3246,8 @@ class MegatronTrainRayActor(TrainRayActor):
             judge_state = None
             judge_recipients = set()
             if state_name is not None and not actor_fwd_only:
+                from relax.distributed.ray.judge_weight_state import get_judge_weight_state
                 from relax.engine.lora_versions.training import run_on_training_rank_zero
-                from relax.utils.rollout_judge import get_judge_weight_state
 
                 def begin_judge_publication() -> int:
                     nonlocal judge_state, judge_recipients

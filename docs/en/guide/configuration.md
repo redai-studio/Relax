@@ -612,12 +612,15 @@ unset. This mode serves generation through `/generate` and non-streaming `/v1/ch
 first configured Rollout policy model, including image messages supported by that model. Shared scoring
 resumes after successful weight publication. This supports full-weight updates and merged LoRA.
 On `/generate`, omit `route_key` or use `__default__`. Other keys return HTTP 422.
+Shared scoring requires every policy engine to receive the published weights. Disable the autoscaler
+when using this backend. Manual scale-out requests return HTTP 409.
 
-Training rollout reports `perf/genrm_calls/sum`, `perf/genrm_attempts/sum`, and
-`perf/genrm_time/{sum,mean,max}` for the standard GenRM client and Partial GenRM.
-Times are in seconds and include retry and backoff latency. The attempts metric counts HTTP attempts by the
-client in the rollout process. Use `GenRMClient.chat_completions()` to include OpenAI-style Judge requests.
-A Partial GenRM chunk counts when dispatched.
+Standard and Agentic training rollouts report `perf/genrm_calls/sum`, `perf/genrm_attempts/sum`, and
+`perf/genrm_time/{sum,mean,max}` for client calls in the rollout process. Each completed call counts once,
+including all HTTP attempts and backoff time in its duration (seconds). An Agentic call that spans steps
+counts in the window in which it finishes. Evaluation and calls made inside separate Ray reward workers
+are excluded. Use `GenRMClient.chat_completions()` to include OpenAI-style Judge requests.
+Partial GenRM counts each dispatched chunk and skips replayed results.
 
 ---
 

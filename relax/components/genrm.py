@@ -25,11 +25,12 @@ from ray import serve
 from ray.serve.schema import LoggingConfig
 
 from relax.components.base import Base
+from relax.components.rollout_judge_backend import JudgeGenerationError, RolloutJudgeBackend
+from relax.distributed.ray.judge_weight_state import get_judge_weight_state
 from relax.distributed.ray.placement_group import create_genrm_managers
 from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
-from relax.utils.rollout_judge import JudgeGenerationError, RolloutJudgeBackend, get_judge_weight_state
 
 
 app = FastAPI()

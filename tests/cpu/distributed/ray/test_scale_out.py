@@ -43,10 +43,23 @@ def test_engine_rank_allocator_never_reuses_removed_rank():
 # ==================== create_scale_out_request =============================
 
 
+def test_rollout_judge_rejects_enabled_autoscaler_at_startup(tmp_path):
+    from relax.distributed.ray.rollout import RolloutManager
+
+    config = tmp_path / "autoscaler.yaml"
+    config.write_text("enabled: true\n")
+    args = make_mock_args(_genrm_rollout_state_name="job", autoscaler_config=str(config))
+    with pytest.raises(ValueError, match="--autoscaler-config"):
+        RolloutManager.__ray_metadata__.modified_class(args, pg=None)
+
+
+@pytest.mark.parametrize(
+    "settings", [{"inference_recovery": True}, {"_genrm_rollout_state_name": "job"}], ids=["recovery", "rollout-judge"]
+)
 @pytest.mark.parametrize(
     "params", [{"num_replicas": 2}, {"engine_urls": ["http://external:8000"]}], ids=["native", "external"]
 )
-async def test_component_recovery_rejects_scale_out_before_registration(patch_ray_get, params):
+async def test_fixed_pool_rejects_scale_out_before_registration(patch_ray_get, settings, params):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
 
@@ -54,9 +67,7 @@ async def test_component_recovery_rejects_scale_out_before_registration(patch_ra
 
     from relax.components.rollout import Rollout, ScaleOutAPIRequest
 
-    manager = create_test_manager(
-        args=make_mock_args(inference_recovery=True), servers={"default": make_rollout_server()}
-    )
+    manager = create_test_manager(args=make_mock_args(**settings), servers={"default": make_rollout_server()})
     handle = Mock()
     handle.create_scale_out_request.remote = AsyncMock(side_effect=manager.create_scale_out_request)
     replica = SimpleNamespace(config=manager.args, rollout_manager=handle)

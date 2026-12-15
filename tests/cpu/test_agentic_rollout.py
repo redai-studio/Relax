@@ -156,6 +156,64 @@ async def test_reward_domain_delegates_sample_reward_to_executor(monkeypatch, ro
     assert sample.reward == 1.0
 
 
+async def test_resident_genrm_reports_call_once_in_completion_window(monkeypatch) -> None:
+    from relax.engine.rollout.base_types import RolloutFnTrainOutput
+    from relax.utils.genrm_client import GenRMClient
+
+    args = _runtime_args(
+        num_rollout=3,
+        partial_rollout=True,
+        agentic_prelaunch=False,
+        sglang_profile=False,
+        debug_rollout_only=False,
+        use_dynamic_global_batch_size=False,
+    )
+    runtime = MagicMock(teacher_routing_enabled=False, collect_first_request_metrics=AsyncMock(return_value={}))
+    reward = RewardDomain(args, "train", None)
+    pipeline = AgenticResidentPipeline(args, MagicMock(), runtime, reward, TransferDomain(args=args), None)
+    monkeypatch.setattr("relax.agentic.rollout._log_rollout_data", MagicMock())
+
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def respond(request):
+        started.set()
+        await finish.wait()
+        return httpx.Response(200, json={"response": "1"})
+
+    async def score(args, sample, *, evaluation):
+        return float(await client.generate([]))
+
+    pending = None
+
+    async def run_groups(context):
+        nonlocal pending
+        if context.rollout_id == 0:
+            pending = asyncio.create_task(reward._score_sample(Sample()))
+            await started.wait()
+        return RolloutFnTrainOutput(samples=[])
+
+    monkeypatch.setattr("relax.agentic.pipeline.reward.async_rm", score)
+    monkeypatch.setattr(pipeline, "_run_rollout_step", run_groups)
+    client = object.__new__(GenRMClient)
+    client.service_url = "http://judge.test"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport_client:
+        client._async_client = transport_client
+        first = await asyncio.wait_for(pipeline.run_step(0), timeout=5)
+        # Complete between steps, then run an independent evaluation before reporting.
+        finish.set()
+        await pending
+        await RewardDomain(args, "eval", None)._score_sample(Sample())
+        second = await pipeline.run_step(1)
+        third = await pipeline.run_step(2)
+
+    assert "perf/genrm_calls/sum" not in first.metrics
+    assert second.metrics["perf/genrm_calls/sum"] == 1
+    assert second.metrics["perf/genrm_attempts/sum"] == 1
+    assert second.metrics["perf/genrm_time/sum"] == second.metrics["perf/genrm_time/mean"]
+    assert "perf/genrm_calls/sum" not in third.metrics
+
+
 @pytest.mark.parametrize("cancel", [False, True], ids=["across_steps", "cancel"])
 async def test_resident_teacher_tracks_original_session(monkeypatch, cancel) -> None:
     from relax.utils.opd.opd_main_worker import LogprobResponse

@@ -20,6 +20,9 @@ class GenRMMetrics:
 
     def __init__(self) -> None:
         self._lock = Lock()
+        self._reset()
+
+    def _reset(self) -> None:
         self._calls = 0
         self._attempts = 0
         self._elapsed = 0.0
@@ -32,25 +35,30 @@ class GenRMMetrics:
             self._elapsed += elapsed
             self._longest = max(self._longest, elapsed)
 
-    def metrics(self) -> dict[str, float | int]:
+    def metrics(self, *, reset: bool = False) -> dict[str, float | int]:
+        """Read completed calls and optionally reset the window atomically."""
         with self._lock:
             if not self._calls:
                 return {}
-            return {
+            result = {
                 "perf/genrm_calls/sum": self._calls,
                 "perf/genrm_attempts/sum": self._attempts,
                 "perf/genrm_time/sum": self._elapsed,
                 "perf/genrm_time/mean": self._elapsed / self._calls,
                 "perf/genrm_time/max": self._longest,
             }
+            if reset:
+                self._reset()
+            return result
 
 
 _metrics: ContextVar[GenRMMetrics | None] = ContextVar("genrm_metrics", default=None)
 
 
 @contextmanager
-def collect_genrm_metrics() -> Iterator[GenRMMetrics]:
-    metrics = GenRMMetrics()
+def collect_genrm_metrics(metrics: GenRMMetrics | None = None) -> Iterator[GenRMMetrics]:
+    if metrics is None:
+        metrics = GenRMMetrics()
     token = _metrics.set(metrics)
     try:
         yield metrics

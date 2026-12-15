@@ -6,11 +6,12 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
 from relax.components.base import Base
 from relax.components.genrm import GenerateRequest, GenRM
-from relax.utils.rollout_judge import JudgeWeightState, RolloutJudgeBackend
+from relax.components.rollout_judge_backend import RolloutJudgeBackend
+from relax.distributed.ray.judge_weight_state import JudgeWeightState
 
 
 class _StateHandle:
@@ -168,12 +169,8 @@ async def test_rollout_proxied_control_abort_retries_original_request():
     assert output["choices"][0]["message"]["content"] == "retried"
 
 
-@pytest.mark.parametrize(
-    ("backend", "router_host"),
-    [("rollout", "policy-router"), ("model", "default-router")],
-)
 @pytest.mark.asyncio
-async def test_rollout_judge_proxy_resolves_named_policy_router(backend, router_host):
+async def test_rollout_judge_and_ordinary_chat_reach_different_routers():
     from relax.components.rollout import Rollout
     from relax.distributed.ray.rollout import RolloutManager
 
@@ -186,12 +183,31 @@ async def test_rollout_judge_proxy_resolves_named_policy_router(backend, router_
     async def get_router_address(*args, **kwargs):
         return manager.get_router_address(*args, **kwargs)
 
+    def respond(request):
+        model = json.loads(request.content)["model"]
+        choice = {"index": 0, "message": {"role": "assistant", "content": request.url.host}, "finish_reason": "stop"}
+        return httpx.Response(200, json={"id": "chat", "created": 1, "model": model, "choices": [choice]})
+
     rollout = object.__new__(Rollout.func_or_class)
     Base.__init__(rollout)
-    rollout.config = SimpleNamespace(genrm_backend=backend)
+    rollout.config = SimpleNamespace(genrm_backend="rollout")
     rollout.rollout_manager = SimpleNamespace(get_router_address=SimpleNamespace(remote=get_router_address))
-    rollout._sglang_base_url = None
+    rollout._sglang_base_urls = {}
+    app = FastAPI()
+    app.post("/v1/chat/completions")(rollout.chat_completions)
+    state = JudgeWeightState()
+    _publish(state, "v1")
+    payload = {"model": "ordinary", "messages": [{"role": "user", "content": "hello"}]}
 
-    url = await rollout._get_sglang_url("/v1/chat/completions")
-    assert url == f"http://{router_host}:8000/v1/chat/completions"
-    assert manager.get_router_address(model_name="default") == {"router_ip": "default-router", "router_port": 8000}
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as router,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://rollout.test") as client,
+    ):
+        rollout._proxy_client = router
+        judged = await _backend(client, _StateHandle(state)).chat(payload)
+        ordinary = await client.post("/v1/chat/completions", json=payload)
+
+    assert judged["model"] == "policy"
+    assert judged["choices"][0]["message"]["content"] == "policy-router"
+    assert ordinary.json()["model"] == "ordinary"
+    assert ordinary.json()["choices"][0]["message"]["content"] == "default-router"

@@ -9,8 +9,8 @@ from fastapi import FastAPI
 
 from relax.components.base import Base
 from relax.components.genrm import GenerateRequest, GenRM
+from relax.components.rollout_judge_backend import RolloutJudgeBackend
 from relax.utils.genrm_client import GenRMClient
-from relax.utils.rollout_judge import RolloutJudgeBackend
 
 
 @pytest.mark.asyncio

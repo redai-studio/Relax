@@ -610,11 +610,13 @@ payload 字典。回调未显式处理被拒绝的组时，训练奖励入口会
 该模式使用首个配置的 Rollout 策略模型提供 `/generate` 和非流式 `/v1/chat/completions`，图片输入能力取决于模型。
 权重发布成功后开放评分，支持全量权重和合并后的 LoRA 更新。
 `/generate` 请求可省略 `route_key` 或使用 `__default__`。其他键返回 HTTP 422。
+共享评分要求所有策略引擎都收到已发布的权重。使用该后端时请关闭自动扩容，手工扩容请求会返回 HTTP 409。
 
-训练 rollout 为标准 GenRM 客户端和 Partial GenRM 记录 `perf/genrm_calls/sum`、
-`perf/genrm_attempts/sum` 和 `perf/genrm_time/{sum,mean,max}`。耗时单位为秒，包含重试和退避。
-尝试次数以 rollout 进程中的客户端 HTTP 请求为准。OpenAI 格式的评分请求可通过
-`GenRMClient.chat_completions()` 纳入统计。Partial GenRM 按实际发出的分段请求计数。
+标准和 Agentic 训练 rollout 记录本进程中 GenRM 客户端的调用次数 `perf/genrm_calls/sum`、
+HTTP 尝试次数 `perf/genrm_attempts/sum` 和耗时 `perf/genrm_time/{sum,mean,max}`。
+每次调用结束时计数一次，耗时以秒为单位，包含重试和退避。跨步的 Agentic 调用计入结束时所在的统计窗口。
+评测请求和独立 Ray RewardWorker 进程内的调用不计入这些指标。OpenAI 格式的评分请求可通过
+`GenRMClient.chat_completions()` 纳入统计。Partial GenRM 只统计实际发出的分段请求，跳过重放结果。
 
 ---
 

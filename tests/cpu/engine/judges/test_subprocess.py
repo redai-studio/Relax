@@ -14,7 +14,12 @@ import venv
 from pathlib import Path
 from unittest.mock import patch
 
-from relax.engine.judges.runners.subprocess import ProcessLaunchError, ProcessSupervisor, ProcessTimeoutError
+from relax.engine.judges.runners.subprocess import (
+    ProcessCleanupError,
+    ProcessLaunchError,
+    ProcessSupervisor,
+    ProcessTimeoutError,
+)
 
 
 _TARGET = """
@@ -27,11 +32,12 @@ elif mode == 'normal':
     print('PRIVATE stdout body')
     sys.stderr.write('PRIVATE stderr body\\n')
     sys.exit(int(sys.argv[3]))
-elif mode == 'signal':
-    os.kill(os.getpid(), signal.SIGTERM)
+elif mode in ('signal', 'kill'):
+    os.kill(os.getpid(), signal.SIGTERM if mode == 'signal' else signal.SIGKILL)
 elif mode in ('exit-tree', 'signal-tree'):
     worker = (
-        "import os, signal, time\\n"
+        "import ctypes, os, signal, time\\n"
+        "ctypes.CDLL(None).prctl(15, b'worker (nested)', 0, 0, 0)\\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n"
         "descendant = os.fork()\\n"
         "if descendant:\\n"
@@ -174,8 +180,38 @@ class TestSupervisor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.stdout_path.read_text(), "PRIVATE stdout body\n")
         self.assertEqual(first.stderr_path.read_text(), "PRIVATE stderr body\n")
 
+    def restrict_proc_files(self, *names: str) -> None:
+        # Apply the restriction in the newly started guardian interpreter.
+        (self.root / "sitecustomize.py").write_text(
+            "from pathlib import Path\n"
+            "original_open = Path.open\n"
+            "def restricted_open(path, *args, **kwargs):\n"
+            f"    if path.name in {names!r} and str(path).startswith('/proc/'):\n"
+            "        raise FileNotFoundError(path)\n"
+            "    return original_open(path, *args, **kwargs)\n"
+            "Path.open = restricted_open\n"
+        )
+
     @unittest.skipUnless(sys.platform == "linux", "production guardian requires Linux")
     async def test_target_exit_reaps_term_resistant_descendant_and_preserves_status(self) -> None:
+        await self.assert_tree_reaped()
+
+    @unittest.skipUnless(sys.platform == "linux", "production guardian requires Linux")
+    async def test_reaps_descendants_without_proc_children(self) -> None:
+        self.restrict_proc_files("children")
+        await self.assert_tree_reaped()
+
+    @unittest.skipUnless(sys.platform == "linux", "production guardian requires Linux")
+    async def test_unconfirmed_descendant_cleanup_fails_before_job_timeout(self) -> None:
+        self.restrict_proc_files("children", "stat")
+        path = self.root / "exit-tree.ready.json"
+        task = self.start("exit-tree", ready=path)
+        pids = await self.ready(path)
+        with self.assertRaises(ProcessCleanupError):
+            await task
+        await self.assert_stopped(pids)
+
+    async def assert_tree_reaped(self) -> None:
         for mode, returncode in (("exit-tree", 0), ("signal-tree", -signal.SIGTERM)):
             with self.subTest(mode=mode):
                 path = self.root / f"{mode}.ready.json"
@@ -191,6 +227,7 @@ class TestSupervisor(unittest.IsolatedAsyncioTestCase):
     async def test_target_signal_preserves_negative_returncode(self) -> None:
         result = await self.start("signal")
         self.assertEqual(result.returncode, -signal.SIGTERM)
+        self.assertEqual((await self.start("kill")).returncode, -signal.SIGKILL)
 
     async def test_timeout_kills_ignoring_descendant_and_retains_result_without_body_in_exception(self) -> None:
         path = self.root / "tree.ready.json"
