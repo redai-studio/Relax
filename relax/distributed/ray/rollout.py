@@ -1039,6 +1039,8 @@ class RolloutManager(ReloadableMixin):
     _WEIGHT_SYNC_MAX_INIT_ATTEMPTS = Envs.RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS
 
     def __init__(self, args, pg, data_source=None):
+        if getattr(args, "_genrm_rollout_state_name", None) and elastic_rollout_enabled(args):
+            raise ValueError("--genrm-backend rollout is incompatible with an enabled --autoscaler-config.")
         self.pg = pg
         self.args = args
         self._engine_actor_states = _get_engine_actor_states()
@@ -2242,6 +2244,14 @@ class RolloutManager(ReloadableMixin):
                 "request_id": str(uuid.uuid4()),
                 "status": "CONFLICT",
                 "message": "Component recovery uses the engine pool allocated at startup; scale-out is unavailable.",
+            }
+        if getattr(self.args, "_genrm_rollout_state_name", None):
+            # Scale-out releases the weight lock before DCS and Router registration.
+            # A late engine could miss a publication and serve an older policy.
+            return {
+                "request_id": str(uuid.uuid4()),
+                "status": "CONFLICT",
+                "message": "Scale-out is unavailable with --genrm-backend rollout.",
             }
 
         # Mutual exclusion: reject if any scale operation is in progress
@@ -3980,8 +3990,8 @@ class RolloutManager(ReloadableMixin):
         logger.info(f"Scale-out request {request_id} cancelled (was in {previous_status} state)")
         return request.to_dict()
 
-    def get_router_address(self, model_name: str = "default") -> dict:
-        srv = self.servers.get(model_name)
+    def get_router_address(self, model_name: str | None = "default") -> dict:
+        srv = self._get_server(model_name)
         if srv is None:
             return {"router_ip": None, "router_port": None}
         return {"router_ip": srv.router_ip, "router_port": srv.router_port}

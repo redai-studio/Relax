@@ -59,6 +59,7 @@ from relax.utils.data.processing_utils import (
     load_tokenizer,
 )
 from relax.utils.data.processor_pool import ProcessorPool, prepare_mm_inputs_for_ipc, process_sample_in_worker
+from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics
 from relax.utils.http_utils import (
     get_router_worker_urls,
     is_expected_sglang_499,
@@ -1102,7 +1103,8 @@ async def generate_rollout_async(
     recovery = getattr(args, "inference_recovery", False)
     state.recovery_transfers = []
     try:
-        return await _generate_rollout_async(args, rollout_id, data_source, data_system_client)
+        with collect_genrm_metrics() as genrm_metrics:
+            return await _generate_rollout_async(args, rollout_id, data_source, data_system_client, genrm_metrics)
     except BaseException as error:
         state.aborted = True
         state.abort_event.set()
@@ -1120,7 +1122,11 @@ async def generate_rollout_async(
 
 
 async def _generate_rollout_async(
-    args: Namespace, rollout_id: int, data_source: Callable[[int], list[list[Sample]]], data_system_client: Any
+    args: Namespace,
+    rollout_id: int,
+    data_source: Callable[[int], list[list[Sample]]],
+    data_system_client: Any,
+    genrm_metrics: GenRMMetrics,
 ) -> tuple[RolloutFnTrainOutput, list[list[Sample]]]:
     """An example to implement the generate_rollout function for an rule based
     rm rollout generation.
@@ -1547,6 +1553,7 @@ async def _generate_rollout_async(
     global CURRENT_ROLLOUT_BATCH
     filter_metrics = metric_gatherer.collect()
     filter_metrics["rollout/groups_delivered"] = delivered_groups
+    filter_metrics.update(genrm_metrics.metrics())
     if teacher_routing_enabled:
         filter_metrics.update(state.opd_manager.response_stats.metrics())
     if CURRENT_ROLLOUT_BATCH:

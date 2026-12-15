@@ -2827,6 +2827,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
               max_response_len (int, 4096) — maximum response length
             """
             parser.add_argument(
+                "--genrm-backend",
+                choices=("model", "rollout"),
+                default="model",
+                help="Use a dedicated GenRM model or reuse the fully-async Rollout model.",
+            )
+            parser.add_argument(
                 "--genrm-model-path",
                 type=str,
                 default=None,
@@ -3399,6 +3405,18 @@ def _resolve_genrm_instances(args) -> dict:
     ``sampling_config``.
     """
     instances = args.genrm_instances
+    if getattr(args, "genrm_backend", "model") == "rollout":
+        if instances is not None or args.genrm_model_path is not None or args.genrm_engine_config is not None:
+            raise ValueError("--genrm-backend rollout cannot configure a dedicated GenRM engine.")
+        if not args.fully_async or args.hybrid or args.train_backend != "megatron":
+            raise ValueError("--genrm-backend rollout requires pure fully-async Megatron training.")
+        if args.rollout_external or args.debug_train_only or args.debug_rollout_only:
+            raise ValueError("--genrm-backend rollout requires managed training and Rollout services.")
+        if args.lora_rank > 0 and args.lora_adapter_mode:
+            raise ValueError("--genrm-backend rollout requires merged weights when training with LoRA.")
+        args._genrm_rollout_state_name = f"rollout-judge-{uuid.uuid4().hex}"
+        args.genrm_num_gpus = 0
+        return {}
     if instances is not None:
         if not isinstance(instances, dict) or not instances:
             raise ValueError("--genrm-instances must be a non-empty JSON object.")
@@ -3451,6 +3469,11 @@ def _resolve_genrm_instances(args) -> dict:
 
 def _validate_genrm_resource_config(args, instance_specs: dict) -> None:
     """Require the GenRM placement-group budget to match all instances."""
+    if getattr(args, "genrm_backend", "model") == "rollout":
+        resource = (args.resource or {}).get("genrm")
+        if resource is None or tuple(resource) != (1, 0):
+            raise ValueError("--genrm-backend rollout requires --resource['genrm'] = [1, 0].")
+        return
     if not instance_specs:
         return
     resource = args.resource or {}

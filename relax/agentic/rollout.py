@@ -51,6 +51,7 @@ from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
 from relax.utils import tracking_utils
 from relax.utils.agentic_obs import agentic_obs_enabled
+from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.metric_utils import compute_rollout_step, finalize_rollout_explicit_metric_values
 from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
@@ -279,6 +280,8 @@ class AgenticResidentPipeline:
         self.transfer_domain = transfer_domain
         self._data_system_client = data_system_client
         self._opd_manager = opd.OpdManager(args) if opd.is_opd_enabled(args) else None
+        # Resident tasks inherit this collector and can finish between steps.
+        self._genrm_metrics = GenRMMetrics()
 
         self._changed = asyncio.Event()
         self.prepare_domain.set_progress_callback(self._changed.set)
@@ -344,7 +347,8 @@ class AgenticResidentPipeline:
             self.prepare_domain.open_step(
                 prelaunch_next_step=self.args.agentic_prelaunch and rollout_id + 1 < self.args.num_rollout
             )
-            output = await self._run_rollout_step(context)
+            with collect_genrm_metrics(self._genrm_metrics):
+                output = await self._run_rollout_step(context)
             self._finish_step_progress(context)
             step_progress_finished = True
 
@@ -354,6 +358,7 @@ class AgenticResidentPipeline:
                 metrics.update(self._scheduler_metrics())
             metrics.update(_aggregate_agentic_timing(samples))
             metrics.update(self.reward_domain.collect_metrics())
+            metrics.update(self._genrm_metrics.metrics(reset=True))
             metrics.update(await self.runtime_domain.collect_first_request_metrics())
             metrics.update(self.runtime_domain.collect_infra_failure_metrics())
             metrics["rollout/groups_delivered"] = len(output.samples)

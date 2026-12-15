@@ -222,6 +222,7 @@ class Controller:
         config.inference_recovery = False
         self.serve_dict = {}
         self._teacher_manager = None
+        self._judge_weight_state = None
         # Initialize health management system
         self.runtime_env = {} if runtime_env is None else runtime_env
         self._health_check_enabled = getattr(config, "use_health_check", False)
@@ -277,6 +278,11 @@ class Controller:
         self._sft_line_offsets_cache = resolve_sft_num_rollout(self.config)
 
         try:
+            if state_name := getattr(config, "_genrm_rollout_state_name", None):
+                from relax.distributed.ray.judge_weight_state import create_judge_weight_state
+
+                self._judge_weight_state = create_judge_weight_state(state_name)
+                ray.get(self._judge_weight_state.begin_update.remote(), timeout=config.rollout_http_timeout)
             # Agentic shards and data-source actors may read model metadata as
             # soon as they are created, before service prefetch begins.
             self._remove_stale_model_caches_before_startup()
@@ -1434,6 +1440,9 @@ class Controller:
 
         step = run(self._prepare_inference_recovery(role, state, deadline))
         self._check_inference_recovery(state)
+        if str(role) == "rollout" and (judge_state := getattr(self, "_judge_weight_state", None)) is not None:
+            # A new router may be reachable before the replacement receives weights.
+            ray.get(judge_state.begin_update.remote(), timeout=max(0, deadline - time.monotonic()))
         # Cancellation of the waiter must not detach an untracked rebuild thread.
         self.serve_dict[role].rebuild_for_recovery(lambda: self._check_inference_recovery(state))
         self._check_inference_recovery(state)
