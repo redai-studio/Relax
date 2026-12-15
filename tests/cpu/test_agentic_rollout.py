@@ -2607,6 +2607,13 @@ async def test_agentic_deepseek_repairs_dsml_for_execution_only(tmp_path: Path) 
             True,
             id="truncated-batch",
         ),
+        pytest.param(
+            '<｜DSML｜tool_calls><｜DSML｜invoke name="search"><｜DSML｜parameter name="query" string="true">'
+            'a</parameter></invoke><invoke name="search"><parameter name="query" string="true">'
+            "b</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
+            False,
+            id="mixed-delimiters-across-invocations",
+        ),
     ],
 )
 async def test_agentic_deepseek_invalid_dsml_preserves_text_without_partial_execution(

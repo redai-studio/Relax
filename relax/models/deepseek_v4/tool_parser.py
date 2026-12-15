@@ -11,12 +11,14 @@ from typing import Any
 _START = re.compile(r"<｜DSML｜\s*(tool_calls|invoke)")
 _BLOCK = re.compile(r"<｜DSML｜\s*tool_calls\s*>(.*?)</｜DSML｜\s*tool_calls\s*>\s*", re.DOTALL)
 _DSML_TAG = re.compile(r"</?｜DSML｜")
-_BARE_TAG = re.compile(r"</?(?:parameter|invoke|tool_[\w.-]+)(?=[\s/>]|$)")
-_PREFIX = r"(?P<dsml>｜DSML｜\s*)?"
-_INVOKE = re.compile(rf'<{_PREFIX}(?P<tag>invoke|tool_[\w.-]+)(?:\s+name="(?P<name>[^"]+)")?\s*/?>')
-_PARAMETER = re.compile(
-    rf'<{_PREFIX}(?P<tag>parameter)\s+name="(?P<name>[^"]+)"(?:\s+string="(?P<string>true|false)")?\s*>'
-)
+_BARE_TAG = re.compile(r"</?(parameter|invoke|tool_[\w.-]+)(?=[\s/>]|$)")
+_PREFIX = r"(?:(?P<dsml>｜DSML｜)\s*)?"
+_CALL_TAG = rf"{_PREFIX}(?P<tag>invoke|tool_[\w.-]+)"
+_INVOKE = re.compile(rf'<{_CALL_TAG}(?:\s+name="(?P<name>[^"]+)")?\s*(?P<empty>/)?>\s*')
+_INVOKE_END = re.compile(rf"\s*</{_CALL_TAG}>\s*")
+_PARAMETER_HEADER = r'parameter\s+name="(?P<name>[^"]+)"(?:\s+string="(?P<string>true|false)")?\s*>'
+_PARAMETER = re.compile(rf"<{_PREFIX}{_PARAMETER_HEADER}(?P<value>.*?)</(?(dsml)｜DSML｜\s*)parameter>\s*", re.DOTALL)
+_LITERAL_PARAMETER = re.compile(rf"<{_PARAMETER_HEADER}|</parameter>")
 _JSON_TYPES = {
     "integer": (int,),
     "number": (int, float),
@@ -27,33 +29,6 @@ _JSON_TYPES = {
 }
 
 
-def _tags(pattern: re.Pattern[str], body: str) -> Iterator[tuple[re.Match[str], str]]:
-    # Searching for matches would silently skip malformed calls or arguments.
-    pos = 0
-    while pos < len(body):
-        match = pattern.match(body, pos)
-        if match is None:
-            raise ValueError(f"Invalid DSML tag at offset {pos}")
-        pos = match.end()
-        if match[0].endswith("/>"):
-            yield match, ""
-        else:
-            # Bare closers can be literal code in a standard DSML argument. Only
-            # try a mismatched delimiter if the matching one is absent.
-            tag = re.escape(match["tag"])
-            prefixes = (r"｜DSML｜\s*", "") if match["dsml"] else ("", r"｜DSML｜\s*")
-            for prefix in prefixes:
-                end = re.compile(rf"</{prefix}{tag}>").search(body, pos)
-                if end:
-                    break
-            else:
-                raise ValueError(f"Unclosed DSML tag at offset {match.start()}")
-            yield match, body[pos : end.start()]
-            pos = end.end()
-        while pos < len(body) and body[pos].isspace():
-            pos += 1
-
-
 def _unique_arguments(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     values = dict(pairs)
     if len(values) != len(pairs):
@@ -61,17 +36,32 @@ def _unique_arguments(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return values
 
 
-def _parameter_value(param: re.Match[str], value: str, schema: dict[str, Any]) -> Any:
+_JSON = json.JSONDecoder(object_pairs_hook=_unique_arguments)
+
+
+def _check_literal_parameters(value: str) -> None:
+    # Complete bare XML can be literal text. An unclosed parameter may
+    # belong to the next argument or call if a delimiter was dropped.
+    depth = 0
+    for tag in _LITERAL_PARAMETER.finditer(value):
+        if tag["name"] is not None:
+            depth += 1
+        elif depth:
+            depth -= 1
+        elif (end := _INVOKE_END.match(value, tag.end())) and _INVOKE.match(value, end.end()):
+            raise ValueError("Ambiguous DSML call boundary")
+    if depth:
+        raise ValueError("Ambiguous DSML parameter boundary")
+
+
+def _parameter_value(param: re.Match[str], schema: dict[str, Any]) -> Any:
+    value = param["value"]
     if _DSML_TAG.search(value):
         raise ValueError("Nested DSML parameter or call")
     if param["string"] == "false":
-        return json.loads(value, object_pairs_hook=_unique_arguments)
+        return _JSON.decode(value)
     if param["dsml"] and param["string"] == "true":
-        # A bare closer followed by an unmatched parameter opener can join
-        # two mixed-format arguments. Leave literal XML and code intact.
-        left, closer, right = value.partition("</parameter>")
-        if closer and "<parameter" not in left and "</parameter>" not in right and _PARAMETER.match(right.lstrip()):
-            raise ValueError("Ambiguous DSML parameter boundary")
+        _check_literal_parameters(value)
     elif _BARE_TAG.search(value):
         raise ValueError("Nested DSML parameter or call")
     if param["string"] == "true":
@@ -85,24 +75,40 @@ def _parameter_value(param: re.Match[str], value: str, schema: dict[str, Any]) -
         return value
     if not isinstance(kind, str) or kind not in _JSON_TYPES:
         raise ValueError("Missing DSML string marker without an unambiguous parameter type")
-    parsed = json.loads(value, object_pairs_hook=_unique_arguments)
+    parsed = _JSON.decode(value)
     if type(parsed) not in _JSON_TYPES[kind]:
         raise ValueError("DSML parameter does not match its inferred type")
     return parsed
 
 
-def _arguments(body: str, schema: dict[str, Any]) -> str:
-    if body.startswith("{"):
-        arguments = json.loads(body, object_pairs_hook=_unique_arguments)
-    else:
-        pairs = [(param["name"], _parameter_value(param, value, schema)) for param, value in _tags(_PARAMETER, body)]
-        arguments = _unique_arguments(pairs)
-    if set(schema.get("required") or []) - arguments.keys():
+def _arguments(block: str, invoke: re.Match[str], schema: dict[str, Any]) -> tuple[str, int]:
+    # Consume the arguments first. Searching ahead for a matching invoke
+    # closer could silently merge two calls when their delimiters differ.
+    pos = invoke.end()
+    arguments = {}
+    if not invoke["empty"]:
+        if block.startswith("{", pos):
+            arguments, pos = _JSON.raw_decode(block, pos)
+        else:
+            while param := _PARAMETER.match(block, pos):
+                if param["name"] in arguments:
+                    raise ValueError("Duplicate DSML parameter")
+                arguments[param["name"]] = _parameter_value(param, schema)
+                pos = param.end()
+        end = _INVOKE_END.match(block, pos)
+        if not end or end["tag"] != invoke["tag"] or end["dsml"] != invoke["dsml"]:
+            raise ValueError(f"Invalid or incomplete DSML call at offset {pos}")
+        pos = end.end()
+
+    required = schema.get("required")
+    if required is not None and (not isinstance(required, list) or not all(isinstance(k, str) for k in required)):
+        raise ValueError("Invalid required fields in tool schema")
+    if any(key not in arguments for key in required or ()):
         raise ValueError("Missing required DSML arguments")
     # Validate before dispatch. Session canonicalizes the parsed arguments for replay.
     encoded = json.dumps(arguments, ensure_ascii=False, allow_nan=False)
     encoded.encode("utf-8")
-    return encoded.replace("<", r"\u003c")
+    return encoded.replace("<", r"\u003c"), pos
 
 
 def _blocks(payload: str) -> Iterator[str]:
@@ -116,22 +122,27 @@ def _blocks(payload: str) -> Iterator[str]:
 
 
 def normalize_tool_calls(text: str, tools: list[dict[str, Any]], parser_name: str) -> tuple[str, int | None]:
-    """Return parser input and the number of calls that must survive
-    parsing."""
+    """Normalize complete calls with paired delimiters and return the expected
+    call count."""
     if parser_name != "deepseekv4" or not (start := _START.search(text)):
         return text, None
+    schemas = {tool["function"]["name"]: tool["function"].get("parameters") or {} for tool in tools}
     prefix = text[: start.start()]
-    if _DSML_TAG.search(prefix) or _BARE_TAG.search(prefix):
+    call_tags = {"invoke", "tool_call", "tool_calls", *(f"tool_{name}" for name in schemas)}
+    if _DSML_TAG.search(prefix) or any(tag[1] in call_tags for tag in _BARE_TAG.finditer(prefix)):
         raise ValueError("Unexpected tool tag before DSML calls")
     # SGLang accepts bare invokes and silently skips incomplete calls. Consume
     # the entire batch, including anything after the last complete block.
     payload = text[start.start() :].rstrip().removesuffix("<｜end▁of▁sentence｜>").rstrip()
     bare = start[1] == "invoke"
     blocks = (payload,) if bare else _blocks(payload)
-    schemas = {tool["function"]["name"]: tool["function"].get("parameters") or {} for tool in tools}
     calls = []
     for block in blocks:
-        for invoke, body in _tags(_INVOKE, block):
+        pos = 0
+        while pos < len(block):
+            invoke = _INVOKE.match(block, pos)
+            if invoke is None:
+                raise ValueError(f"Invalid DSML tag at offset {pos}")
             tag, name = invoke["tag"], invoke["name"]
             if bare and (not invoke["dsml"] or tag != "invoke"):
                 raise ValueError("Unexpected tag outside DSML block")
@@ -141,6 +152,6 @@ def normalize_tool_calls(text: str, tools: list[dict[str, Any]], parser_name: st
                 name = tag.removeprefix("tool_")
             if name not in schemas:
                 raise ValueError("DSML tool was not advertised")
-            arguments = _arguments(body.strip(), schemas[name])
+            arguments, pos = _arguments(block, invoke, schemas[name])
             calls.append(f'<｜DSML｜invoke name="{name}">{arguments}</｜DSML｜invoke>')
     return prefix + "<｜DSML｜tool_calls>" + "".join(calls) + "</｜DSML｜tool_calls>", len(calls)
