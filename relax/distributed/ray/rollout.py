@@ -24,6 +24,7 @@ from ray.actor import ActorHandle
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
+from relax.backends.sglang.admin_auth import get_engine_admin_headers, prepare_rollout_admin_key
 from relax.backends.sglang.sglang_engine import RouterWorkerCleanup, SGLangEngine, remove_dead_router_worker
 from relax.core.node_group_affinity import (
     elastic_rollout_enabled,
@@ -667,6 +668,7 @@ class EngineGroup:
                 num_gpus_per_engine=self.num_gpus_per_engine,
                 rank_offset=self.rank_offset,
                 base_port=base_port,
+                sglang_overrides=self.sglang_overrides,
             )
 
         init_handles = []
@@ -1058,6 +1060,7 @@ class RolloutManager(ReloadableMixin):
         self._generation_started = False
 
         init_tracking(args, primary=False)
+        prepare_rollout_admin_key(args)
 
         self.data_source = data_source
 
@@ -1279,6 +1282,11 @@ class RolloutManager(ReloadableMixin):
             self._lora_training_config = config
         self._stop_eviction_monitor()
         return config
+
+    def get_rollout_admin_headers(self) -> dict[str, str] | None:
+        """Give async weight senders the engine credentials without publishing
+        them in the DCS topology."""
+        return get_engine_admin_headers(self.args)
 
     def get_lora_training_config(self) -> Any:
         return self._lora_training_config
@@ -5200,7 +5208,16 @@ def _allocate_rollout_engine_addr_and_ports_normal(
     num_gpus_per_engine=None,
     rank_offset=0,
     base_port=15000,
+    sglang_overrides=None,
 ):
+    # Reserve one derived scheduler port per attention-DP rank inside the TP group.
+    overrides = sglang_overrides or {}
+    dp_size = overrides.get("dp_size", args.sglang_dp_size)
+    attn_dp_size = overrides.get("attn_dp_size", getattr(args, "sglang_attn_dp_size", 1))
+    dist_ports = 30 + dp_size * attn_dp_size
+    server_ports = 1
+    if getattr(args, "rollout_engine_class_path", None):
+        server_ports = getattr(_resolve_rollout_engine_class(args), "server_port_count", 1)
     gpus_per_engine = num_gpus_per_engine or args.rollout_num_gpus_per_engine
     nodes_per_engine = max(1, gpus_per_engine // args.num_gpus_per_node)
     addr_and_ports: dict[int, dict] = {}
@@ -5232,14 +5249,14 @@ def _allocate_rollout_engine_addr_and_ports_normal(
 
     for rank, engine in sorted(rollout_engines, key=lambda item: item[0]):
         host, _ = ray.get(engine._get_current_node_ip_and_free_port.remote())
-        ports = dict(host=host, port=allocate_port(engine, host), nccl_port=allocate_port(engine, host))
+        ports = dict(host=host, port=allocate_port(engine, host, server_ports), nccl_port=allocate_port(engine, host))
         if worker_type == "prefill":
             ports["disaggregation_bootstrap_port"] = allocate_port(engine, host)
 
         # Only the distributed rendezvous belongs to the TP group's head.
         head_rank = rank - (rank - rank_offset) % nodes_per_engine
         if rank == head_rank:
-            ports["dist_init_addr"] = f"{host}:{allocate_port(engine, host, 30 + args.sglang_dp_size)}"
+            ports["dist_init_addr"] = f"{host}:{allocate_port(engine, host, dist_ports)}"
         else:
             ports["dist_init_addr"] = addr_and_ports[head_rank]["dist_init_addr"]
         addr_and_ports[rank] = ports
@@ -5637,6 +5654,20 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             or args.sglang_router_ip is None
             or getattr(args, "_relax_managed_pd_router_endpoint", None) == endpoint
         )
+        # Per-group YAML overrides are resolved after CLI validation. Keep
+        # attention-DP worker identities local to this model's router.
+        router_args = args
+        if (
+            managed
+            and not getattr(args, "router_dp_aware", False)
+            and any(
+                group.overrides.get("attn_dp_size", 1) > 1
+                for group in model_cfg.engine_groups
+                if group.worker_type != "placeholder"
+            )
+        ):
+            router_args = copy.copy(args)
+            router_args.router_dp_aware = True
         defer_router = (
             has_pd
             and managed
@@ -5646,7 +5677,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
         if defer_router:
             if args.rollout_external or args.rollout_engine_class_path:
                 raise ValueError("Managed static PD startup requires native, framework-launched SGLang engines")
-            if getattr(args, "router_dp_aware", False):
+            if getattr(router_args, "router_dp_aware", False):
                 raise ValueError("Managed static PD startup does not support DP-aware worker identities")
             decode_count = sum(
                 group.num_gpus // group.num_gpus_per_engine
@@ -5663,7 +5694,9 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
                 raise ValueError("Managed static PD startup currently requires dp_size=1")
             router_ip, router_port = None, None
         else:
-            router_ip, router_port = _start_router(args, has_pd_disaggregation=has_pd, force_new=(model_idx > 0))
+            router_ip, router_port = _start_router(
+                router_args, has_pd_disaggregation=has_pd, force_new=(model_idx > 0)
+            )
 
         # Write back for backward compat (first model only).
         if model_idx == 0 and not defer_router:

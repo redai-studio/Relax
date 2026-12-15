@@ -290,6 +290,8 @@ RUN cd /sgl-workspace/sglang && \
     git apply --reverse --check --include=python/sglang/kernels/ops/attention/flash_mla_interface.py sglang.patch && \
     if [ "$ENABLE_SGLANG_PATCH" = "1" ]; then \
         git apply --exclude=python/sglang/kernels/ops/attention/flash_mla_interface.py sglang.patch; \
+    else \
+        git apply --include=python/pyproject.toml sglang.patch; \
     fi && \
     sha256sum sglang.patch > /etc/relax-sglang-patch.sha256
 

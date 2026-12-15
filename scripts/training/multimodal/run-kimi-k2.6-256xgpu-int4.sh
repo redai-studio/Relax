@@ -169,7 +169,7 @@ SGLANG_ARGS=(
    --sglang-ep-size 16
 
    --sglang-load-format dummy
-   # --sglang-disable-cuda-graph
+   # --sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph
    --sglang-cuda-graph-max-bs 8
    --sglang-server-concurrency 1024
    --sglang-watchdog-timeout 3600

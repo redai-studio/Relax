@@ -30,13 +30,17 @@ def _check_reduce_scatterv(rank: int, init_method: str) -> None:
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
+    dp_args = (
+        {"attn_dp_size": 4}
+        if "attn_dp_size" in signature(ServerArgs).parameters
+        else {"dp_size": 4, "enable_dp_attention": True}
+    )
     args = ServerArgs(
         model_path="dummy",
         device="cuda",
         tp_size=4,
-        dp_size=4,
         ep_size=4,
-        enable_dp_attention=True,
+        **dp_args,
         moe_a2a_backend="none",
         disable_custom_all_reduce=True,
     )

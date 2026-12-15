@@ -34,7 +34,6 @@ import torch.distributed as dist
 from tqdm import tqdm
 from urllib3.exceptions import NewConnectionError
 
-from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.checkpoint_service.backends.base import CommBackend, TensorFusion
 from relax.distributed.checkpoint_service.config import BackendType, RoleInfo
@@ -75,6 +74,7 @@ def _load_megatron_dependencies() -> SimpleNamespace:
             _base_param_prefix,
         )
         from relax.backends.megatron.weight_update.lora_adapter_sync import LoraAdapterSync
+        from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
         from relax.distributed.checkpoint_service.utils import load_weight
         from relax.models.deepseek_v4.weight_sync import get_dcs_bucket_splitter
     except ModuleNotFoundError as exc:
@@ -95,6 +95,7 @@ def _load_megatron_dependencies() -> SimpleNamespace:
         base_param_prefix=_base_param_prefix,
         get_dcs_bucket_splitter=get_dcs_bucket_splitter,
         LoraAdapterSync=LoraAdapterSync,
+        WeightSyncFilter=WeightSyncFilter,
         load_weight=load_weight,
     )
 
@@ -189,7 +190,7 @@ class DeviceDirectBackend(CommBackend):
         self.model_name = model_name
         self.quantization_config = quantization_config
         self.weight_version = 0
-        self.param_filter = WeightSyncFilter(args, model)
+        self.param_filter = self._megatron.WeightSyncFilter(args, model)
         self._raw_sync_world_size = 1
         self.http_client = httpx.Client(timeout=30.0)
         self.coordinator_url = coordinator_url
@@ -212,6 +213,7 @@ class DeviceDirectBackend(CommBackend):
         self.world_size: Optional[int] = None
 
         # Ray actors for rollout communication
+        self.rollout_admin_headers: dict[str, str] | None = None
         self.rollout_engines: Dict[int, Any] = {}  # rank -> Ray actor handle
         # Signature of the rollout topology the current engines + NCCL weight-update
         # group were built for. When unchanged (and engines healthy), the group and
@@ -483,7 +485,9 @@ class DeviceDirectBackend(CommBackend):
         """
         logger.info(f"Creating {len(rollout_topology)} RolloutEngine actors...")
         for rank, node_info in rollout_topology.items():
-            actor = RolloutEngine.options(**with_control_plane_affinity(self.args)).remote(int(rank), node_info)
+            actor = RolloutEngine.options(**with_control_plane_affinity(self.args)).remote(
+                int(rank), node_info, self.rollout_admin_headers
+            )
             self.rollout_engines[int(rank)] = actor
             logger.info(f"Created RolloutEngine actor for rank {rank}")
 
@@ -2316,18 +2320,19 @@ class RolloutEngine:
     Encapsulates HTTP communication with a specific rollout endpoint.
     """
 
-    def __init__(self, rank: int, node_info: Dict[str, Any]):
+    def __init__(self, rank: int, node_info: Dict[str, Any], admin_headers: dict[str, str] | None = None):
         """Initialize RolloutEngine actor.
 
         Args:
             rank: Rank/index of this rollout node
             node_info: Dict with 'ip' and 'port' keys
+            admin_headers: Headers for direct engine control, kept out of public node metadata.
         """
         self.rank = rank
         self.node_info = node_info
         self.base_url = f"http://{node_info['ip']}:{node_info['port']}"
         self._hicache_weight_namespace = None
-        self._admin_request_kwargs = {}
+        self._admin_request_kwargs = {"headers": admin_headers} if admin_headers else {}
         if node_info.get("metadata", {}).get("weight_versioned_hicache"):
             from relax.backends.sglang.hicache_weight_namespace import HiCacheWeightNamespace, load_hicache_admin_key
 

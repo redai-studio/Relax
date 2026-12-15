@@ -169,7 +169,9 @@ def test_export_loads_into_original_dit_with_nonunit_alpha(tmp_path, monkeypatch
     output = tmp_path / "export"
     QwenImageEditSFTAdapter.export_checkpoint(committed, output, contract)
     transformer.delete_adapters("default")
-    transformer.load_lora_adapter(output, prefix="transformer", use_safetensors=True)
+    transformer.load_lora_adapter(
+        output, prefix="transformer", weight_name="pytorch_lora_weights.safetensors", use_safetensors=True
+    )
     layer = transformer.transformer_blocks[0].attn.to_q
     assert layer.scaling["default_0"] == 3
     for name, parameter in transformer.named_parameters():

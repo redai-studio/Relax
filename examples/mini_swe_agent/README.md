@@ -231,7 +231,7 @@ HICACHE_DEPLOYMENT=pd NUM_ROLLOUT=3 ROLLOUT_BATCH_SIZE=1 RAY_NO_WAIT=1 \
   examples/mini_swe_agent/run_mini_swe_agent_hicache.sh \
   --sglang-config examples/mini_swe_agent/pd-hicache-cpu-1p1d-dp2-tp2-ep4.yaml \
   --rollout-num-gpus-per-engine 4 \
-  --sglang-dp-size 2 --sglang-ep-size 4 --sglang-enable-dp-attention \
+  --sglang-attn-dp-size 2 --sglang-ep-size 4 \
   --sglang-router-decode-policy consistent_hashing
 ```
 

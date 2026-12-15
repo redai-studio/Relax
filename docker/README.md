@@ -106,7 +106,9 @@ On CUDA, `PATCH_VERSION` defaults to `latest` and selects
 `patch/${PATCH_VERSION}/megatron.patch`. Custom patch sets must supply the
 complete merged patch with the same sections. CUDA 12 and CUDA 13 use
 `patch/sglang/v1.0.0.patch`. CUDA 12 applies the FlashMLA interface change
-in the train image. `ENABLE_SGLANG_PATCH=0` skips the remaining runtime hunks.
+in the train image. Both CUDA recipes pin Transformers 5.23.0 for Megatron
+Bridge and apply the corresponding SGLang package metadata change. On CUDA
+12, `ENABLE_SGLANG_PATCH=0` skips the remaining runtime hunks.
 Third-party patches remain
 standalone files, grouped by component and version; build helpers remain under
 `scripts/`.

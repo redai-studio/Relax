@@ -18,6 +18,18 @@ POLICY_ENV_VARS = (
 MODEL_CONFIG_FIELDS = ("engram_config",)
 
 
+def _engram_layout(raw: dict | str, nnodes: int):
+    from sglang.srt.arg_groups import engram_config
+
+    if not hasattr(engram_config, "EngramConfig"):
+        return engram_config.engram_host_table_layout(raw, nnodes)
+    # In v1 CPU tables default to rank-local shards even on a single node.
+    config = engram_config.EngramConfig.from_dict(json.loads(raw) if isinstance(raw, str) else raw)
+    if config.replication == "per_node" and nnodes > 1:
+        raise ValueError("engram_config replication 'per_node' requires a single node.")
+    return config.placement, config.replication, config.group_size, config.group_store
+
+
 def check_external_server_args(expected: dict, actual: dict) -> None:
     expected_config = expected.get("engram_config")
     if expected_config is None:
@@ -27,16 +39,8 @@ def check_external_server_args(expected: dict, actual: dict) -> None:
         # An external service may have selected its layout through its own environment.
         raise AssertionError("External SGLang engine must report engram_config and nnodes to verify the layout.")
 
-    from sglang.srt.arg_groups import engram_config
-
-    def layout(config: dict | str, nnodes: int) -> tuple | str | None:
-        if not hasattr(engram_config, "EngramConfig"):
-            return engram_config.engram_host_table_layout(config, nnodes)
-        parsed = engram_config.EngramConfig.from_dict(json.loads(config) if isinstance(config, str) else config)
-        return parsed.placement, parsed.replication, parsed.group_size, parsed.group_store
-
-    expected_layout = layout(expected_config, expected["nnodes"])
-    actual_layout = layout(actual_config, actual["nnodes"])
+    expected_layout = _engram_layout(expected_config, expected["nnodes"])
+    actual_layout = _engram_layout(actual_config, actual["nnodes"])
     if actual_layout != expected_layout:
         raise AssertionError(
             f"External SGLang engine argument differs: engram_config "
