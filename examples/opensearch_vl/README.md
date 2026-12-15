@@ -13,6 +13,7 @@
 | Qwen3.5-35B-A3B            | [run-qwen3.5-35B-A3B-8xgpu.sh](scripts/run-qwen3.5-35B-A3B-8xgpu.sh)                       |
 | Qwen3.5-35B-A3B（冻结ViT） | [run-qwen3.5-35B-A3B-freeze-vit-8xgpu.sh](scripts/run-qwen3.5-35B-A3B-freeze-vit-8xgpu.sh) |
 | Qwen3.6-27B                | [run-qwen3.6-27B-8xgpu.sh](scripts/run-qwen3.6-27B-8xgpu.sh)                               |
+| [MiniMax-M3.1-Flash][m3]   | [run-minimax-m3.1-flash-64xgpu.sh](scripts/run-minimax-m3.1-flash-64xgpu.sh)（仅 SFT）     |
 
 Qwen3.5-35B-A3B当前验证通过的配置冻结视觉主干，继续训练merger和语言部分；原全参配置出现视觉退化，详见[实验结果与修复对照](results/qwen3.5-35b-a3b.md)。
 
@@ -130,3 +131,5 @@ bash "$SCRIPT" compare
 | Qwen3.6-27B          | SFT / 1 epoch         | 训练与评测完成 | 2026-11-10 20:26:42 | `6d31774a5b94` | 71.73 / 71.73 | [训练](https://swanlab.cn/@redai-studio/Relax-opensearch-vl/runs/0iblvpvo)                                                                                     | [详情](results/qwen3.6-27b.md)     |
 
 公开实现与协议差异见 [基准参考](benchmark-references.md)。新增模型时使用 [实验记录模板](templates/model-results.md)。
+
+[m3]: ../models/minimax-m3.1-flash/README.md

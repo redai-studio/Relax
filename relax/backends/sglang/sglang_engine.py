@@ -633,7 +633,7 @@ class SGLangEngine(RayActor):
             model_path = self.sglang_overrides.get("model_path", self.args.hf_checkpoint)
             engine_adapters = model_launch_adapters(model_path)
             self.args = copy.copy(self.args)
-            for adapter in model_launch_adapters(self.args.hf_checkpoint):
+            for adapter in model_launch_adapters(self.args.hf_checkpoint, hook="clear_policy_settings"):
                 adapter.clear_policy_settings(self.args, os.environ, keep_model_package=adapter in engine_adapters)
         server_args_dict, external_engine_need_check_fields = _compute_server_args(
             self.args,
@@ -649,6 +649,13 @@ class SGLangEngine(RayActor):
             num_gpus_per_engine=self.num_gpus_per_engine,
             is_policy_engine=self.is_policy_engine,
         )
+        external = bool(init_external_kwargs or self.args.rollout_external)
+        # Streaming keeps the weight URI. Only adapter discovery needs a local config.
+        config_path = resolve_s3_model_metadata_to_shm(server_args_dict.get("model_path"), self.args)
+        for adapter in model_launch_adapters(config_path, hook="configure_weight_reload"):
+            adapter.configure_weight_reload(
+                self.args, server_args_dict, is_policy_engine=self.is_policy_engine, external=external
+            )
         extra_cache_config = server_args_dict.get("hicache_storage_backend_extra_config")
         extra_cache_file = isinstance(extra_cache_config, str) and extra_cache_config.startswith("@")
         if isinstance(extra_cache_config, str):
@@ -704,7 +711,7 @@ class SGLangEngine(RayActor):
                 self.args,
                 server_args_dict,
                 self.rank,
-                external=bool(init_external_kwargs or self.args.rollout_external),
+                external=external,
             )
 
         self.node_rank = server_args_dict["node_rank"]
@@ -717,7 +724,7 @@ class SGLangEngine(RayActor):
         # exist, especially for scaled-out engines whose init() runs concurrently
         # with the training loop.
         self.checkpoint_engine_client = None
-        if self.args.rollout_external or init_external_kwargs:
+        if external:
             if not init_external_kwargs:
                 init_external_kwargs = {"external_engine_need_check_fields": external_engine_need_check_fields}
             self._init_external(server_args_dict, **init_external_kwargs)
@@ -769,7 +776,7 @@ class SGLangEngine(RayActor):
             return response.json()
 
         def _sanity_check_server_args(actual_server_args, expect_server_args):
-            for adapter in model_launch_adapters():
+            for adapter in model_launch_adapters(hook="check_external_server_args"):
                 adapter.check_external_server_args(expect_server_args, actual_server_args)
             for name in external_engine_need_check_fields:
                 expect_value = expect_server_args.get(name)
@@ -2506,7 +2513,7 @@ def _compute_server_args(
             kwargs.pop(key)
 
     if is_policy_engine:
-        for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"]):
+        for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"], hook="configure_policy"):
             adapter.configure_policy(args, kwargs)
 
     return kwargs, external_engine_need_check_fields

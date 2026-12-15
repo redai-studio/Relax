@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
+from types import ModuleType
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional, Tuple, cast
 from uuid import uuid4
 
@@ -246,10 +247,12 @@ def _decode_response_payload(
     token_ids: list[int],
     tools: list[dict[str, Any]],
     parent_state_hash: str,
+    template_adapter: ModuleType | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
-    text = str(tokenizer.decode(token_ids, skip_special_tokens=False))
+    message_ids = template_adapter.response_token_ids(tokenizer, token_ids) if template_adapter else token_ids
+    text = str(tokenizer.decode(message_ids, skip_special_tokens=False))
     if not text:
         raise RuntimeError("Tokenizer decoded non-empty output tokens to empty text")
     reasoning_text: Optional[str] = None
@@ -2812,6 +2815,8 @@ class AgenticSessionShard:
                 tools=tools,
                 chat_template_kwargs=chat_template_kwargs,
                 multimodal_inputs=_multimodal_inputs_from_messages(messages_delta),
+                previous_message=parent.messages_delta[-1] if parent.messages_delta else None,
+                previous_token=parent.rollout_token_delta[-1] if parent.rollout_token_delta else None,
             )
             abort_count = parent.abort_count
             node_tools = None
@@ -3521,6 +3526,7 @@ class AgenticSessionShard:
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
+            template_adapter=getattr(self._generation_backend, "template_adapter", None),
             generation_prompt=forest.nodes_by_hash[ir.parent_state_hash].generation_prompt,
             chat_template_kwargs=(
                 forest.subtree_chat_template_kwargs(ir.parent_state_hash) if self.args.agentic_reasoning_parser else {}
