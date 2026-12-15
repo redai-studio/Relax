@@ -19,7 +19,6 @@ TASK_ARGS=(
     --rm-type openr1mm --skip-eval-before-train
     --num-rollout "${NUM_ROLLOUT:-200}"
     --rollout-batch-size "$ROLLOUT_BATCH_SIZE" --n-samples-per-prompt "$N_SAMPLES_PER_PROMPT"
-    --global-batch-size "$((ROLLOUT_BATCH_SIZE * N_SAMPLES_PER_PROMPT))"
     --rollout-max-prompt-len 2048 --rollout-max-response-len 2048 --rollout-max-context-len 4096
     --rollout-temperature 1.0
     --kl-coef 0 --kl-loss-coef 0 --entropy-coef 0

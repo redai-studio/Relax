@@ -4,7 +4,7 @@ Run the commands from the repository root with a BF16 Hugging Face checkpoint th
 
 ## OpenR1MM on 128 GPUs
 
-Use a running Ray cluster with 16 nodes of eight GPUs each. Set `RAY_ADDRESS` to the GCS address and `RAY_DASHBOARD_ADDRESS` to the Ray Jobs URL. Use absolute paths available on every node. The 48-layer checkpoint must include the vision weights, processor and model code. Set `ROLLOUT_MODEL_DIR` if each rollout host has an identical local copy.
+Use a running Ray cluster with 16 nodes of eight GPUs each. Set `RAY_ADDRESS` to the GCS address and `RAY_DASHBOARD_ADDRESS` to the Ray Jobs URL. Use absolute paths available on every node. The 48-layer checkpoint must include the vision weights, processor and model code. Keep both vision and audio configurations in the checkpoint because SGLang v0.5.21 checks both to enable multimodal inputs. Set `ROLLOUT_MODEL_DIR` if each rollout host has an identical local copy.
 
 The two multimodal recipes train the language model on 64 GPUs with TP2, PP4 and EP16. They freeze the vision encoder and projection. Four TP16 SGLang engines run on the other 64 GPUs. Each rollout produces one optimizer update and the actor sends fresh weights to the engines before the next rollout.
 
@@ -17,6 +17,8 @@ bash examples/models/mimo-v2.6-flash/scripts/run-mimo-v2.6-flash-openr1mm-128xgp
 ```
 
 The default run uses CP1, 2,048 prompt tokens and 2,048 response tokens. It runs 200 updates with 32 prompts and eight completions per prompt. It saves every 50 updates and retains the two most recent checkpoints in `$OUTPUT_DIR`. Use a fresh directory for a new run. For a short run without checkpoint loading or saving, prefix the training command with `NUM_ROLLOUT=2 SAVE_INTERVAL=0`.
+
+Both multimodal scripts derive the global batch size from the final sampling arguments. For example, appending `--n-samples-per-prompt 2` to the OpenR1MM command gives 64 samples per update with the default 32 prompts.
 
 ## 128K agentic RL on 128 GPUs
 

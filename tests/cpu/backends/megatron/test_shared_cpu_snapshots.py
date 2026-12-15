@@ -169,7 +169,6 @@ def test_initial_publication_uses_actor_after_loading_external_role(monkeypatch,
         ref_ckpt_step=None,
         opd_teacher_ckpt_step=None,
     )
-    actor.hf_config = SimpleNamespace(model_type="test-model")
     actor.model, actor.role = [model], "actor"
     monkeypatch.setattr(actor, "_resolve_push_quantization_config", lambda: None)
 

@@ -21,7 +21,7 @@ TASK_ARGS=(
     --agentic-reasoning-parser mimo --agentic-tool-call-parser mimo
     --apply-chat-template-kwargs '{"thinking_mode":"thinking","enable_thinking":true}'
     --num-rollout "${NUM_ROLLOUT:-2}"
-    --rollout-batch-size 64 --n-samples-per-prompt 4 --global-batch-size 256
+    --rollout-batch-size 64 --n-samples-per-prompt 4
     --rollout-temperature 0.8 --rollout-top-p 1.0 --rollout-top-k -1
     --rollout-max-prompt-len 122880 --rollout-max-response-len 8192 --rollout-max-context-len 131072
     --use-rollout-routing-replay

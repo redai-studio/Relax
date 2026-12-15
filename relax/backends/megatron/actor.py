@@ -90,6 +90,7 @@ from relax.utils.megatron_peft_utils import (
 )
 from relax.utils.memory_utils import clear_memory, manual_gc_eval, manual_gc_training, print_memory
 from relax.utils.metrics.metric_utils import compute_rollout_step
+from relax.utils.model_assets import get_model_assets
 from relax.utils.model_source import is_model_source_alias
 from relax.utils.opd.opd_utils import (
     append_managed_opd_teacher_offload_handle,
@@ -749,13 +750,13 @@ class MegatronTrainRayActor(TrainRayActor):
             )
             return
 
-        # MiMo needs Bridge's layer-specific QKV layout even on remote rollout engines.
-        mimo_bridge = (
-            self.args.megatron_to_hf_mode == "bridge" and getattr(self.hf_config, "model_type", None) == "mimo_v2"
+        hf_config = getattr(self, "hf_config", None)
+        use_tensor_update = args.colocate or (
+            args.megatron_to_hf_mode == "bridge"
+            and hf_config is not None
+            and getattr(get_model_assets(hf_config.model_type), "REQUIRES_BRIDGE_WEIGHT_SYNC", False)
         )
-        update_weight_cls = (
-            UpdateWeightFromTensor if self.args.colocate or mimo_bridge else UpdateWeightFromDistributed
-        )
+        update_weight_cls = UpdateWeightFromTensor if use_tensor_update else UpdateWeightFromDistributed
         # Push-side repack uses the effective rollout config: FP8 auto-routes
         # through quantize_params_fp8, a compressed-tensors release through
         # quantize_params_compressed_tensors, an unquantized BF16 dir is passed

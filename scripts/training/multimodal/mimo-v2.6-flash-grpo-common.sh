@@ -43,10 +43,10 @@ TRAIN_CMD=(
     --use-precision-aware-optimizer --calculate-per-token-loss
     --prompt-data "$PROMPT_DATA" --num-steps-per-rollout 1 --rollout-shuffle --balance-data
     --advantage-estimator grpo --eps-clip 0.2 --eps-clip-high 0.28
-    --rollout-num-gpus-per-engine 16 --sglang-pp-size 1 --sglang-mm-enable-dp-encoder
+    --rollout-num-gpus-per-engine 16 --sglang-pp-size 1
     --sglang-router-policy consistent_hashing --sglang-router-request-timeout-secs 1800
     --sglang-watchdog-timeout 3600 --sglang-context-length "$CONTEXT_LENGTH" --sglang-chunked-prefill-size 2048
-    --sglang-json-model-override-args '{"moe_router_dtype":"float32","mimo_enable_audio_encoder":false}'
+    --sglang-json-model-override-args '{"moe_router_dtype":"float32"}'
     --sglang-dtype bfloat16 --sglang-disable-cuda-graph --sglang-mem-fraction-static 0.85
     "${TASK_ARGS[@]}"
     "$@"
@@ -64,12 +64,19 @@ if [[ "${RELAX_ENTRYPOINT_MODE:-}" == local ]]; then
     exit 1
 fi
 export RAY_API_SERVER_ADDRESS=${RAY_API_SERVER_ADDRESS:-${RAY_DASHBOARD_ADDRESS:-}}
-if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" && -n "${RAY_ADDRESS:-}" ]]; then
+if [[ "${RELAX_ENTRYPOINT_MODE:-}" == spmd-multinode ]]; then
+    # The SPMD entrypoint submits from the head it just started.
+    export RAY_API_SERVER_ADDRESS=${RAY_API_SERVER_ADDRESS:-http://127.0.0.1:8265}
+elif [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
+    # Set up the worker runtime even for dashboard-only submissions.
+    if [[ -z "${RAY_API_SERVER_ADDRESS:-}${RAY_JOBS_ADDRESS:-}" ]]; then
+        echo "Set RAY_DASHBOARD_ADDRESS or use scripts/entrypoint/spmd-multinode.sh." >&2
+        exit 1
+    fi
     export RELAX_SKIP_CLUSTER_CLEANUP=${RELAX_SKIP_CLUSTER_CLEANUP:-1}
     exec bash "$SCRIPTS_DIR/entrypoint/ray-job.sh" "${BASH_SOURCE[1]}" "$HF_CHECKPOINT" "$PROMPT_DATA" "$SAVE_DIR" "$@"
 fi
-RUNTIME_ENV_JSON=${RUNTIME_ENV_JSON:-'{}'}
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
-    --address="${RAY_API_SERVER_ADDRESS:?set RAY_ADDRESS and RAY_DASHBOARD_ADDRESS}" \
+    --address="${RAY_API_SERVER_ADDRESS:?set RAY_DASHBOARD_ADDRESS}" \
     ${WORKING_DIR:+--working-dir "$WORKING_DIR"} \
-    --runtime-env-json="$RUNTIME_ENV_JSON" -- "${TRAIN_CMD[@]}"
+    --runtime-env-json="${RUNTIME_ENV_JSON:?missing Ray entrypoint runtime environment}" -- "${TRAIN_CMD[@]}"
