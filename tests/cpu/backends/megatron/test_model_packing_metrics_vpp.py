@@ -152,3 +152,54 @@ def test_train_one_step_counts_each_logical_microbatch_once(
     assert metrics["num_microbatches_mean"] == num_microbatches
     assert metrics["pack_tokens_mean"] == 8
     assert metrics["pack_tokens_max"] == 8
+
+
+def test_vpp_critic_output_chunk_skips_sampling_references(monkeypatch):
+    from relax.backends.megatron import data
+    from relax.backends.megatron import model as model_module
+    from relax.distributed import replay_manager
+    from relax.distributed.replay_manager import ReplayConfig
+    from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
+
+    args = Namespace(
+        advantage_estimator="grpo",
+        loss_type="value_loss",
+        use_rollout_sampling_replay=True,
+        use_rollout_indexer_replay=False,
+        custom_megatron_before_train_step_hook_path=None,
+        enable_mtp_training=False,
+        use_dynamic_batch_size=False,
+        seq_length=8,
+        micro_batch_size=1,
+        decoder_seq_length=None,
+        mtp_only_training=False,
+        use_opd=False,
+        data_pad_size_multiplier=1,
+        qkv_format="thd",
+        allgather_cp=False,
+    )
+    monkeypatch.setattr(model_module, "get_args", lambda: args)
+    monkeypatch.setattr(data, "get_args", lambda: args)
+    monkeypatch.setattr(replay_manager.replay_data_manager, "config", ReplayConfig(delivery="reference"))
+    first = _FakeModel()
+    first.role = "critic"
+    last = SimpleNamespace(post_process=True, zero_grad_buffer=lambda: None)
+    iterator = data.DataIterator({}, micro_batch_size=1)
+
+    class BatchRequested(Exception):
+        pass
+
+    def get_next(keys):
+        assert set(keys).isdisjoint((*SAMPLING_MASK_FIELDS, "rollout_replay_refs", "sampling_replay_partition"))
+        raise BatchRequested
+
+    monkeypatch.setattr(iterator, "get_next", get_next)
+
+    def schedule(*, forward_step_func, model, **kwargs):
+        forward_step_func(iterator, model[-1])
+
+    monkeypatch.setattr(model_module, "get_forward_backward_func", lambda: schedule)
+    with pytest.raises(BatchRequested):
+        model_module.train_one_step(
+            args, 0, 0, [iterator, iterator], [first, last], _FakeOptimizer(), _FakeScheduler(), 1, 1
+        )

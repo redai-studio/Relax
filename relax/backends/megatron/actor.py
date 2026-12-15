@@ -592,9 +592,11 @@ class MegatronTrainRayActor(TrainRayActor):
 
         if self.args.vocab_size is None:
             self.args.vocab_size = self.tokenizer.vocab_size
+        text_config = getattr(self.hf_config, "text_config", self.hf_config)
         if self.args.advantage_estimator == "score_centering":
-            text_config = getattr(self.hf_config, "text_config", self.hf_config)
             self.args.score_centering_vocab_size = text_config.vocab_size
+        if self.args.use_rollout_sampling_replay:
+            self.args.sampling_replay_vocab_size = text_config.vocab_size
         self._init_weight_management(
             with_ref=with_ref,
             with_opd_teacher=with_opd_teacher,
@@ -1384,7 +1386,12 @@ class MegatronTrainRayActor(TrainRayActor):
             vision = native_vision_forward()
         with timer(f"{store_prefix}log_probs"), vision:
             log_prob_func = get_log_probs_and_entropy
-            if collect_topk:
+            use_sampling_replay = self.args.use_rollout_sampling_replay and store_prefix == ""
+            if use_sampling_replay and collect_topk:
+                raise ValueError("Sampling Replay cannot be used with collect_topk.")
+            if use_sampling_replay:
+                log_prob_func = partial(log_prob_func, use_rollout_sampling_replay=True)
+            elif collect_topk:
                 log_prob_func = partial(log_prob_func, with_topk=True, topk_k=self.args.opd_log_prob_top_k)
             return forward_only(
                 log_prob_func,
@@ -2373,8 +2380,8 @@ class MegatronTrainRayActor(TrainRayActor):
         data_fields = ["tokens", "total_lengths", "response_lengths", "loss_masks", "rollout_log_probs"]
         if self.args.multimodal_keys is not None:
             data_fields.append("multimodal_train_inputs")
-        if self.args.use_rollout_routing_replay:
-            data_fields = replay_data_manager.register_consumer({"moe"}).fields(data_fields)
+        if kinds := rollout_kinds(self.args) & {"moe", "sampling"}:
+            data_fields = replay_data_manager.register_consumer(kinds).fields(data_fields)
 
         self._compute_log_probs_from_queue(
             rollout_id, "actor_log_probs", "", data_fields, routing_replay=self.args.use_rollout_routing_replay
@@ -3241,6 +3248,29 @@ class MegatronTrainRayActor(TrainRayActor):
             lock_acquired = True
             # Every PP source must select recipients after rank 0 owns the sync lock.
             dist.barrier(group=get_gloo_group())
+            state_name = getattr(self.args, "_genrm_rollout_state_name", None)
+            judge_epoch = None
+            judge_state = None
+            judge_recipients = set()
+            if state_name is not None and not actor_fwd_only:
+                from relax.distributed.ray.judge_weight_state import get_judge_weight_state
+                from relax.engine.lora_versions.training import run_on_training_rank_zero
+
+                def begin_judge_publication() -> int:
+                    nonlocal judge_state, judge_recipients
+                    judge_state = get_judge_weight_state(state_name)
+                    timeout = self.args.rollout_http_timeout
+                    epoch = ray.get(judge_state.begin_update.remote(), timeout=timeout)
+                    engines, *_ = ray.get(
+                        self.rollout_manager.get_rollout_engines_and_lock.remote(),
+                        timeout=timeout,
+                    )
+                    if not engines or any(engine is None for engine in engines):
+                        raise RuntimeError("Rollout Judge requires a complete policy engine set")
+                    judge_recipients = {engine._actor_id.hex() for engine in engines}
+                    return epoch
+
+                judge_epoch = run_on_training_rank_zero(begin_judge_publication, phase="Rollout Judge pause")
             if not rollout_only:
                 run(self.checkpoint_engine_client.init_process_groups_for_actor_fwd_ref(rollout_id))
             sync_options = {}
@@ -3249,7 +3279,12 @@ class MegatronTrainRayActor(TrainRayActor):
             synced_actor_ids = run(
                 self.checkpoint_engine_client.update_weights_for_rollout(rollout_only, actor_fwd_only, **sync_options)
             )
-            if not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0 and synced_actor_ids:
+            if (
+                judge_epoch is None
+                and not actor_fwd_only
+                and dist.get_rank(group=get_gloo_group()) == 0
+                and synced_actor_ids
+            ):
                 try:
                     ray.get(
                         self.rollout_manager.register_recovered_engines.remote(synced_actor_ids),
@@ -3259,6 +3294,21 @@ class MegatronTrainRayActor(TrainRayActor):
                     # Publication is unconfirmed; retry after the next successful
                     # sync without stranding other ranks at their barrier.
                     logger.exception("Recovered engine Router publication failed; will retry after weight sync")
+            if judge_epoch is not None:
+
+                def finish_judge_publication() -> None:
+                    timeout = self.args.rollout_http_timeout
+                    if synced_actor_ids:
+                        ray.get(
+                            self.rollout_manager.register_recovered_engines.remote(synced_actor_ids), timeout=timeout
+                        )
+                    version = self.checkpoint_engine_client.rollout_weight_version
+                    ray.get(
+                        judge_state.publish.remote(judge_epoch, version, judge_recipients, synced_actor_ids),
+                        timeout=timeout,
+                    )
+
+                run_on_training_rank_zero(finish_judge_publication, phase="Rollout Judge weight publication")
         finally:
             if managed:
 

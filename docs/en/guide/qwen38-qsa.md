@@ -209,9 +209,9 @@ These links identify repository implementations; function names above identify t
 - [Mixed entry and geometry][mixed]; [Grouped composition][mixed-dispatch]; [NV adapter][nv]; [TP selector][tp-selector]; [selector postprocessing][select].
 - [CP/replay][cp]; [routed QKV][routed]; [attention retention][retain]; [HybridEP preflight][hybrid]; [shared model defaults][model-script].
 
-[native]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20260915-4a4de8657.patch
-[integration]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20260915-4a4de8657.patch
-[projection]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20260915-4a4de8657.patch
+[native]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20261118-f78809f6d.patch
+[integration]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20261118-f78809f6d.patch
+[projection]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20261118-f78809f6d.patch
 [docker]: https://github.com/redai-studio/Relax/blob/main/docker/Dockerfile.cu13
 [env]: https://github.com/redai-studio/Relax/blob/main/relax/utils/env.py
 [dispatch]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_dispatch.py
@@ -360,6 +360,38 @@ Compare Actor throughput using **sum of logical training tokens / sum of Actor t
 The 32-GPU HybridEP preflight supports TP1/PP2/EP8/ETP1 with CP8 or CP16. This requires QSA CP, the mixed community backend, and the CuTe long backend to be explicitly enabled. Physical EP membership, hostname, and accessible NVLink-domain checks still apply.
 
 With CP16, GDN can have three local V heads. The CUDA13 image applies a FlashQLA chunk64 cumsum head-alignment patch to avoid compilation failure for this shape. It does not change the training configuration or enable an optimization policy.
+
+## Sharded PLE training with TP4 and static CP
+
+Set `RELAX_QWEN38_PLE_SHARDED=1` in the training worker environment to run the PLE projections, gate and convolution on local token rows. Use BF16, TP4 with sequence parallelism, static CP, and THD packing. The CP size is not restricted to 2. With CP greater than 1, use per-document zigzag packing and physical document lengths divisible by `2 * CP`. CP1 preserves the original token order and allows odd document lengths. The complete physical pack length must be divisible by `TP * CP` in both cases. Use the Megatron patch shipped with this revision. Keep `QWEN38_PLE_INPUT_HALO_CP` and `RELAX_QWEN38_PLE_STREAMED` disabled. The option defaults to `0`.
+
+Each convolution exchanges its boundary activations. The projections, normalization weights and convolution remain trainable. Sharding changes the order of floating-point gradient accumulation, so the backward pass can differ at the bit level.
+
+### Qwen4 multimodal SFT on 64 GPUs
+
+Use [`run-qwen4-35B-A3B-64xh800.sh`](../../../scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh) from the head of an existing eight-node, eight-GPU-per-node Ray cluster. All workers need the same code, HF model, data/media paths and persistent output storage. Use the CUDA 13 Hopper runtime with compatible TE/DeepEP packages and this revision's patched Megatron (Bridge `137121984`, Core `f78809f6d`), including `PerLayerEmbedding.prepare_sharded`. Updating Relax alone does not patch an older image.
+
+From the repository root, replace the example paths and Jobs HTTP URL:
+
+```bash
+MODEL_DIR=/path/to/Qwen4-35B-A3B DATA_DIR=/path/to/train.jsonl SAVE_DIR=/path/to/checkpoints EXP_NAME=qwen4-sft-my-data-3ep NUM_STEPS=557 SCHEDULER_STEPS=557 MEGATRON=/path/to/image-patched/Megatron-LM RAY_JOBS_ADDRESS=http://ray-head:8265 bash scripts/training/sft/run-qwen4-35B-A3B-64xh800.sh
+```
+
+`MODEL_DIR` points directly to the initial HF checkpoint. `DATA_DIR` is a JSONL file or a directory containing `train.jsonl`, with `messages`, optional `tools`, and `images`. The recipe preserves thinking content, disables thinking generation, errors on invalid media and skips oversized samples. See [SFT training](./sft-training.md) for data semantics.
+
+| Recipe setting | Value |
+| --- | --- |
+| Parallelism and batch | DP8 / TP4 / PP1 / CP2 / EP8 / ETP1, static zigzag THD with SP; GBS 512, MBS 1; 32,768 tokens per CP rank, logical pack budget 65,536 |
+| Frozen weights | Vision, vision projection, QSA indexer and CPU PLE lookup; PLE projections, norms and convolution remain trainable |
+| Compute | Sharded PLE, `triton_v2` QSA, selective logits; Flex + DeepEP, CUTLASS grouped GEMM; full/uniform/one-layer recompute; shared-expert overlap off |
+| MTP and optimizer | One MTP layer, scale 0.1, no detach; GPU Adam with 512 MiB CPU state-offload chunks; cosine LR 1e-5 to 1e-6, warmup fraction 0.05 |
+| Save and evaluation | Native save every 50 updates, retain two and save at completion; 512 held-out samples, evaluation every 100 updates |
+
+This recipe performs no explicit MoE warmup; first steps can include compilation and autotuning. It sets `RELAX_MEGATRON_SCOPED_ATEN_NO_FILL=1` to enable strict ATen mode and disable uninitialized-memory fill only during the Megatron training forward/backward schedule and gradient finalization. The backend restores both settings before Adam, including on failure; evaluation is outside the scope. The flag defaults to `0`, preserving other recipes' settings. This does not guarantee deterministic custom kernels. No custom training hook is required. Profiling and record-function tags are off.
+
+`--num-epoch 3` sets the data budget. `NUM_STEPS` is the total target, not additional updates on restart; 557 is appropriate only for 95,068 training rows at GBS 512 with the partial last batch dropped. `SCHEDULER_STEPS` fixes the LR horizon, and `NUM_STEPS` defaults to it. For a short probe, set a smaller `NUM_STEPS` and keep the intended full-run horizon. Resume with the same dataset, model, `SAVE_DIR`, `EXP_NAME`, total target and horizon. Load/save use `${SAVE_DIR}/${EXP_NAME}/native`; a new experiment without a valid native checkpoint initializes from HF. Use a distinct experiment for another dataset, verify checkpoint/cursor pairing, and do not pass `--finetune`, `--no-load-optim`, or another dataset's `--load`.
+
+The script initializes `ray-job.sh`, binds imports to its checkout and skips cluster-wide cleanup; it does not free other jobs' GPUs. It blocks and follows logs by default. Set `RAY_NO_WAIT=1` for asynchronous submission (`0` is also nonempty), or prefix with `DRY_RUN=1` to print configuration without contacting Ray. Each launch gets a new submission ID and ClearML task. ClearML project `Relax/sft/qwen4`, metrics and TensorBoard are enabled; logs live under `${SAVE_DIR}/${EXP_NAME}`. `PROJECT_NAME`, `USE_CLEARML`, `SAVE_INTERVAL`, `MAX_ACTOR_CKPT_TO_KEEP` and `EVAL_INTERVAL` can be overridden. Compare input tokens/s/GPU on the same update window, distinguishing actor time from end-to-end time.
 
 ## Local computation for frozen PLE
 

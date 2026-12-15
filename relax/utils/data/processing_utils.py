@@ -19,6 +19,7 @@ import soundfile as sf
 import torch
 from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerBase, ProcessorMixin
 
+from relax.utils.data.minimax import is_minimax_processor
 from relax.utils.logging_utils import get_logger
 from relax.utils.model_assets import get_local_model_assets
 
@@ -419,7 +420,11 @@ def load_processor(name_or_path: str, **kwargs):
 
     # If HF returned a tokenizer, discard it.
     if isinstance(proc, PreTrainedTokenizerBase) or not isinstance(proc, ProcessorMixin):
-        proc = None
+        return None
+
+    # MiniMax's pretrained patch projection remains FP32 in BF16 training.
+    if is_minimax_processor(proc):
+        proc._relax_keep_fp32_image_pixels = True
 
     return proc
 

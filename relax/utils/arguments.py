@@ -30,6 +30,7 @@ from relax.utils.opd.opd_utils import (
     validate_managed_opd_teacher_colocate_args,
     validate_opd_args,
 )
+from relax.utils.sampling_replay import validate_sampling_replay_args
 from relax.utils.training.eval_config import (
     EvalDatasetConfig,
     build_eval_dataset_configs,
@@ -1822,6 +1823,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--agentic-session-shard-count",
+                type=int,
+                default=None,
+                help=(
+                    "SessionShard and Serve replica count. When set, requires exactly one Shard per alive GPU "
+                    "worker and verifies node coverage. If unset, preserves the legacy 16-Shard SPREAD placement."
+                ),
+            )
+            parser.add_argument(
                 "--agentic-runtime-groups",
                 type=int,
                 default=None,
@@ -2360,6 +2370,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="The rollout routing replay technique from https://arxiv.org/abs/2510.11370",
             )
             parser.add_argument(
+                "--use-rollout-sampling-replay",
+                action="store_true",
+                help="Replay SGLang's truncated sampling support when scoring tokens with the Megatron actor.",
+            )
+            parser.add_argument(
                 "--use-rollout-indexer-replay",
                 action="store_true",
                 default=False,
@@ -2811,6 +2826,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
               top_k (int, -1) — top-k sampling (-1 disables)
               max_response_len (int, 4096) — maximum response length
             """
+            parser.add_argument(
+                "--genrm-backend",
+                choices=("model", "rollout"),
+                default="model",
+                help="Use a dedicated GenRM model or reuse the fully-async Rollout model.",
+            )
             parser.add_argument(
                 "--genrm-model-path",
                 type=str,
@@ -3384,6 +3405,18 @@ def _resolve_genrm_instances(args) -> dict:
     ``sampling_config``.
     """
     instances = args.genrm_instances
+    if getattr(args, "genrm_backend", "model") == "rollout":
+        if instances is not None or args.genrm_model_path is not None or args.genrm_engine_config is not None:
+            raise ValueError("--genrm-backend rollout cannot configure a dedicated GenRM engine.")
+        if not args.fully_async or args.hybrid or args.train_backend != "megatron":
+            raise ValueError("--genrm-backend rollout requires pure fully-async Megatron training.")
+        if args.rollout_external or args.debug_train_only or args.debug_rollout_only:
+            raise ValueError("--genrm-backend rollout requires managed training and Rollout services.")
+        if args.lora_rank > 0 and args.lora_adapter_mode:
+            raise ValueError("--genrm-backend rollout requires merged weights when training with LoRA.")
+        args._genrm_rollout_state_name = f"rollout-judge-{uuid.uuid4().hex}"
+        args.genrm_num_gpus = 0
+        return {}
     if instances is not None:
         if not isinstance(instances, dict) or not instances:
             raise ValueError("--genrm-instances must be a non-empty JSON object.")
@@ -3436,6 +3469,11 @@ def _resolve_genrm_instances(args) -> dict:
 
 def _validate_genrm_resource_config(args, instance_specs: dict) -> None:
     """Require the GenRM placement-group budget to match all instances."""
+    if getattr(args, "genrm_backend", "model") == "rollout":
+        resource = (args.resource or {}).get("genrm")
+        if resource is None or tuple(resource) != (1, 0):
+            raise ValueError("--genrm-backend rollout requires --resource['genrm'] = [1, 0].")
+        return
     if not instance_specs:
         return
     resource = args.resource or {}
@@ -3706,6 +3744,9 @@ def _validate_agentic_rollout_args(args) -> None:
             raise ValueError(f"--agent-env entry must include a non-empty key, got {item!r}.")
         if key.startswith("RELAX_"):
             raise ValueError(f"--agent-env does not allow reserved key {key!r}.")
+    shard_count = getattr(args, "agentic_session_shard_count", None)
+    if shard_count is not None and shard_count <= 0:
+        raise ValueError("--agentic-session-shard-count must be > 0.")
     runtime_groups = args.agentic_runtime_groups
     if runtime_groups is not None:
         prepare_groups = args.agentic_prepare_groups
@@ -4173,6 +4214,7 @@ def apply_custom_config_overrides(args) -> None:
     # Check before normalization, as on the CLI path: conflicting coefficients
     # must not become valid merely because sync PPO later disables reward KL.
     validate_kl_coefficients(args)
+    validate_sampling_replay_args(args)
 
     if is_offline_mode(args):
         return
@@ -4538,6 +4580,7 @@ def relax_validate_args(args):
         )
 
     validate_kl_coefficients(args)
+    validate_sampling_replay_args(args)
 
     _validate_reinforce_plus_plus_args(args, is_offline)
 

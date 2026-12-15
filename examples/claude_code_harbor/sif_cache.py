@@ -312,7 +312,7 @@ def build(work: Path, executable: str, reference: str, parent_pid: int) -> None:
                 shutil.rmtree(work)
 
 
-def _visible_cpus(cpu_limit: float, allowed: set[int], identity: str) -> set[int]:
+def select_visible_cpus(cpu_limit: float, allowed: set[int], identity: str) -> set[int]:
     """Spread task affinity within the caller's mask; CPU quota still owns
     usage."""
     if not math.isfinite(cpu_limit) or cpu_limit <= 0 or not allowed:
@@ -487,12 +487,19 @@ def run_supervised(parent_pid: int, command: list[str]) -> None:
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     _enable_child_subreaper()
-    if "--cpus" in command:
+    if "--cpuset-cpus" in command:
+        # Harbor passes an explicit list of CPU IDs. Keep the supervisor and
+        # container on the same CPUs even when there is no Session ID.
+        cpus = {int(cpu) for cpu in command[command.index("--cpuset-cpus") + 1].split(",")}
+        if not cpus <= os.sched_getaffinity(0):
+            raise ValueError("Sandbox CPU set exceeds the supervisor's inherited affinity")
+        os.sched_setaffinity(0, cpus)
+    elif "--cpus" in command:
         # This is the dedicated supervisor, never the Ray actor or agent process.
         # A quota alone leaves Node/Jest seeing all host CPUs and spawning hundreds of workers.
         cpu_limit = float(command[command.index("--cpus") + 1])
         identity = os.environ.get("RELAX_SESSION_ID", str(os.getpid()))
-        os.sched_setaffinity(0, _visible_cpus(cpu_limit, os.sched_getaffinity(0), identity))
+        os.sched_setaffinity(0, select_visible_cpus(cpu_limit, os.sched_getaffinity(0), identity))
     process = subprocess.Popen(command, start_new_session=True)
     parent_exited = False
     try:

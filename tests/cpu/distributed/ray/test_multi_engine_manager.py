@@ -69,6 +69,7 @@ class _FakeManager(MultiEngineManager):
             num_slots=num_slots,
             nodes_per_engine=nodes_per_engine,
             engine_actor_cls=_FakeEngineActorCls,
+            startup_timeout_s=1800,
             log_prefix=log_prefix,
         )
 
@@ -100,7 +101,7 @@ def _patch_ray(monkeypatch):
 
     created: list[_FakeEngine] = []
     killed: list[_FakeEngine] = []
-    state = SimpleNamespace(created=created, killed=killed, fail_create_rank=None)
+    state = SimpleNamespace(created=created, killed=killed, fail_create_rank=None, init_timeouts=[])
 
     def fake_remote(cls):
         if cls is not _FakeEngineActorCls:
@@ -124,6 +125,8 @@ def _patch_ray(monkeypatch):
 
     def fake_get(handle_or_list, timeout=None):
         if isinstance(handle_or_list, list):
+            if handle_or_list and all(method == "init" for _, method in handle_or_list):
+                state.init_timeouts.append(timeout)
             return [fake_get(h) for h in handle_or_list]
         engine, method = handle_or_list
         if method in engine.dead_methods:
@@ -217,6 +220,7 @@ def test_recover_rebuilds_only_the_dead_slot(_patch_ray):
     rebuilt = manager.recover()
 
     assert rebuilt == {0}
+    assert _patch_ray.init_timeouts == [1800, 900]  # cold start, then recovery
     assert manager.all_engines[0] is not None
     assert manager.all_engines[0] is not original_engine_1
     assert manager.all_engines[1] is original_engine_1  # untouched

@@ -91,6 +91,8 @@ def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring):
             accessed_indices.append(idx)
             sample = _sample([("user", f"q{idx}", False), ("assistant", f"a{idx}", True)])
             sample.metadata["row_index"] = idx
+            if not canonical_samples:
+                sample.metadata["apply_chat_template_kwargs"] = {"thinking_mode": "chat", "reasoning_effort": "none"}
             canonical_samples.append(sample)
             return sample
 
@@ -98,12 +100,15 @@ def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring):
             pass
 
     class _FakeTokenizer:
-        def apply_chat_template(self, messages, **kwargs):  # noqa: ARG002
-            return messages[-1]["content"]
+        def apply_chat_template(
+            self, messages, *, tools, tokenize, add_generation_prompt, enable_thinking, reasoning_effort
+        ):
+            assert add_generation_prompt and not tokenize
+            return f"{messages[-1]['content']} {reasoning_effort}" + (" <think>" if enable_thinking else "")
 
         def encode(self, prompt, *, add_special_tokens):
             assert not add_special_tokens
-            return [100, int(prompt.removeprefix("q"))]
+            return [100, int(prompt.split()[0].removeprefix("q"))]
 
     monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *args, **kwargs: _FakeTokenizer())
     monkeypatch.setattr("relax.engine.sft.dataset.streaming.SFTStreamingDataset", _FakeDataset)
@@ -121,6 +126,11 @@ def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring):
         metadata_key="metadata",
         tool_key=None,
         system_prompt=None,
+        apply_chat_template_kwargs={
+            "enable_thinking": True,
+            "reasoning_effort": "low",
+            "add_generation_prompt": False,
+        },
     )
 
     samples = [] if scoring else None
@@ -129,12 +139,14 @@ def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring):
 
     assert accessed_indices == list(expected_eval_indices)
     assert [reference for _, reference, _ in rendered] == [f"a{idx}" for idx in expected_eval_indices]
+    expected_prompts = [f"q{expected_eval_indices[0]} none", f"q{expected_eval_indices[1]} low <think>"]
+    assert [prompt for prompt, _, _ in rendered] == expected_prompts
     if scoring:
         for position, (sample, canonical, idx) in enumerate(
             zip(samples, canonical_samples, expected_eval_indices, strict=True)
         ):
             assert sample.index == sample.group_index == position
-            assert sample.prompt == f"q{idx}"
+            assert sample.prompt == expected_prompts[position]
             assert sample.label == f"a{idx}"
             assert sample.tokens == [100, idx]
             assert sample.response_length == 0
@@ -173,7 +185,7 @@ def glm_flash_eval_config(monkeypatch, tmp_path):
         "override": {
             "chat_template_kwargs": {"enable_thinking": False},
             "apply_chat_template_kwargs": {
-                "enable_thinking": True,
+                "thinking_mode": "thinking",
                 "add_generation_prompt": False,
                 "continue_final_message": True,
             },
