@@ -679,7 +679,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
              partition.clear_data(global_indexes_to_clear, clear_consumption)
  
              # Release the specific indexes from index manager
-@@ -1911,6 +2091,10 @@ class TransferQueueController:
+@@ -1911,7 +2091,14 @@ class TransferQueueController:
              metadata: BatchMeta of the requested keys
          """
  
@@ -688,26 +688,48 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +
 +    def _kv_retrieve_meta_unlocked(self, keys: list[str], partition_id: str, create: bool) -> BatchMeta:
          logger.debug(f"[{self.controller_id}] Retrieve keys {keys} in partition {partition_id}")
++        replay_create = create and partition_id.startswith("__replay_body__:")
++        if replay_create and len(set(keys)) != len(keys):
++            raise InsertReplayError("Replay body keys must be unique within a write")
  
          # Ensure partition exists
-@@ -1967,7 +2151,15 @@ class TransferQueueController:
+         partition = self._get_partition(partition_id)
+@@ -1931,2 +2118,16 @@ class TransferQueueController:
+         none_indexes = [idx for idx, value in enumerate(global_indexes) if value is None]
++        # Socket retries may arrive after the writer has received its ticket or committed.
++        # Reject overlaps before allocating any missing keys. Only an exact live batch can retry.
++        receipt = None
++        if replay_create and len(none_indexes) < len(keys):
++            receipts = getattr(partition, "replay_update_receipts", {})
++            receipt = next((receipts[idx] for idx in global_indexes if idx is not None and idx in receipts), None)
++            if receipt is not None and (
++                receipt.indexes != tuple(global_indexes)
++                or any(
++                    receipts.get(idx) is not receipt or idx not in partition.global_indexes for idx in receipt.indexes
++                )
++            ):
++                raise InsertReplayError("Replay body write overlaps a different allocation")
++
+         if len(none_indexes) > 0:
+@@ -1967,7 +2168,16 @@ class TransferQueueController:
              if col_idx < len(col_mask) and col_mask[col_idx]:
                  data_fields.append(field_name)
  
 -        return self.generate_batch_meta(partition_id, verified_global_indexes, data_fields, mode="force_fetch")
 +        metadata = self.generate_batch_meta(partition_id, verified_global_indexes, data_fields, mode="force_fetch")
-+        if create and verified_global_indexes and partition_id.startswith("__replay_body__:"):
-+            if not hasattr(partition, "replay_update_receipts"):  # Checkpoints before ACK recovery.
-+                partition.replay_update_receipts = {}
-+            receipt = ReplayUpdateReceipt(uuid4().hex, tuple(verified_global_indexes))
-+            for idx in verified_global_indexes:
-+                partition.replay_update_receipts[idx] = receipt
++        if replay_create and verified_global_indexes:
++            if receipt is None:
++                if not hasattr(partition, "replay_update_receipts"):  # Checkpoints before ACK recovery.
++                    partition.replay_update_receipts = {}
++                receipt = ReplayUpdateReceipt(uuid4().hex, tuple(verified_global_indexes))
++                for idx in verified_global_indexes:
++                    partition.replay_update_receipts[idx] = receipt
 +            metadata.extra_info["replay_update_id"] = receipt.update_id
 +        return metadata
  
      def kv_retrieve_keys(
          self,
-@@ -2127,22 +2319,29 @@ class TransferQueueController:
+@@ -2127,22 +2337,29 @@ class TransferQueueController:
                  with monitor.measure(op_type="GET_META"):
                      params = request_msg.body
  
@@ -748,7 +770,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
                      )
  
              elif request_msg.request_type == ZMQRequestType.NOTIFY_DATA_UPDATE:
-@@ -2151,15 +2350,22 @@ class TransferQueueController:
+@@ -2151,15 +2368,22 @@ class TransferQueueController:
                      partition_id = message_data.get("partition_id")
                      global_indexes = message_data.get("global_indexes", [])
  
@@ -780,7 +802,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
                          if self._metrics is not None:
                              self._metrics.record_samples("NOTIFY_DATA_UPDATE", len(global_indexes))
                          logger.debug(f"[{self.controller_id}]: Updated production status for partition {partition_id}")
-@@ -2173,6 +2379,7 @@ class TransferQueueController:
+@@ -2173,6 +2397,7 @@ class TransferQueueController:
                              "controller_id": self.controller_id,
                              "partition_id": partition_id,
                              "success": success,
@@ -788,7 +810,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
                          },
                      )
  
-@@ -2382,12 +2589,18 @@ class TransferQueueController:
+@@ -2382,12 +2607,18 @@ class TransferQueueController:
                      partition_id = params["partition_id"]
                      create = params["create"]
  
@@ -809,7 +831,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
                      )
  
              elif request_msg.request_type == ZMQRequestType.KV_RETRIEVE_KEYS:
-@@ -2485,17 +2698,21 @@ class TransferQueueController:
+@@ -2485,17 +2716,21 @@ class TransferQueueController:
              Exception: If serialization or file I/O fails.
          """
          try:
@@ -842,7 +864,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
              with open(path, "wb") as f:
                  pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
              logger.info(f"[{self.controller_id}]: dumped to {path}")
-@@ -2515,16 +2732,27 @@ class TransferQueueController:
+@@ -2515,16 +2750,27 @@ class TransferQueueController:
              with open(path, "rb") as f:
                  state = pickle.load(f)
  

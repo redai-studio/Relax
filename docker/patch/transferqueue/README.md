@@ -10,6 +10,9 @@ this version, applied once with zero fuzz:
 - Preserve the existing sequence-length sampler assignment transform.
 - Reuse one logical insert ID across client socket retries, returning the original
   indices after a lost reply. Reusing an ID with different arguments is rejected.
+- Reuse the replay write ticket and its ACK state when a retried KV create
+  names the same live batch in the same order. Reject overlapping writes
+  before allocating new rows. Reclaimed rows require a fresh ticket.
 - Preserve completed tasks' drain status after partition cleanup, including across
   checkpoints. Unknown/future partitions and unfinished tasks stay incomplete.
 - Return empty metadata immediately for empty token-budget polling requests, so
@@ -61,7 +64,7 @@ TQ_BUILD_PYTHON=/path/to/build-venv/bin/python \
 
 The environment needs `build`, `setuptools` and `wheel`. The script verifies
 the archive, patch and baseline source hashes, applies the single patch, and builds
-`0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4`. It verifies the wheel RECORD and
+`0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4.replayack2`. It verifies the wheel RECORD and
 packaged source hashes, includes `_relax_build.json`, and emits a build receipt.
 Optional second and third arguments provide the patch and a downloaded archive.
 

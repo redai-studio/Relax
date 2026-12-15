@@ -44,6 +44,53 @@ def test_insert_retry_returns_original_allocation(controller_factory):
     assert controller.partitions["train"].actual_sample_count == 1
 
 
+def test_replay_create_retry_preserves_pending_and_committed_updates(controller_factory):
+    import torch
+
+    controller = controller_factory()
+    partition = "__replay_body__:run"
+    keys = ["layer-0", "layer-1"]
+    first = controller.kv_retrieve_meta(keys, partition, create=True)
+    update = {
+        "partition_id": partition,
+        "global_indexes": first.global_indexes,
+        "replay_update_id": first.extra_info["replay_update_id"],
+        "field_schema": {
+            "replay_body": {"dtype": torch.uint8, "shape": (2,), "is_nested": False, "is_non_tensor": False}
+        },
+    }
+
+    # A timed-out socket's create can arrive after the retry returned its ticket.
+    controller.kv_retrieve_meta(keys, partition, create=True)
+    assert controller._replay_update_status(update) == (True, False, True)
+    # A lost ACK must still be recoverable after a late create, without a second mutation.
+    retry = controller.kv_retrieve_meta(keys, partition, create=True)
+    assert retry.extra_info["replay_update_id"] == update["replay_update_id"]
+    assert controller._replay_update_status({**update, "replay_status_only": True}) == (True, False, False)
+    assert controller._replay_update_status(update) == (True, False, False)
+
+    controller.clear_meta(first.global_indexes, first.partition_ids)
+    replacement = controller.kv_retrieve_meta(keys, partition, create=True)
+    assert replacement.extra_info["replay_update_id"] != update["replay_update_id"]
+    assert controller._replay_update_status(update) == (False, False, False)
+    assert not controller.kv_retrieve_meta(keys, partition).is_ready
+
+
+def test_replay_create_rejects_conflicts_before_allocating_or_replacing_tickets(controller_factory):
+    from transfer_queue.controller import InsertReplayError
+
+    controller = controller_factory()
+    partition = "__replay_body__:run"
+    keys = ["layer-0", "layer-1"]
+    first = controller.kv_retrieve_meta(keys, partition, create=True)
+    for conflict in (["new", "new"], ["new", "layer-1"], list(reversed(keys))):
+        with pytest.raises(InsertReplayError):
+            controller.kv_retrieve_meta(conflict, partition, create=True)
+    assert controller.kv_retrieve_meta(["new"], partition).size == 0
+    retry = controller.kv_retrieve_meta(keys, partition, create=True)
+    assert retry.extra_info["replay_update_id"] == first.extra_info["replay_update_id"]
+
+
 def test_completed_partition_retains_terminal_state_and_rejects_old_insert(controller_factory, tmp_path):
     import torch
 
