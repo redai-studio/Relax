@@ -112,8 +112,8 @@ Relax 中的 Score Centering 实现采用定宽候选表示，需要传递候选
 **Sampling Replay 现已在 Relax 的公开功能分支中提供。欢迎社区体验、反馈并参与贡献。**
 
 - **GitHub：** [Relax: An Asynchronous Reinforcement Learning Engine for Omni-Modal Post-Training at Scale](https://github.com/redai-studio/Relax)
-- **Sampling Replay：** [Sampling Replay Implementation](https://github.com/redai-studio/Relax/pull/952)
-- **使用指南：** [Sampling Replay Documentation](https://github.com/redai-studio/Relax/pull/966)
+- **功能实现：** [SGLang Rollout](../../../relax/utils/sampling_replay.py) · [Megatron Training](../../../relax/backends/megatron/sampling_replay.py)
+- **使用指南：** [Sampling Replay Guide](../examples/algorithms.md#sampling-replay)
 
 ## 致谢
 
