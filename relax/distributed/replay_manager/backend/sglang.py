@@ -21,6 +21,8 @@ from uuid import uuid4
 import numpy as np
 import pybase64
 
+from relax.utils.logging_utils import get_logger
+
 from ..codecs import moe_route_codec
 from ..core import ReplayManager, replay_data_manager
 from ..producer import Producer
@@ -39,6 +41,7 @@ from ..ref_data import (
 
 
 _CAPTURE_FIELDS = {"moe": "routed_experts"}
+logger = get_logger(__name__)
 ROUTE_ATTEMPT_PREFIX = "relax-r3-attempt-"
 AGENTIC_R3_REQUEST_PREFIX = "relax-agentic-r3-"
 AGENTIC_R3_MM_PREFIX = AGENTIC_R3_REQUEST_PREFIX + "mm-"
@@ -239,8 +242,15 @@ class SGLangProducer(Producer):
             sample.rollout_replay_refs = refs
         else:
             if "routed_experts" in meta:
+                allow_mismatch = getattr(args, "train_backend", None) == "fsdp_turbo" and bool(
+                    getattr(args, "routing_replay_allow_mismatch", False)
+                )
                 sample.rollout_routed_experts = decode_routed_experts(
-                    meta, len(sample.tokens) - 1, args.num_layers, args.moe_router_topk
+                    meta,
+                    len(sample.tokens) - 1,
+                    args.num_layers,
+                    args.moe_router_topk,
+                    allow_mismatch=allow_mismatch,
                 )
 
     def accept_route_refs(
@@ -532,16 +542,34 @@ async def post_generation_request(
         raise
 
 
-def decode_routed_experts(meta_info: dict[str, Any], num_rows: int, num_layers: int, topk: int) -> np.ndarray:
+def decode_routed_experts(
+    meta_info: dict[str, Any],
+    num_rows: int,
+    num_layers: int,
+    topk: int,
+    *,
+    allow_mismatch: bool = False,
+) -> np.ndarray:
     values = np.frombuffer(pybase64.b64decode(meta_info["routed_experts"], validate=True), dtype=np.int32)
     expected_shape = (num_rows, num_layers, topk)
     if values.size != num_rows * num_layers * topk:
-        raise ValueError(
+        detail = (
             f"Routed-expert alignment mismatch: {values.size=} {expected_shape=}, "
             f"finish_reason={meta_info.get('finish_reason')}, prompt_tokens={meta_info.get('prompt_tokens')}, "
             f"completion_tokens={meta_info.get('completion_tokens')}, "
             f"output_logprobs={len(meta_info.get('output_token_logprobs') or [])}"
         )
+        if not allow_mismatch:
+            raise ValueError(detail)
+        # Keep the captured rows as the "skip replay" signal. The training
+        # actor's non-strict replay sees the row-count mismatch and falls back
+        # to the router's own top-k for the whole microbatch. A payload whose
+        # length is not even a whole number of token rows becomes a legal
+        # zero-row capture with the expected width.
+        width = num_layers * topk
+        rows = values.size // width if width > 0 and values.size % width == 0 else 0
+        logger.warning("%s; keeping %d captured row(s) for router top-k fallback", detail, rows)
+        return values[: rows * width].reshape(rows, num_layers, topk)
     return values.reshape(expected_shape)
 
 

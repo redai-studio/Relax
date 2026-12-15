@@ -274,22 +274,35 @@ class FSDPTurboUpdateWeight:
             ),
         )
         num_chunks = 0
-        for chunk in chunks:
-            chunk_tensors = []
-            error = None
-            try:
-                chunk_tensors = self._send_chunk_to_engine(chunk, device)
-            except Exception as exc:
-                error = f"chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
-            self._check_errors(error)
-            num_chunks += 1
-            # The source waits for engine consumption in _send_chunk_to_engine;
-            # fence the whole group before releasing backing tensors. Retaining
-            # every chunk until the final barrier would hold the model per rank.
-            if self._ipc_gather_group is not None:
-                dist.barrier(group=self._ipc_gather_group)
-            del chunk_tensors
-            del chunk
+        pending: tuple[list[ObjectRef], list[dict]] | None = None
+        pending_error = None
+        try:
+            for chunk in chunks:
+                # Materialize, serialize and gather the next window while the
+                # engine loads the previous one. Submit only after its ACK.
+                preparation_error = None
+                try:
+                    packets, payloads = self._prepare_chunk_for_engine(chunk, device)
+                except Exception as exc:
+                    packets, payloads = [], []
+                    preparation_error = f"chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
+                if pending is not None:
+                    error = self._finish_chunk(pending)
+                    pending = None
+                    self._check_errors(pending_error or error)
+                pending_error = preparation_error
+                try:
+                    pending = (self._submit_chunk_to_engine(packets), payloads)
+                except Exception as exc:
+                    pending = ([], payloads)
+                    pending_error = f"chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
+                del payloads
+                num_chunks += 1
+                del chunk
+        finally:
+            if pending is not None:
+                error = self._finish_chunk(pending)
+                self._check_errors(pending_error or error)
 
         dist.barrier(group=get_gloo_group())
         self._call_engines("end_weight_update")
@@ -300,18 +313,34 @@ class FSDPTurboUpdateWeight:
         if rank == 0:
             logger.info(f"[fsdp_turbo] weight sync v{self.weight_version} done ({num_chunks} IPC chunks)")
 
-    def _send_chunk_to_engine(
+    def _finish_chunk(self, pending: tuple[list[ObjectRef], list[dict]]) -> str | None:
+        refs, _payloads = pending
+        error = self._wait_chunk_refs(refs)
+        if self._ipc_gather_group is not None:
+            dist.barrier(group=self._ipc_gather_group)
+        return error
+
+    @staticmethod
+    def _wait_chunk_refs(refs: list[ObjectRef]) -> str | None:
+        error = None
+        for ref in refs:
+            try:
+                result = ray.get(ref)
+                if isinstance(result, dict) and result.get("success") is False:
+                    raise RuntimeError(f"update_weights_from_tensor failed: {result}")
+            except Exception as exc:
+                error = error or f"{type(exc).__name__}: {exc}"
+        return error
+
+    def _prepare_chunk_for_engine(
         self,
         hf_named_tensors: list[tuple[str, torch.Tensor]],
         device: torch.device,
-    ) -> list[dict]:
-        """Serialize and gather one chunk, then send it to the local engine.
-
-        Return payloads whose backing memory must stay alive until the caller's
-        engine-group barrier confirms consumption.
-        """
+    ) -> tuple[list[list[str]], list[dict]]:
+        """Collect per-rank IPC handles and keep their backing storage
+        alive."""
         if self._ipc_engine is None or self._ipc_gather_group is None:
-            return []
+            return [], []
 
         serialized_tensors = []
         long_live_tensors = []
@@ -357,7 +386,7 @@ class FSDPTurboUpdateWeight:
             group=self._ipc_gather_group,
         )
 
-        refs: list[ObjectRef] = []
+        packets: list[list[str]] = []
         if gather_src == dist.get_rank():
             num_buckets = max((len(tensors) for tensors in serialized_named_tensors), default=0)
             empty_serialized_tensor = None
@@ -377,12 +406,20 @@ class FSDPTurboUpdateWeight:
                         long_live_tensors.append(empty_data)
                         empty_serialized_tensor = _serialize_payload(empty_data)
                     serialized_for_bucket.append(empty_serialized_tensor)
+                packets.append(serialized_for_bucket)
+        return packets, long_live_tensors
+
+    def _submit_chunk_to_engine(self, packets: list[list[str]]) -> list[ObjectRef]:
+        refs: list[ObjectRef] = []
+        try:
+            for packet in packets:
                 refs.append(
                     self._ipc_engine.update_weights_from_tensor.remote(
-                        serialized_named_tensors=serialized_for_bucket,
+                        serialized_named_tensors=packet,
                         load_format="flattened_bucket",
                     )
                 )
-            ray.get(refs)
-        # Keep only the payloads alive; the refs were consumed above.
-        return long_live_tensors
+        except Exception:
+            self._wait_chunk_refs(refs)
+            raise
+        return refs
