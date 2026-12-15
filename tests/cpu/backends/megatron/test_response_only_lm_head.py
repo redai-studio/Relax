@@ -391,9 +391,14 @@ def test_response_only_rejects_non_policy_loss(arguments_module):
     ],
 )
 def test_response_only_guards_apply_after_yaml_overrides(arguments_module, tmp_path, option, value, message):
-    args = _opd_args()
-    args.loss_type = "policy_loss"
-    args.response_only_lm_head = True
+    args = _sc_args(
+        advantage_estimator="grpo",
+        response_only_lm_head=True,
+        rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
+        rollout_external=False,
+        rollout_engine_class_path=None,
+        load_debug_rollout_data="rollout.pt",
+    )
     config = tmp_path / "override.yaml"
     config.write_text(f"{option}: {value}\n")
     args.custom_config_path = str(config)
