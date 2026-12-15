@@ -168,7 +168,11 @@ def _worker(rank, store):
     group = dist.group.WORLD
     from megatron.core.transformer import multi_token_prediction as native
 
+    # Initialize the backend before _exercise pins tracker allocations to CPU.
+    from relax.backends.megatron import require_chunked_mtp_dispatch
+
     try:
+        require_chunked_mtp_dispatch()
         masks = [
             torch.tensor([[1, 1, 1, 1, 0, 1, 0, 1]], dtype=torch.float32),
             torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0]], dtype=torch.float32),

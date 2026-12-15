@@ -244,6 +244,11 @@ if [[ ${DRY_RUN:-0} != 1 && $mode == multinode ]]; then
 fi
 # Pass the image paths and model controls explicitly to an already-running Ray cluster.
 runtime=${RUNTIME_ENV_JSON:-'{}'}
+# Keep an explicit job key, otherwise share one key across the driver and workers.
+if [[ $mode == submit ]] && ! jq -e '.env_vars.SGLANG_ADMIN_API_KEY | length > 0' <<< "$runtime" >/dev/null; then
+    export SGLANG_ADMIN_API_KEY="${SGLANG_ADMIN_API_KEY:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
+    runtime=$(jq -c '.env_vars.SGLANG_ADMIN_API_KEY = $ENV.SGLANG_ADMIN_API_KEY' <<< "$runtime")
+fi
 forward_env=(
     RAY_prestart_worker_first_driver RAY_enable_worker_prestart
     MASTER_ADDR_IP ASCEND_COREDUMP_SIGNAL RAY_DEDUP_LOGS TOOLCHAIN_HOME CMAKE_PREFIX_PATH
@@ -281,7 +286,7 @@ if [[ ${DRY_RUN:-0} == 1 ]]; then
     display_runtime=$(jq -c '
         if .env_vars then
             .env_vars |= with_entries(
-                if (.key | startswith("CLEARML_")) then .value = "***" else . end
+                if .key == "SGLANG_ADMIN_API_KEY" or (.key | startswith("CLEARML_")) then .value = "***" else . end
             )
         else . end
     ' <<< "$runtime")

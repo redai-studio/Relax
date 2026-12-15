@@ -215,8 +215,8 @@ def _gloo_recovery_worker(rank: int, world_size: int, rendezvous: str, topology:
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
 
     class Proxy:
-        def __init__(self, engine_rank: int, info: dict) -> None:
-            self.actor = actor_cls(engine_rank, info)
+        def __init__(self, engine_rank: int, info: dict, admin_api_key: str | None = None) -> None:
+            self.actor = actor_cls(engine_rank, info, admin_api_key)
             # Route real production HTTP methods through rank-labelled fake
             # service endpoints so the test can impose one PP's slow health.
             self.actor.base_url += f"/{rank}"
@@ -229,8 +229,8 @@ def _gloo_recovery_worker(rank: int, world_size: int, rendezvous: str, topology:
         def options(self, **_kwargs) -> "RemoteFactory":
             return self
 
-        def remote(self, engine_rank: int, info: dict) -> Proxy:
-            return Proxy(engine_rank, info)
+        def remote(self, engine_rank: int, info: dict, admin_api_key: str | None = None) -> Proxy:
+            return Proxy(engine_rank, info, admin_api_key)
 
     def ray_get(value: Any, timeout: float | None = None) -> Any:
         if isinstance(value, list):

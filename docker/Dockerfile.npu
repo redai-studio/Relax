@@ -107,9 +107,6 @@ ENV SOC_VERSION=${SOC_VERSION}
 # image unless the job's runtime_env overrides it. Set it here so a bare
 # `ray job submit` works; the entrypoints also export it for their workers.
 ENV CUDA_DEVICE_MAX_CONNECTIONS=1
-# The SFT runs on 32K packs; expandable segments keeps a tight 64 GiB die from
-# failing on fragmentation.
-ENV PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 # Install torch & torch_npu by pip (no local torch_npu build).
 WORKDIR /root

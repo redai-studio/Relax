@@ -16,6 +16,7 @@ tensor fed to ``MTPLossAutoScaler.apply`` is identical. Pure CPU, no distributed
 
 from __future__ import annotations
 
+import inspect
 import types
 from collections.abc import Iterator
 
@@ -106,7 +107,9 @@ def _make_config(calculate_per_token_loss=False, fuse_linear=False):
     )
 
 
-def _run_and_capture(fn, *, head, config, monkeypatch, chunk_size=None, scale_logits_fn=None, is_training=False):
+def _run_and_capture(
+    fn, *, head, config, monkeypatch, chunk_size=None, scale_logits_fn=None, is_training=False, gpt_call=False
+):
     """Run a process_mtp_loss impl, spying on MTPLossAutoScaler.apply to
     capture the per-depth loss tensors it would send to backward.
 
@@ -133,19 +136,23 @@ def _run_and_capture(fn, *, head, config, monkeypatch, chunk_size=None, scale_lo
     # force gate ON for the patched fn (no get_args() in-process)
     monkeypatch.setattr(_patch, "_chunked_mtp_enabled", lambda: True)
 
+    # CUDA 13 GPT supplies dp_cp_group and omits runtime_gather_output.
+    extra = {"runtime_gather_output": None}
+    if gpt_call and "dp_cp_group" in inspect.signature(_mtp_mod.process_mtp_loss).parameters:
+        extra = {"dp_cp_group": None}
     ret = fn(
-        hidden,
-        labels,
-        loss_mask,
-        head,
-        None,
-        None,
-        is_training,
-        _stub_clml,
-        config,
+        hidden_states=hidden,
+        labels=labels,
+        loss_mask=loss_mask,
+        output_layer=head,
+        output_weight=None,
+        is_training=is_training,
+        compute_language_model_loss=_stub_clml,
+        config=config,
         cp_group=None,
         packed_seq_params=None,
         scale_logits_fn=scale_logits_fn,
+        **extra,
     )
     return ret, captured
 
@@ -275,22 +282,26 @@ def test_token_aware_tracker_api_receives_scaled_sum_and_count(monkeypatch):
 
 @pytest.mark.parametrize("enabled,fused", [(False, False), (True, True), (True, False)])
 def test_static_dispatch_retains_native_fallback(monkeypatch, enabled, fused):
-    class Head(_FakeHead):
+    from megatron.core.models.gpt import gpt_model as gpt_mod
+
+    _patch.install_chunked_mtp_loss_patch()
+
+    class Head(_RecordingHead):
         def forward(
             self, input_, weight=None, runtime_gather_output=None, output_cross_entropy_loss=False, labels=None
         ):
             logits, bias = super().forward(input_, weight=weight, runtime_gather_output=runtime_gather_output)
             return _stub_clml(labels, logits) if output_cross_entropy_loss else (logits, bias)
 
-    chunked_result = object()
+    head = Head(H, V)
     monkeypatch.setattr(_patch, "_chunked_mtp_enabled", lambda: enabled)
-    monkeypatch.setattr(_patch, "process_mtp_loss", lambda *args, **kwargs: chunked_result)
+    monkeypatch.setattr(_patch, "_resolve_chunk_size", lambda: 3)
     hidden = torch.randn(S * (1 + LAYERS), B, H)
-    result = _mtp_mod.process_mtp_loss(
+    result = gpt_mod.process_mtp_loss(
         hidden,
         torch.zeros(B, S, dtype=torch.long),
         None,
-        Head(H, V),
+        head,
         None,
         None,
         False,
@@ -298,9 +309,10 @@ def test_static_dispatch_retains_native_fallback(monkeypatch, enabled, fused):
         _make_config(fuse_linear=fused),
     )
     if enabled and not fused:
-        assert result is chunked_result
+        assert head.chunk_sizes == [3, 3, 3, 3, 3, 1] * LAYERS
     else:
-        torch.testing.assert_close(result, hidden[:S])
+        assert head.chunk_sizes == [S] * LAYERS
+    torch.testing.assert_close(result, hidden[:S])
 
 
 @pytest.mark.parametrize("batched_roll", [False, True])
@@ -620,7 +632,10 @@ def test_static_mcore_bindings_are_not_replaced():
     _patch.install_chunked_mtp_loss_patch()
     assert _mtp_mod.process_mtp_loss is not _patch.process_mtp_loss
     assert gpt_mod.process_mtp_loss is not _patch.process_mtp_loss
-    assert getattr(gpt_mod.process_mtp_loss, "_relax_chunked_mtp", False)
+    if "input_ids" in inspect.signature(_mtp_mod.process_mtp_loss).parameters:
+        assert gpt_mod.process_mtp_loss is _mtp_mod.process_mtp_loss
+    else:
+        assert getattr(gpt_mod.process_mtp_loss, "_relax_chunked_mtp", False)
 
 
 def test_chunked_mtp_dispatch_slices_through_gpt_model(monkeypatch):
@@ -633,13 +648,17 @@ def test_chunked_mtp_dispatch_slices_through_gpt_model(monkeypatch):
     """
     from megatron.core.models.gpt import gpt_model as gpt_mod
 
+    from relax.backends.megatron import require_chunked_mtp_dispatch
+
     _patch.install_chunked_mtp_loss_patch()
+    require_chunked_mtp_dispatch()
     head = _RecordingHead(H, V)
     cfg = _make_config()
     _, ref = _run_and_capture(_native_process_mtp_loss, head=head, config=cfg, monkeypatch=monkeypatch)
     head.chunk_sizes.clear()
     _, got = _run_and_capture(
         gpt_mod.process_mtp_loss,
+        gpt_call=True,
         head=head,
         config=cfg,
         monkeypatch=monkeypatch,

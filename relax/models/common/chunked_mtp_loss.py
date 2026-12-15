@@ -14,7 +14,6 @@ from megatron.core.transformer.multi_token_prediction import (
     roll_tensor,
 )
 
-from relax.backends.megatron.selective_logits import supports_selective_head_rows
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
@@ -26,6 +25,10 @@ logger = get_logger(__name__)
 _ROLL_TENSOR_PARAMETERS = set(inspect.signature(roll_tensor).parameters)
 _MTP_TRACKER_PARAMETERS = set(inspect.signature(MTPLossLoggingHelper.save_loss_to_tracker).parameters)
 _COMPUTE_MTP_ACCEPTANCE_COUNTS = getattr(_mtp_mod, "_compute_mtp_acceptance_counts", None)
+# The patched CUDA and ROCm entry points take input_ids and dispatch chunked
+# loss themselves. Only core_v0.18 needs both the GPT hook and its marker check.
+NEEDS_CHUNKED_MTP_PATCH = "input_ids" not in inspect.signature(_mtp_mod.process_mtp_loss).parameters
+
 # core_v0.18's process_mtp_loss has no input_ids argument, but SFT passes
 # labels=None and expects MTP labels to be derived from the token ids.  The
 # install hook records the current input ids here around GPTModel._postprocess.
@@ -395,6 +398,8 @@ def process_mtp_loss(
     The caller retains the native implementation for gate-off and fused-linear
     CE.
     """
+    from relax.backends.megatron.selective_logits import supports_selective_head_rows
+
     main_update_tokens = _main_update_token_normalization_enabled()
     # ---- chunked native path ----
     hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
@@ -593,20 +598,15 @@ def process_mtp_loss(
 
 
 def install_chunked_mtp_loss_patch() -> None:
-    """Install the core_v0.18 ``process_mtp_loss`` dispatch hook.
+    """Install chunked MTP dispatch only for the legacy GPT entry point."""
+    if not NEEDS_CHUNKED_MTP_PATCH:
+        return
 
-    The 920 image carried this dispatch in ``docker/patch/megatron`` (the
-    ``20260915`` patch), but the target stack keeps its Megatron-LM patch to
-    the four release-critical items.  Installing the hook from Relax keeps the
-    behaviour without touching the Megatron-LM checkout.
-    """
     from megatron.core.models.gpt import gpt_model
 
     original = gpt_model.process_mtp_loss
     if getattr(original, "_relax_chunked_mtp", False):
         return
-
-    chunked_impl = process_mtp_loss
 
     def _process_mtp_loss_dispatch(*args, **kwargs):
         config = kwargs.get("config")
@@ -614,12 +614,7 @@ def install_chunked_mtp_loss_patch() -> None:
             # core_v0.18 positional order ends with
             # ..., is_training, compute_language_model_loss, config
             config = args[8]
-        fused_linear = (
-            config is not None
-            and getattr(config, "cross_entropy_loss_fusion", False)
-            and getattr(config, "cross_entropy_fusion_impl", "") == "linear"
-        )
-        if _chunked_mtp_enabled() and not fused_linear:
+        if config is not None and should_chunk_mtp_loss(config):
             labels = kwargs.get("labels")
             if labels is None and len(args) > 1:
                 labels = args[1]
@@ -628,7 +623,7 @@ def install_chunked_mtp_loss_patch() -> None:
                 if input_ids is not None:
                     kwargs = dict(kwargs)
                     kwargs["input_ids"] = input_ids
-            return chunked_impl(*args, **kwargs)
+            return process_mtp_loss(*args, **kwargs)
         return original(*args, **kwargs)
 
     _process_mtp_loss_dispatch._relax_chunked_mtp = True
