@@ -81,6 +81,16 @@ def qsa_forward(self, hidden_states, position_embeddings, attention_mask, *, uly
     return self.o_proj(output), None
 
 
+def _grouped_block_ids(indexer, hidden, positions, validity):
+    # Block-ID routing only consumes a mask for optional prefix validation.
+    mask = None
+    if indexer.qsa_triton_validate_prefix_mask:
+        length = hidden.size(1)
+        causal = torch.ones((length, length), dtype=torch.bool, device=hidden.device).tril()
+        mask = causal[None, None] & validity[:, None, None, :length].bool()
+    return indexer(hidden, positions, mask, return_block_ids=True)
+
+
 def qsa_grouped_forward(self, hidden_states, position_embeddings, attention_mask, *, ulysses_group, **kwargs):
     from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import kv_allgather
     from fsdp_turbo.distributed.context_parallel.ulysses.ulysses_attention import _gather_sequence
@@ -114,10 +124,7 @@ def qsa_grouped_forward(self, hidden_states, position_embeddings, attention_mask
     with torch.no_grad():
         full_hidden = _gather_sequence(hidden_states.detach(), ulysses_group)[:, :length]
         full_positions = tuple(_gather_sequence(x.detach(), ulysses_group)[:, :length] for x in position_embeddings)
-        validity = attention_mask[:, :length].bool()
-        mask = torch.ones((length, length), dtype=torch.bool, device=hidden_states.device).tril()
-        mask = mask[None, None] & validity[:, None, None, :]
-        selected = self.indexer(full_hidden, full_positions, mask, return_block_ids=True)
+        selected = _grouped_block_ids(self.indexer, full_hidden, full_positions, attention_mask)
         budget, block = self.indexer.token_budget, self.indexer.compress_ratio
         if block != 4 or self.head_dim != 256:
             raise ValueError("Grouped QSA requires block_size=4 and head_dim=256")

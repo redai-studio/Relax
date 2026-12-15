@@ -66,7 +66,7 @@ The following `relax_performance` selectors control Qwen4 Exp attention and gate
 | `qhc_implementation` | `native` | `triton`, `ascendc`. Both include grouped RMSNorm, so leave `grouped_rmsnorm_implementation` at `native`. |
 | `qsa_indexer_implementation` | `triton` | `ascendc` selects LightningIndexer. |
 | `qsa_id2mask_implementation` | `eager` | `triton` requires the AscendC indexer. Grouped QSA consumes block IDs directly. |
-| `attention_implementation` | `native` | `npu` or `ascendc_grouped`. Grouped QSA requires TP=1, one sequence per forward, the AscendC indexer and `skip_flash_attn_recompute: false`. Only Ulysses CP is supported. |
+| `attention_implementation` | `native` | `npu` or `ascendc_grouped`. Grouped QSA requires TP=1, one sequence per forward, the AscendC indexer and `skip_flash_attn_recompute: false`. Only Ulysses CP is supported. Training with gradients requires BF16 Q/K/V because the forward kernel saves FP32 output for backward. |
 
 Qwen4 Exp SFT supports MTP with chunked loss (`memory.chunk_loss: true`). Chunked loss requires TP=1 and `memory.chunk_batch: false`. Use CP=1 or Ulysses CP (SFT only). Set `memory.chunk_loss_size` to a positive integer to specify the number of rows per chunk.
 

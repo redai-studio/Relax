@@ -66,7 +66,7 @@ SFT 使用可训练视觉塔时，各 rank 每个 microbatch 必须进入相同�
 | `qhc_implementation` | `native` | `triton`、`ascendc` 均包含分组 RMSNorm，需保持 `grouped_rmsnorm_implementation` 为 `native`。 |
 | `qsa_indexer_implementation` | `triton` | `ascendc` 选择 LightningIndexer。 |
 | `qsa_id2mask_implementation` | `eager` | `triton` 要求使用 AscendC 索引器。分组 QSA 直接使用块编号。 |
-| `attention_implementation` | `native` | `npu`、`ascendc_grouped`。分组 QSA 要求 TP=1、每次前向一条序列、使用 AscendC 索引器并设置 `skip_flash_attn_recompute: false`。上下文并行仅支持 Ulysses。 |
+| `attention_implementation` | `native` | `npu`、`ascendc_grouped`。分组 QSA 要求 TP=1、每次前向一条序列、使用 AscendC 索引器并设置 `skip_flash_attn_recompute: false`。上下文并行仅支持 Ulysses。训练需要梯度时，前向算子会为反向保存 FP32 输出，因此 Q/K/V 必须为 BF16。 |
 
 Qwen4 Exp SFT 支持同时启用 MTP 和分块损失（`memory.chunk_loss: true`）。分块损失要求 TP=1、`memory.chunk_batch: false`，并使用 CP=1 或 Ulysses CP（仅支持 SFT）。`memory.chunk_loss_size` 指定每块的行数，取正整数。
 
