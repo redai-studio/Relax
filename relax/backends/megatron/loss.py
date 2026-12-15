@@ -71,6 +71,7 @@ from .score_centering import (
     align_score_centering_candidate_ids,
     build_score_centering_context,
     get_score_centering_batch,
+    score_centering_logits,
 )
 
 
@@ -425,31 +426,43 @@ def _chunked_sft_log_probs(
     return torch.cat(log_probs, dim=0)
 
 
-def _response_head_scores(hidden, tokens, head, args, tp_group, *, with_entropy, with_entropy_grad):
-    # An empty CP shard still participates in decoder backward.
-    if not tokens.numel():
-        empty = hidden.float().sum(dim=-1)
+def _chunked_response_head(hidden, ids, head, args, tp_group, *, is_score_centering, with_entropy):
+    """Project response rows once per block.
+
+    Column zero is the sampled token.
+    """
+    with_entropy_grad = with_entropy and args.entropy_coef != 0
+    if not hidden.size(0):
+        # Keep empty CP shards in decoder backward without calling the head.
+        empty = hidden.sum(dim=-1, dtype=torch.float32)
         if torch.is_grad_enabled() and not empty.requires_grad:
             empty.requires_grad_()
-        return empty, (empty if with_entropy_grad else empty.detach()) if with_entropy else None
+        entropy = empty if with_entropy_grad else empty.detach()
+        return empty[:, None].expand_as(ids), entropy if with_entropy else None
 
     recompute = args.recompute_loss_function and torch.is_grad_enabled()
 
     def project(rows, targets):
         logits, _ = head(rows.unsqueeze(1))
-        logits = logits.squeeze(1).float()
+        logits = logits[:, 0]
+        # Metric-only entropy is unused during backward replay.
+        entropy_now = with_entropy and (with_entropy_grad or not (recompute and torch.is_grad_enabled()))
+        if is_score_centering:
+            values, entropy, _ = score_centering_logits(
+                logits, targets, [(0, rows.size(0))], tp_group, args=args, with_entropy=entropy_now
+            )
+            return values, entropy
+
+        logits = logits.float()
         if args.rollout_temperature != 1.0:
             logits = logits / args.rollout_temperature
-        # A metric-only entropy is needed on the initial forward only.
-        entropy_now = with_entropy and (with_entropy_grad or not (recompute and torch.is_grad_enabled()))
-        lp, ent = calculate_log_probs_and_entropy(
-            logits, targets, tp_group, with_entropy=entropy_now, with_entropy_grad=with_entropy_grad
+        return calculate_log_probs_and_entropy(
+            logits, targets[:, 0], tp_group, with_entropy=entropy_now, with_entropy_grad=with_entropy_grad
         )
-        return lp.squeeze(-1), ent
 
     chunk = args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else 1024
     log_probs, entropies = [], []
-    for rows, targets in zip(hidden.split(chunk), tokens.split(chunk), strict=True):
+    for rows, targets in zip(hidden.split(chunk), ids.split(chunk), strict=True):
         if recompute:
             # Reentrant replay closes over the original head Parameter so fused
             # wgrad accumulates in its FP32 main_grad, including with a frozen backbone.
@@ -578,12 +591,12 @@ def get_log_probs_and_entropy(
             dynamic_cp_size=dynamic_cp_size,
             dynamic_cp_rank=dynamic_cp_rank,
         )
-    policy_head = (
-        lm_head_forward is not None and getattr(args, "response_only_lm_head", False) and not is_score_centering
-    )
-    if policy_head:
-        assert not with_topk and gather_topk_token_ids is None, "Unsupported top-k policy head"
-    elif lm_head_forward is not None and not is_score_centering:
+    response_head = lm_head_forward is not None and getattr(args, "response_only_lm_head", False)
+    if response_head:
+        if with_topk:
+            raise ValueError("Response-only LM head does not collect per-rank Top-K indices")
+        assert is_score_centering or gather_topk_token_ids is None, "Unsupported top-k policy head"
+    elif lm_head_forward is not None:
         assert not with_entropy and not with_topk, (
             "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."
         )
@@ -616,15 +629,36 @@ def get_log_probs_and_entropy(
         max_seq_lens=max_seq_lens,
         padded_total_lengths=padded_total_lengths,
         cp_output_is_zigzag=cp_output_is_zigzag,
-        apply_temperature=not is_score_centering and not policy_head,
+        apply_temperature=not is_score_centering and not response_head,
         dynamic_cp_size=dynamic_cp_size,
         dynamic_cp_rank=dynamic_cp_rank,
     )
-    if is_score_centering:
-        if lm_head_forward is None:
-            with torch.no_grad():
-                response_views = list(responses)
-        else:
+    if response_head:
+        res = {"log_probs": []}
+        if with_entropy:
+            res["entropy"] = []
+        if gather_topk_token_ids is not None:
+            res["topk_log_probs"] = []
+        for i, (hidden, tokens) in enumerate(responses):
+            ids = tokens[:, None]
+            if gather_topk_token_ids is not None:
+                ids = torch.cat((ids, gather_topk_token_ids[i].to(tokens)), dim=1)
+            values, entropy = _chunked_response_head(
+                hidden,
+                ids,
+                lm_head_forward,
+                args,
+                tp_group,
+                is_score_centering=is_score_centering,
+                with_entropy=with_entropy,
+            )
+            res["log_probs"].append(values[:, 0])
+            if with_entropy:
+                res["entropy"].append(entropy)
+            if gather_topk_token_ids is not None:
+                res["topk_log_probs"].append(values[:, 1:])
+    elif is_score_centering:
+        with torch.no_grad():
             response_views = list(responses)
         res = get_score_centering_batch(
             logits,
@@ -635,25 +669,7 @@ def get_log_probs_and_entropy(
             with_entropy=with_entropy,
             with_topk=with_topk,
             topk_k=resolved_topk_k,
-            lm_head_forward=lm_head_forward,
         )
-    elif policy_head:
-        res = {"log_probs": []}
-        if with_entropy:
-            res["entropy"] = []
-        for hidden, tokens in responses:
-            lp, entropy = _response_head_scores(
-                hidden,
-                tokens,
-                lm_head_forward,
-                args,
-                tp_group,
-                with_entropy=with_entropy,
-                with_entropy_grad=with_entropy_grad,
-            )
-            res["log_probs"].append(lp)
-            if with_entropy:
-                res["entropy"].append(entropy)
     elif lm_head_forward is not None:
         res = {"log_probs": []}
         if gather_topk_token_ids is not None:
