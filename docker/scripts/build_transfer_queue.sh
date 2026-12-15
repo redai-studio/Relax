@@ -7,7 +7,7 @@ if [[ $# -lt 1 || $# -gt 3 ]]; then
     echo "Usage: TQ_BUILD_PYTHON=<isolated-python> $0 OUTPUT_DIR [PATCH_FILE] [SOURCE_ARCHIVE]" >&2
     exit 2
 fi
-tq_patch_sha=3d1bbf6021085dcc0c32a70df893addd52e8c50a9cc8052f1e26e803fa00b2b2
+tq_patch_sha=8283d699bc43f8d60c317de1c7e0d8d03b7659e1d74eec5db5e7f6b9c6926b40
 if [[ "${TQ_PATCH_SHA256:-${tq_patch_sha}}" != "${tq_patch_sha}" ]]; then
     echo "TQ_PATCH_SHA256 does not match the pinned TransferQueue patch" >&2
     exit 2
@@ -19,7 +19,7 @@ tq_out="$("${tq_python}" -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1])
 tq_patch="$("${tq_python}" -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "${tq_patch}")"
 tq_commit=9784ad0d8a5f0db93ff8326379ab2a6d06e640a0
 tq_archive_sha=5da896714784e4f3c03f54ef6454cc9893f6e143d447cf520e0c3bafd17aab31
-tq_version=0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4
+tq_version=0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4.replayack1
 
 "${tq_python}" -c 'import build, setuptools, wheel' || {
     echo "Missing build tooling. Use an isolated build venv; do not install into the training environment." >&2
@@ -99,7 +99,13 @@ metadata = {
     ],
     "source_files_sha256": {
         name: hashlib.sha256((source / "transfer_queue" / name).read_bytes()).hexdigest()
-        for name in ("client.py", "controller.py", "sampler/seqlen_balanced_sampler.py")
+        for name in (
+            "client.py",
+            "controller.py",
+            "sampler/seqlen_balanced_sampler.py",
+            "storage/managers/base.py",
+            "storage/managers/simple_storage_manager.py",
+        )
     },
 }
 (source / "transfer_queue/_relax_build.json").write_text(json.dumps(metadata, sort_keys=True, indent=2) + "\n")

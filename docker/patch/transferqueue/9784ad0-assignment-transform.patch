@@ -121,7 +121,7 @@ diff --git a/transfer_queue/client.py b/transfer_queue/client.py
 diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 --- a/transfer_queue/controller.py
 +++ b/transfer_queue/controller.py
-@@ -17,12 +17,12 @@
+@@ -17,12 +17,12 @@ import copy
  import os
  import pickle
  import time
@@ -135,21 +135,21 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +from threading import RLock, Thread
 +from typing import TYPE_CHECKING, Any, Iterable
  from uuid import uuid4
-
+ 
  import numpy as np
-@@ -57,6 +57,9 @@
+@@ -57,6 +57,9 @@ logger = get_logger(__name__)
  TQ_CONTROLLER_GET_METADATA_TIMEOUT = int(os.environ.get("TQ_CONTROLLER_GET_METADATA_TIMEOUT", 1))
  TQ_CONTROLLER_GET_METADATA_CHECK_INTERVAL = float(os.environ.get("TQ_CONTROLLER_GET_METADATA_CHECK_INTERVAL", 0.5))
-
+ 
 +class InsertReplayError(RuntimeError):
 +    """Rejected before a repeated/unsafe insert can allocate more sample IDs."""
 +
  # Sample pre-allocation for StreamingDataLoader compatibility.
  # By pre-allocating sample indices (typically global_batch_size), consumers can accurately
  # determine consumption status even before producers have generated the samples.
-@@ -205,6 +208,34 @@
+@@ -205,6 +208,34 @@ class FieldMeta:
      is_non_tensor: bool | None = None
-
+ 
      per_sample_shapes: dict[int, tuple] = field(default_factory=dict)  # {global_idx: shape}
 +    _shape_counts: Counter[Any] | None = field(default=None, init=False, repr=False, compare=False)
 +
@@ -179,10 +179,10 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +            self.per_sample_shapes[idx] = shape
 +            shape_key = tuple(shape) if isinstance(shape, list) else shape
 +            counts[shape_key] += 1
-
+ 
      # TODO: FieldMeta needs to be refactored to prevent these complicated and fragile logics
      def update(self, incoming: dict[str, Any], incoming_global_indexes: list[int]) -> None:
-@@ -242,13 +273,12 @@
+@@ -242,13 +273,12 @@ class FieldMeta:
                  # new input is nested, but original is regular tensor.
                  # We need to write old shape into per_sample_shapes
                  assert self.shape is not None
@@ -191,14 +191,14 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +                self._update_sample_shapes((gi, self.shape) for gi in self.global_indexes)
                  self.is_nested = True
                  self.shape = None
-
+ 
              # Update newly provided per_sample_shapes
 -            self.per_sample_shapes.update(new_per_sample_shapes)
 +            self._update_sample_shapes(new_per_sample_shapes.items())
-
+ 
          else:
              if not new_is_non_tensor:
-@@ -258,17 +288,14 @@
+@@ -258,17 +288,14 @@ class FieldMeta:
                      raise ValueError("Receiving a regular tensor without 'shape'!")
                  if self.is_nested:
                      # we need to update incoming shape into per_sample_shapes
@@ -216,11 +216,11 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 -                                self.per_sample_shapes[gi] = new_shape
 +                            self._update_sample_shapes((gi, self.shape) for gi in self.global_indexes)
 +                            self._update_sample_shapes((gi, new_shape) for gi in incoming_global_indexes)
-
+ 
                              self.shape = None
                              self.is_nested = True
-@@ -277,8 +304,14 @@
-
+@@ -277,8 +304,14 @@ class FieldMeta:
+ 
      def remove_samples(self, indexes: list[int]):
          """Remove sample-level data for the given indexes."""
 +        counts = self._get_shape_counts()
@@ -233,9 +233,9 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +                if not counts[shape]:
 +                    del counts[shape]
              self.global_indexes.discard(idx)
-
+ 
          # After removing samples, check if we can update is_nested and shape
-@@ -289,18 +322,17 @@
+@@ -289,18 +322,17 @@ class FieldMeta:
              self.shape = None
              self.dtype = None
              self.per_sample_shapes.clear()
@@ -255,13 +255,37 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
                      # Clear per-sample shapes since we are no longer nested
                      self.per_sample_shapes.clear()
 +                    counts.clear()
-
+ 
      def to_batch_schema(self, batch_global_indexes: list[int]) -> dict[str, Any]:
          """Export as a BatchMeta.field_schema-compatible dict for generate_batch_meta."""
-@@ -856,30 +888,24 @@
+@@ -316,6 +348,15 @@ class FieldMeta:
+         return schema
+ 
+ 
++@dataclass
++class ReplayUpdateReceipt:
++    """One production notification for a batch of immutable replay bodies."""
++
++    update_id: str
++    indexes: tuple[int, ...]
++    committed: bool | None = None
++
++
+ @dataclass
+ class DataPartitionStatus:
+     """
+@@ -359,6 +400,7 @@ class DataPartitionStatus:
+     )  # global_idx -> {field: custom_backend_meta}
+     # User-defined metadata that may not apply to field level
+     custom_meta: dict[int, dict[str, Any]] = field(default_factory=dict)  # global_idx -> {}
++    replay_update_receipts: dict[int, ReplayUpdateReceipt] = field(default_factory=dict)
+ 
+     # User-defined Keys
+     keys_mapping: dict[str, int] = field(default_factory=dict)  # key -> global_idx
+@@ -856,30 +898,24 @@ class DataPartitionStatus:
              if field_name not in self.field_name_mapping:
                  return []
-
+ 
 -        row_mask = torch.ones(self.allocated_samples_num, dtype=torch.bool)
 -
 -        # Apply consumption filter (exclude already consumed samples)
@@ -275,7 +299,11 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
          if consumption_status is not None:
 -            unconsumed_mask = consumption_status == 0
 -            row_mask &= unconsumed_mask
--
++            known = row_indices < consumption_status.numel()
++            unconsumed = torch.ones_like(row_indices, dtype=torch.bool)
++            unconsumed[known] = consumption_status[row_indices[known]] == 0
++            row_indices = row_indices[unconsumed]
+ 
 -        # Create column mask for requested fields
 -        col_mask = torch.zeros(self.allocated_fields_num, dtype=torch.bool)
 -        field_indices = [self.field_name_mapping[field] for field in field_names]
@@ -284,14 +312,9 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 -
 -        # Filter production status by masks
 -        relevant_status = self.production_status[row_mask][:, col_mask]
-+            known = row_indices < consumption_status.numel()
-+            unconsumed = torch.ones_like(row_indices, dtype=torch.bool)
-+            unconsumed[known] = consumption_status[row_indices[known]] == 0
-+            row_indices = row_indices[unconsumed]
-+
 +        field_indices = torch.tensor([self.field_name_mapping[field] for field in field_names], dtype=torch.long)
 +        relevant_status = self.production_status[row_indices[:, None], field_indices]
-
+ 
          # Check if all required fields are ready for each sample
          all_fields_ready = torch.all(relevant_status, dim=1)
 -        ready_indices_in_filtered = torch.nonzero(all_fields_ready, as_tuple=False).flatten()
@@ -300,20 +323,39 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 -        all_indices = torch.where(row_mask)[0]
 -        ready_sample_indices = all_indices[ready_indices_in_filtered].tolist()
 +        ready_sample_indices = row_indices[all_fields_ready].tolist()
-
+ 
          return ready_sample_indices
-
-@@ -1124,6 +1150,7 @@
-
+ 
+@@ -1010,6 +1046,8 @@ class DataPartitionStatus:
+         snapshot = cls.__new__(cls)
+ 
+         for name, value in self.__dict__.items():
++            if name == "replay_update_receipts":
++                continue
+             if isinstance(value, Tensor):
+                 new_val = value.clone().detach()
+             else:
+@@ -1020,6 +1058,9 @@ class DataPartitionStatus:
+ 
+     def clear_data(self, indexes_to_release: list[int], clear_consumption: bool = True):
+         """Clear all production and optionally consumption data for given global_indexes."""
++        receipts = getattr(self, "replay_update_receipts", {})
++        for idx in indexes_to_release:
++            receipts.pop(idx, None)
+         try:
+             if self.production_status is not None:
+                 self.production_status[indexes_to_release, :] = 0
+@@ -1124,6 +1165,7 @@ class TransferQueueController:
+ 
          # Partition-GlobalIndex management
          self.index_manager = PartitionIndexManager()  # partition_id -> global_indexes
 +        self._init_lifecycle_state()
-
+ 
          # Connected storage managers tracking
          self._connected_storage_managers: set[str] = set()
-@@ -1139,7 +1166,23 @@
+@@ -1139,7 +1181,23 @@ class TransferQueueController:
          logger.info(f"TransferQueue Controller {self.controller_id} initialized")
-
+ 
      # ==================== Partition Management API ====================
 +    def _init_lifecycle_state(self) -> None:
 +        self._lifecycle_lock = RLock()
@@ -334,8 +376,52 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +    def _create_partition_unlocked(self, partition_id: str) -> bool:
          """
          Create a new data partition with pre-allocated sample indexes.
-
-@@ -1292,10 +1335,11 @@
+ 
+@@ -1262,6 +1320,43 @@ class TransferQueueController:
+             )
+         return success
+ 
++    def _replay_update_status(self, body: dict[str, Any]) -> tuple[bool, bool, bool]:
++        """Return (committed, pending, newly committed) for an issued replay update."""
++        with self._lifecycle_lock:
++            partition = self._get_partition(body["partition_id"])
++            if partition is None or not partition.partition_id.startswith("__replay_body__:"):
++                return False, False, False
++            indexes = tuple(body["global_indexes"])
++            receipts = getattr(partition, "replay_update_receipts", {})
++            receipt = receipts.get(indexes[0]) if indexes else None
++            if (
++                receipt is None
++                or receipt.update_id != body["replay_update_id"]
++                or receipt.indexes != indexes
++                or any(receipts.get(idx) is not receipt or idx not in partition.global_indexes for idx in indexes)
++            ):
++                return False, False, False
++            if receipt.committed is not None:
++                return receipt.committed, False, False
++            if body.get("replay_status_only") is True:
++                return False, True, False
++            if set(body.get("field_schema", {})) != {"replay_body"}:
++                return False, False, False
++
++            # A failed or partial Controller mutation must not be run again.
++            receipt.committed = False
++            try:
++                receipt.committed = self.update_production_status(
++                    partition_id=partition.partition_id,
++                    global_indexes=list(indexes),
++                    field_schema=body["field_schema"],
++                    custom_backend_meta=body.get("custom_backend_meta"),
++                    user_custom_meta=body.get("user_custom_meta"),
++                )
++            except Exception:
++                logger.exception("Replay production-status update failed")
++            return receipt.committed, False, receipt.committed
++
+     # ==================== Data Consumption API ====================
+     def get_consumption_status(self, partition_id: str, task_name: str) -> tuple[Tensor | None, Tensor | None]:
+         """
+@@ -1292,10 +1387,11 @@ class TransferQueueController:
          no-preset-global-batch path, where a tensor-wide ``.all()`` would either
          fire early (dynamic growth) or never (unactivated pre-allocated rows).
          """
@@ -348,13 +434,13 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +            if partition is None:
 +                return task_name in self._retired_completed_tasks.get(partition_id, ())
 +            return partition.is_stream_drained(task_name)
-
+ 
      def check_window_drained(self, partition_id: str, task_name: str, window_id: int, window_quota: int | None) -> bool:
          """Per-window end-of-stream test for a (partition, task, window).
-@@ -1393,6 +1437,85 @@
+@@ -1393,6 +1489,85 @@ class TransferQueueController:
                      f"custom_metadata for this partition will be ignored"
                  )
-
+ 
 +    def _get_insert_metadata(self, data_fields, partition_id, batch_size, is_last, request_id):
 +        # The ZMQ request loop is serialized; the lock additionally protects
 +        # direct Ray API calls against insert/clear/recreate races.
@@ -437,7 +523,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
      def get_metadata(
          self,
          data_fields: list[str],
-@@ -1403,6 +1526,7 @@
+@@ -1403,6 +1578,7 @@ class TransferQueueController:
          sampling_config: dict[str, Any] | None = None,
          token_budget: int | None = None,
          is_last: bool = False,
@@ -445,9 +531,9 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
          *args,
          **kwargs,
      ) -> BatchMeta:
-@@ -1438,48 +1562,7 @@
+@@ -1438,48 +1614,7 @@ class TransferQueueController:
          """
-
+ 
          if mode == "insert":
 -            if partition_id not in self.partitions:
 -                self.create_partition(partition_id)
@@ -492,13 +578,13 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 -
 -            return self.generate_batch_meta(partition_id, batch_global_indexes, data_fields, mode)
 +            return self._get_insert_metadata(data_fields, partition_id, batch_size, is_last, insert_request_id)
-
+ 
          if mode == "fetch":
              assert task_name is not None
-@@ -1580,10 +1663,12 @@
+@@ -1580,10 +1715,12 @@ class TransferQueueController:
                      ):
                          return BatchMeta.empty({"stream_end": True})
-
+ 
 -                    # Bounded wait: short backoff inside the handler so other
 -                    # consumers' GET_META requests aren't starved.  When the
 -                    # wait exceeds TQ_CONTROLLER_GET_METADATA_TIMEOUT, return
@@ -512,7 +598,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
                      if time.time() - start_time > TQ_CONTROLLER_GET_METADATA_TIMEOUT:
                          return BatchMeta.empty()
                      time.sleep(TQ_CONTROLLER_GET_METADATA_CHECK_INTERVAL)
-@@ -1761,11 +1846,26 @@
+@@ -1761,11 +1898,26 @@ class TransferQueueController:
                      if field_name in partition.field_name_mapping
                  ]
                  if field_indices:
@@ -541,12 +627,12 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +                            production_status[valid_positions] = (
 +                                torch.all(sample_status == 1, dim=1).to(dtype=torch.int8).cpu().numpy()
 +                            )
-
+ 
          custom_meta_dict = partition.get_custom_meta(batch_global_indexes)
          custom_backend_meta = partition.get_field_custom_backend_meta(batch_global_indexes, data_fields)
-@@ -1785,6 +1885,29 @@
+@@ -1785,6 +1937,29 @@ class TransferQueueController:
          return batch_meta
-
+ 
      def clear_partition(self, partition_id: str, clear_consumption: bool = True):
 +        with self._lifecycle_lock:
 +            partition = self._get_partition(partition_id)
@@ -573,8 +659,8 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +    def _clear_partition_unlocked(self, partition_id: str, clear_consumption: bool = True):
          """
          Clear data for a specific partition (delete the whole partition).
-
-@@ -1835,6 +1958,10 @@
+ 
+@@ -1835,6 +2010,10 @@ class TransferQueueController:
          partition_ids: list[str],
          clear_consumption: bool = True,
      ):
@@ -584,19 +670,47 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +    def _clear_meta_unlocked(self, global_indexes, partition_ids, clear_consumption=True):
          """
          Clear meta for individual samples (preserving the partition).
-
-@@ -1887,6 +2014,7 @@
+ 
+@@ -1887,6 +2066,7 @@ class TransferQueueController:
                  continue
-
+ 
              # Clear data from partition
 +            self._retire_insert_responses(partition_id, set(global_indexes_to_clear))
              partition.clear_data(global_indexes_to_clear, clear_consumption)
-
+ 
              # Release the specific indexes from index manager
-@@ -2127,22 +2255,29 @@
+@@ -1911,6 +2091,10 @@ class TransferQueueController:
+             metadata: BatchMeta of the requested keys
+         """
+ 
++        with self._lifecycle_lock:
++            return self._kv_retrieve_meta_unlocked(keys, partition_id, create)
++
++    def _kv_retrieve_meta_unlocked(self, keys: list[str], partition_id: str, create: bool) -> BatchMeta:
+         logger.debug(f"[{self.controller_id}] Retrieve keys {keys} in partition {partition_id}")
+ 
+         # Ensure partition exists
+@@ -1967,7 +2151,15 @@ class TransferQueueController:
+             if col_idx < len(col_mask) and col_mask[col_idx]:
+                 data_fields.append(field_name)
+ 
+-        return self.generate_batch_meta(partition_id, verified_global_indexes, data_fields, mode="force_fetch")
++        metadata = self.generate_batch_meta(partition_id, verified_global_indexes, data_fields, mode="force_fetch")
++        if create and verified_global_indexes and partition_id.startswith("__replay_body__:"):
++            if not hasattr(partition, "replay_update_receipts"):  # Checkpoints before ACK recovery.
++                partition.replay_update_receipts = {}
++            receipt = ReplayUpdateReceipt(uuid4().hex, tuple(verified_global_indexes))
++            for idx in verified_global_indexes:
++                partition.replay_update_receipts[idx] = receipt
++            metadata.extra_info["replay_update_id"] = receipt.update_id
++        return metadata
+ 
+     def kv_retrieve_keys(
+         self,
+@@ -2127,22 +2319,29 @@ class TransferQueueController:
                  with monitor.measure(op_type="GET_META"):
                      params = request_msg.body
-
+ 
 -                    metadata = self.get_metadata(
 -                        data_fields=params["data_fields"],
 -                        batch_size=params.get("batch_size"),
@@ -624,7 +738,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +                        # Expected admission/replay rejections must not kill
 +                        # the single request-processing thread.
 +                        response_body = {"error": str(error)}
-
+ 
                      response_msg = ZMQMessage.create(
                          request_type=ZMQRequestType.GET_META_RESPONSE,
                          sender_id=self.controller_id,
@@ -632,12 +746,52 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 -                        body={"metadata": metadata},
 +                        body=response_body,
                      )
-
+ 
              elif request_msg.request_type == ZMQRequestType.NOTIFY_DATA_UPDATE:
-@@ -2382,12 +2517,18 @@
+@@ -2151,15 +2350,22 @@ class TransferQueueController:
+                     partition_id = message_data.get("partition_id")
+                     global_indexes = message_data.get("global_indexes", [])
+ 
+-                    # Update production status
+-                    success = self.update_production_status(
+-                        partition_id=partition_id,
+-                        global_indexes=global_indexes,
+-                        field_schema=message_data.get("field_schema", {}),
+-                        custom_backend_meta=message_data.get("custom_backend_meta", {}),
+-                        user_custom_meta=message_data.get("user_custom_meta", None),
+-                    )
+-                    if success:
++                    replay_update_id = message_data.get("replay_update_id")
++                    if replay_update_id is None:
++                        success = self.update_production_status(
++                            partition_id=partition_id,
++                            global_indexes=global_indexes,
++                            field_schema=message_data.get("field_schema", {}),
++                            custom_backend_meta=message_data.get("custom_backend_meta", {}),
++                            user_custom_meta=message_data.get("user_custom_meta", None),
++                        )
++                        newly_committed = success
++                        replay_response = {}
++                    else:
++                        success, pending, newly_committed = self._replay_update_status(message_data)
++                        replay_response = {"replay_update_id": replay_update_id, "replay_update_pending": pending}
++
++                    if newly_committed:
+                         if self._metrics is not None:
+                             self._metrics.record_samples("NOTIFY_DATA_UPDATE", len(global_indexes))
+                         logger.debug(f"[{self.controller_id}]: Updated production status for partition {partition_id}")
+@@ -2173,6 +2379,7 @@ class TransferQueueController:
+                             "controller_id": self.controller_id,
+                             "partition_id": partition_id,
+                             "success": success,
++                            **replay_response,
+                         },
+                     )
+ 
+@@ -2382,12 +2589,18 @@ class TransferQueueController:
                      partition_id = params["partition_id"]
                      create = params["create"]
-
+ 
 -                    metadata = self.kv_retrieve_meta(keys=keys, partition_id=partition_id, create=create)
 +                    try:
 +                        metadata = self.kv_retrieve_meta(keys=keys, partition_id=partition_id, create=create)
@@ -653,9 +807,9 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 -                        body={"metadata": metadata},
 +                        body=response_body,
                      )
-
+ 
              elif request_msg.request_type == ZMQRequestType.KV_RETRIEVE_KEYS:
-@@ -2485,17 +2626,21 @@
+@@ -2485,17 +2698,21 @@ class TransferQueueController:
              Exception: If serialization or file I/O fails.
          """
          try:
@@ -688,10 +842,10 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
              with open(path, "wb") as f:
                  pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
              logger.info(f"[{self.controller_id}]: dumped to {path}")
-@@ -2515,16 +2660,24 @@
+@@ -2515,16 +2732,27 @@ class TransferQueueController:
              with open(path, "rb") as f:
                  state = pickle.load(f)
-
+ 
 -            self.controller_id = state["controller_id"]
 -            self.partitions = state["partitions"]
 -
@@ -705,6 +859,9 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +            with self._lifecycle_lock:
 +                self.controller_id = state["controller_id"]
 +                self.partitions = state["partitions"]
++                # Restored partitions require new write tickets; old in-flight updates cannot target them.
++                for partition in self.partitions.values():
++                    partition.replay_update_receipts = {}
 +
 +                im = state["index_manager"]
 +                self.index_manager.partition_to_indexes = defaultdict(set, im["partition_to_indexes"])
@@ -720,6 +877,144 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +                }
 +                self._insert_ids_by_partition = state.get("insert_ids_by_partition", {})
 +                self._retired_completed_tasks = state.get("retired_completed_tasks", {})
-
+ 
              logger.info(f"[{self.controller_id}]: restored from {path}")
          except Exception as e:
+diff --git a/transfer_queue/storage/managers/base.py b/transfer_queue/storage/managers/base.py
+index 640c8e618a4cc793698d3d275ff577f80777ca8c..4b8b043274c47c195cfc42425b8c8c815b9dd709 100644
+--- a/transfer_queue/storage/managers/base.py
++++ b/transfer_queue/storage/managers/base.py
+@@ -45,6 +45,7 @@ TQ_STORAGE_HANDSHAKE_TIMEOUT = int(os.environ.get("TQ_STORAGE_HANDSHAKE_TIMEOUT"
+ TQ_STORAGE_HANDSHAKE_RETRY_INTERVAL = int(os.environ.get("TQ_STORAGE_HANDSHAKE_RETRY_INTERVAL", 1))
+ TQ_STORAGE_HANDSHAKE_MAX_RETRIES = int(os.environ.get("TQ_STORAGE_HANDSHAKE_MAX_RETRIES", 3))
+ TQ_DATA_UPDATE_RESPONSE_TIMEOUT = int(os.environ.get("TQ_DATA_UPDATE_RESPONSE_TIMEOUT", 30))
++_REPLAY_ACK_RECOVERY_TIMEOUT = 5.0
+ 
+ 
+ def _run_notify_loop(notify_loop: asyncio.AbstractEventLoop) -> None:
+@@ -208,6 +209,8 @@ class StorageManager(ABC):
+         field_schema: dict[str, dict[str, Any]],
+         custom_backend_meta: dict[int, dict[str, Any]] | None = None,
+         user_custom_meta: dict[int, dict[str, Any]] | None = None,
++        *,
++        replay_update_id: str | None = None,
+     ) -> None:
+         """
+         Notify controller that new data is ready.
+@@ -219,6 +222,7 @@ class StorageManager(ABC):
+             custom_backend_meta: Per-field custom_meta for each sample, in {global_index: {field: custom_meta}} format.
+             user_custom_meta: User-defined per-sample custom_meta in {global_index: {...}} format. When provided,
+                 the controller writes it before marking samples ready, so it lands atomically with readiness.
++            replay_update_id: Controller-issued token for an immutable replay body update.
+         """
+ 
+         if not self.controller_info:
+@@ -241,25 +245,57 @@ class StorageManager(ABC):
+                 }
+             normalized_field_schema[field_name] = field_copy
+ 
++        body = {
++            "partition_id": partition_id,
++            "global_indexes": global_indexes,
++            "field_schema": normalized_field_schema,
++            "custom_backend_meta": custom_backend_meta,
++            "user_custom_meta": user_custom_meta,
++        }
++        if replay_update_id is not None:
++            body["replay_update_id"] = replay_update_id
+         request_msg = ZMQMessage.create(
+             request_type=ZMQRequestType.NOTIFY_DATA_UPDATE,  # type: ignore[arg-type]
+             sender_id=self.storage_manager_id,
+-            body={
+-                "partition_id": partition_id,
+-                "global_indexes": global_indexes,
+-                "field_schema": normalized_field_schema,
+-                "custom_backend_meta": custom_backend_meta,
+-                "user_custom_meta": user_custom_meta,
+-            },
++            body=body,
+         ).serialize()
+ 
+-        thread_future = asyncio.run_coroutine_threadsafe(
+-            self._notify_and_wait(request_msg),
+-            self._notify_loop,
+-        )
++        if replay_update_id is None:
++            notification = self._notify_and_wait(request_msg)
++        else:
++            notification = self._notify_replay_update(request_msg, partition_id, global_indexes, replay_update_id)
++        thread_future = asyncio.run_coroutine_threadsafe(notification, self._notify_loop)
+         await asyncio.wrap_future(thread_future)
+ 
+-    async def _notify_and_wait(self, request_msg: list) -> None:
++    async def _notify_replay_update(
++        self, request_msg: list, partition_id: str, global_indexes: list[int], update_id: str
++    ) -> None:
++        try:
++            await self._notify_and_wait(request_msg, replay_update_id=update_id)
++        except TimeoutError:
++            query = ZMQMessage.create(
++                request_type=ZMQRequestType.NOTIFY_DATA_UPDATE,  # type: ignore[arg-type]
++                sender_id=self.storage_manager_id,
++                body={
++                    "partition_id": partition_id,
++                    "global_indexes": global_indexes,
++                    "replay_update_id": update_id,
++                    "replay_status_only": True,
++                },
++            ).serialize()
++            async def recover() -> None:
++                committed = await self._notify_and_wait(query, replay_update_id=update_id, status_only=True)
++                if not committed:
++                    await self._notify_and_wait(request_msg, replay_update_id=update_id)
++
++            try:
++                await asyncio.wait_for(recover(), timeout=_REPLAY_ACK_RECOVERY_TIMEOUT)
++            except TimeoutError as error:
++                raise TimeoutError("Timed out recovering the replay production-status ACK") from error
++
++    async def _notify_and_wait(
++        self, request_msg: list, *, replay_update_id: str | None = None, status_only: bool = False
++    ) -> bool:
+         """Send a data status notification to the controller and block until ACK is received."""
+         identity = f"{self.storage_manager_id}-notify-{uuid4().hex[:8]}".encode()
+         sock = None
+@@ -299,6 +335,10 @@ class StorageManager(ABC):
+                     continue
+ 
+                 response_body = response_msg.body if isinstance(response_msg.body, dict) else {}
++                if replay_update_id is not None and response_body.get("replay_update_id") != replay_update_id:
++                    raise RuntimeError("Mismatched replay production-status ACK")
++                if status_only and response_body.get("replay_update_pending") is True:
++                    return False
+                 if response_body.get("success") is not True:
+                     raise RuntimeError(
+                         "Controller rejected the production-status update "
+@@ -309,7 +349,7 @@ class StorageManager(ABC):
+                     f"[{self.storage_manager_id}]: Get data status update ACK response "
+                     f"from controller id #{response_msg.sender_id} successfully."
+                 )
+-                return
++                return True
+         finally:
+             try:
+                 if sock is not None and not sock.closed:
+diff --git a/transfer_queue/storage/managers/simple_storage_manager.py b/transfer_queue/storage/managers/simple_storage_manager.py
+index 319fb96c0d832a12b291ca24276c694c0aff60bd..14a682ad3bb0c1557802a2e1ed8712dbe1fb6dbf 100644
+--- a/transfer_queue/storage/managers/simple_storage_manager.py
++++ b/transfer_queue/storage/managers/simple_storage_manager.py
+@@ -290,11 +290,14 @@ class AsyncSimpleStorageManager(StorageManager):
+                 if user_custom_meta_list[i]
+             }
+ 
++        replay_update_id = metadata.extra_info.get("replay_update_id")
++        replay_args = {"replay_update_id": replay_update_id} if replay_update_id is not None else {}
+         await self.notify_data_update(
+             partition_id,
+             metadata.global_indexes,
+             field_schema,
+             user_custom_meta=user_custom_meta,
++            **replay_args,
+         )
+ 
+     @with_storage_unit_socket
