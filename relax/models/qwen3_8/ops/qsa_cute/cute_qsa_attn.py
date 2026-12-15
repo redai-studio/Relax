@@ -30,8 +30,8 @@ from relax.models.qwen3_8.ops.qsa_cute.profiling import profile_range
 
 # Gathered KV rows per forward step (16 union entries of 4-token blocks).
 FWD_N_BLOCK = 128
-# KV-tile size of the dk/dv kernel (64 KV rows = 16 selection blocks).
-DKV_TILE_BLOCKS = 16
+# KV-tile size of the dk/dv kernel (32 KV rows = 8 selection blocks).
+DKV_TILE_BLOCKS = 8
 
 _COMPILED = {}
 

@@ -140,3 +140,20 @@ def test_qsa_cute_dkv_preserves_gradients_above_int32_head_expanded_csr_offset()
     actual = run((2**31 + heads - 1) // heads + 64)
     for value, reference in zip(actual, expected):
         torch.testing.assert_close(value, reference, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("tile_blocks", [8, 16])
+def test_qsa_kv_masks_match_sorted_csr(tile_blocks):
+    from relax.models.qwen3_8.ops.qsa_cute.triton_qsa import build_qsa_kv_tile_csr_torch
+    from relax.models.qwen3_8.ops.qsa_cute.triton_qsa_select import qsa_build_kv_tile_csr_fused
+
+    # Exercise bit 31 of a packed word, an empty query, and a partial word after the compaction boundary.
+    ids = torch.tensor([[0, 7], [8, 16], [-1, -1], [7, 15]], dtype=torch.int32, device="cuda")
+    ids = ids.repeat(2, 257, 1)[:, :1025].contiguous()
+    counts = (ids >= 0).sum(-1).int()
+    expected = build_qsa_kv_tile_csr_torch(ids, counts, 17, tile_blocks)
+    offsets, queries, bits, tiles = qsa_build_kv_tile_csr_fused(ids, counts, 17, tile_blocks)
+    assert tiles == expected.n_tiles
+    assert torch.equal(offsets, expected.tile_offsets)
+    assert torch.equal(queries, expected.entry_query)
+    assert torch.equal(bits, expected.entry_bits)
