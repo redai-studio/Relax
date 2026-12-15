@@ -151,11 +151,18 @@ def shard_p2p_admission_reason(
         return "Megatron FSDP enabled"
     if getattr(args, "sglang_speculative_algorithm", None):
         return "speculative decoding enabled"
+    sglang_dp = max(
+        int(getattr(args, "sglang_dp_size", 1) or 1),
+        int(getattr(args, "sglang_data_parallel_size", 1) or 1),
+    )
+    enable_dp_attn = bool(getattr(args, "sglang_enable_dp_attention", False))
+    if sglang_dp > 1 and not enable_dp_attn:
+        return f"data parallelism without DP attention enabled (dp_size={sglang_dp})"
     sglang_pp = max(
         int(getattr(args, "sglang_pp_size", 1) or 1),
         int(getattr(args, "sglang_pipeline_parallel_size", 1) or 1),
     )
-    if getattr(args, "sglang_enable_dp_attention", False) and sglang_pp > 1:
+    if enable_dp_attn and sglang_pp > 1:
         return f"DP attention with pipeline parallelism enabled (pp_size={sglang_pp})"
     if getattr(args, "enable_mtp_training", False):
         return "MTP training enabled"

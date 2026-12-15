@@ -173,6 +173,16 @@ def validate_shard_p2p_server_infos(
     non_cuda = sorted({str(cfg.get("device")) for cfg in infos if cfg.get("device") not in (None, "cuda")})
     if non_cuda:
         return f"non-CUDA receiver device ({', '.join(non_cuda)})"
+    plain_dp = sorted(
+        {
+            max(int(cfg.get("dp_size") or 1), int(cfg.get("data_parallel_size") or 1))
+            for cfg in infos
+            if not bool(cfg.get("enable_dp_attention", False))
+            and max(int(cfg.get("dp_size") or 1), int(cfg.get("data_parallel_size") or 1)) > 1
+        }
+    )
+    if plain_dp:
+        return f"data parallelism without DP attention active on receiver (dp_size={', '.join(map(str, plain_dp))})"
     dp_pp = sorted(
         {
             max(int(cfg.get("pp_size") or 1), int(cfg.get("pipeline_parallel_size") or 1))
@@ -1048,19 +1058,25 @@ class ShardP2PDriver:
                     sync_error = str(exc) or type(exc).__name__
             return _sync_wave_barrier(sync_error, self.gloo_group)
 
+        any_wave_failed = False
         if num_waves <= 1:
-            _run_wave(my_slots)
+            any_wave_failed = _run_wave(my_slots)
         else:
             slots_by_wave: dict[int, list[Any]] = defaultdict(list)
             for s in my_slots:
                 slots_by_wave[s.wave_id].append(s)
             for wave_id in range(num_waves):
                 if _run_wave(slots_by_wave.get(wave_id)):
+                    any_wave_failed = True
                     break
 
         # 3. Wait for every Rollout engine execute_sync RPC individually so sibling refs always drain
         if self.rank == 0 and futures:
-            rpc_timeout = min(30.0, timeout_s) if sync_error is not None else max(300.0, timeout_s * num_waves + 60.0)
+            rpc_timeout = (
+                min(30.0, timeout_s)
+                if (sync_error is not None or any_wave_failed)
+                else max(300.0, timeout_s * num_waves + 60.0)
+            )
             _, wait_err = _wait_all_futures(futures, rpc_waiter, parse_replies=True, timeout_s=rpc_timeout)
             if wait_err is not None:
                 sync_error = wait_err if sync_error is None else f"{sync_error}; {wait_err}"

@@ -436,11 +436,18 @@ def _valid_tp_pairs_for_worker(tp_rank: int) -> set[tuple[int, int]] | None:
     try:
         _, parallel, tp_group = _sglang_parallel_state()
         pairs: set[tuple[int, int]] = {(int(tp_group.rank_in_group), int(tp_group.world_size)), (0, 1)}
-        if parallel is not None:
-            attn_r = getattr(parallel, "attn_tp_rank", None)
-            attn_sz = getattr(parallel, "attn_tp_size", None)
-            if isinstance(attn_r, int) and isinstance(attn_sz, int) and attn_sz >= 1:
-                pairs.add((attn_r, attn_sz))
+        attn_r = getattr(parallel, "attn_tp_rank", None) if parallel is not None else None
+        attn_sz = getattr(parallel, "attn_tp_size", None) if parallel is not None else None
+        if not (isinstance(attn_r, int) and isinstance(attn_sz, int) and attn_sz >= 1):
+            try:
+                from sglang.srt.layers.dp_attention import get_attention_tp_rank, get_attention_tp_size
+
+                attn_r = int(get_attention_tp_rank())
+                attn_sz = int(get_attention_tp_size())
+            except Exception:
+                attn_r = attn_sz = None
+        if isinstance(attn_r, int) and isinstance(attn_sz, int) and attn_sz >= 1:
+            pairs.add((attn_r, attn_sz))
         return pairs
     except Exception as exc:
         if multi_rank:
@@ -647,7 +654,7 @@ def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict
     timeout_s = float(cmd.get("timeout_s", 120.0))
     verify = bool(cmd.get("verify", False))
     # Refresh live parameter data_ptr() ONCE (~0.01 ms, 0 ibv_reg_mr, 0 dynamic GPU allocs!)
-    live_params = {name: p.detach() for name, p in model.named_parameters()}
+    live_params = {name: p.detach() for name, p in model.named_parameters(remove_duplicate=False)}
     if state.slots:
         local_channels = state.local_channels
         relay_out = state.relay_out_channels

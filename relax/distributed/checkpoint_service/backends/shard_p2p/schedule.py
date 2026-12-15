@@ -74,6 +74,22 @@ def _resolve_min_lane_bytes(slot_bytes: int, min_lane_bytes: int | None) -> int:
     return 0
 
 
+def _align_up(offset: int, align: int) -> int:
+    return ((offset + align - 1) // align) * align if align > 1 else offset
+
+
+def _aligned_tx_total(
+    peer_rx: Mapping[int, int],
+    peer_align: Mapping[int, int],
+    peer_rank_pos: Mapping[int, int],
+) -> int:
+    n_pos = len(peer_rank_pos)
+    cursor = 0
+    for rr in sorted(peer_rx, key=lambda r: (peer_rank_pos.get(r, n_pos), r)):
+        cursor = _align_up(cursor, peer_align[rr]) + peer_rx[rr]
+    return cursor
+
+
 def _resolve_wave_strategy(wave_strategy: str | None) -> str:
     """Resolve multi-wave assignment strategy (`auto`, `latin`,
     `sender_grouped`)."""
@@ -440,7 +456,10 @@ def _group_source_blocks(
     cur_ws: list[_WriteRec] = []
     cur_remote_bytes = 0
     cur_peer_rx: dict[int, int] = {}
+    cur_peer_align: dict[int, int] = {}
+    cur_max_align = 1
     cur_seen_relay_rects: set[tuple[int, int, int, int, int, int]] = set()
+    eff_peer_pos = peer_rank_pos or {}
 
     for lo, hi, w in annotated:
         if hi - lo > max_bytes:
@@ -449,12 +468,32 @@ def _group_source_blocks(
         relay_r = dst_to_relay.get(dst_rank)
         is_remote = relay_r is not None
         payload = w[4] * w[5]
-        rect_key = (relay_r, w[2], w[4], w[5], w[6], w[8]) if is_remote else None
+        itemsize = w[8]
+        rect_key = (relay_r, w[2], w[4], w[5], w[6], itemsize) if is_remote else None
         if cur_ws:
             eff_payload = 0 if (not is_remote or rect_key in cur_seen_relay_rects) else payload
             fits_h2d = max(cur_hi, hi) - cur_lo <= max_bytes
-            fits_tx = (not is_remote) or (cur_remote_bytes + eff_payload <= max_bytes)
-            fits_lane = (not is_remote) or (cur_peer_rx.get(relay_r, 0) + eff_payload <= peer_rx_lane[relay_r][1])
+            fits_tx = True
+            fits_lane = True
+            next_rx = 0
+            next_align = 1
+            delta_rx = 0
+            next_max_align = cur_max_align
+            if is_remote and eff_payload > 0:
+                assert relay_r is not None
+                prev_rx = cur_peer_rx.get(relay_r, 0)
+                next_rx = _align_up(prev_rx, itemsize) + eff_payload
+                next_align = math.lcm(cur_peer_align.get(relay_r, 1), itemsize)
+                delta_rx = next_rx - prev_rx
+                next_max_align = max(cur_max_align, next_align)
+                fits_lane = next_rx <= peer_rx_lane[relay_r][1]
+                if fits_h2d and fits_lane:
+                    if cur_remote_bytes + delta_rx + len(cur_peer_rx) * (next_max_align - 1) <= max_bytes:
+                        fits_tx = True
+                    else:
+                        trial_rx = {**cur_peer_rx, relay_r: next_rx}
+                        trial_align = {**cur_peer_align, relay_r: next_align}
+                        fits_tx = _aligned_tx_total(trial_rx, trial_align, eff_peer_pos) <= max_bytes
             if fits_h2d and fits_tx and fits_lane:
                 if hi > cur_hi:
                     cur_hi = hi
@@ -462,8 +501,10 @@ def _group_source_blocks(
                 if is_remote and eff_payload > 0:
                     assert rect_key is not None and relay_r is not None
                     cur_seen_relay_rects.add(rect_key)
-                    cur_remote_bytes += eff_payload
-                    cur_peer_rx[relay_r] = cur_peer_rx.get(relay_r, 0) + eff_payload
+                    cur_remote_bytes += delta_rx
+                    cur_peer_rx[relay_r] = next_rx
+                    cur_peer_align[relay_r] = next_align
+                    cur_max_align = next_max_align
                 continue
             blocks.append((cur_lo, cur_hi, cur_ws))
         cur_lo = lo
@@ -473,10 +514,14 @@ def _group_source_blocks(
             assert rect_key is not None and relay_r is not None
             cur_remote_bytes = payload
             cur_peer_rx = {relay_r: payload}
+            cur_peer_align = {relay_r: itemsize}
+            cur_max_align = itemsize
             cur_seen_relay_rects = {rect_key}
         else:
             cur_remote_bytes = 0
             cur_peer_rx = {}
+            cur_peer_align = {}
+            cur_max_align = 1
             cur_seen_relay_rects = set()
     if cur_ws:
         blocks.append((cur_lo, cur_hi, cur_ws))
@@ -1336,12 +1381,12 @@ def pack_source_slots(
         by_src_param = by_wave_src_param[wave_id]
         cur_chunks: list[tuple[str, int, int, int]] = []
         cur_h2d_used = 0
-        cur_tx_used = 0
         cur_peer_rx_used: dict[int, int] = {}
+        cur_peer_align: dict[int, int] = {}
         cur_quant: str | None = None
         cur_local: dict[int, list[RectOp]] = defaultdict(list)
-        # relay_rank -> list of deduplicated (rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes)
-        cur_remote_packs_by_relay: dict[int, list[tuple[int, int, int, int, int, int]]] = defaultdict(list)
+        # relay_rank -> list of deduplicated (rx_rel_off, rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes)
+        cur_remote_packs_by_relay: dict[int, list[tuple[int, int, int, int, int, int, int]]] = defaultdict(list)
         # relay_rank -> {dst_rank -> list of (dst_param, rx_rel_off, dst_off, rows, row_bytes, dst_stride, itemsize)}
         cur_remote_scatters_by_relay: dict[int, dict[int, list[tuple[str, int, int, int, int, int, int]]]] = (
             defaultdict(lambda: defaultdict(list))
@@ -1350,7 +1395,7 @@ def pack_source_slots(
         cur_relay_dedup: dict[int, dict[tuple[str, int, int, int, int, int], int]] = defaultdict(dict)
 
         def flush_slot(cur_wave: int = wave_id) -> None:
-            nonlocal slot_id, cur_chunks, cur_h2d_used, cur_tx_used, cur_peer_rx_used, cur_quant
+            nonlocal slot_id, cur_chunks, cur_h2d_used, cur_peer_rx_used, cur_peer_align, cur_quant
             nonlocal cur_local, cur_remote_packs_by_relay, cur_remote_scatters_by_relay, cur_relay_dedup
             nonlocal total_local_bytes, total_remote_bytes
             if not cur_local and not cur_remote_packs_by_relay:
@@ -1369,16 +1414,16 @@ def pack_source_slots(
             )
             for relay_rank in ordered_relays:
                 pack_items = cur_remote_packs_by_relay[relay_rank]
-                peer_start = tx_cursor
+                peer_start = _align_up(tx_cursor, cur_peer_align[relay_rank])
                 lane_base, lane_cap = peer_rx_lane[relay_rank]
                 rx_cursor = 0
-                for rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes in pack_items:
+                for rx_rel_off, rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes in pack_items:
                     remote_packs.append(
                         RectOp(
                             src_key="h2d_buf",
                             dst_key="tx_buf",
                             src_offset=rel_src_off,
-                            dst_offset=tx_cursor,
+                            dst_offset=peer_start + rx_rel_off,
                             rows=rows,
                             row_bytes=row_bytes,
                             src_stride=src_stride,
@@ -1386,10 +1431,12 @@ def pack_source_slots(
                             itemsize=itemsize,
                         )
                     )
-                    tx_cursor += nbytes
-                    rx_cursor += nbytes
+                    rx_cursor = rx_rel_off + nbytes
                 if rx_cursor > lane_cap:
                     raise RuntimeError(f"Peer RX lane overflow: {rx_cursor} > {lane_cap}")
+                tx_cursor = peer_start + rx_cursor
+                if tx_cursor > slot_bytes:
+                    raise RuntimeError(f"TX staging buffer overflow: {tx_cursor} > {slot_bytes}")
                 remote_writes.append(
                     PeerWriteOp(
                         src_rank=src_rank,
@@ -1452,8 +1499,8 @@ def pack_source_slots(
             slot_id += 1
             cur_chunks = []
             cur_h2d_used = 0
-            cur_tx_used = 0
             cur_peer_rx_used = {}
+            cur_peer_align = {}
             cur_quant = None
             cur_local = defaultdict(list)
             cur_remote_packs_by_relay = defaultdict(list)
@@ -1473,9 +1520,9 @@ def pack_source_slots(
             ):
                 block_bytes = block_hi - block_lo
                 block_align = max((w[8] for w in block_ws), default=1)
-                aligned_h2d = ((cur_h2d_used + block_align - 1) // block_align) * block_align
-                block_peer_rx: dict[int, int] = {}
-                block_tx = 0
+                aligned_h2d = _align_up(cur_h2d_used, block_align)
+                sim_peer_rx: dict[int, int] = {}
+                sim_peer_align: dict[int, int] = {}
                 block_seen: set[tuple[int, str, int, int, int, int, int]] = set()
                 for w in block_ws:
                     relay_r = eff_dst_to_relay.get(w[0])
@@ -1484,18 +1531,20 @@ def pack_source_slots(
                         full_k = (relay_r, *rkey)
                         if rkey not in cur_relay_dedup[relay_r] and full_k not in block_seen:
                             block_seen.add(full_k)
-                            nbytes = w[4] * w[5]
-                            block_tx += nbytes
-                            block_peer_rx[relay_r] = block_peer_rx.get(relay_r, 0) + nbytes
+                            w_itemsize = w[8]
+                            base_rx = sim_peer_rx.get(relay_r, cur_peer_rx_used.get(relay_r, 0))
+                            sim_peer_rx[relay_r] = _align_up(base_rx, w_itemsize) + w[4] * w[5]
+                            base_align = sim_peer_align.get(relay_r, cur_peer_align.get(relay_r, 1))
+                            sim_peer_align[relay_r] = math.lcm(base_align, w_itemsize)
 
-                lane_overflow = any(
-                    cur_peer_rx_used.get(rr, 0) + need > peer_rx_lane[rr][1] for rr, need in block_peer_rx.items()
-                )
+                lane_overflow = any(end > peer_rx_lane[rr][1] for rr, end in sim_peer_rx.items())
+                tx_overflow = False
+                if sim_peer_rx and not lane_overflow:
+                    trial_rx = {**cur_peer_rx_used, **sim_peer_rx}
+                    trial_align = {**cur_peer_align, **sim_peer_align}
+                    tx_overflow = _aligned_tx_total(trial_rx, trial_align, peer_rank_pos) > slot_bytes
                 if (cur_local or cur_remote_packs_by_relay) and (
-                    cur_quant != quant_mode
-                    or aligned_h2d + block_bytes > slot_bytes
-                    or cur_tx_used + block_tx > slot_bytes
-                    or lane_overflow
+                    cur_quant != quant_mode or aligned_h2d + block_bytes > slot_bytes or tx_overflow or lane_overflow
                 ):
                     flush_slot()
                     aligned_h2d = 0
@@ -1537,14 +1586,14 @@ def pack_source_slots(
                         dedup_k = (source_param, src_off, rows, row_bytes, src_stride, itemsize)
                         rx_rel_off = cur_relay_dedup[relay_r].get(dedup_k)
                         if rx_rel_off is None:
-                            rx_rel_off = cur_peer_rx_used.get(relay_r, 0)
+                            rx_rel_off = _align_up(cur_peer_rx_used.get(relay_r, 0), itemsize)
                             cur_relay_dedup[relay_r][dedup_k] = rx_rel_off
                             nbytes = rows * row_bytes
                             cur_remote_packs_by_relay[relay_r].append(
-                                (rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes)
+                                (rx_rel_off, rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes)
                             )
-                            cur_tx_used += nbytes
                             cur_peer_rx_used[relay_r] = rx_rel_off + nbytes
+                            cur_peer_align[relay_r] = math.lcm(cur_peer_align.get(relay_r, 1), itemsize)
                         cur_remote_scatters_by_relay[relay_r][dst_rank].append(
                             (dst_param, rx_rel_off, dst_off, rows, row_bytes, dst_stride, itemsize)
                         )

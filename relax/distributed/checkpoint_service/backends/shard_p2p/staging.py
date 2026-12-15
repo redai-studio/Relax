@@ -283,9 +283,6 @@ def export_ipc_buffer(tensor: torch.Tensor) -> dict[str, Any]:
         "ref_offset": args[12],
         "event": base64.b64encode(args[13]).decode(),
         "event_sync": args[14],
-        "source_pid": os.getpid(),
-        "source_device": int(tensor.device.index if tensor.device.index is not None else 0),
-        "source_ptr": int(tensor.data_ptr()),
     }
 
 
@@ -974,6 +971,15 @@ def run_sender_slots_gpu(
                 st.synchronize()
             except Exception:
                 pass
+        if pool.agent is not None:
+            for p in (0, 1):
+                for hdl, owned in inflight_xfers[p]:
+                    if owned:
+                        try:
+                            pool.agent.release_xfer_handle(hdl)
+                        except Exception:
+                            pass
+                inflight_xfers[p].clear()
 
 
 def run_receiver_slots_gpu(

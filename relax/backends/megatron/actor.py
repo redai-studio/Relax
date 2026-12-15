@@ -681,18 +681,16 @@ class MegatronTrainRayActor(TrainRayActor):
                 if isinstance(module, PinnedVocabParallelEmbedding)
             )
         pack_host_tags: tuple[str, ...] = ()
+        push_quant_config: dict | None = None
+        push_quant_resolved = False
         if args.use_shard_p2p_weight_sync and (
             args.colocate or (args.hybrid and not args.hybrid_weights_backuper_on_gpu)
         ):
             from relax.distributed.checkpoint_service.backends.shard_p2p.common import shard_p2p_admission_reason
 
-            if (
-                shard_p2p_admission_reason(
-                    args,
-                    quantization_config=getattr(self, "quantization_config", None),
-                )
-                is None
-            ):
+            push_quant_config = self._resolve_push_quantization_config()
+            push_quant_resolved = True
+            if shard_p2p_admission_reason(args, quantization_config=push_quant_config) is None:
                 pack_host_tags = ("actor",)
         self.weights_backuper = TensorBackuper.create(
             source_getter=lambda: named_params_and_buffers(
@@ -753,7 +751,8 @@ class MegatronTrainRayActor(TrainRayActor):
         # mm_projector — without augment_compressed_tensors_ignore the bridge
         # would try to INT4-pack those BF16 tensors and SGLang would reject
         # them with "weight_packed not found in params_dict".
-        push_quant_config = self._resolve_push_quantization_config()
+        if not push_quant_resolved:
+            push_quant_config = self._resolve_push_quantization_config()
         self.weight_updater = update_weight_cls(
             self.args,
             self.model,

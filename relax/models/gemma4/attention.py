@@ -132,13 +132,14 @@ def gemma4_is_sliding_layer(config, layer_index: int) -> Optional[bool]:
     if pattern:
         if isinstance(pattern[0], str):
             return pattern[layer_index] == "sliding_attention" if 0 <= layer_index < len(pattern) else None
-        if len(pattern) >= 2:
+        if len(pattern) == 2 and not isinstance(pattern[0], bool) and not isinstance(pattern[1], bool):
             local_count = int(pattern[0])
             full_count = int(pattern[1])
             cycle = local_count + full_count
             if cycle > 0:
                 return (layer_index % cycle) < local_count
-        return None
+            return None
+        return bool(pattern[layer_index]) if 0 <= layer_index < len(pattern) else None
     if not getattr(config, "window_size", None):
         return None
     skip_freq = getattr(config, "window_attn_skip_freq", None)

@@ -252,7 +252,7 @@ def _target_regions(
             return []
         result = []
         for shard_id in shard:
-            region = _target_region(name, param, module, kind, shard_id, hf, spec)
+            region = _target_region(name, param, module, kind, shard_id, hf, spec, valid_tp_pairs=valid_tp_pairs)
             if region is None:
                 return []
             result.append(region)
@@ -269,7 +269,7 @@ def _target_regions(
     result, start = [], 0
     for index in shard:
         part = dict(spec, shape=[sizes[index], *spec["shape"][1:]])
-        region = _target_region(name, param, module, kind, index, hf, part)
+        region = _target_region(name, param, module, kind, index, hf, part, valid_tp_pairs=valid_tp_pairs)
         if region is None:
             return []
         region["global_shape"][0] = spec["shape"][0]

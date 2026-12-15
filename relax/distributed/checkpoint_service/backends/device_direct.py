@@ -767,14 +767,16 @@ class DeviceDirectBackend(CommBackend):
                 reject[0] = f"receiver server_info query failed ({type(exc).__name__}: {exc})"
         dist.broadcast_object_list(reject, src=health_source, group=group)
         if reject[0] is not None:
-            if self._shard_p2p_driver is not None and training_rank == 0 and self.rollout_engines:
-                ordered_engines, ordered_gpu_counts = self._shard_p2p_ordered_engines()
-                retire_rollout_engines(
-                    ordered_engines,
-                    self._make_shard_p2p_rpc_launcher(ordered_engines, ordered_gpu_counts, timeout_s=15.0),
-                    ray.get,
-                    timeout_s=15.0,
-                )
+            if self._shard_p2p_driver is not None:
+                if training_rank == 0 and self.rollout_engines:
+                    ordered_engines, ordered_gpu_counts = self._shard_p2p_ordered_engines()
+                    retire_rollout_engines(
+                        ordered_engines,
+                        self._make_shard_p2p_rpc_launcher(ordered_engines, ordered_gpu_counts, timeout_s=15.0),
+                        ray.get,
+                        timeout_s=15.0,
+                    )
+                dist.barrier(group=group)
             self._use_shard_p2p = False
             self._close_shard_p2p()
             if training_rank == 0:
@@ -1449,7 +1451,6 @@ class DeviceDirectBackend(CommBackend):
             ordered_engines, ordered_gpu_counts = self._shard_p2p_ordered_engines()
 
         _launch_shard_p2p_rpc = self._make_shard_p2p_rpc_launcher(ordered_engines, ordered_gpu_counts)
-        _launch_sync_rpc = self._make_shard_p2p_rpc_launcher(ordered_engines, ordered_gpu_counts, timeout_s=None)
 
         def _call_shard_p2p_rpc(engine: Any, payload: list[tuple[str, torch.Tensor]]) -> Mapping[str, Any]:
             return ray.get(_launch_shard_p2p_rpc(engine, payload))
@@ -1589,6 +1590,14 @@ class DeviceDirectBackend(CommBackend):
 
         def _reset_bound_signature() -> None:
             self._shard_p2p_bound_signature = None
+
+        assert self._shard_p2p_driver is not None and self._shard_p2p_driver.schedule is not None
+        num_waves = max(1, self._shard_p2p_driver.schedule.num_waves)
+        _launch_sync_rpc = self._make_shard_p2p_rpc_launcher(
+            ordered_engines,
+            ordered_gpu_counts,
+            timeout_s=max(360.0, 120.0 * num_waves + 120.0),
+        )
 
         if audit is not None:
             self._shard_p2p_sync_seq += 1
@@ -2350,7 +2359,7 @@ class RolloutEngine:
         url = f"{self.base_url}/{endpoint}"
         kwargs = dict(getattr(self, "_admin_request_kwargs", {}))
         if timeout is not None:
-            kwargs.setdefault("timeout", timeout)
+            kwargs["timeout"] = timeout
         response = requests.post(url, json=payload or {}, **kwargs)
         try:
             response.raise_for_status()

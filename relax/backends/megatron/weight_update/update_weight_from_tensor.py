@@ -349,13 +349,15 @@ class UpdateWeightFromTensor:
                 else validate_shard_p2p_server_infos(sp2p_layouts, require_loader=False)
             )
             if sp2p_reject is not None:
-                if self._shard_p2p_driver is not None and dist.get_rank(group=group) == 0 and self.rollout_engines:
-                    retire_rollout_engines(
-                        self.rollout_engines,
-                        self._make_shard_p2p_rpc_launcher(self.rollout_engines, colocate_gpu_counts),
-                        ray.get,
-                        timeout_s=15.0,
-                    )
+                if self._shard_p2p_driver is not None:
+                    if dist.get_rank(group=group) == 0 and self.rollout_engines:
+                        retire_rollout_engines(
+                            self.rollout_engines,
+                            self._make_shard_p2p_rpc_launcher(self.rollout_engines, colocate_gpu_counts),
+                            ray.get,
+                            timeout_s=15.0,
+                        )
+                    dist.barrier(group=group)
                 self._use_shard_p2p = False
                 shard_p2p_disabled = True
                 self._shard_p2p_bound_engines = ()
