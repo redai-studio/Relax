@@ -50,8 +50,13 @@ def make_batch(pack_batch, cp_size, rank, lengths):
 
 def test_static_cp_producer_prebuilds_both_physical_routes(monkeypatch, pack_batch):
     from megatron.core.context_parallel_layout.routes import build_thd_cp_partition_route
+    from relax.backends.megatron import data
 
-    monkeypatch.setenv("RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE", "1")
+    monkeypatch.setattr(
+        data,
+        "get_args",
+        lambda: Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False, linear_cp_mode="chunkwise"),
+    )
     batch = make_batch(pack_batch, 2, 0, [17, 25])
     for key in ("packed_seq_params", "vlm_packed_seq_params"):
         packed = batch[key]

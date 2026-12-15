@@ -88,7 +88,6 @@ def test_qsa_cute_mixed_short_long_matches_grouped(monkeypatch):
     q = torch.randn(1, length, 12, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     k, v = [torch.randn(1, length, 1, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(2)]
     monkeypatch.setenv("RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN", "2051")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN", "0")
     monkeypatch.setenv("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND", "grouped")
     reference = attention_for_selection(q, k, v, selection, 256**-0.5, True)
     grad = torch.randn_like(reference)

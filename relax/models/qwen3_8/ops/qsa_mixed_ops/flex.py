@@ -9,9 +9,7 @@
 import torch
 import triton
 import triton.language as tl
-from torch.nn.attention.flex_attention import create_block_mask, flex_attention
-
-from relax.utils.env import Envs
+from torch.nn.attention.flex_attention import flex_attention
 
 
 _compiled_attention = torch.compile(flex_attention, dynamic=True)
@@ -90,12 +88,9 @@ def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torch.
                 & (((key_block < complete) & selected) | (key_block == complete))
             )
 
-        if Envs.RELAX_QWEN38_QSA_FLEX_SPARSE_MASK:
-            from relax.models.qwen3_8.ops.qsa_mixed_ops.block_mask import create
+        from relax.models.qwen3_8.ops.qsa_mixed_ops.block_mask import create
 
-            block_mask = create(bits, starts, mask)
-        else:
-            block_mask = create_block_mask(mask, 1, None, tokens, tokens, device=q.device, _compile=True)
+        block_mask = create(bits, starts, mask)
     out = _compiled_attention(
         q.transpose(0, 1).unsqueeze(0).contiguous(),
         k.transpose(0, 1).unsqueeze(0).contiguous(),

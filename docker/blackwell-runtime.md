@@ -85,8 +85,8 @@ identical across entries. The optimized Qwen3.5 TP4 recipe requires `none`.
 For example, set `RELAX_FLA_CONV_NB_MODE=pow2` in the training workers' environment
 or pass `-e RELAX_FLA_CONV_NB_MODE=pow2` to `docker run`. With Ray, propagate it
 through the workers' runtime environment; exporting it only in the submitting
-shell may not reach existing workers. `RELAX_QWEN38_FLA_CONV_CACHE_REUSE=1` remains
-available for the `original` entry and is also frozen at first import.
+shell may not reach existing workers. `RELAX_QWEN38_FLA_CONV_CACHE_REUSE` defaults
+to `1` for the `original` entry (set `0` to opt out) and is also frozen at first import.
 
 HybridEP and isolated DeepEP v2 are built in separate wheel stages based on the
 same `TRAIN_IMAGE`. Changing application patches does not invalidate these

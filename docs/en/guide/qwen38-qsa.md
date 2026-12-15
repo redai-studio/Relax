@@ -27,7 +27,6 @@ For static CP2, keep the preceding environment and add:
 ```bash
 export QWEN38_CP_SIZE=2
 export RELAX_QWEN38_QSA_CP=1
-export RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE=1
 export RELAX_QWEN38_PLE_CP_FUSED_CONV=1
 export RELAX_QWEN38_QSA_CP_TP_SELECTOR=1
 export RELAX_QWEN38_QSA_SELECTOR_BACKEND=torch
@@ -42,7 +41,6 @@ Use `QWEN38_CP_SIZE=4` and a distinct experiment name for CP4. At 32 GPUs with T
 | `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND` | `grouped` | Select `cute` explicitly; retain `grouped` as the CP1 control |
 | `QWEN38_CP_SIZE` | `1` in this recipe | Set the static CP degree; does not by itself enable CuTe CP |
 | `RELAX_QWEN38_QSA_CP` | `0` | Use local-query CuTe attention and its CP selector when CP>1 |
-| `RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE` | `0` | Build each microbatch's GDN layout route from producer CPU boundaries and reuse it across layers; keep native FLA computation |
 | `RELAX_QWEN38_PLE_CP_FUSED_CONV` | `0` | Fuse the PLE convolution tail after native CP reconstruction; leaves gathers and output slicing unchanged |
 | `RELAX_QWEN38_QSA_CP_TP_SELECTOR` | `0` | Partition CP selector query tiles across TP ranks and gather selected IDs; requires the `torch` selector |
 | `RELAX_QWEN38_QSA_SELECTOR_BACKEND` | `torch` | Optional `radix` selection for long documents; CP1 uses the TP-selector path, and CP TP partitioning must be disabled for radix |
@@ -331,7 +329,6 @@ Each recipe sets the same routing on the driver and training actors:
 | RELAX_QWEN38_QSA_COMMUNITY_BACKEND | mixed | Keep the existing selector and packed-input path |
 | RELAX_QWEN38_QSA_MIXED_LONG_BACKEND | cudnn_pr1765 | Use NV for long documents |
 | RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN | 2051 | Documents of at most 2051 tokens use Flash |
-| RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN | 0 | Disable the intermediate Flex branch |
 | RELAX_QWEN38_QSA_NV_MAX_PACK_TOKENS | 0 | Call NV separately for each long document |
 | NVTE_USE_CUTLASS_GROUPED_GEMM | 0 | Keep the independent MoE GEMM option off |
 | CUDA_DEVICE_MAX_CONNECTIONS | 1 | Match the TP/sequence-parallel runtime |

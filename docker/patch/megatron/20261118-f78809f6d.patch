@@ -8122,7 +8122,7 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
 index 3d88d5d..396539d 100644
 --- a/megatron/core/transformer/hyper_connection.py
 +++ b/megatron/core/transformer/hyper_connection.py
-@@ -990,6 +990,296 @@ class HyperConnectionModule(MegatronModule):
+@@ -990,6 +990,294 @@ class HyperConnectionModule(MegatronModule):
          return output
 
 
@@ -8321,12 +8321,10 @@ index 3d88d5d..396539d 100644
 +    def _inject(
 +        residual: Tensor, inject: Tensor, x: Tensor, bias: Optional[Tensor], n: int
 +    ) -> Tensor:
-+        from relax.utils.env import Envs
-+        if Envs.RELAX_QWEN38_HC_FUSED_COMBINE:
-+            from relax.models.qwen3_8.ops.hc_fused_combine import supported
-+            if supported(residual, inject, x, bias, n):
-+                from relax.models.qwen3_8.ops.hc_combine import combine
-+                return combine(residual, x, inject, n)
++        from relax.models.qwen3_8.ops.hc_fused_combine import supported
++        if supported(residual, inject, x, bias, n):
++            from relax.models.qwen3_8.ops.hc_combine import combine
++            return combine(residual, x, inject, n)
 +        s, b, nC = residual.shape
 +        out = x.float()
 +        if bias is not None:
