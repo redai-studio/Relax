@@ -2502,13 +2502,10 @@ def _compute_server_args(
     if skip_weight_sync and kwargs.get("enable_memory_saver") and not kwargs.get("enable_weights_cpu_backup"):
         raise ValueError("Weight-sync parameter skipping with rollout offload requires enable_weights_cpu_backup")
 
-    if is_lora_enabled(args) and args.lora_adapter_mode:
-        # The tensor RPC is indexed by TP rank; each allocated GPU consumes one payload.
-        # Validate the effective topology, including per-engine YAML overrides.
-        if kwargs["pp_size"] != 1 or kwargs["dp_size"] != 1:
-            raise ValueError("LoRA adapter tensor sync requires inference pp_size=1 and dp_size=1.")
-        if kwargs["tp_size"] != _gpus_per_engine:
-            raise ValueError("LoRA adapter tensor sync requires tp_size to equal num_gpus_per_engine.")
+    # The adapter RPC has one payload per GPU. _server_parallel_args already
+    # enforces DP=1 and TP=GPUs/PP, so only the single-stage constraint remains.
+    if is_lora_enabled(args) and args.lora_adapter_mode and kwargs["pp_size"] != 1:
+        raise ValueError("LoRA adapter tensor sync requires inference pp_size=1.")
 
     # Use CUDA IPC only for engines confined to one node; multi-node engines
     # retain SGLang's auto policy, including CUDA VMM where supported. SGLang
