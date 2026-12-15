@@ -112,8 +112,8 @@ Next, we will focus on optimizing the end-to-end execution efficiency of Samplin
 **Sampling Replay is now available on Relax’s public feature branch. We invite the community to try it out, share feedback, and contribute.**
 
 - **GitHub:** [Relax: An Asynchronous Reinforcement Learning Engine for Omni-Modal Post-Training at Scale](https://github.com/redai-studio/Relax)
-- **Sampling Replay:** [Sampling Replay Implementation](https://github.com/redai-studio/Relax/pull/952)
-- **Documentation:** [Sampling Replay Documentation](https://github.com/redai-studio/Relax/pull/966)
+- **Implementation:** [SGLang Rollout](../../../relax/utils/sampling_replay.py) · [Megatron Training](../../../relax/backends/megatron/sampling_replay.py)
+- **Documentation:** [Sampling Replay Guide](../examples/algorithms.md#sampling-replay)
 
 ## Acknowledgments
 
