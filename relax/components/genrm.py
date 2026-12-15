@@ -26,7 +26,6 @@ from ray.serve.schema import LoggingConfig
 
 from relax.components.base import Base
 from relax.components.rollout_judge_backend import JudgeGenerationError, RolloutJudgeBackend
-from relax.distributed.ray.judge_weight_state import get_judge_weight_state
 from relax.distributed.ray.placement_group import create_genrm_managers
 from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.env import Envs
@@ -200,6 +199,7 @@ class GenRM(Base):
         )
 
         if getattr(config, "genrm_backend", "model") == "rollout":
+            from relax.distributed.ray.judge_weight_state import get_judge_weight_state
             from relax.utils.utils import get_serve_url
 
             self.genrm_managers, self.instance_specs, self.tokenizers, self._engine_caches = {}, {}, {}, {}
