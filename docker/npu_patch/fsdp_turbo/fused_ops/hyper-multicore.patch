@@ -35,3 +35,24 @@ diff --git a/hyper_multicore/torch/csrc/cached_moe_op_api.h b/hyper_multicore/to
    api.init_context();
    uint64_t workspace_size = 0;
    aclOpExecutor *executor = nullptr;
+diff --git a/hyper_multicore/moonep/build.py b/hyper_multicore/moonep/build.py
+--- a/hyper_multicore/moonep/build.py
++++ b/hyper_multicore/moonep/build.py
+@@ -46,7 +46,7 @@
+                 cann / f"{platform.machine()}-linux/include", cann / f"{platform.machine()}-linux/pkg_inc"]
+     opdev_headers = sorted(cann.rglob("bfloat16.h"))
+     includes.extend(path.parent.parent for path in opdev_headers if path.parent.name == "opdev")
+-    command = ["bisheng", "-x", "asc", "--npu-arch=dav-2201", "--cce-auto-sync=off",
++    command = ["bisheng", "-U__cpp_concepts", "-x", "asc", "--npu-arch=dav-2201", "--cce-auto-sync=off",
+                "-shared", "-Wl,-z,relro,-z,now,-z,noexecstack", "-s", "-fPIC", "-O3", f"-std=c++{cxx_standard}",
+                f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
+                "-DTORCH_EXTENSION_NAME=_a3_allocator", str(root / "csrc/a3_allocator.asc"),
+@@ -91,7 +91,7 @@
+     common = ["-shared", "-Wl,-z,relro,-z,now,-z,noexecstack", "-s", "-fPIC", "-O2", f"-std=c++{cxx_standard}",
+               f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}"]
+     runtime = ["-lhyper_multicore_shmem", "-lhyper_multicore_shmem_utils", "-lascendcl", "-lruntime", "-ldl"]
+-    subprocess.run(["bisheng", "-x", "asc", "--npu-arch=dav-2201", "--cce-auto-sync=off",
++    subprocess.run(["bisheng", "-U__cpp_concepts", "-x", "asc", "--npu-arch=dav-2201", "--cce-auto-sync=off",
+                     "--cce-fatobj-link", *common, str(root / "csrc/moonep_expert_prefetch.cpp"),
+                     str(root / "csrc/moonep_expert_grad_reduce_fp32.cpp"), "-o",
+                     str(output_dir / "libhp_moonep_shared_kernels.so"),

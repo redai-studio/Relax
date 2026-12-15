@@ -69,6 +69,8 @@ def log_perf_data_raw(
                 freeze_vision_projection=args.freeze_vision_projection,
                 freeze_language_model=args.freeze_language_model,
                 lora_rank=args.lora_rank,
+                lora_scope=getattr(args, "lora_scope", "all"),
+                lora_target_modules=getattr(args, "lora_target_modules", None),
                 freeze_params_name_list=args.freeze_params_name_list,
                 only_train_params_name_list=args.only_train_params_name_list,
                 qsa_indexer_loss_coeff=getattr(args, "qsa_indexer_loss_coeff", 0.0),

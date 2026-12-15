@@ -15,9 +15,103 @@ from unittest.mock import Mock
 import pytest
 
 from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer, run_reference_scheduler
+from relax.utils.opd.opd_utils import build_teacher_engine_args, build_teacher_overrides
 
 
 pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
+
+
+@pytest.mark.parametrize(
+    ("role", "loss_type", "lora_rank", "merged", "expected"),
+    [
+        ("other_model", "policy_loss", 0, False, "1"),
+        ("policy", "policy_loss", 0, False, "0"),
+        ("s3_stream", "policy_loss", 0, False, "0"),
+        ("external", "policy_loss", 0, False, "reject"),
+        ("attach", "policy_loss", 0, False, "reject"),
+        ("external", "policy_loss", 8, False, "1"),
+        ("policy", "policy_loss", 8, True, "0"),
+        ("policy", "policy_loss", 8, False, None),
+        ("rollout_only", "policy_loss", 0, False, "1"),
+        ("policy", "sft", 0, False, "0"),
+        ("teacher", "policy_loss", 0, False, "1"),
+        ("delta_teacher", "policy_loss", 0, False, "0"),
+    ],
+)
+def test_minimax_policy_passes_fusion_override_at_launch(
+    monkeypatch, sglang_engine_module, tmp_path, role, loss_type, lora_rank, merged, expected
+):
+    module = sglang_engine_module
+    model_type = "qwen3" if role == "other_model" else "minimax_m3_vl"
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    args = SimpleNamespace(
+        hf_checkpoint=str(tmp_path),
+        teacher_hf_checkpoint=str(tmp_path),
+        sglang_router_ip=None,
+        sglang_router_port=None,
+        rollout_external=role == "external",
+        opd_teacher_delta_dir="/bank" if role == "delta_teacher" else None,
+        loss_type=loss_type,
+        sft_predict_interval=1 if loss_type == "sft" else None,
+        debug_rollout_only=role == "rollout_only",
+        lora_rank=lora_rank,
+        lora_merge_mode=merged,
+        train_backend="megatron",
+        optimize_routing_replay=False,
+        sglang_external_model_package=None,
+        warm_hf_checkpoint_page_cache=False,
+    )
+    server_args = dict(
+        host="localhost", port=1234, node_rank=0, model_path=args.hf_checkpoint, load_format="auto", dp_size=1
+    )
+    if role in ("s3_stream", "attach"):
+        args.model_source = module.ModelSource("s3://bucket/policy/")
+        args.hf_checkpoint = args.model_source.uri
+        server_args.update(model_path=args.model_source.uri, load_format="runai_streamer")
+        monkeypatch.setattr(
+            module,
+            "resolve_s3_model_metadata_to_shm",
+            lambda path, args: str(tmp_path) if path == args.model_source.uri else path,
+        )
+    if role in ("teacher", "delta_teacher"):
+        overrides = build_teacher_overrides(args)
+        args = build_teacher_engine_args(args, overrides)
+        server_args.update(overrides)
+    engine = module.SGLangEngine(args, rank=0)
+    monkeypatch.setattr(module, "_compute_server_args", lambda *args, **kwargs: (server_args, []))
+    monkeypatch.setattr(engine, "get_pid_and_node_id", lambda: {}, raising=False)
+    monkeypatch.setattr(engine, "_init_external", Mock())
+    if expected is None:
+        monkeypatch.delenv("SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX", "1")
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
+    inherited = []
+
+    def launch(server, **kwargs):
+        if role == "s3_stream":
+            assert server.model_path == args.model_source.uri
+            assert server.tokenizer_path == str(tmp_path)
+        inherited.append(os.getenv("SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX"))
+
+    monkeypatch.setattr(module, "launch_server_process", launch)
+
+    options = dict(host="localhost", skip_router_registration=True, skip_dcs_registration=True)
+    if role == "attach":
+        options["init_external_kwargs"] = {"external_engine_need_check_fields": ["tp_size"]}
+    if expected == "reject":
+        with pytest.raises(ValueError, match="--rollout-external"):
+            engine.init("localhost:8000", 8001, 8002, **options)
+        engine._init_external.assert_not_called()
+        assert not inherited
+        return
+    engine.init("localhost:8000", 8001, 8002, **options)
+    if args.rollout_external:
+        engine._init_external.assert_called_once()
+        assert os.environ["SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX"] == expected
+    else:
+        assert inherited == [expected]
 
 
 def _shutdown_process_case(module, zombie):
@@ -392,8 +486,13 @@ def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_mod
     assert "SGLANG_DSV4_FP4_EXPERTS" not in os.environ
 
 
-def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module):
+@pytest.mark.parametrize("admin_auth", [False, True])
+def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module, tmp_path, admin_auth):
     module = sglang_engine_module
+    key = tmp_path / "admin.key"
+    key.write_text("genrm-test-key")
+    key.chmod(0o600)
+    monkeypatch.setenv("FSDPTURBO_ADMIN_KEY_FILE", str(key))
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
@@ -422,6 +521,7 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     monkeypatch.setattr(module, "launch_server_process", launch)
     engine = module.GenRMEngine(
         SimpleNamespace(
+            train_backend="fsdp_turbo" if admin_auth else "megatron",
             rollout_external=False,
             genrm_engine_config={},
             optimize_routing_replay=False,
@@ -432,8 +532,10 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     )
     engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
     assert engine.process is process
-    http_server.launch_server.assert_called_once_with(
-        SimpleNamespace(node_rank=0, host="127.0.0.1", port=5000, dp_size=1, disaggregation_mode="null")
+    effective = http_server.launch_server.call_args.args[0]
+    assert effective.admin_api_key == "genrm-test-key" if admin_auth else not hasattr(effective, "admin_api_key")
+    assert engine._admin_request_kwargs == (
+        {"headers": {"Authorization": "Bearer genrm-test-key"}} if admin_auth else {}
     )
 
 

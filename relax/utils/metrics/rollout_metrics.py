@@ -13,6 +13,7 @@ from relax.utils.metrics.metric_utils import (
     dict_add_prefix,
     has_repetition,
 )
+from relax.utils.metrics.speculative import compute_spec_metrics
 from relax.utils.misc import group_by
 from relax.utils.multimodal.stats import get_sample_multimodal_stats
 from relax.utils.types import Sample
@@ -50,7 +51,7 @@ def compute_metrics_from_samples(
         include_rloo_diagnostics=include_rloo_diagnostics,
     )
     log_dict |= _compute_zero_std_metrics(args, rewarded_samples)
-    log_dict |= _compute_spec_metrics(args, samples)
+    log_dict |= compute_spec_metrics(args, samples)
     log_dict |= _compute_prefix_cache_metrics(args, samples)
     log_dict |= _compute_reward_cat_metrics(args, reward_category_samples)
     log_dict |= compute_mopd_metrics(args, rewarded_samples)
@@ -124,16 +125,6 @@ def _compute_zero_std_metrics(args: Namespace, all_samples: list[Sample]) -> dic
     interesting_rewards = [str(round(g[0].get_reward_value(args), 1)) for g in interesting_sample_groups]
 
     return {f"zero_std/count_{reward}": len(items) for reward, items in group_by(interesting_rewards).items()}
-
-
-def _compute_spec_metrics(args: Namespace, all_samples: list[Sample]) -> dict[str, float]:
-    if args.sglang_speculative_algorithm is None:
-        return {}
-    num_samples = len(all_samples)
-    metrics = {}
-    metrics["spec_accept_rate"] = sum(sample.spec_info.spec_accept_rate for sample in all_samples) / num_samples
-    metrics["spec_accept_length"] = sum(sample.spec_info.spec_accept_length for sample in all_samples) / num_samples
-    return metrics
 
 
 def _compute_prefix_cache_metrics(args: Namespace, all_samples: list[Sample]) -> dict[str, float]:

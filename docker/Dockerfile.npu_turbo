@@ -1,0 +1,301 @@
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY
+ARG BASE_IMAGE=quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12
+FROM ${BASE_IMAGE} AS base
+
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY
+ARG http_proxy
+ARG https_proxy
+ARG no_proxy
+ARG SOC_VERSION_FOR_SGL_BUILD="Ascend910_9392"
+ARG SOC_VERSION_FOR_DEEPEP_BUILD="Ascend910_9382"
+
+ENV http_proxy=${HTTP_PROXY} \
+    https_proxy=${HTTPS_PROXY} \
+    HTTP_PROXY=${HTTP_PROXY} \
+    HTTPS_PROXY=${HTTPS_PROXY} \
+    no_proxy=${NO_PROXY} \
+    NO_PROXY=${NO_PROXY}
+
+WORKDIR /root
+ARG PIP_INDEX_URL="https://pypi.org/simple"
+
+RUN if [ -n "$HTTP_PROXY" ]; then \
+      echo "Acquire::http::Proxy \"$HTTP_PROXY\";" > /etc/apt/apt.conf.d/99proxy; \
+      echo "Acquire::https::Proxy \"$HTTPS_PROXY\";" >> /etc/apt/apt.conf.d/99proxy; \
+    fi
+
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends \
+        gcc g++ cmake libnuma-dev wget git curl jq vim \
+        build-essential patchelf tmux net-tools htop nano iputils-ping \
+        autoconf automake libatlas-base-dev libgoogle-glog-dev libbz2-dev libc-ares2 \
+        libleveldb-dev liblmdb-dev libprotobuf-dev libsnappy-dev libtool nasm protobuf-compiler pkg-config unzip zstd sox \
+        libsndfile1 libpng-dev libhdf5-dev gfortran rapidjson-dev ninja-build libedit-dev rsync && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+
+RUN ARCH=$(uname -m) && \
+    export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/${ARCH}-linux/devlib/linux/${ARCH}:${LD_LIBRARY_PATH}" && \
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    source /usr/local/Ascend/nnal/atb/set_env.sh && \
+    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh
+ARG PIP_INDEX_URL="https://pypi.org/simple"
+RUN pip config set global.index-url ${PIP_INDEX_URL} && \
+    git config --global http.postBuffer 2147483648 && \
+    git config --global user.email "temp@example.com" && \
+    git config --global user.name "temp"
+WORKDIR /root
+
+FROM base AS train
+
+ARG NATIVE_BUILD_JOBS=24
+ARG SOC_VERSION=ascend910_9391
+ENV SOC_VERSION=${SOC_VERSION}
+
+WORKDIR /root
+RUN pip install --upgrade packaging setuptools==80.10.2 && \
+    pip install --index-url https://download.pytorch.org/whl/cpu \
+        --extra-index-url "${PIP_INDEX_URL}" \
+        torch==2.13.0+cpu torchvision==0.28.0+cpu torchaudio==2.11.0+cpu && \
+    pip install --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/ \
+        torch-npu==2.13.0
+ARG PIP_DEPENDENCY_INDEX_URL=${PIP_INDEX_URL}
+ENV PIP_INDEX_URL=${PIP_DEPENDENCY_INDEX_URL}
+RUN pip config set global.index-url "${PIP_INDEX_URL}"
+# triton-ascend wheel mirrors scripts/ci/npu/npu_ci_install_dependency.sh of
+# sglang main (torch 2.13.0 pairing, build 20261105160244).
+# The dev wheel registers nvidia/amd/ascend triton.backends entry points and
+# triton discovers them via importlib metadata; on this torch_npu image
+# CudaDriver.is_active() is also true, so the first driver activation raises
+# "2 active drivers". Drop the nvidia registration (amd never activates
+# without ROCm) at install time. The OBS prefix requires the arch suffix below.
+RUN ARCH=$(uname -m) && \
+    TRITON_ASCEND_BASE="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27" && \
+    TRITON_WHEEL="${TRITON_ASCEND_BASE}_${ARCH}.manylinux_2_34_${ARCH}.whl" && \
+    pip install "${TRITON_WHEEL}" && \
+    TRITON_SITE="$(pip show triton-ascend | awk '/^Location:/ {print $2}')" && \
+    sed -i '/^nvidia = triton.backends.nvidia$/d' \
+        "$TRITON_SITE/triton-3.6.0.dist-info/entry_points.txt" \
+        "$TRITON_SITE/triton_ascend-3.6.0+dev20261105160244.dist-info/entry_points.txt" && \
+    python3 -c "from triton.backends import backends; assert 'nvidia' not in backends, sorted(backends)"
+RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
+    pip_install tensordict==0.10.0 pyvers==0.1.0 --no-deps
+RUN git clone https://github.com/redai-studio/TransferQueue.git /root/TransferQueue && \
+    cd /root/TransferQueue && \
+    git checkout 9784ad0d8a5f0db93ff8326379ab2a6d06e640a0 && \
+    pip install /root/TransferQueue --no-deps --no-build-isolation && \
+    cd /root && \
+    rm -rf /root/TransferQueue
+
+RUN git clone https://gitcode.com/ascend/MindSpeed.git /root/MindSpeed && \
+    git clone https://github.com/NVIDIA/Megatron-LM.git /root/Megatron-LM && \
+    git clone https://gitcode.com/ascend/MindSpeed-Ops.git /root/MindSpeed-Ops && \
+    git clone https://gitcode.com/ascend/MindSpeed-Bridge.git /root/MindSpeed-Bridge && \
+    git clone https://github.com/NVIDIA-NeMo/Megatron-Bridge.git /root/Megatron-Bridge
+
+COPY docker/npu_patch/mindspeed.patch /root/Relax/docker/npu_patch/
+
+RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    source /usr/local/Ascend/nnal/atb/set_env.sh && \
+    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
+    cd /root/MindSpeed && git checkout e4772499 && \
+    git apply --check /root/Relax/docker/npu_patch/mindspeed.patch && \
+    git apply /root/Relax/docker/npu_patch/mindspeed.patch && \
+    pip install pybind11 ninja wheel six regex decorator attrs psutil pyyaml protobuf \
+        einops scipy sentencepiece pytest pytest-mock 'transformers>=4.43.2' \
+        gpytorch pandas scikit-learn SQLAlchemy pydantic && \
+    pip install -e . --no-deps && \
+    cd /root/Megatron-LM && git checkout core_v0.16.1 && pip install -e . --no-build-isolation && \
+    cd /root/Megatron-Bridge && git checkout v0.3.1 && \
+    cd /root/MindSpeed-Ops && git checkout 7ccec74448e07a36e137cf4173efa042ca235637 && pip install -e . --no-build-isolation --no-deps && \
+    cd /root/MindSpeed-Bridge && git checkout v0.3.1 && \
+    pip install megatron-energon transformers==5.3.0 qwen_vl_utils tensorboard omegaconf \
+        flash-linear-attention setuptools hydra-core coverage nvidia-modelopt \
+        nvidia-resiliency-ext accelerate datasets && \
+    pip install -e . --no-deps
+
+COPY docker/npu_patch/megatron-bridge.patch docker/npu_patch/megatron.patch /root/Relax/docker/npu_patch/
+COPY docker/npu_patch/fsdp_turbo/mindspeed-ops.patch /root/Relax/docker/npu_patch/fsdp_turbo/
+
+RUN cd /root/Megatron-Bridge && \
+    patch -p1 < /root/Relax/docker/npu_patch/megatron-bridge.patch && \
+    git add . && git commit -m "base line" && \
+    cd /root/Megatron-LM && \
+    patch -p1 < /root/Relax/docker/npu_patch/megatron.patch && \
+    git add . && git commit -m "base line" && \
+    cd /root/MindSpeed-Ops && \
+    patch -p1 < /root/Relax/docker/npu_patch/fsdp_turbo/mindspeed-ops.patch && \
+    git add . && git commit -m "base line" && \
+    cd /root/MindSpeed && git add . && git commit -m "base line"
+
+COPY docker/npu_patch/fsdp_turbo/sglang.patch /root/Relax/docker/npu_patch/fsdp_turbo/
+
+# Patch base: 9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8 (fishAndShrimp PR #52107 head,
+# per benchmark/qwen38_flash_next repro README; merges recent official main and
+# adds the NPU staged-MoE / greedy-shards envs). The commit is not on sgl-project
+# main, so fetch it by sha (GitHub allow-any-sha) before checkout.
+RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
+    git clone https://github.com/sgl-project/sglang.git /root/sglang && \
+    cd /root/sglang && \
+    git fetch --depth 1 origin 9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8 && \
+    git checkout 9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8 && \
+    git apply --check /root/Relax/docker/npu_patch/fsdp_turbo/sglang.patch && \
+    git apply /root/Relax/docker/npu_patch/fsdp_turbo/sglang.patch && \
+    mv python/pyproject.toml python/pyproject.toml.backup && \
+    mv python/pyproject_npu.toml python/pyproject.toml && \
+    pip_install 'setuptools-scm>=8.0' wheel && \
+    SGLANG_BUILD_RUST_EXTS=none pip install -e "python[srt_npu]" \
+        --no-build-isolation --constraint <(echo "torch==2.13.0")
+
+COPY docker/npu_patch/fsdp_turbo/sgl-kernel-npu.patch /root/Relax/docker/npu_patch/fsdp_turbo/
+
+# Patch base: 2415c348f5b1dbbd603acc07a42e19c150e2175b (fishAndShrimp PR #1076 head,
+# per benchmark/qwen38_flash_next repro README; bundles the A3 kernels for
+# Qwen3.8-Flash-Next). Kernels build via the repo-root setup.py with
+# --arch-version 2201 (A3) + the ops_transformer third-party profile, per the
+# README: this base folds the QSA GBSA operators into ops_transformer's
+# sgl_ops_transformer_qsa additional build and serves grouped matmul via
+# torch.ops.npu, so the old optional ops_transformer_gmm93 profile is gone;
+# memory-saver and deepep still come from build.sh. The commit is not
+# on sgl-project main, so fetch it by sha before checkout.
+RUN git config --global --add url.https://gitcode.com/cann/.insteadOf git@atomgit.com:cann/ && \
+    git config --global --add url.https://gitcode.com/cann/.insteadOf https://atomgit.com/cann/ && \
+    git clone https://github.com/sgl-project/sgl-kernel-npu /root/sgl-kernel-npu && \
+    cd /root/sgl-kernel-npu && \
+    git fetch --depth 1 origin 2415c348f5b1dbbd603acc07a42e19c150e2175b && \
+    git checkout 2415c348f5b1dbbd603acc07a42e19c150e2175b && \
+    git apply --check /root/Relax/docker/npu_patch/fsdp_turbo/sgl-kernel-npu.patch && \
+    git apply /root/Relax/docker/npu_patch/fsdp_turbo/sgl-kernel-npu.patch && \
+    source /usr/local/Ascend/cann/set_env.sh && \
+    python3 setup.py --arch-version 2201 --jobs "${NATIVE_BUILD_JOBS}" --third-party ops_transformer && \
+    CMAKE_BUILD_PARALLEL_LEVEL="${NATIVE_BUILD_JOBS}" MAX_JOBS="${NATIVE_BUILD_JOBS}" bash build.sh -a memory-saver && \
+    CMAKE_BUILD_PARALLEL_LEVEL="${NATIVE_BUILD_JOBS}" MAX_JOBS="${NATIVE_BUILD_JOBS}" bash build.sh -a deepep ${SOC_VERSION_FOR_DEEPEP_BUILD} && \
+    pip install --no-deps --force-reinstall output/*.whl && \
+    cd "$(pip show deep-ep | awk '/^Location:/ {print $2}')" && \
+    ln -s deep_ep/deep_ep_cpp*.so . && \
+    cd /root && rm -rf /root/sgl-kernel-npu
+
+ARG FLA_NPU_COMMIT=56a21dc
+RUN apt-get update && apt-get install -y --no-install-recommends gawk && \
+    git clone https://github.com/flashserve/flash-linear-attention-npu.git /root/flash-linear-attention-npu && \
+    cd /root/flash-linear-attention-npu && git checkout ${FLA_NPU_COMMIT} && \
+    source /usr/local/Ascend/cann/set_env.sh && \
+    python -m pip install -r requirements.txt && \
+    python scripts/check_npu_env.py --build-only && \
+    FLA_NPU_SOC=ascend910_93 python scripts/build_wheel.py && \
+    python -m pip install --force-reinstall --no-cache-dir --no-deps dist/flash_linear_attention_npu*.whl
+
+COPY docker/npu_patch/fsdp_turbo/fused_ops/hyper-multicore.patch /root/Relax/docker/npu_patch/fsdp_turbo/fused_ops/
+
+ARG HYPER_MULTICORE_COMMIT=623627515705c07d443997012d0979bbbe6e49bb
+RUN git init /root/hyper-multicore && cd /root/hyper-multicore && \
+    git remote add origin https://github.com/zongshuai1/hyper-multicore.git && \
+    git -c http.version=HTTP/1.1 fetch --depth 1 origin ${HYPER_MULTICORE_COMMIT} && \
+    git checkout --detach FETCH_HEAD && \
+    git apply --check /root/Relax/docker/npu_patch/fsdp_turbo/fused_ops/hyper-multicore.patch && \
+    git apply /root/Relax/docker/npu_patch/fsdp_turbo/fused_ops/hyper-multicore.patch && \
+    pip install -r requirements.txt wheel 'packaging>=22' decorator attrs psutil && \
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    bash build.sh --soc-list ascend910_93 --jobs "${NATIVE_BUILD_JOBS}" && \
+    pip install --force-reinstall --no-deps dist/*.whl
+
+# Build the patched router required by --use-rollout-routing-replay against the
+# same Python/libc as the final image. Rust and build-only dependencies stay here.
+FROM base AS router_builder
+
+ARG ROUTER_RUST_VERSION=1.97.1
+# Override these build args when CI requires an approved Rust mirror.
+ARG RUSTUP_DIST_SERVER=https://static.rust-lang.org
+ARG RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
+ARG ROUTER_RUSTUP_INIT_URL=https://sh.rustup.rs
+ARG ROUTER_BUILD_JOBS=16
+ENV PATH=/root/.cargo/bin:${PATH} \
+    CARGO_BUILD_JOBS=${ROUTER_BUILD_JOBS} \
+    CARGO_PROFILE_RELEASE_LTO=false \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl git libssl-dev pkg-config protobuf-compiler && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl --proto '=https' --tlsv1.2 --fail --location --retry 3 --retry-all-errors \
+        --connect-timeout 30 --max-time 300 "$ROUTER_RUSTUP_INIT_URL" -o /tmp/rustup-init.sh && \
+    (for attempt in 1 2 3; do \
+        if sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "${ROUTER_RUST_VERSION}"; then \
+            exit 0; \
+        fi; \
+        if [ "$attempt" -eq 3 ]; then exit 1; fi; \
+        sleep 5; \
+    done) && \
+    python3 -m pip install --no-cache-dir "maturin==1.9.6"
+COPY docker/patch/sglang-router /tmp/router-patch
+COPY docker/scripts/build_sglang_router.sh /tmp/build_sglang_router.sh
+RUN bash /tmp/build_sglang_router.sh /tmp/router-patch /opt/router-wheels
+
+FROM train AS relax
+
+WORKDIR /root
+
+COPY requirements.txt /tmp/requirements.txt
+RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
+    pip install -r /tmp/requirements.txt --no-cache-dir && \
+    pip_install ray==2.55.1 protobuf==6.33.6 fastokens==0.3.1
+
+RUN python -m pip install --no-cache-dir --no-deps \
+        transformers==5.19.0 \
+        huggingface-hub==1.33.0 \
+        protobuf==6.33.6 \
+        grpcio-health-checking==1.76.0 \
+        grpcio-reflection==1.76.0
+
+COPY docker/npu_patch/fsdp_turbo/fsdpturbo.patch /root/Relax/docker/npu_patch/fsdp_turbo/
+
+# Patch base: 86c476bde97f657e0a0a70fd2a093ffbdb61e0cb.
+RUN git clone https://gitcode.com/Ascend/FSDPTurbo.git /root/FSDPTurbo && \
+    cd /root/FSDPTurbo && \
+    git checkout 86c476bde97f657e0a0a70fd2a093ffbdb61e0cb && \
+    git apply --check /root/Relax/docker/npu_patch/fsdp_turbo/fsdpturbo.patch && \
+    git apply /root/Relax/docker/npu_patch/fsdp_turbo/fsdpturbo.patch && \
+    pip install -e . --no-deps --no-build-isolation
+
+RUN python -m pip install --no-cache-dir --no-deps \
+        --index-url https://download.pytorch.org/whl/cpu \
+        torch==2.13.0+cpu torchvision==0.28.0+cpu torchaudio==2.11.0+cpu && \
+    python -m pip install --no-cache-dir --no-deps \
+        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/ \
+        torch-npu==2.13.0
+
+# QHC official + patched QSA AscendC train ops (cann_ops_transformer_qhcofficial
+# and qwen38_fused_train_ops wheels).
+# Installed for explicit use through qwen38_fused_train_ops; the current
+# Relax training configuration continues to select Triton. ENTRYPOINT loads
+# the custom OPP and runtime library paths for direct operator callers.
+COPY docker/npu_patch/fsdp_turbo/fused_ops/ /root/Relax/docker/npu_patch/fsdp_turbo/fused_ops/
+RUN bash /root/Relax/docker/npu_patch/fsdp_turbo/fused_ops/install.sh
+
+RUN python3 -m pip install --no-cache-dir --no-deps --force-reinstall numpy==1.26.4
+
+# Replace the stock router pulled in by requirements.txt so Relax-managed
+# --use-rollout-routing-replay passes the driver and worker build checks.
+RUN --mount=type=bind,from=router_builder,source=/opt/router-wheels,target=/tmp/router-wheels \
+    python3 -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router-wheels/*.whl && \
+    python3 -c "import json, importlib.resources as r, sglang_router; from sglang_router import sglang_router_rs; \
+        b = json.loads(r.files('sglang_router').joinpath('_relax_build.json').read_text()); \
+        assert sglang_router.__version__ == b['version'] == '0.3.2+slime.dpaware'; \
+        assert b['source_commit'] == '9daabcd801c861088d93b8ce8a2a831490ce4bee'; print(b)"
+
+RUN pip cache purge && \
+    rm -rf /tmp/*
+
+# fsdp_turbo runs read the SGLang admin key from this file and start engines
+# with it. SGLang answers its weight-update and generation-control routes
+# with 403 unless the engine has an admin key. Generate the key once and place
+# a file with the same content on every node and in the container that runs
+# the rollout control process; it must be readable by its owner only:
+#   (umask 077; python3 -c 'import secrets; print(secrets.token_hex(32))' > /root/.sglang_admin_key)
+ENV FSDPTURBO_ADMIN_KEY_FILE=/root/.sglang_admin_key
+
+ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; source \"$(command -v hyper_multicore_set_env.bash)\"; source /opt/fused-ops/env.sh; exec \"$@\"", "--"]
+CMD ["/bin/bash"]

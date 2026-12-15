@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
+from types import ModuleType
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional, Tuple, cast
 from uuid import uuid4
 
@@ -30,6 +31,7 @@ from starlette.requests import ClientDisconnect
 from relax.agentic import AGENTIC_CHAT_API_ROUTE_PREFIX, AGENTIC_CHAT_API_SERVICE_NAME
 from relax.agentic.inventory import session_sampling_config
 from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder, shard_generation_args
+from relax.agentic.parsers import parse_tool_calls
 from relax.agentic.pipeline import (
     RuntimeGroupError,
     SessionExportTransport,
@@ -82,7 +84,6 @@ from relax.utils.agentic_obs.writers import best_effort
 from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.http_utils import is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
-from relax.utils.types import get_spec_token_counts
 
 
 # Stable actor-name prefix embedded in opaque Session route tokens. Renaming it
@@ -246,11 +247,13 @@ def _decode_response_payload(
     token_ids: list[int],
     tools: list[dict[str, Any]],
     parent_state_hash: str,
+    template_adapter: ModuleType | None = None,
     diagnostics: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
-    text = str(tokenizer.decode(token_ids, skip_special_tokens=False))
+    message_ids = template_adapter.response_token_ids(tokenizer, token_ids) if template_adapter else token_ids
+    text = str(tokenizer.decode(message_ids, skip_special_tokens=False))
     if not text:
         raise RuntimeError("Tokenizer decoded non-empty output tokens to empty text")
     reasoning_text: Optional[str] = None
@@ -276,28 +279,9 @@ def _decode_response_payload(
     tool_calls: list[dict[str, Any]] = []
     tool_call_parser_name = args.agentic_tool_call_parser
     if tool_call_parser_name and tools:
-        from sglang.srt.entrypoints.openai.protocol import Tool
-        from sglang.srt.function_call.function_call_parser import FunctionCallParser
-
-        parser = FunctionCallParser(
-            [Tool.model_validate(tool) for tool in tools],
-            str(tool_call_parser_name),
+        text, call_items = parse_tool_calls(
+            text, parser_name=str(tool_call_parser_name), tools=tools, diagnostics=diagnostics
         )
-        # Repair only the parser input. Training tokens and call IDs use the original generation.
-        parser_text = text
-        if tool_call_parser_name == "deepseekv4":
-            from relax.agentic.parsers.deepseek_v4 import normalize_deepseek_tool_calls
-
-            try:
-                parser_text = normalize_deepseek_tool_calls(text, tools)
-            except (ValueError, RecursionError) as error:
-                # Keep invalid actions scoreable without executing a partially parsed batch.
-                parser_text = None
-                if diagnostics is not None:
-                    diagnostics.update(tool_parse_error=str(error), tool_calls_executed=False)
-                logger.warning("Preserving invalid DeepSeek tool output without execution: %s", error)
-        parsed_text, call_items = parser.parse_non_stream(parser_text) if parser_text is not None else (text, [])
-        text = parsed_text if isinstance(parsed_text, str) else ""
         for call_index, call_item in enumerate(call_items):
             call_payload = json.dumps(
                 {
@@ -1974,11 +1958,6 @@ class AgenticSessionShard:
         weight_version = meta_info.get("weight_version")
         if weight_version is not None:
             request.pending_weight_version_delta.append(str(weight_version))
-        spec_accept_token_num, spec_draft_token_num = get_spec_token_counts(meta_info)
-        request.pending_spec_delta["spec_accept_token_num"] += spec_accept_token_num
-        request.pending_spec_delta["spec_draft_token_num"] += spec_draft_token_num
-        request.pending_spec_delta["spec_verify_ct"] += int(meta_info.get("spec_verify_ct", 0) or 0)
-        request.pending_spec_delta["completion_token_num"] += int(meta_info.get("completion_tokens", 0) or 0)
         request.pending_prefix_cache_delta["cached_tokens"] += int(meta_info.get("cached_tokens", 0) or 0)
         request.pending_prefix_cache_delta["total_prompt_tokens"] += int(meta_info.get("prompt_tokens", 0) or 0)
 
@@ -2826,6 +2805,8 @@ class AgenticSessionShard:
                 tools=tools,
                 chat_template_kwargs=chat_template_kwargs,
                 multimodal_inputs=_multimodal_inputs_from_messages(messages_delta),
+                previous_message=parent.messages_delta[-1] if parent.messages_delta else None,
+                previous_token=parent.rollout_token_delta[-1] if parent.rollout_token_delta else None,
             )
             abort_count = parent.abort_count
             node_tools = None
@@ -3454,6 +3435,8 @@ class AgenticSessionShard:
         ir.pending_generation_elapsed_s += result.elapsed
         ir.latest_backend_meta = dict(result.meta_info)
         self._accumulate_request_meta(ir, meta_info=result.meta_info)
+        if result.new_tokens or result.finish_type != "abort":
+            ir.pending_spec_info.add(result.meta_info)
         if replay_manager.replay_data_manager.uses_references and replay_manager.rollout_kinds(self.args):
             if session is not None and session.group.rollout_mode == "train":
                 session.replay.apply_response(self.args, ir, result)
@@ -3536,6 +3519,7 @@ class AgenticSessionShard:
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
+            template_adapter=getattr(self._generation_backend, "template_adapter", None),
             generation_prompt=forest.nodes_by_hash[ir.parent_state_hash].generation_prompt,
             chat_template_kwargs=(
                 forest.subtree_chat_template_kwargs(ir.parent_state_hash) if self.args.agentic_reasoning_parser else {}
@@ -3564,7 +3548,8 @@ class AgenticSessionShard:
             if ir.pending_topk_support_complete_delta
             else None,
             weight_version_delta=ir.pending_weight_version_delta,
-            spec_delta=ir.pending_spec_delta,
+            request_id=ir.request_id,
+            spec_info=ir.pending_spec_info,
             prefix_cache_delta=ir.pending_prefix_cache_delta,
             wall_elapsed_s=time.monotonic() - ir.wall_started_at,
             generation_elapsed_s=ir.pending_generation_elapsed_s,

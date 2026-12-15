@@ -89,7 +89,9 @@ def align_glm_tool_media(
     rendered_text: str,
 ) -> CanonicalSample:
     """Follow the template's rendering order for tool media."""
-    template = template_kwargs.get("chat_template") or tokenizer.chat_template
+    template = template_kwargs.get("chat_template") or getattr(tokenizer, "chat_template", None)
+    if not has_reorderable_tool_media(sample) or not is_glm_chat_template(template):
+        return sample
     marked_template = _mark_media_emissions(template)
     if marked_template == template:
         return sample
