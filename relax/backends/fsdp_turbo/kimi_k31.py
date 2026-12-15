@@ -103,8 +103,11 @@ def build_kimi_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.
     if options.skip_weight_load or getattr(options, "mtp_num_layers", 0):
         raise ValueError("Kimi SFT requires pretrained weights and MTP disabled")
 
-    if parallel.expert_fully_shard_parallel_size != 1:
-        raise ValueError("Kimi expert shards must be partitioned along the expert axis only")
+    efsdp = parallel.expert_fully_shard_parallel_size
+    if efsdp < 1:
+        raise ValueError("Kimi expert_fully_shard_parallel_size must be positive")
+    if efsdp > 1 and parallel.expert_parallel_size <= 1:
+        raise ValueError("Kimi Expert FSDP requires expert_parallel_size > 1")
     if not hasattr(config.ops, "chunk_kda"):
         raise ValueError(
             "Kimi requires the patched FSDPTurbo checkout described in configs/turbo_config/kimi_k31_pro.md"
@@ -129,6 +132,10 @@ def build_kimi_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.
     text = architecture.text_config
     if not text.dsa_config or options.num_hidden_layers not in (None, text.num_hidden_layers):
         raise ValueError("Use a Kimi K3.1 Pro checkpoint with a matching KDA/DSA layer layout")
+    # Native FSDP shards dimension 1 of both grouped expert matrices evenly.
+    expert_width = getattr(text, "routed_expert_hidden_size", None) or text.hidden_size
+    if efsdp > 1 and (expert_width % efsdp or text.moe_intermediate_size % efsdp):
+        raise ValueError(f"Expert FSDP {efsdp} must divide both {expert_width} and {text.moe_intermediate_size}")
     for component in (architecture, text):
         component.__dict__.pop("quantization_config", None)
         component.use_cache = False

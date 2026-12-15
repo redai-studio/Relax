@@ -25,19 +25,39 @@ def unpack_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return decoded.reshape(packed.shape[0], -1).to(torch.bfloat16)
 
 
-def _copy_experts(name: str, local: torch.Tensor, first: int, read: Any, index: dict[str, str]) -> None:
+def _read_expert_columns(
+    read: Any, key: str, shape: tuple[int, int], start: int, stop: int, *, packed: bool
+) -> torch.Tensor:
+    """Read the local input columns of a HF [out, in] projection."""
+    rows, width = shape
+    if not packed:
+        source = read(key)
+        if tuple(source.get_shape()) != shape:
+            raise ValueError(f"Invalid expert shape for {key}: expected {shape}")
+        return source[:, start:stop]
+
+    data = read(key + "_packed")
+    scales = read(key + "_scale")
+    if width % 32 or tuple(data.get_shape()) != (rows, width // 2) or tuple(scales.get_shape()) != (rows, width // 32):
+        raise ValueError(f"Invalid MXFP4 expert shape for {key}: expected decoded shape {shape}")
+    # One E8M0 scale covers 16 packed bytes. Decode only blocks intersecting this rank.
+    first, end = start // 32, (stop + 31) // 32
+    decoded = unpack_mxfp4(data[:, first * 16 : end * 16], scales[:, first:end])
+    return decoded[:, start - first * 32 : stop - first * 32]
+
+
+def _copy_experts(
+    name: str, local: torch.Tensor, offsets: tuple[int, ...], width: int, read: Any, index: dict[str, str]
+) -> None:
     prefix, kind = name.rsplit(".", 1)
-    # HF uses [out, in] matrices. Grouped matmul stores [expert, in, out].
+    # Grouped matmul stores [expert, in, out]. EP selects experts and EFSDP selects inputs.
     projections = {"gate_up_proj": ("w1", "w3"), "down_proj": ("w2",)}[kind]
-    for expert, row in enumerate(local, start=first):
+    start = offsets[1]
+    stop = start + local.shape[1]
+    for expert, row in enumerate(local, start=offsets[0]):
         for projection, target in zip(projections, row.chunk(len(projections), dim=-1), strict=True):
             key = f"{prefix}.{expert}.{projection}.weight"
-            if key in index:
-                weight = read(key)[:]
-            else:
-                weight = unpack_mxfp4(read(key + "_packed")[:], read(key + "_scale")[:])
-            if weight.T.shape != target.shape:
-                raise ValueError(f"Invalid expert shape for {key}: {weight.shape}, expected {target.T.shape}")
+            weight = _read_expert_columns(read, key, (target.shape[1], width), start, stop, packed=key not in index)
             target.copy_(weight.T)
 
 
@@ -67,9 +87,9 @@ def load_kimi_shards(model: torch.nn.Module, checkpoint: str) -> None:
             if local.numel() == 0:
                 continue
             if ".experts." in name and name not in index:
-                if local.shape[1:] != param.shape[1:]:
-                    raise ValueError("Kimi per-expert weights require expert-axis sharding only")
-                _copy_experts(name, local, offsets[0], read, index)
+                if local.shape[2:] != param.shape[2:]:
+                    raise ValueError("Kimi per-expert weights do not support output-axis sharding")
+                _copy_experts(name, local, offsets, param.shape[1], read, index)
                 continue
             source = read(name)
             shape = source.get_shape()

@@ -35,3 +35,15 @@ bash "$script"
 ```
 
 The defaults are GBS 16, one sample per microbatch, 32,768 tokens, FSDP 16, EP 16 and TP/CP 1. The vision tower and DSA indexer are frozen. `NUM_STEPS` defaults to 100 with a one-epoch cap. The YAML sets the cosine decay period to 1,000 optimizer updates. Relax computes token-mean loss using the original expanded sequence, with the LM head applied only to supervised prediction positions.
+
+## Expert FSDP
+
+To test Expert FSDP on 16 logical devices, copy the YAML, change the following entries under `distributed` and set `TURBO_CONFIG` to the new file. Keep the other settings unchanged.
+
+```yaml
+expert_parallel_size: 8
+expert_fully_shard_parallel_size: 2
+expert_data_parallel_size: 1
+```
+
+EP partitions the 896 experts. Expert FSDP partitions each local projection along its input dimension. Use EP greater than one with Expert FSDP, and choose an Expert FSDP size that divides both 3,584 and 3,072. The loader reads local BF16 columns or the intersecting MXFP4 blocks and scales. EP 8 × Expert FSDP 2 keeps the same number of persistent expert weights per rank as EP 16 × Expert FSDP 1. The all-gather can increase peak device memory.

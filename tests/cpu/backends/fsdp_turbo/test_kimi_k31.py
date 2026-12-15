@@ -1,10 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 from safetensors.torch import save_file
 from torch import nn
 
@@ -97,3 +100,50 @@ def test_kimi_loads_mixed_expert_shards_and_zero_padded_decay(tmp_path) -> None:
     torch.testing.assert_close(up, weights["moe.experts.0.w3.weight"].float().T)
     torch.testing.assert_close(model.moe.experts.down_proj[0], weights["moe.experts.0.w2.weight"].float().T)
     torch.testing.assert_close(model.moe.A_log, torch.arange(96.0))
+
+
+def _load_ep_efsdp(rank: int, root: Path) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard
+
+    dist.init_process_group(
+        "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=4, timeout=timedelta(seconds=60)
+    )
+    try:
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("efsdp", "ep"))
+        model = nn.Module()
+        model.moe = nn.Module()
+        experts = model.moe.experts = nn.Module()
+        for name, shape in (("gate_up_proj", (1, 48, 128)), ("down_proj", (1, 32, 96))):
+            local = torch.empty(shape)
+            experts.register_parameter(name, nn.Parameter(DTensor.from_local(local, mesh, [Shard(1), Shard(0)])))
+
+        load_kimi_shards(model, str(root))
+        gate, up = experts.gate_up_proj.full_tensor().chunk(2, dim=-1)
+        down = experts.down_proj.full_tensor()
+        for expert in range(2):
+            # Each 48-column shard intersects the middle 32-value MXFP4 block.
+            expected = torch.tensor([0.5, 1.0] * 16 + [-2.0, 1.0] * 16 + [6.0, 8.0] * 16)
+            torch.testing.assert_close(gate[expert], expected[:, None].expand(96, 64) * (2**expert))
+            torch.testing.assert_close(up[expert], torch.arange(96.0)[:, None].expand(96, 64) + expert)
+            torch.testing.assert_close(down[expert], torch.arange(64.0)[:, None].expand(64, 96) - expert)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_kimi_loads_expert_and_input_shards(tmp_path: Path) -> None:
+    weights = {}
+    for expert in range(2):
+        prefix = f"moe.experts.{expert}"
+        codes = torch.tensor([0x21] * 16 + [0x1A] * 16 + [0x43] * 16, dtype=torch.uint8)
+        weights[f"{prefix}.w1.weight_packed"] = codes.repeat(64, 1)
+        weights[f"{prefix}.w1.weight_scale"] = (
+            torch.tensor([[127, 128, 129]], dtype=torch.uint8).repeat(64, 1) + expert
+        )
+        weights[f"{prefix}.w3.weight"] = (torch.arange(96) + expert).repeat(64, 1).bfloat16()
+        weights[f"{prefix}.w2.weight"] = (torch.arange(64) - expert).repeat(96, 1).bfloat16()
+    save_file(weights, tmp_path / "model.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(weights, "model.safetensors")})
+    )
+    torch.multiprocessing.spawn(_load_ep_efsdp, args=(tmp_path,), nprocs=4)
