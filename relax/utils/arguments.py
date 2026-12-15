@@ -590,6 +590,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "Each TP rank processes a chunk of images, then all-reduce gathers the full embedding.",
             )
             parser.add_argument(
+                "--checkpoint-offload-mib",
+                type=int,
+                default=0,
+                help="Pinned CPU memory per GPU in MiB for Qwen4 LoRA SFT activation offload and prefetch. "
+                "Requires full recomputation with the uniform or block method. Zero disables offload.",
+            )
+            parser.add_argument(
                 "--recompute-loss-function",
                 action="store_true",
                 help="Whether to recompute the loss function to save memory during training.",
@@ -5173,6 +5180,17 @@ def relax_validate_args(args):
     # Custom YAML is applied late and may override any checkpoint or MTP option, so
     # validate these modes only after those overrides settle.
     validate_save_lora_only_args(args)
+    if getattr(args, "checkpoint_offload_mib", 0):
+        if args.checkpoint_offload_mib < 0:
+            raise ValueError("--checkpoint-offload-mib must be nonnegative")
+        if args.train_backend != "megatron" or not is_sft_mode(args) or args.lora_rank <= 0 or not args.bf16:
+            raise ValueError("--checkpoint-offload-mib requires Megatron BF16 Qwen4 LoRA SFT")
+        from relax.models.qwen4.checkpoint_offload import validate_recompute
+
+        validate_recompute(args)
+        if args.custom_megatron_before_train_step_hook_path:
+            raise ValueError("--checkpoint-offload-mib conflicts with --custom-megatron-before-train-step-hook-path")
+        args.custom_megatron_before_train_step_hook_path = "relax.models.qwen4.checkpoint_offload.install"
     if (
         not args.debug_rollout_only
         and args.custom_megatron_init_path == "relax.backends.megatron.async_checkpoint.install"

@@ -25,6 +25,25 @@ The current launch scripts use `ray job submit` and auto-source [`scripts/entryp
 | [`run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh`](../../../examples/seq_cls_sft/run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh) | SST-2, AG News, or GoEmotions | `Qwen3.5-35B-A3B` | 8 GPU actor plus SFT producer | LoRA sequence-classification SFT; defaults to GoEmotions. |
 | [`run-qwen38-flash-next-fp8-32xgpu.sh`](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu.sh) | User-provided messages, tools, and images | `Qwen3.8-Flash-Next` | 32 GPU actor across four nodes plus SFT producer | Backbone MoE MXFP8 with trainable PLE, vision, and MTP. Uses an existing Ray cluster. |
 
+## Qwen4-35B-A3B LoRA activation offload (experimental)
+
+Use a single eight-GPU node with Ray running and a Relax image that includes the Megatron and Bridge patches from this revision. Set `MODEL_DIR` to the model directory and `DATA_PATH` to a JSONL file with a `messages` field. Run the following script from the repository root.
+
+```bash
+bash scripts/training/sft/run-qwen4-35B-A3B-vl-lora-sft-8xgpu-activation-offload.sh
+```
+
+Keep `--recompute-granularity full` in the BF16 LoRA SFT command and add `--checkpoint-offload-mib 65536`. The default of `0` preserves ordinary recomputation. A positive value enables offload and prefetch and sets the pinned host memory budget in MiB per GPU. The eight-GPU example reserves 512 GiB in total.
+
+| Arguments appended to the example | Eligible decoder layers |
+| --- | --- |
+| `--recompute-method uniform --recompute-num-layers 2` | All layers in groups of two, including a shorter final group. The example defaults to one layer per group. |
+| `--recompute-method block --recompute-num-layers 20` | The first 20 layers on each pipeline stage. Remaining layers stay resident on the GPU. |
+
+The first few groups provide a pinned memory estimate. All ranks use the same prefix based on the most constrained rank and recompute the remaining eligible groups. During calibration or when sequences grow, some activations in a group already in progress can stay on the GPU. The budget limits pinned host memory only.
+
+Backward prefetches one layer ahead. Offloaded layers skip full replay but still recompute the gated mixer locally. MTP retains its resident graph. Avoid other activation offload modes. Compare parameter updates and step time against a short resident run before scaling up.
+
 ## MiMo-V2.6-Pro BF16 SFT
 
 This recipe trains all 70 language layers and freezes the vision tower and projector. Use a trusted BF16 checkpoint with separate Q, K and V projections, the MiMo model code and the tokenizer. The training image needs DeepEP and Transformer Engine with fused router, permutation and cross-entropy support.
