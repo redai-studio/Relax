@@ -12,6 +12,7 @@ import math
 import torch
 from megatron.bridge.models.conversion.param_mapping import AutoMapping
 from megatron.core.extensions.transformer_engine import TEDotProductAttention
+from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 from megatron.core.transformer.attention import SelfAttention
 from megatron.core.utils import get_te_version
 
@@ -123,6 +124,9 @@ class MiMoV2TEDotProductAttention(TEDotProductAttention):
             v_channels=config.v_head_dim,
             **kwargs,
         )
+        # Each TP rank owns only its local attention sink heads.
+        if config.softmax_type == "learnable" and not hasattr(self.softmax_offset, "tensor_model_parallel"):
+            set_tensor_model_parallel_attributes(self.softmax_offset, True, 0, 1)
         self.kv_repeats = repeats
         self.attention_value_scale = config.attention_value_scale
         if (
