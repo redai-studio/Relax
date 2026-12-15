@@ -396,6 +396,9 @@ def process_raw_sample(
     # Both chat templates and multimodal inputs require conversation format
     as_conversation = apply_chat_template or (multimodal_keys is not None)
     prompt = build_messages(data, prompt_key, system_prompt, as_conversation, multimodal_keys, custom_prompt_func)
+    if custom_prompt_func is not None:
+        # The hook may replace the row's metadata dictionary.
+        metadata = data.get(metadata_key) or {}
 
     # MOPD: surface top-level ``data_source`` column into metadata so the
     # per-sample teacher router (``_pick_teacher_url``) can look it up via
