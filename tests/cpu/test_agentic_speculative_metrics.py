@@ -47,6 +47,7 @@ def setup_session(session_id="session-1"):
     session = SimpleNamespace(
         forest=forest,
         session_id=session_id,
+        result_session_id=session_id,
         resp_state_hash_by_request_id={},
         group=SimpleNamespace(group_id=session_id, rollout_mode="train"),
         observation=None,
