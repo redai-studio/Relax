@@ -10,6 +10,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 
+HostKey = tuple[str, str, str]
+
+
 @dataclass(frozen=True, slots=True)
 class EndpointIdentity:
     """Static physical placement of one Actor or Rollout worker rank."""
@@ -25,7 +28,7 @@ class EndpointIdentity:
     ipc_ns: str = ""
 
     @property
-    def host_key(self) -> tuple[str, str, str]:
+    def host_key(self) -> HostKey:
         return (self.hostname, self.boot_id, self.ipc_ns)
 
 
@@ -40,7 +43,7 @@ class HostAllGatherGroup:
     traffic by ``len(member_ranks)`` per host.
     """
 
-    host_key: tuple[str, str, str]
+    host_key: HostKey
     tp_rank: int
     pp_rank: int
     leader_rank: int
@@ -108,7 +111,7 @@ def build_host_allgather_groups(
         ``(rank_to_leader, groups)`` where ``rank_to_leader`` maps every rollout
         rank to its intra-host leader rank (itself when sole occupant on that host).
     """
-    buckets: dict[tuple[tuple[str, str], int, int], list[EndpointIdentity]] = defaultdict(list)
+    buckets: dict[tuple[HostKey, int, int], list[EndpointIdentity]] = defaultdict(list)
     for ep in rollout_endpoints:
         buckets[(ep.host_key, ep.pp_rank, ep.tp_rank)].append(ep)
 

@@ -42,10 +42,14 @@ def _tgt(rank: int, p: str, lp: str, off: tuple[int, int], sh: tuple[int, int], 
     return sc.TargetRegionSpec(rank, p, lp, reg, "torch.bfloat16", nbytes=nb or sh[0] * sh[1] * 2)
 
 
-def _init_reply(rank: int, host: str, boot: str, hf: str, param: str, slot_bytes: int = 4096, rep: int = 0) -> dict:
+def _init_reply(
+    rank: int, host: str, boot: str, hf: str, param: str, slot_bytes: int = 4096, rep: int = 0, ipc_ns: str = ""
+) -> dict:
     tr = {"hf": hf, "param": param, "global_shape": [8, 8], "offset": [0, 0], "shape": [8, 8]}
     tr.update({"storage_offset": 0, "stride": 8, "dtype": "torch.bfloat16", "itemsize": 2, "nbytes": 128})
     ident = {"hostname": host, "boot_id": boot, "device_index": 0, "gpu_uuid": f"g-{rank}"}
+    if ipc_ns:
+        ident["ipc_ns"] = ipc_ns
     ep = {"slot_bytes": slot_bytes, "device_index": 0, "rx_ptrs": [], "agent_metadata": ""}
     r = {"rollout_rank": rank, "tp_rank": 0, "pp_rank": 0, "replica_id": rep, "identity": ident, "endpoint": ep}
     r.update({"target_regions": [tr], "rejected_logical_params": []})
@@ -147,16 +151,14 @@ def test_admission_fused_rejection_and_live_gpu_h2d_skip() -> None:
     a_pod = topo.EndpointIdentity(rank=0, hostname="n0", boot_id="b0", local_rank=0, ipc_ns="ipc:[1]")
     r_pod = topo.EndpointIdentity(rank=0, hostname="n0", boot_id="b0", local_rank=0, ipc_ns="ipc:[2]")
     assert not topo.same_host(a_pod, r_pod)
-    assert (
-        sc.build_slot_schedule(
-            [a_pod],
-            [r_pod],
-            [_src(0, "m.w", "w", (0, 0), (8, 8))],
-            [_tgt(0, "s.w", "w", (0, 0), (8, 8))],
-            slot_bytes=4096,
-        ).total_local_bytes
-        == 0
+    pod_sched = sc.build_slot_schedule(
+        [a_pod],
+        [r_pod],
+        [_src(0, "m.w", "w", (0, 0), (8, 8))],
+        [_tgt(0, "s.w", "w", (0, 0), (8, 8))],
+        slot_bytes=4096,
     )
+    assert pod_sched.total_local_bytes == 0 and pod_sched.total_remote_bytes == 128
 
     srcs = [_src(0, f"m.{n}", f"l0.{n}", (0, 0), (r, 8)) for n, r in (("q", 16), ("k", 8), ("v", 8), ("o", 8))]
     qkv = [
@@ -186,13 +188,19 @@ def test_admission_fused_rejection_and_live_gpu_h2d_skip() -> None:
     )
     cand = {"w": {"shape": [8, 8], "dtype": "torch.bfloat16"}}
     ok_msg, sr = {"success": True, "message": '{"op":"ok","replies":[]}'}, [_src(0, "m.w", "w", (0, 0), (8, 8))]
-    mk = lambda b, h: (
-        lambda _e, p: _init_reply(0, h, b, "w", "s.w") if ldr.decode_command(p)["op"] == "init_endpoint" else ok_msg
+    mk = lambda b, h, ns="": (
+        lambda _e, p: (
+            _init_reply(0, h, b, "w", "s.w", ipc_ns=ns) if ldr.decode_command(p)["op"] == "init_endpoint" else ok_msg
+        )
     )
     pkw = dict(source_regions=sr, all_logical_params=["w"], candidate_specs=cand, source_is_live_gpu=True)
     drv.plan_and_bind(rollout_engines=["r"], rpc_caller=mk("rb", "rh"), **pkw)
     assert drv.pool is not None and drv.pool.h2d_buf is None and len(drv.pool.tx_bufs) == 2
-    loc_rpc = mk(drv._actor_identity["boot_id"], drv._actor_identity["hostname"])
+    loc_rpc = mk(
+        drv._actor_identity["boot_id"],
+        drv._actor_identity["hostname"],
+        drv._actor_identity.get("ipc_ns", ""),
+    )
     drv.plan_and_bind(rollout_engines=["l"], rpc_caller=loc_rpc, **pkw)
     assert drv.pool.h2d_buf is not None
     drv.close()

@@ -33,6 +33,7 @@ from .plan import fingerprint, region_write, validate_coverage
 from .topology import (
     EndpointIdentity,
     HostAllGatherGroup,
+    HostKey,
     build_host_allgather_groups,
 )
 
@@ -327,7 +328,7 @@ class GlobalWritePlan:
 @dataclass(frozen=True, slots=True)
 class _ShardReplicaGroup:
     ordered_entries: tuple[tuple[SourceRegionSpec, int], ...]  # (spec, src_param_idx)
-    by_host_key: dict[tuple[str, str, str], tuple[tuple[SourceRegionSpec, int], ...]]
+    by_host_key: dict[HostKey, tuple[tuple[SourceRegionSpec, int], ...]]
     key_str: str
     rep0: SourceRegionSpec
     uniform_region: bool
@@ -661,7 +662,7 @@ def plan_global_writes(
         groups: list[_ShardReplicaGroup] = []
         for shard_key, entries in sorted(replicas_by_shard.items()):
             ordered = tuple(sorted(entries, key=lambda item: item[0].source_rank))
-            by_host_lists: dict[tuple[str, str, str], list[tuple[SourceRegionSpec, int]]] = defaultdict(list)
+            by_host_lists: dict[HostKey, list[tuple[SourceRegionSpec, int]]] = defaultdict(list)
             for item in ordered:
                 sr = item[0].source_rank
                 if actor_boot_by_rank[sr]:
@@ -881,12 +882,12 @@ def plan_global_writes(
     dst_param_table: list[str] = []
     src_write_lists: dict[int, list[int]] = {r: [] for r in sorted_actor_ranks}
     src_local_bytes_est: dict[int, int] = defaultdict(int)
-    remote_dsts_by_src_host: dict[tuple[int, tuple[str, str]], set[int]] = defaultdict(set)
+    remote_dsts_by_src_host: dict[tuple[int, HostKey], set[int]] = defaultdict(set)
     # Per-(src_r, dst_host_key) deduplicated demand (when relay on) or per-(src_r, dst_rank) demand (relay off)
     remote_demand_keyed: dict[tuple[int, Any], int] = defaultdict(int)
     remote_min_unit_keyed: dict[tuple[int, Any], int] = defaultdict(int)
 
-    host_groups_cache: dict[tuple[int, ...], tuple[tuple[str, str, tuple[str, str], tuple[int, ...]], ...]] = {}
+    host_groups_cache: dict[tuple[int, ...], tuple[tuple[str, str, HostKey, tuple[int, ...]], ...]] = {}
     blake2b = hashlib.blake2b
     for gid in accepted_geoms:
         target_param = geom_target_param[gid]
@@ -900,7 +901,7 @@ def plan_global_writes(
         dsts_key = tuple(sorted(raw_dsts))
         host_groups = host_groups_cache.get(dsts_key)
         if host_groups is None:
-            by_host: dict[tuple[str, str, tuple[str, str, str]], list[int]] = {}
+            by_host: dict[tuple[str, str, HostKey], list[int]] = {}
             for dr in dsts_key:
                 hk_trip = (rollout_boot_by_rank[dr], rollout_host_scope_by_rank[dr], rollout_host_key_by_rank[dr])
                 by_host.setdefault(hk_trip, []).append(dr)
@@ -1006,7 +1007,7 @@ def plan_global_writes(
     del src_write_lists
 
     # 6. Optional host-level cross-node RDMA deduplication + balanced 1-to-1 relay election
-    remote_relay_for: dict[tuple[int, tuple[str, str]], int] = {}
+    remote_relay_for: dict[tuple[int, HostKey], int] = {}
     if enable_host_ipc_relay:
         relay_load: dict[int, int] = defaultdict(int)
         ordered_pairs = sorted(
@@ -1077,7 +1078,7 @@ def plan_global_writes(
         def _assign_groups(
             ranks: Sequence[int],
             ep_by_rank: Mapping[int, EndpointIdentity],
-            host_idx_map: Mapping[tuple[str, str], int],
+            host_idx_map: Mapping[HostKey, int],
             by_host: bool,
         ) -> dict[int, int]:
             if by_host and len(host_idx_map) >= num_waves:
