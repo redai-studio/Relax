@@ -6,12 +6,27 @@ Subject: [PATCH] fix(npu): keep Relax runtime compatibility on Qwen3.8 SGLang
 ---
  python/sglang/srt/entrypoints/http_server.py       |  2 +-
  .../npu/quantization/moe_methods.py                |  5 ++++-
- python/sglang/srt/utils/auth.py                    |  6 +++---
+ python/sglang/srt/arg_groups/fields/exec_.py      |  5 ++++-
  .../sglang/srt/utils/torch_memory_saver_adapter.py |  8 ++++----
  python/sglang/srt/managers/io_struct.py            | 12 ++++++++++++
  python/pyproject_npu.toml                          |  2 +-
- 6 files changed, 25 insertions(+), 10 deletions(-)
+ 6 files changed, 26 insertions(+), 8 deletions(-)
 
+diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
+--- a/python/sglang/srt/arg_groups/fields/exec_.py
++++ b/python/sglang/srt/arg_groups/fields/exec_.py
+@@ -707,7 +707,10 @@
+     ] = None
+     cuda_graph_bs_decode: A[
+         Optional[List[int]],
+-        "Explicit list of batch sizes to capture for the decode cuda graph.",
++        Arg(
++            help="Explicit list of batch sizes to capture for the decode cuda graph.",
++            aliases=["--cuda-graph-bs"],
++        ),
+     ] = None
+     cuda_graph_bs_prefill: A[
+         Optional[List[int]],
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
 index 4ab7804517..856ac451d1 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
