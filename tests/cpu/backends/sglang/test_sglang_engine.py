@@ -1408,6 +1408,7 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
     engine.server_host, engine.server_port = "worker", 8000
     engine._skip_router_registration = True
     expected = {"admin_api_key": secret, "api_key": actual_secret, "model_path": "expected"}
+    engine._configure_admin_auth(expected, external=True)
     actual = {"api_key": actual_secret, "model_path": "different" if mismatch else "expected"}
     response = Mock()
     response.json.return_value = actual
@@ -1424,6 +1425,13 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
     assert secret not in caplog.text and actual_secret not in caplog.text
     assert health.call_args.kwargs["api_key"] == secret
     assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {actual_secret}"}
+    if not mismatch:
+        engine.node_rank = 0
+        response.json.return_value = {"weight_version": "17"}
+        assert engine.get_weight_version() == "17"
+        module.requests.get.assert_called_with(
+            "http://worker:8000/model_info", timeout=10, headers={"Authorization": f"Bearer {actual_secret}"}
+        )
 
 
 @pytest.mark.parametrize("colocate", [True, False])

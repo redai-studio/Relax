@@ -591,14 +591,16 @@ class SGLangEngine(RayActor):
         return self._evicted.is_set()
 
     def _configure_admin_auth(self, server_args: dict[str, Any], *, external: bool) -> None:
-        """Configure the same control key for the engine and its HTTP
-        client."""
+        """Keep management credentials separate from ordinary metadata
+        requests."""
         from relax.backends.sglang.admin_auth import (
             admin_request_headers,
             get_engine_admin_key,
             prepare_rollout_admin_key,
         )
 
+        api_key = server_args.get("api_key")
+        self._api_request_kwargs = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
         admin_key = server_args.get("admin_api_key")
         if getattr(self, "_weight_versioned_hicache", False):
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
@@ -788,6 +790,15 @@ class SGLangEngine(RayActor):
                 )
             )
 
+    def _get_engine_info(self, endpoint: str, *, timeout: float = 10) -> dict[str, Any]:
+        response = requests.get(
+            f"http://{self.server_host}:{self.server_port}/{endpoint}",
+            timeout=timeout,
+            **getattr(self, "_api_request_kwargs", {}),
+        )
+        response.raise_for_status()
+        return response.json()
+
     def _init_external(self, expect_server_args, external_engine_need_check_fields, timeout: float = 300):
         logger.info(f"Use external SGLang engine (rank={self.rank})")
 
@@ -796,17 +807,6 @@ class SGLangEngine(RayActor):
             or os.getenv("SGLANG_ADMIN_API_KEY")
             or expect_server_args.get("api_key")
         )
-        # /get_server_info is a normal API endpoint even when the admin
-        # credential differs from the client key used for generation.
-        api_key = expect_server_args.get("api_key")
-        request_kwargs = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
-
-        def _get_actual_server_args():
-            response = requests.get(
-                f"http://{self.server_host}:{self.server_port}/get_server_info", timeout=10, **request_kwargs
-            )
-            response.raise_for_status()
-            return response.json()
 
         def _sanity_check_server_args(actual_server_args, expect_server_args):
             for adapter in model_launch_adapters(hook="check_external_server_args"):
@@ -822,7 +822,7 @@ class SGLangEngine(RayActor):
             is_process_alive=lambda: True,
             timeout=timeout,
         )
-        actual_server_args = _get_actual_server_args()
+        actual_server_args = self._get_engine_info("get_server_info")
         _sanity_check_server_args(actual_server_args, expect_server_args)
         # SGLang may report NEXTN as EAGLE after resolving the server args.
         self._sync_nextn_draft = (
@@ -1004,9 +1004,7 @@ class SGLangEngine(RayActor):
         if self.node_rank != 0 or self.worker_type != "regular":
             raise ValueError("Expert routing requires a regular node-0 rollout engine")
         for _ in range(2):
-            response = requests.get(f"http://{self.server_host}:{self.server_port}/server_info", timeout=30)
-            response.raise_for_status()
-            info = response.json()
+            info = self._get_engine_info("server_info", timeout=30)
             # /server_info can time out fetching scheduler state while still
             # returning HTTP 200. Retry once before rejecting an unknown auto layout.
             if info.get("internal_states") or info.get("moe_runner_backend") != "auto":
@@ -1614,10 +1612,7 @@ class SGLangEngine(RayActor):
     def get_weight_version(self) -> Optional[str]:
         if self.node_rank != 0:
             return
-        url = f"http://{self.server_host}:{self.server_port}/model_info"
-        response = requests.get(url)
-        response.raise_for_status()
-        return response.json()["weight_version"]
+        return self._get_engine_info("model_info")["weight_version"]
 
     def release_memory_occupation(self):
         self.flush_cache()
