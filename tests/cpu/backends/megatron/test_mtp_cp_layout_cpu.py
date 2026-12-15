@@ -28,7 +28,8 @@ def mtp_loss(monkeypatch):
 def pack_batch(monkeypatch):
     from relax.backends.megatron import data
 
-    monkeypatch.setattr(data, "get_args", lambda: Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False))
+    args = Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False)
+    monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 2)
 
     def pack(cp_size, rank, raw):
@@ -49,14 +50,12 @@ def make_batch(pack_batch, cp_size, rank, lengths):
 
 
 @pytest.mark.parametrize("linear_cp_mode,expect_route", [(None, True), ("chunkwise", True), ("headwise", False)])
-def test_static_cp_producer_prebuilds_both_physical_routes(monkeypatch, pack_batch, linear_cp_mode, expect_route):
+def test_static_cp_producer_prebuilds_both_physical_routes(pack_batch, linear_cp_mode, expect_route):
     from megatron.core.context_parallel_layout.routes import build_thd_cp_partition_route
+
     from relax.backends.megatron import data
 
-    args = Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False)
-    if linear_cp_mode is not None:
-        args.linear_cp_mode = linear_cp_mode
-    monkeypatch.setattr(data, "get_args", lambda: args)
+    data.get_args().linear_cp_mode = linear_cp_mode
     batch = make_batch(pack_batch, 2, 0, [17, 25])
     for key in ("packed_seq_params", "vlm_packed_seq_params"):
         packed = batch[key]

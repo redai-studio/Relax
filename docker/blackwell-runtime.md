@@ -82,11 +82,7 @@ frozen on first FLA convolution import; restart workers to change it. Each entry
 autotuner, and kernels are JIT compiled only when used. Kernel arithmetic is
 identical across entries. The optimized Qwen3.5 TP4 recipe requires `none`.
 
-For example, set `RELAX_FLA_CONV_NB_MODE=pow2` in the training workers' environment
-or pass `-e RELAX_FLA_CONV_NB_MODE=pow2` to `docker run`. With Ray, propagate it
-through the workers' runtime environment; exporting it only in the submitting
-shell may not reach existing workers. `RELAX_QWEN38_FLA_CONV_CACHE_REUSE` defaults
-to `1` for the `original` entry (set `0` to opt out) and is also frozen at first import.
+For example, set `RELAX_FLA_CONV_NB_MODE=pow2` in the training workers' environment or pass `-e RELAX_FLA_CONV_NB_MODE=pow2` to `docker run`. With Ray, propagate it through the workers' runtime environment. Exporting it only in the submitting shell may not reach existing workers. `RELAX_QWEN38_FLA_CONV_CACHE_REUSE` defaults to `1` for the `original` entry (set `0` to opt out) and is also frozen at first import.
 
 HybridEP and isolated DeepEP v2 are built in separate wheel stages based on the
 same `TRAIN_IMAGE`. Changing application patches does not invalidate these
