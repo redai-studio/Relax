@@ -6590,20 +6590,24 @@ index 0000000..ddf52ed
 +    _require(output.dtype == torch.bfloat16 and output.shape == cache2.shape, "weighted activation BF16 shape")
 +    cache2.copy_(output)
 diff --git a/python/sglang/srt/layers/moe/topk.py b/python/sglang/srt/layers/moe/topk.py
-index feda753..634db91 100644
+index feda753..58042cf 100644
 --- a/python/sglang/srt/layers/moe/topk.py
 +++ b/python/sglang/srt/layers/moe/topk.py
-@@ -2547,2 +2547,3 @@ def capture_routed_experts_if_allowed(
+@@ -41,2 +41,3 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig
+ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
++    is_symmetric_memory_enabled,
+     use_symmetric_memory,
+@@ -2547,2 +2548,3 @@ def capture_routed_experts_if_allowed(
      topk_ids: torch.Tensor,
 +    num_token_non_padded: Optional[torch.Tensor] = None,
  ) -> None:
-@@ -2552,2 +2553,5 @@ def capture_routed_experts_if_allowed(
+@@ -2552,2 +2554,5 @@ def capture_routed_experts_if_allowed(
      bypassed by an inlined capturer call.
 +
 +    Replay skips -1 rows. Unless the router already wrote -1, mask a copy
 +    before dispatch can map padding to a valid expert (e.g. 0 on ROCm).
      """
-@@ -2555,7 +2559,12 @@ def capture_routed_experts_if_allowed(
+@@ -2555,7 +2560,15 @@ def capture_routed_experts_if_allowed(
          return
 -    if (cap := get_global_experts_capturer()) is not None:
 -        cap.capture(
@@ -6614,6 +6618,9 @@ index feda753..634db91 100644
 +    if cap is None:
 +        return
 +    if num_token_non_padded is not None:
++        # Symmetric allocation must match across TP ranks, even without local readback.
++        if not cap.needs_topk_indices and not is_symmetric_memory_enabled():
++            return
 +        topk_ids = topk_ids.clone()
 +        _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
 +    cap.capture(
@@ -6621,7 +6628,7 @@ index feda753..634db91 100644
 +        topk_indices=topk_ids,
 +    )
 
-@@ -2588,3 +2597,8 @@ def _post_process_topk_ids(
+@@ -2588,3 +2601,8 @@ def _post_process_topk_ids(
      )
 -    capture_routed_experts_if_allowed(topk_config, layer_id, routed_topk_ids)
 +    capture_routed_experts_if_allowed(
@@ -10848,7 +10855,7 @@ index 4487156..41fa349 100644
 +        out_cache_loc = out_cache_loc[: slice_gpu.shape[0]]
          if no_copy_to_cpu:
 diff --git a/python/sglang/srt/state_capturer/routed_experts.py b/python/sglang/srt/state_capturer/routed_experts.py
-index fb23743..aebb0de 100644
+index fb23743..dcfefb5 100644
 --- a/python/sglang/srt/state_capturer/routed_experts.py
 +++ b/python/sglang/srt/state_capturer/routed_experts.py
 @@ -1 +1,3 @@
@@ -10869,14 +10876,25 @@ index fb23743..aebb0de 100644
 +    already starts at buffer offset zero. The device cache holds extra columns
 +    for fused shared experts; the host cache and user-facing return drop them via the
      [:topk_size] truncation.
-@@ -197,4 +199,4 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
+@@ -136,4 +138,9 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
+
++    @property
++    def needs_topk_indices(self) -> bool:
++        # Ranks without a cache still participate in attention-TP gathers.
++        return self.device_cache is not None or _is_scattered_a2a_backend()
++
+     def capture(self, layer_id: int, topk_indices: torch.Tensor):
+-        if self.device_cache is None and not _is_scattered_a2a_backend():
++        if not self.needs_topk_indices:
+             return
+@@ -197,4 +204,4 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
      ) -> torch.Tensor:
 -        # Gathered rows start at buffer offset zero on every DP rank.
 -        if is_dp_attention_enabled() and not _is_scattered_a2a_backend():
 +        # DP-local routing and attention-TP gathered rows both start at zero.
 +        if is_dp_attention_enabled() and not is_moe_input_scattered_across_dp_ranks():
              # GPU->CPU sync would break overlap; operate on CPU directly.
-@@ -268,2 +270,28 @@ def get_global_experts_capturer() -> Optional[RoutedExpertsCapturer]:
+@@ -268,2 +275,28 @@ def get_global_experts_capturer() -> Optional[RoutedExpertsCapturer]:
 
 +@contextmanager
 +def capture_fused_routed_experts(

@@ -54,7 +54,7 @@ def test_capture_excludes_padding_without_changing_dispatch(monkeypatch):
     from sglang.srt.layers.moe import topk
 
     captured = []
-    capturer = SimpleNamespace(capture=lambda **kwargs: captured.append(kwargs))
+    capturer = SimpleNamespace(needs_topk_indices=True, capture=lambda **kwargs: captured.append(kwargs))
     monkeypatch.setattr(topk, "get_global_experts_capturer", lambda: capturer)
     monkeypatch.setattr(topk, "_is_cuda", False)
     # 0.5.21 selects its Triton mask by shape even for CPU tensors.
