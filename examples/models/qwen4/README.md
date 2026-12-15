@@ -116,20 +116,28 @@ rollout scores for training scores.
 
 ### Supported configuration
 
-- Full 40-layer Qwen4-35B-A3B, including vision, PLE, embeddings and LM head.
-- Eight training GPUs: TP1 / CP1 / PP1 / EP4 / ETP1. One rollout GPU: TP1 / EP1.
-  Each four-rank expert group must fit within one NVLink domain.
-- BF16 parameters; frozen PLE n-gram table and QSA indexer. PLE projections,
-  vision and other model parameters remain trainable.
-- 65,536-token context capacity, two prompts × eight samples, global batch 16,
-  three fresh RL batches. The response limit is 1,024 tokens.
-- Decode CUDA Graph and radix cache stay enabled. The KV pool stores BF16;
-  release Qwen4's internal QSA FP4 K/V round trip is a separate model operation.
-- Adam with CPU optimizer offload. No checkpoint writes in this short recipe.
+The [OpenR1MM recipe](../../../scripts/training/multimodal/run-qwen4-bitwise-rl.sh)
+uses `--train-infer-bitwise` for the numerical path and installs separate
+[observation hooks](observation/) to audit the actual training loss.
 
-The shared model path currently rejects unsupported parallel layouts and
-speculative decoding. This is a validated numerical configuration, not a claim
-that arbitrary Qwen4 layouts are bitwise aligned.
+- One eight-GPU node shared between training and two TP4/EP1 rollout replicas.
+  Training uses TP1, static headwise CP2, PP1, EP8, ETP1 and DP4.
+- Full 40-layer Qwen4-35B-A3B with trainable vision, PLE projections, embeddings
+  and LM head. The offloaded PLE n-gram table and QSA indexer stay frozen.
+- 32 prompts × 8 replies, global batch 256. Each of the 200 batches produces
+  one GRPO step with Adam at 1e-6, followed by a synchronous weight update.
+- 65,536 tokens per sequence including up to 16,384 generated tokens.
+  The training pack target is 16,384 tokens per GPU. A longer single sequence
+  stays intact. The separate log-prob budget is 32,768 tokens per GPU.
+- Decode CUDA Graph and radix caching stay enabled. The KV pool stores BF16.
+  QSA performs an internal FP4 round trip. The recipe disables caching of
+  weight-dependent vision features across updates.
+- Optimizer and activation checkpoint offload use host memory. Model checkpoint
+  writes are disabled. The dumps cannot resume training.
+
+The numerical switch also supports the earlier CP1 setup. The supplied
+eight-rank diagnostics require the CP2/EP8 layout above. Dynamic CP, training
+TP > 1, PP > 1, speculative decoding and LoRA are outside this recipe.
 
 ### Environment and launch
 
@@ -148,13 +156,15 @@ new Relax checkout:
   No experimental shared libraries need to be copied into the image.
 
 See [the Docker guide](../../../docker/README.md) for image build options.
-For a prepared Ray cluster with nine GPUs:
+Use a prepared eight-GPU Ray cluster and a fresh, writable output directory.
+Configure ClearML on the workers before launch.
 
 ```bash
 export MODEL_PATH=/path/to/Qwen4-35B-A3B
 export TRAIN_DATA=/path/to/multimodal/train.parquet
 export RUN_DIR=/path/to/output/qwen4-bitwise
 export RAY_ADDRESS=your-ray-head:6379
+export PROJECT_NAME=Relax/rl/qwen4-openr1mm-bitwise
 
 bash scripts/training/multimodal/run-qwen4-bitwise-rl.sh
 ```
@@ -164,9 +174,17 @@ consumed by the OpenR1 multimodal reward function. Use original examples;
 the 64K setting is a capacity limit and does not pad tasks to that length.
 The image preprocessing minimum is 64 image tokens on both paths.
 
-The recipe enables rollout/train dumps and native replay capture for batches
-0–2 under `RUN_DIR`, plus mismatch metrics. Preserve the original weights and
-corresponding rollout versions when comparing scores after an update.
+Use `DRY_RUN=1` to write and inspect the command without starting training.
+Set `NUM_ROLLOUT` to change the number of batches. Allow space under `RUN_DIR`
+for rollout and training dumps, per-token traces and failure evidence.
+
+Every microbatch compares the original FP32 bits of the sampled-token scores
+from the rollout, the old-policy forward and the gradient-enabled forward.
+All eight ranks check CP coverage and stop before the optimizer update on
+a mismatch. Look under `pre-update-gate` for the affected rank and microbatch.
+Layer and LM-head fingerprints help locate differences. Only the original
+scores decide equality. The 0–2 capture filter limits redundant engine dumps,
+while training checks remain active for every step.
 
 ### What changes the arithmetic
 
@@ -181,16 +199,26 @@ identity and native gradient ownership.
 | PLE and hyper-connections | Matching forward arithmetic; trainable projection and gate gradients retained           |
 | GDN                       | Shared chunk-64 prefill/decode and FP32 recurrent/radix state                           |
 | QSA                       | Matching selection, FP4 K/V round trip, sparse reduction and saved backward auxiliaries |
-| MoE                       | Matching Top-8 gate, expert arithmetic and canonical slot reduction across EP4          |
+| MoE                       | Matching Top-8 gate, expert arithmetic and canonical slot reduction across EP4/EP8      |
 | Policy scores             | Response-only LM head and bounded FP32 score workspace, used by both training forwards  |
 
-Weight export streams the CPU PLE table by shard. Communication buffer reuse
-avoids redundant singleton collectives and duplicate EP communicators. Hybrid
-startup reserves the training placement group before rollout, then deploys both
-services concurrently. Debug replay normalizes complete reward groups before
-selecting a DP rank's rows.
+Weight export streams the CPU PLE table by shard. TP4 projection workers
+keep the full dot product and gather output slices. QSA pools four keys in
+the same FP32 order on both sides. PLE uses the same reduction for small
+decode batches as for larger batches. DeepEP retains its communicator across
+training offload and restore.
 
 ### Validation boundary
+
+The first 125 batches of the eight-H800 development run covered 32,000 image
+trajectories and 64,729,179 reply tokens. All three pairs of sampled-token
+scores matched bit for bit. These results cover the tested development
+snapshot. The packaged image, independent quality evaluation, natural 64K
+trajectories and paired performance measurements still require separate
+validation. Score equality does not establish full-vocabulary or backward
+bitwise equality.
+
+#### Historical CP1 runs
 
 The pre-integration experiment on 2026-12-09 used the original full model and
 completed three fresh RL batches with 48 real multimodal trajectories:
@@ -209,7 +237,7 @@ through the successful native optimizer and weight-publication path.
 These are historical results from the tested overlay on Relax `0d6f570`.
 They do not certify the later integration with current main.
 
-The current integration was retested on OpenR1MM on 2026-12-09. Two numerical
+The earlier CP1 integration was retested on OpenR1MM on 2026-12-09. Two numerical
 differences needed fixes: preserve native image/video IDs at the PLE boundary,
 and use serving's QSA indexer score/TopK programs in the frozen training
 indexer. A real cutoff tie selected different blocks with the previous native
@@ -233,12 +261,6 @@ nonzero Adam moments independently confirmed the first two updates, including
 vision parameters; the third completed the native optimizer and publication
 path. This run tested source overlays with the branch's dependencies.
 Rebuilt-image validation remains a separate acceptance step.
-
-A naturally occurring full-length 64K trajectory, the five-pair performance
-acceptance (at most 10% throughput loss / runtime increase), and an independent
-quality evaluation have not yet passed final acceptance. Forward bitwise
-agreement also does not assert bitwise identity with every former native
-backward implementation.
 
 See [NOTICE](../../../relax/models/qwen4/NOTICE) for upstream operator provenance.
 
@@ -286,7 +308,7 @@ CUDA Graph and radix cache rather than disabling them.
 
 Nonzero-gradient RL updates, the updated 8192-token training path, naturally
 occurring full-length 64K examples, rebuilt-image validation and the agreed
-five-pair performance gate remain open. The proposed `--train-infer-bitwise`
-unified switch is not implemented by this extension; it currently uses
+five-pair performance gate remain open. The `--train-infer-bitwise` switch currently
+targets Qwen4. The Qwen3.5 recipe uses
 `RELAX_EXTRA_MODULES`, `--batch-invariant-mode` and
 `--sglang-enable-deterministic-inference` together.

@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import copy
 import inspect
+import os
 import uuid
 from argparse import Namespace
 from collections.abc import Callable
@@ -729,6 +730,10 @@ async def _generate(
     if _t_mm_encode is not None:
         _timing["mm_encode"] = _t_mm_encode
     sample.metadata["_timing"] = _timing
+    if new_response_log_probs and os.environ.get("QWEN4_STAGE_EVIDENCE_DIR"):
+        from qwen4_score_probe import save_response
+
+        save_response(sample, meta_info, new_response_tokens, new_response_log_probs)
 
     if sample.rollout_replay_refs and not evaluation:
         await replay_producer.adopt_native_response(sample, args, meta_info)
