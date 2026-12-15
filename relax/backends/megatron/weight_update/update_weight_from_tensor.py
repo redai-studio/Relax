@@ -313,22 +313,27 @@ class UpdateWeightFromTensor:
         prev_sync_pgs = getattr(self, "process_groups_for_update", None)
         shard_p2p_disabled = False
         if self.use_distribute and getattr(self, "_shard_p2p_driver", None) is not None:
-            prev_engines = self._shard_p2p_bound_engines
-            if dist.get_rank(group=group) == 0 and prev_engines:
-                from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
-                    retire_rollout_engines,
-                )
+            from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
+                retire_rollout_engines,
+            )
 
-                prev_counts = self._shard_p2p_bound_gpu_counts
-                if len(prev_counts) != len(prev_engines):
-                    prev_counts = (self.args.rollout_num_gpus_per_engine,) * len(prev_engines)
-                retire_rollout_engines(
-                    prev_engines,
-                    self._make_shard_p2p_rpc_launcher(prev_engines, prev_counts),
-                    ray.get,
-                    timeout_s=15.0,
-                )
-            dist.barrier(group=group)
+            rank = dist.get_rank(group=group)
+            prev_engines = self._shard_p2p_bound_engines if rank == 0 else ()
+            prev_counts = self._shard_p2p_bound_gpu_counts
+            if rank == 0 and len(prev_counts) != len(prev_engines):
+                prev_counts = (self.args.rollout_num_gpus_per_engine,) * len(prev_engines)
+            launcher = (
+                self._make_shard_p2p_rpc_launcher(prev_engines, prev_counts) if rank == 0 and prev_engines else None
+            )
+            retire_rollout_engines(
+                prev_engines,
+                launcher,
+                ray.get,
+                rank=rank,
+                group=group,
+                expected_gpu_counts=prev_counts if rank == 0 else (),
+                timeout_s=15.0,
+            )
             self._shard_p2p_driver.close()
             self._shard_p2p_driver = None
             self._shard_p2p_bound_engines = ()
@@ -350,14 +355,21 @@ class UpdateWeightFromTensor:
             )
             if sp2p_reject is not None:
                 if self._shard_p2p_driver is not None:
-                    if dist.get_rank(group=group) == 0 and self.rollout_engines:
-                        retire_rollout_engines(
-                            self.rollout_engines,
-                            self._make_shard_p2p_rpc_launcher(self.rollout_engines, colocate_gpu_counts),
-                            ray.get,
-                            timeout_s=15.0,
-                        )
-                    dist.barrier(group=group)
+                    rank = dist.get_rank(group=group)
+                    launcher = (
+                        self._make_shard_p2p_rpc_launcher(self.rollout_engines, colocate_gpu_counts)
+                        if rank == 0 and self.rollout_engines
+                        else None
+                    )
+                    retire_rollout_engines(
+                        self.rollout_engines if rank == 0 else (),
+                        launcher,
+                        ray.get,
+                        rank=rank,
+                        group=group,
+                        expected_gpu_counts=colocate_gpu_counts if rank == 0 else (),
+                        timeout_s=15.0,
+                    )
                 self._use_shard_p2p = False
                 shard_p2p_disabled = True
                 self._shard_p2p_bound_engines = ()

@@ -89,8 +89,9 @@ def _wait_all_futures(
 
             if all(isinstance(fut, ray.ObjectRef) for fut in pending):
                 ready, timed_out = ray.wait(pending, num_returns=len(pending), timeout=max(0.0, float(timeout_s)))
-                pending = list(ready)
                 if timed_out:
+                    ready_set = set(ready)
+                    pending = [fut for fut in pending if fut in ready_set]
                     first_error = f"Timed out waiting for {len(timed_out)}/{len(futures)} Shard P2P RPC(s) after {timeout_s:.1f}s"
         except Exception as exc:
             return [], f"Shard P2P ray.wait failed: {type(exc).__name__}: {exc}"
@@ -132,26 +133,64 @@ def _dispatch_control_rpcs(
 
 def retire_rollout_engines(
     engines: Sequence[Any],
-    rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any],
+    rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any] | None,
     rpc_waiter: Callable[[Sequence[Any]], Any],
     *,
+    rank: int = 0,
+    group: Any = None,
+    expected_gpu_counts: Sequence[int] | None = None,
     timeout_s: float = 15.0,
 ) -> None:
-    """Best-effort bounded-timeout `retire` fan-out releasing Rollout
-    `rx_buf`/SHM."""
-    if not engines:
-        return
-    retire_cmd = encode_command("retire")
-    refs = []
-    for eng in engines:
-        try:
-            refs.append(rpc_launcher(eng, retire_cmd))
-        except Exception as exc:
-            logger.warning("Shard P2P retire launch failed: %s", exc)
-    if refs:
-        _, err = _wait_all_futures(refs, rpc_waiter, parse_replies=False, timeout_s=timeout_s)
-        if err is not None:
-            logger.warning("Shard P2P retire warning: %s", err)
+    """Retire Rollout Shard P2P state on rank 0, verify every expected worker's
+    `retired` reply, and broadcast the outcome from `src=0` to all ranks."""
+    retire_err: list[str | None] = [None]
+    if rank == 0 and engines:
+        assert rpc_launcher is not None
+        if expected_gpu_counts is not None and len(expected_gpu_counts) != len(engines):
+            retire_err[0] = f"retire expected_gpu_counts length mismatch: {len(expected_gpu_counts)} != {len(engines)}"
+        else:
+            retire_cmd = encode_command("retire")
+            refs = []
+            launch_err: str | None = None
+            for idx, eng in enumerate(engines):
+                try:
+                    refs.append(rpc_launcher(eng, retire_cmd))
+                except Exception as exc:
+                    if launch_err is None:
+                        launch_err = f"engine[{idx}] retire launch failed: {exc}"
+            replies, wait_err = (
+                _wait_all_futures(refs, rpc_waiter, parse_replies=True, timeout_s=timeout_s) if refs else ([], None)
+            )
+            if launch_err is not None:
+                retire_err[0] = launch_err
+            elif wait_err is not None:
+                retire_err[0] = wait_err
+            elif len(replies) != len(engines):
+                retire_err[0] = f"retire reply count mismatch: got {len(replies)}/{len(engines)} engines"
+            else:
+                for idx, eng_replies in enumerate(replies):
+                    valid = [r for r in eng_replies if isinstance(r, Mapping) and r.get("retired") is True]
+                    ranks = {r.get("rollout_rank") for r in valid if r.get("rollout_rank") is not None}
+                    if expected_gpu_counts is not None:
+                        exp = max(1, int(expected_gpu_counts[idx]))
+                        ok = len(eng_replies) == exp and len(valid) == exp and (not ranks or len(ranks) == exp)
+                    else:
+                        exp = 1
+                        ok = (
+                            len(eng_replies) >= 1
+                            and len(valid) == len(eng_replies)
+                            and (not ranks or len(ranks) == len(valid))
+                        )
+                    if not ok:
+                        retire_err[0] = (
+                            f"engine[{idx}] incomplete retire confirmation: "
+                            f"got {len(valid)}/{exp} retired worker replies"
+                        )
+                        break
+    if group is not None and dist.is_initialized():
+        dist.broadcast_object_list(retire_err, src=0, group=group)
+    if retire_err[0] is not None:
+        raise RuntimeError(f"Shard P2P rollout retire failed: {retire_err[0]}")
 
 
 def validate_shard_p2p_server_infos(

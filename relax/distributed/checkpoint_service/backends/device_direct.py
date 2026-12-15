@@ -768,15 +768,21 @@ class DeviceDirectBackend(CommBackend):
         dist.broadcast_object_list(reject, src=health_source, group=group)
         if reject[0] is not None:
             if self._shard_p2p_driver is not None:
+                ordered_engines: list[Any] = []
+                ordered_gpu_counts: list[int] = []
+                launcher = None
                 if training_rank == 0 and self.rollout_engines:
                     ordered_engines, ordered_gpu_counts = self._shard_p2p_ordered_engines()
-                    retire_rollout_engines(
-                        ordered_engines,
-                        self._make_shard_p2p_rpc_launcher(ordered_engines, ordered_gpu_counts, timeout_s=15.0),
-                        ray.get,
-                        timeout_s=15.0,
-                    )
-                dist.barrier(group=group)
+                    launcher = self._make_shard_p2p_rpc_launcher(ordered_engines, ordered_gpu_counts, timeout_s=15.0)
+                retire_rollout_engines(
+                    ordered_engines,
+                    launcher,
+                    ray.get,
+                    rank=training_rank,
+                    group=group,
+                    expected_gpu_counts=ordered_gpu_counts,
+                    timeout_s=15.0,
+                )
             self._use_shard_p2p = False
             self._close_shard_p2p()
             if training_rank == 0:

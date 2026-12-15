@@ -371,9 +371,17 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
 
     be._validate_shard_p2p_receivers(group=None, health_source=0)
     assert be._use_shard_p2p is True
+    # Incomplete retire (one receiver confirms, another returns empty replies) must fail collectively
+    # without closing the active driver or silently falling back to native sync.
+    dp_pp_info = {**info, "pp_size": 2, "enable_dp_attention": True}
+    bound_drv = be._shard_p2p_driver
+    be.rollout_engines = {0: _make_engine(dp_pp_info), 1: _make_engine(dp_pp_info, empty_retire=True)}
+    with pytest.raises(RuntimeError, match="incomplete retire confirmation"):
+        be._validate_shard_p2p_receivers(group=None, health_source=0)
+    assert be._use_shard_p2p is True and be._shard_p2p_driver is bound_drv
     # Receiver DP Attention + PP > 1 (e.g. from CLI or --sglang-config YAML) must fall back cleanly
     # and the next update must send formerly-direct o.w alongside n.w via native buckets.
-    dp_pp_eng = _make_engine({**info, "pp_size": 2, "enable_dp_attention": True})
+    dp_pp_eng = _make_engine(dp_pp_info)
     be.rollout_engines = {0: dp_pp_eng}
     be._validate_shard_p2p_receivers(group=None, health_source=0)
     assert be._use_shard_p2p is False and be._shard_p2p_driver is None
