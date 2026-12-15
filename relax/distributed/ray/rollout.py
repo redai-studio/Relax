@@ -401,6 +401,7 @@ class EngineGroup:
     eviction_requested: bool = False
     require_router_registration: bool = False  # Verify managed PD registration before publication
     engine_init_records: dict[int, _EngineInitRecord] = dataclasses.field(default_factory=dict)
+    router_dp_aware: bool = False  # Per-model Router mode, including group-only YAML overrides.
 
     @property
     def nodes_per_engine(self):
@@ -419,7 +420,10 @@ class EngineGroup:
             and self.skip_router_registration
             and self.router_ip
             and self.router_port
+            # Single-URL cleanup cannot own the Router's @rank identities, even @0.
+            and not self.router_dp_aware
             and self.sglang_overrides.get("dp_size", self.args.sglang_dp_size) == 1
+            and self.sglang_overrides.get("attn_dp_size", getattr(self.args, "sglang_attn_dp_size", 1)) == 1
             and parse(sglang_router.__version__) >= parse("0.3.0")
         )
 
@@ -2766,6 +2770,7 @@ class RolloutManager(ReloadableMixin):
                 gpu_offset=0,
                 sglang_overrides=dict(template_group.sglang_overrides),
                 is_policy_engine=template_group.is_policy_engine,
+                router_dp_aware=template_group.router_dp_aware,
                 router_ip=srv.router_ip,
                 router_port=srv.router_port,
                 is_scaled_out=True,
@@ -2888,7 +2893,14 @@ class RolloutManager(ReloadableMixin):
                         router_ip=router_ip,
                         router_port=router_port,
                         init_external_kwargs={
-                            "external_engine_need_check_fields": ["tp_size", "dp_size", "pp_size", "ep_size", "dtype"],
+                            "external_engine_need_check_fields": [
+                                "tp_size",
+                                "dp_size",
+                                "attn_dp_size",
+                                "pp_size",
+                                "ep_size",
+                                "dtype",
+                            ],
                             "timeout": 10,
                         },
                         skip_dcs_registration=True,
@@ -5723,6 +5735,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
                 gpu_offset=gpu_offset,
                 sglang_overrides=group_cfg.overrides,
                 is_policy_engine=model_idx == 0,
+                router_dp_aware=getattr(router_args, "router_dp_aware", False),
                 router_ip=router_ip,
                 router_port=router_port,
                 skip_router_registration=defer_router,

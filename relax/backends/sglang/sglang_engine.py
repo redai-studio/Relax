@@ -2220,7 +2220,7 @@ def _server_arg_field_names() -> tuple[str, ...]:
     return tuple(field.name for field in msgspec.structs.fields(ServerArgs))
 
 
-def _server_parallel_args(args, gpus_per_engine, overrides, server_fields, *, genrm=False):
+def _server_parallel_args(args, gpus_per_engine, overrides, *, genrm=False):
     # The judge owns its topology. Policy groups may override the CLI per group.
     def size(name):
         return overrides.get(name, 1 if genrm else getattr(args, f"sglang_{name}", 1))
@@ -2229,17 +2229,16 @@ def _server_parallel_args(args, gpus_per_engine, overrides, server_fields, *, ge
     if pp < 1 or gpus_per_engine % pp:
         raise ValueError(f"GPUs per engine ({gpus_per_engine}) must be divisible by pp_size ({pp})")
     parallel = dict(tp_size=gpus_per_engine // pp, pp_size=pp, dp_size=size("dp_size"), ep_size=size("ep_size"))
-    if "attn_dp_size" in server_fields:
-        if "tp_size" in overrides and overrides["tp_size"] != parallel["tp_size"]:
-            raise ValueError(
-                f"tp_size ({overrides['tp_size']}) must match GPUs per engine ({gpus_per_engine}) / pp_size ({pp})"
-            )
-        if parallel["dp_size"] != 1:
-            raise ValueError("Relax manages independent replicas. Use dp_size=1 and attn_dp_size for attention DP.")
-        attn_dp = size("attn_dp_size")
-        if attn_dp < 1 or parallel["tp_size"] % attn_dp:
-            raise ValueError(f"tp_size ({parallel['tp_size']}) must be divisible by attn_dp_size ({attn_dp})")
-        parallel["attn_dp_size"] = attn_dp
+    if "tp_size" in overrides and overrides["tp_size"] != parallel["tp_size"]:
+        raise ValueError(
+            f"tp_size ({overrides['tp_size']}) must match GPUs per engine ({gpus_per_engine}) / pp_size ({pp})"
+        )
+    if parallel["dp_size"] != 1:
+        raise ValueError("Relax manages independent replicas. Use dp_size=1 and attn_dp_size for attention DP.")
+    attn_dp = size("attn_dp_size")
+    if attn_dp < 1 or parallel["tp_size"] % attn_dp:
+        raise ValueError(f"tp_size ({parallel['tp_size']}) must be divisible by attn_dp_size ({attn_dp})")
+    parallel["attn_dp_size"] = attn_dp
     return parallel
 
 
@@ -2288,7 +2287,7 @@ def _compute_genrm_server_args(
         "gpu_id_step": 1,
         "base_gpu_id": base,
         # parallel
-        **_server_parallel_args(args, args.genrm_num_gpus_per_engine, engine_config, server_arg_fields, genrm=True),
+        **_server_parallel_args(args, args.genrm_num_gpus_per_engine, engine_config, genrm=True),
         # Pin moe_dense_tp_size for the genRM so it does NOT inherit the global
         # --sglang-moe-dense-tp-size (set to 1 for the MoE actor/rollout). The genRM
         # is a standalone dense model at tp_size>1; inheriting moe_dense_tp_size=1
@@ -2322,8 +2321,6 @@ def _compute_genrm_server_args(
         kwargs["disaggregation_bootstrap_port"] = disaggregation_bootstrap_port
     elif worker_type == "decode":
         kwargs["disaggregation_mode"] = "decode"
-        if "prefill_round_robin_balance" in server_arg_fields:
-            kwargs["prefill_round_robin_balance"] = True
 
     if not inherit_rollout_config:
         kwargs["enable_return_routed_experts"] = False
@@ -2435,7 +2432,7 @@ def _compute_server_args(
         "gpu_id_step": 1,
         "base_gpu_id": base,
         # parallel
-        **_server_parallel_args(args, _gpus_per_engine, sglang_overrides or {}, server_arg_fields),
+        **_server_parallel_args(args, _gpus_per_engine, sglang_overrides or {}),
         # always skip warmup to prevent warmup timeout.
         "skip_server_warmup": True,
         # MTP training syncs draft weights from the actor; otherwise only speculative
@@ -2476,8 +2473,6 @@ def _compute_server_args(
         kwargs["disaggregation_bootstrap_port"] = disaggregation_bootstrap_port
     elif worker_type == "decode":
         kwargs["disaggregation_mode"] = "decode"
-        if "prefill_round_robin_balance" in server_arg_fields:
-            kwargs["prefill_round_robin_balance"] = True
 
     if args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True

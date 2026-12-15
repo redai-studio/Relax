@@ -1351,22 +1351,21 @@ def _compute_engine_server_args(
 def test_v1_attention_dp_splits_within_tp_and_genrm_has_independent_topology(sglang_engine_module):
     args = SimpleNamespace(sglang_attn_dp_size=2, sglang_dp_size=1, sglang_pp_size=1, sglang_ep_size=4)
     parallel = sglang_engine_module._server_parallel_args
-    fields = {"attn_dp_size"}
-    policy = parallel(args, 8, {"pp_size": 2}, fields)
+    policy = parallel(args, 8, {"pp_size": 2})
     assert policy == {"tp_size": 4, "pp_size": 2, "ep_size": 4, "dp_size": 1, "attn_dp_size": 2}
-    assert parallel(args, 1, {}, fields, genrm=True)["attn_dp_size"] == 1
-    assert parallel(args, 8, {"pp_size": 2, "attn_dp_size": 4}, fields, genrm=True)["tp_size"] == 4
+    assert parallel(args, 1, {}, genrm=True)["attn_dp_size"] == 1
+    assert parallel(args, 8, {"pp_size": 2, "attn_dp_size": 4}, genrm=True)["tp_size"] == 4
     for genrm in (False, True):
         topology = {"tp_size": 4, "pp_size": 2, "attn_dp_size": 4}
-        assert parallel(args, 8, topology, fields, genrm=genrm)["tp_size"] == 4
+        assert parallel(args, 8, topology, genrm=genrm)["tp_size"] == 4
         with pytest.raises(ValueError, match="tp_size.*must match"):
-            parallel(args, 8, {**topology, "tp_size": 2}, fields, genrm=genrm)
+            parallel(args, 8, {**topology, "tp_size": 2}, genrm=genrm)
     with pytest.raises(ValueError, match="attn_dp_size"):
-        parallel(args, 4, {"attn_dp_size": 3}, fields)
+        parallel(args, 4, {"attn_dp_size": 3})
     with pytest.raises(ValueError, match="dp_size=1"):
-        parallel(args, 4, {"dp_size": 2}, fields)
+        parallel(args, 4, {"dp_size": 2})
     with pytest.raises(ValueError, match="pp_size"):
-        parallel(args, 4, {"pp_size": 3}, fields)
+        parallel(args, 4, {"pp_size": 3})
 
 
 def _check_native_transport_validation(monkeypatch, actual, expected):
