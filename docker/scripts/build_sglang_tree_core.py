@@ -24,19 +24,29 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def validate_binding(path: Path) -> None:
+def binding_methods(protocol: str) -> tuple[str, ...]:
+    if protocol == "native":
+        return ("begin_insert", "resume_insert", "end_insert", "has_ongoing_insert")
+    if protocol == "deferred":
+        return ("finish_deferred_chunked_backup",)
+    raise ValueError(f"Unknown TreeCore checkpoint protocol: {protocol}")
+
+
+def validate_binding(path: Path, protocol: str = "deferred") -> None:
     subprocess.run(
         [
             sys.executable,
             "-c",
-            "import importlib.util, sys, torch; "
+            "import importlib.util, json, sys, torch; "
             "spec = importlib.util.spec_from_file_location(sys.argv[2], sys.argv[1]); "
             "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); "
-            "assert all(hasattr(getattr(module, name), 'finish_deferred_chunked_backup') "
-            "for name in ('RustUnifiedTreeCoreBinding', 'RustBigramUnifiedTreeCoreBinding')); "
+            "assert all(hasattr(getattr(module, name), method) "
+            "for name in ('RustUnifiedTreeCoreBinding', 'RustBigramUnifiedTreeCoreBinding') "
+            "for method in json.loads(sys.argv[3])); "
             "assert module.__file__ == sys.argv[1]",
             str(path.resolve()),
             MODULE,
+            json.dumps(binding_methods(protocol)),
         ],
         check=True,
     )
@@ -46,8 +56,15 @@ def build(source_root: Path, output: Path) -> None:
     source_root = source_root.resolve()
     crate = source_root / "rust/sglang-radix-tree"
     helper = source_root / "python/sglang/srt/rust_extensions/torch_build.py"
+    compat_header = crate / "torch_compat.h"
+    protocol = "native"
+    if not compat_header.is_file():
+        compat_header = crate / "torch_2_13_compat.h"
+        protocol = "deferred"
+    if not compat_header.is_file():
+        raise FileNotFoundError(f"Missing Torch compatibility header under {crate}")
     configuration = runpy.run_path(str(helper))["torch_build_configuration"](
-        compat_header=crate / "torch_2_13_compat.h",
+        compat_header=compat_header,
         python_module=MODULE,
         include_absolute_rpath=False,
     )
@@ -71,13 +88,15 @@ def build(source_root: Path, output: Path) -> None:
     output.mkdir(parents=True, exist_ok=True)
     artifact = output / ("mem_cache" + sysconfig.get_config_var("EXT_SUFFIX"))
     shutil.copy2(target / "release/libmem_cache.so", artifact)
-    validate_binding(artifact)
+    validate_binding(artifact, protocol)
     sources = [p for p in crate.rglob("*") if p.is_file() and "target" not in p.relative_to(crate).parts]
     manifest = {
         "module": MODULE,
         "artifact": artifact.name,
         "artifact_sha256": digest(artifact),
         "torch": configuration.fingerprint,
+        "sglang_version": importlib.metadata.version("sglang"),
+        "checkpoint_protocol": protocol,
         "sources": {str(p.relative_to(source_root)): digest(p) for p in sorted(sources)},
         "production_binding_validated": True,
     }
@@ -89,8 +108,10 @@ def install(output: Path) -> None:
 
     manifest = json.loads((output / "build-manifest.json").read_text())
     expected = manifest["torch"]
-    if importlib.metadata.version("sglang") != "0.5.21":
-        raise RuntimeError("patched tree core requires SGLang 0.5.21")
+    sglang_version = manifest.get("sglang_version", "0.5.21")
+    protocol = manifest.get("checkpoint_protocol", "deferred")
+    if importlib.metadata.version("sglang") != sglang_version:
+        raise RuntimeError(f"tree core requires matching SGLang {sglang_version}")
     if (
         str(torch.__version__) != expected["torch_version"]
         or bool(torch.compiled_with_cxx11_abi()) != expected["torch_cxx11_abi"]
@@ -106,7 +127,7 @@ def install(output: Path) -> None:
     package = Path(importlib.util.find_spec("sglang").origin).parent
     destination = package / RELATIVE_PACKAGE / artifact.name
     shutil.copy2(artifact, destination)
-    validate_binding(destination)
+    validate_binding(destination, protocol)
     # A source checkout normally selects a fingerprinted JIT artifact. Images
     # explicitly trust the extension built above, and verify that actual loader.
     environment = dict(os.environ, SGLANG_RUST_BUILD_MODE="never")
@@ -114,11 +135,14 @@ def install(output: Path) -> None:
         [
             sys.executable,
             "-c",
-            "import pathlib, sys; "
+            "import json, pathlib, sys; "
             "from sglang.srt.mem_cache.rust_tree_core.extension import bindings; "
             "assert pathlib.Path(bindings.__file__).resolve() == pathlib.Path(sys.argv[1]).resolve(); "
-            "assert hasattr(bindings.RustUnifiedTreeCoreBinding, 'finish_deferred_chunked_backup')",
+            "assert all(hasattr(getattr(bindings, name), method) "
+            "for name in ('RustUnifiedTreeCoreBinding', 'RustBigramUnifiedTreeCoreBinding') "
+            "for method in json.loads(sys.argv[2]))",
             str(destination),
+            json.dumps(binding_methods(protocol)),
         ],
         env=environment,
         check=True,

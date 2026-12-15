@@ -91,7 +91,15 @@ def _verify_diffusion_patch_contract(pipeline_config=None) -> None:
         import sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete as scheduler_mod
         import sglang.multimodal_gen.runtime.pipelines_core.stages.denoising as denoising_mod
         import sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation as latent_mod
-        import sglang.multimodal_gen.runtime.post_training.scheduler_rl_mixin as scheduler_rl_mod
+
+        try:
+            from sglang.multimodal_gen.runtime.post_training.flow_rollout_controller import FlowRolloutController
+        except ModuleNotFoundError as exc:
+            if exc.name != "sglang.multimodal_gen.runtime.post_training.flow_rollout_controller":
+                raise
+            from sglang.multimodal_gen.runtime.post_training.scheduler_rl_mixin import (
+                SchedulerRLMixin as FlowRolloutController,
+            )
     except ImportError as exc:
         raise RuntimeError(
             "SGLang diffusion post-training modules are not importable. "
@@ -113,10 +121,10 @@ def _verify_diffusion_patch_contract(pipeline_config=None) -> None:
     if not hasattr(latent_mod, "_driver_xt_recipe"):
         failures.append("latent preparation stage missing driver x_T support")
 
-    flow_sde_sampling = getattr(scheduler_rl_mod.SchedulerRLMixin, "flow_sde_sampling", None)
+    flow_sde_sampling = getattr(FlowRolloutController, "flow_sde_sampling", None)
     flow_consts = getattr(getattr(flow_sde_sampling, "__code__", None), "co_consts", ())
     if flow_sde_sampling is None or "dance" not in flow_consts:
-        failures.append("SchedulerRLMixin.flow_sde_sampling missing dance SDE support")
+        failures.append("flow_sde_sampling missing dance SDE support")
 
     set_timesteps = getattr(scheduler_mod.FlowMatchEulerDiscreteScheduler, "set_timesteps", None)
     try:

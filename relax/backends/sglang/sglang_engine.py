@@ -1041,7 +1041,12 @@ class SGLangEngine(RayActor):
                 # SGLang supports native configs that are absent from Transformers' registry.
                 pass
         if config is None:
-            from sglang.srt.utils.hf_transformers_utils import get_config as get_sglang_config
+            try:
+                from sglang.srt.hf_transformers.config import get_config as get_sglang_config
+            except ModuleNotFoundError as exc:
+                if exc.name not in {"sglang.srt.hf_transformers", "sglang.srt.hf_transformers.config"}:
+                    raise
+                from sglang.srt.utils.hf_transformers_utils import get_config as get_sglang_config
 
             config = get_sglang_config(
                 layout["model_path"],
