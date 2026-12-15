@@ -850,6 +850,35 @@ class TQReplayStorage:
         else:
             session.release()
 
+    def read_sampling_words(self, refs, leases) -> list:
+        import numpy as np
+
+        self.invoke("authorize_reads", refs, leases)
+        bodies = [np.empty(ref.rows, dtype="<i4") for ref in refs]
+        pending = []
+        size = 0
+
+        def flush():
+            keys, destinations = zip(*pending, strict=True)
+            for dest, block in zip(destinations, self._backend.read(list(keys)), strict=True):
+                words = block.view("<i4").reshape(-1)
+                if len(words) != len(dest):
+                    raise ValueError("Sampling replay body size differs from manifest")
+                dest[:] = words
+            pending.clear()
+
+        for ref, body in zip(refs, bodies, strict=True):
+            for chunk, start in enumerate(range(0, ref.rows, ref.chunk_rows)):
+                dest = body[start : start + ref.chunk_rows]
+                if pending and size + dest.nbytes > self.read_batch_bytes:
+                    flush()
+                    size = 0
+                pending.append((f"{ref.record}:{chunk}:0", dest))
+                size += dest.nbytes
+        if pending:
+            flush()
+        return bodies
+
     def _read_into(
         self, ref: ReplayRef, layer: int, rows: Any, output: Any, destinations: Any, lease: str | None = None
     ) -> None:

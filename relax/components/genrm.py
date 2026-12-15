@@ -192,6 +192,7 @@ class GenRM(Base):
         # idle-then-reused connections aren't reaped mid-burst (avoids ReadError/500).
         self._http_client = httpx.AsyncClient(
             timeout=1800,
+            trust_env=False,
             limits=httpx.Limits(
                 max_connections=_GENRM_HTTP_MAX_CONNECTIONS,
                 max_keepalive_connections=_GENRM_HTTP_MAX_CONNECTIONS,

@@ -39,6 +39,7 @@ from relax.backends.megatron.async_checkpoint import (
     validate_checkpoint_model,
     wait_for_checkpoint_copy,
 )
+from relax.backends.megatron.aten_scope import scoped_aten_no_fill
 from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
 from relax.models.common.lora import finalize_lora_models
@@ -54,6 +55,7 @@ from relax.utils.megatron_peft_utils import is_lora_enabled
 from relax.utils.memory_utils import available_memory, clear_memory, collect_manual_gc, log_step_peak_memory
 from relax.utils.opd.opd_utils import consume_opd_train_data
 from relax.utils.replay import capture_hooks
+from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
 from relax.utils.straggler import note_microbatch_tokens, straggler_timers
 from relax.utils.timer import Timer, timer
 from relax.utils.training.metadata_metrics import (
@@ -85,7 +87,7 @@ from .checkpoint import (
 from .conditional_branch_sync import disable_frozen_conditional_branch_sync
 from .cp_utils import needs_unsplit_forward
 from .data import ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY, DataIterator, get_batch
-from .loss import get_log_probs_and_entropy, loss_function, normalize_reduced_loss_metrics
+from .loss import get_log_probs_and_entropy, get_values, loss_function, normalize_reduced_loss_metrics
 from .model_provider import (
     get_bridge_distributed_model,
     get_model_provider_func,
@@ -1116,6 +1118,9 @@ def forward_only(
         iterator.reset()
 
     config = get_model_config(model[0])
+    score_with_sampling = (
+        not store_prefix and f is not get_values and getattr(args, "use_rollout_sampling_replay", False)
+    )
 
     def forward_step(
         data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False
@@ -1148,6 +1153,7 @@ def forward_only(
                 "classification_labels",
                 "sample_weights",
                 "pre_shifted_labels",
+                *(SAMPLING_MASK_FIELDS if score_with_sampling else ()),
             ],
             args.data_pad_size_multiplier,
             args.qkv_format,
@@ -1234,6 +1240,8 @@ def forward_only(
             total_lengths=total_lengths,
             response_lengths=response_lengths,
             with_entropy=args.use_rollout_entropy,
+            rollout_sampling_mask_ids=batch.get("rollout_sampling_mask_ids"),
+            rollout_sampling_mask_offsets=batch.get("rollout_sampling_mask_offsets"),
             max_seq_lens=batch.get("max_seq_lens", None),
             padded_total_lengths=batch.get("padded_total_lengths", None),
             cp_output_is_zigzag=batch.get("cp_output_is_zigzag", False),
@@ -1458,13 +1466,10 @@ def train_one_step(
     from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
     from relax.distributed.replay_manager.backend.megatron import RoutingReplay
 
+    role = getattr(model[0], "role", None)
+    train_with_sampling = role == "actor" and getattr(args, "use_rollout_sampling_replay", False)
     bind_routing_replay = None
-    if (
-        (kinds := rollout_kinds(args))
-        and args.fully_async
-        and not args.hybrid
-        and getattr(model[0], "role", None) == "actor"
-    ):
+    if (kinds := rollout_kinds(args) - {"sampling"}) and args.fully_async and not args.hybrid and role == "actor":
         consumer = replay_data_manager.register_consumer(kinds)
         bind_routing_replay = consumer.streaming_binding(args, model, f"train_{rollout_id}")
 
@@ -1554,6 +1559,7 @@ def train_one_step(
                     "advantages",
                     "returns",
                     "rollout_log_probs",
+                    *(SAMPLING_MASK_FIELDS if train_with_sampling else ()),
                     "rollout_topk_token_ids",
                     "rollout_topk_log_probs",
                     "rollout_topk_support_complete",
@@ -1751,7 +1757,8 @@ def train_one_step(
         get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
-    with packing_metrics.collect_head_rows():
+    # Restore the optional ATen settings before optimizer work, including on schedule failure.
+    with packing_metrics.collect_head_rows(), scoped_aten_no_fill():
         losses_reduced = forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=data_iterator,
@@ -1776,7 +1783,7 @@ def train_one_step(
         check_mtp_only_grad(model, step_id, require_non_mtp_zero=not main_loss_has_tokens)
 
     critic_value_head_snapshot = None
-    if args.ci_test and rollout_id == 0 and step_id == 0 and getattr(model[0], "role", "actor") == "critic":
+    if args.ci_test and rollout_id == 0 and step_id == 0 and role == "critic":
         from relax.backends.megatron.ci_utils import capture_critic_value_head_update
 
         critic_value_head_snapshot = capture_critic_value_head_update(model)

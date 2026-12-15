@@ -216,6 +216,7 @@ class EncodedMessages:
     backend_video_data: list[str] = field(default_factory=list)
     multimodal_train_inputs: dict[str, Any] | None = None
     timing: dict[str, float] = field(default_factory=dict)
+    generation_prompt: str | None = None
 
 
 @dataclass
@@ -247,6 +248,7 @@ class SGLangMessageCompiler:
         processor: Any,
         processor_pool: Any | None = None,
         apply_chat_template_kwargs: dict[str, Any] | None = None,
+        reasoning_parser: str | None = None,
         use_audio_in_video: bool = False,
         multimodal_config: Any | None = None,
         cpu_executor: Executor,
@@ -258,20 +260,43 @@ class SGLangMessageCompiler:
         self.use_audio_in_video = use_audio_in_video
         self.multimodal_config = multimodal_config
         self.cpu_executor = cpu_executor
+        self._capture_generation_prompt = False
+        if reasoning_parser:
+            from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+            self._capture_generation_prompt = hasattr(ReasoningParser, "for_generation")
+
+    def _render_generation_prompt(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        chat_template_kwargs: dict[str, Any],
+    ) -> tuple[str, str | None]:
+        render = self.tokenizer.apply_chat_template
+        prompt = render(messages, tools=tools, tokenize=False, add_generation_prompt=True, **chat_template_kwargs)
+        if self._capture_generation_prompt:
+            # Only a suffix appended by the template belongs to the assistant.
+            # The prompt itself may end with reasoning markers from a user or tool.
+            try:
+                base = render(
+                    messages, tools=tools, tokenize=False, add_generation_prompt=False, **chat_template_kwargs
+                )
+            except Exception:
+                # Some templates only support rendering for generation.
+                return prompt, None
+            if isinstance(base, str) and base and not base.isspace() and prompt.startswith(base):
+                return prompt, prompt[len(base) :] or None
+        return prompt, None
 
     def _build_prompt_sync(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None,
-    ) -> tuple[str, list[int], int, dict[str, float]]:
+    ) -> tuple[str, list[int], int, dict[str, float], str | None]:
         template_started_at = time.monotonic()
-        prompt_text = self.tokenizer.apply_chat_template(
-            _messages_for_chat_template(messages),
-            tools=tools,
-            tokenize=False,
-            add_generation_prompt=True,
-            **(chat_template_kwargs or {}),
+        prompt_text, generation_prompt = self._render_generation_prompt(
+            _messages_for_chat_template(messages), tools, chat_template_kwargs or {}
         )
         template_elapsed_s = time.monotonic() - template_started_at
 
@@ -286,6 +311,7 @@ class SGLangMessageCompiler:
                 "apply_chat_template_elapsed_s": template_elapsed_s,
                 "tokenizer_encode_elapsed_s": tokenize_elapsed_s,
             },
+            generation_prompt,
         )
 
     def _build_observation_prompt_sync(
@@ -293,7 +319,7 @@ class SGLangMessageCompiler:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None,
-    ) -> tuple[str, list[int], int, dict[str, float]]:
+    ) -> tuple[str, list[int], int, dict[str, float], str | None]:
         template_kwargs = chat_template_kwargs or {}
         rendered_messages = _messages_for_chat_template(messages)
         template_started_at = time.monotonic()
@@ -304,12 +330,8 @@ class SGLangMessageCompiler:
             add_generation_prompt=False,
             **template_kwargs,
         ).rstrip("\n")
-        formatted_prompt = self.tokenizer.apply_chat_template(
-            _DUMMY_MESSAGES + rendered_messages,
-            tools=tools,
-            tokenize=False,
-            add_generation_prompt=True,
-            **template_kwargs,
+        formatted_prompt, generation_prompt = self._render_generation_prompt(
+            _DUMMY_MESSAGES + rendered_messages, tools, template_kwargs
         )
         template_elapsed_s = time.monotonic() - template_started_at
 
@@ -319,6 +341,11 @@ class SGLangMessageCompiler:
         tokenize_elapsed_s = time.monotonic() - tokenize_started_at
         if trim_length:
             backend_prompt_ids = backend_prompt_ids[trim_length:]
+        if generation_prompt:
+            # The delta compiler drops the dummy prefix before sending this turn.
+            header_start = len(formatted_prompt) - len(generation_prompt)
+            if not backend_prompt_ids or not formatted_prompt.startswith(dummy_prompt, 0, header_start):
+                generation_prompt = None
         return (
             formatted_prompt,
             backend_prompt_ids,
@@ -327,6 +354,7 @@ class SGLangMessageCompiler:
                 "apply_chat_template_elapsed_s": template_elapsed_s,
                 "tokenizer_encode_elapsed_s": tokenize_elapsed_s,
             },
+            generation_prompt,
         )
 
     async def _run_processor_async(
@@ -455,7 +483,7 @@ class SGLangMessageCompiler:
         multimodal_inputs: dict[str, Any] | None,
         prompt_builder: Callable[
             [list[dict[str, Any]], list[dict[str, Any]] | None, dict[str, Any] | None],
-            tuple[str, list[int], int, dict[str, float]],
+            tuple[str, list[int], int, dict[str, float], str | None],
         ],
     ) -> EncodedMessages:
         total_started_at = time.monotonic()
@@ -482,11 +510,11 @@ class SGLangMessageCompiler:
         normalized_multimodal_inputs = None
         multimodal_timing: dict[str, float] = {}
         if multimodal_future is None:
-            prompt_text, backend_prompt_ids, trim_length, prompt_timing = await prompt_future
+            prompt_result = await prompt_future
         else:
             prompt_result, multimodal_result = await asyncio.gather(prompt_future, multimodal_future)
-            prompt_text, backend_prompt_ids, trim_length, prompt_timing = prompt_result
             normalized_multimodal_inputs, multimodal_timing = multimodal_result
+        prompt_text, backend_prompt_ids, trim_length, prompt_timing, generation_prompt = prompt_result
         has_media = normalized_multimodal_inputs is not None and any(
             normalized_multimodal_inputs.get(key) for key in ("images", "videos", "audio")
         )
@@ -521,6 +549,7 @@ class SGLangMessageCompiler:
             backend_video_data=video_data,
             multimodal_train_inputs=multimodal_train_inputs,
             timing=timing,
+            generation_prompt=generation_prompt,
         )
 
     async def encode_messages(
@@ -603,13 +632,16 @@ class SGLangBackendAdapter:
         self._requests: dict[str, _BackendAttempt] = {}
         # Worker discovery and cleanup must not queue behind routed generation.
         # Managed generation also uses this client and is already bounded by request permits.
-        self._managed_http = httpx.AsyncClient(timeout=None, limits=httpx.Limits(max_connections=None))
+        self._managed_http = httpx.AsyncClient(
+            timeout=None, limits=httpx.Limits(max_connections=None), trust_env=False
+        )
         self.tokenizer = self._resources.tokenizer
         self.compiler = SGLangMessageCompiler(
             tokenizer=self._resources.tokenizer,
             processor=self._resources.processor,
             processor_pool=self._resources.processor_pool,
             apply_chat_template_kwargs=args.apply_chat_template_kwargs,
+            reasoning_parser=getattr(args, "agentic_reasoning_parser", None),
             use_audio_in_video=args.use_audio_in_video,
             multimodal_config=MultimodalConfig.from_args(args),
             cpu_executor=self._resources.cpu_executor,
