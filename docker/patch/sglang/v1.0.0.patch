@@ -7129,7 +7129,7 @@ index 11f058b..266d8b3 100644
 +    SGLANG_QSA_DETERMINISTIC_TOPK = EnvBool(False)
      SGLANG_INKLING_RS_MM_PREPROCESS = EnvBool(True)
 diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
-index 47c9948..d6b1600 100644
+index 47c9948..90d0da0 100644
 --- a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
 +++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
 @@ -4,2 +4,3 @@ import contextlib
@@ -7152,15 +7152,26 @@ index 47c9948..d6b1600 100644
 +            is_neox_style = env_neox_style == "1"
 +
          self.rotary_emb = (
-@@ -747,2 +758,3 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+@@ -687,3 +698,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+             return
+-        merged = torch.cat([self.wk.weight.data, self.weights_proj.weight.data])
++        # Decode CUDA graphs retain this address across online weight updates.
++        merged = self._wk_gate_weight
++        if merged is None:
++            merged = torch.cat([self.wk.weight.data, self.weights_proj.weight.data])
++        else:
++            merged[: self.head_dim].copy_(self.wk.weight.data)
++            merged[self.head_dim :].copy_(self.weights_proj.weight.data)
+         self.wk.weight.data = merged[: self.head_dim]
+@@ -747,2 +764,3 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
          weights = weights * self.n_heads**-0.5
 +        weights = match_head_gate_q_scale(weights, q_scale)
          weights = weights.unsqueeze(-1) * q_scale * self.softmax_scale
-@@ -754,2 +766,3 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+@@ -754,2 +772,3 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
      ):
 +        weights = match_head_gate_q_scale(weights, q_scale)
          return weights.unsqueeze(-1) * q_scale * self.softmax_scale
-@@ -1054,2 +1067,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+@@ -1054,2 +1073,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
  
 +    def _maybe_repeat_query_heads(self, query: torch.Tensor) -> torch.Tensor:
 +        if query.shape[1] < 32:
@@ -7169,7 +7180,7 @@ index 47c9948..d6b1600 100644
 +        return query
 +
      def _get_q_k_bf16(
-@@ -1261,3 +1280,5 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+@@ -1261,3 +1286,5 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
      ) -> Tuple[torch.Tensor, torch.Tensor]:
 -        return act_quant(query, self.block_size, self.scale_fmt)
 +        return act_quant(
