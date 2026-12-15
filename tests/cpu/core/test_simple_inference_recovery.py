@@ -219,3 +219,219 @@ async def test_generation_error_waits_for_storage_ack_without_cancelling_put(mon
         await sglang_rollout.generate_rollout_async(SimpleNamespace(inference_recovery=True), 3, None, None)
     assert acknowledged == [True]
     assert not state.recovery_transfers[0].cancelled()
+
+
+def test_rollout_maintenance_drains_and_resumes_without_spending_failure_budget(monkeypatch):
+    module = _source()
+    state = module["InferenceRecoveryState"](True, max_attempts=0)
+    state.rollout_ready(last_step=10)
+    assert state.enter("rollout", 5, 0)
+    assert state.enter("actor", 3, 0)
+    assert state.rollout_control("stop")["phase"] == "draining"
+    assert not state.enter("advantages", 4, 0)
+    assert not state.begin_sync()
+    with pytest.raises(RuntimeError):
+        state.rollout_stopped()
+    state.leave("rollout")
+    proxy = SimpleNamespace(snapshot=_remote(Mock(side_effect=[state.snapshot()])))
+    gate = module["RecoveryGate"](SimpleNamespace(inference_recovery_state=proxy), "rollout")
+    monkeypatch.setattr(module["ray"], "get", lambda value: value)
+    assert gate.admit(6) is None
+    state.leave("actor")
+    assert state.request_recovery("rollout") == 0
+    state.rollout_stopped()
+    with pytest.raises(RuntimeError, match="incomplete"):
+        state.resume(4)
+    assert not state.enter("actor", 4, 0)
+    assert state.rollout_control("start")["phase"] == "starting"
+    with pytest.raises(RuntimeError):
+        state.rollout_control("start")
+    state.rollout_stopped("invalid candidate")
+    assert state.rollout_control()["error"] == "invalid candidate"
+    state.rollout_control("start")
+    assert state.begin_sync(maintenance=True)
+    with pytest.raises(RuntimeError):
+        state.resume(4)
+    state.end_sync()
+    state.resume(4)
+    state.rollout_ready(last_step=10)
+    assert not state.enter("actor", 4, 0)
+    assert state.enter("actor", 4, 1)
+    assert state.rollout_control() == {"phase": "running", "generation": 1, "error": None}
+
+
+def test_rollout_maintenance_rejects_stop_during_sync_and_final_generation():
+    state = _source()["InferenceRecoveryState"](False)
+    state.rollout_ready(last_step=8)
+    assert state.begin_sync()
+    with pytest.raises(RuntimeError):
+        state.rollout_control("stop")
+    state.end_sync()
+    assert state.enter("rollout", 8, 0)
+    with pytest.raises(RuntimeError):
+        state.rollout_control("stop")
+    assert not state.snapshot()["paused"]
+
+
+def test_role_maintenance_only_drains_the_requested_deployment(monkeypatch):
+    module = _source()
+    state = module["InferenceRecoveryState"](False, max_attempts=0)
+    state.enable_maintenance(["rollout", "advantages", "actor"])
+    state.rollout_ready(last_step=10)
+    with pytest.raises(ValueError, match="actor_fwd"):
+        state.control("actor_fwd", "stop")
+    with pytest.raises(RuntimeError, match="first Actor training step"):
+        state.control("actor", "stop")
+    assert state.enter("actor", 3, 0)
+    state.control("advantages", "stop")
+    proxy = SimpleNamespace(snapshot=_remote(state.snapshot))
+    gate = module["RecoveryGate"](SimpleNamespace(inference_recovery_state=proxy), "advantages")
+    monkeypatch.setattr(module["ray"], "get", lambda value: value)
+    assert gate.admit(5) is None and gate.drained
+    with pytest.raises(RuntimeError, match="busy"):
+        state.mark_stopped("advantages")
+    state.leave("actor")
+    assert state.request_recovery("advantages") == 0
+    state.mark_stopped("advantages")
+    with pytest.raises(RuntimeError, match="advantages"):
+        state.control("actor", "start")
+    state.control("advantages", "start")
+    state.mark_stopped("advantages", "bad import")
+    assert state.control("advantages")["error"] == "bad import"
+    state.control("advantages", "start")
+    assert state.resume(4) == 1
+    assert not state.enter("actor", 3, 0)
+    assert state.enter("actor", 4, 1)
+    assert state.control("actor", "stop")["phase"] == "draining"
+
+
+def test_actor_fwd_maintenance_serializes_stop_with_weight_receive():
+    state = _source()["InferenceRecoveryState"](True)
+    state.enable_maintenance(["actor_fwd", "rollout"])
+    state.rollout_ready(last_step=8)
+    assert state.set_fwd_ready(True)
+    with pytest.raises(RuntimeError, match="weight synchronization"):
+        state.control("actor_fwd", "stop")
+    assert state.begin_sync()
+    state.end_sync()
+    state.set_fwd_ready(False)
+    state.control("actor_fwd", "stop")
+    assert not state.set_fwd_ready(True)
+    assert not state.snapshot()["fwd_ready"]
+
+
+def test_rollout_failure_during_planned_drain_requires_global_recovery():
+    state = _source()["InferenceRecoveryState"](False)
+    state.rollout_ready(last_step=8)
+    state.rollout_control("stop")
+    state.report_error("rollout", "engine lost")
+    with pytest.raises(RuntimeError, match="Failure during planned"):
+        state.request_recovery("rollout")
+
+
+def test_rollout_maintenance_waits_for_new_run_loop_after_fault_recovery():
+    state = _source()["InferenceRecoveryState"](False)
+    state.rollout_ready(last_step=8)
+    state.report_error("rollout", "generation failed")
+    state.request_recovery("rollout")
+    state.resume(3)
+    with pytest.raises(RuntimeError):
+        state.rollout_control("stop")
+    assert not state.snapshot()["paused"]
+    state.rollout_ready(last_step=8)
+    assert state.rollout_control("stop")["phase"] == "draining"
+
+
+def test_failed_actor_start_only_removes_confirmed_dead_rank_owners(monkeypatch):
+    from ray.util import state
+
+    from relax.core import service
+
+    instance = object.__new__(service.Service)
+    instance.config = SimpleNamespace(coordinator_url="http://coordinator")
+    topology = Mock()
+    topology.json.return_value = {"nodes": {"actor": {"2": {"metadata": {"actor_id": "failed-worker"}}}}}
+    monkeypatch.setattr(service.requests, "get", Mock(return_value=topology))
+    delete = Mock()
+    monkeypatch.setattr(service.requests, "delete", delete)
+    worker = SimpleNamespace(state="ALIVE")
+    monkeypatch.setattr(state, "get_actor", lambda identity: worker if identity == "failed-worker" else None)
+    with pytest.raises(RuntimeError, match="Cannot confirm"):
+        instance._clear_failed_actor_registrations()
+    delete.assert_not_called()
+    worker.state = "DEAD"
+    instance._clear_failed_actor_registrations()
+    assert delete.call_args.kwargs["params"] == {"role": "actor", "rank": "2", "actor_id": "failed-worker"}
+
+
+def test_maintenance_api_rejects_stale_start_and_blocks_legacy_rollout_updates(tmp_path):
+    from fastapi import HTTPException
+
+    from relax.hot_tune.control import UpdateControl
+    from relax.hot_tune.state import JobUpdateState
+
+    JobUpdateState(tmp_path).initialize()
+    legacy = UpdateControl(tmp_path)
+    state = _source()["InferenceRecoveryState"](False)
+    state.enable_maintenance(["actor", "rollout"], str(tmp_path))
+    state.rollout_ready(10)
+    request = state.lifecycle_request
+    body = {"target": "role.lifecycle", "candidate": {"action": "stop"}, "expected_revision": 0}
+    plan = request("rollout", "plan", body, "plan")
+    apply = {"plan_id": plan["id"], "expected_revision": 0}
+    stop = request("rollout", "apply", apply, "stop")
+    state.mark_stopped("rollout")
+    assert request("rollout", "apply", apply, "stop") == stop
+    assert request("rollout", "status", stop)["phase"] == "stopped"
+    with pytest.raises(HTTPException) as exc:
+        legacy.plan({"target": "rollout.request_concurrency", "candidate": {}, "expected_revision": 1}, None)
+    assert exc.value.status_code == 409
+    with pytest.raises(RuntimeError, match="revision"):
+        request("rollout", "apply", apply, "again")
+    body = dict(body, expected_revision=1, candidate={"action": "start", "stop_id": "other"})
+    with pytest.raises(RuntimeError, match="matching"):
+        request("rollout", "plan", body)
+    body["candidate"]["stop_id"] = stop["id"]
+    for attempt in range(2):
+        plan = request("rollout", "plan", body)
+        started = request("rollout", "apply", {"plan_id": plan["id"], "expected_revision": 1})
+        if not attempt:
+            state.mark_stopped("rollout", "bad import")
+            assert request("rollout", "status", started)["phase"] == "failed"
+    state.resume(4)
+    assert request("rollout", "status", started)["phase"] == "running"
+    assert legacy.job_state.read()["active_revision"] == 2
+    legacy.plan({"target": "rollout.request_concurrency", "candidate": {}, "expected_revision": 2}, None)
+    state.rollout_ready(10)
+    with pytest.raises(RuntimeError, match="pending"):
+        state.control("rollout", "stop")
+    assert not state.snapshot()["paused"]
+
+
+def test_rollout_replay_retains_latest_settings_but_excludes_rolled_back_changes(tmp_path):
+    from relax.hot_tune.rollout import replay_settings
+    from relax.hot_tune.state import JobUpdateState
+
+    state = JobUpdateState(tmp_path)
+    state.initialize()
+    state.commit(0, dict(id="a" * 32, target="sglang.parallel_topology", candidate={"tp": 2}))
+    state.commit(1, dict(id="b" * 32, target="rollout.request_concurrency", candidate={"request_concurrency": 96}))
+    state.commit(2, dict(id="c" * 32, target="rollout.request_concurrency", candidate={"request_concurrency": 48}))
+    assert replay_settings(tmp_path) == {"rollout_num_gpus_per_engine": 2, "sglang_server_concurrency": 48}
+    state.commit(3, dict(id="d" * 32), rollback_of="c" * 32)
+    assert replay_settings(tmp_path) == {"rollout_num_gpus_per_engine": 2, "sglang_server_concurrency": 96}
+
+
+def test_rollout_stop_refuses_live_gdn_patch_before_draining(tmp_path):
+    from relax.hot_tune.state import JobUpdateState
+
+    updates = JobUpdateState(tmp_path)
+    updates.initialize()
+    updates.commit(0, dict(id="a" * 32, target="sglang.gdn_decode", candidate={}))
+    gate = _source()["InferenceRecoveryState"](False)
+    gate.enable_maintenance(["rollout"], str(tmp_path))
+    gate.rollout_ready(10)
+    with pytest.raises(RuntimeError, match="GDN"):
+        gate.control("rollout", "stop")
+    assert gate.control("rollout")["phase"] == "running" and not gate.paused
+    assert not updates.read().get("maintenance")

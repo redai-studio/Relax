@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from ray import serve
 
 from relax.components.base import Base
-from relax.components.recovery import RecoveryGate
+from relax.components.recovery import ROLE_DRAINED, RecoveryGate
 from relax.distributed.coordination import PeerStepBarrier
 from relax.distributed.ray.placement_group import create_rollout_manager
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
@@ -340,6 +340,11 @@ class Rollout(Base):
             # deployment keeps an explicitly configured router port.
             config.sglang_router_ip = None
             config.sglang_router_port = None
+            if directory := update_directory():
+                from relax.hot_tune.rollout import replay_settings
+
+                vars(config).update(replay_settings(directory))
+                config._resume_rollout_updates = True
         self._resume_data_source = False
         self.healthy = healthy
 
@@ -385,10 +390,9 @@ class Rollout(Base):
         self._logger.info(f"Checking whether to evaluate rollout {step}, should_eval: {should_eval}")
         return should_eval
 
-    async def run(self) -> None:
+    async def run(self) -> str | None:
         if self._run_task is not None and not self._run_task.done():
-            await self._run_task
-            return
+            return await self._run_task
         if self.config.rollout_global_dataset and not self._resume_data_source:
             try:
                 await self.rollout_manager.load.remote(self.step - 1)
@@ -400,8 +404,10 @@ class Rollout(Base):
                 ):
                     raise
 
+        if getattr(self.config, "rollout_maintenance_id", None):
+            await self._recovery_gate.state.rollout_ready.remote(self.config.num_rollout - 1)
         self._run_task = asyncio.ensure_future(self._async_run())
-        await self._run_task
+        return await self._run_task
 
     def resume_data_source(self) -> None:
         self._resume_data_source = True
@@ -458,7 +464,7 @@ class Rollout(Base):
             if self._eval_error is None or isinstance(error, EvalJudgeError):
                 self._eval_error = error
 
-    async def _async_run(self) -> None:
+    async def _async_run(self) -> str | None:
         from relax.engine.sft.runtime import is_offline_mode
 
         # Offline training has no RL rollout loop. SFT can use a passive SGLang
@@ -503,6 +509,8 @@ class Rollout(Base):
                         break
 
                 local_step = await asyncio.to_thread(self._recovery_gate.admit, local_step)
+                if local_step is None:
+                    return ROLE_DRAINED
                 self.step = local_step
                 generation = self._recovery_gate.generation
                 self._logger.info(f"Start rollout {local_step}/{self.config.num_rollout}")

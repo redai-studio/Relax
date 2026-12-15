@@ -44,8 +44,6 @@ def validate_parallelism(args: Any, pg: tuple) -> None:
         "offload_train",
         "debug_train_only",
         "debug_rollout_only",
-        "inference_recovery",
-        "use_fault_tolerance",
         "use_agentic_rollout",
         "use_opd",
         "use_critic",
@@ -61,6 +59,8 @@ def validate_parallelism(args: Any, pg: tuple) -> None:
         "sglang_enable_dp_attention",
         "sglang_api_key",
     )
+    if not (getattr(args, "rollout_maintenance_id", None) and getattr(args, "inference_recovery", False)):
+        incompatible += ("inference_recovery", "use_fault_tolerance")
     if (
         not (args.fully_async or args.hybrid)
         or (getattr(args, "colocate", False) and not args.hybrid)

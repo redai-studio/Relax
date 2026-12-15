@@ -523,6 +523,9 @@ class MegatronTrainRayActor(TrainRayActor):
 
             install_autotune_logging(get_gloo_group())
         resumed_from_megatron = not args.finetune and args.load is not None and is_megatron_checkpoint(args.load)
+        restart_version = getattr(args, "_actor_weight_version", None)
+        if restart_version is not None and not resumed_from_megatron:
+            raise RuntimeError("Actor restart requires a native checkpoint, refusing an HF fallback")
         self.model, self.optimizer, self.opt_param_scheduler, loaded_rollout_id = initialize_model_and_optimizer(
             args, role
         )
@@ -753,6 +756,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 self.args.per_rank_fetch,
             )
 
+        if restart_version is not None:
+            self.checkpoint_engine_client.backend.weight_version = restart_version
         return start_rollout_id
 
     @torch.no_grad()
@@ -1129,6 +1134,8 @@ class MegatronTrainRayActor(TrainRayActor):
             "master_address": master_address,
             "master_port": master_port,
         }
+        if role == "actor" and getattr(self.args, "rollout_maintenance_id", None):
+            metadata["actor_id"] = ray.get_runtime_context().get_actor_id()
         push_quant_config = self._resolve_push_quantization_config()
         return run(
             create_client(
@@ -3169,6 +3176,44 @@ class MegatronTrainRayActor(TrainRayActor):
     def record_inference_wait(self, elapsed_seconds: float) -> None:
         Timer().add("wait update_weights_fully_async", elapsed_seconds)
 
+    def save_for_restart(self, directory: str, step: int) -> int:
+        """Write a private, complete checkpoint without rotating the user's
+        training checkpoints."""
+        from pathlib import Path
+
+        from relax.backends.megatron.checkpoint_metadata import validate_native_checkpoint
+
+        if self.args.async_save:
+            from megatron.training.async_utils import maybe_finalize_async_save
+
+            maybe_finalize_async_save(blocking=True)
+        overrides = dict(
+            save=directory,
+            save_hf=None,
+            no_save_optim=False,
+            no_save_rng=False,
+            save_lora_only=False,
+            save_tokenizer_assets=False,
+            inference_recovery_state=None,
+        )
+        previous = {key: getattr(self.args, key, None) for key in overrides}
+        # The checkpoint records the last completed rollout, not the next admission.
+        iteration = step - 1
+        try:
+            vars(self.args).update(overrides)
+            self.save_model(iteration, force_sync=True)
+        finally:
+            vars(self.args).update(previous)
+        if dist.get_rank(group=get_gloo_group()) == 0:
+            tracker = Path(directory) / "latest_checkpointed_iteration.txt"
+            if int(tracker.read_text().strip()) != iteration:
+                raise RuntimeError("Actor restart checkpoint tracker did not advance to the drained step")
+            validate_native_checkpoint(Path(directory) / f"iter_{iteration:07d}")
+        return self.checkpoint_engine_client.backend.weight_version
+
+    def disconnect_actor(self) -> None:
+        run(self.checkpoint_engine_client.disconnect_actor())
+
     @timer
     @annotate_failure_stage("checkpoint")
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
@@ -3324,6 +3369,21 @@ class MegatronTrainRayActor(TrainRayActor):
             # still hold GPU memory, causing cuMemCreate OOM in SGLang schedulers.
             dist.barrier(group=get_gloo_group())
 
+        if self.genrm_manager:
+            from relax.hot_tune.rollout import update_directory, uses_colocate_pool
+
+            if uses_colocate_pool(self.args) and update_directory() is not None:
+                group = get_gloo_group()
+                update_error = [None]
+                if dist.get_rank(group) == 0:
+                    try:
+                        ray.get(self.rollout_manager.prepare_colocate_update.remote(self.genrm_manager))
+                    except Exception as exc:
+                        update_error[0] = str(exc)
+                dist.broadcast_object_list(update_error, src=0, group=group)
+                if update_error[0] is not None:
+                    raise RuntimeError(f"Colocate update failed: {update_error[0]}")
+
         if self.args.offload_rollout:
             # Onload rollout weights. genRM (no NCCL weight sync — the reward
             # model is static) is deferred to after the weight all-gather: in
@@ -3476,7 +3536,7 @@ class MegatronTrainRayActor(TrainRayActor):
             sync_options = {}
             if expected_rollout_actor_ids is not None:
                 sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
-            if update_directory() is not None and not actor_fwd_only:
+            if update_directory() is not None and not actor_fwd_only and expected_rollout_actor_ids is None:
                 synced_actor_ids = self._sync_rollout_update(rollout_only)
             else:
                 synced_actor_ids = run(

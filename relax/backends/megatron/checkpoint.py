@@ -730,6 +730,24 @@ def load_checkpoint(
             return _metadata_value(common.get("args"), _LORA_CHECKPOINT_METADATA_ATTR)
 
         lora_metadata = _collective_checkpoint_probe(probe_metadata)
+        restore_options = {}
+        if getattr(args, "_actor_weight_version", None) is not None:
+            from inspect import signature
+
+            parameters = signature(_load_checkpoint_megatron).parameters
+            # Newer Megatron defaults to a weights-only load even with an optimizer.
+            if "restore_training_state" in parameters:
+                restore_options["restore_training_state"] = True
+            if "checkpoint_hybrid_pattern" in parameters:
+                from megatron.core.utils import unwrap_model
+
+                # Bridge builds the hybrid decoder without setting the CLI pattern.
+                # Only a private restart checkpoint is known to use this same layout.
+                for chunk in unwrap_model(ddp_model):
+                    decoder = getattr(chunk, "language_model", chunk)
+                    if pattern := getattr(decoder, "hybrid_layer_pattern", None):
+                        restore_options["checkpoint_hybrid_pattern"] = pattern
+                        break
         try:
             if lora_metadata is None:
                 step_context = (
@@ -747,6 +765,7 @@ def load_checkpoint(
                         opt_param_scheduler=opt_param_scheduler,
                         checkpointing_context=checkpointing_context,
                         skip_load_to_model_and_opt=skip_load_to_model_and_opt,
+                        **restore_options,
                     )
 
             _validate_lora_checkpoint_metadata(args, ddp_model, lora_metadata)
@@ -770,6 +789,7 @@ def load_checkpoint(
                     checkpointing_context=checkpointing_context,
                     skip_load_to_model_and_opt=skip_load_to_model_and_opt,
                     strict=True,
+                    **restore_options,
                 )
         except AssertionError as e:
             if "OptimizerParamScheduler" in str(e):

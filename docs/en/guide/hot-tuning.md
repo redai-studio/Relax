@@ -14,7 +14,7 @@ Residency describes which parts of a running job stay in place during an update.
 
 Two changes to numeric settings illustrate the distinction. Adjusting `rollout.request_concurrency` updates the client's dispatch budget in place (Tier 1). Changing `chunked_prefill_size` rebuilds inference replicas even at the same TP width (Tier 3). Resident CP and EP switches also fall under Tier 3 because they change the training layout while reusing processes.
 
-Job startup determines which changes are available. Enable SFT updates with the `sft_updates` training configuration. For rollout, set `RELAX_ROLLOUT_UPDATE_DIR` to the absolute path of a control directory dedicated to the job. For SFT, `GET /actor/sft/call-sites` lists the registered operator call sites and their calling conventions (ABIs). For rollout, check `targets` in `GET /rollout/updates`. Rollout updates currently require [Fully Async](./fully-async-training.md) or [Hybrid](./hybrid-training.md) Megatron training and a fixed allocation of four consecutively numbered SGLang GPUs on one node.
+Job startup determines which changes are available. Enable SFT updates with the `sft_updates` training configuration. For rollout, set `RELAX_ROLLOUT_UPDATE_DIR` to the absolute path of a control directory dedicated to the job. For SFT, `GET /actor/sft/call-sites` lists the registered operator call sites and their calling conventions (ABIs). For rollout, check `targets` in `GET /rollout/updates`. The four-GPU TP example requires [Fully Async](./fully-async-training.md) or [Hybrid](./hybrid-training.md) Megatron training and a fixed allocation of four consecutively numbered SGLang GPUs on one node.
 
 ## How does SFT decide whether to keep a candidate?
 
@@ -38,6 +38,8 @@ Training **layout** trials handle state differently. A whole-group switch starts
 In a Fully Async Qwen3-4B run on DAPO Math, four of the eight GPUs trained the model and four served inference. The pool started with four single-GPU replicas (TP1) and switched to two replicas with two GPUs each (TP2). The inference GPU budget stayed the same.
 
 After a switch request, Relax waits for weight synchronization. In this example it then drains and replaces the old replicas in batches. The switch completes after the new replicas receive the expected weights, pass a generation probe and rejoin routing. The server measured **170.8 seconds** from accepting the TP2 switch to issuing the `applied` receipt. The rollback to TP1 took **123.8 seconds** on the same basis. Both measurements include the wait for synchronization and the time to return replicas to service. To compare generation speeds, measure comparable request workloads once each layout is stable. Changing only the request concurrency limit does not require replacing replicas.
+
+Synchronous Megatron jobs can also [move replicas between colocated Rollout and GenRM pools](../../../examples/hot_tune/rollout-updates/colocate.md). When only the replica counts change, new replicas can warm up during sampling and join at the next weight sync.
 
 ## Online update architecture
 

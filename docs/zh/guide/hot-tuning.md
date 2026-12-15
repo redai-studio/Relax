@@ -14,7 +14,7 @@
 
 同样是改一个数，代价可以很不同。调整 `rollout.request_concurrency` 只改变客户端的请求分发预算，属于 Tier 1。调整 `chunked_prefill_size`（分块预填充大小）则要重建推理副本，即使 TP 不变也属于 Tier 3。常驻 CP/EP 切换同样属于 Tier 3，因为它改变的是训练的并行布局，原进程仍可复用。
 
-作业启动时决定开放哪些能力。SFT 通过训练配置中的 `sft_updates` 启用，Rollout 通过 `RELAX_ROLLOUT_UPDATE_DIR` 指定作业专用控制目录的绝对路径。SFT 客户端可以查询 `GET /actor/sft/call-sites`，确认当前作业注册了哪些算子及其调用约定（ABI）。Rollout 客户端可以从 `GET /rollout/updates` 的 `targets` 查看哪些配置可改。当前 Rollout 更新要求 Megatron 使用[全异步](./fully-async-training.md)或[混合](./hybrid-training.md)模式，且 SGLang 在同一节点使用四张编号连续的固定 GPU。
+作业启动时决定开放哪些能力。SFT 通过训练配置中的 `sft_updates` 启用，Rollout 通过 `RELAX_ROLLOUT_UPDATE_DIR` 指定作业专用控制目录的绝对路径。SFT 客户端可以查询 `GET /actor/sft/call-sites`，确认当前作业注册了哪些算子及其调用约定（ABI）。Rollout 客户端可以从 `GET /rollout/updates` 的 `targets` 查看哪些配置可改。四卡 TP 布局切换要求 Megatron 使用[全异步](./fully-async-training.md)或[混合](./hybrid-training.md)模式，且 SGLang 在同一节点使用四张编号连续的固定 GPU。
 
 ## SFT 如何判断一个候选值得留下？
 
@@ -38,6 +38,8 @@
 以 Qwen3-4B 在 DAPO Math 上的全异步作业为例，八张卡里四张用于训练，另四张用于推理。初始推理池是四个 TP1 副本，每个副本占一张卡。切换后是两个 TP2 副本，每个副本占两张卡。可用 GPU 总数始终不变。
 
 提交切换后，Relax 等待权重同步，在这个示例中分批排空旧副本并替换。新副本拿到预期权重、完成一次生成探测、重新接入路由后，切换才算完成。从服务端受理请求到生成回执，切至 TP2（`applied`）用了 **170.8 秒**，回退至 TP1（`rolled_back`）用了 **123.8 秒**。两次计时都包括等待同步和恢复服务的开销。如果要判断哪种布局生成得更快，还需要在两种布局稳定后，分别对相似的请求负载计时。只调整请求并发上限时，无需替换副本。
+
+同步 Megatron colocate 作业还支持[在 Rollout 和 GenRM 之间调配副本](../../../examples/hot_tune/rollout-updates/colocate.md)。只调整副本数时，可以在采样期间预热新副本，随后在权重同步时接入。
 
 ## 在线更新架构
 

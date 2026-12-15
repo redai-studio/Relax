@@ -252,3 +252,28 @@ def test_colocate_without_offload_or_backup_keeps_engine_recovery(constructor):
     assert config.use_fault_tolerance is True
     assert config.inference_recovery is False
     constructor.options.assert_not_called()
+
+
+def test_rollout_maintenance_rejects_unsupported_jobs(monkeypatch, constructor):
+    monkeypatch.setenv("RELAX_ROLLOUT_MAINTENANCE_ID", "manual")
+    config = role_config(hybrid=True)
+    config.use_fault_tolerance = False
+    with pytest.raises(ValueError, match="--use-fault-tolerance"):
+        configure_recovery(config)
+    config.use_fault_tolerance = True
+    monkeypatch.setenv("RELAX_ROLLOUT_UPDATE_DIR", "/updates")
+    with pytest.raises(ValueError, match="RELAX_ROLLOUT_UPDATE_DIR"):
+        configure_recovery(config)
+    monkeypatch.setenv("RELAX_HOT_TUNE_DIR", "/updates/.")
+    with pytest.raises(ValueError, match="separate"):
+        configure_recovery(config)
+    constructor.options.assert_not_called()
+
+
+def test_hybrid_combines_rollout_updates_with_job_level_maintenance(monkeypatch, constructor, tmp_path):
+    monkeypatch.setenv("RELAX_ROLLOUT_MAINTENANCE_ID", "manual")
+    monkeypatch.setenv("RELAX_ROLLOUT_UPDATE_DIR", str(tmp_path / "rollout"))
+    monkeypatch.setenv("RELAX_HOT_TUNE_DIR", str(tmp_path / "job"))
+    config = role_config(hybrid=True)
+    assert configure_recovery(config) is not None
+    assert config.inference_recovery

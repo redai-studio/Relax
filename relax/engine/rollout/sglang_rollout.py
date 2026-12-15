@@ -926,6 +926,8 @@ async def generate_and_rm_group(
                 if len(outputs) > 1 or getattr(source, "_multirow_request", False):
                     row._multirow_request = True
             rows.extend(outputs)
+        if not evaluation and getattr(args, "_pool_defer_genrm", False):
+            return rows
         return await _score_generated_group(args, state, rows, evaluation, teacher_routing_enabled)
     except BaseException as error:
         try:
@@ -934,6 +936,20 @@ async def generate_and_rm_group(
             if references_enabled() and not evaluation:
                 await discard_failed_generation(replay_data_manager, tasks, group, error)
         raise
+
+
+async def _score_deferred_pool(args, state, groups):
+    """Wake judges only after all requests and the release of Rollout memory
+    have completed."""
+    from relax.distributed.ray.rollout import get_local_rollout_manager
+
+    manager = get_local_rollout_manager()
+    started = monotonic()
+    await asyncio.to_thread(manager._offload_local)
+    await manager._pool_genrm.begin_deferred_scoring.remote()
+    logger.info("Deferred GenRM handoff completed in %.2fs for %d groups", monotonic() - started, len(groups))
+    await asyncio.gather(*(_score_generated_group(args, state, group, False, False) for group in groups))
+    logger.info("Deferred GenRM scoring and handoff completed in %.2fs", monotonic() - started)
 
 
 async def _score_generated_group(
@@ -999,6 +1015,8 @@ async def abort(args: Namespace, rollout_id: int) -> tuple[list[list[Sample]], l
     # Step 2: Now abort the remaining (non-protected) pending tasks.
     state.aborted = True
     state.abort_event.set()
+    if getattr(args, "_pool_defer_genrm", False) and not state.pendings:
+        return [], completed_protected_samples
 
     partial_genrm = getattr(state, "partial_genrm", None)
     gate = rollout_dispatch_gate.get()
@@ -1219,9 +1237,18 @@ async def _generate_rollout_async(
             state.submit_generate_tasks(samples)
         # wait for the generation to finish (from both normal and protected pending sets)
         all_pendings = state.pendings | state.protected_pendings
+        deferred = getattr(args, "_pool_defer_genrm", False)
         done, _ = await _await_with_transfers(
-            asyncio.wait(all_pendings, return_when=asyncio.FIRST_COMPLETED), transfer_tasks
+            asyncio.wait(all_pendings, return_when=asyncio.ALL_COMPLETED if deferred else asyncio.FIRST_COMPLETED),
+            transfer_tasks,
         )
+        if deferred:
+            # Keep successful groups pending while replacing any pre-dispatch aborts.
+            aborted = {t for t in done if any(s.status == Sample.Status.ABORTED for s in t.result())}
+            if aborted:
+                done = aborted
+            else:
+                await _score_deferred_pool(args, state, [t.result() for t in done])
         for task in done:
             group: list[Sample] = task.result()
             state.pendings.discard(task)

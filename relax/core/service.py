@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
+import importlib
 import os
 import threading
 import time
@@ -116,7 +117,7 @@ class Service:
         else:
             self.pgs = None
 
-    def _deploy(self, pgs: Optional[Any] = None) -> None:
+    def _deploy(self, pgs: Optional[Any] = None, *, actor_resume: tuple[str, int, int] | None = None) -> None:
         """Bind and deploy the Ray Serve deployment with the given placement
         group.
 
@@ -141,13 +142,14 @@ class Service:
                 **ray_actor_options.get("resources", {}),
                 resource: 0.001,
             }
+        actor_options = {"resume": actor_resume} if actor_resume is not None else {}
         if self.data_source is not None:
             self.service = self.cls.options(ray_actor_options=ray_actor_options, max_constructor_retry_count=1).bind(
                 self.healthy, pgs, self.config, data_source=self.data_source, runtime_env=self.runtime_env
             )
         else:
             self.service = self.cls.options(ray_actor_options=ray_actor_options, max_constructor_retry_count=1).bind(
-                self.healthy, pgs, self.num_gpus, self.config, self.role, runtime_env=self.runtime_env
+                self.healthy, pgs, self.num_gpus, self.config, self.role, runtime_env=self.runtime_env, **actor_options
             )
         logger.info(f"[{self.role}] Deploying service...")
         self.handle = serve.run(self.service, name=self.role, route_prefix=f"/{self.role}")
@@ -165,7 +167,7 @@ class Service:
                     self.healthy.update_heartbeat.remote(self.role, 0)
                 except Exception as e:
                     logger.debug(f"Heartbeat error for {self.role}: {e}")
-                time.sleep(10)
+                self._stop_heartbeat.wait(10)
 
         self._heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
         self._heartbeat_thread.start()
@@ -272,13 +274,23 @@ class Service:
     def rebuild_for_recovery(self, check_current: Callable[[], None]) -> None:
         """Replace only an idle inference role, preserving its placement
         group."""
+        self.stop_for_recovery(check_current)
+        self._deploy(self.pgs)
+
+    def stop_for_recovery(self, check_current: Callable[[], None]) -> None:
         from ray.util.state import get_actor
 
         from relax.utils.async_utils import run
 
         check_current()
         self._stop_heartbeat_thread()
-        children = run(asyncio.wait_for(self.handle.stop_for_recovery.remote(), timeout=90))
+        ray.get(self.healthy.set_task_status.remote(self.role, False))
+        # Actor terminates its training group and confirms rank exit before removal.
+        children = []
+        if self.role == "actor":
+            self.handle.stop_for_recovery.remote().result(timeout_s=60)
+        elif self.role in ("rollout", "actor_fwd"):
+            children = run(asyncio.wait_for(self.handle.stop_for_recovery.remote(), timeout=90))
         identities = [child._actor_id.hex() for child in children]
         for child in children:
             ray.kill(child, no_restart=True)
@@ -294,8 +306,47 @@ class Service:
         check_current()
         serve.delete(self.role)
         check_current()
-        self._deploy(self.pgs)
         self._task_ref = None
+
+    def start_rollout(self) -> str | None:
+        return self.start_role()
+
+    def start_role(self, actor_resume: tuple[str, int, int] | None = None) -> str | None:
+        """Rebuild the Serve deployment, including its frozen FastAPI
+        routes."""
+        try:
+            module = importlib.import_module(f"relax.components.{self.role}")
+            self.cls = getattr(importlib.reload(module), self.cls.name)
+            if self.role == "actor" and actor_resume is None:
+                raise RuntimeError("Missing Actor restart state")
+            self._deploy(self.pgs, actor_resume=actor_resume)
+        except Exception as exc:
+            # Retry only after Serve confirms that no partial deployment remains.
+            logger.exception("[%s] Deployment failed, waiting for a corrected start", self.role)
+            serve.delete(self.role)
+            if self.role == "actor" and actor_resume is not None:
+                self._clear_failed_actor_registrations()
+            return str(exc)
+        return None
+
+    def _clear_failed_actor_registrations(self) -> None:
+        """A rank may have registered before another rank failed
+        initialization."""
+        from ray.util.state import get_actor
+
+        coordinator = self.config.coordinator_url
+        response = requests.get(f"{coordinator}/topology", params={"role_filter": "actor"}, timeout=10)
+        response.raise_for_status()
+        for rank, node in response.json()["nodes"]["actor"].items():
+            identity = node["metadata"]["actor_id"]
+            worker = get_actor(identity)
+            if worker is None or worker.state != "DEAD":
+                raise RuntimeError(f"Cannot confirm failed Actor rank {rank} exited")
+            # A late cleanup must never unregister another owner of the same rank.
+            response = requests.delete(
+                f"{coordinator}/unregister", params={"role": "actor", "rank": rank, "actor_id": identity}, timeout=10
+            )
+            response.raise_for_status()
 
     def restart(self, fault_observer: Callable[..., None] | None = None) -> None:
         """Restart this service in-place: reuse placement groups and dynamic

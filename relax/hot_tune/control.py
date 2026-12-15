@@ -70,6 +70,8 @@ class UpdateControl:
             state = self.job_state.read()
             if state is None:
                 raise HTTPException(503, "The executor has not initialized the update session")
+            if state.get("maintenance"):
+                raise HTTPException(409, "Role maintenance in progress")
             if state.get("switching"):
                 raise HTTPException(409, "The executor is switching")
             if state.get("closed", False):

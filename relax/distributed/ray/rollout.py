@@ -1021,7 +1021,7 @@ class RolloutManager(ReloadableMixin):
     _WEIGHT_SYNC_MAX_INIT_ATTEMPTS = Envs.RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS
 
     def __init__(self, args, pg, data_source=None):
-        from relax.hot_tune.rollout import update_directory
+        from relax.hot_tune.rollout import update_directory, uses_colocate_pool
 
         self.pg = pg
         self.args = args
@@ -1030,8 +1030,13 @@ class RolloutManager(ReloadableMixin):
         if directory is not None:
             from relax.hot_tune.rollout.parallelism import validate_parallelism
 
-            validate_parallelism(args, pg)
-            args._rollout_update_pool = True
+            if uses_colocate_pool(args):
+                from relax.hot_tune.rollout.colocate import validate_pool
+
+                validate_pool(args, pg)
+            else:
+                validate_parallelism(args, pg)
+                args._rollout_update_pool = True
             if Envs.RELAX_ROLLOUT_GDN_UPDATE or Envs.RELAX_ROLLOUT_RUNNING_CAPACITY:
                 from relax.hot_tune.control import load_or_create_token
 
@@ -1157,9 +1162,16 @@ class RolloutManager(ReloadableMixin):
             self._start_eviction_monitor()
 
     def _initialize_rollout_updates(self, directory: Path) -> None:
+        from relax.hot_tune.rollout import uses_colocate_pool
         from relax.hot_tune.rollout.parallelism import RolloutParallelism
         from relax.hot_tune.rollout.session import RolloutUpdateSession
         from relax.utils.data.processing_utils import load_tokenizer
+
+        if uses_colocate_pool(self.args):
+            from relax.hot_tune.rollout.colocate import ColocatePool
+
+            self.rollout_updates = RolloutUpdateSession(directory, ColocatePool(self))
+            return
 
         tokenizer = load_tokenizer(self.args.hf_checkpoint, trust_remote_code=True)
         shadow = tokenizer.encode("What is two plus two? The answer is", add_special_tokens=False)
@@ -1603,6 +1615,10 @@ class RolloutManager(ReloadableMixin):
         gpu_counts = srv.engine_gpu_counts if srv else []
         gpu_offsets = srv.engine_gpu_offsets if srv else []
         num_new = srv.num_new_engines if srv else 0
+        # recover() resets num_new even after a resize. Shrinking also replaces the receiver list.
+        updates = getattr(self, "rollout_updates", None)
+        if updates and getattr(updates.parallelism, "reconnect", False):
+            num_new = len(engines)
         return engines, self.rollout_engine_lock, num_new, gpu_counts, gpu_offsets
 
     def get_weight_sync_lock(self):
@@ -1647,6 +1663,9 @@ class RolloutManager(ReloadableMixin):
         finally:
             self._recovery_generate_active = False
 
+    async def prepare_colocate_update(self, managers):
+        await asyncio.to_thread(self.rollout_updates.prepare_colocate, managers)
+
     def plan_rollout_update(self, identifier: str) -> None:
         self.rollout_updates.plan(identifier)
 
@@ -1685,11 +1704,15 @@ class RolloutManager(ReloadableMixin):
             from relax.engine.rollout.dispatch import rollout_dispatch_gate
             from relax.engine.rollout.router_canary import rollout_router_canary
 
+            self.rollout_updates.publish_colocate(rollout_id)
             parallelism = self.rollout_updates.parallelism
             dispatch_token = rollout_dispatch_gate.set(parallelism.dispatch)
             routing_token = rollout_router_canary.set(parallelism.router_canary)
             try:
-                output = await asyncio.to_thread(self._generate_batch, rollout_id)
+                if getattr(parallelism, "handoff", None) is not None:
+                    output = await parallelism.generate_during_handoff(self._generate_batch, rollout_id)
+                else:
+                    output = await asyncio.to_thread(self._generate_batch, rollout_id)
             finally:
                 rollout_router_canary.reset(routing_token)
                 rollout_dispatch_gate.reset(dispatch_token)
@@ -2060,6 +2083,9 @@ class RolloutManager(ReloadableMixin):
         srv = self._get_server(model_name)
         if srv:
             srv.num_new_engines = 0
+        updates = getattr(self, "rollout_updates", None)
+        if updates and getattr(updates.parallelism, "reconnect", False):
+            updates.parallelism.reconnect = False
 
     @ray.method(concurrency_group="health_monitoring")
     def health_monitoring_pause(self) -> None:

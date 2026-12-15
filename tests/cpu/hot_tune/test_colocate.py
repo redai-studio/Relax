@@ -1,0 +1,376 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+import asyncio
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import ray
+from fastapi import HTTPException
+
+from relax.distributed.ray.genrm import GenRMManager
+from relax.hot_tune.control import UpdateControl
+from relax.hot_tune.rollout.colocate import POOL_TARGET, ColocatePool, Layout
+from relax.hot_tune.rollout.session import RolloutUpdateSession
+
+
+BASE = Layout("round_robin", 2, 6, 1, 1)
+
+
+def test_hybrid_updates_keep_separate_rollout_targets(tmp_path, monkeypatch):
+    from relax.distributed.ray.rollout import RolloutManager
+    from relax.hot_tune.rollout.targets import CONCURRENCY_TARGET, REFILL_TARGET, SYNC_TARGET, TP_TARGET
+    from relax.utils.data import processing_utils
+
+    # Hybrid shares training GPUs across roles, but Rollout has its own four GPUs.
+    manager = object.__new__(RolloutManager.__ray_metadata__.modified_class)
+    manager.args = SimpleNamespace(
+        colocate=True,
+        fully_async=True,
+        hybrid=True,
+        rollout_num_gpus=4,
+        rollout_num_gpus_per_engine=1,
+        sglang_server_concurrency=8,
+        sglang_router_policy="round_robin",
+        sglang_dp_size=1,
+        genrm_num_gpus=0,
+        genrm_engine_config={},
+        over_sampling_batch_size=8,
+        hf_checkpoint=str(tmp_path),
+    )
+    group = SimpleNamespace(sglang_overrides={})
+    server = SimpleNamespace(
+        router_ip="127.0.0.1", router_port=8000, engines=[Mock() for _ in range(4)], engine_groups=[group]
+    )
+    manager.servers = {"default": server}
+    tokenizer = Mock()
+    tokenizer.encode.return_value = [1]
+    monkeypatch.setattr(processing_utils, "load_tokenizer", Mock(return_value=tokenizer))
+    manager._initialize_rollout_updates(tmp_path)
+    targets = manager.rollout_updates.targets()
+    assert {CONCURRENCY_TARGET, REFILL_TARGET, SYNC_TARGET, TP_TARGET} <= targets.keys()
+    assert POOL_TARGET not in targets
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"rollout_replicas": 3},
+        {"rollout_replicas": 8, "genrm_replicas": 0},
+        {"rollout_dp": True},
+        {"genrm_dp": 3},
+        {"router_policy": "unknown"},
+        {"tp": 4},
+        {},
+        None,
+    ],
+)
+def test_pool_rejects_invalid_layout(fields):
+    with pytest.raises(ValueError):
+        BASE.updated(fields)
+
+
+@pytest.fixture
+def pool(tmp_path, monkeypatch):
+    monkeypatch.setenv("RELAX_ROLLOUT_UPDATE_DIR", str(tmp_path))
+    monkeypatch.setattr(ray, "get", lambda refs, **kw: refs)
+    args = SimpleNamespace(
+        num_rollout=20,
+        rollout_num_gpus=16,
+        genrm_num_gpus=48,
+        sglang_router_policy="round_robin",
+        sglang_dp_size=1,
+        genrm_engine_config={"inherit_rollout_config": False, "ep_size": 8},
+        over_sampling_batch_size=64,
+        rollout_engine_init_timeout=60,
+        colocate=True,
+        fully_async=False,
+    )
+    events = []
+    occupied = set(range(8))
+
+    def release(slot):
+        occupied.remove(slot)
+        events.append(("release", slot))
+
+    def allocate(slot):
+        assert slot not in occupied
+        occupied.add(slot)
+        events.append(("start", slot))
+        return Mock(slot=slot)
+
+    pg = (SimpleNamespace(id="pg"), list(range(64)), list(range(64)))
+
+    class Group(SimpleNamespace):
+        def start_engines(self, slots):
+            for i in slots:
+                self.all_engines[i] = allocate(i)
+                self.engine_init_records[i] = i
+            return [], {}
+
+    group = Group(all_engines=[Mock(slot=i) for i in range(2)], engine_init_records={})
+
+    monkeypatch.setattr(ray, "kill", lambda engine, no_restart: release(engine.slot))
+
+    manager = SimpleNamespace(
+        args=args, pg=pg, servers={"policy": SimpleNamespace(engine_groups=[group])}, rollout_id=3, status="offload"
+    )
+    handle = GenRMManager.__ray_metadata__.modified_class
+    judge = handle.__new__(handle)
+    judge.pg = pg
+    judge._onloaded = False
+    judge.bundle_offset = 0
+    judge.nodes_per_engine = 1
+    judge.num_gpu_per_engine = 8
+    judge.args = SimpleNamespace(**vars(args))
+    judge.all_engines = [Mock(slot=i) for i in range(2, 8)]
+    judge._engine_addr_and_ports = {i: dict(host=f"host{i + 2}", port=16000) for i in range(6)}
+    judge._engine_placements = {}
+
+    def start_judges(self, slots):
+        for i in slots:
+            slot = self._resolve_placement(i)[2] // 8
+            self.all_engines[i] = allocate(slot)
+            self._engine_addr_and_ports[i] = dict(host=f"host{slot}", port=16000)
+        return len(slots)
+
+    monkeypatch.setattr(handle, "_init_engines", start_judges)
+    remote = SimpleNamespace(
+        resize_offloaded_pool=SimpleNamespace(remote=judge.resize_offloaded_pool),
+        prewarm_judges=SimpleNamespace(remote=judge.prewarm_judges),
+    )
+    from ray import serve
+
+    service = Mock()
+    monkeypatch.setattr(serve, "get_app_handle", lambda role: service)
+    executor = ColocatePool(manager)
+
+    def replace_router(policy):
+        args.sglang_router_policy = policy
+
+    monkeypatch.setattr(executor, "_replace_router", replace_router)
+    session = RolloutUpdateSession(tmp_path, executor)
+    return session, UpdateControl(tmp_path), remote, judge, events, service
+
+
+def submit(session, control, changes):
+    revision = session.snapshot()["active_revision"]
+    plan = control.plan(dict(target=POOL_TARGET, candidate=changes, expected_revision=revision), None)["id"]
+    session.plan(plan)
+    assert control.status(plan)["phase"] == "planned"
+    return control.apply(dict(plan_id=plan, expected_revision=revision), None)["id"]
+
+
+def test_pool_apply_and_rollback_after_weight_sync(pool):
+    session, control, remote, judge, events, service = pool
+    uid = submit(session, control, dict(rollout_replicas=3, genrm_replicas=5))
+    assert not events
+    session.prepare_colocate([remote])
+    assert events == [("release", 2)]
+    assert control.status(uid)["phase"] == "prewarming"
+    assert judge.get_engine_hosts_ports()[0] == ("host3", 16000)
+    service.invalidate_engine_cache.remote.assert_called_once()
+    session.publish_colocate(4)
+    assert control.status(uid)["phase"] == "prewarming"
+    transition(session, judge, remote, 4)
+    session.publish_colocate(5)
+    assert control.status(uid)["first_rollout_id"] == 5
+    with pytest.raises(HTTPException):
+        control.rollback(uid, {"expected_revision": 0}, None)
+    undo = control.rollback(uid, {"expected_revision": 1}, None)["id"]
+    session.prepare_colocate([remote])
+    transition(session, judge, remote, 6)
+    session.publish_colocate(7)
+    assert control.status(undo)["phase"] == "rolled_back"
+    assert session.parallelism.current == BASE
+    assert judge.get_engine_hosts_ports()[0] == ("host2", 16000)
+    assert events == [("release", 2), ("start", 2)] * 2
+
+
+def test_pool_router_and_independent_dp(pool):
+    session, control, remote, judge, events, _ = pool
+    for i, change in enumerate((dict(router_policy="manual"), dict(rollout_dp=2), dict(genrm_dp=2))):
+        uid = submit(session, control, change)
+        session.prepare_colocate([remote])
+        session.publish_colocate(i + 4)
+        assert control.status(uid)["phase"] == "applied"
+        assert len(events) == (0, 4, 16)[i]
+    assert session.args.router_dp_aware and session.args.sglang_enable_dp_attention
+    assert judge.args.genrm_engine_config == dict(
+        inherit_rollout_config=False, ep_size=8, dp_size=2, enable_dp_attention=True
+    )
+    assert session.parallelism.current == Layout("manual", 2, 6, 2, 2)
+
+
+def test_pool_failed_expansion_restores_judge_and_revision(pool):
+    session, control, remote, judge, events, _ = pool
+    uid = submit(session, control, dict(rollout_replicas=3, genrm_replicas=5))
+    session.parallelism.group.start_engines = Mock(side_effect=RuntimeError("cold load failed"))
+    session.prepare_colocate([remote])
+    transition(session, judge, remote, 4)
+    receipt = control.status(uid)
+    assert receipt["phase"] == "failed" and receipt["restored"]
+    assert session.snapshot()["active_update"] is None
+    assert session.parallelism.current == BASE
+    assert len(judge.get_engine_hosts_ports()) == 6
+    assert len(session.parallelism.group.all_engines) == 2
+    assert events == [("release", 2), ("start", 2)]
+
+
+def test_pool_does_not_reassign_unconfirmed_slot(pool):
+    from relax.hot_tune.rollout.colocate import UnconfirmedShutdown
+
+    session, control, remote, judge, events, _ = pool
+    uid = submit(session, control, dict(rollout_replicas=3, genrm_replicas=5))
+    judge.all_engines[0].shutdown_for_rollout_update.remote.side_effect = TimeoutError()
+    with pytest.raises(UnconfirmedShutdown):
+        session.prepare_colocate([remote])
+    assert not events
+    assert control.status(uid)["phase"] == "failed"
+    assert session.snapshot()["closed"]
+
+
+def test_pool_deferred_judges_share_nodes_only_while_parked(pool, monkeypatch):
+    session, control, remote, judge, events, _ = pool
+    group = session.parallelism.group
+    args = session.args
+    vars(args).update(
+        group_rm=True,
+        eval_interval=None,
+        dynamic_sampling_filter_path=None,
+        partial_rollout=False,
+        rollout_batch_size=64,
+        custom_rm_path="example.reward",
+        custom_reward_post_process_path=None,
+    )
+
+    def start_rollout(slots):
+        for i in slots:
+            group.all_engines[i] = Mock(slot=i)
+        return [], {}
+
+    def start_judges(slots):
+        for i in slots:
+            judge.all_engines[i] = Mock(slot=judge._resolve_placement(i)[2] // 8)
+        return len(slots)
+
+    group.start_engines = start_rollout
+    judge._init_engines = start_judges
+    monkeypatch.setattr(ray, "kill", lambda engine, no_restart: events.append(engine.slot))
+    uid = submit(session, control, dict(rollout_replicas=8, genrm_replicas=8, genrm_defer=True))
+    session.prepare_colocate([remote])
+    session.publish_colocate(4)
+    assert control.status(uid)["phase"] == "applied"
+    assert args._pool_defer_genrm
+    assert [engine.slot for engine in judge.all_engines] == list(range(8))
+    assert [engine.slot for engine in group.all_engines] == list(range(8))
+    assert not events
+    judge.onload()
+    assert not judge.is_onloaded()
+    undo = control.rollback(uid, {"expected_revision": 1}, None)["id"]
+    session.prepare_colocate([remote])
+    session.publish_colocate(5)
+    assert control.status(undo)["phase"] == "rolled_back"
+    assert not args._pool_defer_genrm
+    assert sorted(events) == list(range(8))
+    assert [engine.slot for engine in judge.all_engines] == list(range(2, 8))
+    assert [engine.slot for engine in group.all_engines] == [0, 1]
+
+
+def test_deferred_scoring_orders_offload_wake_and_group_rewards(monkeypatch):
+    import asyncio
+
+    from relax.distributed.ray import rollout
+    from relax.engine.rollout import sglang_rollout as sg
+
+    events = []
+
+    async def wake():
+        events.append("wake")
+
+    manager = SimpleNamespace(
+        _offload_local=lambda: events.append("park"),
+        _pool_genrm=SimpleNamespace(begin_deferred_scoring=SimpleNamespace(remote=wake)),
+    )
+    monkeypatch.setattr(rollout, "get_local_rollout_manager", lambda: manager)
+
+    async def reward(args, group, evaluation):
+        events.append("score")
+        return [dict(total_score=sample.index) for sample in group]
+
+    monkeypatch.setattr(sg, "batched_async_rm", reward)
+    monkeypatch.setattr(sg.opd, "is_opd_enabled", lambda *args, **kwargs: False)
+    groups = [[SimpleNamespace(index=i * 4 + j, status=None) for j in range(4)] for i in range(64)]
+    asyncio.run(sg._score_deferred_pool(SimpleNamespace(group_rm=True), SimpleNamespace(aborted=False), groups))
+    assert events == ["park", "wake"] + ["score"] * 64
+    assert [sample.reward["total_score"] for group in groups for sample in group] == list(range(256))
+
+
+def transition(session, judge, remote, rollout_id):
+    pool = session.parallelism
+    entered = threading.Event()
+    sampling = threading.Event()
+    warm = pool._warm_idle_nodes
+
+    def build():
+        entered.set()
+        assert sampling.wait(5)
+        warm()
+
+    def generate(i):
+        assert entered.wait(5)
+        assert len(pool.group.all_engines) == 2
+        assert len(judge.get_engine_hosts_ports()) == 5
+        sampling.set()
+        return i
+
+    judge._onloaded = True
+    pool._warm_idle_nodes = build
+    try:
+        assert asyncio.run(pool.generate_during_handoff(generate, rollout_id)) == rollout_id
+    finally:
+        pool._warm_idle_nodes = warm
+        judge._onloaded = False
+    assert sampling.is_set()
+    assert len(pool.group.all_engines) == 2
+    assert len(judge.get_engine_hosts_ports()) == 5
+    session.prepare_colocate([remote])
+
+
+def test_handoff_refuses_final_step_without_releasing_any_slot(pool):
+    session, control, remote, _, events, _ = pool
+    session.args.num_rollout = 5
+    uid = submit(session, control, dict(rollout_replicas=3, genrm_replicas=5))
+    session.prepare_colocate([remote])
+    assert control.status(uid)["phase"] == "failed"
+    assert not events
+
+
+def test_prewarm_waits_for_offload_before_actor_can_resume(pool, monkeypatch):
+    session, control, remote, _, _, _ = pool
+    submit(session, control, dict(rollout_replicas=3, genrm_replicas=5))
+    session.prepare_colocate([remote])
+    executor = session.parallelism
+    allow_release = threading.Event()
+    generated = threading.Event()
+
+    def park():
+        assert allow_release.wait(5)
+
+    def generate(step):
+        generated.set()
+        return step
+
+    async def run():
+        task = asyncio.create_task(executor.generate_during_handoff(generate, 4))
+        assert await asyncio.to_thread(generated.wait, 5)
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert not executor.handoff.ready
+        allow_release.set()
+        assert await task == 4
+        assert executor.handoff.ready
+
+    monkeypatch.setattr(executor, "_warm_idle_nodes", park)
+    asyncio.run(run())

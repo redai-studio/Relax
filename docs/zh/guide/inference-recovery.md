@@ -107,6 +107,30 @@ export RUNTIME_ENV_JSON
 
 `--partial-rollout` 本身不在冲突项中，但恢复时同样可能丢弃半成品和待处理样本，不保证续接故障前生成到一半的内容。
 
+## 手动停止和重启 Rollout
+
+调试 Rollout 时，可以保留 Controller、训练 Actor、优化器、数据源和 TransferQueue 实例，在同一作业里重新部署 Rollout。**停服期间训练暂停，GPU 资源仍留给原作业。未训练的预取样本会被丢弃，数据源游标不会回退。** 仅在接受这种数据变化的开发作业上使用。
+
+在训练入口的环境中设置集群内唯一的作业标识，并在训练命令中加入 `--use-fault-tolerance`。手动维护要求满足上面的局部恢复条件，使用 SimpleStorage，并且没有设置 `RELAX_ROLLOUT_UPDATE_DIR`。不满足条件时，指定维护标识会使启动报错。
+
+```bash
+export RELAX_ROLLOUT_MAINTENANCE_ID=grpo-dev-01
+```
+
+在能连接同一 Ray 集群的可信终端中执行以下命令。连接其他 Ray 地址时加上 `--address`。作业标识用于查找实例，访问权限由 Ray 集群控制。
+
+```bash
+python -m relax.entrypoints.service status rollout --job grpo-dev-01
+python -m relax.entrypoints.service stop rollout --job grpo-dev-01
+# 收到 stopped 后修改共享工作区里的 Rollout 代码
+python -m relax.entrypoints.service start rollout --job grpo-dev-01
+```
+
+- `stop` 只在 `running` 且没有权重同步或故障恢复时受理。进入最后一轮生成后会拒绝停服。受理后先排空在途工作，再释放旧的推理进程和 Serve 部署。收到 `stopped` 后可以继续编辑，直到主动执行 `start`。
+- `start` 在 Controller 进程重新加载 `relax/components/rollout.py`，重新创建 Rollout 和推理进程。Controller 和推理节点需要看到同一份可信源码。使用 Ray Jobs 打包快照时，仅修改提交端的文件不会更新快照。常驻进程已导入的其他模块不会自动重新加载。
+- Controller 将新 RolloutManager 绑定到原训练 Actor，按 Actor 的下一训练步同步权重并恢复运行。若源码导入或部署失败且已清理完毕，状态退回 `stopped`，修正后可再次 `start`。并发故障、排空失败或无法确认权重同步时仍可能触发全局重启。
+- 客户端默认等待 600 秒，使用 `--timeout` 调整。客户端超时不会撤销已受理的操作，用 `status` 查询进度。计划内维护不消耗局部故障恢复预算。
+
 ## 恢复流程
 
 1. Controller 收到 Rollout 或独立 ActorFwd 的运行异常后，检查剩余恢复次数，并暂停新工作。

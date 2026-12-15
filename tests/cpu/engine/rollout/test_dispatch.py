@@ -61,6 +61,63 @@ async def test_dispatch_releases_waiters_on_resize_and_abort() -> None:
 
 
 @pytest.mark.asyncio
+async def test_dispatch_resize_reaches_router_while_first_request_is_active(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from relax.utils import http_utils
+
+    sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
+    args = SimpleNamespace(
+        _rollout_update_pool=True,
+        sglang_server_concurrency=1,
+        rollout_num_gpus=4,
+        rollout_num_gpus_per_engine=4,
+        use_distributed_post=False,
+        fully_async=True,
+    )
+    state = SimpleNamespace(abort_event=asyncio.Event())
+    gate = RolloutDispatchGate(1)
+    arrivals = asyncio.Queue()
+    finish = asyncio.Event()
+
+    async def generate(request: web.Request) -> web.Response:
+        payload = await request.json()
+        arrivals.put_nowait(payload["rid"])
+        await finish.wait()
+        return web.json_response(payload)
+
+    app = web.Application()
+    app.router.add_post("/generate", generate)
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setattr(http_utils, "_http_client", None)
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+    monkeypatch.setattr(http_utils, "_client_concurrency", 0)
+    async with TestServer(app) as server:
+        http_utils.init_http_client(args)
+        url = str(server.make_url("/generate"))
+        token = rollout_dispatch_gate.set(gate)
+        tasks = []
+        try:
+            for rid in ("first", "second"):
+                call = sglang_rollout._post_generation(args, state, url, {"rid": rid}, None, False)
+                tasks.append(asyncio.create_task(call))
+            assert await asyncio.wait_for(arrivals.get(), 3) == "first"
+            await gate.resize(2)
+            assert await asyncio.wait_for(arrivals.get(), 3) == "second"
+            await gate.resize(1)
+            finish.set()
+            assert await asyncio.wait_for(asyncio.gather(*tasks), 3) == [{"rid": "first"}, {"rid": "second"}]
+        finally:
+            rollout_dispatch_gate.reset(token)
+            finish.set()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await http_utils._http_client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_dispatch_defers_worker_abort_during_update(monkeypatch: pytest.MonkeyPatch) -> None:
     sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
 

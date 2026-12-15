@@ -420,3 +420,33 @@ def test_expert_eligibility_uses_full_buffer_instead_of_per_owner_quota(monkeypa
     monkeypatch.setattr(bridge.dist, "get_process_group_ranks", lambda group: list(range(16)))
     iterator = HfWeightIteratorBridge(SimpleNamespace(update_weight_buffer_size=512 * 1024**2), [], "any-model", None)
     assert (iterator._bf16_expert_buckets is not None) is enabled
+
+
+def test_pool_reconnect_remaps_transferred_node_without_recreating_groups(monkeypatch, tmp_path):
+    monkeypatch.setenv("RELAX_ROLLOUT_UPDATE_DIR", str(tmp_path))
+    updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
+    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=8, offload_train=False, colocate=True)
+    updater._route_experts = False
+    updater._ipc_placement = updater._ipc_gather_group = updater._ipc_gather_src = updater._ipc_engine = None
+    updater._configure_direct_experts = Mock()
+    engines = [Mock() for _ in range(3)]
+    monkeypatch.setattr(sync.ray, "get", lambda refs: [{"node_id": str(i)} for i in range(len(refs))])
+    monkeypatch.setattr(sync.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "2"))
+    monkeypatch.setattr(sync, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(sync.dist, "get_world_size", lambda group=None: 64)
+    monkeypatch.setattr(sync.dist, "get_rank", lambda group=None: 16)
+
+    def gather(out, local, **kwargs):
+        out[:] = [str(i // 8) for i in range(64)]
+
+    monkeypatch.setattr(sync.dist, "all_gather_object", gather)
+    create = Mock(side_effect=lambda ranks, backend: tuple(ranks))
+    monkeypatch.setattr(sync.dist, "new_group", create)
+    for count in (2, 3, 2, 3):
+        updater.connect_rollout_engines(engines[:count], None, [8] * count, list(range(0, count * 8, 8)))
+        assert updater._ipc_engine is (engines[2] if count == 3 else None)
+        assert updater._ipc_gather_group == tuple(range(16, 24))
+        assert updater._ipc_gather_src == 16
+    assert create.call_count == 8
+    with pytest.raises(ValueError, match="dense prefix"):
+        updater.connect_rollout_engines(engines, None, [8] * 3, [0, 8, 24])

@@ -15,7 +15,7 @@ from ray import serve
 
 from relax.components.background_loop import BackgroundLoopRunner
 from relax.components.base import Base
-from relax.components.recovery import RecoveryGate
+from relax.components.recovery import ROLE_DRAINED, RecoveryGate
 from relax.distributed.coordination import PeerStepBarrier, RolloutOffloadBarrier
 from relax.distributed.ray.inference_sync import complete_inference_step
 from relax.distributed.ray.placement_group import allocate_train_group
@@ -71,6 +71,7 @@ class Actor(Base):
         config: Namespace,
         role: str,
         runtime_env: dict = None,
+        resume: tuple[str, int, int] | None = None,
     ) -> None:
         super().__init__()
 
@@ -152,6 +153,13 @@ class Actor(Base):
                 config._sft_weight_cache_root = self._sft_weight_cache.name
                 config._sft_reshardable_weight_cache = bool(topology.get("reshardable_weight_cache"))
 
+        if resume is not None:
+            config.load, config.start_rollout_id, config._actor_weight_version = resume
+            config.ckpt_step = None
+            config.override_ckpt_iteration = None
+            config.no_load_optim = config.no_load_rng = config.only_load_weight = config.finetune = False
+            config.override_opt_param_scheduler = False
+            config.use_checkpoint_opt_param_scheduler = True
         if self._sft_topology is None:
             self.actor_model = allocate_train_group(args=config, num_gpus=num_gpus, pg=pgs, runtime_env=runtime_env)
             init_timeout = {}
@@ -177,6 +185,9 @@ class Actor(Base):
                 with_opd_teacher=self.config.opd_teacher_load,
                 **init_timeout,
             )
+            if resume is not None and set(self.steps) != {config.start_rollout_id}:
+                self.actor_model.terminate()
+                raise RuntimeError(f"Actor restored steps {self.steps}, expected {config.start_rollout_id}")
             if prewarm_layout is not None:
                 self._prewarm_sft_group(prewarm_layout)
         except BaseException:
@@ -239,6 +250,20 @@ class Actor(Base):
             )
         )
 
+    def save_for_restart(self, directory: str, step: int) -> int:
+        if self.step != step or not self._recovery.drained:
+            raise RuntimeError("Actor must drain at the requested step before saving")
+        versions = wait_all(self.actor_model.async_inference_call("save_for_restart", directory, step))
+        if len(set(versions)) != 1:
+            raise RuntimeError(f"Inconsistent Actor weight versions: {versions}")
+        return versions[0]
+
+    def stop_for_recovery(self) -> None:
+        self.actor_model.terminate()
+
+    def disconnect_actor(self) -> None:
+        wait_all(self.actor_model.async_inference_call("disconnect_actor"))
+
     def reset_inference_transport(self, role: str) -> None:
         wait_all(self.actor_model.async_inference_call("reset_inference_transport", role))
 
@@ -291,8 +316,9 @@ class Actor(Base):
             raise
         emit_receipt(self, recovery_token, "actor_send", "succeeded")
 
-    async def run(self) -> None:
+    async def run(self) -> str | None:
         await self._loop_runner.run(self._background_run, before_start=self._reset_consumption)
+        return ROLE_DRAINED if self._recovery.drained else None
 
     def _reset_consumption(self) -> None:
         for partition_id in sft_partition_ids(self.config, self.step):
@@ -394,7 +420,7 @@ class Actor(Base):
             self._cleanup_sft_weight_cache()
 
         # A requested stop is incomplete training, but not a health failure.
-        if self.step < self.config.num_rollout:
+        if self.step < self.config.num_rollout and not self._recovery.drained:
             raise RuntimeError("Actor stopped before all training steps finished")
 
     def _run_training_step(self, local_step: int) -> None:
@@ -642,7 +668,10 @@ class Actor(Base):
             False if should continue waiting (caller should skip this iteration)
         """
         if self._recovery.state is not None:
-            if ray.get(self._recovery.state.snapshot.remote())["paused"]:
+            status = ray.get(self._recovery.state.snapshot.remote())
+            if status["paused"]:
+                if status.get("maintenance_role") == "actor":
+                    return True  # Let the admission gate acknowledge the drain.
                 time.sleep(0.05)
                 return False
             if self.config.offload_rollout and self._rollout_barrier is not None:

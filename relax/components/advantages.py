@@ -12,7 +12,7 @@ from tensordict import TensorDict
 
 from relax.algorithms.advantages import compute_advantages_and_returns
 from relax.components.base import Base
-from relax.components.recovery import RecoveryGate
+from relax.components.recovery import ROLE_DRAINED, RecoveryGate
 from relax.utils.async_utils import run as run_
 from relax.utils.opd.opd_utils import (
     apply_opd_to_advantages,
@@ -43,7 +43,7 @@ class Advantages(Base):
         )
         self.step = 0
 
-    async def run(self) -> None:
+    async def run(self) -> str | None:
         # Offload the blocking worker loop to a thread so it never blocks the
         # Serve replica's asyncio event loop. The loop below drives blocking
         # transfer-queue waits (run_(...).result()) and synchronous advantage
@@ -51,6 +51,7 @@ class Advantages(Base):
         # wait (20s+ under data imbalance), starving Serve's event-loop health
         # probe and triggering a false-positive "event loop unresponsive" kill.
         await asyncio.to_thread(self._run_blocking)
+        return ROLE_DRAINED if self._recovery.drained else None
 
     def _advantage_fields(self) -> list[str]:
         fields = ["tokens", "total_lengths", "response_lengths", "loss_masks", "rollout_log_probs", "rewards"]

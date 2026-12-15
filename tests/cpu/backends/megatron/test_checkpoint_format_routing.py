@@ -69,6 +69,31 @@ def _files(path, names):
     return path
 
 
+def test_checkpoint_actor_restart_supplies_unmarked_hybrid_layout(monkeypatch, tmp_path):
+    """Bridge can build a hybrid decoder without setting the training CLI
+    pattern."""
+    pytest.importorskip("megatron.training.checkpointing", exc_type=ImportError)
+    from relax.backends.megatron import checkpoint as loader
+
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("5")
+    (tmp_path / "iter_0000005").mkdir()
+    args = SimpleNamespace(load=str(tmp_path), hybrid_layer_pattern=None)
+    model = [SimpleNamespace(hybrid_layer_pattern="G-G-G-*-")]
+    calls = []
+
+    def native_load(*, restore_training_state=False, checkpoint_hybrid_pattern=None, **kwargs):
+        calls.append((restore_training_state, checkpoint_hybrid_pattern))
+        return 5, 0
+
+    monkeypatch.setattr(loader, "get_args", lambda: args)
+    monkeypatch.setattr(loader, "_load_checkpoint_metadata", lambda *_: {})
+    monkeypatch.setattr(loader, "_load_checkpoint_megatron", native_load)
+    loader.load_checkpoint(model, None, None, {}, False)
+    args._actor_weight_version = 6
+    loader.load_checkpoint(model, None, None, {}, False)
+    assert calls == [(False, None), (True, "G-G-G-*-")]
+
+
 def _route(checkpoint, monkeypatch, path, expected_path):
     args = SimpleNamespace(load=str(path), hf_checkpoint="base-model")
     monkeypatch.setattr(checkpoint, "get_args", lambda: args, raising=False)

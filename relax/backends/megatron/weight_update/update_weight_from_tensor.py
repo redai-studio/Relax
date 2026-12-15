@@ -224,7 +224,27 @@ class UpdateWeightFromTensor:
         colocate_gpu_offsets = engine_gpu_offsets[:colocate_engine_nums]
         colocate_gpu_counts = engine_gpu_counts[:colocate_engine_nums]
         placement = (tuple(colocate_gpu_offsets), tuple(colocate_gpu_counts))
-        if self._ipc_placement not in (None, placement):
+        from relax.hot_tune.rollout import update_directory, uses_colocate_pool
+
+        pool = update_directory() is not None and uses_colocate_pool(self.args)
+        if pool:
+            from relax.hot_tune.rollout.colocate import WIDTH
+
+            world = len(gathered_actor_node_ids)
+            if (
+                self.use_distribute
+                or not explicit_placement
+                or world % WIDTH
+                or not colocate_engine_nums
+                or colocate_engine_nums * WIDTH > world
+                or any(
+                    set(gathered_actor_node_ids[i * WIDTH : (i + 1) * WIDTH]) != {node_id}
+                    for i, node_id in enumerate(engine_node_ids)
+                )
+                or placement != (tuple(range(0, colocate_engine_nums * WIDTH, WIDTH)), (WIDTH,) * colocate_engine_nums)
+            ):
+                raise ValueError("Colocate updates require a dense prefix of TP8 receivers")
+        if not pool and self._ipc_placement not in (None, placement):
             raise ValueError("Weight sync cannot reconnect with changed IPC GPU placement")
 
         self._configure_sync_process_groups()
@@ -274,15 +294,19 @@ class UpdateWeightFromTensor:
         # Create IPC Gloo gather groups (only on first call; partitioning is
         # fixed across reconnects).
         if self._ipc_placement is None:
-            for i in range(colocate_engine_nums):
-                group_ranks = list(range(colocate_gpu_offsets[i], colocate_gpu_offsets[i] + colocate_gpu_counts[i]))
+            # Reserve one Gloo group per node once, including future Rollout slots.
+            offsets, counts = placement
+            if pool:
+                offsets, counts = range(0, world, WIDTH), [WIDTH] * (world // WIDTH)
+            for offset, count in zip(offsets, counts, strict=True):
+                group_ranks = list(range(offset, offset + count))
                 new_group = dist.new_group(ranks=group_ranks, backend="gloo")
                 if dist.get_rank() in group_ranks:
                     self._ipc_gather_group = new_group
-                    self._ipc_gather_src = colocate_gpu_offsets[i]
+                    self._ipc_gather_src = offset
             # Nonmembers also record creation: every world rank must enter
             # new_group in the same order, including on engine reconnect.
-            self._ipc_placement = placement
+        self._ipc_placement = placement
 
         # Map training ranks to colocated engine actors.
         self._ipc_engine = None

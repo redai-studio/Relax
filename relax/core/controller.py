@@ -7,8 +7,10 @@ import threading
 import time
 import traceback
 from argparse import Namespace
+from contextlib import ExitStack
 from enum import Enum, IntEnum
 from functools import partial
+from tempfile import TemporaryDirectory
 from typing import Any, Optional
 
 import ray
@@ -26,7 +28,12 @@ from relax.agentic.session.service import (
 )
 from relax.algorithms import algorithm_needs_critic
 from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
-from relax.components.recovery import InferenceRecoveryState, inference_recovery_enabled
+from relax.components.recovery import (
+    MAINTENANCE_NAMESPACE,
+    ROLE_DRAINED,
+    InferenceRecoveryState,
+    inference_recovery_enabled,
+)
 from relax.core.node_group_affinity import require_control_plane_resource, with_control_plane_affinity
 from relax.core.optional_roles import GENRM_ROLE, register_extra_roles
 from relax.core.registry import ALGOS, ROLES, process_role
@@ -1366,20 +1373,55 @@ class Controller:
             return
         shutdown_agentic_chat_api_services()
 
+    def _deploy_hot_tune(self, roles: list[str]) -> None:
+        from pathlib import Path
+
+        from relax.hot_tune.api import HotTuneControl
+        from relax.hot_tune.rollout import update_directory
+        from relax.hot_tune.sft.state import control_directory
+
+        rollout = update_directory()
+        sft = control_directory(self.config)
+        directory = Path(Envs.RELAX_HOT_TUNE_DIR) if Envs.RELAX_HOT_TUNE_DIR else sft or rollout
+        if not directory or not directory.is_absolute():
+            raise ValueError("Set RELAX_HOT_TUNE_DIR to an absolute job-local directory")
+        deployment = HotTuneControl.options(
+            ray_actor_options=with_control_plane_affinity(self.config, {"num_cpus": 0})
+        )
+        serve.run(
+            deployment.bind(directory, roles, self._inference_recovery, rollout, sft),
+            name="hot_tune",
+            route_prefix="/hot-tune",
+        )
+        self._hot_tune_deployed = True
+
     def _create_inference_recovery_state(self) -> Any:
         """Create this Controller generation's component admission state."""
         config = self.config
         state = None
+        config.rollout_maintenance_id = Envs.RELAX_ROLLOUT_MAINTENANCE_ID
         if inference_recovery_enabled(config) and not uses_mooncake(config.tq_config):
             max_attempts = Envs.RELAX_INFERENCE_RECOVERY_MAX_ATTEMPTS
             if max_attempts < 0:
                 raise ValueError("RELAX_INFERENCE_RECOVERY_MAX_ATTEMPTS must be a non-negative integer")
-            state = InferenceRecoveryState.options(**with_control_plane_affinity(config)).remote(
+            options = with_control_plane_affinity(config)
+            if config.rollout_maintenance_id:
+                if Envs.RELAX_ROLLOUT_UPDATE_DIR and (
+                    not Envs.RELAX_HOT_TUNE_DIR
+                    or os.path.realpath(Envs.RELAX_HOT_TUNE_DIR) == os.path.realpath(Envs.RELAX_ROLLOUT_UPDATE_DIR)
+                ):
+                    raise ValueError(
+                        "Combining RELAX_ROLLOUT_UPDATE_DIR and maintenance requires a separate RELAX_HOT_TUNE_DIR"
+                    )
+                options.update(name=config.rollout_maintenance_id, namespace=MAINTENANCE_NAMESPACE)
+            state = InferenceRecoveryState.options(**options).remote(
                 config.fully_async
                 and not getattr(config, "hybrid", False)
                 and not getattr(config, "true_on_policy_mode", False),
                 max_attempts=max_attempts,
             )
+        elif config.rollout_maintenance_id:
+            raise ValueError("Rollout maintenance requires --use-fault-tolerance and eligible SimpleStorage recovery")
         config.inference_recovery_state = state
         config.inference_recovery = state is not None
         return state
@@ -1394,6 +1436,8 @@ class Controller:
         """Run on the tracked recovery worker, including the entire rebuild."""
         self._check_inference_recovery(state)
         attempt = ray.get(state.request_recovery.remote(str(role)))
+        planned = attempt == 0
+        expected_failures = set() if planned else {str(role)}
         started = time.monotonic()
         deadline = started + self._inference_recovery_timeout
         actor = self.serve_dict["actor"]
@@ -1403,12 +1447,12 @@ class Controller:
             if remaining <= 0:
                 raise TimeoutError("Old operations did not finish; require global restart")
             status = ray.get(state.snapshot.remote(), timeout=remaining)
-            if status["unsafe"] or status["sync"] or set(status["failures"]) != {str(role)}:
+            if status["unsafe"] or status["sync"] or set(status["failures"]) != expected_failures:
                 raise RuntimeError("Training or inference state changed during recovery")
             if not status["active"]:
                 break
             # Release a healthy Fwd already waiting for the original Actor's weights.
-            if "actor" not in status["active"] and status["fwd_ready"] and str(role) == "rollout":
+            if "actor" not in status["active"] and status["fwd_ready"] and str(role) != "actor_fwd":
                 if not ray.get(state.begin_sync.remote(maintenance=True), timeout=remaining):
                     raise RuntimeError("Cannot release the healthy forward receiver")
                 remaining = max(0, deadline - time.monotonic())
@@ -1426,9 +1470,12 @@ class Controller:
         step = run(self._prepare_inference_recovery(role, state, deadline))
         self._check_inference_recovery(state)
         # Cancellation of the waiter must not detach an untracked rebuild thread.
-        self.serve_dict[role].rebuild_for_recovery(lambda: self._check_inference_recovery(state))
+        if planned:
+            self._maintain_role(str(role), state, step)
+        else:
+            self.serve_dict[role].rebuild_for_recovery(lambda: self._check_inference_recovery(state))
         self._check_inference_recovery(state)
-        generation = run(self._synchronize_inference_recovery(role, state, step))
+        generation = run(self._synchronize_inference_recovery(role, state, step, planned=planned))
         response = run(self._activate_inference_recovery(role, state))
         logger.info(
             f"Local recovery completed role={role} attempt={attempt} generation={generation} "
@@ -1436,13 +1483,51 @@ class Controller:
         )
         return response
 
+    def _maintain_role(self, role: str, state: Any, step: int) -> None:
+        """Keep the job paused on the recovery worker until the operator
+        restarts this role."""
+        with ExitStack() as resources:
+            actor_resume = None
+            if role == "actor":
+                root = self.config.save or Envs.RELAX_HOT_TUNE_DIR or None
+                if root:
+                    os.makedirs(root, exist_ok=True)
+                directory = resources.enter_context(TemporaryDirectory(prefix=".actor-restart-", dir=root))
+                actor = self.serve_dict["actor"].handle
+                version = actor.save_for_restart.remote(directory, step).result(timeout_s=660)
+                self._check_inference_recovery(state)
+                peers = [actor.disconnect_actor.remote()]
+                if "actor_fwd" in self.serve_dict:
+                    peers.append(self.serve_dict["actor_fwd"].handle.disconnect_actor.remote())
+                for peer in peers:
+                    peer.result(timeout_s=120)
+                actor_resume = (directory, step, version)
+            self._replace_maintenance_role(role, state, actor_resume)
+
+    def _replace_maintenance_role(self, role: str, state: Any, actor_resume: tuple[str, int, int] | None) -> None:
+        service = self.serve_dict[role]
+        service.stop_for_recovery(lambda: self._check_inference_recovery(state))
+        ray.get(state.mark_stopped.remote(role))
+        while True:
+            self._check_inference_recovery(state)
+            status = ray.get(state.control.remote(role), timeout=5)
+            if status["phase"] == "failed":
+                raise RuntimeError(f"Concurrent failure during {role} maintenance: {status['error']}")
+            if status["phase"] == "starting":
+                self._check_inference_recovery(state)
+                error = service.start_role(actor_resume)
+                if error is None:
+                    return
+                ray.get(state.mark_stopped.remote(role, error))
+            time.sleep(0.5)
+
     async def _drain_inference_recovery(self, role: str, state: Any) -> int:
         rollout = self.serve_dict["rollout"]
         # The old loop tail can still exit after generation has drained.
         if str(role) == "actor_fwd" and await rollout.get_step() >= self.config.num_rollout - 1:
             raise RuntimeError("Rollout reached its final generation; require global restart")
         step = await self.serve_dict["actor"].get_step()
-        if str(role) == "rollout" and self.config.fully_async:
+        if str(role) != "actor_fwd" and self.config.fully_async:
             # After the Actor clears its last partition, a fresh Rollout sees it as missing
             # and attempts a final backfill with no pending samples.
             if step >= self.config.num_rollout:
@@ -1487,33 +1572,37 @@ class Controller:
         await self.serve_dict["rollout"].handle.discard_recovery_window.remote()
         return step
 
-    async def _synchronize_inference_recovery(self, role: str, state: Any, step: int) -> int:
+    async def _synchronize_inference_recovery(self, role: str, state: Any, step: int, *, planned: bool = False) -> int:
         self._check_inference_recovery(state)
         actor = self.serve_dict["actor"]
         rollout = self.serve_dict["rollout"]
-        failed = self.serve_dict[role]
         for component_role in ("rollout", "actor_fwd", "advantages"):
             if component_role in self.serve_dict:
                 await self.serve_dict[component_role].set_step(step)
-        if str(role) == "rollout":
+        if str(role) in ("rollout", "actor"):
             manager = await rollout.get_rollout_manager()
             await actor.handle.rebind_rollout_manager.remote(manager)
-            await rollout.handle.resume_data_source.remote()
+            if str(role) == "rollout":
+                await rollout.handle.resume_data_source.remote()
             if not getattr(self.config, "fully_async", False) and not getattr(self.config, "hybrid", False):
                 await actor.set_barriers(rollout=RolloutOffloadBarrier(manager, logger=logger))
         if not ray.get(state.begin_sync.remote(maintenance=True)):
             raise RuntimeError("Cannot reserve replacement weight synchronization")
         if self.config.fully_async or getattr(self.config, "hybrid", False):
-            sync_options = dict(rollout_only=str(role) == "rollout", actor_fwd_only=str(role) == "actor_fwd")
-            if str(role) == "rollout":
+            # A pause can interrupt the Actor's publication after it committed
+            # a step. Refresh both live receivers when replacing a consumer.
+            send_to_fwd = str(role) != "rollout" and "actor_fwd" in self.serve_dict
+            sync_options = dict(rollout_only=not send_to_fwd, actor_fwd_only=str(role) == "actor_fwd" and not planned)
+            if str(role) in ("rollout", "actor"):
                 engines, *_ = await manager.get_rollout_engines_and_lock.remote()
                 if not engines or any(engine is None for engine in engines):
                     raise RuntimeError("Replacement Rollout engines are incomplete; require global restart")
                 sync_options["expected_rollout_actor_ids"] = [engine._actor_id.hex() for engine in engines]
-            await actor.handle.reset_inference_transport.remote(str(role))
+            if str(role) in ("rollout", "actor_fwd"):
+                await actor.handle.reset_inference_transport.remote(str(role))
             sends = [actor.handle.update_weights_fully_async.remote(**sync_options, sync_step=step)]
-            if str(role) == "actor_fwd":
-                sends.append(failed.handle.recv_weight_fully_async.remote(sync_step=step))
+            if send_to_fwd:
+                sends.append(self.serve_dict["actor_fwd"].handle.recv_weight_fully_async.remote(sync_step=step))
             await asyncio.gather(*sends)
         else:
             # Service lifecycle belongs here, not to the training rank or tensor updater.
@@ -1560,47 +1649,52 @@ class Controller:
         state = self._inference_recovery
         while True:
             try:
-                await response
-                return
+                if await response != ROLE_DRAINED:
+                    return
             except DatasetStateMismatchError:
                 raise
             except EvalJudgeError as exc:
                 self._record_terminal_eval_error(state, exc)
                 raise
             except Exception:
-                async with lock:
-                    with self._restart_lock:
-                        self._check_inference_recovery(state)
-                        if self._local_recovery_thread is not None and self._local_recovery_thread.is_alive():
-                            raise GlobalRestartRequired(role, state)
-                        result = concurrent.futures.Future()
-                        worker = threading.Thread(
-                            target=self._run_inference_recovery, args=(role, state, result), daemon=True
-                        )
-                        self._local_recovery_role, self._local_recovery_thread = role, worker
-                        worker.start()
-                    try:
-                        replacement = await asyncio.shield(asyncio.wrap_future(result))
-                    except EvalJudgeError:
-                        raise
-                    except Exception as exc:
-                        raise GlobalRestartRequired(role, state) from exc
-                    finally:
-                        if result.done():
-                            worker.join()
-                            with self._restart_lock:
-                                if self._local_recovery_thread is worker:
-                                    self._local_recovery_role, self._local_recovery_thread = None, None
-                    with self._restart_lock:
-                        self._check_inference_recovery(state)
-                        with self._pending_task_refs_lock:
-                            self._pending_task_refs = [ref for ref in self._pending_task_refs if ref is not response]
-                        response = replacement
+                # A failed training/advantages response is never a planned stop.
+                if str(role) not in ("rollout", "actor_fwd"):
+                    raise
+            async with lock:
+                with self._restart_lock:
+                    self._check_inference_recovery(state)
+                    if self._local_recovery_thread is not None and self._local_recovery_thread.is_alive():
+                        raise GlobalRestartRequired(role, state)
+                    result = concurrent.futures.Future()
+                    worker = threading.Thread(
+                        target=self._run_inference_recovery, args=(role, state, result), daemon=True
+                    )
+                    self._local_recovery_role, self._local_recovery_thread = role, worker
+                    worker.start()
+                try:
+                    replacement = await asyncio.shield(asyncio.wrap_future(result))
+                except EvalJudgeError:
+                    raise
+                except Exception as exc:
+                    raise GlobalRestartRequired(role, state) from exc
+                finally:
+                    if result.done():
+                        worker.join()
+                        with self._restart_lock:
+                            if self._local_recovery_thread is worker:
+                                self._local_recovery_role, self._local_recovery_thread = None, None
+                with self._restart_lock:
+                    self._check_inference_recovery(state)
+                    with self._pending_task_refs_lock:
+                        self._pending_task_refs = [ref for ref in self._pending_task_refs if ref is not response]
+                    response = replacement
 
     def training_loop(self):
         # Start all services in parallel without blocking on their completion
         # Each service runs independently: rollout, actor, critic, etc.
         async def run_all_services(*, resume_existing: bool = False, startup: GlobalStartup):
+            from relax.utils.env import Envs
+
             if not resume_existing and not (self.config.debug_train_only or self.config.debug_rollout_only):
                 # Pass genRM manager(s) to actor for coordinated offload/onload
                 if GENRM_ROLE in self.serve_dict and not self.config.fully_async:
@@ -1699,11 +1793,31 @@ class Controller:
             recovery_lock = asyncio.Lock()
             recovery_state = self._inference_recovery
             service_names = []
+            maintenance = recovery_state is not None and getattr(self.config, "rollout_maintenance_id", None)
+            if maintenance:
+                roles = [str(role) for role in self.serve_dict]
+                # A complete Actor restart needs resident DCS senders and a shared native checkpoint.
+                if "actor" in roles and (
+                    self.config.offload_train
+                    or self.config.ckpt_format != "torch_dist"
+                    or (self.config.actor_num_nodes > 1 and not self.config.save)
+                ):
+                    logger.warning("Actor restart requires resident training and torch_dist with shared storage")
+                    roles.remove("actor")
+                await recovery_state.enable_maintenance.remote(roles, Envs.RELAX_ROLLOUT_UPDATE_DIR)
+            if not resume_existing and (
+                Envs.RELAX_ROLLOUT_UPDATE_DIR
+                or getattr(self.config, "sft_updates", None)
+                or (maintenance and Envs.RELAX_HOT_TUNE_DIR)
+            ):
+                await asyncio.to_thread(self._deploy_hot_tune, roles if maintenance else [])
             for role, service in self.serve_dict.items():
                 task_ref = service._task_ref if resume_existing else service.run()
                 if task_ref is not None:
                     task_refs.append(task_ref)
-                    if recovery_state is not None and str(role) in {"rollout", "actor_fwd"}:
+                    if recovery_state is not None and (
+                        str(role) in {"rollout", "actor_fwd"} or (maintenance and str(role) in {"actor", "advantages"})
+                    ):
                         supervised.append(self._supervise_inference(role, task_ref, recovery_lock))
                     else:
                         supervised.append(task_ref)
@@ -1850,6 +1964,9 @@ class Controller:
         logger.info("Controller shutdown complete.")
 
     def _shutdown_services(self) -> None:
+        if getattr(self, "_hot_tune_deployed", False):
+            serve.delete("hot_tune")
+            self._hot_tune_deployed = False
         if hasattr(self, "_health_manager"):
             self.stop_health_check()
 
@@ -2200,6 +2317,10 @@ class Controller:
                 logger.info("[Global Restart] Deleted autoscaler deployment")
             except Exception as e:
                 logger.warning(f"[Global Restart] Failed to delete autoscaler deployment: {e}")
+
+        if getattr(self, "_hot_tune_deployed", False):
+            serve.delete("hot_tune")
+            self._hot_tune_deployed = False
 
         # --- 1.6 Tear down DCS coordinator ---
         try:

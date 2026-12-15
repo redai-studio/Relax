@@ -1177,7 +1177,7 @@ class SGLangEngine(RayActor):
             if process is not None:
                 kill_process_tree(process.pid)
 
-    def shutdown_for_recovery(self, timeout: float = 15.0) -> None:
+    def shutdown_for_recovery(self, timeout: float = 15.0, *, unregister: bool = True) -> None:
         """Confirm the still-observable local server tree exits after
         shutdown."""
         import psutil
@@ -1191,11 +1191,14 @@ class SGLangEngine(RayActor):
         _, alive = psutil.wait_procs(processes, timeout=timeout)
         if alive:
             raise RuntimeError(f"SGLang server processes did not exit: {[child.pid for child in alive]}")
+        if unregister and (client := getattr(self, "checkpoint_engine_client", None)) is not None:
+            run(client.unregister_for_recovery(replaced_role="rollout"))
 
     def shutdown_for_rollout_update(self) -> None:
         process = getattr(self, "process", None)
         if process is not None and process.is_alive():
-            self.shutdown_for_recovery()
+            # The parallelism switch already removed the slot from DCS.
+            self.shutdown_for_recovery(unregister=False)
 
     def __del__(self):
         """Safety net: kill SGLang child processes when the actor is garbage-

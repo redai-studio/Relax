@@ -390,6 +390,11 @@ class GenRM(Base):
             return {"service": "genrm", **instances[_DEFAULT_INSTANCE_KEY]}
         return {"service": "genrm", "instances": instances}
 
+    def invalidate_engine_cache(self) -> None:
+        """Discard the previous slot ownership even within the failure
+        cooldown."""
+        self._engine_caches = {key: _EngineCacheState() for key in self.genrm_managers}
+
     def get_genrm_manager(self, route_key: Optional[str] = None) -> Any:
         """Get one GenRM manager by route key.
 

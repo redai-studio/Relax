@@ -6,6 +6,7 @@ from typing import Any
 
 from relax.hot_tune.state import JobUpdateState, publish_json, read_json, request_file
 
+from .colocate import POOL_TARGET, ColocatePool, UnconfirmedShutdown
 from .parallelism import RolloutParallelism
 from .targets import (
     CONCURRENCY_TARGET,
@@ -24,7 +25,7 @@ from .targets import (
 class RolloutUpdateSession:
     """Consume decisions at the rollout weight-sync boundary."""
 
-    def __init__(self, directory: Path, parallelism: RolloutParallelism) -> None:
+    def __init__(self, directory: Path, parallelism: RolloutParallelism | ColocatePool) -> None:
         self.directory = directory
         self.state = JobUpdateState(directory)
         self.parallelism = parallelism
@@ -32,11 +33,18 @@ class RolloutUpdateSession:
         self.decision: dict | None = None
         self.args = parallelism.manager.args
         self.refill = self.args.over_sampling_batch_size
-        self.sync_interval = 1
+        self.sync_interval = getattr(self.args, "_restart_sync_interval", 1)
         self.last_synced_step: int | None = None
-        self.state.initialize()
+        if getattr(self.args, "_resume_rollout_updates", False):
+            self.parallelism.revision = self.state.read()["active_revision"]
+            if self.parallelism.router_canary is not None:
+                self.parallelism.router_canary.percent = getattr(self.args, "_restart_router_percent", 0)
+        else:
+            self.state.initialize()
 
     def targets(self) -> dict:
+        if isinstance(self.parallelism, ColocatePool):
+            return {POOL_TARGET: list(self.parallelism.layout())}
         targets = {CONCURRENCY_TARGET: {"request_concurrency": self.parallelism.concurrency}}
         if self.parallelism.router_canary is not None:
             targets[ROUTER_TARGET] = {"policy": "power_of_two", "percent": self.parallelism.router_canary.percent}
@@ -85,8 +93,14 @@ class RolloutUpdateSession:
                 target = request["target"]
                 if target not in self.targets():
                     raise ValueError(f"Rollout target {target} is unavailable for this job")
-                validate_candidate(target, candidate)
-                if target == TP_TARGET:
+                if target != POOL_TARGET:
+                    validate_candidate(target, candidate)
+                if target == POOL_TARGET:
+                    from dataclasses import asdict
+
+                    previous = self.parallelism.layout()
+                    candidate = asdict(self.parallelism.propose(candidate))
+                elif target == TP_TARGET:
                     previous = {"tp": self.parallelism.source}
                 elif target == CONCURRENCY_TARGET:
                     previous = {"request_concurrency": self.parallelism.concurrency}
@@ -148,6 +162,56 @@ class RolloutUpdateSession:
             self.request = request
             self.state.begin_switch(state)
             self._write({"id": request["id"], "phase": "switching", "active_revision": state["active_revision"]})
+
+    def prepare_colocate(self, managers):
+        """Run only between Actor sleep and restoring inference weights."""
+        if not isinstance(self.parallelism, ColocatePool):
+            return
+        handoff = self.parallelism.handoff
+        if self.request is not None and (handoff is None or not handoff.ready):
+            return
+        self._admit()
+        if self.request is None:
+            return
+        pool = self.parallelism
+        if pool.manager.status != "offload" or not managers or len(managers) != 1:
+            self._finish("failed", error="Expected offloaded Rollout and one GenRM manager")
+            return
+        previous = pool.current
+        try:
+            target = previous.updated(self.decision["candidate"])
+            if handoff is None:
+                if pool.start_handoff(target, managers[0]):
+                    self._write(
+                        {
+                            "id": self.request["id"],
+                            "phase": "prewarming",
+                            "active_revision": self.request["expected_revision"],
+                            "candidate": self.decision["candidate"],
+                        }
+                    )
+                    return
+            elif handoff.error is not None:
+                raise handoff.error
+            pool.switch(target, managers[0])
+        except UnconfirmedShutdown as error:
+            self.close(str(error))
+            raise
+        except Exception as error:
+            try:
+                pool.switch(previous, managers[0])
+            except Exception as recovery:
+                self.close(f"Pool restoration failed: {recovery}")
+                raise
+            self._finish("failed", error=str(error), restored=True)
+
+    def publish_colocate(self, rollout_id):
+        if (
+            isinstance(self.parallelism, ColocatePool)
+            and self.request is not None
+            and self.parallelism.handoff is None
+        ):
+            self._finish("applied", first_rollout_id=rollout_id, timings=self.parallelism.timings)
 
     async def prepare(self) -> bool:
         if not self.parallelism.manager.training_weight_updating:
