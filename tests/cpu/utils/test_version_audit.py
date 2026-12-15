@@ -470,6 +470,85 @@ def test_cli_excludes_unconsumed_exports_from_training_population(tmp_path, caps
     assert "sample=1002" in out and "unconfirmed=true" in out
 
 
+def test_cli_keeps_consumed_sample_whose_trajectory_was_dropped(tmp_path, capsys):
+    """A consumed sample missing its trajectory must not vanish from the stats.
+
+    owner (yuanlehome, 2026-12-14, P2): the trajectory writer is best-effort
+    and drops records under backpressure while training keeps going. Iterating
+    only the trajectory stream made such samples disappear: two consumed
+    samples, one dropped trajectory, reported ``sample_count=1`` with a zero
+    missing rate. The train record defines the population, so the sample stays
+    with its export id, consumed version and mask, and its generation source
+    marked unknown.
+    """
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    _write_jsonl(
+        root / "train" / "step_00000003_dp_000.jsonl",
+        [
+            {
+                **TRAIN_ROW,
+                "samples": [
+                    {"sample_export_id": "1001", "consumed_weight_version": "7", "loss_mask": _aligned_mask_ranges(2)},
+                    {"sample_export_id": "1002", "consumed_weight_version": "5", "loss_mask": _aligned_mask_ranges(2)},
+                ],
+            }
+        ],
+    )
+    _write_committed_stage(root)
+
+    main([str(root), "--jsonl"])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    by_id = {row["sample_export_id"]: row for row in rows}
+    assert set(by_id) == {"1001", "1002"}
+    orphan = by_id["1002"]
+    assert orphan["confirmed"] is True
+    assert orphan["trajectory_missing"] is True
+    assert orphan["consumed_weight_version"] == "5"  # consumption evidence kept
+    assert orphan["effective_token_count"] == 2  # the mask it trained with is kept
+    assert orphan["unknown_token_count"] == 2 and orphan["known_token_count"] == 0
+    assert orphan["token_missing_rate"] == 1.0  # source unknown for every token
+    assert orphan["spans"] == [] and orphan["oldest_lag"] is None
+
+    main([str(root), "--missing-only", "--jsonl"])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert [row["sample_export_id"] for row in rows] == ["1002"]  # surfaced as needing a look
+
+    main([str(root)])
+    out = capsys.readouterr().out
+    summary = json.loads(out.split("sample=")[0])
+    assert summary["sample_count"] == 2  # the dropped-trajectory sample is in the population
+    assert summary["trajectory_missing_sample_count"] == 1
+    assert "trajectory_missing=true" in out and "consumed_version=5" in out
+
+
+def test_cli_dropped_trajectory_is_not_counted_when_its_step_did_not_commit(tmp_path, capsys):
+    # Same population rule as the join: a train record under a failed optimizer
+    # never trained the policy, so the orphan row stays out of the population.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    _write_jsonl(
+        root / "train" / "step_00000003_dp_000.jsonl",
+        [
+            {
+                **TRAIN_ROW,
+                "samples": [
+                    {"sample_export_id": "1001", "consumed_weight_version": "7"},
+                    {"sample_export_id": "1002", "consumed_weight_version": "5"},
+                ],
+            }
+        ],
+    )
+    _write_committed_stage(root, status="failed")
+
+    main([str(root), "--jsonl"])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    # 1001 has a trajectory and is reported unconfirmed; 1002 has none and its
+    # step failed, so it is excluded from the population entirely.
+    assert [row["sample_export_id"] for row in rows] == ["1001"]
+    assert rows[0]["confirmed"] is False
+
+
 def test_cli_keeps_consumed_sample_with_unknown_version(tmp_path, capsys):
     # A train record with no consumed version is still confirmed consumption:
     # the sample stays in the population, its lags read as unknown, and the

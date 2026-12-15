@@ -12,7 +12,7 @@
 | `train/*.jsonl` | `samples[].consumed_weight_version` | 训练实际消费该样本时 actor 的权重版本（发布序号，每 policy 单调递增；未采集为 `null`）。 |
 | `train/*.jsonl` | `samples[].loss_mask.ranges` | 采集训练输入时快照的 loss mask（response 空间左闭右开区间；输入口径，OPSM/TIS 会在快照之后继续屏蔽 token，见下方口径要点）。token 加权指标只统计这些 token。 |
 
-两流按 `sample_export_id` join。审计先把 lineage 中每个 resp 节点的 span 平移到 response 坐标（加上该节点之前已提交的 response token，包括中间的工具观测），使 span 与 loss mask 指同一批 token。版本号取"生成侧看到的那一个"：colocate/hybrid 模式取 `weight_updater.weight_version`；DCS 传统路径取 `DeviceDirectBackend.weight_version`（仅刷新 actor_fwd、不向 rollout 发布的同步不计入，避免把一次实际发布差算成两个；LoRA adapter 模式下 adapter payload 本身不带版本，后端在每次 adapter 发布成功后立即通过 `/update_weight_version` 把序号打到引擎上——否则生成标签会永远停在首次底座同步，而计数器仍在前进）；managed LoRA publication 模式取该发布器已确认发布的序号（与 Session 的 `lora_binding.version_id` 同源，`capacity_skipped` 的发布不推进序号）。发布器的版本号来自同步尝试计数，被跳过的尝试会在相邻 id 之间留下空档；审计直接对原始 id 做差，managed LoRA 路径下因此每个 lag 都会比真实等待偏大（发布器的 `skipped_total` 日志计数可量化空档）。
+两流按 `sample_export_id` join。审计先把 lineage 中每个 resp 节点的 span 平移到 response 坐标（加上该节点之前已提交的 response token，包括中间的工具观测），使 span 与 loss mask 指同一批 token。版本号取"生成侧看到的那一个"：colocate/hybrid 模式取 `weight_updater.weight_version`；DCS 传统路径取 `DeviceDirectBackend.weight_version`（仅刷新 actor_fwd、不向 rollout 发布的同步不计入，避免把一次实际发布差算成两个；LoRA adapter 模式下 adapter payload 本身不带版本，后端在每次 adapter 发布成功后立即通过 `/update_weight_version` 把序号打到引擎上——否则生成标签会永远停在首次底座同步，而计数器仍在前进；adapter 未变化而跳过的同步不推进序号，flush 的 HiCache 命名空间与这次实际发布的序号一致）；managed LoRA publication 模式取该发布器已确认发布的序号（与 Session 的 `lora_binding.version_id` 同源，`capacity_skipped` 的发布不推进序号）。传统 adapter 模式下 agentic 请求不携带 `lora_path`，引擎服务的是冻结底座，其自增的版本计数器不能证明本次请求使用了对应 adapter——这类片段的版本记为未知（`null`，引擎原始标签仅留在 `engine_weight_version` 供诊断），不把底座生成的 token 归给新策略。发布器的版本号来自同步尝试计数，被跳过的尝试会在相邻 id 之间留下空档；审计直接对原始 id 做差，managed LoRA 路径下因此每个 lag 都会比真实等待偏大（发布器的 `skipped_total` 日志计数可量化空档）。
 
 ## 统计总体
 
@@ -23,6 +23,8 @@
 **对应的 optimizer step 已提交。** `train_hooks` 在 optimizer 被跳过或失败时同样会写出 train 记录，因此有记录只说明样本被送进过某个 step。审计读取 `stages/actor_*.jsonl`，复用 `merge_train_updates` 按各 DP rank 的结果判定 `committed` / `failed` / `unknown`；未提交 update 下的样本单列为 `reason=optimizer-not-committed`。判定按记录契约的完整身份 `(run_id, train_generation_id, update_id)` 关联——`update_id` 只由 `(rollout_id, step_id)` 派生，跨 actor 代际会重复——并要求 train 记录同时携带有效的 `stage_id` 与 `dp_rank`，且 `stage_id` 等于该 update 中**其自身 `dp_rank`** 的已提交边界（stage_id 按 rank 区分，填了别的 rank 的 stage、或缺失 stage 身份的记录都不能借用任何结论），避免被取代的旧尝试借用重试的结论。整个 run 没有 stage 流时，汇总里的 `optimizer_filter_applied` 为 `false`——此时过滤无从执行，所有有记录的样本都会被保留，`--jsonl` 行上的 `optimizer_filter_applied` 同样为 `false`、`optimizer_status` 全部为 `unknown`（无法判定，而非判定失败），读数时需注意这一点。
 
 反过来，训练流里有记录、optimizer 已提交、但 `consumed_weight_version` 为 `null` 的样本仍算已确认消费，只是消费点版本未知，其 lag 报 `null`。
+
+**trajectory 丢失不改变总体。** trajectory writer 是 best-effort 的：背压时允许丢记录而训练继续，所以已消费的样本可能没有对应的 trajectory。统计总体以训练消费证据为准：这类样本仍计入 `sample_count`，保留下它的 `sample_export_id`、`consumed_weight_version` 与当时生效的 loss mask，生成来源标为未知——`--jsonl` 行的 `trajectory_missing` 为 `true`，其全部训练 token 计入 `unknown_token_count`、`token_missing_rate` 为 `1`，并在汇总的 `trajectory_missing_sample_count` 中计数。`--missing-only` 会列出它们。带 `--session` / `--group` 过滤时，这类行因缺少 session/group 身份无法证明属于该筛选，不输出（此时统计是下界）。
 
 ## 快速开始
 

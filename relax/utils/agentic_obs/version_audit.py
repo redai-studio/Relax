@@ -700,6 +700,51 @@ def _unconfirmed_row(trajectory: dict[str, Any], kind: str) -> dict[str, Any]:
     }
 
 
+def _orphan_train_row(export_id: int, consumed: ConsumedSample) -> dict[str, Any]:
+    """Audit row for a consumed train sample whose trajectory was dropped.
+
+    The trajectory writer is best-effort under backpressure, so a sample can be
+    consumed by training while its export record never reaches disk. The train
+    record alone still proves consumption, so the sample stays in the training
+    population: the row keeps the export id, the consumed version and the loss
+    mask it trained with, and marks the generation source unknown instead of
+    letting the sample silently vanish from ``sample_count`` and the missing
+    rates (owner, 2026-12-14, P2).
+    """
+
+    mask_known = consumed.effective_ranges is not None
+    trained_tokens = sum(end - start for start, end in (consumed.effective_ranges or [])) if mask_known else None
+    return {
+        "sample_export_id": str(export_id),
+        "session_id": None,
+        "run_id": None,
+        "consumed_weight_version": consumed.weight_version,
+        "update_id": consumed.update_id,
+        "consumed_effective_ranges": consumed.effective_ranges,
+        "trajectory_missing": True,
+        "spans": [],
+        # Nothing is known about which versions produced the tokens, so every
+        # trained token is an unknown-source token rather than an absent one.
+        "mask_known": mask_known,
+        "known_token_count": 0 if mask_known else None,
+        "unknown_token_count": trained_tokens,
+        "effective_token_count": trained_tokens,
+        "spans_count": 0,
+        "unknown_spans": 0,
+        "oldest_version": None,
+        "newest_version": None,
+        "generation_span": None,
+        "span_missing_rate": None,
+        "token_missing_rate": 1.0 if trained_tokens else None,
+        "oldest_lag": None,
+        "newest_lag": None,
+        "post_generation_lag": None,
+        "lag_token_sum": None,
+        "lag_token_count": 0,
+        "token_weighted_lag": None,
+    }
+
+
 def _age(span_version: str | None, consumed: str | None) -> int | None:
     """Version age at consumption; ``None`` when either side is unknown."""
 
@@ -766,13 +811,33 @@ def main(argv: list[str] | None = None) -> int:
             unconfirmed.append(_unconfirmed_row(trajectory, "optimizer-not-committed"))
             continue
         rows.append(_detail_row(trajectory, train_record))
+    # The training population is defined by consumption evidence, not by the
+    # best-effort trajectory stream: a consumed sample whose trajectory was
+    # dropped under writer backpressure still trained, so it must not vanish
+    # from ``sample_count`` or the missing rates. Its generation source is
+    # unknown; keep the export id, consumed version and mask it trained with.
+    for export_id, train_record in sorted(consumed.items()):
+        if export_id in trajectories:
+            continue
+        if args.session or args.group:
+            # The trajectory carried the session/group identity; without it the
+            # filters cannot prove membership, so the row is not reported (and
+            # the count below stays a lower bound, which ``--jsonl`` shows).
+            continue
+        train_status[str(export_id)] = train_record.update_status or "unknown"
+        if update_outcomes is not None and train_record.update_status != "committed":
+            continue
+        rows.append(_orphan_train_row(export_id, train_record))
     if args.missing_only:
         # A sample with no mask evidence is missing token information too, so it
         # belongs in the "needs a closer look" set alongside unknown versions.
         rows = [
             row
             for row in rows
-            if row["unknown_spans"] > 0 or (row["unknown_token_count"] or 0) > 0 or not row["mask_known"]
+            if row["unknown_spans"] > 0
+            or (row["unknown_token_count"] or 0) > 0
+            or not row["mask_known"]
+            or row.get("trajectory_missing", False)
         ]
         unconfirmed = [row for row in unconfirmed if row["unknown_spans"] > 0]
 
@@ -802,6 +867,9 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = compute_run_summary(rows)
     summary["unconfirmed_sample_count"] = len(unconfirmed)
+    # A train record without its trajectory is consumed but its generation
+    # source is unknown; the count makes the lower-bound reading explicit.
+    summary["trajectory_missing_sample_count"] = sum(1 for row in rows if row.get("trajectory_missing"))
     summary["optimizer_filter_applied"] = update_outcomes is not None
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     for row in unconfirmed:
@@ -809,6 +877,13 @@ def main(argv: list[str] | None = None) -> int:
             f"sample={row['sample_export_id']} session={row['session_id']} unconfirmed=true "
             f"reason={row['reason']} spans={row['spans_count']}"
         )
+    for row in rows:
+        if row.get("trajectory_missing"):
+            print(
+                f"sample={row['sample_export_id']} session=None trajectory_missing=true "
+                f"consumed_version={row['consumed_weight_version']} "
+                f"trained_tokens={row['effective_token_count']}"
+            )
     for row in rows:
         for span in row["spans"]:
             age = _age(span.get("version"), row["consumed_weight_version"])
