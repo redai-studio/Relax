@@ -17,7 +17,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.training.global_vars import get_args
 from torch.nn.utils.rnn import pad_sequence
 
-from relax.engine.sft.runtime import is_embedding_sft_mode, is_preference_mode, is_sft_mode
+from relax.engine.sft.runtime import is_embedding_sft_mode, is_preference_mode, is_sft_mode, should_use_sft_chunked
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
 from relax.utils.data import zigzag
@@ -1069,12 +1069,8 @@ def get_batch(
                     )
                 ]
 
-    if (
-        Envs.RELAX_SFT_SELECTIVE_LOGITS
-        and qkv_format == "thd"
-        and getattr(get_args(), "loss_type", None) == "sft"
-        and get_args().sft_chunked_logits
-    ):
+    args = get_args()
+    if Envs.RELAX_SFT_SELECTIVE_LOGITS and qkv_format == "thd" and should_use_sft_chunked(args):
         from .selective_logits import (
             prepare_selective_logits,
             prepare_selective_logits_from_cpu_masks,
@@ -1082,28 +1078,22 @@ def get_batch(
         )
 
         cpu_batch = batch_device.type == "cpu"
-        cpu_masks = batch.get("selective_loss_masks_cpu") is not None
+        has_cpu_masks = cpu_batch or batch.get("selective_loss_masks_cpu") is not None
         if cp_size == 1:
-            if (
-                (not any(multimodal_train_inputs or ()) or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
-                and "unsplit_tokens" not in batch
-                and "vlm_packed_seq_params" not in batch
-            ):
-                if cpu_batch:
-                    prepare_selective_logits(batch, get_args())
-                elif cpu_masks:
-                    prepare_selective_logits_from_cpu_masks(batch, get_args())
-        elif (cpu_batch or cpu_masks) and (
-            global_packed_thd_cp
-            or (
-                # Text-only SFT samples can carry empty multimodal slots.
+            modality_supported = not any(multimodal_train_inputs or ()) or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS
+            packed_only = "unsplit_tokens" not in batch and "vlm_packed_seq_params" not in batch
+            if modality_supported and packed_only and has_cpu_masks:
+                prepare = prepare_selective_logits if cpu_batch else prepare_selective_logits_from_cpu_masks
+                prepare(batch, args)
+        elif has_cpu_masks:
+            # Text-only SFT samples can carry empty multimodal slots.
+            if global_packed_thd_cp or (
                 not any(multimodal_train_inputs or ())
                 and not replay_mm
                 and not allgather_cp
                 and getattr(packed_seq_params, "cp_partition_mode", None) != "contiguous"
-            )
-        ):
-            prepare_selective_logits_zigzag(batch, get_args(), cp_size, cp_rank, masks_aligned=cpu_batch)
+            ):
+                prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, masks_aligned=cpu_batch)
 
     if (
         batch.get("selective_logit_rows") is not None
@@ -1111,36 +1101,36 @@ def get_batch(
         and mpu.is_pipeline_last_stage()
         and mpu.get_tensor_model_parallel_rank() == 0
     ):
+        packed = batch.get("vlm_packed_seq_params", packed_seq_params)
+        mtp_rows = getattr(packed, "relax_sft_selective_mtp_rows", ())
         logger.info(
             "Selective logits first microbatch: main selected/full=%s, MTP selected=%s",
             [(rows.numel(), full) for full, rows in batch["selective_logit_rows"]],
-            [
-                rows.numel()
-                for rows in getattr(
-                    batch.get("vlm_packed_seq_params", packed_seq_params), "relax_sft_selective_mtp_rows", ()
-                )
-            ],
+            [rows.numel() for rows in mtp_rows],
         )
     batch.pop("selective_loss_masks_cpu", None)
+    needs_prompt_lengths = not is_sft_mode(args) and not is_preference_mode(args) and "response_lengths" in batch
     for packed_key in ("packed_seq_params", "vlm_packed_seq_params"):
-        if batch.get(packed_key) is not None:
-            batch[packed_key].is_dummy = batch.get("__is_dummy__", False)
-            if not is_sft_mode(get_args()) and not is_preference_mode(get_args()) and "response_lengths" in batch:
-                # Visual placeholders belong to the prompt, not generated token IDs.
-                batch[packed_key].prompt_lengths = [
-                    total - response
-                    for total, response in zip(batch["total_lengths"], batch["response_lengths"], strict=True)
-                ]
+        packed = batch.get(packed_key)
+        if packed is None:
+            continue
+        packed.is_dummy = batch.get("__is_dummy__", False)
+        if needs_prompt_lengths:
+            # Visual placeholders belong to the prompt, not generated token IDs.
+            packed.prompt_lengths = [
+                total - response
+                for total, response in zip(batch["total_lengths"], batch["response_lengths"], strict=True)
+            ]
     # SC candidate tables stay on the host until the loss stage consumes them.
     host_topk = {key: batch.pop(key) for key in ("rollout_topk_token_ids", "rollout_topk_log_probs") if key in batch}
     batch = move_tensors_to_device(batch, batch["tokens"].device)
     batch.update(host_topk)
     if pack_device is not None:
         batch = PrepackedBatch(batch)
-    if getattr(get_args(), "_relax_qwen35_optimized", False):
+    if getattr(args, "_relax_qwen35_optimized", False):
         from relax.models.qwen3_5.recompute import attach_mask
 
-        attach_mask(get_args(), data_iterator, batch)
+        attach_mask(args, data_iterator, batch)
     return batch
 
 

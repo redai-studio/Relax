@@ -51,8 +51,8 @@ def prepare_selective_logits(batch: dict, args: Namespace) -> None:
 
 
 def prepare_selective_logits_from_cpu_masks(batch: dict, args: Namespace) -> None:
-    """Build the same plan for normal PP training without reading GPU
-    tensors."""
+    """Rebuild the packed CP1 mask from the CPU copies kept for pipeline
+    training."""
     from copy import copy
 
     from relax.utils.sft_utils import align_loss_mask_for_sft
@@ -60,37 +60,40 @@ def prepare_selective_logits_from_cpu_masks(batch: dict, args: Namespace) -> Non
     packed = batch["packed_seq_params"]
     cpu_packed = copy(packed)
     cpu_packed.cu_seqlens_q = torch.tensor(packed.cu_seqlens_q_cpu, dtype=torch.int32)
-    physical = packed.qsa_select_offsets_cpu
-    cpu_packed.cu_seqlens_q_padded = torch.tensor(physical, dtype=torch.int32)
-    masks, full_masks = [], []
-    for i, (mask, total, response) in enumerate(
-        zip(batch["selective_loss_masks_cpu"], batch["total_lengths"], batch["response_lengths"], strict=True)
-    ):
+    offsets = packed.qsa_select_offsets_cpu
+    cpu_packed.cu_seqlens_q_padded = torch.tensor(offsets, dtype=torch.int32)
+
+    pre_shifted = batch.get("unconcat_pre_shifted_labels") is not None
+    samples = zip(batch["selective_loss_masks_cpu"], batch["total_lengths"], batch["response_lengths"], strict=True)
+    masks, padded_masks = [], []
+    for i, (mask, total, response) in enumerate(samples):
         if mask.device.type != "cpu":
             raise ValueError("Selective logits masks must stay on CPU")
-        if batch.get("unconcat_pre_shifted_labels") is None and total == response:
+        if not pre_shifted and total == response:
             mask = align_loss_mask_for_sft(mask)
         masks.append(mask)
         if total != response:
             mask = F.pad(mask, (total - response - 1, 1))
         # allgather CP1 concatenates logical lengths and extends the last
         # physical segment; regular THD may append a separate padding segment.
-        width = total if args.allgather_cp else physical[i + 1] - physical[i]
-        full_masks.append(F.pad(mask, (0, width - total)))
-    full_mask = torch.cat(full_masks)
+        width = total if args.allgather_cp else offsets[i + 1] - offsets[i]
+        padded_masks.append(F.pad(mask, (0, width - total)))
+
+    full_mask = torch.cat(padded_masks)
     full_mask = F.pad(full_mask, (0, batch["tokens"].shape[1] - full_mask.numel()))[None]
     cpu_batch = {"loss_masks": masks, "full_loss_masks": full_mask, "packed_seq_params": cpu_packed}
     prepare_selective_logits(cpu_batch, args)
     batch["selective_logit_rows"] = cpu_batch["selective_logit_rows"]
-    if args.enable_mtp_training:
-        packed.relax_sft_selective_mtp_rows = cpu_packed.relax_sft_selective_mtp_rows
-        packed.relax_sft_selective_full_rows = cpu_packed.relax_sft_selective_full_rows
+    if not args.enable_mtp_training:
+        return
+    packed.relax_sft_selective_mtp_rows = cpu_packed.relax_sft_selective_mtp_rows
+    packed.relax_sft_selective_full_rows = cpu_packed.relax_sft_selective_full_rows
 
 
 def prepare_selective_logits_zigzag(
     batch: dict, args: Namespace, cp_size: int, cp_rank: int, *, masks_aligned: bool
 ) -> None:
-    """Plan CP-local head rows using the CPU masks and the model's document
+    """Plan CP-local head rows using CPU masks and the model's document
     boundaries."""
     from relax.utils.data import zigzag
     from relax.utils.sft_utils import align_loss_mask_for_sft
@@ -103,11 +106,11 @@ def prepare_selective_logits_zigzag(
     if mtp_depth:
         packed = batch.get("vlm_packed_seq_params", batch["packed_seq_params"])
         offsets = packed.qsa_select_offsets_cpu
+
+    samples = zip(masks, batch["total_lengths"], batch["response_lengths"], padded_lengths, strict=True)
     main_rows = []
     mtp_masks = [[] for _ in range(mtp_depth)]
-    for i, (mask, total, response, padded) in enumerate(
-        zip(masks, batch["total_lengths"], batch["response_lengths"], padded_lengths, strict=True)
-    ):
+    for i, (mask, total, response, padded) in enumerate(samples):
         if mask.device.type != "cpu":
             raise ValueError("Selective logits plans must be prepared on CPU")
         if not masks_aligned and total == response:
@@ -128,7 +131,8 @@ def prepare_selective_logits_zigzag(
 
     batch["selective_logit_rows"] = main_rows
     batch["selective_logit_rows_cp_size"] = cp_size
-    if mtp_depth:
-        packed.relax_sft_selective_mtp_rows = tuple(torch.cat(masks).nonzero(as_tuple=True)[0] for masks in mtp_masks)
-        packed.relax_sft_selective_full_rows = offsets[-1] // cp_size
-        packed.relax_sft_selective_mtp_cp_size = cp_size
+    if not mtp_depth:
+        return
+    packed.relax_sft_selective_mtp_rows = tuple(torch.cat(parts).nonzero(as_tuple=True)[0] for parts in mtp_masks)
+    packed.relax_sft_selective_full_rows = offsets[-1] // cp_size
+    packed.relax_sft_selective_mtp_cp_size = cp_size
