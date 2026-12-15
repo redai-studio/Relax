@@ -10,17 +10,20 @@ from pathlib import Path
 import pytest
 
 
-SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
-PRO_LONG_CONTEXT = "pro-sft-128k-160xgpu"
+ROOT = Path(__file__).resolve().parents[3]
+SFT_DIR = Path("scripts/training/sft")
+PRO_LONG_CONTEXT = SFT_DIR / "run-mimo-v2.6-pro-sft-128k-160xgpu.sh"
+PRO_EXAMPLE = Path("examples/opensearch_vl/scripts/run-mimo-v2.6-pro-128xgpu.sh")
 
 
 @pytest.fixture
 def launch(tmp_path):
-    recipes = tmp_path / "scripts/training/sft"
-    recipes.mkdir(parents=True)
-    for recipe in (SCRIPTS / "training/sft").glob("*mimo-v2.6-*.sh"):
-        shutil.copy(recipe, recipes)
-    (tmp_path / "scripts/models").symlink_to(SCRIPTS / "models", target_is_directory=True)
+    # Keep both entrypoint locations intact so relative model and Ray paths are exercised.
+    for directory in (SFT_DIR, PRO_EXAMPLE.parent):
+        (tmp_path / directory).mkdir(parents=True)
+        for recipe in (ROOT / directory).glob("*mimo-v2.6-*.sh"):
+            shutil.copy(recipe, tmp_path / directory)
+    (tmp_path / "scripts/models").symlink_to(ROOT / "scripts/models", target_is_directory=True)
     entry = tmp_path / "scripts/entrypoint"
     entry.mkdir()
     # A regression must never run the local launcher's real process cleanup.
@@ -40,7 +43,7 @@ def launch(tmp_path):
 
     def run(recipe, **env):
         config = dict(num_hidden_layers=48, n_routed_experts=256, moe_layer_freq=[1] * 48)
-        if recipe.startswith("pro-"):
+        if recipe in (PRO_LONG_CONTEXT, PRO_EXAMPLE):
             config = dict(
                 num_hidden_layers=70,
                 hidden_size=6144,
@@ -62,7 +65,7 @@ def launch(tmp_path):
         return subprocess.run(
             [
                 "bash",
-                recipes / f"run-mimo-v2.6-{recipe}.sh",
+                tmp_path / recipe,
                 checkpoint,
                 "input data",
                 "save dir",
@@ -86,8 +89,9 @@ def launch(tmp_path):
 @pytest.mark.parametrize(
     ("recipe", "actor_gpus"),
     [
-        ("flash-opensearch-vl-sft-48layer-64xgpu", 64),
-        ("flash-kimi-sft-48layer-64xgpu", 64),
+        (SFT_DIR / "run-mimo-v2.6-flash-opensearch-vl-sft-48layer-64xgpu.sh", 64),
+        (SFT_DIR / "run-mimo-v2.6-flash-kimi-sft-48layer-64xgpu.sh", 64),
+        (PRO_EXAMPLE, 128),
         (PRO_LONG_CONTEXT, 160),
     ],
 )
@@ -107,11 +111,12 @@ def test_multinode_avoids_local_startup(launch, recipe, actor_gpus):
         assert args[-2:] == ["--seed", "42"]
 
 
+@pytest.mark.parametrize("recipe", [PRO_LONG_CONTEXT, PRO_EXAMPLE])
 @pytest.mark.parametrize("api_address", ["", "https://jobs.example.org"])
-def test_mimo_pro_job_submission_uses_http_endpoint_with_gcs_address(launch, api_address):
+def test_mimo_pro_job_submission_uses_http_endpoint_with_gcs_address(launch, recipe, api_address):
     dashboard = "https://dashboard.example.org"
     result = launch(
-        PRO_LONG_CONTEXT,
+        recipe,
         RAY_ADDRESS="head:6379",
         RAY_DASHBOARD_ADDRESS=dashboard,
         RAY_API_SERVER_ADDRESS=api_address,
@@ -124,13 +129,14 @@ def test_mimo_pro_job_submission_uses_http_endpoint_with_gcs_address(launch, api
     assert f"--address={submitted_api}" in args
 
 
-def test_mimo_pro_existing_ray_job_propagates_driver_failure(launch, tmp_path):
+@pytest.mark.parametrize("recipe", [PRO_LONG_CONTEXT, PRO_EXAMPLE])
+def test_mimo_pro_existing_ray_job_propagates_driver_failure(launch, tmp_path, recipe):
     # Only replace the training process. The recipe must run it directly inside a Ray Job.
     driver = tmp_path / "relax/entrypoints/train.py"
     driver.parent.mkdir(parents=True)
     (tmp_path / "relax/__init__.py").touch()
     driver.write_text('import sys\nprint(*sys.argv[1:], sep="\\n")\nsys.exit(17)\n')
-    result = launch(PRO_LONG_CONTEXT, RAY_JOB_CONFIG_JSON_ENV_VAR="{}")
+    result = launch(recipe, RAY_JOB_CONFIG_JSON_ENV_VAR="{}")
     assert result.returncode == 17, result.stderr
     args = result.stdout.splitlines()
     assert "submit" not in args
