@@ -29,10 +29,12 @@ def hashes(root: Path) -> dict[str, str]:
 
 
 def python_ast_hashes(root: Path) -> dict[str, str]:
-    """Compare delivered implementations without pinning cosmetic
-    formatting."""
+    """Hash syntax directly.
+
+    Python patch releases can change how unparse quotes f-strings.
+    """
     return {
-        str(path.relative_to(root)): hashlib.sha256(ast.unparse(ast.parse(path.read_text())).encode()).hexdigest()
+        str(path.relative_to(root)): hashlib.sha256(ast.dump(ast.parse(path.read_text())).encode()).hexdigest()
         for path in sorted(root.rglob("*.py"))
     }
 
