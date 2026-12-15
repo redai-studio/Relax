@@ -32,10 +32,10 @@ These recipes train all 70 language layers and freeze the vision tower and proje
 On an existing Ray cluster, set `RAY_ADDRESS` to the GCS address and `RAY_DASHBOARD_ADDRESS` to the Jobs HTTP endpoint. Choose one command below. Set `DRY_RUN=1` to inspect the arguments without submitting a job. All nodes need access to the checkpoint, data, images and output directory.
 
 ```bash
-bash scripts/training/sft/run-mimo-v2.6-pro-opensearch-vl-sft-70layer-128xgpu.sh \
+bash scripts/training/sft/run-mimo-v2.6-pro-sft-32k-128xgpu.sh \
     "$MODEL_DIR" "$DATA_DIR/train.jsonl" "$SAVE_DIR"
 
-bash scripts/training/sft/run-mimo-v2.6-pro-vl-sft-128k-70layer-160xgpu.sh \
+bash scripts/training/sft/run-mimo-v2.6-pro-sft-128k-160xgpu.sh \
     "$MODEL_DIR" "$TRAIN_JSONL" "$SAVE_DIR"
 ```
 

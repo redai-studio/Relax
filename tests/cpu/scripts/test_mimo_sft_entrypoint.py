@@ -11,8 +11,8 @@ import pytest
 
 
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
-PRO_BENCHMARK = "pro-opensearch-vl-sft-70layer-128xgpu"
-PRO_LONG_CONTEXT = "pro-vl-sft-128k-70layer-160xgpu"
+PRO_BENCHMARK = "pro-sft-32k-128xgpu"
+PRO_LONG_CONTEXT = "pro-sft-128k-160xgpu"
 
 
 @pytest.fixture

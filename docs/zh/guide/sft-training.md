@@ -32,10 +32,10 @@ SFT 通过 `--loss-type sft` 启用。该模式下，Relax 会启动一个 SFT p
 在已有 Ray 集群上，将 `RAY_ADDRESS` 设为 GCS 地址，`RAY_DASHBOARD_ADDRESS` 设为 Jobs HTTP 地址。按任务选择下方一条命令。设 `DRY_RUN=1` 可仅查看训练参数。所有节点都需能访问权重、数据、图片和输出目录。
 
 ```bash
-bash scripts/training/sft/run-mimo-v2.6-pro-opensearch-vl-sft-70layer-128xgpu.sh \
+bash scripts/training/sft/run-mimo-v2.6-pro-sft-32k-128xgpu.sh \
     "$MODEL_DIR" "$DATA_DIR/train.jsonl" "$SAVE_DIR"
 
-bash scripts/training/sft/run-mimo-v2.6-pro-vl-sft-128k-70layer-160xgpu.sh \
+bash scripts/training/sft/run-mimo-v2.6-pro-sft-128k-160xgpu.sh \
     "$MODEL_DIR" "$TRAIN_JSONL" "$SAVE_DIR"
 ```
 

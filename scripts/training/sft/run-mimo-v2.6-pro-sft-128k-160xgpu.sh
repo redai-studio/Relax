@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-# OpenSearch-VL 32K on 16 x 8 GPUs. Pass the standard train.jsonl without rewriting tool calls.
-# Usage: bash run-mimo-v2.6-pro-opensearch-vl-sft-70layer-128xgpu.sh BF16_CHECKPOINT TRAIN_JSONL SAVE_DIR [train args...]
+# 128K image and text SFT on 20 x 8 GPUs. Supervise assistant turns after the last user message.
+# Usage: bash run-mimo-v2.6-pro-sft-128k-160xgpu.sh BF16_CHECKPOINT TRAIN_JSONL SAVE_DIR [train args...]
 set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,7 +12,7 @@ PROMPT_DATA=${2:?provide a messages JSONL}
 SAVE_DIR=${3:?provide the checkpoint output directory}
 shift 3
 PROJECT_NAME=${PROJECT_NAME:-Relax/sft/mimo-pro}
-EXP_NAME=${EXP_NAME:-mimo-pro-70l-opensearch-vl-32k-128gpu}
+EXP_NAME=${EXP_NAME:-mimo-pro-70l-vl-128k-160gpu}
 now=$(date +%Y%m%d-%H%M%S)
 checkpoint_dir="$SAVE_DIR/$EXP_NAME/native"
 
@@ -29,15 +29,9 @@ CKPT_ARGS=(
     --load "$checkpoint_dir"
     --save "$checkpoint_dir"
     --ckpt-format torch_dist
-    --save-interval "${STEPS:-50}"
-    --max-actor-ckpt-to-keep 2
-    --save-hf "$SAVE_DIR/$EXP_NAME/hf"
+    --save-interval 50
+    --max-actor-ckpt-to-keep 3
 )
-
-TRAIN_LENGTH_ARGS=(--num-epoch 1)
-if [[ -n "${STEPS:-}" ]]; then
-    TRAIN_LENGTH_ARGS=(--num-rollout "$STEPS")
-fi
 
 SFT_ARGS=(
     --bf16
@@ -50,13 +44,14 @@ SFT_ARGS=(
     --image-max-token-num 1024
     --freeze-vision-model
     --freeze-vision-projection
-    --sft-ignore-empty-think
-    --sft-max-in-flight-steps 1
-    "${TRAIN_LENGTH_ARGS[@]}"
-    --global-batch-size 128
-    --seq-length 32768
-    --max-position-embeddings 32768
-    --seed 42
+    --sft-loss-last-turn-only
+    --sft-max-in-flight-steps 4
+    --sft-tq-timeout-minutes 30
+    --num-epoch 1
+    --global-batch-size 64
+    --seq-length 131072
+    --max-position-embeddings 131072
+    --seed 1234
     --sft-oversize-strategy skip
     --sft-invalid-multimodal-strategy skip
     --sft-chunked-logits
@@ -70,9 +65,11 @@ SFT_ARGS=(
 
 PERF_ARGS=(
     --tensor-model-parallel-size 8
-    --context-parallel-size 1
-    --pipeline-model-parallel-size 4
-    --pipeline-model-parallel-layout 'Et*17|t*18|t*18|t*17L'
+    --context-parallel-size 4
+    --cp-comm-type a2a
+    --pipeline-model-parallel-size 5
+    # Leave room for image processing on the first stage.
+    --pipeline-model-parallel-layout 'Et*10|t*14|t*14|t*16|t*16L'
     --expert-model-parallel-size 32
     --expert-tensor-parallel-size 1
     --moe-token-dispatcher-type flex
@@ -90,10 +87,13 @@ PERF_ARGS=(
 OPTIMIZER_ARGS=(
     --optimizer adam
     --lr 1e-5
-    --lr-decay-style constant
-    --weight-decay 0.01
+    --lr-decay-style cosine
+    --lr-warmup-fraction 0.05
+    --min-lr 1e-6
+    --weight-decay 0.1
     --adam-beta1 0.9
-    --adam-beta2 0.999
+    --adam-beta2 0.95
+    --clip-grad 1.0
     --accumulate-allreduce-grads-in-fp32
     --optimizer-cpu-offload
     --optimizer-offload-fraction 1.0
@@ -103,8 +103,9 @@ OPTIMIZER_ARGS=(
 
 TRAIN_CMD=(
     "$PYTHON" -m relax.entrypoints.train
-    --resource '{"sft":[1,0],"actor":[1,128]}'
-    --num-data-storage-units 1
+    --resource '{"sft":[1,0],"actor":[1,160]}'
+    --num-data-storage-units 4
+    --distributed-timeout-minutes 30
     --num-gpus-per-node 8
     "${MODEL_ARGS[@]}"
     "${CKPT_ARGS[@]}"
