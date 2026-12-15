@@ -803,3 +803,42 @@ def test_colocate_adapter_publish_advances_and_stamps_the_engine(monkeypatch):
     names = [name for name, _ in calls]
     assert names.index("update_weight_version") < names.index("continue_generation")
     assert ("update_weight_version", ("4",)) in calls
+
+
+def test_colocate_adapter_stamp_failure_keeps_every_rank_on_the_old_ordinal(monkeypatch):
+    """A stamp only rank 0 can see must not leave the group split (owner
+    review, 2026-12-15, P2).
+
+    Only rank 0 issues ``update_weight_version``; with the verdict not shared,
+    every other rank adopted the new ordinal and ``adapter_loaded`` while rank
+    0 stayed on the old one — a group-wide inconsistency that persisted into
+    the next sync. The stamp verdict is all-reduced before any rank adopts
+    the ordinal.
+    """
+    updater, calls = _colocate_delta_updater(monkeypatch, unchanged=False)
+    sync_module = pytest.importorskip("relax.backends.megatron.weight_update.update_weight_from_tensor")
+
+    def fail_stamps(refs):
+        if isinstance(refs, list) and refs and getattr(refs[0], "stamp", False):
+            raise RuntimeError("engine rejected the stamp")
+        return refs
+
+    monkeypatch.setattr(sync_module.ray, "get", fail_stamps)
+    # The stamp RPC returns a marker the failing ray.get can recognize; the
+    # pause/flush awaits must still pass through. The calls list no longer
+    # records the stamp, so the assertion below counts it via the marker.
+    stamp_count = []
+
+    def stamp_remote(version):
+        stamp_count.append(version)
+        return SimpleNamespace(stamp=True)
+
+    for engine_stub in updater.rollout_engines:
+        engine_stub.update_weight_version = SimpleNamespace(remote=stamp_remote)
+    with pytest.raises(RuntimeError, match="LoRA adapter push to the rollout engines failed"):
+        updater._sync_lora_delta_only()
+
+    assert updater.weight_version == 3  # no rank adopted the unpublished ordinal
+    assert stamp_count == ["4", "4"]  # both engines got the (failed) stamp
+    names = [name for name, _ in calls]
+    assert "continue_generation" in names  # generation resumed before the raise

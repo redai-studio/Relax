@@ -1367,20 +1367,41 @@ class UpdateWeightFromTensor:
         dist.barrier(group=get_gloo_group())
 
         # The ordinal advances only for a sync that actually reaches the
-        # engines. The adapter payload carries no version, so after the engine
-        # confirms the load, rank 0 stamps this ordinal explicitly; advancing
-        # before the push (or without the stamp) would make the consumption
-        # side read a version newer than the one generation samples from
-        # (owner, 2026-12-14, P2).
+        # engines, and only when every rank agrees the publish went through.
+        # The adapter payload carries no version, so after the engines confirm
+        # the load, rank 0 stamps this ordinal explicitly; advancing before
+        # the push (or without the stamp) would make the consumption side read
+        # a version newer than the one generation samples from (owner,
+        # 2026-12-14, P2). With multiple engines each adapter load is issued
+        # by its own gather-src rank and the stamp fans out to every engine,
+        # so both stages are confirmed across the whole group first: the push
+        # verdict is all-reduced (doubling as the load-completion barrier)
+        # before rank 0 stamps, the stamp verdict is all-reduced next, and
+        # only when both are clean does every rank adopt the new ordinal and
+        # ``adapter_loaded`` together (owner review, 2026-12-15, P2).
         next_ordinal = self.weight_version + 1
         push_error: Exception | None = None
+        stamp_error: Exception | None = None
         try:
             self._push_lora_adapter(all_params, first_sync=not self._lora_sync.adapter_loaded)
-            if rank == 0:
-                ray.get([engine.update_weight_version.remote(str(next_ordinal)) for engine in self.rollout_engines])
-        except Exception as e:  # noqa: BLE001 - re-raised by the resume helper, on every rank
+        except Exception as e:  # noqa: BLE001 - shared by the all-reduce below
             logger.exception("LoRA adapter push failed; resuming generation before aborting")
             push_error = e
+
+        def _reduce_failed(error: Exception | None) -> bool:
+            failed = torch.tensor([1 if error is not None else 0], dtype=torch.int32)
+            dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=get_gloo_group())
+            return bool(failed.item())
+
+        any_push_failed = _reduce_failed(push_error)
+        if not any_push_failed and rank == 0:
+            try:
+                ray.get([engine.update_weight_version.remote(str(next_ordinal)) for engine in self.rollout_engines])
+            except Exception as e:  # noqa: BLE001 - shared by the all-reduce below
+                logger.exception("Weight version stamp failed after a confirmed adapter push")
+                stamp_error = e
+        if _reduce_failed(stamp_error) or any_push_failed:
+            push_error = push_error or stamp_error
         else:
             self._lora_sync.adapter_loaded = True
             self.weight_version = next_ordinal
