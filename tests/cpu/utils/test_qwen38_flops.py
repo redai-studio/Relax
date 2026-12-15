@@ -159,6 +159,11 @@ def test_qwen4_mtp_mfu_without_indexer_freeze(qwen38_config, monkeypatch, indexe
     args = Namespace(
         **_QWEN38_MTP,
         freeze_params_name_list=[r"per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$"],
+        freeze_language_model=False,
+        freeze_vision_model=False,
+        freeze_vision_projection=False,
+        lora_rank=0,
+        only_train_params_name_list=None,
         qsa_indexer_loss_coeff=indexer_loss,
         wandb_always_use_train_step=False,
     )

@@ -5,6 +5,7 @@ Only external process, generation HTTP and Ray transport are substituted.
 """
 
 import asyncio
+import errno
 from argparse import Namespace
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from relax.agentic.pipeline import GroupInput
 from relax.agentic.pipeline import runtime as runtime_module
 from relax.agentic.pipeline.prepare import PrepareDomain
 from relax.agentic.pipeline.runtime import BackendGenerateResult, EncodedMessages, RuntimeDomain, _SessionShardBinding
-from relax.agentic.runner import AgentExecutionError
+from relax.agentic.runner import AgentExecutionError, SessionOutput, ipc
 from relax.agentic.session import service as service_module
 from relax.agentic.session.service import AgenticSessionShard, SessionPhase
 from relax.agentic.startup_metrics import FirstRequestMetrics
@@ -52,7 +53,6 @@ async def harness(*, mode="train", **overrides):
         agentic_runtime_groups=None,
         agentic_prepare_groups=16,
         agentic_admission_scope="all",
-        agentic_session_lifecycle=True,
         use_rollout_routing_replay=False,
         n_samples_per_prompt=2,
         rollout_temperature=1.0,
@@ -80,7 +80,6 @@ async def harness(*, mode="train", **overrides):
     shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
     shard._pending_backend_cleanups = {}
     shard._admission_client = None
-    shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=0)
     processes, generated, held_permits = {}, [], set()
     generation_gate = asyncio.Event()
@@ -105,13 +104,18 @@ async def harness(*, mode="train", **overrides):
         async def set_timeout_active(self, active):
             self.timeout_events.append(active)
 
+        def configure_observability(self, path):
+            self.observation_log_ref = f"logs/{path.name}"
+
         async def terminate_and_join(self):
             await self.cleanup.wait()
             if self.cleanup_error is not None:
                 raise self.cleanup_error
             self.exit.set()
 
-    shard._agent_launcher = SimpleNamespace(start_agent=lambda spec: Process(spec.session_id))
+    shard._agent_launcher = SimpleNamespace(
+        start_agent=lambda spec, *, require_resource_release=False: Process(spec.session_id)
+    )
 
     async def encode(*_args, **_kwargs):
         return EncodedMessages(train_prompt_ids=[112], backend_prompt_ids=[112])
@@ -128,7 +132,7 @@ async def harness(*, mode="train", **overrides):
         tokenizer=SimpleNamespace(decode=lambda ids, **_kw: "".join(chr(i) for i in ids)),
         generate=generate,
         abort_request=AsyncMock(),
-        close_session=AsyncMock(return_value=True),
+        release_routing_key=AsyncMock(return_value=True),
         shutdown=AsyncMock(),
     )
 
@@ -193,7 +197,83 @@ async def harness(*, mode="train", **overrides):
         await shard._trajectory_recorder.aclose()
 
 
-async def test_unconfirmed_session_close_keeps_owner_and_retries_without_blocking_exports(monkeypatch):
+@pytest.mark.parametrize(
+    ("model_type", "tokenizer_ids", "tokens", "expected"),
+    [
+        ("minimax_m3_vl", {"eos_token": "[e~[", "eos_token_id": 200020}, [97, 200020], "a"),
+        ("qwen3", {"eos_token_id": 1, "eos_token_ids": [1, 2]}, [1, 97, 2], "<eos>a<end>"),
+        ("qwen3", {"eos_token_id": 1}, [1], "<eos>"),
+        ("minimax_m3_vl", {"eos_token_id": 1}, [1], "<eos>"),
+        ("minimax_m3_vl", {"eos_token_id": 1, "additional_stop_token_ids": [3]}, [97, 3], "a</tool_call>"),
+    ],
+)
+async def test_template_response_preserves_sampled_tokens_and_replay(model_type, tokenizer_ids, tokens, expected):
+    from relax.utils.model_assets import get_model_assets
+
+    async with harness(rollout_stop_token_ids=[3]) as h:
+        backend = h.shard._generation_backend
+        backend.template_adapter = getattr(get_model_assets(model_type), "AGENTIC_CHAT_TEMPLATE", None)
+        pieces = {1: "<eos>", 2: "<end>", 3: "</tool_call>", 97: "a", 112: "p", 200020: "[e~["}
+        backend.tokenizer = SimpleNamespace(
+            **tokenizer_ids,
+            decode=lambda ids, **kwargs: "".join(pieces[i] for i in ids),
+        )
+        logprobs = [-0.1, -0.2, -0.3][: len(tokens)]
+        backend.generate = AsyncMock(
+            return_value=BackendGenerateResult(tokens.copy(), logprobs.copy(), "stop", {"prompt_tokens": 1}, 0.01)
+        )
+        stream = await h.prepare()
+        session = next(iter(h.shard._groups[stream.group_id].sessions))
+        await h.runtime.resume_generation(0)
+        await h.runtime.lease_group(stream, 0)
+        response = await h.chat(session)
+        assert response["message"]["content"] == expected
+        assert response["usage"]["completion_tokens"] == len(tokens)
+        history = [{"role": "user", "content": "p"}, response["message"]]
+        replay = service_module._normalized_chat_request({"messages": history})
+        output = service_module._responses_response_payload(response, {})["output"]
+        continued = service_module._normalized_responses_request(
+            {"input": [history[0], *output, {"role": "user", "content": "next"}]}
+        )
+        assert continued["messages"][:-1] == replay["messages"]
+        records = SessionOutput.from_payload({"name": "main", "messages": replay["messages"]}).records
+        export = h.shard._build_session_export_transport(
+            session=session, reward=None, metadata={}, output_records=records, finalize_events={}
+        )
+        sample = export.exports[0]["sample_payload"]
+        assert sample["tokens"][-len(tokens) :].tolist() == tokens
+        assert sample["loss_mask"].tolist() == [1] * len(tokens)
+        assert sample["rollout_log_probs"] == pytest.approx(logprobs)
+
+
+async def test_supervisor_spawn_eagain_retries_once_and_retires_the_group(tmp_path, monkeypatch):
+    # Run the real launcher protocol and process cleanup. Only the OS spawn fails.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ipc, "ensure_local_launcher_daemon", lambda: "launcher.sock")
+    spawn = AsyncMock(side_effect=BlockingIOError(errno.EAGAIN, "supervisor spawn unavailable"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(service_module, "_RESOURCE_CLEANUP_TIMEOUT_S", 1.0)
+    async with await asyncio.start_unix_server(ipc._handle_launcher_client, path="launcher.sock"):
+        async with harness(
+            fully_async=True, n_samples_per_prompt=1, agent_env=["AGENT_REQUIRE_RESOURCE_RELEASE=1"]
+        ) as h:
+            h.shard._closed = False
+            h.shard._lora_runtime = None
+            h.shard._resource_release_receipts = {}
+            h.shard._agent_launcher = ipc.ManagedAgentLauncher(
+                ipc.ManagedCommandAppSpec(command="unused", cwd=str(tmp_path)), base_url=""
+            )
+            stream = await h.runtime.prepare_group(GroupInput("g", [Sample(prompt="p", index=0)]))
+            group = h.shard._groups[stream.group_id]
+            assert group.requires_resource_release
+            assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
+            await eventually(lambda: stream.group_id not in h.shard._groups)
+            assert spawn.await_count == 2
+            assert group.resource_released_session_ids == {stream.session_results[0].session_id}
+            assert h.runtime.collect_infra_failure_metrics()["agentic/recovery/infra_failed_groups"] == 1
+
+
+async def test_unconfirmed_routing_release_keeps_owner_and_retries_without_blocking_exports(monkeypatch):
     monkeypatch.setattr(service_module, "_BACKEND_CLEANUP_RETRY_SECONDS", 0.01, raising=False)
     async with harness() as h:
         stream = await h.prepare()
@@ -208,12 +288,13 @@ async def test_unconfirmed_session_close_keeps_owner_and_retries_without_blockin
                 return True
             attempts += 1
             if attempts == 1:
-                return False
+                raise RuntimeError("routing seal unavailable")
             retried.set()
             await allow_ack.wait()
             return True
 
-        h.shard._generation_backend.close_session = close
+        h.shard.args.router_decode_policy = "session_least_load"
+        h.shard._generation_backend.release_routing_key = close
         try:
             await h.runtime.resume_generation(0)
             await h.runtime.lease_group(stream, 0)
@@ -301,7 +382,8 @@ async def test_export_and_group_capacity_do_not_wait_for_cleanup(cleanup_failure
             if cleanup_failure:
                 process.cleanup_error = OSError("process cleanup unavailable")
             process.exit.set()
-        h.shard._generation_backend.close_session = AsyncMock(side_effect=OSError("cleanup unavailable"))
+        h.shard.args.router_decode_policy = "session_least_load"
+        h.shard._generation_backend.release_routing_key = AsyncMock(side_effect=OSError("cleanup unavailable"))
         group = await asyncio.wait_for(h.runtime.collect_group(stream), 3)
         assert len(group.sessions) == 2 and h.runtime.resident_group_count == 0
         replacement = await asyncio.wait_for(h.prepare("replacement"), 3)
@@ -417,6 +499,8 @@ async def test_first_ir_timeout_drops_group_and_releases_capacity(monkeypatch, m
         assert h.runtime.resident_group_count == 0
         # Group capacity is released before the shard finishes discarding sibling sessions.
         await eventually(lambda: not h.shard._session_records)
+        await eventually(lambda: all(session.result_cell.terminal for session in sessions))
+        assert all(not h.processes[session.session_id].cleanup.is_set() for session in sessions)
         metrics = await h.runtime.collect_first_request_metrics()
         assert metrics["agentic/startup/first_ir_timeout_count"] >= 1
         assert metrics["agentic/startup/first_ir_waiting_count"] == 0
@@ -426,7 +510,7 @@ async def test_first_ir_timeout_drops_group_and_releases_capacity(monkeypatch, m
 
 async def test_first_request_metrics_follow_actual_ir_registration_and_keep_pending_across_steps(monkeypatch):
     now = 100.0
-    async with harness(agentic_session_lifecycle=False, agentic_program_admission=False) as h:
+    async with harness(agentic_program_admission=False) as h:
         h.shard._first_request_metrics = FirstRequestMetrics(clock=lambda: now)
         stream = await h.prepare()
         sessions = tuple(h.shard._groups[stream.group_id].sessions)
@@ -482,7 +566,7 @@ async def test_drop_before_first_ir_does_not_publish_again_on_late_event():
 
 
 async def test_lost_startup_rpc_reply_does_not_advance_runtime_cursor():
-    async with harness(agentic_session_lifecycle=False, agentic_program_admission=False) as h:
+    async with harness(agentic_program_admission=False) as h:
         stream = await h.prepare()
         sessions = tuple(h.shard._groups[stream.group_id].sessions)
         await h.runtime.resume_generation(0)
@@ -539,3 +623,22 @@ async def test_eval_runtimes_share_shards_without_sharing_late_startup_observati
             assert (await other.collect_first_request_metrics())[prefix + "first_ir_waiting_count"] == 1
         finally:
             await other.shutdown()
+
+
+async def test_total_first_ir_deadline_also_bounds_a_pending_stage_waiter(monkeypatch):
+    monkeypatch.setattr(service_module, "_FIRST_IR_TIMEOUT_S", 0.03)
+    async with harness() as h:
+        stream = await h.prepare()
+        sessions = tuple(h.shard._groups[stream.group_id].sessions)
+
+        async def wait_for_first_ir(first_ir_ready, **_kwargs):
+            await first_ir_ready.wait()
+
+        for session in sessions:
+            h.processes[session.session_id].wait_for_first_ir = wait_for_first_ir
+        await h.runtime.lease_group(stream, 0)
+        assert await asyncio.wait_for(h.runtime.collect_group(stream), 2) is None
+        assert not h.runtime.resident_group_count
+        metrics = await h.runtime.collect_first_request_metrics()
+        assert metrics["agentic/startup/first_ir_timeout_count"] >= 1
+        assert metrics["agentic/startup/first_ir_waiting_count"] == 0

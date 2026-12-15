@@ -1,15 +1,16 @@
 # Replay Manager
 
-Replay Manager lets Megatron reuse the MoE expert routes and frozen visual embeddings that SGLang produced during rollout. The two built-in replay kinds are `moe` (R3) and `mm_embedding`. The diagram follows online **reference delivery** from one generation request to the training microbatch that consumes it. For offline reproduction of a training step, see [Trajectory Replay](./trajectory-replay.md).
+Replay Manager lets Megatron reuse the MoE expert routes (`moe`, R3), frozen visual embeddings (`mm_embedding`), and sampling masks (`sampling`, Sampling Replay) that SGLang records during rollout. The diagram traces one generation request to its training microbatch in online **reference mode**. To reproduce a training step offline, see [Trajectory Replay](./trajectory-replay.md).
 
 ## Architecture and ownership
 
 ```mermaid
 flowchart TB
-    S["SGLang capture<br/>MoE routes · post-merger visual embeddings"]
+    S["SGLang capture<br/>MoE routes · visual embeddings · sampling masks"]
     P["SGLangProducer<br/>publish immutable bodies, then return references"]
     S --> P
     P -->|references| N["Native rollout<br/>one request may return several rows"]
+    S -->|candidate IDs per response token| N
     P -->|references| A["Agentic Session<br/>accepted token spans and selected branches"]
     N --> W["Shared sample write<br/>put_rollout_batch / ReplayRegion.put"]
     A -->|selected exports and image leases| W
@@ -22,11 +23,13 @@ flowchart TB
         Q["Training partition<br/>sample fields and rollout_replay_refs"]
     end
     P -->|body blocks| B
+    W -->|sampling mask CSR blocks| B
     W -->|attach to partition, then enqueue| Q
     Q -->|sample references| C["MegatronConsumer"]
     B -->|leased reads| C
     C --> R["Local MoE layers<br/>route rows in microbatch token order"]
     C --> M["Input pipeline stage<br/>frozen visual outputs"]
+    C --> V["Actor output stage<br/>compute logprobs over the sampling mask"]
     K["ReplayKind registration<br/>QSA / DSA indexer · unimplemented"]
     K -. future capture adapter .-> P
     K -. future model binding .-> C
@@ -46,10 +49,30 @@ SGLang captures expert IDs by token and layer, and captures visual embeddings af
 | Hybrid | Prepare R3 for the scheduled microbatches. After merging sub-batches, rebind the visual inputs to the merged batch. |
 | Fully async | When the schedule fetches the actual microbatch, bind the routes for the current model chunk and the visual inputs where needed. MM has the PP restrictions below. |
 
+### Sampling Replay delivery
+
+With `--use-rollout-sampling-replay`, standard rollouts store the sampling mask for each response token in CSR format. The `ids` array (`int32`) holds the candidate token IDs, and `offsets` (`int64`) marks the range for each position. In reference mode, the rollout worker writes the CSR data to `ReplayRegion` in chunks of up to 1 MiB before enqueueing the sample. The queue carries only a reference to the mask in `rollout_replay_refs["sampling"]`. The same manifest can also contain `moe` references.
+
+Once dynamic batching determines the sample order within each microbatch, the Actor deduplicates the references, reads the corresponding blocks in batches, and reconstructs CPU CSR tensors in sample order. CPU prepack follows the same steps. The Critic does not request sampling masks. Replay Manager reclaims the blocks once the training partition and the last reader lease have been released.
+
+Sampling Replay uses the same default delivery policy as R3. Online Megatron training (colocated, hybrid, or fully async) defaults to reference mode with packed THD, static CP, SGLang `PP=1`, and combined 1F1B MoE overlap disabled. Set `RELAX_REPLAY_REFERENCES=0` to switch to full mode, where the queue carries `rollout_sampling_mask_ids` and `rollout_sampling_mask_offsets` directly. See [Sampling Replay](../examples/algorithms.md#sampling-replay) for sampling settings.
+
 ### How reference R3 differs from the original path
 
 1. **What travels with the sample.** The original SGLang rollout decoded the full route array into `Sample.rollout_routed_experts` and sent that field through the training queue. Reference R3 stores the immutable body separately. Multiple selected rows can refer to the same record, and each rank can read the rows for its own layers and token layout.
 2. **Who decides when to replay and release.** The original Megatron Actor reshaped the queued arrays and filled router replay state itself. The training schedule now chooses the binding point, while Replay Manager owns the readers and the lifetime of the underlying records. This also gives Agentic branch selection and uncertain queue writes explicit ownership rules. The full-tensor R3 delivery path remains available in compatible configurations.
+
+### Engine publication with P/D and attention DP
+
+Managed P/D engines publish R3 bodies directly to replay storage in reference mode. `routed_experts` in HTTP carries a versioned `replay_pd` manifest with at most three records; the router merges metadata without decoding, concatenating or re-encoding route arrays. P owns prompt rows and D owns only subsequent generated rows. The final prompt row is a separate P record so a zero-token completion can omit and reclaim it. One-token completions need no D body. `routed_experts_start_len` remains an absolute token offset, including resumed Agentic requests.
+
+Scheduler subprocesses use an authenticated metadata connection to the existing replay registry; they do not initialize independent Ray drivers. The registry handles socket and Ray requests on the same event loop, preserving ownership and cancellation ordering. Each scheduler shares one lazy connection across its publication threads; bodies continue to go directly through TQ. Lost replies are not automatically retried by this transport.
+
+Each attention-DP replica publishes on its response rank (`attn_tp_rank=0`, `attn_cp_rank=0`, `pp_rank=0`), including replicas whose global TP rank is nonzero. P and D can have different selected DP ranks. Capture collectives still execute on all participating ranks. Publication requires PP1; MM embedding replay remains unsupported with P/D.
+
+Both engines bind every record to the same unique wire RID. The receiver checks phase, row coverage, run/owner, record membership in that attempt and token digests before accepting the spans. Cancellation closes the attempt, reclaims delivered and unused records, and fences late seals. Scheduler aborts also drain writers in P bootstrap/inflight and D preallocation/transfer/retracted queues. Accepted references retain the existing Session, selected-output, training-partition and reader ownership rules.
+
+Deploy a router wheel whose `_relax_build.json` declares `pd_replay_manifest_v1`; older wheels with the same version number are insufficient. The managed router checks this capability before startup. See the [router build guide](../../../docker/patch/sglang-router/README.md). External/unpatched engines and explicit full delivery retain the native array path.
 
 ### Extension point for QSA and DSA indexer replay
 

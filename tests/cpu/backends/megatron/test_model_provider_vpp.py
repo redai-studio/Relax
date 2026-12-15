@@ -111,6 +111,8 @@ def _install_fake_megatron(monkeypatch, provider=None):
         pass
 
     class _FakeAutoBridge:
+        hf_pretrained = SimpleNamespace(config=SimpleNamespace(model_type="test"))
+
         @classmethod
         def from_hf_pretrained(cls, *args, **kwargs):
             return cls()
@@ -189,10 +191,13 @@ def _load_model_provider(monkeypatch, provider=None):
 def _bridge_args(**overrides):
     values = {
         "megatron_to_hf_mode": "bridge",
+        "custom_megatron_before_train_step_hook_path": None,
+        "allgather_cp": False,
         "sft_chunked_logits": False,
         "sft_async_prepack": False,
         "qwen38_sft_mok_packing": False,
         "task_type": "causal_lm",
+        "loss_type": "policy_loss",
         "hf_checkpoint": "fake-hf",
         "attention_backend": "flash",
         "tensor_model_parallel_size": 2,
@@ -246,6 +251,25 @@ def _bridge_args(**overrides):
     return SimpleNamespace(**values)
 
 
+def test_selected_minimax_propagates_bridge_import_failure(monkeypatch):
+    from relax import models
+
+    module, provider = _load_model_provider(monkeypatch)
+    from megatron.bridge import AutoBridge
+
+    error = ImportError("missing MiniMax Bridge module")
+    monkeypatch.setattr(models, "_MINIMAX_IMPORT_ERROR", error)
+    AutoBridge.hf_pretrained.config.model_type = "minimax_m3_vl"
+
+    with pytest.raises(ImportError, match="Failed to register the Relax MiniMax Bridge") as caught:
+        module.get_model_provider_func(_bridge_args())
+    assert caught.value.__cause__ is error
+
+    AutoBridge.hf_pretrained.config.model_type = "test"
+    model_provider = module.get_model_provider_func(_bridge_args())
+    assert model_provider() is provider.model
+
+
 def test_bridge_provider_receives_virtual_pipeline_size(monkeypatch):
     module, provider = _load_model_provider(monkeypatch)
 
@@ -277,6 +301,39 @@ def test_bridge_swiglu_fusion(monkeypatch, provider_overrides, fusion_flag, expe
     module, provider = _load_model_provider(monkeypatch, provider)
     module.get_model_provider_func(_bridge_args(bias_swiglu_fusion=fusion_flag))
     assert provider.bias_activation_fusion is expected
+
+
+def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypatch):
+    class GLM53FlashModelProvider(_FakeProvider):
+        vision_dp_when_tp = False
+
+    provider = GLM53FlashModelProvider()
+    provider.num_layers = 90
+    provider.hybrid_layer_pattern = "K-" * 3 + "DE" * 42
+    provider.moe_layer_freq = [0, 0] * 3 + [0, 1] * 42
+    provider.mtp_num_layers = 1
+    provider.mtp_hybrid_override_pattern = "DE"
+    provider.mtp_use_repeated_layer = True
+    module, _ = _load_model_provider(monkeypatch, provider)
+
+    args = _bridge_args(
+        loss_type="sft",
+        num_layers=45,
+        moe_layer_freq=[0] * 3 + [1] * 42,
+        qkv_format="thd",
+        hybrid_layer_pattern=None,
+        dynamic_context_parallel=False,
+        enable_mtp_training=False,
+    )
+    module.get_model_provider_func(args)
+
+    assert provider.finalized
+    assert args.hybrid_layer_pattern == provider.hybrid_layer_pattern
+    assert provider.num_layers == len(provider.moe_layer_freq) == 90
+    assert provider.moe_layer_freq[-2:] == [0, 1]
+    assert provider.mtp_num_layers is None
+    assert provider.mtp_hybrid_override_pattern is None
+    assert not provider.mtp_use_repeated_layer
 
 
 @pytest.mark.parametrize("inherited_backend", ["none", "cudnn"])
@@ -937,14 +994,44 @@ def test_bridge_provider_preserves_native_offload_policy(monkeypatch, distribute
 
 
 def test_bridge_distributed_model_uses_megatron_fsdp(monkeypatch):
-    module, provider = _load_model_provider(monkeypatch)
+    training = pytest.importorskip("megatron.training.training")
+    arguments = pytest.importorskip("megatron.training.arguments")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train",
+            "--use-megatron-fsdp",
+            "--use-precision-aware-optimizer",
+            "--data-parallel-sharding-strategy",
+            "optim_grads_params",
+        ],
+    )
+    args = arguments.parse_args()
+    vars(args).update(
+        vars(
+            _bridge_args(
+                use_megatron_fsdp=True,
+                use_cpu_initialization=False,
+                init_model_with_meta_device=False,
+            )
+        )
+    )
 
-    model = module.get_bridge_distributed_model(_bridge_args(use_megatron_fsdp=True), role="actor")
+    module, provider = _load_model_provider(monkeypatch)
+    # Stub model allocation, but pass the installed Core configuration helper through unchanged.
+    monkeypatch.setattr(
+        sys.modules["megatron.training.training"], "get_megatron_ddp_config", training.get_megatron_ddp_config
+    )
+    model = module.get_bridge_distributed_model(args, role="actor")
 
     assert len(model) == 1
     assert len(provider.pre_wrap_hooks) == 1
-    ddp_config = sys.modules["megatron.training.training"].get_megatron_ddp_config.return_value
-    assert provider.distributed_calls[0]["ddp_config"] is ddp_config
+    ddp_config = provider.distributed_calls[0]["ddp_config"]
+    assert isinstance(ddp_config, training.DistributedDataParallelConfig)
+    assert ddp_config.use_megatron_fsdp
+    assert ddp_config.megatron_fsdp_use_decoupled_grad
+    assert ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
     assert provider.distributed_calls == [
         {
             "wrap_with_ddp": True,
@@ -1227,6 +1314,7 @@ def test_bridge_ddp_preserves_task_head_lora_freeze_order(monkeypatch):
         ({"megatron_to_hf_mode": "raw"}, "bridge"),
         ({"custom_model_provider_path": "custom.provider"}, "custom-model-provider-path"),
         ({"lora_rank": 4}, "LoRA"),
+        ({"megatron_fsdp_version": 2}, "supports Megatron-FSDP v1"),
     ],
 )
 def test_bridge_fsdp_rejects_ignored_options_before_provider_creation(monkeypatch, overrides, match):

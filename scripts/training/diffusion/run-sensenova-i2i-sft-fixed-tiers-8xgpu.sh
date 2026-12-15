@@ -77,10 +77,10 @@ if os.environ["IMAGE_DP_TIER_RANK_ROTATION"] == "1":
 print(json.dumps(config))
 PY
 )
-EXTRA_ARGS=()
-if [[ -n "${LOAD_DIR:-}" ]]; then EXTRA_ARGS+=(--load "$LOAD_DIR"); fi
+CKPT_ARGS=()
+if [[ -n "${LOAD_DIR:-}" ]]; then CKPT_ARGS+=(--load "$LOAD_DIR"); fi
 if [[ -n "${SAVE_DIR:-}" ]]; then
-    EXTRA_ARGS+=(--save "$SAVE_DIR" --save-interval "${SAVE_INTERVAL:-5}")
+    CKPT_ARGS+=(--save "$SAVE_DIR" --save-interval "${SAVE_INTERVAL:-5}")
 fi
 SUBMIT_ARGS=(--no-wait --address "${RAY_DASHBOARD_ADDRESS:-http://127.0.0.1:8265}")
 if [[ -n "${JOB_ID:-}" ]]; then SUBMIT_ARGS+=(--submission-id "$JOB_ID"); fi
@@ -89,17 +89,66 @@ DRIVER_ENV=()
 # Set external import paths on the driver, not in submission runtime_env: train
 # merges PYTHONPATH into its own actor runtime_env and Ray rejects conflicting keys.
 if [[ -n "${DRIVER_PYTHONPATH:-}" ]]; then DRIVER_ENV=(env "PYTHONPATH=$DRIVER_PYTHONPATH"); fi
+MODEL_ARGS=(
+    --train-backend fsdp
+    --model-path "$MODEL_PATH"
+)
+
+RESOURCE_ARGS=(
+    --resource "{\"actor\": [1, $GPUS], \"sft\": [1, 0]}"
+    --actor-num-nodes "$ACTOR_NODES"
+    --actor-num-gpus-per-node "$GPUS_PER_NODE"
+    --num-gpus-per-node "$GPUS_PER_NODE"
+)
+
+SFT_ARGS=(
+    --loss-type sft
+    --generation-task i2i
+    --prompt-data "$METADATA_PATH"
+    --i2i-sft-config "$I2I_CONFIG"
+    --global-batch-size "$GLOBAL_BATCH_SIZE"
+    --rollout-batch-size "$GLOBAL_BATCH_SIZE"
+    --n-samples-per-prompt 1
+    --num-rollout "$STEPS"
+)
+
+LORA_ARGS=(
+    --lora-rank "$LORA_RANK"
+    --lora-alpha "$LORA_RANK"
+)
+
+FSDP_ARGS=(
+    --fsdp-trainable-mode "$MODE"
+    --fsdp-master-dtype fp32
+)
+
+PERF_ARGS=(
+    --micro-batch-size 1
+)
+
+OPTIMIZER_ARGS=(
+    --lr "$LR"
+    --lr-warmup-iters 200
+    --weight-decay 0.01
+    --adam-beta1 0.9
+    --adam-beta2 0.999
+    --adam-eps 1e-8
+    --clip-grad 1.0
+)
+
+MISC_ARGS=(
+    --seed "$SEED"
+)
+
 ray job submit "${SUBMIT_ARGS[@]}" --runtime-env-json "${RUNTIME_ENV_JSON:-"{}"}" -- \
     "${DRIVER_ENV[@]}" python3 -m relax.entrypoints.train \
-    --train-backend fsdp --loss-type sft --generation-task i2i \
-    --model-path "$MODEL_PATH" --prompt-data "$METADATA_PATH" --i2i-sft-config "$I2I_CONFIG" \
-    --resource "{\"actor\": [1, $GPUS], \"sft\": [1, 0]}" \
-    --actor-num-nodes "$ACTOR_NODES" --actor-num-gpus-per-node "$GPUS_PER_NODE" \
-    --num-gpus-per-node "$GPUS_PER_NODE" \
-    --fsdp-trainable-mode "$MODE" --fsdp-master-dtype fp32 \
-    --lora-rank "$LORA_RANK" --lora-alpha "$LORA_RANK" \
-    --micro-batch-size 1 --global-batch-size "$GLOBAL_BATCH_SIZE" --rollout-batch-size "$GLOBAL_BATCH_SIZE" \
-    --n-samples-per-prompt 1 --num-rollout "$STEPS" --seed "$SEED" \
-    --lr "$LR" --lr-warmup-iters 200 --weight-decay 0.01 \
-    --adam-beta1 0.9 --adam-beta2 0.999 --adam-eps 1e-8 --clip-grad 1.0 \
-    "${EXTRA_ARGS[@]}" "$@"
+    "${MODEL_ARGS[@]}" \
+    "${RESOURCE_ARGS[@]}" \
+    "${SFT_ARGS[@]}" \
+    "${LORA_ARGS[@]}" \
+    "${FSDP_ARGS[@]}" \
+    "${PERF_ARGS[@]}" \
+    "${OPTIMIZER_ARGS[@]}" \
+    "${MISC_ARGS[@]}" \
+    "${CKPT_ARGS[@]}" \
+    "$@"

@@ -13,6 +13,7 @@ from relax.utils.logging_utils import get_logger
 from relax.utils.model_assets import iter_model_assets, load_model_assets
 from relax.utils.training.gemma4_flops import estimate_gemma4_flops
 from relax.utils.training.kimi_k3_flops import estimate_kimi_k3_flops
+from relax.utils.training.minimax_m3_flops import estimate_minimax_m3_flops
 from relax.utils.training.qwen38_flops import _estimate_qwen38_flops
 
 
@@ -488,9 +489,12 @@ def _estimate_fallback_flops(config, tokens_sum, batch_seqlens, delta_time):
     """Fallback for unknown model types using standard dense transformer
     formula."""
     text_config = config.text_config if hasattr(config, "text_config") else config
-    # Heterogeneous configs reject global attention dimensions. A dense
-    # estimate would also misrepresent their per-layer attention/MoE costs.
-    if getattr(text_config, "per_layer_config", None) is not None:
+    # A dense estimate would misrepresent heterogeneous per-layer attention
+    # or the GLM Flash KDA/DSA decoder.
+    if getattr(text_config, "per_layer_config", None) is not None or getattr(config, "model_type", None) in (
+        "glm5_next",
+        "glm5_next_text",
+    ):
         return float("nan")
     required = ("hidden_size", "vocab_size", "num_hidden_layers", "num_attention_heads", "intermediate_size")
     if not all(hasattr(text_config, attr) for attr in required):
@@ -525,6 +529,7 @@ _ESTIMATE_FUNC = {
     "gemma4_text": estimate_gemma4_flops,
     "kimi_k3": estimate_kimi_k3_flops,
     "kimi_k31": estimate_kimi_k3_flops,
+    "minimax_m3_vl": estimate_minimax_m3_flops,
     # Dense transformers (SwiGLU + GQA)
     "qwen2": _estimate_qwen2_flops,
     "qwen3": _estimate_qwen2_flops,
@@ -596,7 +601,7 @@ class FlopsCounter:
         if hasattr(config, "model_type") and config.model_type not in _ESTIMATE_FUNC:
             logger.warning(
                 "Unsupported model_type '%s' for FLOPS estimation — falling back to dense transformer formula. "
-                "Heterogeneous per-layer configs omit FLOPS/MFU. Supported: %s.",
+                "Heterogeneous per-layer configs and GLM Flash omit FLOPS/MFU. Supported: %s.",
                 config.model_type,
                 list(_ESTIMATE_FUNC.keys()),
             )

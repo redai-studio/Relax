@@ -86,6 +86,33 @@ class SessionObservation:
     calls: dict[str, dict[str, Any]] = field(default_factory=dict)
     diagnostics: list[dict[str, Any]] = field(default_factory=list)
 
+    @best_effort
+    def finish_process(self, process: Any) -> None:
+        self.active_ms += getattr(process, "active_ms", 0.0)
+        self.log_ref = getattr(process, "observation_log_ref", None)
+
+    @best_effort
+    def begin_retry(self, attempt_id: str, replacement_id: str) -> None:
+        """Keep the driver's open stage and the calls from the retired
+        process."""
+        if self.failure is not None:
+            code, category, reason = self.failure
+            self.diagnostics.append(
+                {
+                    "reason_code": code,
+                    "category": category,
+                    "reason": reason,
+                    "attempt_session_id": attempt_id,
+                    "replacement_session_id": replacement_id,
+                    "log_ref": self.log_ref,
+                }
+            )
+        self.failure = None
+        self.log_ref = None
+        for call in self.calls.values():
+            if call["finished_at"] is None:
+                self.finish_call(call["request_id"], "cancelled", reason_code="session_retried")
+
     def begin_call(self, request_id: str) -> None:
         if request_id in self.calls:
             return
@@ -305,6 +332,7 @@ class ShardTrajectoryRecorder:
         sample_export_id: int,
         metadata: dict[str, Any],
         export_name: Optional[str],
+        result_session_id: str | None = None,
         group_id: Optional[str] = None,
         rollout_mode: Optional[str] = None,
     ) -> None:
@@ -322,6 +350,7 @@ class ShardTrajectoryRecorder:
             media: dict[str, str] = {}
             record = build_trajectory_record(
                 forest=forest,
+                result_session_id=result_session_id,
                 state_hash=state_hash,
                 sample_export_id=sample_export_id,
                 metadata=metadata,
@@ -398,6 +427,7 @@ def build_trajectory_record(
     metadata: dict[str, Any],
     export_name: Optional[str],
     config: AgenticObsConfig,
+    result_session_id: str | None = None,
     media_sink: Optional[dict[str, str]] = None,
     group_id: Optional[str] = None,
     rollout_mode: Optional[str] = None,
@@ -432,7 +462,7 @@ def build_trajectory_record(
 
     return ExportTrajectoryRecord(
         sample_export_id=sample_export_id,
-        session_id=forest.session_id,
+        session_id=result_session_id or forest.session_id,
         export_name=export_name,
         group_index=forest.group_index,
         index=forest.index,

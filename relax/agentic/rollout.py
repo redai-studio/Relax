@@ -49,9 +49,11 @@ from relax.distributed.replay_manager import replay_data_manager
 from relax.distributed.replay_manager.producer import PendingSampleWrite
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
+from relax.utils import tracking_utils
 from relax.utils.agentic_obs import agentic_obs_enabled
+from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics
 from relax.utils.logging_utils import get_logger
-from relax.utils.metrics.metric_utils import finalize_rollout_explicit_metric_values
+from relax.utils.metrics.metric_utils import compute_rollout_step, finalize_rollout_explicit_metric_values
 from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
 from relax.utils.tq.lifecycle import clear_training_partition, training_partition_steps
 from relax.utils.training.eval_config import EvalDatasetConfig
@@ -278,6 +280,8 @@ class AgenticResidentPipeline:
         self.transfer_domain = transfer_domain
         self._data_system_client = data_system_client
         self._opd_manager = opd.OpdManager(args) if opd.is_opd_enabled(args) else None
+        # Resident tasks inherit this collector and can finish between steps.
+        self._genrm_metrics = GenRMMetrics()
 
         self._changed = asyncio.Event()
         self.prepare_domain.set_progress_callback(self._changed.set)
@@ -343,7 +347,8 @@ class AgenticResidentPipeline:
             self.prepare_domain.open_step(
                 prelaunch_next_step=self.args.agentic_prelaunch and rollout_id + 1 < self.args.num_rollout
             )
-            output = await self._run_rollout_step(context)
+            with collect_genrm_metrics(self._genrm_metrics):
+                output = await self._run_rollout_step(context)
             self._finish_step_progress(context)
             step_progress_finished = True
 
@@ -353,11 +358,13 @@ class AgenticResidentPipeline:
                 metrics.update(self._scheduler_metrics())
             metrics.update(_aggregate_agentic_timing(samples))
             metrics.update(self.reward_domain.collect_metrics())
+            metrics.update(self._genrm_metrics.metrics(reset=True))
             metrics.update(await self.runtime_domain.collect_first_request_metrics())
+            metrics.update(self.runtime_domain.collect_infra_failure_metrics())
             metrics["rollout/groups_delivered"] = len(output.samples)
             if self.runtime_domain.teacher_routing_enabled:
                 metrics.update(self._opd_manager.response_stats.metrics())
-            if self.args.agentic_program_admission or getattr(self.args, "agentic_session_lifecycle", False):
+            if self.args.agentic_program_admission:
                 metrics.update(await self.runtime_domain.collect_agentic_kv_metrics())
             for key, value in _collect_agentic_metadata_metrics(samples).items():
                 metrics.setdefault(key, value)
@@ -404,6 +411,8 @@ class AgenticResidentPipeline:
             context.terminal_recorded = True
             await self._record_rollout(context, status="completed", groups_finalized=True)
         except BaseException as error:
+            if isinstance(error, Exception) and not step_progress_finished:
+                self._report_aborted_step_recovery_metrics(rollout_id)
             if not context.terminal_recorded:
                 context.terminal_recorded = True
                 await self._record_rollout(
@@ -420,6 +429,20 @@ class AgenticResidentPipeline:
                 await stop_sglang_profile(self.args, rollout_id)
         self._active_step = None
         return output
+
+    def _report_aborted_step_recovery_metrics(self, rollout_id: int) -> None:
+        """Flush failure counts when rollout exits before its normal metrics
+        report."""
+        try:
+            metrics = self.runtime_domain.collect_infra_failure_metrics()
+            if not metrics.get("agentic/recovery/infra_failed_groups"):
+                return
+            step = compute_rollout_step(self.args, rollout_id)
+            metrics["rollout/step"] = step
+            tracking_utils.log(self.args, metrics, step_key="rollout/step")
+            tracking_utils.flush_metrics(self.args, step)
+        except Exception:
+            logger.exception("Failed to report recovery metrics for aborted rollout %s", rollout_id)
 
     async def _record_rollout(
         self,
@@ -1333,6 +1356,7 @@ def _aggregate_agentic_timing(samples: list[Sample]) -> dict[str, float]:
 
 def _collect_agentic_metadata_metrics(samples: list[Sample]) -> dict[str, float]:
     metric_values: dict[str, list[float]] = {}
+    outcome_sessions: set[str] = set()
     for sample in samples:
         for key, value in sample.metadata.items():
             if (
@@ -1342,6 +1366,12 @@ def _collect_agentic_metadata_metrics(samples: list[Sample]) -> dict[str, float]
                 and key not in _METADATA_METRIC_SKIP
                 and isinstance(value, (int, float))
             ):
+                # Session outcomes are shared by all of its exported contexts.
+                # Other metadata keeps its existing per-export aggregation.
+                if key == "outcome_reward" and sample.session_id is not None:
+                    if sample.session_id in outcome_sessions:
+                        continue
+                    outcome_sessions.add(sample.session_id)
                 metric_values.setdefault(key, []).append(float(value))
     return finalize_rollout_explicit_metric_values(metric_values)
 
@@ -1392,7 +1422,7 @@ def _build_eval_samples(
 
     resources = load_agentic_compiler_resources(args)
     try:
-        custom_prompt_path = getattr(args, "custom_prompt_path", None)
+        custom_prompt_path = args.custom_prompt_path
         custom_prompt_func = load_function(custom_prompt_path) if custom_prompt_path else None
         dataset = Dataset(
             path=dataset_cfg.path,

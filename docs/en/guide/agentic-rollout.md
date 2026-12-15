@@ -786,8 +786,8 @@ Fully async retention does not require every carried session to follow this exac
 
 #### KV Scheduling
 
-Program-aware admission can delay backend attempts based on predicted KV use. Session lifecycle can release Session
-radix-cache entries when a session ends. See [Agentic KV Scheduling](./agentic-kv-scheduling.md).
+Program-aware admission can delay backend attempts based on predicted KV use. See
+[Agentic KV Scheduling](./agentic-kv-scheduling.md).
 
 ## Operations and Troubleshooting
 

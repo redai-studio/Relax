@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from .codecs import replay_codec
 from .config import rollout_kinds
-from .ref_data import FIELDS, REFERENCE_FIELD, ReplayRef, publisher_holds, token_digest
+from .ref_data import FIELDS, REFERENCE_FIELD, ReplayRef, publisher_holds, sampling_digest, token_digest
 
 
 if TYPE_CHECKING:
@@ -127,6 +127,26 @@ class Producer:
         )
 
     def _publish_response(self, values: Any, *, kind: str, tokens: list[int], codec: str = "int32") -> dict:
+        return self._publish_array(values, kind, codec, lambda pub: pub.finish(tokens))
+
+    def publish_sampling_batch(self, samples: Sequence[Any]) -> None:
+        for sample in samples:
+            ref = self.publish_sampling(sample)
+            sample.rollout_replay_refs = {**(sample.rollout_replay_refs or {}), "sampling": ref}
+            self.manager.native_route_owners[ref["record"]] = sample
+
+    def publish_sampling(self, sample: Any) -> dict:
+        from .sampling import pack
+
+        words = pack(sample.rollout_sampling_mask)
+        return self._publish_array(
+            words.reshape(-1, 1, 1),
+            "sampling",
+            "int32",
+            lambda pub: pub.finish_sampling(sample.tokens, sample.response_length),
+        )
+
+    def _publish_array(self, values: Any, kind: str, codec: str, finish: Callable) -> dict:
         import numpy as np
 
         publication = self.begin(kind=kind, layers=values.shape[1], topk=values.shape[2], codec=codec)
@@ -136,7 +156,7 @@ class Producer:
                 publication.append(
                     stop - start, lambda layer: np.array(values[start:stop, layer], copy=True, order="C")
                 )
-            return publication.finish(tokens).to_dict()
+            return finish(publication).to_dict()
         except BaseException as error:
             try:
                 publication.abort()
@@ -144,11 +164,13 @@ class Producer:
                 error.add_note(f"Replay ingress cleanup failed: {cleanup!r}")
             raise
 
-    def build_tq_fields(self, samples: Sequence[Any]) -> dict[str, Any]:
+    def build_tq_fields(self, samples: Sequence[Any], *, model_args: Any = None) -> dict[str, Any]:
         self.manager._ensure_open()
         if not samples or (self.manager.uses_references and not self.kinds):
             return {}
-        result = self.manager.build_tq_fields(samples, required_fields=frozenset(FIELDS[kind] for kind in self.kinds))
+        result = self.manager.build_tq_fields(
+            samples, required_fields=frozenset(FIELDS[kind] for kind in self.kinds), model_args=model_args
+        )
         if self.manager.uses_references:
             for refs in result[REFERENCE_FIELD]:
                 if not self.kinds.issubset(refs):
@@ -272,7 +294,10 @@ class ProducerPublication:
         self.store, self.writer = store, writer
         self.kind, self.layers, self.topk = kind, layers, topk
         self.codec = codec
-        self.chunk_rows = min(store.chunk_rows, writer.capacity_bytes // (topk * replay_codec(codec).element_bytes))
+        row_bytes = topk * replay_codec(codec).element_bytes
+        # CSR rows are single words; size their chunks in bytes instead of token rows.
+        chunk_rows = (1 << 20) // row_bytes if kind == "sampling" else store.chunk_rows
+        self.chunk_rows = min(chunk_rows, writer.capacity_bytes // row_bytes)
         if not self.chunk_rows:
             raise BufferError("One replay row exceeds publication budget")
         self.record = new_data_id() if record is None else record
@@ -311,7 +336,9 @@ class ProducerPublication:
                 pending.append(future)
         self._futures = pending
         codec = replay_codec(self.codec)
-        snapshot_dtype = np.dtype(np.uint8 if self.codec in {"bf16-raw-v1", "uint8"} else np.int32)
+        snapshot_dtype = np.dtype(
+            {"bf16-raw-v1": np.uint8, "uint8": np.uint8, "int16": np.int16}.get(self.codec, np.int32)
+        )
         if codec.encoded:
             codec.validate_width(encoded_width)
             row_bytes = encoded_width * snapshot_dtype.itemsize
@@ -322,18 +349,20 @@ class ProducerPublication:
 
         def snapshot(layer: int) -> Any:
             values = snapshot_layer(layer)
-            if self.codec == "uint8":
+            if self.codec in {"uint8", "int16"}:
+                label = "Uint8" if self.codec == "uint8" else "Int16"
                 if (
                     not isinstance(values, np.ndarray)
-                    or values.dtype not in (np.uint8, np.int32, np.int64)
+                    or values.dtype not in (np.uint8, np.int16, np.int32, np.int64)
                     or values.shape != (count, snapshot_columns)
                 ):
-                    raise ValueError("Uint8 MoE replay requires an integer routing snapshot")
-                # These are bounded, completed CPU snapshots. Never narrow GPU
-                # tensors or silently wrap negative / >255 expert indices.
-                if values.min() < 0 or values.max() > 255:
-                    raise ValueError("Uint8 MoE replay expert indices must be in [0, 255]")
-                return values.astype(np.uint8, order="C", copy=True)
+                    raise ValueError(f"{label} MoE replay requires an integer routing snapshot")
+                # Narrow completed CPU snapshots only after checking the full
+                # range. Never wrap a negative or overflowing expert index.
+                maximum = np.iinfo(snapshot_dtype).max
+                if values.min() < 0 or values.max() > maximum:
+                    raise ValueError(f"{label} MoE replay expert indices must be in [0, {maximum}]")
+                return values.astype(snapshot_dtype, order="C", copy=True)
             if (
                 not isinstance(values, np.ndarray)
                 or values.dtype != snapshot_dtype
@@ -346,7 +375,7 @@ class ProducerPublication:
         # Admission still happens before snapshots; packing runs on the writer.
         batch_budget = (
             min(self.writer.capacity_bytes, 1 << 20)
-            if self.codec in {"int32", "uint8"}
+            if self.codec in {"int32", "uint8", "int16"}
             else self.writer.capacity_bytes
         )
         layers_per_batch = max(1, batch_budget // layer_bytes)
@@ -380,6 +409,9 @@ class ProducerPublication:
         if self._sealed or self.rows != len(tokens) - 1:
             raise ValueError("Replay publication does not cover the finalized request")
         return self._finish_with_digest(token_digest(tokens), attempt)
+
+    def finish_sampling(self, tokens: list[int], response_length: int) -> ReplayRef:
+        return self._finish_with_digest(sampling_digest(tokens, response_length), None).result()
 
     def finish_media(self, image_hash: str) -> ReplayRef:
         """Seal media coordinates with their hash, not generated token

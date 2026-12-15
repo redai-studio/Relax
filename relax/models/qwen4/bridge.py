@@ -1,17 +1,18 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from copy import copy
-from types import SimpleNamespace
+from dataclasses import replace
 
 import torch
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.models.conversion.param_mapping import ColumnParallelMapping
+from megatron.bridge.models.conversion.peft_bridge import AdapterWeight, AdapterWeightConversionTask
 from megatron.bridge.models.qwen.qwen4_exp_vl_bridge import Qwen3VLModel, Qwen4ExpVLBridge, Qwen4ExpVLMoEModelProvider
 from megatron.bridge.utils.common_utils import extract_expert_number_from_param
 from transformers import AutoConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 
-# Transformers 5.16 in the training image only registers the experimental schema.
+# Transformers 5.16 and 5.23 only register the experimental schema.
 # Drop these aliases once all supported images register qwen4_moe natively.
 if "qwen4_moe" not in CONFIG_MAPPING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import (
@@ -29,6 +30,7 @@ if "qwen4_moe" not in CONFIG_MAPPING:
     class Qwen4MoeConfig(Qwen4ExpConfig):
         model_type = "qwen4_moe"
         sub_configs = {"text_config": Qwen4MoeTextConfig, "vision_config": Qwen4MoeVisionConfig}
+        sub_configs_defaults = sub_configs
 
     AutoConfig.register(Qwen4MoeConfig.model_type, Qwen4MoeConfig)
 
@@ -42,18 +44,23 @@ if "qwen4_moe" not in CONFIG_MAPPING:
 class Qwen4MoeVLBridge(Qwen4ExpVLBridge):
     """Reuse the shape-driven GDN/QSA, MoE, PLE and vision mappings."""
 
-    def provider_bridge(self, hf_pretrained) -> Qwen4ExpVLMoEModelProvider:
-        config = hf_pretrained.config
-        if "indexed_attention" in config.text_config.layer_types:
-            # Remove this translation once all supported Bridge providers accept indexed_attention.
-            config = copy(config)
-            config.text_config = copy(config.text_config)
-            config.text_config.layer_types = [
-                "qwen_sparse_attention" if kind == "indexed_attention" else kind
-                for kind in config.text_config.layer_types
-            ]
-            hf_pretrained = SimpleNamespace(config=config)
-        return super().provider_bridge(hf_pretrained)
+    def materialize_adapter_weights(self, adapter_tasks: list[AdapterWeightConversionTask]) -> list[AdapterWeight]:
+        adapters = super().materialize_adapter_weights(adapter_tasks)
+        for i, (task, adapter) in enumerate(zip(adapter_tasks, adapters, strict=True)):
+            mapping = task.linear_out_task.mapping
+            b = adapter.linear_out_weight
+            if (
+                task.adapter_key is None
+                and isinstance(mapping, ColumnParallelMapping)
+                and mapping.hf_param.endswith(".experts.gate_up_proj.lora_B.weight")
+                and mapping.tp_size > 1
+                and b.weight.ndim == adapter.linear_in_weight.weight.ndim
+            ):
+                # Gathered FC1 rows are [gate_0, up_0, gate_1, up_1, ...] on the output axis.
+                by_rank = b.weight.unflatten(-2, (mapping.tp_size, 2, -1))
+                weight = by_rank.transpose(-4, -3).reshape_as(b.weight)
+                adapters[i] = replace(adapter, linear_out_weight=b._replace(weight=weight))
+        return adapters
 
     def _merge_grouped_export_adapter_weights(self, task, converted_weights_dict, adapter_weights, num_moe_experts):
         ep_size = task.mapping.ep_size

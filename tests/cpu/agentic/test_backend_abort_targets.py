@@ -3,7 +3,6 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -11,7 +10,7 @@ import pytest
 from relax.agentic.pipeline import runtime
 
 
-def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
+def adapter(monkeypatch, client: httpx.AsyncClient):
     backend = object.__new__(runtime.SGLangBackendAdapter)
     backend._args = SimpleNamespace(
         sglang_router_ip="router",
@@ -24,9 +23,6 @@ def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
     attempt = runtime._BackendAttempt("relax-agentic-r3-mm-exact-wire-id", set())
     attempt.send_done.set()  # The generate response was lost before cleanup began.
     backend._requests = {"request": attempt}
-    backend._session_endpoints = {}
-    backend._session_route_seals = set()
-    backend._session_lifecycle = lifecycle
 
     backend._managed_http = client
 
@@ -94,27 +90,6 @@ async def test_abort_empty_worker_discovery_keeps_request_owner(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lifecycle", [False, True])
-async def test_session_close_retains_managed_endpoint_until_abort_ack(monkeypatch, lifecycle):
-    calls = []
-
-    def handle(request):
-        calls.append((request.url.host, request.url.path))
-        return httpx.Response(200, json={})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(monkeypatch, client, lifecycle=lifecycle)
-        backend._requests["request"].targets.add("http://original-engine")
-        backend._session_endpoints["session"] = {"http://original-engine"}
-        assert await backend.close_session("session", timeout_s=1)
-        assert backend._requests["request"].targets == {"http://original-engine"}
-        await backend.abort_request("request")
-        assert not backend._requests and not backend._session_endpoints
-    assert ("original-engine", "/abort_request") in calls
-    assert all(host == "original-engine" for host, _ in calls)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("context_error", [False, True])
 async def test_rejected_generate_400_releases_wire_owner(monkeypatch, context_error):
     def handle(request):
@@ -157,11 +132,15 @@ async def test_terminal_abort_reaches_worker_while_generate_holds_only_connectio
 
     app = web.Application()
     app.add_routes([web.post("/generate", generate), web.get("/workers", workers), web.post("/abort_request", abort)])
-    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    # Generation and abort must reach the worker even when the caller uses a proxy.
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
     monkeypatch.setattr(http_utils, "_http_client", None)
     monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
     monkeypatch.setattr(http_utils, "_client_concurrency", 0)
-    monkeypatch.setattr(runtime, "load_agentic_compiler_resources", lambda _: Mock(processor=None))
+    resources = runtime.AgenticCompilerResources(tokenizer=object(), processor=None, cpu_executor=None)
+    monkeypatch.setattr(runtime, "load_agentic_compiler_resources", lambda _: resources)
     async with TestServer(app) as server:
         args = SimpleNamespace(
             sglang_router_ip=server.host,
@@ -171,7 +150,6 @@ async def test_terminal_abort_reaches_worker_while_generate_holds_only_connectio
             rollout_num_gpus=1,
             rollout_num_gpus_per_engine=1,
             use_distributed_post=False,
-            agentic_session_lifecycle=False,
             apply_chat_template_kwargs={},
             use_audio_in_video=False,
             advantage_estimator="grpo",

@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
+from types import ModuleType
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional, Tuple, cast
 from uuid import uuid4
 
@@ -25,25 +26,32 @@ import ray
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from ray import serve
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from starlette.requests import ClientDisconnect
 
 from relax.agentic import AGENTIC_CHAT_API_ROUTE_PREFIX, AGENTIC_CHAT_API_SERVICE_NAME
 from relax.agentic.inventory import session_sampling_config
 from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder, shard_generation_args
 from relax.agentic.pipeline import (
+    MissingSessionResourceReceipt,
+    RecoverableSessionFailure,
     RuntimeGroupError,
     SessionExportTransport,
     SessionGroupProgress,
     SessionShardProgress,
     SessionSpec,
     TrainingFieldArtifact,
+    UnconfirmedPrefillTransport,
+    UnconfirmedSessionResources,
 )
 from relax.agentic.pipeline.runtime import (
     BackendContextLengthExceededError,
     SGLangBackendAdapter,
     finish_before_cancellation,
+    is_unconfirmed_pd_transport,
 )
 from relax.agentic.profile import (
+    TRACE_KEY,
     agentic_trace_events,
     mark_agentic_event,
     mark_agentic_event_once,
@@ -54,6 +62,7 @@ from relax.agentic.runner import (
     ManagedAgentLauncher,
     ManagedAgentProcess,
     SessionInput,
+    SupervisorSpawnUnavailable,
     load_agent_app_spec_from_args,
 )
 from relax.agentic.session.admission import compute_reservation_tokens
@@ -79,18 +88,18 @@ from relax.engine.lora_versions.identity import VersionIdentity
 from relax.engine.lora_versions.manager import SessionKey
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.agentic_obs.writers import best_effort
+from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.http_utils import is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
-from relax.utils.types import get_spec_token_counts
 
 
 # Stable actor-name prefix embedded in opaque Session route tokens. Renaming it
 # invalidates every live token and therefore requires a fleet-wide restart.
 AGENTIC_SESSION_SHARD_NAME_PREFIX = "agentic_session_shard"
-# Fixed fleet topology: one Serve replica per Session Shard.
-# Changing it alters Ray placement and Serve capacity and requires an
-# explicit deployment-level validation.
+# Legacy fleet topology for callers that do not configure a Shard count.
 _DEFAULT_SESSION_SHARD_COUNT = 16
+_SESSION_SHARD_NUM_CPUS = 0.25
+_SESSION_SHARD_STARTUP_TIMEOUT_S = 180.0
 # Per-replica transport admission ceiling for agentic chat requests. Keep this
 # wider than expected concurrent and pre-lease IR fanout so Ray Serve admission
 # does not participate in Session first-request barriers. Runtime residency and
@@ -109,7 +118,7 @@ _AGENTIC_SHARD_ALLOCATOR_ENV = {
 # value can starve long-lived chat/progress RPCs, while an unnecessarily large
 # value permits more live Python coroutines and memory pressure.
 _AGENTIC_SHARD_MAX_CONCURRENCY = 4096
-_SESSION_CLOSE_TIMEOUT_S = 2.0
+_BACKEND_CONTROL_TIMEOUT_S = 2.0
 _BACKEND_CLEANUP_RETRY_SECONDS = 1.0
 _AGENT_CLEANUP_TIMEOUT_S = 150.0
 # Explicit external-resource accounting includes the supervisor's separate root
@@ -117,7 +126,9 @@ _AGENT_CLEANUP_TIMEOUT_S = 150.0
 _RESOURCE_CLEANUP_TIMEOUT_S = 300.0
 # Bound startup even while the active-time budget is not running yet. This is
 # per Session execution, and ends when its first usable IR is registered.
-_FIRST_IR_TIMEOUT_S = 1800.0
+_FIRST_IR_TIMEOUT_S = 3600.0
+_AGENT_SLOT_QUEUE_TIMEOUT_S = 1800.0
+_AGENT_STARTUP_TIMEOUT_S = 1800.0
 # One final abort (2s) plus all three close windows (6.5s), with join slack.
 _SHUTDOWN_CLEANUP_GRACE_S = 10.0
 _ADMISSION_SHUTDOWN_TIMEOUT_S = 5.0
@@ -136,6 +147,7 @@ _TAKEN = object()
 app = FastAPI()
 logger = get_logger(__name__)
 _DEPLOYED_ADMISSION_COORDINATOR: Optional[Any] = None
+_DEPLOYED_SESSION_SHARDS: Optional[Tuple[Any, ...]] = None
 
 
 def agentic_session_shard_name(index: int) -> str:
@@ -238,24 +250,36 @@ def _decode_response_payload(
     *,
     args: Namespace,
     tokenizer: Any,
+    generation_prompt: str | None,
+    chat_template_kwargs: dict[str, Any],
     token_ids: list[int],
     tools: list[dict[str, Any]],
     parent_state_hash: str,
+    template_adapter: ModuleType | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
-    text = str(tokenizer.decode(token_ids, skip_special_tokens=False))
+    message_ids = template_adapter.response_token_ids(tokenizer, token_ids) if template_adapter else token_ids
+    text = str(tokenizer.decode(message_ids, skip_special_tokens=False))
     if not text:
         raise RuntimeError("Tokenizer decoded non-empty output tokens to empty text")
     reasoning_text: Optional[str] = None
-    reasoning_parser_name = args.agentic_reasoning_parser
-    if reasoning_parser_name:
+    if args.agentic_reasoning_parser:
         from sglang.srt.parser.reasoning_parser import ReasoningParser
 
-        parsed_reasoning, parsed_text = ReasoningParser(
-            model_type=str(reasoning_parser_name),
-            stream_reasoning=False,
-        ).parse_non_stream(text)
+        if hasattr(ReasoningParser, "for_generation"):
+            parser = ReasoningParser.for_generation(
+                str(args.agentic_reasoning_parser),
+                tokenizer=tokenizer,
+                generation_prompt=generation_prompt,
+                output_text=text,
+                chat_template_kwargs=chat_template_kwargs,
+                tools=tools,
+                tool_call_parser_active=bool(args.agentic_tool_call_parser and tools),
+            )
+        else:
+            parser = ReasoningParser(model_type=str(args.agentic_reasoning_parser), stream_reasoning=False)
+        parsed_reasoning, parsed_text = parser.parse_non_stream(text)
         reasoning_text = parsed_reasoning if isinstance(parsed_reasoning, str) and parsed_reasoning else None
         text = parsed_text if isinstance(parsed_text, str) else ""
 
@@ -512,6 +536,7 @@ def _normalized_generation_request(
     stop: Optional[list[str] | str],
     seed: Optional[int],
     logprobs: bool,
+    reasoning: tuple[bool, str | None] | None = None,
 ) -> dict[str, Any]:
     try:
         messages = check_messages(messages)
@@ -524,10 +549,14 @@ def _normalized_generation_request(
             f"{messages_param} projected to zero supported messages",
             param=messages_param,
         )
+    if reasoning is not None:
+        # The default template convention also serves callers without a configured reasoning parser.
+        chat_template_kwargs["enable_thinking"] = reasoning[0]
     return {
         "messages": messages,
         "tools": tools,
         "chat_template_kwargs": chat_template_kwargs,
+        "reasoning": reasoning,
         "logprobs": logprobs,
         "max_completion_tokens": max_completion_tokens,
         "stop": stop,
@@ -936,15 +965,14 @@ def _normalized_responses_request(payload: dict[str, Any]) -> dict[str, Any]:
     max_output_tokens = _positive_integer(payload.get("max_output_tokens"), field="max_output_tokens")
     reasoning = payload.get("reasoning")
     effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
-    chat_template_kwargs = (
-        {"enable_thinking": effort != "none"}
-        if effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
-        else {}
+    reasoning = (
+        (effort != "none", effort) if effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max"} else None
     )
     return _normalized_generation_request(
         messages=messages,
         tools=_project_function_tools(payload.get("tools"), protocol="responses"),
-        chat_template_kwargs=chat_template_kwargs,
+        chat_template_kwargs=None,
+        reasoning=reasoning,
         messages_param="input",
         max_completion_tokens=max_output_tokens,
         stop=None,
@@ -958,11 +986,7 @@ def _normalized_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
     max_tokens = _positive_integer(payload.get("max_tokens"), field="max_tokens", required=True)
     thinking = payload.get("thinking")
     thinking_type = thinking.get("type") if isinstance(thinking, dict) else None
-    chat_template_kwargs = (
-        {"enable_thinking": thinking_type != "disabled"}
-        if thinking_type in {"disabled", "enabled", "adaptive"}
-        else {}
-    )
+    reasoning = (thinking_type != "disabled", None) if thinking_type in {"disabled", "enabled", "adaptive"} else None
     stop_sequences = payload.get("stop_sequences")
     if stop_sequences is not None and (
         not isinstance(stop_sequences, list) or any(not isinstance(item, str) for item in stop_sequences)
@@ -971,7 +995,8 @@ def _normalized_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
     return _normalized_generation_request(
         messages=messages,
         tools=_project_function_tools(payload.get("tools"), protocol="anthropic"),
-        chat_template_kwargs=chat_template_kwargs,
+        chat_template_kwargs=None,
+        reasoning=reasoning,
         messages_param="messages",
         max_completion_tokens=max_tokens,
         stop=stop_sequences,
@@ -1371,7 +1396,7 @@ class GroupOwnership(Enum):
     RUNTIME = auto()
 
 
-_SessionResultPayload = SessionExportTransport | RuntimeGroupError | None
+_SessionResultPayload = SessionExportTransport | RuntimeGroupError | RecoverableSessionFailure | None
 
 
 @dataclass(eq=False)
@@ -1527,8 +1552,18 @@ class _SessionRecord:
     lora_binding: Optional[VersionIdentity] = None
     lora_bind_task: Optional[asyncio.Task] = None
     observation: SessionObservation | None = None
+    previous_observation_cleanup: asyncio.Task[None] | None = None
     first_ir_ready: asyncio.Event = field(default_factory=asyncio.Event)
     replay: ReplayHoldings = field(default_factory=ReplayHoldings)
+    restart_spec: SessionSpec | None = None
+    original_session_id: str | None = None
+    retry_count: int = 0
+    retrying: bool = False
+    process_released: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def result_session_id(self) -> str:
+        return self.original_session_id or self.session_id
 
     @property
     def interrupted(self) -> bool:
@@ -1573,6 +1608,7 @@ class AgenticSessionShard:
         self._lora_pending_releases: set[SessionKey] = set()
         self._lora_release_lock = asyncio.Lock()
         self._train_generation_open = False
+        self._train_rollout_id = 0
         self._generation_gate_lock = asyncio.Lock()
         self._agent_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._pending_backend_cleanups: dict[str, _SessionRecord] = {}
@@ -1585,8 +1621,6 @@ class AgenticSessionShard:
         self._admission_client = RayAdmissionClient(admission_coordinator) if args.agentic_program_admission else None
         self._permit_cleanup_tasks: set["asyncio.Task[None]"] = set()
         self._trajectory_recorder = ShardTrajectoryRecorder(args)
-        self._lifecycle_close_count = 0
-        self._lifecycle_close_failure_count = 0
         self._generation_backend = SGLangBackendAdapter(args)
         self._agent_launcher = ManagedAgentLauncher(
             load_agent_app_spec_from_args(args),
@@ -1886,6 +1920,8 @@ class AgenticSessionShard:
                 session = self._session_records[session_id]
                 sample_position = tuple(group.result_cells).index(session_id)
                 session.session_sampling_params = self._session_sampling_params(session_spec, sample_position)
+                if group.rollout_mode == "train" and self.args.fully_async and self._lora_runtime is None:
+                    session.restart_spec = session_spec
                 session.forest = SessionForest.create_empty(
                     session_id=session.session_id,
                     group_index=session_spec.group_index,
@@ -1928,13 +1964,15 @@ class AgenticSessionShard:
         observation = session.observation
         if observation is None:
             return
-        if session.resources is not None:
-            process = session.resources.process
-            observation.active_ms = getattr(process, "active_ms", observation.active_ms)
-            observation.log_ref = getattr(process, "observation_log_ref", None)
+        # The replacement may finish before the first attempt's backend drains.
+        # Delay only the terminal snapshot so it includes late calls and diagnostics.
+        previous = session.previous_observation_cleanup
+        if fields.get("is_terminal") and previous is not None and not previous.done():
+            previous.add_done_callback(lambda _: self._observe_session(session, stage, status, **fields))
+            return
         self._trajectory_recorder.record_session(
             observation,
-            session_id=session.session_id,
+            session_id=session.result_session_id,
             group_id=session.group.group_id,
             rollout_mode=session.group.rollout_mode,
             rollout_id=session.rollout_id if session.group.ownership is GroupOwnership.RUNTIME else None,
@@ -1948,11 +1986,6 @@ class AgenticSessionShard:
         weight_version = meta_info.get("weight_version")
         if weight_version is not None:
             request.pending_weight_version_delta.append(str(weight_version))
-        spec_accept_token_num, spec_draft_token_num = get_spec_token_counts(meta_info)
-        request.pending_spec_delta["spec_accept_token_num"] += spec_accept_token_num
-        request.pending_spec_delta["spec_draft_token_num"] += spec_draft_token_num
-        request.pending_spec_delta["spec_verify_ct"] += int(meta_info.get("spec_verify_ct", 0) or 0)
-        request.pending_spec_delta["completion_token_num"] += int(meta_info.get("completion_tokens", 0) or 0)
         request.pending_prefix_cache_delta["cached_tokens"] += int(meta_info.get("cached_tokens", 0) or 0)
         request.pending_prefix_cache_delta["total_prompt_tokens"] += int(meta_info.get("prompt_tokens", 0) or 0)
 
@@ -2024,7 +2057,7 @@ class AgenticSessionShard:
                     or group.ownership is not GroupOwnership.RUNTIME
                     or group.leased_rollout_id != 0
                     or not self._group_generation_open(group)
-                    or session.session_id not in group.first_ir_seen_session_ids
+                    or session.result_session_id not in group.first_ir_seen_session_ids
                     or session.phase is not SessionPhase.ACTIVE
                     or session.result_cell.terminal
                 ):
@@ -2072,7 +2105,7 @@ class AgenticSessionShard:
                     or group.ownership is not GroupOwnership.RUNTIME
                     or group.dropped
                     or group.first_error() is not None
-                    or session.session_id not in group.first_ir_seen_session_ids
+                    or session.result_session_id not in group.first_ir_seen_session_ids
                     or (not self._group_generation_open(group) and not session.protected_until_finalize)
                 ):
                     return
@@ -2101,7 +2134,7 @@ class AgenticSessionShard:
                 await finish_before_cancellation(
                     asyncio.wait_for(
                         self._generation_backend.abort_request(request_id, retain_request=True),
-                        _SESSION_CLOSE_TIMEOUT_S,
+                        _BACKEND_CONTROL_TIMEOUT_S,
                     ),
                     f"backend-pause:{request_id}",
                 )
@@ -2186,6 +2219,7 @@ class AgenticSessionShard:
                 for group in self._groups.values()
                 if group.rollout_mode == "train" and group.ownership is GroupOwnership.RUNTIME
             )
+            self._train_rollout_id = rollout_id
             self._train_generation_open = True
         for group in runtime_groups:
             await self._open_group(group)
@@ -2214,7 +2248,7 @@ class AgenticSessionShard:
                 if session.phase is SessionPhase.ACTIVE
                 and session.resources is not None
                 and not session.result_cell.terminal
-                and session.session_id in group.first_ir_seen_session_ids
+                and session.result_session_id in group.first_ir_seen_session_ids
                 and (active or not session.protected_until_finalize)
             )
         )
@@ -2259,14 +2293,26 @@ class AgenticSessionShard:
 
         if not group.requires_resource_release:
             return ()
-        tasks = tuple(group.resource_cleanup_tasks)
-        if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=_RESOURCE_CLEANUP_TIMEOUT_S)
-            if pending:
-                raise RuntimeGroupError(f"Task resource cleanup did not settle for {group.group_id}")
+        if group.resource_cleanup_tasks:
+            await asyncio.wait(tuple(group.resource_cleanup_tasks), timeout=_RESOURCE_CLEANUP_TIMEOUT_S)
         missing = group.result_cells.keys() - group.resource_released_session_ids
+        # A join may outlive the cleanup task that started it. Recheck all
+        # owners after waiting, giving an independent hard failure priority.
+        pending = 0
+        for task in group.resource_cleanup_tasks:
+            if not task.done():
+                pending += 1
+            elif not task.cancelled() and (error := task.exception()) is not None:
+                raise error
+        if pending:
+            raise UnconfirmedSessionResources(
+                f"Unconfirmed task resources for {group.group_id}: {len(missing)} Session(s), "
+                f"{pending} cleanup task(s) pending"
+            )
         if missing:
-            raise RuntimeGroupError(f"Unconfirmed task resources for {group.group_id}: {len(missing)} Session(s)")
+            raise MissingSessionResourceReceipt(
+                f"Cleanup ended without release receipts for {group.group_id}: {sorted(missing)}"
+            )
         receipt = tuple(sorted(group.resource_released_session_ids))
         self._resource_release_receipts[group.group_id] = receipt
         return receipt
@@ -2310,6 +2356,7 @@ class AgenticSessionShard:
         stop: Optional[list[str] | str],
         seed: Optional[int],
         logprobs: bool = False,
+        reasoning: tuple[bool, str | None] | None = None,
     ) -> dict[str, Any]:
         """Resolve one HTTP route token to the actor-local Session ref."""
 
@@ -2333,6 +2380,7 @@ class AgenticSessionShard:
                 stop=stop,
                 seed=seed,
                 logprobs=logprobs,
+                reasoning=reasoning,
             )
         except asyncio.CancelledError:
             # A disconnected caller does not cancel a shielded live IR. Only
@@ -2453,19 +2501,6 @@ class AgenticSessionShard:
             "permit_cleanup_task_count": len(self._permit_cleanup_tasks),
         }
 
-    async def agentic_kv_metrics(self, reset: bool = False) -> dict[str, float]:
-        if not self.args.agentic_session_lifecycle:
-            return {}
-        metrics = {
-            "session/lifecycle_enabled": 1.0,
-            "session/close": float(self._lifecycle_close_count),
-            "session/close_failure": float(self._lifecycle_close_failure_count),
-        }
-        if reset:
-            self._lifecycle_close_count = 0
-            self._lifecycle_close_failure_count = 0
-        return metrics
-
     def _group_debug_state(self, group: ResidentGroup) -> dict[str, Any]:
         """Project one group from owned refs."""
 
@@ -2574,6 +2609,53 @@ class AgenticSessionShard:
         if unconfirmed_cleanup:
             raise RuntimeGroupError("Backend cleanup is unconfirmed; retain request and version ownership")
 
+    def _resolve_chat_template_kwargs(
+        self,
+        forest: SessionForest,
+        request_kwargs: dict[str, Any],
+        tools: list[dict[str, Any]],
+        reasoning: tuple[bool, str | None] | None = None,
+    ) -> dict[str, Any]:
+        backend = self._generation_backend
+        defaults = backend.compiler.apply_chat_template_kwargs
+        sample_kwargs = forest.static_metadata.get("apply_chat_template_kwargs")
+        if isinstance(sample_kwargs, dict) and not any(request_kwargs.get(key) is not None for key in THINKING_KEYS):
+            # An agent owns its request template and tools. Inherit only the sample's
+            # thinking intent and resolve its spelling against the template actually used.
+            request_kwargs = {**request_kwargs, **{k: sample_kwargs[k] for k in THINKING_KEYS if k in sample_kwargs}}
+        if reasoning is not None and self.args.agentic_reasoning_parser:
+            from sglang.srt.parser import reasoning_parser
+
+            if hasattr(reasoning_parser, "reasoning_template_kwargs"):
+                enabled, effort = reasoning
+                # Protocol intent replaces all prior switches. Let the parser choose the
+                # native setting, including models controlled by reasoning_effort alone.
+                options = merge_chat_template_kwargs(defaults, request_kwargs)
+                options = {k: v for k, v in options.items() if k not in THINKING_KEYS}
+                try:
+                    request_kwargs = reasoning_parser.reasoning_template_kwargs(
+                        self.args.agentic_reasoning_parser,
+                        tokenizer=backend.tokenizer,
+                        chat_template_kwargs=options,
+                        enabled=enabled,
+                        reasoning_effort=effort,
+                        tools=tools,
+                    )
+                except ValueError as error:
+                    raise AgenticChatRequestError(
+                        str(error), param="reasoning.effort" if effort else "thinking"
+                    ) from error
+                # All ordinary settings already went through the protocol translator.
+                # Keep only the enum spelling hint for templates with opaque native modes.
+                defaults = (
+                    {"thinking_mode": defaults["thinking_mode"]}
+                    if "thinking_mode" in defaults and any(key in request_kwargs for key in THINKING_KEYS)
+                    else {}
+                )
+        return normalize_template_kwargs(
+            merge_chat_template_kwargs(defaults, request_kwargs, tokenizer=backend.tokenizer, tools=tools)
+        )
+
     async def _chat(
         self,
         *,
@@ -2586,6 +2668,7 @@ class AgenticSessionShard:
         seed: Optional[int],
         logprobs: bool,
         request_id: str | None = None,
+        reasoning: tuple[bool, str | None] | None = None,
     ) -> dict[str, Any]:
         """Commit one full OpenAI request to the Forest before scheduling
         it."""
@@ -2593,17 +2676,17 @@ class AgenticSessionShard:
         chat_request_arrive_at = time.time()
         wall_started_at = time.monotonic()
         group = session.group
-        chat_template_kwargs = normalize_template_kwargs(
-            {
-                **self._generation_backend.compiler.apply_chat_template_kwargs,
-                **chat_template_kwargs,
-            }
-        )
         async with session.lock:
             chat_lock_acquired_at = time.time()
             if session.phase is not SessionPhase.ACTIVE:
                 raise _session_discarded_error(session.session_id)
             forest = cast(SessionForest, session.forest)
+            try:
+                chat_template_kwargs = self._resolve_chat_template_kwargs(
+                    forest, chat_template_kwargs, tools, reasoning
+                )
+            except ValueError as error:
+                raise AgenticChatRequestError(str(error), param="chat_template_kwargs") from error
             sampling_params = copy.deepcopy(session.session_sampling_params)
             if max_completion_tokens is not None:
                 sampling_params["max_new_tokens"] = int(max_completion_tokens)
@@ -2678,7 +2761,7 @@ class AgenticSessionShard:
             mark_agentic_event(profile, "ir_created_at")
             session.live_irs.add(ir)
             session.queued_irs.append(ir)
-            group.first_ir_seen_session_ids.add(session.session_id)
+            group.first_ir_seen_session_ids.add(session.result_session_id)
             session.first_ir_ready.set()
             self._record_startup_event(session, "arrive")
             if session.observation is not None:
@@ -2719,6 +2802,11 @@ class AgenticSessionShard:
             )
             parent = forest.nodes_by_hash.get(prefix_hash)
             if parent is not None:
+                # Observations already end with an open assistant generation prompt.
+                # Reuse them only for an exact retry; appending messages would add
+                # a second assistant header instead of completing the first one.
+                if parent.kind == "obs" and prefix_length < len(messages):
+                    continue
                 return parent, messages[prefix_length:]
         root_state_hash = forest.root_state_hash
         assert root_state_hash is not None
@@ -2758,6 +2846,8 @@ class AgenticSessionShard:
                 tools=tools,
                 chat_template_kwargs=chat_template_kwargs,
                 multimodal_inputs=_multimodal_inputs_from_messages(messages_delta),
+                previous_message=parent.messages_delta[-1] if parent.messages_delta else None,
+                previous_token=parent.rollout_token_delta[-1] if parent.rollout_token_delta else None,
             )
             abort_count = parent.abort_count
             node_tools = None
@@ -2775,6 +2865,7 @@ class AgenticSessionShard:
             messages_delta=messages_delta,
             train_token_delta=encoded.train_prompt_ids,
             rollout_token_delta=encoded.backend_prompt_ids,
+            generation_prompt=encoded.generation_prompt,
             multimodal_train_inputs_delta=encoded.multimodal_train_inputs,
             backend_image_data_delta=encoded.backend_image_data,
             backend_audio_data_delta=encoded.backend_audio_data,
@@ -2807,17 +2898,12 @@ class AgenticSessionShard:
     ) -> None:
         """Attach a record-owned process to one Session."""
 
-        session.process_launch_attempted = True
         process = (
             self._agent_launcher.start_agent(session_input, require_resource_release=True)
             if require_resource_release
             else self._agent_launcher.start_agent(session_input)
         )
-        self._record_startup_event(session, "start")
-        if session.observation is not None:
-            log_path = self._trajectory_recorder.session_log_path(session.session_id)
-            if log_path is not None:
-                process.configure_observability(log_path)
+        session.process_launch_attempted = True
         process_wait = asyncio.create_task(
             _wait_process(process),
             name=f"agent-process-wait:{session.session_id}",
@@ -2831,6 +2917,11 @@ class AgenticSessionShard:
             process_wait=process_wait,
             watcher_task=watcher_task,
         )
+        self._record_startup_event(session, "start")
+        if session.observation is not None:
+            log_path = self._trajectory_recorder.session_log_path(session.session_id)
+            if log_path is not None:
+                process.configure_observability(log_path)
 
     @staticmethod
     def _raise_group_error(group: ResidentGroup) -> None:
@@ -3034,7 +3125,7 @@ class AgenticSessionShard:
 
             async def abort() -> None:
                 await asyncio.wait_for(
-                    self._generation_backend.abort_request(request_id), timeout=_SESSION_CLOSE_TIMEOUT_S
+                    self._generation_backend.abort_request(request_id), timeout=_BACKEND_CONTROL_TIMEOUT_S
                 )
 
                 ir.backend_started = False
@@ -3117,6 +3208,7 @@ class AgenticSessionShard:
                         observation_attempt = (
                             observation.begin_attempt(ir.request_id, ir.rollout_id) if observation else None
                         )
+                        generation_complete = False
                         try:
                             result = await self._generation_backend.generate(
                                 input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
@@ -3133,6 +3225,7 @@ class AgenticSessionShard:
                                 fail_fast_no_workers=router_recovery_enabled,
                                 **managed_kwargs,
                             )
+                            generation_complete = True
                             # Capture ownership before releasing the generate permit,
                             # which can await while a Session is being finalized.
                             if group.rollout_mode == "train" and not await session.replay.adopt_response(
@@ -3188,6 +3281,25 @@ class AgenticSessionShard:
                                     reason_code=type(error).__name__,
                                 )
                             if not router_unavailable:
+                                if (
+                                    group.rollout_mode == "train"
+                                    and self.args.fully_async
+                                    and not managed_kwargs
+                                    and isinstance(error, httpx.HTTPStatusError)
+                                    and not generation_complete
+                                    and is_unconfirmed_pd_transport(error)
+                                ):
+                                    raise UnconfirmedPrefillTransport("Unconfirmed PD transport failure") from error
+                                # Contain a second backend failure at the generation boundary.
+                                # RuntimeGroupError and post-generation failures must propagate.
+                                if (
+                                    session.retry_count
+                                    and not generation_complete
+                                    and (type(error) is RuntimeError or isinstance(error, httpx.TransportError))
+                                ):
+                                    raise RecoverableSessionFailure(
+                                        f"Replacement generation failed: {error}"
+                                    ) from error
                                 if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 400:
                                     # A definitive parameter rejection owns no live
                                     # generation and must only fail this IR.
@@ -3385,16 +3497,29 @@ class AgenticSessionShard:
         ir.pending_generation_elapsed_s += result.elapsed
         ir.latest_backend_meta = dict(result.meta_info)
         self._accumulate_request_meta(ir, meta_info=result.meta_info)
+        if result.new_tokens or result.finish_type != "abort":
+            ir.pending_spec_info.add(result.meta_info)
         if replay_manager.replay_data_manager.uses_references and replay_manager.rollout_kinds(self.args):
             if session is not None and session.group.rollout_mode == "train":
                 session.replay.apply_response(self.args, ir, result)
+            return
+        rollout_routing_replay = self.args.use_rollout_routing_replay
+        if (
+            rollout_routing_replay
+            and not result.new_tokens
+            and session is not None
+            and session.group.rollout_mode == "train"
+            and self.args.fully_async
+            and not self.args.hybrid
+        ):
+            # A retry can use newer weights. Only an attempt that accepts tokens owns the new route rows.
             return
         routed_experts = _decode_routed_experts(
             args=self.args,
             meta_info=result.meta_info,
             token_count=len(ir.history_train_token_prefix) + len(ir.pending_token_delta),
         )
-        if getattr(self.args, "use_rollout_routing_replay", False) and result.new_tokens and routed_experts is None:
+        if rollout_routing_replay and result.new_tokens and routed_experts is None:
             raise ValueError("Backend omitted routed experts for newly accepted tokens")
         ir.pending_routed_experts = merge_routed_experts(
             ir.pending_routed_experts,
@@ -3455,6 +3580,11 @@ class AgenticSessionShard:
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
+            template_adapter=getattr(self._generation_backend, "template_adapter", None),
+            generation_prompt=forest.nodes_by_hash[ir.parent_state_hash].generation_prompt,
+            chat_template_kwargs=(
+                forest.subtree_chat_template_kwargs(ir.parent_state_hash) if self.args.agentic_reasoning_parser else {}
+            ),
             token_ids=ir.pending_token_delta,
             tools=forest.subtree_tools(ir.parent_state_hash),
             parent_state_hash=ir.parent_state_hash,
@@ -3476,7 +3606,8 @@ class AgenticSessionShard:
             if ir.pending_topk_support_complete_delta
             else None,
             weight_version_delta=ir.pending_weight_version_delta,
-            spec_delta=ir.pending_spec_delta,
+            request_id=ir.request_id,
+            spec_info=ir.pending_spec_info,
             prefix_cache_delta=ir.pending_prefix_cache_delta,
             wall_elapsed_s=time.monotonic() - ir.wall_started_at,
             generation_elapsed_s=ir.pending_generation_elapsed_s,
@@ -3517,7 +3648,17 @@ class AgenticSessionShard:
     ) -> None:
         """Watch one process and finalize its Session result."""
 
-        first_ir = asyncio.create_task(session.first_ir_ready.wait())
+        process = getattr(session.resources, "process", None)
+        wait_for_first_ir = getattr(process, "wait_for_first_ir", None)
+        first_ir = asyncio.create_task(
+            wait_for_first_ir(
+                session.first_ir_ready,
+                queue_timeout_s=_AGENT_SLOT_QUEUE_TIMEOUT_S,
+                startup_timeout_s=_AGENT_STARTUP_TIMEOUT_S,
+            )
+            if wait_for_first_ir is not None
+            else session.first_ir_ready.wait()
+        )
         try:
             done, _ = await asyncio.wait(
                 (process_wait, first_ir), timeout=_FIRST_IR_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED
@@ -3527,10 +3668,17 @@ class AgenticSessionShard:
             await asyncio.gather(first_ir, return_exceptions=True)
         if session.phase is not SessionPhase.ACTIVE or self._session_records.get(session.session_id) is not session:
             return
-        if not done and not session.first_ir_ready.is_set() and not process_wait.done():
+        startup_error = first_ir.exception() if first_ir in done and not first_ir.cancelled() else None
+        if process_wait in done:
+            process_error = await asyncio.shield(process_wait)
+        elif startup_error is not None:
+            if isinstance(startup_error, AgentExecutionError):
+                self._record_startup_event(session, "timeout")
+            process_error = startup_error
+        elif not done and not session.first_ir_ready.is_set() and not process_wait.done():
             self._record_startup_event(session, "timeout")
             process_error = AgentExecutionError(
-                f"agent did not create its first IR within {_FIRST_IR_TIMEOUT_S:g} seconds",
+                f"agent did not create its first IR within the total budget of {_FIRST_IR_TIMEOUT_S:g} seconds",
                 reason_code="agent_startup_timeout",
             )
         else:
@@ -3559,6 +3707,8 @@ class AgenticSessionShard:
                 f"session-finalize:{session.session_id}",
             )
             return
+        if not session.first_ir_ready.is_set() and isinstance(process_error, SupervisorSpawnUnavailable):
+            process_error = RecoverableSessionFailure(f"Agent launcher resource unavailable: {process_error}")
         if not isinstance(process_error, Exception):
             process_error = RuntimeGroupError(f"agent session task cancelled unexpectedly for {session.session_id}")
         await self._handle_infra_failure(session, process_error)
@@ -3573,7 +3723,7 @@ class AgenticSessionShard:
         await finish_before_cancellation(
             self._finish_session(
                 session,
-                None,
+                RecoverableSessionFailure(f"Replacement agent failed: {error}") if session.retry_count else None,
                 failure=(
                     getattr(error, "reason_code", "agent_execution_failed"),
                     "execution",
@@ -3588,7 +3738,20 @@ class AgenticSessionShard:
         session: _SessionRecord,
         error: Exception,
     ) -> None:
-        """Map process or transport failure to a Runtime group error."""
+        """Contain a recoverable Session failure or preserve the existing hard
+        failure."""
+        if isinstance(error, RecoverableSessionFailure):
+            if isinstance(error, UnconfirmedPrefillTransport):
+                reason = "prefill_transport_unconfirmed"
+            elif session.retry_count:
+                reason = "session_retry_failed"
+            else:
+                reason = "agent_launch_resource_unavailable"
+            await finish_before_cancellation(
+                self._finish_session(session, error, failure=(reason, "infra", str(error))),
+                f"dropped-session:{session.session_id}",
+            )
+            return
 
         wrapped = (
             error
@@ -3657,15 +3820,19 @@ class AgenticSessionShard:
             for output_record in output_records:
                 unit_metadata = copy.deepcopy(metadata)
                 _merge_export_metadata(unit_metadata, output_record["metadata"])
+                tools = output_record.get("tools", [])
+                try:
+                    template_kwargs = self._resolve_chat_template_kwargs(
+                        forest, output_record.get("chat_template_kwargs", {}), tools
+                    )
+                except ValueError as error:
+                    raise _NonFinalizableExportError(
+                        f"invalid explicit export chat_template_kwargs: {error}"
+                    ) from error
                 state_hash = _messages_tools_template_state_hash(
                     output_record["messages"],
-                    output_record.get("tools", []),
-                    normalize_template_kwargs(
-                        {
-                            **self._generation_backend.compiler.apply_chat_template_kwargs,
-                            **output_record.get("chat_template_kwargs", {}),
-                        }
-                    ),
+                    tools,
+                    template_kwargs,
                 )
                 if state_hash not in forest.nodes_by_hash:
                     raise _NonFinalizableExportError("explicit export does not match a committed Forest state")
@@ -3679,6 +3846,7 @@ class AgenticSessionShard:
                 )
                 sample.sample_export_id = self._trajectory_recorder.next_sample_export_id()
                 sample.agentic_group_id = session.group.group_id
+                sample.session_id = session.result_session_id
                 prepared.append((state_hash, self._export_payload(name=output_record["name"], sample=sample)))
         else:
             state_hash = self._implicit_export_state_hash(forest)
@@ -3692,6 +3860,7 @@ class AgenticSessionShard:
             )
             sample.sample_export_id = self._trajectory_recorder.next_sample_export_id()
             sample.agentic_group_id = session.group.group_id
+            sample.session_id = session.result_session_id
             prepared.append((state_hash, self._export_payload(name=None, sample=sample)))
         # Retain only compact payloads; full Samples contain long training arrays.
         del sample
@@ -3715,11 +3884,16 @@ class AgenticSessionShard:
         # Publish trajectories only after every export has passed validation.
         for state_hash, export_payload in prepared:
             sample_payload = export_payload["sample_payload"]
+            metadata = sample_payload.get("metadata") or {}
+            trace = metadata.get(TRACE_KEY)
+            if session.result_session_id != forest.session_id and isinstance(trace, dict):
+                trace.update(session_id=session.result_session_id, attempt_session_id=forest.session_id)
             self._trajectory_recorder.record(
                 forest=forest,
+                result_session_id=session.result_session_id,
                 state_hash=state_hash,
                 sample_export_id=sample_payload["sample_export_id"],
-                metadata=sample_payload["metadata"],
+                metadata=metadata,
                 export_name=export_payload["name"],
                 group_id=session.group.group_id,
                 rollout_mode=session.group.rollout_mode,
@@ -3845,14 +4019,118 @@ class AgenticSessionShard:
             if recorder is not None:
                 recorder.record_gap(error)
 
+    async def _restart_failed_session(self, session: _SessionRecord, error: RecoverableSessionFailure) -> bool:
+        """Replace one failed attempt while retaining its logical result and
+        host credit."""
+
+        group = session.group
+        spec = cast(SessionSpec, session.restart_spec)
+        session.restart_spec = None
+        session.retrying = True
+        session.protected_until_finalize = False
+        session.protection_pending_until_resume = False
+        self._session_records.pop(session.session_id, None)
+        for ir in session.live_irs:
+            if not ir.waiter.done():
+                ir.waiter.set_result(_error_from_exception(_session_discarded_error(session.session_id)))
+            if ir.runner_task is not None and not ir.backend_started:
+                ir.runner_task.cancel()
+        self._record_startup_event(session, "discard")
+        self._schedule_agent_cleanup(session, error)
+        self._notify_state_change(group)
+        try:
+            await asyncio.wait_for(session.process_released.wait(), timeout=_RESOURCE_CLEANUP_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning("Session retry could not reclaim agent resources session_id=%s", session.session_id)
+        except BaseException:
+            session.retrying = False
+            if session.process_released.is_set() and group.requires_resource_release:
+                group.resource_released_session_ids.add(session.result_session_id)
+            raise
+        launch_failure = None
+        async with self._generation_gate_lock:
+            if (
+                not session.process_released.is_set()
+                or self._closed
+                or group.closing
+                or group.drop_task is not None
+                or group.dropped
+                or group.first_error() is not None
+            ):
+                session.retrying = False
+                if session.process_released.is_set() and group.requires_resource_release:
+                    group.resource_released_session_ids.add(session.result_session_id)
+                return False
+
+            session_id = f"{session.session_id}.retry-{uuid4().hex}"
+            replacement = _SessionRecord(
+                group=group,
+                session_id=session_id,
+                session_sampling_params=dict(session.session_sampling_params),
+                result_cell=session.result_cell,
+                rollout_id=getattr(self, "_train_rollout_id", session.rollout_id),
+                original_session_id=session.result_session_id,
+                retry_count=1,
+                forest=SessionForest.create_empty(
+                    session_id=session_id,
+                    group_index=spec.group_index,
+                    index=spec.index,
+                    label=spec.label,
+                    train_metadata=spec.train_metadata,
+                    metadata=spec.metadata,
+                ),
+                observation=session.observation,
+            )
+            if replacement.observation is not None:
+                replacement.observation.begin_retry(session.session_id, session_id)
+                replacement.previous_observation_cleanup = session.cleanup_task
+            group.sessions[group.sessions.index(session)] = replacement
+            group.first_ir_seen_session_ids.discard(session.result_session_id)
+            self._session_records[session_id] = replacement
+            logger.warning(
+                "Restarting failed session group_id=%s member=%s old_session=%s new_session=%s retry=1",
+                group.group_id,
+                session.result_session_id,
+                session.session_id,
+                session_id,
+            )
+            try:
+                self._start_session(
+                    replacement,
+                    SessionInput(
+                        session_id=session_id,
+                        group_id=group.group_id,
+                        rollout_mode=group.rollout_mode,
+                        input_payload=spec.input_payload,
+                    ),
+                    require_resource_release=spec.require_resource_release,
+                )
+            except Exception as launch_error:
+                launch_failure = launch_error
+        if launch_failure is not None:
+            # A rejected launch can end the retry. Preserve invariant failures
+            # and errors attaching an already-started process.
+            if not replacement.process_launch_attempted and (
+                type(launch_failure) is RuntimeError
+                or isinstance(launch_failure, (OSError, SupervisorSpawnUnavailable, AgentExecutionError))
+            ):
+                launch_failure = RecoverableSessionFailure(f"Replacement session launch failed: {launch_failure}")
+            await self._handle_infra_failure(replacement, launch_failure)
+        self._notify_state_change(group)
+        return True
+
     async def _finish_session_once(self, session: _SessionRecord, outcome: _SessionResultPayload) -> None:
         group = session.group
+        if isinstance(outcome, RecoverableSessionFailure) and session.restart_spec is not None:
+            if await self._restart_failed_session(session, outcome):
+                return
+        session.restart_spec = None
         if session.replay and isinstance(outcome, SessionExportTransport):
             session.replay.transfer_exports(group.replay, outcome.exports)
         group.sessions.remove(session)
         self._session_records.pop(session.session_id, None)
         self._record_startup_event(session, "discard")
-        if outcome is None or isinstance(outcome, RuntimeGroupError):
+        if outcome is None or isinstance(outcome, (RuntimeGroupError, RecoverableSessionFailure)):
             group.drop_committed = True
         session.protected_until_finalize = False
         for ir in session.live_irs:
@@ -3862,9 +4140,9 @@ class AgenticSessionShard:
             # A worker can ACK an abort before it receives the generation request.
             if ir.runner_task is not None and not ir.backend_started:
                 ir.runner_task.cancel()
-        group.pending_session_specs.pop(session.session_id, None)
+        group.pending_session_specs.pop(session.result_session_id, None)
         if session.resources is None and not session.process_launch_attempted:
-            group.resource_released_session_ids.add(session.session_id)
+            group.resource_released_session_ids.add(session.result_session_id)
         session.result_cell.publish(outcome)
         self._schedule_agent_cleanup(session, outcome)
         self._notify_state_change(group)
@@ -3905,11 +4183,7 @@ class AgenticSessionShard:
 
         def completed(finished: asyncio.Task[None]) -> None:
             self._agent_cleanup_done(finished)
-            if (
-                session.session_id in self._pending_backend_cleanups
-                and self.args.agentic_session_lifecycle
-                and not getattr(self, "_closed", False)
-            ):
+            if session.session_id in self._pending_backend_cleanups and not getattr(self, "_closed", False):
                 delay = session.cleanup_retry_delay_s or _BACKEND_CLEANUP_RETRY_SECONDS
                 session.cleanup_retry_delay_s = min(delay * 2, 30.0)
                 session.cleanup_retry = asyncio.get_running_loop().call_later(
@@ -3930,12 +4204,12 @@ class AgenticSessionShard:
         irs = tuple(session.live_irs)
         resources = session.resources
         runner_tasks = tuple(ir.runner_task for ir in irs if ir.runner_task is not None)
-        lifecycle_closed = not self.args.agentic_session_lifecycle
         if resources is not None:
             resources.watcher_task.cancel()
+        elif not session.process_launch_attempted:
+            session.process_released.set()
 
         async def cleanup_backend() -> None:
-            nonlocal lifecycle_closed
             abort_outcomes = await asyncio.gather(
                 *(self._abort_backend_ir(ir) for ir in irs if ir.backend_started),
                 session.replay.discard(),
@@ -3951,36 +4225,21 @@ class AgenticSessionShard:
             await asyncio.gather(*runner_tasks, return_exceptions=True)
             # Draining the runners can deliver a final replay response.
             await session.replay.discard()
-            if self.args.agentic_session_lifecycle:
-                self._lifecycle_close_count += 1
-                closed = False
+            if getattr(self.args, "router_decode_policy", None) == "session_least_load":
                 try:
-                    closed = await self._generation_backend.close_session(
-                        session.session_id, timeout_s=_SESSION_CLOSE_TIMEOUT_S
+                    await self._generation_backend.release_routing_key(
+                        session.session_id, timeout_s=_BACKEND_CONTROL_TIMEOUT_S
                     )
-                    lifecycle_closed = closed
-                except Exception as error:
-                    logger.warning("Backend session close failed for session_id=%s: %s", session.session_id, error)
-                finally:
-                    self._lifecycle_close_failure_count += int(not closed)
-                if not closed:
-                    logger.warning("Backend session close unconfirmed for session_id=%s", session.session_id)
+                except Exception:
                     self._observe_session(
                         session,
                         "cleanup",
                         "failed",
-                        reason_code="session_close_failed",
+                        reason_code="routing_key_release_failed",
                         category="infra",
-                        reason="backend session close was not confirmed",
+                        reason="router binding release was not confirmed",
                     )
-                    raise RuntimeGroupError(f"Backend session close is unconfirmed for {session.session_id}")
-            elif session.lora_key is not None:
-                try:
-                    await self._generation_backend.close_session(
-                        session.session_id, timeout_s=_SESSION_CLOSE_TIMEOUT_S
-                    )
-                except Exception as error:
-                    logger.warning("LoRA backend close failed for session_id=%s: %s", session.session_id, error)
+                    raise
             release_error = await self._release_lora_session(session)
             if release_error is not None:
                 raise RuntimeGroupError(f"LoRA session release failed for {session.session_id}: {release_error}")
@@ -3989,16 +4248,27 @@ class AgenticSessionShard:
         async def cleanup_process() -> None:
             try:
                 await resources.process.terminate_and_join()
+                if (
+                    not group.requires_resource_release
+                    or getattr(resources.process, "resource_released", False) is True
+                ):
+                    session.process_released.set()
             finally:
-                # External task credits depend on the process-tree and nonce
-                # receipt proof. A separate backend retry must not erase it.
+                if session.observation is not None:
+                    session.observation.finish_process(resources.process)
+                # A retry keeps this member's credit until its replacement exits.
                 if group.requires_resource_release and getattr(resources.process, "resource_released", False) is True:
-                    group.resource_released_session_ids.add(session.session_id)
-                    self._notify_state_change(group)
+                    session.process_released.set()
+                    if not session.retrying:
+                        group.resource_released_session_ids.add(session.result_session_id)
+                        self._notify_state_change(group)
 
         operations = [asyncio.create_task(cleanup_backend(), name=f"backend-cleanup:{session.session_id}")]
         if resources is not None:
-            operations.append(asyncio.create_task(cleanup_process(), name=f"process-cleanup:{session.session_id}"))
+            join = asyncio.create_task(cleanup_process(), name=f"process-cleanup:{session.session_id}")
+            operations.append(join)
+            if group.requires_resource_release:
+                group.resource_cleanup_tasks.add(join)
         for operation in operations:
             self._agent_cleanup_tasks.add(operation)
             operation.add_done_callback(self._agent_cleanup_done)
@@ -4022,7 +4292,6 @@ class AgenticSessionShard:
             session.queued_irs.clear()
             metadata, session.cleanup_native_outcome = session.cleanup_native_outcome, None
             if metadata is not None:
-                metadata["lifecycle_closed"] = lifecycle_closed
                 try:
                     self._generation_backend.record_session_outcome(session.session_id, metadata)
                 except Exception as error:
@@ -4032,10 +4301,7 @@ class AgenticSessionShard:
             session.forest = None
             session.resp_state_hash_by_request_id.clear()
             session.resources = None
-            if resources is not None and session.observation is not None:
-                session.observation.active_ms = getattr(resources.process, "active_ms", 0.0)
-                session.observation.log_ref = getattr(resources.process, "observation_log_ref", None)
-            if not session.cleanup_observed:
+            if not session.retrying and not session.cleanup_observed:
                 session.cleanup_observed = True
                 if session.cleanup_succeeded:
                     self._observe_session(session, "rollout", "completed", is_terminal=True)
@@ -4095,6 +4361,33 @@ class AgenticSessionShard:
             raise group.eager_failure
 
 
+def _session_shard_count(config: Namespace) -> int:
+    count = getattr(config, "agentic_session_shard_count", None)
+    if count is None:
+        return _DEFAULT_SESSION_SHARD_COUNT
+    if type(count) is not int or count <= 0:
+        raise ValueError("--agentic-session-shard-count must be a positive integer.")
+    return count
+
+
+def _session_shard_worker_node_ids(shard_count: int) -> Tuple[str, ...]:
+    # Use total resources: training placement groups may already own the GPUs.
+    # A GPU-bearing head is also a compute worker and must not be omitted.
+    workers = [node for node in ray.nodes() if node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0]
+    if len(workers) != shard_count:
+        raise RuntimeError(
+            f"Configured {shard_count} SessionShards but found {len(workers)} alive GPU workers; "
+            "explicit Shard placement requires one Shard per worker."
+        )
+    for node in workers:
+        if node["Resources"].get("CPU", 0) < _SESSION_SHARD_NUM_CPUS:
+            raise RuntimeError(
+                f"GPU worker {node['NodeID']} cannot host a SessionShard: "
+                f"requires {_SESSION_SHARD_NUM_CPUS} total CPUs."
+            )
+    return tuple(sorted(node["NodeID"] for node in workers))
+
+
 def create_agentic_session_shards(
     config: Namespace,
     admission_coordinator: Any,
@@ -4105,25 +4398,47 @@ def create_agentic_session_shards(
     lived Session records and agent processes.
     """
 
+    shard_count = _session_shard_count(config)
+    worker_node_ids = (
+        _session_shard_worker_node_ids(shard_count)
+        if getattr(config, "agentic_session_shard_count", None) is not None
+        else None
+    )
     shard_entries: list[tuple[str, Any]] = []
     shard_config = shard_generation_args(config)
     # The driver can join an existing Ray job before choosing its replay run.
     shard_env = {**_AGENTIC_SHARD_ALLOCATOR_ENV, **replay_manager.reference_environment()}
     try:
-        for placement in range(_DEFAULT_SESSION_SHARD_COUNT):
+        for placement in range(shard_count):
             actor_name = agentic_session_shard_name(placement)
             shard = AgenticSessionShard.options(
                 name=actor_name,
-                # The head advertises zero CPU; this positive reservation keeps process owners on workers.
-                num_cpus=0.25,
+                # Pure control-plane heads advertise zero CPU and cannot host process owners.
+                num_cpus=_SESSION_SHARD_NUM_CPUS,
                 max_restarts=0,
-                scheduling_strategy="SPREAD",
+                scheduling_strategy=(
+                    NodeAffinitySchedulingStrategy(node_id=worker_node_ids[placement], soft=False)
+                    if worker_node_ids is not None
+                    else "SPREAD"
+                ),
                 runtime_env={"env_vars": shard_env},
             ).remote(
                 shard_config,
                 admission_coordinator,
             )
             shard_entries.append((actor_name, shard))
+        if worker_node_ids is not None:
+            actual_node_ids = tuple(
+                ray.get(
+                    [shard.runtime_node_id.remote() for _name, shard in shard_entries],
+                    timeout=_SESSION_SHARD_STARTUP_TIMEOUT_S,
+                )
+            )
+            if actual_node_ids != worker_node_ids or len(set(actual_node_ids)) != shard_count:
+                raise RuntimeError(
+                    f"SessionShard worker coverage mismatch: expected {worker_node_ids}, actual {actual_node_ids}."
+                )
+            logger.info("Agentic SessionShards cover all %s GPU workers: %s", shard_count, actual_node_ids)
     except BaseException:
         _shutdown_agentic_session_shards(tuple(handle for _name, handle in shard_entries))
         raise
@@ -4167,6 +4482,7 @@ class AgenticChatAPIService:
                 stop=normalized["stop"],
                 seed=normalized["seed"],
                 logprobs=normalized["logprobs"],
+                reasoning=normalized.get("reasoning"),
             )
         except (ray.exceptions.RayTaskError, ray.exceptions.TaskCancelledError) as error:
             if not _is_ray_task_cancelled(error):
@@ -4384,7 +4700,7 @@ def deploy_agentic_chat_api_services(
         config.sglang_router_ip = router_ip
         config.sglang_router_port = router_port
 
-    global _DEPLOYED_ADMISSION_COORDINATOR
+    global _DEPLOYED_ADMISSION_COORDINATOR, _DEPLOYED_SESSION_SHARDS
 
     shard_entries: Tuple[Tuple[str, Any], ...] = ()
     admission_coordinator = None
@@ -4396,7 +4712,7 @@ def deploy_agentic_chat_api_services(
             admission_coordinator=admission_coordinator,
         )
         deployment = AgenticChatAPIService.options(
-            num_replicas=_DEFAULT_SESSION_SHARD_COUNT,
+            num_replicas=_session_shard_count(config),
             max_ongoing_requests=_AGENTIC_CHAT_MAX_ONGOING_REQUESTS,
             ray_actor_options={"runtime_env": runtime_env},
         )
@@ -4406,6 +4722,7 @@ def deploy_agentic_chat_api_services(
             route_prefix=AGENTIC_CHAT_API_ROUTE_PREFIX,
         )
         _DEPLOYED_ADMISSION_COORDINATOR = admission_coordinator
+        _DEPLOYED_SESSION_SHARDS = tuple(handle for _name, handle in shard_entries)
     except BaseException:
         _shutdown_agentic_session_shards(tuple(handle for _name, handle in shard_entries))
         _shutdown_admission_coordinator(admission_coordinator)
@@ -4415,21 +4732,24 @@ def deploy_agentic_chat_api_services(
 def shutdown_agentic_chat_api_services() -> None:
     """Delete Serve ingress and join Shards after Runtime borrowers stop."""
 
-    global _DEPLOYED_ADMISSION_COORDINATOR
+    global _DEPLOYED_ADMISSION_COORDINATOR, _DEPLOYED_SESSION_SHARDS
 
     admission_coordinator = _DEPLOYED_ADMISSION_COORDINATOR
     _DEPLOYED_ADMISSION_COORDINATOR = None
+    deployed_shards = _DEPLOYED_SESSION_SHARDS
+    _DEPLOYED_SESSION_SHARDS = None
     try:
         serve.delete(AGENTIC_CHAT_API_SERVICE_NAME)
     except Exception as error:
         logger.warning("Failed to delete Agentic Serve ingress during shutdown: %s", error)
     finally:
-        shards = []
-        for index in range(_DEFAULT_SESSION_SHARD_COUNT):
-            try:
-                shards.append(ray.get_actor(agentic_session_shard_name(index)))
-            except Exception:
-                continue
+        shards = list(deployed_shards) if deployed_shards is not None else []
+        if deployed_shards is None:
+            for index in range(_DEFAULT_SESSION_SHARD_COUNT):
+                try:
+                    shards.append(ray.get_actor(agentic_session_shard_name(index)))
+                except Exception:
+                    continue
         _shutdown_agentic_session_shards(tuple(shards))
         _shutdown_admission_coordinator(admission_coordinator)
 

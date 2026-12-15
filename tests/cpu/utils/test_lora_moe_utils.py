@@ -113,6 +113,25 @@ class TestRepackGdnAdapterForSglang:
         with pytest.raises(ValueError, match="cannot host LoRA on the GDN b/a slices"):
             repack_gdn_adapter_for_sglang(_gdn_adapter(gate_nonzero=True))
 
+    def test_qwen4_preserves_nonzero_gate_delta_and_order(self):
+        adapter = _gdn_adapter(gate_nonzero=True)
+        adapter[f"{_PREFIX}in_proj_a.lora_B.weight"] *= 3
+        fused = repack_gdn_adapter_for_sglang(adapter, model_type="qwen4_moe")
+        x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+        expected = torch.cat(
+            [
+                x @ adapter[f"{_PREFIX}{part}.lora_A.weight"].T @ adapter[f"{_PREFIX}{part}.lora_B.weight"].T
+                for part in ("in_proj_b", "in_proj_a")
+            ],
+            dim=-1,
+        )
+        actual = x @ fused[f"{_PREFIX}in_proj_ba.lora_A.weight"].T @ fused[f"{_PREFIX}in_proj_ba.lora_B.weight"].T
+        torch.testing.assert_close(actual, expected)
+        assert convert_megatron_to_sglang_target_modules(["in_proj"], model_type="qwen4_moe") == [
+            "in_proj_qkvz",
+            "in_proj_ba",
+        ]
+
     def test_incomplete_group_is_a_hard_error(self):
         adapter = _gdn_adapter()
         del adapter[f"{_PREFIX}in_proj_a.lora_B.weight"]

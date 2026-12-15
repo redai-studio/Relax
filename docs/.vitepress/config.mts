@@ -1,10 +1,18 @@
 import taskLists from 'markdown-it-task-lists'
 import { fileURLToPath } from 'node:url'
 import { withMermaid } from 'vitepress-plugin-mermaid'
+import blogDescription from './blog-excerpt'
 import sourceLinks from './plugins/source-links'
 
+const base = process.env.DOCS_BASE || '/Relax/'
+if (!base.startsWith('/') || base.startsWith('//') || !base.endsWith('/')) {
+  throw new Error(
+    'DOCS_BASE must be a site path starting and ending with "/", such as "/" or "/docs/".'
+  )
+}
+
 // https://vitepress.dev/reference/site-config
-export default withMermaid({
+const config = withMermaid({
   mermaid: { securityLevel: 'strict' },
   vite: {
     build: {
@@ -32,7 +40,7 @@ export default withMermaid({
    */
   async buildEnd() {
     // Use dynamic import to access Node built-ins inside the ESM config
-    const { existsSync, readdirSync, renameSync, readFileSync, writeFileSync } =
+    const { existsSync, readdirSync, renameSync, readFileSync, writeFileSync, rmSync } =
       await import('node:fs')
     const { join, dirname, basename } = await import('node:path')
     const { fileURLToPath } = await import('node:url')
@@ -40,6 +48,9 @@ export default withMermaid({
     const configDir = dirname(fileURLToPath(import.meta.url))
     const distDir = join(configDir, 'dist')
     if (!existsSync(distDir)) return
+
+    // public/ is copied verbatim; keep the image submodule's Git metadata out of the site.
+    rmSync(join(distDir, 'images', '.git'), { recursive: true, force: true })
 
     // ---------- Phase 1: Rename physical files containing ".md." ----------
     const targets: string[] = []
@@ -204,8 +215,7 @@ export default withMermaid({
   title: 'Relax',
   description: 'Towards Async, Omni-Modal RL at Scale, Just Relax.',
 
-  // Base path for deployment under a sub-directory
-  base: '/Relax/',
+  base,
 
   // Ignore dead links for source code references and placeholder pages
   ignoreDeadLinks: true,
@@ -214,6 +224,7 @@ export default withMermaid({
   markdown: {
     math: true,
     config(md) {
+      md.use(blogDescription)
       md.use(taskLists)
       md.use(sourceLinks, {
         repo: 'https://github.com/redai-studio/Relax',
@@ -236,6 +247,7 @@ export default withMermaid({
           { text: 'Guide', link: '/en/guide/introduction' },
           { text: 'API', link: '/en/api/overview' },
           { text: 'Examples', link: '/en/examples/deepeyes' },
+          { text: 'Blog', link: '/en/blog/', activeMatch: '/en/blog/' },
           {
             text: 'Resources',
             items: [
@@ -296,6 +308,7 @@ export default withMermaid({
                 { text: 'Metrics Service', link: '/en/guide/metrics-service-detailed' },
                 { text: 'Notification System', link: '/en/guide/notification-system' },
                 { text: 'Update Weights Pipeline', link: '/en/guide/update-weights-pipeline' },
+                { text: 'Shard P2P Colocate Weight Sync', link: '/en/guide/shard-p2p-weight-sync' },
                 { text: 'Weight Sync Parameter Filtering', link: '/en/guide/weight-sync-filter' },
                 {
                   text: 'Low-Rank Adaptation (LoRA) Training',
@@ -381,6 +394,7 @@ export default withMermaid({
           { text: '指南', link: '/zh/guide/introduction' },
           { text: 'API', link: '/zh/api/overview' },
           { text: '示例', link: '/zh/examples/deepeyes' },
+          { text: '博客', link: '/zh/blog/', activeMatch: '/zh/blog/' },
           {
             text: '资源',
             items: [
@@ -441,6 +455,7 @@ export default withMermaid({
                 { text: 'Metrics 服务', link: '/zh/guide/metrics-service-detailed' },
                 { text: '通知系统', link: '/zh/guide/notification-system' },
                 { text: '权重更新流水线优化', link: '/zh/guide/update-weights-pipeline' },
+                { text: 'Shard P2P Colocate 权重同步', link: '/zh/guide/shard-p2p-weight-sync' },
                 { text: '权重同步参数过滤', link: '/zh/guide/weight-sync-filter' },
                 { text: '低秩适配（LoRA）训练', link: '/zh/guide/low-rank-adaptation-training' },
                 { text: '扩散生成式 RL', link: '/zh/guide/diffusion-generative-rl' },
@@ -531,7 +546,7 @@ export default withMermaid({
   },
 
   themeConfig: {
-    logo: '/rednote-logo.png',
+    logo: '/rai-studio-logo.png',
     socialLinks: [{ icon: 'github', link: 'https://github.com/redai-studio/Relax' }],
     search: {
       provider: 'local',
@@ -542,8 +557,8 @@ export default withMermaid({
   },
 
   head: [
-    ['link', { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/Relax/favicon-32.png' }],
-    ['link', { rel: 'icon', type: 'image/png', sizes: '16x16', href: '/Relax/favicon-16.png' }],
+    ['link', { rel: 'icon', type: 'image/png', href: `${base}favicon.png` }],
+    ['link', { rel: 'apple-touch-icon', href: `${base}favicon.png` }],
     ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
     [
@@ -561,3 +576,9 @@ export default withMermaid({
   // Default to dark mode to match ASCII art background
   appearance: 'dark',
 })
+
+// withMermaid lists transitive dependencies as top-level packages. Pre-bundle
+// Mermaid itself so Vite can resolve them under pnpm's isolated node_modules.
+config.vite.optimizeDeps.include = ['mermaid']
+
+export default config

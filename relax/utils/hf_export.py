@@ -37,7 +37,7 @@ import os
 import struct
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 
 if TYPE_CHECKING:
@@ -124,6 +124,25 @@ def reference_expects_vision(reference_hf_dir: str) -> bool:
     ``reference_expects_mtp`` above.
     """
     return any("vision" in key.lower() for key in _weight_map_of(reference_hf_dir))
+
+
+def bf16_export_reference_loader(bridge: Any) -> Callable[[str], torch.Tensor] | None:
+    """Return the Bridge import path for tensors copied into a BF16 export."""
+    from relax.models.qwen3_8.precision import get_bf16_reference_loader
+    from relax.utils.quant_cast import get_hf_quantization_config
+
+    load_weight = get_bf16_reference_loader(bridge)
+    if load_weight is not None:
+        return load_weight
+
+    hf_pretrained = getattr(bridge, "hf_pretrained", None)
+    quantization = get_hf_quantization_config(getattr(hf_pretrained, "config", None)) or {}
+    if quantization.get("quant_method") != "fp8":
+        return None
+    model_bridge = getattr(bridge, "_model_bridge", None)
+    if getattr(type(model_bridge), "DEQUANTIZED_SOURCE_KEY_SUFFIXES", ()):
+        return lambda name: model_bridge.maybe_modify_loaded_hf_weight(name, hf_pretrained.state)
+    return None
 
 
 def write_bf16_export_config(path: str | Path) -> None:

@@ -10,6 +10,7 @@ import aiohttp
 import ray
 
 from relax.core.node_group_affinity import with_control_plane_affinity
+from relax.engine.judges import GroupOutcome, JudgeContractError
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
 from relax.utils.types import Sample
@@ -105,6 +106,27 @@ def _custom_reward_kwargs(function: Callable[..., Any], kwargs: dict[str, Any]) 
     ):
         return kwargs
     return {key: value for key, value in kwargs.items() if key != "evaluation"}
+
+
+def _custom_reward_result(args: Any, sample: Sample | list[Sample], result: Any, *, evaluation: bool) -> Any:
+    if not isinstance(result, GroupOutcome):
+        return result
+    if not isinstance(sample, list) or not args.group_rm:
+        raise JudgeContractError("GroupOutcome requires a custom group reward (--group-rm)")
+    if result.status == "rejected":
+        raise RuntimeError(f"Judge rejected group: {result.reason}")
+    if len(result.results) != len(sample) or len({item["candidate_id"] for item in result.results}) != len(sample):
+        raise JudgeContractError("Judge results must cover every sample exactly once")
+
+    reward_key = (getattr(args, "eval_reward_key", None) if evaluation else None) or args.reward_key
+    field = reward_key or "reward"
+    rewards = []
+    for item in result.results:
+        payload = item["payload"]
+        if type(payload.get(field)) not in (int, float):
+            raise JudgeContractError(f"Judge result for {item['candidate_id']!r} requires a numeric {field!r}")
+        rewards.append(payload if reward_key else payload[field])
+    return rewards
 
 
 def _sample_context(sample: Sample | list[Sample]) -> str:
@@ -371,19 +393,20 @@ class RewardExecutor:
         try:
             function = self._load_custom_reward(path)
             if self._custom_reward_is_async[path]:
-                return await function(args, sample, **_custom_reward_kwargs(function, kwargs))
-
-            await self._ensure_workers(args)
-            worker = self._next_worker()
-            ref = await self._submit_worker_call(
-                lambda: worker.compute_custom.remote(path, args, sample, kwargs),
-                custom_rm_path=path,
-            )
-            try:
-                return await ref
-            except asyncio.CancelledError:
-                self._cancel_worker_call(ref, custom_rm_path=path)
-                raise
+                result = await function(args, sample, **_custom_reward_kwargs(function, kwargs))
+            else:
+                await self._ensure_workers(args)
+                worker = self._next_worker()
+                ref = await self._submit_worker_call(
+                    lambda: worker.compute_custom.remote(path, args, sample, kwargs),
+                    custom_rm_path=path,
+                )
+                try:
+                    result = await ref
+                except asyncio.CancelledError:
+                    self._cancel_worker_call(ref, custom_rm_path=path)
+                    raise
+            return _custom_reward_result(args, sample, result, evaluation=kwargs.get("evaluation", False))
         except asyncio.CancelledError:
             raise
         except Exception as exc:

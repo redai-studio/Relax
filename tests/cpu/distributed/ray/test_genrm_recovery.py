@@ -159,3 +159,13 @@ def test_genrm_placement_keeps_engines_inside_their_gpu_region(
         assert owns_pg is False
         assert gpu_index == expected_index
         assert gpu_index + manager.num_gpu_per_engine <= len(pg[1])
+
+
+def test_genrm_sleep_comm_uses_instance_env_before_graph_default(monkeypatch):
+    monkeypatch.delenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", raising=False)
+    monkeypatch.setenv("SGLANG_NPU_SLEEP_COMM", "0")
+    manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    manager.args = SimpleNamespace(fp16=False, genrm_engine_config={"env_vars": {"SGLANG_NPU_SLEEP_COMM": "1"}})
+    assert manager._build_engine_env_vars()["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "false"
+    manager.args.genrm_engine_config["env_vars"]["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] = "true"
+    assert manager._build_engine_env_vars()["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"

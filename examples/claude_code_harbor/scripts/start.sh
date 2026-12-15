@@ -5,6 +5,7 @@ set -euo pipefail
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
     echo "Usage: bash $0 [--prepare | -- <recipe arguments>]"
     echo "Run on the existing Ray head. --prepare initializes only this node."
+    echo "TRIAL_CONFIG selects the required recipe YAML; default: scripts/trial_104.yaml."
     exit 0
 fi
 
@@ -31,6 +32,19 @@ if [[ "${1:-}" == --prepare ]]; then
         fi
     fi
     [[ -d "$HARBOR_RUNTIME_ROOT" ]] || { echo "Missing runtime: $HARBOR_RUNTIME_ROOT" >&2; exit 1; }
+    # Claude/SRT nests bubblewrap inside Apptainer. Slave propagation can
+    # make its /.singularity.d bind mount fail before the first model request.
+    mount_slave="$(apptainer config global --get "mount slave")"
+    if [[ "$mount_slave" != no ]]; then
+        if ! apptainer config global --set "mount slave" no; then
+            echo "Harbor requires Apptainer mount slave=no; configure it as root before launch." >&2
+            exit 1
+        fi
+        if [[ "$(apptainer config global --get "mount slave")" != no ]]; then
+            echo "Apptainer mount slave is still not no after configuration; refusing to launch Harbor." >&2
+            exit 1
+        fi
+    fi
     mkdir -p "$HARBOR_SIF_CACHE_ROOT"/{images,locks,work,session-pools}
     link="$HARBOR_SIF_CACHE_ROOT/runtime"
     if [[ -e "$link" || -L "$link" ]]; then
@@ -41,6 +55,11 @@ if [[ "${1:-}" == --prepare ]]; then
         ln -s "$HARBOR_RUNTIME_ROOT" "$link"
     fi
     exit 0
+fi
+
+export TRIAL_CONFIG="${TRIAL_CONFIG:-${HERE}/trial_104.yaml}"
+if [[ ! -f "$TRIAL_CONFIG" ]]; then
+    echo "Missing required trial YAML: $TRIAL_CONFIG" >&2; exit 1
 fi
 
 if [[ -z "${TRAIN_PYTHON:-}" ]]; then

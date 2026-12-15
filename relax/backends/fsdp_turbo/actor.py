@@ -416,7 +416,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     def _aligned_microbatches(self, lengths: list[int], max_tokens: int | None) -> list[list[int]]:
         from .data_parallel import align_microbatches
 
-        microbatches = build_microbatches(lengths, max_tokens, self.args.micro_batch_size if not max_tokens else None)
+        micro_batch_size = self.args.micro_batch_size if is_sft_mode(self.args) or not max_tokens else None
+        microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)
         counts = [None] * dist.get_world_size()
         dist.all_gather_object(counts, (len(microbatches), len(lengths)), group=get_gloo_group())
         return align_microbatches(microbatches, counts)
@@ -462,7 +463,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         Timer().start("actor_train")
 
         device = make_current_torch_device()
-        max_tokens = getattr(self.args, "max_tokens_per_gpu", None)
+        max_tokens = self.args.max_tokens_per_gpu
         microbatches = self._aligned_microbatches(rollout_data["total_lengths"], max_tokens)
         # Token counts for the perf logger (perf/actor_train_tokens, tok_per_s).
         Timer().seq_lens = [int(length) for length in rollout_data["total_lengths"]]
@@ -571,7 +572,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         # (response_lengths == total_lengths on the SFT data plane).
         num_local_samples = mean_step_samples
         # Optionally match Megatron's token-mean NLL instead of the sample-mean default.
-        per_token_loss = bool(getattr(self.args, "calculate_per_token_loss", False))
+        per_token_loss = bool(self.args.calculate_per_token_loss)
         step_token_count = sft_step_supervised_tokens(rollout_data) if per_token_loss else None
         if per_token_loss:
             # Average complete step counts over the actual data group. Its size already
@@ -653,7 +654,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
         token_global = get_algorithm(self.args.advantage_estimator).advantage_normalization == "token_global"
         mean_step_tokens = None
-        if token_global or getattr(self.args, "calculate_per_token_loss", False):
+        if token_global or self.args.calculate_per_token_loss:
             mean_step_tokens = self._mean_data_count(
                 sum(float(mask.sum()) for mask in rollout_data["loss_masks"]), device
             )
@@ -826,7 +827,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         args = self.args
         task_name = "sft_eval"
         data_fields = ["tokens", "loss_masks", "total_lengths", "response_lengths"]
-        if getattr(args, "multimodal_keys", None) is not None:
+        if args.multimodal_keys is not None:
             data_fields.append("multimodal_train_inputs")
         batch_size = max(args.global_batch_size // self._dp_size, 1)
         device = make_current_torch_device()
@@ -844,7 +845,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         )
         n_chunks = int(pattern.fullmatch(first_partition).group(1))
 
-        max_tokens = getattr(args, "max_tokens_per_gpu", None)
+        max_tokens = args.max_tokens_per_gpu
         local_neg_log_prob = 0.0
         local_num_tokens = 0
         self.turbo.eval()

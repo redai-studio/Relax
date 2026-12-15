@@ -2,12 +2,35 @@
 
 import gzip
 import json
+import sys
 from argparse import Namespace
+from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
 
 from relax.utils import profile_utils
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_rank_tag_supports_fsdp_and_megatron(monkeypatch, initialized):
+    core = ModuleType("megatron.core")
+    core.mpu = Mock()
+    core.mpu.model_parallel_is_initialized.return_value = initialized
+    core.mpu.get_data_parallel_rank.return_value = 2
+    core.mpu.get_tensor_model_parallel_rank.return_value = 1
+    core.mpu.get_pipeline_model_parallel_rank.return_value = 0
+    core.mpu.get_context_parallel_group.return_value = None
+    core.mpu.get_expert_model_parallel_group.return_value = None
+    monkeypatch.setitem(sys.modules, "megatron.core", core)
+    monkeypatch.setattr(profile_utils.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(profile_utils.torch.distributed, "get_rank", lambda group: 5)
+    ranks = profile_utils._get_trace_ranks()
+    assert profile_utils._get_rank_tag(ranks) == ("rank5_dp2_tp1_pp0" if initialized else "rank5")
+    if not initialized:
+        core.mpu.get_data_parallel_rank.assert_not_called()
+        core.mpu.get_tensor_model_parallel_rank.assert_not_called()
+        core.mpu.get_pipeline_model_parallel_rank.assert_not_called()
 
 
 @pytest.mark.parametrize(

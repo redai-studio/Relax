@@ -24,6 +24,7 @@ from packaging.version import parse
 from requests.exceptions import ConnectTimeout
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
+from transformers import PretrainedConfig
 
 
 try:
@@ -367,6 +368,21 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
+def _run_scheduler_with_shard_p2p(
+    *args: Any, scheduler_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
+) -> Any:
+    """Install the lightweight Shard P2P reply forwarder inside the scheduler
+    subprocess."""
+    from relax.backends.sglang.shard_p2p_loader import install_reply_forwarder
+
+    install_reply_forwarder()
+    if scheduler_entrypoint is None:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        scheduler_entrypoint = run_scheduler_process
+    return scheduler_entrypoint(*args, **kwargs)
+
+
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
     """Launch the server with the capture hooks configured by its engine."""
     from sglang.srt.entrypoints.http_server import launch_server
@@ -393,6 +409,15 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
             _run_scheduler_with_model_loading_timeout,
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
         )
+    custom_loaders = getattr(server_args, "custom_weight_loader", None) or ()
+    if any(isinstance(loader, str) and loader.endswith("shard_p2p_loader.control") for loader in custom_loaders):
+        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+
+        if SHARD_P2P_LOADER in custom_loaders:
+            launch_kwargs["run_scheduler_process_func"] = functools.partial(
+                _run_scheduler_with_shard_p2p,
+                scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+            )
     launch_server(server_args, **launch_kwargs)
 
 
@@ -608,7 +633,7 @@ class SGLangEngine(RayActor):
             model_path = self.sglang_overrides.get("model_path", self.args.hf_checkpoint)
             engine_adapters = model_launch_adapters(model_path)
             self.args = copy.copy(self.args)
-            for adapter in model_launch_adapters(self.args.hf_checkpoint):
+            for adapter in model_launch_adapters(self.args.hf_checkpoint, hook="clear_policy_settings"):
                 adapter.clear_policy_settings(self.args, os.environ, keep_model_package=adapter in engine_adapters)
         server_args_dict, external_engine_need_check_fields = _compute_server_args(
             self.args,
@@ -624,6 +649,13 @@ class SGLangEngine(RayActor):
             num_gpus_per_engine=self.num_gpus_per_engine,
             is_policy_engine=self.is_policy_engine,
         )
+        external = bool(init_external_kwargs or self.args.rollout_external)
+        # Streaming keeps the weight URI. Only adapter discovery needs a local config.
+        config_path = resolve_s3_model_metadata_to_shm(server_args_dict.get("model_path"), self.args)
+        for adapter in model_launch_adapters(config_path, hook="configure_weight_reload"):
+            adapter.configure_weight_reload(
+                self.args, server_args_dict, is_policy_engine=self.is_policy_engine, external=external
+            )
         extra_cache_config = server_args_dict.get("hicache_storage_backend_extra_config")
         extra_cache_file = isinstance(extra_cache_config, str) and extra_cache_config.startswith("@")
         if isinstance(extra_cache_config, str):
@@ -664,13 +696,18 @@ class SGLangEngine(RayActor):
             server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
         self._admin_request_kwargs = {}
         if self._weight_versioned_hicache:
+            from relax.backends.sglang.admin_auth import admin_request_headers
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
             admin_key = load_hicache_admin_key()
             if server_args_dict.get("admin_api_key") not in (None, admin_key):
                 raise ValueError("Versioned HiCache requires a shared admin API key")
             server_args_dict["admin_api_key"] = admin_key
-            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
+            self._admin_request_kwargs = {"headers": admin_request_headers(admin_key)}
+        if not self._admin_request_kwargs:
+            from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_auth
+
+            self._admin_request_kwargs = get_turbo_admin_auth(self.args, server_args_dict)
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
@@ -679,7 +716,7 @@ class SGLangEngine(RayActor):
                 self.args,
                 server_args_dict,
                 self.rank,
-                external=bool(init_external_kwargs or self.args.rollout_external),
+                external=external,
             )
 
         self.node_rank = server_args_dict["node_rank"]
@@ -692,7 +729,7 @@ class SGLangEngine(RayActor):
         # exist, especially for scaled-out engines whose init() runs concurrently
         # with the training loop.
         self.checkpoint_engine_client = None
-        if self.args.rollout_external or init_external_kwargs:
+        if external:
             if not init_external_kwargs:
                 init_external_kwargs = {"external_engine_need_check_fields": external_engine_need_check_fields}
             self._init_external(server_args_dict, **init_external_kwargs)
@@ -744,7 +781,7 @@ class SGLangEngine(RayActor):
             return response.json()
 
         def _sanity_check_server_args(actual_server_args, expect_server_args):
-            for adapter in model_launch_adapters():
+            for adapter in model_launch_adapters(hook="check_external_server_args"):
                 adapter.check_external_server_args(expect_server_args, actual_server_args)
             for name in external_engine_need_check_fields:
                 expect_value = expect_server_args.get(name)
@@ -967,6 +1004,7 @@ class SGLangEngine(RayActor):
             "dtype",
             "quantization",
             "enable_lora",
+            "enable_dp_attention",
             "disable_shared_experts_fusion",
             "enforce_shared_experts_fusion",
             "kt_weight_path",
@@ -1983,6 +2021,10 @@ class GenRMEngine(SGLangEngine):
             base_gpu_id=self.base_gpu_id,
         )
 
+        from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_auth
+
+        self._admin_request_kwargs = get_turbo_admin_auth(self.args, server_args_dict)
+
         self.node_rank = server_args_dict["node_rank"]
         self.server_host = server_args_dict["host"]  # with [] if ipv6
         self.server_port = server_args_dict["port"]
@@ -2051,6 +2093,7 @@ class GenRMEngine(SGLangEngine):
                     resp = requests.get(
                         f"http://{self.server_host}:{self.server_port}/flush_cache",
                         timeout=max(_MIN_HTTP_TIMEOUT_S, deadline - time.monotonic()),
+                        **getattr(self, "_admin_request_kwargs", {}),
                     )
                     if resp.status_code == 200:
                         break
@@ -2360,7 +2403,11 @@ def _compute_server_args(
         # SGLang matches modules by leaf name; CLI holds canonical Megatron names. Fused
         # projections that SGLang groups differently from HF (GDN in_proj -> in_proj_qkvz)
         # must use the engine flavor, otherwise the module is never wrapped.
-        kwargs["lora_target_modules"] = convert_megatron_to_sglang_target_modules(args.lora_target_modules)
+        config_path = resolve_s3_model_metadata_to_shm(args.hf_checkpoint, args)
+        kwargs["lora_target_modules"] = convert_megatron_to_sglang_target_modules(
+            args.lora_target_modules,
+            model_type=PretrainedConfig.get_config_dict(config_path)[0]["model_type"],
+        )
         # We serve exactly one policy adapter. max_loaded_loras >= max_loras_per_batch is a
         # SGLang startup requirement; 2 leaves room for the unload->reload overlap.
         kwargs["max_loras_per_batch"] = 1
@@ -2387,7 +2434,7 @@ def _compute_server_args(
         kwargs["enable_return_indexer_topk"] = True
     if args.fp16:
         kwargs["dtype"] = "float16"
-    skip_weight_sync = getattr(args, "qwen_ple_skip_frozen_sync", False)
+    skip_weight_sync = args.qwen_ple_skip_frozen_sync
     if args.offload_rollout and skip_weight_sync:
         # Training-only env overrides are not visible here. Preserve weights
         # whenever skipping is requested so they survive release/resume.
@@ -2453,8 +2500,13 @@ def _compute_server_args(
         loaders = list(kwargs.get("custom_weight_loader") or [])
         if EXPERT_SLICE_LOADER not in loaders:
             loaders.append(EXPERT_SLICE_LOADER)
-        if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
+        if args.colocate and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
+        if args.use_shard_p2p_weight_sync:
+            from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+
+            if SHARD_P2P_LOADER not in loaders:
+                loaders.append(SHARD_P2P_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names
@@ -2471,7 +2523,7 @@ def _compute_server_args(
             kwargs.pop(key)
 
     if is_policy_engine:
-        for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"]):
+        for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"], hook="configure_policy"):
             adapter.configure_policy(args, kwargs)
 
     return kwargs, external_engine_need_check_fields

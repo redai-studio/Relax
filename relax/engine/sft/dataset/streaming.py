@@ -7,6 +7,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass, replace
+from functools import cached_property
 from numbers import Integral
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -14,13 +15,17 @@ from typing import Any, Callable, Iterable, Optional
 import torch
 
 from relax.engine.sft.dataset.chat_template import (
+    _merge_per_sample_kwargs,
+    align_glm_sft_media,
     qwen4_chat_messages,
     render_text_chat_batch,
     render_to_text,
     render_with_loss_mask,
     supports_text_chat_batching,
 )
+from relax.engine.sft.dataset.completion_stop import SFTCompletionStop
 from relax.engine.sft.dataset.cpt import build_cpt_sample, mask_cpt_media_tokens, render_cpt, truncate_qwen3_5_cpt
+from relax.engine.sft.dataset.glm_chat_template_patch import is_glm_chat_template
 from relax.engine.sft.dataset.image_transport import ImageReferenceTransport
 from relax.engine.sft.dataset.multimodal import (
     has_multimodal_content,
@@ -28,6 +33,7 @@ from relax.engine.sft.dataset.multimodal import (
     preprocess_multimodal_async,
     take_preprocess_stats,
 )
+from relax.engine.sft.dataset.raw_text import raw_text_concat_enabled
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 from relax.utils.data.data_utils import (
     build_messages,
@@ -42,6 +48,7 @@ from relax.utils.data.kimi_k3 import (
     is_kimi_k3_tokenizer,
     make_kimi_k3_sft_request,
 )
+from relax.utils.data.minimax import minimax_image_token_wrappers
 from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.data.streaming_dataset import CompositeStreamingReader, IndexManager, PrefetchBuffer, StreamingReader
 from relax.utils.env import Envs
@@ -652,7 +659,10 @@ class SFTStreamingDataset:
         self.system_prompt = system_prompt
         self.source_name = source_name
         self.require_response = require_response and training_mode != "cpt"
-        self._pad_token_ids: frozenset[int] = frozenset(pad_token_ids or ())
+        self._minimax_image_wrappers = (
+            minimax_image_token_wrappers(tokenizer) if "image" in (multimodal_keys or {}) else {}
+        )
+        self._pad_token_ids = frozenset(pad_token_ids or ()).union(self._minimax_image_wrappers)
         # Forwarded into tokenizer.apply_chat_template() via render_with_loss_mask
         # / render_to_text. Lets callers (and per-sample metadata) override the
         # tokenizer's bound chat_template — needed for models whose native
@@ -1240,6 +1250,14 @@ class SFTStreamingDataset:
                     apply_chat_template_kwargs=self.apply_chat_template_kwargs,
                     last_turn_only=self.loss_last_turn_only,
                 )
+                if self.training_mode == "sft":
+                    sample = align_glm_sft_media(
+                        sample,
+                        tokenizer=self.tokenizer,
+                        apply_chat_template_kwargs=self.apply_chat_template_kwargs,
+                        last_turn_only=self.loss_last_turn_only,
+                        rendered_text=rendered_text,
+                    )
                 if _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids):
                     # Packed image groups are rebuilt from input IDs on the
                     # actor. Per-row [1, T] token types cannot be concatenated
@@ -1292,6 +1310,45 @@ class SFTStreamingDataset:
         )
         return True
 
+    @cached_property
+    def _glm_completion_stop(self) -> SFTCompletionStop:
+        stop = SFTCompletionStop.from_tokenizer(self.tokenizer)
+        if not stop.accepts and getattr(self.tokenizer, "name_or_path", None):
+            logger.warning("GLM SFT cannot verify completion stop supervision without a configured EOS token")
+        return stop
+
+    def _chat_template_truncated(self, rendered: "_RenderedSample", template_kwargs: dict) -> bool:
+        limit = template_kwargs.get("max_length")
+        truncation = template_kwargs.get("truncation", False)
+        if truncation is None:
+            # HF's chat template defaults to False. An explicit None activates legacy
+            # longest-first truncation when a max_length is passed without padding.
+            truncation = limit is not None and template_kwargs.get("padding", False) is False
+        if not truncation or truncation == "do_not_truncate":
+            return False
+        if limit is None:
+            limit = getattr(self.tokenizer, "model_max_length", None)
+        if limit is not None and rendered.short_ids.numel() < limit:
+            return False
+
+        # A capped prefix may end at a user EOS or in the middle of the reply.
+        # Re-render only when it can have been truncated, including exact-fit rows.
+        sample = rendered.sample
+        per_sample = sample.metadata.get("apply_chat_template_kwargs") or {}
+        untruncated = replace(
+            sample,
+            metadata={**sample.metadata, "apply_chat_template_kwargs": {**per_sample, "truncation": False}},
+        )
+        full_ids, _ = render_with_loss_mask(
+            untruncated,
+            tokenizer=self.tokenizer,
+            apply_chat_template_kwargs=self.apply_chat_template_kwargs,
+            last_turn_only=self.loss_last_turn_only,
+            ignore_empty_think=self.loss_ignore_empty_think,
+            mask_reasoning=self.loss_mask_reasoning,
+        )
+        return full_ids.numel() > rendered.short_ids.numel()
+
     def _build_processed(
         self,
         rendered: "_RenderedSample",
@@ -1324,8 +1381,24 @@ class SFTStreamingDataset:
                 short_mask=rendered.short_mask,
                 expanded_ids=tokens,
                 pad_token_ids=self._pad_token_ids,
-                media_token_wrappers=_gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids),
+                media_token_wrappers=self._minimax_image_wrappers
+                or _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids),
+                require_media_wrappers=bool(self._minimax_image_wrappers),
             )
+        if self.require_response and self.task_type == "causal_lm" and not raw_text_concat_enabled():
+            template_kwargs = _merge_per_sample_kwargs(
+                rendered.sample, self.apply_chat_template_kwargs, self.tokenizer
+            )
+            template = template_kwargs.get("chat_template") or getattr(self.tokenizer, "chat_template", None)
+            if (
+                is_glm_chat_template(template)
+                and not template_kwargs.get("add_generation_prompt")
+                and not template_kwargs.get("continue_final_message")
+                and not self._chat_template_truncated(rendered, template_kwargs)
+            ):
+                tokens, loss_mask = self._glm_completion_stop.ensure_supervised(
+                    rendered.sample, tokens, loss_mask, self.tokenizer
+                )
         untruncated_tokens = tokens
         prompt_capacity = self.capacity
         if self.task_type == "seq_cls":
@@ -1480,6 +1553,7 @@ def _expand_loss_mask_via_alignment(
     expanded_ids: torch.Tensor,
     pad_token_ids: frozenset[int],
     media_token_wrappers: dict[int, tuple[int, int]] | None = None,
+    require_media_wrappers: bool = False,
 ) -> torch.Tensor:
     if short_ids.dim() != 1 or short_mask.dim() != 1 or expanded_ids.dim() != 1:
         raise ValueError("Inputs must be 1D tensors")
@@ -1507,6 +1581,8 @@ def _expand_loss_mask_via_alignment(
             j += 1
             i += 1
             continue
+        if wrapper is not None and require_media_wrappers:
+            raise ValueError("SFT media alignment requires an image start token")
         if s_tok == e_tok and s_tok not in pad_token_ids:
             out[j] = m[i]
             i += 1

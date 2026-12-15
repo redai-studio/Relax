@@ -30,6 +30,7 @@ from relax.core.node_group_affinity import (
     get_scale_out_node_group,
     with_control_plane_affinity,
 )
+from relax.distributed.ray.engine_env import finalize_engine_env
 from relax.distributed.ray.rollout_scale_types import (
     ScaleInRequest,
     ScaleInStatus,
@@ -100,7 +101,7 @@ def _resolve_rollout_engine_class(args):
     ``SGLangEngine`` is returned so existing runs are unaffected (design doc
     8.3).
     """
-    class_path = getattr(args, "rollout_engine_class_path", None)
+    class_path = args.rollout_engine_class_path
     if class_path:
         return load_function(class_path)
     return SGLangEngine
@@ -558,9 +559,7 @@ class EngineGroup:
                 for key, default_val in {
                     "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
                     "SGLANG_QSA_DETERMINISTIC_TOPK": "0",
-                    "SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE": "0",
                     "RELAX_QWEN38_FP32_ROUTER": "0",
-                    "RELAX_QWEN_ROUTED_FP32_REDUCE": "0",
                     "RELAX_SG_ATTN_TP_FP32_REDUCE": "0",
                     "RELAX_GDN_PREFILL_FP32_PRODUCT": "0",
                     "RELAX_GDN_DECODE_FP32_PRODUCT": "0",
@@ -595,7 +594,6 @@ class EngineGroup:
                     # deprecation shim value-copies SGL_DISABLE_* into the ENABLE var,
                     # so setting them re-enables the check. Set ENABLE=false directly.
                     "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "false",
-                    "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
                     "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
                     "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
                     "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
@@ -627,6 +625,7 @@ class EngineGroup:
             if getattr(self.args, "fp16", False):
                 env_vars["SGLANG_MAMBA_CONV_DTYPE"] = "float16"
 
+            finalize_engine_env(env_vars)
             accelerator_kwargs = get_ray_accelerator_kwargs(num_gpus)
             rollout_engine = RolloutRayActor.options(
                 num_cpus=num_cpus,
@@ -1040,6 +1039,8 @@ class RolloutManager(ReloadableMixin):
     _WEIGHT_SYNC_MAX_INIT_ATTEMPTS = Envs.RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS
 
     def __init__(self, args, pg, data_source=None):
+        if getattr(args, "_genrm_rollout_state_name", None) and elastic_rollout_enabled(args):
+            raise ValueError("--genrm-backend rollout is incompatible with an enabled --autoscaler-config.")
         self.pg = pg
         self.args = args
         self._engine_actor_states = _get_engine_actor_states()
@@ -2243,6 +2244,14 @@ class RolloutManager(ReloadableMixin):
                 "request_id": str(uuid.uuid4()),
                 "status": "CONFLICT",
                 "message": "Component recovery uses the engine pool allocated at startup; scale-out is unavailable.",
+            }
+        if getattr(self.args, "_genrm_rollout_state_name", None):
+            # Scale-out releases the weight lock before DCS and Router registration.
+            # A late engine could miss a publication and serve an older policy.
+            return {
+                "request_id": str(uuid.uuid4()),
+                "status": "CONFLICT",
+                "message": "Scale-out is unavailable with --genrm-backend rollout.",
             }
 
         # Mutual exclusion: reject if any scale operation is in progress
@@ -3713,7 +3722,7 @@ class RolloutManager(ReloadableMixin):
                     _record(ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, f"pause error: {e}"))
                     return False
 
-            pp_size = max(getattr(self.args, "sglang_pp_size", 1), 1)
+            pp_size = max(self.args.sglang_pp_size, 1)
             rollout_gpus_per_engine = max(self.args.rollout_num_gpus_per_engine, 1)
             tp_size = max(rollout_gpus_per_engine // pp_size, 1)
 
@@ -3981,8 +3990,8 @@ class RolloutManager(ReloadableMixin):
         logger.info(f"Scale-out request {request_id} cancelled (was in {previous_status} state)")
         return request.to_dict()
 
-    def get_router_address(self, model_name: str = "default") -> dict:
-        srv = self.servers.get(model_name)
+    def get_router_address(self, model_name: str | None = "default") -> dict:
+        srv = self._get_server(model_name)
         if srv is None:
             return {"router_ip": None, "router_port": None}
         return {"router_ip": srv.router_ip, "router_port": srv.router_port}
@@ -5252,15 +5261,12 @@ def _start_router(
     if not force_new and owns_endpoint and any(proc.is_alive() for proc in _LAUNCHED_ROUTER_PROCESSES):
         raise RuntimeError("A managed PD router is already running; reconcile it before another startup")
 
-    if (
-        getattr(args, "use_rollout_routing_replay", False)
-        and not args.debug_train_only
-        and not args.load_debug_rollout_data
-    ):
+    if args.use_rollout_routing_replay and not args.debug_train_only and not args.load_debug_rollout_data:
         # The Ray worker can have a different installation from the driver.
         from relax.backends.sglang.arguments import validate_router_replay_support
+        from relax.distributed.replay_manager.config import references_enabled
 
-        validate_router_replay_support()
+        validate_router_replay_support(pd_references=has_pd_disaggregation and references_enabled())
 
     if (
         initial_pd_workers is None
@@ -5334,7 +5340,13 @@ def _start_router(
     process.start()
     _LAUNCHED_ROUTER_PROCESSES.append(process)
     time.sleep(3)
-    assert process.is_alive()
+    if not process.is_alive():
+        process.join()
+        _LAUNCHED_ROUTER_PROCESSES.remove(process)
+        raise RuntimeError(
+            f"Router failed to start: bind={bind_ip}:{router_port}, connect={router_ip}:{router_port}, "
+            f"pid={process.pid}, exitcode={process.exitcode}"
+        )
     if initial_pd_workers is not None and not force_new:
         args._relax_managed_pd_router_endpoint = (router_ip, router_port)
     logger.info(f"Router launched locally at {bind_ip}:{router_port} (connection address: {router_ip})")
@@ -5622,7 +5634,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             and not args.debug_train_only
         )
         if defer_router:
-            if args.rollout_external or getattr(args, "rollout_engine_class_path", None):
+            if args.rollout_external or args.rollout_engine_class_path:
                 raise ValueError("Managed static PD startup requires native, framework-launched SGLang engines")
             if getattr(args, "router_dp_aware", False):
                 raise ValueError("Managed static PD startup does not support DP-aware worker identities")

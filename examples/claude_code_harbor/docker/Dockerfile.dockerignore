@@ -6,3 +6,7 @@
 !examples/claude_code_harbor/docker/image.py
 !examples/claude_code_harbor/docker/assets.lock.json
 !examples/claude_code_harbor/sandbox-runtime-0.0.77-apptainer.patch
+!docker/
+!docker/patch/
+!docker/patch/transferqueue/
+!docker/patch/transferqueue/9784ad0-assignment-transform.patch

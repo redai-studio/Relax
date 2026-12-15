@@ -168,12 +168,14 @@ def test_kimi_k3_respects_learn_flags_and_all_responses_in_last_round(thinking):
             CanonicalMessage("assistant", "new answer", True),
         ]
     )
-    request = make_kimi_k3_sft_request(sample, {"thinking": thinking}, last_turn_only=True)
+    sample.metadata["apply_chat_template_kwargs"] = {"enable_thinking": thinking}
+    request = make_kimi_k3_sft_request(sample, {"thinking": not thinking}, last_turn_only=True)
     ids, mask = encode_kimi_k3_sft(tokenizer, request)
     learned = tokenizer.decode([token for token, learn in zip(ids, mask) if learn])
     assert "call" in learned and "new answer" in learned
     assert "old answer" not in learned and "excluded" not in learned and "tool result" not in learned
     assert learned.count("<|end_of_msg|>") == 2
+    assert ("<|close|>think<|sep|>" in learned) is thinking
 
 
 @pytest.mark.parametrize("reasoning,excluded", [("", True), (" \n", True), ("reason", False)])
