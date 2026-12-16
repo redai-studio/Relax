@@ -3,7 +3,9 @@
 **先构建可复用的 CUDA / Torch 基础层，再针对目标 SGLang tag 构建 kernel、原生依赖和
 Python / Rust 包，最后组装 SGLang 基镜像。Relax 通过 `BASE_IMAGE` 使用它。**
 
-本文配方固定 SGLang **v1.0.0**，构建本地镜像 `sglang:v1.0.0-cu129`，供默认 `docker/Dockerfile` 使用。先完成基镜像和 GPU 验证，再构建 Relax。v0.5.20/v0.5.21 的历史配方可通过 `git show 93e28902:docker/CUDA-129.md` 查看；已发布的旧镜像为 `ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129`。
+`docker/Dockerfile` 默认使用已发布的 `ghcr.io/redai-studio/relaxrl:sglang-v1.0.0-cu129`。直接构建 Relax 可跳到第 5 节的 Relax 构建命令。若要自建基镜像，按下文构建并验证 `sglang:v1.0.0-cu129`，再用 `BASE_IMAGE` 指定该本地镜像。
+
+v0.5.20/v0.5.21 的历史配方可通过 `git show 93e28902:docker/CUDA-129.md` 查看。已发布的旧镜像为 `ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129`。
 
 ## 构建环境与版本
 
@@ -139,14 +141,14 @@ GPU_DEVICE=0 bash build/cu129-tools/build.sh verify
 验证包含 Triton、RMSNorm、FA3、FlashInfer、DeepGEMM、FlashMLA GPU 运算，以及离线 tiny
 Llama 生成；FA3 / FlashInfer 的生成 token 与 Transformers 参考结果逐个比较。
 
-在已完成前述构建的同一 Docker daemon 上运行：
+在仓库根目录执行以下命令即可使用已发布的基镜像。若选用本地自建的基镜像，在同一 Docker daemon 上为两条命令都加上 `--build-arg BASE_IMAGE=sglang:v1.0.0-cu129`。
 
 ```bash
 docker build --progress=plain -f docker/Dockerfile --target train -t relax:train-sgl100-cu129 .
 docker build --progress=plain -f docker/Dockerfile --target relax --build-arg TRAIN_IMAGE=relax:train-sgl100-cu129 -t relax:dev-sgl100-cu129 .
 ```
 
-默认入口直接使用 `docker/patch/sglang/v1.0.0.patch`。跨机构建时，先将自建基镜像载入目标 daemon，或通过 `BASE_IMAGE` 指向已发布的同一产物。
+默认入口直接使用 `docker/patch/sglang/v1.0.0.patch`。Relax 最终镜像通过 `docker/cu12-runtime-requirements.txt` 安装扩散服务所需的 `addict`、`cache-dit` 和预填充与解码分离所需的 `mooncake-transfer-engine`。
 升级后仍需联合验证 rollout、前后向训练、权重同步、显存恢复和 checkpoint 保存。
 训练 wheel 缓存只跳过训练扩展的编译，不代替这些验证。
 
@@ -158,11 +160,10 @@ docker build --progress=plain -f docker/Dockerfile --target relax --build-arg TR
 
 ### 首次构建与导出
 
-在仓库根目录执行。`BASE_IMAGE` 替换为自己准备的 SGLang CUDA 12.9 / Hopper
-镜像。
+在仓库根目录执行。使用自建镜像时，将 `BASE_IMAGE` 改成本地标签或对应的仓库地址。
 
 ```bash
-BASE_IMAGE=sglang:v1.0.0-cu129
+BASE_IMAGE=ghcr.io/redai-studio/relaxrl:sglang-v1.0.0-cu129
 TRAIN_IMAGE=relax:train-sgl100-cu129
 
 docker build --progress=plain -f docker/Dockerfile --target train \
@@ -201,7 +202,7 @@ tar 根目录包含 `manifest.json` 和以下 11 个包的 wheel：
 将 tar 放到构建机器可下载的 HTTP(S) 地址。存储方式自行选择；下面的地址仅为占位示例。
 
 ```bash
-BASE_IMAGE=sglang:v1.0.0-cu129
+BASE_IMAGE=ghcr.io/redai-studio/relaxrl:sglang-v1.0.0-cu129
 TRAIN_IMAGE=relax:train-sgl100-cu129
 DEV_IMAGE=relax:dev-sgl100-cu129
 CACHE_URL=https://downloads.example.com/cache/cu129-hopper-train-wheels.tar

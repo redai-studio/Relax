@@ -4838,15 +4838,383 @@ index fc956fc..5486275 100644
 +            },
 +            **kwargs,
 +        )
+diff --git a/python/sglang/srt/disaggregation/common/conn.py b/python/sglang/srt/disaggregation/common/conn.py
+index 6ef303f..0286955 100644
+--- a/python/sglang/srt/disaggregation/common/conn.py
++++ b/python/sglang/srt/disaggregation/common/conn.py
+@@ -10,2 +10,3 @@ from collections import defaultdict
+ from contextlib import nullcontext
++from enum import Enum
+ from typing import (
+@@ -108,2 +109,97 @@ def _get_bootstrap_session(bootstrap_addr: str) -> requests.Session:
+
++class KVAbortReason(str, Enum):
++    TOKENIZER = "Cancelled by tokenizer control."
++
++
++TOKENIZER_ABORT_TAG = b"TOKENIZER_CANCEL_V1"
++TOKENIZER_STATUS_TAG = b"TOKENIZER_STATUS_V1"
++
++
++class KVPeerTokenizerAbort(str):
++    """RID-bound tokenizer control proof (local or peer); plain strings are not proof."""
++
++    def __new__(cls, request_id: str):
++        reason = super().__new__(cls, "Cancelled by peer tokenizer control.")
++        reason.request_id = request_id
++        return reason
++
++    def __reduce__(self):
++        return (type(self), (self.request_id,))
++
++
++def _tokenizer_rid(extension: List[bytes], tag: bytes) -> Optional[str]:
++    if len(extension) != 2 or extension[0] != tag:
++        return None
++    try:
++        rid = extension[1].decode("utf-8")
++    except UnicodeDecodeError:
++        return None
++    return rid if rid and "\x00" not in rid else None
++
++
++def _is_control(reason) -> bool:
++    return reason is KVAbortReason.TOKENIZER or isinstance(reason, KVPeerTokenizerAbort)
++
++
++class KVAbortProof(NamedTuple):
++    rid: str
++    room: int
++
++
++# PP: False = success, True = unclassified failure, proof = controlled failure.
++KVTransferOutcome = bool | KVAbortProof
++
++
++def _nonfailed(poll) -> bool:
++    return poll in (
++        KVPoll.Bootstrapping,
++        KVPoll.WaitingForInput,
++        KVPoll.Transferring,
++        KVPoll.Success,
++    )
++
++
++def _poll_propagated(endpoint) -> bool:
++    return endpoint.conclude_state != KVPoll.Failed and _nonfailed(
++        endpoint.kv_mgr.request_status.get(endpoint.bootstrap_room)
++    )
++
++
++def confirm_tokenizer_abort(
++    req, endpoint, local_poll, groups, *, error, veto=False, pp_proof=None
++) -> Optional[KVAbortProof]:
++    """Classify only a failed poll. A true local failure always vetoes 499."""
++    identity = KVAbortProof(req.rid, req.bootstrap_room)
++    same_room = (
++        identity.room is not None
++        and bool(identity.rid)
++        and isinstance(error, KVTransferError)
++        and isinstance(endpoint, (CommonKVSender, CommonKVReceiver))
++        and error.bootstrap_room == identity.room == endpoint.bootstrap_room
++    )
++    reason = error.failure_reason if same_room else None
++    local_rid = getattr(endpoint, "tokenizer_abort_rid", None)
++    proof = (reason is KVAbortReason.TOKENIZER and local_rid == identity.rid) or (
++        isinstance(reason, KVPeerTokenizerAbort)
++        and reason.request_id == identity.rid
++        and local_rid in (None, identity.rid)
++    )
++    neutral = (
++        same_room
++        and error.is_poll_propagated
++        and (_nonfailed(local_poll) or pp_proof == identity)
++        and local_rid in (None, identity.rid)
++    )
++    veto = veto or not (proof or neutral)
++    if dist.is_initialized():
++        for group in groups:
++            size = dist.get_world_size(group)
++            if size > 1:
++                votes = [None] * size
++                dist.all_gather_object(votes, (identity, proof, veto), group=group)
++                proof = any(v[1] for v in votes)
++                veto = any(v[2] or v[0] != identity for v in votes)
++    return identity if proof and not veto else None
++
++
+ class KVTransferError(Exception):
+@@ -114,2 +210,3 @@ class KVTransferError(Exception):
+         is_from_another_rank: bool = False,
++        is_poll_propagated: bool = False,
+     ):
+@@ -119,2 +216,3 @@ class KVTransferError(Exception):
+         self.is_from_another_rank = is_from_another_rank
++        self.is_poll_propagated = is_poll_propagated
+
+@@ -200,2 +298,3 @@ class AbortNotification(msgspec.Struct, frozen=True):
+     generation: Optional[int] = None
++    tokenizer_rid: Optional[str] = None
+
+@@ -224,7 +323,10 @@ class AbortNotification(msgspec.Struct, frozen=True):
+         generation = None
+-        if len(msg) >= 5:
++        extension = msg[4:]
++        if extension and extension[0] != TOKENIZER_ABORT_TAG:
+             try:
+-                generation = int(msg[4].decode("ascii"))
++                generation = int(extension[0].decode("ascii"))
++                extension = extension[1:]
+             except (ValueError, UnicodeDecodeError):
+                 logger.warning("Malformed ABORT message: invalid generation")
++                extension = []
+         return cls(
+@@ -234,2 +336,3 @@ class AbortNotification(msgspec.Struct, frozen=True):
+             generation=generation,
++            tokenizer_rid=_tokenizer_rid(extension, TOKENIZER_ABORT_TAG),
+         )
+@@ -247,2 +350,4 @@ class AbortNotification(msgspec.Struct, frozen=True):
+                 frames.append(str(self.generation).encode("ascii"))
++            if self.tokenizer_rid:
++                frames.extend([TOKENIZER_ABORT_TAG, self.tokenizer_rid.encode("utf-8")])
+         return frames
+@@ -887,3 +992,22 @@ class CommonKVManager(BaseKVManager):
+         with self.failure_lock:
+-            self.failure_records[bootstrap_room] = failure_reason
++            self._record_failure_locked(bootstrap_room, failure_reason)
++
++    def _record_failure_locked(self, room: int, reason: str, *, first=False) -> str:
++        # Control cannot replace an unknown failure or an independent error.
++        previous = self.failure_records.get(room)
++        if _is_control(reason):
++            if previous is None:
++                if self.request_status.get(room) == KVPoll.Failed:
++                    return self.DEFAULT_PREFILL_FAILURE_REASON
++            elif isinstance(previous, KVPeerTokenizerAbort) and isinstance(
++                reason, KVPeerTokenizerAbort
++            ):
++                if previous.request_id != reason.request_id:
++                    reason = "Conflicting tokenizer cancellation request identities."
++            elif previous is not KVAbortReason.TOKENIZER:
++                return previous
++        elif first and previous is not None and not _is_control(previous):
++            return previous
++        self.failure_records[room] = reason
++        return reason
+
+@@ -918,4 +1042,15 @@ class CommonKVManager(BaseKVManager):
+         ]
+-        if self.kv_status_msg_carries_reason:
++        typed_abort = (
++            status == KVPoll.Failed
++            and isinstance(failure_reason, KVPeerTokenizerAbort)
++            and bool(failure_reason.request_id)
++        )
++        # Preserve the legacy three/four frames. Only an explicit typed proof
++        # adds the versioned extension; reason text alone never authorizes it.
++        if self.kv_status_msg_carries_reason or typed_abort:
+             parts.append((failure_reason or "").encode("utf-8"))
++        if typed_abort:
++            parts.extend(
++                [TOKENIZER_STATUS_TAG, failure_reason.request_id.encode("utf-8")]
++            )
+         if self.kv_status_msg_tag is not None:
+@@ -949,2 +1084,13 @@ class CommonKVManager(BaseKVManager):
+         )
++        if len(msg) > 4:
++            rid = _tokenizer_rid(msg[4:], TOKENIZER_STATUS_TAG)
++            if (
++                status == KVPoll.Failed
++                and rid
++                and failure_reason == str(KVPeerTokenizerAbort(rid))
++            ):
++                failure_reason = KVPeerTokenizerAbort(rid)
++            else:
++                status = int(KVPoll.Failed)
++                failure_reason = "Malformed tokenizer cancellation status extension."
+         return bootstrap_room, status, prefill_rank, failure_reason
+@@ -1053,5 +1199,4 @@ class CommonKVManager(BaseKVManager):
+             with self.failure_lock:
+-                # Keep the first root cause; later callers see the symptom.
+-                failure_reason = self.failure_records.setdefault(
+-                    bootstrap_room, failure_reason or "KV transfer failed"
++                failure_reason = self._record_failure_locked(
++                    bootstrap_room, failure_reason or "KV transfer failed", first=True
+                 )
+@@ -2661,2 +2806,3 @@ class CommonKVSender(BaseKVSender):
+     def failure_exception(self):
++        propagated = _poll_propagated(self)
+         self.conclude_state = KVPoll.Failed
+@@ -2670,2 +2816,3 @@ class CommonKVSender(BaseKVSender):
+             is_from_another_rank=failure_reason is None,
++            is_poll_propagated=propagated and failure_reason is None,
+         )
+@@ -2677,10 +2824,12 @@ class CommonKVSender(BaseKVSender):
+
+-    def abort(self):
++    def abort(self, reason: str = "Aborted by AbortReq."):
+         if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:
+             return
+-        self.kv_mgr.record_failure(
+-            self.bootstrap_room,
+-            "Aborted by AbortReq.",
+-        )
+-        self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
++        if isinstance(reason, KVPeerTokenizerAbort):
++            self.kv_mgr.conclude_failure(
++                bootstrap_room=self.bootstrap_room, failure_reason=reason
++            )
++        else:
++            self.kv_mgr.record_failure(self.bootstrap_room, reason)
++            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+         self.conclude_state = KVPoll.Failed
+@@ -3168,3 +3317,14 @@ class CommonKVReceiver(BaseKVReceiver):
+
++    def failure_snapshot(self) -> KVTransferError:
++        """Non-consuming evidence while the PP decision is in flight."""
++        with self.kv_mgr.failure_lock:
++            reason = self.kv_mgr.failure_records.get(self.bootstrap_room)
++            return KVTransferError(
++                self.bootstrap_room,
++                reason,
++                is_poll_propagated=reason is None and _poll_propagated(self),
++            )
++
+     def failure_exception(self):
++        propagated = _poll_propagated(self)
+         self.conclude_state = KVPoll.Failed
+@@ -3177,5 +3337,6 @@ class CommonKVReceiver(BaseKVReceiver):
+             is_from_another_rank=failure_reason is None,
++            is_poll_propagated=propagated and failure_reason is None,
+         )
+
+-    def abort(self):
++    def abort(self, reason: str = "Aborted by AbortReq."):
+         if not self._owns_bootstrap_room:
+@@ -3184,3 +3345,3 @@ class CommonKVReceiver(BaseKVReceiver):
+         if self.conclude_state != KVPoll.Failed:
+-            self.kv_mgr.record_failure(self.bootstrap_room, "Aborted by AbortReq.")
++            self.kv_mgr.record_failure(self.bootstrap_room, reason)
+             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+@@ -3216,2 +3377,11 @@ class CommonKVReceiver(BaseKVReceiver):
+             )
++        rid = getattr(self, "tokenizer_abort_rid", None)
++        if rid:
++            with self.kv_mgr.failure_lock:
++                reason = self.kv_mgr.failure_records.get(self.bootstrap_room)
++                if reason is not KVAbortReason.TOKENIZER and not (
++                    isinstance(reason, KVPeerTokenizerAbort)
++                    and reason.request_id == rid
++                ):
++                    rid = None
+         for bootstrap_info in self.bootstrap_infos:
+@@ -3227,2 +3397,3 @@ class CommonKVReceiver(BaseKVReceiver):
+                             generation=self._abort_generation,
++                            tokenizer_rid=rid,
+                         ).to_zmq()
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index dc88037..6854f61 100644
+index dc88037..ace1122 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
 @@ -25,2 +25,3 @@ import hashlib
  import logging
 +import os
  import random
-@@ -1455,2 +1456,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -57,3 +58,10 @@ from sglang.srt.disaggregation.checksum import (
+ )
+-from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
++from sglang.srt.disaggregation.common.conn import (
++    CommonKVManager,
++    CommonKVReceiver,
++    KVAbortProof,
++    KVAbortReason,
++    KVTransferOutcome,
++    confirm_tokenizer_abort,
++)
+ from sglang.srt.disaggregation.decode_hicache_mixin import (
+@@ -449,2 +457,71 @@ class DecodeRequest:
+
++    def abort_kv(self, control: AbortReq) -> None:
++        receiver = self.kv_receiver
++        if (
++            isinstance(receiver, CommonKVReceiver)
++            and receiver.bootstrap_room == self.req.bootstrap_room
++            and control.is_tokenizer_abort_for(self.req.rid)
++        ):
++            receiver.tokenizer_abort_rid = self.req.rid
++            receiver.abort(KVAbortReason.TOKENIZER)
++        else:
++            receiver.abort()
++
++    def pp_failure(self, groups, local_poll) -> KVTransferOutcome:
++        """PP carries only exact, unanimous stage proofs. Never consume the
++        receiver here: the queue owns it until the release verdict returns."""
++        receiver = self.kv_receiver
++        error = None
++        if isinstance(receiver, CommonKVReceiver):
++            error = receiver.failure_snapshot()
++        return (
++            confirm_tokenizer_abort(
++                self.req,
++                receiver,
++                local_poll,
++                groups,
++                error=error,
++                veto=self.hicache_restore_status == HiCacheRestoreResult.FAILED,
++            )
++            or True
++        )
++
++
++def _finish_decode_kv_failure(
++    item, stage, rank, group, local_poll, pp_verdict=None
++) -> str:
++    req = item.req
++    message = f"Decode {stage} failed for request rank={rank} {req.rid=} {req.bootstrap_room=}"
++    error = None
++    try:
++        item.kv_receiver.failure_exception()
++    except Exception as exc:
++        error = exc
++        message += f" with exception {exc}"
++    restore_failed = item.hicache_restore_status == HiCacheRestoreResult.FAILED
++    confirmed = confirm_tokenizer_abort(
++        req,
++        item.kv_receiver,
++        local_poll,
++        (group,),
++        error=error,
++        veto=restore_failed,
++        # PP preallocation replays the earlier consensus without polling.
++        # Only an exact proof from that round can stand in for its snapshot.
++        pp_proof=pp_verdict if stage == "handshake" else None,
++    )
++    if confirmed and (pp_verdict is None or pp_verdict == confirmed):
++        message = f"Request {req.rid} was aborted"
++        prepare_abort(req, message, status_code=499)
++        return message
++    reason = getattr(
++        error, "failure_reason", str(error) if error else "KV transfer failed"
++    )
++    if restore_failed:
++        message += " (HiCache local restore failed on this rank)"
++        reason = "HiCache restore failed"
++    logger.error("%s; local_poll=%s", message, local_poll)
++    prepare_abort(req, message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
++    return reason
++
+
+@@ -1303,3 +1380,3 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+                 logger.debug(f"Abort prealloc queue request. {decode_req.req.rid=}")
+-                decode_req.kv_receiver.abort()
++                decode_req.abort_kv(recv_req)
+                 if get_parallel().pp_size > 1:
+@@ -1450,3 +1527,3 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+         pp_good_rids: Optional[List[str]] = None,
+-        pp_bad_rids: Optional[List[str]] = None,
++        pp_bad_rids: Optional[Dict[str, KVTransferOutcome]] = None,
+     ) -> None:
+@@ -1455,2 +1532,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
 +        # Mark local deadlines on the receiver before polling. Queue removal
 +        # must still follow the native TP/PP failure consensus below.
@@ -4872,12 +5240,79 @@ index dc88037..6854f61 100644
 +                decode_req.kv_receiver.abort()
 +
          # Receiver polling observes asynchronous failures while KV allocation
-@@ -1477,2 +1501,4 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1470,3 +1570,3 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+
+-        for decode_req, poll in zip(self.queue.items(), polls):
++        for i, (decode_req, poll) in enumerate(zip(self.queue.items(), polls)):
+             if poll is None:
+@@ -1477,2 +1577,4 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              if poll == KVPoll.Bootstrapping:
 +                # A deadline crossed during the collective belongs to the next
 +                # poll; retiring it locally would bypass TP/PP consensus.
                  pass
-@@ -3672,2 +3698,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -1482,18 +1584,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             elif poll == KVPoll.Failed:
+-                error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
+-                is_propagated = False
+-                try:
+-                    decode_req.kv_receiver.failure_exception()
+-                except Exception as e:
+-                    error_message += f" with exception {e}"
+-                    is_propagated = getattr(e, "is_from_another_rank", False)
+-                # Mute error message for propagated exceptions to avoid duplicate logging
+-                if is_propagated:
+-                    logger.debug(error_message)
+-                else:
+-                    logger.error(error_message)
+-                prepare_abort(
+-                    decode_req.req,
+-                    error_message,
+-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
++                _finish_decode_kv_failure(
++                    decode_req,
++                    "handshake",
++                    self.tp_rank,
++                    self.gloo_group,
++                    getattr(polls, "local", polls)[i],
++                    pp_bad_rids.get(decode_req.req.rid, True)
++                    if self.pp_size > 1
++                    else None,
+                 )
+@@ -1656,3 +1751,3 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+         pp_good_rids: Optional[List[str]] = None,
+-        pp_bad_rids: Optional[List[str]] = None,
++        pp_bad_rids: Optional[Dict[str, KVTransferOutcome]] = None,
+     ) -> Tuple[List[DecodeRequest], List[DecodeRequest]]:
+@@ -3374,9 +3469,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                 if decode_req.host_staged:
+-                    # Keep the host destination alive until prefill stops writing.
+-                    prepare_abort(decode_req.req, "Aborted by AbortReq.")
++                    req = decode_req.req
++                    if req.finished_reason is None:
++                        if recv_req.is_tokenizer_abort_for(req.rid) and (
++                            decode_req.hicache_restore_status
++                            != HiCacheRestoreResult.FAILED
++                        ):
++                            prepare_abort(
++                                req, f"Request {req.rid} was aborted", status_code=499
++                            )
++                        else:
++                            prepare_abort(req, "Aborted by AbortReq.")
+                     continue
+-                # The receiver arms drain-ack accounting before sending the
+-                # ABORT (see CommonKVReceiver._send_abort_notification), so
+-                # an ack racing back is never dropped.
+-                decode_req.kv_receiver.abort()
++                decode_req.abort_kv(recv_req)
+
+@@ -3648,4 +3749,4 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+     def move_transferred_with_outcomes(
+-        self, dst: ReqList, rids_to_check: Optional[Dict[str, bool]] = None
+-    ) -> Tuple[List[Req], Dict[str, bool]]:
++        self, dst: ReqList, rids_to_check: Optional[Dict[str, KVTransferOutcome]] = None
++    ) -> Tuple[List[Req], Dict[str, KVTransferOutcome]]:
+         """Move the admitted requests into `dst`; return them and {rid: failed}
+@@ -3672,2 +3773,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
 +        transfer_timeout = float(
 +            os.environ.get("SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT", "600")
@@ -4885,10 +5320,33 @@ index dc88037..6854f61 100644
 +        now = time.perf_counter()
 +
          transferred_reqs = []
-@@ -3812,3 +3843,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
-             ]:
--                pass
-+                entry_time = decode_req.req.time_stats.decode_transfer_queue_entry_time
+@@ -3678,3 +3784,3 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+         failed: List[Tuple[int, DecodeRequest, bool]] = []
+-        outcomes: Dict[str, bool] = {}
++        outcomes: Dict[str, KVTransferOutcome] = {}
+         admission_stats = None
+@@ -3683,40 +3789,53 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+         for i, (decode_req, poll) in enumerate(zip(queue, polls)):
+-            if rids_to_check is not None:
+-                if decode_req.req.rid not in rids_to_check:
+-                    continue
+-                # Conclude with the stage-consensus outcome: another stage may
+-                # have failed this transfer (e.g. its prefill stage aborted).
+-                if rids_to_check[decode_req.req.rid]:
+-                    poll = KVPoll.Failed
++            rid = decode_req.req.rid
++            if rids_to_check is not None and rids_to_check.get(rid):
++                poll = KVPoll.Failed
++            if poll in [
++                KVPoll.Bootstrapping,
++                KVPoll.WaitingForInput,
++                KVPoll.Transferring,
++            ]:
++                entry_time = getattr(
++                    getattr(decode_req.req, "time_stats", None),
++                    "decode_transfer_queue_entry_time",
++                    0,
++                )
 +                if entry_time > 0 and now - entry_time > transfer_timeout:
 +                    logger.error(
 +                        "Decode transfer timeout for request rank=%s rid=%s room=%s "
@@ -4899,12 +5357,79 @@ index dc88037..6854f61 100644
 +                        transfer_timeout,
 +                    )
 +                    decode_req.kv_receiver.abort()
++                continue
++            # A timeout marks the local receiver failed. Retire it only once
++            # the failure has made its way through PP consensus.
++            if rids_to_check is not None and rid not in rids_to_check:
++                continue
+
+             if poll == KVPoll.Failed:
+-                outcomes[decode_req.req.rid] = True
+                 self._abort_failed_transfer(decode_req)
+-                error_message = (
+-                    f"Decode transfer failed for request rank={self.tp_rank} "
+-                    f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
++                verdict = (
++                    rids_to_check[decode_req.req.rid]
++                    if rids_to_check is not None
++                    else None
+                 )
+-                is_propagated = False
+-                failure_reason = "KV transfer failed"
+-                try:
+-                    decode_req.kv_receiver.failure_exception()
+-                except Exception as e:
+-                    error_message += f" with exception {e}"
+-                    is_propagated = getattr(e, "is_from_another_rank", False)
+-                    failure_reason = getattr(e, "failure_reason", str(e))
+-                if decode_req.hicache_restore_status == HiCacheRestoreResult.FAILED:
+-                    is_propagated = False
+-                    failure_reason = "HiCache restore failed"
+-                    error_message += " (HiCache local restore failed on this rank)"
+-                self._clean_hicache_prefetch_resources(decode_req)
+-                # Mute error message for propagated exceptions to avoid duplicate logging
+-                if is_propagated:
+-                    logger.debug(error_message)
+-                else:
+-                    logger.error(error_message)
+-                prepare_abort(
+-                    decode_req.req,
+-                    error_message,
+-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
++                failure_reason = _finish_decode_kv_failure(
++                    decode_req,
++                    "transfer",
++                    self.tp_rank,
++                    self.gloo_group,
++                    getattr(polls, "local", polls)[i],
++                    verdict,
++                )
++                outcomes[decode_req.req.rid] = (
++                    verdict
++                    if isinstance(verdict, KVAbortProof)
++                    and decode_req.req.finished_reason.status_code == 499
++                    else True
+                 )
++                self._clean_hicache_prefetch_resources(decode_req)
+                 self.scheduler.output_streamer.stream_output(
+@@ -3807,8 +3926,2 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                     transferred_reqs.append(decode_req.req)
+-            elif poll in [
+-                KVPoll.Bootstrapping,
+-                KVPoll.WaitingForInput,
+-                KVPoll.Transferring,
+-            ]:
+-                pass
              else:
 diff --git a/python/sglang/srt/disaggregation/mooncake/conn.py b/python/sglang/srt/disaggregation/mooncake/conn.py
-index d99ea74..9243247 100644
+index d99ea74..5aacfce 100644
 --- a/python/sglang/srt/disaggregation/mooncake/conn.py
 +++ b/python/sglang/srt/disaggregation/mooncake/conn.py
-@@ -3104,8 +3104,2 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -22,2 +22,3 @@ from sglang.srt.disaggregation.common.conn import (
+     AbortNotification,
++    KVPeerTokenizerAbort,
+     CommonKVBootstrapServer,
+@@ -3104,8 +3105,2 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                  self.session_failures[req.mooncake_session_id] += 1
 -                                # Failures should never happen if the session is not dead, if the session fails once, mark it as failed
 -                                if self.session_failures[req.mooncake_session_id] >= 1:
@@ -4913,16 +5438,82 @@ index d99ea74..9243247 100644
 -                                        f"Session {req.mooncake_session_id} failed."
 -                                    )
                              self._poison_unsettled_send(kv_chunk.room)
+@@ -3287,2 +3282,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+         room_active = status is not None and status != KVPoll.Success
++        if room_active:
++            self.record_failure(
++                room,
++                KVPeerTokenizerAbort(notification.tokenizer_rid)
++                if notification.tokenizer_rid
++                else "Aborted by decode-side abort notification.",
++            )
+
+diff --git a/python/sglang/srt/disaggregation/nixl/conn.py b/python/sglang/srt/disaggregation/nixl/conn.py
+index e88c52d..204a50d 100644
+--- a/python/sglang/srt/disaggregation/nixl/conn.py
++++ b/python/sglang/srt/disaggregation/nixl/conn.py
+@@ -24,2 +24,3 @@ from sglang.srt.disaggregation.common.conn import (
+     AbortNotification,
++    KVPeerTokenizerAbort,
+     CommonKVBootstrapServer,
+@@ -3512,3 +3513,5 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
+                 room_to_be_aborted,
+-                "Aborted by decode-side abort notification.",
++                KVPeerTokenizerAbort(notification.tokenizer_rid)
++                if notification.tokenizer_rid
++                else "Aborted by decode-side abort notification.",
+             )
 diff --git a/python/sglang/srt/disaggregation/prefill.py b/python/sglang/srt/disaggregation/prefill.py
-index 59b88e9..5892803 100644
+index 59b88e9..41fef3a 100644
 --- a/python/sglang/srt/disaggregation/prefill.py
 +++ b/python/sglang/srt/disaggregation/prefill.py
 @@ -23,2 +23,3 @@ import hashlib
  import logging
 +import os
  import time
-@@ -269,2 +270,51 @@ def _send_waiter(scheduler) -> NetworkTransferWaiter:
+@@ -40,3 +41,8 @@ from sglang.srt.disaggregation.checksum import (
+ )
+-from sglang.srt.disaggregation.common.conn import CommonKVManager
++from sglang.srt.disaggregation.common.conn import (
++    CommonKVManager,
++    CommonKVSender,
++    KVPeerTokenizerAbort,
++    confirm_tokenizer_abort,
++)
+ from sglang.srt.disaggregation.common.staging_buffer import (
+@@ -269,2 +275,87 @@ def _send_waiter(scheduler) -> NetworkTransferWaiter:
 
++def _abort_sender(req: Req, control: AbortReq):
++    sender = req.disagg_kv_sender
++    if (
++        isinstance(sender, CommonKVSender)
++        and sender.bootstrap_room == req.bootstrap_room
++        and control.is_tokenizer_abort_for(req.rid)
++    ):
++        sender.abort(KVPeerTokenizerAbort(req.rid))
++    else:
++        sender.abort()
++
++
++def _confirm_prefill_abort(scheduler, req, error, local_poll):
++    # PP bootstrap is polled only by stage zero; no all-stage cause is
++    # available. Never infer a control cancellation from its Failed bit.
++    if (
++        not isinstance(req.disagg_kv_sender, CommonKVSender)
++        or get_parallel().pp_size > 1
++    ):
++        return False
++    return confirm_tokenizer_abort(
++        req,
++        req.disagg_kv_sender,
++        local_poll,
++        (scheduler.attn_tp_cpu_group, scheduler.attn_cp_cpu_group),
++        error=error,
++        veto=isinstance(req.finished_reason, FINISH_ABORT)
++        and req.finished_reason.status_code != 499,
++    )
++
++
 +class _BootstrapDeadlinePoller:
 +    """Include local bootstrap timeouts in the existing rank failure consensus."""
 +
@@ -4932,7 +5523,12 @@ index 59b88e9..5892803 100644
 +        self.timeout = timeout
 +
 +    def poll(self) -> KVPoll:
-+        status = self.req.disagg_kv_sender.poll()
++        return self._check_deadline(self.req.disagg_kv_sender.poll())
++
++    def poll_pp_consensus(self) -> KVPoll:
++        return self._check_deadline(self.req.disagg_kv_sender.poll_pp_consensus())
++
++    def _check_deadline(self, status: KVPoll) -> KVPoll:
 +        entry = self.req.time_stats.prefill_bootstrap_queue_entry_time
 +        if (
 +            status == KVPoll.Bootstrapping
@@ -4973,7 +5569,12 @@ index 59b88e9..5892803 100644
 +
 +
  class PrefillBootstrapQueue:
-@@ -609,5 +659,8 @@ class PrefillBootstrapQueue:
+@@ -572,3 +663,3 @@ class PrefillBootstrapQueue:
+                 # Only marks the abort; the exit that releases the request detaches it.
+-                req.disagg_kv_sender.abort()
++                _abort_sender(req, recv_req)
+                 if get_parallel().pp_size > 1:
+@@ -609,5 +700,8 @@ class PrefillBootstrapQueue:
          queue = list(self.queue)
 +        now = time.perf_counter()
 +        timeout = float(os.environ.get("SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT", "600"))
@@ -4983,12 +5584,22 @@ index 59b88e9..5892803 100644
 -                [req.disagg_kv_sender for req in queue],
 +                senders,
                  self.scheduler.attn_cp_cpu_group,
-@@ -621,3 +674,3 @@ class PrefillBootstrapQueue:
+@@ -621,3 +715,3 @@ class PrefillBootstrapQueue:
              polls = poll_and_all_reduce_attn_cp_tp_group(
 -                [req.disagg_kv_sender for req in queue],
 +                senders,
                  self.scheduler.attn_cp_cpu_group,
-@@ -716,2 +769,17 @@ class SchedulerDisaggregationPrefillMixin:
+@@ -626,5 +720,7 @@ class PrefillBootstrapQueue:
+
+-        for req, poll in zip(queue, polls):
++        for i, (req, poll) in enumerate(zip(queue, polls)):
+             if poll == KVPoll.Failed:
+-                self.scheduler.handle_bootstrap_failure(req)
++                self.scheduler.handle_bootstrap_failure(
++                    req, getattr(polls, "local", polls)[i]
++                )
+             elif poll == KVPoll.Bootstrapping:
+@@ -716,2 +812,17 @@ class SchedulerDisaggregationPrefillMixin:
 
 +    def poll_prefill_transfer_statuses(self: Scheduler):
 +        # Also used when gathering terminal RIDs for PP release consensus.
@@ -5006,7 +5617,20 @@ index 59b88e9..5892803 100644
 +        )
 +
      @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
-@@ -1359,7 +1427,3 @@ class SchedulerDisaggregationPrefillMixin:
+@@ -733,5 +844,5 @@ class SchedulerDisaggregationPrefillMixin:
+         )
+-        for req, poll in zip(candidates, polls):
++        for i, (req, poll) in enumerate(zip(candidates, polls)):
+             if poll == KVPoll.Failed:
+-                self.handle_bootstrap_failure(req)
++                self.handle_bootstrap_failure(req, getattr(polls, "local", polls)[i])
+             elif (
+@@ -1340,3 +1451,3 @@ class SchedulerDisaggregationPrefillMixin:
+                 if hasattr(req.disagg_kv_sender, "abort"):
+-                    req.disagg_kv_sender.abort()
++                    _abort_sender(req, recv_req)
+
+@@ -1359,10 +1470,7 @@ class SchedulerDisaggregationPrefillMixin:
          transfer_queue = list(self.disagg_prefill_transfer_queue)
 -        polls = poll_and_all_reduce_attn_cp_tp_group(
 -            [req.disagg_kv_sender for req in transfer_queue],
@@ -5014,6 +5638,102 @@ index 59b88e9..5892803 100644
 -            self.attn_tp_cpu_group,
 -        )
 +        polls = self.poll_prefill_transfer_statuses()
+
+         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
+-        for req, poll in zip(transfer_queue, polls):
++        for i, (req, poll) in enumerate(zip(transfer_queue, polls)):
++            local_poll = getattr(polls, "local", polls)[i]
+             if rids_to_check is not None:
+@@ -1396,3 +1504,3 @@ class SchedulerDisaggregationPrefillMixin:
+                 # Parked: prefill finished before bootstrap completed.
+-                if self.handle_pending_bootstrap(req, poll):
++                if self.handle_pending_bootstrap(req, poll, local_poll):
+                     self.send_kv_chunk(req, last_chunk=True)
+@@ -1432,3 +1540,3 @@ class SchedulerDisaggregationPrefillMixin:
+             elif poll == KVPoll.Failed:
+-                self.handle_inflight_transfer_failure(req)
++                self.handle_inflight_transfer_failure(req, local_poll)
+                 done_reqs.append(req)
+@@ -1477,3 +1585,3 @@ class SchedulerDisaggregationPrefillMixin:
+     def handle_inflight_transfer_failure(
+-        self: Scheduler, req: Req
++        self: Scheduler, req: Req, local_poll=None
+     ) -> Optional[Exception]:
+@@ -1496,3 +1604,6 @@ class SchedulerDisaggregationPrefillMixin:
+         req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
+-        if not isinstance(req.finished_reason, FINISH_ABORT):
++        if _confirm_prefill_abort(self, req, exc, local_poll):
++            if not isinstance(req.finished_reason, FINISH_ABORT):
++                prepare_abort(req, f"Request {req.rid} was aborted", status_code=499)
++        else:
+             prepare_abort(
+@@ -1520,3 +1631,3 @@ class SchedulerDisaggregationPrefillMixin:
+
+-    def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
++    def handle_bootstrap_failure(self: Scheduler, req: Req, local_poll=None) -> None:
+         error_message = (
+@@ -1526,2 +1637,3 @@ class SchedulerDisaggregationPrefillMixin:
+         is_propagated = False
++        exc = None
+         try:
+@@ -1529,2 +1641,3 @@ class SchedulerDisaggregationPrefillMixin:
+         except Exception as e:
++            exc = e
+             error_message += f" with exception {e}"
+@@ -1537,3 +1650,8 @@ class SchedulerDisaggregationPrefillMixin:
+         req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
+-        prepare_abort(req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
++        if _confirm_prefill_abort(self, req, exc, local_poll):
++            prepare_abort(req, f"Request {req.rid} was aborted", status_code=499)
++        else:
++            prepare_abort(
++                req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
++            )
+         self.release_prefill_sender(req, abort_sender=False)
+@@ -1544,6 +1662,8 @@ class SchedulerDisaggregationPrefillMixin:
+
+-    def handle_pending_bootstrap(self: Scheduler, req: Req, poll: KVPoll) -> bool:
++    def handle_pending_bootstrap(
++        self: Scheduler, req: Req, poll: KVPoll, local_poll=None
++    ) -> bool:
+         """Return True when bootstrap is finalized and KV transfer can proceed."""
+         if poll == KVPoll.Failed:
+-            self.handle_bootstrap_failure(req)
++            self.handle_bootstrap_failure(req, local_poll)
+             return False
+@@ -1575,3 +1695,5 @@ class SchedulerDisaggregationPrefillMixin:
+         )
+-        return self.handle_pending_bootstrap(req, polls[0])
++        return self.handle_pending_bootstrap(
++            req, polls[0], getattr(polls, "local", polls)[0]
++        )
+
+diff --git a/python/sglang/srt/disaggregation/utils.py b/python/sglang/srt/disaggregation/utils.py
+index 2d781cf..11b469a 100644
+--- a/python/sglang/srt/disaggregation/utils.py
++++ b/python/sglang/srt/disaggregation/utils.py
+@@ -105,3 +105,3 @@ def poll_and_all_reduce_pp(
+     pp_good_rids: Optional[List[str]] = None,
+-    pp_bad_rids: Optional[List[str]] = None,
++    pp_bad_rids: Optional[Iterable[str]] = None,
+ ) -> List[Optional[int]]:
+@@ -535,5 +535,16 @@ def all_reduce_flags(
+
++class _FailedPolls(list):
++    def __init__(self, reduced, local):
++        super().__init__(reduced)
++        self.local = local
++
++
+ def _all_reduce_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
+     """MIN-reduce poll states so no rank commits ahead of its peers."""
+-    return all_reduce_flags(flags=polls, group=group, op=dist.ReduceOp.MIN)
++    reduced = all_reduce_flags(flags=polls, group=group, op=dist.ReduceOp.MIN)
++    if KVPoll.Failed in reduced:
++        # Keep the very same local poll through TP then CP reduction. A second
++        # poll can consume a different notification or a newly expired deadline.
++        return _FailedPolls(reduced, getattr(polls, "local", polls))
++    return reduced
 
 diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
 index db0c452..916668d 100644
@@ -7045,7 +7765,7 @@ index e56ed66..f03af5c 100644
 +            self._result_ranks.add(rank)
          self._result_values.append(recv_obj)
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
-index 5f74aed..cca4a2c 100644
+index 5f74aed..8d42e53 100644
 --- a/python/sglang/srt/managers/io_struct.py
 +++ b/python/sglang/srt/managers/io_struct.py
 @@ -24,2 +24,3 @@ from __future__ import annotations
@@ -7119,7 +7839,17 @@ index 5f74aed..cca4a2c 100644
 +
 +
  class CheckWeightsReqInput(BaseReq, kw_only=True):
-@@ -2824,2 +2855,7 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
+@@ -2530,2 +2561,3 @@ class AbortReq(BaseReq, kw_only=True):
+     abort_all: bool = False
++    from_tokenizer: bool = False
+     # The finished reason data (from BaseFinishReason.to_json())
+@@ -2541,2 +2573,5 @@ class AbortReq(BaseReq, kw_only=True):
+
++    def is_tokenizer_abort_for(self, rid: str) -> bool:
++        return self.from_tokenizer and (self.abort_all or self.rid == rid)
++
+     def matches(self, rid: str) -> bool:
+@@ -2824,2 +2859,7 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
      expected_checksums: Optional[Dict[str, str]] = None
 +    relax_instance_id: Optional[str] = None
 +    relax_attempt_id: Optional[int] = None
@@ -7127,7 +7857,7 @@ index 5f74aed..cca4a2c 100644
 +    relax_manifest: Optional[str] = None
 +    relax_artifact_path: Optional[str] = None
 
-@@ -2834,3 +2870,43 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
+@@ -2834,3 +2874,43 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
 
 +class UpdateLoRAFromDistributedReqInput(BaseReq, kw_only=True):
 +    """Load/refresh a LoRA adapter whose tensors arrive over an NCCL process
@@ -7171,7 +7901,7 @@ index 5f74aed..cca4a2c 100644
  class LoRAUpdateOutput(BaseReq, kw_only=True):
 +    fingerprints: Optional[Dict[str, int]] = None
      success: bool
-@@ -2842,3 +2918,3 @@ LoadLoRAAdapterReqOutput = UnloadLoRAAdapterReqOutput = (
+@@ -2842,3 +2922,3 @@ LoadLoRAAdapterReqOutput = UnloadLoRAAdapterReqOutput = (
      LoadLoRAAdapterFromTensorsReqOutput
 -) = LoRAUpdateOutput
 +) = UpdateLoRAFromDistributedReqOutput = LoRAUpdateOutput
@@ -7662,17 +8392,32 @@ index 5338ede..d210d48 100644
 -            self.flush_cache()
              self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 diff --git a/python/sglang/srt/managers/scheduler_pp_mixin.py b/python/sglang/srt/managers/scheduler_pp_mixin.py
-index 952d542..c769fe9 100644
+index 952d542..f0e74bf 100644
 --- a/python/sglang/srt/managers/scheduler_pp_mixin.py
 +++ b/python/sglang/srt/managers/scheduler_pp_mixin.py
-@@ -180,4 +180,5 @@ class SchedulerPPMixin:
+@@ -12,2 +12,3 @@ import torch.distributed
+ from sglang.srt.disaggregation.base.conn import KVPoll
++from sglang.srt.disaggregation.common.conn import KVAbortProof, KVTransferOutcome
+ from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
+@@ -130,2 +131,10 @@ class PPBatchMetadata:
+
++def _merge_failure(previous, current):
++    # Failure is a union, but authorization to call it cancellation is an
++    # intersection. A single stage reporting an unknown failure is a veto.
++    if isinstance(current, KVAbortProof) and current == previous:
++        return current
++    return bool(previous or current)
++
++
+ class SchedulerPPMixin:
+@@ -180,4 +189,5 @@ class SchedulerPPMixin:
                  self._pp_mark_capacity_digest()
 +                deferred = []
                  with torch.profiler.record_function("recv_requests"):
 -                    recv_reqs = self._pp_ingest_requests()
 +                    recv_reqs = self._pp_ingest_requests(defer_pp_controls=deferred)
                  self._pp_check_capacity_digest()
-@@ -188,2 +189,11 @@ class SchedulerPPMixin:
+@@ -188,2 +198,11 @@ class SchedulerPPMixin:
                      self._pp_send_capacity_digest()
 +                if deferred:
 +                    # Complete the relay before loaders enter world collectives.
@@ -7684,21 +8429,28 @@ index 952d542..c769fe9 100644
 +                            self._pp_capacity_send_work = []
 +                    self.process_input_requests(deferred, sync_pp_controls=True)
                  with torch.profiler.record_function("get_next_batch_to_run"):
-@@ -642,3 +652,5 @@ class SchedulerPPMixin:
+@@ -439,3 +458,5 @@ class SchedulerPPMixin:
+         consensus_prealloc_rids: Optional[List[str]] = None
+-        release_rids: Optional[Dict[str, bool]] = None  # consensus {rid: failed}
++        release_rids: Optional[Dict[str, KVTransferOutcome]] = (
++            None  # consensus {rid: failed}
++        )
+         send_retract_work = []
+@@ -642,3 +663,5 @@ class SchedulerPPMixin:
 
 -    def _pp_ingest_requests(self: Scheduler) -> List:
 +    def _pp_ingest_requests(
 +        self: Scheduler, *, defer_pp_controls: Optional[List] = None
 +    ) -> List:
          """Hold a pause, and the inputs after it, until no micro-batch is
-@@ -646,3 +658,5 @@ class SchedulerPPMixin:
+@@ -646,3 +669,5 @@ class SchedulerPPMixin:
          has_unprocessed_mb = any(mb is not None for mb in self.mbs)
 -        return self.ingest_requests(stop_at_pause=has_unprocessed_mb)
 +        return self.ingest_requests(
 +            stop_at_pause=has_unprocessed_mb, defer_pp_controls=defer_pp_controls
 +        )
 
-@@ -783,8 +797,11 @@ class SchedulerPPMixin:
+@@ -783,8 +808,11 @@ class SchedulerPPMixin:
          """
 -        succeeded, failed = self.get_rids(
 -            self.disagg_prefill_transfer_queue,
@@ -7716,6 +8468,90 @@ index 952d542..c769fe9 100644
 +            if poll == KVPoll.Failed
 +        ]
          curr_transferred = dict.fromkeys(succeeded, False)
+@@ -1990,2 +2018,16 @@ class SchedulerPPMixin:
+         for poll_statuses in poll_statuses_group:
++            if not is_send and poll_statuses == [KVPoll.Failed]:
++                # Keep the native failed-rid set, carrying a proof only when
++                # all ranks of this stage agree on the same room and RID.
++                rids.append(
++                    {
++                        item.req.rid: item.pp_failure(
++                            (self.attn_tp_cpu_group, self.attn_cp_cpu_group),
++                            getattr(polls, "local", polls)[i],
++                        )
++                        for i, (item, poll) in enumerate(zip(req_queue, polls))
++                        if poll == KVPoll.Failed
++                    }
++                )
++                continue
+             rids.append(
+@@ -2041,6 +2083,9 @@ class SchedulerPPMixin:
+             )
+-            bad_prealloc_rids = list(
+-                set(prev_bad_prealloc_rids) | set(curr_bad_prealloc_rids)
+-            )
+-        # Same abort routing as the prefill bootstrap consensus above.
++            bad_prealloc_rids = {
++                rid: _merge_failure(
++                    prev_bad_prealloc_rids.get(rid), curr_bad_prealloc_rids.get(rid)
++                )
++                for rid in prev_bad_prealloc_rids.keys() | curr_bad_prealloc_rids.keys()
++            }
++
+         aborted_rids = {
+@@ -2050,6 +2095,9 @@ class SchedulerPPMixin:
+         }
+-        good_prealloc_rids, bad_prealloc_rids = self._route_aborts_to_bad(
++        good_prealloc_rids, failed = self._route_aborts_to_bad(
+             good_prealloc_rids, bad_prealloc_rids, aborted_rids
+         )
+-        return [good_prealloc_rids, bad_prealloc_rids]
++        return [
++            good_prealloc_rids,
++            {rid: bad_prealloc_rids.get(rid, True) for rid in failed},
++        ]
+
+@@ -2069,3 +2117,5 @@ class SchedulerPPMixin:
+
+-    def _pp_pd_get_decode_transferred_ids(self: Scheduler) -> Dict[str, bool]:
++    def _pp_pd_get_decode_transferred_ids(
++        self: Scheduler,
++    ) -> Dict[str, KVTransferOutcome]:
+         """Return {rid: failed} for the transfers every stage so far has concluded.
+@@ -2086,3 +2136,5 @@ class SchedulerPPMixin:
+         curr_transferred = dict.fromkeys(succeeded, False)
+-        curr_transferred.update(dict.fromkeys(failed, True))
++        curr_transferred.update(
++            failed if isinstance(failed, dict) else dict.fromkeys(failed, True)
++        )
+         if self.pp_group.is_first_rank:
+@@ -2092,3 +2144,3 @@ class SchedulerPPMixin:
+         return {
+-            rid: prev_transferred[rid] or rid_failed
++            rid: _merge_failure(prev_transferred[rid], rid_failed)
+             for rid, rid_failed in curr_transferred.items()
+@@ -2109,3 +2161,3 @@ class SchedulerPPMixin:
+             # if there are still retracted requests, we do not allocate new requests
+-            return [[], []]
++            return [[], {}]
+
+@@ -2125,3 +2177,8 @@ class SchedulerPPMixin:
+                 [req.req.rid for req in good_reqs],
+-                [req.req.rid for req in failed_reqs],
++                {
++                    item.req.rid: bad_consensus_prealloc_rids.get(item.req.rid, True)
++                    if getattr(item.req.finished_reason, "status_code", None) == 499
++                    else True
++                    for item in failed_reqs
++                },
+             ]
+@@ -2130,4 +2187,4 @@ class SchedulerPPMixin:
+     def process_decode_transfer_queue(
+-        self: Scheduler, release_rids: Optional[Dict[str, bool]]
+-    ) -> Optional[Dict[str, bool]]:
++        self: Scheduler, release_rids: Optional[Dict[str, KVTransferOutcome]]
++    ) -> Optional[Dict[str, KVTransferOutcome]]:
+         """Retire the consensus transfers and return {rid: failed} for the ones
 diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
 index c9f1e07..e128784 100644
 --- a/python/sglang/srt/managers/tokenizer_control_mixin.py
@@ -7897,7 +8733,7 @@ index c9f1e07..e128784 100644
 +        req = GetInternalStateReq(rid=uuid.uuid4().hex)
          responses: List[
 diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
-index 4ac9f30..7da50e4 100644
+index 4ac9f30..df829f3 100644
 --- a/python/sglang/srt/managers/tokenizer_manager.py
 +++ b/python/sglang/srt/managers/tokenizer_manager.py
 @@ -86,3 +86,3 @@ from sglang.srt.layers.joint_schema_head import (
@@ -8240,7 +9076,12 @@ index 4ac9f30..7da50e4 100644
 +        # Do not retire a newer lifecycle that reused this request ID.
 +        self._remove_req_state(state.obj.rid, state.lifecycle_id)
          if not is_stream:
-@@ -2215,13 +2266,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2210,2 +2261,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 raise ValueError(finish_reason["message"])
++            if status_code == 499:
++                raise RequestAbortedError(finish_reason["message"])
+             raise fastapi.HTTPException(
+@@ -2215,13 +2268,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 -    def _release_lora_once(self, state: ReqState) -> Optional[asyncio.Task]:
 -        """Schedule at most one LoRA release per state, returning the new task if any."""
@@ -8254,20 +9095,20 @@ index 4ac9f30..7da50e4 100644
 -        task.add_done_callback(self._lora_release_tasks.discard)
 -        return task
 
-@@ -2235,6 +2275,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2235,6 +2277,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          state = self.rid_to_state[obj.rid]
 -        if state.abort_sent and not state.dispatched:
 -            # Skipped by _skip_dispatch_if_aborted. Finish it here, once the
 -            # waiter holds its state, as the scheduler finishes a queued abort.
 -            self._handle_abort_req(AbortReq(rid=obj.rid))
          return self._stream_one_response(obj=obj, state=state, request=request)
-@@ -2267,3 +2303,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2267,3 +2305,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                      # Abort the request for disconnected requests (non-streaming, waiting queue)
 -                    self.abort_request(obj.rid)
 +                    if self.rid_to_state.get(obj.rid) is state:
 +                        self.abort_request(obj.rid)
                      # Use exception to kill the whole call stack and asyncio task
-@@ -2360,4 +2397,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2360,4 +2399,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  if await request.is_disconnected():
 -                    # Abort the request for disconnected requests (running)
 -                    self.abort_request(obj.rid)
@@ -8275,7 +9116,7 @@ index 4ac9f30..7da50e4 100644
 +                    if self.rid_to_state.get(obj.rid) is state:
 +                        self.abort_request(obj.rid)
                      # Use exception to kill the whole call stack and asyncio task
-@@ -2380,4 +2418,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2380,4 +2420,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          request: Optional[fastapi.Request],
 -        request_states: Dict[str, ReqState],
 +        request_rids: Optional[set[str]] = None,
@@ -8283,7 +9124,19 @@ index 4ac9f30..7da50e4 100644
 +        if request_rids is None:
 +            request_rids = set(self._logical_rids(obj))
          batch_size = obj.batch_size
-@@ -2435,6 +2475,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2386,2 +2428,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         rids = []
++        batch_states = []
+         if getattr(obj, "parallel_sample_num", 1) == 1:
+@@ -2399,2 +2442,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     rids.append(tmp_obj.rid)
++                    batch_states.append(state)
+             else:
+@@ -2417,2 +2461,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                         rids.append(tmp_obj.rid)
++                        batch_states.append(state)
+         else:
+@@ -2435,6 +2480,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  tmp_obj = copy.copy(objs[i])
 -                # Warmup borrows the samples' LoRA references; only samples release
 -                # them. Keep LoRA on tokenized_obj for the correct prefix-cache key.
@@ -8291,19 +9144,19 @@ index 4ac9f30..7da50e4 100644
 -                tmp_obj.lora_id = None
 +                # Warmup owns a child reference to the logical parent's lease.
                  tokenized_obj = copy.copy(tokenized_objs[i])
-@@ -2446,3 +2483,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2446,3 +2488,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                      ]
 -                tokenized_obj.rid = tmp_obj.regenerate_rid()
 +                tokenized_obj.rid = tmp_obj.regenerate_rid(prefix=objs[i].rid)
                  tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
-@@ -2450,4 +2487,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2450,4 +2492,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  tokenized_obj.stream = False
 -                self._init_req_state(tmp_obj)
 -                request_states[tmp_obj.rid] = self.rid_to_state[tmp_obj.rid]
 +                self._init_child_req_state(objs[i].rid, tmp_obj)
 +                request_rids.add(tmp_obj.rid)
                  await self._send_one_request(tokenized_obj)
-@@ -2455,12 +2492,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2455,12 +2497,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 -            # Retain initial states until all warmups succeed so errors can
 -            # release their LoRA references. Sampling requests take ownership below.
@@ -8316,7 +9169,7 @@ index 4ac9f30..7da50e4 100644
 -                    initial_req_states[initial_rid] = initial_state
 -
              # Expand requests, assign new rids for them, and send them
-@@ -2479,6 +2506,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2479,6 +2511,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                          ]
 -                    tokenized_obj.rid = tmp_obj.regenerate_rid()
 -                    self._init_req_state(tmp_obj)
@@ -8326,7 +9179,9 @@ index 4ac9f30..7da50e4 100644
                      state = self.rid_to_state[tmp_obj.rid]
 -                    request_states[tmp_obj.rid] = state
                      tokenized_obj.time_stats = state.time_stats
-@@ -2490,4 +2517,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2489,5 +2521,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     rids.append(tmp_obj.rid)
++                    batch_states.append(state)
 
 -                if objs[i].rid in initial_req_states:
 -                    initial_req_states[objs[i].rid].time_stats.set_finished_time()
@@ -8337,7 +9192,40 @@ index 4ac9f30..7da50e4 100644
 +                if state is not None:
 +                    state.time_stats.set_finished_time()
 
-@@ -2551,24 +2582,45 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2496,3 +2533,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         if not is_stream:
+-            outputs = await self._collect_batch_responses(generators)
++            outputs = await self._collect_batch_responses(
++                generators, rids, batch_states
++            )
+             yield outputs
+@@ -2502,3 +2541,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+
+-    async def _collect_batch_responses(self, generators):
++    async def _collect_batch_responses(self, generators, rids=(), states=()):
+         tasks = [asyncio.create_task(gen.__anext__()) for gen in generators]
+@@ -2506,2 +2545,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             return await asyncio.gather(*tasks)
++        except RequestAbortedError:
++            if not states:
++                raise
++            # A batch 499 promises all its RIDs can be reused. Settle pending
++            # children, keeping a genuine error from another child visible.
++            for task, rid, state in zip(tasks, rids, states):
++                if (
++                    not task.done()
++                    and state is not None
++                    and self.rid_to_state.get(rid) is state
++                ):
++                    self.abort_request(rid)
++            for result in await asyncio.gather(*tasks, return_exceptions=True):
++                if isinstance(result, BaseException) and not isinstance(
++                    result, RequestAbortedError
++                ):
++                    raise result
++            raise
+         finally:
+@@ -2551,24 +2608,47 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              return
 -        state = None if abort_all else self.rid_to_state.get(rid)
 -        if not abort_all:
@@ -8394,7 +9282,9 @@ index 4ac9f30..7da50e4 100644
 -                    pending.abort_sent = True
 -        if self.enable_metrics:
 +            try:
-+                self._dispatch_to_scheduler(AbortReq(rid=target_rid, abort_all=abort_all))
++                self._dispatch_to_scheduler(
++                    AbortReq(rid=target_rid, abort_all=abort_all, from_tokenizer=True)
++                )
 +            except BaseException:
 +                if state is not None:
 +                    state.abort_sent = False
@@ -8402,7 +9292,7 @@ index 4ac9f30..7da50e4 100644
 +            sent = True
 +        if sent and self.enable_metrics:
              # TODO: also use custom_labels from the request
-@@ -2596,10 +2648,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2596,10 +2676,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
      async def _abort_all_until_unlocked(self):
 -        # we are using the model_update_lock to check if there is still on-going requests.
 -        while True:
@@ -8421,7 +9311,7 @@ index 4ac9f30..7da50e4 100644
 +                next_abort = now + 1.0
 +            await asyncio.sleep(0.01)
 
-@@ -2856,2 +2908,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2856,2 +2936,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              if state is None:
 +                draining = self._lora_draining_requests.get(rid)
 +                if draining is not None and recv_obj.finished_reasons[i] is not None:
@@ -8430,14 +9320,14 @@ index 4ac9f30..7da50e4 100644
 +                if draining is not None:
 +                    continue
                  # Known race: /health_generate pops its rid as soon as ANY message bumps last_receive_tstamp.
-@@ -3136,5 +3194,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -3136,5 +3222,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 -                del self.rid_to_state[rid]
 -
 -                self._release_lora_once(state)
 +                self._remove_req_state(rid)
 
-@@ -3214,2 +3270,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -3214,2 +3298,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
      ):
 +        if (
 +            os.environ.get("RELAX_FORCE_LOGPROBS_BASE64", "0") == "1"
@@ -8448,7 +9338,7 @@ index 4ac9f30..7da50e4 100644
 +            )
 +            return
          # 1. Handle regular logprobs
-@@ -3374,2 +3438,54 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -3374,2 +3466,54 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 +    @staticmethod
 +    def _add_relax_logprob_base64(meta_info, state, top_k, query_ids):
@@ -8503,7 +9393,7 @@ index 4ac9f30..7da50e4 100644
 +        meta_info["output_token_logprobs_length"] = len(state.output_token_logprobs_val)
 +
      def convert_logprob_style(
-@@ -3871,2 +3987,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -3871,2 +4015,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          if state is None:
 +            draining = self._lora_draining_requests.get(recv_obj.rid)
 +            if draining is not None:
@@ -8511,25 +9401,25 @@ index 4ac9f30..7da50e4 100644
 +                self._remove_req_state(recv_obj.rid, draining.lifecycle_id)
 +                return
              logger.info(
-@@ -3951,5 +4072,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -3951,5 +4100,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              out["prompt_token_ids"] = state.prompt_token_ids
 -        del self.rid_to_state[recv_obj.rid]
 +        self._remove_req_state(recv_obj.rid)
 
 -        self._release_lora_once(state)
 
-@@ -4058,2 +4178,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4058,2 +4206,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
      async def _resolve_lora_path(self, obj: Union[GenerateReqInput, EmbeddingReqInput]):
 +        request_states = {
 +            rid: self.rid_to_state.get(rid) for rid in self._logical_rids(obj)
 +        }
          if isinstance(obj.lora_path, str):
-@@ -4080,2 +4203,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4080,2 +4231,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 +            if lora_path.startswith("relax_lora@"):
 +                raise fastapi.HTTPException(status_code=409, detail="LORA_VERSION_RETIRED")
              if lora_path not in self.lora_ref_cache:
-@@ -4104,3 +4229,29 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4104,3 +4257,29 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          # Look up the LoRA ID from the registry and start tracking ongoing LoRA requests.
 -        obj.lora_id = await self.lora_registry.acquire(obj.lora_path)
 +        # Parallel sampling expands lora_path, but creates one logical RID per
@@ -8560,7 +9450,7 @@ index 4ac9f30..7da50e4 100644
 +        if stale:
 +            raise RequestAbortedError("Request changed while acquiring its LoRA adapter")
          # Propagate lora_id to any sub-objects already cached by __getitem__.
-@@ -4111,2 +4262,62 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4111,2 +4290,62 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 +    @staticmethod
 +    def _logical_rids(obj) -> List[str]:
@@ -8623,14 +9513,14 @@ index 4ac9f30..7da50e4 100644
 +            task.add_done_callback(self._lora_release_tasks.discard)
 +
      def _init_req_state(
-@@ -4115,3 +4326,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4115,3 +4354,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          request: Optional[fastapi.Request] = None,
 -    ):
 +        *,
 +        lifecycle_id: Optional[object] = None,
 +    ) -> Dict[str, object]:
          created_time = obj.received_time
-@@ -4143,11 +4356,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4143,11 +4384,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  )
 -                for i in range(len(obj.rid))
 +                for i in range(obj.batch_size)
@@ -8654,7 +9544,7 @@ index 4ac9f30..7da50e4 100644
 +        # Validate the whole batch before adding any state.
 +        lifecycle_ids = {}
          new_states = {}
-@@ -4155,3 +4376,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4155,3 +4404,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              time_stats = APIServerReqTimeStats(disagg_mode=self.disaggregation_mode)
 -            state = ReqState([], False, asyncio.Event(), sub_obj, time_stats)
 +            state = ReqState(
@@ -8664,7 +9554,7 @@ index 4ac9f30..7da50e4 100644
 +            new_states[rid] = state
 +            lifecycle_ids[rid] = state.lifecycle_id
              if self.enable_trace:
-@@ -4159,7 +4385,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4159,7 +4413,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              time_stats.set_created_time(created_time)
 -            new_states[rid] = state
 -
@@ -8676,7 +9566,7 @@ index 4ac9f30..7da50e4 100644
 +        self, rids: Iterable[str], lifecycle_ids: Optional[set[object]] = None
 +    ):
          """Release rid_to_state entries created for a failed handler.
-@@ -4169,7 +4396,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4169,7 +4424,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          """
 -        for rid, state in request_states.items():
 -            current_state = self.rid_to_state.get(rid)
@@ -8688,7 +9578,7 @@ index 4ac9f30..7da50e4 100644
 +            if state is not None:
 +                if lifecycle_ids is not None and state.lifecycle_id not in lifecycle_ids:
                      continue
-@@ -4183,4 +4409,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4183,4 +4437,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  else:
 -                    del self.rid_to_state[rid]
 -                    self._release_lora_once(state)
@@ -8889,11 +9779,61 @@ index 49cd668..54989ab 100644
 +        ].cpu()
 +        capturer.host_cache.buffer[indices] = backup.routed_experts
      req.kv.retraction_backup = None
+diff --git a/python/sglang/srt/mem_cache/device_pool_info.py b/python/sglang/srt/mem_cache/device_pool_info.py
+index aafcc3d..ab96ffe 100644
+--- a/python/sglang/srt/mem_cache/device_pool_info.py
++++ b/python/sglang/srt/mem_cache/device_pool_info.py
+@@ -31,2 +31,4 @@ class MambaStateBufferInfo(msgspec.Struct, frozen=True, kw_only=True):
+     extra_checkpoint_buffers: tuple[torch.Tensor, ...] = ()
++    # Stable component identities for stores that address each tensor separately.
++    extra_checkpoint_names: tuple[str, ...] = ()
+
+diff --git a/python/sglang/srt/mem_cache/kv/layout/state.py b/python/sglang/srt/mem_cache/kv/layout/state.py
+index 428e37a..50d8ebb 100644
+--- a/python/sglang/srt/mem_cache/kv/layout/state.py
++++ b/python/sglang/srt/mem_cache/kv/layout/state.py
+@@ -268,2 +268,6 @@ class StateView:
+         self.extra_parts = spec.extra_parts
++        self._checkpoint_extra_names = tuple(
++            "_".join((part.name, *map(str, part.layer_ids)))
++            for part in spec.extra_parts
++        )
+         part_views = spec.part_views(arena)
+@@ -280,2 +284,3 @@ class StateView:
+             self._checkpoint_extra_buffers += (arena.entries(spec.name)[:, begin:end],)
++            self._checkpoint_extra_names += ("draft_region",)
+         for part in spec.extra_parts:
+@@ -467,2 +472,3 @@ class StateView:
+                     extra_checkpoint_buffers=self._checkpoint_extra_buffers,
++                    extra_checkpoint_names=self._checkpoint_extra_names,
+                 ),
+@@ -531,2 +537,3 @@ class DraftStateView(StateView):
+         self._checkpoint_extra_buffers = ()
++        self._checkpoint_extra_names = ()
+         self.mamba_layer_ids = layer_ids
 diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
-index f325a52..626d24d 100644
+index f325a52..6d565cb 100644
 --- a/python/sglang/srt/mem_cache/memory_pool.py
 +++ b/python/sglang/srt/mem_cache/memory_pool.py
-@@ -5708,5 +5708,8 @@ class DSATokenToKVPool(MLATokenToKVPool):
+@@ -1128,2 +1128,7 @@ class MambaPool:
+
++        entries = [
++            (f"{kind}_{layer_id}", buffer)
++            for sibling in self._slot_siblings
++            for kind, buffer, _, layer_id in sibling.iter_transfer_state_entries()
++        ]
+         return (
+@@ -1136,7 +1141,4 @@ class MambaPool:
+                     conv=tuple(self.mamba_cache.conv),
+-                    extra_checkpoint_buffers=tuple(
+-                        buffer
+-                        for sibling in self._slot_siblings
+-                        for _, buffer, _, _ in sibling.iter_transfer_state_entries()
+-                    ),
++                    extra_checkpoint_buffers=tuple(buf for _, buf in entries),
++                    extra_checkpoint_names=tuple(name for name, _ in entries),
+                 ),
+@@ -5708,5 +5710,8 @@ class DSATokenToKVPool(MLATokenToKVPool):
          with (
 -            torch.cuda.use_mem_pool(self.custom_mem_pool)
 -            if self.custom_mem_pool
@@ -8905,6 +9845,120 @@ index f325a52..626d24d 100644
 +            ),
 +            self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
          ):
+diff --git a/python/sglang/srt/mem_cache/pool_host/mamba.py b/python/sglang/srt/mem_cache/pool_host/mamba.py
+index 0418a3c..814f928 100644
+--- a/python/sglang/srt/mem_cache/pool_host/mamba.py
++++ b/python/sglang/srt/mem_cache/pool_host/mamba.py
+@@ -108,2 +108,3 @@ class MambaPoolHost(HostKVCache):
+     slot_state_buffers: tuple = ()
++    slot_state_keys: tuple = ()
+
+@@ -184,2 +185,7 @@ class MambaPoolHost(HostKVCache):
+         ]
++        self.slot_state_keys = tuple(
++            name if i == 0 else f"draft_{i}_{name}"
++            for i, info in enumerate(buffer_infos)
++            for name in info.extra_checkpoint_names
++        )
+         self.slot_state_buffers = []
+@@ -914,7 +920,9 @@ class MambaPoolHost(HostKVCache):
+         """
+-        if self.slot_state_device_tensors:
+-            raise NotImplementedError(
+-                "Mamba storage zero-copy does not carry registered slot side "
+-                "states; use a whole-page storage backend."
+-            )
++        if not (
++            len(self.slot_state_device_tensors)
++            == len(self.slot_state_buffers)
++            == len(self.slot_state_keys)
++            == len(set(self.slot_state_keys))
++        ):
++            raise ValueError("Mamba slot buffers need unique component names")
+         assert len(indices) % self.page_size == 0
+@@ -973,2 +981,6 @@ class MambaPoolHost(HostKVCache):
+                 element_size_list.append(conv_element_sizes[j])
++            for buffer in self.slot_state_buffers:
++                row = buffer[indices[i]]
++                ptr_list.append(row.data_ptr())
++                element_size_list.append(row.nbytes)
+         return ptr_list, element_size_list
+diff --git a/python/sglang/srt/mem_cache/qsa_kv_pool.py b/python/sglang/srt/mem_cache/qsa_kv_pool.py
+index d38506c..cfe5b44 100644
+--- a/python/sglang/srt/mem_cache/qsa_kv_pool.py
++++ b/python/sglang/srt/mem_cache/qsa_kv_pool.py
+@@ -25,2 +25,3 @@ from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
+ from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
++from sglang.srt.platforms import current_platform
+
+@@ -257,2 +258,67 @@ class QSATokenToKVPool(HybridLinearKVPool):
+
++    def _qsa_ring_rows(self, req_pool_index) -> torch.Tensor:
++        # Include every pending key and its MRoPE coordinates.
++        ring = self.qsa_rope_position_buffer.shape[0] // self.qsa_num_request_slots
++        start = int(req_pool_index) * ring
++        return torch.arange(
++            start, start + ring, device=self.qsa_rope_position_buffer.device
++        )
++
++    def _qsa_compressed_slots(self, indices) -> torch.Tensor:
++        # A request's tokens start page-aligned and pages are a multiple of the
++        # ratio, so every ratio-th token opens a group. Keep request order (not
++        # sorted) so group k maps to the new allocation's group k on load.
++        return indices.long()[:: self.qsa_compress_ratio] // self.qsa_compress_ratio
++
++    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
++        """KV + Mamba (parent) plus the QSA indexer state of the request.
++
++        Retraction reuses KV pages and request rows, so the compressed index
++        keys of the request's pages and its pending ring must travel with the
++        KV, or the resumed request selects blocks with another request's keys.
++        """
++        parent = super().get_cpu_copy(
++            indices, mamba_indices=mamba_indices, req_pool_index=req_pool_index
++        )
++        comp = self._qsa_compressed_slots(indices)
++        # Copy storage bytes. FP8 has no index_copy_ on some backends.
++        compressed_cpu = [
++            buf.view(torch.uint8).index_select(0, comp).to("cpu", non_blocking=True)
++            for buf in self.qsa_compressed_k_buffer_pool
++        ]
++        ring_cpu = None
++        if req_pool_index is not None and self.qsa_key_state_buffer_pool:
++            ring = self._qsa_ring_rows(req_pool_index)
++            ring_cpu = (
++                [
++                    buf[ring].to("cpu", non_blocking=True)
++                    for buf in self.qsa_key_state_buffer_pool
++                ],
++                self.qsa_rope_position_buffer[ring].to("cpu", non_blocking=True),
++            )
++        current_platform.synchronize()
++        return parent, (compressed_cpu, ring_cpu)
++
++    def load_cpu_copy(
++        self, cache_cpu, indices, mamba_indices=None, req_pool_index=None
++    ):
++        parent, (compressed_cpu, ring_cpu) = cache_cpu
++        super().load_cpu_copy(
++            parent, indices, mamba_indices=mamba_indices, req_pool_index=req_pool_index
++        )
++        comp = self._qsa_compressed_slots(indices)
++        for buf, data in zip(self.qsa_compressed_k_buffer_pool, compressed_cpu):
++            buf.view(torch.uint8).index_copy_(
++                0, comp, data.to(buf.device, non_blocking=True)
++            )
++        if ring_cpu is not None and req_pool_index is not None:
++            ring = self._qsa_ring_rows(req_pool_index)
++            keys_cpu, rope_cpu = ring_cpu
++            for buf, data in zip(self.qsa_key_state_buffer_pool, keys_cpu):
++                buf[ring] = data.to(buf.device, non_blocking=True)
++            self.qsa_rope_position_buffer[ring] = rope_cpu.to(
++                self.qsa_rope_position_buffer.device, non_blocking=True
++            )
++        current_platform.synchronize()
++
+     def get_qsa_key_state_buffer(self, layer_id: int) -> torch.Tensor:
 diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
 index 7693660..00c9606 100644
 --- a/python/sglang/srt/mem_cache/radix_cache.py
@@ -8917,10 +9971,17 @@ index 7693660..00c9606 100644
 +                break
              node = node.parent
 diff --git a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
-index ed4db5b..f8f829b 100644
+index ed4db5b..998c988 100644
 --- a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
 +++ b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
-@@ -1857,6 +1857,19 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+@@ -1078,2 +1078,6 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+                 suffixes = [f"_{self.mha_suffix}_temporal"] + suffixes
++            suffixes.extend(
++                f"_{self.mha_suffix}_slot_v1_{name}"
++                for name in getattr(host_pool, "slot_state_keys", ())
++            )
+         elif pool_name == PoolName.DRAFT:
+@@ -1857,6 +1861,19 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
          if self._uses_multi_buffer(buffer_ptrs):
 -            return self.store.batch_get_into_multi_buffers(
 +            results = self.store.batch_get_into_multi_buffers(

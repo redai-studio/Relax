@@ -8,6 +8,7 @@ import os
 import runpy
 from importlib import metadata
 from types import MethodType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from packaging.version import Version
@@ -44,6 +45,14 @@ def _load(relative_path: str, class_name: str, member_name: str | None = None, *
     )
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
     return namespace[node.name]
+
+
+def _abort_type():
+    if Version(_sglang_version) < Version("1.0.0"):
+        return type("Abort", (), {})
+    from sglang.srt.managers.req_types import FINISH_ABORT
+
+    return FINISH_ABORT
 
 
 def _attach_transfer_queue(scheduler, req, process, release, abort_type):
@@ -93,14 +102,14 @@ def _attach_transfer_queue(scheduler, req, process, release, abort_type):
         req.time_stats.trace_ctx = SimpleNamespace(abort=lambda **_: None)
         req.disagg_kv_sender.failure_exception = lambda: None
         scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
-        failure = _load(
-            "srt/disaggregation/prefill.py",
-            "SchedulerDisaggregationPrefillMixin",
-            "handle_inflight_transfer_failure",
-            FINISH_ABORT=abort_type,
-            get_parallel=lambda: SimpleNamespace(tp_rank=0),
-            logger=SimpleNamespace(warning=lambda *_: None),
-        )
+        from sglang.srt.disaggregation import prefill
+
+        def failure(self, item, local_poll=None):
+            with patch.object(prefill, "get_parallel", return_value=SimpleNamespace(tp_rank=0, pp_size=1)):
+                return prefill.SchedulerDisaggregationPrefillMixin.handle_inflight_transfer_failure(
+                    self, item, local_poll
+                )
+
         scheduler.handle_inflight_transfer_failure = MethodType(failure, scheduler)
 
 
@@ -128,7 +137,7 @@ def test_prefill_one_rank_deadline_retires_request_on_all_ranks(monkeypatch):
     monkeypatch.setenv("SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT", "100")
     logger = SimpleNamespace(error=lambda *_: None, warning_once=lambda *_: None)
     poller = _load("srt/disaggregation/prefill.py", "_PrefillTransferDeadlinePoller", KVPoll=states, logger=logger)
-    abort_type = type("Abort", (), {})
+    abort_type = _abort_type()
     requests = [
         SimpleNamespace(
             rid="request",
@@ -192,7 +201,7 @@ def test_pp_transfer_deadlines_enter_terminal_intersection_before_release(monkey
     monkeypatch.setenv("SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT", "100")
     logger = SimpleNamespace(error=lambda *_: None, warning_once=lambda *_: None)
     poller = _load("srt/disaggregation/prefill.py", "_PrefillTransferDeadlinePoller", KVPoll=states, logger=logger)
-    abort_type = type("Abort", (), {})
+    abort_type = _abort_type()
     clock = SimpleNamespace(now=200.0)
     requests = [
         [
@@ -342,7 +351,7 @@ def test_prefill_success_collects_routes_before_releasing_slots(return_routes):
         events.append("output")
         streamed.extend(reqs)
 
-    abort_type = type("Abort", (), {})
+    abort_type = _abort_type()
     process = _load(
         "srt/disaggregation/prefill.py",
         "SchedulerDisaggregationPrefillMixin",

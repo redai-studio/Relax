@@ -275,3 +275,59 @@ async def test_child_abort_isolated_and_failed_send_can_retry(tokenizer):
     manager._handle_abort_req(abort_type(rid=children[0]))
     manager._handle_abort_req(abort_type(rid=children[1]))
     _start(manager, request_type, parent.rid)
+
+
+async def test_generate_batch_drains_before_reuse_and_preserves_peer_errors(tokenizer, monkeypatch):
+    """Reuse both RIDs in the next HTTP call, including after a competing
+    failure."""
+    if Version(metadata.version("sglang")) < Version("1.0.0"):
+        pytest.skip("SGLang v1 tokenizer dispatch")
+    import httpx
+    from fastapi import FastAPI
+    from sglang.srt.entrypoints import http_server
+
+    manager, _, abort_type = tokenizer
+    monkeypatch.setattr(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager))
+    manager.request_logger.log_finished_request = Mock()
+    manager.request_metrics_exporter_manager = SimpleNamespace(exporter_enabled=lambda: False)
+    loop = asyncio.get_running_loop()
+    controls = []
+    sibling_outcomes = iter([499, 500, 499])
+
+    def finish(rid, status):
+        message = f"Request {rid} was aborted" if status == 499 else "independent failure"
+        reason = {"type": "abort", "message": message, "status_code": status}
+        manager._handle_abort_req(abort_type(rid=rid, finished_reason=reason))
+
+    def dispatch_abort(abort):
+        assert abort.from_tokenizer and abort.rid == "ab-2"
+        controls.append(abort.rid)
+        loop.call_soon(finish, abort.rid, next(sibling_outcomes))
+
+    async def tokenize(n, obj):
+        return [obj[i] for i in range(n)]
+
+    async def send(batch):
+        for child in batch:
+            manager._mark_state_dispatched(child.rid)
+        # Only the first response is unsolicited. The sibling needs an abort
+        # before it will send its terminal receipt.
+        loop.call_soon(finish, "ab-1", 499)
+
+    manager._should_use_batch_tokenization = lambda *_: True
+    manager._batch_tokenize_and_process = tokenize
+    manager._send_batch_request = send
+    manager._dispatch_to_scheduler = dispatch_abort
+    app = FastAPI()
+    app.post("/generate")(http_server.generate_request)
+    payload = {"input_ids": [[11, 22], [33, 44]], "rid": ["ab-1", "ab-2"], "stream": False}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        for expected in (499, 500, 499):
+            response = await asyncio.wait_for(client.post("/generate", json=payload), timeout=12)
+            assert response.status_code == expected
+            if expected == 499:
+                assert response.json() == {"error": {"message": "Request ab-1 was aborted"}}
+            else:
+                assert "independent failure" in response.text
+            assert not manager.rid_to_state and not manager._lora_draining_requests
+    assert controls == ["ab-2"] * 3
