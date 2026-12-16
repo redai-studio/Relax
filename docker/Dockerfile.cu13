@@ -124,7 +124,7 @@ WORKDIR /root
 COPY relax/backends/megatron/kernels/int4_qat /tmp/int4_qat
 RUN . /etc/relax_build.env && \
     cd /tmp/int4_qat && \
-    CUDA_VISIBLE_DEVICES="" RELAX_CXX_STANDARD=c++20 pip install . --no-build-isolation --no-cache-dir && \
+    CUDA_VISIBLE_DEVICES="" pip install . --no-build-isolation --no-cache-dir && \
     cd / && \
     INT4_SO="$(python -c 'import importlib.util as u; print(u.find_spec("fake_int4_quant_cuda").origin)')" && \
     test -n "$INT4_SO" && \
@@ -173,7 +173,7 @@ RUN . /etc/relax_build.env && \
     cd /tmp/HybridEP && git checkout --detach "$HYBRID_EP_COMMIT" && \
     test "$(git rev-parse HEAD)" = "$HYBRID_EP_COMMIT" && \
     patch --batch --forward --fuzz=0 -p1 < /tmp/hybridep-namespace.patch && \
-    CUDA_VISIBLE_DEVICES="" RELAX_CXX_STANDARD=c++20 HYBRID_EP_MULTINODE=0 \
+    CUDA_VISIBLE_DEVICES="" HYBRID_EP_MULTINODE=0 \
         CPATH="/usr/local/cuda/include/cccl${CPATH:+:$CPATH}" \
         LIBRARY_PATH="/usr/local/cuda/lib64/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}" \
         MAX_JOBS=16 pip wheel --no-build-isolation --no-deps --wheel-dir /opt/ep-wheels . && \

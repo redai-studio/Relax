@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
 import os
 
 import torch
@@ -25,23 +27,17 @@ if not arch_list:
         # Default to common architectures (Volta, Turing, Ampere, Ada, Hopper)
         arch_list = ["8.0", "8.6", "8.9", "9.0"]
 
-# Torch 2.14 in the CUDA 13 build requires C++20 for both host and device code.
-std_flag = "-std=" + os.getenv("RELAX_CXX_STANDARD", "c++17")
-
 setup(
     name="fake_int4_quant_cuda",
     ext_modules=[
         CUDAExtension(
             name="fake_int4_quant_cuda",
             sources=["fake_int4_quant_cuda.cu"],
+            # Let BuildExtension select the standard required by the installed Torch headers.
             extra_compile_args={
-                "cxx": [
-                    "-O3",
-                    std_flag,
-                ],
+                "cxx": ["-O3"],
                 "nvcc": [
                     "-O3",
-                    std_flag,
                     "--expt-relaxed-constexpr",
                     "-Xcompiler",
                     "-fPIC",
