@@ -84,6 +84,14 @@ class Base:
     # Class-level cache for loggers to avoid repeated creation
     _logger_cache: Dict[str, Any] = {}
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # Ray Serve ingress subclasses the component and calls its constructor.
+        if Base in cls.__bases__ and "__init__" in cls.__dict__:
+            from relax.utils.tracing.service import trace_service_init
+
+            cls.__init__ = trace_service_init(cls.__init__)
+
     def __init__(self) -> None:
         self._healthy = True
         self.step = 0

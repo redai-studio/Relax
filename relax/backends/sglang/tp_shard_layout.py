@@ -14,9 +14,17 @@ def _matrix(shape: tuple[int, ...]) -> tuple[int, int]:
     return shape[0], prod(shape[1:])
 
 
-def _linear_module(module, param: torch.nn.Parameter, tp_rank: int) -> str | None:
+def _linear_module(
+    module,
+    param: torch.nn.Parameter,
+    tp_rank: int,
+    *,
+    valid_tp_pairs: set[tuple[int, int]] | None = None,
+    require_cuda: bool = False,
+) -> str | None:
     if (
         type(param) is not torch.nn.Parameter
+        or (require_cuda and param.device.type != "cuda")
         or param.dtype != torch.bfloat16
         or not param.is_contiguous()
         or any(
@@ -32,6 +40,15 @@ def _linear_module(module, param: torch.nn.Parameter, tp_rank: int) -> str | Non
         "VocabParallelEmbedding",
         "ParallelLMHead",
     )
+    mod_tp_rank = getattr(module, "tp_rank", None)
+    mod_tp_size = getattr(module, "tp_size", None)
+    if valid_tp_pairs is not None:
+        valid_tp_sizes = {sz for _, sz in valid_tp_pairs}
+        tp_mismatch = (
+            mod_tp_size not in valid_tp_sizes if embedding else (mod_tp_rank, mod_tp_size) not in valid_tp_pairs
+        )
+    else:
+        tp_mismatch = not embedding and mod_tp_rank != tp_rank
     if (
         not (
             embedding
@@ -39,10 +56,9 @@ def _linear_module(module, param: torch.nn.Parameter, tp_rank: int) -> str | Non
             and cls.__name__
             in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear")
         )
-        or not embedding
-        and getattr(module, "tp_rank", None) != tp_rank
-        or type(getattr(module, "tp_size", None)) is not int
-        or module.tp_size < 1
+        or tp_mismatch
+        or type(mod_tp_size) is not int
+        or mod_tp_size < 1
         or getattr(module, "use_presharded_weights", False)
         or type(getattr(module, "quant_method", None)).__name__
         != ("UnquantizedEmbeddingMethod" if embedding else "UnquantizedLinearMethod")
@@ -59,7 +75,15 @@ def _linear_module(module, param: torch.nn.Parameter, tp_rank: int) -> str | Non
 
 
 def _target_region(
-    name: str, param: torch.nn.Parameter, module, kind: str, shard: str | int | None, hf: str, spec: dict
+    name: str,
+    param: torch.nn.Parameter,
+    module,
+    kind: str,
+    shard: str | int | None,
+    hf: str,
+    spec: dict,
+    *,
+    valid_tp_pairs: set[tuple[int, int]] | None = None,
 ) -> dict | None:
     shape = tuple(param.shape)
     source_shape = tuple(spec["shape"])
@@ -88,7 +112,14 @@ def _target_region(
             or source_rows != target_rows * tp_size
             or begin < 0
             or end > source_rows
+            or begin % target_rows != 0
         ):
+            return None
+        derived_rank = begin // target_rows
+        mod_rank = getattr(module, "tp_rank", None)
+        if mod_rank is not None and mod_rank != derived_rank:
+            return None
+        if valid_tp_pairs is not None and (derived_rank, tp_size) not in valid_tp_pairs:
             return None
         global_shape = [source_rows, source_width]
         offset, region_shape = [begin, 0], [target_rows, width]
@@ -129,6 +160,8 @@ def _target_region(
                 or type(replicas) is not int
                 or replicas <= 0
                 or tp_size % replicas
+                or getattr(module, "kv_tp_rank", tp_rank) != tp_rank
+                or getattr(module, "kv_tp_size", tp_size) != tp_size
                 or target_rows != sum(sizes)
                 or metadata[0] * metadata[2] != sizes[0] * tp_size
                 or metadata[1] * metadata[2] != sizes[1] * (tp_size // replicas)
@@ -177,10 +210,53 @@ def _target_region(
     )
 
 
-def _target_regions(name: str, param: torch.nn.Parameter, module, kind: str, shard, hf: str, spec: dict) -> list[dict]:
+def _target_regions(
+    name: str,
+    param: torch.nn.Parameter,
+    module,
+    kind: str,
+    shard,
+    hf: str,
+    spec: dict,
+    *,
+    valid_tp_pairs: set[tuple[int, int]] | None = None,
+) -> list[dict]:
+    if kind == "QKVParallelLinear" and shard is None:
+        source_shape = tuple(spec["shape"])
+        metadata = tuple(
+            getattr(module, key, None) for key in ("total_num_heads", "total_num_kv_heads", "head_size", "v_head_size")
+        )
+        if len(source_shape) != 2 or any(type(v) is not int or v <= 0 for v in metadata):
+            return []
+        q_rows = metadata[0] * metadata[2]
+        k_rows = metadata[1] * metadata[2]
+        v_rows = metadata[1] * metadata[3]
+        if source_shape[0] != q_rows + k_rows + v_rows:
+            return []
+        result, start = [], 0
+        for shard_id, shard_rows in (("q", q_rows), ("k", k_rows), ("v", v_rows)):
+            part = dict(spec, shape=[shard_rows, source_shape[1]])
+            region = _target_region(name, param, module, kind, shard_id, hf, part, valid_tp_pairs=valid_tp_pairs)
+            if region is None:
+                return []
+            region["global_shape"][0] = source_shape[0]
+            region["offset"][0] += start
+            result.append(region)
+            start += shard_rows
+        return result
     if type(shard) is not tuple:
-        region = _target_region(name, param, module, kind, shard, hf, spec)
+        region = _target_region(name, param, module, kind, shard, hf, spec, valid_tp_pairs=valid_tp_pairs)
         return [region] if region is not None else []
+    if kind == "QKVParallelLinear":
+        if not shard or len(set(shard)) != len(shard) or any(s not in ("q", "k", "v") for s in shard):
+            return []
+        result = []
+        for shard_id in shard:
+            region = _target_region(name, param, module, kind, shard_id, hf, spec, valid_tp_pairs=valid_tp_pairs)
+            if region is None:
+                return []
+            result.append(region)
+        return result
     sizes = getattr(module, "output_sizes", ())
     if (
         kind != "MergedColumnParallelLinear"
@@ -193,7 +269,7 @@ def _target_regions(name: str, param: torch.nn.Parameter, module, kind: str, sha
     result, start = [], 0
     for index in shard:
         part = dict(spec, shape=[sizes[index], *spec["shape"][1:]])
-        region = _target_region(name, param, module, kind, index, hf, part)
+        region = _target_region(name, param, module, kind, index, hf, part, valid_tp_pairs=valid_tp_pairs)
         if region is None:
             return []
         region["global_shape"][0] = spec["shape"][0]

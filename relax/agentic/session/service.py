@@ -71,6 +71,7 @@ from relax.agentic.session.replay import ReplayHoldings, validate_reference_expo
 from relax.agentic.session.state import (
     InflightRequest,
     MsgNode,
+    ReplaySkip,
     RequestKind,
     SessionForest,
     _merge_export_metadata,
@@ -86,11 +87,14 @@ from relax.distributed import replay_manager
 from relax.distributed.replay_manager.producer import prepare_replay_export
 from relax.engine.lora_versions.identity import VersionIdentity
 from relax.engine.lora_versions.manager import SessionKey
+from relax.utils import tracing
+from relax.utils.agentic_obs import collect_agentic_observations
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.agentic_obs.writers import best_effort
 from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.http_utils import is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
+from relax.utils.tracing.agentic import SessionTrace
 
 
 # Stable actor-name prefix embedded in opaque Session route tokens. Renaming it
@@ -256,6 +260,8 @@ def _decode_response_payload(
     tools: list[dict[str, Any]],
     parent_state_hash: str,
     template_adapter: ModuleType | None = None,
+    tool_parser_adapter: ModuleType | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
@@ -289,12 +295,27 @@ def _decode_response_payload(
         from sglang.srt.entrypoints.openai.protocol import Tool
         from sglang.srt.function_call.function_call_parser import FunctionCallParser
 
-        parser = FunctionCallParser(
-            [Tool.model_validate(tool) for tool in tools],
-            str(tool_call_parser_name),
-        )
-        parsed_text, call_items = parser.parse_non_stream(text)
-        text = parsed_text if isinstance(parsed_text, str) else ""
+        parser_name = str(tool_call_parser_name)
+        parser = FunctionCallParser([Tool.model_validate(tool) for tool in tools], parser_name)
+        parser_input, expected_calls = text, None
+        parse_error = None
+        if tool_parser_adapter is not None:
+            try:
+                parser_input, expected_calls = tool_parser_adapter.normalize_tool_calls(text, tools, parser_name)
+            except (ValueError, RecursionError) as error:
+                parse_error = str(error)
+        if parse_error is None:
+            parsed_text, call_items = parser.parse_non_stream(parser_input)
+            if expected_calls is not None and len(call_items) != expected_calls:
+                parse_error = f"Expected {expected_calls} tool calls, parsed {len(call_items)}"
+            else:
+                text = parsed_text if isinstance(parsed_text, str) else ""
+        if parse_error is not None:
+            # Keep the original response scoreable without executing a partial batch.
+            call_items = []
+            if diagnostics is not None:
+                diagnostics.update(tool_parse_error=parse_error, tool_calls_executed=False)
+            logger.warning("Preserving invalid %s tool output without execution: %s", parser_name, parse_error)
         for call_index, call_item in enumerate(call_items):
             call_payload = json.dumps(
                 {
@@ -324,6 +345,14 @@ def _decode_response_payload(
     return check_messages([message]), bool(tool_calls)
 
 
+def _allows_routing_replay_mismatch(args: Namespace) -> bool:
+    """Whether this run opted into router top-k fallback on capture
+    mismatch."""
+    return getattr(args, "train_backend", None) == "fsdp_turbo" and bool(
+        getattr(args, "routing_replay_allow_mismatch", False)
+    )
+
+
 def _decode_routed_experts(
     *,
     args: Namespace,
@@ -336,14 +365,24 @@ def _decode_routed_experts(
     import numpy as np
     import pybase64
 
-    return np.frombuffer(
+    values = np.frombuffer(
         pybase64.b64decode(str(encoded).encode("ascii")),
         dtype=np.int32,
-    ).reshape(
-        token_count - 1,
-        args.num_layers,
-        args.moe_router_topk,
     )
+    rows = max(token_count - 1, 0)
+    expected_shape = (rows, args.num_layers, args.moe_router_topk)
+    if values.size != rows * args.num_layers * args.moe_router_topk:
+        message = f"Routed-expert alignment mismatch: values.size={values.size} expected_shape={expected_shape}"
+        if not _allows_routing_replay_mismatch(args):
+            raise ValueError(message)
+        # A dedicated marker survives the forest merge and makes the
+        # training-side non-strict controller use the router's own top-k for
+        # the whole microbatch. A real zero-row capture (history length one
+        # before any token is generated) stays an ndarray and can still be
+        # extended by a later complete capture.
+        logger.warning("%s; marking routing replay skipped for this sample", message)
+        return ReplaySkip(layers=args.num_layers, topk=args.moe_router_topk)
+    return values.reshape(expected_shape)
 
 
 class AgenticChatRequestError(HTTPException):
@@ -1386,6 +1425,35 @@ class _NonFinalizableExportError(AgentExecutionError):
     """Controlled Session exit without an exportable committed response."""
 
 
+def _accept_inline_routed_experts(args: Namespace, ir: Any, result: Any) -> None:
+    """Decode and merge one full-delivery attempt into the IR lineage."""
+    token_count = len(ir.history_train_token_prefix) + len(ir.pending_token_delta)
+    routed_experts = _decode_routed_experts(args=args, meta_info=result.meta_info, token_count=token_count)
+    if args.use_rollout_routing_replay and result.new_tokens and routed_experts is None:
+        raise ValueError("Backend omitted routed experts for newly accepted tokens")
+    ir.pending_routed_experts = merge_routed_experts(
+        ir.pending_routed_experts,
+        routed_experts,
+        expected_rows=max(0, token_count - 1),
+    )
+
+
+def _validate_inline_r3_export_shape(
+    args: Namespace,
+    *,
+    expected_shape: tuple[int, ...],
+    actual_shape: tuple[int, ...] | None,
+) -> None:
+    """Allow a zero-row skip marker through non-strict inline R3 exports."""
+    if actual_shape == expected_shape:
+        return
+    if _allows_routing_replay_mismatch(args) and actual_shape is not None and actual_shape[0] == 0:
+        return
+    raise _NonFinalizableExportError(
+        f"R3 export routed-experts shape {actual_shape} does not match expected {expected_shape}"
+    )
+
+
 class SessionPhase(Enum):
     ACTIVE = auto()
     FINALIZING = auto()
@@ -1555,6 +1623,7 @@ class _SessionRecord:
     previous_observation_cleanup: asyncio.Task[None] | None = None
     first_ir_ready: asyncio.Event = field(default_factory=asyncio.Event)
     replay: ReplayHoldings = field(default_factory=ReplayHoldings)
+    trace: SessionTrace = field(default_factory=SessionTrace)
     restart_spec: SessionSpec | None = None
     original_session_id: str | None = None
     retry_count: int = 0
@@ -1592,6 +1661,7 @@ class AgenticSessionShard:
         args: Namespace,
         admission_coordinator: Any,
     ) -> None:
+        tracing.set_process_role("agentic_session_shard", group="rollout")
         self.args = args
         self._groups: Dict[str, ResidentGroup] = {}
         self._resource_release_receipts: Dict[str, Tuple[str, ...]] = {}
@@ -1857,6 +1927,7 @@ class AgenticSessionShard:
             eager_session_generation=standalone_eager_session_generation,
             startup_metrics_scope=startup_metrics_scope,
         )
+        collect_observations = collect_agentic_observations(self.args)
         for sample_position, session_spec in enumerate(session_specs):
             session_id = session_spec.session_id
             group.sessions.append(
@@ -1865,12 +1936,13 @@ class AgenticSessionShard:
                     session_id=session_id,
                     session_sampling_params={},
                     result_cell=result_cells[session_id],
+                    trace=SessionTrace(args=self.args, group=group, spec=session_spec),
                     observation=(
                         SessionObservation(
                             stage_id=session_spec.observation_stage_id or f"session:{session_id}:rollout",
                             started_at_utc=session_spec.observation_started_at or utc_now(),
                         )
-                        if self._trajectory_recorder.enabled
+                        if collect_observations
                         else None
                     ),
                 )
@@ -1941,13 +2013,10 @@ class AgenticSessionShard:
                     require_resource_release=session_spec.require_resource_release,
                 )
         except BaseException as error:
+            failure = ("session_prepare_failed", "infra", f"{type(error).__name__}: {error}")
             for session in tuple(group.sessions):
                 if session.observation is not None:
-                    session.observation.failure = (
-                        "session_prepare_failed",
-                        "infra",
-                        f"{type(error).__name__}: {error}",
-                    )
+                    session.observation.failure = failure
             await self.drop_group(group_id)
             raise
 
@@ -1962,24 +2031,26 @@ class AgenticSessionShard:
 
     def _observe_session(self, session: _SessionRecord, stage: str, status: str, **fields: Any) -> None:
         observation = session.observation
-        if observation is None:
-            return
         # The replacement may finish before the first attempt's backend drains.
         # Delay only the terminal snapshot so it includes late calls and diagnostics.
         previous = session.previous_observation_cleanup
-        if fields.get("is_terminal") and previous is not None and not previous.done():
+        is_terminal = fields.get("is_terminal")
+        if is_terminal and previous is not None and not previous.done():
             previous.add_done_callback(lambda _: self._observe_session(session, stage, status, **fields))
             return
-        self._trajectory_recorder.record_session(
-            observation,
-            session_id=session.result_session_id,
-            group_id=session.group.group_id,
-            rollout_mode=session.group.rollout_mode,
-            rollout_id=session.rollout_id if session.group.ownership is GroupOwnership.RUNTIME else None,
-            stage=stage,
-            status=status,
-            **fields,
-        )
+        if observation is not None:
+            self._trajectory_recorder.record_session(
+                observation,
+                session_id=session.result_session_id,
+                group_id=session.group.group_id,
+                rollout_mode=session.group.rollout_mode,
+                rollout_id=session.rollout_id if session.group.ownership is GroupOwnership.RUNTIME else None,
+                stage=stage,
+                status=status,
+                **fields,
+            )
+        if is_terminal:
+            session.trace.finish(success=session.cleanup_succeeded, observation=observation)
 
     @staticmethod
     def _accumulate_request_meta(request, *, meta_info: dict[str, Any]) -> None:
@@ -2014,6 +2085,7 @@ class AgenticSessionShard:
                 for session in tuple(group.sessions):
                     async with session.lock:
                         session.rollout_id = rollout_id
+                        session.trace.record_step(rollout_id)
                 group.leased_rollout_id = rollout_id
                 group.ownership = GroupOwnership.RUNTIME
             await self._open_group(group)
@@ -2024,6 +2096,7 @@ class AgenticSessionShard:
         # Commit every Session ID and Runtime ownership before a drop can interleave at an await.
         for session in group.sessions:
             session.rollout_id = rollout_id
+            session.trace.record_step(rollout_id)
         group.ownership = GroupOwnership.RUNTIME
         self._mark_group_timing(group, "group_runtime_leased_at")
         await self._open_group(group)
@@ -2208,6 +2281,7 @@ class AgenticSessionShard:
                         async with session.lock:
                             if session.phase is SessionPhase.ACTIVE:
                                 session.rollout_id = rollout_id
+                                session.trace.record_step(rollout_id)
                                 if session.protection_pending_until_resume:
                                     session.protection_pending_until_resume = False
                                     session.protected_until_finalize = True
@@ -2357,6 +2431,7 @@ class AgenticSessionShard:
         seed: Optional[int],
         logprobs: bool = False,
         reasoning: tuple[bool, str | None] | None = None,
+        trace_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Resolve one HTTP route token to the actor-local Session ref."""
 
@@ -2366,12 +2441,15 @@ class AgenticSessionShard:
             if session is None:
                 raise _session_discarded_error(session_id)
             if session.phase is SessionPhase.ACTIVE:
+                if trace_headers:
+                    session.trace.record_chat_trace_id(trace_headers)
                 request_id = f"req_{session.session_id}_{session.next_ir_sequence}"
                 session.next_ir_sequence += 1
                 if session.observation is not None:
                     session.observation.begin_call(request_id)
             return await self._chat(
                 session=session,
+                trace_headers=trace_headers,
                 request_id=request_id,
                 messages=messages,
                 tools=tools,
@@ -2606,6 +2684,8 @@ class AgenticSessionShard:
             task.cancel()
         if pending:
             logger.warning("Shard final cleanup did not finish within its shutdown grace")
+        # The fleet calls ray.kill after shutdown, which skips the SDK's atexit flush.
+        await asyncio.to_thread(tracing.flush)
         if unconfirmed_cleanup:
             raise RuntimeGroupError("Backend cleanup is unconfirmed; retain request and version ownership")
 
@@ -2669,6 +2749,7 @@ class AgenticSessionShard:
         logprobs: bool,
         request_id: str | None = None,
         reasoning: tuple[bool, str | None] | None = None,
+        trace_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Commit one full OpenAI request to the Forest before scheduling
         it."""
@@ -2739,6 +2820,7 @@ class AgenticSessionShard:
             waiter = asyncio.get_running_loop().create_future()
             ir = InflightRequest(
                 request_id=request_id,
+                trace_headers=trace_headers,
                 parent_state_hash=generation_parent.state_hash,
                 rollout_id=session.rollout_id,
                 kind=kind,
@@ -2898,6 +2980,13 @@ class AgenticSessionShard:
     ) -> None:
         """Attach a record-owned process to one Session."""
 
+        session.trace.start()
+        session.trace.record_config(
+            input_payload=session_input.input_payload,
+            sampling_params=session.session_sampling_params,
+        )
+        if session.group.eager_session_generation or session.group.ownership is GroupOwnership.RUNTIME:
+            session.trace.record_step(session.rollout_id)
         process = (
             self._agent_launcher.start_agent(session_input, require_resource_release=True)
             if require_resource_release
@@ -3206,11 +3295,16 @@ class AgenticSessionShard:
                             post_observation.set(http_observation) if http_observation is not None else None
                         )
                         observation_attempt = (
-                            observation.begin_attempt(ir.request_id, ir.rollout_id) if observation else None
+                            observation.begin_attempt(
+                                ir.request_id, ir.rollout_id, backend_request_id=backend_request_id
+                            )
+                            if observation
+                            else None
                         )
                         generation_complete = False
                         try:
                             result = await self._generation_backend.generate(
+                                headers=ir.trace_headers,
                                 input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
                                 sampling_params={**ir.sampling_params, "max_new_tokens": remaining_tokens},
                                 session_id=session.session_id,
@@ -3460,11 +3554,8 @@ class AgenticSessionShard:
             if session.observation is not None:
                 call = session.observation.calls.get(ir.request_id)
                 if call is not None:
-                    call.update(
-                        resp_state_hash=session.resp_state_hash_by_request_id.get(ir.request_id),
-                        response_length=len(ir.pending_token_delta),
-                        finish_reason=finish_type,
-                    )
+                    call["response_length"] = len(ir.pending_token_delta)
+                    call.setdefault("finish_reason", finish_type)
             self._observe_session(
                 session,
                 "request",
@@ -3514,18 +3605,7 @@ class AgenticSessionShard:
         ):
             # A retry can use newer weights. Only an attempt that accepts tokens owns the new route rows.
             return
-        routed_experts = _decode_routed_experts(
-            args=self.args,
-            meta_info=result.meta_info,
-            token_count=len(ir.history_train_token_prefix) + len(ir.pending_token_delta),
-        )
-        if rollout_routing_replay and result.new_tokens and routed_experts is None:
-            raise ValueError("Backend omitted routed experts for newly accepted tokens")
-        ir.pending_routed_experts = merge_routed_experts(
-            ir.pending_routed_experts,
-            routed_experts,
-            expected_rows=max(0, len(ir.history_train_token_prefix) + len(ir.pending_token_delta) - 1),
-        )
+        _accept_inline_routed_experts(self.args, ir, result)
 
     def _context_exhausted_response_locked(
         self,
@@ -3577,10 +3657,12 @@ class AgenticSessionShard:
             }
         )
         forest = cast(SessionForest, session.forest)
+        parser_diagnostics: dict[str, Any] = {}
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
             template_adapter=getattr(self._generation_backend, "template_adapter", None),
+            tool_parser_adapter=getattr(self._generation_backend, "tool_parser_adapter", None),
             generation_prompt=forest.nodes_by_hash[ir.parent_state_hash].generation_prompt,
             chat_template_kwargs=(
                 forest.subtree_chat_template_kwargs(ir.parent_state_hash) if self.args.agentic_reasoning_parser else {}
@@ -3588,7 +3670,10 @@ class AgenticSessionShard:
             token_ids=ir.pending_token_delta,
             tools=forest.subtree_tools(ir.parent_state_hash),
             parent_state_hash=ir.parent_state_hash,
+            diagnostics=parser_diagnostics,
         )
+        if parser_diagnostics:
+            ir.pending_export_metadata_patch["response_parser"] = parser_diagnostics
         response_node = forest.append_resp(
             parent_state_hash=ir.parent_state_hash,
             rollout_id=ir.rollout_id,
@@ -3638,6 +3723,12 @@ class AgenticSessionShard:
                 "total_tokens": prompt_tokens + completion_tokens,
             },
         }
+        if session.observation is not None:
+            session.observation.calls[ir.request_id].update(
+                usage=payload["usage"],
+                finish_reason=payload["finish_reason"],
+                resp_state_hash=response_node.state_hash,
+            )
         response_node.wall_elapsed_s = time.monotonic() - ir.wall_started_at
         return payload
 
@@ -3689,6 +3780,7 @@ class AgenticSessionShard:
             process_error = AgentExecutionError(
                 "agent exited before its first request", reason_code="agent_no_request"
             )
+        session.trace.record_execution_end(process_error)
 
         group = session.group
         if isinstance(process_error, AgentExecutionError):
@@ -3815,6 +3907,7 @@ class AgenticSessionShard:
         finalize_events: dict[str, float],
     ) -> SessionExportTransport:
         forest = cast(SessionForest, session.forest)
+        export_started_at = time.time()
         prepared: list[tuple[str, dict[str, Any]]] = []
         if output_records:
             for output_record in output_records:
@@ -3877,10 +3970,12 @@ class AgenticSessionShard:
                 expected_shape = (len(sample_payload["tokens"]) - 1, self.args.num_layers, self.args.moe_router_topk)
                 routed_experts = sample_payload["rollout_routed_experts"]
                 actual_shape = None if routed_experts is None else routed_experts.shape
-                if actual_shape != expected_shape:
-                    raise _NonFinalizableExportError(
-                        f"R3 export routed-experts shape {actual_shape} does not match expected {expected_shape}"
-                    )
+                _validate_inline_r3_export_shape(
+                    self.args,
+                    expected_shape=expected_shape,
+                    actual_shape=actual_shape,
+                )
+        session.trace.record_exports(prepared, export_started_at)
         # Publish trajectories only after every export has passed validation.
         for state_hash, export_payload in prepared:
             sample_payload = export_payload["sample_payload"]
@@ -4080,6 +4175,7 @@ class AgenticSessionShard:
                     metadata=spec.metadata,
                 ),
                 observation=session.observation,
+                trace=session.trace,
             )
             if replacement.observation is not None:
                 replacement.observation.begin_retry(session.session_id, session_id)
@@ -4298,6 +4394,8 @@ class AgenticSessionShard:
                     recorder = getattr(self._generation_backend, "_native_replay", None)
                     if recorder is not None:
                         recorder.record_gap(error)
+            if session.forest is not None:
+                session.trace.record_states(session.forest, retrying=session.retrying)
             session.forest = None
             session.resp_state_hash_by_request_id.clear()
             session.resources = None
@@ -4307,6 +4405,8 @@ class AgenticSessionShard:
                     self._observe_session(session, "rollout", "completed", is_terminal=True)
                 else:
                     failure = session.cleanup_failure
+                    if session.observation is not None:
+                        session.observation.failure = failure
                     self._observe_session(
                         session,
                         "rollout",
@@ -4471,51 +4571,58 @@ class AgenticChatAPIService:
         shard: Any,
         session_id: str,
         normalized: dict[str, Any],
+        trace_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        try:
-            response = await shard.chat.remote(
-                session_id=session_id,
-                messages=normalized["messages"],
-                tools=normalized["tools"],
-                chat_template_kwargs=normalized["chat_template_kwargs"],
-                max_completion_tokens=normalized["max_completion_tokens"],
-                stop=normalized["stop"],
-                seed=normalized["seed"],
-                logprobs=normalized["logprobs"],
-                reasoning=normalized.get("reasoning"),
-            )
-        except (ray.exceptions.RayTaskError, ray.exceptions.TaskCancelledError) as error:
-            if not _is_ray_task_cancelled(error):
-                raise
-            return _error_result(
-                "client disconnected before agentic completion was produced",
-                code="client_disconnect",
-                status_code=499,
-                error_type="client_disconnect",
-            )
-        if response.get("error"):
+        with tracing.stage(
+            "relax.agentic_chatapi", parent=None, parent_headers=trace_headers, active=tracing.enabled()
+        ) as span:
+            headers = span.headers()
+            try:
+                response = await shard.chat.remote(
+                    session_id=session_id,
+                    messages=normalized["messages"],
+                    tools=normalized["tools"],
+                    chat_template_kwargs=normalized["chat_template_kwargs"],
+                    max_completion_tokens=normalized["max_completion_tokens"],
+                    stop=normalized["stop"],
+                    seed=normalized["seed"],
+                    logprobs=normalized["logprobs"],
+                    reasoning=normalized.get("reasoning"),
+                    **({"trace_headers": headers} if headers else {}),
+                )
+            except (ray.exceptions.RayTaskError, ray.exceptions.TaskCancelledError) as error:
+                if not _is_ray_task_cancelled(error):
+                    raise
+                response = _error_result(
+                    "client disconnected before agentic completion was produced",
+                    code="client_disconnect",
+                    status_code=499,
+                    error_type="client_disconnect",
+                )
+            if error := response.get("error"):
+                span.mark_error(RuntimeError(error["message"]))
+                return response
+            remote_return_at = time.time()
+            response_ready_at = time.time()
+            # Buffered SSE records terminal-response readiness here. Socket flush
+            # may happen later and is intentionally outside the Shard trace.
+            http_return_at = time.time()
+            try:
+                await shard.mark_chat_service_response_ready.remote(
+                    session_id=session_id,
+                    request_id=response["request_id"],
+                    remote_return_at=remote_return_at,
+                    response_ready_at=response_ready_at,
+                    http_return_at=http_return_at,
+                )
+            except Exception as error:
+                logger.warning(
+                    "Failed to record agentic service response trace for session=%s request=%s: %s",
+                    session_id,
+                    response["request_id"],
+                    error,
+                )
             return response
-        remote_return_at = time.time()
-        response_ready_at = time.time()
-        # Buffered SSE records terminal-response readiness here. Socket flush
-        # may happen later and is intentionally outside the Shard trace.
-        http_return_at = time.time()
-        try:
-            await shard.mark_chat_service_response_ready.remote(
-                session_id=session_id,
-                request_id=response["request_id"],
-                remote_return_at=remote_return_at,
-                response_ready_at=response_ready_at,
-                http_return_at=http_return_at,
-            )
-        except Exception as error:
-            logger.warning(
-                "Failed to record agentic service response trace for session=%s request=%s: %s",
-                session_id,
-                response["request_id"],
-                error,
-            )
-        return response
 
     async def _handle_generation_request(
         self,
@@ -4560,6 +4667,9 @@ class AgenticChatAPIService:
                     shard=shard,
                     session_id=session_id,
                     normalized=normalized,
+                    trace_headers={
+                        k: request.headers[k] for k in ("traceparent", "tracestate") if k in request.headers
+                    },
                 )
             except Exception as error:
                 logger.warning("Agentic completion failed: %s", error, exc_info=True)

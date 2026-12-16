@@ -126,16 +126,32 @@ def test_flops_counter_qwen38_reference_and_mtp_golden(qwen38_config, mtp_on, ex
     assert doubled == pytest.approx(2 * result)  # No attention across packed document boundaries.
 
 
-def test_flops_counter_qwen38_frozen_vision_forward_cost(qwen38_config):
+@pytest.mark.parametrize(
+    "freeze_vision,freeze_merger,patch_passes,block_passes,merger_passes",
+    [
+        (True, True, 1, 1, 1),  # Forward only.
+        (True, False, 1, 1, 3),  # Both merger FCs backpropagate to the trainable input norm.
+        (False, True, 2, 3, 2),  # The frozen merger still propagates gradients to the ViT.
+        (False, False, 2, 3, 3),  # Only the pixel input needs no gradient.
+    ],
+)
+def test_flops_counter_qwen38_vision_cost(
+    qwen38_config: Config,
+    freeze_vision: bool,
+    freeze_merger: bool,
+    patch_passes: int,
+    block_passes: int,
+    merger_passes: int,
+) -> None:
     counter = FlopsCounter(qwen38_config)
-    baseline, _ = counter.estimate([1024], 1.0, **_QWEN38_POLICY)
-    with_image, _ = counter.estimate([1024], 1.0, images_seqlens=[256], **_QWEN38_POLICY)
-    # Frozen ViT: patch projection + 27 full-attention/GELU blocks + one merger.
-    expected = (
-        2 * 256 * 1152 * 3 * 2 * 16**2
-        + 27 * (2 * 256 * (4 * 1152**2 + 2 * 1152 * 4304) + 4 * 256**2 * 1152)
-        + 2 * 64 * ((4 * 1152) ** 2 + 4 * 1152 * 2560)
-    ) / 1e12
+    policy = {**_QWEN38_POLICY, "freeze_vision_model": freeze_vision, "freeze_vision_projection": freeze_merger}
+    baseline, _ = counter.estimate([1024], 1.0, **policy)
+    with_image, _ = counter.estimate([1024], 1.0, images_seqlens=[256], **policy)
+    # One forward pass over 256 patches, 27 full-attention blocks and 64 merged tokens.
+    patch = 2 * 256 * 1152 * 3 * 2 * 16**2
+    blocks = 27 * (2 * 256 * (4 * 1152**2 + 2 * 1152 * 4304) + 4 * 256**2 * 1152)
+    merger = 2 * 64 * ((4 * 1152) ** 2 + 4 * 1152 * 2560)
+    expected = (patch_passes * patch + block_passes * blocks + merger_passes * merger) / 1e12
     assert with_image - baseline == pytest.approx(expected)
 
 
@@ -267,17 +283,30 @@ def test_qwen38_flops_hf_ple_regex_does_not_freeze_ple_under_megatron(qwen38_con
     assert result == pytest.approx(trainable)
 
 
-def test_qwen38_flops_blocks_only_vision_freeze_refuses_estimate(qwen38_config):
+def test_qwen38_flops_blocks_only_vision_freeze_scores_merger_only(qwen38_config):
     # Freezing only the ViT blocks leaves the patch embedding and merger
-    # trainable; the resolved scopes disagree and the estimator refuses
-    # instead of scoring the whole branch as forward-only.
-    policy = {
-        "train_backend": "fsdp_turbo",
-        "freeze_params_name_list": [r"^model\.visual\.blocks\."],
-        "resolved_vision_freeze": (True, False),
-    }
-    result, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, images_seqlens=[256], **policy)
-    assert result == 0.0
+    # trainable (#1059): the frozen tower keeps its forward-only factors
+    # while the trainable merger pays both gradients — priced exactly the
+    # merger dInput+dWeight rows above the fully frozen vision estimate.
+    base = {"train_backend": "fsdp_turbo", "freeze_params_name_list": [r"^model\.visual\.blocks\."]}
+    mixed, _ = FlopsCounter(qwen38_config).estimate(
+        [1024], 1.0, images_seqlens=[256], resolved_vision_freeze=(True, False), **base
+    )
+    frozen, _ = FlopsCounter(qwen38_config).estimate(
+        [1024], 1.0, images_seqlens=[256], resolved_vision_freeze=(True, True), **base
+    )
+    trainable, _ = FlopsCounter(qwen38_config).estimate(
+        [1024], 1.0, images_seqlens=[256], resolved_vision_freeze=(False, False), **base
+    )
+    vision = qwen38_config.vision_config
+    merge_sq = vision.spatial_merge_size**2
+    merge_width = merge_sq * vision.hidden_size
+    merger_base = merge_width**2 + merge_width * vision.out_hidden_size
+    # Frozen merger: forward only (2). Trainable merger input norm forces
+    # dInput while the trainable weights add dWeight: 2*(1+1+1) = 6.
+    expected_delta = 4 * merger_base * sum([256]) / merge_sq / 1e12
+    assert frozen < mixed < trainable
+    assert mixed - frozen == pytest.approx(expected_delta)
 
 
 def test_qwen38_flops_layer_partial_vision_freeze_refuses_estimate(qwen38_config):

@@ -317,6 +317,68 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
 
 
 @pytest.mark.parametrize(
+    ("endpoint", "enable_trace", "traces_protocol", "expected_exporter"),
+    [
+        ("http://collector:4318/v1/traces", True, None, "http/protobuf"),
+        ("collector:4317", True, "grpc", "grpc"),
+        ("http://collector:4318/v1/traces", False, None, None),
+        (None, True, None, "grpc"),
+        ("", True, None, "grpc"),
+    ],
+)
+def test_server_trace_endpoint_after_engine_group_overrides(
+    request, monkeypatch, tmp_path, endpoint, enable_trace, traces_protocol, expected_exporter
+):
+    from sglang.srt.observability import trace
+
+    from relax.distributed.ray.rollout import SglangConfig
+    from relax.utils.env import Envs
+
+    monkeypatch.setenv("RELAX_TRACING_ENABLED", "false")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", traces_protocol or "")
+    if traces_protocol is None:
+        monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
+    if endpoint is None:
+        monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    else:
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint)
+    config = tmp_path / "sglang.yaml"
+    config.write_text(
+        "sglang:\n- name: policy\n  engine_groups:\n  - num_gpus: 1\n    worker_type: regular\n"
+        f"    overrides:\n      enable_trace: {str(enable_trace).lower()}\n      otlp_traces_endpoint: localhost:4317\n"
+    )
+    group = SglangConfig.from_yaml(str(config)).models[0].engine_groups[0]
+    args = _compute_engine_server_args(request, monkeypatch, "policy", "regular", 1, 1, [], group.overrides)
+    module = request.getfixturevalue("sglang_engine_module")
+    monkeypatch.setattr(module, "Envs", Envs)
+    # SGLang imports both transports optionally; exercise its selector without opening a connection.
+    exporters = {"grpc": Mock(), "http/protobuf": Mock()}
+    monkeypatch.setattr(
+        trace, "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", raising=False
+    )
+    monkeypatch.setattr(trace, "GRPCSpanExporter", exporters["grpc"], raising=False)
+    monkeypatch.setattr(trace, "HTTPSpanExporter", exporters["http/protobuf"], raising=False)
+    http_server = ModuleType("sglang.srt.entrypoints.http_server")
+    http_server.launch_server = Mock(
+        side_effect=lambda args: trace.get_otlp_span_exporter(args.otlp_traces_endpoint) if args.enable_trace else None
+    )
+    monkeypatch.setitem(sys.modules, http_server.__name__, http_server)
+    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
+
+    module._launch_server_with_patches(SimpleNamespace(**args), os.getppid())
+
+    launched = http_server.launch_server.call_args.args[0]
+    assert launched.otlp_traces_endpoint == (endpoint if enable_trace and endpoint else "localhost:4317")
+    assert launched.enable_trace is enable_trace
+    if expected_exporter:
+        assert exporters[expected_exporter].call_args.kwargs["endpoint"] == launched.otlp_traces_endpoint
+    else:
+        assert os.environ.get("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL") == traces_protocol
+
+
+@pytest.mark.parametrize(
     ("isolated", "offload", "expect_backup", "judge_type"),
     [
         (False, False, True, "deepseek_v41"),

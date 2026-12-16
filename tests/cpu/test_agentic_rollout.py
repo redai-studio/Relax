@@ -9,6 +9,7 @@ from argparse import Namespace
 from collections import deque
 from contextlib import asynccontextmanager
 from functools import partial
+from pathlib import Path
 from threading import Event
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -18,6 +19,7 @@ import httpx
 import numpy as np
 import pytest
 
+from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder
 from relax.agentic.pipeline import (
     GroupExport,
     GroupInput,
@@ -931,7 +933,7 @@ def test_streaming_transfer_backfills_previous_partition_before_current() -> Non
 
 async def test_streaming_eos_waits_for_prior_write_before_entering_transfer(monkeypatch) -> None:
     pipeline = object.__new__(AgenticResidentPipeline)
-    pipeline._stage_recorder = SimpleNamespace(enabled=False)
+    pipeline.args = _transfer_args()
     pipeline._changed = asyncio.Event()
     entered = []
     release_first = asyncio.Event()
@@ -2538,13 +2540,16 @@ async def test_score_centering_reserved_tokens_survive_partial_resume_and_export
     np.testing.assert_array_equal(sample.rollout_topk_support_complete, [False] * 4)
 
 
-async def _run_reasoning_request(parser, template, normalized, chunks, *, defaults=None, sample_kwargs=None):
+async def _run_reasoning_request(
+    parser, template, normalized, chunks, *, defaults=None, sample_kwargs=None, tool_parser=None, model_path=None
+):
     pytest.importorskip("sglang.srt.parser.reasoning_parser")
     from jinja2 import Template
 
     from tests.cpu.agentic.test_eager_session_generation import harness
 
     tokenizer = _FakeTokenizer()
+    tokenizer.name_or_path = model_path
     tokenizer.chat_template = template
     jinja = Template(template)
     tokenizer.apply_chat_template = lambda messages, **kwargs: jinja.render(messages=messages, **kwargs)
@@ -2553,10 +2558,17 @@ async def _run_reasoning_request(parser, template, normalized, chunks, *, defaul
     async def generate(*, input_ids, **kwargs):
         chunk = chunks[len(sent_prompts)]
         sent_prompts.append(tokenizer.decode(input_ids))
-        finish = "length" if len(sent_prompts) == len(chunks) else "abort"
+        finish = "stop" if tool_parser else "length"
+        if len(sent_prompts) < len(chunks):
+            finish = "abort"
         return BackendGenerateResult(_chars(chunk), [-0.5] * len(chunk), finish, {}, 0.01)
 
-    async with harness(agentic_reasoning_parser=parser, rollout_max_response_len=32) as h:
+    async with harness(
+        agentic_reasoning_parser=parser,
+        agentic_tool_call_parser=tool_parser,
+        rollout_max_context_len=1024 if tool_parser else 100,
+        rollout_max_response_len=512 if tool_parser else 32,
+    ) as h:
         backend = h.shard._generation_backend
         backend.tokenizer = tokenizer
         backend.compiler = runtime_mod.SGLangMessageCompiler(
@@ -2566,6 +2578,7 @@ async def _run_reasoning_request(parser, template, normalized, chunks, *, defaul
             reasoning_parser=parser,
             cpu_executor=None,
         )
+        backend.tool_parser_adapter = backend.compiler.tool_parser_adapter
         backend.generate = generate
         samples = [
             Sample(prompt="p", index=i, metadata={"apply_chat_template_kwargs": sample_kwargs or {}}) for i in range(2)
@@ -2583,6 +2596,8 @@ async def _run_reasoning_request(parser, template, normalized, chunks, *, defaul
             ),
             timeout=5,
         )
+        if tool_parser:
+            assert response["finish_reason"] == ("tool_calls" if response["message"].get("tool_calls") else "stop")
         records = ()
         if normalized["reasoning"] is None:
             # An agent reuses its original request arguments to export a Chat Completions branch.
@@ -2630,6 +2645,20 @@ async def test_agentic_qwen_response_uses_assistant_generation_prompt(parser, te
         {"messages": [{"role": "user", "content": user}], "chat_template_kwargs": kwargs}
     )
     _, message, _ = await _run_reasoning_request(parser, template, normalized, ["42"])
+    assert message == {"role": "assistant", **expected}
+
+
+@pytest.mark.parametrize(
+    "suffix, output, expected",
+    [
+        ("assistant\n<think>", "why</think>42", {"content": "42", "reasoning_content": "why"}),
+        ("assistant\n", "42", {"content": "42"}),
+    ],
+)
+async def test_agentic_mimo_parser_uses_assistant_prefix(suffix, output, expected):
+    template = "{{ messages[-1].content }}{% if add_generation_prompt %}" + suffix + "{% endif %}"
+    normalized = _normalized_chat_request({"messages": [{"role": "user", "content": "explain <think>"}]})
+    _, message, _ = await _run_reasoning_request("mimo", template, normalized, [output])
     assert message == {"role": "assistant", **expected}
 
 
@@ -2703,6 +2732,90 @@ async def test_agentic_reasoning_request_controls_generation_and_resumed_respons
     assert sample.rollout_log_probs == [-0.5] * len(output)
 
 
+async def _run_deepseek_tool_request(
+    tmp_path: Path, output: str, *, thinking: bool = True, model_type: str = "deepseek_v4"
+) -> tuple[dict[str, Any], Sample]:
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    function = {
+        "name": "search",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+            "required": ["query"],
+        },
+    }
+    normalized = _normalized_chat_request(
+        {"messages": [{"role": "user", "content": "p"}], "tools": [{"type": "function", "function": function}]}
+    )
+    template = "{{ messages[-1].content }}" + ("{% if add_generation_prompt %}<think>{% endif %}" if thinking else "")
+    raw = ("why</think>" if thinking else "") + output
+    _, message, sample = await _run_reasoning_request(
+        "deepseek-v4" if thinking else None,
+        template,
+        normalized,
+        [raw],
+        tool_parser="deepseekv4",
+        model_path=str(tmp_path),
+    )
+    assert message.get("reasoning_content") == ("why" if thinking else None)
+    assert sample.tokens == _chars(("p<think>" if thinking else "p") + raw)
+    assert sample.rollout_log_probs == [-0.5] * len(raw)
+    return message, sample
+
+
+async def test_agentic_deepseek_repairs_dsml_for_execution_only(tmp_path: Path) -> None:
+    message, _ = await _run_deepseek_tool_request(
+        tmp_path,
+        'before<｜DSML｜tool_calls><tool_search><parameter name="query">001 &amp; 上海</parameter>'
+        '<parameter name="limit">3</parameter></tool_search></｜DSML｜tool_calls>\n'
+        '<｜DSML｜tool_calls><｜DSML｜invoke name="search">{"query":"\\u003c/｜DSML｜invoke>"}</｜DSML｜invoke></｜DSML｜tool_calls>'
+        "<｜end▁of▁sentence｜>",
+    )
+    assert message["content"] == "before"
+    assert [json.loads(call["function"]["arguments"]) for call in message["tool_calls"]] == [
+        {"query": "001 &amp; 上海", "limit": 3},
+        {"query": "</｜DSML｜invoke>"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "output, thinking",
+    [
+        pytest.param('<｜DSML｜invoke name="search">{"query":"unfinished', False, id="bare-no-thinking"),
+        pytest.param(
+            '<｜DSML｜tool_calls><｜DSML｜invoke name="search">{"query":"first"}</｜DSML｜invoke>'
+            '<｜DSML｜invoke name="search">{"query":"unfinished',
+            True,
+            id="truncated-batch",
+        ),
+        pytest.param(
+            '<｜DSML｜tool_calls><｜DSML｜invoke name="search"><｜DSML｜parameter name="query" string="true">'
+            'a</parameter></invoke><invoke name="search"><parameter name="query" string="true">'
+            "b</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
+            False,
+            id="mixed-delimiters-across-invocations",
+        ),
+    ],
+)
+async def test_agentic_deepseek_invalid_dsml_preserves_text_without_partial_execution(
+    tmp_path: Path, output: str, thinking: bool
+) -> None:
+    message, sample = await _run_deepseek_tool_request(tmp_path, output, thinking=thinking)
+    assert message["content"] == output
+    assert "tool_calls" not in message
+    assert sample.metadata["response_parser"]["tool_calls_executed"] is False
+    assert sample.metadata["response_parser"]["tool_parse_error"]
+
+
+async def test_agentic_tool_parser_without_model_adapter_uses_native_sglang(tmp_path: Path) -> None:
+    # A matching parser name alone must not enable V4's required-argument policy.
+    message, sample = await _run_deepseek_tool_request(
+        tmp_path, '<｜DSML｜invoke name="search"/>', model_type="deepseek_v41"
+    )
+    assert json.loads(message["tool_calls"][0]["function"]["arguments"]) == {}
+    assert "response_parser" not in sample.metadata
+
+
 async def test_score_centering_partial_attempts_commit_aligned_candidates() -> None:
     shard, _group, session, ir = _router_recovery_shard()
     shard.args.agentic_reasoning_parser = None
@@ -2746,6 +2859,9 @@ async def test_score_centering_partial_attempts_commit_aligned_candidates() -> N
 @pytest.mark.parametrize("capacity_limit", ["budget", "backend_error", "zero_decode"])
 async def test_agentic_context_exhaustion_preserves_partial_generation(capacity_limit: str) -> None:
     shard, _group, session, ir = _router_recovery_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    session.observation = SessionObservation()
+    session.observation.begin_call(ir.request_id)
     shard.args.agentic_reasoning_parser = None
     shard.args.agentic_tool_call_parser = None
     shard._max_context_len = lambda _group: 100
@@ -2803,6 +2919,10 @@ async def test_agentic_context_exhaustion_preserves_partial_generation(capacity_
     assert payload["finish_reason"] == "length"
     assert payload["message"]["content"] == "ab"
     assert payload["usage"]["completion_tokens"] == 2
+    assert (
+        session.observation.calls[ir.request_id]["resp_state_hash"]
+        == session.resp_state_hash_by_request_id[ir.request_id]
+    )
     assert ir not in session.live_irs and not session.queued_irs
     sample = forest.build_sample(
         leaf_state_hash=session.resp_state_hash_by_request_id[ir.request_id], tokenizer=_FakeTokenizer()
@@ -2814,9 +2934,43 @@ async def test_agentic_context_exhaustion_preserves_partial_generation(capacity_
     np.testing.assert_array_equal(sample.rollout_topk_log_probs, [[-1.0, -2.0], [-0.5, -2.0]])
 
 
+async def test_agentic_observation_preserves_tool_call_finish_reason(monkeypatch) -> None:
+    shard, _, session, ir = _router_recovery_shard()
+    shard.args.agentic_reasoning_parser = None
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    session.observation = SessionObservation()
+    session.observation.begin_call(ir.request_id)
+    session.forest, prompt = _forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    ir.parent_state_hash = prompt.state_hash
+    ir.pending_token_delta = []
+    shard._generation_backend = SimpleNamespace(
+        tokenizer=_FakeTokenizer(),
+        generate=AsyncMock(return_value=BackendGenerateResult([97], [-0.1], "stop", {}, 0.1)),
+    )
+    tool_call = {"id": "call-1", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+    message = {"role": "assistant", "content": "", "tool_calls": [tool_call]}
+    monkeypatch.setattr(service_mod, "_decode_response_payload", lambda **_: ([message], True))
+
+    ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
+    await ir.runner_task
+
+    assert ir.waiter.result()["finish_reason"] == "tool_calls"
+    call = session.observation.calls[ir.request_id]
+    assert call["finish_reason"] == "tool_calls"
+    assert call["attempts"][0]["finish_reason"] == "stop"
+
+
 @pytest.mark.parametrize("backend_error", [False, True])
 async def test_agentic_no_decode_capacity_returns_context_error_without_commit(backend_error: bool) -> None:
     shard, _group, session, ir = _router_recovery_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    session.observation = SessionObservation()
+    session.observation.begin_call(ir.request_id)
     shard._max_context_len = lambda _group: 100
     ir.pending_token_delta = []
     ir.history_train_token_prefix = [112]
@@ -2847,6 +3001,8 @@ async def test_agentic_no_decode_capacity_returns_context_error_without_commit(b
 
     payload = ir.waiter.result()
     assert payload["error"]["code"] == "context_length_exceeded"
+    if not backend_error:
+        assert session.observation.calls[ir.request_id]["finish_reason"] == "length"
     assert ir not in session.live_irs and not session.queued_irs
     assert forest.nodes_by_hash == initial_nodes
     assert session.resp_state_hash_by_request_id == {}
@@ -4218,3 +4374,112 @@ def test_streaming_transfer_preserves_batch_wide_custom_reward_processing():
     assert partition == 0 and batch == groups and is_last
     samples = [sample for group in batch for sample in group.samples]
     assert post_process_rewards(args, samples) == [-0.5, -0.5, 0.5, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_agentic_backend_requests_use_their_chat_headers(monkeypatch, tmp_path):
+    from rl_lens import Stage
+    from rl_lens import tracing as sdk_tracing
+
+    from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder
+    from relax.utils import tracing as tracing
+
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    monkeypatch.setenv("RL_LENS_RUN_ID", "agent-parent-test")
+    monkeypatch.setenv("OTEL_EXPORTER_FILE_DIR", str(tmp_path))
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PID", None)
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    parents = [Stage("relax.agentic_chatapi") for _ in range(2)]
+    ready = asyncio.Event()
+    entered = 0
+    headers_by_prompt_token = {}
+    recorders = []
+
+    async def post(url, payload, headers=None, **kwargs):
+        nonlocal entered
+        entered += 1
+        if entered == 2:
+            ready.set()
+        await ready.wait()
+        headers_by_prompt_token[payload["input_ids"][0]] = dict(headers)
+        return {
+            "output_ids": [7],
+            "meta_info": {"id": payload["rid"], "weight_version": "7", "finish_reason": {"type": "stop"}},
+        }
+
+    monkeypatch.setattr(runtime_mod, "post", post)
+    tasks = []
+    try:
+        for index, parent in enumerate(parents):
+            shard, group, session, ir = _router_recovery_shard()
+            session.session_id = f"session-{index}"
+            ir.request_id = f"request-{index}"
+            ir.history_rollout_token_prefix = [index]
+            session.observation = SessionObservation()
+            ir.trace_headers = parent.headers()
+            shard._trajectory_recorder = ShardTrajectoryRecorder(
+                Namespace(
+                    dump_agentic_obs=str(tmp_path / str(index)),
+                    agentic_obs_run_id="retry",
+                    dump_agentic_obs_media=False,
+                ),
+                shard_ordinal=index,
+            )
+            recorders.append(shard._trajectory_recorder)
+            adapter = _backend_adapter()
+            adapter._args.sglang_router_policy = "consistent_hashing"
+            shard._generation_backend = adapter
+            shard._terminal_response_locked = lambda **kwargs: {"ok": True}
+            task = asyncio.create_task(shard._run_ir(session, ir))
+            ir.runner_task = task
+            tasks.extend((task, ir.waiter))
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+        headers = {}
+        tracing.inject_context(headers)
+        assert headers == {}
+        assert entered == len(parents)
+        for index, parent in enumerate(parents):
+            headers = headers_by_prompt_token[index]
+            context = parent.context()
+            assert (
+                headers["traceparent"] == f"00-{context['trace_id']}-{context['span_id']}-{context['trace_flags']:02x}"
+            )
+            assert headers["X-SMG-Routing-Key"] == f"session-{index}"
+    finally:
+        for parent in parents:
+            parent.end()
+        for recorder in recorders:
+            await recorder.aclose()
+
+
+async def test_chat_api_without_tracing_sends_no_trace_headers(monkeypatch) -> None:
+    from ray import serve
+
+    monkeypatch.setenv("RL_LENS_ENABLED", "false")
+    service_cls = service_mod.AgenticChatAPIService.func_or_class
+    shard = MagicMock()
+    shard.chat.remote = AsyncMock(
+        return_value={
+            "request_id": "r1",
+            "message": {"role": "assistant", "content": "4"},
+            "finish_reason": "stop",
+            "logprobs": None,
+            "usage": {},
+        }
+    )
+    shard.mark_chat_service_response_ready.remote = AsyncMock()
+    service = SimpleNamespace(_session_shards={"s": shard})
+    for name in ("_handle_generation_request", "_shard_handle", "_complete_generation"):
+        setattr(service, name, getattr(service_cls, name).__get__(service))
+    monkeypatch.setattr(serve, "get_replica_context", lambda: SimpleNamespace(servable_object=service))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=service_mod.app), base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "2+2?"}]},
+            headers={"authorization": "Bearer s.session-A", "traceparent": "00-" + "1" * 32 + "-" + "2" * 16 + "-01"},
+        )
+    assert response.status_code == 200
+    kwargs = shard.chat.remote.await_args.kwargs
+    assert kwargs["session_id"] == "s.session-A"
+    assert "trace_headers" not in kwargs

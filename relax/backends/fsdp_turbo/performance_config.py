@@ -83,8 +83,8 @@ class PerformanceConfig:
 
 
 def optimizer_options(config):
-    options = config.relax_performance
     result = {}
+    options = config.relax_performance
     if options.adamw_fused or options.adamw_foreach is not None:
         if config.optimizer.optimizer_type.lower() != "adamw":
             raise ValueError("relax_performance optimizer options require AdamW")
@@ -93,4 +93,8 @@ def optimizer_options(config):
         result["fused"] = options.adamw_fused
         if options.adamw_foreach is not None:
             result["foreach"] = options.adamw_foreach
+    if config.optimizer.optimizer_type == "AdamWSwap":
+        state_keys = getattr(config.optimizer, "state_keys", None)
+        if state_keys is not None:
+            result["state_keys"] = state_keys
     return result

@@ -1,0 +1,12 @@
+diff --git a/ultra_ep/runtime.py b/ultra_ep/runtime.py
+index ab5e269..aab6375 100644
+--- a/ultra_ep/runtime.py
++++ b/ultra_ep/runtime.py
+@@ -19,6 +19,7 @@ _symmetric_groups = {}
+ def _nvlink_domain_key():
+     """Identify the current GPU's fabric clique or fully connected local NVLink domain."""
+     uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
++    uuid = "GPU-" + uuid.removeprefix("GPU-")
+     pynvml.nvmlInit()
+     try:
+         device = pynvml.nvmlDeviceGetHandleByUUID(uuid)

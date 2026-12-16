@@ -478,9 +478,26 @@ class ReplayManager:
         import numpy as np
 
         layer_shape = (model_args.num_layers, model_args.moe_router_topk) if model_args is not None else None
+        if layer_shape is None:
+            template = next(
+                (
+                    sample.rollout_routed_experts
+                    for sample in samples
+                    if isinstance(sample.rollout_routed_experts, np.ndarray)
+                    and sample.rollout_routed_experts.ndim == 3
+                ),
+                None,
+            )
+            if template is not None:
+                layer_shape = template.shape[1:]
         wire_limit = 1 << 31
         num_experts = getattr(model_args, "num_experts", None)
         limit = min(num_experts, wire_limit) if num_experts is not None else wire_limit
+        allow_row_mismatch = bool(
+            model_args is not None
+            and getattr(model_args, "train_backend", None) == "fsdp_turbo"
+            and getattr(model_args, "routing_replay_allow_mismatch", False)
+        )
         values = []
         for row, sample in enumerate(samples):
             routes = sample.rollout_routed_experts
@@ -489,7 +506,24 @@ class ReplayManager:
                 f"session_id={getattr(sample, 'session_id', None)!r})"
             )
             if routes is None:
-                raise RuntimeError(f"Missing {context}")
+                loss_mask = getattr(sample, "loss_mask", None)
+                if loss_mask is None or sample.effective_response_length > 0:
+                    reason = "loss_mask is unset" if loss_mask is None else "it still contributes to the loss"
+                    raise RuntimeError(
+                        f"Missing {context} while {reason} "
+                        f"(status={getattr(sample, 'status', None)!r}, "
+                        f"response_length={getattr(sample, 'response_length', 0)}); "
+                        "the SGLang routed-experts capture failed. Refusing to replay expert 0."
+                    )
+                if layer_shape is None:
+                    raise RuntimeError(
+                        f"Missing {context} and the replay layer/top-k shape is unknown; "
+                        "pass model_args or include a captured sample."
+                    )
+                rows = max(len(sample.tokens) - 1, 0)
+                width = math.prod(layer_shape)
+                values.append(np.zeros((rows, width), dtype=np.int32))
+                continue
             if not isinstance(routes, np.ndarray) or routes.dtype.kind not in "iu":
                 raise TypeError(f"{context} must be an integer numpy array")
             if routes.ndim != 3:
@@ -498,7 +532,11 @@ class ReplayManager:
                 layer_shape = routes.shape[1:]
             expected = (len(sample.tokens) - 1, *layer_shape)
             if routes.shape != expected:
-                raise ValueError(f"{context} has shape {routes.shape}, expected {expected}")
+                # Non-strict fsdp_turbo replay keeps a partial/mismatched row
+                # capture so the training-side controller can detect the row
+                # mismatch and fall back to the router's own top-k.
+                if not (allow_row_mismatch and routes.shape[1:] == layer_shape):
+                    raise ValueError(f"{context} has shape {routes.shape}, expected {expected}")
             if routes.size and (routes.min() < 0 or routes.max() >= limit):
                 raise ValueError(f"{context} contains expert IDs outside [0, {limit})")
             values.append(np.ascontiguousarray(routes, dtype=np.int32))
@@ -527,6 +565,10 @@ class ReplayManager:
             raise KeyError(field)
         # Preserve the original CPU/int32 jagged wire format, including when
         # other TensorDict fields are being packed onto a requested device.
+        # Derive the flattened width from the trailing dims instead of
+        # reshape(rows, -1): a legitimate zero-row capture (a completed
+        # prompt-only sample with no response) has no elements to infer -1
+        # from and would otherwise abort the whole batch before replay.
         tensors = [
             torch.from_numpy(np.ascontiguousarray(value))
             .reshape(value.shape[0], math.prod(value.shape[1:]))

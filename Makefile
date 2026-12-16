@@ -89,6 +89,7 @@ help:
 install:
 	pip install -e .
 	pip install -r requirements.txt
+	pip install --group test
 
 test:
 	pytest tests/
