@@ -62,23 +62,27 @@ async def test_manual_engine_recovery_reports_whether_it_can_run(component_recov
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("component_recovery", [False, True])
-async def test_generation_uses_legacy_fault_injection_only_with_engine_recovery(component_recovery):
-    manager = create_test_manager(
-        args=make_mock_args(
-            ci_test=True,
-            use_fault_tolerance=True,
-            inference_recovery=component_recovery,
-            partial_rollout=False,
-        )
+async def test_generation_resumes_paused_health_monitor_before_workload():
+    from relax.distributed.ray.rollout_worker import RolloutWorker
+
+    manager = create_test_manager()
+    manager._closing = False
+    monitor = MagicMock()
+    monitor.is_checking_enabled.return_value = False
+    manager._health_monitors = [monitor]
+    worker = object.__new__(RolloutWorker.__ray_metadata__.modified_class)
+    worker.manager = SimpleNamespace(begin_rollout=SimpleNamespace(remote=manager.begin_rollout))
+    worker.coordinator = SimpleNamespace(
+        begin_round=SimpleNamespace(remote=AsyncMock()), complete_round=SimpleNamespace(remote=AsyncMock())
     )
-    manager._try_ci_fault_injection = MagicMock()
-    manager._generate_batch = MagicMock()
 
-    await manager.generate(2)
+    async def workload(method, rollout_id):
+        assert method == "generate" and rollout_id == manager.rollout_id == 2
+        monitor.resume.assert_called_once_with()
+        return True
 
-    manager._generate_batch.assert_called_once_with(2)
-    assert manager._try_ci_fault_injection.call_count == int(not component_recovery)
+    worker._run = workload
+    assert await worker.generate(2)
 
 
 @pytest.mark.asyncio

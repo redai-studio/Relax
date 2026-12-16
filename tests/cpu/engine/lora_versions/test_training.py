@@ -87,7 +87,10 @@ def publishers(tmp_path, monkeypatch, ranks):
         calls.append(artifact)
         return {"status": "published", "version_id": artifact.identity.version_id}
 
-    manager = SimpleNamespace(publish_training_lora=SimpleNamespace(remote=Mock(side_effect=publish)))
+    rpc = Mock(side_effect=publish)
+    manager = SimpleNamespace(
+        pool_call=SimpleNamespace(remote=lambda method, path: {"publish_training_lora": rpc}[method](path))
+    )
     config = LoRATrainingConfig(str(tmp_path), "frozen-base-content", (1,))
     workers = [
         TrainingLoRAPublisher(
@@ -102,7 +105,7 @@ def publishers(tmp_path, monkeypatch, ranks):
         )
         for _ in range(2)
     ]
-    return workers, manager.publish_training_lora.remote, calls
+    return workers, rpc, calls
 
 
 def assert_rank_errors(results, message):

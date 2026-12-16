@@ -306,6 +306,7 @@ class DeviceDirectBackend(CommBackend):
         result = self._managed_lora_publisher.publish(all_params)
         if result["status"] == "published":
             self._lora_sync.adapter_loaded = True
+            self.weight_version = result["version_id"]
         return result
 
     def _named_params_and_buffers(
@@ -855,12 +856,14 @@ class DeviceDirectBackend(CommBackend):
             role for role, selected in (("rollout", not actor_fwd_only), ("raw", not rollout_only)) if selected
         )
         self.param_filter.begin(consumers, get_gloo_group())
-        self.weight_version += 1
         managed = self.managed_lora_publication_enabled
+        if not managed:
+            self.weight_version += 1
         if managed:
             from relax.engine.lora_versions.training import run_on_training_rank_zero
 
         if managed and self._lora_sync.base_sync_done and rollout_only and not actor_fwd_only:
+            self._lora_skip_rollout_base = True
             self._publish_managed_lora()
             return
 

@@ -1480,9 +1480,15 @@ class EnginePool:
                     self._weights_resident = False
                     self.state = LifecycleState.SLEEPING
                 else:
+                    # Prediction can follow a phase switch that already restored KV.
+                    if (
+                        method in {"onload", "onload_kv"}
+                        and not args
+                        and not kwargs
+                        and self.state is LifecycleState.READY
+                    ):
+                        return None
                     if method == "onload" and not args and not kwargs:
-                        if self.state is LifecycleState.READY:
-                            return None
                         if (
                             self.role is Role.ROLLOUT
                             and self.state is LifecycleState.SLEEPING

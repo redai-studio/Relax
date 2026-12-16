@@ -43,7 +43,9 @@ def backends(monkeypatch):
         backend._lora_sync = SimpleNamespace(base_sync_done=False, adapter_loaded=False)
         backend._managed_lora_publisher = SimpleNamespace(
             publish=Mock(
-                side_effect=lambda params, events=events: events.append("publish") or {"status": "published"}
+                side_effect=lambda params, events=events: (
+                    events.append("publish") or {"status": "published", "version_id": 7}
+                )
             ),
             config=SimpleNamespace(engine_actor_ids=("engine",)),
         )
@@ -87,10 +89,15 @@ def test_first_sync_resumes_before_probe_and_later_sync_never_pauses(backends, q
     assert workers[1].events == ["publish"]
     assert all(worker._lora_sync.base_sync_done and worker._lora_sync.adapter_loaded for worker in workers)
     for worker in workers:
+        assert worker.weight_version == 7
         worker.events.clear()
         worker._run_expert_pass.reset_mock()
+        worker._managed_lora_publisher.publish.side_effect = lambda params, events=worker.events: (
+            events.append("publish") or {"status": "capacity_skipped", "default_version": 7}
+        )
     assert ranks.run(lambda rank: workers[rank].update_weights_for_rollout(rollout_only=True)) == [None, None]
     assert all(worker.events == ["publish"] for worker in workers)
+    assert all(worker.weight_version == 7 and worker._lora_skip_rollout_base for worker in workers)
     assert all(worker._run_expert_pass.call_count == 0 for worker in workers)
 
 
@@ -186,12 +193,15 @@ def test_client_agrees_on_incomplete_initial_pool_and_skips_later_topology(backe
         assert_rank_errors(results, "LoRA base")
         assert all(worker.update_weights_for_rollout.call_count == 0 for worker in workers)
         return
-    assert results == [[], []]
+    assert results == [["engine"], []]
     assert [client._http_client.get.call_count for client in clients] == [1, 0]
     for client in clients:
         client._backend._lora_sync.base_sync_done = True
         client._http_client.get.reset_mock()
         client._backend.init_process_group_for_rollout.reset_mock()
-    assert ranks.run(lambda rank: asyncio.run(clients[rank].update_weights_for_rollout(rollout_only=True))) == [[], []]
+    assert ranks.run(lambda rank: asyncio.run(clients[rank].update_weights_for_rollout(rollout_only=True))) == [
+        ["engine"],
+        [],
+    ]
     assert all(client._http_client.get.call_count == 0 for client in clients)
     assert all(client._backend.init_process_group_for_rollout.call_count == 0 for client in clients)

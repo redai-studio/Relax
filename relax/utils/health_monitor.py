@@ -250,6 +250,9 @@ class RolloutHealthMonitor:
                 try:
                     shutdown = engine.shutdown.remote()
                     ray.get(shutdown, timeout=10)
+                except ActorDiedError:
+                    # A dead actor cannot acknowledge shutdown. Retire its slot.
+                    logger.info(f"Engine at index {i} is already dead")
                 except Exception as e:
                     logger.warning(f"Engine shutdown at index {i} is unconfirmed: {e}")
                     continue

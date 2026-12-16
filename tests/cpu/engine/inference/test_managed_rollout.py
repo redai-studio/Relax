@@ -210,7 +210,11 @@ async def test_internal_generation_waits_for_weight_update_then_resumes(rollout_
 
 
 @pytest.mark.asyncio
-async def test_weight_sync_and_generation_handoff_resume_policy_tags_once(rollout_owner):
+@pytest.mark.parametrize("predict", [False, True])
+async def test_weight_sync_and_generation_handoff_resume_policy_tags_once(rollout_owner, predict):
+    from unittest.mock import AsyncMock
+
+    from relax.distributed.ray.rollout_worker import RolloutWorker
     from relax.engine.inference.phases import PhaseCoordinator
 
     owner = rollout_owner
@@ -250,8 +254,19 @@ async def test_weight_sync_and_generation_handoff_resume_policy_tags_once(rollou
         with pytest.raises(RoutingError, match="not accepting requests"):
             await owner.admit_request()
         assert allocated == {"weights"}
-        await owner.pool_call("onload_kv")
-        await coordinator.switch("inference")
+        if predict:
+            worker = object.__new__(RolloutWorker.__ray_metadata__.modified_class)
+            worker.args = SimpleNamespace(offload_rollout=True)
+            worker.coordinator = SimpleNamespace(switch=SimpleNamespace(remote=coordinator.switch))
+            worker.manager = SimpleNamespace(
+                begin_rollout=SimpleNamespace(remote=AsyncMock()), pool_call=SimpleNamespace(remote=owner.pool_call)
+            )
+            worker._run = AsyncMock()
+            await worker.run_predict(1)
+            worker._run.assert_awaited_once_with("run_predict", 1)
+        else:
+            await owner.pool_call("onload_kv")
+            await coordinator.switch("inference")
         _, _, _, permit = await owner.admit_request()
         await owner.complete_request(permit)
         assert allocated == {"weights", "kv"}

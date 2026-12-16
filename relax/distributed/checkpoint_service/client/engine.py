@@ -408,8 +408,12 @@ class CheckpointEngineClient:
         for rank, receipt in enumerate(all_recipients):
             if isinstance(receipt, str):
                 raise RuntimeError(f"DCS weight transfer failed on rank {rank}: {receipt}")
-        if actor_fwd_only or managed:
+        if actor_fwd_only:
             return []
+        if managed:
+            # Publication commits on the fixed pool validated during base sync.
+            publisher = self._backend._managed_lora_publisher
+            return list(publisher.config.engine_actor_ids) if dist.get_rank(group=group) == 0 else []
         sources = [ids for ids in all_recipients if ids is not None]
         confirmed = set.intersection(*sources) if sources else set()
         if self._backend._lora_adapter_mode:
