@@ -344,18 +344,133 @@ def test_expert_packets_keep_per_slot_routing_for_identical_replicas():
     assert keepalive == []
 
 
-def test_per_rank_packets_pad_short_slots_with_live_empty_buckets():
+def test_per_rank_packets_pad_short_slots_with_live_empty_buckets(monkeypatch):
     # A rank that contributed no bucket in this window still occupies a
     # packet slot; the padding must be an empty serialized bucket whose
-    # storage stays alive for the slower schedulers that rebuild it.
+    # storage stays alive for the slower schedulers that rebuild it. The
+    # per-call fake serializer keeps the reuse contract honest: a MagicMock
+    # stub returns the same object on every call and would pass the reuse
+    # assertions even if every slot re-serialized the empty tensor.
+    serialized = []
+
+    def fake_serialize(data):
+        serialized.append(data)
+        return f"empty-{len(serialized)}"
+
+    monkeypatch.setattr(wu, "_serialize_payload", fake_serialize)
     rank0 = ["r0.b0", "r0.b1"]
     rank1 = []
 
     packets, keepalive = wu._assemble_per_rank_packets([rank0, rank1], False, torch.device("cpu"))
 
     assert [packet[0] for packet in packets] == ["r0.b0", "r0.b1"]
-    assert packets[0][1] is packets[1][1]  # one empty padding blob, reused
-    assert keepalive and keepalive[0]["flattened_tensor"].dtype == torch.uint8
+    assert packets[0][1] == packets[1][1] == "empty-1"
+    assert len(serialized) == 1
+    assert len(keepalive) == 1 and keepalive[0]["flattened_tensor"].dtype == torch.uint8
+
+
+def test_broadcast_expert_buckets_copy_to_host_before_per_slot_serialization(monkeypatch):
+    # Broadcast hands serializations of the same flattened tensor to every
+    # engine slot; serializing the device tensor per slot instead leaks NPU
+    # IPC handles (a handle opened by multiple slots never releases the
+    # sender's storage), so the stream must flatten once, copy into a
+    # pinned host buffer, and serialize that copy for each slot.
+    flat_tensor = torch.arange(8, dtype=torch.float32)
+    host_copies = []
+    real_empty = torch.empty
+
+    def fake_empty(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            # CPU-only environments have no pinned allocator; record the
+            # request and allocate plain host storage instead.
+            kwargs["pin_memory"] = False
+            tensor = real_empty(*args, **kwargs)
+            host_copies.append(tensor)
+            return tensor
+        return real_empty(*args, **kwargs)
+
+    class _FakeBucket:
+        supports_multi_dtypes = False
+
+        def __init__(self, named_tensors):
+            self._named_tensors = named_tensors
+
+        def get_flattened_tensor(self):
+            return flat_tensor
+
+        def get_metadata(self):
+            return []
+
+    serialized = []
+
+    def fake_serialize(tensor_data):
+        serialized.append(tensor_data["flattened_tensor"])
+        return f"payload-{len(serialized)}"
+
+    def fake_gather(payload, object_gather_list=None, dst=None, group=None):
+        object_gather_list[:] = [payload] * len(object_gather_list)
+
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(wu, "FlattenedTensorBucket", _FakeBucket)
+    monkeypatch.setattr(wu, "_serialize_payload", fake_serialize)
+    monkeypatch.setattr(wu, "_exchange_preparation_errors", lambda error, group: None)
+    monkeypatch.setattr(wu.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(wu.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(wu.dist, "gather_object", fake_gather)
+    updater = _updater({})
+    updater._ipc_engine, updater._ipc_gather_group, updater._ipc_gather_src = object(), object(), 0
+
+    packets, keepalive = updater._prepare_chunk_for_engine(
+        [("model.experts.0.weight", flat_tensor)], torch.device("cpu"), stage="expert", broadcast=True
+    )
+
+    assert len(host_copies) == 1
+    assert serialized == [host_copies[0], host_copies[0]]
+    assert all(tensor is not flat_tensor for tensor in serialized)
+    # One gathered bucket per simulated group rank, each carrying its own
+    # serialization for both engine slots.
+    assert packets == [["payload-1", "payload-2"], ["payload-1", "payload-2"]]
+    assert keepalive[0]["flattened_tensor"] is host_copies[0]
+
+
+def test_expert_ipc_coverage_rejects_groups_missing_ep_shards(monkeypatch):
+    # The IPC gather only spans this rank's engine group; with train EP=4
+    # sharded across two engines the group's ranks cover two EP coordinates,
+    # so the broadcast fan-out would replay half the expert set. The
+    # validation must fail the run instead of letting both engines keep the
+    # shards outside their group stale.
+    info = wu._ExpertShardInfo(ep_dim=3, num_local=4, gid_start=0, ep_size=4)
+    starts = [0, 4]
+
+    monkeypatch.setattr(wu.dist, "get_world_size", lambda group=None: len(starts))
+    monkeypatch.setattr(
+        wu.dist,
+        "all_gather_object",
+        lambda gather_list, obj, group=None: gather_list.__setitem__(slice(None), list(starts)),
+    )
+    updater = _updater({})
+    updater._ipc_gather_group = object()
+
+    with pytest.raises(RuntimeError, match="span all 4 training EP shards"):
+        updater._validate_expert_ipc_coverage(info)
+
+
+def test_expert_ipc_coverage_accepts_groups_spanning_the_ep_mesh(monkeypatch):
+    # Four distinct gid_starts for ep_size=4 - mesh coordinates replicated
+    # across DP ranks dedupe to one - cover the full mesh and pass.
+    info = wu._ExpertShardInfo(ep_dim=3, num_local=4, gid_start=8, ep_size=4)
+    starts = [0, 4, 8, 12]
+
+    monkeypatch.setattr(wu.dist, "get_world_size", lambda group=None: len(starts))
+    monkeypatch.setattr(
+        wu.dist,
+        "all_gather_object",
+        lambda gather_list, obj, group=None: gather_list.__setitem__(slice(None), list(starts)),
+    )
+    updater = _updater({})
+    updater._ipc_gather_group = object()
+
+    updater._validate_expert_ipc_coverage(info)
 
 
 def test_preparation_error_exchange_raises_when_any_rank_failed(monkeypatch):

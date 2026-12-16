@@ -609,7 +609,7 @@ class FSDPTurboUpdateWeight:
 
         The per-expert stream carries each rank's EP group under HF per-expert
         names, and engines keep their own local experts through SGLang's stock
-        per-expert filter — regardless of how EP groups map onto the engine
+        per-expert filter 鈥?regardless of how EP groups map onto the engine
         IPC gather groups. ``--fsdp-turbo-expert-sync-mode`` is kept for
         backwards compatibility: ``auto`` and ``local`` both select the
         per-expert stream; ``full`` (fused-name full-tensor expert sync) was
@@ -672,10 +672,41 @@ class FSDPTurboUpdateWeight:
             info = _expert_shard_info(tensor)
             broadcast = info is not None and info.ep_size > 1
             break
+        if broadcast:
+            # The IPC gather only spans this rank's engine group, so the
+            # fan-out covers exactly the EP shards owned by that group: with
+            # train EP sharded across several engines (or a mesh placing one
+            # engine's ranks on a subset of the EP coordinates), the experts
+            # of the shards outside the group never reach any worker.
+            self._validate_expert_ipc_coverage(info)
         self._expert_slot_broadcast_local = broadcast
         if broadcast and dist.get_rank() == 0:
             logger.info("[fsdp_turbo] expert stream: fanning every EP group's buckets out to all engine slots")
         return broadcast
+
+    def _validate_expert_ipc_coverage(self, info: _ExpertShardInfo) -> None:
+        """Reject engine IPC groups that miss training EP shards.
+
+        ``dist.gather_object`` collects expert buckets only within this rank's
+        engine IPC group, and the broadcast fan-out replays exactly the
+        gathered set to every packet slot: unless the group's ranks own every
+        EP coordinate (``ep_size`` distinct ``gid_start`` values), this engine
+        would keep the experts of the shards outside its group stale. Runs on
+        the first expert chunk of a round, while the engines are awake, and
+        every rank of the group computes the same verdict so the per-chunk
+        error check fails the whole run in lockstep.
+        """
+        starts: list[int] = [0] * dist.get_world_size(self._ipc_gather_group)
+        dist.all_gather_object(starts, info.gid_start, group=self._ipc_gather_group)
+        covered = sorted(set(starts))
+        if len(covered) != info.ep_size:
+            raise RuntimeError(
+                "fsdp_turbo expert sync requires every engine IPC group to span all "
+                f"{info.ep_size} training EP shards; this rank's group covers "
+                f"{len(covered)} (gid_starts {covered}). Experts of the shards outside "
+                "the group never reach this engine. Place each engine's training ranks "
+                "across the full EP mesh, or keep the whole EP inside a single engine."
+            )
 
     def _skip_frozen_params(self) -> bool:
         """Whether the steady-state dense/expert streams may omit frozen
@@ -966,12 +997,12 @@ class FSDPTurboUpdateWeight:
         ``replicated`` marks streams whose per-rank chunks are byte-identical
         (dense full-tensor sync): only the gather source serializes its
         buckets, cutting the serialize/flatten/gather volume from world-size
-        copies to one. The serialized copy rides host /dev/shm - device IPC
-        handles shared by multiple slots leak on the sender - while per-rank
-        streams (PLE shards, local expert groups) keep the default and send
-        their own device payloads. Each packet slot still gets its own
-        serialization call: file_system segments carry one manager refcount
-        per serialize, and every slot's rebuild consumes one.
+        copies to one. Replicated and broadcast copies ride host /dev/shm -
+        device IPC handles shared by multiple slots leak on the sender - while
+        per-rank streams (PLE shards, train-EP=1 expert groups) keep the
+        default and send their own device payloads. Each packet slot still
+        gets its own serialization call: file_system segments carry one
+        manager refcount per serialize, and every slot's rebuild consumes one.
 
         ``broadcast`` (train EP > 1 expert stream) serializes every bucket
         once per slot and fans it out to all of them at assembly; see
@@ -1012,17 +1043,18 @@ class FSDPTurboUpdateWeight:
                     with _wsync_stage(timings, f"{stage}_flatten_s"):
                         bucket = FlattenedTensorBucket(named_tensors=named_tensors)
                         flat = bucket.get_flattened_tensor()
-                    if replicated or _SYNC_CPU_SHM:
-                        # Replicated packets hand one serialization to every engine
-                        # slot, and a NPU IPC handle opened by multiple slots never
-                        # releases the sender's storage (rank 0 accumulates the
-                        # flattened buckets every round). Route replicated streams
-                        # through host /dev/shm instead - file-backed sharing has
-                        # no IPC lifetime - and let the engine H2D-copy it.
-                        # Copy into a pinned host buffer: CANN's pageable D2H
-                        # crawl (~30MB/s measured, ~200s for a 6GB stream) while
-                        # pinned destinations ride the DMA fast path. Per-rank
-                        # streams keep NPU IPC.
+                    if replicated or broadcast or _SYNC_CPU_SHM:
+                        # Replicated and broadcast packets hand serializations
+                        # of the same flattened tensor to every engine slot,
+                        # and a NPU IPC handle opened by multiple slots never
+                        # releases the sender's storage (rank 0 accumulates
+                        # the flattened buckets every round). Route those
+                        # streams through host /dev/shm instead - file-backed
+                        # sharing has no IPC lifetime - and let the engine
+                        # H2D-copy it. Copy into a pinned host buffer: CANN's
+                        # pageable D2H crawl (~30MB/s measured, ~200s for a 6GB
+                        # stream) while pinned destinations ride the DMA fast
+                        # path. Per-rank streams keep NPU IPC.
                         with _wsync_stage(timings, f"{stage}_cpu_s"):
                             host = torch.empty(flat.shape, dtype=flat.dtype, pin_memory=True)
                             host.copy_(flat)
