@@ -9,6 +9,7 @@ implementation. Only retrieval is split by segment; attention executes once
 over the packed queries and the shared, sequence-major KV stream.
 """
 
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -188,6 +189,7 @@ def forward_attention(self: Any, hidden_states: torch.Tensor, packed_seq_params:
     kv = kv_norm_rope_fp8(self.linear_kv_proj(x)[0], self.kv_layernorm.weight, self.eps, freqs, rd)
     kv, local_start = _window_kv(kv, layout, self.window_size, self.cp_group)
     topk = _window_indices(layout, positions, valid, self.window_size, local_start)
+    spans = layout.spans()
     if ratio:
         if self.is_kv_source:
             compact, compressed_positions, counts, capacity = _compressed_inputs(
@@ -217,7 +219,7 @@ def forward_attention(self: Any, hidden_states: torch.Tensor, packed_seq_params:
             raise RuntimeError(f"DeepSeek V4.1 layer {self.layer_id} has no preceding index source.")
         compressed_indices = torch.where(rt.topk >= 0, rt.topk + kv.size(1), -1).int()
         topk = F.pad(topk, (0, compressed_indices.shape[-1]), value=-1)
-        for span in layout.spans():
+        for span in spans:
             # Match each sample's BSHD sparse reduction blocks. Putting every
             # compressed list after 128 window slots moves short samples' keys
             # between online-softmax blocks; BF16 probability rounding then
@@ -228,9 +230,25 @@ def forward_attention(self: Any, hidden_states: torch.Tensor, packed_seq_params:
             )
         kv = torch.cat((kv, rt.latent[self.kv_source_layer]), dim=1)
     kv = copy_to_tensor_model_parallel_region(kv, group=self.tp_group, all_reduce_grad_fp32=True)
-    output = sparse_attention(
-        q, kv.unsqueeze(2), topk.unsqueeze(2), self.softmax_scale, attn_sink=self.core_attention.attn_sink
+    # Skip trailing padding only. Keep one masked query on empty ranks so
+    # backward still reaches every KV collective. Interior gaps stay masked.
+    rows = spans[-1].local_end if spans else 0
+    query_rows = max(1, rows)
+    scope = (
+        torch.profiler.record_function(f"relax/sparse/rows={rows}/{layout.local_length}")
+        if torch.autograd._profiler_enabled()
+        else nullcontext()
     )
+    with scope:
+        output = sparse_attention(
+            q[:, :query_rows],
+            kv.unsqueeze(2),
+            topk[:, :query_rows].unsqueeze(2),
+            self.softmax_scale,
+            attn_sink=self.core_attention.attn_sink,
+        )
+    if query_rows < layout.local_length:
+        output = F.pad(output, (0, 0, 0, 0, 0, layout.local_length - query_rows))
     output = torch.cat((output[..., :-rd], apply_rotary_emb(output[..., -rd:].clone(), freqs, inverse=True)), dim=-1)
     output = output.view(1, layout.local_length, self.n_local_groups, -1)
     weights = self.linear_o_group_proj.view(self.n_local_groups, self.o_lora_rank, -1)

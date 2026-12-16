@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from collections.abc import Collection, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -92,11 +94,18 @@ class VisionAttention(nn.Module):
         q = self._rotary(q, cos, sin).transpose(0, 1)
         k = self._rotary(k, cos, sin).transpose(0, 1)
         v = v.transpose(0, 1)
-        # Keep the reference's 3D math SDPA precision. Each query still attends to
-        # the entire image. Tiling queries bounds the FP32 softmax workspace when
-        # the processor supplies up to ~9k ViT patches for a single image.
         if len(x) <= 512:
             output = F.scaled_dot_product_attention(q, k, v)
+        elif q.is_cuda and q.dtype == torch.bfloat16:
+            # Match 3D math SDPA's split scaling and FP32 accumulation. All
+            # patches are visible, so reuse K/V and tile only the query axis.
+            with torch.autocast("cuda", enabled=False):
+                scale = math.sqrt(1.0 / math.sqrt(q.size(-1)))
+                keys = (k.float() * scale).transpose(1, 2)
+                values = v.float()
+                queries = (q.float() * scale).split(1024, dim=1)
+                blocks = [torch.bmm(torch.bmm(rows, keys).softmax(-1), values) for rows in queries]
+                output = torch.cat(blocks, dim=1).to(q.dtype)
         else:
             output = torch.cat([F.scaled_dot_product_attention(rows, k, v) for rows in q.split(512, dim=1)], dim=1)
         return self.wo(output.transpose(0, 1).reshape_as(x))
@@ -228,7 +237,13 @@ class FrozenVisionInput:
             low, high = max(global_start, start), min(global_start + len(embeddings), previous_end)
             if low < high:
                 module = self._on_device(embeddings.device)
-                features = module(pixel_values[patch_start : patch_start + height * width], height, width)
+                scope = (
+                    torch.profiler.record_function(f"relax/vision/patches={height * width}")
+                    if torch.autograd._profiler_enabled()
+                    else nullcontext()
+                )
+                with scope:
+                    features = module(pixel_values[patch_start : patch_start + height * width], height, width)
                 replacement = features[low - start : high - start, None].to(embeddings.dtype)
                 parts.extend((embeddings[local_pos : low - global_start], replacement))
                 local_pos = high - global_start

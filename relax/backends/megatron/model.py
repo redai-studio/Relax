@@ -1536,7 +1536,10 @@ def train_one_step(
         is_vl_model = getattr(args, "is_vl_model", False)
         mtp_only = args.mtp_only_training
         # Get the batch.
-        with timer(f"get_data_batch_{uuid.uuid4().hex[:8]}", keep=False):
+        with (
+            train_range(args, "relax/data/get_batch"),
+            timer(f"get_data_batch_{uuid.uuid4().hex[:8]}", keep=False),
+        ):
             _opd_keys: list[str] = []
             if args.use_opd:
                 consume_opd_train_data(_opd_keys, args)
