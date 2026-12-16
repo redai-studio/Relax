@@ -320,7 +320,8 @@ def _start_shared_teacher(
 
     teacher_args = copy.copy(args)
     teacher_args.teacher_hf_checkpoint = routes[initial]
-    teacher_args.teacher_sglang_disable_cuda_graph = True
+    teacher_args.teacher_sglang_disable_decode_cuda_graph = True
+    teacher_args.teacher_sglang_disable_prefill_cuda_graph = True
     total_gpus = args.resource["teacher"][1]
     gpus_per_engine = args.teacher_num_gpus_per_engine or total_gpus
     replicas = total_gpus // gpus_per_engine
