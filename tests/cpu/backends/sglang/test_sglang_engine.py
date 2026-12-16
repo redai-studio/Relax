@@ -48,7 +48,7 @@ def _shutdown_process_case(module, zombie):
         assert receiver.poll(2), "Server did not publish its child"
         child = psutil.Process(receiver.recv())
 
-        def terminate_owned_tree(pid):
+        def terminate_owned_tree(pid, *, wait_timeout):
             assert pid == process.pid
             if zombie:
                 child.kill()
@@ -66,7 +66,8 @@ def _shutdown_process_case(module, zombie):
         engine.args = SimpleNamespace(rollout_external=False)
         engine.process = process
         engine.server_host, engine.server_port = "127.0.0.1", 0
-        engine.unregister_from_router = lambda **_kwargs: None
+        engine._router_worker_id = None
+        engine._router_registration_pending = False
         # Isolate the vendor kill boundary using actual signals and ownership;
         # process discovery, status, wait_procs and the product method are real.
         module.kill_process_tree = terminate_owned_tree

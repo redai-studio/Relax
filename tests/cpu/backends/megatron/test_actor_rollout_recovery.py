@@ -21,8 +21,14 @@ def test_update_weights_shares_rollout_recovery_result_before_weight_sync(monkey
     reached_weight_sync = []
     recovery_ref, engines_ref = object(), object()
     manager = SimpleNamespace(
-        recover_rollout_engines=SimpleNamespace(remote=Mock(return_value=recovery_ref)),
-        get_rollout_engines_and_lock=SimpleNamespace(remote=Mock(return_value=engines_ref)),
+        pool_call=SimpleNamespace(
+            remote=Mock(
+                side_effect={
+                    "recover_rollout_engines": recovery_ref,
+                    "get_rollout_engines_and_lock": engines_ref,
+                }.__getitem__
+            )
+        )
     )
     actor = object.__new__(actor_module.MegatronTrainRayActor)
     actor.args = SimpleNamespace(
@@ -68,7 +74,8 @@ def test_update_weights_shares_rollout_recovery_result_before_weight_sync(monkey
             with pytest.raises(ReachedWeightSync):
                 actor_module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
 
-    manager.recover_rollout_engines.remote.assert_called_once()
+    assert [c.args[0] for c in manager.pool_call.remote.call_args_list] == ["recover_rollout_engines"] + (
+        [] if fails else ["get_rollout_engines_and_lock"] * 2
+    )
     assert all(call.args == (process_group,) for call in get_rank.call_args_list)
     assert reached_weight_sync == ([] if fails else [0, 1])
-    assert manager.get_rollout_engines_and_lock.remote.call_count == (0 if fails else 2)

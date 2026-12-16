@@ -13,7 +13,7 @@ import torch.multiprocessing as mp
 from relax.engine.inference.lifecycle import managed_weight_update
 
 
-def _rank(rank: int, rendezvous: str, directory: str, fail: bool) -> None:
+def _rank(rank: int, rendezvous: str, directory: str, fail: str | None) -> None:
     from relax.utils.distributed_utils import init_gloo_group
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
@@ -23,7 +23,7 @@ def _rank(rank: int, rendezvous: str, directory: str, fail: bool) -> None:
     entered = False
 
     def begin():
-        if fail:
+        if fail == "begin":
             raise RuntimeError("manager rejected admission")
         return "weight-token"
 
@@ -31,7 +31,7 @@ def _rank(rank: int, rendezvous: str, directory: str, fail: bool) -> None:
         args = SimpleNamespace(rank=rank)
         inference_manager = SimpleNamespace(
             begin_weight_update=SimpleNamespace(remote=begin),
-            end_weight_update=SimpleNamespace(remote=lambda token: None),
+            end_weight_update=SimpleNamespace(remote=lambda token: Path(directory, f"end-{rank}").write_text(token)),
         )
 
         @managed_weight_update
@@ -39,6 +39,8 @@ def _rank(rank: int, rendezvous: str, directory: str, fail: bool) -> None:
             nonlocal entered
             entered = True
             dist.all_reduce(value, group=group)
+            if fail == "onload" and rank == 0:
+                raise RuntimeError("KV onload failed")
 
     import torch
 
@@ -56,7 +58,7 @@ def _rank(rank: int, rendezvous: str, directory: str, fail: bool) -> None:
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo collectives")
-@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("fail", [None, "begin", "onload"])
 def test_weight_fence_outcome_reaches_all_ranks_before_collectives(tmp_path, fail):
     rendezvous = f"file://{tmp_path / 'rendezvous'}"
     context = mp.spawn(_rank, args=(rendezvous, str(tmp_path), fail), nprocs=2, join=False)
@@ -71,10 +73,16 @@ def test_weight_fence_outcome_reaches_all_ranks_before_collectives(tmp_path, fai
                 process.terminate()
             process.join(timeout=5)
     results = [(tmp_path / f"rank-{rank}.txt").read_text() for rank in range(2)]
-    if fail:
+    if fail == "begin":
         assert results == ["entered=False,error=Inference weight-update fence failed: RuntimeError"] * 2
+    elif fail == "onload":
+        assert all("entered=True" in result and "KV onload failed" in result for result in results)
+        assert results[0] == results[1]
     else:
+        assert (tmp_path / "end-0").read_text() == "weight-token"
         assert results == ["entered=True,sum=2"] * 2
+    if fail:
+        assert not list(tmp_path.glob("end-*"))
 
 
 def test_fsdp_turbo_confirms_recovered_rollout_after_weight_transfer(monkeypatch):
