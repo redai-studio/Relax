@@ -353,7 +353,7 @@ RUN --mount=type=bind,source=requirements.txt,target=/tmp/requirements.in \
     pip install -r /tmp/requirements.txt --no-cache-dir && \
     pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
     python -m pip install --no-cache-dir --no-deps --force-reinstall \
-        "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@b25ef4c1d970318642683772d3ba4830494681e6" && \
+        "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@450bd6e3e564b6cb9fc2a224957d1b8bade4f310" && \
     NVCC_BIN=/usr/local/cuda/bin && \
     if [ -e "$NVCC_BIN/nvcc.real" ]; then \
         cmp /tmp/nvcc-without-preload.sh "$NVCC_BIN/nvcc"; \

@@ -236,7 +236,7 @@ RUN pip install --no-cache-dir "ray[default,serve]==2.56.1" && \
     pip install -r /tmp/requirements.txt --no-cache-dir && \
     pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
     python -m pip install --no-cache-dir --no-deps --force-reinstall \
-        "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@b25ef4c1d970318642683772d3ba4830494681e6"
+        "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@450bd6e3e564b6cb9fc2a224957d1b8bade4f310"
 
 # MCore's pinned revision requires the NVRx 0.6 async checkpoint API.
 # Build the fixed v0.6.0 source for bases older than the wheel's glibc 2.39.

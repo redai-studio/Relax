@@ -84,7 +84,7 @@ RUN ARCH=$(uname -m) && \
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
     pip_install tensordict==0.10.0 pyvers==0.1.0 --no-deps
 RUN pip install --no-cache-dir --no-deps --force-reinstall --no-build-isolation \
-    "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@b25ef4c1d970318642683772d3ba4830494681e6"
+    "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@450bd6e3e564b6cb9fc2a224957d1b8bade4f310"
 
 RUN git clone https://gitcode.com/ascend/MindSpeed.git /root/MindSpeed && \
     git clone https://github.com/NVIDIA/Megatron-LM.git /root/Megatron-LM && \

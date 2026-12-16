@@ -17,7 +17,7 @@ RUN --mount=type=bind,from=harbor_assets,source=harbor-wheelhouse-0.24.0,target=
     --mount=type=bind,source=examples/claude_code_harbor/sandbox-runtime-0.0.77-apptainer.patch,target=/tmp/harbor-srt.patch \
     python3 /tmp/harbor-image.py install --assets /tmp/harbor-assets \
         --lock /tmp/harbor-assets.lock.json --patch /tmp/harbor-srt.patch \
-        --tq-commit b25ef4c1d970318642683772d3ba4830494681e6
+        --tq-commit 450bd6e3e564b6cb9fc2a224957d1b8bade4f310
 
 ENV RELAX=/root/Relax \
     MEGATRON=/root/Megatron-LM \
