@@ -4,22 +4,17 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 3 ]]; then
-    echo "Usage: TQ_BUILD_PYTHON=<isolated-python> $0 OUTPUT_DIR [PATCH_FILE] [SOURCE_ARCHIVE]" >&2
-    exit 2
-fi
-tq_patch_sha=e310f6627cda69b151d43dc587962abbd1baa1158a1a36ae8a964d2247681e8f
-if [[ "${TQ_PATCH_SHA256:-${tq_patch_sha}}" != "${tq_patch_sha}" ]]; then
-    echo "TQ_PATCH_SHA256 does not match the pinned TransferQueue patch" >&2
+    echo "Usage: TQ_BUILD_PYTHON=<isolated-python> $0 OUTPUT_DIR [SOURCE_PIN] [SOURCE_ARCHIVE]" >&2
     exit 2
 fi
 tq_python="${TQ_BUILD_PYTHON:-python3}"
 tq_script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-tq_patch="${2:-${tq_script_dir}/../patch/transferqueue/9784ad0-assignment-transform.patch}"
+tq_pin="${2:-${tq_script_dir}/../patch/transferqueue/source.json}"
 tq_out="$("${tq_python}" -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$1")"
-tq_patch="$("${tq_python}" -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "${tq_patch}")"
-tq_commit=9784ad0d8a5f0db93ff8326379ab2a6d06e640a0
-tq_archive_sha=5da896714784e4f3c03f54ef6454cc9893f6e143d447cf520e0c3bafd17aab31
-tq_version=0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4.replayack3.partition1
+tq_commit="$("${tq_python}" -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_commit"])' "${tq_pin}")"
+tq_archive_sha="$("${tq_python}" -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_archive_sha256"])' "${tq_pin}")"
+[[ "${tq_commit}" =~ ^[a-f0-9]{40}$ && "${tq_archive_sha}" =~ ^[a-f0-9]{64}$ ]] || exit 2
+tq_version="0.1.10.dev0+relax.${tq_commit:0:12}"
 
 "${tq_python}" -c 'import build, setuptools, wheel' || {
     echo "Missing build tooling. Use an isolated build venv; do not install into the training environment." >&2
@@ -30,22 +25,21 @@ trap 'rm -rf -- "${tq_work}"' EXIT
 tq_archive="${3:-${tq_work}/source.tar.gz}"
 if [[ $# -lt 3 ]]; then
     curl --fail --location --silent --show-error \
-        "https://codeload.github.com/redai-studio/TransferQueue/tar.gz/${tq_commit}" -o "${tq_archive}"
+        "https://github.com/redai-studio/TransferQueue/archive/${tq_commit}.tar.gz" -o "${tq_archive}"
 fi
 
-# Verify the exact source and patch before extracting or applying anything.
-"${tq_python}" - "${tq_archive}" "${tq_archive_sha}" "${tq_patch}" "${tq_patch_sha}" \
-    "${tq_work}" "${tq_commit}" <<'PY'
+# Verify the pinned archive before extracting it.
+"${tq_python}" - "${tq_archive}" "${tq_archive_sha}" "${tq_work}" "${tq_commit}" "${tq_version}" <<'PYTHON'
 import hashlib
+import json
 import pathlib
 import shutil
 import sys
 import tarfile
 
-archive, archive_sha, patch, patch_sha, work, commit = sys.argv[1:]
-for name, expected in ((archive, archive_sha), (patch, patch_sha)):
-    if hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest() != expected:
-        raise SystemExit(f"SHA256 mismatch: {name}")
+archive, archive_sha, work, commit, version = sys.argv[1:]
+if hashlib.sha256(pathlib.Path(archive).read_bytes()).hexdigest() != archive_sha:
+    raise SystemExit(f"SHA256 mismatch: {archive}")
 source = pathlib.Path(work) / "source"
 source.mkdir()
 prefix = f"TransferQueue-{commit}"
@@ -65,26 +59,7 @@ with tarfile.open(archive, "r:gz") as tar:
             target.chmod(member.mode & 0o777)
         else:
             raise SystemExit(f"Unsupported archive member: {member.name}")
-baseline = {
-    "client.py": "9a52e3e293b557e7230743d1cd09b6707ce8ce42827e73c3ff7b32d886b2dc2a",
-    "controller.py": "5ad6e2988516ea474fa3f80e409215ae9020681c70f04c6e550f90848790c64e",
-}
-for name, expected in baseline.items():
-    if hashlib.sha256((source / "transfer_queue" / name).read_bytes()).hexdigest() != expected:
-        raise SystemExit(f"Unexpected upstream baseline: {name}")
 (pathlib.Path(work) / "source_epoch").write_text(str(epoch))
-PY
-
-patch --batch --forward --fuzz=0 -d "${tq_work}/source" -p1 < "${tq_patch}"
-"${tq_python}" - "${tq_work}/source" "${tq_commit}" "${tq_archive_sha}" \
-    "${tq_patch_sha}" "${tq_version}" <<'PY'
-import hashlib
-import json
-import pathlib
-import sys
-
-source = pathlib.Path(sys.argv[1])
-commit, archive_sha, patch_sha, version = sys.argv[2:]
 version_file = source / "transfer_queue/version/version"
 if version_file.read_text().strip() != "0.1.10.dev0":
     raise SystemExit("Unexpected upstream version")
@@ -93,10 +68,6 @@ metadata = {
     "version": version,
     "source_commit": commit,
     "source_archive_sha256": archive_sha,
-    "patch_sha256": patch_sha,
-    "patches": [
-        {"name": "9784ad0-assignment-transform.patch", "sha256": patch_sha},
-    ],
     "source_files_sha256": {
         name: hashlib.sha256((source / "transfer_queue" / name).read_bytes()).hexdigest()
         for name in (
@@ -116,7 +87,7 @@ needle = '    "*.yaml"\n'
 if text.count(needle) != 1:
     raise SystemExit("Unexpected upstream package-data configuration")
 project.write_text(text.replace(needle, '    "*.yaml",\n    "_relax_build.json"\n'))
-PY
+PYTHON
 
 export SOURCE_DATE_EPOCH="$(cat "${tq_work}/source_epoch")"
 "${tq_python}" -m build --wheel --no-isolation --outdir "${tq_work}/dist" "${tq_work}/source"

@@ -19,7 +19,7 @@ def sampler_module():
 
     base = getattr(transfer_queue, "SeqlenBalancedSampler", None)
     if base is None or "partition_fn" not in inspect.signature(base.sample).parameters:
-        pytest.skip("Requires the image-built TransferQueue partition_fn patch")
+        pytest.skip("Requires the image-built TransferQueue partition_fn callback")
     from transfer_queue.sampler import seqlen_balanced_sampler
 
     return seqlen_balanced_sampler

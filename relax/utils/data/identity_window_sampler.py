@@ -10,7 +10,7 @@ try:
 except ImportError as e:
     raise ImportError(
         "transfer_queue is out of date (missing StreamingTokenBudgetSampler). "
-        "Use a Relax training image built with the TransferQueue patches in "
+        "Use a Relax training image built with the TransferQueue revision in "
         "docker/patch/transferqueue; see its README.md for the image build details."
     ) from e
 

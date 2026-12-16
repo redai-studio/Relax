@@ -75,14 +75,14 @@ def check_transfer_queue_version() -> None:
     except PackageNotFoundError as e:
         raise ImportError(
             "transferqueue is not installed. Fully async training requires a training image built with "
-            "Relax's TransferQueue patch. Use an image built from this Relax checkout; "
+            "the pinned TransferQueue revision. Use an image built from this Relax checkout; "
             "see docker/patch/transferqueue/README.md."
         ) from e
 
     if parse_version(installed) < parse_version(_MIN_TQ_VERSION):
         raise RuntimeError(
             f"transferqueue {installed} is out of date (requires >= {_MIN_TQ_VERSION}). "
-            "Fully async training requires a training image built with Relax's TransferQueue patch. "
+            "Fully async training requires a training image built with the pinned TransferQueue revision. "
             "Use an image built from this Relax checkout; see docker/patch/transferqueue/README.md."
         )
 
@@ -758,7 +758,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default="kk",
                 help="Assign SFT samples before local packing. kk keeps equal sample counts. lpt assigns the "
                 "longest samples first to the least loaded rank and allows unequal counts. Requires the "
-                "TransferQueue partition_fn patch. With sharded prepacking, LPT runs per shard.",
+                "TransferQueue partition_fn callback. With sharded prepacking, LPT runs per shard.",
             )
             parser.add_argument(
                 "--sft-packing-strategy",

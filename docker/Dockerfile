@@ -199,14 +199,14 @@ RUN mkdir -p /opt/relax-tree-core && \
 
 # Build the pinned TransferQueue fixes into one verified wheel.
 FROM ${TRAIN_IMAGE} as transferqueue_builder
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl patch && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/* && \
     python -m venv /tmp/tq-build-venv && \
     /tmp/tq-build-venv/bin/python -m pip install --no-cache-dir \
         "build==1.5.0" "setuptools==81.0.0" "wheel==0.47.0"
 RUN --mount=type=bind,source=docker/scripts/build_transfer_queue.sh,target=/tmp/build_transfer_queue.sh \
-    --mount=type=bind,source=docker/patch/transferqueue/9784ad0-assignment-transform.patch,target=/tmp/tq.patch \
-    TQ_BUILD_PYTHON=/tmp/tq-build-venv/bin/python bash /tmp/build_transfer_queue.sh /opt/tq-wheels /tmp/tq.patch
+    --mount=type=bind,source=docker/patch/transferqueue/source.json,target=/tmp/tq-source.json \
+    TQ_BUILD_PYTHON=/tmp/tq-build-venv/bin/python bash /tmp/build_transfer_queue.sh /opt/tq-wheels /tmp/tq-source.json
 
 FROM ${TRAIN_IMAGE} as relax
 
@@ -248,7 +248,7 @@ RUN --mount=type=bind,from=transferqueue_builder,source=/opt/tq-wheels,target=/t
     pip install -r /tmp/requirements.txt --no-cache-dir && \
     pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
     python -m pip install --no-index --no-deps --force-reinstall \
-        /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4.replayack3.partition1-py3-none-any.whl
+        /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.b25ef4c1d970-py3-none-any.whl
 
 # MCore's pinned revision requires the NVRx 0.6 async checkpoint API.
 # Build the fixed v0.6.0 source for bases older than the wheel's glibc 2.39.
