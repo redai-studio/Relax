@@ -9424,7 +9424,7 @@ index 14d8aab..f97f6cf 100644
 +        self.time_weight._skip_weight_check = True
 
 diff --git a/python/sglang/srt/models/mimo_v2.py b/python/sglang/srt/models/mimo_v2.py
-index 8e59a69..d28a10e 100644
+index 8e59a69..473ef58 100644
 --- a/python/sglang/srt/models/mimo_v2.py
 +++ b/python/sglang/srt/models/mimo_v2.py
 @@ -1493,2 +1493,5 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
@@ -9455,6 +9455,34 @@ index 8e59a69..d28a10e 100644
 +            aux_hidden_states=aux_hidden_states,
 +        )
 
+@@ -1558,2 +1558,5 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
+         deferred_qkv_scale_inv: Dict[str, torch.Tensor] = {}
++        # Online updates call load_weights once per bucket. Only fold fresh
++        # projections, or every unrelated bucket rescales old weights again.
++        loaded_o_proj_layers: set[int] = set()
+
+@@ -1769,2 +1772,6 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
+                             weight_loader(param, loaded_weight)
++                            if layer_id is not None and name.endswith(
++                                ".self_attn.o_proj.weight"
++                            ):
++                                loaded_o_proj_layers.add(layer_id)
+                     else:
+@@ -1782,5 +1789,5 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
+
+-        self._fold_attention_value_scale_into_o_proj()
++        self._fold_attention_value_scale_into_o_proj(loaded_o_proj_layers)
+
+-    def _fold_attention_value_scale_into_o_proj(self) -> None:
++    def _fold_attention_value_scale_into_o_proj(self, layer_ids: set[int]) -> None:
+         """Fold ``attention_value_scale`` into the o_proj weights.
+@@ -1799,4 +1806,4 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
+         folded = skipped = 0
+-        for layer in self.model.layers:
+-            attn = layer.self_attn
++        for layer_id in layer_ids:
++            attn = self.model.layers[layer_id].self_attn
+             weight = attn.o_proj.weight
 diff --git a/python/sglang/srt/models/minimax_m3.py b/python/sglang/srt/models/minimax_m3.py
 index f12a819..88d7dc3 100644
 --- a/python/sglang/srt/models/minimax_m3.py
