@@ -48,3 +48,19 @@ def test_disable_qwen_ple_preserves_qwen_provider(monkeypatch):
 
     assert provider.ple_layer_ids == []
     assert module._is_qwen38_provider(provider)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"train_backend": "fsdp"},
+        {"train_backend": "fsdp_turbo"},
+        {"train_backend": "megatron", "use_megatron_fsdp": True},
+        {"train_backend": "megatron", "use_torch_fsdp2": True},
+    ],
+)
+def test_disable_qwen_ple_rejects_fsdp(overrides):
+    from relax.utils.arguments import relax_validate_args
+
+    with pytest.raises(ValueError, match="--disable-qwen-ple requires --train-backend megatron without FSDP"):
+        relax_validate_args(_bridge_args(disable_qwen_ple=True, **overrides))

@@ -2196,7 +2196,7 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
 
     _fsp.get_fsdp_modules = _get_fsdp_modules_post_order
     try:
-        if vp_enabled and text_cfg.ple_layer_ids:
+        if vp_enabled:
             # Materialize the trainable table before VP shards its local slice onto the accelerator.
             from fsdp_turbo.models.qwen.modeling_qwen4_exp import materialize_ngram_embedding_on_cpu
 
@@ -2239,7 +2239,7 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
         _materialize_frozen_visual(turbo.model, turbo_config.distributed.fsdp_plan, torch_dtype)
 
     # Without VP, materialize frozen tables after model weights leave CPU memory.
-    if not vp_enabled and text_cfg.ple_layer_ids:
+    if not vp_enabled:
         from fsdp_turbo.models.qwen.modeling_qwen4_exp import materialize_ngram_embedding_on_cpu
 
         materialize_ngram_embedding_on_cpu(turbo, dtype=torch.bfloat16, hf_dir=model_path, freeze=True)
@@ -2270,11 +2270,6 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Modu
         torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
     if _is_qwen4_exp(hf_config):
-        if getattr(args, "disable_qwen_ple", False):
-            turbo_config.model.ple_layer_ids = []
-            text_config = getattr(hf_config, "text_config", hf_config)
-            text_config.ple_layer_ids = []
-            text_config.number_of_conv_states = 1
         turbo = _build_qwen4_exp_turbo(args, turbo_config, torch_dtype)
     elif _is_deepseek_v4(hf_config):
         # 5L/256E ≈ 67 GiB BF16 — larger than one 61 GiB NPU — so the full
