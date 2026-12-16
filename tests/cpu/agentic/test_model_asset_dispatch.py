@@ -392,7 +392,8 @@ def test_glm53_vision_checkpointing_preserves_gradients() -> None:
 
 @pytest.mark.parametrize("length_offset", [-1, 0, 1])
 def test_glm53_sglang_processor_aligns_attention_mask(monkeypatch: pytest.MonkeyPatch, length_offset: int) -> None:
-    pytest.importorskip("sglang.srt.models.glm5_next")
+    glm5_next_mod = pytest.importorskip("sglang.srt.models.glm5_next")
+    target_model = glm5_next_mod.Glm5NextForConditionalGeneration
     from sglang.srt.managers import multimodal_processor as registry
     from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
     from transformers.feature_extraction_utils import BatchFeature
@@ -403,8 +404,9 @@ def test_glm53_sglang_processor_aligns_attention_mask(monkeypatch: pytest.Monkey
         registry, "PROCESSOR_MAPPING", {model: Glm4vImageProcessor for model in Glm4vImageProcessor.models}
     )
     registry.import_processors(glm53_launch.PROCESSOR_PACKAGE, overwrite=True)
+    assert registry.PROCESSOR_MAPPING[target_model] is Glm53ImageProcessor
     for model in Glm4vImageProcessor.models:
-        expected = Glm53ImageProcessor if model in Glm53ImageProcessor.models else Glm4vImageProcessor
+        expected = Glm53ImageProcessor if model is target_model else Glm4vImageProcessor
         assert registry.PROCESSOR_MAPPING[model] is expected
 
     monkeypatch.setenv("SGLANG_MM_AVOID_RETOKENIZE", "1")
