@@ -1,5 +1,6 @@
 import copy
 import heapq
+from bisect import insort
 
 
 def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool):
@@ -158,6 +159,56 @@ def get_seqlen_balanced_partitions(seqlen_list: list[int], k_partitions: int, eq
 
     partitions = karmarkar_karp(seqlen_list=seqlen_list, k_partitions=k_partitions, equal_size=equal_size)
     return _check_and_sort_partitions(partitions)
+
+
+def _best_swap(heavy: list[tuple[int, int]], light: list[tuple[int, int]], gap: int) -> tuple[int, int] | None:
+    """Find a strictly smaller load gap in one pass over two sorted ranks."""
+    i = j = 0
+    best_gap = gap
+    best = None
+    while i < len(heavy) and j < len(light):
+        # Exchanging x and y transfers x - y tokens, ideally half the gap.
+        remaining = gap - 2 * (heavy[i][0] - light[j][0])
+        if abs(remaining) < best_gap:
+            best_gap = abs(remaining)
+            best = (i, j)
+            if not remaining:
+                break
+        if remaining > 0:
+            i += 1
+        else:
+            j += 1
+    return best
+
+
+def refine_partitions_by_swap(groups: list[list[int]], lengths: dict[int, int]) -> list[list[int]]:
+    """Reduce peak tokens without changing any rank's sample count."""
+    loads = [sum(lengths[idx] for idx in group) for group in groups]
+    if max(loads) - min(loads) <= 1:
+        return groups
+
+    ranks = [sorted((lengths[idx], idx) for idx in group) for group in groups]
+    # Bound pair searches, including unsuccessful ones, on the controller.
+    candidate = 0
+    for _ in range(256):
+        if candidate == 0:
+            order = sorted(range(len(loads)), key=loads.__getitem__)
+        heavy, light = order[-1], order[candidate]
+        gap = loads[heavy] - loads[light]
+        if gap <= 1:
+            break
+        pair = _best_swap(ranks[heavy], ranks[light], gap)
+        if pair is None:
+            candidate += 1
+            continue
+        x = ranks[heavy].pop(pair[0])
+        y = ranks[light].pop(pair[1])
+        insort(ranks[heavy], y)
+        insort(ranks[light], x)
+        loads[heavy] -= x[0] - y[0]
+        loads[light] += x[0] - y[0]
+        candidate = 0
+    return [sorted(idx for _, idx in rank) for rank in ranks]
 
 
 def get_reverse_idx(idx_map):

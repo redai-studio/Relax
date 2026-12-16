@@ -753,6 +753,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Use the patched Qwen3.8 Megatron Bridge layout with 32-row MoK MXFP8 tiles per CP shard.",
             )
             parser.add_argument(
+                "--sft-dp-balance-strategy",
+                choices=["kk", "kk_swap"],
+                default="kk",
+                help="Assign SFT samples to DP ranks before packing. kk_swap refines equal-count KK assignments "
+                "with pairwise swaps to reduce token imbalance. Requires TransferQueue assignment_transform.",
+            )
+            parser.add_argument(
                 "--sft-packing-strategy",
                 choices=["balanced", "binpack"],
                 default="balanced",
@@ -4823,6 +4830,19 @@ def relax_validate_args(args):
 
     _validate_cpt_args(args)
     _validate_sft_mask_reasoning_args(args)
+    if args.sft_dp_balance_strategy == "kk_swap" and (
+        not is_sft_mode(args)
+        or is_i2i_sft(args)
+        or args.task_type != "causal_lm"
+        or args.sft_training_mode != "sft"
+        or args.n_samples_per_prompt != 1
+        or args.sft_wholepack
+        or (args.fully_async and not args.sft_async_prepack)
+    ):
+        raise ValueError(
+            "--sft-dp-balance-strategy kk_swap requires causal-LM SFT with --n-samples-per-prompt 1, "
+            "without --sft-wholepack or fully async streaming."
+        )
 
     if is_offline:
         if not args.custom_dataset_class_path and not args.prompt_data:
