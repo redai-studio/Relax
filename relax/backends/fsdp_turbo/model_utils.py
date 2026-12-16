@@ -2074,8 +2074,8 @@ def _restore_qwen4_exp_nonpersistent_buffers(model: torch.nn.Module, device: str
 
 @contextmanager
 def _qwen4_exp_fsdp_order(model: torch.nn.Module, distributed: Any) -> Iterator[None]:
-    """Shard children first, then install Qwen's forward order without touching
-    backward prefetch."""
+    """Shard children first and resolve expert ownership in parent-first
+    order."""
     from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as fsp
 
     get_modules = fsp.get_fsdp_modules
@@ -2092,17 +2092,21 @@ def _qwen4_exp_fsdp_order(model: torch.nn.Module, distributed: Any) -> Iterator[
     set_prefetch = fsp.set_modules_to_prefetch
 
     def _configure(root, modules, plan, experts, moe_blocks):
-        if root is not model or not plan.num_to_forward_prefetch:
+        if root is not model:
             return set_prefetch(root, modules, plan, experts, moe_blocks)
 
-        if plan.num_to_backward_prefetch:
-            set_prefetch(root, modules, replace(plan, num_to_forward_prefetch=0), experts, moe_blocks)
-
-        # Turbo registers A2A waits from these same mappings immediately after this call.
+        # Turbo reuses these mappings for backward hooks and forward A2A waits.
         if distributed.ep_plan is not None and distributed.ep_plan.apply_efsdp_modules:
-            owners, _ = fsp.get_layer_expert_units(root, distributed.ep_plan, dense)
+            owners, blocks = fsp.get_layer_expert_units(root, distributed.ep_plan, dense)
             experts.clear()
             experts.update(owners)
+            moe_blocks.clear()
+            moe_blocks.update(blocks)
+
+        if not plan.num_to_forward_prefetch:
+            return set_prefetch(root, modules, plan, experts, moe_blocks)
+        if plan.num_to_backward_prefetch:
+            set_prefetch(root, modules, replace(plan, num_to_forward_prefetch=0), experts, moe_blocks)
 
         forward = replace(plan, num_to_backward_prefetch=0)
         modules.clear()
@@ -2112,12 +2116,12 @@ def _qwen4_exp_fsdp_order(model: torch.nn.Module, distributed: Any) -> Iterator[
             if visual is not None:
                 vision = {unit: dense.pop(unit) for unit in visual.modules() if unit in dense}
                 if vision:
-                    set_prefetch(root, vision, forward, experts)
+                    set_prefetch(root, vision, forward, experts, moe_blocks)
             for unit in (model.model, model.model.get_input_embeddings()):
                 if unit in dense:
                     modules[unit] = dense[unit]
         modules.update(dense)
-        set_prefetch(root, modules, forward, experts)
+        set_prefetch(root, modules, forward, experts, moe_blocks)
 
     fsp.get_fsdp_modules = _post_order
     fsp.set_modules_to_prefetch = _configure
