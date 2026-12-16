@@ -54,9 +54,10 @@ def visible_content_token_spans(
     token_ids: list[int],
     *,
     chat_template_kwargs: dict[str, Any] | None = None,
+    generation_prompt: str | None = None,
 ) -> list[tuple[int, int]] | None:
     """Return the visible half-open interval on one sampled GLM-5.3 turn."""
-    del chat_template_kwargs
+    del chat_template_kwargs, generation_prompt
     if not callable(getattr(tokenizer, "convert_tokens_to_ids", None)) or not callable(
         getattr(tokenizer, "convert_ids_to_tokens", None)
     ):

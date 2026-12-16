@@ -3742,13 +3742,14 @@ class AgenticSessionShard:
             if self.args.agentic_reasoning_parser or callable(span_fn)
             else {}
         )
+        generation_prompt = forest.nodes_by_hash[ir.parent_state_hash].generation_prompt
         parser_diagnostics: dict[str, Any] = {}
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
             template_adapter=template_adapter,
             tool_parser_adapter=getattr(self._generation_backend, "tool_parser_adapter", None),
-            generation_prompt=forest.nodes_by_hash[ir.parent_state_hash].generation_prompt,
+            generation_prompt=generation_prompt,
             chat_template_kwargs=chat_template_kwargs if self.args.agentic_reasoning_parser else {},
             token_ids=ir.pending_token_delta,
             tools=forest.subtree_tools(ir.parent_state_hash),
@@ -3762,6 +3763,7 @@ class AgenticSessionShard:
                 self._generation_backend.tokenizer,
                 ir.pending_token_delta,
                 chat_template_kwargs=chat_template_kwargs,
+                generation_prompt=generation_prompt,
             )
             if spans is not None:
                 ir.pending_export_metadata_patch["visible_content_token_spans"] = [
