@@ -38,12 +38,7 @@ before building the image) and `Dockerfile.npu` pins the branch head through
 The same patch updates the checkout's `requirements.txt` to the image's
 `transformers==5.16.1` pin before the editable install.
 
-The `turbo/` subdirectory holds the legacy patch set used by
-`docker/Dockerfile.npu_turbo_cann92` (Megatron Core v0.16.1, Megatron-Bridge
-v0.3.1, MindSpeed-Ops `7ccec744`): `megatron.patch`, `megatron-bridge.patch`,
-`mindspeed-ops.patch` and `mindspeed.patch`. It must not be used by the 26.2
-image. `mindspeed-bridge.patch`, `mindspeed-bridge-qwen4-exp.patch` and
-`torch-memory-saver.patch` are intentionally not present in the 26.2 NPU stack.
+The `fsdp_turbo/` subdirectory contains the patches for `docker/Dockerfile.npu_turbo` (Megatron Core v0.16.1, Megatron-Bridge v0.3.1, MindSpeed-Ops `7ccec744`). Keep these patches separate from those used by the 26.2 image. The 26.2 NPU stack omits `mindspeed-bridge.patch`, `mindspeed-bridge-qwen4-exp.patch` and `torch-memory-saver.patch`.
 
 Qwen4 custom operators are built from `ops-transformer feature/qwen4_exp`
 (`9024c37`). The image installs QSA (`qwen38_qsa`) and mHC (`mhc_tgr`) together

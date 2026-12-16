@@ -5,9 +5,9 @@
 head 无需挂载模型和原始图片。模型目录、metadata 和图片必须在所有训练 worker 上可见，
 checkpoint 输出目录必须跨 worker 共享。
 
-当前模型适配为 SenseNova U1.5 MoT Edit，支持全参或 LoRA、单张 source 条件图，
-以及按顺序提供 source 和 glyph 两张条件图。target 图片是监督目标，不计入条件图数量。
-1024² 是像素预算，图片保持长宽比并对齐到模型 patch 大小。
+默认使用 SenseNova U1.5 MoT Edit，支持全参和 LoRA 训练。条件图按顺序提供 source 图和可选的 glyph 图。target 图用于监督，不计入条件图数量。默认像素预算为 1024²，图片保持长宽比并对齐到模型的 patch 大小。
+
+原版 Qwen-Image-Edit 支持单张参考图的 DiT LoRA 训练。该适配器不支持 Edit-Plus。
 
 ## 数据
 
@@ -28,7 +28,7 @@ checkpoint 输出目录必须跨 worker 共享。
 
 ## 启动
 
-在已经准备好的 Ray 集群中，通过项目统一脚本提交。将示例路径替换为训练 worker 可访问的实际路径：
+请使用专用 Ray 集群。`RELAX_SKIP_CLUSTER_CLEANUP=1` 仅跳过提交前的清理，训练进程退出时仍会关闭集群上的所有 Ray Serve 应用。以下 LoRA 示例需要 PyTorch 2.8 或更高版本及配套的 torchvision。
 
 ```bash
 MODEL_PATH=/shared/models/SenseNova \
@@ -36,13 +36,21 @@ DATA_ROOT=/shared/data \
 METADATA_PATH=/shared/data/train.json \
 DATASET_SIZE=64 \
 SAVE_DIR=/shared/runs/i2i-smoke \
-MODE=lora CONDITIONING_IMAGES=1 STEPS=5 RAY_NO_WAIT=1 \
+MODE=lora CONDITIONING_IMAGES=1 STEPS=5 RAY_NO_WAIT=1 RELAX_SKIP_CLUSTER_CLEANUP=1 \
 bash scripts/entrypoint/ray-job.sh scripts/training/diffusion/run-sensenova-i2i-sft-8xgpu.sh
 ```
 
-`MODE=full CONDITIONING_IMAGES=2` 选择全参加 glyph。示例使用 BF16 计算、FP32
-梯度归约与 optimizer master，线性 warmup 200 个 optimizer steps，之后保持固定学习率。
-默认 LoRA rank/alpha 为 32、学习率 1e-4；全参文字替换学习率为 1e-6。
+使用 glyph 图进行 SenseNova 全参训练时，设置 `MODE=full CONDITIONING_IMAGES=2`。示例使用 BF16 计算、FP32 梯度归约和 FP32 优化器主权重，前 200 步线性预热，之后保持固定学习率。LoRA 的 rank 和 alpha 默认为 32，学习率为 1e-4。全参文字替换的学习率为 1e-6。
+
+使用 Qwen-Image-Edit 时，将 `MODEL_PATH` 指向本地模型目录，保持 `MODE=lora CONDITIONING_IMAGES=1`，并在命令末尾追加 `--model-adapter-path relax.models.qwen_image.edit_sft.QwenImageEditSFTAdapter`。
+
+## 冻结条件缓存
+
+缓存默认关闭（`CONDITION_CACHE_BYTES=0`）。提示词和参考图重复出现时，可设置 `CONDITION_CACHE_BYTES=2147483648`，让每个 rank 在显存中最多缓存 2 GiB 的条件特征。`CONDITION_CACHE_ENTRIES` 限制每个 rank 的缓存条目数，默认为 128。
+
+SenseNova 的视觉和理解模块参数冻结时，可复用前缀的 K/V 和图像位置 ID。Qwen-Image-Edit 复用提示词嵌入和参考图的潜变量。训练噪声和目标图的 VAE 采样结果均不缓存。
+
+任一 FSDP rank 未命中时，所有 rank 重新编码。可用 `condition_cache/hits` 与 `condition_cache/lookups` 的比值查看有效命中率。恢复训练时缓存为空。
 
 ## 恢复与约束
 
@@ -69,6 +77,8 @@ python examples/diffusion/export_i2i_sft.py \
   --output /shared/exports/adapter.safetensors
 ```
 
-LoRA 输出使用 DiT 相对参数名及 BF16 权重，目前要求 alpha 等于 rank。
-全参模式的 `--output` 指向一个新目录，导出 BF16 模型分片并复制原模型 tokenizer 配置。
-导出不包含 optimizer 状态；继续训练使用原始 DCP checkpoint。
+SenseNova LoRA 导出 BF16 权重，参数名相对于 DiT，要求 alpha 等于 rank。导出全参 checkpoint 时，将 `--output` 指向新目录，用于保存 BF16 模型分片和 tokenizer 配置。
+
+导出 Qwen-Image-Edit LoRA 时，将 `--output` 指向新目录，在 Diffusers 中使用 `pipeline.load_lora_weights(directory, weight_name="pytorch_lora_weights.safetensors")` 加载权重。
+
+导出文件不包含优化器状态。继续训练请使用原始 DCP checkpoint。

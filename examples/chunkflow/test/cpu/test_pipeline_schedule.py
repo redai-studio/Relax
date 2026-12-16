@@ -398,6 +398,7 @@ def test_single_stage_prepacked_step_preserves_scaled_gradients(monkeypatch, kee
     args = SimpleNamespace(
         chunkflow_chunk_size=128,
         chunkflow_keep_last_k=keep_last_k,
+        chunkflow_pack_policy="staggered",
         data_pad_size_multiplier=128,
         qkv_format="thd",
         allgather_cp=False,

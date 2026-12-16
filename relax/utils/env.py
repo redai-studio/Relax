@@ -213,6 +213,9 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_MODEL_LOADING_TIMEOUT_S = EnvProperty("RELAX_MODEL_LOADING_TIMEOUT_S", int, 0)
     RELAX_FORCE_LOGPROBS_BASE64 = EnvProperty("RELAX_FORCE_LOGPROBS_BASE64", bool, False)
 
+    # Megatron execution settings; recipes must explicitly opt in.
+    RELAX_MEGATRON_SCOPED_ATEN_NO_FILL = EnvProperty("RELAX_MEGATRON_SCOPED_ATEN_NO_FILL", bool, False)
+
     # Qwen model compatibility and optional training kernels.
     RELAX_LOGPROB_FAST_PATH = EnvProperty("RELAX_LOGPROB_FAST_PATH", bool, False)
     RELAX_SFT_RESIDENT_PARAM_OVERLAP = EnvProperty("RELAX_SFT_RESIDENT_PARAM_OVERLAP", bool, False)
@@ -225,9 +228,11 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH = EnvProperty("RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH", bool, False)
     RELAX_QWEN38_CHECKPOINT_CHUNK_BYTES = EnvProperty("RELAX_QWEN38_CHECKPOINT_CHUNK_BYTES", int, 1 << 30)
     RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS = EnvProperty("RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS", int, 0)
+    RELAX_QWEN38_QSA_CACHE_CUTE_METADATA = EnvProperty("RELAX_QWEN38_QSA_CACHE_CUTE_METADATA", bool, True)
+    RELAX_QWEN38_HC_RECOMPUTE_ACTIVATIONS = EnvProperty("RELAX_QWEN38_HC_RECOMPUTE_ACTIVATIONS", bool, False)
     RELAX_QWEN38_HC_HEAD_RECOMPUTE = EnvProperty("RELAX_QWEN38_HC_HEAD_RECOMPUTE", bool, False)
     RELAX_QWEN38_HC_TRITON_MIX = EnvProperty("RELAX_QWEN38_HC_TRITON_MIX", bool, False)
-    RELAX_QWEN38_HC_FUSED_COMBINE = EnvProperty("RELAX_QWEN38_HC_FUSED_COMBINE", bool, False)
+    RELAX_QWEN38_HC_FUSED_COMBINE = EnvProperty("RELAX_QWEN38_HC_FUSED_COMBINE", bool, True)
     RELAX_QWEN38_PLE_COMPACT_GRAD = EnvProperty("RELAX_QWEN38_PLE_COMPACT_GRAD", bool, False)
     RELAX_QWEN38_PLE_FUSED_CONV = EnvProperty("RELAX_QWEN38_PLE_FUSED_CONV", bool, False)
     RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD = EnvProperty(
@@ -259,6 +264,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QWEN38_QSA_FIXED_POOL = EnvProperty("RELAX_QWEN38_QSA_FIXED_POOL", bool, False)
     RELAX_QWEN38_FLA_CONV_CACHE_REUSE = EnvProperty("RELAX_QWEN38_FLA_CONV_CACHE_REUSE", bool, False)
     RELAX_QWEN38_PLE_STREAMED = EnvProperty("RELAX_QWEN38_PLE_STREAMED", bool, False)
+    RELAX_QWEN38_PLE_SHARDED = EnvProperty("RELAX_QWEN38_PLE_SHARDED", bool, False)
     RELAX_QWEN38_QSA_FUSED_ATTENTION = _QSAFusedAttentionProperty("RELAX_QWEN38_QSA_FUSED_ATTENTION", bool, False)
     RELAX_QWEN38_QSA_COMMUNITY_BACKEND = EnvProperty("RELAX_QWEN38_QSA_COMMUNITY_BACKEND", str, "")
     RELAX_QWEN38_QSA_FLEX_SPARSE_MASK = EnvProperty("RELAX_QWEN38_QSA_FLEX_SPARSE_MASK", bool, True)
@@ -273,6 +279,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QSA_EXACT_FRESH_MODE = EnvProperty("RELAX_QSA_EXACT_FRESH_MODE", str, "")
     RELAX_QWEN38_QSA_SELECTOR_BACKEND = EnvProperty("RELAX_QWEN38_QSA_SELECTOR_BACKEND", str, "torch")
     RELAX_QWEN38_QSA_CP = EnvProperty("RELAX_QWEN38_QSA_CP", bool, False)
+    RELAX_QWEN38_CP_QUAD_ZIGZAG = EnvProperty("RELAX_QWEN38_CP_QUAD_ZIGZAG", bool, False)
     RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE = EnvProperty("RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE", bool, False)
     RELAX_QWEN38_QSA_CPU_LAYOUT = EnvProperty("RELAX_QWEN38_QSA_CPU_LAYOUT", bool, False)
     RELAX_QWEN38_QSA_FUSED_SELECTOR = EnvProperty("RELAX_QWEN38_QSA_FUSED_SELECTOR", bool, False)
@@ -293,6 +300,9 @@ class Envs(metaclass=_EnvsMeta):
 
     # ------------- Telemetry / Log -------------
     RELAX_TELEMETRY_HOOK = EnvProperty("RELAX_TELEMETRY_HOOK", str, None)
+    RELAX_TRACING_ENABLED = EnvProperty("RELAX_TRACING_ENABLED", bool, False)
+    RELAX_TRACING_ENDPOINT = EnvProperty("RELAX_TRACING_ENDPOINT", str, None)
+    RELAX_TRACING_BACKENDS = EnvProperty("RELAX_TRACING_BACKENDS", str, "sglang,megatron")
     LOG_LEVEL = EnvProperty("LOG_LEVEL", str, "INFO")
     # Ray's own knob; it accepts "1" and "legacy", so it stays a string rather
     # than a bool to avoid rejecting a value Ray itself considers valid.

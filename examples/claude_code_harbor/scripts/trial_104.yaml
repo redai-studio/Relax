@@ -17,6 +17,8 @@ env:
   # AGENTIC_CONCURRENCY defaults to their sum; do not duplicate it here.
   AGENTIC_RUNTIME_GROUPS: 32
   AGENTIC_PREPARE_GROUPS: 2
+  # One SessionShard per GPU worker, with verified node coverage.
+  AGENTIC_SESSION_SHARD_COUNT: 13
   HARBOR_SESSION_CAPACITY_PER_NODE: 56
 
   # TQ shard count. R3 replay budget is fixed in the run script.

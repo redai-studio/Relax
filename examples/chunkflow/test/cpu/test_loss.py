@@ -59,6 +59,7 @@ def test_validation_rejects_unsupported_loss_and_streaming_contracts(options, er
         **{
             "use_chunkflow": True,
             "chunkflow_chunk_size": 128,
+            "chunkflow_keep_last_k": 0,
             "calculate_per_token_loss": True,
             "loss_type": "policy_loss",
             "advantage_estimator": None,

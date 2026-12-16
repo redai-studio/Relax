@@ -69,6 +69,8 @@ def log_perf_data_raw(
                 freeze_vision_projection=args.freeze_vision_projection,
                 freeze_language_model=args.freeze_language_model,
                 lora_rank=args.lora_rank,
+                lora_scope=getattr(args, "lora_scope", "all"),
+                lora_target_modules=getattr(args, "lora_target_modules", None),
                 freeze_params_name_list=args.freeze_params_name_list,
                 only_train_params_name_list=args.only_train_params_name_list,
                 qsa_indexer_loss_coeff=getattr(args, "qsa_indexer_loss_coeff", 0.0),
@@ -133,12 +135,12 @@ def log_perf_data_raw(
         if f"perf/{name}" in log_dict:
             log_dict[f"perf/{name}_per_card"] = log_dict[f"perf/{name}"] / world_size
 
-    logger.info(f"perf {rollout_id}: {log_dict}")
-
     if extra_metrics:
         # Same call on purpose: with --use-metrics-service every tracking_utils.log is a synchronous
         # HTTP request on the training thread, so extra scalars must not add a request of their own.
         log_dict.update(extra_metrics)
+
+    logger.info(f"perf {rollout_id}: {log_dict}")
 
     step = compute_rollout_step(args, rollout_id)
     log_dict["rollout/step"] = step

@@ -14,6 +14,7 @@ import json
 import os
 from typing import TYPE_CHECKING, Any
 
+from relax.backends.sglang.admin_auth import admin_request_headers, load_turbo_admin_key
 from relax.utils.logging_utils import get_logger
 
 
@@ -111,6 +112,22 @@ def get_turbo_dp_size(args) -> int:
     ):
         raise ValueError("Turbo actor world size must be divisible by FSDP*TP and CP*TP")
     return world_size // (context * tensor)
+
+
+def get_turbo_admin_auth(args, server_args: dict[str, Any]) -> dict[str, Any]:
+    """Return admin-request kwargs for an fsdp_turbo engine, else ``{}``.
+
+    The Turbo image keeps SGLang's weight-update and generation-control
+    endpoints at ``admin_force``, which rejects requests unless the engine was
+    started with an admin key. Relax reads the key from the private file named
+    by ``FSDPTURBO_ADMIN_KEY_FILE``, starts the engine with it and sends it on
+    management requests.
+    """
+    admin_key = load_turbo_admin_key(args)
+    if admin_key is None:
+        return {}
+    server_args["admin_api_key"] = admin_key
+    return {"headers": admin_request_headers(admin_key)}
 
 
 def get_turbo_sglang_model_override(source: str, model_path: str, existing: str | None = None) -> str:
@@ -220,6 +237,19 @@ def validate_fsdp_turbo_args(args) -> None:
     is_sft = args.loss_type == "sft"
 
     problems: list[str] = []
+    if getattr(args, "use_routing_replay", False) and not getattr(args, "use_rollout_routing_replay", False):
+        problems.append(
+            "--use-routing-replay (train-side record/replay) is not implemented for fsdp_turbo; "
+            "use --use-rollout-routing-replay to replay the rollout engine's MoE top-k ids"
+        )
+    if getattr(args, "use_rollout_routing_replay", False):
+        from relax.utils.env import Envs
+
+        if not Envs.RELAX_SFT_ROUTER_FP32:
+            problems.append(
+                "--use-rollout-routing-replay requires RELAX_SFT_ROUTER_FP32=1 "
+                "(the replay-aware router implementation lives in router_precision.py)"
+            )
     save_interval = args.save_interval
     if isinstance(save_interval, (int, float)) and save_interval <= 0:
         problems.append("--save-interval must be positive")

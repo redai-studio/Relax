@@ -4,8 +4,7 @@ from argparse import Namespace
 
 from relax.distributed.replay_manager import replay_fields, rollout_kinds
 from relax.engine.sft.runtime import is_embedding_sft_mode, is_preference_mode, is_sft_mode
-from relax.utils.agentic_obs import agentic_obs_enabled
-from relax.utils.agentic_obs.records import OBSERVATION_DATA_FIELDS
+from relax.utils.agentic_obs import observation_data_fields
 from relax.utils.data.image_refs import sft_multimodal_data_fields
 from relax.utils.env import Envs
 from relax.utils.score_centering import SCORE_CENTERING_TRAIN_FIELDS
@@ -37,17 +36,15 @@ def base_rollout_fields(args: Namespace) -> list[str]:
     ]
     if args.multimodal_keys is not None:
         fields.append("multimodal_train_inputs")
-    if agentic_obs_enabled(args):
-        # Produced by convert_samples_to_train_data under the same gate.
-        fields.extend(OBSERVATION_DATA_FIELDS)
+    fields.extend(observation_data_fields(args))
     return fields
 
 
 def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
     """Decide which fields to pull from TransferQueue for training.
 
-    ``consumer`` is only meaningful for PPO (``critic``, ``advantages``,
-    ``actor``); other algorithms ignore it and receive the base rollout fields.
+    PPO uses ``consumer`` to select critic, advantages, or actor inputs.
+    Sampling support is requested only by the actor, for every algorithm.
     """
     if is_preference_mode(args):
         return list(PREFERENCE_DATA_FIELDS)
@@ -72,7 +69,7 @@ def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
     has_critic = algorithm_needs_critic(args)
 
     if has_critic and consumer == "critic":
-        return replay_fields(base_rollout_fields(args), kinds=rollout_kinds(args))
+        return replay_fields(base_rollout_fields(args), kinds=rollout_kinds(args) - {"sampling"})
 
     if has_critic and consumer == "advantages":
         # PPO colocate never runs actor_fwd, so ref/log_probs are only
@@ -87,7 +84,7 @@ def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
             from relax.utils.opd.opd_utils import consume_opd_train_data
 
             consume_opd_train_data(fields, args)
-        return replay_fields(fields, kinds=rollout_kinds(args))
+        return replay_fields(fields, kinds=rollout_kinds(args) - {"sampling"})
 
     fields = base_rollout_fields(args)
     if args.advantage_estimator == "score_centering":

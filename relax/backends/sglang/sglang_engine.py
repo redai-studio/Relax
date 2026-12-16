@@ -424,6 +424,11 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
                 _run_scheduler_with_shard_p2p,
                 scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
             )
+    endpoint = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+    if endpoint and getattr(server_args, "enable_trace", False):
+        server_args.otlp_traces_endpoint = endpoint
+        if protocol := os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL"):
+            os.environ.setdefault("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", protocol)
     launch_server(server_args, **launch_kwargs)
 
 
@@ -581,6 +586,11 @@ class SGLangEngine(RayActor):
 
     def _configure_admin_request_kwargs(self, server_args_dict: dict) -> None:
         """Mirror SGLang's admin-key resolution for control requests."""
+        from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_admin_auth
+
+        self._admin_request_kwargs = get_turbo_admin_auth(self.args, server_args_dict)
+        if self._admin_request_kwargs:
+            return
         headers = sglang_admin_headers(server_args_dict.get("admin_api_key"))
         self._admin_request_kwargs = {"headers": headers} if headers else {}
 
@@ -650,7 +660,7 @@ class SGLangEngine(RayActor):
             model_path = self.sglang_overrides.get("model_path", self.args.hf_checkpoint)
             engine_adapters = model_launch_adapters(model_path)
             self.args = copy.copy(self.args)
-            for adapter in model_launch_adapters(self.args.hf_checkpoint):
+            for adapter in model_launch_adapters(self.args.hf_checkpoint, hook="clear_policy_settings"):
                 adapter.clear_policy_settings(self.args, os.environ, keep_model_package=adapter in engine_adapters)
         server_args_dict, external_engine_need_check_fields = _compute_server_args(
             self.args,
@@ -666,6 +676,13 @@ class SGLangEngine(RayActor):
             num_gpus_per_engine=self.num_gpus_per_engine,
             is_policy_engine=self.is_policy_engine,
         )
+        external = bool(init_external_kwargs or self.args.rollout_external)
+        # Streaming keeps the weight URI. Only adapter discovery needs a local config.
+        config_path = resolve_s3_model_metadata_to_shm(server_args_dict.get("model_path"), self.args)
+        for adapter in model_launch_adapters(config_path, hook="configure_weight_reload"):
+            adapter.configure_weight_reload(
+                self.args, server_args_dict, is_policy_engine=self.is_policy_engine, external=external
+            )
         extra_cache_config = server_args_dict.get("hicache_storage_backend_extra_config")
         extra_cache_file = isinstance(extra_cache_config, str) and extra_cache_config.startswith("@")
         if isinstance(extra_cache_config, str):
@@ -705,13 +722,16 @@ class SGLangEngine(RayActor):
                 normalized_cache_config["extra_backend_tag"] = str(normalized_cache_config["extra_backend_tag"])
             server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
         if self._weight_versioned_hicache:
+            from relax.backends.sglang.admin_auth import admin_request_headers
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
             admin_key = load_hicache_admin_key()
             if server_args_dict.get("admin_api_key") not in (None, admin_key):
                 raise ValueError("Versioned HiCache requires a shared admin API key")
             server_args_dict["admin_api_key"] = admin_key
-        self._configure_admin_request_kwargs(server_args_dict)
+            self._admin_request_kwargs = {"headers": admin_request_headers(admin_key)}
+        else:
+            self._configure_admin_request_kwargs(server_args_dict)
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
@@ -720,7 +740,7 @@ class SGLangEngine(RayActor):
                 self.args,
                 server_args_dict,
                 self.rank,
-                external=bool(init_external_kwargs or self.args.rollout_external),
+                external=external,
             )
 
         self.node_rank = server_args_dict["node_rank"]
@@ -733,7 +753,7 @@ class SGLangEngine(RayActor):
         # exist, especially for scaled-out engines whose init() runs concurrently
         # with the training loop.
         self.checkpoint_engine_client = None
-        if self.args.rollout_external or init_external_kwargs:
+        if external:
             if not init_external_kwargs:
                 init_external_kwargs = {"external_engine_need_check_fields": external_engine_need_check_fields}
             self._init_external(server_args_dict, **init_external_kwargs)
@@ -785,7 +805,7 @@ class SGLangEngine(RayActor):
             return response.json()
 
         def _sanity_check_server_args(actual_server_args, expect_server_args):
-            for adapter in model_launch_adapters():
+            for adapter in model_launch_adapters(hook="check_external_server_args"):
                 adapter.check_external_server_args(expect_server_args, actual_server_args)
             for name in external_engine_need_check_fields:
                 expect_value = expect_server_args.get(name)
@@ -2095,6 +2115,7 @@ class GenRMEngine(SGLangEngine):
                     resp = requests.get(
                         f"http://{self.server_host}:{self.server_port}/flush_cache",
                         timeout=max(_MIN_HTTP_TIMEOUT_S, deadline - time.monotonic()),
+                        **getattr(self, "_admin_request_kwargs", {}),
                     )
                     if resp.status_code == 200:
                         break
@@ -2435,7 +2456,7 @@ def _compute_server_args(
         kwargs["enable_return_indexer_topk"] = True
     if args.fp16:
         kwargs["dtype"] = "float16"
-    skip_weight_sync = getattr(args, "qwen_ple_skip_frozen_sync", False)
+    skip_weight_sync = args.qwen_ple_skip_frozen_sync
     if args.offload_rollout and skip_weight_sync:
         # Training-only env overrides are not visible here. Preserve weights
         # whenever skipping is requested so they survive release/resume.
@@ -2501,12 +2522,19 @@ def _compute_server_args(
         loaders = list(kwargs.get("custom_weight_loader") or [])
         if EXPERT_SLICE_LOADER not in loaders:
             loaders.append(EXPERT_SLICE_LOADER)
-        if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
+        if args.colocate and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
         if getattr(args, "use_shard_p2p_weight_sync", False):
-            from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+            from relax.distributed.checkpoint_service.backends.shard_p2p.common import (
+                SHARD_P2P_LOADER,
+                shard_p2p_admission_reason,
+            )
 
-            if SHARD_P2P_LOADER not in loaders:
+            quant_cfg = kwargs.get("quantization") or getattr(args, "quantization_config", None)
+            if (
+                shard_p2p_admission_reason(args, quantization_config=quant_cfg) is None
+                and SHARD_P2P_LOADER not in loaders
+            ):
                 loaders.append(SHARD_P2P_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
@@ -2524,7 +2552,7 @@ def _compute_server_args(
             kwargs.pop(key)
 
     if is_policy_engine:
-        for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"]):
+        for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"], hook="configure_policy"):
             adapter.configure_policy(args, kwargs)
 
     return kwargs, external_engine_need_check_fields

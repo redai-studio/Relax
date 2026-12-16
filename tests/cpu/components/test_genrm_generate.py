@@ -9,6 +9,7 @@ from fastapi import FastAPI
 
 from relax.components.base import Base
 from relax.components.genrm import GenerateRequest, GenRM
+from relax.components.rollout_judge_backend import RolloutJudgeBackend
 from relax.utils.genrm_client import GenRMClient
 
 
@@ -75,3 +76,39 @@ async def test_invalid_image_reaches_client_without_retry(status: int):
             await client.generate(messages, route_key="vision")
 
     assert (error.value.response.status_code, engine.call_count) == (status, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_key", "status"),
+    [(None, 200), ("__default__", 200), ("quality", 422), ("safety", 422)],
+)
+async def test_rollout_genrm_generate_accepts_only_the_default_route(route_key: str | None, status: int):
+    replica = object.__new__(GenRM.func_or_class)
+    Base.__init__(replica)
+    backend = Mock(spec=RolloutJudgeBackend)
+    replica.rollout_backend = backend
+    messages = [{"role": "user", "content": "Score this response."}]
+    backend.generation_payload.return_value = {"messages": messages}
+    backend.chat.return_value = {
+        "choices": [{"message": {"content": "PASS"}}],
+        "relax_judge_weight_version": "7",
+        "relax_judge_weight_epoch": 2,
+    }
+    app = FastAPI()
+    app.post("/generate")(replica.generate)
+    body = {"messages": messages}
+    if route_key is not None:
+        body["route_key"] = route_key
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://genrm.test") as client:
+        response = await client.post("/generate", json=body)
+
+    assert response.status_code == status
+    if status == 422:
+        assert "route_key" in response.json()["detail"]
+        backend.generation_payload.assert_not_called()
+        backend.chat.assert_not_awaited()
+    else:
+        backend.chat.assert_awaited_once_with({"messages": messages})
+        assert response.json() == {"response": "PASS", "weight_version": "7", "weight_epoch": 2}

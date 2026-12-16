@@ -21,6 +21,8 @@ from uuid import uuid4
 import numpy as np
 import pybase64
 
+from relax.utils.logging_utils import get_logger
+
 from ..codecs import moe_route_codec
 from ..core import ReplayManager, replay_data_manager
 from ..producer import Producer
@@ -39,6 +41,7 @@ from ..ref_data import (
 
 
 _CAPTURE_FIELDS = {"moe": "routed_experts"}
+logger = get_logger(__name__)
 ROUTE_ATTEMPT_PREFIX = "relax-r3-attempt-"
 AGENTIC_R3_REQUEST_PREFIX = "relax-agentic-r3-"
 AGENTIC_R3_MM_PREFIX = AGENTIC_R3_REQUEST_PREFIX + "mm-"
@@ -216,7 +219,7 @@ class SGLangProducer(Producer):
     ) -> list[int] | None:
         """Keep original route row IDs when rollout can replace media
         tokens."""
-        if not self.manager.uses_references or evaluation or not self.kinds:
+        if not self.manager.uses_references or evaluation or not self.kinds.intersection(_CAPTURE_FIELDS):
             return None
         if processor is not None or any(
             hasattr(tokenizer, key) for key in ("image_token_id", "audio_token_id", "video_token_id")
@@ -229,7 +232,7 @@ class SGLangProducer(Producer):
     ) -> None:
         self.manager._ensure_open()
         if self.manager.uses_references:
-            if evaluation or not self.kinds:
+            if evaluation or not self.kinds - {"sampling"}:
                 return
             refs = self.accept_route_refs(meta, args, sample.tokens, captured_tokens)
             if "mm_embedding" in self.kinds:
@@ -239,8 +242,15 @@ class SGLangProducer(Producer):
             sample.rollout_replay_refs = refs
         else:
             if "routed_experts" in meta:
+                allow_mismatch = getattr(args, "train_backend", None) == "fsdp_turbo" and bool(
+                    getattr(args, "routing_replay_allow_mismatch", False)
+                )
                 sample.rollout_routed_experts = decode_routed_experts(
-                    meta, len(sample.tokens) - 1, args.num_layers, args.moe_router_topk
+                    meta,
+                    len(sample.tokens) - 1,
+                    args.num_layers,
+                    args.moe_router_topk,
+                    allow_mismatch=allow_mismatch,
                 )
 
     def accept_route_refs(
@@ -252,7 +262,7 @@ class SGLangProducer(Producer):
         refs = {}
         if len(capture) != len(tokens):
             raise ValueError("Replay token normalization must preserve row positions")
-        for kind in self.kinds - {"mm_embedding"}:
+        for kind in self.kinds.intersection(_CAPTURE_FIELDS):
             field = _CAPTURE_FIELDS[kind]
             value = meta[field]
             if isinstance(value, dict) and "replay_pd" in value:
@@ -532,16 +542,34 @@ async def post_generation_request(
         raise
 
 
-def decode_routed_experts(meta_info: dict[str, Any], num_rows: int, num_layers: int, topk: int) -> np.ndarray:
+def decode_routed_experts(
+    meta_info: dict[str, Any],
+    num_rows: int,
+    num_layers: int,
+    topk: int,
+    *,
+    allow_mismatch: bool = False,
+) -> np.ndarray:
     values = np.frombuffer(pybase64.b64decode(meta_info["routed_experts"], validate=True), dtype=np.int32)
     expected_shape = (num_rows, num_layers, topk)
     if values.size != num_rows * num_layers * topk:
-        raise ValueError(
+        detail = (
             f"Routed-expert alignment mismatch: {values.size=} {expected_shape=}, "
             f"finish_reason={meta_info.get('finish_reason')}, prompt_tokens={meta_info.get('prompt_tokens')}, "
             f"completion_tokens={meta_info.get('completion_tokens')}, "
             f"output_logprobs={len(meta_info.get('output_token_logprobs') or [])}"
         )
+        if not allow_mismatch:
+            raise ValueError(detail)
+        # Keep the captured rows as the "skip replay" signal. The training
+        # actor's non-strict replay sees the row-count mismatch and falls back
+        # to the router's own top-k for the whole microbatch. A payload whose
+        # length is not even a whole number of token rows becomes a legal
+        # zero-row capture with the expected width.
+        width = num_layers * topk
+        rows = values.size // width if width > 0 and values.size % width == 0 else 0
+        logger.warning("%s; keeping %d captured row(s) for router top-k fallback", detail, rows)
+        return values[: rows * width].reshape(rows, num_layers, topk)
     return values.reshape(expected_shape)
 
 
@@ -562,6 +590,8 @@ def _validate_capture_api(kinds: frozenset[str]) -> None:
         from .mm_sglang import validate_capture_api
 
         validate_capture_api()
+    if not kinds.intersection(_CAPTURE_FIELDS):
+        return
     root = Path(importlib.util.find_spec("sglang").origin).parent
     module, classname, prefix = _scheduler_contract()
 
@@ -574,7 +604,7 @@ def _validate_capture_api(kinds: frozenset[str]) -> None:
 
     collectors = methods(root.joinpath(*module.split(".")[1:]).with_suffix(".py"), classname)
     encoders = methods(root / "srt/managers/detokenizer_manager.py", "DetokenizerManager")
-    for kind in kinds - {"mm_embedding"}:
+    for kind in kinds.intersection(_CAPTURE_FIELDS):
         field = _CAPTURE_FIELDS[kind]
         if prefix + "maybe_collect_" + field not in collectors or not (
             "_b64_encode_per_request" in encoders or "_extract_" + field in encoders
@@ -1333,7 +1363,9 @@ def configure_engine_publication(args: Any, server_args: dict, rank: int, *, ext
         return False
     local = not external
     validate_configuration(args, server_args, local_publication=local)
-    if not local:
+    if local or "sampling" in kinds:
+        replay_data_manager.initialize(kinds=kinds, connection=args.tq_config)
+    if not local or kinds == {"sampling"}:
         from relax.utils.logging_utils import get_logger
 
         get_logger(__name__).info(
@@ -1344,7 +1376,6 @@ def configure_engine_publication(args: Any, server_args: dict, rank: int, *, ext
     import ray
 
     # Spawned scheduler processes construct their own clients from this registration.
-    replay_data_manager.initialize(kinds=kinds, connection=args.tq_config)
     context = ray.get_runtime_context()
     registration = replay_data_manager.export_registration()
     registration["metadata_endpoint"] = replay_data_manager.store().scheduler_endpoint()
@@ -1414,7 +1445,7 @@ def apply_sglang_patch(manager: ReplayManager | None = None, *, kinds: frozenset
     """Install the supported scheduler hooks once in the scheduler process."""
     selected = replay_data_manager if manager is None else manager
     if selected.uses_references:
-        ordinary = None if kinds is None else kinds - {"mm_embedding"}
+        ordinary = None if kinds is None else kinds.intersection(_CAPTURE_FIELDS)
         if ordinary is None or ordinary:
             install_scheduler_patch(selected, kinds=ordinary)
         if kinds is not None and "mm_embedding" in kinds:

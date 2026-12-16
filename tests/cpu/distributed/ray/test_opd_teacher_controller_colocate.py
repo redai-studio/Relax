@@ -5,12 +5,15 @@ from argparse import Namespace
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 
-def test_managed_teacher_colocate_uses_full_shared_pg(monkeypatch):
+
+@pytest.mark.parametrize("elastic", [False, True])
+def test_managed_teacher_colocate_uses_full_shared_pg(monkeypatch, elastic):
     full_pg = ("pg", list(range(8)), list(range(8)))
 
     core_service = ModuleType("relax.core.service")
-    core_service.create_placement_group = lambda *args, **kwargs: full_pg
+    core_service.create_placement_group = Mock(return_value=full_pg)
     monkeypatch.setitem(sys.modules, "relax.core.service", core_service)
 
     from relax.utils.opd import opd_utils
@@ -31,11 +34,15 @@ def test_managed_teacher_colocate_uses_full_shared_pg(monkeypatch):
         teacher_hf_checkpoint="/teacher",
         teacher_num_gpus_per_engine=None,
         enable_affinity=True,
+        _relax_elastic_rollout_enabled=elastic,
     )
 
     runtime_env = {"env_vars": {"A": "B"}}
     shared_pg, teacher_manager = opd_utils.maybe_start_managed_opd_teacher(config, runtime_env=runtime_env)
 
+    core_service.create_placement_group.assert_called_once_with(
+        num_gpus=8, node_group_affinity=True, timeout=1800 if elastic else None
+    )
     assert shared_pg == full_pg
     assert teacher_manager == "teacher-manager-handle"
     create_teacher.assert_called_once_with(

@@ -15,7 +15,7 @@ import torch
 
 from relax.utils import device as device_utils
 from relax.utils.env import Envs
-from relax.utils.http_utils import get_router_worker_urls, sglang_admin_headers
+from relax.utils.http_utils import get_router_worker_urls
 from relax.utils.logging_utils import get_logger
 from relax.utils.memory_utils import print_memory
 
@@ -40,10 +40,12 @@ def _profile_this_rank() -> bool:
 
 
 def _get_rank_tag() -> str:
-    """Build a rank tag string like ``rank0_dp0_tp0_pp0`` from Megatron mpu."""
-    global_rank = torch.distributed.get_rank()
+    """Use the global rank, adding MPU coordinates when initialized."""
+    global_rank = torch.distributed.get_rank(group=torch.distributed.group.WORLD)
     from megatron.core import mpu
 
+    if not mpu.is_initialized():
+        return f"rank{global_rank}"
     dp = mpu.get_data_parallel_rank(with_context_parallel=True)
     tp = mpu.get_tensor_model_parallel_rank()
     pp = mpu.get_pipeline_model_parallel_rank()
@@ -356,6 +358,7 @@ async def start_sglang_profile(args, rollout_id: int) -> None:
     if not _should_profile_sglang(args, rollout_id):
         return
 
+    from relax.backends.sglang.admin_auth import get_engine_admin_headers
     from relax.utils.http_utils import post
 
     # Build per-step output directory:  <base>/rollout_<id>
@@ -381,7 +384,7 @@ async def start_sglang_profile(args, rollout_id: int) -> None:
         f"Starting SGLang profiling on {len(urls)} engines for rollout step {rollout_id}, "
         f"output_dir={step_dir}, num_steps={num_steps}"
     )
-    headers = sglang_admin_headers(getattr(args, "sglang_admin_api_key", None))
+    headers = get_engine_admin_headers(args)
     tasks = []
     for i, url in enumerate(urls):
         payload = {**base_payload, "profile_prefix": f"engine{i}"}
@@ -404,11 +407,12 @@ async def stop_sglang_profile(args, rollout_id: int) -> None:
     if args.sglang_profile_num_steps > 0:
         return
 
+    from relax.backends.sglang.admin_auth import get_engine_admin_headers
     from relax.utils.http_utils import post
 
     urls = await _get_sglang_worker_urls(args)
     logger.info(f"Stopping SGLang profiling on {len(urls)} engines for rollout step {rollout_id}")
-    headers = sglang_admin_headers(getattr(args, "sglang_admin_api_key", None))
+    headers = get_engine_admin_headers(args)
     tasks = [post(f"{url}/stop_profile", {}, headers=headers) for url in urls]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for url, result in zip(urls, results, strict=False):

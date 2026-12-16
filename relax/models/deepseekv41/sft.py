@@ -16,6 +16,8 @@ from threading import Lock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from relax.utils.chat_template import merge_chat_template_kwargs
+
 
 if TYPE_CHECKING:
     import torch
@@ -58,6 +60,15 @@ def _reference(model_dir: str, source: str) -> SimpleNamespace:
     # run_path temporarily registers a module; simultaneous cold starts must not replace it.
     with _reference_lock:
         return SimpleNamespace(**runpy.run_path(str(path), run_name=f"_relax_deepseek_v41_{path.stem}"))
+
+
+class _AnnotatedPrompt(str):
+    """Keep control spans pickleable across processor workers.
+
+    The checkpoint's class lives in run_path.
+    """
+
+    special_spans: tuple[tuple[int, int], ...]
 
 
 def render_conversation(
@@ -130,7 +141,8 @@ def render_conversation(
     if mode == "thinking" and drop:
         processed = enc._drop_thinking_messages(processed)
     last_user_with_dropped_history = enc.find_last_user_index(processed) if mask_reasoning and drop else -1
-    text_parts = [enc.bos_token]
+    annotated = hasattr(enc, "tokenize_prompt")
+    text_parts = [enc._special(enc.bos_token) if annotated else enc.bos_token]
     offset = len(enc.bos_token)
     spans = []
     for i, msg in enumerate(processed):
@@ -149,7 +161,12 @@ def render_conversation(
                     + enc.thinking_end_token
                 )
                 start += part.index(prefix) + len(prefix)
-            elif ignore_empty_think and not msg.get("reasoning_content") and part.startswith(enc.thinking_end_token):
+            elif (
+                ignore_empty_think
+                and not msg.get("reasoning_content")
+                and part.startswith(enc.thinking_end_token)
+                and (not annotated or (0, len(enc.thinking_end_token)) in part.special_spans)
+            ):
                 start += len(enc.thinking_end_token)
             spans.append((start, offset + len(part)))
         offset += len(part)
@@ -157,7 +174,38 @@ def render_conversation(
     order = [int(item["url"]) for item in media]
     if sorted(order) != list(range(image_count)):
         raise ValueError("DeepSeek-V4.1 renderer lost or duplicated an image")
+    if annotated:
+        prompt = enc._join_prompts(text_parts)
+        text = _AnnotatedPrompt(prompt)
+        text.special_spans = prompt.special_spans
+        return text, spans, order
     return "".join(text_parts), spans, order
+
+
+def _tokenize_with_offsets(tokenizer: Any, text: str) -> tuple[list[int], list[tuple[int, int]]]:
+    if not isinstance(text, _AnnotatedPrompt):
+        encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+        return encoded["input_ids"], encoded["offset_mapping"]
+
+    # 1214's tokenize_prompt only returns IDs. Keep the same literal BPE runs and recover their
+    # character offsets so that a special-token spelling in message text stays ordinary text.
+    enc = _reference(tokenizer.relax_sft_adapter.model_dir, "encoding/encoding.py")
+    backend = tokenizer.backend_tokenizer
+    plain, special_ids = enc._literal_tokenizer(
+        backend, backend.get_vocab_size(with_added_tokens=False), len(backend.get_added_tokens_decoder())
+    )
+    ids, offsets = [], []
+    cursor = 0
+    for start, end in (*text.special_spans, (len(text), len(text))):
+        if cursor < start:
+            literal = plain.encode(text[cursor:start], add_special_tokens=False)
+            ids.extend(literal.ids)
+            offsets.extend((cursor + a, cursor + b) for a, b in literal.offsets)
+        if start < end:
+            ids.append(special_ids[text[start:end]])
+            offsets.append((start, end))
+        cursor = end
+    return ids, offsets
 
 
 def compact_ids_and_mask(tokenizer: Any, text: str, spans: list[tuple[int, int]]) -> tuple[Any, Any]:
@@ -165,13 +213,13 @@ def compact_ids_and_mask(tokenizer: Any, text: str, spans: list[tuple[int, int]]
     adjacent text."""
     import torch
 
-    encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    ids, offsets = _tokenize_with_offsets(tokenizer, text)
     starts = [left for left, _ in spans]
     mask = []
-    for left, right in encoded["offset_mapping"]:
+    for left, right in offsets:
         idx = bisect_right(starts, left) - 1
         mask.append(int(idx >= 0 and left < right <= spans[idx][1]))
-    return torch.tensor(encoded["input_ids"], dtype=torch.long), torch.tensor(mask, dtype=torch.long)
+    return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long)
 
 
 @dataclass(frozen=True)
@@ -205,10 +253,14 @@ class DeepSeekV41SFTAdapter:
                 mask_reasoning=mask_reasoning,
             )
         else:
-            options = {
-                **(apply_chat_template_kwargs or {}),
-                **(sample.metadata.get("apply_chat_template_kwargs") or {}),
-            }
+            # The native encoder uses the checkpoint's format even when a Jinja override is supplied.
+            sample_kwargs = sample.metadata.get("apply_chat_template_kwargs") or {}
+            options = merge_chat_template_kwargs(
+                apply_chat_template_kwargs,
+                {**sample_kwargs, "chat_template": None},
+                tokenizer=tokenizer,
+                tools=sample.tools,
+            )
             last_user = max((i for i, msg in enumerate(sample.messages) if msg.role == "user"), default=-1)
             messages = [
                 {**vars(msg), "learn": msg.learn and (not last_turn_only or i > last_user)}
@@ -268,9 +320,15 @@ class DeepSeekV41Processor:
             vision_max_wh_ratio=vision.get("max_wh_ratio"),
         )
 
+    def _encode(self, text: str) -> list[int]:
+        if isinstance(text, _AnnotatedPrompt):
+            enc = _reference(self.tokenizer.relax_sft_adapter.model_dir, "encoding/encoding.py")
+            return enc.tokenize_prompt(enc._Prompt(str(text), text.special_spans), self.tokenizer)
+        return self.tokenizer.encode(text, add_special_tokens=False)
+
     def prompt_token_count(self, text: str, images: list) -> int:
         ref = _reference(self.tokenizer.relax_sft_adapter.model_dir, "inference/image_processor.py")
-        tokens = self.tokenizer.encode(text, add_special_tokens=False)
+        tokens = self._encode(text)
         if tokens.count(self.image_token_id) != len(images):
             raise ValueError("DeepSeek-V4.1 rendered image slots and media count disagree")
         length = len(tokens) - len(images)
@@ -286,7 +344,7 @@ class DeepSeekV41Processor:
             raise ValueError("DeepSeek-V4.1 preprocessing accepts images and text only")
         ref = _reference(self.tokenizer.relax_sft_adapter.model_dir, "inference/image_processor.py")
         image_list = [] if images is None else images
-        compact = self.tokenizer.encode(text, add_special_tokens=False)
+        compact = self._encode(text)
         slots = [i for i, token in enumerate(compact) if token == self.image_token_id]
         if len(slots) != len(image_list):
             raise ValueError(f"DeepSeek-V4.1 prompt contains {len(slots)} image slots for {len(image_list)} images")
