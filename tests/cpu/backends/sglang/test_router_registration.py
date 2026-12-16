@@ -851,3 +851,21 @@ def test_pd_id_cleanup_rejects_url_shared_with_another_generation(monkeypatch, s
     )
     assert not sglang_engine_module.remove_dead_router_worker("http://router:3000", old["url"], cleanup)
     assert requests.deletes == []
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_registration_without_worker_id_can_remove_owned_worker(monkeypatch, sglang_engine_module, lost_reply):
+    router = _RouterRequests()
+    engine = _make_engine(sglang_engine_module)
+
+    def accept(url, json, timeout):
+        router.worker_lists = [[{"id": "owned", "url": json["url"], "metadata": json.get("labels", {})}]]
+        if lost_reply:
+            raise ReadTimeout("accepted")
+        return _Response(202)
+
+    monkeypatch.setattr(router, "post", accept)
+    monkeypatch.setattr(sglang_engine_module, "requests", router)
+    assert engine.register_to_router() is not lost_reply
+    assert engine.unregister_from_router()
+    assert router.deletes == ["http://router:30000/workers/owned"]
