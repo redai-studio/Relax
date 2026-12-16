@@ -7,6 +7,5 @@
 !examples/claude_code_harbor/docker/assets.lock.json
 !examples/claude_code_harbor/sandbox-runtime-0.0.77-apptainer.patch
 !docker/
-!docker/patch/
-!docker/patch/transferqueue/
-!docker/patch/transferqueue/source.json
+!docker/scripts/
+!docker/scripts/transferqueue-source.json

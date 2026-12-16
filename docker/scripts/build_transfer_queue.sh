@@ -9,7 +9,7 @@ if [[ $# -lt 1 || $# -gt 3 ]]; then
 fi
 tq_python="${TQ_BUILD_PYTHON:-python3}"
 tq_script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-tq_pin="${2:-${tq_script_dir}/../patch/transferqueue/source.json}"
+tq_pin="${2:-${tq_script_dir}/transferqueue-source.json}"
 tq_out="$("${tq_python}" -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$1")"
 tq_commit="$("${tq_python}" -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_commit"])' "${tq_pin}")"
 tq_archive_sha="$("${tq_python}" -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_archive_sha256"])' "${tq_pin}")"

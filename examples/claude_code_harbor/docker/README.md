@@ -14,7 +14,7 @@ bash examples/claude_code_harbor/docker/build.sh \
   /path/to/offline-assets registry.example.com/relax:harbor-cu13-hopper
 ```
 
-将占位地址、tag 和 digest 替换为实际发布的训练镜像。`build.sh` 要求 `image@sha256:<64位小写十六进制>` 引用。安装前会核对底座内 TransferQueue 的 `_relax_build.json`、软件包版本和已安装源码，并检查提交及归档 SHA256 是否符合 `docker/patch/transferqueue/source.json`。缺少记录或版本不一致时需重建训练镜像。
+将占位地址、tag 和 digest 替换为实际发布的训练镜像。`build.sh` 要求 `image@sha256:<64位小写十六进制>` 引用。安装前会核对底座内 TransferQueue 的 `_relax_build.json`、软件包版本和已安装源码，并检查提交及归档 SHA256 是否符合 `docker/scripts/transferqueue-source.json`。缺少记录或版本不一致时需重建训练镜像。
 
 资产目录包含 `harbor-wheelhouse-0.24.0/` 与
 `claude-code-runtime-2.1.308-srt-0.0.77.tar.gz`；文件及 SHA256 由 `assets.lock.json` 固定。

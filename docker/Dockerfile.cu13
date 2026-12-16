@@ -252,7 +252,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     /tmp/tq-build-venv/bin/python -m pip install --no-cache-dir \
         "build==1.5.0" "setuptools==81.0.0" "wheel==0.47.0"
 RUN --mount=type=bind,source=docker/scripts/build_transfer_queue.sh,target=/tmp/build_transfer_queue.sh \
-    --mount=type=bind,source=docker/patch/transferqueue/source.json,target=/tmp/tq-source.json \
+    --mount=type=bind,source=docker/scripts/transferqueue-source.json,target=/tmp/tq-source.json \
     TQ_BUILD_PYTHON=/tmp/tq-build-venv/bin/python bash /tmp/build_transfer_queue.sh /opt/tq-wheels /tmp/tq-source.json
 
 FROM ${TRAIN_IMAGE} as relax_build
