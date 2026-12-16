@@ -73,6 +73,15 @@ def prepare_rollout_admin_key(args: Any, *, share: bool = False) -> None:
     args._sglang_admin_key_generated = not configured
 
 
+def refresh_rollout_admin_key(args: Any) -> None:
+    """Recreate a driver-owned key reference after reconnecting to Ray."""
+    if getattr(args, "_sglang_admin_key_ref", None) is None:
+        return
+    del args._sglang_admin_key_ref
+    args._sglang_admin_key_generated = False
+    prepare_rollout_admin_key(args, share=True)
+
+
 def get_engine_admin_key(args: Any) -> str | None:
     """Resolve the shared credential at the control endpoint."""
     key = getattr(args, "sglang_admin_api_key", None) or getattr(args, "_rollout_admin_key", None)

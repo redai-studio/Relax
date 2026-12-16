@@ -296,12 +296,14 @@ def check_two_real_ray_rebuilds_use_real_worker_completions_and_keep_http(cluste
 
 @pytest.mark.parametrize("enabled", [False, True])
 def check_native_health_and_training_threads_complete_actual_global_restart(cluster, enabled):
+    from relax.backends.sglang.admin_auth import get_engine_admin_key, prepare_rollout_admin_key
     from relax.utils.async_utils import get_async_loop
+    from relax.utils.metrics.service import MetricsService
 
     runtime = FaultEventRuntime() if enabled else None
-    controller = cpu_controller_class(cluster, LocalServe(), native=True)(
-        config(cpu_roles=["actor", "actor_fwd"]), {}, runtime
-    )
+    args = config(cpu_roles=["actor", "actor_fwd"])
+    prepare_rollout_admin_key(args, share=True)
+    controller = cpu_controller_class(cluster, LocalServe(), native=True)(args, {}, runtime)
     thread, errors = start_training(controller)
     try:
         checker = controller._health_manager._checker
@@ -314,6 +316,9 @@ def check_native_health_and_training_threads_complete_actual_global_restart(clus
                 and bool(controller._pending_task_refs)
             )
         )
+        # Binding serializes the driver config. A reference owned by the old job fails here.
+        MetricsService.bind(healthy=None, pg=None, config=controller.config)
+        assert get_engine_admin_key(controller.config)
         if runtime is not None:
             wait_until(lambda: any(e["event_type"] == "recovery_succeeded" for e in runtime.query()["events"]))
             assert runtime.generation == 1
