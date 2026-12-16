@@ -91,8 +91,28 @@ def _gather_compressed(value: torch.Tensor, counts: tuple[int, ...], capacity: i
     return torch.cat([value[:, rank * capacity : rank * capacity + count] for rank, count in enumerate(counts)], dim=1)
 
 
-def _window_indices(layout: ThdLayout, positions: torch.Tensor, valid: torch.Tensor, window: int) -> torch.Tensor:
-    physical = torch.arange(layout.local_length, device=positions.device) + layout.global_start
+def _window_kv(kv: torch.Tensor, layout: ThdLayout, window: int, cp_group: Any) -> tuple[torch.Tensor, int]:
+    """Return raw KV and the row of the first local token in that table."""
+    halo = window - 1
+    if layout.cp_size == 1 or halo == 0:
+        return kv, 0
+    if layout.local_length <= halo:
+        # A window can span several shards, or exchanging tails would save nothing.
+        return all_gather_cp(kv, dim=1, cp_group=cp_group), layout.global_start
+
+    tails = all_gather_cp(kv[:, -halo:].contiguous(), dim=1, cp_group=cp_group)
+    start = layout.cp_rank * halo
+    left = tails[:, start - halo : start] if start else torch.zeros_like(kv[:, :halo])
+    # Route local and remote uses of each tail through the same reduce-scatter,
+    # including on rank zero and ranks with only padding.
+    local_tail = tails[:, start : start + halo]
+    return torch.cat((left, kv[:, :-halo], local_tail), dim=1), halo
+
+
+def _window_indices(
+    layout: ThdLayout, positions: torch.Tensor, valid: torch.Tensor, window: int, local_start: int
+) -> torch.Tensor:
+    physical = torch.arange(layout.local_length, device=positions.device) + local_start
     start = torch.maximum(physical - window + 1, physical - positions)
     keys = start[:, None] + torch.arange(min(window, layout.total_tokens), device=positions.device)
     return torch.where(valid[:, None] & (keys <= physical[:, None]), keys, -1).int().unsqueeze(0)
@@ -166,9 +186,8 @@ def forward_attention(self: Any, hidden_states: torch.Tensor, packed_seq_params:
     q = self.linear_q_up_proj(qr)[0].unflatten(-1, (self.n_local_heads, self.head_dim)).clone()
     apply_rotary_emb(q[..., -rd:], freqs)
     kv = kv_norm_rope_fp8(self.linear_kv_proj(x)[0], self.kv_layernorm.weight, self.eps, freqs, rd)
-    topk = _window_indices(layout, positions, valid, self.window_size)
-    if self.cp_size > 1:
-        kv = all_gather_cp(kv, dim=1, cp_group=self.cp_group)
+    kv, local_start = _window_kv(kv, layout, self.window_size, self.cp_group)
+    topk = _window_indices(layout, positions, valid, self.window_size, local_start)
     if ratio:
         if self.is_kv_source:
             compact, compressed_positions, counts, capacity = _compressed_inputs(
@@ -196,7 +215,7 @@ def forward_attention(self: Any, hidden_states: torch.Tensor, packed_seq_params:
             )
         if rt.topk is None:
             raise RuntimeError(f"DeepSeek V4.1 layer {self.layer_id} has no preceding index source.")
-        compressed_indices = torch.where(rt.topk >= 0, rt.topk + layout.total_tokens, -1).int()
+        compressed_indices = torch.where(rt.topk >= 0, rt.topk + kv.size(1), -1).int()
         topk = F.pad(topk, (0, compressed_indices.shape[-1]), value=-1)
         for span in layout.spans():
             # Match each sample's BSHD sparse reduction blocks. Putting every
