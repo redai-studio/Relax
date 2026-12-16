@@ -117,6 +117,52 @@ This recipe uses a BF16 trainer, an FP8 sampler, SGD with learning rate 0.01, an
 
 ---
 
+## Sampling Replay
+
+With top-k or top-p sampling, the rollout engine draws each token from a subset of the vocabulary. If the trainer normalizes over the full vocabulary, the two sides can assign different logprobs to the same token even when their logits match.
+
+Sampling Replay follows the *Keep Sampling Mask* approach from [DeepSeek-V3.2](https://arxiv.org/abs/2512.02556). For each response token, SGLang records the candidate token IDs that survive truncation (the sampling mask). Megatron normalizes the Actor's logits over those same candidates. If only one candidate remains, its conditional logprob is `0`. GRPO and PPO keep their usual advantage estimators and PPO-Clip objectives.
+
+### Configuration
+
+Add `--use-rollout-sampling-replay` to a GRPO or PPO run that uses Megatron's `policy_loss`. For online rollouts, use the following sampling settings.
+
+| Parameter | Setting |
+|-----------|---------|
+| `--sglang-sampling-backend` | Set to `pytorch` so SGLang returns the retained token IDs and their rollout logprobs |
+| `--rollout-top-k` | A positive integer. The default (`-1`) disables top-k and cannot be used with Sampling Replay |
+| `--rollout-top-p` | A value in `(0, 1]` (default `1.0`) |
+| `--rollout-temperature` | A finite value `>= 1e-6` (default `1.0`) |
+
+- Use standard SGLang rollouts with text-only or image inputs. For images, Relax checks that the rollout engine and trainer expand the prompt identically. Use the same top-k, top-p, and temperature for all requests.
+- Sampling Replay cannot be combined with Score Centering or OPD.
+- Agentic rollouts, custom generation or data conversion functions, external rollout engines, and speculative decoding are not yet supported.
+
+### Diagnostics
+
+`train/train_rollout_logprob_abs_diff` measures the absolute difference between the Actor and rollout logprobs for the same sampled token. The OpenR1MM R3 script enables `--use-tis` by default, so the built-in TIS implementation also reports `train/mismatch_k3_kl`. For diagnostics alone, set only `--get-mismatch-metrics`. Existing recipes that rely on a custom TIS callback to reweight the loss or reject tokens must explicitly enable `--use-tis`.
+
+The normalization differs between methods, which affects how you interpret mismatch metrics. With Sampling Replay, the Actor and rollout engine both normalize over the same sampling mask. With Score Centering, the Actor normalizes over the full vocabulary.
+
+### Quick Start
+
+The [eight-GPU OpenR1MM script](../../../scripts/training/multimodal/run-qwen35-35B-A3B-8xgpu-openr1mm-r3.sh) already runs GRPO with R3. Add these two lines just before `ray job submit`.
+
+```bash
+ROLLOUT_ARGS+=(--use-rollout-sampling-replay --rollout-top-k 64)
+SGLANG_ARGS+=(--sglang-sampling-backend pytorch)
+```
+
+Run the script from the repository root.
+
+```bash
+bash scripts/training/multimodal/run-qwen35-35B-A3B-8xgpu-openr1mm-r3.sh
+```
+
+This example uses top-k alone. To apply top-p as well, add `--rollout-top-p 0.95` to `ROLLOUT_ARGS`. See [Replay Manager](../guide/replay-manager.md) for how reference and full modes deliver sampling masks.
+
+---
+
 ## RLOO
 
 RLOO (REINFORCE Leave-One-Out) uses the other samples for the same prompt as an unbiased baseline. Relax implements synchronous RLOO with an unclipped REINFORCE policy loss; it does not use PPO ratios or clipping.
@@ -441,6 +487,7 @@ M2PO_ARGS=(
 | **PPO** | Critic values + GAE | PPO-Clip (hard clip) | Disabled in the current synchronous topology |
 | **GRPO** | Group-relative reward | PPO-Clip (hard clip) | Optional KL loss |
 | **Score Centering** | Group-mean-centered reward, without group-standard-deviation scaling | Centered score with optional internal TIS/MIS | Reward-side KL disabled; optional direct KL loss |
+| **Sampling Replay** (truncated sampling) | Same as GRPO or PPO | Compute Actor logprobs over the sampling mask only | Unchanged |
 | **REINFORCE++** | Token KL-to-go return + global token normalization | PPO-Clip (hard clip) | k1 KL in shaped reward |
 | **REINFORCE++-baseline** | Inclusive group mean + global token normalization | PPO-Clip (hard clip) | Separate k2 KL loss |
 | **CISPO** | Group-relative reward | Stop-gradient coefficient | Recommended KL loss |
@@ -448,6 +495,8 @@ M2PO_ARGS=(
 | **SAPO** | Group-relative reward | Sigmoid gate | Temperature-controlled |
 | **M2PO** | Raw sample reward broadcast to tokens | Adaptive second-moment clip | Optional KL loss (favor for large-staleness / off-policy) |
 | **RLOO** | Leave-one-out baseline | Unclipped REINFORCE | Optional KL loss (same as GRPO) |
+
+For truncated sampling, use Sampling Replay so the Actor and rollout engine compute logprobs over the same candidates. When sampling from the full vocabulary (`--rollout-top-p 1.0 --rollout-top-k -1`), use Score Centering if you need to correct score drift. You can pair either method with R3 to replay MoE expert routes.
 
 ## Next Steps
 

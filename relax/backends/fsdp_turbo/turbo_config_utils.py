@@ -14,6 +14,7 @@ import json
 import os
 from typing import TYPE_CHECKING, Any
 
+from relax.backends.sglang.admin_auth import admin_request_headers, load_turbo_admin_key
 from relax.utils.logging_utils import get_logger
 
 
@@ -81,7 +82,7 @@ def get_turbo_dp_size(args) -> int:
     use the actor's DP size for TQ samplers, or unfetched logical slots can
     deadlock the fetch loop.
     """
-    source = getattr(args, "turbo_config", None)
+    source = args.turbo_config
     if not source:
         return 1
     is_path = source.endswith(_YAML_SUFFIXES) or os.path.exists(source)
@@ -111,6 +112,22 @@ def get_turbo_dp_size(args) -> int:
     ):
         raise ValueError("Turbo actor world size must be divisible by FSDP*TP and CP*TP")
     return world_size // (context * tensor)
+
+
+def get_turbo_admin_auth(args, server_args: dict[str, Any]) -> dict[str, Any]:
+    """Return admin-request kwargs for an fsdp_turbo engine, else ``{}``.
+
+    The Turbo image keeps SGLang's weight-update and generation-control
+    endpoints at ``admin_force``, which rejects requests unless the engine was
+    started with an admin key. Relax reads the key from the private file named
+    by ``FSDPTURBO_ADMIN_KEY_FILE``, starts the engine with it and sends it on
+    management requests.
+    """
+    admin_key = load_turbo_admin_key(args)
+    if admin_key is None:
+        return {}
+    server_args["admin_api_key"] = admin_key
+    return {"headers": admin_request_headers(admin_key)}
 
 
 def get_turbo_sglang_model_override(source: str, model_path: str, existing: str | None = None) -> str:
@@ -217,9 +234,22 @@ def validate_fsdp_turbo_args(args) -> None:
     """
     from relax.algorithms import algorithm_needs_critic
 
-    is_sft = getattr(args, "loss_type", None) == "sft"
+    is_sft = args.loss_type == "sft"
 
     problems: list[str] = []
+    if getattr(args, "use_routing_replay", False) and not getattr(args, "use_rollout_routing_replay", False):
+        problems.append(
+            "--use-routing-replay (train-side record/replay) is not implemented for fsdp_turbo; "
+            "use --use-rollout-routing-replay to replay the rollout engine's MoE top-k ids"
+        )
+    if getattr(args, "use_rollout_routing_replay", False):
+        from relax.utils.env import Envs
+
+        if not Envs.RELAX_SFT_ROUTER_FP32:
+            problems.append(
+                "--use-rollout-routing-replay requires RELAX_SFT_ROUTER_FP32=1 "
+                "(the replay-aware router implementation lives in router_precision.py)"
+            )
     save_interval = args.save_interval
     if isinstance(save_interval, (int, float)) and save_interval <= 0:
         problems.append("--save-interval must be positive")
@@ -228,7 +258,7 @@ def validate_fsdp_turbo_args(args) -> None:
         problems.append("--max-actor-ckpt-to-keep must be non-negative")
     if is_sft and args.task_type != "causal_lm":
         problems.append("fsdp_turbo SFT only supports --task-type causal_lm")
-    if getattr(args, "loss_type", None) not in ("sft", "policy_loss"):
+    if args.loss_type not in ("sft", "policy_loss"):
         problems.append("only --loss-type sft and policy_loss are supported")
     if not args.colocate:
         problems.append("--colocate is required (fsdp_turbo is colocate-only)")
@@ -262,13 +292,13 @@ def validate_fsdp_turbo_args(args) -> None:
         if args.advantage_estimator != "grpo":
             problems.append("only --advantage-estimator grpo is implemented for fsdp_turbo RL")
         for name in ("normalize_advantages", "use_tis", "use_opd", "use_opsm", "custom_pg_loss_reducer_function_path"):
-            if getattr(args, name, False):
+            if getattr(args, name):
                 problems.append(f"--{name.replace('_', '-')} is not implemented for fsdp_turbo RL")
         if args.entropy_coef != 0:
             problems.append("--entropy-coef must be 0 (entropy regularization is not implemented)")
-        if float(getattr(args, "rollout_temperature", 1.0)) <= 0:
+        if float(args.rollout_temperature) <= 0:
             problems.append("--rollout-temperature must be positive for RL log-probabilities")
-    if not getattr(args, "turbo_config", None):
+    if not args.turbo_config:
         problems.append("--turbo-config is required (path to a FSDPTurbo YAML, see configs/turbo_config/)")
 
     if problems:

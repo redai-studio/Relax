@@ -5,6 +5,7 @@ Only external process, generation HTTP and Ray transport are substituted.
 """
 
 import asyncio
+import errno
 from argparse import Namespace
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from relax.agentic.pipeline import GroupInput
 from relax.agentic.pipeline import runtime as runtime_module
 from relax.agentic.pipeline.prepare import PrepareDomain
 from relax.agentic.pipeline.runtime import BackendGenerateResult, EncodedMessages, RuntimeDomain, _SessionShardBinding
-from relax.agentic.runner import AgentExecutionError
+from relax.agentic.runner import AgentExecutionError, SessionOutput, ipc
 from relax.agentic.session import service as service_module
 from relax.agentic.session.service import AgenticSessionShard, SessionPhase
 from relax.agentic.startup_metrics import FirstRequestMetrics
@@ -103,13 +104,18 @@ async def harness(*, mode="train", **overrides):
         async def set_timeout_active(self, active):
             self.timeout_events.append(active)
 
+        def configure_observability(self, path):
+            self.observation_log_ref = f"logs/{path.name}"
+
         async def terminate_and_join(self):
             await self.cleanup.wait()
             if self.cleanup_error is not None:
                 raise self.cleanup_error
             self.exit.set()
 
-    shard._agent_launcher = SimpleNamespace(start_agent=lambda spec: Process(spec.session_id))
+    shard._agent_launcher = SimpleNamespace(
+        start_agent=lambda spec, *, require_resource_release=False: Process(spec.session_id)
+    )
 
     async def encode(*_args, **_kwargs):
         return EncodedMessages(train_prompt_ids=[112], backend_prompt_ids=[112])
@@ -189,6 +195,85 @@ async def harness(*, mode="train", **overrides):
         while shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
         await shard._trajectory_recorder.aclose()
+
+
+@pytest.mark.parametrize(
+    ("model_type", "tokenizer_ids", "tokens", "expected"),
+    [
+        ("mimo_v2", {"eos_token_id": 1}, [97, 1], "a"),
+        ("mimo_v2", {"eos_token_id": 1}, [1], "<eos>"),
+        ("mimo_v2", {"eos_token_id": 1}, [97, 3], "a</tool_call>"),
+        ("minimax_m3_vl", {"eos_token": "[e~[", "eos_token_id": 200020}, [97, 200020], "a"),
+        ("qwen3", {"eos_token_id": 1, "eos_token_ids": [1, 2]}, [1, 97, 2], "<eos>a<end>"),
+        ("qwen3", {"eos_token_id": 1}, [1], "<eos>"),
+        ("minimax_m3_vl", {"eos_token_id": 1}, [1], "<eos>"),
+        ("minimax_m3_vl", {"eos_token_id": 1, "additional_stop_token_ids": [3]}, [97, 3], "a</tool_call>"),
+    ],
+)
+async def test_template_response_preserves_sampled_tokens_and_replay(model_type, tokenizer_ids, tokens, expected):
+    from relax.utils.model_assets import get_model_assets
+
+    async with harness(rollout_stop_token_ids=[3]) as h:
+        backend = h.shard._generation_backend
+        backend.template_adapter = getattr(get_model_assets(model_type), "AGENTIC_CHAT_TEMPLATE", None)
+        pieces = {1: "<eos>", 2: "<end>", 3: "</tool_call>", 97: "a", 112: "p", 200020: "[e~["}
+        backend.tokenizer = SimpleNamespace(
+            **tokenizer_ids,
+            decode=lambda ids, **kwargs: "".join(pieces[i] for i in ids),
+        )
+        logprobs = [-0.1, -0.2, -0.3][: len(tokens)]
+        backend.generate = AsyncMock(
+            return_value=BackendGenerateResult(tokens.copy(), logprobs.copy(), "stop", {"prompt_tokens": 1}, 0.01)
+        )
+        stream = await h.prepare()
+        session = next(iter(h.shard._groups[stream.group_id].sessions))
+        await h.runtime.resume_generation(0)
+        await h.runtime.lease_group(stream, 0)
+        response = await h.chat(session)
+        assert response["message"]["content"] == expected
+        assert response["usage"]["completion_tokens"] == len(tokens)
+        history = [{"role": "user", "content": "p"}, response["message"]]
+        replay = service_module._normalized_chat_request({"messages": history})
+        output = service_module._responses_response_payload(response, {})["output"]
+        continued = service_module._normalized_responses_request(
+            {"input": [history[0], *output, {"role": "user", "content": "next"}]}
+        )
+        assert continued["messages"][:-1] == replay["messages"]
+        records = SessionOutput.from_payload({"name": "main", "messages": replay["messages"]}).records
+        export = h.shard._build_session_export_transport(
+            session=session, reward=None, metadata={}, output_records=records, finalize_events={}
+        )
+        sample = export.exports[0]["sample_payload"]
+        assert sample["tokens"][-len(tokens) :].tolist() == tokens
+        assert sample["loss_mask"].tolist() == [1] * len(tokens)
+        assert sample["rollout_log_probs"] == pytest.approx(logprobs)
+
+
+async def test_supervisor_spawn_eagain_retries_once_and_retires_the_group(tmp_path, monkeypatch):
+    # Run the real launcher protocol and process cleanup. Only the OS spawn fails.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ipc, "ensure_local_launcher_daemon", lambda: "launcher.sock")
+    spawn = AsyncMock(side_effect=BlockingIOError(errno.EAGAIN, "supervisor spawn unavailable"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(service_module, "_RESOURCE_CLEANUP_TIMEOUT_S", 1.0)
+    async with await asyncio.start_unix_server(ipc._handle_launcher_client, path="launcher.sock"):
+        async with harness(
+            fully_async=True, n_samples_per_prompt=1, agent_env=["AGENT_REQUIRE_RESOURCE_RELEASE=1"]
+        ) as h:
+            h.shard._closed = False
+            h.shard._lora_runtime = None
+            h.shard._resource_release_receipts = {}
+            h.shard._agent_launcher = ipc.ManagedAgentLauncher(
+                ipc.ManagedCommandAppSpec(command="unused", cwd=str(tmp_path)), base_url=""
+            )
+            stream = await h.runtime.prepare_group(GroupInput("g", [Sample(prompt="p", index=0)]))
+            group = h.shard._groups[stream.group_id]
+            assert group.requires_resource_release
+            assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
+            await eventually(lambda: stream.group_id not in h.shard._groups)
+            assert spawn.await_count == 2
+            assert group.resource_released_session_ids == {stream.session_results[0].session_id}
+            assert h.runtime.collect_infra_failure_metrics()["agentic/recovery/infra_failed_groups"] == 1
 
 
 async def test_unconfirmed_routing_release_keeps_owner_and_retries_without_blocking_exports(monkeypatch):
@@ -417,6 +502,8 @@ async def test_first_ir_timeout_drops_group_and_releases_capacity(monkeypatch, m
         assert h.runtime.resident_group_count == 0
         # Group capacity is released before the shard finishes discarding sibling sessions.
         await eventually(lambda: not h.shard._session_records)
+        await eventually(lambda: all(session.result_cell.terminal for session in sessions))
+        assert all(not h.processes[session.session_id].cleanup.is_set() for session in sessions)
         metrics = await h.runtime.collect_first_request_metrics()
         assert metrics["agentic/startup/first_ir_timeout_count"] >= 1
         assert metrics["agentic/startup/first_ir_waiting_count"] == 0

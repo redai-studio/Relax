@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import json
+import asyncio
 import os
 import socket
 from argparse import Namespace
@@ -11,14 +11,13 @@ from typing import Any, Dict, List, Optional, Union
 import numpy as np
 import ray
 import torch
-from ray._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
 from tensordict import TensorDict, TensorDictBase
 
 from relax.algorithms import get_algorithm
 from relax.algorithms.rewards import REWARD_NORMALIZERS
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.producer import PendingSampleWrite
-from relax.utils.agentic_obs import agentic_obs_enabled
+from relax.utils.agentic_obs import observation_data_fields
 from relax.utils.agentic_obs.records import UNASSIGNED_SAMPLE_EXPORT_ID, encode_group_ids, group_ids_to_tensor
 from relax.utils.data.image_refs import MULTIMODAL_PAYLOAD_FIELDS
 from relax.utils.device import get_ray_accelerator_name
@@ -27,6 +26,7 @@ from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
 from relax.utils.multimodal.stats import get_image_metric_inputs
 from relax.utils.timer import Timer
+from relax.utils.tracing.decorators import trace_transfer
 from relax.utils.types import RolloutBatch, Sample
 
 
@@ -190,6 +190,7 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     # via a declared hook, so the default token converter below is bypassed
     # (design doc 8.3). When unset the standard token path runs unchanged.
     custom_convert_path = args.custom_convert_samples_to_train_data_path
+    observation_fields = observation_data_fields(args)
     if custom_convert_path is not None:
         custom_convert_func = load_function(custom_convert_path)
         train_data = custom_convert_func(args, samples)
@@ -209,9 +210,9 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
                     if isinstance(log_probs, torch.Tensor)
                     else [torch.zeros(len(row), dtype=torch.bool) for row in log_probs]
                 )
-        if agentic_obs_enabled(args):
+        if "sample_export_ids" in observation_fields:
             # Output rows may be reordered/expanded. Missing observation IDs
-            # degrade to unknown, while both TQ columns must still be published.
+            # degrade to unknown, while the requested TQ columns must still be published.
             rows = (
                 int(train_data.batch_size[0])
                 if isinstance(train_data, TensorDict)
@@ -240,10 +241,11 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
             train_data["sample_export_ids"] = (
                 torch.tensor(ids, dtype=torch.int64) if isinstance(train_data, TensorDict) else ids
             )
-            encoded = encode_group_ids(groups)
-            train_data["agentic_group_ids"] = (
-                group_ids_to_tensor(encoded) if isinstance(train_data, TensorDict) else encoded
-            )
+            if "agentic_group_ids" in observation_fields:
+                encoded = encode_group_ids(groups)
+                train_data["agentic_group_ids"] = (
+                    group_ids_to_tensor(encoded) if isinstance(train_data, TensorDict) else encoded
+                )
         return train_data
 
     rewards = post_process_rewards(args, samples)
@@ -269,6 +271,27 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         "truncated": [1 if sample.status == Sample.Status.TRUNCATED else 0 for sample in samples],
         "sample_indices": sample_indices,
     }
+
+    if getattr(args, "use_rollout_sampling_replay", False):
+        for sample in samples:
+            mask = sample.rollout_sampling_mask
+            if mask is None:
+                raise ValueError(f"Sample {sample.index}: missing rollout_sampling_mask with sampling replay enabled")
+            if len(mask) != sample.response_length:
+                raise ValueError(f"Sample {sample.index}: sampling mask length must match response_length")
+            behavior_log_probs = np.asarray(sample.rollout_log_probs, dtype=np.float64)
+            if (
+                behavior_log_probs.shape != (len(mask),)
+                or not np.isfinite(behavior_log_probs).all()
+                or (behavior_log_probs > 1e-6).any()
+            ):
+                raise ValueError(f"Sample {sample.index}: expected one finite behavior logprob per response token")
+            singleton = np.diff(mask.offsets.numpy()) == 1
+            if not np.allclose(np.exp(behavior_log_probs[singleton]), 1.0, rtol=1e-5, atol=1e-5):
+                raise ValueError(f"Sample {sample.index}: singleton support must have unit behavior probability")
+        if not replay_data_manager.uses_references:
+            train_data["rollout_sampling_mask_ids"] = [sample.rollout_sampling_mask.ids for sample in samples]
+            train_data["rollout_sampling_mask_offsets"] = [sample.rollout_sampling_mask.offsets for sample in samples]
 
     # loss mask
     # TODO: compress the loss mask
@@ -322,7 +345,7 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         ]
 
     producer = replay_data_manager.register_producer(rollout_kinds(args))
-    train_data.update(producer.build_tq_fields(samples))
+    train_data.update(producer.build_tq_fields(samples, model_args=args))
 
     if args.use_rollout_indexer_replay:
         indexer_topk = [getattr(sample, "rollout_indexer_topk", None) for sample in samples]
@@ -355,12 +378,9 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
 
         produce_opd_transfer_data(args, samples, train_data)
 
-    if agentic_obs_enabled(args):
-        # The join key linking this row to its trajectory and stage records.
-        # Written only when observability is on, because the consumer-side field
-        # whitelist is gated on the same flag and a requested-but-absent column
-        # makes async_get_meta wait forever.
+    if "sample_export_ids" in observation_fields:
         train_data["sample_export_ids"] = [sample.sample_export_id for sample in samples]
+    if "agentic_group_ids" in observation_fields:
         train_data["agentic_group_ids"] = encode_group_ids([sample.agentic_group_id or "" for sample in samples])
 
     total_lengths = [len(t) for t in train_data["tokens"]]
@@ -446,8 +466,8 @@ def dict_to_tensordict(
         return TensorDict({}, batch_size=0 if batch_size is None else batch_size, device=device)
 
     def _nesting_depth(x):
-        if isinstance(x, list) and x:
-            return 1 + _nesting_depth(x[0])
+        if isinstance(x, list):
+            return 1 + (_nesting_depth(x[0]) if x else 0)
         return 0
 
     def _scalar_dtype(sample) -> Optional[torch.dtype]:
@@ -465,8 +485,13 @@ def dict_to_tensordict(
         return torch.tensor(lst, dtype=dtype, device=device)
 
     def _to_tensor_2d(lst):
-        dtype = _scalar_dtype(lst[0][0])
+        # Empty responses still need the same dtype as nonempty rows.
+        first_row = next((seq for seq in lst if seq), [])
+        dtype = _scalar_dtype(first_row[0]) if first_row else None
         tensors = [torch.tensor(seq, dtype=dtype, device=device) for seq in lst]
+        if dtype is None and first_row and any(not seq for seq in lst):
+            row_dtype = next(t.dtype for t in tensors if t.numel())
+            tensors = [t if t.numel() else t.to(row_dtype) for t in tensors]
         return torch.nested.as_nested_tensor(tensors, layout=torch.jagged)
 
     def _to_nested_tensor_from_tensor_list(lst):
@@ -521,7 +546,7 @@ def dict_to_tensordict(
             continue
 
         depth = _nesting_depth(value)
-        if depth == 0:  # empty list []
+        if not value:
             tensor = torch.empty(0)
         elif depth == 1:
             if key in MULTIMODAL_PAYLOAD_FIELDS:
@@ -578,6 +603,10 @@ def post_process_env(args, env):
 
     if "env_vars" not in env or not isinstance(env["env_vars"], dict):
         env["env_vars"] = {}
+
+    from relax.utils import tracing
+
+    env["env_vars"].update(tracing.get_runtime_envs())
 
     # Dynamic-batch streaming ends via the producer's is_last signal, not a
     # pre-allocated partition, so pre-allocate the minimum (1) and let it grow.
@@ -643,13 +672,6 @@ def post_process_env(args, env):
         if not var or var in env["env_vars"]:
             continue
         val = os.environ.get(var)
-        if var == "LD_LIBRARY_PATH":
-            # Ray Jobs gives the driver the original runtime environment.
-            # Keep the reference so each worker expands its own library path.
-            job_env = json.loads(os.environ.get(RAY_JOB_CONFIG_JSON_ENV_VAR, "{}")).get("runtime_env", {})
-            job_path = job_env.get("env_vars", {}).get(var, "")
-            if "${LD_LIBRARY_PATH}" in job_path:
-                val = job_path
         if val is not None:
             env["env_vars"][var] = val
 
@@ -745,6 +767,13 @@ async def put_rollout_batch(
     """Attach replay holds before sending samples and sampler metadata to
     TQ."""
     if batch is None:
+        if replay_data_manager.uses_references and getattr(args, "use_rollout_sampling_replay", False):
+            producer = replay_data_manager.register_producer({"sampling"})
+            from relax.utils.async_utils import finish_before_cancellation
+
+            await finish_before_cancellation(
+                asyncio.to_thread(producer.publish_sampling_batch, samples), "publish-sampling"
+            )
         batch = convert_samples_to_train_data(args, samples)
     custom_meta = build_rollout_custom_meta(batch)
     if args.save_debug_rollout_data and replay_data_manager.uses_references:
@@ -771,6 +800,7 @@ async def put_rollout_batch(
         await write()
 
 
+@trace_transfer(samples_arg="batch_samples", partition_arg="rollout_id")
 async def transfer_batch_to_data_system(
     args: Namespace,
     batch_samples: List,

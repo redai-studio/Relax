@@ -33,7 +33,7 @@ The ActorFwd runs a background loop that:
 
 ## HTTP Endpoints
 
-<SwaggerUI specUrl="/Relax/openapi/actor_fwd.json" />
+<SwaggerUI specUrl="/openapi/actor_fwd.json" />
 
 ## Source
 

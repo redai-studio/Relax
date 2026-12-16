@@ -31,14 +31,6 @@ class RequestKind(str, Enum):
     PROTECTED = "protected"
 
 
-# Zero-valued SGLang accounting shape merged across interrupted IR attempts.
-# Keys are part of exported metadata and therefore must track backend schema.
-_EMPTY_SPEC_DELTA = {
-    "spec_accept_token_num": 0,
-    "spec_draft_token_num": 0,
-    "spec_verify_ct": 0,
-    "completion_token_num": 0,
-}
 # Zero-valued prefix-cache accounting shape accumulated across resumptions.
 _EMPTY_PREFIX_CACHE_DELTA = {
     "cached_tokens": 0,
@@ -46,7 +38,26 @@ _EMPTY_PREFIX_CACHE_DELTA = {
 }
 
 
-RoutingReplay = np.ndarray | tuple[MoERouteSpan, ...]
+@dataclass(frozen=True)
+class ReplaySkip:
+    """An accepted segment whose capture cannot be trusted for replay.
+
+    Unlike a legitimate zero-row capture (history length one before any token
+    is generated), this marker is sticky across resumed attempts and lineage.
+    """
+
+    layers: int
+    topk: int
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (0, self.layers, self.topk)
+
+    def as_array(self) -> np.ndarray:
+        return np.empty(self.shape, dtype=np.int32)
+
+
+RoutingReplay = np.ndarray | tuple[MoERouteSpan, ...] | ReplaySkip
 
 
 def merge_routed_experts(
@@ -54,9 +65,18 @@ def merge_routed_experts(
 ) -> RoutingReplay | None:
     """Preserve routes of accepted tokens across resumed attempts and turns."""
     if isinstance(previous, tuple) or isinstance(incoming, tuple):
-        if isinstance(previous, np.ndarray) or isinstance(incoming, np.ndarray):
+        if isinstance(previous, (np.ndarray, ReplaySkip)) or isinstance(incoming, (np.ndarray, ReplaySkip)):
             raise ValueError("Cannot mix inline and reference MoE replay in an Agentic session")
         return merge_route_spans(previous or (), incoming or (), expected_rows)
+    if isinstance(previous, ReplaySkip) or isinstance(incoming, ReplaySkip):
+        # Skip is sticky across resumed attempts and forest lineage: once any
+        # accepted segment lacks a complete capture, the whole sample must let
+        # the training-side controller recompute every row with its own top-k.
+        skipped = previous if isinstance(previous, ReplaySkip) else incoming
+        other = incoming if skipped is previous else previous
+        if isinstance(other, (np.ndarray, ReplaySkip)) and other.shape[1:] != skipped.shape[1:]:
+            raise ValueError("Routed experts skip marker changed shape")
+        return skipped
     if incoming is None:
         if previous is None:
             return None
@@ -433,7 +453,7 @@ class MsgNode:
     backend_audio_data_delta: list[str] = field(default_factory=list)
     backend_video_data_delta: list[str] = field(default_factory=list)
     weight_version_delta: list[str] = field(default_factory=list)
-    spec_delta: dict[str, int] = field(default_factory=lambda: dict(_EMPTY_SPEC_DELTA))
+    spec_generations: dict[str, Sample.SpecInfo] = field(default_factory=dict)
     prefix_cache_delta: dict[str, int] = field(default_factory=lambda: dict(_EMPTY_PREFIX_CACHE_DELTA))
     tools: list[dict[str, Any]] | None = None
     chat_template_kwargs: dict[str, Any] | None = None
@@ -443,6 +463,7 @@ class MsgNode:
     rollout_routed_experts: RoutingReplay | None = None
     rollout_mm_embedding_refs: dict[str, Any] | None = None
     export_metadata_patch: dict[str, Any] = field(default_factory=dict)
+    generation_prompt: str | None = None
 
 
 @dataclass(eq=False)
@@ -454,6 +475,7 @@ class InflightRequest:
     abort_count: int
     waiter: asyncio.Future[dict[str, Any]] = field(repr=False)
     wall_started_at: float
+    trace_headers: dict[str, str] | None = None
     runner_task: asyncio.Task[None] | None = field(default=None, repr=False)
     backend_started: bool = False
     backend_abort_task: asyncio.Task[None] | None = field(default=None, repr=False)
@@ -470,7 +492,7 @@ class InflightRequest:
     pending_topk_logprob_delta: list[np.ndarray] = field(default_factory=list)
     pending_topk_support_complete_delta: list[np.ndarray] = field(default_factory=list)
     pending_weight_version_delta: list[str] = field(default_factory=list)
-    pending_spec_delta: dict[str, int] = field(default_factory=lambda: dict(_EMPTY_SPEC_DELTA))
+    pending_spec_info: Sample.SpecInfo = field(default_factory=Sample.SpecInfo)
     pending_prefix_cache_delta: dict[str, int] = field(default_factory=lambda: dict(_EMPTY_PREFIX_CACHE_DELTA))
     pending_generation_elapsed_s: float = 0.0
     pending_status: str | None = None
@@ -675,6 +697,7 @@ class SessionForest:
         messages_delta: list[dict[str, Any]],
         train_token_delta: list[int],
         rollout_token_delta: list[int],
+        generation_prompt: str | None = None,
         multimodal_train_inputs_delta: dict[str, Any] | None = None,
         backend_image_data_delta: list[str] | None = None,
         backend_audio_data_delta: list[str] | None = None,
@@ -700,6 +723,7 @@ class SessionForest:
                 messages_delta=messages_delta,
                 train_token_delta=train_token_delta,
                 rollout_token_delta=rollout_token_delta,
+                generation_prompt=generation_prompt,
                 multimodal_train_inputs_delta=multimodal_train_inputs_delta,
                 backend_image_data_delta=backend_image_data_delta if backend_image_data_delta is not None else [],
                 backend_audio_data_delta=backend_audio_data_delta if backend_audio_data_delta is not None else [],
@@ -724,7 +748,8 @@ class SessionForest:
         topk_logprob_delta: np.ndarray | None = None,
         topk_support_complete_delta: np.ndarray | None = None,
         weight_version_delta: list[str] | None = None,
-        spec_delta: dict[str, int] | None = None,
+        request_id: str | None = None,
+        spec_info: Sample.SpecInfo | None = None,
         prefix_cache_delta: dict[str, int] | None = None,
         wall_elapsed_s: float = 0.0,
         generation_elapsed_s: float = 0.0,
@@ -749,7 +774,7 @@ class SessionForest:
             tools=None,
             chat_template_kwargs=None,
         )
-        return self._register_node(
+        node = self._register_node(
             MsgNode(
                 kind="resp",
                 state_hash=state_hash,
@@ -764,7 +789,6 @@ class SessionForest:
                 topk_logprob_delta=topk_logprob_delta,
                 topk_support_complete_delta=topk_support_complete_delta,
                 weight_version_delta=weight_version_delta if weight_version_delta is not None else [],
-                spec_delta=spec_delta if spec_delta is not None else dict(_EMPTY_SPEC_DELTA),
                 prefix_cache_delta=prefix_cache_delta
                 if prefix_cache_delta is not None
                 else dict(_EMPTY_PREFIX_CACHE_DELTA),
@@ -777,12 +801,16 @@ class SessionForest:
             )
         )
 
+        if request_id is not None and spec_info is not None:
+            node.spec_generations[request_id] = spec_info
+        return node
+
     @staticmethod
     def _agentic_trace_turn_from_node(node: MsgNode, turn_idx: int) -> dict[str, Any]:
         patch = copy.deepcopy(node.export_metadata_patch)
         patch_trace = patch.get(TRACE_KEY)
         events = merge_agentic_trace(None, patch_trace).get("events") if patch_trace is not None else None
-        return {
+        turn: dict[str, Any] = {
             "turn_idx": turn_idx,
             "resp_state_hash": node.state_hash,
             "parent_state_hash": node.parent_state_hash,
@@ -798,6 +826,9 @@ class SessionForest:
             "generation_elapsed_s": float(node.generation_elapsed_s),
             "events": copy.deepcopy(events) if isinstance(events, dict) else {},
         }
+        if patch.get("response_parser"):
+            turn["response_parser"] = patch["response_parser"]
+        return turn
 
     def build_sample(
         self,
@@ -824,7 +855,8 @@ class SessionForest:
         response_node_spans: list[list[int]] = []
         multimodal_train_inputs_buffer: list[dict[str, Any]] = []
         weight_versions: list[str] = []
-        spec_info = dict(_EMPTY_SPEC_DELTA)
+        spec_info = Sample.SpecInfo()
+        spec_generations = []
         prefix_cache_info = dict(_EMPTY_PREFIX_CACHE_DELTA)
         wall_elapsed_s = 0.0
         generation_elapsed_s = 0.0
@@ -857,7 +889,11 @@ class SessionForest:
                         coverage if coverage is not None else np.zeros(len(node.train_token_delta), dtype=bool)
                     )
                 weight_versions.extend(node.weight_version_delta)
-                spec_info = _sum_counter_dict(spec_info, node.spec_delta)
+                for request_id, counts in node.spec_generations.items():
+                    spec_info.merge(counts)
+                    spec_generations.append(
+                        {"session_id": self.session_id, "request_id": request_id, **counts.observed_counts()}
+                    )
                 prefix_cache_info = _sum_counter_dict(prefix_cache_info, node.prefix_cache_delta)
                 continue
             if idx == 0 or first_response_node is None:
@@ -923,7 +959,13 @@ class SessionForest:
             rollout_topk_token_ids=np.concatenate(topk_token_ids) if topk_token_ids else None,
             rollout_topk_log_probs=np.concatenate(topk_log_probs) if topk_log_probs else None,
             rollout_topk_support_complete=np.concatenate(topk_support_complete) if topk_support_complete else None,
-            rollout_routed_experts=routing.copy() if isinstance(routing, np.ndarray) else None,
+            rollout_routed_experts=(
+                routing.as_array()
+                if isinstance(routing, ReplaySkip)
+                else routing.copy()
+                if isinstance(routing, np.ndarray)
+                else None
+            ),
             rollout_replay_refs=replay_refs or None,
             abort_count=leaf.abort_count,
             status=status,
@@ -932,6 +974,7 @@ class SessionForest:
             session_id=self.session_id,
             non_generation_time=wall_elapsed_s - generation_elapsed_s,
         )
-        sample.spec_info = Sample.SpecInfo.from_dict(spec_info)
+        sample.spec_info = spec_info
+        sample.spec_generations = spec_generations
         sample.prefix_cache_info = Sample.PrefixCacheInfo.from_dict(prefix_cache_info)
         return sample

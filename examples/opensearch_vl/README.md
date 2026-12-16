@@ -13,6 +13,8 @@
 | Qwen3.5-35B-A3B            | [run-qwen3.5-35B-A3B-8xgpu.sh](scripts/run-qwen3.5-35B-A3B-8xgpu.sh)                       |
 | Qwen3.5-35B-A3B（冻结ViT） | [run-qwen3.5-35B-A3B-freeze-vit-8xgpu.sh](scripts/run-qwen3.5-35B-A3B-freeze-vit-8xgpu.sh) |
 | Qwen3.6-27B                | [run-qwen3.6-27B-8xgpu.sh](scripts/run-qwen3.6-27B-8xgpu.sh)                               |
+| [MiniMax-M3.1-Flash][m3]   | [run-minimax-m3.1-flash-64xgpu.sh](scripts/run-minimax-m3.1-flash-64xgpu.sh)（仅 SFT）     |
+| MiMo-V2.6-Pro              | [run-mimo-v2.6-pro-128xgpu.sh](scripts/run-mimo-v2.6-pro-128xgpu.sh)（仅 SFT）             |
 
 Qwen3.5-35B-A3B当前验证通过的配置冻结视觉主干，继续训练merger和语言部分；原全参配置出现视觉退化，详见[实验结果与修复对照](results/qwen3.5-35b-a3b.md)。
 
@@ -50,6 +52,8 @@ python3 examples/opensearch_vl/tools/prepare_data.py \
 
 ## 2. 训练
 
+### Qwen
+
 在已启动的 8 GPU Ray 环境中执行：
 
 ```bash
@@ -59,6 +63,18 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
 ```
 
 模型脚本会先审计数据，再进行完整轨迹 SFT。并行度、重算和 batch 参数可通过脚本支持的环境变量设置。默认每 200 步及最后一步保存 checkpoint，保留最近一份 native 和 HF 导出；最终 HF 权重位于 `${SAVE_DIR}/${EXP_NAME}/final-hf-<step>`。
+
+### MiMo-V2.6-Pro
+
+使用 16 台每台 8 卡的 Ray 集群。将 `HF_CHECKPOINT` 指向拆分 Q、K、V 投影的 MiMo-V2.6-Pro BF16 权重目录，设置 `RAY_ADDRESS` 为 GCS 地址，`RAY_DASHBOARD_ADDRESS` 为 Jobs HTTP 地址。使用第 1 步默认生成的 `train.jsonl`，保留原始工具调用文本。
+
+```bash
+EXP_NAME=mimo-pro-opensearch-vl-32k STEPS=50 \
+  bash examples/opensearch_vl/scripts/run-mimo-v2.6-pro-128xgpu.sh \
+    "$HF_CHECKPOINT" "$DATA_DIR/opensearch_vl/32k/train.jsonl" "$SAVE_DIR"
+```
+
+上例训练 50 步。省略 `STEPS` 时默认训练 1 个 epoch，每 50 步保存一次。该示例使用 32K 上下文，监督所有可训练的 assistant 轮次并忽略空思考块。它只提供 SFT 入口，以下 Qwen 评测命令不适用于该脚本。
 
 ## 3. 评测基座与 SFT 模型
 
@@ -130,3 +146,5 @@ bash "$SCRIPT" compare
 | Qwen3.6-27B          | SFT / 1 epoch         | 训练与评测完成 | 2026-11-10 20:26:42 | `6d31774a5b94` | 71.73 / 71.73 | [训练](https://swanlab.cn/@redai-studio/Relax-opensearch-vl/runs/0iblvpvo)                                                                                     | [详情](results/qwen3.6-27b.md)     |
 
 公开实现与协议差异见 [基准参考](benchmark-references.md)。新增模型时使用 [实验记录模板](templates/model-results.md)。
+
+[m3]: ../models/minimax-m3.1-flash/README.md

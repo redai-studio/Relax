@@ -18,7 +18,11 @@ def get_requires():
 
 
 extra_require = {
-    "test": [],
+    "tracing": [
+        "rl-lens[otel]>=0.2.2,<0.3.0",
+        "nemo-lens[sdk] @ git+https://github.com/NVIDIA-NeMo/Lens.git@b85578fc2b736a1804705e537001b5f45e9c715d"
+        " ; python_version >= '3.12'",
+    ],
     "gpu": [],
     "math": [],
     "vllm": [],

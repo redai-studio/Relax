@@ -1,0 +1,169 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+import hashlib
+import os
+import socket
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import torch
+
+
+SHARD_P2P_LOADER = "relax.backends.sglang.shard_p2p_loader.control"
+
+
+def ipc_namespace_id() -> str:
+    """Return Linux IPC namespace identifier (e.g. ``ipc:[4026531839]``), or
+    empty string on platforms without ``/proc/self/ns/ipc``."""
+    try:
+        return os.readlink("/proc/self/ns/ipc")
+    except OSError:
+        return ""
+
+
+def validate_worker_identity(endpoint: dict) -> None:
+    """Require an actual CUDA worker incarnation, not its Ray parent."""
+    required = {"boot_id", "hostname", "pid", "gpu_uuid", "device_index", "generation"}
+    allowed = required | {"ipc_ns"}
+    if (
+        not isinstance(endpoint, dict)
+        or not required.issubset(endpoint.keys())
+        or not set(endpoint).issubset(allowed)
+        or any(
+            not isinstance(endpoint[name], str) or not endpoint[name] for name in required - {"pid", "device_index"}
+        )
+        or ("ipc_ns" in endpoint and not isinstance(endpoint["ipc_ns"], str))
+        or type(endpoint["pid"]) is not int
+        or endpoint["pid"] <= 0
+        or type(endpoint["device_index"]) is not int
+        or endpoint["device_index"] < 0
+    ):
+        raise ValueError("Invalid CUDA worker identity")
+    try:
+        UUID(endpoint["boot_id"])
+    except ValueError as error:
+        raise ValueError("CUDA worker requires a physical host boot identity") from error
+
+
+def worker_identity(generation: str, device: torch.device) -> dict:
+    """Capture cold identity in the process owning the CUDA allocation.
+
+    CUDA ordinals and container hostnames are not physical placement evidence.
+    Linux boot identity distinguishes hosts, while UUID binds the device even
+    when CUDA_VISIBLE_DEVICES renumbers it. Do not cache this across restarts.
+    """
+    if device.type != "cuda" or device.index is None or device.index != torch.cuda.current_device():
+        raise ValueError("Worker identity requires its current CUDA device")
+    uuid = getattr(torch.cuda.get_device_properties(device), "uuid", None)
+    if uuid is None:
+        raise RuntimeError("CUDA device properties do not expose a device UUID")
+    result = dict(
+        boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        hostname=socket.gethostname(),
+        pid=os.getpid(),
+        gpu_uuid=str(uuid),
+        device_index=device.index,
+        generation=generation,
+    )
+    if ipc_ns := ipc_namespace_id():
+        result["ipc_ns"] = ipc_ns
+    validate_worker_identity(result)
+    return result
+
+
+def snapshot_digests(weights: dict[str, torch.Tensor]) -> dict[str, str]:
+    """Digest logical tensor bytes for cold source and receiver validation."""
+    return {
+        name: hashlib.sha256(
+            tensor.detach().contiguous().reshape(-1).view(torch.uint8).cpu().numpy().tobytes()
+        ).hexdigest()
+        for name, tensor in weights.items()
+    }
+
+
+def host_boot_id() -> str:
+    """Return Linux physical boot UUID, falling back to hostname-scoped UUID on
+    non-Linux CPU hosts."""
+    boot_path = Path("/proc/sys/kernel/random/boot_id")
+    if boot_path.is_file():
+        return boot_path.read_text().strip()
+    return str(UUID(bytes=hashlib.md5(socket.gethostname().encode()).digest()))
+
+
+def endpoint_identity_dict(device: torch.device, generation: str = "shard-p2p") -> dict:
+    """Return physical worker identity for CUDA workers, or deterministic host
+    identity on CPU."""
+    if device.type == "cuda":
+        return worker_identity(generation, device)
+    result = {
+        "boot_id": host_boot_id(),
+        "hostname": socket.gethostname(),
+        "pid": os.getpid(),
+        "gpu_uuid": f"cpu-{device.index or 0}",
+        "device_index": device.index or 0,
+        "generation": generation,
+    }
+    if ipc_ns := ipc_namespace_id():
+        result["ipc_ns"] = ipc_ns
+    return result
+
+
+IPC_DTYPES = {str(dtype): dtype for dtype in (torch.bfloat16, torch.uint8, torch.float8_e4m3fn, torch.float32)}
+
+
+def shard_p2p_admission_reason(
+    args: Any,
+    *,
+    lora_enabled: bool | None = None,
+    quantization_config: Any = None,
+    accelerator_type: Any = None,
+) -> str | None:
+    """Return None when Shard P2P weight sync is admitted, else a short
+    rejection reason."""
+    if not getattr(args, "use_shard_p2p_weight_sync", False):
+        return "disabled"
+    train_backend = getattr(args, "train_backend", None)
+    if train_backend is not None and train_backend != "megatron":
+        return f"unsupported train_backend={train_backend!r}"
+    if accelerator_type is None:
+        from relax.utils import device as device_utils
+
+        accelerator_type = device_utils.get_accelerator_type()
+    accel_val = getattr(accelerator_type, "value", str(accelerator_type))
+    if accel_val != "cuda":
+        return f"non-CUDA accelerator ({accel_val})"
+    if not (getattr(args, "colocate", False) or getattr(args, "fully_async", False) or getattr(args, "hybrid", False)):
+        return "non-colocate/non-async mode"
+    if getattr(args, "rollout_external", False):
+        return "rollout_external enabled"
+    mode = getattr(args, "megatron_to_hf_mode", None)
+    if mode != "bridge":
+        return f"megatron_to_hf_mode={mode!r}"
+    if lora_enabled is None:
+        lora_enabled = bool((getattr(args, "lora_rank", 0) or 0) > 0)
+    if lora_enabled:
+        return "LoRA enabled"
+    if quantization_config is None:
+        quantization_config = getattr(args, "quantization_config", None)
+    if quantization_config:
+        return "quantized weight sync enabled"
+    if getattr(args, "use_megatron_fsdp", False):
+        return "Megatron FSDP enabled"
+    if getattr(args, "sglang_speculative_algorithm", None):
+        return "speculative decoding enabled"
+    sglang_dp = max(
+        int(getattr(args, "sglang_dp_size", 1) or 1),
+        int(getattr(args, "sglang_data_parallel_size", 1) or 1),
+    )
+    enable_dp_attn = bool(getattr(args, "sglang_enable_dp_attention", False))
+    if sglang_dp > 1 and not enable_dp_attn:
+        return f"data parallelism without DP attention enabled (dp_size={sglang_dp})"
+    sglang_pp = max(
+        int(getattr(args, "sglang_pp_size", 1) or 1),
+        int(getattr(args, "sglang_pipeline_parallel_size", 1) or 1),
+    )
+    if enable_dp_attn and sglang_pp > 1:
+        return f"DP attention with pipeline parallelism enabled (pp_size={sglang_pp})"
+    if getattr(args, "enable_mtp_training", False):
+        return "MTP training enabled"
+    return None

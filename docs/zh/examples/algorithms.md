@@ -114,6 +114,52 @@ bash scripts/entrypoint/ray-job.sh \
 
 ---
 
+## Sampling Replay
+
+启用 top-k 或 top-p 后，rollout 只从截断后保留的候选集合中采样。如果训练时仍按全词表归一化，即使两端的 logits 完全相同，同一个 token 的 logprob 也可能不同。
+
+Sampling Replay 沿用 [DeepSeek-V3.2](https://arxiv.org/abs/2512.02556) 的 *Keep Sampling Mask* 思路。SGLang 为每个 response token 记录截断后保留的候选 token ID（sampling mask）。Megatron 计算 Actor logprob 时，只在这些候选上归一化。如果只剩一个候选，该 token 的条件 logprob 为 `0`。GRPO 和 PPO 仍沿用各自的 advantage estimation 和 PPO-Clip 目标。
+
+### 配置
+
+在使用 Megatron `policy_loss` 的 GRPO 或 PPO 训练中，添加 `--use-rollout-sampling-replay` 启用 Sampling Replay。在线 rollout 的采样参数如下。
+
+| 参数 | 说明 |
+|------|------|
+| `--sglang-sampling-backend` | 设为 `pytorch`，让 SGLang 返回保留的候选 token ID 和对应的 rollout logprob |
+| `--rollout-top-k` | 必须为正整数。默认值 `-1` 关闭 top-k，不能用于 Sampling Replay |
+| `--rollout-top-p` | 取值范围为 `(0, 1]`，默认 `1.0` |
+| `--rollout-temperature` | 必须为有限数值且 `>= 1e-6`，默认 `1.0` |
+
+- 标准 SGLang rollout 支持纯文本和图像输入。对于图像输入，Relax 会校验 rollout 和训练端展开后的 prompt 是否一致。所有请求须使用相同的 top-k、top-p 和 temperature。
+- Sampling Replay 不能与 Score Centering 或 OPD 同时启用。
+- 暂不支持 Agentic rollout、自定义生成或数据转换函数、外部 rollout 引擎及 speculative decoding。
+
+### 诊断指标
+
+`train/train_rollout_logprob_abs_diff` 衡量同一 sampled token 的 Actor logprob 与 rollout logprob 之间的绝对差。OpenR1MM 的 R3 脚本默认开启 `--use-tis`，内置 TIS 还会记录 `train/mismatch_k3_kl`。若只想观察差异，单独开启 `--get-mismatch-metrics` 即可。已有配方若依赖 `--custom-tis-function-path` 返回的权重修正或拒绝采样掩码，需显式开启 `--use-tis`。
+
+对比 mismatch 指标时要注意归一化范围。Sampling Replay 的 Actor 和 rollout 都在同一个 sampling mask 上归一化，Score Centering 的 Actor 则按全词表归一化。
+
+### 快速开始
+
+[八卡 OpenR1MM 训练脚本](../../../scripts/training/multimodal/run-qwen35-35B-A3B-8xgpu-openr1mm-r3.sh) 已启用 GRPO 和 R3。在脚本的 `ray job submit` 前加入以下两行。
+
+```bash
+ROLLOUT_ARGS+=(--use-rollout-sampling-replay --rollout-top-k 64)
+SGLANG_ARGS+=(--sglang-sampling-backend pytorch)
+```
+
+从仓库根目录运行脚本。
+
+```bash
+bash scripts/training/multimodal/run-qwen35-35B-A3B-8xgpu-openr1mm-r3.sh
+```
+
+上例只使用 top-k 截断。若还要按 top-p 截断，在 `ROLLOUT_ARGS` 中追加 `--rollout-top-p 0.95`。[Replay Manager](../guide/replay-manager.md) 介绍了 reference 模式和 full 模式如何传递 sampling mask。
+
+---
+
 ## RLOO
 
 RLOO（REINFORCE Leave-One-Out）使用同一 prompt 的其他采样结果作为无偏基线。Relax 实现的是同步 RLOO，并采用不裁剪的 REINFORCE 策略损失，不使用 PPO ratio 或 clipping。
@@ -418,6 +464,7 @@ M2PO_ARGS=(
 | **PPO** | Critic value + GAE | PPO-Clip（硬裁剪） | 当前同步拓扑中禁用 |
 | **GRPO** | 组相对奖励 | PPO-Clip（硬裁剪） | 可选 KL loss |
 | **Score Centering** | 组内减均值，不除组标准差 | 中心化 score，可选内部 TIS/MIS | reward-side KL 禁用；可选直接 KL loss |
+| **Sampling Replay**（截断采样） | 沿用 GRPO / PPO | 仅在 sampling mask 内计算 Actor logprob | 沿用原配置 |
 | **REINFORCE++** | Token KL-to-go return + 全局 token 归一化 | PPO-Clip（硬裁剪） | shaped reward 中的 k1 KL |
 | **REINFORCE++-baseline** | Inclusive group mean + 全局 token 归一化 | PPO-Clip（硬裁剪） | 独立 k2 KL loss |
 | **CISPO** | 组相对奖励 | Stop-gradient 系数 | 推荐 KL loss |
@@ -425,6 +472,8 @@ M2PO_ARGS=(
 | **SAPO** | 组相对奖励 | Sigmoid 门控 | 温度控制 |
 | **M2PO** | 原始样本奖励广播到 token | 二阶矩自适应裁剪 | 可选 KL loss（大 staleness / off-policy 场景优先） |
 | **RLOO** | Leave-one-out 基线 | 非裁剪 REINFORCE | 可选 KL loss（同 GRPO） |
+
+截断采样时，可用 Sampling Replay 让 Actor 和 rollout 在相同的候选集合上计算 logprob。使用无截断的全词表采样（`--rollout-top-p 1.0 --rollout-top-k -1`）时，如需修正 score 漂移，可选用 Score Centering。两者都可以与 R3 搭配，重放 MoE 专家路由。
 
 ## 下一步
 

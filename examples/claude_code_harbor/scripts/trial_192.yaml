@@ -9,14 +9,16 @@ env:
   # Paths here are relative to this file. TP8: 8 Prefill + 8 Decode engines.
   SGLANG_CONFIG: ./pd-hicache-cpu-8p8d-tp8.yaml
 
-  # One update = 64 prompt groups x group_size 8 = GBS 512.
-  N_SAMPLES: 8
+  # One update = 64 prompt groups x group_size 16 = GBS 1024.
+  N_SAMPLES: 16
   ROLLOUT_BATCH_SIZE: 64
 
-  # 128 Runtime + 8 Prepare = 136 resident groups = 1088 logical Sessions.
+  # 80 Runtime + 4 Prepare = 84 resident groups = 1344 logical Sessions.
   # AGENTIC_CONCURRENCY defaults to their sum; do not duplicate it here.
-  AGENTIC_RUNTIME_GROUPS: 128
-  AGENTIC_PREPARE_GROUPS: 8
+  AGENTIC_RUNTIME_GROUPS: 80
+  AGENTIC_PREPARE_GROUPS: 4
+  # One SessionShard per GPU worker, with verified node coverage.
+  AGENTIC_SESSION_SHARD_COUNT: 24
   HARBOR_SESSION_CAPACITY_PER_NODE: 56
 
   # TQ shard count. R3 replay budget is fixed in the run script.

@@ -1034,6 +1034,7 @@ class StreamingDataset(BaseDataset):
 
         # Streaming-specific components
         self.source_split = source_split
+        self.record_source = record_source
         paths, row_slice = resolve_path_plan(path)
         if len(paths) == 1 and row_slice is None:
             self.reader = StreamingReader(paths[0], with_source=record_source)

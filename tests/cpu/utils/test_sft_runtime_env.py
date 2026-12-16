@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -136,6 +135,24 @@ def test_post_process_env_forwards_only_opted_in_bindings(monkeypatch):
     assert "LOCAL_RANK" not in env
 
 
+def test_post_process_env_propagates_sdk_configuration(monkeypatch):
+    from rl_lens import get_runtime_envs, initialize_run
+
+    monkeypatch.setenv("RL_LENS_RUN_ID", "previous-run")
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "both")
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "team=rl")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://localhost:4318/v1/traces")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-test=local")
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    initialize_run("env-bridge-run")
+    runtime_env = post_process_env(_make_args(), {"env_vars": {"EXISTING_ENV": "preserved"}})
+    assert runtime_env["env_vars"]["EXISTING_ENV"] == "preserved"
+    assert runtime_env["env_vars"]["RL_LENS_RUN_ID"] == "env-bridge-run"
+    for key, value in get_runtime_envs().items():
+        assert runtime_env["env_vars"][key] == value
+
+
 def test_post_process_env_propagates_kernel_cache_session(monkeypatch):
     monkeypatch.setenv("RELAX_KERNEL_CACHE_DIR", "/shared/cache")
     monkeypatch.setenv("RELAX_KERNEL_CACHE_LOCAL_DIR", "/local/cache")
@@ -188,19 +205,6 @@ def test_post_process_env_tokenizer_passthrough(monkeypatch, configured, expecte
     assert env["TOKENIZERS_PARALLELISM"] == expected
     assert env["OMP_NUM_THREADS"] == "1"
     assert env["RELAX_PROCESSOR_POOL_SIZE"] == "96"
-
-
-def test_post_process_env_preserves_ray_job_library_path_reference(monkeypatch):
-    monkeypatch.setenv("RELAX_PROPAGATE_ENV_VARS", "LD_LIBRARY_PATH")
-    monkeypatch.setenv("LD_LIBRARY_PATH", "/head/cuda/compat:/head/torch")
-    monkeypatch.setenv(
-        "RAY_JOB_CONFIG_JSON_ENV_VAR",
-        json.dumps({"runtime_env": {"env_vars": {"LD_LIBRARY_PATH": "${LD_LIBRARY_PATH}"}}}),
-    )
-    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
-
-    runtime_env = post_process_env(_make_args(), {"env_vars": {}})
-    assert runtime_env["env_vars"]["LD_LIBRARY_PATH"] == "${LD_LIBRARY_PATH}"
 
 
 @pytest.mark.parametrize("driver_value", [None, "false"])

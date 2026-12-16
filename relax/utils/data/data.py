@@ -72,6 +72,7 @@ class Dataset(BaseDataset):
 
         # Load all samples into memory
         self.source_split = source_split
+        self.record_source = record_source
         origin_samples = []
         for data in read_file(path, with_source=record_source):
             sample = self._process_data(data)
