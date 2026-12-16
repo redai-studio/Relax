@@ -3315,8 +3315,6 @@ def _s3_model_download_disabled() -> bool:
 
 def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     _reject_removed_slime_router_flags(sys.argv[1:])
-    if any(token.split("=", 1)[0] == "--eval-reward-num-workers" for token in sys.argv[1:]):
-        raise ValueError("--eval-reward-num-workers has been removed. Use --async-eval-reward-num-workers.")
     if any(token.split("=", 1)[0] == "--sft-objective" for token in sys.argv[1:]):
         raise ValueError("--sft-objective has been removed; select the training objective with --loss-type instead.")
 
@@ -4321,8 +4319,6 @@ def apply_custom_config_overrides(args) -> None:
         data = yaml.safe_load(f) or {}
     if "sft_objective" in data:
         raise ValueError("sft_objective has been removed; select the training objective with --loss-type instead.")
-    if "eval_reward_num_workers" in data:
-        raise ValueError("eval_reward_num_workers has been removed. Use async_eval_reward_num_workers in the YAML.")
     for k, v in data.items():
         if k == "async_eval_reward_num_workers" and v is not None and (type(v) is not int or v < 1):
             raise ValueError(f"{k} in --custom-config-path must be a positive integer or null, got {v!r}.")
