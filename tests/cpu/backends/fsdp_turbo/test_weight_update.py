@@ -10,7 +10,8 @@ sizing counting the cast bytes, not the master bytes), frozen parameters
 dropped only when every rank agrees, and PLE tables never entering the dense
 stream - plus the fused-expert name contract, the offload retention gate that
 keeps the frozen-weight skip off unless the engines provably keep their weights
-across offload cycles, and the per-stream timing accumulator.
+across offload cycles, the per-slot expert packet routing, the pre-gather
+preparation-error exchange, and the per-stream timing accumulator.
 """
 
 from __future__ import annotations
@@ -295,3 +296,77 @@ def test_dense_rounds_skip_frozen_weights_while_the_engine_retains_them():
     round2 = _dense_round(updater)
 
     assert [name for chunk in round2 for name, _ in chunk] == ["layers.self_attn.q_proj.weight"]
+
+
+def test_expert_packets_fan_out_to_every_slot_when_train_ep_shards():
+    # Two-GPU layout with train EP=2 and engine TP=2/EP=1: every worker
+    # deserializes only its own slot and needs every expert, so both EP
+    # groups' per-slot buckets must reach both slots. Bucket-major routing
+    # (the old assembly) delivers rank r's bucket only to slot r and leaves
+    # the other half of each worker's experts stale.
+    rank0 = [["r0.b0.s0", "r0.b0.s1"], ["r0.b1.s0", "r0.b1.s1"]]
+    rank1 = [["r1.b0.s0", "r1.b0.s1"]]
+
+    packets, keepalive = wu._assemble_per_rank_packets([rank0, rank1], True, torch.device("cpu"))
+
+    assert packets == [
+        ["r0.b0.s0", "r0.b0.s1"],
+        ["r0.b1.s0", "r0.b1.s1"],
+        ["r1.b0.s0", "r1.b0.s1"],
+    ]
+    for slot in range(2):
+        received = [packet[slot] for packet in packets]
+        assert any(name.startswith("r0.") for name in received)
+        assert any(name.startswith("r1.") for name in received)
+    assert keepalive == []
+
+
+def test_expert_packets_keep_per_slot_routing_for_identical_replicas():
+    # Train EP=1: every rank contributes identical full-expert buckets, so
+    # each slot's stream already covers the whole expert set and bucket-major
+    # routing stays correct without the fan-out volume.
+    rank0 = ["r0.b0", "r0.b1"]
+    rank1 = ["r1.b0", "r1.b1"]
+
+    packets, keepalive = wu._assemble_per_rank_packets([rank0, rank1], False, torch.device("cpu"))
+
+    assert packets == [["r0.b0", "r1.b0"], ["r0.b1", "r1.b1"]]
+    assert keepalive == []
+
+
+def test_per_rank_packets_pad_short_slots_with_live_empty_buckets():
+    # A rank that contributed no bucket in this window still occupies a
+    # packet slot; the padding must be an empty serialized bucket whose
+    # storage stays alive for the slower schedulers that rebuild it.
+    rank0 = ["r0.b0", "r0.b1"]
+    rank1 = []
+
+    packets, keepalive = wu._assemble_per_rank_packets([rank0, rank1], False, torch.device("cpu"))
+
+    assert [packet[0] for packet in packets] == ["r0.b0", "r0.b1"]
+    assert packets[0][1] is packets[1][1]  # one empty padding blob, reused
+    assert keepalive and keepalive[0]["flattened_tensor"].dtype == torch.uint8
+
+
+def test_preparation_error_exchange_raises_when_any_rank_failed(monkeypatch):
+    # A single-rank pinned-allocation or serialization failure must reach
+    # every rank of the IPC group as the same RuntimeError, so all of them
+    # leave the collective path together and the unified error check reports
+    # the cause; passing None everywhere keeps the stream flowing.
+    exchanged = {}
+    world = [None, None]
+
+    def fake_all_gather_object(gather_list, obj, group=None):
+        exchanged[obj] = True
+        gather_list[:] = world
+
+    monkeypatch.setattr(wu.dist, "all_gather_object", fake_all_gather_object)
+    monkeypatch.setattr(wu.dist, "get_world_size", lambda group=None: len(world))
+    group = object()
+
+    wu._exchange_preparation_errors(None, group)
+    assert exchanged == {None: True}
+
+    world[1] = "RuntimeError: pin memory alloc failed"
+    with pytest.raises(RuntimeError, match="pin memory alloc failed"):
+        wu._exchange_preparation_errors(None, group)

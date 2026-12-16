@@ -15,9 +15,11 @@ storage, so only per-rank streams keep device IPC.
 Fused expert tensors always take the per-expert stream: instead of
 ``full_tensor()`` (which materializes every expert of a layer), only the
 EFS-dim shards are gathered, and this rank's EP group of experts is streamed
-as HF per-expert names. Every engine receives the union of all EP groups that
-way (EFS replicas deduplicate idempotately through SGLang's per-expert
-loader), so no fused-name full-tensor expert sync path exists.
+as HF per-expert names. Engine workers deserialize only their own packet
+slot, so with train EP > 1 every EP group's buckets fan out to all slots;
+the engine-side per-expert filter drops non-owned experts idempotately
+(same as the identical EFS-replica buckets of train EP=1). No fused-name
+full-tensor expert sync path exists.
 """
 
 from __future__ import annotations
@@ -126,6 +128,7 @@ class _ExpertShardInfo(NamedTuple):
     ep_dim: int  # mesh dimension holding the Shard(dim=0) placement
     num_local: int  # experts owned per EP group
     gid_start: int  # first global expert id of this rank's EP group
+    ep_size: int  # mesh size of the EP dimension (train-side expert sharding)
 
 
 def _expert_shard_info(tensor: DTensor) -> _ExpertShardInfo | None:
@@ -151,7 +154,7 @@ def _expert_shard_info(tensor: DTensor) -> _ExpertShardInfo | None:
     if num_experts % ep_size:
         return None
     num_local = num_experts // ep_size
-    return _ExpertShardInfo(ep_dim=ep_dim, num_local=num_local, gid_start=coord[ep_dim] * num_local)
+    return _ExpertShardInfo(ep_dim=ep_dim, num_local=num_local, gid_start=coord[ep_dim] * num_local, ep_size=ep_size)
 
 
 def _unshard_expert_group(tensor: DTensor) -> torch.Tensor:
@@ -183,6 +186,67 @@ def _serialize_payload(tensor_data: dict) -> str:
         return MultiprocessingSerializer.serialize(tensor_data, output_str=True)
     finally:
         torch.multiprocessing.set_sharing_strategy(prev_strategy)
+
+
+def _exchange_preparation_errors(error: str | None, group: dist.ProcessGroup) -> None:
+    """Share per-rank payload preparation failures before the next collective.
+
+    A rank whose pinned allocation or serialization raised would otherwise skip
+    the gather its IPC group is already waiting inside; the group then
+    deadlocks against the failed rank's next collectives until timeout, and the
+    original error never reaches the other training processes. Exchanging the
+    failures first keeps every rank on the same collective path and lets the
+    unified error check report the cause everywhere.
+    """
+    errors = [None] * dist.get_world_size(group)
+    dist.all_gather_object(errors, error, group=group)
+    if any(message is not None for message in errors):
+        raise RuntimeError(f"Weight payload preparation failed: {errors}")
+
+
+def _assemble_per_rank_packets(
+    serialized_named_tensors: list[list[Any]] | None,
+    broadcast: bool,
+    device: torch.device,
+) -> tuple[list[list[Any]], list[dict]]:
+    """Assemble engine packets from the gathered per-rank serialized buckets.
+
+    SGLang workers deserialize only their own packet slot
+    (``deserialize_own_rank`` at ``tp_size * pp_rank + tp_rank``), so slot
+    coverage must match each worker's weight ownership. ``broadcast`` fans
+    every gathered bucket out to all slots - required for train EP > 1, where
+    a slot holding a single EP group leaves that worker's other experts stale
+    whenever the engine's expert partition differs from the training EP
+    layout (e.g. train EP=2 with engine TP=2/EP=1: both workers need every
+    expert; the engine-side per-expert filter drops non-owned experts
+    idempotately, exactly like the identical EFS-replica buckets of train
+    EP=1). Bucket-major routing keeps the legacy per-slot alignment for
+    identical replicas, where every slot already carries the full set.
+    """
+    if not serialized_named_tensors:
+        return [], []
+    if broadcast:
+        return [per_slot_copies for tensors in serialized_named_tensors for per_slot_copies in tensors], []
+    packets: list[list[Any]] = []
+    keepalive: list[dict] = []
+    num_buckets = max((len(tensors) for tensors in serialized_named_tensors), default=0)
+    empty_serialized_tensor = None
+    for bucket_index in range(num_buckets):
+        serialized_for_bucket = []
+        for tensors in serialized_named_tensors:
+            if bucket_index < len(tensors):
+                serialized_for_bucket.append(tensors[bucket_index])
+                continue
+            if empty_serialized_tensor is None:
+                empty_data = {
+                    "flattened_tensor": torch.empty(0, dtype=torch.uint8, device=None if _SYNC_CPU_SHM else device),
+                    "metadata": [],
+                }
+                keepalive.append(empty_data)
+                empty_serialized_tensor = _serialize_payload(empty_data)
+            serialized_for_bucket.append(empty_serialized_tensor)
+        packets.append(serialized_for_bucket)
+    return packets, keepalive
 
 
 # SGLang engine parameter dtypes accepted by --sglang-dtype.
@@ -434,6 +498,7 @@ class FSDPTurboUpdateWeight:
         self._ipc_engine: ActorHandle | None = None
         self.rollout_engines: list[ActorHandle] = []
         self._expert_sync_mode_local: bool | None = None
+        self._expert_slot_broadcast_local: bool | None = None
 
     # ------------------------------------------------------------------
     # Engine connection
@@ -501,6 +566,7 @@ class FSDPTurboUpdateWeight:
                 self._ipc_engine = engine
                 self._ple_tp_size = engine_gpu_counts[index] // self.args.sglang_pp_size
         self._expert_sync_mode_local = None
+        self._expert_slot_broadcast_local = None
 
     # ------------------------------------------------------------------
     # Weight sync
@@ -571,6 +637,40 @@ class FSDPTurboUpdateWeight:
             )
             logger.info(f"[fsdp_turbo] expert sync mode: {mode} ({detail})")
         return has_expert_stream
+
+    def _resolve_expert_slot_broadcast(self) -> bool:
+        """Whether the per-expert stream must fan every bucket out to all
+        packet slots.
+
+        Engine workers deserialize only their own slot
+        (``deserialize_own_rank``), so with train EP > 1 a slot carrying one
+        EP group leaves every other expert of that worker stale unless the
+        engine's expert partition happens to align with the training EP
+        layout slot by slot (e.g. train EP=2 with engine TP=2/EP=1: both
+        workers need every expert). Broadcasting reproduces the train-EP=1
+        slot state - every slot carries the full expert set - which the
+        engine-side per-expert filter already handles idempotately. The cost
+        is one serialization per slot per bucket for topologies that were
+        aligned; a future refinement can trim slots by querying the engine's
+        expert layout.
+
+        Cached until ``connect_rollout_engines`` resets it: the layout is
+        immutable for a fixed engine set.
+        """
+        if self._expert_slot_broadcast_local is not None:
+            return self._expert_slot_broadcast_local
+        broadcast = False
+        for raw_name, param in self.model.named_parameters():
+            tensor = param.detach()
+            if not (_is_fused_expert_param(_strip_turbo_param_prefix(raw_name)) and isinstance(tensor, DTensor)):
+                continue
+            info = _expert_shard_info(tensor)
+            broadcast = info is not None and info.ep_size > 1
+            break
+        self._expert_slot_broadcast_local = broadcast
+        if broadcast and dist.get_rank() == 0:
+            logger.info("[fsdp_turbo] expert stream: fanning every EP group's buckets out to all engine slots")
+        return broadcast
 
     def _skip_frozen_params(self) -> bool:
         """Whether the steady-state dense/expert streams may omit frozen
@@ -655,7 +755,10 @@ class FSDPTurboUpdateWeight:
 
         The dense stream keeps its double window; expert buckets stay small and
         wait for the engine ACK (plus the IPC group barrier that closes each
-        round) before the next EFS gather is issued.
+        round) before the next EFS gather is issued. With train EP > 1 the
+        packets fan every bucket out to all engine slots
+        (``_resolve_expert_slot_broadcast``), so each worker's own-slot stream
+        covers every expert it owns.
         """
         num_chunks = 0
         for chunk in _iter_local_expert_chunks(
@@ -667,7 +770,9 @@ class FSDPTurboUpdateWeight:
         ):
             error = None
             try:
-                packets, payloads = self._prepare_chunk_for_engine(chunk, device, timings=timings, stage="expert")
+                packets, payloads = self._prepare_chunk_for_engine(
+                    chunk, device, timings=timings, stage="expert", broadcast=self._resolve_expert_slot_broadcast()
+                )
             except Exception as exc:
                 packets, payloads = [], []
                 error = f"expert chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
@@ -849,6 +954,7 @@ class FSDPTurboUpdateWeight:
         replicated: bool = False,
         timings: dict[str, float] | None = None,
         stage: str = "dense",
+        broadcast: bool = False,
     ) -> tuple[list[list[str]], list[dict]]:
         """Collect per-rank IPC handles and keep their backing storage alive.
 
@@ -861,12 +967,22 @@ class FSDPTurboUpdateWeight:
         their own device payloads. Each packet slot still gets its own
         serialization call: file_system segments carry one manager refcount
         per serialize, and every slot's rebuild consumes one.
+
+        ``broadcast`` (train EP > 1 expert stream) serializes every bucket
+        once per slot and fans it out to all of them at assembly; see
+        ``_assemble_per_rank_packets`` and ``_resolve_expert_slot_broadcast``.
+
+        Preparation failures - pinned allocation on a replicated source,
+        serialization on any rank - are exchanged across the IPC group
+        before the gather so no rank strands its peers inside a collective
+        with the original error unreported.
         """
         if self._ipc_engine is None or self._ipc_gather_group is None:
             return [], []
 
         gather_src = self._ipc_gather_src
         is_src = gather_src == dist.get_rank()
+        group_size = dist.get_world_size(self._ipc_gather_group)
 
         serialized_tensors = []
         # Serialized handles reference this memory; keep it alive until the
@@ -875,50 +991,98 @@ class FSDPTurboUpdateWeight:
         # Replicated streams serialize per slot at packet assembly; collect the
         # per-bucket payloads until then.
         payload_datas: list[dict] = []
-        if not replicated or is_src:
-            if getattr(FlattenedTensorBucket, "supports_multi_dtypes", False):
-                serialized_by_dtype: dict[Any, list[tuple[str, torch.Tensor]]] = (
-                    {"dtype": hf_named_tensors} if hf_named_tensors else {}
-                )
-            else:
-                serialized_by_dtype = {}
-                for name, tensor in hf_named_tensors:
-                    serialized_by_dtype.setdefault(tensor.dtype, []).append((name, tensor))
+        preparation_error = None
+        try:
+            if not replicated or is_src:
+                if getattr(FlattenedTensorBucket, "supports_multi_dtypes", False):
+                    serialized_by_dtype: dict[Any, list[tuple[str, torch.Tensor]]] = (
+                        {"dtype": hf_named_tensors} if hf_named_tensors else {}
+                    )
+                else:
+                    serialized_by_dtype = {}
+                    for name, tensor in hf_named_tensors:
+                        serialized_by_dtype.setdefault(tensor.dtype, []).append((name, tensor))
 
-            for named_tensors in serialized_by_dtype.values():
-                with _wsync_stage(timings, f"{stage}_flatten_s"):
-                    bucket = FlattenedTensorBucket(named_tensors=named_tensors)
-                    flat = bucket.get_flattened_tensor()
-                if replicated or _SYNC_CPU_SHM:
-                    # Replicated packets hand one serialization to every engine
-                    # slot, and a NPU IPC handle opened by multiple slots never
-                    # releases the sender's storage (rank 0 accumulates the
-                    # flattened buckets every round). Route replicated streams
-                    # through host /dev/shm instead - file-backed sharing has
-                    # no IPC lifetime - and let the engine H2D-copy it.
-                    # Copy into a pinned host buffer: CANN's pageable D2H
-                    # crawl (~30MB/s measured, ~200s for a 6GB stream) while
-                    # pinned destinations ride the DMA fast path. Per-rank
-                    # streams keep NPU IPC.
-                    with _wsync_stage(timings, f"{stage}_cpu_s"):
-                        host = torch.empty(flat.shape, dtype=flat.dtype, pin_memory=True)
-                        host.copy_(flat)
-                        flat = host
-                tensor_data = {"flattened_tensor": flat, "metadata": bucket.get_metadata()}
-                long_live_tensors.append(tensor_data)
-                if replicated:
-                    # Serialize once per slot at packet assembly instead of
-                    # here; see the replicated branch below.
-                    payload_datas.append(tensor_data)
-                    continue
+                for named_tensors in serialized_by_dtype.values():
+                    with _wsync_stage(timings, f"{stage}_flatten_s"):
+                        bucket = FlattenedTensorBucket(named_tensors=named_tensors)
+                        flat = bucket.get_flattened_tensor()
+                    if replicated or _SYNC_CPU_SHM:
+                        # Replicated packets hand one serialization to every engine
+                        # slot, and a NPU IPC handle opened by multiple slots never
+                        # releases the sender's storage (rank 0 accumulates the
+                        # flattened buckets every round). Route replicated streams
+                        # through host /dev/shm instead - file-backed sharing has
+                        # no IPC lifetime - and let the engine H2D-copy it.
+                        # Copy into a pinned host buffer: CANN's pageable D2H
+                        # crawl (~30MB/s measured, ~200s for a 6GB stream) while
+                        # pinned destinations ride the DMA fast path. Per-rank
+                        # streams keep NPU IPC.
+                        with _wsync_stage(timings, f"{stage}_cpu_s"):
+                            host = torch.empty(flat.shape, dtype=flat.dtype, pin_memory=True)
+                            host.copy_(flat)
+                            flat = host
+                    tensor_data = {"flattened_tensor": flat, "metadata": bucket.get_metadata()}
+                    long_live_tensors.append(tensor_data)
+                    if replicated:
+                        # Serialize once per slot at packet assembly instead of
+                        # here; see the replicated branch below.
+                        payload_datas.append(tensor_data)
+                        continue
+                    if broadcast:
+                        # One serialization per slot: workers deserialize only
+                        # their own slot, so each slot needs its own segment,
+                        # and per-slot serialization also balances the
+                        # torch_shm_manager refcount (see the replicated
+                        # branch below).
+                        with _wsync_stage(timings, f"{stage}_serialize_s"):
+                            serialized_tensors.append([_serialize_payload(tensor_data) for _ in range(group_size)])
+                        if timings is not None:
+                            timings[f"{stage}_serialized_mb"] = (
+                                timings.get(f"{stage}_serialized_mb", 0.0)
+                                + sum(len(payload) for payload in serialized_tensors[-1]) / 1e6
+                            )
+                        continue
+                    with _wsync_stage(timings, f"{stage}_serialize_s"):
+                        serialized_tensors.append(_serialize_payload(tensor_data))
+                    if timings is not None:
+                        timings[f"{stage}_serialized_mb"] = (
+                            timings.get(f"{stage}_serialized_mb", 0.0) + len(serialized_tensors[-1]) / 1e6
+                        )
+        except Exception as exc:
+            preparation_error = f"{type(exc).__name__}: {exc}"
+        _exchange_preparation_errors(preparation_error, self._ipc_gather_group)
+
+        if replicated:
+            # Every gather slot would carry an identical empty list (only the
+            # source prepares payloads), so the gather moves nothing. Skip it;
+            # the per-chunk ACK barrier and the unified error check pace the
+            # group instead.
+            if not is_src:
+                return [], []
+            # Every rank holds the same full-tensor chunk, but each packet
+            # slot still needs its own serialization. A file_system
+            # shared-memory segment carries one torch_shm_manager refcount
+            # for the producer plus one per serialize() call, while every
+            # engine slot rebuild (decrement) consumes one; reusing a
+            # single serialization across slots drives the count to zero
+            # after the second rebuild, letting the manager unlink the
+            # segment while slower schedulers still need to open it -
+            # they crash with "unable to open shared memory object ...
+            # No such file or directory" (16-machine run, chunk 4 of
+            # weight-sync v14). Serializing per slot balances the count
+            # even though the serialized bytes are identical.
+            packets: list[list[str]] = []
+            for tensor_data in payload_datas:
                 with _wsync_stage(timings, f"{stage}_serialize_s"):
-                    serialized_tensors.append(_serialize_payload(tensor_data))
+                    packets.append([_serialize_payload(tensor_data) for _ in range(group_size)])
                 if timings is not None:
                     timings[f"{stage}_serialized_mb"] = (
-                        timings.get(f"{stage}_serialized_mb", 0.0) + len(serialized_tensors[-1]) / 1e6
+                        timings.get(f"{stage}_serialized_mb", 0.0) + sum(len(payload) for payload in packets[-1]) / 1e6
                     )
+            return packets, long_live_tensors
 
-        serialized_named_tensors = [None] * dist.get_world_size(self._ipc_gather_group) if is_src else None
+        serialized_named_tensors = [None] * group_size if is_src else None
         with _wsync_stage(timings, f"{stage}_gather_s"):
             dist.gather_object(
                 serialized_tensors,
@@ -929,48 +1093,9 @@ class FSDPTurboUpdateWeight:
 
         packets: list[list[str]] = []
         if is_src:
-            if replicated:
-                # Every rank holds the same full-tensor chunk, but each packet
-                # slot still needs its own serialization. A file_system
-                # shared-memory segment carries one torch_shm_manager refcount
-                # for the producer plus one per serialize() call, while every
-                # engine slot rebuild (decrement) consumes one; reusing a
-                # single serialization across slots drives the count to zero
-                # after the second rebuild, letting the manager unlink the
-                # segment while slower schedulers still need to open it -
-                # they crash with "unable to open shared memory object ...
-                # No such file or directory" (16-machine run, chunk 4 of
-                # weight-sync v14). Serializing per slot balances the count
-                # even though the serialized bytes are identical.
-                group_size = dist.get_world_size(self._ipc_gather_group)
-                for tensor_data in payload_datas:
-                    with _wsync_stage(timings, f"{stage}_serialize_s"):
-                        packets.append([_serialize_payload(tensor_data) for _ in range(group_size)])
-                    if timings is not None:
-                        timings[f"{stage}_serialized_mb"] = (
-                            timings.get(f"{stage}_serialized_mb", 0.0)
-                            + sum(len(payload) for payload in packets[-1]) / 1e6
-                        )
-                return packets, long_live_tensors
-            num_buckets = max((len(tensors) for tensors in serialized_named_tensors), default=0)
-            empty_serialized_tensor = None
-            for bucket_index in range(num_buckets):
-                serialized_for_bucket = []
-                for tensors in serialized_named_tensors:
-                    if bucket_index < len(tensors):
-                        serialized_for_bucket.append(tensors[bucket_index])
-                        continue
-                    if empty_serialized_tensor is None:
-                        empty_data = {
-                            "flattened_tensor": torch.empty(
-                                0, dtype=torch.uint8, device=None if _SYNC_CPU_SHM else device
-                            ),
-                            "metadata": [],
-                        }
-                        long_live_tensors.append(empty_data)
-                        empty_serialized_tensor = _serialize_payload(empty_data)
-                    serialized_for_bucket.append(empty_serialized_tensor)
-                packets.append(serialized_for_bucket)
+            assembled_packets, keepalive = _assemble_per_rank_packets(serialized_named_tensors, broadcast, device)
+            packets = assembled_packets
+            long_live_tensors.extend(keepalive)
         return packets, long_live_tensors
 
     def _submit_chunk_to_engine(self, packets: list[list[str]]) -> list[ObjectRef]:

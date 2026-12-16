@@ -1400,10 +1400,17 @@ class RolloutManager(ReloadableMixin):
 
     async def _begin_generation(self) -> None:
         task = getattr(self, "_kv_onload_task", None)
-        if task is not None and not task.done():
+        if task is not None:
             # A fire-and-forget KV onload from weight sync may still be
-            # draining; generation must not touch engines before it lands.
+            # draining - or may have already finished with an exception.
+            # Generation must not touch engines before it lands, so always
+            # await the task: a done() check would skip straight past a
+            # failed onload and send requests to an un-restored engine. The
+            # reference is only cleared after a successful await; a failed
+            # task stays so every later generate/eval re-raises its original
+            # error instead of silently resuming.
             await task
+            self._kv_onload_task = None
         with self._engine_lifecycle_lock:
             if getattr(self, "_lora_configuring", False) or getattr(self, "_lora_configuration_failed", False):
                 raise RuntimeError("LoRA configuration is incomplete")
