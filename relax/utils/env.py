@@ -360,7 +360,7 @@ class Envs(metaclass=_EnvsMeta):
 
     # V4.1 Engram file mappings. Locking requires enough host RAM and memlock allowance.
     RELAX_DSV41_ENGRAM_TABLE_MODE = _EngramTableModeProperty(
-        "RELAX_DSV41_ENGRAM_TABLE_MODE", str, "mlock", propagate=True
+        "RELAX_DSV41_ENGRAM_TABLE_MODE", str, "mmap", propagate=True
     )
 
     # ------------- DeepSeek-V4 MXFP4 QAT -------------

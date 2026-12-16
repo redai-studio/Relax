@@ -155,14 +155,32 @@ def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
     branch = torch.randn(7, 2, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     inputs = matrix, residual, weights, branch
     result = PostMix.apply(*inputs)
-    mixed = torch.einsum("sbij,sbid->sbjd", matrix, residual.float().unflatten(-1, (4, width)))
-    expected = (mixed + weights.unsqueeze(-1) * branch.float().unsqueeze(2)).flatten(-2).bfloat16()
     grad = torch.randn(7, 2, 4 * width + 32, device="cuda", dtype=torch.bfloat16)[..., : 4 * width]
-    torch.testing.assert_close(result, expected, rtol=0, atol=0)
-    actual_grads = torch.autograd.grad(result, inputs, grad)
-    expected_grads = torch.autograd.grad(expected, inputs, grad)
-    for actual, reference in zip(actual_grads, expected_grads, strict=True):
-        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+    def reference(values: tuple[torch.Tensor, ...], dy: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        # Keep the independent eager equation and its gradients in FP32 until comparison.
+        m, x, w, b = (value.detach().float().requires_grad_() for value in values)
+        mixed = torch.einsum("sbij,sbid->sbjd", m, x.unflatten(-1, (4, width)))
+        out = (mixed + w.unsqueeze(-1) * b.unsqueeze(2)).flatten(-2)
+        return (out.detach(), *torch.autograd.grad(out, (m, x, w, b), dy.float()))
+
+    actual = (result, *torch.autograd.grad(result, inputs, grad))
+    expected = reference(inputs, grad)
+    # With absolute inputs the same equation gives the sum of absolute products,
+    # even where cancellation makes the signed result close to zero.
+    scales = reference(tuple(value.detach().abs() for value in inputs), grad.abs())
+    names = ("output", "grad_matrix", "grad_residual", "grad_weights", "grad_branch")
+    for name, value, target, scale in zip(names, actual, expected, scales, strict=True):
+        if name in ("grad_matrix", "grad_weights"):
+            _close(value, target, name, atol=2e-6, rtol=2e-5)
+            continue
+        # Each path has at most five FP32 roundings per term. With unit roundoff
+        # u = eps/2, the combined error factor 2 * (5u / (1 - 5u)) is below 6 eps.
+        error = 6 * torch.finfo(torch.float32).eps * scale
+        lower, upper = (target - error).bfloat16(), (target + error).bfloat16()
+        assert value.dtype == torch.bfloat16 and value.shape == target.shape, name
+        outside = ~((value >= lower) & (value <= upper))
+        assert not outside.any(), f"{name}: {outside.sum().item()} values outside the BF16 rounding interval"
 
 
 def _gate_reference(x: torch.Tensor, kv: torch.Tensor, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:

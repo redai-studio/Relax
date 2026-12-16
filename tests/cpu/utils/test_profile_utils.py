@@ -77,6 +77,21 @@ def test_train_profiler_without_rank_filter_preserves_legacy_behavior(monkeypatc
     get_rank.assert_not_called()
 
 
+def test_train_output_dir_does_not_redirect_other_profilers(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    args = Namespace(
+        tb_experiment_name="run",
+        profile_output_dir="train-only",
+        memory_snapshot_dir=None,
+        memory_snapshot_path="memory.pickle",
+        sglang_profile_output_dir=None,
+    )
+    assert profile_utils._get_train_trace_dir(args) == "train-only"
+    snapshot = profile_utils._BaseMemoryProfiler(args)
+    assert snapshot._path_dump.parent.as_posix() == "traces/run/memory_snapshot"
+    assert profile_utils._get_sglang_trace_dir(args) == "traces/run/sglang_trace"
+
+
 def _python_stack_probe_leaf(tensor):
     return tensor.sin().square()
 

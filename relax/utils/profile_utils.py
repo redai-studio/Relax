@@ -133,7 +133,7 @@ def _profile_simple_loop(iterator, args, name):
 
 
 def _get_trace_base_dir(args):
-    """Return the base directory for all profiler outputs.
+    """Return the default base directory shared by the profilers.
 
     Uses ``./traces/<tb_experiment_name>`` as the default location. Falls back
     to ``./traces/<timestamp>`` when ``--tb-experiment-name`` is not set.
@@ -143,7 +143,7 @@ def _get_trace_base_dir(args):
         from datetime import datetime
 
         task_name = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return os.path.join(args.profile_output_dir or "traces", task_name)
+    return os.path.join("traces", task_name)
 
 
 def _get_train_trace_dir(args):

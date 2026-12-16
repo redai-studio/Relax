@@ -108,7 +108,11 @@ def _prepare_table_pages(mapped: np.memmap, mode: str) -> None:
         libc = ctypes.CDLL(None, use_errno=True)
         if libc.mlock(ctypes.c_void_p(mapped.ctypes.data), ctypes.c_size_t(mapped.nbytes)) != 0:
             error = ctypes.get_errno()
-            raise OSError(error, f"Engram mlock failed for {mapped.nbytes} bytes: {os.strerror(error)}")
+            raise OSError(
+                error,
+                f"Engram mlock failed for {mapped.nbytes} bytes: {os.strerror(error)}. "
+                "Check available RAM and the memlock limit, or set RELAX_DSV41_ENGRAM_TABLE_MODE to preload or mmap.",
+            )
 
 
 def _mmap_rows(
@@ -120,7 +124,7 @@ def _mmap_rows(
     *,
     expected_rows: int,
     expected_dtypes: tuple[str, ...],
-    table_mode: str = "mmap",
+    table_mode: str,
 ) -> torch.Tensor:
     """Read-only byte view of a safetensors row shard, without materializing
     the table.

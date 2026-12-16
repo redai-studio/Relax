@@ -206,8 +206,15 @@ def _config(ratios: list[int], cp_size: int, tp_size: int = 1, sequence_parallel
 
 @requires_e4m3
 def test_packed_attention_matches_independent_samples_and_gradients(tmp_path: Path) -> None:
-    """Real packed attention vs separate BSHD samples, including empty CP
-    ranks."""
+    """Compare packed attention with independent BSHD samples, also under
+    torchrun."""
+    rank = int(os.environ.get("LOCAL_RANK", 0))
+    world = int(os.environ.get("WORLD_SIZE", 1))
+    init_method = (tmp_path / "rendezvous").as_uri() if world == 1 else "env://"
+    _check_packed_attention(rank, world, init_method, (37, 158), 256)
+
+
+def _check_packed_attention(rank: int, world: int, init_method: str, lengths: tuple[int, int], total: int) -> None:
     import torch.distributed as dist
     from megatron.core import parallel_state
     from megatron.core.process_groups_config import ProcessGroupCollection
@@ -218,20 +225,17 @@ def test_packed_attention_matches_independent_samples_and_gradients(tmp_path: Pa
     from relax.models.deepseekv41.runtime import V41Runtime
     from relax.models.deepseekv41.thd.layout import ThdLayout
 
-    rank = int(os.environ.get("LOCAL_RANK", 0))
-    world = int(os.environ.get("WORLD_SIZE", 1))
     if world not in (1, 2, 4):
         raise ValueError("The THD attention regression expects one, two or four GPUs.")
     torch.cuda.set_device(rank)
-    if world == 1:
-        dist.init_process_group("nccl", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1)
-    else:
-        dist.init_process_group("nccl", timeout=timedelta(seconds=180))
+    # Spawned CP workers do not inherit the pytest fixture.
+    torch.backends.cuda.matmul.allow_tf32 = False
+    dist.init_process_group(
+        "nccl", init_method=init_method, rank=rank, world_size=world, timeout=timedelta(seconds=180)
+    )
     parallel_state.initialize_model_parallel(context_parallel_size=world)
     tp, group = parallel_state.get_tensor_model_parallel_group(), dist.group.WORLD
     try:
-        # The second sample crosses the CP boundary; the physical tail carries no loss.
-        lengths, total = (37, 158), 256
         torch.manual_seed(331)
         model_parallel_cuda_manual_seed(331)
         ratios = [0, 2, 1, 1, 1]
