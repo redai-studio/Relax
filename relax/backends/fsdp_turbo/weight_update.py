@@ -108,16 +108,21 @@ def _engine_retains_weights_across_offload(args: Namespace) -> bool:
     weights CPU backup. ``_compute_server_args`` force-enables that backup for
     ``--qwen-ple-skip-frozen-sync`` and for LoRA adapter mode (base weights are
     pushed exactly once there), and the ``--sglang-*`` ServerArgs mirror passes
-    ``--sglang-enable-weights-cpu-backup`` straight through. A ``--sglang-config``
-    YAML can also enable the backup, but the training side cannot see those
-    overrides: without one of the confirmations above the frozen-weight skips
-    must stay off so every round re-sends the tensors the offload dropped.
+    ``--sglang-enable-weights-cpu-backup`` straight through. ``--sglang-config``
+    overrides apply after all of those and can flip the backup off for any
+    engine group - the ``--qwen-ple-skip-frozen-sync`` path being the
+    exception, whose startup guard rejects such an override - so a YAML's
+    presence means retention cannot be confirmed. Without one of the
+    confirmations above the frozen-weight skips must stay off so every round
+    re-sends the tensors the offload dropped.
     """
-    if not getattr(args, "offload_rollout", False):
+    if not args.offload_rollout:
         return True
-    if getattr(args, "qwen_ple_skip_frozen_sync", False):
+    if args.qwen_ple_skip_frozen_sync:
         return True
-    if getattr(args, "lora_adapter_mode", False) and getattr(args, "lora_rank", 0):
+    if args.sglang_config:
+        return False
+    if args.lora_adapter_mode and args.lora_rank:
         return True
     return bool(getattr(args, "sglang_enable_weights_cpu_backup", False))
 

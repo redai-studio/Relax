@@ -1099,10 +1099,14 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self.weight_updater.update_weights()
         # Warm KV and graph regions for the next generate round.
         if self.args.offload_rollout and dist.get_rank() == 0:
-            # Fire-and-forget: KV onload drains in the rollout actor while
-            # this rank moves on; generate/eval join it via _begin_generation
-            # (SFT predict joins via onload_kv).
-            self.rollout_manager.start_kv_onload.remote()
+            # The KV onload itself stays fire-and-forget: it drains in the
+            # rollout actor while this rank moves on, and generate/eval join it
+            # via _begin_generation (SFT predict joins via onload_kv). Only
+            # the registration RPC is awaited: Ray does not order calls across
+            # senders, so a generate/eval entering _begin_generation before
+            # this call is delivered would see no task and run against
+            # un-restored engines.
+            ray.get(self.rollout_manager.start_kv_onload.remote())
         if os.getenv("RELAX_FSDPTURBO_WEIGHT_SWITCH_MEMORY") == "1":
             # Steady-state residency after the switch: what each train rank keeps
             # on the device during the engine generate phase. The peak log only

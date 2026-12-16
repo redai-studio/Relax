@@ -186,6 +186,7 @@ def _retention_args(**overrides):
         lora_adapter_mode=False,
         lora_rank=0,
         sglang_enable_weights_cpu_backup=False,
+        sglang_config=None,
     )
     for key, value in overrides.items():
         setattr(args, key, value)
@@ -202,6 +203,9 @@ def _retention_args(**overrides):
         ({"offload_rollout": True, "lora_adapter_mode": True, "lora_rank": 8}, True),
         ({"offload_rollout": True, "lora_adapter_mode": True}, False),
         ({"offload_rollout": True, "lora_rank": 8}, False),
+        ({"offload_rollout": True, "sglang_enable_weights_cpu_backup": True, "sglang_config": "engines.yaml"}, False),
+        ({"offload_rollout": True, "lora_adapter_mode": True, "lora_rank": 8, "sglang_config": "engines.yaml"}, False),
+        ({"offload_rollout": True, "qwen_ple_skip_frozen_sync": True, "sglang_config": "engines.yaml"}, True),
     ],
     ids=[
         "no-offload",
@@ -211,12 +215,18 @@ def _retention_args(**overrides):
         "lora-adapter-mode-forces-backup",
         "adapter-mode-without-lora",
         "lora-without-adapter-mode",
+        "yaml-overrides-after-cli-mirror",
+        "yaml-overrides-lora-mode-forcing",
+        "yaml-guarded-by-skip-frozen-sync",
     ],
 )
 def test_engine_retains_weights_across_offload_matrix(overrides, expected):
     # A wrong True makes the streams skip frozen tensors that the offload
     # dropped (generation then reads un-restored weights); a wrong False
-    # only wastes bandwidth re-sending them.
+    # only wastes bandwidth re-sending them. --sglang-config overrides apply
+    # after the CLI mirror and the LoRA-mode forcing, so a YAML's presence
+    # cannot be confirmed - except on the --qwen-ple-skip-frozen-sync path,
+    # where the engine config's startup guard rejects a backup-off override.
     assert wu._engine_retains_weights_across_offload(_retention_args(**overrides)) is expected
 
 
