@@ -172,6 +172,26 @@ def test_dcs_weight_bucket_selects_only_registered_nextn_drafts(monkeypatch):
             assert "selector" not in payload
 
 
+def test_direct_rollout_control_keeps_credentials_out_of_topology(monkeypatch):
+    cls = device_direct.RolloutEngine.__ray_metadata__.modified_class
+    node = {"ip": "127.0.0.1", "port": 30001}
+    headers = {"Authorization": "Bearer unit-test"}
+    engine = cls(0, node, headers, api_key="unit-test-client")
+    get = Mock()
+    monkeypatch.setattr(device_direct.requests, "get", get)
+    engine.get_server_info()
+    get.assert_called_once_with(
+        "http://127.0.0.1:30001/get_server_info", timeout=10.0, headers={"Authorization": "Bearer unit-test-client"}
+    )
+    post = Mock()
+    monkeypatch.setattr(device_direct.requests, "post", post)
+    engine.make_request("/init_weights_update_group", {"group_name": "weights"})
+    post.assert_called_once_with(
+        "http://127.0.0.1:30001/init_weights_update_group", json={"group_name": "weights"}, headers=headers
+    )
+    assert engine.node_info == {"ip": "127.0.0.1", "port": 30001}
+
+
 @pytest.mark.parametrize("generate", [False, True])
 def test_rollout_health_can_probe_without_generating(monkeypatch, generate):
     cls = device_direct.RolloutEngine.__ray_metadata__.modified_class

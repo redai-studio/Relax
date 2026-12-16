@@ -374,6 +374,17 @@ class _SFTPrepackedDeviceIterator:
 class MegatronTrainRayActor(TrainRayActor):
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         super().set_rollout_manager(rollout_manager)
+        # DCS resolves the driver's key on the ranks that actually contact engines.
+        # Only standalone managers can own a key missing from the training args.
+        if (
+            self.args.fully_async
+            and not self.args.hybrid
+            and getattr(self.args, "_sglang_admin_key_ref", None) is None
+            and not getattr(self.args, "sglang_admin_api_key", None)
+        ):
+            self.checkpoint_engine_client.backend.rollout_admin_headers = ray.get(
+                rollout_manager.get_rollout_admin_headers.remote()
+            )
         config = ray.get(rollout_manager.get_lora_training_config.remote())
         self._managed_lora_publication = config is not None
         if config is not None:

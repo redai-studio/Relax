@@ -1,13 +1,6 @@
 # Native router support for R3 and PD DP-aware routing
 
-`v0.3.2-9daabcd-pd-dp-aware.patch` applies to the R3-capable
-[`zhuzilin/sgl-router` fork at `9daabcd801c861088d93b8ce8a2a831490ce4bee`](https://github.com/zhuzilin/sgl-router/tree/9daabcd801c861088d93b8ce8a2a831490ce4bee).
-Both CUDA Dockerfiles (`docker/Dockerfile` and `docker/Dockerfile.cu13`) build
-and install this patched router automatically. Use it together with Relax's
-SGLang v0.5.17 patch for the
-[1P1D attention-DP2 recipe](../../../examples/mini_swe_agent/README.md#train-with-cpu-caching).
-CPU cache itself also supports centralized deployment; it does not require PD
-separation or DP-aware routing.
+`v0.3.2-9daabcd-pd-dp-aware.patch` applies to the R3-capable [`zhuzilin/sgl-router` fork at `9daabcd801c861088d93b8ce8a2a831490ce4bee`](https://github.com/zhuzilin/sgl-router/tree/9daabcd801c861088d93b8ce8a2a831490ce4bee). Both CUDA Dockerfiles (`docker/Dockerfile` and `docker/Dockerfile.cu13`) build and install this router alongside Relax's patched SGLang v1.0.0 for the [1P1D attention-DP2 recipe](../../../examples/mini_swe_agent/README.md#train-with-cpu-caching). CPU caching also works with centralized deployment without PD separation or DP-aware routing.
 
 The patch keeps virtual worker identities and per-rank metrics, while sending
 HTTP requests and KV bootstrap to physical endpoints. It passes independent

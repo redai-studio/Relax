@@ -47,7 +47,10 @@ def wiring(monkeypatch):
 
 def test_lora_configuration_publishes_before_session_injection_and_disposes_in_order(wiring):
     manager, host, events, _agentic, _factory = wiring
+    admin_ref = manager.args._sglang_admin_key_ref = object()
+    host.start.remote = Mock(wraps=host.start.remote)
     assert manager.configure_lora_versions("artifact", [1]) is host
+    assert admin_ref in host.start.remote.call_args.args
     assert events == ["start", "publish", "sessions-bind"]
     assert manager.get_lora_version_runtime() is host
     with pytest.raises(RuntimeError, match="fixed engine pool"):
