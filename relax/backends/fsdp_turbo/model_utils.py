@@ -2108,7 +2108,9 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
 
     text_cfg = getattr(model_config, "text_config", model_config)
     vision_cfg = getattr(model_config, "vision_config", None)
-    ple_layer_ids = getattr(turbo_config.model, "ple_layer_ids", None)
+    ple_layer_ids = (
+        [] if getattr(args, "disable_qwen_ple", False) else getattr(turbo_config.model, "ple_layer_ids", None)
+    )
     if ple_layer_ids is not None:
         text_cfg.ple_layer_ids = list(ple_layer_ids)
         if not text_cfg.ple_layer_ids:

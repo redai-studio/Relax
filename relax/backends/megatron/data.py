@@ -469,7 +469,9 @@ def get_batch(
     """
 
     assert "tokens" in keys
-    use_sharded_ple = Envs.RELAX_QWEN38_PLE_SHARDED
+    ple_enabled = not getattr(get_args(), "disable_qwen_ple", False)
+    use_sharded_ple = ple_enabled and Envs.RELAX_QWEN38_PLE_SHARDED
+    use_ple_halo = ple_enabled and os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1"
     if use_sharded_ple:
         from megatron.core.transformer.per_layer_embedding import PerLayerEmbedding
 
@@ -550,7 +552,7 @@ def get_batch(
                 batch[key] = [torch.as_tensor(value, dtype=dtype, device=pack_device) for value in values]
 
     use_dynamic_context_parallel = getattr(get_args(), "dynamic_context_parallel", False)
-    if use_dynamic_context_parallel and os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1":
+    if use_dynamic_context_parallel and use_ple_halo:
         raise ValueError("Input-halo PLE does not support dynamic context parallelism")
     if use_dynamic_context_parallel and pack_device is not None and pack_device.type == "cpu":
         raise ValueError("CPU prepacking does not support dynamic context parallelism.")
@@ -573,7 +575,7 @@ def get_batch(
         cp_size = mpu.get_context_parallel_world_size()
         cp_rank = mpu.get_context_parallel_rank()
 
-    if allgather_cp and cp_size > 1 and os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1":
+    if allgather_cp and cp_size > 1 and use_ple_halo:
         raise ValueError("Input-halo PLE requires per-document zigzag packing, not allgather CP")
 
     tokens = batch["tokens"]
@@ -731,11 +733,7 @@ def get_batch(
             vlm_packed_seq_params.qsa_select_offsets_cpu = tuple(select_offsets)
             if Envs.RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE and not use_dynamic_context_parallel and not allgather_cp:
                 _prebuild_cp_route(vlm_packed_seq_params, select_offsets, cp_size, cp_rank, device)
-            if (
-                use_sharded_ple
-                or Envs.RELAX_QWEN38_QSA_CPU_LAYOUT
-                or os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1"
-            ):
+            if use_sharded_ple or Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or use_ple_halo:
                 bind_physical_layout(vlm_packed_seq_params, tuple(select_offsets))
             if qsa_stage2_enabled:
                 # Keep the attention/CP boundaries physical. Stage-2 QSA uses
@@ -849,7 +847,7 @@ def get_batch(
         packed_seq_params.qsa_select_offsets_cpu = tuple(select_offsets)
         if Envs.RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE and not use_dynamic_context_parallel and not allgather_cp:
             _prebuild_cp_route(packed_seq_params, select_offsets, cp_size, cp_rank, batch_device)
-        if use_sharded_ple or Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1":
+        if use_sharded_ple or Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or use_ple_halo:
             bind_physical_layout(packed_seq_params, tuple(select_offsets))
         if use_dynamic_context_parallel:
             packed_seq_params.local_cp_size = cp_size

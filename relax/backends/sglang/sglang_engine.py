@@ -830,6 +830,19 @@ class SGLangEngine(RayActor):
                     server_args_dict.get("json_model_override_args"),
                 )
 
+            if self.is_policy_engine and getattr(self.args, "disable_qwen_ple", False):
+                config_path = resolve_s3_model_metadata_to_shm(server_args_dict["model_path"], self.args)
+                config = PretrainedConfig.get_config_dict(config_path)[0]
+                overrides = json.loads(server_args_dict.get("json_model_override_args") or "{}")
+                text = overrides.setdefault("text_config", {}) if "text_config" in config else overrides
+                text.update(ple_layer_ids=[], number_of_conv_states=1)
+                server_args_dict["json_model_override_args"] = json.dumps(overrides)
+                server_args_dict["ple_offload_embedding"] = False
+                if server_args_dict["load_format"] in ("auto", "safetensors"):
+                    from relax.backends.sglang.qwen_ple_loader import QwenNoPLELoader
+
+                    server_args_dict["load_format"] = QwenNoPLELoader
+
         logger.info(f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}")
         if self.args.optimize_routing_replay:
             os.environ["RELAX_OPTIMIZE_ROUTING_REPLAY"] = "1"

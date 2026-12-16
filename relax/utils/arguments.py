@@ -1166,6 +1166,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             # update weight
             parser.add_argument(
+                "--disable-qwen-ple",
+                action="store_true",
+                help="Omit Qwen3.8/Qwen4 per-layer embeddings from training, rollout and weight loading. "
+                "Disables whole-checkpoint page-cache warmup.",
+            )
+            parser.add_argument(
                 "--qwen-ple-skip-frozen-sync",
                 action="store_true",
                 help="Skip frozen CPU PLE tables in Qwen3.8 and Qwen4 after the first successful full sync. "
@@ -4391,6 +4397,11 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
 
 
 def relax_validate_args(args):
+    if args.disable_qwen_ple:
+        # Whole-file warmup also reads PLE tensors sharing a shard with decoder weights.
+        args.warm_hf_checkpoint_page_cache = False
+        args.qwen_ple_skip_frozen_sync = False
+
     if args.qwen38_sft_mok_packing and (
         args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or args.custom_model_provider_path
     ):
