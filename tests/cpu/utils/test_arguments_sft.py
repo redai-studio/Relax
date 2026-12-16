@@ -16,6 +16,18 @@ from tests.cpu.utils.test_arguments_opd_teacher_colocate import (
 arguments_module = _arguments_module_fixture
 
 
+def test_sft_dp_swap_is_opt_in_and_excludes_wholepack(arguments_module, static_bshd_sft_args):
+    arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser)
+    parser = arguments_module.get_slime_extra_args_provider()(argparse.ArgumentParser())
+    assert parser.parse_args([]).sft_dp_balance_strategy == "kk"
+    args = static_bshd_sft_args
+    args.sft_dp_balance_strategy = parser.parse_args(["--sft-dp-balance-strategy", "kk_swap"]).sft_dp_balance_strategy
+    arguments_module.relax_validate_args(args)
+    args.sft_wholepack = True
+    with pytest.raises(ValueError, match="--sft-wholepack"):
+        arguments_module.relax_validate_args(args)
+
+
 def test_sft_reasoning_mask_is_opt_in(arguments_module):
     arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser)
     parser = arguments_module.get_slime_extra_args_provider()(argparse.ArgumentParser())

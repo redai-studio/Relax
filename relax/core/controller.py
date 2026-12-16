@@ -453,12 +453,16 @@ class Controller:
                     tp_size=self.config.tensor_model_parallel_size,
                     global_batch_size=self.config.global_batch_size,
                 )
+            elif self.config.sft_dp_balance_strategy == "kk_swap":
+                from relax.utils.data.sft_dp_balance import KkSwapSampler
+
+                sampler = KkSwapSampler(dp_size=dp_size)
             else:
                 sampler = SeqlenBalancedSampler(
                     n_samples_per_prompt=self.config.n_samples_per_prompt,
                     dp_size=dp_size,
                 )
-            logger.info(f"Using SeqlenBalancedSampler with dp_size={dp_size}")
+            logger.info(f"Using {type(sampler).__name__} with dp_size={dp_size}")
         elif getattr(self.config, "balance_data", False):
             sampler = IdentityWindowSampler(dp_size=dp_size, placement="balanced")
             logger.info(f"Using IdentityWindowSampler with balanced row placement, dp_size={dp_size}")
