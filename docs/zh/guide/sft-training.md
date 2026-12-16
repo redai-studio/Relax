@@ -42,7 +42,11 @@ bash scripts/training/sft/run-qwen4-35B-A3B-vl-lora-sft-8xgpu-activation-offload
 
 框架按各 rank 实测的锁页内存用量选择能放下的前几组，其余候选组走原有重计算。首次探测或序列变长时，已开始执行的组可能有部分激活留在 GPU。该预算只限制主机锁页内存，无法保证显存峰值。
 
-反向提前一层预取（包括从常驻尾层或回退重算层回到最后一个卸载层的边界），卸载的层省去整层重算。若模型使用 `MoEAlltoAllTokenDispatcher`，小块路由元数据 D2H 会通过映射锁页环形缓冲 kernel 绕开 copy engine，避免被在途激活卸载阻塞。若模型包含门控残差混合（`GatedResidualHyperConnection`）仍做局部重算，共享配置的 MTP 堆叠保留常驻计算图。当单步前反向计算/启动时间足以掩盖主机搬运时（`saved_bytes / forward_time < D2H_bandwidth`，例如稀疏 MoE 或高互联带宽平台），卸载可带来端到端提速；计算密度低的稠密小模型虽同样保持逐位数值一致并降低峰值显存，但会受限于 PCIe 带宽而慢于重计算。请勿叠加 FP8/FP4、CUDA Graph、FSDP 或其他激活卸载方式。建议先短跑，对照常驻训练检查参数更新和步时。
+反向提前一层预取，从常驻层或回退重算层进入最后一个卸载层时也会触发。使用 `MoEAlltoAllTokenDispatcher` 时，小块路由元数据可通过映射的锁页缓冲区绕开拷贝引擎。门控残差混合仍做局部重算，与解码器共享配置的 MTP 堆叠保留常驻计算图。
+
+八卡样例默认使用固定形状的 QSA 池化，可设置 `RELAX_QWEN38_QSA_CPU_LAYOUT=0` 关闭。样例使用 8 个线程并行注册锁页内存。若已设置 `PYTORCH_ALLOC_CONF` 或 `PYTORCH_CUDA_ALLOC_CONF`，则沿用已有配置。
+
+扩大训练规模前，建议用同一批样本对比常驻、全重算和卸载。保持并行方式与优化器更新一致，逐步核对有效 token 数和补齐后的 token 数。检查梯度、参数更新和所有 rank 的峰值分配显存，分开比较首步和稳态步时。即使预取及时完成，打包和搬运仍有开销。请勿与 FP8/FP4、CUDA Graph、FSDP 或其他激活卸载方式叠加。
 
 ## MiMo-V2.6-Pro BF16 SFT
 
