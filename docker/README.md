@@ -26,8 +26,7 @@ We publish two types of Docker images for Relax:
 
 Run these commands from the repository root. Set `REGISTRY` to your registry and optional namespace; `IMAGE_REPOSITORY` defaults to `relax`.
 
-For CUDA 12.9 on Hopper, build the local base `sglang:v1.0.0-cu129` before building Relax.
-To use the same base from a registry, set `BASE_IMAGE` to its published reference. [CUDA 12.9 build recipe](CUDA-129.md)
+On Hopper, the CUDA 12.9 build defaults to `ghcr.io/redai-studio/relaxrl:sglang-v1.0.0-cu129`. To use a local build, follow the [CUDA 12.9 build recipe](CUDA-129.md) and set `BASE_IMAGE=sglang:v1.0.0-cu129`.
 
 ```bash
 export REGISTRY=ghcr.io/redai-studio

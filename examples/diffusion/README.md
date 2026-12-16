@@ -49,7 +49,7 @@ Set `ADAPTER_MODE=0` only when validating merge-mode sync itself.
 
 The CUDA images use SGLang v1.0.0 and one combined patch.
 
-- `docker/Dockerfile` starts from `sglang:v1.0.0-cu129`.
+- `docker/Dockerfile` defaults to `ghcr.io/redai-studio/relaxrl:sglang-v1.0.0-cu129`. Set `BASE_IMAGE` to override it.
 - `docker/patch/latest/sglang.patch` points to the canonical patch for that image
   (`docker/patch/sglang/v1.0.0.patch`).
 - The same patch carries the standard text-RL SRT changes and the

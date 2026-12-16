@@ -20,3 +20,7 @@ cupy-cuda12x==13.6.0
 tifffile==2024.8.30
 huggingface-hub==1.33.0
 pillow==11.3.0
+# SGLang v1 diffusion server and Mooncake PD transport on CUDA 12.
+addict==2.4.0
+cache-dit==1.5.1
+mooncake-transfer-engine==0.3.14
