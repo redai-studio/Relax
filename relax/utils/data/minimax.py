@@ -82,9 +82,9 @@ def visible_content_token_spans(
     token_ids: list[int],
     *,
     chat_template_kwargs: dict[str, Any] | None = None,
+    generation_prompt: str | None = None,
 ) -> list[tuple[int, int]] | None:
     """Return half-open visible prose intervals on sampled MiniMax IDs."""
-    del chat_template_kwargs
     if not token_ids:
         return []
     get_vocab = getattr(tokenizer, "get_added_vocab", None)
@@ -101,14 +101,26 @@ def visible_content_token_spans(
     def decode(ids: list[int]) -> str:
         return tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
 
-    if think_close in token_ids[:end]:
-        close = token_ids.index(think_close, 0, end)
-        if think_open not in token_ids[:close] and not decode(token_ids[:close]).strip():
-            start = close + 1
-    if think_open in token_ids[start:end]:
-        if think_close not in token_ids[start:end]:
+    if generation_prompt is not None:
+        last_open = generation_prompt.rfind("<mm:think>")
+        last_close = generation_prompt.rfind("</mm:think>")
+        prefilled_think_open = last_open > last_close
+    else:
+        prefilled_think_open = (chat_template_kwargs or {}).get("thinking_mode") == "enabled"
+
+    if prefilled_think_open:
+        if think_close not in token_ids[:end]:
             return []
-        start = token_ids.index(think_close, start, end) + 1
+        start = token_ids.index(think_close, 0, end) + 1
+    else:
+        if think_close in token_ids[:end]:
+            close = token_ids.index(think_close, 0, end)
+            if think_open not in token_ids[:close] and not decode(token_ids[:close]).strip():
+                start = close + 1
+        if think_open in token_ids[start:end]:
+            if think_close not in token_ids[start:end]:
+                return []
+            start = token_ids.index(think_close, start, end) + 1
 
     spans: list[tuple[int, int]] = []
     in_tool = False

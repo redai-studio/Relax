@@ -283,7 +283,7 @@ def test_order_tool_result_messages_and_glm53_helpers(monkeypatch: pytest.Monkey
             return ("r", text)
 
     fake_mod = ModuleType("sglang.srt.parser.reasoning_parser")
-    fake_mod.ReasoningParser = _LegacyReasoningParser  # type: ignore[attr-defined]
+    monkeypatch.setattr(fake_mod, "ReasoningParser", _LegacyReasoningParser, raising=False)
     monkeypatch.setitem(sys.modules, "sglang.srt.parser.reasoning_parser", fake_mod)
     args = SimpleNamespace(agentic_reasoning_parser="glm45", agentic_tool_call_parser=None)
     _decode_response_payload(
@@ -339,16 +339,16 @@ def test_glm53_sglang_launch_adapter_and_kpool_cap(tmp_path: Path, monkeypatch: 
     assert os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] == "user.mm.pkg"
 
     dsa = ModuleType("megatron.core.transformer.experimental_attention_variant.dsa")
-    dsa._KPOOL_SCORE_CHUNK_BYTES = 2 * 1024**3  # type: ignore[attr-defined]
+    monkeypatch.setattr(dsa, "_KPOOL_SCORE_CHUNK_BYTES", 2 * 1024**3, raising=False)
     monkeypatch.setitem(sys.modules, "megatron.core.transformer.experimental_attention_variant.dsa", dsa)
     parent = sys.modules.get("megatron.core.transformer.experimental_attention_variant")
     if parent is not None:
         monkeypatch.setattr(parent, "dsa", dsa, raising=False)
     limit_indexer_workspace()
-    assert dsa._KPOOL_SCORE_CHUNK_BYTES == 128 * 1024**2
-    dsa._KPOOL_SCORE_CHUNK_BYTES = 16 * 1024**2
+    assert getattr(dsa, "_KPOOL_SCORE_CHUNK_BYTES") == 128 * 1024**2
+    monkeypatch.setattr(dsa, "_KPOOL_SCORE_CHUNK_BYTES", 16 * 1024**2, raising=False)
     limit_indexer_workspace()
-    assert dsa._KPOOL_SCORE_CHUNK_BYTES == 16 * 1024**2
+    assert getattr(dsa, "_KPOOL_SCORE_CHUNK_BYTES") == 16 * 1024**2
 
 
 def test_glm53_vision_checkpointing_preserves_gradients() -> None:
@@ -484,6 +484,37 @@ def test_visible_content_token_spans_and_trace_export() -> None:
         (["<think>", "same"], []),
     ):
         assert mimo.visible_content_token_spans(mimo_tok, mimo_tok.convert_tokens_to_ids(pieces)) == expected
+    assert mimo.visible_content_token_spans(
+        mimo_tok,
+        mimo_tok.convert_tokens_to_ids(["answer", "<|im_end|>"]),
+        chat_template_kwargs={"enable_thinking": False},
+    ) == [(0, 1)]
+    assert mimo.visible_content_token_spans(
+        mimo_tok,
+        mimo_tok.convert_tokens_to_ids(["answer", "<tool_call>", "tool"]),
+        generation_prompt="assistant\n<think></think>\n",
+    ) == [(0, 1)]
+    assert mimo.visible_content_token_spans(
+        mimo_tok,
+        mimo_tok.convert_tokens_to_ids(["answer"]),
+        generation_prompt="assistant\n",
+    ) == [(0, 1)]
+    assert (
+        mimo.visible_content_token_spans(
+            mimo_tok,
+            mimo_tok.convert_tokens_to_ids(["same"]),
+            generation_prompt="assistant\n<think>\n",
+        )
+        == []
+    )
+    assert (
+        mimo.visible_content_token_spans(
+            mimo_tok,
+            mimo_tok.convert_tokens_to_ids(["<think>", "same"]),
+            generation_prompt="assistant\n",
+        )
+        == []
+    )
 
     mm_tok = _make_word_tokenizer(
         ["prefix", "answer", "tool", "after", " "],
@@ -513,6 +544,29 @@ def test_visible_content_token_spans_and_trace_export() -> None:
         mm_tok, mm_tok.convert_tokens_to_ids([" ", "</mm:think>", "answer"])
     ) == [(2, 3)]
     assert minimax.visible_content_token_spans(mm_tok, mm_tok.convert_tokens_to_ids(["<mm:think>", "prefix"])) == []
+    assert minimax.visible_content_token_spans(
+        mm_tok,
+        mm_tok.convert_tokens_to_ids(["prefix", "</mm:think>", "answer"]),
+        chat_template_kwargs={"thinking_mode": "enabled"},
+    ) == [(2, 3)]
+    assert (
+        minimax.visible_content_token_spans(
+            mm_tok,
+            mm_tok.convert_tokens_to_ids(["prefix"]),
+            chat_template_kwargs={"thinking_mode": "enabled"},
+        )
+        == []
+    )
+    assert minimax.visible_content_token_spans(
+        mm_tok,
+        mm_tok.convert_tokens_to_ids(["prefix", "</mm:think>", "answer"]),
+        generation_prompt="assistant\n<mm:think>",
+    ) == [(2, 3)]
+    assert minimax.visible_content_token_spans(
+        mm_tok,
+        mm_tok.convert_tokens_to_ids(["answer"]),
+        generation_prompt="assistant\n</mm:think>",
+    ) == [(0, 1)]
 
     forest = SessionForest.create_empty(session_id="s1", index=0, group_index=0)
     obs = forest.append_obs(

@@ -147,6 +147,7 @@ def visible_content_token_spans(
     token_ids: list[int],
     *,
     chat_template_kwargs: dict[str, Any] | None = None,
+    generation_prompt: str | None = None,
 ) -> list[tuple[int, int]] | None:
     """Return half-open visible ``response`` channel spans on sampled K3 IDs.
 
@@ -155,6 +156,7 @@ def visible_content_token_spans(
     channel is excluded. Returns ``None`` when ``thinking`` is not an explicit
     boolean in ``chat_template_kwargs``.
     """
+    del generation_prompt
     thinking = (chat_template_kwargs or {}).get("thinking")
     if type(thinking) is not bool:
         return None

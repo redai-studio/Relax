@@ -179,6 +179,7 @@ def test_kimi_k31_indexer_bf16_rounding_and_fp32_layernorm(dsa_module):
     torch.testing.assert_close(key, expected_key, atol=0, rtol=0)
     torch.testing.assert_close(query, F.linear(qr, indexer.wq_b.weight).unflatten(-1, (3, 4)), atol=0, rtol=0)
     assert all(not parameter.requires_grad for parameter in indexer.parameters())
+    assert indexer._kpool_gate_score is None
 
 
 def test_kimi_k31_absorbed_weight_accumulates_into_core_main_grad(dsa_module):
