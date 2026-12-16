@@ -56,7 +56,7 @@ index 30c8ee5..fec117c 100644
              declared_prefixes = getattr(type(self._model_bridge), "HF_EXPORT_IGNORED_SOURCE_PREFIXES", ())
              if not isinstance(declared_prefixes, tuple) or any(
 diff --git a/megatron/bridge/models/conversion/model_bridge.py b/megatron/bridge/models/conversion/model_bridge.py
-index 7d04b10..7cff8f6 100644
+index 7d04b10..4be7ed6 100644
 --- a/megatron/bridge/models/conversion/model_bridge.py
 +++ b/megatron/bridge/models/conversion/model_bridge.py
 @@ -1568,16 +1568,14 @@ class MegatronModelBridge(
@@ -84,16 +84,32 @@ index 7d04b10..7cff8f6 100644
 
      def _accumulate_grouped_export(
          self,
-@@ -1754,7 +1752,7 @@ class MegatronModelBridge(
+@@ -1754,7 +1752,23 @@ class MegatronModelBridge(
          _hf_import_cache: Dict[str, torch.Tensor] = {}
          for task in self._with_progress_tracking(hf_to_megatron_tasks, description):
              # None means megatron module not on current rank, skip if this task is not going to happen
 -            if task.megatron_module is None:
 +            if task is None or task.megatron_module is None:
++                continue
++            # Skip shared host replicas before shard I/O and FP8 dequantization.
++            module = task.megatron_module
++            if getattr(module, "_ple_load_group", None) is not None:
++                loaded = False
++                try:
++                    if not module._ple_follower:
++                        hf_weights = self._load_hf_weights(task.mapping.hf_param, hf_state_dict)
++                        rows = self._convert_loaded_hf_weight(task, hf_weights)
++                        if rows.shape != task.param_weight.shape:
++                            raise ValueError(f"Unexpected PLE shape {rows.shape}, expected {task.param_weight.shape}")
++                        task.param_weight.copy_(rows)
++                        del rows, hf_weights
++                    loaded = True
++                finally:
++                    module._finish_ple_load(loaded)
                  continue
              # 1) Fetch source tensor(s) from HF state dict, with caching for grouped mappings
              hf_param_key = str(task.mapping.hf_param)
-@@ -1808,7 +1806,7 @@ class MegatronModelBridge(
+@@ -1808,7 +1822,7 @@ class MegatronModelBridge(
                  if capture_unquantized_state_dict:
                      vp_stage = task.vp_stage if task.vp_stage is not None else 0
                      chunk_key = f"model{vp_stage}"
@@ -102,7 +118,7 @@ index 7d04b10..7cff8f6 100644
                  # NOTE:
                  # For fp8_param (blockwise), `task.param_weight` can be a TransformerEngine
                  # Float8BlockwiseQTensor) that is a leaf with requires_grad=True.
-@@ -1928,7 +1926,7 @@ class MegatronModelBridge(
+@@ -1928,7 +1942,7 @@ class MegatronModelBridge(
 
          for task in conversion_tasks:
              # None means megatron module not on current rank, skip if this task is not going to happen
@@ -111,7 +127,7 @@ index 7d04b10..7cff8f6 100644
                  continue
              hf_weights = self._load_hf_weights(task.mapping.hf_param, hf_state_dict)
              converted_weights = self._convert_loaded_hf_weight(task, hf_weights)
-@@ -2095,6 +2093,8 @@ class MegatronModelBridge(
+@@ -2095,6 +2109,8 @@ class MegatronModelBridge(
              return MegatronParamMapping.skip_pp_broadcast() if current_pp_stage_only else contextlib.nullcontext()
 
          for task in self._with_progress_tracking(megatron_to_hf_tasks, "Converting to HuggingFace", show_progress):
@@ -120,7 +136,7 @@ index 7d04b10..7cff8f6 100644
              merged_result = None
              tensor = None
              if isinstance(task.param_weight, DTensor):
-@@ -2102,7 +2102,8 @@ class MegatronModelBridge(
+@@ -2102,7 +2118,8 @@ class MegatronModelBridge(
                      uneven_dtensor_to_full_tensor,
                  )
 
@@ -130,7 +146,7 @@ index 7d04b10..7cff8f6 100644
              else:
                  megatron_weights = _gather_gtp_weight(task.param_weight)
              megatron_module = task.megatron_module
-@@ -2146,8 +2147,7 @@ class MegatronModelBridge(
+@@ -2146,8 +2163,7 @@ class MegatronModelBridge(
                      grouped_sources=_grouped_sources,
                  )
                  if merged_result is not None:
@@ -140,7 +156,7 @@ index 7d04b10..7cff8f6 100644
                          # Report every per-expert task packed into this tensor, not just the one
                          # that happened to complete the group.
                          group_sources = (
-@@ -2194,14 +2194,13 @@ class MegatronModelBridge(
+@@ -2194,14 +2210,13 @@ class MegatronModelBridge(
              # Finalize the converted tensor for the current export rank
              converted_weights_dict = self._truncate_vocab_padding(task, converted_weights_dict)
              # Quantizer ranges keep their precision; ``weight_dtype`` applies to the weights only.
@@ -157,7 +173,7 @@ index 7d04b10..7cff8f6 100644
                  if not merge_adapter_weights and "to_wrap.weight" in task.global_param_name:
                      suffix_pos = hf_name.rfind(".")
                      if suffix_pos == -1:
-@@ -2482,7 +2481,10 @@ class MegatronModelBridge(
+@@ -2482,7 +2497,10 @@ class MegatronModelBridge(
                  else:
                      assert hasattr(unwrapped_model, "output_layer"), "Output layer not found"
                      embd_weights = torch.empty_like(unwrapped_model.output_layer.weight.data)
@@ -9499,10 +9515,10 @@ index 0be6203..889c5e6 100644
          self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
 diff --git a/megatron/core/transformer/per_layer_embedding.py b/megatron/core/transformer/per_layer_embedding.py
 new file mode 100644
-index 0000000..45e17ba
+index 0000000..361a71f
 --- /dev/null
 +++ b/megatron/core/transformer/per_layer_embedding.py
-@@ -0,0 +1,638 @@
+@@ -0,0 +1,727 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Per-Layer (hashed n-gram) Embedding of Qwen4-Exp / Qwen3.8-Flash-Next.
@@ -9680,6 +9696,78 @@ index 0000000..45e17ba
 +    return torch.where(valid, shifted, token_ids.new_full((), eos_token_id))
 +
 +
++def _allocate_ple_rows(shape, dtype):
++    """Share one anonymous tmpfs file per local DP/CP replica set, per layer.
++
++    The DP/CP group already fixes TP and PP. Each construction exchanges fresh
++    descriptors in model order, so virtual stages and model instances stay isolated.
++    """
++    import mmap
++    import resource
++    import tempfile
++    import warnings
++    import weakref
++    from pathlib import Path
++
++    dist = torch.distributed
++    group = parallel_state._DATA_PARALLEL_GROUP_WITH_CP_GLOO
++
++    def private():
++        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
++
++    if group is None or group.size() == 1:
++        return private(), None, False
++
++    # An unlinked fd also survives a leader crash without leaving a named file.
++    node = (Path("/proc/sys/kernel/random/boot_id").read_text(), os.stat("/proc/self/ns/pid").st_ino)
++    peers = [None] * group.size()
++    dist.all_gather_object(peers, node, group=group)
++    local = [i for i, peer in enumerate(peers) if peer == node]
++    if len(set(peers)) == len(peers):
++        return private(), None, False
++
++    leader = local[0]
++    rank = group.rank()
++    nbytes = math.prod(shape) * dtype.itemsize
++    backing = None
++    descriptor = None
++    if rank == leader and len(local) > 1:
++        try:
++            backing = tempfile.TemporaryFile(dir="/dev/shm")
++            # Reserve pages before mapping: ftruncate alone can SIGBUS on first touch.
++            os.posix_fallocate(backing.fileno(), 0, nbytes)
++            descriptor = f"/proc/{os.getpid()}/fd/{backing.fileno()}"
++        except OSError as exc:
++            warnings.warn(f"Cannot reserve {nbytes} bytes for shared PLE, using private rows: {exc}")
++    dist.all_gather_object(peers, descriptor, group=group)
++    rows = None
++    if peers[leader] is not None:
++        try:
++            with open(peers[leader], "r+b") as handle:
++                view = memoryview(mmap.mmap(handle.fileno(), nbytes))
++            tensor = torch.frombuffer(view, dtype=dtype).view(shape)
++            runtime = torch.cuda.cudart()
++            torch.cuda.check_error(runtime.cudaHostRegister(tensor.data_ptr(), nbytes, 0))
++            # frombuffer retains the view until the last tensor alias is gone.
++            weakref.finalize(view, runtime.cudaHostUnregister, tensor.data_ptr())
++            rows = tensor
++        except (OSError, RuntimeError) as exc:
++            memlock = resource.getrlimit(resource.RLIMIT_MEMLOCK)
++            numa = Path("/proc/self/status").read_text().split("Mems_allowed_list:")[-1].splitlines()[0]
++            warnings.warn(
++                f"Shared PLE registration failed ({nbytes} bytes, memlock={memlock}, NUMA={numa}), "
++                f"using private rows: {exc}"
++            )
++    dist.all_gather_object(peers, rows is not None, group=group)
++    if backing is not None:
++        backing.close()
++    # Every local rank must agree on ownership before HF/DCP skips any reads.
++    if not all(peers[i] for i in local):
++        # Keep the load collective if another node in this group shares rows.
++        return private(), group if any(peers) else None, False
++    return rows, group, rank != leader
++
++
 +class PinnedVocabParallelEmbedding(nn.Module):
 +    """Frozen TP row shard on pinned host memory, with the GPU embedding's SP contract."""
 +
@@ -9695,16 +9783,25 @@ index 0000000..45e17ba
 +            raise ValueError("PLE padded vocabulary must divide TP size")
 +        # A persistent buffer is visible to Bridge conversion and Megatron DCP, but is
 +        # absent from optimizer groups. Native resume restores it without an HF preload.
-+        self.register_buffer(
-+            "weight",
-+            torch.empty(
-+                num_embeddings // tp_group.size(),
-+                embedding_dim,
-+                dtype=config.params_dtype,
-+                pin_memory=True,
-+            ),
++        rows, self._ple_load_group, self._ple_follower = _allocate_ple_rows(
++            (num_embeddings // tp_group.size(), embedding_dim), config.params_dtype
 +        )
++        self.register_buffer("weight", rows)
 +        self._table_loaded = False
++
++    def _finish_ple_load(self, success):
++        if self._ple_load_group is not None:
++            ready = torch.tensor(int(success), dtype=torch.int32, device="cpu")
++            torch.distributed.all_reduce(ready, op=torch.distributed.ReduceOp.MIN, group=self._ple_load_group)
++            if not ready.item() and success:
++                raise RuntimeError("A PLE replica failed to load its host table")
++        self._table_loaded = success
++
++    def _detach_shared_ple(self):
++        if self._ple_load_group is not None:
++            self.weight = torch.empty_like(self.weight, pin_memory=True).copy_(self.weight)
++            self._ple_load_group = None
++            self._ple_follower = False
 +
 +    def _apply(self, fn):
 +        # Parent model.cuda()/to() must not move the 51B-row table to GPU.
@@ -9718,6 +9815,12 @@ index 0000000..45e17ba
 +    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
 +        """Expose persistent host rows to Megatron distributed checkpoints."""
 +        key = f"{prefix}weight"
++        if self._ple_follower and metadata.get("is_loading"):
++            # DCP zeroes allow_shape_mismatch targets before loading. Never give
++            # it a follower's writable view of the leader's destination.
++            from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject
++
++            return {key: LocalNonpersistentObject(self.weight)}
 +        return {
 +            key: make_tp_sharded_tensor_for_checkpoint(
 +                tensor=self.weight,
@@ -9732,11 +9835,13 @@ index 0000000..45e17ba
 +    def _load_from_state_dict(
 +        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
 +    ):
++        if self._ple_follower and prefix + "weight" in state_dict:
++            state_dict[prefix + "weight"] = self.weight
 +        super()._load_from_state_dict(
 +            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
 +        )
-+        if prefix + "weight" in state_dict:
-+            self._table_loaded = True
++        # Adapter-only restores omit the frozen table after the HF base load.
++        self._finish_ple_load((prefix + "weight" in state_dict or self._table_loaded) and not error_msgs)
 +
 +    def forward(self, input_: Tensor) -> Tensor:
 +        """Look up the frozen TP host shard and preserve the SP output layout."""
@@ -10143,7 +10248,7 @@ index 0000000..45e17ba
 +        return out
 diff --git a/megatron/core/transformer/ple_host_lookup.py b/megatron/core/transformer/ple_host_lookup.py
 new file mode 100644
-index 0000000..37e3800
+index 0000000..0c04901
 --- /dev/null
 +++ b/megatron/core/transformer/ple_host_lookup.py
 @@ -0,0 +1,46 @@
@@ -10171,8 +10276,8 @@ index 0000000..37e3800
 +        local_id = tl.where(owned, global_id - row_start, 0)
 +        col = tl.arange(0, BLOCK_D)
 +        ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
-+        values = tl.load(ptr + local_id * width + col, mask=col < width, other=0.0)
-+        tl.store(output_ptr + row * width + col, tl.where(owned, values, 0.0), mask=col < width)
++        values = tl.load(ptr + local_id * width + col, mask=(col < width) & owned, other=0.0)
++        tl.store(output_ptr + row * width + col, values, mask=col < width)
 +
 +
 +def gather_pinned_rows(table: torch.Tensor, ids: torch.Tensor, row_start: int, row_end: int):
@@ -11210,7 +11315,7 @@ index 07be971..1f1c96a 100644
 
      def broadcast_params(self):
 diff --git a/megatron/training/checkpointing.py b/megatron/training/checkpointing.py
-index ed9ed7f..7e2dd7a 100644
+index ed9ed7f..bc6795b 100644
 --- a/megatron/training/checkpointing.py
 +++ b/megatron/training/checkpointing.py
 @@ -15,6 +15,7 @@ import types
@@ -11367,6 +11472,15 @@ index ed9ed7f..7e2dd7a 100644
          if ckpt_format in ('torch_dist', 'fsdp_dtensor') and state_dict is not None
          else (None, False)
      )
+@@ -3043,7 +3107,7 @@ def load_checkpoint(
+             sharded_sd_metadata['load_from_llm_only_checkpoint'] = True
+
+         optim_sd_kwargs = dict(metadata=sharded_sd_metadata, is_loading=True)
+-        model_sd_kwargs = dict(metadata=sharded_sd_metadata)
++        model_sd_kwargs = dict(metadata=dict(sharded_sd_metadata, is_loading=True))
+
+         # Determine if rerun state will be loaded
+         gen_sd_rerun_state = None
 @@ -3228,6 +3292,9 @@ def load_checkpoint(
          # Iteration and num_floating_point_operations_so_far default to 0.
          return 0, 0
@@ -12367,7 +12481,7 @@ index 24d2db1..72263ab 100644
      diagnostics[:, RouterDiagnosticChannel.VALID_TOKEN_COUNT, 0] = valid_token_count
      diagnostics[:, RouterDiagnosticChannel.TOPK_BOUNDARY_RELATIVE_MARGIN, 0] = (
 diff --git a/megatron/bridge/models/conversion/model_bridge.py b/megatron/bridge/models/conversion/model_bridge.py
-index 7cff8f6..7a895e8 100644
+index 4be7ed6..c1115df 100644
 --- a/megatron/bridge/models/conversion/model_bridge.py
 +++ b/megatron/bridge/models/conversion/model_bridge.py
 @@ -116,8 +116,10 @@ def _named_conversion_parameters(
@@ -12383,7 +12497,7 @@ index 7cff8f6..7a895e8 100644
      )
      if exclude_param_patterns:
          parameters = (
-@@ -2758,7 +2760,7 @@ class MegatronModelBridge(
+@@ -2774,7 +2776,7 @@ class MegatronModelBridge(
          global_name_set = set(sorted_global_param_names_all_pp_ranks)
 
          for vp_stage, model in enumerate(megatron_model):
@@ -12392,7 +12506,7 @@ index 7cff8f6..7a895e8 100644
                  if "_extra_state" in local_name or self._is_adapter_param_name(local_name):
                      continue
 
-@@ -2869,7 +2871,7 @@ class MegatronModelBridge(
+@@ -2885,7 +2887,7 @@ class MegatronModelBridge(
 
          # 3) Fill tasks for params that are local to this rank.
          for vp_stage, model in enumerate(megatron_model):
