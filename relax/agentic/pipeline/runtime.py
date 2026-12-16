@@ -222,7 +222,8 @@ class BackendRequestConflictError(RuntimeError):
 
 
 class BackendDuplicateRequestError(httpx.HTTPStatusError):
-    """SGLang rejected this submission because its physical RID was already in use."""
+    """SGLang rejected this submission because its physical RID was already in
+    use."""
 
 
 class SGLangMessageCompiler:
