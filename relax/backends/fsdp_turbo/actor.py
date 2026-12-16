@@ -230,7 +230,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         params = self.turbo.parameters()
         if optimizer_config.optimizer_type == "AdamWSwap":
             # AdamWSwap allocates state eagerly, including for frozen CPU embeddings.
-            params = (param for param in params if param.requires_grad)
+            params = [param for param in params if param.requires_grad]
 
         self.optimizer = OptimizerFactory.create(
             optimizer_config.optimizer_type,
