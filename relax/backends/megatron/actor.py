@@ -3096,7 +3096,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
     def recovery_update_weights_colocate(
         self, engines: list, engine_lock: Any, engine_gpu_counts: list[int], engine_gpu_offsets: list[int]
-    ) -> None:
+    ) -> str:
         """Push the existing CPU Actor backup without waking or rotating
         training state."""
         if (
@@ -3123,6 +3123,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     clear_memory()
         finally:
             destroy_process_groups()
+        return str(self.weight_updater.weight_version)
 
     @timer
     @managed_weight_update

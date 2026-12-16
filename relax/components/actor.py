@@ -145,12 +145,13 @@ class Actor(Base):
 
     def recovery_update_weights_colocate(
         self, engines: list, engine_lock: Any, engine_gpu_counts: list[int], engine_gpu_offsets: list[int]
-    ) -> None:
-        wait_all(
+    ) -> str:
+        versions = wait_all(
             self.actor_model.async_inference_call(
                 "recovery_update_weights_colocate", engines, engine_lock, engine_gpu_counts, engine_gpu_offsets
             )
         )
+        return versions[0]
 
     def reset_inference_transport(self, role: str) -> None:
         wait_all(self.actor_model.async_inference_call("reset_inference_transport", role))
