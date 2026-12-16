@@ -8,14 +8,16 @@ These tests pin the three filtering contracts that keep the walk aligned -
 FP32 master weights cast to the engine dtype before the gather (with chunk
 sizing counting the cast bytes, not the master bytes), frozen parameters
 dropped only when every rank agrees, and PLE tables never entering the dense
-stream - plus the fused-expert name contract and the per-stream timing
-accumulator.
+stream - plus the fused-expert name contract, the offload retention gate that
+keeps the frozen-weight skip off unless the engines provably keep their weights
+across offload cycles, and the per-stream timing accumulator.
 """
 
 from __future__ import annotations
 
 import importlib
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -174,3 +176,122 @@ def test_wsync_stage_accumulates_repeated_enters(monkeypatch):
     with wu._wsync_stage(None, "dense_stream_s"):
         pass
     assert timings == {"dense_stream_s": pytest.approx(3.5)}
+
+
+def _retention_args(**overrides):
+    args = SimpleNamespace(
+        offload_rollout=False,
+        qwen_ple_skip_frozen_sync=False,
+        lora_adapter_mode=False,
+        lora_rank=0,
+        sglang_enable_weights_cpu_backup=False,
+    )
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, True),
+        ({"offload_rollout": True}, False),
+        ({"offload_rollout": True, "qwen_ple_skip_frozen_sync": True}, True),
+        ({"offload_rollout": True, "sglang_enable_weights_cpu_backup": True}, True),
+        ({"offload_rollout": True, "lora_adapter_mode": True, "lora_rank": 8}, True),
+        ({"offload_rollout": True, "lora_adapter_mode": True}, False),
+        ({"offload_rollout": True, "lora_rank": 8}, False),
+    ],
+    ids=[
+        "no-offload",
+        "bare-offload",
+        "skip-frozen-sync-forces-backup",
+        "explicit-cpu-backup",
+        "lora-adapter-mode-forces-backup",
+        "adapter-mode-without-lora",
+        "lora-without-adapter-mode",
+    ],
+)
+def test_engine_retains_weights_across_offload_matrix(overrides, expected):
+    # A wrong True makes the streams skip frozen tensors that the offload
+    # dropped (generation then reads un-restored weights); a wrong False
+    # only wastes bandwidth re-sending them.
+    assert wu._engine_retains_weights_across_offload(_retention_args(**overrides)) is expected
+
+
+class _EngineWeightStore:
+    """Stands in for the engine's weight loader.
+
+    ``release`` mimics ``release_memory_occupation`` without a weights CPU
+    backup: the freed pages cannot be restored on resume.
+    """
+
+    def __init__(self):
+        self.weights: dict = {}
+
+    def load(self, chunks) -> None:
+        for chunk in chunks:
+            for name, tensor in chunk:
+                self.weights[name] = tensor.detach().clone()
+
+    def release(self) -> None:
+        self.weights.clear()
+
+
+class _SyncModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = torch.nn.Module()
+        self.model.layers = torch.nn.Module()
+        self.model.layers.embed_tokens = torch.nn.Module()
+        self.model.layers.embed_tokens.weight = torch.nn.Parameter(
+            torch.tensor([[1.0, -2.0], [3.0, -4.0]]), requires_grad=False
+        )
+        self.model.layers.self_attn = torch.nn.Module()
+        self.model.layers.self_attn.q_proj = torch.nn.Module()
+        self.model.layers.self_attn.q_proj.weight = torch.nn.Parameter(torch.full((2, 2), 5.0))
+
+
+def _updater(overrides) -> "wu.FSDPTurboUpdateWeight":
+    args = _retention_args(train_backend="fsdp_turbo", **overrides)
+    return wu.FSDPTurboUpdateWeight(args, _SyncModel())
+
+
+def _dense_round(updater) -> list:
+    return list(
+        wu._iter_weight_chunks(
+            updater._named_weights, 1024, torch.device("cpu"), skip_frozen=updater._skip_frozen_params()
+        )
+    )
+
+
+def test_dense_rounds_restore_frozen_weights_after_unbacked_offload():
+    # Two-round regression: offload without a weights CPU backup frees the
+    # engine's copy after round 1, so the steady-state skip must stay off
+    # or round 2 would generate with un-restored frozen weights.
+    updater = _updater({"offload_rollout": True})
+    engine = _EngineWeightStore()
+
+    engine.load(_dense_round(updater))
+    assert set(engine.weights) == {"layers.embed_tokens.weight", "layers.self_attn.q_proj.weight"}
+    updater._frozen_params_synced = True
+    engine.release()
+
+    engine.load(_dense_round(updater))
+
+    assert engine.weights["layers.embed_tokens.weight"].tolist() == [[1.0, -2.0], [3.0, -4.0]]
+    assert "layers.self_attn.q_proj.weight" in engine.weights
+
+
+def test_dense_rounds_skip_frozen_weights_while_the_engine_retains_them():
+    # With offload off the engine keeps its copy, so round 2 omits the
+    # frozen embedding and carries only the trainable projection.
+    updater = _updater({})
+    engine = _EngineWeightStore()
+
+    engine.load(_dense_round(updater))
+    updater._frozen_params_synced = True
+
+    round2 = _dense_round(updater)
+
+    assert [name for chunk in round2 for name, _ in chunk] == ["layers.self_attn.q_proj.weight"]

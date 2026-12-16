@@ -97,6 +97,29 @@ def _is_fused_expert_param(name: str) -> bool:
     return any(marker in name for marker in _FUSED_EXPERT_MARKERS)
 
 
+def _engine_retains_weights_across_offload(args: Namespace) -> bool:
+    """Whether the rollout engines provably keep their weights across
+    ``release/resume_memory_occupation`` cycles.
+
+    ``--offload-rollout`` frees the engine's GPU weight pages after every
+    generation round; they only come back intact when SGLang runs with a
+    weights CPU backup. ``_compute_server_args`` force-enables that backup for
+    ``--qwen-ple-skip-frozen-sync`` and for LoRA adapter mode (base weights are
+    pushed exactly once there), and the ``--sglang-*`` ServerArgs mirror passes
+    ``--sglang-enable-weights-cpu-backup`` straight through. A ``--sglang-config``
+    YAML can also enable the backup, but the training side cannot see those
+    overrides: without one of the confirmations above the frozen-weight skips
+    must stay off so every round re-sends the tensors the offload dropped.
+    """
+    if not getattr(args, "offload_rollout", False):
+        return True
+    if getattr(args, "qwen_ple_skip_frozen_sync", False):
+        return True
+    if getattr(args, "lora_adapter_mode", False) and getattr(args, "lora_rank", 0):
+        return True
+    return bool(getattr(args, "sglang_enable_weights_cpu_backup", False))
+
+
 class _ExpertShardInfo(NamedTuple):
     """This rank's slice of the expert dimension."""
 
@@ -198,11 +221,14 @@ def _iter_weight_chunks(
     ``target_dtype`` (the rollout engine's parameter dtype) at the local-shard
     level before the gather, so FP32 master weights all-gather as BF16 at half
     the volume; chunk sizing counts the cast bytes. ``skip_frozen`` drops
-    ``requires_grad`` params: steady-state RL sync re-sends only trainable
-    weights because the freeze regexes are applied identically on every rank,
-    keeping the collective walk rank-consistent. ``skip_experts`` routes
-    DTensor fused expert tensors to the separate per-expert stream; a fused
-    expert that somehow never became a DTensor stays here as a plain tensor.
+    ``requires_grad`` params so steady-state rounds re-send only trainable
+    weights, and callers keep it off unless the engines provably retain frozen
+    weights across offload cycles (see
+    ``_engine_retains_weights_across_offload``). The freeze regexes are applied
+    identically on every rank, keeping the collective walk rank-consistent.
+    ``skip_experts`` routes DTensor fused expert tensors to the separate per-
+    expert stream; a fused expert that somehow never became a DTensor stays
+    here as a plain tensor.
     """
     chunk: list[tuple[str, torch.Tensor]] = []
     chunk_bytes = 0
@@ -546,6 +572,17 @@ class FSDPTurboUpdateWeight:
             logger.info(f"[fsdp_turbo] expert sync mode: {mode} ({detail})")
         return has_expert_stream
 
+    def _skip_frozen_params(self) -> bool:
+        """Whether the steady-state dense/expert streams may omit frozen
+        tensors.
+
+        ``_frozen_params_synced`` marks the first successful sync. Rollout
+        offload without a weights CPU backup drops the engine's copy after
+        every generation round, so frozen tensors must be re-sent each round or
+        the rollout would generate with un-restored weights.
+        """
+        return self._frozen_params_synced and _engine_retains_weights_across_offload(self.args)
+
     def _sync_ple_chunks(
         self,
         device: torch.device,
@@ -567,7 +604,8 @@ class FSDPTurboUpdateWeight:
             num_ple_shards,
             group_rank,
             self._ple_tp_size,
-            self._ple_tables_initialized or load_frozen_ple_from_hf,
+            (self._ple_tables_initialized or load_frozen_ple_from_hf)
+            and _engine_retains_weights_across_offload(self.args),
             self.args.sglang_enable_dp_attention,
             _sglang_param_dtype(self.args),
         )
@@ -625,7 +663,7 @@ class FSDPTurboUpdateWeight:
             buffer_size_bytes,
             device,
             _sglang_param_dtype(self.args),
-            skip_frozen=self._frozen_params_synced,
+            skip_frozen=self._skip_frozen_params(),
         ):
             error = None
             try:
@@ -681,6 +719,15 @@ class FSDPTurboUpdateWeight:
         group_rank = dist.get_rank(group=self._ipc_gather_group) if self._ipc_gather_group is not None else -1
         load_frozen_ple_from_hf = getattr(self.args, "rollout_load_frozen_ple_from_hf", False)
         self._maybe_log_ple_intro(rank, num_ple_shards, load_frozen_ple_from_hf)
+        if (
+            self._frozen_params_synced
+            and rank == 0
+            and not _engine_retains_weights_across_offload(self.args)
+            and any(not param.requires_grad for _, param in self.model.named_parameters())
+        ):
+            logger.info(
+                "[fsdp_turbo] rollout offload without a weights CPU backup: re-sending frozen weights every round"
+            )
         expert_stream = self._resolve_expert_sync_mode()
         num_chunks = 0
         pending: tuple[list[ObjectRef], list[dict]] | None = None
@@ -692,7 +739,7 @@ class FSDPTurboUpdateWeight:
                     buffer_size_bytes,
                     device,
                     _sglang_param_dtype(self.args),
-                    skip_frozen=self._frozen_params_synced,
+                    skip_frozen=self._skip_frozen_params(),
                     skip_experts=expert_stream,
                 )
                 for chunk in dense_iter:
