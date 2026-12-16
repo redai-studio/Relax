@@ -61,3 +61,24 @@ def test_glm_sparse_mla_short_packed_forward_and_gradients() -> None:
         assert torch.isfinite(value).all()
         error = (value.float() - reference).norm() / reference.norm().clamp_min(1e-10)
         assert error < 0.02, f"Relative L2 error: {error.item()}"
+
+
+@pytest.mark.parametrize("backend", ["relax", "megatron"])
+def test_glm_sparse_mla_three_tiles_uniform_attention(backend: str) -> None:
+    if backend == "relax":
+        from relax.models.glm_moe_dsa.ops.sparse_mla import SparseMLA
+    else:
+        from megatron.core.transformer.experimental_attention_variant.ops.sparse_mla import SparseMLA
+
+    # Zero queries give every selected key equal weight. With values 0..191
+    # the exact mean is 95.5 for every head and channel, with no padding.
+    q = torch.zeros(256, 16, 576, dtype=torch.bfloat16, device="cuda")
+    kv = torch.arange(256, dtype=torch.bfloat16, device="cuda")[:, None, None].expand(-1, 1, 576).contiguous()
+    indices = torch.arange(192, dtype=torch.int32, device="cuda").expand(256, 1, -1).contiguous()
+    if backend == "megatron":
+        q, kv, indices = q[None], kv[None], indices[None]
+
+    # The two-stage failure is intermittent on Hopper.
+    for _ in range(8):
+        out, _ = SparseMLA.apply(q, kv, indices, 0.04)
+        torch.testing.assert_close(out, torch.full_like(out, 95.5), rtol=0, atol=0)

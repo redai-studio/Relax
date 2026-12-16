@@ -205,6 +205,9 @@ def sparse_mla_fwd_interface(
     _, _, _, topk = indices.shape
     assert indices.shape == (batch, seq_len, kv_group, topk)
 
+    # TileLang 0.1.12 can silently corrupt three 64-key tiles on Hopper.
+    if topk == 192 and block_I == 64 and num_stages == 2:
+        num_stages = 1
     kernel = sparse_mla_fwd(
         heads,
         dim,

@@ -5918,6 +5918,20 @@ index c28f28d..ca8f22d 100644
              indexer_topk_idxs_for_loss = indexer_topk_idxs
              if q_padding_mask is not None:
                  indexer_topk_idxs_for_loss = indexer_topk_idxs.masked_fill(
+diff --git a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py
+index 707c453..ad1cb78 100644
+--- a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py
++++ b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py
+@@ -290,6 +290,9 @@ def sparse_mla_fwd_interface(
+         indices_padded[:, :seq_len, :, :topk].copy_(indices)
+         indices = indices_padded
+
++    # TileLang 0.1.12 can silently corrupt three 64-key tiles on Hopper.
++    if topk_bucketed == 192 and block_I == 64 and num_stages == 2:
++        num_stages = 1
+     kernel = _get_sparse_mla_fwd_kernel(
+         heads=heads,
+         dim=dim,
 diff --git a/megatron/core/transformer/experimental_attention_variant/qsa.py b/megatron/core/transformer/experimental_attention_variant/qsa.py
 new file mode 100644
 index 0000000..282b065
