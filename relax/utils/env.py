@@ -142,6 +142,20 @@ class EnvProperty:
         return self.resolve()
 
 
+def validate_engram_table_mode(mode: str) -> str:
+    if mode not in ("mmap", "preload", "mlock"):
+        raise ValueError(
+            f"Invalid v41_engram_table_mode={mode!r} (RELAX_DSV41_ENGRAM_TABLE_MODE), expected mmap, preload or mlock."
+        )
+    return mode
+
+
+class _EngramTableModeProperty(EnvProperty):
+    def parse(self, raw: Optional[str]) -> str:
+        # An explicit empty value must not silently opt a host into locking the tables.
+        return validate_engram_table_mode(self._default if raw is None else raw)
+
+
 class _QSAFusedAttentionProperty(EnvProperty):
     """Keep the boolean switch compatible while allowing explicit versioned
     backends."""
@@ -340,6 +354,11 @@ class Envs(metaclass=_EnvsMeta):
     # coarse), and how often the primary rank polls the metrics service for a level change.
     RELAX_STRAGGLER_LEVEL = EnvProperty("RELAX_STRAGGLER_LEVEL", int, -1)
     RELAX_STRAGGLER_CONTROL_POLL_S = EnvProperty("RELAX_STRAGGLER_CONTROL_POLL_S", float, 5.0)
+
+    # V4.1 Engram file mappings. Locking requires enough host RAM and memlock allowance.
+    RELAX_DSV41_ENGRAM_TABLE_MODE = _EngramTableModeProperty(
+        "RELAX_DSV41_ENGRAM_TABLE_MODE", str, "mlock", propagate=True
+    )
 
     # ------------- DeepSeek-V4 MXFP4 QAT -------------
     # Used only by relax.models.deepseek_v4.provider.model_provider;
