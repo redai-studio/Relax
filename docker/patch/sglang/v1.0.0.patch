@@ -197,19 +197,17 @@ index 0000000..a0479d9
 +"""Opt-in coherent-log2 GDN prefill kernels; default SG paths stay unchanged."""
 diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk.py
 new file mode 100644
-index 0000000..1098b91
+index 0000000..7cd8cae
 --- /dev/null
 +++ b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk.py
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,256 @@
 +# Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/gated_delta_rule/chunk.py
 +# -*- coding: utf-8 -*-
 +# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 +
-+import os
 +from typing import Optional
 +
 +import torch
-+from einops import rearrange
 +
 +from .chunk_delta_h import chunk_gated_delta_rule_fwd_h
 +from .chunk_fwd import chunk_gated_delta_rule_fwd_intra
@@ -218,19 +216,9 @@ index 0000000..1098b91
 +from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 +from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 +from sglang.kernels.ops.attention.fla.utils import (
-+    SUPPRESS_LEVEL,
 +    autocast_custom_fwd,
 +    input_guard,
-+    is_intel,
 +)
-+
-+if is_intel:
-+    from sglang.srt.hardware_backend.xpu.kernels.fla.chunk_delta_h import (
-+        chunk_gated_delta_rule_fwd_h,
-+    )
-+    from sglang.srt.hardware_backend.xpu.kernels.fla.chunk_fwd import (
-+        chunk_gated_delta_rule_fwd_intra,
-+    )
 +
 +CHUNK_SIZE = 64
 +
@@ -262,6 +250,8 @@ index 0000000..1098b91
 +        chunk_indices=chunk_indices,
 +    )
 +
++    # The solve workspace is no longer needed once w and u are computed.
++    del A
 +    h, v_new = chunk_gated_delta_rule_fwd_h(
 +        k=k,
 +        w=w,
@@ -281,11 +271,9 @@ index 0000000..1098b91
 +        g=g,
 +        scale=scale,
 +        cu_seqlens=cu_seqlens,
++        chunk_indices=chunk_indices,
 +    )
-+    if SUPPRESS_LEVEL < 3:
-+        return g, o, A, None, h, None
-+    elif SUPPRESS_LEVEL >= 3:
-+        return g, o, A, w, h, v_new
++    return o, h
 +
 +
 +class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
@@ -317,7 +305,7 @@ index 0000000..1098b91
 +            if cu_seqlens is not None
 +            else None
 +        )
-+        g, o, A, w, h, v_new = chunk_gated_delta_rule_fwd(
++        o, h = chunk_gated_delta_rule_fwd(
 +            q=q,
 +            k=k,
 +            v=v,
@@ -387,8 +375,7 @@ index 0000000..1098b91
 +    Examples::
 +        >>> import torch
 +        >>> import torch.nn.functional as F
-+        >>> from einops import rearrange
-+        >>> from fla.ops.gated_delta_rule import chunk_gated_delta_rule
++        >>>         >>> from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 +        # inputs with equal lengths
 +        >>> B, T, H, K, V = 4, 2048, 4, 512, 512
 +        >>> q = torch.randn(B, T, H, K, dtype=torch.bfloat16, device='cuda')
@@ -426,16 +413,6 @@ index 0000000..1098b91
 +            "head_first is deprecated and will be removed in a future version. "
 +            "Please use head_first=False for now instead."
 +        )
-+        q, k, v, beta, g = map(
-+            lambda x: rearrange(x, "b h t ... -> b t h ..."), (q, k, v, beta, g)
-+        )
-+    # if not head_first and q.shape[1] < q.shape[2]:
-+    #     warnings.warn(
-+    #         f"Input tensor shape suggests potential format mismatch: seq_len ({q.shape[1]}) < num_heads ({q.shape[2]}). "
-+    #         "This may indicate the inputs were passed in head-first format [B, H, T, ...] "
-+    #         "when head_first=False was specified. "
-+    #         "Please verify your input tensor format matches the expected shape [B, T, H, ...]."
-+    #     )
 +    if cu_seqlens is not None:
 +        if q.shape[0] != 1:
 +            raise ValueError(
@@ -452,11 +429,12 @@ index 0000000..1098b91
 +            )
 +    if scale is None:
 +        scale = k.shape[-1] ** -0.5
-+    if os.environ.get("RELAX_GDN_PREFILL_BETA_BF16", "0") == "1":
-+        if q.dtype != torch.bfloat16 or beta.dtype not in (torch.float32, torch.bfloat16):
-+            raise RuntimeError("BF16 beta carrier requires BF16 QKV and FP32/BF16 beta")
++    # The public dispatcher already checked both flags and converted beta.
++    if q.dtype != torch.bfloat16 or beta.dtype not in (torch.float32, torch.bfloat16):
++        raise RuntimeError("BF16 beta carrier requires BF16 QKV and FP32/BF16 beta")
++    if beta.dtype == torch.float32:
 +        beta = beta.to(torch.bfloat16)
-+    if q.shape[1] == 0 and os.environ.get("RELAX_GDN_PREFILL_FULLCORE", "0") == "1":
++    if q.shape[1] == 0:
 +        # T0 avoids all recurrence/cumsum/output grids; perform the same packed
 +        # state ABI validation and return native empty axes without pool writes.
 +        empty_w = k.new_empty(q.shape[0], 0, v.shape[2], k.shape[-1])
@@ -478,8 +456,6 @@ index 0000000..1098b91
 +        use_qk_l2norm_in_kernel,
 +        inplace_update,
 +    )
-+    if head_first:
-+        o = rearrange(o, "b t h ... -> b h t ...")
 +    return o, None, h
 diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_delta_h.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_delta_h.py
 new file mode 100644
@@ -1015,10 +991,10 @@ index 0000000..6a6cc6c
 +    return w, u, A
 diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_o.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_o.py
 new file mode 100644
-index 0000000..a6ec453
+index 0000000..26f085a
 --- /dev/null
 +++ b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_o.py
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,162 @@
 +# Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/common/chunk_o.py
 +# -*- coding: utf-8 -*-
 +# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
@@ -1029,25 +1005,10 @@ index 0000000..a6ec453
 +import triton
 +import triton.language as tl
 +
-+from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 +from sglang.kernels.ops.attention.fla.op import exp2 as exp
 +from .op_log2 import safe_exp2 as safe_exp
-+from sglang.kernels.ops.attention.fla.utils import check_shared_mem, is_nvidia_hopper
-+
-+BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
-+NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
 +
 +
-+# @triton.autotune(
-+#     configs=[
-+#         triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
-+#         for BK in BKV_LIST
-+#         for BV in BKV_LIST
-+#         for num_warps in NUM_WARPS
-+#         for num_stages in [2, 3, 4]
-+#     ],
-+#     key=["H", "K", "V", "BT"],
-+# )
 +@triton.jit(do_not_specialize=["T"])
 +def chunk_fwd_kernel_o(
 +    q,
@@ -1155,14 +1116,14 @@ index 0000000..a6ec453
 +    g: Optional[torch.Tensor] = None,  # cumsum of log decay
 +    scale: Optional[float] = None,
 +    cu_seqlens: Optional[torch.LongTensor] = None,
-+    chunk_size: int = 64,
++    *,
++    chunk_indices: Optional[torch.LongTensor],
 +) -> torch.Tensor:
 +    B, T, Hg, K, V = *q.shape, v.shape[-1]
 +    H = v.shape[-2]
-+    BT = min(chunk_size, max(16, triton.next_power_of_2(T)))
-+    chunk_indices = (
-+        prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
-+    )
++    # A smaller output tile still spans the entire packed batch when T <= 32.
++    # Every nonempty sequence then has one chunk with either tile size.
++    BT = min(64, max(16, triton.next_power_of_2(T)))
 +    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 +    if scale is None:
 +        scale = k.shape[-1] ** -0.5
