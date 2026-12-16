@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import os
 from collections.abc import MutableMapping
 
 from relax.utils.model_assets import get_local_model_assets, load_model_assets
@@ -62,6 +63,17 @@ def clear_policy_settings(
     if env.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE") == __package__:
         del env["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"]
         env.pop("SGLANG_EXTERNAL_MM_MODEL_ARCH", None)
+
+
+def configure_weight_reload(
+    args: argparse.Namespace, server_args: dict, *, is_policy_engine: bool, external: bool
+) -> None:
+    if external or not is_policy_engine or args.debug_rollout_only:
+        return
+
+    # Even LoRA adapter mode pushes the base weights once.
+    # SGLang v1 rejects online updates when CUDA graphs retain derived mHC weight splits.
+    os.environ["SGLANG_OPT_DEEPGEMM_HC_PRENORM"] = "0"
 
 
 def configure_policy(args: argparse.Namespace, kwargs: dict) -> None:

@@ -114,6 +114,32 @@ def test_minimax_policy_passes_fusion_override_at_launch(
         assert inherited == [expected]
 
 
+@pytest.mark.parametrize(
+    ("external", "rollout_only", "policy", "adapter_mode", "expected"),
+    [
+        (False, False, True, False, "0"),
+        (False, False, True, True, "0"),
+        (False, True, True, False, "1"),
+        (True, False, True, False, "1"),
+        (False, False, False, False, "1"),
+    ],
+)
+def test_deepseek_v41_disables_cached_projections_for_local_weight_updates(
+    monkeypatch, tmp_path, external, rollout_only, policy, adapter_mode, expected
+):
+    from relax.backends.sglang import model_launch_adapters
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
+    monkeypatch.setenv("SGLANG_OPT_DEEPGEMM_HC_PRENORM", "1")
+    args = argparse.Namespace(
+        debug_rollout_only=rollout_only, lora_rank=8 if adapter_mode else 0, lora_adapter_mode=adapter_mode
+    )
+    for adapter in model_launch_adapters(str(tmp_path), hook="configure_weight_reload"):
+        adapter.configure_weight_reload(args, {}, is_policy_engine=policy, external=external)
+
+    assert os.environ["SGLANG_OPT_DEEPGEMM_HC_PRENORM"] == expected
+
+
 def _shutdown_process_case(module, zombie):
     import psutil
 
