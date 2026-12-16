@@ -137,7 +137,7 @@ Sampling Replay 沿用 [DeepSeek-V3.2](https://arxiv.org/abs/2512.02556) 的 *Ke
 
 ### 诊断指标
 
-`train/train_rollout_logprob_abs_diff` 衡量同一 sampled token 的 Actor logprob 与 rollout logprob 之间的绝对差。OpenR1MM 的 R3 脚本默认开启 `--use-tis`，内置 TIS 还会记录 `train/mismatch_k3_kl`。若显式开启 `--get-mismatch-metrics`，还需指定 `--custom-tis-function-path`。
+`train/train_rollout_logprob_abs_diff` 衡量同一 sampled token 的 Actor logprob 与 rollout logprob 之间的绝对差。OpenR1MM 的 R3 脚本默认开启 `--use-tis`，内置 TIS 还会记录 `train/mismatch_k3_kl`。若只想观察差异，单独开启 `--get-mismatch-metrics` 即可。已有配方若依赖 `--custom-tis-function-path` 返回的权重修正或拒绝采样掩码，需显式开启 `--use-tis`。
 
 对比 mismatch 指标时要注意归一化范围。Sampling Replay 的 Actor 和 rollout 都在同一个 sampling mask 上归一化，Score Centering 的 Actor 则按全词表归一化。
 

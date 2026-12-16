@@ -428,7 +428,7 @@ PPO currently supports synchronous colocate mode and requires `critic` and `adva
 |-----------|------|---------|-------------|
 | `--reset-optimizer-states` | flag | False | Whether to reset optimizer state after each Rollout |
 | `--use-rollout-entropy` | flag | False | Whether to compute entropy when calculating logprobs. Used for special loss mask |
-| `--get-mismatch-metrics` | flag | False | Whether to compute mismatch metrics. Requires setting `--custom-tis-function-path` |
+| `--get-mismatch-metrics` | flag | False | Report train/rollout mismatch using built-in metrics or an optional `--custom-tis-function-path`. Only `--use-tis` applies the callback's loss and masks |
 
 ---
 

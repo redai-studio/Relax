@@ -273,12 +273,15 @@ class UpdateWeightFromTensor:
                 self.args.use_direct_gpu_weight_sync,
             )
 
-        actor_node_id_set = {nid for nid in gathered_actor_node_ids if nid}
+        # Separate GPU pools can share a Ray node. Only colocated engines
+        # have GPU offsets that can be interpreted as actor ranks for IPC.
         colocate_engine_nums = 0
-        for engine_node_id in engine_node_ids:
-            if not engine_node_id or engine_node_id not in actor_node_id_set:
-                break
-            colocate_engine_nums += 1
+        if self.args.colocate:
+            actor_node_id_set = {nid for nid in gathered_actor_node_ids if nid}
+            for engine_node_id in engine_node_ids:
+                if not engine_node_id or engine_node_id not in actor_node_id_set:
+                    break
+                colocate_engine_nums += 1
 
         self.use_distribute = len(rollout_engines) > colocate_engine_nums
         if self._route_experts and self.use_distribute:
