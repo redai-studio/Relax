@@ -90,6 +90,7 @@ from relax.utils.megatron_peft_utils import (
 )
 from relax.utils.memory_utils import clear_memory, manual_gc_eval, manual_gc_training, print_memory
 from relax.utils.metrics.metric_utils import compute_rollout_step
+from relax.utils.model_assets import get_model_assets
 from relax.utils.model_source import is_model_source_alias
 from relax.utils.opd.opd_utils import (
     append_managed_opd_teacher_offload_handle,
@@ -373,6 +374,17 @@ class _SFTPrepackedDeviceIterator:
 class MegatronTrainRayActor(TrainRayActor):
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         super().set_rollout_manager(rollout_manager)
+        # DCS resolves the driver's key on the ranks that actually contact engines.
+        # Only standalone managers can own a key missing from the training args.
+        if (
+            self.args.fully_async
+            and not self.args.hybrid
+            and getattr(self.args, "_sglang_admin_key_ref", None) is None
+            and not getattr(self.args, "sglang_admin_api_key", None)
+        ):
+            self.checkpoint_engine_client.backend.rollout_admin_headers = ray.get(
+                rollout_manager.get_rollout_admin_headers.remote()
+            )
         config = ray.get(rollout_manager.get_lora_training_config.remote())
         self._managed_lora_publication = config is not None
         if config is not None:
@@ -749,7 +761,13 @@ class MegatronTrainRayActor(TrainRayActor):
             )
             return
 
-        update_weight_cls = UpdateWeightFromTensor if self.args.colocate else UpdateWeightFromDistributed
+        hf_config = getattr(self, "hf_config", None)
+        use_tensor_update = args.colocate or (
+            args.megatron_to_hf_mode == "bridge"
+            and hf_config is not None
+            and getattr(get_model_assets(hf_config.model_type), "REQUIRES_BRIDGE_WEIGHT_SYNC", False)
+        )
+        update_weight_cls = UpdateWeightFromTensor if use_tensor_update else UpdateWeightFromDistributed
         # Push-side repack uses the effective rollout config: FP8 auto-routes
         # through quantize_params_fp8, a compressed-tensors release through
         # quantize_params_compressed_tensors, an unquantized BF16 dir is passed

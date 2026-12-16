@@ -46,6 +46,7 @@ from relax.agentic.pipeline import (
 )
 from relax.agentic.pipeline.runtime import (
     BackendContextLengthExceededError,
+    BackendRequestConflictError,
     SGLangBackendAdapter,
     finish_before_cancellation,
     is_unconfirmed_pd_transport,
@@ -260,6 +261,8 @@ def _decode_response_payload(
     tools: list[dict[str, Any]],
     parent_state_hash: str,
     template_adapter: ModuleType | None = None,
+    tool_parser_adapter: ModuleType | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
@@ -293,12 +296,27 @@ def _decode_response_payload(
         from sglang.srt.entrypoints.openai.protocol import Tool
         from sglang.srt.function_call.function_call_parser import FunctionCallParser
 
-        parser = FunctionCallParser(
-            [Tool.model_validate(tool) for tool in tools],
-            str(tool_call_parser_name),
-        )
-        parsed_text, call_items = parser.parse_non_stream(text)
-        text = parsed_text if isinstance(parsed_text, str) else ""
+        parser_name = str(tool_call_parser_name)
+        parser = FunctionCallParser([Tool.model_validate(tool) for tool in tools], parser_name)
+        parser_input, expected_calls = text, None
+        parse_error = None
+        if tool_parser_adapter is not None:
+            try:
+                parser_input, expected_calls = tool_parser_adapter.normalize_tool_calls(text, tools, parser_name)
+            except (ValueError, RecursionError) as error:
+                parse_error = str(error)
+        if parse_error is None:
+            parsed_text, call_items = parser.parse_non_stream(parser_input)
+            if expected_calls is not None and len(call_items) != expected_calls:
+                parse_error = f"Expected {expected_calls} tool calls, parsed {len(call_items)}"
+            else:
+                text = parsed_text if isinstance(parsed_text, str) else ""
+        if parse_error is not None:
+            # Keep the original response scoreable without executing a partial batch.
+            call_items = []
+            if diagnostics is not None:
+                diagnostics.update(tool_parse_error=parse_error, tool_calls_executed=False)
+            logger.warning("Preserving invalid %s tool output without execution: %s", parser_name, parse_error)
         for call_index, call_item in enumerate(call_items):
             call_payload = json.dumps(
                 {
@@ -3226,6 +3244,9 @@ class AgenticSessionShard:
         def is_current() -> bool:
             return session.phase is SessionPhase.ACTIVE and ir in session.live_irs and ir.runner_task is runner_task
 
+        def can_resample() -> bool:
+            return is_current() and (self._group_generation_open(group) or session.protected_until_finalize)
+
         async with session.lock:
             if not is_current():
                 return
@@ -3300,6 +3321,7 @@ class AgenticSessionShard:
                                 evaluation=group.rollout_mode == "eval",
                                 routed_experts_start_len=ir.referenced_route_rows,
                                 fail_fast_no_workers=router_recovery_enabled,
+                                can_resample=can_resample,
                                 **managed_kwargs,
                             )
                             generation_complete = True
@@ -3344,14 +3366,14 @@ class AgenticSessionShard:
                                 and isinstance(error, httpx.HTTPStatusError)
                                 and is_router_no_available_workers(error)
                             )
-                            if router_unavailable:
-                                # The router rejected this attempt before dispatch. Clear
-                                # backend ownership before context cleanup can await, so a
-                                # concurrent pause treats the runner as cancellable waiting.
+                            before_dispatch = router_unavailable or isinstance(error, BackendRequestConflictError)
+                            if before_dispatch:
+                                # This IR has no worker to abort. A conflicting ID
+                                # still belongs to the earlier attempt.
                                 ir.backend_started = False
                             if observation is not None:
                                 # A pre-dispatch rejection cannot hide generated tokens.
-                                if not router_unavailable:
+                                if not before_dispatch:
                                     observation.token_count_complete = False
                                 observation_attempt.update(
                                     status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
@@ -3378,8 +3400,8 @@ class AgenticSessionShard:
                                         f"Replacement generation failed: {error}"
                                     ) from error
                                 if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 400:
-                                    # A definitive parameter rejection owns no live
-                                    # generation and must only fail this IR.
+                                    # The backend rejected this submission. Any earlier
+                                    # generation with the same RID has its own owner.
                                     ir.backend_started = False
                                 raise
                         finally:
@@ -3640,10 +3662,12 @@ class AgenticSessionShard:
             }
         )
         forest = cast(SessionForest, session.forest)
+        parser_diagnostics: dict[str, Any] = {}
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
             template_adapter=getattr(self._generation_backend, "template_adapter", None),
+            tool_parser_adapter=getattr(self._generation_backend, "tool_parser_adapter", None),
             generation_prompt=forest.nodes_by_hash[ir.parent_state_hash].generation_prompt,
             chat_template_kwargs=(
                 forest.subtree_chat_template_kwargs(ir.parent_state_hash) if self.args.agentic_reasoning_parser else {}
@@ -3651,7 +3675,10 @@ class AgenticSessionShard:
             token_ids=ir.pending_token_delta,
             tools=forest.subtree_tools(ir.parent_state_hash),
             parent_state_hash=ir.parent_state_hash,
+            diagnostics=parser_diagnostics,
         )
+        if parser_diagnostics:
+            ir.pending_export_metadata_patch["response_parser"] = parser_diagnostics
         response_node = forest.append_resp(
             parent_state_hash=ir.parent_state_hash,
             rollout_id=ir.rollout_id,

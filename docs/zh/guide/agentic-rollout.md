@@ -574,12 +574,9 @@ reward_func.supports_async_eval = True
 共卡且会被 offload 的模型。函数仍应返回最终真实 reward，不要自行提交后台任务后返回任务 ID 或占位分。
 `group_rm` 的完整列表输入和对应列表输出契约保持不变。
 
-Relax 使用与训练评分隔离的 CPU reward 池，待真实分数返回后，按生成时的 eval 轮次记录指标和 dump。普通规则
-reward、未声明支持的 custom reward、托管 `dapo-genrm` 和 native 图像评分保持原流程；训练 reward 也不受此开关
-影响。普通 RM 路径中，Agent 已填入的 reward 继续直接使用，不会重新评分。
+Relax 将后台评分与训练评分隔离，待真实分数返回后，按生成时的 eval 轮次记录指标和 dump。普通规则 reward、未声明支持的 custom reward、托管 `dapo-genrm` 和 native 图像评分保持原流程。训练 reward 也不受此开关影响。普通 RM 路径中，Agent 已填入的 reward 继续直接使用，不会重新评分。
 
-同步 judge 的 eval 池沿用 `--reward-num-workers` 和 `--reward-max-concurrency` 配置，与训练池分别计数；
-需要为新增的评分进程预留 CPU 资源。
+以上面的同步函数 `reward_func` 为例，设置 `--reward-num-workers 192 --async-eval-reward-num-workers 8` 后，训练池使用 192 个 worker，后台评测使用独立的 8 个 worker。省略后台评测的 worker 数量时，评测池沿用训练池的大小。如果函数没有声明 `supports_async_eval = True`，评测会在前台判分，复用训练池。内置 HTTP judge `remote_rm` 和异步自定义 Reward 在后台评测时直接在评分进程内执行。`--reward-max-concurrency` 在各调用方进程内分别计数。
 
 正常训练结束时会等待剩余 judge 完成并记录结果；后台评分失败会写入日志，并在收尾时明确报错。该机制不提供
 训练作业退出后仍可执行的持久任务队列，失败或强制退出时可能中断评分。持续慢于评测产生速度的 judge 会积压

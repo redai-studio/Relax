@@ -1,0 +1,28 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+import pickle
+from types import SimpleNamespace
+
+import pytest
+from tokenizers import Tokenizer
+from tokenizers.models import BPE
+from transformers import PreTrainedTokenizerFast
+
+from relax.models.deepseekv41 import sft
+
+
+def test_sft_preserves_literal_tokens_and_supervision_across_processor_ipc(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Only the template's two delimiters are controls. The same spelling occurs in both messages.
+    literal = Tokenizer(BPE(vocab={"<": 0, "x": 1, ">": 2, "答": 3}, merges=[]))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=literal)
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<x>"]})
+    control = tokenizer.convert_tokens_to_ids("<x>")
+    tokenizer.relax_sft_adapter = SimpleNamespace(model_dir="test")
+    reference = SimpleNamespace(_literal_tokenizer=lambda *_: (literal, {"<x>": control}))
+    monkeypatch.setattr(sft, "_reference", lambda *_: reference)
+
+    text = sft._AnnotatedPrompt("<x><x>答<x><x>")
+    text.special_spans = ((3, 6), (10, 13))
+    ids, mask = sft.compact_ids_and_mask(tokenizer, pickle.loads(pickle.dumps(text)), [(6, 13)])
+    assert ids.tolist() == [0, 1, 2, control, 3, 0, 1, 2, control]
+    assert mask.tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 1]

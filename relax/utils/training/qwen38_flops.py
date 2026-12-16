@@ -40,7 +40,7 @@ def _estimate_qwen38_flops(
 
     Includes language fwd/bwd, frozen auxiliary forwards and PLE conv input
     gradients. PLE projections/norms/conv may be all frozen or all trainable.
-    Vision and its projection may be jointly frozen or jointly trainable. GDN
+    The vision tower and its projection can be frozen independently. GDN
     recurrence uses the conventional 22-FLOP approximation. Excludes
     recomputation, padding, communication, duplicated CP work and small
     elementwise/top-k operations. Document boundaries remain independent. MTP
@@ -76,9 +76,6 @@ def _estimate_qwen38_flops(
         any(re.search(pattern, f"per_layer_embedding.{name}") for pattern in patterns) for name in ple_parameters
     ]
     train_ple_branch = not any(frozen_ple[1:])
-    images = kwargs.get("images_seqlens") or []
-    frozen_vision = bool(kwargs.get("freeze_vision_model", False))
-    frozen_vision_projection = bool(kwargs.get("freeze_vision_projection", False))
     text = getattr(config, "text_config", config)
     # Layer indices can be PP-local. Reject prefix/layer-specific exceptions to
     # the suffix policy for either the text or VL model's parameter names.
@@ -115,15 +112,9 @@ def _estimate_qwen38_flops(
         mtp_layers = 1
         # Detached output weights still propagate gradients into MTP hidden states.
         mtp_head_factor = 4 if "lm-head" in detach_paths else 6
-    if (
-        not (all(frozen_ple) or train_ple_branch)
-        or not uniform_ple_policy
-        or (images and frozen_vision != frozen_vision_projection)
-    ):
+    if not (all(frozen_ple) or train_ple_branch) or not uniform_ple_policy:
         logger.warning(
-            "Qwen3.8 MFU requires jointly frozen/trainable vision and projection, "
-            "and fully frozen PLE, "
-            "fully trainable PLE, or only its lookup table frozen; other partial freezes are not supported."
+            "Qwen3.8/Qwen4 MFU requires PLE to be fully frozen, fully trainable, or frozen only at its lookup table."
         )
         return 0.0
     hidden, layers = text.hidden_size, text.num_hidden_layers + mtp_layers
@@ -193,18 +184,23 @@ def _estimate_qwen38_flops(
         * text.indexer_head_dim
         * sum(_qwen38_indexer_pairs(length, budget, ratio) for length in batch_seqlens)
     )
+    images = kwargs.get("images_seqlens")
     if images:
         vision = config.vision_config
         width, depth, intermediate = vision.hidden_size, vision.depth, vision.intermediate_size
         merge = vision.spatial_merge_size**2
-        # Pixels have no gradients: patch embedding needs forward + dWeight,
-        # while subsequent trainable blocks/mergers also need dInput.
-        projection_factor = 2 if frozen_vision else 4
-        linear_factor = 2 if frozen_vision else 6
-        attention_factor = 4 if frozen_vision else 12
-        projection = projection_factor * width * vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+        train_vision = not kwargs.get("freeze_vision_model", False)
+        train_merger = not kwargs.get("freeze_vision_projection", False)
+        # The patch embedding never needs pixel gradients.
+        patch_factor = 4 if train_vision else 2
+        linear_factor = 6 if train_vision else 2
+        attention_factor = 12 if train_vision else 4
+        # Both merger linears need dInput for a trainable ViT or merger input norm.
+        # Only a trainable merger needs dWeight.
+        merger_factor = 2 * (1 + int(train_vision or train_merger) + int(train_merger))
+        projection = patch_factor * width * vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
         blocks = linear_factor * depth * (4 * width**2 + 2 * width * intermediate)
-        merger = linear_factor * ((merge * width) ** 2 + merge * width * vision.out_hidden_size)
+        merger = merger_factor * ((merge * width) ** 2 + merge * width * vision.out_hidden_size)
         merger *= 1 + len(getattr(vision, "deepstack_visual_indexes", []))
         total += (projection + blocks) * sum(images)
         total += attention_factor * depth * width * sum(length**2 for length in images)

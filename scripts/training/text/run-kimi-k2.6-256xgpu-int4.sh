@@ -17,7 +17,7 @@
 #    auto-routes through quantize_params_compressed_tensors → BF16 → INT4 repack.
 #
 # Model placement (TP=8 PP=8 CP=4 EP=32 ETP=1) matches the multimodal launcher.
-# SGLang inference uses 16 GPUs per engine with DP-attention (dp_size=16, ep_size=16).
+# SGLang inference uses 16 GPUs per engine with DP-attention (attn_dp_size=16, ep_size=16).
 #
 # Prerequisite (one-time):
 #  Cast the original INT4 release to BF16 HF for the training side:
@@ -155,8 +155,7 @@ SGLANG_ARGS=(
    --rollout-num-gpus-per-engine 16
    --sglang-mem-fraction-static 0.7
    # dp attention
-   --sglang-enable-dp-attention
-   --sglang-dp-size 16
+   --sglang-attn-dp-size 16
    --sglang-moe-dense-tp-size 1
    --sglang-enable-dp-lm-head
    --sglang-ep-size 16
@@ -164,7 +163,6 @@ SGLANG_ARGS=(
    --sglang-cuda-graph-max-bs 8
    --sglang-server-concurrency 1024
    --sglang-watchdog-timeout 3600
-   --sglang-enable-nan-detection
 )
 
 WANDB_ARGS=(
@@ -193,6 +191,7 @@ d.setdefault("env_vars", {}).update({
     "TORCH_NCCL_BLOCKING_WAIT": "0",
     "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
     "TORCH_DISTRIBUTED_DEFAULT_TIMEOUT": "3600",
+    "SGLANG_ENABLE_NAN_LOGITS_CHECK": "1",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "256",
     "OPEN_TRAINING_INT4_FAKE_QAT_FLAG": "1",
     "OPEN_TRAINING_INT4_GROUP_SIZE": "32",

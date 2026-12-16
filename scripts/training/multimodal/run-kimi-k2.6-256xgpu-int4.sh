@@ -163,18 +163,16 @@ SGLANG_ARGS=(
    --rollout-num-gpus-per-engine 16
    --sglang-mem-fraction-static 0.7
    # dp attention
-   --sglang-enable-dp-attention
-   --sglang-dp-size 16
+   --sglang-attn-dp-size 16
    --sglang-moe-dense-tp-size 1
    --sglang-enable-dp-lm-head
    --sglang-ep-size 16
 
    --sglang-load-format dummy
-   # --sglang-disable-cuda-graph
+   # --sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph
    --sglang-cuda-graph-max-bs 8
    --sglang-server-concurrency 1024
    --sglang-watchdog-timeout 3600
-   --sglang-enable-nan-detection
 )
 
 WANDB_ARGS=(
@@ -210,6 +208,7 @@ d.setdefault("env_vars", {}).update({
     # DeepEP low-latency dispatch buffer cap. Default 128 collides with cuda_graph
     # capture at bs=128 (DP-attention pads x.size(0) past 128). Bumping to 256
     # covers the padded capture batch without changing dispatch numerics.
+    "SGLANG_ENABLE_NAN_LOGITS_CHECK": "1",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "256",
     # INT4 QAT — fake-quantize BF16 weights to INT4 grid in forward via STE,
     # and read group_size=32 for the per-group scale layout.

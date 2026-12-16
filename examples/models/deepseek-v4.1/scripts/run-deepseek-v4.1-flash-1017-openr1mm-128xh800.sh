@@ -126,9 +126,8 @@ OPTIMIZER_ARGS=(
 SGL_ARGS=(
     --rollout-num-gpus-per-engine 32
     --sglang-ep-size 32
-    --sglang-dp-size 4
+    --sglang-attn-dp-size 4
     --sglang-router-policy cache_aware
-    --sglang-enable-dp-attention
     --sglang-server-concurrency 64
     --sglang-chunked-prefill-size 16384
     --sglang-engram-config '{"placement":"cpu"}'
