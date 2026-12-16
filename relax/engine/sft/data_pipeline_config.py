@@ -24,6 +24,8 @@ def configure_sft_data_pipeline(args: Namespace) -> None:
             # The optimized recipe consumes raw batches even without wholepack.
             and not qwen35_recipe_enabled(args)
             and lookahead
+            # Async prepacking checks for exactly GBS / DP rows per local shard.
+            and args.sft_dp_balance_strategy != "lpt"
             # Embedding pairs are packed by their task-specific forward path;
             # the generic prepacker cannot concatenate anchor/positive dicts.
             and not is_embedding_task(args)

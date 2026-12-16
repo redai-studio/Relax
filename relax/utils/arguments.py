@@ -753,6 +753,14 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Use the patched Qwen3.8 Megatron Bridge layout with 32-row MoK MXFP8 tiles per CP shard.",
             )
             parser.add_argument(
+                "--sft-dp-balance-strategy",
+                choices=["kk", "lpt"],
+                default="kk",
+                help="Assign SFT samples before local packing. kk keeps equal sample counts. lpt assigns the "
+                "longest samples first to the least loaded rank and allows unequal counts. Requires the "
+                "TransferQueue assignment_transform patch and uses raw prefetch instead of async prepacking.",
+            )
+            parser.add_argument(
                 "--sft-packing-strategy",
                 choices=["balanced", "binpack"],
                 default="balanced",
@@ -4823,6 +4831,23 @@ def relax_validate_args(args):
 
     _validate_cpt_args(args)
     _validate_sft_mask_reasoning_args(args)
+    if args.sft_dp_balance_strategy == "lpt" and (
+        not is_sft_mode(args)
+        or is_i2i_sft(args)
+        or args.task_type != "causal_lm"
+        or args.sft_training_mode != "sft"
+        or args.train_backend != "megatron"
+        or not args.use_dynamic_batch_size
+        or args.n_samples_per_prompt != 1
+        or args.sft_wholepack
+        or args.debug_train_only
+        or args.fully_async
+        or args.hybrid
+    ):
+        raise ValueError(
+            "--sft-dp-balance-strategy lpt requires dynamic Megatron causal-LM SFT with "
+            "--n-samples-per-prompt 1 and no wholepack, debug-only, fully async or hybrid mode."
+        )
 
     if is_offline:
         if not args.custom_dataset_class_path and not args.prompt_data:

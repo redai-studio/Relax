@@ -106,6 +106,19 @@ def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool):
     return partitions
 
 
+def lpt_partitions(lengths: dict[int, int], dp_size: int) -> list[list[int]]:
+    """Assign longest samples first, breaking ties by sample ID and rank."""
+    if len(lengths) < dp_size or min(lengths.values()) <= 0:
+        raise ValueError("lpt requires at least one positive-length sample per DP rank")
+    ranks = [[] for _ in range(dp_size)]
+    loads = [(0, rank) for rank in range(dp_size)]
+    for idx in sorted(lengths, key=lambda i: (-lengths[i], i)):
+        tokens, rank = loads[0]
+        ranks[rank].append(idx)
+        heapq.heapreplace(loads, (tokens + lengths[idx], rank))
+    return [sorted(ids) for ids in ranks]
+
+
 def greedy_partition(seqlen_list: list[int], k_partitions: int, equal_size: bool):
     bias = sum(seqlen_list) + 1 if equal_size else 0
     sorted_seqlen = [(seqlen + bias, i) for i, seqlen in enumerate(seqlen_list)]

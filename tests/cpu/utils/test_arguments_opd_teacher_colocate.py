@@ -164,6 +164,8 @@ def _opd_args() -> SimpleNamespace:
         sft_ignore_empty_think=False,
         sft_loss_last_turn_only=False,
         sft_mask_reasoning=False,
+        sft_dp_balance_strategy="kk",
+        sft_wholepack=False,
         system_prompt=None,
         train_env_vars={},
         use_unbiased_kl=False,

@@ -16,6 +16,19 @@ from tests.cpu.utils.test_arguments_opd_teacher_colocate import (
 arguments_module = _arguments_module_fixture
 
 
+def test_sft_lpt_requires_dynamic_batching(arguments_module, static_bshd_sft_args):
+    arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser)
+    parser = arguments_module.get_slime_extra_args_provider()(argparse.ArgumentParser())
+    assert parser.parse_args([]).sft_dp_balance_strategy == "kk"
+    args = static_bshd_sft_args
+    args.sft_dp_balance_strategy = parser.parse_args(["--sft-dp-balance-strategy", "lpt"]).sft_dp_balance_strategy
+    with pytest.raises(ValueError, match="--sft-dp-balance-strategy lpt"):
+        arguments_module.relax_validate_args(args)
+    args.use_dynamic_batch_size = True
+    args.qkv_format = "thd"
+    arguments_module.relax_validate_args(args)
+
+
 def test_sft_reasoning_mask_is_opt_in(arguments_module):
     arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser)
     parser = arguments_module.get_slime_extra_args_provider()(argparse.ArgumentParser())

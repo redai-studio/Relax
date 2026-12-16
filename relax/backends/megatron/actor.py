@@ -1587,6 +1587,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 # much longer than finalization, so this still hides the TQ
                 # RPC without consuming partitions out of order.
                 self._start_sft_train_prefetch(rollout_id, task_name, data_fields, batch_size)
+                if self.args.sft_dp_balance_strategy == "lpt":
+                    # One SFT partition is one optimizer step even when local counts exceed GBS / DP.
+                    rollout_data[ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY] = [len(rollout_data["total_lengths"])]
                 if self.role == "critic":
                     return self.train_critic(rollout_id, rollout_data)
                 return self.train_actor(rollout_id, rollout_data)
