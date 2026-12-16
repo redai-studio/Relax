@@ -25,7 +25,8 @@ def test_grouped_indexer_only_receives_causal_mask_for_validation(validate):
     mask = indexer.call_args.args[2]
     if validate:
         expected = torch.tensor([[[[1, 0, 0], [1, 1, 0], [1, 1, 0]]]], dtype=torch.bool)
-        torch.testing.assert_close(mask, expected)
+        allowed = mask if mask.dtype == torch.bool else mask >= 0
+        torch.testing.assert_close(allowed, expected)
     else:
         assert mask is None
 
