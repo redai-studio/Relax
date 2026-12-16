@@ -16,9 +16,7 @@ class QwenNoPLELoader(DefaultModelLoader):
         super().__init__(load_config)
 
     def _get_weights_iterator(self, source: DefaultModelLoader.Source) -> Iterator[tuple[str, torch.Tensor]]:
-        _, files, _ = self._prepare_weights(
-            source.model_or_path, source.revision, False, source.allow_patterns_overrides
-        )
+        _, files, _ = self._prepare_weights(source.model_or_path, source.revision, fall_back_to_pt=False)
         for path in files:
             with safe_open(path, framework="pt", device="cpu") as shard:
                 for name in shard.keys():

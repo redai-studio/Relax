@@ -523,7 +523,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG:
             from relax.models.qwen3_8.quad_zigzag import install as install_quad_zigzag
 
-            install_quad_zigzag()
+            install_quad_zigzag(ple_enabled=bool(provider.ple_layer_ids))
     return provider
 
 
