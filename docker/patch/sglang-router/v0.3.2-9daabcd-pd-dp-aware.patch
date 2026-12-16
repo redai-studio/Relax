@@ -42,20 +42,49 @@ diff --git a/bindings/python/src/sglang_router/router_args.py b/bindings/python/
 diff --git a/src/app_context.rs b/src/app_context.rs
 --- a/src/app_context.rs
 +++ b/src/app_context.rs
-@@ -328,13 +328,22 @@ impl AppContextBuilder {
+@@ -290,8 +290,13 @@ impl AppContextBuilder {
+         router_config: RouterConfig,
+         request_timeout_secs: u64,
+     ) -> Result<Self, String> {
++        let client = Self::build_http_client(
++            &router_config,
++            request_timeout_secs,
++            reqwest::redirect::Policy::default(),
++        )?;
+         Ok(Self::new()
+-            .with_client(&router_config, request_timeout_secs)?
++            .client(client)
+             .maybe_rate_limiter(&router_config)
+             .with_tokenizer_registry(&router_config)?
+             .with_reasoning_parser_factory()
+@@ -309,7 +314,11 @@ impl AppContextBuilder {
+     }
+
+     /// Create HTTP client with TLS/mTLS configuration
+-    fn with_client(mut self, config: &RouterConfig, timeout_secs: u64) -> Result<Self, String> {
++    pub(crate) fn build_http_client(
++        config: &RouterConfig,
++        timeout_secs: u64,
++        redirect: reqwest::redirect::Policy,
++    ) -> Result<Client, String> {
+         // FIXME: Current implementation creates a single HTTP client for all workers.
+         // This works well for single security domain deployments where all workers share
+         // the same CA and can accept the same client certificate.
+@@ -328,14 +337,24 @@ impl AppContextBuilder {
          // backend to avoid unnecessary TLS initialization overhead.
          let has_tls_config = config.client_identity.is_some() || !config.ca_certificates.is_empty();
 
 +        // Retire upstream connections before SGLang's default five-second keep-alive.
          let mut client_builder = Client::builder()
 -            .pool_idle_timeout(Some(Duration::from_secs(50)))
++            .redirect(redirect)
 +            .pool_idle_timeout(Some(Duration::from_secs(4)))
              .pool_max_idle_per_host(500)
              .timeout(Duration::from_secs(timeout_secs))
              .connect_timeout(Duration::from_secs(10))
              .tcp_nodelay(true)
              .tcp_keepalive(Some(Duration::from_secs(30)));
-+
+
 +        // reqwest defaults TCP_USER_TIMEOUT to 30 seconds. Do not let that
 +        // implicit transport deadline abort long requests under backpressure.
 +        // Retain the system TCP liveness policy and the configured HTTP deadline.
@@ -63,9 +92,25 @@ diff --git a/src/app_context.rs b/src/app_context.rs
 +        {
 +            client_builder = client_builder.tcp_user_timeout(None);
 +        }
- 
++
          // Force rustls backend when TLS is configured
          if has_tls_config {
+             client_builder = client_builder.use_rustls_tls();
+@@ -363,12 +382,9 @@ impl AppContextBuilder {
+             );
+         }
+
+-        let client = client_builder
++        client_builder
+             .build()
+-            .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+-
+-        self.client = Some(client);
+-        Ok(self)
++            .map_err(|e| format!("Failed to create HTTP client: {}", e))
+     }
+
+     /// Create rate limiter based on config
 diff --git a/src/config/types.rs b/src/config/types.rs
 --- a/src/config/types.rs
 +++ b/src/config/types.rs
@@ -2850,20 +2895,43 @@ index 0000000..a0d8f62
 diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
 --- a/src/routers/http/router.rs
 +++ b/src/routers/http/router.rs
-@@ -12,6 +12,12 @@
- use serde_json::Value;
+@@ -13,8 +13,14 @@
  use tokio_stream::wrappers::UnboundedReceiverStream;
  use tracing::{debug, error};
-+
+
 +#[derive(Clone)]
 +struct NativeRequestAbort;
 +
 +#[derive(Clone)]
 +struct WorkerDispatched;
- 
++
  use crate::{
-     app_context::AppContext,
-@@ -253,7 +259,13 @@
+-    app_context::AppContext,
++    app_context::{AppContext, AppContextBuilder},
+     config::types::RetryConfig,
+     core::{
+         is_retryable_status, AttachedBody, ConnectionMode, RetryExecutor, Worker, WorkerLoadGuard,
+@@ -49,6 +55,7 @@
+     worker_registry: Arc<WorkerRegistry>,
+     policy_registry: Arc<PolicyRegistry>,
+     client: Client,
++    generate_client: Client,
+     dp_aware: bool,
+     enable_igw: bool,
+     retry_config: RetryConfig,
+@@ -74,6 +81,11 @@
+             worker_registry: ctx.worker_registry.clone(),
+             policy_registry: ctx.policy_registry.clone(),
+             client: ctx.client.clone(),
++            generate_client: AppContextBuilder::build_http_client(
++                &ctx.router_config,
++                ctx.router_config.request_timeout_secs,
++                reqwest::redirect::Policy::none(),
++            )?,
+             dp_aware: ctx.router_config.dp_aware,
+             enable_igw: ctx.router_config.enable_igw,
+             retry_config: ctx.router_config.effective_retry_config(),
+@@ -253,7 +265,13 @@
                  res
              },
              // should_retry predicate
@@ -2878,24 +2946,51 @@ diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
              // on_backoff hook
              |delay, attempt| {
                  // Layer 3 worker metrics
-@@ -342,7 +354,10 @@
+@@ -342,7 +360,10 @@
          events::RequestReceivedEvent {}.emit();
- 
+
          let status = response.status();
 -        worker.record_outcome(status.is_success());
 +        // Confirmed request cancellation is neutral, not worker success/failure.
 +        if response.extensions().get::<NativeRequestAbort>().is_none() {
 +            worker.record_outcome(status.is_success());
 +        }
- 
+
          // Record worker errors for server errors (5xx)
          if status.is_server_error() {
-@@ -591,23 +606,35 @@
+@@ -520,6 +541,12 @@
+         // Static key string to avoid per-request allocations
+         const DP_RANK_KEY: &str = "data_parallel_rank";
+
++        // A worker redirect can replay the POST inside send(), before the router sees a response.
++        let client = if route == "/generate" {
++            &self.generate_client
++        } else {
++            &self.client
++        };
+         let mut request_builder = if self.dp_aware {
+             let (worker_url_prefix, dp_rank) = match Self::extract_dp_rank(worker_url) {
+                 Ok(tup) => tup,
+@@ -559,11 +586,11 @@
+                 );
+             }
+
+-            self.client
++            client
+                 .post(format!("{}{}", worker_url_prefix, route))
+                 .json(&json_val)
+         } else {
+-            self.client
++            client
+                 .post(format!("{}{}", worker_url, route))
+                 .json(typed_req) // Use json() directly with typed request
+         };
+@@ -591,23 +618,40 @@
 -                    "Failed to send typed request worker_url={} route={} error={}",
 +                    "Failed to send typed request worker_url={} route={} error={:?}",
                      worker_url, route, e
                  );
- 
+
 -                return convert_reqwest_error(e);
 +                let connect_failed = e.is_connect();
 +                let mut response = convert_reqwest_error(e);
@@ -2905,16 +3000,21 @@ diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
 +                return response;
              }
          };
- 
+
          let status = StatusCode::from_u16(res.status().as_u16())
              .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
- 
+
 -        if !is_stream {
 -            // For non-streaming requests, preserve headers
-+        let mut response = if !is_stream || status.as_u16() == 499 {
++        let mut response = if route == "/generate" && status.is_redirection() {
++            error::bad_gateway(
++                "worker_redirect",
++                format!("Worker returned a redirect ({status}) for {route}"),
++            )
++        } else if !is_stream || status.as_u16() == 499 {
 +            // Error bodies are finite even for a streaming request. Preserve headers
              let response_headers = header_utils::preserve_response_headers(res.headers());
- 
+
              let response = match res.bytes().await {
                  Ok(body) => {
 +                    let native_abort = status.as_u16() == 499
@@ -2930,7 +3030,7 @@ diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
                      response
                  }
                  Err(e) => {
-@@ -658,7 +685,9 @@
+@@ -658,7 +702,9 @@
                  response = AttachedBody::wrap_response(response, guard);
              }
              response
@@ -2939,8 +3039,19 @@ diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
 +        response.extensions_mut().insert(WorkerDispatched);
 +        response
      }
- 
+
      async fn build_rerank_response(
+@@ -908,6 +954,10 @@
+             policy_registry,
+             dp_aware: false,
+             client: Client::new(),
++            generate_client: Client::builder()
++                .redirect(reqwest::redirect::Policy::none())
++                .build()
++                .unwrap(),
+             retry_config: RetryConfig::default(),
+             enable_igw: false,
+         }
 diff --git a/src/server.rs b/src/server.rs
 --- a/src/server.rs
 +++ b/src/server.rs

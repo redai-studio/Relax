@@ -46,6 +46,7 @@ from relax.agentic.pipeline import (
 )
 from relax.agentic.pipeline.runtime import (
     BackendContextLengthExceededError,
+    BackendRequestConflictError,
     SGLangBackendAdapter,
     finish_before_cancellation,
     is_unconfirmed_pd_transport,
@@ -3243,6 +3244,9 @@ class AgenticSessionShard:
         def is_current() -> bool:
             return session.phase is SessionPhase.ACTIVE and ir in session.live_irs and ir.runner_task is runner_task
 
+        def can_resample() -> bool:
+            return is_current() and (self._group_generation_open(group) or session.protected_until_finalize)
+
         async with session.lock:
             if not is_current():
                 return
@@ -3317,6 +3321,7 @@ class AgenticSessionShard:
                                 evaluation=group.rollout_mode == "eval",
                                 routed_experts_start_len=ir.referenced_route_rows,
                                 fail_fast_no_workers=router_recovery_enabled,
+                                can_resample=can_resample,
                                 **managed_kwargs,
                             )
                             generation_complete = True
@@ -3361,14 +3366,14 @@ class AgenticSessionShard:
                                 and isinstance(error, httpx.HTTPStatusError)
                                 and is_router_no_available_workers(error)
                             )
-                            if router_unavailable:
-                                # The router rejected this attempt before dispatch. Clear
-                                # backend ownership before context cleanup can await, so a
-                                # concurrent pause treats the runner as cancellable waiting.
+                            before_dispatch = router_unavailable or isinstance(error, BackendRequestConflictError)
+                            if before_dispatch:
+                                # This IR has no worker to abort. A conflicting ID
+                                # still belongs to the earlier attempt.
                                 ir.backend_started = False
                             if observation is not None:
                                 # A pre-dispatch rejection cannot hide generated tokens.
-                                if not router_unavailable:
+                                if not before_dispatch:
                                     observation.token_count_complete = False
                                 observation_attempt.update(
                                     status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
@@ -3395,8 +3400,8 @@ class AgenticSessionShard:
                                         f"Replacement generation failed: {error}"
                                     ) from error
                                 if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 400:
-                                    # A definitive parameter rejection owns no live
-                                    # generation and must only fail this IR.
+                                    # The backend rejected this submission. Any earlier
+                                    # generation with the same RID has its own owner.
                                     ir.backend_started = False
                                 raise
                         finally:
