@@ -356,6 +356,3 @@ RUN TMS_LIB_DIR="$(python -c 'from pathlib import Path; import torch_memory_save
 RUN python -c 'from sglang.srt.mem_cache.rust_tree_core.extension import bindings; \
     assert all(hasattr(cls, method) for cls in (bindings.RustUnifiedTreeCoreBinding, bindings.RustBigramUnifiedTreeCoreBinding) \
     for method in ("begin_insert", "resume_insert", "end_insert", "has_ongoing_insert"))'
-
-# Older SGLang bases prepend the CUDA forward compatibility directory.
-ENV LD_LIBRARY_PATH=${LD_LIBRARY_PATH#/usr/local/cuda/compat:}
