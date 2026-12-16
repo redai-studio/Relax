@@ -67,8 +67,11 @@ fi
 if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     source "${SCRIPT_DIR}/../../entrypoint/local.sh"
 fi
-export RAY_API_SERVER_ADDRESS=${RAY_API_SERVER_ADDRESS:-${RAY_DASHBOARD_ADDRESS:-http://127.0.0.1:8265}}
+# Let Ray resolve RAY_ADDRESS when no Jobs endpoint was supplied.
+if [[ -n "${RAY_DASHBOARD_ADDRESS:-}" && -z "${RAY_API_SERVER_ADDRESS:-}" ]]; then
+    export RAY_API_SERVER_ADDRESS="$RAY_DASHBOARD_ADDRESS"
+fi
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
-    --address="$RAY_API_SERVER_ADDRESS" \
+    --address="${RAY_API_SERVER_ADDRESS:-http://127.0.0.1:8265}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" -- "${TRAIN_CMD[@]}"
