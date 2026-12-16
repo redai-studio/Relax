@@ -1062,6 +1062,7 @@ class SGLangEngine(RayActor):
                 # SGLang supports native configs that are absent from Transformers' registry.
                 pass
         if config is None:
+            # The ROCm image still uses SGLang 0.5.21, which predates the v1 module move.
             try:
                 from sglang.srt.hf_transformers.config import get_config as get_sglang_config
             except ModuleNotFoundError as exc:
@@ -2233,6 +2234,9 @@ def _server_parallel_args(args, gpus_per_engine, overrides, *, genrm=False):
     attn_dp = size("attn_dp_size")
     if attn_dp < 1 or parallel["tp_size"] % attn_dp:
         raise ValueError(f"tp_size ({parallel['tp_size']}) must be divisible by attn_dp_size ({attn_dp})")
+    # Relax syncs one unpinned adapter. SGLang attention DP requires pinned adapters.
+    if not genrm and is_lora_enabled(args) and args.lora_adapter_mode and (pp != 1 or attn_dp != 1):
+        raise ValueError("LoRA adapter tensor sync requires inference pp_size=1 and attn_dp_size=1.")
     parallel["attn_dp_size"] = attn_dp
     return parallel
 
@@ -2501,11 +2505,6 @@ def _compute_server_args(
 
     if skip_weight_sync and kwargs.get("enable_memory_saver") and not kwargs.get("enable_weights_cpu_backup"):
         raise ValueError("Weight-sync parameter skipping with rollout offload requires enable_weights_cpu_backup")
-
-    # The adapter RPC has one payload per GPU. _server_parallel_args already
-    # enforces DP=1 and TP=GPUs/PP, so only the single-stage constraint remains.
-    if is_lora_enabled(args) and args.lora_adapter_mode and kwargs["pp_size"] != 1:
-        raise ValueError("LoRA adapter tensor sync requires inference pp_size=1.")
 
     # Use CUDA IPC only for engines confined to one node; multi-node engines
     # retain SGLang's auto policy, including CUDA VMM where supported. SGLang

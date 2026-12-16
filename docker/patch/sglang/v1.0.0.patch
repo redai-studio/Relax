@@ -7352,10 +7352,10 @@ index 7d7f796..a303d32 100644
 
 diff --git a/python/sglang/srt/lora/relax_control.py b/python/sglang/srt/lora/relax_control.py
 new file mode 100644
-index 0000000..1764479
+index 0000000..be76002
 --- /dev/null
 +++ b/python/sglang/srt/lora/relax_control.py
-@@ -0,0 +1,336 @@
+@@ -0,0 +1,337 @@
 +# Copyright 2026 SGLang Team
 +"""Fenced immutable adapters. Metadata locks never wait for inference to drain."""
 +
@@ -7520,6 +7520,7 @@ index 0000000..1764479
 +        if (
 +            not args.enable_lora
 +            or args.dp_size != 1
++            or args.attn_dp_size != 1
 +            or args.pp_size != 1
 +            or args.disaggregation_mode != "null"
 +            or args.speculative_algorithm
@@ -7527,7 +7528,7 @@ index 0000000..1764479
 +            or args.tokenizer_worker_num != 1
 +        ):
 +            raise ValueError(
-+                "managed LoRA requires LoRA enabled, DP=PP=1, one tokenizer worker, no PD/speculation/L3"
++                "managed LoRA requires LoRA enabled, DP=PP=attn_dp_size=1, one tokenizer worker, no PD/speculation/L3"
 +            )
 +        if (
 +            not req.lora_name.startswith("relax_lora@")
@@ -8601,7 +8602,7 @@ index 952d542..f0e74bf 100644
 +    ) -> Optional[Dict[str, KVTransferOutcome]]:
          """Retire the consensus transfers and return {rid: failed} for the ones
 diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
-index c9f1e07..e128784 100644
+index c9f1e07..6cb8c9e 100644
 --- a/python/sglang/srt/managers/tokenizer_control_mixin.py
 +++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
 @@ -61,2 +61,4 @@ from sglang.srt.managers.io_struct import (
@@ -8670,9 +8671,9 @@ index c9f1e07..e128784 100644
 +                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
 +                )
 +
-+            assert get_parallel().dp_size == 1, (
-+                "dp_size must be 1 for dynamic lora loading"
-+            )
++            parallel = get_parallel()
++            if parallel.dp_size != 1 or (parallel.attn_dp_size != 1 and not obj.pinned):
++                raise ValueError("Dynamic LoRA requires dp_size=1 and pinned adapters for attention DP")
 +            logger.info(
 +                "Start update Lora adapter from distributed. Lora name=%s",
 +                obj.lora_name,

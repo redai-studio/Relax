@@ -24,7 +24,7 @@ from ray.actor import ActorHandle
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
-from relax.backends.sglang.admin_auth import get_engine_admin_headers, prepare_rollout_admin_key
+from relax.backends.sglang.admin_auth import get_engine_admin_headers, get_engine_admin_key, prepare_rollout_admin_key
 from relax.backends.sglang.sglang_engine import RouterWorkerCleanup, SGLangEngine, remove_dead_router_worker
 from relax.core.node_group_affinity import (
     elastic_rollout_enabled,
@@ -1378,9 +1378,19 @@ class RolloutManager(ReloadableMixin):
             urls = ray.get([engine.get_url.remote() for engine in engines])
             if any(not url for url in urls) or len(set(urls)) != len(urls):
                 raise ValueError("managed LoRA requires unique engine endpoints")
+            # Ray resolves top-level references in the runtime actor, outside Session metadata.
+            admin_ref = getattr(self.args, "_sglang_admin_key_ref", None)
+            if admin_ref is None and (admin_key := get_engine_admin_key(self.args)):
+                admin_ref = ray.put(admin_key)
+            api_key = getattr(self.args, "sglang_api_key", None)
             ray.get(
                 host.start.remote(
-                    dict(zip(map(str, range(len(urls))), urls)), probe_input_ids, max_versions, reconcile_interval_s
+                    dict(zip(map(str, range(len(urls))), urls)),
+                    probe_input_ids,
+                    max_versions,
+                    reconcile_interval_s,
+                    admin_ref,
+                    ray.put(api_key) if api_key else None,
                 )
             )
             self._lora_initial_publication = ray.get(host.publish.remote(initial_artifact_path))

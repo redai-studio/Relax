@@ -310,6 +310,7 @@ class Engine:
             enable_lora=True,
             tp_size=1,
             dp_size=1,
+            attn_dp_size=1,
             pp_size=1,
             disaggregation_mode="null",
             speculative_algorithm=None,

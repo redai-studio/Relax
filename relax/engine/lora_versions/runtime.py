@@ -28,6 +28,7 @@ class LoRAVersionRuntime:
     def __init__(self) -> None:
         self._publisher: LoRAPublisher | None = None
         self._urls: dict[str, str] = {}
+        self._credentials: dict[str, tuple[str | None, str | None]] = {}
         self._http: list[httpx.AsyncClient] = []
         self._shards: dict[tuple[str, str], Any] = {}
         self._bindings: dict[SessionKey, VersionIdentity] = {}
@@ -48,6 +49,8 @@ class LoRAVersionRuntime:
         probe_input_ids: list[int],
         max_versions: int = 2,
         reconcile_interval_s: float = 1.0,
+        admin_api_key: str | None = None,
+        api_key: str | None = None,
     ) -> None:
         if self._publisher is not None or self._http or self._closing:
             raise RuntimeError("LoRA runtime has already started or closed")
@@ -59,9 +62,8 @@ class LoRAVersionRuntime:
         try:
             clients = {}
             for name, url in self._urls.items():
-                http = httpx.AsyncClient(base_url=url, timeout=30.0)
-                self._http.append(http)
-                clients[name] = SGLangLoRAClient(http)
+                self._credentials[url] = (admin_api_key, api_key)
+                clients[name] = self._client(url, admin_api_key, api_key)
             self._publisher = await LoRAPublisher.connect(clients, probe_input_ids, max_versions)
             instances = [self._publisher.manager.engine_instance(name) for name in self._urls]
             if len(set(instances)) != len(instances):
@@ -71,9 +73,15 @@ class LoRAVersionRuntime:
         except BaseException:
             await asyncio.gather(*(http.aclose() for http in self._http))
             self._http.clear()
+            self._credentials.clear()
             self._publisher = None
             raise
         self._maintenance = asyncio.create_task(self._maintain(reconcile_interval_s))
+
+    def _client(self, url: str, admin_api_key: str | None, api_key: str | None) -> SGLangLoRAClient:
+        http = httpx.AsyncClient(base_url=url, timeout=30.0)
+        self._http.append(http)
+        return SGLangLoRAClient(http, admin_api_key=admin_api_key, api_key=api_key)
 
     def _ready(self) -> LoRAPublisher:
         if self._publisher is None or self._closing:
@@ -157,13 +165,21 @@ class LoRAVersionRuntime:
         return self._urls[engine]
 
     async def replace_engine(
-        self, engine_id: str, old_instance: str, new_url: str, *, old_process_exited: bool = False
+        self,
+        engine_id: str,
+        old_instance: str,
+        new_url: str,
+        *,
+        old_process_exited: bool = False,
+        admin_api_key: str | None = None,
+        api_key: str | None = None,
     ) -> None:
         """Restore an explicitly replaced process in the same logical pool.
 
         The caller must have confirmed process exit; a timeout is not proof.
         Keep this engine out of routing until every live version is restored.
-        Retrying after a lost ACK reuses the same client and endpoint.
+        Retrying after a lost ACK reuses the same client and endpoint. For an
+        authenticated pool, pass fresh credentials when changing URL.
         """
         publisher = self._ready()
         if not old_process_exited:
@@ -186,16 +202,20 @@ class LoRAVersionRuntime:
                 raise PublicationError("ENGINE_INSTANCE_MISMATCH", "stale replacement cannot quarantine an engine")
             if engine_id not in self._replacing:
                 return  # Successful replacement whose RPC reply was lost.
+        # Never forward credentials to an arbitrary replacement URL.
+        if admin_api_key is None and api_key is None:
+            if new_url not in self._credentials and any(self._credentials[self._urls[engine_id]]):
+                raise ValueError("a new authenticated engine URL requires explicit replacement credentials")
+            admin_api_key, api_key = self._credentials.get(new_url, (None, None))
         self._replacement_urls[engine_id] = new_url
         self._replacing.add(engine_id)
 
         async def replace() -> None:
             client_key = (engine_id, new_url)
             client = self._replacement_clients.get(client_key)
-            if client is None:
-                http = httpx.AsyncClient(base_url=new_url, timeout=30.0)
-                self._http.append(http)
-                client = SGLangLoRAClient(http)
+            if client is None or self._credentials.get(new_url) != (admin_api_key, api_key):
+                client = self._client(new_url, admin_api_key, api_key)
+                self._credentials[new_url] = (admin_api_key, api_key)
                 self._replacement_clients[client_key] = client
             inventory = await client.inventory()
             if inventory["instance_id"] == old_instance:
@@ -210,6 +230,10 @@ class LoRAVersionRuntime:
                 raise ValueError("replacement process belongs to another logical engine")
             self._replacement_instances[engine_id] = new_instance
             await publisher.replace_engine(engine_id, old_instance, new_instance, client=client)
+            previous_url = self._urls[engine_id]
+            if previous_url != new_url:
+                self._credentials.pop(previous_url, None)
+                self._replacement_clients.pop((engine_id, previous_url), None)
             self._urls[engine_id] = new_url
             self._replacing.discard(engine_id)
             self._replacement_urls.pop(engine_id, None)

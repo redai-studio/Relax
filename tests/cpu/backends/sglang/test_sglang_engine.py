@@ -1394,6 +1394,15 @@ def test_v1_attention_dp_splits_within_tp_and_genrm_has_independent_topology(sgl
         parallel(args, 4, {"pp_size": 3})
 
 
+def test_lora_adapter_rejects_attention_dp_override(sglang_engine_module):
+    args = SimpleNamespace(lora_rank=8, lora_adapter_mode=True)
+    parallel = sglang_engine_module._server_parallel_args
+    with pytest.raises(ValueError, match="attn_dp_size"):
+        parallel(args, 2, {"attn_dp_size": 2})
+    assert parallel(args, 2, {})["tp_size"] == 2
+    assert parallel(args, 2, {"attn_dp_size": 2}, genrm=True)["attn_dp_size"] == 2
+
+
 def _check_native_transport_validation(monkeypatch, actual, expected):
     from relax.backends.sglang.arguments import ServerArgs
 
