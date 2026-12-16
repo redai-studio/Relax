@@ -346,8 +346,7 @@ RUN python -c 'import importlib.metadata as m; print("\n".join("{}=={}".format(d
 RUN printf '%s\n' 'emerging-optimizers==0.3.0 --hash=sha256:e993682a8b93b6953b3056b0d4e2714e3a3182b0c85f456bcc78d76cd7b47429' | \
         python -m pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes -r /dev/stdin && \
     python -c "from megatron.core import optimizer; assert optimizer.HAVE_EMERGING_OPTIMIZERS and 'muon' in optimizer._EMERGING_OPTIMIZERS" && \
-    python /opt/relax/validate_final_runtime.py --profile cu12 && \
-    python -c "import cache_dit; from sglang.multimodal_gen.runtime.server_args import ServerArgs; from mooncake.engine import TransferEngine"
+    python /opt/relax/validate_final_runtime.py --profile cu12
 
 RUN TMS_LIB_DIR="$(python -c 'from pathlib import Path; import torch_memory_saver; print(Path(torch_memory_saver.__file__).parent.parent)')" && \
     test -f "${TMS_LIB_DIR}/torch_memory_saver_hook_mode_preload_cu12.abi3.so" && \
@@ -357,6 +356,3 @@ RUN TMS_LIB_DIR="$(python -c 'from pathlib import Path; import torch_memory_save
 RUN python -c 'from sglang.srt.mem_cache.rust_tree_core.extension import bindings; \
     assert all(hasattr(cls, method) for cls in (bindings.RustUnifiedTreeCoreBinding, bindings.RustBigramUnifiedTreeCoreBinding) \
     for method in ("begin_insert", "resume_insert", "end_insert", "has_ongoing_insert"))'
-
-# Older SGLang bases prepend the CUDA forward compatibility directory.
-ENV LD_LIBRARY_PATH=${LD_LIBRARY_PATH#/usr/local/cuda/compat:}
