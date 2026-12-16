@@ -36,20 +36,6 @@ logger = get_logger(__name__)
 MAX_RETRIES = 6
 
 
-def sglang_admin_headers(admin_api_key: str | None = None) -> dict[str, str]:
-    """Return bearer headers for SGLang admin endpoints.
-
-    SGLang resolves ``--admin-api-key`` first and otherwise reads
-    ``SGLANG_ADMIN_API_KEY`` when constructing ``ServerArgs``. Control clients
-    must use the same priority so they authenticate against the actual worker
-    configuration.
-    """
-    key = admin_api_key if admin_api_key is not None else os.environ.get("SGLANG_ADMIN_API_KEY")
-    if not key:
-        return {}
-    return {"Authorization": f"Bearer {key}"}
-
-
 @dataclass
 class PostObservation:
     """Per-call retry visibility; never changes request/retry behavior."""
@@ -68,11 +54,14 @@ def aiohttp_json_post_kwargs(payload: dict) -> dict:
     }
 
 
+def router_uses_pd_disaggregation(args: Namespace) -> bool:
+    return getattr(args, "_sglang_router_pd_disaggregation", args.prefill_num_servers is not None)
+
+
 def router_routing_policies(args: Namespace) -> tuple[str | None, ...]:
     """Return the policies used by the primary model's router."""
     policy = args.sglang_router_policy or getattr(args, "router_policy", None)
-    has_pd = getattr(args, "_sglang_router_pd_disaggregation", args.prefill_num_servers is not None)
-    if has_pd:
+    if router_uses_pd_disaggregation(args):
         return (
             getattr(args, "router_prefill_policy", None) or policy,
             getattr(args, "router_decode_policy", None) or policy,

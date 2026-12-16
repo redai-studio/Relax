@@ -34,7 +34,6 @@ import torch.distributed as dist
 from tqdm import tqdm
 from urllib3.exceptions import NewConnectionError
 
-from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.checkpoint_service.backends.base import CommBackend, TensorFusion
 from relax.distributed.checkpoint_service.config import BackendType, RoleInfo
@@ -42,7 +41,7 @@ from relax.utils import tracing
 from relax.utils.device import device_module
 from relax.utils.distributed_utils import get_gloo_group, init_process_group
 from relax.utils.env import Envs
-from relax.utils.http_utils import _wrap_ipv6, sglang_admin_headers
+from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     LORA_ADAPTER_NAME,
@@ -75,6 +74,7 @@ def _load_megatron_dependencies() -> SimpleNamespace:
             _base_param_prefix,
         )
         from relax.backends.megatron.weight_update.lora_adapter_sync import LoraAdapterSync
+        from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
         from relax.distributed.checkpoint_service.utils import load_weight
         from relax.models.deepseek_v4.weight_sync import get_dcs_bucket_splitter
     except ModuleNotFoundError as exc:
@@ -95,6 +95,7 @@ def _load_megatron_dependencies() -> SimpleNamespace:
         base_param_prefix=_base_param_prefix,
         get_dcs_bucket_splitter=get_dcs_bucket_splitter,
         LoraAdapterSync=LoraAdapterSync,
+        WeightSyncFilter=WeightSyncFilter,
         load_weight=load_weight,
     )
 
@@ -189,7 +190,7 @@ class DeviceDirectBackend(CommBackend):
         self.model_name = model_name
         self.quantization_config = quantization_config
         self.weight_version = 0
-        self.param_filter = WeightSyncFilter(args, model)
+        self.param_filter = self._megatron.WeightSyncFilter(args, model)
         self._raw_sync_world_size = 1
         self.http_client = httpx.Client(timeout=30.0)
         self.coordinator_url = coordinator_url
@@ -212,6 +213,7 @@ class DeviceDirectBackend(CommBackend):
         self.world_size: Optional[int] = None
 
         # Ray actors for rollout communication
+        self.rollout_admin_headers: dict[str, str] | None = None
         self.rollout_engines: Dict[int, Any] = {}  # rank -> Ray actor handle
         # Signature of the rollout topology the current engines + NCCL weight-update
         # group were built for. When unchanged (and engines healthy), the group and
@@ -481,10 +483,15 @@ class DeviceDirectBackend(CommBackend):
         Args:
             rollout_topology: Mapping of rank -> node_info (contains 'ip' and 'port').
         """
+        from relax.backends.sglang.admin_auth import get_engine_admin_headers
+
         logger.info(f"Creating {len(rollout_topology)} RolloutEngine actors...")
+        # Hybrid DCS clients receive the job reference directly from the driver.
+        headers = getattr(self, "rollout_admin_headers", None) or get_engine_admin_headers(self.args)
+        api_key = getattr(self.args, "sglang_api_key", None)
         for rank, node_info in rollout_topology.items():
             actor = RolloutEngine.options(**with_control_plane_affinity(self.args)).remote(
-                int(rank), node_info, getattr(self.args, "sglang_admin_api_key", None)
+                int(rank), node_info, headers, api_key=api_key
             )
             self.rollout_engines[int(rank)] = actor
             logger.info(f"Created RolloutEngine actor for rank {rank}")
@@ -2318,32 +2325,41 @@ class RolloutEngine:
     Encapsulates HTTP communication with a specific rollout endpoint.
     """
 
-    def __init__(self, rank: int, node_info: Dict[str, Any], admin_api_key: str | None = None):
+    def __init__(
+        self,
+        rank: int,
+        node_info: Dict[str, Any],
+        admin_headers: dict[str, str] | None = None,
+        *,
+        api_key: str | None = None,
+    ):
         """Initialize RolloutEngine actor.
 
         Args:
             rank: Rank/index of this rollout node
             node_info: Dict with 'ip' and 'port' keys
-            admin_api_key: Explicit SGLang admin key, if configured
+            admin_headers: Headers for direct engine control, kept out of public node metadata.
+            api_key: Client credential for non-admin server information.
         """
         self.rank = rank
         self.node_info = node_info
         self.base_url = f"http://{node_info['ip']}:{node_info['port']}"
         self._hicache_weight_namespace = None
-        explicit_admin_key = admin_api_key or (node_info.get("metadata") or {}).get("admin_api_key")
+        self._api_request_kwargs = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
+        self._admin_request_kwargs = {"headers": admin_headers} if admin_headers else {}
         if (node_info.get("metadata") or {}).get("weight_versioned_hicache"):
             from relax.backends.sglang.hicache_weight_namespace import HiCacheWeightNamespace, load_hicache_admin_key
 
             admin_key = load_hicache_admin_key()
-            explicit_admin_key = admin_key
+            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
             self._hicache_weight_namespace = HiCacheWeightNamespace(self.base_url, admin_api_key=admin_key)
-        admin_headers = sglang_admin_headers(explicit_admin_key)
-        self._admin_request_kwargs = {"headers": admin_headers} if admin_headers else {}
         logger.info(f"RolloutEngine #{self.rank} initialized for {self.base_url}")
 
     def health(self, timeout: float = 5.0, generate: bool = True) -> bool:
         endpoint = "health_generate" if generate else "get_server_info"
-        response = requests.get(f"{self.base_url}/{endpoint}", timeout=timeout)
+        response = requests.get(
+            f"{self.base_url}/{endpoint}", timeout=timeout, **getattr(self, "_api_request_kwargs", {})
+        )
         response.raise_for_status()
         return True
 
@@ -2352,7 +2368,7 @@ class RolloutEngine:
         response = requests.get(
             f"{self.base_url}/get_server_info",
             timeout=timeout,
-            **getattr(self, "_admin_request_kwargs", {}),
+            **getattr(self, "_api_request_kwargs", {}),
         )
         response.raise_for_status()
         return response.json()

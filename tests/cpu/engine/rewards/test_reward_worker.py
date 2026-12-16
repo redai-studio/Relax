@@ -13,6 +13,7 @@ High-concurrency tests validate correctness and stability under parallel load.
 import asyncio
 import importlib.util
 import sys
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -505,24 +506,18 @@ class TestHighConcurrency:
     @pytest.mark.asyncio
     async def test_worker_round_robin_distribution(self):
         """Verify requests are distributed across workers (round-robin)."""
-        args = _make_args(reward_max_concurrency=64, reward_num_workers=4)
-        executor = RewardExecutor.get_or_create(
-            max_concurrency=args.reward_max_concurrency,
-            num_workers=args.reward_num_workers,
+        args = _make_args(
+            custom_rm_path="tests.engine.rewards.custom_reward_fixtures.sync_pid_reward",
+            reward_num_workers=4,
         )
-        # Force worker initialization
-        await executor._ensure_workers()
-
-        initial_index = executor._worker_index
-        n = 20
-        samples = [_make_sample(response=f"\\boxed{{{i}}}", label=str(i)) for i in range(n)]
+        samples = [Sample(index=i) for i in range(20)]
         rewards = await asyncio.wait_for(
-            batched_async_rm(args, samples),
+            asyncio.gather(*(async_rm(args, sample) for sample in samples)),
             timeout=60,
         )
-        assert all(r == 1.0 for r in rewards)
-        # worker_index should have advanced by n (each request picks one worker)
-        assert executor._worker_index == initial_index + n
+        assert [reward["index"] for reward in rewards] == list(range(20))
+        calls_by_pid = Counter(reward["pid"] for reward in rewards)
+        assert sorted(calls_by_pid.values()) == [5, 5, 5, 5]
 
     @pytest.mark.asyncio
     async def test_worker_pool_requests_control_plane_affinity(self, monkeypatch):
@@ -540,22 +535,53 @@ class TestHighConcurrency:
                 return FakeBoundWorker()
 
         monkeypatch.setattr("relax.engine.rewards.RewardWorker", FakeRewardWorker)
-        args = _make_args()
+        args = _make_args(reward_worker_startup_concurrency=0)
         args.enable_affinity = True
         args._relax_control_plane_node_group = "stable"
-        executor = RewardExecutor(max_concurrency=2, num_workers=2)
+        # With the startup cap disabled, even a pool larger than the default
+        # batch must submit every actor without waiting for readiness.
+        executor = RewardExecutor(max_concurrency=2, num_workers=17)
 
         await executor._ensure_workers(args)
 
         assert options_seen == [
             {
-                "name": "reward_worker_0",
+                "name": f"reward_worker_{i}",
                 "get_if_exists": True,
+                "scheduling_strategy": "SPREAD",
                 "resources": {"stable_cpu": 1},
-            },
-            {
-                "name": "reward_worker_1",
-                "get_if_exists": True,
-                "resources": {"stable_cpu": 1},
-            },
+            }
+            for i in range(17)
         ]
+
+    @pytest.mark.asyncio
+    async def test_reward_worker_failed_startup_wave_stops_submissions_and_allows_retry(self, monkeypatch):
+        args = _make_args(rm_type="multiple_choice", reward_worker_startup_concurrency=2)
+        executor = RewardExecutor(max_concurrency=2, num_workers=3, worker_name_prefix="startup_test")
+        submitted = []
+
+        def bind(**options):
+            def submit():
+                worker = RewardWorker.options(**options).remote()
+                submitted.append(options["name"])
+                if len(submitted) == 2:
+                    ray.kill(worker)
+                return worker
+
+            return SimpleNamespace(remote=submit)
+
+        monkeypatch.setattr("relax.engine.rewards.RewardWorker", SimpleNamespace(options=bind))
+        try:
+            with pytest.raises(ray.exceptions.ActorDiedError):
+                await asyncio.wait_for(executor._ensure_workers(args), timeout=60)
+            assert submitted == ["startup_test_0", "startup_test_1"]
+
+            samples = [
+                _make_sample(response="<answer>A</answer>", label=f"<answer>{label}</answer>")
+                for label in ("A", "B", "A")
+            ]
+            rewards = await asyncio.wait_for(executor.execute_batch(args, samples), timeout=60)
+            assert rewards == [1.0, 0.0, 1.0]
+            assert submitted == ["startup_test_0", "startup_test_1", "startup_test_1", "startup_test_2"]
+        finally:
+            executor.close_workers()

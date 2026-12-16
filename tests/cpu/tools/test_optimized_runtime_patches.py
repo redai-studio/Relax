@@ -13,12 +13,13 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 @pytest.mark.parametrize("marker", ["", '; platform_system == "Linux" and platform_machine == "x86_64"'])
-def test_runtime_check_accepts_only_documented_nccl_override(marker):
+def test_runtime_check_rejects_obsolete_nccl_override(marker):
     validator = _load_dependency_validator()
     line = (
         f"torch 2.11.0+cu130 has requirement nvidia-nccl-cu13==2.29.7{marker}, but you have nvidia-nccl-cu13 2.30.7.\n"
     )
-    validator(subprocess.CompletedProcess([], 1, line, ""))
+    with pytest.raises(RuntimeError, match="nvidia-nccl-cu13"):
+        validator(subprocess.CompletedProcess([], 1, line, ""))
     validator(subprocess.CompletedProcess([], 0, "No broken requirements found.\n", ""))
 
 

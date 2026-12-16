@@ -714,7 +714,7 @@ def test_colocate_adapter_tensor_rpc_roundtrip(monkeypatch, tmp_path, adapter_se
     [
         ({"tp_size": 2, "pp_size": 2}, True, "pp_size=1"),
         ({"tp_size": 4, "dp_size": 2}, True, "dp_size=1"),
-        ({"tp_size": 2}, True, "tp_size to equal num_gpus_per_engine"),
+        ({"tp_size": 2}, True, r"tp_size \(2\) must match GPUs per engine \(4\)"),
         ({"tp_size": 2, "pp_size": 2}, False, None),
     ],
     ids=["pipeline-parallel", "data-parallel", "tp-allocation-mismatch", "merge-pp2"],

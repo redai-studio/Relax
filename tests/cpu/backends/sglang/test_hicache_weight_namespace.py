@@ -213,13 +213,20 @@ def test_private_admin_key_is_required(tmp_path, monkeypatch):
 
 
 def test_dcs_proxy_uses_sglang_admin_env_for_non_hicache(endpoint, monkeypatch):
-    from relax.distributed.checkpoint_service.backends.device_direct import RolloutEngine
+    from relax.distributed.checkpoint_service.backends import device_direct
 
     client, state = endpoint
     monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "unit-test-admin")
     host, port = client.base_url.removeprefix("http://").split(":")
-    cls = RolloutEngine.__ray_metadata__.modified_class
-    engine = cls(0, {"ip": host, "port": int(port), "metadata": {}})
+    # Keep the production key resolution and HTTP client. Only replace Ray scheduling.
+    cls = device_direct.RolloutEngine.__ray_metadata__.modified_class
+    local_actor = SimpleNamespace(options=lambda **kwargs: SimpleNamespace(remote=cls))
+    monkeypatch.setattr(device_direct, "RolloutEngine", local_actor)
+    backend = object.__new__(device_direct.DeviceDirectBackend)
+    backend.args = SimpleNamespace(enable_affinity=False)
+    backend.rollout_engines = {}
+    backend._create_rollout_engines({0: {"ip": host, "port": int(port), "metadata": {}}})
+    engine = backend.rollout_engines[0]
     assert engine._admin_request_kwargs == {"headers": {"Authorization": "Bearer unit-test-admin"}}
     engine.make_request("/init_weights_update_group", {})
     assert state.mutations == ["init_weights_update_group"]

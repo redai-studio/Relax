@@ -5,12 +5,20 @@ from __future__ import annotations
 import fcntl
 import functools
 import os
+import threading
 import time
 from typing import Any
 
 
 _sync_load_attribute_count = 0
 _module_reload_count = globals().get("_module_reload_count", 0) + 1
+_reward_pair = threading.Barrier(2)
+
+
+def sync_paired_reward(args: Any, sample: Any) -> dict[str, int]:
+    # Each actor has its own barrier. Both calls must enter the same process to score.
+    _reward_pair.wait(timeout=args.judge_timeout)
+    return {"pid": os.getpid(), "score": sample.index}
 
 
 def sync_pid_reward(args: Any, sample: Any, **kwargs: Any) -> dict[str, int]:

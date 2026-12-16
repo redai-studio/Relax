@@ -97,7 +97,8 @@ OPD_ARGS=(
    --teacher-sglang-mem-fraction-static ${TEACHER_MEM_FRACTION}
    --teacher-sglang-chunked-prefill-size ${TEACHER_CHUNKED_PREFILL_SIZE:-8192}
    --teacher-sglang-max-running-requests ${TEACHER_MAX_RUNNING_REQUESTS:-64}
-   --teacher-sglang-disable-cuda-graph
+   --teacher-sglang-disable-decode-cuda-graph
+   --teacher-sglang-disable-prefill-cuda-graph
    --teacher-sglang-max-prefill-tokens 16384
    --teacher-num-gpus-per-engine 8
 )

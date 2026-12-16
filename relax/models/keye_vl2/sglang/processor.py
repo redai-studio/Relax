@@ -5,7 +5,7 @@ from importlib import import_module
 from typing import Any
 
 import torch
-from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
+from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor, MultimodalSpecialTokens
 
 from relax.models.keye_vl2.positions import image_positions
@@ -35,9 +35,10 @@ class KeyeProcessor(BaseMultimodalProcessor):
         smart_resize = import_module(type(processor).__module__).smart_resize
         counts = []
         for image in images:
-            if processor.do_convert_rgb:
-                image = convert_to_rgb(image)
-            height, width = get_image_size(to_numpy_array(image))
+            # RGB conversion preserves spatial dimensions. Read tensor shapes without copying pixels to CPU.
+            if not isinstance(image, torch.Tensor):
+                image = to_numpy_array(convert_to_rgb(image) if processor.do_convert_rgb else image)
+            height, width = get_image_size(image)
             if processor.do_resize:
                 if "height" in processor.size:
                     height, width = processor.size["height"], processor.size["width"]

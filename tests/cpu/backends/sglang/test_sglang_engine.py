@@ -16,9 +16,7 @@ import pytest
 
 from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer, run_reference_scheduler
 from relax.utils.opd.opd_utils import build_teacher_engine_args, build_teacher_overrides
-
-
-pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
+from tests.cpu.backends.sglang.test_router_registration import sglang_engine_module as sglang_engine_module
 
 
 @pytest.mark.parametrize(
@@ -112,6 +110,32 @@ def test_minimax_policy_passes_fusion_override_at_launch(
         assert os.environ["SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX"] == expected
     else:
         assert inherited == [expected]
+
+
+@pytest.mark.parametrize(
+    ("external", "rollout_only", "policy", "adapter_mode", "expected"),
+    [
+        (False, False, True, False, "0"),
+        (False, False, True, True, "0"),
+        (False, True, True, False, "1"),
+        (True, False, True, False, "1"),
+        (False, False, False, False, "1"),
+    ],
+)
+def test_deepseek_v41_disables_cached_projections_for_local_weight_updates(
+    monkeypatch, tmp_path, external, rollout_only, policy, adapter_mode, expected
+):
+    from relax.backends.sglang import model_launch_adapters
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
+    monkeypatch.setenv("SGLANG_OPT_DEEPGEMM_HC_PRENORM", "1")
+    args = argparse.Namespace(
+        debug_rollout_only=rollout_only, lora_rank=8 if adapter_mode else 0, lora_adapter_mode=adapter_mode
+    )
+    for adapter in model_launch_adapters(str(tmp_path), hook="configure_weight_reload"):
+        adapter.configure_weight_reload(args, {}, is_policy_engine=policy, external=external)
+
+    assert os.environ["SGLANG_OPT_DEEPGEMM_HC_PRENORM"] == expected
 
 
 def _shutdown_process_case(module, zombie):
@@ -431,7 +455,7 @@ def test_genrm_launch_respects_instance_config(
         (judge / "config.json").write_text(json.dumps({"model_type": judge_type}))
     monkeypatch.setattr(os, "environ", os.environ.copy())
     fields = (
-        "model_path node_rank host port dp_size load_format tokenizer_path enable_return_routed_experts "
+        "model_path node_rank host port dp_size admin_api_key load_format tokenizer_path enable_return_routed_experts "
         "enable_memory_saver enable_weights_cpu_backup engram_config"
     )
     server_args_type = make_dataclass("ServerArgs", [(name, object, None) for name in fields.split()])
@@ -516,7 +540,7 @@ def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_mod
     monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", package)
     monkeypatch.setenv("SGLANG_DSV4_FP4_EXPERTS", "0")
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
-    fields = "model_path node_rank host port dp_size load_format engram_config"
+    fields = "model_path node_rank host port dp_size admin_api_key load_format engram_config"
     monkeypatch.setattr(
         module, "ServerArgs", make_dataclass("ServerArgs", [(name, object, None) for name in fields.split()])
     )
@@ -644,10 +668,11 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
     assert engine.process is process
     effective = http_server.launch_server.call_args.args[0]
-    assert effective.admin_api_key == "genrm-test-key" if admin_auth else not hasattr(effective, "admin_api_key")
-    assert engine._admin_request_kwargs == (
-        {"headers": {"Authorization": "Bearer genrm-test-key"}} if admin_auth else {}
-    )
+    if admin_auth:
+        assert effective.admin_api_key == "genrm-test-key"
+    else:
+        assert effective.admin_api_key and effective.admin_api_key != "genrm-test-key"
+    assert engine._admin_request_kwargs == {"headers": {"Authorization": f"Bearer {effective.admin_api_key}"}}
 
 
 @pytest.fixture
@@ -806,6 +831,33 @@ def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engi
     response.raise_for_status.assert_called_once()
 
 
+def test_expert_sync_layout_loads_revision_and_overrides_with_runtime_config(monkeypatch, expert_sync_engine_module):
+    module = expert_sync_engine_module
+    engine = object.__new__(module.SGLangEngine)
+    engine.node_rank, engine.worker_type = 0, "regular"
+    engine.server_host, engine.server_port = "localhost", 1234
+    response = Mock()
+    response.json.return_value = {
+        "model_path": "/test/runtime-model",
+        "revision": "checkpoint-revision",
+        "json_model_override_args": '{"num_experts": 128}',
+    }
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=response))
+    config_module = ModuleType("sglang.srt.hf_transformers.config")
+    config_module.get_config = Mock(return_value=SimpleNamespace(num_experts=128))
+    monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
+
+    result = engine.get_expert_weight_sync_layout()
+
+    assert result["num_experts"] == 128
+    config_module.get_config.assert_called_once_with(
+        "/test/runtime-model",
+        trust_remote_code=True,
+        revision="checkpoint-revision",
+        model_override_args={"num_experts": 128},
+    )
+
+
 @pytest.mark.parametrize(
     ("revision", "overrides"),
     [
@@ -839,7 +891,7 @@ def test_expert_sync_layout_uses_sglang_config(monkeypatch, expert_sync_engine_m
     if native_qwen4:
         misc.get_hf_config.side_effect = ValueError("Transformers does not recognize `qwen4_moe`")
 
-    config_module = ModuleType("sglang.srt.utils.hf_transformers_utils")
+    config_module = ModuleType("sglang.srt.hf_transformers.config")
     text_config = SimpleNamespace(num_experts=256, hidden_size=2048, moe_intermediate_size=512)
     config_module.get_config = Mock(return_value=SimpleNamespace(text_config=text_config))
     monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
@@ -1242,8 +1294,8 @@ def test_external_pd_routing_replay_registers_native_worker(
     "client_nodes,client_config,server_nodes,server_config,accepted",
     [
         (4, {"placement": "cpu", "replication": "none"}, 4, {"placement": "cpu"}, True),
-        (1, {"placement": "cpu"}, 1, {"placement": "cpu", "replication": "none"}, False),
-        (1, {"placement": "cpu"}, 4, {"placement": "cpu"}, False),
+        (1, {"placement": "cpu", "replication": "per_node"}, 1, {"placement": "cpu", "replication": "none"}, False),
+        (1, {"placement": "cpu"}, 4, {"placement": "cpu"}, True),
         (1, {"placement": "gpu"}, 1, None, False),
         (1, None, 1, {"placement": "cpu"}, True),
     ],
@@ -1316,6 +1368,10 @@ def _compute_engine_server_args(
 ):
     from relax.backends.sglang.arguments import ServerArgs, add_sglang_arguments
 
+    # Load the native validator and its imports before the engine fixture stubs sglang.srt.
+    if not hasattr(ServerArgs, "_handle_multimodal_feature_transport"):
+        from sglang.srt.arg_groups import serving_hook  # noqa: F401
+
     # Keep the real CLI and SGLang validation; isolate only hardware/model discovery.
     parser = add_sglang_arguments(argparse.ArgumentParser(add_help=False))
     parsed = parser.parse_args(cli)
@@ -1365,6 +1421,35 @@ def _compute_engine_server_args(
     return actual
 
 
+def test_v1_attention_dp_splits_within_tp_and_genrm_has_independent_topology(sglang_engine_module):
+    args = SimpleNamespace(sglang_attn_dp_size=2, sglang_dp_size=1, sglang_pp_size=1, sglang_ep_size=4)
+    parallel = sglang_engine_module._server_parallel_args
+    policy = parallel(args, 8, {"pp_size": 2})
+    assert policy == {"tp_size": 4, "pp_size": 2, "ep_size": 4, "dp_size": 1, "attn_dp_size": 2}
+    assert parallel(args, 1, {}, genrm=True)["attn_dp_size"] == 1
+    assert parallel(args, 8, {"pp_size": 2, "attn_dp_size": 4}, genrm=True)["tp_size"] == 4
+    for genrm in (False, True):
+        topology = {"tp_size": 4, "pp_size": 2, "attn_dp_size": 4}
+        assert parallel(args, 8, topology, genrm=genrm)["tp_size"] == 4
+        with pytest.raises(ValueError, match="tp_size.*must match"):
+            parallel(args, 8, {**topology, "tp_size": 2}, genrm=genrm)
+    with pytest.raises(ValueError, match="attn_dp_size"):
+        parallel(args, 4, {"attn_dp_size": 3})
+    with pytest.raises(ValueError, match="dp_size=1"):
+        parallel(args, 4, {"dp_size": 2})
+    with pytest.raises(ValueError, match="pp_size"):
+        parallel(args, 4, {"pp_size": 3})
+
+
+def test_lora_adapter_rejects_attention_dp_override(sglang_engine_module):
+    args = SimpleNamespace(lora_rank=8, lora_adapter_mode=True)
+    parallel = sglang_engine_module._server_parallel_args
+    with pytest.raises(ValueError, match="attn_dp_size"):
+        parallel(args, 2, {"attn_dp_size": 2})
+    assert parallel(args, 2, {})["tp_size"] == 2
+    assert parallel(args, 2, {"attn_dp_size": 2}, genrm=True)["attn_dp_size"] == 2
+
+
 def _check_native_transport_validation(monkeypatch, actual, expected):
     from relax.backends.sglang.arguments import ServerArgs
 
@@ -1404,7 +1489,8 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
     engine = module.SGLangEngine(SimpleNamespace(), 0)
     engine.server_host, engine.server_port = "worker", 8000
     engine._skip_router_registration = True
-    expected = {"admin_api_key": secret, "model_path": "expected"}
+    expected = {"admin_api_key": secret, "api_key": actual_secret, "model_path": "expected"}
+    engine._configure_admin_auth(expected, external=True)
     actual = {"api_key": actual_secret, "model_path": "different" if mismatch else "expected"}
     response = Mock()
     response.json.return_value = actual
@@ -1420,7 +1506,72 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
             engine._init_external(expected, ["model_path"])
     assert secret not in caplog.text and actual_secret not in caplog.text
     assert health.call_args.kwargs["api_key"] == secret
-    assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {secret}"}
+    assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {actual_secret}"}
+    if not mismatch:
+        engine.node_rank = 0
+        response.json.return_value = {"weight_version": "17"}
+        assert engine.get_weight_version() == "17"
+        module.requests.get.assert_called_with(
+            "http://worker:8000/model_info", timeout=10, headers={"Authorization": f"Bearer {actual_secret}"}
+        )
+
+
+@pytest.mark.parametrize(
+    "explicit_key,turbo_key,env_key,expected",
+    [
+        (None, None, None, None),
+        (None, None, "env-admin", "env-admin"),
+        ("explicit-admin", None, "env-admin", "explicit-admin"),
+        (None, "turbo-admin", "env-admin", "turbo-admin"),
+        ("explicit-admin", "turbo-admin", "env-admin", "explicit-admin"),
+    ],
+)
+def test_engine_admin_headers_resolve_configured_credentials(
+    monkeypatch, tmp_path, explicit_key, turbo_key, env_key, expected
+):
+    from relax.backends.sglang.admin_auth import get_engine_admin_headers
+
+    monkeypatch.delenv("FSDPTURBO_ADMIN_KEY_FILE", raising=False)
+    monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    if env_key:
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", env_key)
+    if turbo_key:
+        key_file = tmp_path / "admin.key"
+        key_file.write_text(turbo_key)
+        key_file.chmod(0o600)
+        monkeypatch.setenv("FSDPTURBO_ADMIN_KEY_FILE", str(key_file))
+    args = SimpleNamespace(train_backend="fsdp_turbo" if turbo_key else "megatron", sglang_admin_api_key=explicit_key)
+    expected_headers = {"Authorization": f"Bearer {expected}"} if expected else None
+    assert get_engine_admin_headers(args) == expected_headers
+
+
+@pytest.mark.parametrize("colocate", [True, False])
+def test_rollout_and_engine_share_the_launch_key_for_admin_requests(monkeypatch, sglang_engine_module, colocate):
+    import copy
+
+    from relax.backends.sglang.admin_auth import get_engine_admin_headers, prepare_rollout_admin_key
+
+    module = sglang_engine_module
+    monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    server_args = {"node_rank": 0, "host": "worker", "port": 8000}
+    monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
+    args = SimpleNamespace(colocate=colocate, rollout_external=False, sglang_router_ip=None, sglang_router_port=None)
+    prepare_rollout_admin_key(args)
+    engine = module.SGLangEngine(copy.copy(args), 0)
+    engine._init_normal = Mock()
+    engine.get_pid_and_node_id = lambda: {}
+    engine.init("worker:8001", 8000, 8002, host="worker", skip_dcs_registration=True)
+
+    key = engine._init_normal.call_args.args[0]["admin_api_key"]
+    assert key
+    assert get_engine_admin_headers(args) == {"Authorization": f"Bearer {key}"}
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=Mock(status_code=200)))
+    engine.flush_cache(timeout_s=2)
+    assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {key}"}
+
+    # A standalone manager must never forward its generated key to a new external peer.
+    with pytest.raises(ValueError, match="shared SGLang admin key"):
+        engine._configure_admin_auth({}, external=True)
 
 
 @pytest.mark.parametrize("suffix", [".json", ".yaml", ".toml", ".yaml-date"])
