@@ -43,8 +43,8 @@ def _qwen38_ple_probes(layer: int, name: str, backend: str | None) -> tuple[str,
     ``model.language_model.layers.*.ple.*`` with a nested ``ple_embedding`` for
     the n-gram lookup table. A regex from one backend never matches the other's
     names, so auditing both spellings at once would certify freezes that never
-    take effect; an unknown backend cannot certify anything and keeps PLE
-    trainable in the estimate.
+    take effect; an unknown backend cannot certify anything, so the estimator
+    refuses rather than score frozen weights as trainable.
     """
     if backend in ("fsdp", "fsdp_turbo"):
         return (f"model.language_model.layers.{layer}.ple.{name}",)
@@ -138,6 +138,18 @@ def _estimate_qwen38_flops(
     )
     backend = kwargs.get("train_backend")
     resolved_ple_freeze = kwargs.get("resolved_ple_freeze")
+    resolved_vision_freeze = kwargs.get("resolved_vision_freeze")
+    if patterns and backend is None and (resolved_ple_freeze is None or resolved_vision_freeze is None):
+        # The regex certification below needs the backend's parameter
+        # spellings: with no backend the probes match nothing and every
+        # frozen weight would be silently scored as trainable, inflating MFU.
+        # Resolved freeze states certify their scope directly and need no
+        # backend.
+        logger.warning(
+            "Qwen3.8 MFU cannot audit freeze regexes without the training backend's parameter "
+            "spellings; pass train_backend or the resolved freeze states."
+        )
+        return 0.0
     if resolved_ple_freeze is not None:
         # Post-build parameter state, authoritative: without VP the build
         # force-freezes the n-gram lookup table, which the freeze regexes do
@@ -161,7 +173,6 @@ def _estimate_qwen38_flops(
     images = kwargs.get("images_seqlens") or []
     vision = getattr(config, "vision_config", None)
     tower_probes, projection_probes = _qwen38_vision_probes(getattr(vision, "depth", 0), backend)
-    resolved_vision_freeze = kwargs.get("resolved_vision_freeze")
     if resolved_vision_freeze is not None:
         # The backend that applied the freeze reports the actual tower and
         # projection scopes; regex semantics (including exclusions) cannot
@@ -217,10 +228,19 @@ def _estimate_qwen38_flops(
         mtp_types = mtp.get("layer_types") if isinstance(mtp, dict) else getattr(mtp, "layer_types", None)
         mtp_types = getattr(text, "mtp_layer_types", None) or mtp_types
         if mtp_types is None:
-            # fsdp_turbo builds its single MTP depth as full attention
-            # (modeling_qwen4_exp) even when the HF config omits the nested
-            # mtp dict; score the one-layer recipe instead of refusing.
-            mtp_types = ["full_attention"]
+            if backend == "fsdp_turbo":
+                # fsdp_turbo builds its single MTP depth as full attention
+                # (modeling_qwen4_exp) even when the HF config omits the
+                # nested mtp dict; score the one-layer recipe.
+                mtp_types = ["full_attention"]
+            else:
+                # Other backends derive the MTP layer type from their own
+                # config; assuming full attention would bypass the recipe
+                # check below and could mis-score the MTP block.
+                logger.warning(
+                    "Qwen3.8 MFU requires mtp.layer_types to score MTP on backend %r; refusing the estimate." % backend
+                )
+                return 0.0
         detach_paths = kwargs.get("mtp_detach_paths", ("embedding", "backbone", "lm-head"))
         if detach_paths in ("none", ("none",), ["none"]):
             detach_paths = ()

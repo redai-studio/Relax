@@ -1148,18 +1148,30 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         Periodic evals run asynchronously while the next rollout is produced.
         On the final step there is no next rollout, so the job can otherwise
         exit immediately after scheduling ``/evaluate`` and lose the final
-        metric.
+        metric. Transient poll failures (Serve restarts, 5xx blips, read
+        timeouts) retry inside the wait budget; the wait only gives up when the
+        budget is exhausted.
         """
         import requests
 
-        timeout_s = float(getattr(self.args, "final_eval_wait_timeout", None) or 1800.0)
-        poll_s = float(getattr(self.args, "final_eval_poll_interval", None) or 10.0)
+        timeout_arg = getattr(self.args, "final_eval_wait_timeout", None)
+        poll_arg = getattr(self.args, "final_eval_poll_interval", None)
+        timeout_s = float(1800.0 if timeout_arg is None else timeout_arg)
+        poll_s = float(10.0 if poll_arg is None else poll_arg)
         start = time.monotonic()
         while True:
-            response = requests.get(f"{rollout_serve_url}/is_eval_done", timeout=10)
-            response.raise_for_status()
-            if response.json()["done"]:
-                return
+            try:
+                response = requests.get(f"{rollout_serve_url}/is_eval_done", timeout=10)
+                response.raise_for_status()
+                if response.json()["done"]:
+                    return
+            except Exception as e:
+                # Ray tears Serve down once training exits, so abandoning the
+                # wait on the first blip would drop the final metric with it.
+                if time.monotonic() - start >= timeout_s:
+                    logger.warning(f"Final evaluation poll failed after {time.monotonic() - start:.1f}s: {e}")
+                    return
+                logger.info(f"Final evaluation poll failed ({e}); retrying...")
             elapsed = time.monotonic() - start
             if elapsed >= timeout_s:
                 logger.warning(f"Timed out waiting for final evaluation after {elapsed:.1f}s; proceeding.")

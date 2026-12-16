@@ -266,6 +266,54 @@ def test_qwen38_flops_mtp_full_attention_fallback_without_nested_config(qwen38_c
     assert fallback == pytest.approx(baseline)
 
 
+def test_qwen38_flops_mtp_fallback_refuses_without_fsdp_turbo_backend(qwen38_config):
+    # The full-attention fallback only describes fsdp_turbo's
+    # modeling_qwen4_exp build; Megatron derives the MTP layer type from its
+    # own config, so missing layer_types must refuse instead of silently
+    # pricing the wrong MTP block.
+    del qwen38_config.text_config.mtp
+    policy = {**_QWEN38_POLICY, **_QWEN38_MTP}
+    result, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **policy)
+    assert result == 0.0
+
+
+def test_qwen38_flops_missing_backend_refuses_regex_freeze_audit(qwen38_config):
+    # Without the backend's parameter spellings the regex audit matches
+    # nothing and would silently score frozen weights as trainable,
+    # inflating MFU; the estimate must refuse instead.
+    policy = {key: value for key, value in _QWEN38_POLICY.items() if key != "train_backend"}
+    result, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **policy)
+    assert result == 0.0
+
+
+def test_qwen38_flops_missing_backend_scores_the_all_trainable_run(qwen38_config):
+    # With nothing frozen the backend spellings do not matter: the estimate
+    # runs and matches the backend-tagged all-trainable policy.
+    policy = {
+        key: value for key, value in _QWEN38_POLICY.items() if key not in ("train_backend", "freeze_params_name_list")
+    }
+    no_backend, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **policy)
+    megatron, _ = FlopsCounter(qwen38_config).estimate(
+        [512, 1024, 4096], delta_time=2.0, train_backend="megatron", **policy
+    )
+    assert no_backend == pytest.approx(megatron)
+
+
+def test_qwen38_flops_missing_backend_runs_with_resolved_freeze_states(qwen38_config):
+    # Resolved freeze states certify their scopes directly; the regex-audit
+    # guard must not refuse when both scopes are certified without a backend.
+    policy = {
+        "freeze_params_name_list": _HF_QWEN38_POLICY["freeze_params_name_list"],
+        "resolved_ple_freeze": (True, False),
+        "resolved_vision_freeze": (True, True),
+    }
+    no_backend, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **policy)
+    turbo, _ = FlopsCounter(qwen38_config).estimate(
+        [512, 1024, 4096], delta_time=2.0, train_backend="fsdp_turbo", **policy
+    )
+    assert no_backend == pytest.approx(turbo)
+
+
 def test_qwen38_flops_hf_ple_regex_does_not_freeze_ple_under_megatron(qwen38_config):
     # Megatron applies freeze regexes to its own parameter names; an HF-side
     # regex matches nothing there, so PLE must stay trainable in the estimate
