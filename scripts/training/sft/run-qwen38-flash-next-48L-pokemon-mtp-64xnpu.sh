@@ -6,12 +6,12 @@
 # pokemon-gpt4o-captions, 64 dies = 4 nodes x 16 NPUs, ray-submit launch.
 # **The n-gram table is the released one and stays frozen by default**: it is the
 # model's PLE weight, a device parameter row-sharded over the expert-parallel group,
-# and is excluded from training by --freeze-params-name-list (the `ple.` pattern).
+# and is excluded from training by its Megatron parameter name.
 #
 # This is the NPU counterpart of the reference 64xH800 full-48L script. The
 # numerically relevant knobs are aligned to it -- GBS 32, 32K packed, mbs 1,
 # MTP 1 layer at scaling 0.1 with no detach, the same optimizer hyper-parameters,
-# the same freeze set, and the same recompute/logits chunking. What differs:
+# and the same recompute/logits chunking. What differs:
 #
 #   tensor-model-parallel-size   8      same as the reference
 #   pipeline-model-parallel-size 8 -> 1 64 dies over 4 nodes; PP=1 avoids the
@@ -449,6 +449,7 @@ OPTIMIZER_ARGS=(
 if [ "${OPTIMIZER_CPU_OFFLOAD:-1}" != "0" ]; then
    OPTIMIZER_ARGS+=(
       --optimizer-cpu-offload
+      --no-pin-cpu-grads
       --overlap-cpu-optimizer-d2h-h2d
       --use-precision-aware-optimizer
    )
@@ -496,23 +497,16 @@ if [ "${SEQUENCE_PARALLEL:-1}" != "0" ]; then
    PERF_ARGS+=(--sequence-parallel)
 fi
 
-# The 48L run has one more OOM-adjacent knob than the 8L one: the order the
-# rows of the table are pinned versus the model's own buffers. It is not a knob.
-#
-# Freeze the vision tower and PLE by parameter name.
+# Freeze the vision tower and only the PLE embedding table.
 #
 #   MindSpeed-Bridge registers the tower as `vision_model` and exposes
 #   `visual` as a property. Keep both patterns for implementations that
 #   register the tower under either name.
 #   At PP=1 the tower (0.449e9 parameters) is built on every rank.
 #
-#   `per_layer_embedding` does not exist on this path at all.  The PLE table is
-#   a device parameter row-sharded over the expert-parallel group
-#   (modelling_qwen4_exp/ple.py); the `ple.` pattern freezes both the table and
-#   the six small PLE projections, matching the reference's
-#   `per_layer_embedding` freeze.  This keeps the released 95.37 GiB table out
-#   of the optimizer: at EP64 its row shard is 0.8e9 elements (1.6 GB bf16),
-#   and no fp32 master/Adam state is allocated for it while frozen.
+#   Megatron registers the n-gram table as `ple.ple_embedding.weight`.
+#   Match that suffix so the optimizer skips the table but still updates
+#   the PLE projections, normalization layers and convolution.
 #
 # Each entry is a separate re.search pattern. Ray joins the arguments
 # into a shell command, so keep the names separate to avoid shell operators
@@ -521,7 +515,7 @@ fi
 # auxiliary block-KL loss (RELAX_QSA_INDEXER_LOSS_COEFF, exported in the 8L/48L
 # recipes); keeping the name here would freeze away that only gradient path.
 TRAINABLE_ARGS=(
-   --freeze-params-name-list visual vision_model ple.
+   --freeze-params-name-list visual vision_model 'ple[.]ple_embedding[.]weight$'
 )
 
 WANDB_ARGS=(

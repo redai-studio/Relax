@@ -136,7 +136,7 @@ PERF_ARGS=(
     --recompute-num-layers 1
     --freeze-vision-model
     --freeze-vision-projection
-    --freeze-params-name-list visual vision_model indexer '[.]ple[.]' per_layer_embedding
+    --freeze-params-name-list visual vision_model indexer 'ple[.]ple_embedding[.]weight$'
     --no-rope-fusion
     --seq-length 10240
     --log-probs-max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-10240}"
@@ -163,7 +163,7 @@ OPTIMIZER_ARGS=(
     --no-store-param-remainders
 )
 if [[ ${CPU_OFFLOAD:-1} == 1 ]]; then
-    OPTIMIZER_ARGS+=(--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d)
+    OPTIMIZER_ARGS+=(--optimizer-cpu-offload --no-pin-cpu-grads --overlap-cpu-optimizer-d2h-h2d)
 fi
 
 GRPO_ARGS=(

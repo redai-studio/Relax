@@ -202,6 +202,7 @@ OPTIMIZER_ARGS=(
 if [ "${OPTIMIZER_CPU_OFFLOAD:-1}" != "0" ]; then
     OPTIMIZER_ARGS+=(
         --optimizer-cpu-offload
+        --no-pin-cpu-grads
         --overlap-cpu-optimizer-d2h-h2d
         --use-precision-aware-optimizer
     )
@@ -267,7 +268,7 @@ else
 fi
 
 TRAINABLE_ARGS=(
-    --freeze-params-name-list visual vision_model ple. indexer
+    --freeze-params-name-list visual vision_model indexer 'ple[.]ple_embedding[.]weight$'
 )
 
 mkdir -p "${SCRIPT_DIR}/log"

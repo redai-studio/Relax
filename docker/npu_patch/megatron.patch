@@ -57,7 +57,7 @@ index 4a0d0cba5..39dad455f 100644
  except ImportError:
      HAVE_TORCH_MEMORY_SAVER = False
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
-index b388161a6..bc4457875 100644
+index b388161a6..cdce6635a 100644
 --- a/megatron/core/optimizer/distrib_optimizer.py
 +++ b/megatron/core/optimizer/distrib_optimizer.py
 @@ -441,7 +441,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
@@ -98,7 +98,111 @@ index b388161a6..bc4457875 100644
  
          # Optimizer.
          self.optimizer.load_state_dict(
-@@ -3015,6 +3030,31 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
+@@ -1769,6 +1784,29 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
+
+         return model_space_state
+
++    @staticmethod
++    def _dp_reshardable_padding_end(bucket, shard_start: int, shard_size: int) -> int:
++        """Return the bucket-relative end of the checkpoint slice for a nonempty shard.
++
++        Keep the usual split of padding between adjacent nonempty ranks. If one or
++        more entire DP shards fall between parameters, let the preceding nonempty
++        rank cover those gaps using its own optimizer tensor names, devices and
++        dtypes. Never include the final DP alignment beyond numel_unpadded.
++        """
++        shard_end = shard_start + shard_size
++        if shard_end >= bucket.numel_unpadded:
++            return bucket.numel_unpadded
++
++        # A parameter crossing the boundary already occupies the next rank.
++        next_start = min(
++            (start for start, end in bucket.param_to_index.values() if end > shard_end),
++            default=None,
++        )
++        if next_start is None:
++            return bucket.numel_unpadded
++        next_rank_start = (next_start // shard_size) * shard_size
++        return max(shard_end, next_rank_start)
++
+     def sharded_param_state_dp_reshardable(
+         self,
+         model_sharded_state_dict: ShardedStateDict,
+@@ -1823,6 +1861,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
+
+         for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges):
+             for dtype, gbuf_range_map_for_all_buckets in state[gbuf_idx].items():
++                # DCP compacts lists when it extracts nonpersistent values. Retain
++                # the original bucket indices if a rank has a padding-only shard.
++                if not all(gbuf_range_map_for_all_buckets):
++                    state[gbuf_idx][dtype] = dict(enumerate(gbuf_range_map_for_all_buckets))
+                 for bucket_idx, bucket_state in enumerate(gbuf_range_map_for_all_buckets):
+                     # Compute local DP contiguous shard's size.
+                     gbuf_world_numel_unpadded = (
+@@ -1838,16 +1880,33 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
+                         f'.gbuf_idx_{gbuf_idx}.dtype_{dtype}.bucket_idx_{bucket_idx}'
+                     )
+
+-                    # The global ckpt tensors must be fully covered.
+-                    # We add extra empty padding if necessary
+-                    assert bucket_state, 'empty bucket encountered'
++                    bucket = self.buffers[gbuf_idx].buckets[bucket_idx]
++                    shard_start = data_parallel_rank * gbuf_local_numel
++                    if not bucket_state:
++                        # Only skip verified padding. A missing real parameter must
++                        # still fail loudly on both save and load.
++                        shard_end = shard_start + gbuf_local_numel
++                        if any(
++                            start < shard_end and end > shard_start
++                            for start, end in bucket.param_to_index.values()
++                        ):
++                            raise AssertionError(
++                                f'Empty optimizer shard overlaps parameters: {sharded_bucket_key}, '
++                                f'dp_rank={data_parallel_rank}, range=[{shard_start}, {shard_end})'
++                            )
++                        state[gbuf_idx][dtype][bucket_idx] = LocalNonpersistentObject([])
++                        continue
++
++                    padding_end = self._dp_reshardable_padding_end(
++                        bucket, shard_start, gbuf_local_numel
++                    )
+
+                     # Insert padding between parameter tensors to ensure full coverage as needed.
+                     all_pad_tensors = {}
+                     for i in range(-1, len(bucket_state)):
+                         if i == len(bucket_state) - 1:
+-                            # Potential padding at the end
+-                            next_param_start = gbuf_local_numel
++                            # Include any following padding-only shards in this gap.
++                            next_param_start = padding_end - shard_start
+                         else:
+                             next_param_start = bucket_state[i + 1]['gbuf_local_start']
+                         if i == -1:
+@@ -1863,11 +1922,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
+                             and world_param_end < gbuf_world_numel_unpadded
+                         ):
+                             pad_tensors = {
+-                                k: torch.empty(
++                                k: torch.zeros(
+                                     next_param_start - cur_param_end, dtype=v.dtype, device=v.device
+                                 )
+                                 for k, v in bucket_state[i].items()
+-                                if isinstance(v, torch.Tensor)
++                                if isinstance(v, torch.Tensor) and k != 'step'
+                             }
+                             all_pad_tensors[i + 1] = {
+                                 **pad_tensors,
+@@ -1881,8 +1940,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
+                     for index_to_insert in reversed(indices_to_insert):
+                         bucket_state.insert(index_to_insert, all_pad_tensors[index_to_insert])
+
+-                    # Each tensor is mapped to a slice
+-                    # of a DP-local shard of size `gbuf_local_numel`.
++                    # Only synthetic padding may extend past the local DP shard.
+                     for bucket_params_idx in range(len(bucket_state)):
+                         tensors = bucket_state[bucket_params_idx]
+                         gbuf_local_start = tensors.pop('gbuf_local_start')
+@@ -3015,6 +3073,31 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
          Under the hood, either launch synchronous param all-gathers or get ready to launch
          asynchorous all-gathers that get overlapped with the next forward pass.
          """
