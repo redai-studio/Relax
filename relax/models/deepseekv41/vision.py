@@ -193,7 +193,8 @@ class VisionInput(nn.Module):
 def _vision_workers(
     grids: Sequence[tuple[int, int]], spans: Sequence[tuple[int, int]], rows: int, size: int
 ) -> list[int]:
-    """Schedule whole images using host metadata shared by all TP x CP ranks."""
+    """Schedule whole images using host metadata shared by all TP x CP
+    ranks."""
     # Linear projections plus quadratic attention. On the frozen BF16 tower
     # the measured costs of these terms are similar at about 1K patches.
     patches = [h * w for h, w in grids]
@@ -215,7 +216,8 @@ def _exchange_image_rows(
     workers: Sequence[int],
     images: dict[int, torch.Tensor],
 ) -> dict[int, torch.Tensor]:
-    """Send only the projected rows each sequence shard consumes, in span order."""
+    """Send only the projected rows each sequence shard consumes, in span
+    order."""
     rank, size, rows = group.rank(), group.size(), len(embeddings)
     outgoing: list[list[torch.Tensor]] = [[] for _ in range(size)]
     incoming: list[list[tuple[int, int]]] = [[] for _ in range(size)]

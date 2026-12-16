@@ -88,7 +88,8 @@ def prepare_selective_logits_from_cpu_masks(batch: dict, args: Namespace) -> Non
 
 
 def prepare_selective_logits_contiguous(batch: dict, cp_size: int, cp_rank: int, *, masks_aligned: bool) -> None:
-    """Select local predictor rows before allgather CP redistributes the loss."""
+    """Select local predictor rows before allgather CP redistributes the
+    loss."""
     masks = batch["loss_masks"] if masks_aligned else batch["selective_loss_masks_cpu"]
     width = batch["tokens"].shape[1]  # Global THD padding is already included.
     chunk_start = cp_rank * width

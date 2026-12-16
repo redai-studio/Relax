@@ -142,7 +142,10 @@ def test_mhc_gpu_previous_pre_sinkhorn_and_gradients(dtype: torch.dtype, scale: 
 
 
 def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
-    """The small module fixture uses the eager fallback. Exercise the BF16 kernel with a strided gradient."""
+    """The small module fixture uses the eager fallback.
+
+    Exercise the BF16 kernel with a strided gradient.
+    """
     from relax.models.deepseekv41.ops.kernels.mhc import PostMix
 
     width = 5120

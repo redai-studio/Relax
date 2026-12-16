@@ -21,7 +21,8 @@ def train_range(args: Any, name: str, *ids: int) -> AbstractContextManager:
 
 
 class _ComputeRange:
-    """Attach host annotations to the existing Megatron timer protocol without synchronizing."""
+    """Attach host annotations to the existing Megatron timer protocol without
+    synchronizing."""
 
     def __init__(self, phase: str):
         self.phase = phase

@@ -95,7 +95,8 @@ def compute_hash_multipliers(layer_ids: tuple[int, ...], max_ngram_size: int, vo
 
 
 def _prepare_table_pages(mapped: np.memmap, mode: str) -> None:
-    """Prefault this TP shard in the shared file cache, optionally keeping it resident."""
+    """Prefault this TP shard in the shared file cache, optionally keeping it
+    resident."""
     # Safetensors offsets need not be page aligned, so also touch the trailing page.
     data = mapped.reshape(-1)
     _ = data[:: mmap.PAGESIZE].sum(), data[-1]

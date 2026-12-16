@@ -40,7 +40,8 @@ def _profile_this_rank() -> bool:
 
 
 def _get_trace_ranks() -> dict[str, int]:
-    """Read process-group coordinates locally, once when creating the capture."""
+    """Read process-group coordinates locally, once when creating the
+    capture."""
     dist = torch.distributed
     if not dist.is_initialized():
         return {}

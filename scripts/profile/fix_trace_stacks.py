@@ -331,7 +331,9 @@ def trim_window(source: Path, options: argparse.Namespace) -> tuple:
         # Keep the first rank, prefer explicit CPU ranges there, and use one worker thread.
         candidates = [track for track in markers if track[0] in ranks]
         if not candidates:
-            raise ValueError("No CPU microbatch forward annotations or forward_step markers; use an explicit time window")
+            raise ValueError(
+                "No CPU microbatch forward annotations or forward_step markers; use an explicit time window"
+            )
         track = min(candidates, key=lambda key: (ranks[key[0]], key[2], -len(markers[key])))
         tid = track[0]
         calls = sorted(set(markers[track]))
