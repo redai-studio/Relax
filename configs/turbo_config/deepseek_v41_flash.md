@@ -23,6 +23,7 @@ Start with an existing Ray cluster exposing 16 logical NPUs per host. Both hosts
 ```bash
 export HF_CHECKPOINT="$(realpath "${MODEL_DIR:?Set MODEL_DIR to the 1214 checkpoint directory}")"
 export DATA_PATH="$(realpath "${SFT_FILE:?Set SFT_FILE to the training file}")"
+export GLOO_SOCKET_IFNAME="${TRAIN_INTERFACE:?Set TRAIN_INTERFACE to the inter-host interface on both nodes}"
 export RAY_JOB_ADDRESS="http://${MASTER_ADDR:?Set MASTER_ADDR to the Ray head address}:8265"
 script=scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-32xnpu.sh
 DRY_RUN=1 bash "$script"

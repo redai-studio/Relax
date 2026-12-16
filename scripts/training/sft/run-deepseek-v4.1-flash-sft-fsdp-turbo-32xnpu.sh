@@ -36,6 +36,9 @@ fi
 : "${RAY_JOB_ADDRESS:?Set RAY_JOB_ADDRESS to the existing Ray dashboard URL}"
 test -r "$HF_CHECKPOINT/model.safetensors.index.json" || { echo "Missing checkpoint index" >&2; exit 1; }
 export FSDP_TURBO_ROOT RELAX_ROOT
+: "${GLOO_SOCKET_IFNAME:?Set GLOO_SOCKET_IFNAME to the inter-host interface shared by both hosts}"
+export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-$GLOO_SOCKET_IFNAME}"
+export TP_SOCKET_IFNAME="${TP_SOCKET_IFNAME:-$GLOO_SOCKET_IFNAME}"
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-600}"
@@ -51,7 +54,7 @@ paths = [os.environ["FSDP_TURBO_ROOT"], os.environ["RELAX_ROOT"], env.get("PYTHO
 env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
-for key in ("HCCL_NPU_SOCKET_PORT_RANGE", "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT",
+for key in ("GLOO_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "HCCL_NPU_SOCKET_PORT_RANGE", "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT",
             "PYTORCH_NPU_ALLOC_CONF", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     env[key] = os.environ[key]
 print(json.dumps(runtime))
