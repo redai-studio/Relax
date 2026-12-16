@@ -1,6 +1,5 @@
 # Eight shared GPUs: one P engine and one D engine, four GPUs each.
 # Qwen3.5 Unified Full KV + Mamba. SGLang TP4 = attention DP2 x TP2; EP4.
-# Also pass global --sglang-attn-dp-size 2 and --sglang-ep-size 4 options so the router is DP-aware.
 # Requires the paired router patch documented in docker/patch/sglang-router/README.md.
 sglang:
   - name: default
