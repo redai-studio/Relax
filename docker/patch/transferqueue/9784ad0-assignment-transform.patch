@@ -1,15 +1,75 @@
 diff --git a/transfer_queue/sampler/seqlen_balanced_sampler.py b/transfer_queue/sampler/seqlen_balanced_sampler.py
 --- a/transfer_queue/sampler/seqlen_balanced_sampler.py
 +++ b/transfer_queue/sampler/seqlen_balanced_sampler.py
-@@ -71,6 +71,7 @@
+@@ -16,7 +16,7 @@
+ import heapq
+ import logging
+ import os
+-from typing import Any
++from typing import Any, Callable
+
+ from transfer_queue.sampler.grpo_group_n_sampler import GRPOGroupNSampler
+
+@@ -71,6 +71,8 @@
          task_name: str = "",
          partition_id: str = "",
          *args: Any,
++        partition_fn: Callable[[list[int], int], list[list[int]]] | None = None,
 +        assignment_transform=None,
          **kwargs: Any,
      ) -> tuple[list[int], list[int]]:
          """Sample indices for a specific DP rank with seqlen balancing.
-@@ -166,6 +167,20 @@
+@@ -80,6 +82,8 @@
+             batch_size: **Per-DP** batch size requested by this rank.
+             task_name: Task identifier.
+             partition_id: Partition identifier.
++            partition_fn: Optional replacement for KK. Receives group token counts and DP size,
++                returns nonempty lists of group offsets, one per rank, before assignment_transform.
+             **kwargs: Must include ``dp_rank``, ``batch_index``, and
+                 ``partition`` (the ``DataPartitionStatus`` object from the
+                 controller).
+@@ -118,6 +122,8 @@
+             return [], []
+
+         # Step 2: Get total_lengths from custom_meta
++        if partition_fn is not None and (partition is None or len(grpo_sampled) != global_batch_size):
++            raise ValueError("partition_fn requires a complete batch with partition metadata")
+         if partition is None:
+             logger.warning(
+                 "SeqlenBalancedSampler: no partition object provided, falling back to equal-split without balancing."
+@@ -134,6 +140,8 @@
+             total_lengths = []
+             for idx in grpo_sampled:
+                 meta = custom_meta.get(idx, {})
++                if partition_fn is not None and "total_lengths" not in meta:
++                    raise ValueError("partition_fn requires total_lengths for every sample")
+                 tl = meta.get("total_lengths", 1)
+                 total_lengths.append(tl)
+
+@@ -151,8 +159,20 @@
+             if num_groups > 0 and remainder == 0:
+                 # Aggregate per-group total token counts
+                 group_lengths = [sum(total_lengths[g * group_size : (g + 1) * group_size]) for g in range(num_groups)]
+-                # Balance groups across DP ranks
+-                balanced_group_partitions = get_seqlen_balanced_partitions(group_lengths, self.dp_size, equal_size=True)
++                if partition_fn is None:
++                    balanced_group_partitions = get_seqlen_balanced_partitions(group_lengths, self.dp_size, equal_size=True)
++                else:
++                    balanced_group_partitions = partition_fn(group_lengths, self.dp_size)
++                    if len(balanced_group_partitions) != self.dp_size or not all(balanced_group_partitions):
++                        raise ValueError("partition_fn must return one nonempty partition per DP rank")
++                    seen = bytearray(num_groups)
++                    for group_indices in balanced_group_partitions:
++                        for g in group_indices:
++                            if type(g) is not int or not 0 <= g < num_groups or seen[g]:
++                                raise ValueError("partition_fn returned an invalid or duplicate group index")
++                            seen[g] = 1
++                    if not all(seen):
++                        raise ValueError("partition_fn must cover every group")
+                 # Expand group indices back to sample indices
+                 partitions = []
+                 for group_indices in balanced_group_partitions:
+@@ -166,6 +186,20 @@
                  balanced_partitions = get_seqlen_balanced_partitions(total_lengths, self.dp_size, equal_size=False)
                  partitions = [[grpo_sampled[i] for i in part_indices] for part_indices in balanced_partitions]
 
@@ -30,7 +90,7 @@ diff --git a/transfer_queue/sampler/seqlen_balanced_sampler.py b/transfer_queue/
          # Cache the result
          self._balanced_cache[cache_key] = partitions
 
-@@ -204,8 +219,11 @@
+@@ -204,8 +238,11 @@
 
      def load_checkpoint(self, state: dict) -> None:
          """Restore sampler state including the balanced cache."""

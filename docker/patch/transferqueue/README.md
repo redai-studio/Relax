@@ -7,7 +7,12 @@ Its archive SHA256 is
 The existing `9784ad0-assignment-transform.patch` now contains all fixes for
 this version, applied once with zero fuzz:
 
-- Preserve the existing sequence-length sampler assignment transform.
+- Allow a sampler to replace equal-count KK with an optional `partition_fn` before
+  the existing assignment transform. The callback takes group token counts and
+  DP size and returns one nonempty list of group offsets per rank. The sampler
+  validates full coverage before expanding the groups and caching the assignment.
+  SFT LPT needs this hook. Rebuild the training image when upgrading from the
+  assignment-transform-only wheel.
 - Reuse one logical insert ID across client socket retries, returning the original
   indices after a lost reply. Reusing an ID with different arguments is rejected.
 - Reuse the replay write ticket and its ACK state when a retried KV create
@@ -67,7 +72,7 @@ TQ_BUILD_PYTHON=/path/to/build-venv/bin/python \
 
 The environment needs `build`, `setuptools` and `wheel`. The script verifies
 the archive, patch and baseline source hashes, applies the single patch, and builds
-`0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4.replayack3`. It verifies the wheel RECORD and
+`0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4.replayack3.partition1`. It verifies the wheel RECORD and
 packaged source hashes, includes `_relax_build.json`, and emits a build receipt.
 Optional second and third arguments provide the patch and a downloaded archive.
 
