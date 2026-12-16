@@ -834,7 +834,9 @@ class SGLangEngine(RayActor):
                 config_path = resolve_s3_model_metadata_to_shm(server_args_dict["model_path"], self.args)
                 config = PretrainedConfig.get_config_dict(config_path)[0]
                 overrides = json.loads(server_args_dict.get("json_model_override_args") or "{}")
-                text = overrides.setdefault("text_config", {}) if "text_config" in config else overrides
+                # SGLang wraps flat qwen4_moe_text checkpoints before applying overrides.
+                nested = "text_config" in config or config.get("model_type") == "qwen4_moe_text"
+                text = overrides.setdefault("text_config", {}) if nested else overrides
                 text.update(ple_layer_ids=[], number_of_conv_states=1)
                 server_args_dict["json_model_override_args"] = json.dumps(overrides)
                 server_args_dict["ple_offload_embedding"] = False
