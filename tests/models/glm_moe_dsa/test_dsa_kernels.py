@@ -64,21 +64,22 @@ def test_glm_sparse_mla_short_packed_forward_and_gradients() -> None:
 
 
 @pytest.mark.parametrize("backend", ["relax", "megatron"])
-def test_glm_sparse_mla_three_tiles_uniform_attention(backend: str) -> None:
+@pytest.mark.parametrize(("topk", "num_stages"), [(128, 1), (128, 2), (192, 2)])
+def test_glm_sparse_mla_short_pipeline_uniform_attention(backend: str, topk: int, num_stages: int) -> None:
     if backend == "relax":
-        from relax.models.glm_moe_dsa.ops.sparse_mla import SparseMLA
+        from relax.models.glm_moe_dsa.ops.tilelang_sparse_mla_fwd import sparse_mla_fwd_interface
     else:
-        from megatron.core.transformer.experimental_attention_variant.ops.sparse_mla import SparseMLA
+        from megatron.core.transformer.experimental_attention_variant.ops.tilelang_sparse_mla_fwd import (
+            sparse_mla_fwd_interface,
+        )
 
-    # Zero queries give every selected key equal weight. With values 0..191
-    # the exact mean is 95.5 for every head and channel, with no padding.
+    # Zero queries give the values 0..topk-1 equal weight, with no padding.
     q = torch.zeros(256, 16, 576, dtype=torch.bfloat16, device="cuda")
     kv = torch.arange(256, dtype=torch.bfloat16, device="cuda")[:, None, None].expand(-1, 1, 576).contiguous()
-    indices = torch.arange(192, dtype=torch.int32, device="cuda").expand(256, 1, -1).contiguous()
-    if backend == "megatron":
-        q, kv, indices = q[None], kv[None], indices[None]
+    indices = torch.arange(topk, dtype=torch.int32, device="cuda").expand(256, 1, -1).contiguous()
+    expected_mean = (topk - 1) / 2
 
-    # The two-stage failure is intermittent on Hopper.
+    # The shared-memory race is intermittent on Hopper.
     for _ in range(8):
-        out, _ = SparseMLA.apply(q, kv, indices, 0.04)
-        torch.testing.assert_close(out, torch.full_like(out, 95.5), rtol=0, atol=0)
+        out, _ = sparse_mla_fwd_interface(q, kv, indices, sm_scale=0.04, num_stages=num_stages)
+        torch.testing.assert_close(out, torch.full_like(out, expected_mean), rtol=0, atol=0)
