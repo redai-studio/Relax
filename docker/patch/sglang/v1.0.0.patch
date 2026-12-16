@@ -5117,7 +5117,7 @@ index 6ef303f..0286955 100644
 +                            tokenizer_rid=rid,
                          ).to_zmq()
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index dc88037..d724453 100644
+index dc88037..18f4b8b 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
 @@ -25,2 +25,3 @@ import hashlib
@@ -5379,14 +5379,28 @@ index dc88037..d724453 100644
 
              if poll == KVPoll.Failed:
 -                outcomes[decode_req.req.rid] = True
-                 self._abort_failed_transfer(decode_req)
--                error_message = (
--                    f"Decode transfer failed for request rank={self.tp_rank} "
--                    f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
 +                verdict = (
 +                    rids_to_check[decode_req.req.rid]
 +                    if rids_to_check is not None
 +                    else None
++                )
++                failure_reason = _finish_decode_kv_failure(
++                    decode_req,
++                    "transfer",
++                    self.tp_rank,
++                    self.gloo_group,
++                    getattr(polls, "local", polls)[i],
++                    verdict,
++                )
++                # Consume the failure proof before host cleanup can turn a
++                # peer rank's cancellation into a local transport error.
+                 self._abort_failed_transfer(decode_req)
+-                error_message = (
+-                    f"Decode transfer failed for request rank={self.tp_rank} "
+-                    f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
++                cancelled = decode_req.req.finished_reason.status_code == 499
++                outcomes[decode_req.req.rid] = (
++                    verdict if isinstance(verdict, KVAbortProof) and cancelled else True
                  )
 -                is_propagated = False
 -                failure_reason = "KV transfer failed"
@@ -5400,7 +5414,7 @@ index dc88037..d724453 100644
 -                    is_propagated = False
 -                    failure_reason = "HiCache restore failed"
 -                    error_message += " (HiCache local restore failed on this rank)"
--                self._clean_hicache_prefetch_resources(decode_req)
+                 self._clean_hicache_prefetch_resources(decode_req)
 -                # Mute error message for propagated exceptions to avoid duplicate logging
 -                if is_propagated:
 -                    logger.debug(error_message)
@@ -5410,23 +5424,15 @@ index dc88037..d724453 100644
 -                    decode_req.req,
 -                    error_message,
 -                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-+                failure_reason = _finish_decode_kv_failure(
-+                    decode_req,
-+                    "transfer",
-+                    self.tp_rank,
-+                    self.gloo_group,
-+                    getattr(polls, "local", polls)[i],
-+                    verdict,
-+                )
-+                outcomes[decode_req.req.rid] = (
-+                    verdict
-+                    if isinstance(verdict, KVAbortProof)
-+                    and decode_req.req.finished_reason.status_code == 499
-+                    else True
-                 )
-+                self._clean_hicache_prefetch_resources(decode_req)
+-                )
                  self.scheduler.output_streamer.stream_output(
-@@ -3807,8 +3936,2 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -3754,3 +3883,4 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                 indices_to_remove.add(i)
+-                self._record_transfer_failure(failure_reason)
++                if not cancelled:
++                    self._record_transfer_failure(failure_reason)
+                 continue
+@@ -3807,8 +3937,2 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                      transferred_reqs.append(decode_req.req)
 -            elif poll in [
 -                KVPoll.Bootstrapping,

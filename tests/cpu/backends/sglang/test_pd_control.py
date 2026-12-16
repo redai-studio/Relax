@@ -381,6 +381,32 @@ def _run_consensus(rank, rendezvous):
                     q.move_transferred_with_outcomes(scheduler.waiting_queue, verdict)
                 codes = [item.req.finished_reason.status_code for item in items]
                 assert codes == ([499, 500, 500] if pp else [499, 500, 500, 499]), (rank, pp, handshake, codes)
+
+        # Only one TP rank has seen the peer's cancellation. The other must
+        # notify prefill and hold the host buffer without inventing a failure.
+        for transport_error in (False, True):
+            item = _item(7, "host")
+            item.host_staged = True
+            receiver = item.kv_receiver
+            receiver.abort_notified = False
+            receiver.bootstrap_infos = [{}]
+            receiver._send_abort_notification = Mock()
+            if rank == 0:
+                _apply_status(receiver.kv_mgr, KVPeerTokenizerAbort("host"))
+            elif transport_error:
+                receiver.kv_mgr.record_failure(7, "link down")
+                receiver.kv_mgr.update_status(7, KVPoll.Failed)
+            queue = _queue([item], False, dist.group.WORLD)
+            queue.enable_host_receive = True
+            queue.deferred_kv_release_timeout = 60
+            queue._deferred_releases = IndexedReqList(ListKind.PD_RELEASING, req_of=lambda entry: entry[0].req)
+            queue.scheduler.metrics_reporter.enable_metrics = True
+            queue.scheduler.metrics_collector = Mock()
+            queue.move_transferred_with_outcomes(queue.scheduler.waiting_queue)
+            assert item.req.finished_reason.status_code == (500 if transport_error else 499)
+            assert queue.scheduler.metrics_collector.increment_transfer_failed_reqs.call_count == int(transport_error)
+            receiver._send_abort_notification.assert_called_once()
+            assert queue.num_pending_deferred_releases() == 1
     finally:
         dist.destroy_process_group()
 
