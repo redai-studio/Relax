@@ -5113,7 +5113,7 @@ index 6ef303f..0286955 100644
 +                            tokenizer_rid=rid,
                          ).to_zmq()
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index dc88037..ace1122 100644
+index dc88037..d724453 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
 @@ -25,2 +25,3 @@ import hashlib
@@ -5132,7 +5132,7 @@ index dc88037..ace1122 100644
 +    confirm_tokenizer_abort,
 +)
  from sglang.srt.disaggregation.decode_hicache_mixin import (
-@@ -449,2 +457,71 @@ class DecodeRequest:
+@@ -449,2 +457,81 @@ class DecodeRequest:
 
 +    def abort_kv(self, control: AbortReq) -> None:
 +        receiver = self.kv_receiver
@@ -5160,10 +5160,20 @@ index dc88037..ace1122 100644
 +                local_poll,
 +                groups,
 +                error=error,
-+                veto=self.hicache_restore_status == HiCacheRestoreResult.FAILED,
++                veto=_decode_local_failure(self) is not None,
 +            )
 +            or True
 +        )
++
++
++def _decode_local_failure(item: DecodeRequest) -> Optional[str]:
++    """Local failures can coexist with a tokenizer abort on the wire."""
++    if item.hicache_restore_status == HiCacheRestoreResult.FAILED:
++        return "HiCache restore failed"
++    # DecodeStagingHandler attaches the flag only to registered requests.
++    if getattr(item, "_staging_failed", False):
++        return "KV staging failed"
++    return None
 +
 +
 +def _finish_decode_kv_failure(
@@ -5177,14 +5187,14 @@ index dc88037..ace1122 100644
 +    except Exception as exc:
 +        error = exc
 +        message += f" with exception {exc}"
-+    restore_failed = item.hicache_restore_status == HiCacheRestoreResult.FAILED
++    local_failure = _decode_local_failure(item)
 +    confirmed = confirm_tokenizer_abort(
 +        req,
 +        item.kv_receiver,
 +        local_poll,
 +        (group,),
 +        error=error,
-+        veto=restore_failed,
++        veto=local_failure is not None,
 +        # PP preallocation replays the earlier consensus without polling.
 +        # Only an exact proof from that round can stand in for its snapshot.
 +        pp_proof=pp_verdict if stage == "handshake" else None,
@@ -5196,25 +5206,25 @@ index dc88037..ace1122 100644
 +    reason = getattr(
 +        error, "failure_reason", str(error) if error else "KV transfer failed"
 +    )
-+    if restore_failed:
-+        message += " (HiCache local restore failed on this rank)"
-+        reason = "HiCache restore failed"
++    if local_failure is not None:
++        message += f" ({local_failure} on this rank)"
++        reason = local_failure
 +    logger.error("%s; local_poll=%s", message, local_poll)
 +    prepare_abort(req, message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
 +    return reason
 +
 
-@@ -1303,3 +1380,3 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1303,3 +1390,3 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                  logger.debug(f"Abort prealloc queue request. {decode_req.req.rid=}")
 -                decode_req.kv_receiver.abort()
 +                decode_req.abort_kv(recv_req)
                  if get_parallel().pp_size > 1:
-@@ -1450,3 +1527,3 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1450,3 +1537,3 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
          pp_good_rids: Optional[List[str]] = None,
 -        pp_bad_rids: Optional[List[str]] = None,
 +        pp_bad_rids: Optional[Dict[str, KVTransferOutcome]] = None,
      ) -> None:
-@@ -1455,2 +1532,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1455,2 +1542,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
 +        # Mark local deadlines on the receiver before polling. Queue removal
 +        # must still follow the native TP/PP failure consensus below.
@@ -5240,17 +5250,17 @@ index dc88037..ace1122 100644
 +                decode_req.kv_receiver.abort()
 +
          # Receiver polling observes asynchronous failures while KV allocation
-@@ -1470,3 +1570,3 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1470,3 +1580,3 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
 -        for decode_req, poll in zip(self.queue.items(), polls):
 +        for i, (decode_req, poll) in enumerate(zip(self.queue.items(), polls)):
              if poll is None:
-@@ -1477,2 +1577,4 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1477,2 +1587,4 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              if poll == KVPoll.Bootstrapping:
 +                # A deadline crossed during the collective belongs to the next
 +                # poll; retiring it locally would bypass TP/PP consensus.
                  pass
-@@ -1482,18 +1584,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1482,18 +1594,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              elif poll == KVPoll.Failed:
 -                error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
 -                is_propagated = False
@@ -5278,12 +5288,12 @@ index dc88037..ace1122 100644
 +                    if self.pp_size > 1
 +                    else None,
                  )
-@@ -1656,3 +1751,3 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1656,3 +1761,3 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
          pp_good_rids: Optional[List[str]] = None,
 -        pp_bad_rids: Optional[List[str]] = None,
 +        pp_bad_rids: Optional[Dict[str, KVTransferOutcome]] = None,
      ) -> Tuple[List[DecodeRequest], List[DecodeRequest]]:
-@@ -3374,9 +3469,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -3374,9 +3479,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                  if decode_req.host_staged:
 -                    # Keep the host destination alive until prefill stops writing.
 -                    prepare_abort(decode_req.req, "Aborted by AbortReq.")
@@ -5305,14 +5315,14 @@ index dc88037..ace1122 100644
 -                decode_req.kv_receiver.abort()
 +                decode_req.abort_kv(recv_req)
 
-@@ -3648,4 +3749,4 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -3648,4 +3759,4 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
      def move_transferred_with_outcomes(
 -        self, dst: ReqList, rids_to_check: Optional[Dict[str, bool]] = None
 -    ) -> Tuple[List[Req], Dict[str, bool]]:
 +        self, dst: ReqList, rids_to_check: Optional[Dict[str, KVTransferOutcome]] = None
 +    ) -> Tuple[List[Req], Dict[str, KVTransferOutcome]]:
          """Move the admitted requests into `dst`; return them and {rid: failed}
-@@ -3672,2 +3773,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -3672,2 +3783,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
 +        transfer_timeout = float(
 +            os.environ.get("SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT", "600")
@@ -5320,12 +5330,12 @@ index dc88037..ace1122 100644
 +        now = time.perf_counter()
 +
          transferred_reqs = []
-@@ -3678,3 +3784,3 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -3678,3 +3794,3 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
          failed: List[Tuple[int, DecodeRequest, bool]] = []
 -        outcomes: Dict[str, bool] = {}
 +        outcomes: Dict[str, KVTransferOutcome] = {}
          admission_stats = None
-@@ -3683,40 +3789,53 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -3683,40 +3799,53 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
          for i, (decode_req, poll) in enumerate(zip(queue, polls)):
 -            if rids_to_check is not None:
 -                if decode_req.req.rid not in rids_to_check:
@@ -5412,7 +5422,7 @@ index dc88037..ace1122 100644
                  )
 +                self._clean_hicache_prefetch_resources(decode_req)
                  self.scheduler.output_streamer.stream_output(
-@@ -3807,8 +3926,2 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -3807,8 +3936,2 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                      transferred_reqs.append(decode_req.req)
 -            elif poll in [
 -                KVPoll.Bootstrapping,
@@ -5948,13 +5958,18 @@ index a60657f..ddc46f3 100644
 +        _freeze_gc_after_server_warmup(server_args)
 
 diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
-index 13e7efb..9d9d36a 100644
+index 13e7efb..4261f16 100644
 --- a/python/sglang/srt/entrypoints/openai/serving_chat.py
 +++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
 @@ -11,2 +11,3 @@ from enum import Enum
  from http import HTTPStatus
 +from types import SimpleNamespace
  from typing import (
+@@ -113,3 +114,3 @@ from sglang.srt.function_call.utils import (
+ )
+-from sglang.srt.managers.io_struct import GenerateReqInput
++from sglang.srt.managers.io_struct import GenerateReqInput, RequestAbortedError
+ from sglang.srt.models.unlimited_ocr_v2_support.chat import ChatDocSplitter
 @@ -475,3 +476,6 @@ class OpenAIServingChat(OpenAIServingBase):
              self._tokenizer_auto_adds_specials = True
 -        self._prompt_text_round_trip_is_lossy = self._probe_prompt_text_round_trip()
@@ -5974,7 +5989,12 @@ index 13e7efb..9d9d36a 100644
 +            "openai" if self._qwen4_tokenizer else self.template_manager.jinja_template_content_format
 +        )
 
-@@ -3964 +3971,15 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -2858,2 +2865,4 @@ class OpenAIServingChat(OpenAIServingBase):
+             ).__anext__()
++        except RequestAbortedError as e:
++            return self.create_error_response(str(e), str(e.status_code), e.status_code)
+         except ValueError as e:
+@@ -3964 +3973,15 @@ class OpenAIServingChat(OpenAIServingBase):
          return None
 +
 +
@@ -5990,6 +6010,20 @@ index 13e7efb..9d9d36a 100644
 +    _get_reasoning_toggle_param = OpenAIServingChat._get_reasoning_toggle_param
 +    apply_reasoning_enabled = OpenAIServingChat.apply_reasoning_enabled
 +    is_enabled = OpenAIServingChat._get_reasoning_from_request
+diff --git a/python/sglang/srt/entrypoints/openai/serving_completions.py b/python/sglang/srt/entrypoints/openai/serving_completions.py
+index 6283bcb..b0f0adb 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_completions.py
++++ b/python/sglang/srt/entrypoints/openai/serving_completions.py
+@@ -34,3 +34,3 @@ from sglang.srt.entrypoints.openai.utils import (
+ )
+-from sglang.srt.managers.io_struct import GenerateReqInput
++from sglang.srt.managers.io_struct import GenerateReqInput, RequestAbortedError
+ from sglang.srt.parser.code_completion_parser import (
+@@ -517,2 +517,4 @@ class OpenAIServingCompletion(OpenAIServingBase):
+             ret = await generator.__anext__()
++        except RequestAbortedError as e:
++            return self.create_error_response(str(e), str(e.status_code), e.status_code)
+         except ValueError as e:
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
 index 11f058b..46d8054 100644
 --- a/python/sglang/srt/environ.py
@@ -7765,7 +7799,7 @@ index e56ed66..f03af5c 100644
 +            self._result_ranks.add(rank)
          self._result_values.append(recv_obj)
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
-index 5f74aed..8d42e53 100644
+index 5f74aed..bcc53c3 100644
 --- a/python/sglang/srt/managers/io_struct.py
 +++ b/python/sglang/srt/managers/io_struct.py
 @@ -24,2 +24,3 @@ from __future__ import annotations
@@ -7839,17 +7873,31 @@ index 5f74aed..8d42e53 100644
 +
 +
  class CheckWeightsReqInput(BaseReq, kw_only=True):
-@@ -2530,2 +2561,3 @@ class AbortReq(BaseReq, kw_only=True):
+@@ -2527,2 +2558,6 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
+
++class RequestAbortedError(ValueError):
++    status_code = 499
++
++
+ class AbortReq(BaseReq, kw_only=True):
+@@ -2530,2 +2565,4 @@ class AbortReq(BaseReq, kw_only=True):
      abort_all: bool = False
 +    from_tokenizer: bool = False
++    exact_match: bool = False
      # The finished reason data (from BaseFinishReason.to_json())
-@@ -2541,2 +2573,5 @@ class AbortReq(BaseReq, kw_only=True):
+@@ -2541,5 +2578,10 @@ class AbortReq(BaseReq, kw_only=True):
 
 +    def is_tokenizer_abort_for(self, rid: str) -> bool:
 +        return self.from_tokenizer and (self.abort_all or self.rid == rid)
 +
      def matches(self, rid: str) -> bool:
-@@ -2824,2 +2859,7 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
+         """Whether this abort targets the request `rid`."""
+-        return self.abort_all or rid.startswith(self.rid)
++        if self.abort_all:
++            return True
++        return self.rid == rid if self.exact_match else rid.startswith(self.rid)
+
+@@ -2824,2 +2866,7 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
      expected_checksums: Optional[Dict[str, str]] = None
 +    relax_instance_id: Optional[str] = None
 +    relax_attempt_id: Optional[int] = None
@@ -7857,7 +7905,7 @@ index 5f74aed..8d42e53 100644
 +    relax_manifest: Optional[str] = None
 +    relax_artifact_path: Optional[str] = None
 
-@@ -2834,3 +2874,43 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
+@@ -2834,3 +2881,43 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
 
 +class UpdateLoRAFromDistributedReqInput(BaseReq, kw_only=True):
 +    """Load/refresh a LoRA adapter whose tensors arrive over an NCCL process
@@ -7901,7 +7949,7 @@ index 5f74aed..8d42e53 100644
  class LoRAUpdateOutput(BaseReq, kw_only=True):
 +    fingerprints: Optional[Dict[str, int]] = None
      success: bool
-@@ -2842,3 +2922,3 @@ LoadLoRAAdapterReqOutput = UnloadLoRAAdapterReqOutput = (
+@@ -2842,3 +2929,3 @@ LoadLoRAAdapterReqOutput = UnloadLoRAAdapterReqOutput = (
      LoadLoRAAdapterFromTensorsReqOutput
 -) = LoRAUpdateOutput
 +) = UpdateLoRAFromDistributedReqOutput = LoRAUpdateOutput
@@ -8733,7 +8781,7 @@ index c9f1e07..e128784 100644
 +        req = GetInternalStateReq(rid=uuid.uuid4().hex)
          responses: List[
 diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
-index 4ac9f30..df829f3 100644
+index 4ac9f30..64aa284 100644
 --- a/python/sglang/srt/managers/tokenizer_manager.py
 +++ b/python/sglang/srt/managers/tokenizer_manager.py
 @@ -86,3 +86,3 @@ from sglang.srt.layers.joint_schema_head import (
@@ -8741,7 +8789,11 @@ index 4ac9f30..df829f3 100644
 -from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
 +from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry, LoRARequestLease
  from sglang.srt.managers.async_dynamic_batch_tokenizer import AsyncDynamicbatchTokenizer
-@@ -157,3 +157,6 @@ from sglang.srt.multimodal.transport import determine_tensor_transport_mode
+@@ -115,2 +115,3 @@ from sglang.srt.managers.io_struct import (
+     PauseGenerationReqInput,
++    RequestAbortedError,
+     RequestOutputStats,
+@@ -157,3 +158,6 @@ from sglang.srt.multimodal.transport import determine_tensor_transport_mode
  from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 -from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmFeatureTransport
 +from sglang.srt.multimodal.transport.cuda_vmm import (
@@ -8749,14 +8801,7 @@ index 4ac9f30..df829f3 100644
 +    CudaVmmTensorTransportProxy,
 +)
  from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
-@@ -288,2 +291,6 @@ _INCREMENTAL_STREAMING_META_INFO_KEYS = (
-
-+class RequestAbortedError(ValueError):
-+    status_code = 499
-+
-+
- @dataclasses.dataclass
-@@ -304,10 +311,8 @@ class ReqState:
+@@ -304,10 +308,8 @@ class ReqState:
 
 +    lora_lease: Optional[LoRARequestLease] = None
      dispatched: bool = False
@@ -8771,25 +8816,25 @@ index 4ac9f30..df829f3 100644
 +    lifecycle_id: object = dataclasses.field(default_factory=object)
 +    pending_ipc_proxies: tuple[CudaIpcTensorTransportProxy, ...] = ()
 
-@@ -824,2 +829,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -824,2 +826,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          self.rid_to_state: Dict[str, ReqState] = {}
 +        self._lora_draining_requests: Dict[str, ReqState] = {}
 +        self.logical_rid_to_child_rids: Dict[str, set[str]] = {}
 +        self.child_rid_to_logical_rid: Dict[str, str] = {}
 +        self._lora_release_tasks: set[asyncio.Task] = set()
          self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
-@@ -827,4 +836,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -827,4 +833,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          self.asyncio_tasks = set()
 -        # Keep pending LoRA release tasks alive.
 -        self._lora_release_tasks = set()
 
-@@ -907,2 +914,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -907,2 +911,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          self.lora_update_lock = asyncio.Lock()
 +        from sglang.srt.lora.relax_control import RelaxLoRAControl
 +
 +        self.relax_lora = RelaxLoRAControl(self)
          # A cache for mapping the lora_name for LoRA adapters that have been loaded at any
-@@ -1052,9 +1062,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -1052,9 +1059,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 -        self._init_req_state(obj, request)
 -        request_states = {
@@ -8801,7 +8846,7 @@ index 4ac9f30..df829f3 100644
 +        request_lifecycles = self._init_req_state(obj, request)
 +        request_rids = set(request_lifecycles)
          try:
-@@ -1066,8 +1071,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -1066,8 +1068,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 -            async with self.is_pause_cond:
 -                await self.is_pause_cond.wait_for(lambda: not self.is_pause)
@@ -8813,12 +8858,12 @@ index 4ac9f30..df829f3 100644
 +                for rid in request_rids:
 +                    self._raise_if_request_aborted(rid)
                  await self._validate_and_resolve_lora(obj)
-@@ -1085,3 +1089,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -1085,3 +1086,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                      async for response in self._handle_batch_request(
 -                        obj, request, request_states
 +                        obj, request, request_rids
                      ):
-@@ -1096,5 +1100,36 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -1096,5 +1097,36 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              # cleanup.
 -            self._release_req_states_on_failure(request_states)
 +            self._release_req_states_on_failure(
@@ -8856,11 +8901,11 @@ index 4ac9f30..df829f3 100644
 +            await asyncio.gather(*tasks, return_exceptions=True)
 +
      def _detect_input_format(
-@@ -1315,2 +1350,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -1315,2 +1347,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          if should_run_mm_processor:
 +            state = self.rid_to_state.get(obj.rid)
              if obj.image_data is not None and not isinstance(obj.image_data, list):
-@@ -1376,2 +1412,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -1376,2 +1409,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 +            if state is not None and mm_inputs is not None:
 +                proxies = self._local_ipc_proxies((mm_inputs,))
@@ -8871,7 +8916,7 @@ index 4ac9f30..df829f3 100644
 +                state.pending_ipc_proxies = proxies
 +
              if mm_inputs and mm_inputs.input_ids is not None:
-@@ -1767,2 +1811,39 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -1767,2 +1808,39 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 +        # Relax OPD queries K different token IDs at each prefill position.
 +        # Validate after multimodal expansion and before scheduler admission.
@@ -8911,7 +8956,7 @@ index 4ac9f30..df829f3 100644
 +                )
 +
          # Build return object
-@@ -1981,2 +2062,32 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -1981,2 +2059,32 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 +    def _local_ipc_proxies(self, inputs):
 +        processor = getattr(self, "mm_processor", None)
@@ -8944,28 +8989,28 @@ index 4ac9f30..df829f3 100644
 +            proxy._tokenizer_ipc_lease_closed = True
 +
      async def _send_one_request(
-@@ -1985,2 +2096,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -1985,2 +2093,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
      ):
 +        ipc_proxies = self._local_ipc_proxies((tokenized_obj.mm_inputs,))
          prepared_mm_items = []
-@@ -1994,5 +2106,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -1994,5 +2103,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              )
 -            if self._skip_dispatch_if_aborted(tokenized_obj.rid):
 -                self._cancel_cuda_ipc_features((tokenized_obj,))
 -                return
 +            self._raise_if_request_aborted(tokenized_obj.rid)
              prepared_embeds = self.positional_embeds_transport.prepare_for_dispatch(
-@@ -2009,4 +2119,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2009,4 +2116,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              self._dispatch_to_scheduler(tokenized_obj)
 -            self._mark_state_dispatched(tokenized_obj.rid)
              dispatched = True
 +            self._mark_state_dispatched(tokenized_obj.rid)
              dispatch_ready = self.encoder_dispatch_ready.pop(tokenized_obj.rid, None)
-@@ -2017,2 +2127,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2017,2 +2124,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          finally:
 +            self._finish_ipc_dispatch(ipc_proxies, dispatched=dispatched)
              if not dispatched:
-@@ -2021,65 +2132,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2021,65 +2129,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 -    def _drop_aborted_before_dispatch(self, tokenized_objs):
 -        """Return *tokenized_objs* without the requests aborted before dispatch.
@@ -9031,7 +9076,7 @@ index 4ac9f30..df829f3 100644
 -                    if isinstance(tensor, CudaIpcTensorTransportProxy):
 -                        pool.cancel_proxy(tensor)
 
-@@ -2094,2 +2142,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2094,2 +2139,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              state.dispatched = True
 +            state.pending_ipc_proxies = ()
 +
@@ -9041,11 +9086,11 @@ index 4ac9f30..df829f3 100644
 +        if state is not None and state.abort_requested:
 +            raise RequestAbortedError(f"Request {rid} was aborted")
 
-@@ -2102,2 +2157,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2102,2 +2154,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          """Send a batch of tokenized requests as a single batched request to the scheduler."""
 +        ipc_proxies = self._local_ipc_proxies(obj.mm_inputs for obj in tokenized_objs)
          prepared_mm_items = []
-@@ -2111,5 +2167,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2111,5 +2164,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              )
 -            tokenized_objs = self._drop_aborted_before_dispatch(tokenized_objs)
 -            if not tokenized_objs:
@@ -9053,18 +9098,18 @@ index 4ac9f30..df829f3 100644
 +            for tokenized_obj in tokenized_objs:
 +                self._raise_if_request_aborted(tokenized_obj.rid)
              prepared_embeds = self.positional_embeds_transport.prepare_for_dispatch(
-@@ -2134,5 +2189,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2134,5 +2186,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              self._dispatch_to_scheduler(batch_req)
 +            dispatched = True
              for tokenized_obj in tokenized_objs:
                  self._mark_state_dispatched(tokenized_obj.rid)
 -            dispatched = True
              for tokenized_obj, time_stat in zip(tokenized_objs, time_stats):
-@@ -2141,2 +2196,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2141,2 +2193,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          finally:
 +            self._finish_ipc_dispatch(ipc_proxies, dispatched=dispatched)
              if not dispatched:
-@@ -2200,9 +2256,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2200,9 +2253,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 -        # A newer request may already be using the same rid.
 -        if self.rid_to_state.get(state.obj.rid) is state:
@@ -9076,12 +9121,12 @@ index 4ac9f30..df829f3 100644
 +        # Do not retire a newer lifecycle that reused this request ID.
 +        self._remove_req_state(state.obj.rid, state.lifecycle_id)
          if not is_stream:
-@@ -2210,2 +2261,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2210,2 +2258,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  raise ValueError(finish_reason["message"])
 +            if status_code == 499:
 +                raise RequestAbortedError(finish_reason["message"])
              raise fastapi.HTTPException(
-@@ -2215,13 +2268,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2215,13 +2265,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 -    def _release_lora_once(self, state: ReqState) -> Optional[asyncio.Task]:
 -        """Schedule at most one LoRA release per state, returning the new task if any."""
@@ -9095,48 +9140,79 @@ index 4ac9f30..df829f3 100644
 -        task.add_done_callback(self._lora_release_tasks.discard)
 -        return task
 
-@@ -2235,6 +2277,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2235,6 +2274,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          state = self.rid_to_state[obj.rid]
 -        if state.abort_sent and not state.dispatched:
 -            # Skipped by _skip_dispatch_if_aborted. Finish it here, once the
 -            # waiter holds its state, as the scheduler finishes a queued abort.
 -            self._handle_abort_req(AbortReq(rid=obj.rid))
          return self._stream_one_response(obj=obj, state=state, request=request)
-@@ -2267,3 +2305,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2267,3 +2302,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                      # Abort the request for disconnected requests (non-streaming, waiting queue)
 -                    self.abort_request(obj.rid)
 +                    if self.rid_to_state.get(obj.rid) is state:
-+                        self.abort_request(obj.rid)
++                        self.abort_request(obj.rid, exact_match=True)
                      # Use exception to kill the whole call stack and asyncio task
-@@ -2360,4 +2399,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2360,4 +2396,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  if await request.is_disconnected():
 -                    # Abort the request for disconnected requests (running)
 -                    self.abort_request(obj.rid)
 +                    # A completed request ID may already belong to another lifecycle.
 +                    if self.rid_to_state.get(obj.rid) is state:
-+                        self.abort_request(obj.rid)
++                        self.abort_request(obj.rid, exact_match=True)
                      # Use exception to kill the whole call stack and asyncio task
-@@ -2380,4 +2420,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2380,8 +2417,35 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          request: Optional[fastapi.Request],
 -        request_states: Dict[str, ReqState],
 +        request_rids: Optional[set[str]] = None,
      ):
+-        batch_size = obj.batch_size
+-
 +        if request_rids is None:
 +            request_rids = set(self._logical_rids(obj))
-         batch_size = obj.batch_size
-@@ -2386,2 +2428,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
++        is_stream = getattr(obj, "stream", False)
+         generators = []
          rids = []
 +        batch_states = []
++        dispatch_error = None
++        try:
++            async for child, state in self._dispatch_batch_requests(
++                obj, request, request_rids
++            ):
++                generators.append(self._wait_one_response(child, request))
++                rids.append(child.rid)
++                batch_states.append(state)
++        except RequestAbortedError as exc:
++            if is_stream or not generators:
++                raise
++            # A later child may be cancelled during tokenization or MM prep.
++            # Only dispatched siblings can produce terminal receipts.
++            dispatch_error = exc
++
++        if not is_stream:
++            yield await self._collect_batch_responses(
++                generators, rids, batch_states, dispatch_error=dispatch_error
++            )
++        else:
++            async for response in self._stream_batch_responses(generators, rids):
++                yield response
++
++    async def _dispatch_batch_requests(self, obj, request, request_rids):
++        batch_size = obj.batch_size
          if getattr(obj, "parallel_sample_num", 1) == 1:
-@@ -2399,2 +2442,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
-                     rids.append(tmp_obj.rid)
-+                    batch_states.append(state)
+@@ -2397,4 +2461,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                         state.prompt_token_ids = list(tokenized_objs[i].input_ids)
+-                    generators.append(self._wait_one_response(tmp_obj, request))
+-                    rids.append(tmp_obj.rid)
++                    yield tmp_obj, state
              else:
-@@ -2417,2 +2461,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
-                         rids.append(tmp_obj.rid)
-+                        batch_states.append(state)
+@@ -2415,4 +2478,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                         await self._send_one_request(tokenized_obj)
+-                        generators.append(self._wait_one_response(tmp_obj, request))
+-                        rids.append(tmp_obj.rid)
++                        yield tmp_obj, state
          else:
-@@ -2435,6 +2480,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2435,6 +2497,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  tmp_obj = copy.copy(objs[i])
 -                # Warmup borrows the samples' LoRA references; only samples release
 -                # them. Keep LoRA on tokenized_obj for the correct prefix-cache key.
@@ -9144,19 +9220,19 @@ index 4ac9f30..df829f3 100644
 -                tmp_obj.lora_id = None
 +                # Warmup owns a child reference to the logical parent's lease.
                  tokenized_obj = copy.copy(tokenized_objs[i])
-@@ -2446,3 +2488,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2446,3 +2505,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                      ]
 -                tokenized_obj.rid = tmp_obj.regenerate_rid()
 +                tokenized_obj.rid = tmp_obj.regenerate_rid(prefix=objs[i].rid)
                  tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
-@@ -2450,4 +2492,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2450,4 +2509,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  tokenized_obj.stream = False
 -                self._init_req_state(tmp_obj)
 -                request_states[tmp_obj.rid] = self.rid_to_state[tmp_obj.rid]
 +                self._init_child_req_state(objs[i].rid, tmp_obj)
 +                request_rids.add(tmp_obj.rid)
                  await self._send_one_request(tokenized_obj)
-@@ -2455,12 +2497,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2455,12 +2514,2 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 -            # Retain initial states until all warmups succeed so errors can
 -            # release their LoRA references. Sampling requests take ownership below.
@@ -9169,7 +9245,7 @@ index 4ac9f30..df829f3 100644
 -                    initial_req_states[initial_rid] = initial_state
 -
              # Expand requests, assign new rids for them, and send them
-@@ -2479,6 +2511,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2479,6 +2528,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                          ]
 -                    tokenized_obj.rid = tmp_obj.regenerate_rid()
 -                    self._init_req_state(tmp_obj)
@@ -9179,12 +9255,23 @@ index 4ac9f30..df829f3 100644
                      state = self.rid_to_state[tmp_obj.rid]
 -                    request_states[tmp_obj.rid] = state
                      tokenized_obj.time_stats = state.time_stats
-@@ -2489,5 +2521,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
-                     rids.append(tmp_obj.rid)
-+                    batch_states.append(state)
-
+@@ -2487,21 +2536,37 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     await self._send_one_request(tokenized_obj)
+-                    generators.append(self._wait_one_response(tmp_obj, request))
+-                    rids.append(tmp_obj.rid)
+-
 -                if objs[i].rid in initial_req_states:
 -                    initial_req_states[objs[i].rid].time_stats.set_finished_time()
++                    yield tmp_obj, state
+
+-        # Wait for all requests
+-        is_stream = hasattr(obj, "stream") and obj.stream
+-        if not is_stream:
+-            outputs = await self._collect_batch_responses(generators)
+-            yield outputs
+-        else:
+-            async for response in self._stream_batch_responses(generators, rids):
+-                yield response
 +            # Children retain the logical parent's lease until every scheduler
 +            # request finishes. Retire only the actual logical parent states.
 +            for rid in self._logical_rids(obj):
@@ -9192,19 +9279,14 @@ index 4ac9f30..df829f3 100644
 +                if state is not None:
 +                    state.time_stats.set_finished_time()
 
-@@ -2496,3 +2533,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
-         if not is_stream:
--            outputs = await self._collect_batch_responses(generators)
-+            outputs = await self._collect_batch_responses(
-+                generators, rids, batch_states
-+            )
-             yield outputs
-@@ -2502,3 +2541,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
-
 -    async def _collect_batch_responses(self, generators):
-+    async def _collect_batch_responses(self, generators, rids=(), states=()):
++    async def _collect_batch_responses(
++        self, generators, rids=(), states=(), *, dispatch_error=None
++    ):
          tasks = [asyncio.create_task(gen.__anext__()) for gen in generators]
-@@ -2506,2 +2545,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         try:
++            if dispatch_error is not None:
++                raise dispatch_error
              return await asyncio.gather(*tasks)
 +        except RequestAbortedError:
 +            if not states:
@@ -9217,7 +9299,7 @@ index 4ac9f30..df829f3 100644
 +                    and state is not None
 +                    and self.rid_to_state.get(rid) is state
 +                ):
-+                    self.abort_request(rid)
++                    self.abort_request(rid, exact_match=True)
 +            for result in await asyncio.gather(*tasks, return_exceptions=True):
 +                if isinstance(result, BaseException) and not isinstance(
 +                    result, RequestAbortedError
@@ -9225,7 +9307,14 @@ index 4ac9f30..df829f3 100644
 +                    raise result
 +            raise
          finally:
-@@ -2551,24 +2608,47 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2546,3 +2611,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+
+-    def abort_request(self, rid: str = "", abort_all: bool = False):
++    def abort_request(
++        self, rid: str = "", abort_all: bool = False, *, exact_match: bool = False
++    ):
+         # Empty rid would startswith-match every request on the scheduler.
+@@ -2551,24 +2618,52 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              return
 -        state = None if abort_all else self.rid_to_state.get(rid)
 -        if not abort_all:
@@ -9283,7 +9372,12 @@ index 4ac9f30..df829f3 100644
 -        if self.enable_metrics:
 +            try:
 +                self._dispatch_to_scheduler(
-+                    AbortReq(rid=target_rid, abort_all=abort_all, from_tokenizer=True)
++                    AbortReq(
++                        rid=target_rid,
++                        abort_all=abort_all,
++                        from_tokenizer=True,
++                        exact_match=exact_match or target_rid != rid,
++                    )
 +                )
 +            except BaseException:
 +                if state is not None:
@@ -9292,7 +9386,7 @@ index 4ac9f30..df829f3 100644
 +            sent = True
 +        if sent and self.enable_metrics:
              # TODO: also use custom_labels from the request
-@@ -2596,10 +2676,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2596,10 +2691,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
      async def _abort_all_until_unlocked(self):
 -        # we are using the model_update_lock to check if there is still on-going requests.
 -        while True:
@@ -9311,7 +9405,12 @@ index 4ac9f30..df829f3 100644
 +                next_abort = now + 1.0
 +            await asyncio.sleep(0.01)
 
-@@ -2856,2 +2936,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2793,3 +2888,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 if rid in self.rid_to_state:
+-                    self.abort_request(rid)
++                    self.abort_request(rid, exact_match=True)
+
+@@ -2856,2 +2951,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              if state is None:
 +                draining = self._lora_draining_requests.get(rid)
 +                if draining is not None and recv_obj.finished_reasons[i] is not None:
@@ -9320,14 +9419,14 @@ index 4ac9f30..df829f3 100644
 +                if draining is not None:
 +                    continue
                  # Known race: /health_generate pops its rid as soon as ANY message bumps last_receive_tstamp.
-@@ -3136,5 +3222,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -3136,5 +3237,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 -                del self.rid_to_state[rid]
 -
 -                self._release_lora_once(state)
 +                self._remove_req_state(rid)
 
-@@ -3214,2 +3298,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -3214,2 +3313,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
      ):
 +        if (
 +            os.environ.get("RELAX_FORCE_LOGPROBS_BASE64", "0") == "1"
@@ -9338,7 +9437,7 @@ index 4ac9f30..df829f3 100644
 +            )
 +            return
          # 1. Handle regular logprobs
-@@ -3374,2 +3466,54 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -3374,2 +3481,54 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 +    @staticmethod
 +    def _add_relax_logprob_base64(meta_info, state, top_k, query_ids):
@@ -9393,7 +9492,7 @@ index 4ac9f30..df829f3 100644
 +        meta_info["output_token_logprobs_length"] = len(state.output_token_logprobs_val)
 +
      def convert_logprob_style(
-@@ -3871,2 +4015,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -3871,2 +4030,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          if state is None:
 +            draining = self._lora_draining_requests.get(recv_obj.rid)
 +            if draining is not None:
@@ -9401,25 +9500,25 @@ index 4ac9f30..df829f3 100644
 +                self._remove_req_state(recv_obj.rid, draining.lifecycle_id)
 +                return
              logger.info(
-@@ -3951,5 +4100,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -3951,5 +4115,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              out["prompt_token_ids"] = state.prompt_token_ids
 -        del self.rid_to_state[recv_obj.rid]
 +        self._remove_req_state(recv_obj.rid)
 
 -        self._release_lora_once(state)
 
-@@ -4058,2 +4206,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4058,2 +4221,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
      async def _resolve_lora_path(self, obj: Union[GenerateReqInput, EmbeddingReqInput]):
 +        request_states = {
 +            rid: self.rid_to_state.get(rid) for rid in self._logical_rids(obj)
 +        }
          if isinstance(obj.lora_path, str):
-@@ -4080,2 +4231,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4080,2 +4246,4 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 +            if lora_path.startswith("relax_lora@"):
 +                raise fastapi.HTTPException(status_code=409, detail="LORA_VERSION_RETIRED")
              if lora_path not in self.lora_ref_cache:
-@@ -4104,3 +4257,29 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4104,3 +4272,29 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          # Look up the LoRA ID from the registry and start tracking ongoing LoRA requests.
 -        obj.lora_id = await self.lora_registry.acquire(obj.lora_path)
 +        # Parallel sampling expands lora_path, but creates one logical RID per
@@ -9450,7 +9549,7 @@ index 4ac9f30..df829f3 100644
 +        if stale:
 +            raise RequestAbortedError("Request changed while acquiring its LoRA adapter")
          # Propagate lora_id to any sub-objects already cached by __getitem__.
-@@ -4111,2 +4290,62 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4111,2 +4305,62 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
 +    @staticmethod
 +    def _logical_rids(obj) -> List[str]:
@@ -9513,14 +9612,14 @@ index 4ac9f30..df829f3 100644
 +            task.add_done_callback(self._lora_release_tasks.discard)
 +
      def _init_req_state(
-@@ -4115,3 +4354,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4115,3 +4369,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          request: Optional[fastapi.Request] = None,
 -    ):
 +        *,
 +        lifecycle_id: Optional[object] = None,
 +    ) -> Dict[str, object]:
          created_time = obj.received_time
-@@ -4143,11 +4384,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4143,11 +4399,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  )
 -                for i in range(len(obj.rid))
 +                for i in range(obj.batch_size)
@@ -9544,7 +9643,7 @@ index 4ac9f30..df829f3 100644
 +        # Validate the whole batch before adding any state.
 +        lifecycle_ids = {}
          new_states = {}
-@@ -4155,3 +4404,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4155,3 +4419,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              time_stats = APIServerReqTimeStats(disagg_mode=self.disaggregation_mode)
 -            state = ReqState([], False, asyncio.Event(), sub_obj, time_stats)
 +            state = ReqState(
@@ -9554,7 +9653,7 @@ index 4ac9f30..df829f3 100644
 +            new_states[rid] = state
 +            lifecycle_ids[rid] = state.lifecycle_id
              if self.enable_trace:
-@@ -4159,7 +4413,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4159,7 +4428,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
              time_stats.set_created_time(created_time)
 -            new_states[rid] = state
 -
@@ -9566,7 +9665,7 @@ index 4ac9f30..df829f3 100644
 +        self, rids: Iterable[str], lifecycle_ids: Optional[set[object]] = None
 +    ):
          """Release rid_to_state entries created for a failed handler.
-@@ -4169,7 +4424,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4169,7 +4439,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
          """
 -        for rid, state in request_states.items():
 -            current_state = self.rid_to_state.get(rid)
@@ -9578,7 +9677,12 @@ index 4ac9f30..df829f3 100644
 +            if state is not None:
 +                if lifecycle_ids is not None and state.lifecycle_id not in lifecycle_ids:
                      continue
-@@ -4183,4 +4437,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -4177,3 +4446,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     try:
+-                        self.abort_request(rid)
++                        self.abort_request(rid, exact_match=True)
+                     except Exception:
+@@ -4183,4 +4452,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  else:
 -                    del self.rid_to_state[rid]
 -                    self._release_lora_once(state)
@@ -9846,7 +9950,7 @@ index f325a52..6d565cb 100644
 +            self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
          ):
 diff --git a/python/sglang/srt/mem_cache/pool_host/mamba.py b/python/sglang/srt/mem_cache/pool_host/mamba.py
-index 0418a3c..814f928 100644
+index 0418a3c..af88ef6 100644
 --- a/python/sglang/srt/mem_cache/pool_host/mamba.py
 +++ b/python/sglang/srt/mem_cache/pool_host/mamba.py
 @@ -108,2 +108,3 @@ class MambaPoolHost(HostKVCache):
@@ -9861,13 +9965,14 @@ index 0418a3c..814f928 100644
 +            for name in info.extra_checkpoint_names
 +        )
          self.slot_state_buffers = []
-@@ -914,7 +920,9 @@ class MambaPoolHost(HostKVCache):
+@@ -908,3 +914,3 @@ class MambaPoolHost(HostKVCache):
+
+-    def get_page_buffer_meta(self, indices):
++    def get_page_buffer_meta(self, indices, *, include_slot_states: bool = False):
+         """Meta data for zero-copy storage I/O.
+@@ -914,6 +920,12 @@ class MambaPoolHost(HostKVCache):
          """
 -        if self.slot_state_device_tensors:
--            raise NotImplementedError(
--                "Mamba storage zero-copy does not carry registered slot side "
--                "states; use a whole-page storage backend."
--            )
 +        if not (
 +            len(self.slot_state_device_tensors)
 +            == len(self.slot_state_buffers)
@@ -9875,8 +9980,13 @@ index 0418a3c..814f928 100644
 +            == len(set(self.slot_state_keys))
 +        ):
 +            raise ValueError("Mamba slot buffers need unique component names")
-         assert len(indices) % self.page_size == 0
-@@ -973,2 +981,6 @@ class MambaPoolHost(HostKVCache):
++        if self.slot_state_device_tensors and not include_slot_states:
+             raise NotImplementedError(
+-                "Mamba storage zero-copy does not carry registered slot side "
+-                "states; use a whole-page storage backend."
++                "Mamba storage zero-copy requires component keys for slot side states"
+             )
+@@ -973,2 +985,6 @@ class MambaPoolHost(HostKVCache):
                  element_size_list.append(conv_element_sizes[j])
 +            for buffer in self.slot_state_buffers:
 +                row = buffer[indices[i]]
@@ -9971,7 +10081,7 @@ index 7693660..00c9606 100644
 +                break
              node = node.parent
 diff --git a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
-index ed4db5b..998c988 100644
+index ed4db5b..d503e23 100644
 --- a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
 +++ b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
 @@ -1078,2 +1078,6 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
@@ -9981,7 +10091,22 @@ index ed4db5b..998c988 100644
 +                for name in getattr(host_pool, "slot_state_keys", ())
 +            )
          elif pool_name == PoolName.DRAFT:
-@@ -1857,6 +1861,19 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+@@ -1422,6 +1426,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+         selected_keys = [key_strs[i] for i in object_indices]
+-        ptr_list, element_size_list = host_pool.get_page_buffer_meta(host_indices)
+-        if len(ptr_list) != len(selected_keys):
++        if getattr(host_pool, "slot_state_keys", ()):
++            ptr_list, element_size_list = host_pool.get_page_buffer_meta(
++                host_indices, include_slot_states=True
++            )
++            if not (len(ptr_list) == len(element_size_list) == len(selected_keys)):
++                raise ValueError("Mamba storage needs one key per component buffer")
++        else:
+             ptr_list, element_size_list = self._pack_multi_buffer_meta(
+-                selected_keys, ptr_list, element_size_list
++                selected_keys, *host_pool.get_page_buffer_meta(host_indices)
+             )
+@@ -1857,6 +1866,19 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
          if self._uses_multi_buffer(buffer_ptrs):
 -            return self.store.batch_get_into_multi_buffers(
 +            results = self.store.batch_get_into_multi_buffers(

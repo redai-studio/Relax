@@ -4,6 +4,7 @@
 failures."""
 
 import asyncio
+import json
 import threading
 from collections import defaultdict
 from datetime import timedelta
@@ -215,6 +216,82 @@ async def test_batch_abort_skips_an_already_reused_sibling_rid():
     sent = manager._dispatch_to_scheduler.call_args.args[0]
     assert sent.from_tokenizer and sent.rid == "b" and not sent.abort_all
     assert manager.rid_to_state == {"c": replacement}
+
+    # A different request can share the cancelled sibling's prefix.
+    sibling, unrelated = _item(1, "b"), _item(2, "b2")
+    for entry in (sibling, unrelated):
+        entry.kv_receiver.kv_mgr.request_status[entry.req.bootstrap_room] = KVPoll.Bootstrapping
+    queue = _queue([sibling, unrelated], True, None)
+    with patch("sglang.srt.disaggregation.decode.get_parallel", return_value=SimpleNamespace(pp_size=1)):
+        queue._abort_prealloc(sent)
+    with patch.object(dist, "get_world_size", return_value=1):
+        queue._update_handshake_waiters()
+    assert sibling.req.finished_reason.status_code == 499
+    assert unrelated.req.finished_reason is None
+    assert AbortReq(rid="b").matches("b2")
+    assert AbortReq(abort_all=True).matches("other")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat", [False, True])
+async def test_non_streaming_openai_cancellation_preserves_499(chat):
+    from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+    from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
+
+    manager = TokenizerManager.__new__(TokenizerManager)
+    manager.rid_to_state = {}
+    manager._lora_draining_requests = {}
+    state = SimpleNamespace(obj=SimpleNamespace(rid="cancelled"), lifecycle_id=object())
+
+    async def response(*args):
+        finish = {"type": "abort", "status_code": 499, "message": "cancelled"}
+        yield await manager._handle_abort_finish_reason({"meta_info": {"finish_reason": finish}}, state, False)
+
+    manager.generate_request = response
+    handler = OpenAIServingChat if chat else OpenAIServingCompletion
+    serving = handler.__new__(handler)
+    serving.tokenizer_manager = manager
+    serving._encoding_adapter = serving._doc_splitter = None
+    result = await serving._handle_non_streaming_request(state.obj, SimpleNamespace(stream=False), None)
+    assert result.status_code == 499
+    assert json.loads(result.body)["code"] == 499
+
+
+@pytest.mark.parametrize("pp", [True, False])
+def test_decode_staging_failure_precedes_tokenizer_abort(pp):
+    import torch
+    from sglang.srt.disaggregation.common.staging_handler import DecodeStagingContext, DecodeStagingHandler
+
+    item = _item(7, "abc")
+    receiver = item.kv_receiver
+    receiver.require_staging = True
+    receiver.chunk_staging_infos = []
+    receiver.kv_mgr._staging_ctx = DecodeStagingContext()
+    queue = _queue([item], False, None, pp)
+    queue.enable_staging = True
+    buffers = {"page_size": 16, "k_buffers": [SimpleNamespace(device=torch.device("cpu:0"))]}
+    handler = queue.staging_handler = DecodeStagingHandler(
+        receiver.kv_mgr, Mock(_scatter_stream=None), buffers, 1, 1, 0, queue.scheduler
+    )
+    # Misalignment is known before PP consensus. A missing scatter only
+    # surfaces when the transfer queue polls after all ranks report success.
+    item.req.kv = SimpleNamespace(cache_protected_len=1 if pp else 0)
+    handler.register_decode_req(7, item)
+    if not pp:
+        handler.completion_timeout = 0
+        receiver.chunk_staging_infos = [(1,)]
+        handler.submit_last_scatter_async(7)
+        receiver.kv_mgr.update_status(7, KVPoll.Success)
+    queue._abort_receiving(AbortReq(rid="abc", from_tokenizer=True))
+    with patch.object(dist, "get_world_size", return_value=1):
+        verdict = None
+        if pp:
+            queue.scheduler.pp_group = SimpleNamespace(is_first_rank=True)
+            verdict = queue.scheduler._pp_pd_get_decode_transferred_ids()
+            assert verdict["abc"] is True
+        queue.move_transferred_with_outcomes(queue.scheduler.waiting_queue, verdict)
+    assert handler.is_failed(item)
+    assert item.req.finished_reason.status_code == 500
 
 
 def test_pp_timeout_precedes_candidate_filter(monkeypatch):

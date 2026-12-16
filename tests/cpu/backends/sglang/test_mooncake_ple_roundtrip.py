@@ -185,6 +185,23 @@ def test_whole_page_short_read_is_rejected_before_writing():
     torch.testing.assert_close(host.get_data_page(0), before, rtol=0, atol=0)
 
 
+def test_mamba_legacy_store_rejects_ple_before_writing() -> None:
+    from sglang.srt.mem_cache.storage.npu_memcache import NpuMemcacheStore
+
+    device, host = make_host()
+    host.backup_from_device_all_layer(device, torch.tensor([0, 3]), torch.tensor([1, 4]), "kernel_ascend")
+    store = object.__new__(NpuMemcacheStore)
+    store.registered_pools = {PoolName.MAMBA: host}
+    store.extra_backend_tag = None
+    store.mha_suffix = "0"
+    store.store = BufferStore()
+
+    # With only temporal/conv keys, page 1's PLE pointers would overwrite page 2's data.
+    with pytest.raises(NotImplementedError, match="slot"):
+        store.batch_set_v2([transfer([0, 3])])
+    assert not store.store.objects
+
+
 def test_duplicate_slot_name_rejected():
     _, host = make_host()
     host.slot_state_keys = ("alias", "alias")

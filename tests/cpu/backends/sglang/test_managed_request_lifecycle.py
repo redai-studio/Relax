@@ -277,7 +277,8 @@ async def test_child_abort_isolated_and_failed_send_can_retry(tokenizer):
     _start(manager, request_type, parent.rid)
 
 
-async def test_generate_batch_drains_before_reuse_and_preserves_peer_errors(tokenizer, monkeypatch):
+@pytest.mark.parametrize("partial_dispatch", [False, True])
+async def test_generate_batch_drains_before_reuse_and_preserves_peer_errors(tokenizer, monkeypatch, partial_dispatch):
     """Reuse both RIDs in the next HTTP call, including after a competing
     failure."""
     if Version(metadata.version("sglang")) < Version("1.0.0"):
@@ -300,6 +301,9 @@ async def test_generate_batch_drains_before_reuse_and_preserves_peer_errors(toke
         manager._handle_abort_req(abort_type(rid=rid, finished_reason=reason))
 
     def dispatch_abort(abort):
+        if partial_dispatch and (not isinstance(abort, abort_type) or abort.rid == "ab-1"):
+            # Only the dispatched sibling will receive a terminal receipt.
+            return
         assert abort.from_tokenizer and abort.rid == "ab-2"
         controls.append(abort.rid)
         loop.call_soon(finish, abort.rid, next(sibling_outcomes))
@@ -314,13 +318,28 @@ async def test_generate_batch_drains_before_reuse_and_preserves_peer_errors(toke
         # before it will send its terminal receipt.
         loop.call_soon(finish, "ab-1", 499)
 
-    manager._should_use_batch_tokenization = lambda *_: True
+    async def tokenize_one(obj):
+        if obj.rid == "ab-1":
+            manager.abort_request(obj.rid)
+        return SimpleNamespace(
+            mm_inputs=None, rid=obj.rid, time_stats=manager.rid_to_state[obj.rid].time_stats, wrap_pickle_fields=Mock()
+        )
+
+    manager.cuda_vmm_feature_transport = SimpleNamespace(
+        prepare_for_dispatch_async=AsyncMock(return_value=[]), cancel_for_dispatch=Mock()
+    )
+    manager.canary_info_hook = None
+    manager._tokenize_one_request = tokenize_one
+    manager._should_use_batch_tokenization = lambda *_: not partial_dispatch
     manager._batch_tokenize_and_process = tokenize
     manager._send_batch_request = send
     manager._dispatch_to_scheduler = dispatch_abort
     app = FastAPI()
     app.post("/generate")(http_server.generate_request)
     payload = {"input_ids": [[11, 22], [33, 44]], "rid": ["ab-1", "ab-2"], "stream": False}
+    if partial_dispatch:
+        # Dispatch ab-2 before cancelling ab-1 during tokenization.
+        payload["rid"].reverse()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         for expected in (499, 500, 499):
             response = await asyncio.wait_for(client.post("/generate", json=payload), timeout=12)

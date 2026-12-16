@@ -763,6 +763,7 @@ def tokenizer_methods(runtime):
         "_wait_for_request_unpaused",
         "_raise_if_request_aborted",
         "_handle_batch_request",
+        "_dispatch_batch_requests",
         "_collect_batch_responses",
         "_init_req_state",
         "_register_child_rid",
