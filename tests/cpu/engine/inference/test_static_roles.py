@@ -51,6 +51,7 @@ async def test_genrm_managed_request_scores_again_after_replica_replacement(monk
     import ray
 
     from relax.components.genrm import GenRM
+    from relax.engine.rollout.partial_genrm import PartialGenRM
 
     owner, remote = _owner(Role.GENRM)
     group = owner.static_server.engine_groups[0]
@@ -78,6 +79,7 @@ async def test_genrm_managed_request_scores_again_after_replica_replacement(monk
     replica = object.__new__(GenRM.func_or_class)
     replica._managed = True
     replica.genrm_managers = {"judge": remote}
+    judge = PartialGenRM(SimpleNamespace(_genrm_managers=replica.genrm_managers), None)
     replica.instance_specs = {"judge": {"sampling_config": {"temperature": 0.4}}}
     replica.tokenizers = {"judge": SimpleNamespace(apply_chat_template=lambda *a, **k: [1, 2])}
     sent = []
@@ -89,7 +91,9 @@ async def test_genrm_managed_request_scores_again_after_replica_replacement(monk
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         replica._http_client = client
         assert await replica._call_engine("judge", [], {"temperature": 0.7}) == {"text": "score"}
+        assert await judge._get_engine_urls("judge") == ["http://engine:16000"]
         await owner.recover_static()
+        assert await judge._get_engine_urls("judge") == ["http://replacement:16001"]
         assert await replica._call_engine("judge", []) == {"text": "score"}
     assert [request.url.port for request in sent] == [8000, 8001]
     assert registered == [("new-router", 8001)]

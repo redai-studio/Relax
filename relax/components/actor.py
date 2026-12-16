@@ -172,10 +172,8 @@ class Actor(Base):
     def set_genrm_manager(self, genrm_manager: Any) -> None:
         """Set the genRM manager(s) for coordinated offload/onload.
 
-        ``genrm_manager`` is a list of manager handles -- one per genRM
-        instance (a single-instance config still passes a one-element list). In
-        colocated mode, they are used to offload genRM engines before training
-        and onload them before rollout, since they share GPU resources.
+        Shared tasks pass the model ID to InferenceManager mapping. Legacy
+        tasks pass a list of per-instance manager handles.
         """
         self.genrm_manager = genrm_manager
         self.actor_model.set_genrm_manager(self.genrm_manager)

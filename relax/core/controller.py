@@ -1720,7 +1720,7 @@ class Controller:
                 ):
                     genrm_service = self.serve_dict[GENRM_ROLE]
                     if getattr(self.config, "_rollout_engine_manager", None) is not None:
-                        genrm_managers = [genrm_service.handle]
+                        genrm_managers = self.config._genrm_managers
                     else:
                         genrm_managers = [
                             await genrm_service.get_genrm_manager(route_key)

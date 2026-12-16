@@ -9,6 +9,7 @@ import random
 import socket
 import time
 from argparse import Namespace
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import partial
@@ -1403,13 +1404,19 @@ class MegatronTrainRayActor(TrainRayActor):
             logger.warning(f"Offline eval/predict at rollout_id {rollout_id} failed: {e}")
             raise
 
+    def _genrm_calls(self, method: str) -> list[Callable[[], ray.ObjectRef]]:
+        if isinstance(self.genrm_manager, dict):
+            return [
+                partial(manager.dispatch.remote, "genrm", key, method) for key, manager in self.genrm_manager.items()
+            ]
+        return [getattr(manager, method).remote for manager in self.genrm_manager]
+
     @manual_gc_training
     def train(self, rollout_id: int) -> None:
         if self.args.offload_rollout and dist.get_rank() == 0:
             pre_train_offload_handles = []
             if self.genrm_manager is not None:
-                # A list of one or more GenRM manager handles (one per instance).
-                pre_train_offload_handles.extend(m.offload.remote() for m in self.genrm_manager)
+                pre_train_offload_handles.extend(call() for call in self._genrm_calls("offload"))
             append_managed_opd_teacher_offload_handle(pre_train_offload_handles, self)
             if pre_train_offload_handles:
                 ray.get(pre_train_offload_handles)
@@ -3287,7 +3294,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if retain_actor_weights:
             calls = [lambda: self.rollout_manager.pool_call.remote("onload_kv")]
             if self.genrm_manager and not getattr(self.args, "defer_reward_to_post_process", False):
-                calls.extend(manager.onload.remote for manager in self.genrm_manager)
+                calls.extend(self._genrm_calls("onload"))
             run_rank0_rpc_calls(calls, get_gloo_group())
         elif self.args.offload_rollout:
             self._onload_rollout_kv()
@@ -3309,7 +3316,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 [self.rollout_manager.pool_call.remote("onload_kv")] if include_kv and self._per_step_rollout else []
             )
             if self.genrm_manager is not None and not self.args.defer_reward_to_post_process:
-                handles.extend(manager.onload.remote() for manager in self.genrm_manager)
+                handles.extend(call() for call in self._genrm_calls("onload"))
             if handles:
                 ray.get(handles)
 
