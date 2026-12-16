@@ -473,13 +473,12 @@ def test_cli_excludes_unconsumed_exports_from_training_population(tmp_path, caps
 def test_cli_keeps_consumed_sample_whose_trajectory_was_dropped(tmp_path, capsys):
     """A consumed sample missing its trajectory must not vanish from the stats.
 
-    owner (yuanlehome, 2026-12-14, P2): the trajectory writer is best-effort
-    and drops records under backpressure while training keeps going. Iterating
-    only the trajectory stream made such samples disappear: two consumed
-    samples, one dropped trajectory, reported ``sample_count=1`` with a zero
-    missing rate. The train record defines the population, so the sample stays
-    with its export id, consumed version and mask, and its generation source
-    marked unknown.
+    The trajectory writer is best-effort and drops records under backpressure
+    while training keeps going. Iterating only the trajectory stream made such
+    samples disappear: two consumed samples, one dropped trajectory, reported
+    ``sample_count=1`` with a zero missing rate. The train record defines the
+    population, so the sample stays with its export id, consumed version and
+    mask, and its generation source marked unknown.
     """
     root = tmp_path / "run-1"
     _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])

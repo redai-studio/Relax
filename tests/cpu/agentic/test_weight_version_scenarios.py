@@ -94,7 +94,7 @@ def _finalize_fixture():
 
     The agent-process stand-in carries the terminal ``SessionOutput`` the
     finalize path reads; the trajectory recorder counts real records so an
-    orphan export (the P1 regression) is observable as a non-empty list.
+    orphan export is observable as a non-empty list.
     """
 
     shard, group, session, _ = _router_recovery_shard()
@@ -187,7 +187,7 @@ def test_acceptance_6_tool_wait_two_weight_updates_reproducible_example():
 
 def test_metric_distinction_generation_span_vs_consumption_lag():
     """Metric distinction: generation_span and the consumption lags stay
-    numerically separate (acceptance criterion 4)."""
+    numerically separate."""
     spans = [
         {"version": "2", "token_start": 0, "token_end": 1, "attempt_seq": 0},
         {"version": "4", "token_start": 1, "token_end": 2, "attempt_seq": 0},
@@ -249,12 +249,12 @@ async def test_late_reply_during_finalize_query_is_rejected_by_finalizing_phase(
     """The completion-stamp query must not keep the Session's commit window
     open.
 
-    owner (yuanlehome, 2026-12-14, P1): while ``_finalize_terminal_session`` was
-    awaiting the bounded stamp RPC the Session stayed ACTIVE, so a second round's
-    response landing during that wait still passed ``is_current`` and committed
-    into the Forest — with observation on, the export could flip from the agent's
-    truncated first-round outcome to ``completed`` with the second round's tokens.
-    The window must close (FINALIZING) before the query goes out, under the lock.
+    While ``_finalize_terminal_session`` was awaiting the bounded stamp RPC the
+    Session stayed ACTIVE, so a second round's response landing during that wait
+    still passed ``is_current`` and committed into the Forest — with observation
+    on, the export could flip from the agent's truncated first-round outcome to
+    ``completed`` with the second round's tokens. The window must close
+    (FINALIZING) before the query goes out, under the lock.
 
     The second round starts while the Session is ACTIVE and parks inside a real
     ``generate`` call; finalize closes the window and hangs in the stamp query;
@@ -335,14 +335,13 @@ async def test_late_reply_during_finalize_query_is_rejected_by_finalizing_phase(
 async def test_finalize_after_group_drop_during_stamp_query_keeps_the_dropped_result():
     """A group drop racing the stamp query must own the Session's result.
 
-    owner review (2026-12-15, P1): the stamp query releases ``session.lock``,
-    and while it is in flight ``_drop_group`` can finish the Session (publish
-    ``None``, detach it from the group, start its finish task) and schedule
-    cleanup that clears ``resources`` and ``forest``. Re-acquiring the lock
-    without re-checking that terminal state let finalize crash on the cleared
-    resources (turning a normal controlled drop into a fatal
-    ``RuntimeGroupError`` in eager mode) or write an orphan trajectory no
-    later drop could mark failed.
+    The stamp query releases ``session.lock``, and while it is in flight
+    ``_drop_group`` can finish the Session (publish ``None``, detach it from
+    the group, start its finish task) and schedule cleanup that clears
+    ``resources`` and ``forest``. Re-acquiring the lock without re-checking
+    that terminal state let finalize crash on the cleared resources (turning a
+    normal controlled drop into a fatal ``RuntimeGroupError`` in eager mode) or
+    write an orphan trajectory no later drop could mark failed.
     """
 
     shard, group, session, _first, recorded = _finalize_fixture()

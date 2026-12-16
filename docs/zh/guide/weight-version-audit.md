@@ -104,7 +104,7 @@ sample=1001 session=sess-1 turn=1 attempt=0 tokens=[0,2) version=1 age=4
 sample=1001 session=sess-1 turn=2 attempt=0 tokens=[2,5) version=3 age=2
 ```
 
-生成期跨度 2（v1 → v3），最新片段滞后 2（v3 → v5），token 加权滞后 `(4×2 + 2×3) / 5 = 2.8`。示例的两轮之间没有工具观测 token，因此第 2 轮从 2 起算；若中途有观测，坐标会再后移观测长度。对应测试 `tests/cpu/test_weight_version_scenarios.py`。
+生成期跨度 2（v1 → v3），最新片段滞后 2（v3 → v5），token 加权滞后 `(4×2 + 2×3) / 5 = 2.8`。示例的两轮之间没有工具观测 token，因此第 2 轮从 2 起算；若中途有观测，坐标会再后移观测长度。
 
 ## 明细行格式
 

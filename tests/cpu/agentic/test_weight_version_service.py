@@ -298,13 +298,13 @@ async def test_traditional_adapter_mode_does_not_claim_the_engine_version():
     """Unmanaged adapter mode sends no ``lora_path``, so the engine's counter
     cannot prove this request used the adapter.
 
-    owner (yuanlehome, 2026-12-14, P1): ``--use-agentic-rollout`` with
-    ``--lora-adapter-mode`` but no managed binding builds the request without
-    ``lora_path``, so SGLang 0.5.21 serves the frozen base while the engine's
-    weight counter still advances on every adapter publish. Stamping the span
-    with that counter would attribute base-generated tokens to the new policy
-    and read lag 0 for them. The span must record ``None`` (unknown), while the
-    engine's own label stays available as ``engine_weight_version``.
+    ``--use-agentic-rollout`` with ``--lora-adapter-mode`` but no managed
+    binding builds the request without ``lora_path``, so SGLang 0.5.21 serves
+    the frozen base while the engine's weight counter still advances on every
+    adapter publish. Stamping the span with that counter would attribute base-
+    generated tokens to the new policy and read lag 0 for them. The span must
+    record ``None`` (unknown), while the engine's own label stays available as
+    ``engine_weight_version``.
     """
     shard, _group, session, ir = _router_recovery_shard()
     shard.args.lora_adapter_mode = True
@@ -470,12 +470,11 @@ async def test_committed_sample_keeps_an_unknown_terminal_attempt_unknown():
 async def test_router_503_retry_span_names_the_completed_attempt(monkeypatch):
     """A retried attempt numbers its span with the dispatch ordinal.
 
-    owner (yuanlehome, 2026-12-14, P2): the observation timeline allocates an
-    attempt index on every entry into ``backend.generate`` (a 503 yields ``[(0,
-    failed), (1, completed)]``), but spans read a counter that only moved once
-    a result arrived — so the kept tokens were labeled attempt 0, the failed
-    one. The span must name attempt 1: allocated at dispatch, on the same path
-    the timeline numbers.
+    The observation timeline allocates an attempt index on every entry into
+    ``backend.generate`` (a 503 yields ``[(0, failed), (1, completed)]``), but
+    spans read a counter that only moved once a result arrived — so the kept
+    tokens were labeled attempt 0, the failed one. The span must name attempt
+    1: allocated at dispatch, on the same path the timeline numbers.
     """
     import httpx
 

@@ -104,7 +104,7 @@ sample=1001 session=sess-1 turn=1 attempt=0 tokens=[0,2) version=1 age=4
 sample=1001 session=sess-1 turn=2 attempt=0 tokens=[2,5) version=3 age=2
 ```
 
-The generation span is 2 (v1 → v3), the newest-segment age is 2 (v3 → v5), and the token-weighted lag is `(4×2 + 2×3) / 5 = 2.8`. The example has no tool-observation tokens between its two turns, so turn 2 starts at 2; with observations in between, the coordinates shift further by their length. Backed by the test `tests/cpu/test_weight_version_scenarios.py`.
+The generation span is 2 (v1 → v3), the newest-segment age is 2 (v3 → v5), and the token-weighted lag is `(4×2 + 2×3) / 5 = 2.8`. The example has no tool-observation tokens between its two turns, so turn 2 starts at 2; with observations in between, the coordinates shift further by their length.
 
 ## Detail-Line Format
 

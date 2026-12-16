@@ -1146,9 +1146,9 @@ class DeviceDirectBackend(CommBackend):
         # Prepare the versioned HiCache namespace for the ordinal this call
         # will actually publish; otherwise the namespace is set up one version
         # behind the weights the engines are stamped with, and generation
-        # resumes against a namespace that does not match (owner, 2026-12-14,
-        # P2). The peek repeats the same collective delta decision the push
-        # makes; a skipped publish keeps the current version on both sides.
+        # resumes against a namespace that does not match. The peek repeats
+        # the same collective delta decision the push makes; a skipped
+        # publish keeps the current version on both sides.
         flush_version = self.weight_version
         if (
             pause_rollout

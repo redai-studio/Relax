@@ -777,10 +777,9 @@ def test_colocate_adapter_delta_skip_leaves_the_ordinal_alone(monkeypatch):
     """A skipped delta publishes nothing, so the consumed ordinal must not
     move.
 
-    owner (yuanlehome, 2026-12-14, P2): ``_sync_lora_delta_only`` advanced
-    ``weight_version`` before deciding to skip, so a step where no adapter
-    parameter moved read v2 on the consumption side while generation still
-    sampled v1 — every later age read one too high.
+    ``_sync_lora_delta_only`` advanced ``weight_version`` before deciding to
+    skip, so a step where no adapter parameter moved read v2 on the consumption
+    side while generation still sampled v1 — every later age read one too high.
     """
     updater, calls = _colocate_delta_updater(monkeypatch, unchanged=True)
     updater._sync_lora_delta_only()
@@ -794,7 +793,7 @@ def test_colocate_adapter_publish_advances_and_stamps_the_engine(monkeypatch):
 
     The adapter payload carries no version, so without the explicit stamp the
     engines keep labeling generation with the previous ordinal while the
-    training side reads the advanced one (owner, 2026-12-14, P2).
+    training side reads the advanced one.
     """
     updater, calls = _colocate_delta_updater(monkeypatch, unchanged=False)
     updater._sync_lora_delta_only()
@@ -806,14 +805,13 @@ def test_colocate_adapter_publish_advances_and_stamps_the_engine(monkeypatch):
 
 
 def test_colocate_adapter_stamp_failure_keeps_every_rank_on_the_old_ordinal(monkeypatch):
-    """A stamp only rank 0 can see must not leave the group split (owner
-    review, 2026-12-15, P2).
+    """A stamp only rank 0 can see must not leave the group split.
 
     Only rank 0 issues ``update_weight_version``; with the verdict not shared,
     every other rank adopted the new ordinal and ``adapter_loaded`` while rank
     0 stayed on the old one — a group-wide inconsistency that persisted into
-    the next sync. The stamp verdict is all-reduced before any rank adopts
-    the ordinal.
+    the next sync. The stamp verdict is all-reduced before any rank adopts the
+    ordinal.
     """
     updater, calls = _colocate_delta_updater(monkeypatch, unchanged=False)
     sync_module = pytest.importorskip("relax.backends.megatron.weight_update.update_weight_from_tensor")

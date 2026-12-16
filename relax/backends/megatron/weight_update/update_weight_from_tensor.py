@@ -1371,14 +1371,13 @@ class UpdateWeightFromTensor:
         # The adapter payload carries no version, so after the engines confirm
         # the load, rank 0 stamps this ordinal explicitly; advancing before
         # the push (or without the stamp) would make the consumption side read
-        # a version newer than the one generation samples from (owner,
-        # 2026-12-14, P2). With multiple engines each adapter load is issued
-        # by its own gather-src rank and the stamp fans out to every engine,
-        # so both stages are confirmed across the whole group first: the push
-        # verdict is all-reduced (doubling as the load-completion barrier)
-        # before rank 0 stamps, the stamp verdict is all-reduced next, and
-        # only when both are clean does every rank adopt the new ordinal and
-        # ``adapter_loaded`` together (owner review, 2026-12-15, P2).
+        # a version newer than the one generation samples from. With multiple
+        # engines each adapter load is issued by its own gather-src rank and
+        # the stamp fans out to every engine, so both stages are confirmed
+        # across the whole group first: the push verdict is all-reduced
+        # (doubling as the load-completion barrier) before rank 0 stamps, the
+        # stamp verdict is all-reduced next, and only when both are clean does
+        # every rank adopt the new ordinal and ``adapter_loaded`` together.
         next_ordinal = self.weight_version + 1
         push_error: Exception | None = None
         stamp_error: Exception | None = None

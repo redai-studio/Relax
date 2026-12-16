@@ -712,7 +712,7 @@ def _orphan_train_row(export_id: int, consumed: ConsumedSample) -> dict[str, Any
     population: the row keeps the export id, the consumed version and the loss
     mask it trained with, and marks the generation source unknown instead of
     letting the sample silently vanish from ``sample_count`` and the missing
-    rates (owner, 2026-12-14, P2).
+    rates.
     """
 
     mask_known = consumed.effective_ranges is not None

@@ -245,7 +245,7 @@ def _wire_adapter_publish(backend, monkeypatch, *, adapter_loaded, fail_receipt=
     # The versioned-hicache namespace must be prepared for the ordinal this
     # call installs, not the pre-publish counter: a first-sync push rides the
     # already-advanced base ordinal, a later adapter publish installs the next
-    # one (owner, 2026-12-14, P2).
+    # one.
     published_ordinal = backend.weight_version if not adapter_loaded else backend.weight_version + 1
 
     def flush_cache(**kwargs):
@@ -353,7 +353,7 @@ def test_adapter_publish_with_actor_fwd_advances_once(rollout_backend, monkeypat
 
 def test_adapter_publish_with_param_filter_active_stamps_only_once(rollout_backend, monkeypatch):
     """``param_filter.active`` (Qwen frozen-PLE skip) must not add a second
-    stamp to the adapter publish path (owner review, 2026-12-15, P3).
+    stamp to the adapter publish path.
 
     ``_broadcast_adapter`` is the single confirmed stamp for an adapter
     publish, and a delta-skip stamps nothing — the generic explicit-version
