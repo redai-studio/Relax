@@ -103,23 +103,7 @@ def managed_weight_update(fn: Callable[..., Any]) -> Callable[..., Any]:
             return outcome[0]
 
         token = rank_zero(lambda: ray.get(manager.begin_weight_update.remote()))
-        local_error = None
-        result = None
-        try:
-            result = fn(self, *args, **kwargs)
-        except Exception as exc:
-            local_error = exc
-        if group is not None:
-            failures = [None] * dist.get_world_size(group=group)
-            failure = f"{type(local_error).__name__}: {local_error}" if local_error is not None else None
-            dist.all_gather_object(failures, failure, group=group)
-            if any(item is not None for item in failures):
-                failed_ranks = [rank for rank, item in enumerate(failures) if item is not None]
-                raise RuntimeError(
-                    f"Policy weight synchronization failed on ranks {failed_ranks}: {failures}"
-                ) from local_error
-        elif local_error is not None:
-            raise local_error
+        result = fn(self, *args, **kwargs)
         if getattr(self, "_use_dcs_hybrid_weight_sync", False):
             rank_zero(lambda: ray.get(manager.end_weight_update.remote(token, uses_dcs=True)))
         else:
@@ -127,3 +111,24 @@ def managed_weight_update(fn: Callable[..., Any]) -> Callable[..., Any]:
         return result
 
     return wrapped
+
+
+def run_on_training_rank_zero(function: Callable[[], Any], *, phase: str) -> Any:
+    """Share a control operation's result before any rank can raise."""
+    import torch.distributed as dist
+
+    from relax.utils.distributed_utils import get_gloo_group
+
+    if not dist.is_initialized():
+        return function()
+    group = get_gloo_group()
+    outcome = [None]
+    if dist.get_rank(group) == 0:
+        try:
+            outcome[0] = {"value": function(), "error": None}
+        except Exception as error:
+            outcome[0] = {"value": None, "error": f"{type(error).__name__}: {error}"}
+    dist.broadcast_object_list(outcome, src=0, group=group)
+    if outcome[0]["error"] is not None:
+        raise RuntimeError(f"{phase} failed: {outcome[0]['error']}")
+    return outcome[0]["value"]

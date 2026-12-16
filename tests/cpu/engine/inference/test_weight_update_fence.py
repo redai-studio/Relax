@@ -10,7 +10,7 @@ import ray
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from relax.engine.inference.lifecycle import managed_weight_update
+from relax.engine.inference.lifecycle import managed_weight_update, run_on_training_rank_zero
 
 
 def _rank(rank: int, rendezvous: str, directory: str, fail: str | None) -> None:
@@ -39,8 +39,13 @@ def _rank(rank: int, rendezvous: str, directory: str, fail: str | None) -> None:
             nonlocal entered
             entered = True
             dist.all_reduce(value, group=group)
-            if fail == "onload" and rank == 0:
-                raise RuntimeError("KV onload failed")
+
+            def onload():
+                if fail == "onload":
+                    raise RuntimeError("KV onload failed")
+
+            run_on_training_rank_zero(onload, phase="Rollout KV onload")
+            dist.all_reduce(value, group=group)
 
     import torch
 
@@ -80,7 +85,7 @@ def test_weight_fence_outcome_reaches_all_ranks_before_collectives(tmp_path, fai
         assert results[0] == results[1]
     else:
         assert (tmp_path / "end-0").read_text() == "weight-token"
-        assert results == ["entered=True,sum=2"] * 2
+        assert results == ["entered=True,sum=4"] * 2
     if fail:
         assert not list(tmp_path.glob("end-*"))
 
