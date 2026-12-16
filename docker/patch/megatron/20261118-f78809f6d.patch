@@ -13853,8 +13853,24 @@ index bd28489..6c413f4 100644
  class ExpertBalance:
      """Bind one MoE layer to replica buffers shared by the EP group."""
 
+diff --git a/megatron/core/transformer/multi_token_prediction.py b/megatron/core/transformer/multi_token_prediction.py
+index 889c5e6..3040a53 100644
+--- a/megatron/core/transformer/multi_token_prediction.py
++++ b/megatron/core/transformer/multi_token_prediction.py
+@@ -3321,6 +3321,11 @@ class MultiTokenPredictionLayer(MegatronModule):
+                 cp_layout_plan=cp_layout_plan,
+             )
+
++        if self.config.moe_enable_ultraep:
++            from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
++
++            custom_forward = with_checkpoint_placements(custom_forward)
++
+         # Decide the outer quantization context, matching
+         # ``transformer_block._checkpointed_forward``. Only ``fp8 + delayed
+         # scaling`` needs an active context at the ``te_checkpoint`` entry
 diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
-index ca6a720..6a4ca03 100644
+index ca6a720..7b697cf 100644
 --- a/megatron/core/transformer/transformer_config.py
 +++ b/megatron/core/transformer/transformer_config.py
 @@ -3342,7 +3342,7 @@ class TransformerConfig(ModelParallelConfig):
@@ -13866,7 +13882,7 @@ index ca6a720..6a4ca03 100644
                  or self.moe_expert_capacity_factor is not None
                  or self.transformer_impl == "inference_optimized"
                  or self.overlap_moe_expert_parallel_comm
-@@ -3351,11 +3351,15 @@ class TransformerConfig(ModelParallelConfig):
+@@ -3351,12 +3351,19 @@ class TransformerConfig(ModelParallelConfig):
                  or self.cuda_graph_impl != "none"
                  or "moe" in (self.recompute_modules or ())
                  or self.virtual_pipeline_model_parallel_size
@@ -13883,6 +13899,10 @@ index ca6a720..6a4ca03 100644
 +                    "UltraEP requires eager alltoall/flex or resident MoK without EP overlap, "
 +                    "selective MoE recomputation or VPP; routed MTP requires MoK"
                  )
++            if self.mtp_use_repeated_layer and (self.mtp_num_layers or 0) > 1 and not self.mtp_uses_dense_ffn:
++                # A later depth would overwrite the layer's placement before backward.
++                raise ValueError("UltraEP requires distinct routed MTP layers for multiple prediction depths")
              if self.recompute_granularity == "full" and (
                  self.recompute_method != "uniform" or self.recompute_num_layers not in (1, 2)
+             ):
 # END blackwell

@@ -279,10 +279,13 @@ class _SparseReplicas(_ReplicaBuffer):
         super().grad_reduce(slot, async_finish=True).current_stream_wait()
 
 
-def test_mok_sparse_checkpoint_preserves_routes_and_restores_replicas(monkeypatch):
+@pytest.mark.parametrize("mtp", [False, True], ids=["direct", "gpt-mtp"])
+def test_mok_sparse_checkpoint_preserves_routes_and_restores_replicas(monkeypatch, mtp):
     import sys
 
     ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
+    if not hasattr(ultra_ep, "MoKExpertBalance"):
+        pytest.skip("MoK UltraEP requires the Blackwell Megatron patch")
     from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
 
     manager = _SparseReplicas()
@@ -313,6 +316,7 @@ def test_mok_sparse_checkpoint_preserves_routes_and_restores_replicas(monkeypatc
         return ids
 
     def forward(config, workspace, schedule, x, probs, gate, up, down, w1, _, w2, **kwargs):
+        assert schedule.tolist() == [[2, -1]]
         return x * w1[2] * w2[2], None
 
     def backward(config, workspace, schedule, context, grad, x, probs, gate, up, down, w1, _, w2, **kwargs):
@@ -328,20 +332,38 @@ def test_mok_sparse_checkpoint_preserves_routes_and_restores_replicas(monkeypatc
     ids = torch.tensor([[0, -1]], dtype=torch.int32)
     x = torch.tensor([[2.0]], requires_grad=True)
 
-    def run(routes):
+    def run(hidden_states, input_ids, **kwargs):
         balance.prepare(module, 1)
-        return _MoKAutograd.apply(module, x, torch.ones_like(routes).float(), routes, None, *fc1, *fc2, None, None)
+        probs = torch.ones_like(input_ids, dtype=torch.float32)
+        return _MoKAutograd.apply(module, hidden_states, probs, input_ids, None, *fc1, *fc2, None, None)
 
-    checkpoint = ultra_ep.with_checkpoint_placements(run)
-    with torch.no_grad():
-        first = checkpoint(ids)
-    restored = checkpoint(ids)
-    other = run(torch.tensor([[1, -1]], dtype=torch.int32))
+    if mtp:
+        from megatron.core.tensor_parallel import random as tp_random
+        from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
+
+        monkeypatch.setattr(tp_random, "_get_all_rng_states", lambda: (torch.get_rng_state(),))
+        monkeypatch.setattr(tp_random, "_set_all_rng_states", torch.set_rng_state)
+        layer = SimpleNamespace(
+            config=_mok_mtp_config(),
+            is_hybrid_mtp=False,
+            tp_group=None,
+            _proj_and_transformer_layer=run,
+        )
+        output = MultiTokenPredictionLayer._checkpointed_forward(layer, x, None, input_ids=ids)
+    else:
+        checkpoint = ultra_ep.with_checkpoint_placements(run)
+        with torch.no_grad():
+            first = checkpoint(x, ids)
+        output = checkpoint(x, ids)
+        assert first.item() == 16
+
+    # Overwrite the shared replica before backward, after replay in the direct case.
+    other = run(x, torch.tensor([[1, -1]], dtype=torch.int32))
+    assert output.item() == 16
+    assert other.item() == 30
+    output.sum().backward()
     assert ids.tolist() == [[0, -1]]
     assert manager.plan_calls == 2
-    assert first.item() == restored.item() == 16
-    assert other.item() == 30
-    restored.sum().backward()
     assert x.grad.item() == 8
     assert [p.main_grad.item() for p in fc1 + fc2] == [8, 0, 4, 0]
     other.sum().backward()
@@ -349,7 +371,7 @@ def test_mok_sparse_checkpoint_preserves_routes_and_restores_replicas(monkeypatc
     assert [p.main_grad.item() for p in fc1 + fc2] == [8, 10, 4, 6]
 
 
-def test_mok_ultra_ep_routed_mtp_config():
+def _mok_mtp_config(**overrides):
     from megatron.core.transformer.transformer_config import TransformerConfig
 
     options = dict(
@@ -373,10 +395,23 @@ def test_mok_ultra_ep_routed_mtp_config():
         gradient_accumulation_fusion=True,
         recompute_granularity="full",
         recompute_method="uniform",
-        recompute_num_layers=2,
+        recompute_num_layers=1,
     )
-    assert TransformerConfig(**options).moe_enable_ultraep
+    return TransformerConfig(**(options | overrides))
+
+
+def test_mok_ultra_ep_routed_mtp_config():
+    from megatron.core.transformer.moe import ultra_ep
+
+    if not hasattr(ultra_ep, "MoKExpertBalance"):
+        with pytest.raises(ValueError, match="UltraEP"):
+            _mok_mtp_config()
+        return
+
+    assert _mok_mtp_config().moe_enable_ultraep
     with pytest.raises(ValueError, match="UltraEP"):
-        TransformerConfig(**options, moe_single_grouped_weight=True)
+        _mok_mtp_config(moe_single_grouped_weight=True)
     with pytest.raises(ValueError, match="UltraEP"):
-        TransformerConfig(**options, moe_megakernel_backend_config={"fsdp_bf16": True})
+        _mok_mtp_config(moe_megakernel_backend_config={"fsdp_bf16": True})
+    with pytest.raises(ValueError, match="distinct routed MTP layers"):
+        _mok_mtp_config(mtp_num_layers=2, mtp_use_repeated_layer=True)
