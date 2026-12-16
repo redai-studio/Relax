@@ -197,17 +197,6 @@ RUN mkdir -p /opt/relax-tree-core && \
         python /tmp/build_sglang_tree_core.py build /sgl-workspace/sglang /opt/relax-tree-core; \
     fi
 
-# Build the pinned TransferQueue fixes into one verified wheel.
-FROM ${TRAIN_IMAGE} as transferqueue_builder
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
-    rm -rf /var/lib/apt/lists/* && \
-    python -m venv /tmp/tq-build-venv && \
-    /tmp/tq-build-venv/bin/python -m pip install --no-cache-dir \
-        "build==1.5.0" "setuptools==81.0.0" "wheel==0.47.0"
-RUN --mount=type=bind,source=docker/scripts/build_transfer_queue.sh,target=/tmp/build_transfer_queue.sh \
-    --mount=type=bind,source=docker/scripts/transferqueue-source.json,target=/tmp/tq-source.json \
-    TQ_BUILD_PYTHON=/tmp/tq-build-venv/bin/python bash /tmp/build_transfer_queue.sh /opt/tq-wheels /tmp/tq-source.json
-
 FROM ${TRAIN_IMAGE} as relax
 
 WORKDIR /root
@@ -242,13 +231,12 @@ RUN for sources in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt
 
 COPY requirements.txt /tmp/requirements.txt
 
-RUN --mount=type=bind,from=transferqueue_builder,source=/opt/tq-wheels,target=/tmp/tq-wheels \
-    pip install --no-cache-dir "ray[default,serve]==2.56.1" && \
+RUN pip install --no-cache-dir "ray[default,serve]==2.56.1" && \
     pip install --ignore-installed PyJWT && \
     pip install -r /tmp/requirements.txt --no-cache-dir && \
     pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
-    python -m pip install --no-index --no-deps --force-reinstall \
-        /tmp/tq-wheels/transferqueue-0.1.10.dev0+relax.b25ef4c1d970-py3-none-any.whl
+    python -m pip install --no-cache-dir --no-deps --force-reinstall \
+        "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@b25ef4c1d970318642683772d3ba4830494681e6"
 
 # MCore's pinned revision requires the NVRx 0.6 async checkpoint API.
 # Build the fixed v0.6.0 source for bases older than the wheel's glibc 2.39.

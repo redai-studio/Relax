@@ -1,6 +1,6 @@
 # TransferQueue source pin
 
-The [pinned TransferQueue revision](https://github.com/redai-studio/TransferQueue/commit/b25ef4c1d970318642683772d3ba4830494681e6) includes the sampler, lifecycle, replay and readiness changes used by Relax. The CUDA builders verify the source commit and archive SHA256 from [transferqueue-source.json](scripts/transferqueue-source.json). ROCm and both NPU recipes install the same Git revision. Rebuild the training image when upgrading from an older wheel.
+The [pinned TransferQueue revision](https://github.com/redai-studio/TransferQueue/commit/b25ef4c1d970318642683772d3ba4830494681e6) includes the sampler, lifecycle, replay and readiness changes used by Relax. CUDA, ROCm and NPU images install this Git commit directly with pip. Rebuild the training image when upgrading from an older wheel.
 
 ## Required behavior
 
@@ -22,14 +22,12 @@ History is owned by the Controller and released when it exits. It grows with the
 
 Consumers must back off between empty polls. TransferQueue preserves the production notification ACK contract and does not retry an ambiguous data write.
 
-## Reproducible wheel
+## Installation and upgrades
 
-Both CUDA Docker recipes build an isolated wheel from the same `TRAIN_IMAGE` and mount that wheel into the final stage. Run the builder in an isolated environment.
+Use the same Git requirement as the training images in an environment with the runtime dependencies installed.
 
 ```bash
-TQ_BUILD_PYTHON=/path/to/build-venv/bin/python bash docker/scripts/build_transfer_queue.sh /tmp/tq-wheel
+python -m pip install --no-cache-dir --no-deps --force-reinstall "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@b25ef4c1d970318642683772d3ba4830494681e6"
 ```
 
-The environment needs `build`, `setuptools` and `wheel`. The script accepts an optional source pin file and a predownloaded archive as the second and third arguments. It verifies the source archive, builds a wheel with a commit-specific version, verifies the packaged Python sources and RECORD, and emits a receipt. The Harbor overlay checks the installed wheel against the same source pin and file hashes.
-
-To upgrade, change the commit and archive SHA256 in `docker/scripts/transferqueue-source.json`, the CUDA wheel filenames and the ROCm and NPU Git revisions together. Verify idempotent inserts, terminal drain, sparse readiness, replay ACK recovery and the sampler callbacks before publishing the image.
+Update the full commit in the CUDA, ROCm and NPU Dockerfiles and the Harbor overlay together. The package version alone can refer to multiple commits. Harbor checks the resolved Git commit in pip's `direct_url.json` before installation.

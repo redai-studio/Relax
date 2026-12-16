@@ -55,32 +55,15 @@ def verify_assets(assets: Path, lock: dict) -> None:
     print(f"Verified runtime archive and {len(wheels)} Harbor wheels", flush=True)
 
 
-def verify_training_base(tq_pin: Path) -> None:
+def verify_training_base(tq_commit: str) -> None:
     distribution = metadata.distribution("TransferQueue")
-    build_path = Path(distribution.locate_file("transfer_queue/_relax_build.json"))
-    if not build_path.is_file():
-        raise RuntimeError(
-            "Training image lacks TransferQueue build provenance; rebuild the current CUDA 13 Hopper relax target"
-        )
-    build = json.loads(build_path.read_text())
-    pin = json.loads(tq_pin.read_text())
-    if any(build.get(key) != pin[key] for key in ("source_commit", "source_archive_sha256")):
-        raise RuntimeError(
-            "Training image TransferQueue source revision differs from this checkout; rebuild the training image"
-        )
-    if build.get("version") != distribution.version:
-        raise RuntimeError("Installed TransferQueue version differs from its build provenance")
-    for name in (
-        "client.py",
-        "controller.py",
-        "sampler/seqlen_balanced_sampler.py",
-        "storage/managers/base.py",
-        "storage/managers/simple_storage_manager.py",
-    ):
-        source = Path(distribution.locate_file(f"transfer_queue/{name}"))
-        if sha256(source) != build.get("source_files_sha256", {}).get(name):
-            raise RuntimeError(f"Installed TransferQueue source differs from its build provenance: {name}")
-    print(f"Verified TransferQueue {distribution.version} against the pinned source", flush=True)
+    source = distribution.read_text("direct_url.json")
+    if not source:
+        raise RuntimeError("TransferQueue has no pip source record. Rebuild the training image from Git.")
+    vcs = json.loads(source).get("vcs_info", {})
+    if vcs.get("vcs") != "git" or vcs.get("commit_id") != tq_commit:
+        raise RuntimeError(f"Expected TransferQueue Git commit {tq_commit}, found {vcs.get('commit_id')}")
+    print(f"Verified TransferQueue {distribution.version} at {tq_commit}", flush=True)
 
 
 def core_versions() -> dict:
@@ -102,7 +85,7 @@ def install(args) -> None:
     if platform.machine() != "x86_64" or sys.version_info[:2] != (3, 12):
         raise RuntimeError("Harbor assets require Linux x86_64 and training Python 3.12")
     lock = json.loads(args.lock.read_text())
-    verify_training_base(args.tq_pin)
+    verify_training_base(args.tq_commit)
     verify_assets(args.assets, lock)
     before = core_versions()
     HOME.mkdir(parents=True)
@@ -209,7 +192,7 @@ def main() -> None:
         p.add_argument("--lock", type=Path, required=True)
         if command == "install":
             p.add_argument("--patch", type=Path, required=True)
-            p.add_argument("--tq-pin", type=Path, required=True)
+            p.add_argument("--tq-commit", required=True)
     args = parser.parse_args()
     if args.command == "install":
         install(args)
