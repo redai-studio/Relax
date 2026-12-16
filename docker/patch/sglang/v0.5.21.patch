@@ -12754,7 +12754,7 @@ index adafa3c..1c9c0f2 100644
              mm_hashes=self.mm_hashes[i] if self.mm_hashes is not None else None,
              mm_content_hashes=(
 diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
-index 13210da..b330ea3 100644
+index 13210da..2094584 100644
 --- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
 +++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
 @@ -1695,7 +1695,7 @@ class KVCacheConfigurator:
@@ -12766,6 +12766,14 @@ index 13210da..b330ea3 100644
          }
          full_pool_kwargs = {
              **common,
+@@ -1808,6 +1808,7 @@ class KVCacheConfigurator:
+             device=self.device,
+             enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
+             token_to_kv_pool_class=swa_pool_class,
++            enable_memory_saver=get_exec().features.enable_memory_saver,
+             **kwargs,
+         )
+         return token_to_kv_pool
 diff --git a/python/sglang/srt/configs/qwen4_exp.py b/python/sglang/srt/configs/qwen4_exp.py
 index 01e18c7..ff1a799 100644
 --- a/python/sglang/srt/configs/qwen4_exp.py
@@ -19604,3 +19612,245 @@ index 07cd463..a5ddc99 100644
      def test_tool_level_defer_loading_propagates_to_function(self):
          """defer_loading at the Tool level should propagate to Function."""
          tool = Tool(
+diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
+index 511e6de..4fce2d9 100644
+--- a/python/sglang/srt/configs/model_config.py
++++ b/python/sglang/srt/configs/model_config.py
+@@ -121,12 +121,12 @@ def unwrap_modelopt_quantization_config(quant_config: dict) -> dict:
+
+ def get_mimo_v2_fused_qkv_expected_tp_size(hf_config):
+     layout = getattr(hf_config, "attention_projection_layout", None)
+-    if layout is None:
++    if layout in (None, "split"):
+         return None
+     if layout != "fused_qkv":
+         raise ValueError(
+             "MiMoV2 hf_config has unsupported "
+-            f"attention_projection_layout={layout!r}; expected 'fused_qkv' "
++            f"attention_projection_layout={layout!r}; expected 'fused_qkv', 'split' "
+             "or unset."
+         )
+
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 1ebd900..fd62cfc 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -2072,7 +2072,7 @@ class Scheduler(
+         for prev_batch, prev_result in self.result_queue:
+             self.batch_result_processor.advance_grammar_fsm(prev_result, prev_batch)
+
+-    def ingest_requests(self) -> List:
++    def ingest_requests(self, *, defer_pp_weight_controls: bool = False) -> List:
+         """Receive, broadcast and dispatch this iteration's external input.
+
+         The one place a new per-iteration input source belongs; the return
+@@ -2088,11 +2088,51 @@ class Scheduler(
+         recv_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
+         if recv_reqs:
+             self.metrics_reporter.record_scheduler_active()
++        if defer_pp_weight_controls and any(map(self._is_pp_weight_control, recv_reqs)):
++            return recv_reqs
+         self.process_input_requests(recv_reqs)
+         return recv_reqs
+
++    @staticmethod
++    def _is_pp_weight_control(recv_req) -> bool:
++        # Colocated weight updates and memory management in the regular PP loop.
++        return isinstance(
++            recv_req,
++            (
++                BeginWeightUpdateReqInput,
++                UpdateWeightsFromTensorReqInput,
++                EndWeightUpdateReqInput,
++                ReleaseMemoryOccupationReqInput,
++                ResumeMemoryOccupationReqInput,
++            ),
++        )
++
++    def _sync_pp_weight_control(self, output) -> None:
++        # Only the first stage can reply. Wait for all TP and PP ranks before
++        # the caller reuses IPC buffers. Memory operations return empty ACKs.
++        group = self.world_group.cpu_group
++        failed = not getattr(output, "success", True)
++        failures = torch.tensor([int(failed)], dtype=torch.int32, device="cpu")
++        torch.distributed.all_reduce(failures, group=group)
++        if not failures.item():
++            # Preserve the original message, including Shard P2P endpoint data.
++            return
++
++        errors = [None] * torch.distributed.get_world_size(group=group)
++        torch.distributed.all_gather_object(
++            errors, output.message if failed else None, group=group
++        )
++        output.success = False
++        output.message = "; ".join(
++            f"rank {rank}: {error}"
++            for rank, error in enumerate(errors)
++            if error is not None
++        )
++
+     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
+-    def process_input_requests(self, recv_reqs: List):
++    def process_input_requests(
++        self, recv_reqs: List, *, sync_pp_weight_controls: bool = False
++    ):
+         now = time.monotonic()
+         self.session_controller.maybe_reap(now)
+
+@@ -2115,6 +2155,8 @@ class Scheduler(
+                 continue
+
+             output = self._request_dispatcher(recv_req)
++            if sync_pp_weight_controls and self._is_pp_weight_control(recv_req):
++                self._sync_pp_weight_control(output)
+             if output is not None:
+                 if self.rust_server is not None:
+                     # Embedded Rust server: every control-request response goes
+diff --git a/python/sglang/srt/managers/scheduler_pp_mixin.py b/python/sglang/srt/managers/scheduler_pp_mixin.py
+index 08edd72..944dbd3 100644
+--- a/python/sglang/srt/managers/scheduler_pp_mixin.py
++++ b/python/sglang/srt/managers/scheduler_pp_mixin.py
+@@ -136,14 +136,20 @@ class SchedulerPPMixin:
+                 ) % self.pp_loop_size
+                 next_mb_id = (mb_id + 1) % self.pp_loop_size
+                 with torch.profiler.record_function("recv_requests"):
+-                    recv_reqs = self.ingest_requests()
++                    recv_reqs = self.ingest_requests(defer_pp_weight_controls=True)
++                has_control = any(map(self._is_pp_weight_control, recv_reqs))
+                 if not self.pp_group.is_last_rank:
+                     self._pp_commit_comm_work(self.send_req_work)
+                     with torch.profiler.record_function("send_reqs_to_next_stage"):
+                         self.send_req_work = self._pp_send_pyobj_to_next_stage(
+                             recv_reqs,
+-                            async_send=True,
++                            async_send=not has_control,
+                         )
++                if has_control:
++                    # Finish the relay before entering collectives on the same CPU group.
++                    self.process_input_requests(
++                        recv_reqs, sync_pp_weight_controls=True
++                    )
+                 with torch.profiler.record_function("get_next_batch_to_run"):
+                     plan = self.get_next_batch_to_run(
+                         running_batch=self.running_batch, last_batch=self.last_batch
+diff --git a/python/sglang/srt/managers/tp_worker.py b/python/sglang/srt/managers/tp_worker.py
+index 86729a8..149d8f0 100644
+--- a/python/sglang/srt/managers/tp_worker.py
++++ b/python/sglang/srt/managers/tp_worker.py
+@@ -199,13 +199,18 @@ class BaseTpWorker(ABC):
+         return success, message
+
+     def deserialize_own_rank(self, serialized_named_tensors):
+-        """Each rank deserializes only its own payload (index tp_rank);
+-        deserializing another rank's copy would break producer-side CUDA-IPC
+-        refcounting."""
++        """Deserialize the producer on the same GPU for local CUDA IPC."""
++        runner = self.model_runner
++        index = runner.tp_rank
++        # Colocated senders gather one payload per GPU in PP-major order.
++        # TP-only payloads keep their existing indexing.
++        if (
++            runner.pp_size > 1
++            and len(serialized_named_tensors) == runner.pp_size * runner.tp_size
++        ):
++            index += runner.pp_rank * runner.tp_size
+         monkey_patch_torch_reductions()
+-        return MultiprocessingSerializer.deserialize(
+-            serialized_named_tensors[self.model_runner.tp_rank]
+-        )
++        return MultiprocessingSerializer.deserialize(serialized_named_tensors[index])
+
+     def get_weights_by_name(self, recv_req: GetWeightsByNameReqInput):
+         parameter = self.model_runner.weight_exporter.get_weights_by_name(
+diff --git a/python/sglang/srt/mem_cache/swa_memory_pool.py b/python/sglang/srt/mem_cache/swa_memory_pool.py
+index 93db9fe..0721e54 100644
+--- a/python/sglang/srt/mem_cache/swa_memory_pool.py
++++ b/python/sglang/srt/mem_cache/swa_memory_pool.py
+@@ -53,7 +53,10 @@ class SWAKVPool(BaseSWAKVPool):
+         self.swa_layer_nums = len(swa_attention_layer_ids)
+         self.full_layer_nums = len(full_attention_layer_ids)
+         self.layer_num = self.full_layer_nums + self.swa_layer_nums
+-        self.start_layer = 0
++        # Layer ids are global under pipeline parallelism; start at this stage's first.
++        self.start_layer = min(
++            [*swa_attention_layer_ids, *full_attention_layer_ids], default=0
++        )
+         self.page_size = page_size
+         self.layer_transfer_counter = None
+
+diff --git a/python/sglang/srt/models/mimo_v2.py b/python/sglang/srt/models/mimo_v2.py
+index de9bc0b..b48efb9 100644
+--- a/python/sglang/srt/models/mimo_v2.py
++++ b/python/sglang/srt/models/mimo_v2.py
+@@ -427,6 +427,7 @@ class MiMoV2MoE(nn.Module):
+
+         self.topk = TopK(
+             top_k=config.num_experts_per_tok,
++            layer_id=self.layer_id,
+             renormalize=config.norm_topk_prob,
+             use_grouped_topk=True,
+             num_expert_group=config.n_group,
+@@ -1342,17 +1343,8 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
+             "forward() should not be called in encoder_only mode"
+         )
+
+-        aux_hidden_states = None
+-        if self.capture_aux_hidden_states:
+-            hidden_states, hidden_states_before_norm, aux_hidden_states = self.model(
+-                input_ids,
+-                positions,
+-                forward_batch,
+-                input_embeds,
+-                pp_proxy_tensors=pp_proxy_tensors,
+-            )
+-        elif self._is_multimodal:
+-            hidden_states, hidden_states_before_norm = general_mm_embed_routine(
++        if not self.capture_aux_hidden_states and self._is_multimodal:
++            model_output = general_mm_embed_routine(
+                 input_ids=input_ids,
+                 forward_batch=forward_batch,
+                 language_model=self.model,
+@@ -1361,7 +1353,7 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
+                 pp_proxy_tensors=pp_proxy_tensors,
+             )
+         else:
+-            hidden_states, hidden_states_before_norm = self.model(
++            model_output = self.model(
+                 input_ids,
+                 positions,
+                 forward_batch,
+@@ -1369,17 +1361,24 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
+                 pp_proxy_tensors=pp_proxy_tensors,
+             )
+
+-        if self.pp_group.is_last_rank:
+-            return self.logits_processor(
+-                input_ids,
+-                hidden_states,
+-                self.lm_head,
+-                forward_batch,
+-                hidden_states_before_norm=hidden_states_before_norm,
+-                aux_hidden_states=aux_hidden_states,
+-            )
++        # Only the final stage returns hidden states. Earlier stages pass
++        # PPProxyTensors to the next stage without unpacking them.
++        if not self.pp_group.is_last_rank:
++            return model_output
++
++        aux_hidden_states = None
++        if self.capture_aux_hidden_states:
++            hidden_states, hidden_states_before_norm, aux_hidden_states = model_output
+         else:
+-            return hidden_states
++            hidden_states, hidden_states_before_norm = model_output
++        return self.logits_processor(
++            input_ids,
++            hidden_states,
++            self.lm_head,
++            forward_batch,
++            hidden_states_before_norm=hidden_states_before_norm,
++            aux_hidden_states=aux_hidden_states,
++        )
+
+     @property
+     def start_layer(self):

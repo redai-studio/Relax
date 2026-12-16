@@ -121,5 +121,5 @@ ______________________________________________________________________
 
 ## Next Steps
 
-- [Shard P2P Colocate Weight Sync](./shard-p2p-weight-sync.md) — Fixed double-buffered shard-to-shard direct transfer for faster multi-node and large-scale BF16 colocate sync
+- [Shard P2P Weight Sync](./shard-p2p-weight-sync.md) — Fixed double-buffered shard-to-shard direct transfer and Host-IPC Relay for faster Colocate, Fully Async, and Hybrid sync
 - [Distributed Checkpoint](./distributed-checkpoint.md) — the DCS weight synchronization mechanism used in non-colocated deployments

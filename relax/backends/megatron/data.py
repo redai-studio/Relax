@@ -524,9 +524,12 @@ def get_batch(
     else:
         batch, _ = next(data_iterator)
 
+    from relax.backends.megatron.tracing_utils import sample_identities
     from relax.utils.agentic_obs.train_hooks import capture_training_input
+    from relax.utils.tracing.train import record_samples
 
     capture_training_input(batch)
+    record_samples(sample_identities(batch))
     if isinstance(batch, PrepackedBatch):
         return batch
 

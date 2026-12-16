@@ -175,6 +175,5 @@ def _worker(rank, size, store):
 def test_gloo_gdn_mtp_and_ple(size, tmp_path, monkeypatch):
     monkeypatch.setenv("RELAX_QWEN38_CP_QUAD_ZIGZAG", "1")
     monkeypatch.setenv("QWEN38_PLE_INPUT_HALO_CP", "1")
-    torch.multiprocessing.start_processes(
-        _worker, (size, (tmp_path / "store").as_uri()), nprocs=size, start_method="fork"
-    )
+    # A pytest worker may have already initialized autograd threads that are unsafe to fork.
+    torch.multiprocessing.spawn(_worker, args=(size, (tmp_path / "store").as_uri()), nprocs=size)

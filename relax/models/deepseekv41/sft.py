@@ -63,7 +63,10 @@ def _reference(model_dir: str, source: str) -> SimpleNamespace:
 
 
 class _AnnotatedPrompt(str):
-    """Keep control spans pickleable across processor workers. The checkpoint's class lives in run_path."""
+    """Keep control spans pickleable across processor workers.
+
+    The checkpoint's class lives in run_path.
+    """
 
     special_spans: tuple[tuple[int, int], ...]
 

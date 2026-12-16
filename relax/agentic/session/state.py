@@ -38,7 +38,26 @@ _EMPTY_PREFIX_CACHE_DELTA = {
 }
 
 
-RoutingReplay = np.ndarray | tuple[MoERouteSpan, ...]
+@dataclass(frozen=True)
+class ReplaySkip:
+    """An accepted segment whose capture cannot be trusted for replay.
+
+    Unlike a legitimate zero-row capture (history length one before any token
+    is generated), this marker is sticky across resumed attempts and lineage.
+    """
+
+    layers: int
+    topk: int
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (0, self.layers, self.topk)
+
+    def as_array(self) -> np.ndarray:
+        return np.empty(self.shape, dtype=np.int32)
+
+
+RoutingReplay = np.ndarray | tuple[MoERouteSpan, ...] | ReplaySkip
 
 
 def merge_routed_experts(
@@ -46,9 +65,18 @@ def merge_routed_experts(
 ) -> RoutingReplay | None:
     """Preserve routes of accepted tokens across resumed attempts and turns."""
     if isinstance(previous, tuple) or isinstance(incoming, tuple):
-        if isinstance(previous, np.ndarray) or isinstance(incoming, np.ndarray):
+        if isinstance(previous, (np.ndarray, ReplaySkip)) or isinstance(incoming, (np.ndarray, ReplaySkip)):
             raise ValueError("Cannot mix inline and reference MoE replay in an Agentic session")
         return merge_route_spans(previous or (), incoming or (), expected_rows)
+    if isinstance(previous, ReplaySkip) or isinstance(incoming, ReplaySkip):
+        # Skip is sticky across resumed attempts and forest lineage: once any
+        # accepted segment lacks a complete capture, the whole sample must let
+        # the training-side controller recompute every row with its own top-k.
+        skipped = previous if isinstance(previous, ReplaySkip) else incoming
+        other = incoming if skipped is previous else previous
+        if isinstance(other, (np.ndarray, ReplaySkip)) and other.shape[1:] != skipped.shape[1:]:
+            raise ValueError("Routed experts skip marker changed shape")
+        return skipped
     if incoming is None:
         if previous is None:
             return None
@@ -447,6 +475,7 @@ class InflightRequest:
     abort_count: int
     waiter: asyncio.Future[dict[str, Any]] = field(repr=False)
     wall_started_at: float
+    trace_headers: dict[str, str] | None = None
     runner_task: asyncio.Task[None] | None = field(default=None, repr=False)
     backend_started: bool = False
     backend_abort_task: asyncio.Task[None] | None = field(default=None, repr=False)
@@ -781,7 +810,7 @@ class SessionForest:
         patch = copy.deepcopy(node.export_metadata_patch)
         patch_trace = patch.get(TRACE_KEY)
         events = merge_agentic_trace(None, patch_trace).get("events") if patch_trace is not None else None
-        return {
+        turn: dict[str, Any] = {
             "turn_idx": turn_idx,
             "resp_state_hash": node.state_hash,
             "parent_state_hash": node.parent_state_hash,
@@ -797,6 +826,9 @@ class SessionForest:
             "generation_elapsed_s": float(node.generation_elapsed_s),
             "events": copy.deepcopy(events) if isinstance(events, dict) else {},
         }
+        if patch.get("response_parser"):
+            turn["response_parser"] = patch["response_parser"]
+        return turn
 
     def build_sample(
         self,
@@ -927,7 +959,13 @@ class SessionForest:
             rollout_topk_token_ids=np.concatenate(topk_token_ids) if topk_token_ids else None,
             rollout_topk_log_probs=np.concatenate(topk_log_probs) if topk_log_probs else None,
             rollout_topk_support_complete=np.concatenate(topk_support_complete) if topk_support_complete else None,
-            rollout_routed_experts=routing.copy() if isinstance(routing, np.ndarray) else None,
+            rollout_routed_experts=(
+                routing.as_array()
+                if isinstance(routing, ReplaySkip)
+                else routing.copy()
+                if isinstance(routing, np.ndarray)
+                else None
+            ),
             rollout_replay_refs=replay_refs or None,
             abort_count=leaf.abort_count,
             status=status,
