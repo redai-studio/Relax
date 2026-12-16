@@ -131,3 +131,69 @@ def test_eagle_v2_post_process_uses_native_runner_selection(monkeypatch: pytest.
         ("draft", options),
         ("barrier", group),
     ]
+
+
+@pytest.mark.parametrize(
+    ("session", "options", "expected"),
+    [
+        (None, {}, (2, 2)),
+        ("all", {"disable_draft_model": False}, (2, 2)),
+        (None, {"disable_draft_model": True}, (2, 0)),
+        ("target", {"disable_draft_model": False}, (2, 0)),
+        (None, {"selector": "draft"}, (0, 2)),
+    ],
+)
+def test_eagle_tensor_reload_updates_selected_models(
+    monkeypatch: pytest.MonkeyPatch, session: str | None, options: dict, expected: tuple[int, int]
+) -> None:
+    from unittest.mock import Mock
+
+    from sglang.srt.managers.io_struct import BeginWeightUpdateReqInput, UpdateWeightsFromTensorReqInput
+    from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
+    from sglang.srt.model_executor.model_runner_components import weight_updater
+    from sglang.srt.runtime_context import get_context, get_parallel
+    from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+
+    def runner() -> SimpleNamespace:
+        model = torch.nn.Linear(1, 1, bias=False)
+        torch.nn.init.zeros_(model.weight)
+        updater = weight_updater.WeightUpdater(
+            tp_rank=0,
+            device="cpu",
+            gpu_id=0,
+            model_config=None,
+            custom_weight_loaders={},
+            get_model=lambda: model,
+            update_model_fields=None,
+            recapture_cuda_graph=None,
+            get_model_runner=None,
+        )
+        return SimpleNamespace(model=model, weight_updater=updater)
+
+    target, draft = runner(), runner()
+    worker = BaseSpecWorker()
+    worker._draft_worker = SimpleNamespace(draft_runners=[draft])
+    monkeypatch.setattr(torch.distributed, "barrier", lambda *, group: None)
+    monkeypatch.setattr(weight_updater, "monkey_patch_torch_reductions", lambda: None)
+    with (
+        get_context().override_server_args(weight_cache_mode="off"),
+        get_parallel().override(tp_group=SimpleNamespace(cpu_group=object()), tp_rank=0),
+    ):
+        manager = SchedulerWeightUpdaterManager(
+            tp_worker=SimpleNamespace(
+                weight_update_runners=lambda: [("target", target)],
+                deserialize_own_rank=lambda _: [("weight", torch.tensor([[2.0]]))],
+            ),
+            draft_worker=worker,
+            memory_saver_adapter=None,
+            flush_cache=None,
+            is_fully_idle=None,
+            scheduler=Mock(),
+        )
+        if session:
+            assert manager.begin_weight_update(BeginWeightUpdateReqInput(selector=session)).success
+        request = UpdateWeightsFromTensorReqInput(
+            serialized_named_tensors=[], load_format="direct", flush_cache=False, **options
+        )
+        assert manager.update_weights_from_tensor(request).success
+    assert (target.model.weight.item(), draft.model.weight.item()) == expected

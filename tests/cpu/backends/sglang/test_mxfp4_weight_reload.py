@@ -14,6 +14,8 @@ from tests.backends.sglang.weight_loading_utils import (
 
 def test_mxfp4_triton_reload_preserves_runtime_storage_and_updates_values() -> None:
     with triton_experts("cpu") as (method, layer):
+        assert torch.all(layer.w13_weight_bias == 0)
+        assert torch.all(layer.w2_weight_bias == 0)
         runtime = dict(layer.named_parameters())
         pointers = {name: param.data_ptr() for name, param in runtime.items()}
         for name in ("w13_weight", "w2_weight"):
@@ -27,6 +29,8 @@ def test_mxfp4_triton_reload_preserves_runtime_storage_and_updates_values() -> N
             method.process_weights_after_loading(layer)
             assert {name: param.data_ptr() for name, param in layer.named_parameters()} == pointers
             assert all(getattr(layer, name) is param for name, param in runtime.items())
+            assert torch.all(layer.w13_weight_bias == 0)
+            assert torch.all(layer.w2_weight_bias == 0)
             assert layer.w13_weight.dtype == layer.w2_weight.dtype == torch.bfloat16
             assert not hasattr(layer, "w13_weight_scale")
             assert not hasattr(layer, "w2_weight_scale")
@@ -71,6 +75,7 @@ def test_mxfp4_reload_preserves_runtime_storage_and_updates_values(backend: str)
 
 def test_mxfp4_reload_resets_discarded_padding_and_bias() -> None:
     method, layer = repack_method("sm90"), packed_layer()
+    method.with_bias = True
     layer.w13_weight_bias.fill_(2)
     method.process_weights_after_loading(layer)
     # Emulate sleep discarding the serialized buffers, including unpushed bias.

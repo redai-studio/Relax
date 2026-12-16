@@ -1909,7 +1909,12 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
 
     import torch.distributed as dist
     from sglang.srt.managers import scheduler, scheduler_pp_mixin, tp_worker
-    from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput, UpdateWeightsFromTensorReqOutput
+    from sglang.srt.managers.io_struct import (
+        PostProcessWeightsReqInput,
+        PostProcessWeightsReqOutput,
+        UpdateWeightsFromTensorReqInput,
+        UpdateWeightsFromTensorReqOutput,
+    )
     from sglang.srt.runtime_context import publish
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.utils import MultiprocessingSerializer, point_to_point_pyobj
@@ -1947,9 +1952,13 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
         fallback = UpdateWeightsFromTensorReqInput(
             serialized_named_tensors=[MultiprocessingSerializer.serialize(i) for i in range(2)],
         )
-        return [request, fallback]
+        return [request, fallback, PostProcessWeightsReqInput(post_process_quantization=True)]
 
     def dispatch(req):
+        if isinstance(req, PostProcessWeightsReqInput):
+            return PostProcessWeightsReqOutput(
+                success=rank == 0, message="Success" if rank == 0 else "injected repack failure"
+            )
         payload = tp_worker.BaseTpWorker.deserialize_own_rank(worker, req.serialized_named_tensors)
         if req.load_format == loader.SHARD_P2P_LOADER:
             loader.control(model, payload)
@@ -1999,11 +2008,13 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
                 stage.event_loop_pp()
             stage._pp_commit_comm_work(stage.send_req_work)
             send = stage.ipc_channels.send_to_tokenizer.send_output
-            endpoint, failure = [call.args[0] for call in send.call_args_list]
+            endpoint, failure, repack = [call.args[0] for call in send.call_args_list]
             assert endpoint.success and endpoint.message == model._relax_shard_p2p_reply
             assert [reply["pp_rank"] for reply in json.loads(endpoint.message)["replies"]] == [0, 1]
             assert not failure.success
             assert "rank 1: injected load failure" in failure.message
+            assert not repack.success
+            assert "rank 1: injected repack failure" in repack.message
     finally:
         if hasattr(model, "_relax_shard_p2p_state"):
             model._relax_shard_p2p_state.pool.close()

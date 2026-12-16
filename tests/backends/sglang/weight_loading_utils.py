@@ -50,6 +50,7 @@ def triton_experts(device: str) -> Iterator[tuple[Any, torch.nn.Module]]:
     """Use the v1 MXFP4 Triton fallback and its real dequantization path."""
     from sglang.srt.layers.moe.utils import MoeRunnerBackend
     from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+    from sglang.srt.model_loader.weight_utils import initialize_dummy_weights
     from sglang.srt.runtime_context import create_context, use_context
     from sglang.srt.server_args import ServerArgs
 
@@ -61,6 +62,7 @@ def triton_experts(device: str) -> Iterator[tuple[Any, torch.nn.Module]]:
         layer.num_local_experts = 2
         with torch.device(device):
             method.create_weights(layer, 2, 256, 128, torch.bfloat16, weight_loader="loader sentinel")
+        initialize_dummy_weights(layer)
         load_triton_weights(method, layer, 0x22, 127)
         yield method, layer
 
@@ -88,6 +90,7 @@ def repack_method(backend: str) -> Any:
     from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
     method = Mxfp4MoEMethod.__new__(Mxfp4MoEMethod)
+    method.with_bias = False
     method.use_mega_moe = backend == "megamoe"
     method.use_deep_gemm = backend in ("deep_gemm", "megamoe")
     method.use_flashinfer = backend == "sm90"

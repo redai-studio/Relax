@@ -8,14 +8,14 @@ index 10c2d89..89cec9e 100755
 +  "transformers==5.23.0",
    "uvicorn>=0.51",
 diff --git a/python/sglang/kernels/ops/attention/fla/chunk.py b/python/sglang/kernels/ops/attention/fla/chunk.py
-index eebaf7c..62e8674 100644
+index eebaf7c..093bb3e 100644
 --- a/python/sglang/kernels/ops/attention/fla/chunk.py
 +++ b/python/sglang/kernels/ops/attention/fla/chunk.py
 @@ -4,2 +4,3 @@
 
 +import os
  from typing import Optional
-@@ -248,2 +249,42 @@ def chunk_gated_delta_rule(
+@@ -248,2 +249,46 @@ def chunk_gated_delta_rule(
      """
 +    fullcore = os.environ.get("RELAX_GDN_PREFILL_FULLCORE", "0")
 +    beta_bf16 = os.environ.get("RELAX_GDN_PREFILL_BETA_BF16", "0")
@@ -23,6 +23,10 @@ index eebaf7c..62e8674 100644
 +        raise RuntimeError("GDN prefill flags must be 0 or 1")
 +    if fullcore == "1" and beta_bf16 != "1":
 +        raise RuntimeError("Fullcore prefill requires BF16 beta carrier")
++    if beta_bf16 == "1":
++        if q.dtype != torch.bfloat16 or beta.dtype not in (torch.float32, torch.bfloat16):
++            raise RuntimeError("BF16 beta carrier requires BF16 QKV and FP32/BF16 beta")
++        beta = beta.to(torch.bfloat16)
 +    # Target-version graph tables and mapped outputs belong to the native kernel.
 +    if (
 +        fullcore == "1"
@@ -47,7 +51,7 @@ index eebaf7c..62e8674 100644
 +            k=k,
 +            v=v,
 +            g=g,
-+            beta=beta.to(torch.bfloat16),
++            beta=beta,
 +            scale=scale,
 +            initial_state=initial_state,
 +            initial_state_indices=initial_state_indices,
@@ -6231,16 +6235,17 @@ index 152a104..f72f8ae 100644
 +
          # Use FA3 for SM90 (Hopper/H200)
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-index 24fd722..2f0c7ea 100644
+index 24fd722..7214e69 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
 +++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
 @@ -1 +1,2 @@
 +import os
  import time
-@@ -300,2 +301,4 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
+@@ -300,2 +301,5 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
          or get_exec().mamba.linear_attn_backend != "triton"
 +        # Do not auto-select a backend that skips the requested Triton prefill.
 +        or os.environ.get("RELAX_GDN_PREFILL_FULLCORE") == "1"
++        or os.environ.get("RELAX_GDN_PREFILL_BETA_BF16") == "1"
          or get_exec().deterministic.enable_deterministic_inference
 diff --git a/python/sglang/srt/layers/attention/qsa/kernel.py b/python/sglang/srt/layers/attention/qsa/kernel.py
 index 82c63d4..efe69bc 100644
@@ -7086,10 +7091,10 @@ index 4611474..0638478 100644
 +            )
 
 diff --git a/python/sglang/srt/layers/quantization/mxfp4.py b/python/sglang/srt/layers/quantization/mxfp4.py
-index 1d32d50..a7b2533 100644
+index 1d32d50..3975445 100644
 --- a/python/sglang/srt/layers/quantization/mxfp4.py
 +++ b/python/sglang/srt/layers/quantization/mxfp4.py
-@@ -629,3 +629,108 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+@@ -629,3 +629,110 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
 +    @torch.no_grad()
 +    def restore_weights_before_loading(self, layer):
@@ -7154,11 +7159,13 @@ index 1d32d50..a7b2533 100644
      def process_weights_after_loading(self, layer):
 +        if getattr(layer, "_mxfp4_pristine_params", None) is None:
 +            layer._mxfp4_pristine_params = dict(layer.named_parameters(recurse=False))
-+            layer._mxfp4_bias_values = {
-+                name: param.detach().cpu().clone()
-+                for name, param in layer._mxfp4_pristine_params.items()
-+                if name.endswith("_bias")
-+            }
++            layer._mxfp4_bias_values = {}
++            for name, param in layer._mxfp4_pristine_params.items():
++                if not self.with_bias and name in ("w13_weight_bias", "w2_weight_bias"):
++                    # Dummy loading randomizes the zero placeholders used by CUDA kernels.
++                    param.zero_()
++                elif name.endswith("_bias"):
++                    layer._mxfp4_bias_values[name] = param.detach().cpu().clone()
 +            layer._mxfp4_loading = True
 +        if not layer._mxfp4_loading:
 +            return
@@ -8004,7 +8011,7 @@ index 0a285fd..8697fb7 100644
 +        if len(sorted_indices) <= num_minimum_reqs and not self.check_decode_mem(
              selected_indices=sorted_indices
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 7239a84..38aa96d 100644
+index 7239a84..0b9a89a 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -92,2 +92,3 @@ from sglang.srt.configs.model_config import (
@@ -8041,7 +8048,7 @@ index 7239a84..38aa96d 100644
 +        self, stop_at_pause: bool = False, *, defer_pp_controls: Optional[List] = None
 +    ) -> List:
          """Receive and broadcast input, then dispatch queued requests in order.
-@@ -2361,7 +2375,42 @@ class Scheduler(
+@@ -2361,7 +2375,43 @@ class Scheduler(
              self.metrics_reporter.record_scheduler_active(recv_start_ns)
 -        self.process_input_requests(recv_reqs)
 +        # Relay newly received inputs, but dispatch only what PauseState released.
@@ -8058,6 +8065,7 @@ index 7239a84..38aa96d 100644
 +            (
 +                BeginWeightUpdateReqInput,
 +                UpdateWeightsFromTensorReqInput,
++                PostProcessWeightsReqInput,
 +                EndWeightUpdateReqInput,
 +                ResumeMemoryOccupationReqInput,
 +            ),
@@ -8086,7 +8094,7 @@ index 7239a84..38aa96d 100644
 -    def process_input_requests(self, recv_reqs: List):
 +    def process_input_requests(self, recv_reqs: List, *, sync_pp_controls: bool = False):
          now = time.monotonic()
-@@ -2401,2 +2450,10 @@ class Scheduler(
+@@ -2401,2 +2451,10 @@ class Scheduler(
                          sock_send(self.ipc_channels.recv_from_rpc, output)
 +                elif sync_pp_controls and (
 +                    self._is_pp_weight_control(recv_req)
@@ -8097,12 +8105,12 @@ index 7239a84..38aa96d 100644
 +                    self._sync_pp_weight_control(output)
 +                    self.send_control_output(output, recv_req)
                  elif get_parallel().pp_size > 1 and isinstance(
-@@ -6104,2 +6161,4 @@ class Scheduler(
+@@ -6104,2 +6162,4 @@ class Scheduler(
      def _record_scheduler_state_for_paused_engine(self) -> None:
 +        if self.enable_hierarchical_cache:
 +            self.tree_cache.check_hicache_events()
          if self.deferred_responses.has_pending():
-@@ -6301,3 +6360,7 @@ class Scheduler(
+@@ -6301,3 +6361,7 @@ class Scheduler(
      def flush_cache(self, empty_cache: bool = True):
 -        """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
 +        """Flush memory pools and optionally empty the device allocator cache."""
@@ -8111,12 +8119,12 @@ index 7239a84..38aa96d 100644
 +            logger.info("Cache flush skipped: KV memory is already released.")
 +            return True
          if self.is_fully_idle(ignore_waiting=self.pause_state.paused):
-@@ -6720,2 +6783,4 @@ class Scheduler(
+@@ -6720,2 +6784,4 @@ class Scheduler(
      def continue_generation(self, recv_req: ContinueGenerationReqInput):
 +        self.weight_updater.finalize_pending_bf16_weights()
 +        self.weight_updater.clear_mm_embedding_cache_after_update()
          if recv_req.torch_empty_cache:
-@@ -6851,3 +6916,6 @@ class Scheduler(
+@@ -6851,3 +6917,6 @@ class Scheduler(
 
 -        result = self.tp_worker.load_lora_adapter_from_tensors(recv_req)
 +        if recv_req.relax_attempt_id is not None:
@@ -8124,7 +8132,7 @@ index 7239a84..38aa96d 100644
 +        else:
 +            result = self.tp_worker.load_lora_adapter_from_tensors(recv_req)
          if result.success:
-@@ -6858,2 +6926,10 @@ class Scheduler(
+@@ -6858,2 +6927,10 @@ class Scheduler(
 
 +    def update_lora_from_distributed(
 +        self, recv_req: UpdateLoRAFromDistributedReqInput
@@ -8135,7 +8143,7 @@ index 7239a84..38aa96d 100644
 +        return result
 +
      def unload_lora_adapter(
-@@ -6867,4 +6943,21 @@ class Scheduler(
+@@ -6867,4 +6944,21 @@ class Scheduler(
              self.schedule_stream.wait_stream(self.forward_stream)
 -        result = self.tp_worker.unload_lora_adapter(recv_req)
 -        return result
@@ -8193,7 +8201,7 @@ index dcad49d..37f7ac1 100644
 +            elif batch.forward_mode.is_decode() or batch.forward_mode.is_prebuilt():
                  if self.profiler_decode_ct == 0:
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 5338ede..d210d48 100644
+index 5338ede..a74ba1e 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -43,2 +43,4 @@ from sglang.srt.managers.io_struct import (
@@ -8302,26 +8310,22 @@ index 5338ede..d210d48 100644
 +        # Legacy clients stream buckets while paused and run post_process_weights
 +        # themselves. New clients can still use an explicit begin/end session.
          with self._observe_weight_load("tensor"):
-@@ -290,3 +327,17 @@ class SchedulerWeightUpdaterManager:
+@@ -290,3 +327,13 @@ class SchedulerWeightUpdaterManager:
              success, message = True, "Success"
 -            for _, runner in self._select_runners(recv_req.selector):
 +            selector = recv_req.selector
 +            if selector is None:
-+                if self._session is not None and recv_req.disable_draft_model is None:
-+                    selector = self._session.selector
++                if recv_req.disable_draft_model:
++                    selector = "target"
 +                else:
-+                    selector = (
-+                        "target"
-+                        if recv_req.disable_draft_model or self.draft_worker is None
-+                        else "draft"
-+                    )
++                    selector = self._session.selector if self._session else "all"
 +            runners = self._select_runners(selector)
 +            success, message = self._begin_legacy_weight_update(runners)
 +            if not success:
 +                return UpdateWeightsFromTensorReqOutput(success=False, message=message)
 +            for _, runner in runners:
                  success, message = runner.weight_updater.update_weights_from_tensor(
-@@ -298,5 +349,6 @@ class SchedulerWeightUpdaterManager:
+@@ -298,5 +345,6 @@ class SchedulerWeightUpdaterManager:
              if success:
 -                self._session = msgspec.structs.replace(
 -                    self._session, loaded_weights=True
@@ -8331,7 +8335,7 @@ index 5338ede..d210d48 100644
 +                        self._session, loaded_weights=True, post_processed=False
 +                    )
                  self.record_weight_version_after_update(recv_req.weight_version)
-@@ -357,2 +409,7 @@ class SchedulerWeightUpdaterManager:
+@@ -357,2 +405,7 @@ class SchedulerWeightUpdaterManager:
          """Open the session: restore in-place-packed weights on the selected runners."""
 +        if self._legacy_weight_update_runners:
 +            return BeginWeightUpdateReqOutput(
@@ -8339,7 +8343,7 @@ index 5338ede..d210d48 100644
 +                message="a legacy bucket update is pending; post-process or resume it first",
 +            )
          if self._session is not None:
-@@ -393,5 +450,9 @@ class SchedulerWeightUpdaterManager:
+@@ -393,5 +446,9 @@ class SchedulerWeightUpdaterManager:
          self.scheduler.wait_for_launched_forward()
 -        for _, runner in self._select_runners(self._session.selector):
 -            runner.weight_updater.end_weight_update(run_post_load=run_post_load)
@@ -8351,7 +8355,7 @@ index 5338ede..d210d48 100644
 +        self._mm_embedding_cache_dirty = True
 +        self.clear_mm_embedding_cache_after_update()
          torch.distributed.barrier(group=self.tp_cpu_group)
-@@ -399,2 +460,73 @@ class SchedulerWeightUpdaterManager:
+@@ -399,2 +456,73 @@ class SchedulerWeightUpdaterManager:
 
 +    def post_process_weights(self, recv_req: PostProcessWeightsReqInput):
 +        from sglang.srt.model_loader.loader import post_load_weights
@@ -8425,14 +8429,14 @@ index 5338ede..d210d48 100644
 +                    module.quant_method.process_weights_after_loading(module)
 +
      def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
-@@ -502,2 +634,6 @@ class SchedulerWeightUpdaterManager:
+@@ -502,2 +630,6 @@ class SchedulerWeightUpdaterManager:
          tags = set(tags) - self.offload_tags
 +        if GPU_MEMORY_TYPE_KV_CACHE in tags:
 +            # Hybrid pools may write GPU metadata while flushing.
 +            flush_cache_success = self.flush_cache()
 +            assert flush_cache_success, "Cache flush failed before releasing KV memory"
 
-@@ -515,5 +651,5 @@ class SchedulerWeightUpdaterManager:
+@@ -515,5 +647,5 @@ class SchedulerWeightUpdaterManager:
                          queue.release_memory_occupation()
 +            # Pool clears must finish before their backing storage is unmapped.
 +            torch.get_device_module().synchronize()

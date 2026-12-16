@@ -88,3 +88,47 @@ def test_qwen38_fullcore_prefill_updates_padded_pool_in_place(monkeypatch: pytes
         inplace_update=True,
     )
     assert torch.equal(backing, expected)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None or not torch.cuda.is_bf16_supported(),
+    reason="GDN prefill requires a BF16 CUDA GPU",
+)
+@pytest.mark.parametrize(
+    ("bf16", "mapped", "expected"), [(False, False, 193 / 256), (True, False, 0.75), (True, True, 0.75)]
+)
+def test_qwen38_native_prefill_beta_rounding(
+    monkeypatch: pytest.MonkeyPatch, bf16: bool, mapped: bool, expected: float
+) -> None:
+    from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+
+    # Mapped outputs force the native fallback even when fullcore is requested.
+    monkeypatch.setenv("RELAX_GDN_PREFILL_FULLCORE", "1" if mapped else "0")
+    monkeypatch.setenv("RELAX_GDN_PREFILL_BETA_BF16", "1" if bf16 else "0")
+    q = torch.zeros(1, 1, 2, 128, dtype=torch.bfloat16, device="cuda")
+    q[..., 0] = 1
+    gate = torch.zeros(1, 1, 2, dtype=torch.float32, device="cuda")
+    state = torch.zeros(1, 2, 128, 128, dtype=torch.float32, device="cuda")
+    target = torch.full((1, 2, 2, 128), -1, dtype=q.dtype, device="cuda")
+    one = torch.tensor([1], dtype=torch.int32, device="cuda")
+    # With q=k=e0 the only write is beta * 1.5. In BF16, beta rounds to 0.5
+    # before multiplication. With FP32 beta the product rounds to 193/256.
+    output, _, _ = chunk_gated_delta_rule(
+        q=q,
+        k=q,
+        v=torch.full_like(q, 1.5),
+        g=gate,
+        beta=torch.full_like(gate, 0.5019),
+        scale=1.0,
+        initial_state=state,
+        initial_state_indices=torch.tensor([0], dtype=torch.int32, device="cuda"),
+        cu_seqlens=torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+        **({"out": target, "output_indices": one} if mapped else {}),
+    )
+    if mapped:
+        assert torch.all(target[:, 0] == -1)
+        output = target[:, 1:]
+    torch.testing.assert_close(output, torch.full_like(q, expected), atol=0, rtol=0)
+    expected_state = torch.zeros_like(state)
+    expected_state[..., 0] = expected
+    torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
