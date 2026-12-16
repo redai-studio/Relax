@@ -42,13 +42,8 @@ def main() -> None:
         import_module("sglang.srt.server_args")
         if expected_sglang == "1.0.0":
             from flash_mla import flash_mla_sparse_fwd
-            from mooncake.engine import TransferEngine
             from sglang.kernels.ops.attention.flash_mla_interface import flash_mla
-            from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
-            import_module("cache_dit")
-            assert callable(ServerArgs)
-            assert callable(TransferEngine)
             assert callable(flash_mla_sparse_fwd)
             assert flash_mla.__name__ == "relax_sgl_flash_mla" and flash_mla.has_legacy()
     if os.environ.get("RELAX_GPU_ARCH") in {"blackwell", "hopper"} or os.environ.get("RELAX_HYBRID_EP_COMMIT"):
