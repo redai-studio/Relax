@@ -469,17 +469,6 @@ def get_batch(
     """
 
     assert "tokens" in keys
-    ple_enabled = not getattr(get_args(), "disable_qwen_ple", False)
-    use_sharded_ple = ple_enabled and Envs.RELAX_QWEN38_PLE_SHARDED
-    use_ple_halo = ple_enabled and os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1"
-    if use_sharded_ple:
-        from megatron.core.transformer.per_layer_embedding import PerLayerEmbedding
-
-        if not hasattr(PerLayerEmbedding, "prepare_sharded"):
-            raise RuntimeError("RELAX_QWEN38_PLE_SHARDED requires the sharded PLE Megatron patch in this image.")
-        if getattr(get_args(), "dynamic_context_parallel", False) or allgather_cp:
-            raise ValueError("Sharded PLE requires static zigzag context parallelism.")
-
     sampling_reference = False
     if "rollout_sampling_mask_ids" in keys and get_args().use_rollout_sampling_replay:
         from megatron.core.utils import unwrap_model
@@ -551,7 +540,18 @@ def get_batch(
             if values is not None:
                 batch[key] = [torch.as_tensor(value, dtype=dtype, device=pack_device) for value in values]
 
-    use_dynamic_context_parallel = getattr(get_args(), "dynamic_context_parallel", False)
+    args = get_args()
+    use_dynamic_context_parallel = getattr(args, "dynamic_context_parallel", False)
+    ple_enabled = not getattr(args, "disable_qwen_ple", False)
+    use_sharded_ple = ple_enabled and Envs.RELAX_QWEN38_PLE_SHARDED
+    use_ple_halo = ple_enabled and os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1"
+    if use_sharded_ple:
+        from megatron.core.transformer.per_layer_embedding import PerLayerEmbedding
+
+        if not hasattr(PerLayerEmbedding, "prepare_sharded"):
+            raise RuntimeError("RELAX_QWEN38_PLE_SHARDED requires the sharded PLE Megatron patch in this image.")
+        if use_dynamic_context_parallel or allgather_cp:
+            raise ValueError("Sharded PLE requires static zigzag context parallelism.")
     if use_dynamic_context_parallel and use_ple_halo:
         raise ValueError("Input-halo PLE does not support dynamic context parallelism")
     if use_dynamic_context_parallel and pack_device is not None and pack_device.type == "cpu":

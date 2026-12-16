@@ -4397,7 +4397,7 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
 
 
 def relax_validate_args(args):
-    if args.disable_qwen_ple:
+    if getattr(args, "disable_qwen_ple", False):
         # Whole-file warmup also reads PLE tensors sharing a shard with decoder weights.
         args.warm_hf_checkpoint_page_cache = False
         args.qwen_ple_skip_frozen_sync = False
