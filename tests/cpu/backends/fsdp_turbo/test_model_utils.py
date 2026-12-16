@@ -9,6 +9,7 @@ from relax.backends.fsdp_turbo.model_utils import (
     _apply_param_freeze,
     _resolved_mtp_estimation_state,
     _resolved_ple_freeze_state,
+    _resolved_vision_freeze_state,
 )
 
 
@@ -126,3 +127,62 @@ def test_resolved_mtp_estimation_state_skips_mtp_without_sft_labels():
         "mtp_num_layers": 0,
         "mtp_detach_paths": ("lm-head",),
     }
+
+
+class _VisualTree(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.patch_embed = torch.nn.Module()
+        self.patch_embed.proj = torch.nn.Module()
+        self.patch_embed.proj.weight = torch.nn.Parameter(torch.zeros(2, 2))
+        self.pos_embed = torch.nn.Module()
+        self.pos_embed.weight = torch.nn.Parameter(torch.zeros(2, 2))
+        self.blocks = torch.nn.ModuleList()
+        for _ in range(2):
+            block = torch.nn.Module()
+            block.attn = torch.nn.Module()
+            block.attn.qkv = torch.nn.Module()
+            block.attn.qkv.weight = torch.nn.Parameter(torch.zeros(2, 2))
+            self.blocks.append(block)
+        self.merger = torch.nn.Module()
+        self.merger.linear_fc1 = torch.nn.Module()
+        self.merger.linear_fc1.weight = torch.nn.Parameter(torch.zeros(2, 2))
+        self.deepstack_merger_list = torch.nn.ModuleList()
+        deepstack = torch.nn.Module()
+        deepstack.linear_fc1 = torch.nn.Module()
+        deepstack.linear_fc1.weight = torch.nn.Parameter(torch.zeros(2, 2))
+        self.deepstack_merger_list.append(deepstack)
+
+
+class _VisionModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = torch.nn.Module()
+        self.model.visual = _VisualTree()
+
+
+def test_resolved_vision_freeze_state_blocks_only_freeze_is_partial_tower():
+    # Freezing only the blocks leaves the upstream patch/position embeddings
+    # trainable: backward must still flow through the frozen blocks, so the
+    # tower scope is partial and the estimator must refuse rather than score
+    # the whole tower as forward-only.
+    model = _VisionModel()
+    _apply_param_freeze(model, _freeze_args(r"^model\.visual\.blocks\."))
+    assert _resolved_vision_freeze_state(model) == (None, False)
+
+
+def test_resolved_vision_freeze_state_whole_tower_frozen_merger_trainable():
+    # Freezing the tower while keeping the merger (and its deepstack copies)
+    # trainable resolves to the whole-scope pair #1059's independent
+    # accounting scores.
+    model = _VisionModel()
+    _apply_param_freeze(model, _freeze_args(r"^model\.visual\.(?!(?:merger|deepstack_merger_list)\.)"))
+    assert _resolved_vision_freeze_state(model) == (True, False)
+
+
+def test_resolved_vision_freeze_state_merger_only_freeze():
+    # Freezing the merger (and its deepstack copies) while training the tower
+    # resolves to the opposite whole-scope pair.
+    model = _VisionModel()
+    _apply_param_freeze(model, _freeze_args(r"^model\.visual\.(?:merger|deepstack_merger_list)\."))
+    assert _resolved_vision_freeze_state(model) == (False, True)

@@ -1855,12 +1855,16 @@ def _resolved_vision_freeze_state(model: torch.nn.Module) -> tuple[bool | None, 
     """Aggregate the visual subtree's actual freeze scopes after the policy.
 
     Each scope is True (fully frozen), False (fully trainable), or None
-    (partially frozen). The Qwen3.8 MFU estimator scores whole scopes only, so
-    partial scopes must refuse the estimate instead of over- or under-counting.
-    Freeze regex semantics — including negative lookaheads that keep single
-    weights trainable — cannot be reconstructed from name probes, so the post-
-    freeze ``requires_grad`` state is the authoritative certification. Returns
-    None when the model has no visual parameters.
+    (partially frozen). The tower scope covers the patch embedding, position
+    embedding and ViT blocks; the projection scope covers the merger and the
+    deepstack mergers — the same boundary the estimator's independent
+    tower/merger accounting scores, and the one Megatron splits on. The Qwen3.8
+    MFU estimator scores whole scopes only, so partial scopes must refuse the
+    estimate instead of over- or under-counting. Freeze regex semantics —
+    including negative lookaheads that keep single weights trainable — cannot
+    be reconstructed from name probes, so the post-freeze ``requires_grad``
+    state is the authoritative certification. Returns None when the model has
+    no visual parameters.
     """
     visual = getattr(getattr(model, "model", None), "visual", None)
     if visual is None:
@@ -1869,12 +1873,12 @@ def _resolved_vision_freeze_state(model: torch.nn.Module) -> tuple[bool | None, 
     projection_seen = projection_frozen = 0
     for name, param in visual.named_parameters():
         frozen = not param.requires_grad
-        if name.startswith("blocks."):
-            tower_seen += 1
-            tower_frozen += frozen
-        else:
+        if name.startswith(("merger.", "deepstack_merger_list.")):
             projection_seen += 1
             projection_frozen += frozen
+        else:
+            tower_seen += 1
+            tower_frozen += frozen
     if not tower_seen and not projection_seen:
         return None
     return (_bucket_freeze_state(tower_seen, tower_frozen), _bucket_freeze_state(projection_seen, projection_frozen))

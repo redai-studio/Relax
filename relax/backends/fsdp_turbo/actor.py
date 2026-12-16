@@ -1112,6 +1112,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             # background), so a short HTTP timeout is enough.
             response = requests.get(f"{rollout_serve_url}/evaluate", params={"train_step": rollout_id}, timeout=60)
             response.raise_for_status()
+            payload = response.json()
+            if payload.get("status") == "error":
+                # Scheduling failed: the endpoint reports application-level
+                # errors in a HTTP-200 body.
+                raise RuntimeError(payload.get("message") or payload)
         except Exception as e:
             logger.warning(f"[train {rollout_id}] post-train evaluation failed: {e}")
 

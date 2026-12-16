@@ -283,12 +283,17 @@ def test_qwen38_flops_hf_ple_regex_does_not_freeze_ple_under_megatron(qwen38_con
     assert result == pytest.approx(trainable)
 
 
-def test_qwen38_flops_blocks_only_vision_freeze_scores_merger_only(qwen38_config):
-    # Freezing only the ViT blocks leaves the patch embedding and merger
-    # trainable (#1059): the frozen tower keeps its forward-only factors
-    # while the trainable merger pays both gradients — priced exactly the
-    # merger dInput+dWeight rows above the fully frozen vision estimate.
-    base = {"train_backend": "fsdp_turbo", "freeze_params_name_list": [r"^model\.visual\.blocks\."]}
+def test_qwen38_flops_frozen_tower_trainable_merger_scores_merger_only(qwen38_config):
+    # Freezing the whole tower while keeping the merger trainable (#1059's
+    # independent accounting): the frozen tower keeps its forward-only
+    # factors while the trainable merger pays both gradients — priced
+    # exactly the merger dInput+dWeight rows above the fully frozen
+    # estimate. With the merger-boundary scope split this policy resolves
+    # to (True, False) instead of being refused as a partial scope.
+    base = {
+        "train_backend": "fsdp_turbo",
+        "freeze_params_name_list": [r"^model\.visual\.(?!(?:merger|deepstack_merger_list)\.)"],
+    }
     mixed, _ = FlopsCounter(qwen38_config).estimate(
         [1024], 1.0, images_seqlens=[256], resolved_vision_freeze=(True, False), **base
     )
