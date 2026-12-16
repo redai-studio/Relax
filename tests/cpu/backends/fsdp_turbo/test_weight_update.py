@@ -413,7 +413,7 @@ def test_broadcast_expert_buckets_copy_to_host_before_per_slot_serialization(mon
     monkeypatch.setattr(torch, "empty", fake_empty)
     monkeypatch.setattr(wu, "FlattenedTensorBucket", _FakeBucket)
     monkeypatch.setattr(wu, "_serialize_payload", fake_serialize)
-    monkeypatch.setattr(wu, "_exchange_preparation_errors", lambda error, group: None)
+    monkeypatch.setattr(wu, "raise_if_any_rank_failed", lambda error, group, message: None)
     monkeypatch.setattr(wu.dist, "get_rank", lambda group=None: 0)
     monkeypatch.setattr(wu.dist, "get_world_size", lambda group=None: 2)
     monkeypatch.setattr(wu.dist, "gather_object", fake_gather)
@@ -449,10 +449,28 @@ def test_expert_ipc_coverage_rejects_groups_missing_ep_shards(monkeypatch):
         lambda gather_list, obj, group=None: gather_list.__setitem__(slice(None), list(starts)),
     )
     updater = _updater({})
-    updater._ipc_gather_group = object()
+    updater._ipc_engine, updater._ipc_gather_group = object(), object()
 
     with pytest.raises(RuntimeError, match="span all 4 training EP shards"):
         updater._validate_expert_ipc_coverage(info)
+
+
+def test_expert_ipc_coverage_skips_ranks_without_an_engine_group(monkeypatch):
+    # Placeholder engine slots (fsdp_turbo --sglang-config) and GenRM
+    # colocation leave some training ranks outside every engine IPC group;
+    # passing that None into the collectives would target the WORLD group
+    # and deadlock the first expert round. Those ranks must skip the check -
+    # a short group still fails them through the per-chunk error check.
+    def fail(*args, **kwargs):
+        raise AssertionError("ranks without an engine group must not enter the collectives")
+
+    monkeypatch.setattr(wu.dist, "get_world_size", fail)
+    monkeypatch.setattr(wu.dist, "all_gather_object", fail)
+    updater = _updater({})
+    assert updater._ipc_gather_group is None and updater._ipc_engine is None
+    info = wu._ExpertShardInfo(ep_dim=3, num_local=4, gid_start=0, ep_size=4)
+
+    updater._validate_expert_ipc_coverage(info)
 
 
 def test_expert_ipc_coverage_accepts_groups_spanning_the_ep_mesh(monkeypatch):
@@ -468,7 +486,7 @@ def test_expert_ipc_coverage_accepts_groups_spanning_the_ep_mesh(monkeypatch):
         lambda gather_list, obj, group=None: gather_list.__setitem__(slice(None), list(starts)),
     )
     updater = _updater({})
-    updater._ipc_gather_group = object()
+    updater._ipc_engine, updater._ipc_gather_group = object(), object()
 
     updater._validate_expert_ipc_coverage(info)
 
@@ -477,21 +495,28 @@ def test_preparation_error_exchange_raises_when_any_rank_failed(monkeypatch):
     # A single-rank pinned-allocation or serialization failure must reach
     # every rank of the IPC group as the same RuntimeError, so all of them
     # leave the collective path together and the unified error check reports
-    # the cause; passing None everywhere keeps the stream flowing.
-    exchanged = {}
+    # the cause; the happy path only pays the 4-byte all_reduce and gathers
+    # no objects at all.
     world = [None, None]
+    gathers = []
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        if any(error is not None for error in world):
+            tensor.fill_(1)
 
     def fake_all_gather_object(gather_list, obj, group=None):
-        exchanged[obj] = True
+        gathers.append(obj)
         gather_list[:] = world
 
+    monkeypatch.setattr(wu.dist, "all_reduce", fake_all_reduce)
     monkeypatch.setattr(wu.dist, "all_gather_object", fake_all_gather_object)
     monkeypatch.setattr(wu.dist, "get_world_size", lambda group=None: len(world))
     group = object()
 
-    wu._exchange_preparation_errors(None, group)
-    assert exchanged == {None: True}
+    wu.raise_if_any_rank_failed(None, group, "Weight payload preparation failed")
+    assert gathers == []
 
     world[1] = "RuntimeError: pin memory alloc failed"
-    with pytest.raises(RuntimeError, match="pin memory alloc failed"):
-        wu._exchange_preparation_errors(None, group)
+    with pytest.raises(RuntimeError, match="Weight payload preparation failed.*pin memory alloc failed"):
+        wu.raise_if_any_rank_failed(None, group, "Weight payload preparation failed")
+    assert gathers == [None]

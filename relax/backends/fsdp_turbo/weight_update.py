@@ -41,6 +41,7 @@ from torch.distributed.tensor.placement_types import Replicate, Shard
 
 from relax.backends.megatron.sglang import FlattenedTensorBucket, MultiprocessingSerializer
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
+from relax.backends.megatron.weight_update.utils import raise_if_any_rank_failed
 from relax.utils.device import device_module, make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.logging_utils import get_logger
@@ -191,22 +192,6 @@ def _serialize_payload(tensor_data: dict) -> str:
         return MultiprocessingSerializer.serialize(tensor_data, output_str=True)
     finally:
         torch.multiprocessing.set_sharing_strategy(prev_strategy)
-
-
-def _exchange_preparation_errors(error: str | None, group: dist.ProcessGroup) -> None:
-    """Share per-rank payload preparation failures before the next collective.
-
-    A rank whose pinned allocation or serialization raised would otherwise skip
-    the gather its IPC group is already waiting inside; the group then
-    deadlocks against the failed rank's next collectives until timeout, and the
-    original error never reaches the other training processes. Exchanging the
-    failures first keeps every rank on the same collective path and lets the
-    unified error check report the cause everywhere.
-    """
-    errors = [None] * dist.get_world_size(group)
-    dist.all_gather_object(errors, error, group=group)
-    if any(message is not None for message in errors):
-        raise RuntimeError(f"Weight payload preparation failed: {errors}")
 
 
 def _assemble_per_rank_packets(
@@ -609,8 +594,8 @@ class FSDPTurboUpdateWeight:
 
         The per-expert stream carries each rank's EP group under HF per-expert
         names, and engines keep their own local experts through SGLang's stock
-        per-expert filter 鈥?regardless of how EP groups map onto the engine
-        IPC gather groups. ``--fsdp-turbo-expert-sync-mode`` is kept for
+        per-expert filter — provided every engine IPC group covers all training
+        EP shards. ``--fsdp-turbo-expert-sync-mode`` is kept for
         backwards compatibility: ``auto`` and ``local`` both select the
         per-expert stream; ``full`` (fused-name full-tensor expert sync) was
         removed because the engine-side fused-name load path was never
@@ -687,15 +672,23 @@ class FSDPTurboUpdateWeight:
     def _validate_expert_ipc_coverage(self, info: _ExpertShardInfo) -> None:
         """Reject engine IPC groups that miss training EP shards.
 
-        ``dist.gather_object`` collects expert buckets only within this rank's
-        engine IPC group, and the broadcast fan-out replays exactly the
-        gathered set to every packet slot: unless the group's ranks own every
-        EP coordinate (``ep_size`` distinct ``gid_start`` values), this engine
-        would keep the experts of the shards outside its group stale. Runs on
-        the first expert chunk of a round, while the engines are awake, and
-        every rank of the group computes the same verdict so the per-chunk
-        error check fails the whole run in lockstep.
+        ``dist.gather_object`` collects expert buckets only within this
+        rank's engine IPC group, and the broadcast fan-out replays exactly
+        the gathered set to every packet slot: unless the group's ranks own
+        every EP coordinate (``ep_size`` distinct ``gid_start`` values), this
+        engine would keep the experts of the shards outside its group stale.
+        Runs on the first expert chunk of a round, while the engines are
+        awake, and every rank of the group computes the same verdict so the
+        per-chunk error check fails the whole run in lockstep.
+
+        Ranks without an engine IPC group (placeholder engine slots, GenRM
+        colocation) skip the check: passing ``None`` to the collectives would
+        silently target the WORLD group and deadlock against the engine
+        groups. A short group still fails them through the per-chunk error
+        check, which every rank joins.
         """
+        if self._ipc_engine is None or self._ipc_gather_group is None:
+            return
         starts: list[int] = [0] * dist.get_world_size(self._ipc_gather_group)
         dist.all_gather_object(starts, info.gid_start, group=self._ipc_gather_group)
         covered = sorted(set(starts))
@@ -1009,9 +1002,9 @@ class FSDPTurboUpdateWeight:
         ``_assemble_per_rank_packets`` and ``_resolve_expert_slot_broadcast``.
 
         Preparation failures - pinned allocation on a replicated source,
-        serialization on any rank - are exchanged across the IPC group
-        before the gather so no rank strands its peers inside a collective
-        with the original error unreported.
+        serialization on any rank - are shared across the IPC group before
+        the gather (``raise_if_any_rank_failed``) so no rank strands its
+        peers inside a collective with the original error unreported.
         """
         if self._ipc_engine is None or self._ipc_gather_group is None:
             return [], []
@@ -1088,7 +1081,7 @@ class FSDPTurboUpdateWeight:
                         )
         except Exception as exc:
             preparation_error = f"{type(exc).__name__}: {exc}"
-        _exchange_preparation_errors(preparation_error, self._ipc_gather_group)
+        raise_if_any_rank_failed(preparation_error, self._ipc_gather_group, "Weight payload preparation failed")
 
         if replicated:
             # Every gather slot would carry an identical empty list (only the
