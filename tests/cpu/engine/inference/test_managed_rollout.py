@@ -353,3 +353,51 @@ async def test_failed_scale_out_rollback_wakes_fenced_generation():
         await asyncio.to_thread(lambda: asyncio.run(owner._rollback_engines([engine])))
     with pytest.raises(RuntimeError, match="rollback"):
         await asyncio.wait_for(waiting, timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_distributed_post_cancellation_drains_only_after_backend_reply(rollout_owner, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from relax.engine.inference.executor import InferenceRequestExecutor
+    from relax.utils import http_utils
+
+    owner = rollout_owner
+    owner.mark_synced({"head", "peer"}, "1")
+    started, reply = asyncio.Event(), asyncio.Event()
+
+    async def post(*args):
+        started.set()
+        await reply.wait()
+        return 200, {}, b'{"text":"done"}', None
+
+    async def dispatch(role, model, method, *args):
+        return await getattr(owner, method)(*args)
+
+    def control(request):
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": [{"url": "http://worker"}]})
+        return httpx.Response(200)
+
+    poster = SimpleNamespace(
+        do_request=SimpleNamespace(remote=post), cancel_request=SimpleNamespace(remote=AsyncMock(return_value=True))
+    )
+    monkeypatch.setattr(http_utils, "_post_actors", [poster])
+    manager = SimpleNamespace(dispatch=SimpleNamespace(remote=dispatch))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(control)) as client:
+        executor = InferenceRequestExecutor(
+            Role.ROLLOUT, manager, client, send_request=http_utils.send_distributed_request
+        )
+        generation = asyncio.create_task(executor.generate_json({"text": "hello"}))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            generation.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(generation, 2)
+            assert owner.ledger.permits and owner.ledger.unfinished_requests
+        finally:
+            reply.set()
+        await owner.ledger.drain("memory", timeout=2)
+        assert not owner.ledger.permits and not owner.ledger.unfinished_requests
