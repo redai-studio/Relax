@@ -1,0 +1,45 @@
+diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/__init__.py b/fsdp_turbo/distributed/fine_grained_fully_shard/__init__.py
+index c1fac24..e411b11 100644
+--- a/fsdp_turbo/distributed/fine_grained_fully_shard/__init__.py
++++ b/fsdp_turbo/distributed/fine_grained_fully_shard/__init__.py
+@@ -12,7 +12,6 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+
+-from fsdp_turbo.distributed.fine_grained_fully_shard.fully_shard import fully_shard
+ from fsdp_turbo.distributed.fine_grained_fully_shard.strategy import (
+     FSDPStrategy,
+     CustomFSDPStrategy,
+@@ -21,6 +20,13 @@ from fsdp_turbo.distributed.fine_grained_fully_shard.strategy import (
+ )
+
+
++def fully_shard(*args, **kwargs):
++    # Torch 2.13 changed private FSDP imports. Native FSDP does not need this implementation.
++    from fsdp_turbo.distributed.fine_grained_fully_shard.fully_shard import fully_shard as impl
++
++    return impl(*args, **kwargs)
++
++
+ __all__ = [
+     'fully_shard',
+     'FSDPStrategy',
+diff --git a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
+--- a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
++++ b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
+@@ -106,8 +106,13 @@
+     topk_size = topk_indices.shape[-1]
+     topk_indices = topk_indices.to(query.device)
+     safe_indices = topk_indices.clamp_min(0).long()
+-    batch_indices = torch.arange(batch_size, device=key_value.device).view(batch_size, 1, 1)
+-    selected_key_value = key_value[batch_indices, safe_indices]
++    row_ids = safe_indices
++    if batch_size > 1:
++        offsets = torch.arange(batch_size, device=key_value.device).view(batch_size, 1, 1)
++        row_ids = row_ids + offsets * key_value.size(1)
++    row_ids = row_ids.flatten()
++    rows = key_value.flatten(0, 1)
++    selected_key_value = rows.index_select(0, row_ids).view(batch_size, sequence_length, topk_size, -1)
+     attention_scores = torch.einsum("bshd,bskd->bshk", query, selected_key_value).float() * softmax_scale
+     attention_scores = attention_scores.masked_fill(topk_indices.unsqueeze(2) < 0, -torch.inf)
+     if attention_mask is not None and key_value.size(1) == attention_mask.size(1):

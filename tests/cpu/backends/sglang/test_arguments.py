@@ -50,6 +50,13 @@ def _args(**overrides):
     return SimpleNamespace(**values)
 
 
+def test_sglang_attention_dp_size_enables_router_without_legacy_flag(sglang_arguments_module: ModuleType) -> None:
+    args = _args(sglang_attn_dp_size=2)
+    del args.sglang_enable_dp_attention
+    sglang_arguments_module.validate_args(args)
+    assert args.router_dp_aware
+
+
 def test_dp_attention_enables_router_dp_aware_with_warning(sglang_arguments_module, monkeypatch):
     logger = Mock()
     monkeypatch.setattr(sglang_arguments_module, "logger", logger)

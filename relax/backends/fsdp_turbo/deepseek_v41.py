@@ -1,0 +1,165 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+"""DeepSeek V4.1 Flash composite checkpoints and native FSDPTurbo SFT."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import torch
+
+
+def model_options(config: dict[str, Any], depth: int | None) -> dict[str, Any]:
+    """Translate the composite HF configuration and retain a prefix of the
+    decoder."""
+    text, vision = config["text_config"], config["vision_config"]
+    rope = text["rope_scaling"]
+    if depth is None:
+        depth = text["num_hidden_layers"]
+    if not 0 < depth <= text["num_hidden_layers"]:
+        raise ValueError(f"Invalid DeepSeek V4.1 decoder depth {depth}")
+    engrams = {
+        layer: rows
+        for layer, rows in zip(text["engram_layer_ids"], text["engram_num_embeddings"], strict=True)
+        if layer < depth
+    }
+    candidate = text["candidate_source_layer_id"]
+    return dict(
+        vocab_size=text["vocab_size"],
+        dim=text["hidden_size"],
+        moe_inter_dim=text["moe_intermediate_size"],
+        n_layers=depth,
+        n_mtp_layers=0,
+        n_heads=text["num_attention_heads"],
+        n_routed_experts=text["n_routed_experts"],
+        n_shared_experts=text["n_shared_experts"],
+        n_activated_experts=text["num_experts_per_tok"],
+        score_func=text["scoring_func"],
+        route_scale=text["routed_scaling_factor"],
+        swiglu_limit=text["swiglu_limit"],
+        q_lora_rank=text["q_lora_rank"],
+        head_dim=text["head_dim"],
+        rope_head_dim=text["qk_rope_head_dim"],
+        norm_eps=text["rms_norm_eps"],
+        o_groups=text["o_groups"],
+        o_lora_rank=text["o_lora_rank"],
+        window_size=text["sliding_window"],
+        compress_ratios=tuple(text["compress_ratios"][:depth]),
+        compress_rope_theta=text["compress_rope_theta"],
+        kv_source_layers=tuple(i for i in text["kv_source_layer_ids"] if i < depth),
+        index_source_layers=tuple(i for i in text["index_source_layer_ids"] if i < depth),
+        original_seq_len=rope["original_max_position_embeddings"],
+        rope_theta=text["rope_theta"],
+        rope_factor=rope["factor"],
+        beta_fast=rope["beta_fast"],
+        beta_slow=rope["beta_slow"],
+        index_n_heads=text["index_n_heads"],
+        index_head_dim=text["index_head_dim"],
+        index_topk=text["index_topk"],
+        candidate_source_layer=candidate if candidate < depth else -1,
+        candidate_topk_blocks=text["candidate_topk_blocks"],
+        candidate_block_size=text["candidate_block_size"],
+        hc_mult=text["hc_mult"],
+        hc_sinkhorn_iters=text["hc_sinkhorn_iters"],
+        hc_eps=text["hc_eps"],
+        engram_layer_ids=tuple(engrams),
+        engram_num_embeddings=tuple(engrams.values()),
+        engram_vocab_size=text["engram_vocab_size"],
+        engram_max_ngram_size=text["engram_max_ngram_size"],
+        engram_pad_id=text["engram_pad_token_id"],
+        engram_compressed_vocab_size=text["engram_compressed_vocab_size"],
+        engram_n_heads=text["engram_n_heads"],
+        engram_head_dim=text["engram_head_dim"],
+        vision_n_layers=vision["num_hidden_layers"],
+        vision_dim=vision["hidden_size"],
+        vision_n_heads=vision["num_attention_heads"],
+        vision_inter_dim=vision["intermediate_size"],
+        vision_patch_size=vision["patch_size"],
+        vision_rope_theta=vision["rope_theta"],
+        vision_downsample_ratio=vision["downsample_ratio"],
+        vision_max_n_token=vision["max_image_tokens"],
+        vision_min_pixels=vision["min_pixels"],
+        vision_max_wh_ratio=vision["max_wh_ratio"],
+        image_token_id=config["image_token_id"],
+    )
+
+
+def build_model(checkpoint: str, tokenizer: Any, config: Any, dtype: torch.dtype) -> torch.nn.Module:
+    from fsdp_turbo.models.deepseek.deepseek_v41 import build_deepseek_v41_model, prepare_deepseek_v41_model_for_fsdp
+    from fsdp_turbo.models.deepseek.deepseek_v41.model_args import ModelArgs
+
+    raw = json.loads((Path(checkpoint) / "config.json").read_text())
+    options = model_options(raw, config.model.num_hidden_layers)
+    model = build_deepseek_v41_model(
+        model_args=ModelArgs(**options, max_seq_len=config.data.max_seq_length, enable_long_sequence_chunking=True),
+        tokenizer=tokenizer,
+        engram_storage_backend="host_offload",
+        ops={k: v for k, v in asdict(config.ops).items() if v is not None},
+        head_compute_dtype=config.model.head_compute_dtype,
+        chunk_loss=config.memory.chunk_loss,
+        chunk_loss_size=config.memory.chunk_loss_size,
+    )
+    return prepare_deepseek_v41_model_for_fsdp(
+        model, device=torch.accelerator.current_accelerator(), parameter_dtype=dtype
+    )
+
+
+def _images(
+    mm: Mapping[str, torch.Tensor], ids: torch.Tensor, types: torch.Tensor, args: Any, device: torch.device
+) -> list[Any]:
+    from fsdp_turbo.models.deepseek.deepseek_v41.image_processor import ImageInput, image_token_types
+
+    pixels = mm["pixel_values"]
+    ratio = args.vision_downsample_ratio
+    images = []
+    offset = 0
+    # Spans and grid sizes are CPU metadata from Relax's V4.1 processor.
+    for (start, count), (h, w) in zip(mm["image_spans"].tolist(), mm["image_grid_hws"].tolist(), strict=True):
+        layout = image_token_types(math.ceil(h / ratio), math.ceil(w / ratio))
+        if len(layout) != count or not ids[0, start : start + count].eq(args.image_token_id).all():
+            raise ValueError("DeepSeek V4.1 image grid and token span disagree")
+        types[0, start : start + count] = layout
+        patches = pixels[offset : offset + h * w].to(device)
+        images.append(ImageInput(start, patches, h, w, layout.to(device)))
+        offset += h * w
+    if offset != len(pixels):
+        raise ValueError("DeepSeek V4.1 image grids do not cover all patches")
+    return images
+
+
+def forward_nll(
+    model: torch.nn.Module, data: Mapping[str, Any], microbatch: Sequence[int], device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return per-sample NLL sums.
+
+    The native head shifts labels and reduces over KV CP once.
+    """
+    if len(microbatch) != 1:
+        raise ValueError("DeepSeek V4.1 SFT requires --micro-batch-size 1")
+    index = microbatch[0]
+    args = model.model.model_args
+    length = int(data["total_lengths"][index])
+    tokens = torch.as_tensor(data["tokens"][index], dtype=torch.long)[:length]
+    mask = torch.as_tensor(data["loss_masks"][index], dtype=torch.bool)[:length]
+    width = math.ceil(length / 128) * 128
+    ids = torch.full((1, width), args.engram_pad_id, dtype=torch.long)
+    ids[0, :length] = tokens
+    labels = torch.full_like(ids, -100)
+    labels[0, :length] = tokens.masked_fill(~mask, -100)
+    types = torch.full_like(ids, -1)
+    inputs = data.get("multimodal_train_inputs")
+    mm = inputs[index] if inputs else None
+    images = _images(mm, ids, types, args, device) if mm else []
+    result = model(
+        input_ids=ids.to(device),
+        labels=labels.to(device),
+        attention_mask=(torch.arange(width)[None, :] < length).long().to(device),
+        token_types=types.to(device),
+        # Even text-only ranks must enter the adapter's dummy vision forward.
+        images=[images],
+    )
+    count = mask[1:].sum(dtype=torch.float32).reshape(1).to(device)
+    return result.loss.float().reshape(1) * count, count

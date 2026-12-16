@@ -139,21 +139,27 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self.rollout_manager = None
 
         # Heavy optional dependency: imported inside the actor process only.
-        from transformers import AutoConfig, AutoTokenizer
+        from transformers import AutoTokenizer
+
+        from relax.models import load_training_hf_config
 
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
-        self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-        # CP is SFT-only because GRPO logprob/advantage handling is not CP-aware;
-        # qwen4_exp shards fused sequences natively in its consolidated modeling.
-        validate_turbo_config(turbo_config, allow_cp=is_sft_mode(args), native_cp=_is_qwen4_exp(self.hf_config))
+        self.hf_config = load_training_hf_config(args.hf_checkpoint)
+        self._deepseek_v41 = self.hf_config.model_type == "deepseek_v41"
+        validate_turbo_config(
+            turbo_config,
+            allow_cp=is_sft_mode(args),
+            native_cp=_is_qwen4_exp(self.hf_config),
+            deepseek_v41=self._deepseek_v41,
+        )
 
         tq.init(args.tq_config)
         self.data_system_client = tq.get_client()
 
         self.tokenizer = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
 
-        self.turbo = build_turbo_model(args, turbo_config, self.hf_config)
+        self.turbo = build_turbo_model(args, turbo_config, self.hf_config, tokenizer=self.tokenizer)
         self._has_trainable_visual = any(
             param.requires_grad and "visual" in name.split(".") for name, param in self.turbo.named_parameters()
         )
@@ -355,6 +361,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 task_name,
                 sampling_config,
                 batch_index,
+                # V4.1 constructs image spans and unshifted labels before the device transfer.
+                post_process=not self._deepseek_v41,
                 broadcast_pp=False,
                 per_rank_fetch=True,
                 synchronize_per_rank_fetch=False,
@@ -391,7 +399,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             rollout_data = get_debug_data(
                 self.args, rollout_id, self.args.global_batch_size // self._dp_size, dp_rank=self._dp_rank
             )
-            post_process_rollout_data(self.args, rollout_data)
+            if not self._deepseek_v41:
+                post_process_rollout_data(self.args, rollout_data)
             self._train_actor(rollout_id, rollout_data)
             return
 
