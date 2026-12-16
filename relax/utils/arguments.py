@@ -758,7 +758,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default="kk",
                 help="Assign SFT samples before local packing. kk keeps equal sample counts. lpt assigns the "
                 "longest samples first to the least loaded rank and allows unequal counts. Requires the "
-                "TransferQueue assignment_transform patch and uses raw prefetch instead of async prepacking.",
+                "TransferQueue assignment_transform patch. With sharded prepacking, LPT runs per shard.",
             )
             parser.add_argument(
                 "--sft-packing-strategy",

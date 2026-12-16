@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import asyncio
 import json
 import logging
 import os
@@ -63,7 +62,6 @@ from relax.utils import device as device_utils
 from relax.utils import tracing, tracking_utils
 from relax.utils.agentic_obs.run_hooks import annotate_failure_stage
 from relax.utils.async_utils import run
-from relax.utils.data.data import get_minimum_num_micro_batch_size
 from relax.utils.data.micro_batch_ring import (
     PrefetchedSFTWindow,
     SFTWindowPrefetcher,
@@ -75,6 +73,7 @@ from relax.utils.data.stream_dataloader import (
     _prefetch_data_from_transfer_queue,
     create_stream_dataloader,
     fetch_data_from_transfer_queue,
+    fetch_sft_shards,
     get_data_from_transfer_queue,
     post_process_rollout_data,
 )
@@ -137,8 +136,6 @@ from .data import (
     ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY,
     DataIterator,
     PrepackedBatch,
-    _get_capacity_safe_balanced_partitions,
-    _get_micro_batch_token_capacity,
     build_rollout_minibatch_plan,
     concat_rollout_batches,
     expand_preference_rollout_data,
@@ -147,6 +144,7 @@ from .data import (
     log_perf_data_fwd,
     log_rollout_data,
     move_tensors_to_device,
+    plan_sft_prepack,
     prepack_sft_micro_batch_cpu,
     record_tensors_on_stream,
 )
@@ -247,6 +245,19 @@ def _select_rollout_samples(rollout_data: RolloutBatch, indices: list[int]) -> R
         return value
 
     return {key: _select(value) for key, value in rollout_data.items()}
+
+
+def _prepack_sft_batches(
+    args: Namespace, rollout_data: RolloutBatch, count: int | None = None
+) -> list[tuple[PrepackedBatch, None]]:
+    groups, dummy_offsets = plan_sft_prepack(args, rollout_data["total_lengths"], count)
+    batches = []
+    for offset, indices in enumerate(groups):
+        batch = _select_rollout_samples(rollout_data, indices)
+        if offset in dummy_offsets:
+            batch["__is_dummy__"] = True
+        batches.append((prepack_sft_micro_batch_cpu(args, batch), None))
+    return batches
 
 
 class _SFTPrefetchMiss(RuntimeError):
@@ -1714,30 +1725,13 @@ class MegatronTrainRayActor(TrainRayActor):
         first_device_micro_batch = window.first_device_micro_batch
         first_ready_event = window.first_ready_event
 
-        # Match get_data_iterator: first agree on DP-wide K, then repartition
-        # every rank's real samples into that K. Repeating a complete local
-        # micro-batch as a zero-loss dummy still runs its full forward/backward
-        # and made long-sequence SFT substantially slower.
+        # Repartition to the DP maximum. LPT ranks with fewer rows than K
+        # use the same zero-loss dummy slots as the regular iterator.
         repack_error: BaseException | None = None
         if local_k < max_k:
             try:
                 first_ready_event.synchronize()
-                capacity = _get_micro_batch_token_capacity(
-                    self.args, self.args.max_tokens_per_gpu, mpu.get_context_parallel_world_size()
-                )
-                micro_batch_indices = _get_capacity_safe_balanced_partitions(
-                    window.rollout_data["total_lengths"], max_k, capacity
-                )
-                packed_micro_batches = [
-                    (
-                        prepack_sft_micro_batch_cpu(
-                            self.args,
-                            _select_rollout_samples(window.rollout_data, indices),
-                        ),
-                        None,
-                    )
-                    for indices in micro_batch_indices
-                ]
+                packed_micro_batches = _prepack_sft_batches(self.args, window.rollout_data, max_k)
 
                 assert self._sft_copy_stream is not None
                 assert self._sft_device is not None
@@ -1843,7 +1837,15 @@ class MegatronTrainRayActor(TrainRayActor):
 
         started = time.perf_counter()
         raw_batches = run(
-            self._fetch_sft_shards(task_name, data_fields, partition_ids, batch_size // num_shards, dp_rank)
+            fetch_sft_shards(
+                self.data_system_client,
+                task_name,
+                data_fields,
+                partition_ids,
+                batch_size // num_shards,
+                dp_rank,
+                variable_rows=self.args.sft_dp_balance_strategy == "lpt",
+            )
         )
         if raw_batches is None:
             return None
@@ -1873,45 +1875,6 @@ class MegatronTrainRayActor(TrainRayActor):
             return rollout_batches[0]
         return concat_rollout_batches(rollout_batches)
 
-    async def _fetch_sft_shards(
-        self,
-        task_name: str,
-        data_fields: list[str],
-        partition_ids: list[str],
-        shard_batch_size: int,
-        dp_rank: int,
-    ) -> list[list] | None:
-        client = self.data_system_client
-        requests = [
-            client.async_get_meta(
-                data_fields=data_fields,
-                batch_size=shard_batch_size,
-                partition_id=partition_id,
-                task_name=task_name,
-                sampling_config={
-                    "dp_rank": dp_rank,
-                    "task_name": task_name,
-                    "batch_index": 0,
-                    "partition_id": partition_id,
-                },
-            )
-            for partition_id in partition_ids
-        ]
-        shard_metas = await asyncio.gather(*requests)
-        if any(meta.size == 0 for meta in shard_metas):
-            # The balanced sampler replays the same partition/rank/batch index
-            # on retry, including metadata already returned for ready shards.
-            return None
-        if any(meta.size != shard_batch_size for meta in shard_metas):
-            raise RuntimeError(f"Partial SFT shard returned for {partition_ids}")
-        try:
-            batch_metas = [type(shard_metas[0]).concat(shard_metas)]
-        except ValueError:
-            # Custom datasets may use different field schemas across shards.
-            batch_metas = shard_metas
-        batches = await asyncio.gather(*(client.async_get_data(meta) for meta in batch_metas))
-        return [[batch, meta] for batch, meta in zip(batches, batch_metas, strict=True)]
-
     def _pack_sft_prepack_window(
         self,
         rollout_id: int,
@@ -1921,7 +1884,8 @@ class MegatronTrainRayActor(TrainRayActor):
     ) -> PrefetchedSFTWindow:
         batch_size = self._sft_prepack_local_batch_size()
         dp_rank = mpu.get_data_parallel_rank(with_context_parallel=False)
-        if len(rollout_data["total_lengths"]) != batch_size:
+        local_rows = len(rollout_data["total_lengths"])
+        if not local_rows or (self.args.sft_dp_balance_strategy != "lpt" and local_rows != batch_size):
             raise RuntimeError(
                 f"SFT prefetch local shard size mismatch for rollout_id={rollout_id}: "
                 f"expected {batch_size}, got {len(rollout_data['total_lengths'])}."
@@ -1930,17 +1894,7 @@ class MegatronTrainRayActor(TrainRayActor):
         # K_local is speculative so CPU packing can stay in the background.
         # The training thread performs the DP-wide MAX and only short ranks
         # repack their real samples to K_global.
-        samples = rollout_data["total_lengths"]
-        # CP=1 by _validate_sft_prepack_pipeline; cp_size factor is a no-op
-        # but kept explicit to mirror get_data_iterator's formula.
-        cp_size = mpu.get_context_parallel_world_size()
-        max_tokens = _get_micro_batch_token_capacity(self.args, self.args.max_tokens_per_gpu, cp_size)
-        k_local = get_minimum_num_micro_batch_size(samples, max_tokens)
-        micro_batch_indices = _get_capacity_safe_balanced_partitions(samples, k_local, max_tokens)
-        packed_cpu = [
-            (prepack_sft_micro_batch_cpu(self.args, _select_rollout_samples(rollout_data, indices)), None)
-            for indices in micro_batch_indices
-        ]
+        packed_cpu = _prepack_sft_batches(self.args, rollout_data)
         packing_finished = time.monotonic()
 
         assert self._sft_prefetch_stream is not None

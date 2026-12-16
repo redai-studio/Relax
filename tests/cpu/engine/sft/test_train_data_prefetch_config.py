@@ -46,7 +46,7 @@ def make_args(**overrides):
     "overrides,prepack,prefetch,image",
     [
         ({}, True, False, False),
-        ({"sft_dp_balance_strategy": "lpt"}, False, True, False),
+        ({"sft_dp_balance_strategy": "lpt"}, True, False, False),
         ({"loss_type": "dpo"}, False, True, False),
         ({"loss_type": "rm"}, False, True, False),
         ({"loss_type": "dpo", "max_staleness": 0}, False, False, False),

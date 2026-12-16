@@ -327,6 +327,19 @@ def _get_seqlen_partitions_with_dummy_padding(
     return partitions, dummy_offsets
 
 
+def plan_sft_prepack(
+    args: Namespace, samples: list[int], num_partitions: int | None = None
+) -> tuple[list[list[int]], set[int]]:
+    """Plan the local CPU window or align it to the DP-wide microbatch
+    count."""
+    capacity = _get_micro_batch_token_capacity(args, args.max_tokens_per_gpu, mpu.get_context_parallel_world_size())
+    if num_partitions is None:
+        if args.sft_packing_strategy == "binpack":
+            return get_binpack_partitions(samples, capacity), set()
+        num_partitions = get_minimum_num_micro_batch_size(samples, capacity)
+    return _get_seqlen_partitions_with_dummy_padding(samples, num_partitions, capacity, args.sft_packing_strategy)
+
+
 def pad_and_flatten(
     tensor_list,
     transpose=None,

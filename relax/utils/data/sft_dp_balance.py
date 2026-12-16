@@ -33,6 +33,9 @@ class LptSampler(SeqlenBalancedSampler):
             if partition is None:
                 raise ValueError("lpt requires SFT partition length metadata")
             ids = [idx for group in groups for idx in group]
+            # Validate once per global shard, before publishing the assignment to all ranks.
+            if len(ids) != batch_size * self.dp_size:
+                raise RuntimeError(f"Incomplete LPT shard: expected {batch_size * self.dp_size} rows, got {len(ids)}")
             metadata = partition.get_custom_meta(ids)
             lengths = {idx: int(metadata[idx]["total_lengths"]) for idx in ids}
             return lpt_partitions(lengths, self.dp_size)
