@@ -141,6 +141,27 @@ def test_mhc_gpu_previous_pre_sinkhorn_and_gradients(dtype: torch.dtype, scale: 
         _close(result, reference, "mhc/residual_gradient", atol=2e-6, rtol=2e-5)
 
 
+def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
+    """The small module fixture uses the eager fallback. Exercise the BF16 kernel with a strided gradient."""
+    from relax.models.deepseekv41.ops.kernels.mhc import PostMix
+
+    width = 5120
+    matrix = torch.randn(7, 2, 4, 4, device="cuda").softmax(-1).requires_grad_()
+    weights = torch.rand(7, 2, 4, device="cuda", requires_grad=True)
+    residual = torch.randn(7, 2, 4 * width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    branch = torch.randn(7, 2, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    inputs = matrix, residual, weights, branch
+    result = PostMix.apply(*inputs)
+    mixed = torch.einsum("sbij,sbid->sbjd", matrix, residual.float().unflatten(-1, (4, width)))
+    expected = (mixed + weights.unsqueeze(-1) * branch.float().unsqueeze(2)).flatten(-2).bfloat16()
+    grad = torch.randn(7, 2, 4 * width + 32, device="cuda", dtype=torch.bfloat16)[..., : 4 * width]
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    actual_grads = torch.autograd.grad(result, inputs, grad)
+    expected_grads = torch.autograd.grad(expected, inputs, grad)
+    for actual, reference in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
 def _gate_reference(x: torch.Tensor, kv: torch.Tensor, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     streams, width = x.shape[-2:]
     key = kv[..., : streams * width].float().reshape(*x.shape)

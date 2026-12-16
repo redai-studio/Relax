@@ -44,6 +44,7 @@ class DeepSeekV41ModelProvider(MLAModelProvider):
     v41_hf_checkpoint: str | None = None
     v41_qkv_format: str = "bshd"
     v41_allgather_cp: bool = False
+    vision_dp_when_tp: bool = False
 
     @property
     def relax_is_multimodal(self) -> bool:

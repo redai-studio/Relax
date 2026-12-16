@@ -133,8 +133,9 @@ def _retrieve(
     """Select within each segment, then convert top-k to canonical packed
     rows."""
     topk = torch.full((1, layout.local_length, indexer.topk), -1, device=x.device, dtype=torch.int64)
-    width = layout.candidate_width(ratio)
+    size = indexer.candidate_block_size
     if indexer.candidate_source:
+        width = (layout.candidate_width(ratio) + size - 1) // size
         candidates = torch.zeros((1, layout.local_length, width), device=x.device, dtype=torch.bool)
     elif indexer.uses_candidates and candidates is None:
         raise RuntimeError("DeepSeek V4.1 candidate source must run before this indexer.")
@@ -146,17 +147,15 @@ def _retrieve(
             continue
         begin, end = span.local_start, span.local_end
         lengths = (torch.arange(end - begin, device=x.device) + span.position_start + 1) // ratio
-        segment_candidates = None
-        if indexer.uses_candidates:
-            # Candidate columns are relative to each sample, independent of its
-            # offset in the shared packed compressed-key stream.
-            segment_candidates = candidates[:, begin:end, : last - first]
+        # Blocks are sample-local, including the final partial block.
+        blocks = (last - first + size - 1) // size if indexer.candidate_source or indexer.uses_candidates else 0
+        segment_candidates = candidates[:, begin:end, :blocks] if indexer.uses_candidates else None
         indices, selected = indexer.select(
-            q[:, begin:end], keys[:, first:last], weights[:, begin:end], lengths, segment_candidates
+            q[:, begin:end], keys[:, first:last], weights[:, begin:end], lengths, segment_candidates, block_mask=True
         )
         topk[:, begin:end] = torch.where(indices >= 0, indices + first, -1)
         if indexer.candidate_source:
-            candidates[:, begin:end, : last - first] = selected
+            candidates[:, begin:end, :blocks] = selected
     return topk, candidates
 
 

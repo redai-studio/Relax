@@ -651,10 +651,23 @@ def setup_model_and_optimizer(
             for chunk in model:
                 configure_mfsdp_persistent_head(_find_lm_output_layer(chunk))
     else:
+        wrap_with_ddp = role in ("actor", "critic")
+        model_kwargs = {}
+        if wrap_with_ddp and getattr(args, "overlap_dispatch_backward_with_experts_wgrad", False):
+            from megatron.training.training import get_megatron_ddp_config
+
+            if getattr(args, "use_torch_fsdp2", False):
+                raise ValueError("Dispatch backward overlap with expert weight gradients requires Megatron DDP.")
+            # TE defers only the marked expert weights to backward_dw. DDP must
+            # wait for those module hooks, while model-level delay stays off.
+            ddp_config = get_megatron_ddp_config(args)
+            ddp_config.delay_wgrad_compute = True
+            model_kwargs["ddp_config"] = ddp_config
         model = get_model(
             wrap_model_provider_with_freeze(get_model_provider_func(args, role), args),
             ModelType.encoder_or_decoder,
-            wrap_with_ddp=role in ["actor", "critic"],
+            wrap_with_ddp=wrap_with_ddp,
+            **model_kwargs,
         )
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
@@ -1538,7 +1551,12 @@ def train_one_step(
         # Get the batch.
         with (
             train_range(args, "relax/data/get_batch"),
-            timer(f"get_data_batch_{uuid.uuid4().hex[:8]}", keep=False),
+            # Formatting a traceback can stat source files on the shared filesystem on every microbatch.
+            timer(
+                f"get_data_batch_{uuid.uuid4().hex[:8]}",
+                keep=False,
+                capture_stack=getattr(args, "timeline_dump_dir", None) is not None,
+            ),
         ):
             _opd_keys: list[str] = []
             if args.use_opd:
@@ -2143,7 +2161,11 @@ def train(
         with log_step_peak_memory(rollout_id, rollout_id * num_steps_per_rollout + step_id, memory_ranks, memory_role):
             with (
                 train_range(args, "relax/update/rollout={}/step={}", rollout_id, step_id),
-                timer(f"train_micro_batch_{step_id}", keep=False),
+                timer(
+                    f"train_micro_batch_{step_id}",
+                    keep=False,
+                    capture_stack=getattr(args, "timeline_dump_dir", None) is not None,
+                ),
                 observe_train_step(args, rollout_id, step_id, role=getattr(model[0], "role", "actor")),
             ):
                 loss_dict, grad_norm = train_one_step(
