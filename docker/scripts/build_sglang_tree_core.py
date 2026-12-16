@@ -56,6 +56,7 @@ def build(source_root: Path, output: Path) -> None:
     source_root = source_root.resolve()
     crate = source_root / "rust/sglang-radix-tree"
     helper = source_root / "python/sglang/srt/rust_extensions/torch_build.py"
+    # Keep the deferred protocol until Dockerfile.rocm moves off patched SGLang 0.5.21.
     compat_header = crate / "torch_compat.h"
     protocol = "native"
     if not compat_header.is_file():

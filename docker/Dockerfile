@@ -47,9 +47,7 @@ COPY docker/scripts/export_train_wheels.py /opt/relax/export_train_wheels.py
 
 # Save the inference fork before either training installation writes flash_mla.
 RUN --mount=type=bind,source=docker/scripts/preserve_sgl_flash_mla.py,target=/tmp/preserve_sgl_flash_mla.py \
-    --mount=type=bind,source=docker/patch/sglang/v1.0.0.patch,target=/tmp/sglang.patch \
-    python /tmp/preserve_sgl_flash_mla.py && \
-    git -C /sgl-workspace/sglang apply --include=python/sglang/kernels/ops/attention/flash_mla_interface.py /tmp/sglang.patch
+    python /tmp/preserve_sgl_flash_mla.py
 
 # Build for the base Torch ABI without relying on a guessed GitHub wheel URL.
 RUN if [ -n "${PREBUILD_CACHE_TAR_URL}" ]; then \
@@ -284,14 +282,16 @@ RUN cd /root/Megatron-LM && \
 # The base recipe builds the v1 Rust extension with Torch 2.13+cu129.
 ENV RELAX_SGLANG_VERSION=1.0.0 SGLANG_RUST_BUILD_MODE=never
 COPY docker/patch/sglang/v1.0.0.patch /sgl-workspace/sglang/sglang.patch
+# Older TRAIN_IMAGE builds already patched this interface. Start from the pinned source.
 RUN cd /sgl-workspace/sglang && \
     test "$(git rev-parse HEAD)" = "168f85b3a1d85935da845cef2dd7fdd777329db1" && \
     python -c 'import torch; assert torch.version.cuda == "12.9" and torch.__version__ == "2.13.0+cu129"' && \
-    git apply --reverse --check --include=python/sglang/kernels/ops/attention/flash_mla_interface.py sglang.patch && \
+    git restore --source=HEAD -- python/sglang/kernels/ops/attention/flash_mla_interface.py && \
     if [ "$ENABLE_SGLANG_PATCH" = "1" ]; then \
-        git apply --exclude=python/sglang/kernels/ops/attention/flash_mla_interface.py sglang.patch; \
+        git apply sglang.patch; \
     else \
-        git apply --include=python/pyproject.toml sglang.patch; \
+        git apply --include=python/pyproject.toml \
+            --include=python/sglang/kernels/ops/attention/flash_mla_interface.py sglang.patch; \
     fi && \
     sha256sum sglang.patch > /etc/relax-sglang-patch.sha256
 
