@@ -265,6 +265,15 @@ class Sample:
         value["status"] = self.status.value
         value["spec_info"] = self.spec_info.to_dict()
         value["prefix_cache_info"] = self.prefix_cache_info.to_dict()
+        value["weight_version_spans"] = [
+            {
+                "version": span.version,
+                "token_start": span.token_start,
+                "token_end": span.token_end,
+                "attempt_seq": span.attempt_seq,
+            }
+            for span in self.weight_version_spans
+        ]
         return value
 
     @staticmethod
@@ -275,6 +284,10 @@ class Sample:
         data["status"] = Sample.Status(data["status"])
         data["spec_info"] = Sample.SpecInfo.from_dict(data.get("spec_info", {}))
         data["prefix_cache_info"] = Sample.PrefixCacheInfo.from_dict(data.get("prefix_cache_info", {}))
+        data["weight_version_spans"] = [
+            WeightVersionSpan(**span) if isinstance(span, dict) else span
+            for span in data.get("weight_version_spans", [])
+        ]
 
         field_names = set(Sample.__dataclass_fields__.keys())
         init_data = {k: v for k, v in data.items() if k in field_names}

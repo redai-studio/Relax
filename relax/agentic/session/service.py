@@ -3997,7 +3997,10 @@ class AgenticSessionShard:
 
         if not self._trajectory_recorder.enabled:
             return None
-        if self._lora_runtime is None:
+        # ``getattr`` with a default: the query is observability metadata and
+        # must not fail finalization, and test shards built without ``__init__``
+        # carry no ``_lora_runtime`` attribute at all.
+        if getattr(self, "_lora_runtime", None) is None:
             # Ordinary path: no publication ledger at the completion event, so
             # the boundary stays unknown.
             return None
