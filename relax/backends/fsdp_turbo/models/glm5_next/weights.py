@@ -139,7 +139,6 @@ def load_glm5_next_shards(model: torch.nn.Module, checkpoint: str) -> None:
     root = Path(checkpoint)
     weight_map = _load_weight_map(root)
     state = model.state_dict()
-    loaded: set[str] = set()
 
     with ExitStack() as stack:
         handles: dict[str, Any] = {}
@@ -155,7 +154,6 @@ def load_glm5_next_shards(model: torch.nn.Module, checkpoint: str) -> None:
         for name, target in state.items():
             local, slices = unwrap_local_and_global_slices(target)
             if local.numel() == 0:
-                loaded.add(name)
                 continue
             full_shape = tuple(target.shape)
 
@@ -186,8 +184,3 @@ def load_glm5_next_shards(model: torch.nn.Module, checkpoint: str) -> None:
                 _copy_experts(name, local, slices, full_shape, read)
             else:
                 raise KeyError(f"Missing GLM-5.3-Flash checkpoint weight for {name}")
-            loaded.add(name)
-
-    missing = set(state.keys()) - loaded
-    if missing:
-        raise RuntimeError(f"Unloaded GLM-5.3-Flash state_dict keys ({len(missing)}): {sorted(missing)[:10]}")

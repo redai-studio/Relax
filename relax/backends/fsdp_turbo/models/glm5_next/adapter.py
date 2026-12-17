@@ -12,7 +12,6 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 
 from relax.utils.logging_utils import get_logger
 
@@ -50,6 +49,8 @@ def ensure_glm5_kda_backend(*, prefer_ascendc: bool = True) -> str:
     ``triton_ascend_kernels`` package name, causing FSDPTurbo's default import
     to fall back to eager CPU KDA. Alias the module namespace in-process so
     AscendC KDA (or Triton FLA fallback) runs without patching the image.
+    Remove this alias once all supported FSDPTurbo ``ops.npu.chunk_kda`` builds
+    import ``fla.ops.kda.*`` directly instead of ``triton_ascend_kernels.*``.
     """
     if importlib.util.find_spec("triton_ascend_kernels") is None:
         import fla.ops.kda.chunk as fla_kda_chunk
@@ -174,15 +175,16 @@ def glm5_next_token_nll(
     if not has_supervised:
         return (logits.float().sum() * 0.0).expand(targets.shape)
 
+    from relax.backends.fsdp_turbo.model_utils import _fp32_token_cross_entropy
+
     selected_logits = logits[0]
     if selected_logits.shape[0] <= _CE_CHUNK_ROWS:
-        losses = F.cross_entropy(selected_logits.float(), labels, reduction="none")
+        losses = _fp32_token_cross_entropy(selected_logits, labels)
     else:
         chunks = [
-            F.cross_entropy(
-                selected_logits[start : start + _CE_CHUNK_ROWS].float(),
+            _fp32_token_cross_entropy(
+                selected_logits[start : start + _CE_CHUNK_ROWS],
                 labels[start : start + _CE_CHUNK_ROWS],
-                reduction="none",
             )
             for start in range(0, selected_logits.shape[0], _CE_CHUNK_ROWS)
         ]

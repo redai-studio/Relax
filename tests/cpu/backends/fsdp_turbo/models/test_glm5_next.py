@@ -246,6 +246,11 @@ def test_glm5_next_loads_unfused_hf_checkpoint_and_prefused_single_file(tmp_path
     torch.testing.assert_close(layer1.mlp.experts.gate_up_proj[0, :3], torch.full((3, 4), 20.0))
     torch.testing.assert_close(layer1.mlp.experts.gate_up_proj[1, 3:], torch.full((3, 4), 31.0))
     torch.testing.assert_close(layer1.mlp.experts.down_proj[1], torch.full((4, 3), 32.0))
+    torch.testing.assert_close(model.lm_head.weight, torch.arange(24, dtype=torch.float32).reshape(6, 4))
+    torch.testing.assert_close(layer0.mlp.gate_up_proj.weight[:3], torch.full((3, 4), 7.0))
+    torch.testing.assert_close(layer0.mlp.gate_up_proj.weight[3:], torch.full((3, 4), 8.0))
+    torch.testing.assert_close(layer1.mlp.shared_experts.gate_up_proj.weight[:3], torch.full((3, 4), 13.0))
+    torch.testing.assert_close(layer1.mlp.shared_experts.gate_up_proj.weight[3:], torch.full((3, 4), 14.0))
 
     # Re-save the already-fused state_dict as a single model.safetensors without index.json and reload.
     prefused_dir = tmp_path / "prefused"

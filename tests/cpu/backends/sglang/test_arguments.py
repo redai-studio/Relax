@@ -117,6 +117,17 @@ def test_v1_exposes_dp_attention_before_indexer_replay_validation(sglang_argumen
     assert sglang_arguments_module.sglang_parse_args().sglang_enable_dp_attention is True
 
 
+def test_v1_normalizes_none_attn_dp_size_in_sglang_parse_args(sglang_arguments_module, monkeypatch):
+    def register(parser):
+        parser.add_argument("--attn-dp-size", type=int, default=None)
+
+    monkeypatch.setattr(sglang_arguments_module, "ServerArgs", SimpleNamespace(add_cli_args=register))
+    monkeypatch.setattr(sys, "argv", ["train"])
+    parsed = sglang_arguments_module.sglang_parse_args()
+    assert parsed.sglang_attn_dp_size == 1
+    assert parsed.sglang_enable_dp_attention is False
+
+
 @pytest.mark.parametrize("prefix", ["router", "sglang-router"])
 def test_router_arguments_preserve_explicit_manual_options(sglang_arguments_module, monkeypatch, prefix):
     from sglang_router.router_args import RouterArgs
