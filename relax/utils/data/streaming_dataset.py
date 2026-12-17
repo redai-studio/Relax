@@ -59,6 +59,7 @@ logger = get_logger(__name__)
 
 # Keep one open JSONL file per worker thread, even with many input shards.
 _JSONL_READ_CACHE = threading.local()
+_PARQUET_READ_CACHE = threading.local()
 
 __all__ = [
     "StreamingDataset",
@@ -117,6 +118,7 @@ class StreamingReader:
         self._is_parquet = self.path.endswith(".parquet")
         self._parquet_data: Optional[list] = None  # For parquet, we cache in memory
         self._parquet_row_start = 0
+        self._parquet_group_ends: Optional[list[int]] = None
 
         # Validate file format
         if not self.path.endswith((".jsonl", ".parquet")):
@@ -171,10 +173,53 @@ class StreamingReader:
             if ray.is_initialized():
                 self._line_offsets_cache[self._cache_key] = ray.put(self._line_offsets)
 
+    def _index_parquet(self) -> None:
+        """Index Parquet row groups without decoding samples."""
+        metadata = pq.read_metadata(self.path)
+        ends = []
+        total = 0
+        for i in range(metadata.num_row_groups):
+            total += metadata.row_group(i).num_rows
+            ends.append(total)
+
+        self._parquet_group_ends = ends
+        # Mirror _load_parquet's contiguous per-file slice. Any outer slice
+        # (including a stride) belongs to CompositeStreamingReader.
+        rows = range(total)
+        if self.row_slice is not None:
+            rows = rows[self.row_slice.start or 0 : self.row_slice.stop or total]
+        self._parquet_row_start = rows.start
+        self._total_lines = len(rows)
+
+    def _parquet_row(self, idx: int) -> dict:
+        ends = self._parquet_group_ends
+        if ends is None:
+            return self._parquet_data[idx]
+
+        # Batch reads must respect the same slice bounds as the eager list.
+        row = self._parquet_row_start + range(len(self))[idx]
+        group = bisect_right(ends, row)
+        offset = ends[group - 1] if group else 0
+        # Limit retained Arrow data to one row group across all shards per
+        # worker thread. Do not share file handles across threads or forks.
+        cached = getattr(_PARQUET_READ_CACHE, "entry", None)
+        pid = os.getpid()
+        if cached is None or cached[0]() is not self or cached[1] != pid or cached[2] != group:
+            with pq.ParquetFile(self.path) as pf:
+                table = pf.read_row_group(group)
+            _PARQUET_READ_CACHE.entry = (ref(self), pid, group, table)
+        else:
+            table = cached[3]
+        return table.slice(row - offset, 1).to_pylist()[0]
+
     def _load_parquet(self) -> None:
         """Load parquet file into memory."""
         if pq is None:
             raise ImportError("pyarrow is required for parquet support")
+
+        if Envs.RELAX_PARQUET_LAZY_READ:
+            self._index_parquet()
+            return
 
         logger.info(f"Loading parquet file {self.path}...")
         pf = pq.ParquetFile(self.path)
@@ -219,7 +264,7 @@ class StreamingReader:
             raise IndexError(f"Index {idx} out of range [0, {self._total_lines})")
 
         if self._is_parquet:
-            return self._with_source(self._parquet_data[idx], idx)
+            return self._with_source(self._parquet_row(idx), idx)
 
         # Each thread needs its own seek position. The PID check also reopens
         # a handle inherited through fork instead of sharing its seek position.
@@ -263,7 +308,7 @@ class StreamingReader:
 
         if self._is_parquet:
             for idx in indices:
-                yield idx, self._with_source(self._parquet_data[idx], idx)
+                yield idx, self._with_source(self._parquet_row(idx), idx)
             return
 
         # Sort indices for sequential reading (more efficient for HDD)
@@ -294,7 +339,7 @@ class CompositeStreamingReader:
         self._cumulative_lengths: list[int] = []
 
         # JSONL indexing only retains offsets and can overlap shared-filesystem
-        # I/O. Keep Parquet loading serial: it materializes full rows in memory.
+        # I/O. Keep Parquet serial for readers using the eager path.
         jsonl_readers = [reader for reader in self.readers if not reader._is_parquet and reader._line_offsets is None]
         if len(jsonl_readers) > 1:
             num_workers = Envs.RELAX_JSONL_INDEX_WORKERS
