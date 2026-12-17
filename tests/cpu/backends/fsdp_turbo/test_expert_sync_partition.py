@@ -8,21 +8,25 @@ stayed at checkpoint-initial weights while training kept updating them —
 train/rollout logprob divergence grew monotonically from an exact step 1. The
 modulo-partition repair still diverged: the engine's per-expert update path
 hands slot i to engine worker i and applies only that worker's own contiguous
-EP block, so strided gids were silently dropped (EP16-vs-EP256 A/B,
-2026-12-16: identical 70 IPC chunks per sync, only the gid layout differed).
-These tests pin the partition contract: with the gather group unable to span
-a whole EP group, each gather rank streams the contiguous expert block its
-engine slot maps to, and the blocks tile every global expert exactly once.
+EP block, so strided gids were silently dropped. These tests pin the partition
+contract: with the gather group unable to span a whole EP group, each gather
+rank streams the contiguous expert block its engine slot maps to, and the
+blocks tile every global expert exactly once. Coverage also follows the
+engine's resolved expert parallelism (SGLang defaults to ep_size=1, where every
+worker holds a TP slice of all experts): an engine that shards experts across
+the whole gather group keeps the EFS-gather stream, any other sharding falls
+back to full coverage with every rank of a MoE TP sub-group streaming the block
+its shared expert shard owns, and a non-static layout (EPLB, redundant experts,
+a non-trivial init_expert_location, ...) is rejected outright.
 """
 
 from __future__ import annotations
 
-import importlib
-import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
+
+from tests.cpu.backends.fsdp_turbo.test_weight_update import _load_module
 
 
 torch = pytest.importorskip("torch")
@@ -33,44 +37,6 @@ from torch.distributed.tensor import DTensor  # noqa: E402
 from torch.distributed.tensor.placement_types import Shard  # noqa: E402
 
 
-_SGLANG_STUBS = [
-    "sglang",
-    "sglang.srt",
-    "sglang.srt.utils",
-    "sglang.srt.utils.patch_torch",
-    "sglang.srt.weight_sync",
-    "sglang.srt.weight_sync.tensor_bucket",
-]
-
-
-def _load_module():
-    # The weight-sync module pulls its IPC bucket/serializer types from
-    # sglang through relax.backends.megatron.sglang; stub that chain so the
-    # module loads on CPU-only environments, then drop the loaded modules
-    # from sys.modules so later imports see the real sglang bindings.
-    saved = {name: sys.modules.get(name) for name in _SGLANG_STUBS}
-    for name in _SGLANG_STUBS:
-        sys.modules[name] = MagicMock()
-    loaded = [
-        "relax.backends.fsdp_turbo.weight_update",
-        "relax.backends.megatron.sglang",
-    ]
-    saved_loaded = {name: sys.modules.get(name) for name in loaded}
-    try:
-        return importlib.import_module("relax.backends.fsdp_turbo.weight_update")
-    finally:
-        for name, orig in saved.items():
-            if orig is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = orig
-        for name, orig in saved_loaded.items():
-            if orig is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = orig
-
-
 wu = _load_module()
 
 
@@ -78,6 +44,58 @@ def _updater_args() -> SimpleNamespace:
     # WeightSyncFilter reads these in the updater constructor; the expert
     # stream itself needs no further args.
     return SimpleNamespace(train_backend="fsdp_turbo", qwen_ple_skip_frozen_sync=False)
+
+
+def _engine_layout(ep: int, tp: int = 2, **overrides) -> dict:
+    """A resolved engine layout as ``get_expert_weight_sync_layout`` reports
+    it, with the given expert parallelism."""
+    config = {
+        "tp_size": tp,
+        "ep_size": ep,
+        "pp_size": 1,
+        "moe_dp_size": 1,
+        "enable_eplb": False,
+        "ep_num_redundant_experts": 0,
+        "init_expert_location": "trivial",
+        "ep_join_mode": None,
+        "elastic_ep_backend": None,
+    }
+    config.update(overrides)
+    return config
+
+
+def _capture_engine_stream(monkeypatch=None) -> list[list[tuple[str, torch.Tensor]]]:
+    """Route the engine submission boundary of the expert stream into a list.
+
+    The fake replaces serialization and IPC submission only; the chunk
+    sequence, gathers and partition logic under test still run for real.
+    """
+    captured: list[list[tuple[str, torch.Tensor]]] = []
+
+    def fake_prepare(self, chunk, device, **kwargs):
+        captured.append(list(chunk))
+        return [], []
+
+    if monkeypatch is not None:
+        monkeypatch.setattr(wu.FSDPTurboUpdateWeight, "_prepare_chunk_for_engine", fake_prepare)
+    else:
+        # mp.spawn workers run outside the monkeypatch fixture's lifetime.
+        wu.FSDPTurboUpdateWeight._prepare_chunk_for_engine = fake_prepare
+    return captured
+
+
+def _streamed_gids(captured: list[list[tuple[str, torch.Tensor]]]) -> list[int]:
+    """The unique expert ids this rank streamed, in ascending order."""
+    return sorted({int(name.split(".")[4]) for chunk in captured for name, _ in chunk})
+
+
+def _assert_first_value(captured: list[list[tuple[str, torch.Tensor]]], num_experts: int) -> None:
+    """Spot-check the first streamed expert against the seeded reference."""
+    gids = _streamed_gids(captured)
+    generator = torch.Generator().manual_seed(0)
+    w13_data = torch.randn(num_experts, 4, 6, dtype=torch.float32, generator=generator)  # [E, 2I, H]
+    tensors = {name: tensor for chunk in captured for name, tensor in chunk}
+    torch.testing.assert_close(tensors[f"layers.3.mlp.experts.{gids[0]}.gate_proj.weight"], w13_data[gids[0], :2])
 
 
 @pytest.fixture()
@@ -265,55 +283,83 @@ def test_ep_group_aligned_layout_streams_all_local_experts(gloo_world, expert_st
 
 
 def test_uncovered_rank_joins_expert_stream_without_engine(gloo_world, monkeypatch):
-    """A rank colocated with a GenRM engine resolves the expert stream, not an
-    error.
+    """A rank colocated with a GenRM engine runs the expert stream, not an
+    error, and submits nothing.
 
     GenRM split bundles (rollout + genrm GPUs sum to the actor budget) leave
     training ranks without any colocated rollout engine. The expert stream's
-    gathers are mesh-wide collectives, so such a rank must still take the
-    covered ranks' branch and only skip submission. Regression: it used to
-    raise "per-expert sync cannot cover the engines: rollout engines are not
-    colocated for IPC weight sync" and kill the job at the first weight sync.
+    gathers are mesh-wide collectives, so such a rank must still walk the
+    covered ranks' branch — resolve the negotiated mode and stream chunks that
+    are then discarded instead of submitted. Regression: it used to raise "per-
+    expert sync cannot cover the engines: rollout engines are not colocated for
+    IPC weight sync" and kill the job at the first weight sync.
     """
     monkeypatch.setattr(wu, "get_gloo_group", lambda: dist.group.WORLD)
+    captured = _capture_engine_stream(monkeypatch)
     updater = wu.FSDPTurboUpdateWeight(_updater_args(), _expert_model())
 
     assert updater._resolve_expert_sync_mode() is True
-    # Single-rank world: no covered rank is infeasible, so the uncovered rank
-    # joins the EFS-dim branch instead of the dummy full-coverage partition.
-    assert updater._expert_partition is None
+    num_chunks = updater._sync_local_expert_chunks(torch.device("cpu"), 10**9)
+
+    names = [name for chunk in captured for name, _ in chunk]
+    gids = set(_streamed_gids(captured))
+    assert num_chunks > 0
+    assert len(names) == 24  # 8 experts x (gate, up, down)
+    assert gids == set(range(8))
+    _assert_first_value(captured, 8)
 
 
-def _resolve_stream_worker(local_rank, num_experts, rendezvous, expected):
-    """Resolve the expert sync mode on one rank of a 3-rank GenRM split bundle.
+def _resolve_stream_worker(local_rank, num_experts, rendezvous, expected, engine_ep=2):
+    """Resolve and run the expert stream on one rank of a 3-rank GenRM split
+    bundle.
 
     One rollout engine covers the first two GPU slots (gather group of 2); the
     remaining slot hosts a GenRM engine, so its rank stays uncovered. The EP
-    group spans all three ranks (full-coverage territory for the negotiation).
+    group spans all three ranks, so the covered ranks negotiate the full-
+    coverage partition and the uncovered rank joins the same collectives; the
+    engine's resolved expert parallelism decides which block each rank streams.
     """
     dist.init_process_group(backend="gloo", init_method=rendezvous, rank=local_rank, world_size=3)
     try:
         wu.get_gloo_group = lambda: dist.group.WORLD
+        wu._query_engine_layouts = lambda engines, group: [_engine_layout(engine_ep, tp=2)]
+        captured = _capture_engine_stream()
         mesh = DeviceMesh("cpu", [0, 1, 2])
         updater = wu.FSDPTurboUpdateWeight(_updater_args(), _expert_model_on_mesh(mesh, num_experts))
         ipc_group = dist.new_group(ranks=[0, 1], backend="gloo")
         if local_rank < 2:
             updater._ipc_gather_group = ipc_group
+            updater._ipc_engine_index = 0
         if expected == "raises":
             with pytest.raises(ValueError, match="divide"):
                 updater._resolve_expert_sync_mode()
             return
         assert updater._resolve_expert_sync_mode() is True
-        if local_rank < 2:
-            assert updater._expert_partition == (local_rank, 2)
+        # Run the negotiated stream end to end: covered and uncovered ranks
+        # must agree on the same mesh-wide full_tensor() collectives or the
+        # gather deadlocks.
+        num_chunks = updater._sync_local_expert_chunks(torch.device("cpu"), 10**9)
+        gids = _streamed_gids(captured)
+        assert num_chunks > 0
+        if engine_ep == 1:
+            # TP-only engine: every worker holds a slice of all experts, so
+            # every rank streams the full set.
+            assert gids == list(range(num_experts))
+        elif local_rank < 2:
+            # The engine shards experts across the gather group: each covered
+            # rank streams its slot's contiguous expert block.
+            assert gids == list(range(3 * local_rank, 3 * local_rank + 3))
         else:
-            assert updater._expert_partition == (0, 1)
+            # Uncovered rank: dummy partition streams everything; all rows
+            # are discarded at submission.
+            assert gids == list(range(num_experts))
+        _assert_first_value(captured, num_experts)
     finally:
         dist.destroy_process_group()
 
 
-def test_genrm_split_negotiation_partitions_covered_and_uncovered_ranks(tmp_path):
-    """A 3-rank GenRM split bundle negotiates the full-coverage partition.
+def test_genrm_split_streams_the_negotiated_expert_partition(tmp_path):
+    """A 3-rank GenRM split bundle streams the full-coverage partition.
 
     The EP group (all 3 ranks) does not match the engine gather group (2
     ranks), so the stream takes full coverage: covered ranks stream their
@@ -322,14 +368,14 @@ def test_genrm_split_negotiation_partitions_covered_and_uncovered_ranks(tmp_path
     """
     mp.spawn(
         _resolve_stream_worker,
-        args=(6, (tmp_path / "split-auto").as_uri(), "streams"),
+        args=(6, (tmp_path / "split-ep2").as_uri(), "streams"),
         nprocs=3,
         join=True,
     )
 
 
 def test_genrm_split_uneven_expert_count_raises_on_every_rank(tmp_path):
-    """3 experts over a 2-rank gather group fail divisibility everywhere at
+    """3 experts over 2 engine expert shards fail divisibility everywhere at
     once.
 
     Only the covered ranks can detect the mismatch, but the negotiated verdict
@@ -343,3 +389,89 @@ def test_genrm_split_uneven_expert_count_raises_on_every_rank(tmp_path):
         nprocs=3,
         join=True,
     )
+
+
+def test_engine_tp_only_layout_streams_every_expert_to_every_slot(tmp_path):
+    """A TP-only engine (ep_size=1, the SGLang default) gets the full set from
+    every rank.
+
+    Every worker holds a TP slice of all experts, so one rank's EFS-gathered
+    block covers only a fraction of each worker's parameters; the stream must
+    widen to the full set on every rank — covered and uncovered alike — or the
+    stale majority would silently keep checkpoint-initial weights.
+    """
+    mp.spawn(
+        _resolve_stream_worker,
+        args=(6, (tmp_path / "split-tp-only").as_uri(), "streams", 1),
+        nprocs=3,
+        join=True,
+    )
+
+
+def _aligned_worker(local_rank, num_experts, rendezvous, engine_ep):
+    """Resolve and run the expert stream on one of two ranks whose EP group
+    equals the engine gather group."""
+    dist.init_process_group(backend="gloo", init_method=rendezvous, rank=local_rank, world_size=2)
+    try:
+        wu.get_gloo_group = lambda: dist.group.WORLD
+        wu._query_engine_layouts = lambda engines, group: [_engine_layout(engine_ep, tp=2)]
+        captured = _capture_engine_stream()
+        mesh = DeviceMesh("cpu", [0, 1])
+        updater = wu.FSDPTurboUpdateWeight(_updater_args(), _expert_model_on_mesh(mesh, num_experts))
+        updater._ipc_gather_group = dist.group.WORLD
+        updater._ipc_engine_index = 0
+        assert updater._resolve_expert_sync_mode() is True
+        num_chunks = updater._sync_local_expert_chunks(torch.device("cpu"), 10**9)
+        gids = _streamed_gids(captured)
+        assert num_chunks > 0
+        if engine_ep == 2:
+            # The engine shards experts across the whole gather group: the
+            # EFS gather delivers each rank's own EP group once.
+            assert gids == [3 * local_rank + i for i in range(3)]
+        else:
+            # TP-only engine: the EFS blocks cannot cover the workers, so
+            # both ranks fall back to the full set.
+            assert gids == list(range(num_experts))
+        _assert_first_value(captured, num_experts)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ep_group_aligned_engine_sharding_keeps_local_expert_stream(tmp_path):
+    """ep_size == group_size keeps the EFS-gather stream end to end."""
+    mp.spawn(
+        _aligned_worker,
+        args=(6, (tmp_path / "aligned-ep").as_uri(), 2),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_ep_group_aligned_tp_only_engine_falls_back_to_full_coverage(tmp_path):
+    """An aligned EP group with a TP-only engine (ep_size=1) streams the full
+    set from both ranks."""
+    mp.spawn(
+        _aligned_worker,
+        args=(6, (tmp_path / "aligned-tp-only").as_uri(), 1),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_non_static_engine_layout_is_rejected(gloo_world, monkeypatch):
+    """A non-static resolved layout (e.g. EPLB) is rejected before streaming.
+
+    EPLB remaps physical experts at runtime, so the static slot-to-block
+    mapping the partition relies on no longer holds; the failure must raise on
+    every rank instead of silently streaming experts to the wrong workers.
+    """
+    monkeypatch.setattr(wu, "get_gloo_group", lambda: dist.group.WORLD)
+    monkeypatch.setattr(
+        wu, "_query_engine_layouts", lambda engines, group: [_engine_layout(1, tp=1, enable_eplb=True)]
+    )
+    updater = wu.FSDPTurboUpdateWeight(_updater_args(), _expert_model())
+    updater._ipc_gather_group = dist.group.WORLD
+    updater._ipc_engine_index = 0
+
+    with pytest.raises(ValueError, match="static engine expert layout"):
+        updater._resolve_expert_sync_mode()

@@ -15,22 +15,26 @@ storage, so only per-rank streams keep device IPC.
 Fused expert tensors always take the per-expert stream: experts are streamed
 as HF per-expert names — never fused-name full-tensor chunks, whose engine
 load path was never validated — and SGLang's stock MoE loaders filter them per
-engine slot. When an engine's IPC gather group coincides with one EP group,
-only the EFS-dim shards are gathered and each rank streams its EP group's
-experts, so every engine receives the union of its gather ranks' experts.
-Otherwise (e.g. EP=256 while one engine's gather group holds 16 ranks) the
-stream switches to full coverage: each rank materializes the whole expert
-tensor and streams the contiguous expert block whose index equals its gather
-rank (``gid // (num_experts // gather_group_size) == group_rank``). The
-engine's per-expert update path hands slot *i* to engine worker *i* and
+engine slot. The engines' resolved expert layout (including ``--sglang-config``
+overrides) is queried once per connection. When an engine's IPC gather group
+coincides with one EP group and the engine shards experts across that whole
+group, only the EFS-dim shards are gathered and each rank streams its EP
+group's experts, so every engine receives the union of its gather ranks'
+experts. Otherwise (e.g. EP=256 while one engine's gather group holds 16
+ranks, or a TP-only engine with the default ``ep_size=1``) the stream
+switches to full coverage: each rank materializes the whole expert tensor
+and streams the contiguous expert block its engine slot maps to
+(``[block_id * E / ep, (block_id + 1) * E / ep)`` with
+``block_id = group_rank // (group_size // ep)`` for an engine expert
+parallelism of ``ep``). SGLang orders worker slots as [MoE DP, EP, MoE TP],
+and the per-expert update path hands slot *i* to engine worker *i* and
 applies only that worker's own contiguous EP block, so a strided assignment
-would be silently dropped (EP16-vs-EP256 A/B, 2026-12-16: identical 70 IPC
-chunks per sync, strided layout still diverged while the contiguous EP16
-layout stayed flat). The blocks still cover every global expert exactly once
-per engine. Ranks without a colocated rollout engine (GenRM split bundles:
-rollout + genrm GPUs sum to the actor budget) join the covered ranks' expert
-branch for its mesh-wide collectives under a dummy partition and submit
-nothing.
+would be silently dropped and a worker sharing its EP block with MoE TP
+peers needs the same block replicated across that sub-group. The blocks
+still cover every global expert exactly once per engine. Ranks without a
+colocated rollout engine (GenRM split bundles: rollout + genrm GPUs sum to
+the actor budget) join the covered ranks' expert branch for its mesh-wide
+collectives under a dummy partition and submit nothing.
 """
 
 from __future__ import annotations
@@ -128,17 +132,16 @@ def _wait_engine_memory_settle(timeout_s: float, poll_s: float = 0.5) -> float:
     chunk submit; rank 0's first-chunk serialize already overlapped most of the
     window. Returns the seconds waited.
     """
-    mem_get_info = getattr(device_module, "mem_get_info", None)
-    if timeout_s <= 0 or not callable(mem_get_info):
+    if timeout_s <= 0:
         return 0.0
     dev = device_module.current_device()
-    prev_free = mem_get_info(dev)[0]
+    prev_free = device_module.mem_get_info(dev)[0]
     waited = 0.0
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         time.sleep(poll_s)
         waited += poll_s
-        free = mem_get_info(dev)[0]
+        free = device_module.mem_get_info(dev)[0]
         if abs(free - prev_free) <= _SETTLE_SLACK_BYTES:
             break
         prev_free = free
@@ -270,6 +273,45 @@ def _unshard_expert_group(tensor: DTensor) -> torch.Tensor:
     return tensor.redistribute(placements=placements).to_local()
 
 
+def _query_engine_layouts(engines: Sequence[ActorHandle], group) -> list[dict]:
+    """Fetch every engine's resolved expert layout, including overrides.
+
+    The expert stream's coverage depends on the engines' effective expert
+    parallelism and placement, which ``--sglang-config`` YAML can rewrite after
+    the CLI mirror; ``args.sglang_ep_size`` alone cannot confirm them. One rank
+    queries every engine through the same ``server_info``-backed RPC the
+    megatron expert-routing path uses, and the verdict (layouts or the failure)
+    is broadcast so every rank decides identically.
+    """
+    if not engines:
+        return []
+    status: list[Any] = [None]
+    if dist.get_rank(group=group) == 0:
+        try:
+            status[0] = (ray.get([engine.get_expert_weight_sync_layout.remote() for engine in engines]), None)
+        except Exception as error:
+            status[0] = ([], f"{type(error).__name__}: {error}")
+    dist.broadcast_object_list(status, src=0, group=group)
+    layouts, error = status[0]
+    if error is not None:
+        raise RuntimeError(f"failed to query the rollout engines' expert layout: {error}")
+    return layouts
+
+
+def _engine_layout_is_static(config: dict) -> bool:
+    """Whether the engine's resolved expert layout keeps the stock static
+    expert-to-worker mapping the per-expert stream relies on."""
+    return not (
+        config.get("pp_size") not in (None, 1)
+        or int(config.get("moe_dp_size") or 1) != 1
+        or config.get("enable_eplb")
+        or config.get("ep_num_redundant_experts")
+        or config.get("init_expert_location") not in (None, "trivial")
+        or config.get("ep_join_mode")
+        or config.get("elastic_ep_backend")
+    )
+
+
 def _serialize_payload(tensor_data: dict) -> str:
     """Serialize a bucket, using /dev/shm names for CPU shared memory.
 
@@ -385,15 +427,16 @@ def _iter_local_expert_chunks(
     with one EP group — only the EFS-dim shards are gathered
     (``_unshard_expert_group``), each rank materializes its EP group's experts,
     and every engine receives the union of its gather ranks' experts. With
-    ``expert_partition`` set to ``(group_rank, group_size)`` — the EP group
-    spans more ranks than one engine's gather group, e.g. EP=256 over 16 ranks
-    per engine — every rank materializes the whole expert tensor through
-    ``full_tensor()`` and streams the contiguous expert block
-    ``[group_rank * block, (group_rank + 1) * block)`` with
-    ``block = num_experts // group_size``, so slot *i* carries exactly the
-    experts engine worker *i* owns and the gather group covers every global
-    expert exactly once. Views share the gathered buffer's storage; the bucket
-    flattening copies them out. The stream's peak resident weight memory is the
+    ``expert_partition`` set to ``(block_id, ep)`` — the engine does not shard
+    experts across the whole gather group — every rank materializes the whole
+    expert tensor through ``full_tensor()`` and streams the contiguous expert
+    block ``[block_id * E / ep, (block_id + 1) * E / ep)``; the caller
+    resolves ``block_id`` from the gather rank (``group_rank // moe_tp`` with
+    ``moe_tp = group_size // ep``) so every worker receives exactly the
+    experts its own ``moe_ep_rank`` owns, replicated across its MoE TP peers,
+    and ``ep == 1`` degenerates to every rank streaming the full set. Views
+    share the gathered buffer's storage; the bucket flattening copies them
+    out. The stream's peak resident weight memory is the
     larger of one materialized expert tensor and bucket_bytes.
     ``redistribute``/``full_tensor`` are collective, so every rank must walk
     parameters in the same deterministic order and take the same branch.
@@ -427,25 +470,24 @@ def _iter_local_expert_chunks(
             gathered = _unshard_expert_group(tensor).contiguous()
             expert_rows = ((info.gid_start + expert, expert) for expert in range(info.num_local))
         else:
-            # Full-coverage mode: the EP group spans ranks beyond this
-            # engine's gather group, so this rank's local experts alone
-            # cannot cover its engine. Materialize every expert and keep
-            # the contiguous block indexed by this gather rank: the engine's
-            # per-expert update path hands slot i to engine worker i and
-            # applies only that worker's own contiguous EP block, so the
-            # blocks must tile the expert dim in engine worker order — a
-            # strided assignment would be silently dropped (EP16-vs-EP256
-            # A/B, 2026-12-16).
-            group_rank, group_size = expert_partition
+            # Full-coverage mode: this engine's workers do not each own a
+            # distinct EP shard of the whole gather group, so this rank's
+            # local experts alone cannot cover its engine. Materialize every
+            # expert and keep the contiguous block the caller indexed by
+            # engine slot: the engine's per-expert update path hands slot i to
+            # engine worker i and applies only that worker's own contiguous
+            # EP block, so the blocks must tile the expert dim in worker
+            # order — a strided assignment would be silently dropped.
+            block_id, ep_parts = expert_partition
             num_experts = tensor.shape[0]
-            if num_experts % group_size:
+            if num_experts % ep_parts:
                 raise ValueError(
                     f"per-expert full coverage needs the expert count {num_experts} to divide "
-                    f"evenly across the {group_size} gather ranks of each engine: {name}"
+                    f"evenly across the {ep_parts} expert shards of each engine: {name}"
                 )
-            block = num_experts // group_size
+            block = num_experts // ep_parts
             gathered = tensor.full_tensor().contiguous()
-            start = group_rank * block
+            start = block_id * block
             expert_rows = ((gid, gid) for gid in range(start, start + block))
         # Layout contract: fused gate_up_proj is [E, 2I, H] with [gate; up]
         # concatenated along dim 1 (not interleaved); FSDPTurbo's fused
@@ -561,6 +603,7 @@ class FSDPTurboUpdateWeight:
         self._ipc_group_ranks: tuple[tuple[int, ...], ...] | None = None
         self._ipc_gather_src: int | None = None
         self._ipc_engine: ActorHandle | None = None
+        self._ipc_engine_index: int | None = None
         self.rollout_engines: list[ActorHandle] = []
         self._expert_sync_mode_local: bool | None = None
         self._expert_partition: tuple[int, int] | None = None
@@ -628,6 +671,7 @@ class FSDPTurboUpdateWeight:
             end = start + engine_gpu_counts[index]
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
+                self._ipc_engine_index = index
                 self._ple_tp_size = engine_gpu_counts[index] // self.args.sglang_pp_size
         self._expert_sync_mode_local = None
         self._expert_partition = None
@@ -679,14 +723,22 @@ class FSDPTurboUpdateWeight:
 
         The per-expert stream carries experts under HF per-expert names, and
         engines keep their own local experts through SGLang's stock per-expert
-        filter. Coverage depends on how EP groups map onto the engine IPC
-        gather groups: when a rank's gather group coincides with its EP group
-        (``_expert_local_geometry``), each rank streams only its EFS-gathered
-        EP group and every engine receives the union of its gather ranks'
-        experts; otherwise (e.g. EP=256 while one engine's gather group holds
-        16 ranks) the stream switches to full coverage and each rank streams
-        the contiguous expert block indexed by its gather rank, so slot *i*
-        carries exactly the experts engine worker *i* owns.
+        filter. Coverage depends on how the training EP groups map onto the
+        engine IPC gather groups *and* on each engine's resolved expert
+        parallelism (``_query_engine_layouts``; SGLang defaults to
+        ``ep_size=1``, where every worker holds a TP slice of all experts):
+        when a rank's gather group coincides with its EP group and the engine
+        shards experts across that whole group, each rank streams only its
+        EFS-gathered EP group and every engine receives the union of its
+        gather ranks' experts. Otherwise the stream switches to full
+        coverage: each rank streams the contiguous expert block its engine
+        slot maps to — ``block_id = group_rank // moe_tp`` with
+        ``moe_tp = group_size // ep`` — so ranks of one MoE TP sub-group
+        replicate the block their shared ``moe_ep_rank`` owns, and
+        ``ep_size=1`` degenerates to every rank streaming the full set.
+        Non-static layouts (EPLB, redundant experts, a non-trivial
+        ``init_expert_location``, elastic EP, pipeline or MoE data
+        parallelism) break the static slot-to-block mapping and are rejected.
         Ranks without a colocated rollout engine (GenRM split bundles) can
         neither stream to nor cover an engine, but the expert stream's
         ``full_tensor``/``_unshard_expert_group`` gathers are mesh-wide
@@ -694,14 +746,13 @@ class FSDPTurboUpdateWeight:
         dummy ``(0, 1)`` partition under full coverage — while submitting
         nothing (``_prepare_chunk_for_engine`` returns empty without a
         group). They impose no coverage constraint on the negotiation.
-        The negotiation carries a two-bit verdict over the world group ([0]
-        the coverage constraint, [1] full-coverage divisibility) — the EFS
-        gather and ``full_tensor`` are different collectives, so the expert
-        stream must stay rank-consistent or its collectives diverge — so that
-        any failing rank, an expert count not dividing an engine's gather
-        group for full coverage, raises on every rank at once: a rank raising
-        alone would leave the others waiting forever in the next mesh-wide
-        collective.
+        The negotiation carries a three-bit verdict over the world group ([0]
+        the coverage constraint, [1] full-coverage divisibility, [2] layout
+        staticity) — the EFS gather and ``full_tensor`` are different
+        collectives, so the expert stream must stay rank-consistent or its
+        collectives diverge — so that any failing rank raises on every rank at
+        once: a rank raising alone would leave the others waiting forever in
+        the next mesh-wide collective.
         Fused-name full-tensor expert sync (``full``) is not supported: the
         engine-side fused-name load path was never validated.
 
@@ -721,6 +772,7 @@ class FSDPTurboUpdateWeight:
         has_expert_stream = expert_param is not None
         uncovered = self._ipc_gather_group is None
         if has_expert_stream:
+            layouts = _query_engine_layouts(self.rollout_engines, get_gloo_group())
             feasible, reason = _expert_local_geometry(expert_param, self._ipc_gather_group)
             if uncovered:
                 # GenRM split bundles: this rank's GPU slot hosts a reward
@@ -731,32 +783,64 @@ class FSDPTurboUpdateWeight:
                 # negotiated coverage.
                 feasible = True
                 reason = "no colocated rollout engine (GenRM split bundles); collectives only"
-            # Rank-local full-coverage validity. A covered rank whose expert
-            # count does not divide its engine's gather group cannot take the
-            # partitioned stream; a locally feasible rank always divides its
-            # group (the gather group then equals its EP group and the expert
-            # count divides the EP size), so the check never fires spuriously.
-            group_size = None
+            # Rank-local full-coverage validity: the engine's expert count
+            # must divide its expert parallelism, and that parallelism must
+            # span the gather group (an integer MoE TP sub-group per expert
+            # shard). A locally feasible rank always divides its group (the
+            # gather group then equals its EP group and the engine shards
+            # experts across it), so the check never fires spuriously.
+            group_size = 0
+            moe_tp = 0
+            engine_ep = 0
             partition_ok = 1
+            static_ok = 1
             if not uncovered:
+                config: dict = (
+                    layouts[self._ipc_engine_index]
+                    if self._ipc_engine_index is not None and self._ipc_engine_index < len(layouts)
+                    else {}
+                )
                 group_size = dist.get_world_size(group=self._ipc_gather_group)
-                if expert_param.shape[0] % group_size:
+                engine_ep = int(config.get("ep_size") or 1)
+                tp_size = int(config.get("tp_size") or 1)
+                if tp_size != group_size:
+                    static_ok = 0
+                    reason = f"the engine's TP size {tp_size} does not match its {group_size}-rank gather group"
+                elif not _engine_layout_is_static(config):
+                    static_ok = 0
+                    reason = "the engine's expert layout is not static (EPLB, redundant experts, a non-trivial init_expert_location, elastic EP, pipeline or MoE data parallel > 1)"
+                moe_tp = group_size // engine_ep if engine_ep and group_size % engine_ep == 0 else 0
+                if not moe_tp or expert_param.shape[0] % engine_ep:
                     partition_ok = 0
-            # Negotiate both bits on every rank: a failing rank must raise
-            # everywhere at once — ranks that raised alone would leave the
-            # rest waiting forever in the next mesh-wide collective.
-            flags = torch.tensor([int(feasible), partition_ok], dtype=torch.int64)
+            if feasible and not uncovered and moe_tp != 1:
+                # The EFS gather delivers each rank's EP-group experts to one
+                # engine slot; that covers every worker only when the engine
+                # shards experts across the whole gather group.
+                feasible = False
+                reason = (
+                    f"the engine's expert parallel size {engine_ep} does not span its {group_size}-rank "
+                    "gather group, so the per-rank EFS blocks cannot cover the engine workers"
+                )
+            # Negotiate all three bits on every rank: a failing rank must
+            # raise everywhere at once — ranks that raised alone would leave
+            # the rest waiting forever in the next mesh-wide collective.
+            flags = torch.tensor([int(feasible), partition_ok, static_ok], dtype=torch.int64)
             dist.all_reduce(flags, op=dist.ReduceOp.MIN, group=get_gloo_group())
+            if not flags[2].item():
+                raise ValueError(
+                    "fsdp_turbo per-expert sync requires a static engine expert layout; "
+                    + (reason if not static_ok else "a non-static layout was detected on another rank")
+                )
             feasible = bool(flags[0].item())
             if not flags[1].item():
                 if partition_ok == 0:
                     raise ValueError(
                         f"per-expert full coverage needs the expert count {expert_param.shape[0]} to divide "
-                        f"evenly across the {group_size} gather ranks of each engine: {reason}"
+                        f"evenly across the {engine_ep} expert shards of each engine: {reason}"
                     )
                 raise ValueError(
                     "per-expert full coverage needs the expert count to divide evenly across "
-                    "the gather ranks of some engine; failing on another covered rank"
+                    "the expert shards of some engine; failing on another covered rank"
                 )
             if not feasible:
                 if uncovered:
@@ -764,9 +848,13 @@ class FSDPTurboUpdateWeight:
                     # as the covered ranks; every streamed row is discarded.
                     partition = (0, 1)
                 else:
+                    # SGLang orders slots as [MoE DP, EP, MoE TP]: ranks of the
+                    # same moe_tp sub-group replicate the contiguous block their
+                    # shared moe_ep_rank owns, so every worker receives exactly
+                    # its own experts.
                     partition = (
-                        dist.get_rank(group=self._ipc_gather_group),
-                        group_size,
+                        dist.get_rank(group=self._ipc_gather_group) // moe_tp,
+                        engine_ep,
                     )
         self._expert_sync_mode_local = has_expert_stream
         self._expert_partition = partition
@@ -777,7 +865,7 @@ class FSDPTurboUpdateWeight:
                 detail = "per-expert stream with EFS-dim gather"
             else:
                 detail = (
-                    "per-expert stream with full-coverage partition: each gather rank streams "
+                    "per-expert stream with full-coverage partition: each moe_tp sub-group streams "
                     f"the contiguous expert block matching its engine slot ({reason})"
                 )
             logger.info(f"[fsdp_turbo] expert sync mode: {detail}")
@@ -928,7 +1016,7 @@ class FSDPTurboUpdateWeight:
             reset_peak = getattr(device_module, "reset_peak_memory_stats", None)
             if callable(reset_peak):
                 reset_peak(device)
-        buffer_size_bytes = int(getattr(self.args, "update_weight_buffer_size", 1024**3) or (1024**3))
+        buffer_size_bytes = int(self.args.update_weight_buffer_size or (1024**3))
         dense_bucket_bytes = (
             min(buffer_size_bytes, _DENSE_BUCKET_CAP_MB * 1024**2) if _DENSE_BUCKET_CAP_MB > 0 else buffer_size_bytes
         )
