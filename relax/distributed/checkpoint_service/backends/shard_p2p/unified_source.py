@@ -299,7 +299,7 @@ def _collect_direct_sources_core(
     if use_fsdp:
         return source_regions, megatron_to_logical, candidate_specs, source_tensors
 
-    from relax.backends.megatron.weight_update.qwen_ple_filter import QWEN_PLE_TABLE_PATTERN
+    from relax.backends.megatron.weight_update.qwen_ple_filter import is_qwen_ple_table
 
     try:
         from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
@@ -356,7 +356,7 @@ def _collect_direct_sources_core(
                 _register_items(info_name, value, items)
             continue
 
-        if re.search(QWEN_PLE_TABLE_PATTERN, info_name):
+        if is_qwen_ple_table(info_name):
             continue
         if expected_shape is not None and tuple(value.shape) != expected_shape:
             continue
@@ -933,12 +933,12 @@ class UnifiedMegatronSource:
 
         from relax.backends.megatron.weight_update.common import all_gather_param, all_gather_params_async
         from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
-            _QWEN4EXP_PLE_TABLE_SUFFIX,
             _broadcast_converted_bucket,
             _chunk_with_mla_pairing,
             _load_to_gpu,
             _pp_broadcast,
         )
+        from relax.backends.megatron.weight_update.qwen_ple_filter import is_qwen_ple_table
 
         converter = self.iterator._bridge_converter
         converter.broadcast_and_apply_configs()
@@ -1021,7 +1021,7 @@ class UnifiedMegatronSource:
                 non_ple_pairs = [
                     (info, param)
                     for info, param in zip(cur_infos, params, strict=True)
-                    if not info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX)
+                    if not is_qwen_ple_table(info.name)
                 ]
                 gathered_iter = (
                     iter(all_gather_params_async(non_ple_pairs, gdn_split_sizes=split_sizes_map))
@@ -1029,7 +1029,7 @@ class UnifiedMegatronSource:
                     else iter(())
                 )
                 for info, param in zip(cur_infos, params, strict=True):
-                    if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX):
+                    if is_qwen_ple_table(info.name):
                         # Mirror native Bridge: assemble one HF PLE shard per TP
                         # collective instead of materializing the full n-gram table.
                         for converted in converter.iter_ple_shards(info.name, param):
@@ -1044,7 +1044,7 @@ class UnifiedMegatronSource:
                 del params, non_ple_pairs, gathered_iter
 
             for info in non_expert_infos:
-                est_bytes = info.size if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX) else info.size * tp_size
+                est_bytes = info.size if is_qwen_ple_table(info.name) else info.size * tp_size
                 if batch and batch_bytes + est_bytes > chunk_bytes:
                     yield from _flush(batch)
                     batch = []

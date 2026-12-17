@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# ruff: noqa: I001  (megatron_adaptor must be imported before megatron.core)
 
 import json
 import logging
@@ -17,14 +16,6 @@ from typing import Any, List
 import ray
 import torch
 import torch.distributed as dist
-
-
-try:
-    # Installs the NPU stand-ins; must run before a config Namespace is unpickled.
-    import megatron_adaptor  # noqa
-except ImportError:
-    pass
-
 from megatron.core import mpu
 from tensordict import TensorDict
 from transformers import AutoTokenizer
