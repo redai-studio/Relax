@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -9,9 +10,10 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from relax.backends.fsdp_turbo import checkpoint
 from relax.backends.fsdp_turbo.deepseek_v41 import forward_nll
 from relax.backends.fsdp_turbo.deepseek_v41_weights import Checkpoint
-from relax.backends.fsdp_turbo.model_utils import sft_microbatch_loss, sft_microbatch_nll_stats
+from relax.backends.fsdp_turbo.model_utils import build_turbo_model, sft_microbatch_loss, sft_microbatch_nll_stats
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, validate_turbo_config
 
 
@@ -21,13 +23,71 @@ def test_turbo_kv_partners_share_one_sampler_slot() -> None:
     assert get_turbo_dp_size(args) == 4
 
     config = SimpleNamespace(
-        distributed=SimpleNamespace(**layout), memory=SimpleNamespace(chunk_loss=True), model=SimpleNamespace()
+        distributed=SimpleNamespace(**layout),
+        memory=SimpleNamespace(chunk_loss=True),
+        model=SimpleNamespace(engram_storage_backend="host_offload"),
     )
     validate_turbo_config(config, allow_cp=True, native_kv_cp=True)
     with pytest.raises(ValueError, match="SFT"):
         validate_turbo_config(config, native_kv_cp=True)
     with pytest.raises(ValueError, match="Ulysses"):
         validate_turbo_config(config, allow_cp=True, native_cp=True)
+    config.model.engram_storage_backend = "elastic_buffer"
+    with pytest.raises(ValueError, match="host_offload"):
+        validate_turbo_config(config, allow_cp=True, native_kv_cp=True)
+
+
+@pytest.mark.parametrize(("size", "data"), [(16, None), (None, ["val", "data.jsonl"])])
+def test_deepseek_v41_rejects_kv_cp_eval_before_model_construction(size: int | None, data: list[str] | None) -> None:
+    args = SimpleNamespace(loss_type="sft", eval_interval=1, eval_size=size, eval_prompt_data=data)
+    config = SimpleNamespace(
+        distributed=SimpleNamespace(kv_allgather_parallel_size=2),
+        model=SimpleNamespace(engram_storage_backend="host_offload"),
+    )
+    with pytest.raises(ValueError, match="--eval-interval"):
+        build_turbo_model(args, config, SimpleNamespace(model_type="deepseek_v41"))
+
+
+def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(checkpoint, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(checkpoint, "_checkpoint_write_phase", nullcontext)
+    model = torch.nn.Module()
+    model.tables = torch.nn.ModuleList([torch.nn.Embedding(2, 2), torch.nn.Embedding(2, 2)])
+    model.proj = torch.nn.Linear(2, 1)
+    # FSDPTurbo marks owner-local CPU weights after VP sharding.
+    for table in model.tables:
+        table.weight.requires_grad_(False)
+        table.weight._engram_host_offload = True
+    param_ids = [id(p) for p in model.parameters()]
+    old = torch.optim.AdamW(model.parameters(), lr=0.01)
+    model.proj(torch.ones(1, 2)).sum().backward()
+    old.step()
+    old.zero_grad()
+    expected = model.proj.weight.detach().clone()
+    checkpoint._save_dcp(str(tmp_path), model, old, 4)
+    assert [id(p) for p in old.param_groups[0]["params"]] == param_ids
+    with torch.no_grad():
+        # Resume with a different VP owner. Its freshly loaded HF rows must survive the DCP restore.
+        for i, table in enumerate(model.tables):
+            table.weight.fill_(7 + i)
+        model.proj.weight.zero_()
+    new = torch.optim.AdamW(model.parameters(), lr=0.03)
+    assert checkpoint._load_dcp(str(tmp_path), model, new) == 5
+    for i, table in enumerate(model.tables):
+        torch.testing.assert_close(table.weight, torch.full_like(table.weight, 7 + i))
+    torch.testing.assert_close(model.proj.weight, expected)
+    torch.testing.assert_close(new.state[model.proj.weight], old.state[model.proj.weight])
+    assert [id(p) for p in new.param_groups[0]["params"]] == param_ids
+    assert new.param_groups[0]["lr"] == 0.01
+
+
+def test_deepseek_v41_rejects_resume_with_trainable_engram() -> None:
+    model = torch.nn.Embedding(2, 2)
+    model.weight._engram_host_offload = True
+    with pytest.raises(ValueError, match="freeze-params"):
+        checkpoint.validate_engram_checkpoint(SimpleNamespace(load="step", save=None), model)
 
 
 class _NativeHead(torch.nn.Module):

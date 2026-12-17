@@ -4,7 +4,7 @@
 set -euo pipefail
 
 RELAX_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
-TURBO_CONFIG="${TURBO_CONFIG:-$RELAX_ROOT/configs/turbo_config/deepseek_v41_flash.yaml}"
+TURBO_CONFIG="${TURBO_CONFIG:-$RELAX_ROOT/configs/turbo_config/deepseek_v41_flash_4l.yaml}"
 : "${FSDP_TURBO_ROOT:?Set FSDP_TURBO_ROOT to the patched FSDPTurbo checkout}"
 : "${HF_CHECKPOINT:?Set HF_CHECKPOINT to the composite DeepSeek V4.1 Flash checkpoint}"
 : "${DATA_PATH:?Set DATA_PATH to a multimodal SFT JSONL or Parquet file}"

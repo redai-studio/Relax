@@ -96,7 +96,7 @@ def build_model(checkpoint: str, tokenizer: Any, config: Any, dtype: torch.dtype
     model = build_deepseek_v41_model(
         model_args=ModelArgs(**options, max_seq_len=config.data.max_seq_length, enable_long_sequence_chunking=True),
         tokenizer=tokenizer,
-        engram_storage_backend="host_offload",
+        engram_storage_backend=config.model.engram_storage_backend,
         ops={k: v for k, v in asdict(config.ops).items() if v is not None},
         head_compute_dtype=config.model.head_compute_dtype,
         chunk_loss=config.memory.chunk_loss,

@@ -30,4 +30,10 @@ DRY_RUN=1 bash "$script"
 RAY_NO_WAIT=1 bash "$script"
 ```
 
-The [plan](deepseek_v41_flash.yaml) uses FSDP 32, EP 32, KV context parallelism 2 and vocabulary parallelism 16. Each pair of KV ranks consumes one sample, giving 16 distinct samples per optimizer step. The script runs 14 steps by default with a sequence limit of 8192 and a microbatch of one. Set `NUM_STEPS` to change the run length. The cosine schedule spans 1000 steps independently of the smoke run length. BF16 forward computation uses FP32 master shards and fused AdamW on device. This plan targets the four-layer SFT run only.
+The [plan](deepseek_v41_flash_4l.yaml) uses FSDP 32, EP 32, KV context parallelism 2 and vocabulary parallelism 16. Each pair of KV ranks consumes one sample, giving 16 distinct samples per optimizer step. The script runs 14 steps by default with a sequence limit of 8192 and a microbatch of one. Set `NUM_STEPS` to change the run length. The cosine schedule spans 1000 steps independently of the smoke run length. BF16 forward computation uses FP32 master shards and fused AdamW on device. This plan targets the four-layer SFT run only.
+
+## Checkpointing and evaluation
+
+Keep `model.engram_storage_backend: host_offload` and the Engram embedding freeze rule. Use the default distributed checkpoint (DCP) format for `--save` and `--load`. On resume, each rank reads its frozen Engram rows from the original `--hf-checkpoint`, so keep that directory unchanged. Legacy HF checkpoints and HF export are unsupported.
+
+The pinned FSDPTurbo version supports KV-AllGather only during training. For periodic SFT evaluation with `--eval-interval`, use a plan with `kv_allgather_parallel_size: 1` and adjust the batch size for the new data parallel degree.

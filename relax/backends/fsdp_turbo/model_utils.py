@@ -1829,7 +1829,7 @@ def _is_deepseek_v4(hf_config) -> bool:
 
 def _is_deepseek_v41(hf_config: Any) -> bool:
     """V4.1 SFT requires the composite text and vision config."""
-    return getattr(hf_config, "model_type", None) == "deepseek_v41"
+    return hf_config.model_type == "deepseek_v41"
 
 
 def _apply_param_freeze(model: torch.nn.Module, args: Namespace) -> None:
@@ -2462,6 +2462,13 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
     validate_turbo_config(
         turbo_config, allow_cp=is_sft_mode(args), native_cp=is_qwen4_exp, native_kv_cp=is_deepseek_v41
     )
+    if (
+        is_deepseek_v41
+        and turbo_config.distributed.kv_allgather_parallel_size > 1
+        and args.eval_interval is not None
+        and (args.eval_size is not None or args.eval_prompt_data)
+    ):
+        raise ValueError("DeepSeek V4.1 KV-AllGather supports training only. Disable --eval-interval or use CP=1.")
 
     # MoonEP's NPU backend still uses this legacy accelerator API.
     if not hasattr(torch.accelerator, "current_device"):
@@ -2482,12 +2489,14 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
         torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
     if is_deepseek_v41:
+        from .checkpoint import validate_engram_checkpoint
         from .deepseek_v41 import build_model, forward_nll
         from .deepseek_v41_weights import load_weights
 
         model = build_model(args.hf_checkpoint, tokenizer, turbo_config, torch_dtype)
         _apply_param_freeze(model, args)
         turbo = FSDPTurbo(config=turbo_config, model=model)
+        validate_engram_checkpoint(args, turbo.model)
         load_weights(turbo.model, args.hf_checkpoint)
         turbo.forward_sft_nll = types.MethodType(forward_nll, turbo)
     elif is_qwen4_exp:
