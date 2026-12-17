@@ -117,6 +117,33 @@ def test_fused_logprob_entropy_handles_neg_inf_and_empty() -> None:
     assert elp.shape == (0, 1)
     assert eent is not None and eent.shape == (0,)
 
+    zero_vocab_logits = torch.empty((2, 0), dtype=torch.float32, requires_grad=True)
+    zlp, zent = fle.fused_vocab_parallel_logprob_entropy(
+        zero_vocab_logits, torch.zeros((2,), dtype=torch.long), process_group=None, with_entropy=True
+    )
+    assert zent is not None
+    assert torch.equal(zlp, torch.zeros((2, 1), dtype=torch.float32))
+    assert torch.equal(zent, torch.zeros((2,), dtype=torch.float32))
+
+    # First tile (block_v=1024) filled with bf16.min must not yield 0 * (-inf) = NaN.
+    extreme = torch.full((1, 1025), torch.finfo(torch.bfloat16).min, dtype=torch.bfloat16)
+    extreme[0, 1024] = 0.0
+    extreme.requires_grad_()
+    lp_e, ent_e = fle.fused_vocab_parallel_logprob_entropy(
+        extreme, torch.tensor([1024], dtype=torch.long), process_group=None, with_entropy=True, with_entropy_grad=True
+    )
+    assert ent_e is not None
+    assert torch.isfinite(lp_e).all() and ent_e.item() == 0.0
+    (lp_e.sum() + ent_e.sum()).backward()
+    assert extreme.grad is not None and torch.isfinite(extreme.grad).all()
+
+    # Out-of-range targets on world_size=1 match world_size>1 / _VocabParallelLogProbEntropy (-log_z).
+    oor_logits = torch.tensor([[10.0, 10.0]], dtype=torch.float32)
+    oor_lp, _ = fle.fused_vocab_parallel_logprob_entropy(
+        oor_logits, torch.tensor([5], dtype=torch.long), process_group=None, with_entropy=False
+    )
+    torch.testing.assert_close(oor_lp, -torch.log(torch.tensor([[2.0]], dtype=torch.float32)))
+
 
 def test_fused_logprob_entropy_saves_only_one_full_vocab_tensor() -> None:
     logits = torch.randn(5, 64, dtype=torch.float32, requires_grad=True)

@@ -23,18 +23,18 @@ RECIPE_PATH = REPO_ROOT / "scripts/training/text/run-qwen4-35B-A3B-grpo-256k-16x
 def test_token_routes_local_query_positions_and_canonical_sort():
     from relax.models.qwen3_8.ops.qsa_mixed_ops.routes import token_routes
 
-    # Two documents: [0..16) and [16..32), local queries at physical positions [10, 26].
+    # Two documents: [0..16) and [16..32), local queries at physical positions [14, 26].
     # Unsorted selected block IDs should be canonicalized for Grouped CP reduction order.
     selection = SimpleNamespace(
         selected_ids=torch.tensor([[2, 0, -1], [1, 0, -1]], dtype=torch.int32),
-        positions=torch.tensor([[10, 10]], dtype=torch.int32),
+        positions=torch.tensor([[14, 10]], dtype=torch.int32),
         compress_ratio=4,
     )
-    query_positions = torch.tensor([10, 26], dtype=torch.int64)
+    query_positions = torch.tensor([14, 26], dtype=torch.int64)
     routes = token_routes(selection, 1, 2, query_positions=query_positions)
     assert routes.shape == (1, 2, 15)  # 3 blocks * 4 + 3 tail slots
-    # Row 0 (doc_start = 0): sorted ids = [-1, 0, 2] -> [-1*4, 0..3, 8..11], tail for pos=10 (count=3): [8, 9, 10]
-    assert routes[0, 0].tolist() == [-1, -1, -1, -1, 0, 1, 2, 3, 8, 9, 10, 11, 8, 9, 10]
+    # Row 0 (doc_start = 0): sorted ids = [-1, 0, 2] -> [-1*4, 0..3, 8..11], tail for pos=14 (count=3): [12, 13, 14]
+    assert routes[0, 0].tolist() == [-1, -1, -1, -1, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14]
     # Row 1 (doc_start = 16): sorted ids = [-1, 0, 1] -> [-1*4, 16..19, 20..23], tail for pos=10: [24, 25, 26]
     assert routes[0, 1].tolist() == [-1, -1, -1, -1, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]
 
@@ -136,8 +136,19 @@ def test_qsa_community_validate_backend_allows_grouped_cp(monkeypatch):
     mod = importlib.import_module("relax.models.qwen3_8.qsa_community")
     mod.validate_backend()
 
+    monkeypatch.setenv("RELAX_QWEN38_QSA_CP", "0")
+    with pytest.raises(ValueError, match="RELAX_QWEN38_QSA_CP=1"):
+        mod.validate_backend()
 
-def test_qsa_cute_cp_grouped_cp_requires_cuda_and_validates_geometry(monkeypatch):
+    from relax.models.qwen3_8.ops.qsa_mixed_ops import attention_for_selection
+
+    q = torch.zeros(1, 4, 16, 256, dtype=torch.bfloat16)
+    kv = torch.zeros(1, 4, 2, 256, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="context_parallel_size > 1"):
+        attention_for_selection(q, kv, kv, SimpleNamespace(compress_ratio=4, selected_ids=None), 0.0625, False)
+
+
+def test_qsa_cute_cp_grouped_cp_requires_cuda(monkeypatch):
     from relax.models.qwen3_8.ops.qsa_cute import cp as qsa_cp
 
     monkeypatch.setenv("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND", "grouped_cp")
@@ -287,6 +298,7 @@ def test_hopper_256k_recipe_branches_and_dosa_json_propagation(tmp_path: Path):
             **base_env,
             "DRY_RUN": "0",
             "RELAX_ENTRYPOINT_MODE": "test",
+            "RELAX_UNRELATED_TEST_VAR": "should-not-propagate",
             "CAPTURE_RAY_ARGV": str(capture),
             "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
         }
@@ -296,6 +308,13 @@ def test_hopper_256k_recipe_branches_and_dosa_json_propagation(tmp_path: Path):
         argv = json.loads(capture.read_text())
         runtime_arg = next(arg for arg in argv if arg.startswith("--runtime-env-json="))
         env_vars = json.loads(runtime_arg.split("=", 1)[1])["env_vars"]
+        assert env_vars["RELAX_FUSED_LOGPROB_ENTROPY"] == "1"
+        assert "RELAX_SKIP_CLUSTER_CLEANUP" not in env_vars
+        assert "RELAX_UNRELATED_TEST_VAR" not in env_vars
+        assert "RELAX_ENTRYPOINT_MODE" not in env_vars
+        propagated = set(env_vars["RELAX_PROPAGATE_ENV_VARS"].split(","))
+        assert "RELAX_FUSED_LOGPROB_ENTROPY" in propagated
+        assert "RELAX_SKIP_CLUSTER_CLEANUP" not in propagated
         parsed = json.loads(env_vars["QWEN38_DOSA_INTERVAL_CONFIG"])
         for key, value in expected.items():
             assert parsed[key] == value

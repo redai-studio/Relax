@@ -324,11 +324,12 @@ import os
 
 runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON") or "{}")
 env = runtime.setdefault("env_vars", {})
-prefixes = ("RELAX_", "QWEN38_", "NVTE_", "NCCL_", "NVSHMEM_", "SGLANG_")
+prefixes = ("RELAX_QWEN38_", "QWEN38_", "NVTE_", "NCCL_", "NVSHMEM_", "SGLANG_")
 exact = {
     "PYTHONPATH",
     "MEGATRON",
     "RELAX",
+    "RELAX_FUSED_LOGPROB_ENTROPY",
     "MCORE_QSA_SPARSE_BACKEND",
     "NVIDIA_TF32_OVERRIDE",
     "INDEXER_ROPE_NEOX_STYLE",

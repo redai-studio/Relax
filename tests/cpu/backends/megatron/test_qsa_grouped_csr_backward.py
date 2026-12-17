@@ -187,6 +187,28 @@ def test_csr_grouped_backward_empty_inputs() -> None:
     assert torch.count_nonzero(dk) == 0 and torch.count_nonzero(dv) == 0
 
 
+def test_csr_grouped_backward_torch_clamps_splits_and_masks_inactive_v_nan() -> None:
+    torch.manual_seed(5)
+    q = torch.randn(4, 8, 16, dtype=torch.float32) * 0.2
+    k = torch.randn(32, 2, 16, dtype=torch.float32) * 0.2
+    v = torch.randn(32, 2, 16, dtype=torch.float32) * 0.2
+    v[4:] = float("nan")
+    grad_out = torch.randn(4, 8, 16, dtype=torch.float32) * 0.2
+    indices = torch.tensor([[0, 1, 2, 3]] * 4, dtype=torch.int32)
+    scale = 16**-0.5
+
+    out, lse, ref_dq, ref_dk, ref_dv = _dense_sparse_gqa_forward_and_grads(q, k, v, indices, grad_out, scale)
+    for bad_splits in (0, -2):
+        dq, dk, dv = csr_bwd.csr_grouped_backward_torch(
+            q, k, v, indices, out, lse, grad_out, scale, split_threshold=1, num_splits=bad_splits
+        )
+        assert torch.isfinite(dk).all() and torch.isfinite(dv).all()
+        assert torch.count_nonzero(dk[4:]) == 0 and torch.count_nonzero(dv[4:]) == 0
+        torch.testing.assert_close(dq, ref_dq, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dk[:4], ref_dk[:4], rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dv[:4], ref_dv[:4], rtol=1e-5, atol=1e-5)
+
+
 def test_grouped_backward_dispatches_to_csr_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[dict] = []
 

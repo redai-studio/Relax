@@ -27,6 +27,8 @@ def attention_for_selection(
 
     batch, length, heads, width = query.shape
     long_backend = Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND
+    if long_backend == "grouped_cp":
+        raise ValueError("Grouped CP QSA backend requires context_parallel_size > 1")
     validate_geometry(long_backend, heads, key.shape[2], width, key.shape[-1])
     if selection.compress_ratio != 4 or selection.selected_ids is None:
         raise ValueError("Mixed QSA requires native selected four-token block IDs")

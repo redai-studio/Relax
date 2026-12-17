@@ -353,7 +353,7 @@ def _load_triton_kernels():
             p = tl.exp(scores - safe_lse[:, None])
             p = tl.where(active & (lse_blk[:, None] != -float("inf")), p, 0.0)
             dp = tl.dot(do_blk, tl.trans(v_tile))
-            ds = p * (dp - delta_blk[:, None]) * SCALE
+            ds = tl.where(active & (lse_blk[:, None] != -float("inf")), p * (dp - delta_blk[:, None]) * SCALE, 0.0)
             if BF16_PRODUCTS:
                 dk_acc += tl.dot(tl.trans(ds.to(q_blk.dtype)), q_blk)
                 dv_acc += tl.dot(tl.trans(p.to(do_blk.dtype)), do_blk)
@@ -372,7 +372,14 @@ def _load_triton_kernels():
 
 
 def build_token_kv_tile_csr(indices: torch.Tensor, num_kv_tokens: int) -> TokenKVTileCSR:
-    """Build 32-token KV-tile inverted CSR (host-sync-free on CUDA)."""
+    """Build 32-token KV-tile inverted CSR (host-sync-free on CUDA).
+
+    Each row of ``indices`` must not contain duplicate valid token IDs:
+    contiguous same-tile runs are coalesced with bitwise OR, whereas forward
+    and ``_dq_backward_kernel`` accumulate per slot. To avoid a host sync,
+    ``entry_query`` and ``entry_mask`` are allocated at worst-case capacity
+    ``t_q * s`` (~513 MiB at ``32768 x 2051``; ~4 GiB at ``262144 x 2051``).
+    """
     if not indices.is_cuda or not _triton_available():
         return build_token_kv_tile_csr_torch(indices, num_kv_tokens)
 
@@ -495,6 +502,8 @@ def csr_grouped_backward_torch(
     e_queries = csr.entry_query.tolist()
     e_masks = csr.entry_mask.tolist()
 
+    effective_splits = max(1, int(num_splits))
+    effective_threshold = max(1, int(split_threshold))
     for tile_id in range(csr.n_tiles):
         t_start, t_end = offsets[tile_id], offsets[tile_id + 1]
         total_q = t_end - t_start
@@ -503,11 +512,11 @@ def csr_grouped_backward_torch(
         kv_lo = tile_id * TILE_KV
         kv_hi = min(kv_lo + TILE_KV, t_kv)
         tile_len = kv_hi - kv_lo
-        if total_q > split_threshold:
-            chunk = (total_q + num_splits - 1) // num_splits
+        if total_q > effective_threshold:
+            chunk = (total_q + effective_splits - 1) // effective_splits
             ranges = [
                 (t_start + sp * chunk, min(t_start + (sp + 1) * chunk, t_end))
-                for sp in range(num_splits)
+                for sp in range(effective_splits)
                 if t_start + sp * chunk < t_end
             ]
         else:
@@ -533,13 +542,14 @@ def csr_grouped_backward_torch(
                     del_g = delta[q_id, kh * g : (kh + 1) * g]
                     scores = (q_g @ k_tile.T) * scale
                     safe_lse = torch.where(lse_g == float("-inf"), torch.zeros_like(lse_g), lse_g)
+                    active_mask = bit_vec[None, :] & (lse_g[:, None] != float("-inf"))
                     p = torch.where(
-                        bit_vec[None, :] & (lse_g[:, None] != float("-inf")),
+                        active_mask,
                         torch.exp(scores - safe_lse[:, None]),
                         torch.zeros_like(scores),
                     )
                     dp = do_g @ v_tile.T
-                    ds = p * (dp - del_g[:, None]) * scale
+                    ds = torch.where(active_mask, p * (dp - del_g[:, None]) * scale, torch.zeros_like(dp))
                     dk_part += ds.T @ q_g
                     dv_part += p.T @ do_g
                 dk[kv_lo:kv_hi, kh] += dk_part

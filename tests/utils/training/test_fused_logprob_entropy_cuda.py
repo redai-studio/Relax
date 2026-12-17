@@ -108,3 +108,95 @@ def test_fused_logprob_entropy_triton_cuda_handles_neg_inf() -> None:
     assert torch.isfinite(logits.grad).all()
     assert logits.grad[0, 1].item() == 0.0
     assert logits.grad[1, 0].item() == 0.0
+
+    # Tile 0 filled with bf16.min causes delta_m * z_sum to overflow FP32 when tile 1 has 0.0.
+    extreme = torch.full((1, 4097), torch.finfo(torch.bfloat16).min, device=device, dtype=torch.bfloat16)
+    extreme[0, 4096] = 0.0
+    extreme.requires_grad_()
+    lp_e, ent_e = fle.fused_vocab_parallel_logprob_entropy(
+        extreme,
+        torch.tensor([4096], device=device, dtype=torch.long),
+        process_group=None,
+        with_entropy=True,
+        with_entropy_grad=True,
+    )
+    assert ent_e is not None
+    assert torch.isfinite(lp_e).all() and ent_e.item() == 0.0
+    (lp_e.sum() + ent_e.sum()).backward()
+    assert extreme.grad is not None and torch.isfinite(extreme.grad).all()
+
+
+@pytest.mark.parametrize("with_entropy", [False, True], ids=["no_entropy", "with_entropy"])
+def test_fused_logprob_entropy_triton_cuda_nonzero_vocab_start(
+    monkeypatch: pytest.MonkeyPatch,
+    with_entropy: bool,
+) -> None:
+    import torch.distributed as dist
+
+    torch.manual_seed(19)
+    device = torch.device("cuda")
+    seq_len, v_local = 8, 4097
+    full = torch.randn(seq_len, v_local * 2, device=device, dtype=torch.float32)
+    tokens = torch.tensor(
+        [0, v_local - 1, v_local, v_local + 17, 123, 2 * v_local - 1, 7, v_local + 4096], device=device
+    )
+    lp_w = torch.randn(seq_len, device=device, dtype=torch.float32)
+    ent_w = torch.randn(seq_len, device=device, dtype=torch.float32)
+
+    ref_lp, ref_ent, ref_grad = _dense_reference(
+        full,
+        tokens,
+        with_entropy=with_entropy,
+        with_entropy_grad=with_entropy,
+        lp_weights=lp_w,
+        ent_weights=ent_w,
+    )
+
+    full0 = full[:, :v_local]
+    m0 = full0.max(dim=-1).values
+    e0 = torch.exp(full0 - m0[:, None])
+    z0 = e0.sum(dim=-1)
+    sd0 = (e0 * (full0 - m0[:, None])).sum(dim=-1)
+    rows = torch.arange(seq_len, device=device)
+    t0_in = tokens < v_local
+    t0_logit = torch.where(t0_in, full0[rows, tokens.clamp(max=v_local - 1)], torch.zeros_like(m0))
+    state: dict[str, torch.Tensor] = {}
+
+    def fake_all_reduce(tensor: torch.Tensor, op: dist.ReduceOp, group=None) -> None:
+        if op == dist.ReduceOp.MAX:
+            torch.maximum(tensor, m0, out=tensor)
+            state["m_global"] = tensor.clone()
+        else:
+            assert op == dist.ReduceOp.SUM
+            mg = state["m_global"]
+            alpha0 = torch.exp(m0 - mg)
+            z0_s = z0 * alpha0
+            t0_s = torch.where(t0_in, t0_logit - mg, torch.zeros_like(t0_logit))
+            if with_entropy:
+                sd0_s = alpha0 * (sd0 + (m0 - mg) * z0)
+                tensor.add_(torch.stack((z0_s, sd0_s, t0_s), dim=-1))
+            else:
+                tensor.add_(torch.stack((z0_s, t0_s), dim=-1))
+
+    monkeypatch.setattr(fle, "_get_group_rank_world", lambda _pg: (1, 2))
+    monkeypatch.setattr(fle.dist, "all_reduce", fake_all_reduce)
+
+    local_logits = full[:, v_local:].clone().requires_grad_()
+    lp, ent = fle.fused_vocab_parallel_logprob_entropy(
+        local_logits,
+        tokens,
+        process_group=object(),
+        with_entropy=with_entropy,
+        with_entropy_grad=with_entropy,
+    )
+    torch.testing.assert_close(lp, ref_lp, rtol=1e-4, atol=1e-4)
+    if with_entropy:
+        assert ent is not None and ref_ent is not None
+        torch.testing.assert_close(ent, ref_ent, rtol=1e-4, atol=1e-4)
+        loss = (lp.squeeze(-1) * lp_w).sum() + (ent * ent_w).sum()
+    else:
+        assert ent is None
+        loss = (lp.squeeze(-1) * lp_w).sum()
+    loss.backward()
+    assert local_logits.grad is not None
+    torch.testing.assert_close(local_logits.grad, ref_grad[:, v_local:], rtol=1e-4, atol=1e-4)

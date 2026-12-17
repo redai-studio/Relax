@@ -41,11 +41,10 @@ _FUSED_LOGPROB_ENTROPY_LOGGED = False
 
 
 def _get_group_rank_world(process_group: Any) -> tuple[int, int]:
-    if process_group is not None and hasattr(process_group, "rank") and hasattr(process_group, "size"):
-        return int(process_group.rank()), int(process_group.size())
-    if dist.is_available() and dist.is_initialized():
-        return dist.get_rank(group=process_group), dist.get_world_size(group=process_group)
-    return 0, 1
+    from relax.utils.training.ppo_utils import _get_vocab_parallel_rank_size
+
+    rank, world_size = _get_vocab_parallel_rank_size(process_group)
+    return int(rank), int(world_size)
 
 
 def _triton_available() -> bool:
@@ -120,10 +119,12 @@ def _load_triton_kernels():
             d_cur = tl.where(mask, z - safe_m_new, 0.0)
             e = tl.where(mask, tl.exp(d_cur), 0.0)
             if WITH_ENTROPY:
-                # Guard 0 * (-inf) when a logit entry is -inf.
+                # Guard 0 * (-inf) when a logit is -inf or alpha underflows to 0.
                 safe_d_cur = tl.where(e > 0.0, d_cur, 0.0)
                 ed = e * safe_d_cur
-                s_d = alpha * (s_d + delta_m * z_sum) + tl.sum(ed, axis=0)
+                safe_delta_m = tl.where(alpha > 0.0, delta_m, 0.0)
+                prev_sd = tl.where(alpha > 0.0, alpha * (s_d + safe_delta_m * z_sum), 0.0)
+                s_d = prev_sd + tl.sum(ed, axis=0)
             z_sum = alpha * z_sum + tl.sum(e, axis=0)
             m = m_new
 
@@ -204,7 +205,9 @@ def _reduce_tp_online_stats(
     log_z, log_prob, entropy)``."""
     if world_size == 1:
         log_z = torch.log(z_local)
-        log_prob = ((t_local_logit - m_local) - log_z).unsqueeze(-1)
+        safe_m_local = torch.where(m_local == float("-inf"), torch.zeros_like(m_local), m_local)
+        t_shifted = torch.where(target_in_shard, t_local_logit - safe_m_local, torch.zeros_like(t_local_logit))
+        log_prob = (t_shifted - log_z).unsqueeze(-1)
         if with_entropy:
             assert sd_local is not None
             entropy = log_z - sd_local / z_local
@@ -223,7 +226,8 @@ def _reduce_tp_online_stats(
 
     if with_entropy:
         assert sd_local is not None
-        sd_scaled = alpha * (sd_local + delta_m * z_local)
+        safe_delta_m = torch.where(alpha > 0.0, delta_m, torch.zeros_like(delta_m))
+        sd_scaled = torch.where(alpha > 0.0, alpha * (sd_local + safe_delta_m * z_local), torch.zeros_like(sd_local))
         packed = torch.stack((z_scaled, sd_scaled, t_shifted), dim=-1).contiguous()
         dist.all_reduce(packed, op=dist.ReduceOp.SUM, group=process_group)
         z_global, sd_global, t_global_shifted = packed.unbind(dim=-1)
@@ -272,7 +276,9 @@ def _online_stats_torch_reference(
         if with_entropy and s_d is not None:
             safe_d_cur = torch.where(e > 0.0, d_cur, torch.zeros_like(d_cur))
             ed = e * safe_d_cur
-            s_d = alpha * (s_d + delta_m * z_sum) + ed.sum(dim=-1)
+            safe_delta_m = torch.where(alpha > 0.0, delta_m, torch.zeros_like(delta_m))
+            prev_sd = torch.where(alpha > 0.0, alpha * (s_d + safe_delta_m * z_sum), torch.zeros_like(s_d))
+            s_d = prev_sd + ed.sum(dim=-1)
         z_sum = alpha * z_sum + e.sum(dim=-1)
         m = m_new
 
@@ -310,8 +316,8 @@ class FusedVocabParallelLogProbEntropy(torch.autograd.Function):
         device = vocab_parallel_logits.device
 
         if seq_len == 0 or vocab_local == 0:
-            log_prob = torch.empty((seq_len, 1), dtype=torch.float32, device=device)
-            entropy = torch.empty((seq_len,) if with_entropy else (0,), dtype=torch.float32, device=device)
+            log_prob = torch.zeros((seq_len, 1), dtype=torch.float32, device=device)
+            entropy = torch.zeros((seq_len,) if with_entropy else (0,), dtype=torch.float32, device=device)
             if not with_entropy_grad:
                 ctx.mark_non_differentiable(entropy)
             ctx.vocab_start = 0

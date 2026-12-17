@@ -29,6 +29,8 @@ def validate_backend() -> None:
         raise ValueError("CuTe QSA CP cannot be combined with the legacy fused selector")
     if Envs.RELAX_QWEN38_QSA_CP and Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND not in ("cute", "grouped_cp"):
         raise ValueError("QSA CP requires the opt-in CuTe or Grouped CP backend")
+    if not Envs.RELAX_QWEN38_QSA_CP and Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND == "grouped_cp":
+        raise ValueError("Grouped CP QSA backend requires RELAX_QWEN38_QSA_CP=1 and CP > 1")
 
 
 def _community_id_sparse_forward(
