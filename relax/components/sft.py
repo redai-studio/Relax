@@ -1111,6 +1111,12 @@ class SFT(Base):
             f"batch {batch_s:.1f}s ({batch_s / max(1, len(samples)) * 1000:.0f} ms/sample, "
             f"pool={_PRODUCER_POOL_SIZE}), put {time.monotonic() - put_started:.1f}s"
         )
+        if Envs.RELAX_GLM5_SFT_AUDIT:
+            from relax.backends.fsdp_turbo.glm5_next import format_sft_producer_audit_digest
+
+            audit_digest = format_sft_producer_audit_digest(self.step, samples)
+            if audit_digest is not None:
+                self._logger.info(audit_digest)
         if crossed_epoch:
             self._logger.info(
                 f"SFT step {self.step}: epoch boundary crossed (epoch={self._dataset.index_manager.current_epoch})"

@@ -154,6 +154,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self.tokenizer = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
 
         self.turbo = build_turbo_model(args, turbo_config, self.hf_config)
+        self._glm5_next_sft = bool(getattr(self.turbo.model, "_relax_glm5_next_sft", False))
         self._has_trainable_visual = any(
             param.requires_grad and "visual" in name.split(".") for name, param in self.turbo.named_parameters()
         )
@@ -176,10 +177,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             if mtp_depth > 0
             else None
         )
-        # Enable HF activation checkpointing for training; no_grad eval and logprob forwards are unaffected.
-        if hasattr(self.turbo.model, "gradient_checkpointing_enable"):
+        # GLM-5.3-Flash uses FSDPTurbo's memory.recompute plan rather than the HF checkpointing hook.
+        if not self._glm5_next_sft and hasattr(self.turbo.model, "gradient_checkpointing_enable"):
             self.turbo.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        self.turbo.train()
+        self._set_train_mode()
         self._init_optimizer(args, turbo_config)
 
         from fsdp_turbo.distributed.parallel_state import get_parallel_state
@@ -231,17 +232,38 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         Timer().start("train_wait")
         return resumed_rollout_id
 
+    def _set_train_mode(self) -> None:
+        self.turbo.train()
+        if self._glm5_next_sft and not self._has_trainable_visual:
+            visual = getattr(getattr(self.turbo.model, "model", None), "visual", None)
+            if visual is not None:
+                visual.eval()
+
     def _init_optimizer(self, args: Namespace, turbo_config) -> None:
         """Initialize the optimizer and its learning-rate schedule."""
         from fsdp_turbo.quantization.cache import hook_optimizer_step
         from fsdp_turbo.training.factories import OptimizerFactory, SchedulerFactory
 
         optimizer_config = turbo_config.optimizer
+        from .glm5_next import resolve_fsdp_turbo_optimizer_params
         from .performance_config import optimizer_options
+
+        optimizer_params, group_stats = resolve_fsdp_turbo_optimizer_params(
+            self.turbo,
+            is_glm5_next_sft=self._glm5_next_sft,
+            weight_decay=optimizer_config.weight_decay,
+        )
+        if group_stats is not None:
+            logger.info(
+                "[glm5_next] optimizer param groups: "
+                f"decay={group_stats['decay']} (wd={optimizer_config.weight_decay}) "
+                f"no_decay={group_stats['no_decay']} (wd=0.0) "
+                f"excluded_frozen={group_stats['excluded_frozen']}"
+            )
 
         self.optimizer = OptimizerFactory.create(
             optimizer_config.optimizer_type,
-            self.turbo.parameters(),
+            optimizer_params,
             lr=optimizer_config.lr,
             weight_decay=optimizer_config.weight_decay,
             betas=(optimizer_config.adam_beta1, optimizer_config.adam_beta2),
@@ -504,6 +526,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 else self._train_rl(rollout_id, rollout_data, microbatches, device, mean_step_samples)
             )
 
+        grad_breakdown = None
         if skip_optimizer_step:
             # Clear stale gradients and leave optimizer and LR state untouched.
             self.optimizer.zero_grad()
@@ -511,6 +534,12 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             metrics["optimizer_step_skipped"] = 1.0
         else:
             from fsdp_turbo.training.clip_grads import clip_grad_norm
+
+            if self._glm5_next_sft:
+                from .glm5_next import glm5_next_grad_norm_breakdown, is_glm5_next_audit_enabled
+
+                if is_glm5_next_audit_enabled():
+                    grad_breakdown = glm5_next_grad_norm_breakdown(self.turbo)
 
             grad_norm = clip_grad_norm(
                 self.turbo,
@@ -550,6 +579,12 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 log_dict["train/cur_epoch"] = (rollout_id + 1) / num_per_epoch
             tracking_utils.log(self.args, log_dict, step_key="train/step")
             logger.info(f"step {rollout_id}: {log_dict}")
+            if self._glm5_next_sft and grad_breakdown is not None:
+                data_diag = getattr(self, "_last_sft_data_diag", None)
+                logger.info(
+                    f"[glm5_next] step {rollout_id} diagnostics: data={data_diag} | "
+                    f"grad_clip={metrics.get('grad_norm', 0.0):.6f} | grad_breakdown={grad_breakdown}"
+                )
 
         is_train_done = (rollout_id + 1) == self.args.num_rollout
         if should_save_checkpoint(self.args, rollout_id + 1):
@@ -585,6 +620,49 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         # Optionally match Megatron's token-mean NLL instead of the sample-mean default.
         per_token_loss = bool(self.args.calculate_per_token_loss)
         step_token_count = sft_step_supervised_tokens(rollout_data) if per_token_loss else None
+        if self._glm5_next_sft:
+            from .glm5_next import is_glm5_next_audit_enabled
+
+            if is_glm5_next_audit_enabled():
+                from relax.utils.sft_utils import align_loss_mask_for_sft
+
+                local_total_tokens = sum(int(length) for length in rollout_data["total_lengths"])
+                local_raw_mask_ones = 0
+                local_shift_sup = 0
+                local_zero_sup = 0
+                local_mask_len_mismatch = 0
+                for total_length, mask in zip(rollout_data["total_lengths"], rollout_data["loss_masks"]):
+                    length_i = int(total_length)
+                    mask_t = torch.as_tensor(mask, dtype=torch.float32)
+                    if mask_t.numel() != length_i:
+                        local_mask_len_mismatch += 1
+                    local_raw_mask_ones += int((mask_t > 0).sum().item())
+                    aligned = align_loss_mask_for_sft(mask_t)
+                    sup = int((aligned[: max(length_i - 1, 0)] > 0).sum().item())
+                    local_shift_sup += sup
+                    if sup == 0:
+                        local_zero_sup += 1
+                diag_stats = torch.tensor(
+                    [
+                        local_total_tokens,
+                        local_shift_sup,
+                        local_raw_mask_ones,
+                        local_zero_sup,
+                        len(rollout_data["total_lengths"]),
+                        local_mask_len_mismatch,
+                    ],
+                    dtype=torch.int32,
+                    device=device,
+                )
+                dist.all_reduce(diag_stats, op=dist.ReduceOp.SUM, group=self.parallel_state.get_group("data"))
+                self._last_sft_data_diag = {
+                    "samples": int(diag_stats[4].item()),
+                    "total_tokens": int(diag_stats[0].item()),
+                    "shift_supervised_tokens": int(diag_stats[1].item()),
+                    "raw_mask_ones": int(diag_stats[2].item()),
+                    "zero_sup_samples": int(diag_stats[3].item()),
+                    "mask_len_mismatch": int(diag_stats[5].item()),
+                }
         if per_token_loss:
             # Average complete step counts over the actual data group. Its size already
             # excludes CP replicas; dp * fsdp includes them and would shrink the denominator
@@ -1039,7 +1117,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 if dist.get_rank() == 0:
                     run(self.data_system_client.async_clear_partition(partition_id=partition_id))
         finally:
-            self.turbo.train()
+            self._set_train_mode()
 
         # gloo all_reduce requires CPU tensors (mirrors all_consumed above).
         stats = torch.tensor([local_neg_log_prob, float(local_num_tokens)], dtype=torch.float64)

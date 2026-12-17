@@ -320,6 +320,8 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_SFT_ROPE_FP32 = EnvProperty("RELAX_SFT_ROPE_FP32", bool, True, propagate=True)
     # Match Megatron's FP32 router projection/scores; 0 restores the legacy path.
     RELAX_SFT_ROUTER_FP32 = EnvProperty("RELAX_SFT_ROUTER_FP32", bool, True, propagate=True)
+    # Opt-in GLM-5.3-Flash SFT producer digest and pre-clip gradient norm breakdown audit.
+    RELAX_GLM5_SFT_AUDIT = EnvProperty("RELAX_GLM5_SFT_AUDIT", bool, False, propagate=True)
     RELAX_JSONL_INDEX_WORKERS = EnvProperty("RELAX_JSONL_INDEX_WORKERS", int, 16, propagate=True)
     RELAX_PROCESSOR_POOL_SIZE = EnvProperty("RELAX_PROCESSOR_POOL_SIZE", int, None)
     TOKENIZERS_PARALLELISM = EnvProperty("TOKENIZERS_PARALLELISM", str, "true", propagate=True)
