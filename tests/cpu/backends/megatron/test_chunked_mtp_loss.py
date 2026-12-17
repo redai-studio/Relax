@@ -284,8 +284,6 @@ def test_token_aware_tracker_api_receives_scaled_sum_and_count(monkeypatch):
 def test_static_dispatch_retains_native_fallback(monkeypatch, enabled, fused):
     from megatron.core.models.gpt import gpt_model as gpt_mod
 
-    _patch.install_chunked_mtp_loss_patch()
-
     class Head(_RecordingHead):
         def forward(
             self, input_, weight=None, runtime_gather_output=None, output_cross_entropy_loss=False, labels=None
@@ -624,34 +622,50 @@ def test_sequence_parallel_gathers_hidden_once(monkeypatch):
         assert torch.equal(g, r), f"SP depth {d}: chunked != unchunked (max|Δ|={(g - r).abs().max()})"
 
 
-def test_static_mcore_bindings_are_not_replaced():
-    """The core binding may carry Relax's dispatch wrapper, never the chunked
-    implementation itself."""
+def test_static_dispatch_uses_input_ids_only_without_labels(monkeypatch):
     from megatron.core.models.gpt import gpt_model as gpt_mod
 
-    _patch.install_chunked_mtp_loss_patch()
+    monkeypatch.setattr(_patch, "_chunked_mtp_enabled", lambda: True)
+    monkeypatch.setattr(_patch, "_resolve_chunk_size", lambda: 2)
+    config = _make_config()
+    config.mtp_num_layers = 1
+    seen = []
+
+    def record_targets(labels, logits):
+        seen.append(labels.clone())
+        return _stub_clml(labels, logits)
+
+    tokens = torch.tensor([[1, 2, 3, 4, 5, 6]])
+    for labels, expected in ((None, [3, 4, 5, 6]), (tokens + 6, [8, 9, 10, 11, 12])):
+        seen.clear()
+        gpt_mod.process_mtp_loss(
+            torch.randn(12, 1, H),
+            labels,
+            torch.ones_like(tokens, dtype=torch.float32),
+            _FakeHead(H, V),
+            None,
+            None,
+            False,
+            record_targets,
+            config,
+            input_ids=tokens,
+        )
+        # Ignore the padded tail. Raw tokens need one extra shift before depth one.
+        torch.testing.assert_close(torch.cat(seen, dim=1)[0, : len(expected)], torch.tensor(expected))
+
+
+def test_static_mcore_bindings_are_not_replaced():
+    """GPT and Core must retain the same static MTP entry point."""
+    from megatron.core.models.gpt import gpt_model as gpt_mod
+
     assert _mtp_mod.process_mtp_loss is not _patch.process_mtp_loss
-    assert gpt_mod.process_mtp_loss is not _patch.process_mtp_loss
-    if "input_ids" in inspect.signature(_mtp_mod.process_mtp_loss).parameters:
-        assert gpt_mod.process_mtp_loss is _mtp_mod.process_mtp_loss
-    else:
-        assert getattr(gpt_mod.process_mtp_loss, "_relax_chunked_mtp", False)
+    assert gpt_mod.process_mtp_loss is _mtp_mod.process_mtp_loss
 
 
 def test_chunked_mtp_dispatch_slices_through_gpt_model(monkeypatch):
-    """Calling the installed GPTModel entry must reach the chunked head.
-
-    A marker-only assertion cannot catch a dispatch wrapper that always calls
-    the original implementation. Drive the real class-level entry with a small
-    fixed chunk size and verify the output layer receives sequence chunks, then
-    keep the numerical comparison against upstream.
-    """
+    """Check the chunk sizes and numerical result through the GPT binding."""
     from megatron.core.models.gpt import gpt_model as gpt_mod
 
-    from relax.backends.megatron import require_chunked_mtp_dispatch
-
-    _patch.install_chunked_mtp_loss_patch()
-    require_chunked_mtp_dispatch()
     head = _RecordingHead(H, V)
     cfg = _make_config()
     _, ref = _run_and_capture(_native_process_mtp_loss, head=head, config=cfg, monkeypatch=monkeypatch)

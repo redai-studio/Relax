@@ -29,32 +29,6 @@ try:
 except BaseException as e:
     print(f"failed to import relax.models, error={e}")
 
-CHUNKED_MTP_INSTALL_ERROR: BaseException | None = None
-
-try:
-    from relax.models.common.chunked_mtp_loss import install_chunked_mtp_loss_patch
-
-    install_chunked_mtp_loss_patch()
-except BaseException as e:
-    CHUNKED_MTP_INSTALL_ERROR = e
-    print(f"failed to install chunked MTP loss dispatch, error={e}")
-
-
-def require_chunked_mtp_dispatch() -> None:
-    """Require the Relax hook only when Core cannot dispatch chunked MTP
-    itself."""
-    message = "Chunked MTP loss is enabled but its dispatch was not installed"
-    if CHUNKED_MTP_INSTALL_ERROR is not None:
-        raise RuntimeError(message) from CHUNKED_MTP_INSTALL_ERROR
-
-    from megatron.core.models.gpt import gpt_model
-
-    from relax.models.common.chunked_mtp_loss import NEEDS_CHUNKED_MTP_PATCH
-
-    if NEEDS_CHUNKED_MTP_PATCH and not getattr(gpt_model.process_mtp_loss, "_relax_chunked_mtp", False):
-        raise RuntimeError(message)
-
-
 # Extension hook (analogue of ``--custom-generate-function-path``): every
 # Megatron actor / driver loads this module, so any module names listed in
 # ``RELAX_EXTRA_MODULES`` (comma-separated) are imported here for their

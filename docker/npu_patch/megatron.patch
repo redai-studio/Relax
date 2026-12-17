@@ -293,7 +293,7 @@ index 3930cc46a..7f1bbf9d3 100644
              dp_cp_ag, expt_dp_ag = create_all_gather_groups(
                  for_expert_parallelism=(args.expert_model_parallel_size > 1),
 diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gpt_model.py
-index 99853939f..e69470f44 100644
+index 99853939f..e594161e9 100644
 --- a/megatron/core/models/gpt/gpt_model.py
 +++ b/megatron/core/models/gpt/gpt_model.py
 @@ -33,6 +33,7 @@ from megatron.core.transformer.multi_token_prediction import (
@@ -358,7 +358,7 @@ index 99853939f..e69470f44 100644
              hidden_states = self.mtp(
                  input_ids=input_ids,
                  position_ids=position_ids,
-@@ -669,11 +690,11 @@ class GPTModel(LanguageModule):
+@@ -669,11 +690,12 @@ class GPTModel(LanguageModule):
                  # Cache decoder hidden states for serial MTP computation
                  # after speculative token verification.
                  self._decoder_hidden_states_cache = hidden_states
@@ -369,6 +369,7 @@ index 99853939f..e69470f44 100644
                      hidden_states=hidden_states,
 -                    labels=labels,
 +                    labels=mtp_labels,
++                    input_ids=input_ids,
                      loss_mask=loss_mask,
                      output_layer=self.output_layer,
                      output_weight=output_weight,
@@ -804,7 +805,7 @@ diff --git a/megatron/core/transformer/module.py b/megatron/core/transformer/mod
              def float16_convertor(val):
                  return val.bfloat16()
 diff --git a/megatron/core/transformer/multi_token_prediction.py b/megatron/core/transformer/multi_token_prediction.py
-index d9d2258..17a7e5a 100755
+index d9d2258..a7e0434 100755
 --- a/megatron/core/transformer/multi_token_prediction.py
 +++ b/megatron/core/transformer/multi_token_prediction.py
 @@ -619,4 +619,15 @@ class MTPLossAutoScaler(torch.autograd.Function):
@@ -823,7 +824,34 @@ index d9d2258..17a7e5a 100755
 +
  def process_mtp_loss(
      hidden_states: Tensor,
-@@ -687,9 +698,11 @@ def process_mtp_loss(
+@@ -632,4 +643,5 @@ def process_mtp_loss(
+     packed_seq_params: Optional[PackedSeqParams] = None,
+     scale_logits_fn: Optional[Callable[[Tensor], Tensor]] = None,
++    input_ids: Optional[Tensor] = None,
+ ) -> Tensor:
+     """Process Multi-Token Prediction (MTP) loss computation.
+@@ -652,8 +664,20 @@ def process_mtp_loss(
+         scale_logits_fn (Optional[Callable[[Tensor], Tensor]]): Optional function to
+             scale logits before loss computation (e.g., MuP output scaling).
++        input_ids (Optional[Tensor]): Source tokens for chunked loss without explicit labels.
+
+     Returns:
+         Tensor: Updated hidden states after MTP loss processing (first chunk only).
+     """
++    from relax.models.common.chunked_mtp_loss import process_mtp_loss as chunked_mtp_loss
++    from relax.models.common.chunked_mtp_loss import should_chunk_mtp_loss
++
++    if should_chunk_mtp_loss(config):
++        return chunked_mtp_loss(
++            hidden_states, labels, loss_mask, output_layer, output_weight,
++            runtime_gather_output, is_training, compute_language_model_loss, config,
++            cp_group=cp_group, packed_seq_params=packed_seq_params,
++            scale_logits_fn=scale_logits_fn, input_ids=input_ids,
++        )
++
+     hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
+     hidden_states = hidden_states_list[0]
+@@ -687,9 +711,11 @@ def process_mtp_loss(
          mtp_loss = compute_language_model_loss(mtp_labels, mtp_logits)
          mtp_loss = loss_mask * mtp_loss
 +        global_tokens, global_original, cp_size = get_mtp_normalization_counts(
@@ -839,7 +867,7 @@ index d9d2258..17a7e5a 100755
 +            mtp_loss_for_log = mtp_loss.detach().sum() * cp_size / safe_tokens
              MTPLossLoggingHelper.save_loss_to_tracker(
                  mtp_loss_for_log,
-@@ -699,21 +712,11 @@ def process_mtp_loss(
+@@ -699,21 +725,11 @@ def process_mtp_loss(
              )
          mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
 +        # finalize_model_grads divides by the original token count in per-token

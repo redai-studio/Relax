@@ -1794,12 +1794,6 @@ def train_one_step(
                 fused_linear = (
                     head_config.cross_entropy_loss_fusion and head_config.cross_entropy_fusion_impl == "linear"
                 )
-                from relax.models.common.chunked_mtp_loss import should_chunk_mtp_loss
-
-                if should_chunk_mtp_loss(head_config, args=args):
-                    from relax.backends.megatron import require_chunked_mtp_dispatch
-
-                    require_chunked_mtp_dispatch()
                 mtp_output_layer_calls = _native_mtp_output_calls(args, model)
                 # Chunked SFT returns hidden states. Keep the full sequence in
                 # model precision; the loss upcasts each bounded logits chunk.

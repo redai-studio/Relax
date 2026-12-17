@@ -2,7 +2,6 @@
 """Sequence-chunked MTP head and loss implementation, selected by the static
 MCore entry point."""
 
-import contextvars
 import inspect
 
 import torch
@@ -25,20 +24,12 @@ logger = get_logger(__name__)
 _ROLL_TENSOR_PARAMETERS = set(inspect.signature(roll_tensor).parameters)
 _MTP_TRACKER_PARAMETERS = set(inspect.signature(MTPLossLoggingHelper.save_loss_to_tracker).parameters)
 _COMPUTE_MTP_ACCEPTANCE_COUNTS = getattr(_mtp_mod, "_compute_mtp_acceptance_counts", None)
-# The patched CUDA and ROCm entry points take input_ids and dispatch chunked
-# loss themselves. Only core_v0.18 needs both the GPT hook and its marker check.
-NEEDS_CHUNKED_MTP_PATCH = "input_ids" not in inspect.signature(_mtp_mod.process_mtp_loss).parameters
-
-# core_v0.18's process_mtp_loss has no input_ids argument, but SFT passes
-# labels=None and expects MTP labels to be derived from the token ids.  The
-# install hook records the current input ids here around GPTModel._postprocess.
-_RELAX_MTP_INPUT_IDS = contextvars.ContextVar("relax_mtp_input_ids", default=None)
 
 
 def _normalization_counts(num_tokens, original_num_tokens, cp_group):
     """Return counts normalized over the context-parallel group.
 
-    core_v0.18 has no ``get_mtp_normalization_counts`` helper.  Keep the CP
+    Older Core builds lack ``get_mtp_normalization_counts``. Keep the CP
     contract locally: every rank must contribute its local pre-roll and post-
     roll counts, including ranks with no local targets.
     """
@@ -594,51 +585,3 @@ def process_mtp_loss(
             )
 
     return hidden_states
-
-
-def install_chunked_mtp_loss_patch() -> None:
-    """Install chunked MTP dispatch only for the legacy GPT entry point."""
-    if not NEEDS_CHUNKED_MTP_PATCH:
-        return
-
-    from megatron.core.models.gpt import gpt_model
-
-    original = gpt_model.process_mtp_loss
-    if getattr(original, "_relax_chunked_mtp", False):
-        return
-
-    def _process_mtp_loss_dispatch(*args, **kwargs):
-        config = kwargs.get("config")
-        if config is None and len(args) >= 9:
-            # core_v0.18 positional order ends with
-            # ..., is_training, compute_language_model_loss, config
-            config = args[8]
-        if config is not None and should_chunk_mtp_loss(config):
-            labels = kwargs.get("labels")
-            if labels is None and len(args) > 1:
-                labels = args[1]
-            if labels is None:
-                input_ids = _RELAX_MTP_INPUT_IDS.get()
-                if input_ids is not None:
-                    kwargs = dict(kwargs)
-                    kwargs["input_ids"] = input_ids
-            return process_mtp_loss(*args, **kwargs)
-        return original(*args, **kwargs)
-
-    _process_mtp_loss_dispatch._relax_chunked_mtp = True
-    gpt_model.process_mtp_loss = _process_mtp_loss_dispatch
-
-    from megatron.core.models.gpt.gpt_model import GPTModel
-
-    original_postprocess = GPTModel._postprocess
-    if not getattr(original_postprocess, "_relax_mtp_input_ids", False):
-
-        def _postprocess(self, hidden_states, input_ids, *args, **kwargs):
-            token = _RELAX_MTP_INPUT_IDS.set(input_ids)
-            try:
-                return original_postprocess(self, hidden_states, input_ids, *args, **kwargs)
-            finally:
-                _RELAX_MTP_INPUT_IDS.reset(token)
-
-        _postprocess._relax_mtp_input_ids = True
-        GPTModel._postprocess = _postprocess
