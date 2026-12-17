@@ -126,7 +126,7 @@ def test_mixed_full_failure_is_reported_only_before_release(monkeypatch, failing
         offload_train=False,
         offload_rollout=False,
         use_fault_tolerance=False,
-        ci_test=False,
+        ci_test=True,
     )
     actor._colocate_elastic = True
     actor._colocate_group_name = None
@@ -142,6 +142,10 @@ def test_mixed_full_failure_is_reported_only_before_release(monkeypatch, failing
     )
     actor.rollout_manager = SimpleNamespace(fail_colocate_full=Mock())
     actor.weight_updater = Mock()
+    baseline, candidate = [entry[0] for entry in actor._acquire_colocate_full.return_value["receivers"]]
+    baseline.get_weight_version.remote.return_value = actor.weight_updater.weight_version
+    candidate.get_weight_version.remote.side_effect = RuntimeError("candidate already rolled back")
+    monkeypatch.setattr(actor_module.random, "choice", lambda engines: engines[-1])
     actor.rollout_manager.publish_colocate_full = Mock()
     actor.rollout_manager.publish_colocate_full.remote.return_value = None
     actor.rollout_manager.release_colocate_full = Mock()
@@ -163,6 +167,7 @@ def test_mixed_full_failure_is_reported_only_before_release(monkeypatch, failing
         actor_module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
 
     if failing_operation == "backup":
+        baseline.get_weight_version.remote.assert_called_once()
         actor.rollout_manager.release_colocate_full.remote.assert_called_once()
         actor.rollout_manager.fail_colocate_full.remote.assert_not_called()
     else:

@@ -3287,7 +3287,10 @@ class MegatronTrainRayActor(TrainRayActor):
                 # Release succeeded. Later failures must not invalidate this FULL.
                 snapshot["group_name"] = None
             if self.args.ci_test and len(rollout_engines) > 0:
-                engine = random.choice(rollout_engines)
+                # Publication can already have released rejected candidates for rollback.
+                engine = random.choice(
+                    rollout_engines[: snapshot["shared_count"]] if elastic_full else rollout_engines
+                )
                 engine_version = ray.get(engine.get_weight_version.remote())
                 if str(engine_version) != str(self.weight_updater.weight_version):
                     raise RuntimeError(

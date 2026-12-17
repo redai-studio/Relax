@@ -167,6 +167,7 @@ def _make_engine(sglang_engine_module):
     engine._router_worker_id = None
     engine._router_unregister_submitted = False
     engine._evicted = threading.Event()
+    engine._launch_lock = threading.Lock()
     return engine
 
 

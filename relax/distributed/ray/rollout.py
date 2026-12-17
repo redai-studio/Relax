@@ -1533,64 +1533,71 @@ class RolloutManager(ReloadableMixin):
         self._recovery_router_processes.clear()
 
     def _shutdown_all_engines(
-        self, timeout: float = 15.0, *, extra_groups: tuple | list = (), confirm_exit: bool = False
-    ):
+        self,
+        timeout: float = 15.0,
+        *,
+        extra_groups: tuple | list = (),
+        confirm_exit: bool = False,
+        confirm_dynamic: bool = False,
+    ) -> set[ray.PlacementGroupID | None]:
         """Shut down all SGLang engine actors and their child processes.
 
         This method is called during dispose() to ensure SGLang subprocesses
         (scheduler, detokenizer, etc.) are properly terminated when training
-        completes, instead of being orphaned.
+        completes, instead of being orphaned. Return PGs missing a required
+        exit acknowledgement, with None denoting the shared baseline.
         """
-        if not self.servers:
-            return
-
+        if not self.servers and not extra_groups:
+            return set()
         groups = [*extra_groups, *(group for srv in self.servers.values() for group in srv.engine_groups)]
         all_engines = [
-            (engine, confirm_exit and group.is_scaled_out)
+            (engine, group.pg[0].id if (confirm_exit or confirm_dynamic) and group.is_scaled_out else None)
             for group in groups
             for engine in group.all_engines
             if engine is not None
         ]
 
         if not all_engines:
-            return
+            return set()
 
         logger.info(f"[Shutdown] Shutting down {len(all_engines)} SGLang engine(s)...")
 
         # Step 1: Call shutdown() on each engine to kill child processes
         # (sglang::scheduler, sglang::detokenizer, etc.)
         shutdown_refs = []
-        unconfirmed = False
-        kwargs = {"wait_for_exit": min(5.0, timeout)} if confirm_exit else {}
-        for engine, scaled_out in all_engines:
+        unconfirmed = set()
+        deadline = time.monotonic() + timeout
+        for engine, pg_id in all_engines:
             try:
                 shutdown = engine.shutdown
-                if scaled_out:
+                if pg_id is not None:
                     shutdown = shutdown.options(concurrency_group="colocate_shutdown")
+                kwargs = {"wait_for_exit": min(5.0, timeout)} if confirm_exit or pg_id is not None else {}
                 ref = shutdown.remote(**kwargs)
-                shutdown_refs.append((engine, ref))
+                shutdown_refs.append((engine, ref, pg_id))
             except Exception as e:
                 logger.warning(f"[Shutdown] Failed to call shutdown on engine: {e}")
-                unconfirmed = True
+                if confirm_exit or pg_id is not None:
+                    unconfirmed.add(pg_id)
 
         # Bound the whole batch so router cleanup can finish before the driver's
         # signal-exit watchdog, even when every engine is unresponsive.
-        deadline = time.monotonic() + timeout
-        for engine, ref in shutdown_refs:
+        for engine, ref, pg_id in shutdown_refs:
             try:
                 ray.get(ref, timeout=max(0.0, deadline - time.monotonic()))
             except Exception as e:
                 logger.warning(f"[Shutdown] Engine shutdown timed out or failed: {e}")
-                unconfirmed = True
+                if confirm_exit or pg_id is not None:
+                    unconfirmed.add(pg_id)
                 # Force-kill the Ray actor as a fallback
                 try:
                     ray.kill(engine)
                 except Exception:
                     pass
 
-        if confirm_exit and unconfirmed:
-            raise RuntimeError("Could not confirm that all colocate engines stopped after a failed FULL")
-        logger.info(f"[Shutdown] All {len(all_engines)} SGLang engine(s) shut down.")
+        if not unconfirmed:
+            logger.info(f"[Shutdown] All {len(all_engines)} SGLang engine(s) shut down.")
+        return unconfirmed
 
     @property
     def server(self) -> RolloutServer | None:
@@ -1618,10 +1625,8 @@ class RolloutManager(ReloadableMixin):
             return False
         from relax.engine.sft.runtime import is_offline_mode
 
-        elastic_config = getattr(self.args, "rollout_elastic_config", None) or {}
         return (
             parse(sglang_router.__version__) >= parse("0.3.0")
-            and elastic_config.get("engine_config", {}).get("attn_dp_size", 1) == 1
             and getattr(self.args, "train_backend", "megatron") == "megatron"
             and not is_offline_mode(self.args)
             and not getattr(self.args, "debug_rollout_only", False)
@@ -1632,6 +1637,7 @@ class RolloutManager(ReloadableMixin):
             and not getattr(self.args, "use_direct_gpu_weight_sync", False)
             and _resolve_rollout_engine_class(self.args) is SGLangEngine
             and bool(self.server.engine_groups)
+            and scale_utils.supports_colocate_replica_width(self.args, self.server.engine_groups[0].sglang_overrides)
             and all(
                 group.worker_type == "regular"
                 and (group.is_scaled_out or group.num_gpus_per_engine == self.args.rollout_num_gpus_per_engine)
@@ -2362,7 +2368,8 @@ class RolloutManager(ReloadableMixin):
                 "status": "CONFLICT",
                 "message": (
                     "Colocate scale-out requires a training Actor and Ray-native Megatron/SGLang with "
-                    "regular engines serving one model with SGLang PP=DP=1 and attention DP=1, PG-derived placement, "
+                    "regular engines serving one model with SGLang PP=DP=1, attention DP=1, "
+                    "EP dividing the replica GPU count, PG-derived placement, "
                     "automatically assigned endpoints, a Relax-managed Router >= 0.3.0 without DP-aware routing, "
                     "and FULL weights (without adapter mode, explicit expert routing, --use-fault-tolerance, "
                     "or --use-direct-gpu-weight-sync)"
@@ -2757,6 +2764,23 @@ class RolloutManager(ReloadableMixin):
             request.update_status(ScaleOutStatus.FAILED, f"Scale-out failed: {failure.message()}")
             logger.exception(f"Scale-out failed for request {request.request_id}")
 
+    async def _wait_for_replica_startup(self, request: ScaleOutRequest, work):
+        """Interrupt only provisioning RPCs, never a candidate already owned by
+        FULL."""
+        if not is_sync_colocate(self.args):
+            return await work
+        task = asyncio.ensure_future(work)
+        try:
+            while not task.done():
+                if request.is_terminal() or self._colocate.disposing:
+                    raise TimeoutError("Colocate replica startup cancelled")
+                await asyncio.wait({task}, timeout=0.2)
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     async def _bring_up_single_replica(
         self,
         request: ScaleOutRequest,
@@ -2809,7 +2833,9 @@ class RolloutManager(ReloadableMixin):
                         **accelerator_kwargs,
                     ).remote()
                 )
-            gpu_ids = await asyncio.gather(*[actor.get_ip_and_gpu_id.remote() for actor in info_actors])
+            gpu_ids = await self._wait_for_replica_startup(
+                request, asyncio.gather(*(actor.get_ip_and_gpu_id.remote() for actor in info_actors))
+            )
             for actor in info_actors:
                 ray.kill(actor)
             info_actors = []
@@ -2887,7 +2913,9 @@ class RolloutManager(ReloadableMixin):
             # Step 4: Wait for engine init
             remaining_timeout = max(10.0, request.timeout_secs - (time.time() - request.created_at))
             try:
-                await asyncio.wait_for(asyncio.gather(*init_handles), timeout=remaining_timeout)
+                await self._wait_for_replica_startup(
+                    request, asyncio.wait_for(asyncio.gather(*init_handles), timeout=remaining_timeout)
+                )
             except asyncio.TimeoutError:
                 # Elastic node couldn't bring the engine up in time → provision timeout.
                 logger.error(f"[ScaleOut] Replica {replica_idx}: engine init timed out after {remaining_timeout:.0f}s")
@@ -3146,7 +3174,9 @@ class RolloutManager(ReloadableMixin):
         remaining_timeout = max(10.0, request.timeout_secs - (time.time() - request.created_at))
 
         # Step 1: Health check
-        healthy = await self._health_check_engines(engines, timeout=remaining_timeout)
+        healthy = await self._wait_for_replica_startup(
+            request, self._health_check_engines(engines, timeout=remaining_timeout)
+        )
         if not healthy:
             logger.error(f"{log_prefix} {replica_str}: health check failed")
             return EngineFinalizeResult(False, reason=ScaleOutFailure(ScaleOutFailureCategory.HEALTH_CHECK_FAILED))
@@ -4061,6 +4091,23 @@ class RolloutManager(ReloadableMixin):
         """
         if isinstance(engines_or_group, EngineGroup):
             engines = engines_or_group.all_engines
+            if engines_or_group.is_scaled_out and is_sync_colocate(self.args):
+                # Independent receivers skip DCS. init() may still own the default
+                # actor thread, so confirm server exit through the shutdown group.
+                pg_id = engines_or_group.pg[0].id
+                try:
+                    refs = [
+                        engine.shutdown.options(concurrency_group="colocate_shutdown").remote(wait_for_exit=5.0)
+                        for engine in engines
+                        if engine is not None
+                    ]
+                    await asyncio.wait_for(asyncio.gather(*refs), timeout=8.0)
+                except Exception:
+                    with self._engine_lifecycle_lock:
+                        self._colocate.retained_pgs.add(pg_id)
+                        self._colocate.initializing_pgs.discard(pg_id)
+                    logger.exception("[ScaleOut] Retaining PG %s because server exit was not confirmed", pg_id)
+                return
         else:
             engines = engines_or_group
 
@@ -4993,6 +5040,9 @@ class RolloutManager(ReloadableMixin):
                     logger.warning(f"[ScaleIn] Failed to kill engine actor {engine_id}[{i}]: {e}")
 
         with self._engine_lifecycle_lock:
+            if group.is_scaled_out and is_sync_colocate(self.args) and self._colocate.disposing:
+                # dispose owns exit confirmation and PG release for this group.
+                return
             for i, _ in live_actors:
                 group.all_engines[i] = None
 
@@ -5773,6 +5823,12 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
 
     for model_idx, model_cfg in enumerate(config.models):
         model_cfg.resolve(args)
+
+        if model_idx == 0 and getattr(args, "rollout_elastic_config", None) is not None and model_cfg.engine_groups:
+            if not scale_utils.supports_colocate_replica_width(args, model_cfg.engine_groups[0].overrides):
+                raise ValueError(
+                    "--rollout-elastic-config requires attn_dp_size=1 and ep_size dividing the replica GPU count"
+                )
 
         if model_idx == 0 and args.train_backend == "fsdp_turbo":
             for group in model_cfg.engine_groups:

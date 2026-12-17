@@ -248,6 +248,27 @@ def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglan
         process.close()
 
 
+def test_colocate_shutdown_owns_server_during_health_wait(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    args = SimpleNamespace(colocate=True, rollout_external=False)
+    monkeypatch.setattr(module.SGLangEngine, "_register_sigterm_handler", Mock())
+    engine = module.SGLangEngine(args, rank=1, register_sigterm_handler=True)
+    process = Mock(pid=123)
+    kill = Mock()
+    monkeypatch.setattr(
+        module, "multiprocessing", SimpleNamespace(set_start_method=Mock(), Process=Mock(return_value=process))
+    )
+    monkeypatch.setattr(module, "kill_process_tree", kill)
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(module, "_wait_server_healthy", lambda **kwargs: engine.shutdown(wait_for_exit=2))
+
+    module.launch_server_process(Mock(node_rank=0), start_process=engine._start_colocate_process)
+
+    process.start.assert_called_once()
+    kill.assert_called_once_with(123, wait_timeout=2)
+
+
 @pytest.mark.parametrize("node_rank", [0, 1])
 def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeypatch, sglang_engine_module, node_rank):
     module = sglang_engine_module

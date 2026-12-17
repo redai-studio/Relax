@@ -455,7 +455,9 @@ def _resolve_external_model_arch(package_name):
     return None
 
 
-def launch_server_process(server_args: ServerArgs, *, reference_publication: bool = False) -> multiprocessing.Process:
+def launch_server_process(
+    server_args: ServerArgs, *, reference_publication: bool = False, start_process: Callable | None = None
+) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
     # Each SGLang patch is controlled by its own env flag and applied
@@ -473,7 +475,10 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
     p = multiprocessing.Process(
         target=_launch_server_with_patches, args=(server_args, os.getpid(), reference_publication)
     )
-    p.start()
+    if start_process is None:
+        p.start()
+    else:
+        start_process(p)
 
     if server_args.node_rank != 0:
         return p
@@ -565,6 +570,9 @@ class SGLangEngine(RayActor):
         self.sglang_overrides = sglang_overrides or {}
         self.num_gpus_per_engine = num_gpus_per_engine
         self._is_scaled_out = register_sigterm_handler
+        if self._is_scaled_out and is_sync_colocate(args):
+            self._launch_lock = threading.Lock()
+            self._shutdown_started = False
         self._evicted = threading.Event()
         self._router_worker_id: str | None = None
         self._router_unregister_submitted = False
@@ -905,7 +913,11 @@ class SGLangEngine(RayActor):
                 if getattr(utils, "is_mnnvl_fabric_device", lambda: False)():
                     cumem = "1"
             self._colocate_probe_cumem = "0" if cumem is None else cumem
-        self.process = launch_server_process(server_args, reference_publication=reference_publication)
+            self.process = launch_server_process(
+                server_args, reference_publication=reference_publication, start_process=self._start_colocate_process
+            )
+        else:
+            self.process = launch_server_process(server_args, reference_publication=reference_publication)
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False
@@ -913,6 +925,14 @@ class SGLangEngine(RayActor):
             registered = self.register_to_router(bootstrap_port=bootstrap_port)
             if getattr(self, "_require_router_registration", False) and self.node_rank == 0 and not registered:
                 raise RuntimeError("Required PD router registration failed")
+
+    def _start_colocate_process(self, process: multiprocessing.Process) -> None:
+        # The shutdown concurrency group must see the PID before the health wait.
+        with self._launch_lock:
+            if self._shutdown_started:
+                raise RuntimeError("Colocate replica shut down before server launch")
+            process.start()
+            self.process = process
 
     def _make_request(self, endpoint: str, payload: dict | None = None, timeout: float | None = None):
         """Make a POST request to the specified endpoint with the given
@@ -1283,7 +1303,11 @@ class SGLangEngine(RayActor):
         if self.args.rollout_external:
             return
 
-        logger.info(f"Shutdown engine {self.server_host}:{self.server_port}...")
+        if wait_for_exit is not None and getattr(self, "_is_scaled_out", False) and is_sync_colocate(self.args):
+            with self._launch_lock:
+                self._shutdown_started = True
+        else:
+            logger.info(f"Shutdown engine {self.server_host}:{self.server_port}...")
         try:
             # Failed colocate FULL reserves this time for process exit. The
             # Manager stops its own Router during disposal.

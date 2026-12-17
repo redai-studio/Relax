@@ -44,6 +44,17 @@ def is_sync_colocate(args: Any) -> bool:
     )
 
 
+def supports_colocate_replica_width(args: Any, template: dict) -> bool:
+    """Check the effective SGLang parallelism after inheriting the baseline
+    overrides."""
+    config = getattr(args, "rollout_elastic_config", None) or {}
+    width = config.get("num_gpus_per_engine", args.rollout_num_gpus_per_engine)
+    overrides = template | config.get("engine_config", {})
+    ep = overrides.get("ep_size", getattr(args, "sglang_ep_size", 1))
+    attention_dp = overrides.get("attn_dp_size", getattr(args, "sglang_attn_dp_size", 1))
+    return attention_dp == 1 and type(ep) is int and ep > 0 and width % ep == 0
+
+
 # Scale-out failure classification: producers emit a structured ``ScaleOutFailure``
 # (category enum + optional short token) at the failure site; the category drives
 # dedup + the monitor bucket, and ``message()`` renders the non-sensitive

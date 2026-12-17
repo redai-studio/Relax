@@ -100,6 +100,22 @@ def test_router_uses_sglang_v1_attention_dp_size(sglang_arguments_module, attn_d
     assert args.router_dp_aware is expected
 
 
+def test_elastic_replica_validates_effective_parallelism(sglang_arguments_module):
+    args = _args(
+        rollout_num_gpus_per_engine=8,
+        sglang_expert_parallel_size=8,
+        rollout_elastic_config={"num_gpus_per_engine": 4},
+    )
+    with pytest.raises(ValueError, match="ep_size"):
+        sglang_arguments_module.validate_args(args)
+
+    args.rollout_elastic_config["engine_config"] = {"ep_size": 4}
+    sglang_arguments_module.validate_args(args)
+    args.rollout_elastic_config["engine_config"]["attn_dp_size"] = 2
+    with pytest.raises(ValueError, match="attn_dp_size"):
+        sglang_arguments_module.validate_args(args)
+
+
 def test_v1_rejects_engine_replicas_even_with_attention_dp(sglang_arguments_module):
     args = _args(sglang_dp_size=2, sglang_attn_dp_size=2, rollout_num_gpus_per_engine=4)
     del args.sglang_enable_dp_attention

@@ -8,6 +8,7 @@ from sglang.srt.server_args import ServerArgs
 
 from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.logging_utils import get_logger
+from relax.utils.scale_utils import supports_colocate_replica_width
 
 
 logger = get_logger(__name__)
@@ -356,6 +357,13 @@ def validate_args(args):
         value = getattr(args, current_name) if hasattr(args, current_name) else getattr(args, legacy_name)
         setattr(args, current_name, value)
         setattr(args, legacy_name, value)
+
+    # YAML overrides are resolved later, before the first engine group is launched.
+    if getattr(args, "rollout_elastic_config", None) is not None and args.sglang_config is None:
+        if not supports_colocate_replica_width(args, {}):
+            raise ValueError(
+                "--rollout-elastic-config requires attn_dp_size=1 and ep_size dividing the replica GPU count"
+            )
 
     # Compute effective TP size considering PP size
     if args.sglang_pp_size > 1:
