@@ -768,6 +768,7 @@ async def test_colocate_scale_out_launches_configured_replica(
     vars(args).update(
         seed=1,
         sglang_ep_size=1,
+        use_shard_p2p_weight_sync=False,
         qwen_ple_skip_frozen_sync=False,
         enable_mtp_training=False,
         fp16=False,
