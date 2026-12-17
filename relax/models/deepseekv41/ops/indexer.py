@@ -154,7 +154,7 @@ class DeepSeekV41Indexer(MegatronModule):
                             mask[..., : full // size, None], -torch.inf
                         )
                     if full < n_kv:
-                        scores[..., full:].masked_fill_(mask[..., -1:], -torch.inf)
+                        scores[..., full:].masked_fill_(mask[..., full // size : full // size + 1], -torch.inf)
                 else:
                     scores.masked_fill_(mask, -torch.inf)
             if n_kv < self.topk:

@@ -41,6 +41,26 @@ def _dense_sparse_oracle(q: Tensor, kv: Tensor, indices: Tensor, sink: Tensor) -
     return torch.einsum("bshk,bskd->bshd", weights, keys)
 
 
+@pytest.mark.skipif(cuda_capability[0] < 8, reason="Requires CUDA BF16")
+@torch.no_grad()
+def test_vision_bf16_query_tiles_match_full_attention() -> None:
+    from relax.models.deepseekv41.vision import VisionAttention, VisionConfig
+
+    torch.manual_seed(317)
+    config = VisionConfig(32, 2, 64, 1, 2, 10000.0, 2)
+    attention = VisionAttention(config).cuda().bfloat16().eval()
+    # The last 32 patches must attend to the first 1024 patches and vice versa.
+    x = torch.randn(1056, 32, device="cuda", dtype=torch.bfloat16)
+    cos = torch.ones(len(x), 1, 8, device=x.device)
+    actual = attention(x, cos, torch.zeros_like(cos))
+
+    # Identity rotation lets us use one full, unchunked FP32 SDPA as the oracle.
+    q, k, v = attention.wqkv(x).view(len(x), 3, 2, 16).permute(1, 2, 0, 3).float()
+    full = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+    expected = attention.wo(full.transpose(0, 1).reshape_as(x).bfloat16())
+    torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-2)
+
+
 @pytest.mark.parametrize("backend", ["tilelang", "flash_mla"])
 def test_sparse_attention_matches_dense_formula(backend: str) -> None:
     from relax.models.deepseekv41.ops.sparse_attention import SparseAttentionConfig, sparse_attention

@@ -209,8 +209,10 @@ runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON") or "{}")
 env = runtime.setdefault("env_vars", {})
 env.update({
     "TENSORBOARD_DIR": sys.argv[1],
-    # Engram table modes: mmap, preload, mlock (default).
-    "RELAX_DSV41_ENGRAM_TABLE_MODE": os.environ.get("RELAX_DSV41_ENGRAM_TABLE_MODE", "mlock"),
+    # Engram supports mmap (framework default), preload and mlock (script default).
+    "RELAX_DSV41_ENGRAM_TABLE_MODE": os.environ.get(
+        "RELAX_DSV41_ENGRAM_TABLE_MODE", env.get("RELAX_DSV41_ENGRAM_TABLE_MODE", "mlock")
+    ),
     "NCCL_CUMEM_ENABLE": "1", "NCCL_NVLS_ENABLE": "0",
     # Online updates can deliver the Q and KV projections in separate weight buckets.
     "SGLANG_OPT_FUSE_WQA_WKV": "0",

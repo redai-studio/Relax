@@ -665,7 +665,9 @@ def setup_model_and_optimizer(
             from megatron.training.training import get_megatron_ddp_config
 
             if getattr(args, "use_torch_fsdp2", False):
-                raise ValueError("Dispatch backward overlap with expert weight gradients requires Megatron DDP.")
+                raise ValueError(
+                    "--overlap-dispatch-backward-with-experts-wgrad is incompatible with --use-torch-fsdp2."
+                )
             # TE defers only the marked expert weights to backward_dw. DDP must
             # wait for those module hooks, while model-level delay stays off.
             ddp_config = get_megatron_ddp_config(args)

@@ -148,14 +148,15 @@ import os
 runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON", "{}"))
 env = runtime.setdefault("env_vars", {})
 env.update(OMP_NUM_THREADS="4", MKL_NUM_THREADS="4", OPENBLAS_NUM_THREADS="2")
-# Engram table modes: mmap, preload, mlock (default).
+# Engram supports mmap (framework default), preload and mlock (script default).
 for key, default in (("RELAX_DSV41_ENGRAM_TABLE_MODE", "mlock"),
                      ("NCCL_NVLS_ENABLE", "0"), ("RELAX_PROCESSOR_POOL_SIZE", "8"),
                      ("MEGATRON_SYNC_SAVE_BOUNDED_STAGING", "1"), ("MEGATRON_SYNC_SAVE_STAGE_BYTES", "0")):
     env[key] = os.environ.get(key, env.get(key, default))
 # Forward both switches to detached Serve actors as well as the training workers.
-selective = {"RELAX_SFT_SELECTIVE_LOGITS": "1", "RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS": "1"}
-env.update(selective)
+selective = ("RELAX_SFT_SELECTIVE_LOGITS", "RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS")
+for key in selective:
+    env[key] = os.environ.get(key, env.get(key, "1"))
 forward = os.environ.get("RELAX_PROPAGATE_ENV_VARS", "").split(",") + env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",")
 env["RELAX_PROPAGATE_ENV_VARS"] = ",".join(dict.fromkeys(name for name in [*forward, *selective] if name))
 print(json.dumps(runtime))
