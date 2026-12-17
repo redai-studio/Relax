@@ -45,7 +45,13 @@ def _mod(**kw) -> torch.nn.Module:
 
 
 def _args(**kw) -> SimpleNamespace:
-    d = dict(use_shard_p2p_weight_sync=True, colocate=True, megatron_to_hf_mode="bridge", sglang_dtype="bfloat16")
+    d = dict(
+        use_shard_p2p_weight_sync=True,
+        train_backend="megatron",
+        colocate=True,
+        megatron_to_hf_mode="bridge",
+        sglang_dtype="bfloat16",
+    )
     d |= dict(sglang_fp8_gemm_runner_backend="auto", sglang_moe_runner_backend="auto", sglang_moe_a2a_backend="none")
     return SimpleNamespace(**(d | kw))
 
