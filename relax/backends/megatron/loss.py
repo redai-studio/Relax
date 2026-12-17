@@ -58,6 +58,7 @@ from relax.utils.types import RolloutBatch
 
 from .cp_utils import (
     all_gather_with_cp,
+    contiguous_response_slices,
     get_cp_local_loss_masks,
     get_cp_local_num_tokens,
     get_logits_and_tokens_offset_with_cp,
@@ -125,8 +126,8 @@ def get_responses(
     handles split sequences across ranks.
 
     Args:
-        logits: Model outputs with shape `[1, T, V]` (policy) or `[1, T, 1]`
-            (value). Raw Score Centering logits may use model precision.
+        logits: Model outputs with shape `[1, T, V]` (policy), `[1, T, 1]`
+            (value), or `[1, T, H]` (deferred LM head).
         args: Configuration containing `rollout_temperature` for scaling.
         unconcat_tokens: List of token tensors (prompt+response) per sample.
         total_lengths: Total sequence lengths (prompt+response) per sample.
@@ -134,7 +135,7 @@ def get_responses(
 
     Yields:
         Tuple of `(logits_chunk, tokens_chunk)` where `logits_chunk` is shape
-        `[R, V]` (policy) or `[R, 1]` (value) and `tokens_chunk` is shape `[R]`
+        `[R, V]`, `[R, 1]`, or `[R, H]` and `tokens_chunk` is shape `[R]`
         (1D int64), both aligned to response tokens for one sample.
     """
     qkv_format = args.qkv_format
@@ -144,8 +145,8 @@ def get_responses(
     raw_score_centering = (
         not apply_temperature and algorithm is not None and algorithm.policy_loss_fn == "score_centering"
     )
-    chunked_sft = should_use_sft_chunked(args)
-    if raw_score_centering or chunked_sft:
+    sft_chunking_enabled = should_use_sft_chunked(args)
+    if raw_score_centering or sft_chunking_enabled:
         assert logits.dtype in (torch.float32, torch.bfloat16, torch.float16), f"{logits.dtype}"
     else:
         assert logits.dtype == torch.float32, f"{logits.dtype}"
@@ -201,23 +202,11 @@ def get_responses(
                 logits[i * logits_local_len : (i + 1) * logits_local_len] if qkv_format == "bshd" else logits
             )
             cp_rank = dynamic_cp_rank if dynamic_cp_rank is not None else mpu.get_context_parallel_rank()
-            chunk_start = cp_rank * logits_local_len
-            chunk_end = chunk_start + logits_local_len
-
-            prompt_length = total_length - response_length
-            resp_token_start = seq_start + prompt_length
-            resp_token_end = seq_start + total_length
-            logit_global_start = resp_token_start - 1
-            logit_global_end = resp_token_end - 1
-
-            s = max(logit_global_start, chunk_start)
-            e = min(logit_global_end, chunk_end)
-            if e <= s:
-                logits_chunk = sample_logits[0:0]
-                tokens_chunk = tokens[0:0]
-            else:
-                logits_chunk = sample_logits[s - chunk_start : e - chunk_start]
-                tokens_chunk = tokens[(s + 1) - seq_start : (e + 1) - seq_start]
+            local_rows, response_rows = contiguous_response_slices(
+                seq_start + total_length, response_length, cp_rank, logits_local_len
+            )
+            logits_chunk = sample_logits[local_rows]
+            tokens_chunk = tokens[total_length - response_length : total_length][response_rows]
             assert logits_chunk.size(0) == tokens_chunk.size(0), f"{logits_chunk.size(0)} vs {tokens_chunk.size(0)}"
         else:
             # TODO: this is super ugly... do better abstraction.
@@ -248,7 +237,7 @@ def get_responses(
             seq_start += total_length
 
         # Chunked SFT passes hidden states here and applies temperature after projection.
-        if apply_temperature and args.rollout_temperature != 1.0 and not chunked_sft:
+        if apply_temperature and args.rollout_temperature != 1.0 and not sft_chunking_enabled:
             logits_chunk = logits_chunk / args.rollout_temperature
 
         yield logits_chunk, tokens_chunk
@@ -296,33 +285,15 @@ def _allgather_cp_redistribute(
     cp_rank = dynamic_cp_rank if dynamic_cp_rank is not None else mpu.get_context_parallel_rank()
 
     logits_local_len = logits.size(1)  # logits shape: [1, T_local, ...]
-    chunk_start = cp_rank * logits_local_len
-    chunk_end = chunk_start + logits_local_len
-
     for key, values in res.items():
         # Reconstruct full response tensors with each rank's contiguous contribution
         full_resps = []
         seq_start = 0
         for value, total_length, response_length in zip(values, total_lengths, response_lengths, strict=False):
-            prompt_length = total_length - response_length
-            logit_global_start = seq_start + prompt_length - 1
-            logit_global_end = seq_start + total_length - 1
-
-            s = max(logit_global_start, chunk_start)
-            e = min(logit_global_end, chunk_end)
-
-            if e <= s:
-                # Pad the empty value itself to preserve its path to logits.
-                # Fresh zeros disconnect this CP rank from collective backward.
-                # Keep trailing top-k dimensions and detached/no-grad metrics.
-                padding = (0, 0) * (value.ndim - 1) + (0, response_length)
-                full_resp = F.pad(value, padding)
-            else:
-                resp_start = s - logit_global_start
-                resp_end = e - logit_global_start
-                padding = (0, 0) * (value.ndim - 1) + (resp_start, response_length - resp_end)
-                full_resp = F.pad(value, padding)
-
+            _, rows = contiguous_response_slices(seq_start + total_length, response_length, cp_rank, logits_local_len)
+            # Pad the original value even when empty to keep this rank in collective backward.
+            padding = (0, 0) * (value.ndim - 1) + (rows.start, response_length - rows.stop)
+            full_resp = F.pad(value, padding)
             assert full_resp.size(0) == response_length, f"Expected {response_length}, got {full_resp.size(0)}"
             full_resps.append(full_resp)
             if args.qkv_format == "thd":
@@ -591,8 +562,8 @@ def get_log_probs_and_entropy(
             dynamic_cp_size=dynamic_cp_size,
             dynamic_cp_rank=dynamic_cp_rank,
         )
-    chunked_sft = lm_head_forward is not None and not is_score_centering
-    if chunked_sft:
+    deferred_sft_head = lm_head_forward is not None and not is_score_centering
+    if deferred_sft_head:
         assert not with_entropy and not with_topk, (
             "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."
         )
@@ -631,7 +602,7 @@ def get_log_probs_and_entropy(
             topk_k=topk_k,
             lm_head_forward=lm_head_forward,
         )
-    elif chunked_sft:
+    elif deferred_sft_head:
         res = _score_sft_responses(
             responses, args, lm_head_forward, tp_group, selective_logit_rows, gather_topk_token_ids
         )
@@ -691,12 +662,8 @@ def get_log_probs_and_entropy(
                     compute_opd_topk_log_probs(logits_chunk, gather_topk_token_ids, sample_idx)
                 )
 
-    # we need to turn the all gather kv into zigzag ring attn kv. Guard on
-    # cp_world_size > 1 (matching the loss_function guard below): at CP=1 each
-    # rank already holds the full sequence and get_responses returned per-sample
-    # log_probs of length response_length, so redistribution is a no-op — and
-    # its prompt_length==0 (SFT) path would otherwise mis-pad the first sample
-    # by +1 (logit_global_start=-1 at seq_start=0).
+    # Only contiguous CP shards need redistribution. At CP1 each response is
+    # already complete, including the first position of full-document SFT.
     if (
         args.allgather_cp
         and not cp_output_is_zigzag

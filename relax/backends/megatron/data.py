@@ -64,7 +64,6 @@ from .qsa_layout_metadata import bind_physical_layout, rebind_mapped_layout, val
 from .selective_logits import (
     prepare_selective_logits,
     prepare_selective_logits_contiguous,
-    prepare_selective_logits_from_cpu_masks,
     prepare_selective_logits_zigzag,
 )
 
@@ -972,7 +971,6 @@ def get_batch(
         for loss_mask, labels in zip(full_per_sample_loss_masks, pre_shifted_labels, strict=True):
             if not torch.equal(loss_mask.bool(), labels.ne(-100)):
                 raise ValueError("pre-shifted SFT loss mask must equal labels != -100")
-    batch["loss_masks"] = per_sample_loss_masks
 
     if qkv_format == "bshd":
         loss_masks = torch.stack(loss_masks)
@@ -989,6 +987,32 @@ def get_batch(
     assert loss_masks.shape == tokens.shape, f"loss_masks.shape: {loss_masks.shape}, tokens.shape: {tokens.shape}"
     batch["full_loss_masks"] = loss_masks
 
+    cp_output_is_zigzag = batch.get("cp_output_is_zigzag", False)
+    mtp_enabled = getattr(args, "enable_mtp_training", False)
+
+    # Contiguous CP indexes targets. CP1 and zigzag index the aligned predictor masks.
+    packed_on_cpu = batch_device.type == "cpu"
+    cpu_response_masks = batch["loss_masks"] if packed_on_cpu else batch.get("selective_loss_masks_cpu")
+    batch["loss_masks"] = per_sample_loss_masks
+    if cpu_response_masks is not None and should_use_sft_selective_logits(args, qkv_format):
+        # Empty media slots on a vision-language model still count as text.
+        has_media = any(multimodal_train_inputs or ())
+        media_allowed = not has_media or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS
+        text_zigzag = not allgather_cp and not (has_media or replay_mm)
+        contiguous_output = (
+            allgather_cp
+            and not cp_output_is_zigzag
+            and getattr(packed_seq_params, "cp_partition_mode", None) == "contiguous"
+        )
+
+        if cp_size == 1:
+            if media_allowed:
+                prepare_selective_logits(batch, args, packed_on_cpu=packed_on_cpu)
+        elif global_packed_thd_cp or text_zigzag:
+            prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, packed_on_cpu=packed_on_cpu)
+        elif contiguous_output and media_allowed and not (use_dynamic_context_parallel or mtp_enabled or replay_mm):
+            prepare_selective_logits_contiguous(batch, cp_rank, cpu_response_masks)
+
     # Bridge-aligned MTP labels/loss_mask for the VL+THD+CP unsplit path.
     # Legacy `batch["tokens"]` / `batch["full_loss_masks"]` use per-sample
     # align=2*cp_size + global pad, but the bridge's preprocess_packed_seqs
@@ -996,8 +1020,6 @@ def get_batch(
     # vlm_packed_seq_params). The two per-rank lengths diverge, so MTP labels
     # must mirror the bridge layout: per-sample pad to seqlens_padded[i],
     # then CP-slice with the standard 2-chunk pattern, then concat.
-    cp_output_is_zigzag = batch.get("cp_output_is_zigzag", False)
-    mtp_enabled = getattr(args, "enable_mtp_training", False)
     if cp_output_is_zigzag and mtp_enabled:
         orig_tokens = batch["unconcat_tokens"]
         seqlens_padded_list = batch["padded_total_lengths"]
@@ -1028,24 +1050,6 @@ def get_batch(
             mtp_loss_chunks.extend(mtp_loss_mask_padded[a:b] for a, b in segments)
         batch["unsplit_mtp_labels"] = torch.cat(mtp_label_chunks).unsqueeze(0)
         batch["unsplit_mtp_loss_mask"] = torch.cat(mtp_loss_chunks).unsqueeze(0)
-
-    # Plan before packing media so empty image slots still count as text.
-    if should_use_sft_selective_logits(args, qkv_format):
-        packed_on_cpu = batch_device.type == "cpu"
-        has_media = any(multimodal_train_inputs or ())
-        if cp_size == 1:
-            if not has_media or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
-                prepare = prepare_selective_logits if packed_on_cpu else prepare_selective_logits_from_cpu_masks
-                prepare(batch, args)
-        elif allgather_cp and not cp_output_is_zigzag:
-            if (
-                getattr(packed_seq_params, "cp_partition_mode", None) == "contiguous"
-                and not (use_dynamic_context_parallel or mtp_enabled or replay_mm)
-                and (not has_media or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
-            ):
-                prepare_selective_logits_contiguous(batch, cp_rank, masks_aligned=packed_on_cpu)
-        elif global_packed_thd_cp or not (has_media or replay_mm or allgather_cp):
-            prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, masks_aligned=packed_on_cpu)
 
     # Process multimodal training tensors if present
     packer_path = getattr(args, "multimodal_input_packer_path", None)
