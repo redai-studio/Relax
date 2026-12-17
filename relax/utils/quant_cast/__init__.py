@@ -14,12 +14,17 @@ logger = get_logger(__name__)
 
 
 def resolve_receiver_quantization_config(
-    args: Namespace, hf_config: Any, recipients: list[tuple[str, str, str | None, str | None]]
+    args: Namespace,
+    hf_config: Any,
+    recipients: list[tuple[str, str, str | None, str | None]],
+    *,
+    engine_overrides: dict[str, dict] | None = None,
 ) -> dict | None:
     """Resolve a compatible sender format for already selected receivers."""
     from relax.utils.model_source import is_model_source_alias
 
     configs = []
+    fp8_receivers = []
     checkpoint_keys = {}
     for name, model_path, override_json, quantization in recipients:
         # SGLang can load the original URI, but this process already owns the
@@ -66,6 +71,11 @@ def resolve_receiver_quantization_config(
             # A runtime mode may still load the checkpoint's source layout
             # (for example modelopt_fp4 dense layers load serialized FP8).
             quant_config.setdefault("quant_method", selected_method)
+            if quant_config["quant_method"] == "fp8" and quant_config.get("weight_block_size") == [128, 128]:
+                group = (engine_overrides or {}).get(name, {})
+                receiver = _fp8_receiver_options(args, config_values, group)
+                if receiver not in fp8_receivers:
+                    fp8_receivers.append(receiver)
             if quant_config.get("quant_method") == "compressed-tensors":
                 local_path = os.path.realpath(model_path)
                 if local_path not in checkpoint_keys:
@@ -80,7 +90,30 @@ def resolve_receiver_quantization_config(
     for name, quant_config in configs[1:]:
         if _normalize_quantization_format(quant_config) != _normalize_quantization_format(first_config):
             raise ValueError(f"Rollout receivers require different quantization configs: {first_name} and {name}")
+    if fp8_receivers:
+        first_config["_sglang_receivers"] = fp8_receivers
     return first_config
+
+
+def _fp8_receiver_options(args, config, group):
+    """Resolve engine overrides and auto dtype on the receiver checkpoint."""
+    from sglang.srt.configs.model_config import _get_and_verify_dtype
+
+    keys = ("fp8_gemm_runner_backend", "moe_runner_backend", "moe_a2a_backend")
+    options = {key: group[key] for key in keys if key in group}
+    dtype = group.get("dtype", "float16" if args.fp16 else args.sglang_dtype)
+    # Inherit the parent dtype without mutating the checkpoint dictionaries.
+    text = config
+    for key in ("thinker_config", "text_config"):
+        child = text.get(key)
+        if child is None:
+            continue
+        parent_dtype = text.get("dtype") or text.get("torch_dtype")
+        if parent_dtype and not (child.get("dtype") or child.get("torch_dtype")):
+            child = {**child, "dtype": parent_dtype}
+        text = child
+    options["dtype"] = str(_get_and_verify_dtype(text, dtype)).removeprefix("torch.")
+    return options
 
 
 def get_hf_quantization_config(config: Any) -> dict | None:

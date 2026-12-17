@@ -22,7 +22,12 @@ from relax.utils import device as device_utils
 from relax.utils import tracking_utils
 from relax.utils.data import zigzag
 from relax.utils.data.data import get_minimum_num_micro_batch_size
-from relax.utils.data.packing import get_binpack_partitions, padded_document_length, vl_cp_document_alignment
+from relax.utils.data.packing import (
+    get_binpack_partitions,
+    padded_document_length,
+    padded_token_budget,
+    vl_cp_document_alignment,
+)
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -217,12 +222,7 @@ def _round_up_to_microbatch_group(num_microbatches: torch.Tensor, microbatch_gro
 def _get_micro_batch_token_capacity(args: Namespace, max_tokens: int, cp_size: int) -> int:
     if args.allgather_cp or getattr(args, "mimo_local_image_cp", False):
         pad_size = mpu.get_tensor_model_parallel_world_size() * args.data_pad_size_multiplier
-        if pad_size <= 0 or max_tokens < pad_size:
-            raise ValueError(
-                "CP padding must fit within max_tokens_per_gpu: "
-                f"max_tokens_per_gpu={max_tokens}, local_pad_size={pad_size}"
-            )
-        return cp_size * (max_tokens // pad_size) * pad_size
+        max_tokens = padded_token_budget(max_tokens, pad_size)
     return max_tokens * cp_size
 
 
@@ -273,6 +273,25 @@ def _get_capacity_safe_balanced_partitions(
             f"first_fit_partitions={len(partitions)}, num_partitions={num_partitions}, capacity={capacity}"
         )
 
+    _split_to_count(partitions, partition_token_counts, total_lengths, num_partitions)
+
+    flat_indices = [idx for partition in partitions for idx in partition]
+    if sorted(flat_indices) != list(range(len(total_lengths))) or not _partitions_fit_capacity_or_singleton_oversize(
+        partitions, partition_token_counts, total_lengths, capacity
+    ):
+        raise RuntimeError("capacity-safe dynamic microbatch partitioning produced an invalid partition")
+
+    logger.warning(
+        "Balanced dynamic microbatches violated token capacity; using first-fit partitions with any oversized "
+        "samples isolated: "
+        f"balanced_max_tokens={balanced_max_tokens}, capacity={capacity}, num_partitions={num_partitions}"
+    )
+    return partitions
+
+
+def _split_to_count(
+    partitions: list[list[int]], partition_token_counts: list[int], total_lengths: Sequence[int], num_partitions: int
+) -> None:
     while len(partitions) < num_partitions:
         splittable = [idx for idx, partition in enumerate(partitions) if len(partition) > 1]
         if not splittable:
@@ -289,28 +308,20 @@ def _get_capacity_safe_balanced_partitions(
         partitions.append([sample_idx])
         partition_token_counts.append(sample_length)
 
-    flat_indices = [idx for partition in partitions for idx in partition]
-    if sorted(flat_indices) != list(range(len(total_lengths))) or not _partitions_fit_capacity_or_singleton_oversize(
-        partitions, partition_token_counts, total_lengths, capacity
-    ):
-        raise RuntimeError("capacity-safe dynamic microbatch partitioning produced an invalid partition")
-
-    logger.warning(
-        "Balanced dynamic microbatches violated token capacity; using first-fit partitions with any oversized "
-        "samples isolated: "
-        f"balanced_max_tokens={balanced_max_tokens}, capacity={capacity}, num_partitions={num_partitions}"
-    )
-    return partitions
-
 
 def _get_seqlen_partitions_with_dummy_padding(
     seqlens: list[int],
     num_partitions: int,
     capacity: int,
     packing_strategy: str = "balanced",
+    *,
+    lpt: bool = False,
 ) -> tuple[list[list[int]], set[int]]:
     if packing_strategy == "binpack":
         partitions = get_binpack_partitions(seqlens, capacity)
+        if lpt and len(partitions) < num_partitions:
+            loads = [sum(seqlens[i] for i in part) for part in partitions]
+            _split_to_count(partitions, loads, seqlens, min(num_partitions, len(seqlens)))
     else:
         real_partition_count = min(len(seqlens), num_partitions)
         partitions = _get_capacity_safe_balanced_partitions(seqlens, real_partition_count, capacity)
@@ -325,6 +336,22 @@ def _get_seqlen_partitions_with_dummy_padding(
             partitions.append(list(shortest_partition))
             dummy_offsets.add(offset)
     return partitions, dummy_offsets
+
+
+def plan_sft_prepack(
+    args: Namespace, samples: list[int], num_partitions: int | None = None
+) -> tuple[list[list[int]], set[int]]:
+    """Plan the local CPU window or align it to the DP-wide microbatch
+    count."""
+    capacity = _get_micro_batch_token_capacity(args, args.max_tokens_per_gpu, mpu.get_context_parallel_world_size())
+    if num_partitions is None:
+        if args.sft_packing_strategy == "binpack":
+            return get_binpack_partitions(samples, capacity), set()
+        num_partitions = get_minimum_num_micro_batch_size(samples, capacity)
+    lpt = getattr(args, "sft_dp_balance_strategy", "kk") == "lpt"
+    return _get_seqlen_partitions_with_dummy_padding(
+        samples, num_partitions, capacity, args.sft_packing_strategy, lpt=lpt
+    )
 
 
 def pad_and_flatten(
@@ -438,6 +465,31 @@ def mimo_cp_image_rows(tokens, image_token_id, cp_size, cp_rank):
     return rows, slots.numel()
 
 
+def _lpt_dummy_batch(batch: dict, device: torch.device | None) -> dict:
+    """Build one text-only next-token pair.
+
+    Normal packing applies TP/CP and model padding.
+    """
+    from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD
+
+    device = device or batch["tokens"][0].device
+    dummy = {
+        "__is_dummy__": True,
+        "tokens": [torch.zeros(2, dtype=torch.long, device=device)],
+        "loss_masks": [torch.zeros(2, dtype=torch.int, device=device)],
+        "total_lengths": [2],
+        "response_lengths": [2],
+    }
+    # Preserve metric schemas and step metadata without retaining any image,
+    # replay payload, labels or per-token fields from the placeholder row.
+    for key in ("micro_batch_index", "dynamic_global_batch_size", "dataset_ids", METADATA_GROUP_FIELD):
+        if batch.get(key) is not None:
+            dummy[key] = batch[key]
+    if batch.get("selective_loss_masks_cpu") is not None:
+        dummy["selective_loss_masks_cpu"] = [torch.zeros(2, dtype=torch.int, device="cpu")]
+    return dummy
+
+
 def get_batch(
     data_iterator: "DataIterator",
     keys: Sequence[str],
@@ -528,8 +580,13 @@ def get_batch(
     from relax.utils.agentic_obs.train_hooks import capture_training_input
     from relax.utils.tracing.train import record_samples
 
-    capture_training_input(batch)
-    record_samples(sample_identities(batch))
+    lpt_dummy = batch.get("__is_dummy__", False) and getattr(get_args(), "sft_dp_balance_strategy", "kk") == "lpt"
+    if lpt_dummy and not isinstance(batch, PrepackedBatch):
+        batch = _lpt_dummy_batch(batch, pack_device)
+        replay_mm = sampling_reference = False
+    if not lpt_dummy:
+        capture_training_input(batch)
+        record_samples(sample_identities(batch))
     if isinstance(batch, PrepackedBatch):
         return batch
 
@@ -1138,6 +1195,8 @@ def get_batch(
     for packed_key in ("packed_seq_params", "vlm_packed_seq_params"):
         if batch.get(packed_key) is not None:
             batch[packed_key].is_dummy = batch.get("__is_dummy__", False)
+            if lpt_dummy or batch.get("__lpt_dummy_peer__", False):
+                batch[packed_key].relax_moe_dummy = lpt_dummy
             if not is_sft_mode(get_args()) and not is_preference_mode(get_args()) and "response_lengths" in batch:
                 # Visual placeholders belong to the prompt, not generated token IDs.
                 batch[packed_key].prompt_lengths = [
@@ -1266,6 +1325,7 @@ class DataIterator:
         self.micro_batch_indices = micro_batch_indices
         self.max_tokens_per_gpu = max_tokens_per_gpu
         self.dummy_micro_batch_offsets = dummy_micro_batch_offsets or set()
+        self.first_lpt_dummy: int | None = None
         assert micro_batch_size is None or micro_batch_indices is None
         self.offset = 0
 
@@ -1302,6 +1362,8 @@ class DataIterator:
         if self.micro_batch_indices is not None:
             if self.offset in self.dummy_micro_batch_offsets:
                 batch["__is_dummy__"] = True
+            elif self.first_lpt_dummy is not None and self.offset >= self.first_lpt_dummy:
+                batch["__lpt_dummy_peer__"] = True
             self.offset += 1
         else:
             self.offset += self.micro_batch_size
@@ -1496,6 +1558,13 @@ def get_data_iterator(
 
     num_local_samples = len(rollout_data["total_lengths"])
     step_global_sample_counts = rollout_data.get(ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY)
+    lpt = (
+        getattr(args, "sft_dp_balance_strategy", "kk") == "lpt"
+        and ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY in rollout_data
+    )
+    if lpt and step_global_sample_counts is None:
+        # A complete TQ SFT batch is one step, including ranks with more than GBS / DP rows.
+        step_global_sample_counts = [args.global_batch_size]
     if args.partial_rollout and args.use_dynamic_global_batch_size:
         if step_global_sample_counts is not None:
             if not isinstance(step_global_sample_counts, list) or len(step_global_sample_counts) != 1:
@@ -1638,17 +1707,28 @@ def get_data_iterator(
                     get_minimum_num_micro_batch_size(samples[start:end], micro_batch_token_capacity)
                 )
 
+        # Piggyback MIN(rows) on the existing MAX so real peers also use
+        # reduced token counts for global MoE loss when a rank needs padding.
+        check_moe = lpt and getattr(args, "num_experts", None)
+        if check_moe:
+            num_microbatches.append(-num_local_samples)
         required_num_microbatches = torch.tensor(
             num_microbatches, dtype=torch.int, device=device_utils.make_current_torch_device()
         )
         dist.all_reduce(required_num_microbatches, op=dist.ReduceOp.MAX, group=dp_group)
-        num_microbatches = required_num_microbatches
-
         if vpp_size > 1:
-            # vpp requires the number of microbatches to be divisible by vpp_size
-            num_microbatches = _round_up_to_microbatch_group(num_microbatches, microbatch_group_size_per_vp_stage)
+            if check_moe:
+                required_num_microbatches[:-1] = _round_up_to_microbatch_group(
+                    required_num_microbatches[:-1], microbatch_group_size_per_vp_stage
+                )
+            else:
+                required_num_microbatches = _round_up_to_microbatch_group(
+                    required_num_microbatches, microbatch_group_size_per_vp_stage
+                )
 
-        num_microbatches = num_microbatches.tolist()
+        num_microbatches = required_num_microbatches.tolist()
+        if check_moe:
+            min_rows = -num_microbatches.pop()
 
         # Prefer Karmarkar-Karp balancing when it respects capacity. If it
         # overflows, first-fit reconstructs the schedule used to derive the
@@ -1665,6 +1745,7 @@ def get_data_iterator(
                 num_mbs,
                 micro_batch_token_capacity,
                 packing_strategy=packing_strategy,
+                lpt=lpt,
             )
             base_offset = len(micro_batch_indices)
             micro_batch_indices.extend([[idx + start for idx in partition] for partition in partitions])
@@ -1711,6 +1792,10 @@ def get_data_iterator(
             max_tokens_per_gpu=_max_tokens,
             dummy_micro_batch_offsets=dummy_micro_batch_offsets,
         )
+        if check_moe and min_rows < num_microbatches[0]:
+            for iterator in data_iterator:
+                # Dynamic CP sorts packs independently, so a dummy can move to any slot.
+                iterator.first_lpt_dummy = 0 if getattr(args, "dynamic_context_parallel", False) else min_rows
 
     return (
         data_iterator,

@@ -1,48 +1,30 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Run production partitioning on CPU without importing Megatron or PyTorch."""
+"""Exercise the CPU planning used for background packing and DP repacking."""
 
-import ast
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
+import torch
 
-
-_ROOT = Path(__file__).resolve().parents[4]
-
-
-def _tree(path):
-    return ast.parse((_ROOT / path).read_text())
-
-
-def _execute(nodes, namespace):
-    module = ast.Module(body=[ast.parse("from __future__ import annotations").body[0], *nodes], type_ignores=[])
-    exec(compile(module, "<production partitioning>", "exec"), namespace)
+from tests.cpu.backends.megatron.test_data_vpp import _load_data_module
 
 
 @pytest.fixture
-def partitioning():
-    namespace = {
-        "logger": Mock(),
-        "mpu": SimpleNamespace(
-            get_tensor_model_parallel_world_size=lambda: 2,
-            get_context_parallel_world_size=lambda: 1,
-        ),
-    }
-    _execute(_tree("relax/utils/data/seqlen_balancing.py").body, namespace)
-    names = {
-        "get_first_fit_partitions",
-        "get_minimum_num_micro_batch_size",
-        "_get_micro_batch_token_capacity",
-        "_get_first_fit_partitions",
-        "_partitions_fit_capacity_or_singleton_oversize",
-        "_get_capacity_safe_balanced_partitions",
-    }
-    for path in ("relax/utils/data/data.py", "relax/backends/megatron/data.py"):
-        _execute([node for node in _tree(path).body if getattr(node, "name", None) in names], namespace)
-    return namespace
+def partitioning(monkeypatch):
+    module = _load_data_module(monkeypatch)
+    module.mpu.get_tensor_model_parallel_world_size = lambda: 2
+    module.mpu.get_context_parallel_world_size = lambda: 1
+    return module
+
+
+@pytest.mark.parametrize("strategy", ["balanced", "binpack"])
+def test_lpt_prepack_pads_a_single_row_rank(partitioning, strategy):
+    args = SimpleNamespace(max_tokens_per_gpu=16, allgather_cp=False, sft_packing_strategy=strategy)
+    assert partitioning.plan_sft_prepack(args, [15]) == ([[0]], set())
+    groups, dummy = partitioning.plan_sft_prepack(args, [15], 3)
+    assert groups == [[0], [0], [0]]
+    assert dummy == {1, 2}
 
 
 @pytest.mark.parametrize("repack", [False, True])
@@ -50,43 +32,13 @@ def partitioning():
 def test_prepack_partitions_respect_token_capacity(partitioning, repack, allgather_cp):
     # The original KK-only partition produces [11, 10, 9, 9, 9] with K=5.
     lengths = [3, 9, 7, 6, 2, 5, 2, 5, 9]
-    args = SimpleNamespace(max_tokens_per_gpu=10, allgather_cp=allgather_cp, data_pad_size_multiplier=2)
+    args = SimpleNamespace(
+        max_tokens_per_gpu=10, allgather_cp=allgather_cp, data_pad_size_multiplier=2, sft_packing_strategy="balanced"
+    )
     capacity = 8 if allgather_cp else 10
-    local_k = partitioning["get_minimum_num_micro_batch_size"](lengths, capacity)
-    partitioning.update(
-        self=SimpleNamespace(args=args),
-        samples=lengths,
-        cp_size=1,
-        window=SimpleNamespace(rollout_data={"total_lengths": lengths}),
-        max_k=local_k + 1,
-    )
-    actor = next(
-        node
-        for node in _tree("relax/backends/megatron/actor.py").body
-        if isinstance(node, ast.ClassDef) and node.name == "MegatronTrainRayActor"
-    )
-    if repack:
-        condition = next(
-            node
-            for node in ast.walk(actor)
-            if isinstance(node, ast.If) and ast.unparse(node.test) == "local_k < max_k"
-        )
-        nodes = condition.body[0].body
-        names = {"capacity", "micro_batch_indices"}
-    else:
-        nodes = next(node for node in actor.body if getattr(node, "name", None) == "_pack_sft_prepack_window").body
-        names = {"max_tokens", "k_local", "micro_batch_indices"}
-    # Execute the actor's real partition call sites, stopping before tensor packing.
-    _execute(
-        [
-            node
-            for node in nodes
-            if isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id in names for target in node.targets)
-        ],
-        partitioning,
-    )
-    partitions = partitioning["micro_batch_indices"]
+    local_k = partitioning.get_minimum_num_micro_batch_size(lengths, capacity)
+    partitions, dummy = partitioning.plan_sft_prepack(args, lengths, local_k + 1 if repack else None)
+    assert not dummy
     assert len(partitions) == local_k + int(repack)
     assert sorted(index for partition in partitions for index in partition) == list(range(len(lengths)))
     assert all(
@@ -102,4 +54,61 @@ def test_prepack_partitions_respect_token_capacity(partitioning, repack, allgath
 def test_allgather_capacity_rejects_budget_smaller_than_padding(partitioning):
     args = SimpleNamespace(allgather_cp=True, data_pad_size_multiplier=8)
     with pytest.raises(ValueError, match="padding must fit"):
-        partitioning["_get_micro_batch_token_capacity"](args, 10, 1)
+        partitioning._get_micro_batch_token_capacity(args, 10, 1)
+
+
+@pytest.mark.parametrize("strategy", ["balanced", "binpack"])
+def test_lpt_moe_splits_real_rows_before_padding(partitioning, strategy):
+    args = SimpleNamespace(
+        max_tokens_per_gpu=16,
+        allgather_cp=False,
+        sft_packing_strategy=strategy,
+        sft_dp_balance_strategy="lpt",
+        num_experts=8,
+    )
+    groups, dummy = partitioning.plan_sft_prepack(args, [10, 3, 2], 2)
+    assert not dummy and len(groups) == 2 and all(groups)
+    assert sorted(i for group in groups for i in group) == [0, 1, 2]
+    groups, dummy = partitioning.plan_sft_prepack(args, [15], 2)
+    assert len(groups) == 2 and dummy == {1}
+
+
+@pytest.mark.parametrize("cp", [1, 2])
+def test_lpt_dummy_replaces_long_multimodal_payload_before_packing(partitioning, monkeypatch, cp):
+    d = partitioning
+    args = SimpleNamespace(
+        sft_dp_balance_strategy="lpt",
+        loss_type="sft",
+        qwen38_sft_mok_packing=False,
+        enable_mtp_training=True,
+        sft_chunked_logits=False,
+        is_vl_model=cp > 1,
+    )
+    monkeypatch.setattr(d, "get_args", lambda: args)
+    monkeypatch.setattr(d, "PackedSeqParams", SimpleNamespace)
+    d.mpu.get_context_parallel_world_size = lambda: cp
+    d.mpu.get_context_parallel_rank = lambda: 0
+    original = torch.arange(254 * 1024)
+    raw = dict(
+        tokens=[original],
+        total_lengths=[len(original)],
+        response_lengths=[len(original)],
+        loss_masks=[torch.ones_like(original)],
+        dataset_ids=[7],
+        multimodal_train_inputs=[{"pixel_values": torch.ones(2, 3)}],
+    )
+    if cp == 1:
+        iterator = iter([({**raw, "__is_dummy__": True}, None)])
+    else:
+        iterator = d.DataIterator(raw, micro_batch_indices=[[0]], dummy_micro_batch_offsets={0})
+    packed = d.get_batch(iterator, list(raw), pad_multiplier=4, is_vl_model=cp > 1, pack_device=torch.device("cpu"))
+    assert packed["total_lengths"] == packed["response_lengths"] == [2]
+    assert packed["dataset_ids"] == [7]
+    assert packed["tokens"].shape == (1, 8)
+    assert not packed["tokens"].any() and not packed["full_loss_masks"].any()
+    assert not packed.get("multimodal_train_inputs")
+    assert packed["packed_seq_params"].relax_moe_dummy
+    if cp > 1:
+        assert packed["vlm_packed_seq_params"].relax_moe_dummy
+        assert not packed["unsplit_mtp_loss_mask"].any()
+    assert raw["total_lengths"] == [254 * 1024] and original[-1] == 254 * 1024 - 1
