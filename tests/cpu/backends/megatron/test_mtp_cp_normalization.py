@@ -62,17 +62,51 @@ def _select_native_roll_adapter(roll_tensor_fn):
 _NATIVE_ROLL_ADAPTER = _select_native_roll_adapter(_native_mtp_module.roll_tensor)
 
 
+def _inputs(mode):
+    torch.manual_seed(23)
+    head = _Head()
+    depths = 1 if mode == "main_update_tokens" else 2
+    full_hidden = torch.randn(1 + depths, 8, 1, 3)
+    full_labels = torch.arange(8).remainder(5).view(1, -1)
+    return head, full_hidden, full_labels
+
+
+def _legacy_reference(mode, mask):
+    """Compute full-sequence CE directly for two packed four-token sequences.
+
+    MCore 0.18 normalizes each CP shard locally. Its tracker stores raw means,
+    so even one empty rank makes a CP average an invalid reference.
+    """
+    head, hidden, labels = _inputs(mode)
+    hidden.requires_grad_()
+    depths = hidden.size(0) - 1
+    means = []
+    objectives = []
+    for depth in range(1, depths + 1):
+        # Pair each position with its future target within the same sequence.
+        features = hidden[depth].reshape(2, 4, -1)[:, :-depth]
+        targets = labels.reshape(2, 4)[:, depth:]
+        weights = mask.reshape(2, 4)[:, depth:]
+        logits = nn.functional.linear(features, head.weight)
+        ce = nn.functional.cross_entropy(logits.transpose(1, 2), targets, reduction="none")
+        total = (ce * weights).sum()
+        mean = total / weights.sum().clamp(min=1)
+        means.append(mean.detach())
+        objectives.append(total / mask.sum().clamp(min=1) if mode == "main_update_tokens" else mean)
+
+    objective = 0.3 * torch.stack(objectives).mean()
+    grad, hidden_grad = torch.autograd.grad(objective, (head.weight, hidden))
+    return grad, hidden_grad[1:], torch.stack(means)
+
+
 def _exercise(cp_group, *, chunked, mode, mask, teacher_mask, drop_native_normalization=False):
     from megatron.core import parallel_state as mpu
     from megatron.core.transformer import multi_token_prediction as native
 
     from relax.models.common import chunked_mtp_loss as chunked_loss
 
-    torch.manual_seed(23)
-    head = _Head()
-    depths = 1 if mode == "main_update_tokens" else 2
-    full_hidden = torch.randn(1 + depths, 8, 1, 3)
-    full_labels = torch.arange(8).remainder(5).view(1, -1)
+    head, full_hidden, full_labels = _inputs(mode)
+    depths = full_hidden.size(0) - 1
     local = slice(None) if cp_group is None else slice(4 * dist.get_rank(cp_group), 4 * (dist.get_rank(cp_group) + 1))
     hidden = full_hidden[:, local].flatten(0, 1).clone().requires_grad_()
     labels = full_labels[:, local].contiguous()
@@ -87,8 +121,7 @@ def _exercise(cp_group, *, chunked, mode, mask, teacher_mask, drop_native_normal
         mtp_detach_lm_head=False,
     )
     native.roll_tensor = _NATIVE_ROLL_ADAPTER
-    chunked_loss.roll_tensor = _roll
-    chunked_loss._ROLL_TENSOR_PARAMETERS = {"tensors"}
+    chunked_loss.roll_tensor = _NATIVE_ROLL_ADAPTER
     chunked_loss._chunked_mtp_enabled = lambda: chunked
     chunked_loss._main_update_token_normalization_enabled = lambda: mode == "main_update_tokens"
     chunked_loss._resolve_chunk_size = lambda: 3
@@ -145,8 +178,13 @@ def _exercise(cp_group, *, chunked, mode, mask, teacher_mask, drop_native_normal
     gradient /= divisor
     hidden_gradient = hidden_gradient / divisor
     tracker = native.MTPLossLoggingHelper.tracker
-    losses = tracker["loss_sums"].clone()
-    counts = tracker.get("num_tokens")
+    if "loss_sums" in tracker:
+        losses = tracker["loss_sums"].clone()
+        counts = tracker.get("num_tokens")
+    else:
+        # core_v0.18 stores one mean per depth, without a token count.
+        losses = tracker["values"].clone()
+        counts = None
     if cp_group is not None:
         dist.all_reduce(losses, group=cp_group)
     if counts is None:
@@ -182,14 +220,15 @@ def _worker(rank, store):
         teacher_masks = (
             [None, torch.tensor([[1, 0, 1, 1, 1, 1, 0, 1]], dtype=torch.bool)] if teaches_mtp_input_mask else [None]
         )
+        native_cp = hasattr(native, "get_mtp_normalization_counts")
         for chunked in (False, True):
             modes = ("microbatch", "per_token", "main_update_tokens") if chunked else ("microbatch", "per_token")
-            fallbacks = (False, True) if chunked else (False,)
+            fallbacks = (False, True) if chunked and native_cp else (False,)
             for fallback in fallbacks:
                 for mode in modes:
                     for mask in masks:
                         for teacher_mask in teacher_masks:
-                            expected, expected_hidden, expected_loss = _exercise(
+                            expected = _exercise(
                                 None,
                                 chunked=chunked,
                                 mode=mode,
@@ -197,6 +236,15 @@ def _worker(rank, store):
                                 teacher_mask=teacher_mask,
                                 drop_native_normalization=fallback,
                             )
+                            if not native_cp:
+                                # Check the legacy unsharded path as well as the Relax CP fallback.
+                                reference = _legacy_reference(mode, mask)
+                                torch.testing.assert_close(expected, reference, rtol=2e-6, atol=2e-7)
+                                if not chunked:
+                                    # The old native implementation has no global CP normalization.
+                                    continue
+                                expected = reference
+                            expected_weight, expected_hidden, expected_loss = expected
                             actual, actual_hidden, actual_loss = _exercise(
                                 group,
                                 chunked=chunked,
@@ -205,7 +253,7 @@ def _worker(rank, store):
                                 teacher_mask=teacher_mask,
                                 drop_native_normalization=fallback,
                             )
-                            torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-7)
+                            torch.testing.assert_close(actual, expected_weight, rtol=2e-6, atol=2e-7)
                             torch.testing.assert_close(
                                 actual_hidden, expected_hidden[:, 4 * rank : 4 * (rank + 1)], rtol=2e-6, atol=2e-7
                             )
