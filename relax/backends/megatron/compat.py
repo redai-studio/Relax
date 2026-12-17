@@ -2,9 +2,11 @@
 
 import inspect
 import math
-from collections.abc import Iterator
+from argparse import Namespace
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import wraps
+from importlib import import_module
 from threading import RLock
 from typing import Any
 
@@ -12,6 +14,24 @@ from typing import Any
 _BUGGY_NATIVE_FP32_LOOKUPS = ("self.param_to_fp32_param[param]", "self.param_to_fp32_param.get(param)")
 _NATIVE_FP32_LOAD_PATCHED = "_relax_native_fp32_load_patched"
 _HDO_STEP_LOAD_LOCK = RLock()
+
+
+def load_megatron_adaptor() -> Callable[[Namespace], None] | None:
+    """Install the standalone adaptor or return the legacy MindSpeed hook."""
+    try:
+        # CPU utilities can import this package without the training backend.
+        import_module("megatron")
+        import_module("megatron_adaptor")
+    except ModuleNotFoundError as exc:
+        if exc.name == "megatron":
+            return None
+        if exc.name != "megatron_adaptor":
+            raise
+        from relax.utils.device import is_npu_available
+
+        if is_npu_available:
+            return import_module("mindspeed.megatron_adaptor").repatch
+    return None
 
 
 def patch_te_optimizer_remainder_initialization() -> bool:

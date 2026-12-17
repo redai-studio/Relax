@@ -31,3 +31,36 @@ assert "relax.models.common.chunked_grad_coalesce" not in sys.modules
         timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_npu_adaptor_prefers_standalone_and_only_repatches_legacy(monkeypatch):
+    from types import SimpleNamespace
+
+    from relax.backends.megatron import compat
+    from relax.utils import device
+
+    legacy = SimpleNamespace(repatch=object())
+    monkeypatch.setitem(sys.modules, "megatron", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mindspeed.megatron_adaptor", legacy)
+    monkeypatch.setattr(device, "is_npu_available", True)
+    monkeypatch.setitem(sys.modules, "megatron_adaptor", SimpleNamespace())
+    assert compat.load_megatron_adaptor() is None
+
+    monkeypatch.setitem(sys.modules, "megatron_adaptor", None)
+    assert compat.load_megatron_adaptor() is legacy.repatch
+
+    monkeypatch.setattr(device, "is_npu_available", False)
+    assert compat.load_megatron_adaptor() is None
+
+
+def test_npu_adaptor_propagates_missing_internal_dependency(tmp_path, monkeypatch):
+    import pytest
+
+    from relax.backends.megatron import compat
+
+    monkeypatch.setitem(sys.modules, "megatron", object())
+    monkeypatch.delitem(sys.modules, "megatron_adaptor", raising=False)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    (tmp_path / "megatron_adaptor.py").write_text("import missing_adaptor_dependency\n")
+    with pytest.raises(ModuleNotFoundError, match="missing_adaptor_dependency"):
+        compat.load_megatron_adaptor()

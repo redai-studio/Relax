@@ -5,6 +5,8 @@ import logging
 
 from relax.utils.env import Envs
 
+from .compat import load_megatron_adaptor
+
 
 try:
     # torch_npu aliases torch.cuda onto the NPU, so after the Megatron adaptor
@@ -19,11 +21,8 @@ try:
 except ImportError:
     pass
 
-try:
-    # Installs the NPU stand-ins; must run before a config Namespace is unpickled.
-    import megatron_adaptor  # noqa
-except ImportError:
-    pass
+# Install NPU stand-ins before a config Namespace is unpickled.
+legacy_repatch = load_megatron_adaptor()
 
 try:
     import relax.models  # noqa
