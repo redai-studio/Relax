@@ -13,7 +13,7 @@ Provides:
 
 import asyncio
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Dict, Optional, Sequence
 
 import httpx
@@ -28,6 +28,24 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+
+
+class RolloutPublicationResult(list[str]):
+    """Recipient Actor IDs that received every PP stage, annotated with
+    ``full_sync`` and ``weight_version``."""
+
+    def __init__(
+        self,
+        recipients: Iterable[str] = (),
+        *,
+        full_sync: bool = False,
+        weight_version: str | None = None,
+    ) -> None:
+        super().__init__(recipients)
+        self.full_sync = bool(full_sync)
+        self.weight_version = (
+            str(weight_version) if weight_version is not None and not isinstance(weight_version, bool) else None
+        )
 
 
 class CheckpointEngineClient:
@@ -107,6 +125,7 @@ class CheckpointEngineClient:
 
         # State
         self._registered = False
+        self._registration_cancelled = False
         self._rank = -1
         self._running = False
         self._heartbeat_task: Optional[asyncio.Task] = None
@@ -179,8 +198,19 @@ class CheckpointEngineClient:
         # Register with coordinator
         self.role_info.rank = await self._register()
 
-        # Initialize backend
-        await self._init_backend(self.lock)
+        # Initialize backend; revoke coordinator entry immediately if init fails or cancellation raced.
+        try:
+            if self._registration_cancelled:
+                raise RuntimeError(f"DCS registration cancelled before backend init: {self.node_id}")
+            await self._init_backend(self.lock)
+            if self._registration_cancelled:
+                raise RuntimeError(f"DCS registration cancelled during backend init: {self.node_id}")
+        except Exception:
+            await self.unregister()
+            if self._http_client:
+                await self._http_client.aclose()
+                self._http_client = None
+            raise
 
         # # Start heartbeat
         # self._running = True
@@ -210,6 +240,10 @@ class CheckpointEngineClient:
 
         logger.info(f"Checkpoint engine client stopped: {self.node_id}")
 
+    def cancel_registration(self) -> None:
+        """Mark any pending or future coordinator registration as cancelled."""
+        self._registration_cancelled = True
+
     async def _register(self) -> int:
         """Register node with coordinator and return assigned rank."""
         payload = {
@@ -222,6 +256,8 @@ class CheckpointEngineClient:
         }
 
         for attempt in range(self.config.max_retries + 1):
+            if self._registration_cancelled:
+                raise RuntimeError(f"DCS registration cancelled for {self.node_id}")
             try:
                 response = await self._http_client.post(
                     f"{self.coordinator_url}/register",
@@ -231,11 +267,17 @@ class CheckpointEngineClient:
                 data = response.json()
 
                 self._rank = data["rank"]
+                self.role_info.rank = self._rank
                 self._registered = True
+                if self._registration_cancelled:
+                    await self.unregister()
+                    raise RuntimeError(f"DCS registration cancelled after response for {self.node_id}")
 
                 logger.info(f"Registered with coordinator: {self.node_id} -> rank={self._rank}")
                 break
             except Exception as e:
+                if self._registration_cancelled:
+                    raise RuntimeError(f"DCS registration cancelled for {self.node_id}: {e}") from e
                 if attempt < self.config.max_retries:
                     logger.warning(f"Registration failed, retrying: {e}")
                     await asyncio.sleep(self.config.retry_delay_seconds)
@@ -253,20 +295,32 @@ class CheckpointEngineClient:
         response.raise_for_status()
         self._registered = False
 
-    async def unregister(self) -> None:
-        """Unregister node from coordinator."""
-        if not self._registered:
-            return
+    async def unregister(self) -> bool:
+        """Unregister node from coordinator and confirm removal."""
+        self._registration_cancelled = True
+        actor_id = (getattr(self.role_info, "metadata", None) or {}).get("actor_id")
+        if not actor_id and not self._registered and self._rank < 0:
+            return True
 
+        params: dict[str, Any] = {"role": self.role, "rank": self._rank if self._rank >= 0 else self.rank}
+        if actor_id:
+            params["actor_id"] = actor_id
+
+        temp_client = httpx.AsyncClient(timeout=30.0) if self._http_client is None else None
+        http_client = temp_client or self._http_client
         try:
-            response = await self._http_client.delete(
-                f"{self.coordinator_url}/unregister",
-                params={"role": self.role, "rank": self.rank},
-            )
-            response.raise_for_status()
+            response = await http_client.delete(f"{self.coordinator_url}/unregister", params=params)
+            if response.status_code != 404 or response.json() != {"detail": "Node not found"}:
+                response.raise_for_status()
+            self._registered = False
             logger.info(f"Unregistered from coordinator: {self.node_id}")
+            return True
         except Exception as e:
             logger.warning(f"Failed to unregister from coordinator: {e}")
+            return False
+        finally:
+            if temp_client is not None:
+                await temp_client.aclose()
 
     async def _init_backend(self, lock) -> None:
         """Initialize communication backend (currently DeviceDirectBackend)."""
@@ -340,8 +394,9 @@ class CheckpointEngineClient:
 
     async def update_weights_for_rollout(
         self, rollout_only=False, actor_fwd_only=False, expected_rollout_actor_ids: list[str] | None = None
-    ) -> list[str]:
-        """Update rollout weights; rank 0 returns the actual recipient Actor
+    ) -> RolloutPublicationResult:
+        """Update rollout weights; rank 0 returns the publication result with
+        ``full_sync``, ``weight_version``, and the actual recipient Actor
         IDs."""
         group = get_gloo_group()
         managed = getattr(self._backend, "managed_lora_publication_enabled", False) is True
@@ -387,7 +442,7 @@ class CheckpointEngineClient:
         logger.info("Weights updated for rollout role.")
         # Adapter delta-skip can't confirm a replacement got base+adapter; keep existing behavior.
         if actor_fwd_only or self._backend._lora_adapter_mode:
-            return []
+            return RolloutPublicationResult(full_sync=False, weight_version=None)
         # A publishable generation must have received every PP stage (each PP source prunes
         # independently; health checks may prune recipients).
         recipients = None
@@ -400,7 +455,12 @@ class CheckpointEngineClient:
         all_recipients = [None] * dist.get_world_size(group=group)
         dist.all_gather_object(all_recipients, recipients, group=group)
         sources = [ids for ids in all_recipients if ids is not None]
-        synced = sorted(set.intersection(*sources)) if self.rank == 0 and sources else []
+        full_sync = bool(self.rank == 0 and sources)
+        raw_ver = getattr(self._backend, "weight_version", None)
+        published_version = (
+            str(raw_ver) if full_sync and isinstance(raw_ver, (int, str)) and not isinstance(raw_ver, bool) else None
+        )
+        synced = sorted(set.intersection(*sources)) if full_sync else []
         if expected_rollout_actor_ids is not None:
             error = [None]
             if dist.get_rank(group=group) == 0:
@@ -415,7 +475,7 @@ class CheckpointEngineClient:
             dist.broadcast_object_list(error, src=0, group=group)
             if error[0] is not None:
                 raise RuntimeError(error[0])
-        return synced
+        return RolloutPublicationResult(synced, full_sync=full_sync, weight_version=published_version)
 
     async def _heartbeat_loop(self) -> None:
         """Periodically send heartbeat signals to coordinator."""
@@ -467,6 +527,7 @@ async def create_client(
     coordinator_url: str,
     role: str,
     rank: Optional[int] = None,
+    on_created=None,
     **kwargs,
 ) -> CheckpointEngineClient:
     """Create and start a checkpoint engine client.
@@ -476,6 +537,8 @@ async def create_client(
         coordinator_url (str): DCS coordinator URL (e.g., "http://localhost:8000")
         role (str): Role name (e.g., "actor", "rollout", "trainer", "reference")
         rank (Optional[int]): Rank within role. If None, assigned by coordinator. Default: None
+        on_created: Optional callback invoked with the newly constructed client
+            before ``await client.start()`` begins.
         **kwargs: Additional args forwarded to CheckpointEngineClient.__init__()
 
     Returns:
@@ -499,5 +562,7 @@ async def create_client(
         rank=rank,
         **kwargs,
     )
+    if on_created is not None:
+        on_created(client)
     await client.start()
     return client

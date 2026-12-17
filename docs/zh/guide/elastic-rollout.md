@@ -26,7 +26,7 @@
 如需可直接运行的 Qwen3-4B 配置，以及基于 Autoscaler 的扩缩容和外部优雅抢占
 要求，请参阅[弹性 Rollout recipe](../examples/elastic-rollout.md)。
 
-______________________________________________________________________
+---
 
 ## 设计特色
 
@@ -50,7 +50,7 @@ ______________________________________________________________________
 - **优雅缩容**：缩容时先停止流量分配，等待在途请求处理完成，再释放资源
 - **初始引擎保护**：由启动参数定义的初始引擎不可被缩容，只能缩容动态扩容的引擎
 
-______________________________________________________________________
+---
 
 ## 架构
 
@@ -96,15 +96,15 @@ ______________________________________________________________________
 
 **关键组件职责：**
 
-| 组件                | 职责                                                       |
-|---------------------|------------------------------------------------------------|
-| **Rollout Service** | FastAPI 层，接收 HTTP 请求，转发给 RolloutManager          |
-| **RolloutManager**  | 核心执行层，管理引擎生命周期、权重同步、状态机             |
-| **SGLang Router**   | 请求路由层，负责将推理请求分发到各引擎（cache-aware 策略） |
-| **SGLang Engine**   | 推理引擎，执行 LLM 生成任务                                |
-| **DCS Coordinator** | 权重分发服务，仅管理初始引擎的拓扑信息和权重广播           |
+| 组件                | 职责                                                                   |
+| ------------------- | ---------------------------------------------------------------------- |
+| **Rollout Service** | FastAPI 层，接收 HTTP 请求，转发给 RolloutManager                      |
+| **RolloutManager**  | 核心执行层，管理引擎生命周期、权重同步、状态机                         |
+| **SGLang Router**   | 请求路由层，负责将推理请求分发到各引擎（cache-aware 策略）             |
+| **SGLang Engine**   | 推理引擎，执行 LLM 生成任务                                            |
+| **DCS Coordinator** | 权重分发服务，管理全部已准入引擎（初始与扩容副本）的拓扑信息和权重广播 |
 
-______________________________________________________________________
+---
 
 ## 扩容（Scale-Out）
 
@@ -243,34 +243,34 @@ curl -X POST http://<rollout-host>/rollout/scale_out_cancel \
 
 **工作流程**：
 
-1. **引擎启动时跳过 DCS 注册**：Scaled-out 引擎设置 `skip_dcs_registration=True`，不注册到 DCS Coordinator
-2. **引擎立即注册到 Router**：健康检查通过后立即注册到 SGLang Router，可开始接收请求（使用旧权重）
-3. **Actor 触发权重同步**：在 Actor 的 `update_weights_fully_async()` 完成后，调用 `RolloutManager.sync_weights_for_scaled_out_engines()`
-4. **权重同步**：从 seed engine（初始引擎）通过 NCCL Broadcast 直接传输权重到 scaled-out 引擎
+1. **引擎启动时推迟 DCS 与 Router 注册**：Scaled-out 引擎启动时设置 `skip_dcs_registration=True` 与 `skip_router_registration=True`，确保未完成权重同步的副本不会进入 DCS 拓扑或提前接收 Router 流量。
+2. **从已确认的 Seed 副本克隆初始权重**：健康检查通过后，`RolloutManager` 先暂停新副本生成，并从最近一轮 DCS 发布回执确认的健康 Seed 引擎克隆当前版本权重（由 `RELAX_SCALE_WEIGHT_SYNC_BACKEND=auto|tent|nccl` 与 `RELAX_SCALE_TENT_TRANSPORT=auto|rdma|tcp|nvlink` 控制，默认 `auto` 优先尝试 Mooncake-TENT GPU-to-GPU 克隆，并在未发生不确定写入时可回退至 NCCL Broadcast）。
+   - **TENT 生效模式与拓扑约束**：Mooncake-TENT 种子克隆仅在 **纯全异步（Pure Fully Async）Ray 原生扩容**（启用 `--fully-async`，且未开启 `--hybrid`、`--colocate` 或 `--rollout-external`）、**单副本不跨机**（`rollout_num_gpus_per_engine <= num_gpus_per_node`）、**流水线并行 `sglang_pp_size == 1`**、**未开启可训练 MTP 草稿权重**（未启用 `--enable-mtp-training`）且 **专家物理槽位固定**（未启用动态 EPLB 专家在线重排）时生效；对于 Hybrid/Colocate 模式、外部引擎接入（`engine_urls`）、单副本跨多节点 TP/PP 或启用 `--enable-mtp-training` 的配置，即便设置 `RELAX_SCALE_WEIGHT_SYNC_BACKEND=auto` 或 `tent`，系统也会自动解析并走 `nccl` 路径。
+3. **锁内注册 DCS 与 Router 准入接流**：在持有分布式 `_weight_sync_lock` 锁期间，当全 TP Rank 权重克隆与缓存刷新均确认成功后，`RolloutManager` 依次执行恢复生成（`continue_generation`）、注册 DCS（`register_dcs`）以及注册 SGLang Router（`register_to_router`）。
+4. **后续权重更新走标准 DCS 广播**：新副本完成准入后即加入 DCS 拓扑，后续 Actor 的每次权重发布均通过 DCS 直接广播至包括扩容副本在内的全部活跃引擎。
 
 **前提条件**：
 
-权重同步依赖健康的 seed engine，必须满足以下条件：
+初始准入依赖经最近一轮 DCS 发布回执确认的健康 Seed 引擎，必须满足以下条件：
 
-| 条件                          | 失败时行为                                   |
-| ----------------------------- | -------------------------------------------- |
-| 存在健康的 seed engine        | 权重同步失败，引擎使用旧权重处理请求         |
-| seed engine 有有效 weight_version | 权重同步失败，引擎使用旧权重处理请求     |
-| 能获取 seed engine 的 URL     | 权重同步失败，引擎使用旧权重处理请求         |
+| 条件                                    | 失败时行为                                                  |
+| --------------------------------------- | ----------------------------------------------------------- |
+| 存在经回执确认的健康 seed engine        | 权重同步 fail-closed 失败，新副本不进入 Router 并按策略回滚 |
+| seed engine 具有已确认的 weight_version | 权重同步 fail-closed 失败，新副本不进入 Router 并按策略回滚 |
+| 能获取 seed engine 的 URL               | 权重同步 fail-closed 失败，新副本不进入 Router 并按策略回滚 |
 
 **特点**：
 
-- **代码简单**：避免 DCS 拓扑管理的复杂性
-- **不影响 DCS 稳定性**：Scaled-out 引擎不参与 DCS 拓扑，动态扩缩容不影响现有引擎的权重同步
-- **自动触发**：权重同步在 Actor 的 DCS 同步完成后自动触发，无需额外配置
-- **失败快速返回**：权重同步失败时直接返回，引擎保持运行状态，可正常处理请求（使用旧权重）
+- **杜绝旧权重接流**：新副本仅在 `_weight_sync_lock` 锁内完成权重克隆校验后才注册 DCS 与 Router，同步失败的副本绝不会带着旧权重处理请求。
+- **锁外预备降低训练阻塞**：TENT 显存段注册与 Stage-1/Stage-2 NCCL 预检查在获取 `_weight_sync_lock` 之前完成，大幅缩短对 Actor 权重发布的等锁阻塞。
+- **准入后统一走 DCS 广播**：已准入副本直接参与 DCS 拓扑，后续训练步无需在 DCS 广播后再额外触发二次单播同步。
 
 **并发保护**：
 
-Direct Sync 期间会设置 `_is_weight_updating = True`，阻止并发的权重更新操作。
+扩容权重克隆与 DCS/Router 准入通过分布式 `_weight_sync_lock` 及 `_active_scale_out_weight_syncs` 与 Actor 权重发布及缩容排空互斥协调。
 
 ::: warning
-权重同步失败时，scaled-out 引擎将使用旧权重处理请求。如果对权重一致性要求严格，可以在 Router 中先标记为不健康，权重同步完成后再标记为健康。
+当初始权重同步、DCS 注册或 Router 注册失败时，扩容按 fail-closed 处理：失败副本不会以旧权重接入 Router，并按 `--scale-out-partial-success-policy` 回滚清理。
 :::
 
 ### 权重同步预检查（precheck）
@@ -279,17 +279,17 @@ Direct Sync 期间会设置 `_is_weight_updating = True`，阻止并发的权重
 
 #### 两阶段流程
 
-| 阶段 | 做什么 | 成本 | 失败类别 |
-| --- | --- | --- | --- |
-| Stage 1 · env 指纹 | 比较 seed 与新引擎的 NCCL 传输 env（一次 RPC，无 NCCL、无子进程） | 极低 | `NCCL_PRECHECK_TRANSPORT_MISMATCH` |
+| 阶段                | 做什么                                                                            | 成本                       | 失败类别                                                  |
+| ------------------- | --------------------------------------------------------------------------------- | -------------------------- | --------------------------------------------------------- |
+| Stage 1 · env 指纹  | 比较 seed 与新引擎的 NCCL 传输 env（一次 RPC，无 NCCL、无子进程）                 | 极低                       | `NCCL_PRECHECK_TRANSPORT_MISMATCH`                        |
 | Stage 2 · NCCL 探针 | 在新引擎节点拉起独立子进程跑一次 all_reduce，复用该引擎的 GPU / Python / NCCL env | 几十秒 + 一个 CUDA context | `PROBE_FAILED` / `INSUFFICIENT_GPU_MEMORY` / `TIMEOUT` 等 |
 
 只有 Stage 1 通过才会跑 Stage 2；Stage 2 失败同样 fail-closed。探针走独立子进程，不碰 seed engine 的 ModelRunner 通信域，失败也不污染既有引擎。
 
 #### 主开关
 
-| 开关 | 默认 | 说明 |
-| --- | --- | --- |
+| 开关                                                               | 默认              | 说明                                                                                                                                                |
+| ------------------------------------------------------------------ | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--scale-weight-sync-precheck` / `--no-scale-weight-sync-precheck` | **开（opt-out）** | 启/关整个预检查。默认开；仅在确信 seed 与新引擎环境完全一致、且想省掉 Stage 2 探针时间时关闭。关闭即放弃 fail-closed 保护，扩容将直接进入权重同步。 |
 
 #### 传输环境一致性要求
@@ -300,7 +300,7 @@ Stage 1 会比较 seed 与新引擎的 NCCL 传输环境变量，因此**新引�
 
 Stage 2 探针需要在新引擎 GPU 上建一个额外 CUDA context + 少量 NCCL buffer（几百 MB）。SGLang 默认预留 85–90% 显存，健康引擎空闲显存常不足 2 GiB。预检查设有一个现实下限（默认 512 MiB，可经 `RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MIN_FREE_BYTES` 调整），低于该值返回 `INSUFFICIENT_GPU_MEMORY` 并 fail-closed，避免探针 OOM 干扰在跑的 ModelRunner。预检查相关 env 见 [配置参考 · Precheck 环境变量](./configuration.md#precheck-环境变量)。
 
-______________________________________________________________________
+---
 
 ## 缩容（Scale-In）
 
@@ -400,7 +400,7 @@ curl http://<rollout-host>/rollout/scale_in/660e8400-e29b-41d4-a716-446655441111
 缩容操作会先检查权重同步状态。如果当前正在进行权重更新（`update_weights_fully_async`），缩容会等待同步完成后再执行，以避免 NCCL 通信组状态不一致。
 :::
 
-______________________________________________________________________
+---
 
 ## 查询引擎状态
 
@@ -434,7 +434,7 @@ curl http://<rollout-host>/rollout/engines
 }
 ```
 
-______________________________________________________________________
+---
 
 ## 配置参数
 
@@ -466,7 +466,7 @@ ray job submit -- python3 relax/entrypoints/train.py \
     ... # 其他训练参数
 ```
 
-______________________________________________________________________
+---
 
 ## 使用示例
 
@@ -526,7 +526,7 @@ curl -X POST http://localhost:8000/rollout/scale_in \
 curl http://localhost:8000/rollout/scale_in/<request_id>
 ```
 
-______________________________________________________________________
+---
 
 ## 错误处理
 
@@ -550,18 +550,18 @@ ______________________________________________________________________
 - 缩容采用 **部分成功** 语义：已成功移除的引擎不会回滚
 - 部分失败时返回 `COMPLETED` 状态并附带错误信息，用户可针对失败部分重试
 
-______________________________________________________________________
+---
 
 ## 互斥与安全
 
-| 约束             | 说明                                                                     |
-|------------------|--------------------------------------------------------------------------|
-| **扩缩容互斥**   | 同一时刻只允许一个扩容或缩容操作执行，并发请求返回 HTTP 409              |
-| **权重同步互斥** | 缩容在 Drain 前检查权重同步状态，如正在进行权重更新则等待完成            |
-| **健康监控集成** | 缩容的引擎会被标记为 "intentionally removed"，不会被健康检查系统自动恢复 |
-| **权重同步**     | Scaled-out 引擎通过 Remote Instance Sync 同步权重，不参与 DCS 拓扑管理   |
+| 约束             | 说明                                                                                                                                   |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| **扩缩容互斥**   | 同一时刻只允许一个扩容或缩容操作执行，并发请求返回 HTTP 409                                                                            |
+| **权重同步互斥** | 缩容在 Drain 前检查权重同步状态，如正在进行权重更新则等待完成                                                                          |
+| **健康监控集成** | 缩容的引擎会被标记为 "intentionally removed"，不会被健康检查系统自动恢复                                                               |
+| **权重同步**     | Scaled-out 引擎先从已确认的 Seed 引擎克隆初始权重（Mooncake-TENT 或 NCCL 回退），再在锁内注册 DCS 与 Router；后续更新通过 DCS 统一广播 |
 
-______________________________________________________________________
+---
 
 ## Autoscaler 自动扩缩
 
@@ -760,7 +760,7 @@ evaluation_interval_secs: 30.0
 condition_window_secs: 60.0
 
 # 服务端点（会被命令行参数 rollout_service_url 覆盖）
-rollout_service_url: "http://localhost:8000/rollout"
+rollout_service_url: 'http://localhost:8000/rollout'
 
 # 扩容策略：满足任意条件即触发
 scale_out_policy:
@@ -874,10 +874,10 @@ curl http://localhost:8000/autoscaler/conditions
 ```json
 {
   "conditions": {
-    "token_usage_high": {"type": "scale_out", "triggered": true},
-    "queue_backlog": {"type": "scale_out", "triggered": false},
-    "token_usage_low": {"type": "scale_in", "triggered": false},
-    "no_queue": {"type": "scale_in", "triggered": true}
+    "token_usage_high": { "type": "scale_out", "triggered": true },
+    "queue_backlog": { "type": "scale_out", "triggered": false },
+    "token_usage_low": { "type": "scale_in", "triggered": false },
+    "no_queue": { "type": "scale_in", "triggered": true }
   },
   "metrics": {
     "avg_token_usage": 0.88,
@@ -1009,7 +1009,7 @@ python -m relax.utils.autoscaler.monitor --url http://localhost:8000/autoscaler
 | **pending 检查** | 有未完成的扩缩请求时不触发新操作               |
 | **硬边界保护**   | `min_engines` 和 `max_engines` 严格限制        |
 
-______________________________________________________________________
+---
 
 ## 延伸阅读
 

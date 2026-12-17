@@ -27,7 +27,7 @@ For a runnable Qwen3-4B setup with Autoscaler-based scaling and external
 graceful-eviction requirements, see the
 [Elastic Rollout recipe](../examples/elastic-rollout.md).
 
-______________________________________________________________________
+---
 
 ## Design Highlights
 
@@ -51,7 +51,7 @@ Elastic scaling is exposed via HTTP REST APIs, fully decoupled from the training
 - **Graceful scale-in**: Traffic is drained before removing engines — in-flight requests are allowed to complete
 - **Initial engine protection**: Engines defined by startup parameters cannot be scaled in; only dynamically added engines can be removed
 
-______________________________________________________________________
+---
 
 ## Architecture
 
@@ -97,15 +97,15 @@ ______________________________________________________________________
 
 **Key Component Responsibilities:**
 
-| Component           | Responsibility                                                                                |
-|---------------------|-----------------------------------------------------------------------------------------------|
-| **Rollout Service** | FastAPI layer — receives HTTP requests and forwards to RolloutManager                         |
-| **RolloutManager**  | Core execution layer — manages engine lifecycle, weight sync, and state machine               |
-| **SGLang Router**   | Request routing layer — distributes inference requests to engines (cache-aware policy)        |
-| **SGLang Engine**   | Inference engine — executes LLM generation tasks                                              |
-| **DCS Coordinator** | Weight distribution service — manages topology and weight broadcasts for initial engines only |
+| Component           | Responsibility                                                                                                         |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| **Rollout Service** | FastAPI layer — receives HTTP requests and forwards to RolloutManager                                                  |
+| **RolloutManager**  | Core execution layer — manages engine lifecycle, weight sync, and state machine                                        |
+| **SGLang Router**   | Request routing layer — distributes inference requests to engines (cache-aware policy)                                 |
+| **SGLang Engine**   | Inference engine — executes LLM generation tasks                                                                       |
+| **DCS Coordinator** | Weight distribution service — manages topology and weight broadcasts for all admitted engines (initial and scaled-out) |
 
-______________________________________________________________________
+---
 
 ## Scale-Out
 
@@ -245,54 +245,57 @@ New engines must sync the latest model weights before they can receive inference
 ```
 ┌─────────────┐                    ┌─────────────┐
 │ Seed Engine │                    │ New Engine  │
-│   (initial) │                    │ (scaled-out)│
+│  (admitted) │                    │ (scaled-out)│
 └──────┬──────┘                    └──────┬──────┘
        │                                  │
-       │  Actor training complete, DCS sync done
+       │  Health check passed (paused)    │
        │                                  │
-       │  sync_weights_for_scaled_out_engines()
-       │                                  │
-       │  init_weights_send_group()       │
+       │  Out-of-lock: TENT MR prep /     │
+       │  Stage-1 & Stage-2 precheck      │
        │─────────────────────────────────►│
        │                                  │
-       │  send_weights_to_remote()        │
-       │══════════════════════════════════│  NCCL Broadcast
-       │         (GPU-to-GPU)             │
+       │  In-lock (_weight_sync_lock):    │
+       │  Mooncake-TENT GPU clone         │
+       │  (or NCCL Broadcast fallback)    │
+       │═════════════════════════════════►│
        │                                  │
+       │  continue_generation ->          │
+       │  register_dcs ->                 │
+       │  register_to_router              │
        ▼                                  ▼
-    Send complete                    Receive complete
+    Clone complete                  Admitted to DCS & Router
 ```
 
 **Workflow**:
 
-1. **Skip DCS registration on startup**: Scaled-out engines set `skip_dcs_registration=True` and do not register with the DCS Coordinator
-2. **Immediate Router registration**: After health check passes, engines immediately register with the SGLang Router and can start receiving requests (with old weights)
-3. **Actor triggers weight sync**: After Actor's `update_weights_fully_async()` completes, it calls `RolloutManager.sync_weights_for_scaled_out_engines()`
-4. **Weight sync**: Weights are transferred directly from a seed engine (initial engine) via NCCL Broadcast
+1. **Defer DCS and Router registration on startup**: Scaled-out engines start with `skip_dcs_registration=True` and `skip_router_registration=True`, so unsynced replicas never enter the DCS topology or receive Router traffic during initialization.
+2. **Initial weight cloning from a confirmed seed**: After health checks pass, `RolloutManager` pauses generation on the new replica and clones the latest confirmed weights from a healthy seed engine (controlled by `RELAX_SCALE_WEIGHT_SYNC_BACKEND=auto|tent|nccl` and `RELAX_SCALE_TENT_TRANSPORT=auto|rdma|tcp|nvlink`, defaulting to `auto` which prefers Mooncake-TENT GPU-to-GPU cloning and falls back to NCCL Broadcast prior to any unconfirmed write).
+   - **TENT Mode & Topology Scope**: Mooncake-TENT seed cloning is active only for **pure Fully Async** ray-native rollouts (`--fully-async` without `--hybrid`, `--colocate`, or `--rollout-external`), **single-node per replica** (`rollout_num_gpus_per_engine <= num_gpus_per_node`), **pipeline parallelism `sglang_pp_size == 1`**, **without trainable MTP draft models** (not `--enable-mtp-training`), and **static expert placement** (dynamic EPLB physical expert rebalancing is rejected for direct physical-slot seed cloning). All other deployment modes, external engine URLs (`engine_urls`), multi-node single-replica TP/PP topologies, or trainable MTP draft configurations automatically resolve to `nccl` even when `RELAX_SCALE_WEIGHT_SYNC_BACKEND=auto` or `tent`.
+3. **In-lock DCS and Router admission**: While holding `_weight_sync_lock`, once weight cloning and cache flushing succeed across all TP ranks, `RolloutManager` resumes generation (`continue_generation`), registers the replica with DCS (`register_dcs`), and registers it with the SGLang Router (`register_to_router`).
+4. **Subsequent updates via DCS**: Once admitted, scaled-out replicas participate in the standard DCS topology and receive all subsequent Actor weight broadcasts directly alongside initial engines.
 
 **Prerequisites**:
 
-Weight sync depends on a healthy seed engine. The following conditions must be met:
+Initial admission depends on a healthy seed engine confirmed by the latest DCS publication receipt:
 
-| Condition                                | Behavior on Failure                                    |
-| ---------------------------------------- | ------------------------------------------------------ |
-| Healthy seed engine exists               | Weight sync fails, engine serves requests with old weights |
-| Seed engine has valid weight_version     | Weight sync fails, engine serves requests with old weights |
-| Can retrieve seed engine URL             | Weight sync fails, engine serves requests with old weights |
+| Condition                                | Behavior on Failure                                                  |
+| ---------------------------------------- | -------------------------------------------------------------------- |
+| Confirmed healthy seed engine exists     | Weight sync fails closed; replica is not admitted and is rolled back |
+| Seed engine has confirmed weight_version | Weight sync fails closed; replica is not admitted and is rolled back |
+| Can retrieve seed engine URL             | Weight sync fails closed; replica is not admitted and is rolled back |
 
 **Characteristics**:
 
-- **Simpler code**: Avoids DCS topology management complexity
-- **No DCS impact**: Scaled-out engines don't participate in DCS topology, so dynamic scaling doesn't affect weight sync for existing engines
-- **Automatic triggering**: Weight sync is automatically triggered after Actor's DCS sync completes — no additional configuration needed
-- **Fast failure**: When weight sync fails, it returns immediately; the engine remains running and can serve requests (with old weights)
+- **Zero stale-weight traffic**: New replicas are registered with DCS and the Router only inside `_weight_sync_lock` after weight cloning succeeds; failed replicas never serve requests with stale weights.
+- **Out-of-lock preparation**: TENT memory registration and Stage-1/Stage-2 NCCL prechecks execute before acquiring `_weight_sync_lock`, minimizing lock contention with Actor weight publications.
+- **Unified post-admission DCS broadcasts**: Admitted replicas join DCS so future Actor updates broadcast to the entire active pool in a single collective pass.
 
 **Concurrency Protection**:
 
-During Direct Sync, `_is_weight_updating = True` is set to prevent concurrent weight update operations.
+Scale-out weight cloning and DCS/Router admission coordinate with Actor weight publication through the distributed `_weight_sync_lock` and `_active_scale_out_weight_syncs` lifecycle tracking.
 
 ::: warning
-When weight sync fails, scaled-out engines will serve requests with stale weights. If strict weight consistency is required, you can mark them as unhealthy in the Router first, then mark them healthy after sync completes.
+When initial weight synchronization, DCS registration, or Router registration fails, scale-out fails closed: the failed replica is never admitted to the Router with old weights and is cleaned up according to `--scale-out-partial-success-policy`.
 :::
 
 ### Weight Sync Precheck
@@ -301,17 +304,17 @@ Before scale-out weight sync, Relax runs an independent NCCL precheck that confi
 
 #### Two-Stage Flow
 
-| Stage | What it does | Cost | Failure category |
-| --- | --- | --- | --- |
-| Stage 1 · env fingerprint | Compares seed vs. new-engine NCCL transport env (one RPC, no NCCL, no subprocess) | Negligible | `NCCL_PRECHECK_TRANSPORT_MISMATCH` |
-| Stage 2 · NCCL probe | Launches an independent subprocess on the new engine's node to run one all_reduce, reusing that engine's GPU / Python / NCCL env | Tens of seconds + one CUDA context | `PROBE_FAILED` / `INSUFFICIENT_GPU_MEMORY` / `TIMEOUT`, etc. |
+| Stage                     | What it does                                                                                                                     | Cost                               | Failure category                                             |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------ |
+| Stage 1 · env fingerprint | Compares seed vs. new-engine NCCL transport env (one RPC, no NCCL, no subprocess)                                                | Negligible                         | `NCCL_PRECHECK_TRANSPORT_MISMATCH`                           |
+| Stage 2 · NCCL probe      | Launches an independent subprocess on the new engine's node to run one all_reduce, reusing that engine's GPU / Python / NCCL env | Tens of seconds + one CUDA context | `PROBE_FAILED` / `INSUFFICIENT_GPU_MEMORY` / `TIMEOUT`, etc. |
 
 Stage 2 only runs if Stage 1 passes; a Stage 2 failure is also fail-closed. The probe runs in an independent subprocess and never touches the seed engine's ModelRunner groups, so a failure does not pollute existing engines.
 
 #### Master Switch
 
-| Switch | Default | Description |
-| --- | --- | --- |
+| Switch                                                             | Default          | Description                                                                                                                                                                                                                                                            |
+| ------------------------------------------------------------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--scale-weight-sync-precheck` / `--no-scale-weight-sync-precheck` | **On (opt-out)** | Enable/disable the whole precheck. On by default; disable only when you are certain seed and new-engine environments are identical and want to skip the Stage 2 probe time. Disabling drops the fail-closed protection — scale-out proceeds straight into weight sync. |
 
 #### Transport Env Consistency
@@ -322,7 +325,7 @@ Stage 1 compares the seed and new-engine NCCL transport env, so a **new engine m
 
 The Stage 2 probe needs an extra CUDA context plus small NCCL buffers (a few hundred MB) on the new engine's GPU. SGLang reserves 85–90% of VRAM by default, so a healthy engine often has less than 2 GiB free. The precheck enforces a realistic floor (default 512 MiB, tunable via `RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MIN_FREE_BYTES`); below it, the probe returns `INSUFFICIENT_GPU_MEMORY` and fails closed, avoiding probe OOM that would disturb the running ModelRunner. See [Configuration · Precheck env vars](./configuration.md#precheck-env-vars).
 
-______________________________________________________________________
+---
 
 ## Scale-In
 
@@ -422,7 +425,7 @@ Scale-in follows these principles:
 Scale-in checks the weight synchronization state first. If `update_weights_fully_async` is currently in progress, scale-in waits for it to complete before proceeding, to prevent NCCL communication group inconsistency.
 :::
 
-______________________________________________________________________
+---
 
 ## Query Engine Status
 
@@ -456,7 +459,7 @@ curl http://<rollout-host>/rollout/engines
 }
 ```
 
-______________________________________________________________________
+---
 
 ## Configuration
 
@@ -488,7 +491,7 @@ ray job submit -- python3 relax/entrypoints/train.py \
     ... # other training arguments
 ```
 
-______________________________________________________________________
+---
 
 ## Usage Examples
 
@@ -548,7 +551,7 @@ curl -X POST http://localhost:8000/rollout/scale_in \
 curl http://localhost:8000/rollout/scale_in/<request_id>
 ```
 
-______________________________________________________________________
+---
 
 ## Error Handling
 
@@ -572,18 +575,18 @@ ______________________________________________________________________
 - Scale-in uses **partial success** semantics: successfully removed engines are not rolled back
 - On partial failure, the status returns `COMPLETED` with an error message — users can retry for the failed portion
 
-______________________________________________________________________
+---
 
 ## Mutual Exclusion & Safety
 
-| Constraint                        | Description                                                                                                     |
-|-----------------------------------|-----------------------------------------------------------------------------------------------------------------|
-| **Scale operation mutex**         | Only one scale-out or scale-in operation can execute at a time; concurrent requests return HTTP 409             |
-| **Weight sync mutex**             | Scale-in checks weight sync state before draining; waits for in-progress weight updates to complete             |
-| **Health monitoring integration** | Scaled-in engines are marked as "intentionally removed" and won't be auto-recovered by the health check system  |
-| **Weight sync**                   | Scaled-out engines use Remote Instance Sync for weight synchronization, not participating in DCS topology management |
+| Constraint                        | Description                                                                                                                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Scale operation mutex**         | Only one scale-out or scale-in operation can execute at a time; concurrent requests return HTTP 409                                                                                                 |
+| **Weight sync mutex**             | Scale-in checks weight sync state before draining; waits for in-progress weight updates to complete                                                                                                 |
+| **Health monitoring integration** | Scaled-in engines are marked as "intentionally removed" and won't be auto-recovered by the health check system                                                                                      |
+| **Weight sync**                   | Scaled-out engines clone initial weights from a confirmed seed engine (Mooncake-TENT or NCCL fallback) before registering with DCS and the Router in-lock; subsequent updates are broadcast via DCS |
 
-______________________________________________________________________
+---
 
 ## Autoscaler: Automatic Scaling
 
@@ -786,7 +789,7 @@ evaluation_interval_secs: 30.0
 condition_window_secs: 60.0
 
 # Service endpoint (will be overridden by rollout_service_url from args)
-rollout_service_url: "http://localhost:8000/rollout"
+rollout_service_url: 'http://localhost:8000/rollout'
 
 # Scale-out policy: triggers when ANY condition is met
 scale_out_policy:
@@ -900,10 +903,10 @@ curl http://localhost:8000/autoscaler/conditions
 ```json
 {
   "conditions": {
-    "token_usage_high": {"type": "scale_out", "triggered": true},
-    "queue_backlog": {"type": "scale_out", "triggered": false},
-    "token_usage_low": {"type": "scale_in", "triggered": false},
-    "no_queue": {"type": "scale_in", "triggered": true}
+    "token_usage_high": { "type": "scale_out", "triggered": true },
+    "queue_backlog": { "type": "scale_out", "triggered": false },
+    "token_usage_low": { "type": "scale_in", "triggered": false },
+    "no_queue": { "type": "scale_in", "triggered": true }
   },
   "metrics": {
     "avg_token_usage": 0.88,
@@ -1035,7 +1038,7 @@ Keyboard controls: `q` to quit, `r` to force refresh.
 | **Pending request check** | No new scaling if previous operation still in progress                  |
 | **Hard bounds**           | `min_engines` and `max_engines` are strictly enforced                   |
 
-______________________________________________________________________
+---
 
 ## Further Reading
 

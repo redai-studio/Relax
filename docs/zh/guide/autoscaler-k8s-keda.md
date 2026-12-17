@@ -6,10 +6,10 @@
 
 ### 核心思路
 
-| 层次 | 职责 | 实现方式 |
-|---|---|---|
-| **K8s 资源层** | 根据 SGLang 指标自动扩缩 Pod（GPU 资源） | KEDA ScaledObject + Prometheus |
-| **应用注册层** | Pod ready 后调 `scale_out`(external)，缩容前调 `scale_in` drain | Pod Lifecycle Hooks |
+| 层次           | 职责                                                            | 实现方式                       |
+| -------------- | --------------------------------------------------------------- | ------------------------------ |
+| **K8s 资源层** | 根据 SGLang 指标自动扩缩 Pod（GPU 资源）                        | KEDA ScaledObject + Prometheus |
+| **应用注册层** | Pod ready 后调 `scale_out`(external)，缩容前调 `scale_in` drain | Pod Lifecycle Hooks            |
 
 Relax 代码 **零修改**：所有能力（external scale_out/scale_in API、幂等性、权重同步、drain）已在 `relax/components/rollout.py` 和 `relax/distributed/ray/rollout.py` 中实现。
 
@@ -21,7 +21,7 @@ Relax 代码 **零修改**：所有能力（external scale_out/scale_in API、�
 - SGLang Pod 与 Ray 集群网络互通（NCCL 权重同步需要 GPU 直连或 RoCE/InfiniBand）
 - 启动训练时 **不要** 传 `--autoscaler-config`（禁用内置 Autoscaler，避免冲突）
 
-______________________________________________________________________
+---
 
 ## 架构
 
@@ -71,36 +71,36 @@ ______________________________________________________________________
 3. 新 Pod 启动后，`postStart` hook 等待 SGLang 就绪，调用 Relax `scale_out`(external 模式) 注册引擎
 4. 缩容时，`preStop` hook 调用 Relax `scale_in` drain 流量，等待完成后允许 Pod 终止
 
-______________________________________________________________________
+---
 
 ## 与 Relax 内置 Autoscaler 的关系
 
 内置 `AutoscalerService`（`relax/utils/autoscaler/`）和 K8s KEDA 方案不应同时启用。两者职责对比：
 
-| 职责 | 内置 Autoscaler | K8s KEDA 方案 |
-|---|---|---|
-| 指标采集 | `MetricsCollector` 轮询 `/metrics` | Prometheus 抓取 |
-| 扩缩决策 | `ScalingDecisionEngine` | KEDA ScaledObject |
-| 资源分配 | `scale_out(num_replicas=N)` ray_native 模式 | K8s Deployment replicas |
-| 引擎注册 | 内部自动完成 | Pod lifecycle hooks 调 external 模式 |
+| 职责     | 内置 Autoscaler                             | K8s KEDA 方案                        |
+| -------- | ------------------------------------------- | ------------------------------------ |
+| 指标采集 | `MetricsCollector` 轮询 `/metrics`          | Prometheus 抓取                      |
+| 扩缩决策 | `ScalingDecisionEngine`                     | KEDA ScaledObject                    |
+| 资源分配 | `scale_out(num_replicas=N)` ray_native 模式 | K8s Deployment replicas              |
+| 引擎注册 | 内部自动完成                                | Pod lifecycle hooks 调 external 模式 |
 
 内置 Autoscaler 使用 **ray_native** 模式在 Ray 集群内创建 Actor 和 PlacementGroup；KEDA 方案使用 **external** 模式将 K8s 管理的 Pod 注册为外部引擎。
 
-______________________________________________________________________
+---
 
 ## 为什么选 KEDA
 
-| 维度 | Prometheus Adapter | KEDA |
-|---|---|---|
-| 配置复杂度 | 需要写复杂的 relabeling 规则和 custom metrics API | 一个 ScaledObject YAML |
-| 多指标组合 | HPA 原生支持但配置繁琐 | 天然支持多 trigger（任一触发即扩容） |
-| 缩容到零 | 不支持 | 支持 |
-| 扩缩策略 | 标准 HPA behavior | 支持 HPA behavior + 高级策略 |
-| 社区成熟度 | K8s 官方附属项目 | CNCF 毕业项目，活跃维护 |
+| 维度       | Prometheus Adapter                                | KEDA                                 |
+| ---------- | ------------------------------------------------- | ------------------------------------ |
+| 配置复杂度 | 需要写复杂的 relabeling 规则和 custom metrics API | 一个 ScaledObject YAML               |
+| 多指标组合 | HPA 原生支持但配置繁琐                            | 天然支持多 trigger（任一触发即扩容） |
+| 缩容到零   | 不支持                                            | 支持                                 |
+| 扩缩策略   | 标准 HPA behavior                                 | 支持 HPA behavior + 高级策略         |
+| 社区成熟度 | K8s 官方附属项目                                  | CNCF 毕业项目，活跃维护              |
 
 KEDA 的多 trigger 默认使用 OR 逻辑（任一触发即扩容），与 Relax 内置 Autoscaler 的扩容策略一致。
 
-______________________________________________________________________
+---
 
 ## K8s 资源配置
 
@@ -116,33 +116,33 @@ metadata:
   namespace: relax-training
 spec:
   scaleTargetRef:
-    name: sglang-external-engines  # 指向 SGLang Deployment
-  minReplicaCount: 2               # 最小引擎数
-  maxReplicaCount: 16              # 最大引擎数
-  cooldownPeriod: 300              # 仅在缩容到 0 时生效
-  pollingInterval: 30              # 评估间隔（秒）
+    name: sglang-external-engines # 指向 SGLang Deployment
+  minReplicaCount: 2 # 最小引擎数
+  maxReplicaCount: 16 # 最大引擎数
+  cooldownPeriod: 300 # 仅在缩容到 0 时生效
+  pollingInterval: 30 # 评估间隔（秒）
   advanced:
     horizontalPodAutoscalerConfig:
       behavior:
         scaleUp:
-          stabilizationWindowSeconds: 30   # 扩容稳定窗口
+          stabilizationWindowSeconds: 30 # 扩容稳定窗口
           policies:
-          - type: Pods
-            value: 4                       # 单次最多扩 4 个 Pod
-            periodSeconds: 60
+            - type: Pods
+              value: 4 # 单次最多扩 4 个 Pod
+              periodSeconds: 60
         scaleDown:
-          stabilizationWindowSeconds: 120  # 缩容稳定窗口（保守）
+          stabilizationWindowSeconds: 120 # 缩容稳定窗口（保守）
           policies:
-          - type: Pods
-            value: 1                       # 单次最多缩 1 个 Pod
-            periodSeconds: 300
+            - type: Pods
+              value: 1 # 单次最多缩 1 个 Pod
+              periodSeconds: 300
   triggers:
     # 触发条件 1: KV Cache 利用率 > 85%
     - type: prometheus
       metadata:
         serverAddress: http://prometheus.monitoring.svc:9090
         metricName: sglang_token_usage_avg
-        threshold: "0.85"
+        threshold: '0.85'
         query: |
           avg(sglang:token_usage{job="sglang-engines"})
     # 触发条件 2: 每引擎排队请求数 > 10
@@ -150,7 +150,7 @@ spec:
       metadata:
         serverAddress: http://prometheus.monitoring.svc:9090
         metricName: sglang_queue_per_engine
-        threshold: "10"
+        threshold: '10'
         query: |
           sum(sglang:num_queue_reqs{job="sglang-engines"})
           /
@@ -159,10 +159,10 @@ spec:
 
 **指标对应关系（与 Relax 内置 Autoscaler 一致）：**
 
-| KEDA trigger | 对应 Relax 条件 | 含义 |
-|---|---|---|
+| KEDA trigger                    | 对应 Relax 条件    | 含义                |
+| ------------------------------- | ------------------ | ------------------- |
 | `sglang_token_usage_avg > 0.85` | `token_usage_high` | KV Cache 利用率过高 |
-| `sglang_queue_per_engine > 10` | `queue_backlog` | 排队请求积压 |
+| `sglang_queue_per_engine > 10`  | `queue_backlog`    | 排队请求积压        |
 
 可根据需要添加更多 trigger（如 `queue_time_p95 > 5s`、`ttft_p95 > 10s`）。
 
@@ -177,7 +177,7 @@ metadata:
   name: sglang-external-engines
   namespace: relax-training
 spec:
-  replicas: 2  # 初始引擎数，由 KEDA 动态调整
+  replicas: 2 # 初始引擎数，由 KEDA 动态调整
   selector:
     matchLabels:
       app: sglang-engine
@@ -186,132 +186,132 @@ spec:
       labels:
         app: sglang-engine
       annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "30000"
-        prometheus.io/path: "/metrics"
+        prometheus.io/scrape: 'true'
+        prometheus.io/port: '30000'
+        prometheus.io/path: '/metrics'
     spec:
-      terminationGracePeriodSeconds: 180  # 必须足够长，等待 drain 完成
+      terminationGracePeriodSeconds: 180 # 必须足够长，等待 drain 完成
 
       containers:
-      - name: sglang
-        image: your-registry/sglang:latest
-        args:
-        - "--model-path"
-        - "/models/your-model"
-        - "--port"
-        - "30000"
-        - "--tp"
-        - "1"
-        ports:
-        - containerPort: 30000
-          name: sglang
+        - name: sglang
+          image: your-registry/sglang:latest
+          args:
+            - '--model-path'
+            - '/models/your-model'
+            - '--port'
+            - '30000'
+            - '--tp'
+            - '1'
+          ports:
+            - containerPort: 30000
+              name: sglang
 
-        readinessProbe:
-          httpGet:
-            path: /health
-            port: 30000
-          initialDelaySeconds: 60    # SGLang 模型加载较慢
-          periodSeconds: 10
-          failureThreshold: 30       # 容忍 5 分钟启动
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 30000
+            initialDelaySeconds: 60 # SGLang 模型加载较慢
+            periodSeconds: 10
+            failureThreshold: 30 # 容忍 5 分钟启动
 
-        resources:
-          limits:
-            nvidia.com/gpu: 1        # 按 TP 并行度调整
-          requests:
-            nvidia.com/gpu: 1
+          resources:
+            limits:
+              nvidia.com/gpu: 1 # 按 TP 并行度调整
+            requests:
+              nvidia.com/gpu: 1
 
-        env:
-        - name: POD_IP
-          valueFrom:
-            fieldRef:
-              fieldPath: status.podIP
-        - name: RELAX_ROLLOUT_URL
-          value: "http://relax-rollout-service:8000/rollout"
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: RELAX_ROLLOUT_URL
+              value: 'http://relax-rollout-service:8000/rollout'
 
-        lifecycle:
-          # ========== 扩容：引擎就绪后注册到 Relax ==========
-          postStart:
-            exec:
-              command:
-              - "/bin/sh"
-              - "-c"
-              - |
-                ENGINE_URL="http://${POD_IP}:30000"
-                MAX_WAIT=600
-                WAITED=0
+          lifecycle:
+            # ========== 扩容：引擎就绪后注册到 Relax ==========
+            postStart:
+              exec:
+                command:
+                  - '/bin/sh'
+                  - '-c'
+                  - |
+                    ENGINE_URL="http://${POD_IP}:30000"
+                    MAX_WAIT=600
+                    WAITED=0
 
-                # 等待 SGLang 引擎就绪
-                # postStart 和容器 ENTRYPOINT 并行执行，必须等 SGLang 真正 ready
-                while [ $WAITED -lt $MAX_WAIT ]; do
-                  if curl -sf "${ENGINE_URL}/health" > /dev/null 2>&1; then
-                    break
-                  fi
-                  sleep 5
-                  WAITED=$((WAITED + 5))
-                done
+                    # 等待 SGLang 引擎就绪
+                    # postStart 和容器 ENTRYPOINT 并行执行，必须等 SGLang 真正 ready
+                    while [ $WAITED -lt $MAX_WAIT ]; do
+                      if curl -sf "${ENGINE_URL}/health" > /dev/null 2>&1; then
+                        break
+                      fi
+                      sleep 5
+                      WAITED=$((WAITED + 5))
+                    done
 
-                if [ $WAITED -ge $MAX_WAIT ]; then
-                  echo "ERROR: SGLang engine did not become healthy within ${MAX_WAIT}s"
-                  exit 1
-                fi
+                    if [ $WAITED -ge $MAX_WAIT ]; then
+                      echo "ERROR: SGLang engine did not become healthy within ${MAX_WAIT}s"
+                      exit 1
+                    fi
 
-                # 调用 Relax scale_out (external 模式)
-                # Relax 会执行: 健康检查 -> 权重同步 -> Router 注册
-                # scale_out 是幂等的，重复注册返回 NOOP
-                echo "Registering engine ${ENGINE_URL} with Relax..."
-                RESPONSE=$(curl -sf -X POST "${RELAX_ROLLOUT_URL}/scale_out" \
-                  -H "Content-Type: application/json" \
-                  -d "{\"engine_urls\": [\"${ENGINE_URL}\"]}" \
-                  --max-time 30)
+                    # 调用 Relax scale_out (external 模式)
+                    # Relax 会执行: 健康检查 -> 权重同步 -> Router 注册
+                    # scale_out 是幂等的，重复注册返回 NOOP
+                    echo "Registering engine ${ENGINE_URL} with Relax..."
+                    RESPONSE=$(curl -sf -X POST "${RELAX_ROLLOUT_URL}/scale_out" \
+                      -H "Content-Type: application/json" \
+                      -d "{\"engine_urls\": [\"${ENGINE_URL}\"]}" \
+                      --max-time 30)
 
-                echo "Scale-out response: ${RESPONSE}"
+                    echo "Scale-out response: ${RESPONSE}"
 
-          # ========== 缩容：优雅注销引擎，等待 drain 完成 ==========
-          preStop:
-            exec:
-              command:
-              - "/bin/sh"
-              - "-c"
-              - |
-                ENGINE_URL="http://${POD_IP}:30000"
+            # ========== 缩容：优雅注销引擎，等待 drain 完成 ==========
+            preStop:
+              exec:
+                command:
+                  - '/bin/sh'
+                  - '-c'
+                  - |
+                    ENGINE_URL="http://${POD_IP}:30000"
 
-                echo "Initiating scale-in for ${ENGINE_URL}..."
+                    echo "Initiating scale-in for ${ENGINE_URL}..."
 
-                # Step 1: 调用 scale_in，指定要移除的引擎地址
-                RESPONSE=$(curl -sf -X POST "${RELAX_ROLLOUT_URL}/scale_in" \
-                  -H "Content-Type: application/json" \
-                  -d "{\"engine_urls\": [\"${ENGINE_URL}\"]}" \
-                  --max-time 30)
+                    # Step 1: 调用 scale_in，指定要移除的引擎地址
+                    RESPONSE=$(curl -sf -X POST "${RELAX_ROLLOUT_URL}/scale_in" \
+                      -H "Content-Type: application/json" \
+                      -d "{\"engine_urls\": [\"${ENGINE_URL}\"]}" \
+                      --max-time 30)
 
-                REQ_ID=$(echo "${RESPONSE}" | grep -o '"request_id":"[^"]*"' | cut -d'"' -f4)
+                    REQ_ID=$(echo "${RESPONSE}" | grep -o '"request_id":"[^"]*"' | cut -d'"' -f4)
 
-                if [ -z "${REQ_ID}" ]; then
-                  echo "WARN: No request_id returned, engine may already be removed"
-                  exit 0
-                fi
+                    if [ -z "${REQ_ID}" ]; then
+                      echo "WARN: No request_id returned, engine may already be removed"
+                      exit 0
+                    fi
 
-                echo "Scale-in request: ${REQ_ID}"
+                    echo "Scale-in request: ${REQ_ID}"
 
-                # Step 2: 轮询等待 drain + remove 完成
-                # Relax 会: 停止流量 -> 等待在途请求 -> 注销引擎 -> 释放资源
-                MAX_WAIT=150  # 需小于 terminationGracePeriodSeconds
-                WAITED=0
+                    # Step 2: 轮询等待 drain + remove 完成
+                    # Relax 会: 停止流量 -> 等待在途请求 -> 注销引擎 -> 释放资源
+                    MAX_WAIT=150  # 需小于 terminationGracePeriodSeconds
+                    WAITED=0
 
-                while [ $WAITED -lt $MAX_WAIT ]; do
-                  STATUS=$(curl -sf "${RELAX_ROLLOUT_URL}/scale_in/${REQ_ID}" \
-                    --max-time 10 | grep -o '"status":"[^"]*"' | cut -d'"' -f4)
+                    while [ $WAITED -lt $MAX_WAIT ]; do
+                      STATUS=$(curl -sf "${RELAX_ROLLOUT_URL}/scale_in/${REQ_ID}" \
+                        --max-time 10 | grep -o '"status":"[^"]*"' | cut -d'"' -f4)
 
-                  echo "Scale-in status: ${STATUS} (${WAITED}s elapsed)"
+                      echo "Scale-in status: ${STATUS} (${WAITED}s elapsed)"
 
-                  if [ "${STATUS}" = "COMPLETED" ] || [ "${STATUS}" = "FAILED" ]; then
-                    break
-                  fi
+                      if [ "${STATUS}" = "COMPLETED" ] || [ "${STATUS}" = "FAILED" ]; then
+                        break
+                      fi
 
-                  sleep 5
-                  WAITED=$((WAITED + 5))
-                done
+                      sleep 5
+                      WAITED=$((WAITED + 5))
+                    done
 
-                echo "Scale-in finished (status=${STATUS}), allowing pod termination"
+                    echo "Scale-in finished (status=${STATUS}), allowing pod termination"
 ```
 
 ### 3. Prometheus ServiceMonitor
@@ -329,9 +329,9 @@ spec:
     matchLabels:
       app: sglang-engine
   endpoints:
-  - port: sglang
-    path: /metrics
-    interval: 10s
+    - port: sglang
+      path: /metrics
+      interval: 10s
 ---
 apiVersion: v1
 kind: Service
@@ -344,10 +344,10 @@ spec:
   selector:
     app: sglang-engine
   ports:
-  - name: sglang
-    port: 30000
-    targetPort: 30000
-  clusterIP: None  # Headless Service，让 Prometheus 发现每个 Pod
+    - name: sglang
+      port: 30000
+      targetPort: 30000
+  clusterIP: None # Headless Service，让 Prometheus 发现每个 Pod
 ```
 
 ### 4. Relax Rollout Service（K8s Service）
@@ -362,14 +362,14 @@ metadata:
   namespace: relax-training
 spec:
   selector:
-    app: relax-ray-head   # 指向 Ray head node
+    app: relax-ray-head # 指向 Ray head node
   ports:
-  - name: rollout-api
-    port: 8000
-    targetPort: 8000      # Ray Serve 默认端口
+    - name: rollout-api
+      port: 8000
+      targetPort: 8000 # Ray Serve 默认端口
 ```
 
-______________________________________________________________________
+---
 
 ## 时序与生命周期
 
@@ -402,15 +402,15 @@ K8s 发送 SIGTERM
 
 ### 关键时间参数
 
-| 参数 | 推荐值 | 说明 |
-|---|---|---|
-| `terminationGracePeriodSeconds` | 180s | 必须 > drain timeout + shutdown timeout + 轮询开销 |
-| `--scale-in-drain-timeout` (Relax) | 30s (默认) | 等待在途请求完成的超时 |
-| `--scale-in-shutdown-timeout` (Relax) | 30s (默认) | 引擎优雅关闭超时 |
-| preStop `MAX_WAIT` | 150s | 需 < `terminationGracePeriodSeconds` |
-| KEDA `cooldownPeriod` | 300s | 缩容到 0 前的冷却时间；`minReplicaCount` > 0 时不生效 |
+| 参数                                  | 推荐值     | 说明                                                  |
+| ------------------------------------- | ---------- | ----------------------------------------------------- |
+| `terminationGracePeriodSeconds`       | 180s       | 必须 > drain timeout + shutdown timeout + 轮询开销    |
+| `--scale-in-drain-timeout` (Relax)    | 30s (默认) | 等待在途请求完成的超时                                |
+| `--scale-in-shutdown-timeout` (Relax) | 30s (默认) | 引擎优雅关闭超时                                      |
+| preStop `MAX_WAIT`                    | 150s       | 需 < `terminationGracePeriodSeconds`                  |
+| KEDA `cooldownPeriod`                 | 300s       | 缩容到 0 前的冷却时间；`minReplicaCount` > 0 时不生效 |
 
-______________________________________________________________________
+---
 
 ## 幂等性与安全
 
@@ -432,7 +432,7 @@ Relax 的 external 模式 `scale_out` 天然幂等（`relax/components/rollout.p
 
 同一时刻只允许一个扩/缩容操作执行（HTTP 409），KEDA 的 `cooldownPeriod` 和 HPA `stabilizationWindowSeconds` 进一步防止并发冲突。
 
-______________________________________________________________________
+---
 
 ## 权重同步
 
@@ -448,11 +448,10 @@ ______________________________________________________________________
 
 如果 SGLang Pod 和 Ray 集群不在同一网络（跨集群联邦推理），NCCL Broadcast 无法进行：
 
-- 引擎会使用初始模型权重运行
-- 后续权重更新在 Actor 的 `update_weights_fully_async()` 完成后自动触发
-- 如果对权重一致性要求严格，参考 [弹性 Rollout 扩缩容文档](./elastic-rollout.md) 中的权重同步机制
+- 扩容将按 fail-closed 失败返回：新引擎不会注册到 DCS 或接入 Router，绝不会使用未同步的旧权重接流。
+- 调用 `scale_out` 前请确保外部 SGLang Pod 与 Ray 集群具备互通的权重同步网络，详见 [弹性 Rollout 扩缩容文档](./elastic-rollout.md) 中的权重同步机制。
 
-______________________________________________________________________
+---
 
 ## 完整部署步骤
 
@@ -520,32 +519,32 @@ kubectl get pods -l app=sglang-engine -n relax-training
 curl http://<rollout-host>:8000/rollout/engines
 ```
 
-______________________________________________________________________
+---
 
 ## 监控与排障
 
 ### 关键监控项
 
-| 监控项 | 查看方式 |
-|---|---|
-| KEDA 扩缩事件 | `kubectl describe scaledobject sglang-engine-scaler` |
-| HPA 当前指标 | `kubectl get hpa -n relax-training -o wide` |
-| Pod 扩缩历史 | `kubectl get events -n relax-training --field-selector reason=SuccessfulRescale` |
-| Relax 引擎列表 | `GET /rollout/engines` |
-| Relax scale_out 请求 | `GET /rollout/scale_out` |
-| Relax scale_in 请求 | `GET /rollout/scale_in` |
+| 监控项               | 查看方式                                                                         |
+| -------------------- | -------------------------------------------------------------------------------- |
+| KEDA 扩缩事件        | `kubectl describe scaledobject sglang-engine-scaler`                             |
+| HPA 当前指标         | `kubectl get hpa -n relax-training -o wide`                                      |
+| Pod 扩缩历史         | `kubectl get events -n relax-training --field-selector reason=SuccessfulRescale` |
+| Relax 引擎列表       | `GET /rollout/engines`                                                           |
+| Relax scale_out 请求 | `GET /rollout/scale_out`                                                         |
+| Relax scale_in 请求  | `GET /rollout/scale_in`                                                          |
 
 ### 常见问题
 
-| 问题 | 原因 | 解决方案 |
-|---|---|---|
-| Pod 启动但未注册到 Relax | postStart hook 失败 | 检查 Pod events，确认 `RELAX_ROLLOUT_URL` 可达 |
-| 缩容时 Pod 被强制终止 | `terminationGracePeriodSeconds` 太短 | 增大到 180s 以上 |
-| 权重同步失败 | NCCL 网络不通 | 检查 GPU 网络互通，确认 NCCL 端口开放 |
-| KEDA 不触发扩容 | Prometheus 未抓取到指标 | 检查 ServiceMonitor 和 Prometheus targets |
-| scale_out 返回 CONFLICT | 有进行中的扩缩操作 | 等待当前操作完成，KEDA cooldownPeriod 会自动处理 |
+| 问题                     | 原因                                 | 解决方案                                         |
+| ------------------------ | ------------------------------------ | ------------------------------------------------ |
+| Pod 启动但未注册到 Relax | postStart hook 失败                  | 检查 Pod events，确认 `RELAX_ROLLOUT_URL` 可达   |
+| 缩容时 Pod 被强制终止    | `terminationGracePeriodSeconds` 太短 | 增大到 180s 以上                                 |
+| 权重同步失败             | NCCL 网络不通                        | 检查 GPU 网络互通，确认 NCCL 端口开放            |
+| KEDA 不触发扩容          | Prometheus 未抓取到指标              | 检查 ServiceMonitor 和 Prometheus targets        |
+| scale_out 返回 CONFLICT  | 有进行中的扩缩操作                   | 等待当前操作完成，KEDA cooldownPeriod 会自动处理 |
 
-______________________________________________________________________
+---
 
 ## 延伸阅读
 

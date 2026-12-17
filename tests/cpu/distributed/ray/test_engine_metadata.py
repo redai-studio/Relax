@@ -88,6 +88,8 @@ def make_manager(engines, refs):
     server = rollout.RolloutServer(engine_groups=[group], router_ip="127.0.0.1", router_port=3000, model_name="actor")
     manager = object.__new__(rollout.RolloutManager.__ray_metadata__.modified_class)
     manager._engine_actor_states = ActorState
+    manager._engine_lifecycle_lock = threading.RLock()
+    manager._active_scale_out_weight_syncs = 0
     manager.servers = {"actor": server}
     manager.args = SimpleNamespace(
         num_gpus_per_node=8,

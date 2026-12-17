@@ -280,6 +280,55 @@ def test_consecutive_hybrid_steps_sync_after_offload_and_checkpoint(
         assert all(call.kwargs == {"timeout": 17} for call in cleanup.call_args_list)
 
 
+@pytest.mark.parametrize("offload_train", [False, True])
+def test_hybrid_dcs_propagates_quarantine_false_and_skips_old_actor_queue_and_eval(
+    hybrid_actor, monkeypatch, offload_train
+):
+    """F25: When post-lock DCS quarantine causes update_weights_fully_async to
+    return False in Hybrid DCS mode, update_weights must not advance
+    _advance_keep_old_actor_queue, must still restore offload state, and must
+    return False so complete_inference_step skips /evaluate and ends pause."""
+    actor, state = hybrid_actor
+    actor.args.offload_train = offload_train
+    actor.args.rollout_http_timeout = 17
+    actor.args.num_rollout = 10
+    actor.args.inference_recovery = False
+    actor.rollout_manager = object()
+    if offload_train:
+        actor.sleep()
+    state.events.clear()
+
+    def quarantined_push(*args, **kwargs):
+        assert args == (0,) and kwargs == {"rollout_only": True}
+        state.events.append("push_quarantined")
+        return False
+
+    actor.update_weights_fully_async = quarantined_push
+    monkeypatch.setattr(inference_sync, "wait_for_previous_eval", Mock())
+    monkeypatch.setattr(inference_sync, "check_services_health", lambda *a, **k: (True, False))
+    cleanup = Mock(return_value=SimpleNamespace(raise_for_status=lambda: None))
+    monkeypatch.setattr(inference_sync.requests, "get", cleanup)
+    monkeypatch.setattr(inference_sync, "get_serve_url", lambda role: "http://rollout")
+    metrics_finished: list[int] = []
+    group = SimpleNamespace(
+        async_inference_call=lambda method, val: (
+            metrics_finished.append(val) or [None] if method == "finish_training_metrics" else [None]
+        ),
+        async_update_weights=lambda **_kw: [actor.update_weights()],
+    )
+
+    inference_sync.complete_inference_step(
+        actor.args, group, 2, has_rollout=True, managed=False, settle=lambda refs: list(refs)
+    )
+
+    assert state.awake is not offload_train
+    assert (state.tp_group is None) is offload_train
+    assert actor._advance_keep_old_actor_queue.call_count == 0
+    assert not any(call.args[0].endswith("/evaluate") for call in cleanup.call_args_list)
+    assert [call.args[0] for call in cleanup.call_args_list] == ["http://rollout/end_update_weight"]
+    assert metrics_finished == [2]
+
+
 @pytest.mark.parametrize(
     ("delivery", "mm_replay", "routing_replay", "required_field"),
     [

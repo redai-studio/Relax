@@ -3079,20 +3079,31 @@ class MegatronTrainRayActor(TrainRayActor):
         if getattr(self, "_use_dcs_hybrid_weight_sync", False):
             if self.args.offload_train:
                 self.wake_up()
+            sync_outcome = None
             try:
                 if self.args.offload_rollout:
                     dist.barrier(group=get_gloo_group())
                     self._onload_rollout_weights(include_kv=True)
                 with self._train_state_offloader.disable_during_update():
-                    self.update_weights_fully_async(0, rollout_only=True)
-                    self._advance_keep_old_actor_queue()
+                    sync_outcome = self.update_weights_fully_async(0, rollout_only=True)
+                    if (
+                        sync_outcome is False
+                        and self.args.offload_rollout
+                        and not getattr(self.args, "sglang_enable_weights_cpu_backup", False)
+                    ):
+                        raise RuntimeError(
+                            "Cannot defer hybrid rollout weight sync under --offload-rollout without "
+                            "--sglang-enable-weights-cpu-backup because remapped rollout weight pages are unpopulated"
+                        )
+                    if sync_outcome is not False:
+                        self._advance_keep_old_actor_queue()
             finally:
                 if self.args.offload_train:
                     self.sleep()
             if self.args.offload_rollout:
                 dist.barrier(group=get_gloo_group())
                 self._onload_rollout_kv(include_kv=False)
-            return
+            return sync_outcome
 
         if self.args.offload_train and not retain_actor_weights:
             # Wait for sleep() on all ranks before allocating Rollout weights.
@@ -3252,7 +3263,7 @@ class MegatronTrainRayActor(TrainRayActor):
         expected_rollout_actor_ids: list[str] | None = None,
         *,
         trace_headers: dict[str, str] | None = None,
-    ) -> None:
+    ) -> bool | None:
         """Fully async version of update_weights, which will be called by actor
         train engine after it train update.
 
@@ -3292,6 +3303,24 @@ class MegatronTrainRayActor(TrainRayActor):
             lock_acquired = True
             # Every PP source must select recipients after rank 0 owns the sync lock.
             dist.barrier(group=get_gloo_group())
+            skip_rollout_due_to_quarantine = False
+            confirm_attr = getattr(getattr(self, "rollout_manager", None), "confirm_dcs_topology_clean", None)
+            confirm_fn = getattr(confirm_attr, "remote", None)
+            if not actor_fwd_only and callable(confirm_fn):
+                from relax.engine.lora_versions.training import run_on_training_rank_zero
+
+                def check_dcs_topology_clean() -> bool:
+                    timeout = getattr(getattr(self, "args", None), "rollout_http_timeout", 60)
+                    return bool(ray.get(confirm_fn(), timeout=timeout))
+
+                if not run_on_training_rank_zero(check_dcs_topology_clean, phase="DCS topology quarantine check"):
+                    logger.warning(
+                        "Deferring rollout DCS weight publication until quarantined scale-out DCS entries are purged"
+                    )
+                    if rollout_only:
+                        return False
+                    actor_fwd_only = True
+                    skip_rollout_due_to_quarantine = True
             state_name = getattr(self.args, "_genrm_rollout_state_name", None)
             judge_epoch = None
             judge_state = None
@@ -3320,32 +3349,32 @@ class MegatronTrainRayActor(TrainRayActor):
             sync_options = {}
             if expected_rollout_actor_ids is not None:
                 sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
-            synced_actor_ids = run(
+            publication = run(
                 self.checkpoint_engine_client.update_weights_for_rollout(rollout_only, actor_fwd_only, **sync_options)
             )
-            if (
-                judge_epoch is None
-                and not actor_fwd_only
-                and dist.get_rank(group=get_gloo_group()) == 0
-                and synced_actor_ids
-            ):
-                try:
+            full_sync = getattr(publication, "full_sync", bool(publication))
+            synced_actor_ids = list(publication or ())
+
+            def _publish_recovered_engines(timeout: float) -> None:
+                if full_sync:
                     ray.get(
-                        self.rollout_manager.register_recovered_engines.remote(synced_actor_ids),
-                        timeout=self.args.rollout_http_timeout,
+                        self.rollout_manager.register_recovered_engines.remote(
+                            synced_actor_ids,
+                            weight_version=getattr(publication, "weight_version", None),
+                        ),
+                        timeout=timeout,
                     )
+
+            if judge_epoch is None and not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0 and full_sync:
+                try:
+                    _publish_recovered_engines(self.args.rollout_http_timeout)
                 except Exception:
-                    # Publication is unconfirmed; retry after the next successful
-                    # sync without stranding other ranks at their barrier.
                     logger.exception("Recovered engine Router publication failed; will retry after weight sync")
             if judge_epoch is not None:
 
                 def finish_judge_publication() -> None:
                     timeout = self.args.rollout_http_timeout
-                    if synced_actor_ids:
-                        ray.get(
-                            self.rollout_manager.register_recovered_engines.remote(synced_actor_ids), timeout=timeout
-                        )
+                    _publish_recovered_engines(timeout)
                     version = self.checkpoint_engine_client.rollout_weight_version
                     ray.get(
                         judge_state.publish.remote(judge_epoch, version, judge_recipients, synced_actor_ids),
@@ -3353,6 +3382,8 @@ class MegatronTrainRayActor(TrainRayActor):
                     )
 
                 run_on_training_rank_zero(finish_judge_publication, phase="Rollout Judge weight publication")
+            if skip_rollout_due_to_quarantine:
+                return False
         finally:
             if managed:
 
