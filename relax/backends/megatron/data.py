@@ -36,6 +36,7 @@ from relax.utils.misc import load_function
 from relax.utils.multimodal.stats import count_images, get_multimodal_token_counts
 from relax.utils.opd.opd_utils import OPD_ROLLOUT_LOG_SKIP_FIELDS
 from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
+from relax.utils.sft_utils import align_sample_mask
 from relax.utils.straggler import straggler_rollout_end
 from relax.utils.timer import Timer
 from relax.utils.training import train_metric_utils
@@ -884,8 +885,6 @@ def get_batch(
     batch["tokens"] = tokens
     batch["packed_seq_params"] = packed_seq_params
 
-    from relax.utils.sft_utils import align_sample_mask
-
     loss_masks: list[torch.Tensor] = []
     per_sample_loss_masks: list[torch.Tensor] = []
     full_per_sample_loss_masks: list[torch.Tensor] = []
@@ -972,9 +971,8 @@ def get_batch(
         batch["unsplit_mtp_loss_mask"] = torch.cat(mtp_loss_chunks).unsqueeze(0)
 
     # Plan before packing media so empty image slots still count as text.
-    packed_on_cpu = batch_device.type == "cpu"
-    cpu_masks = per_sample_loss_masks if packed_on_cpu else batch.get("selective_loss_masks_cpu")
-    if cpu_masks is not None and should_use_sft_selective_logits(args, qkv_format):
+    if should_use_sft_selective_logits(args, qkv_format):
+        packed_on_cpu = batch_device.type == "cpu"
         has_media = any(multimodal_train_inputs or ())
         if cp_size == 1:
             if not has_media or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:

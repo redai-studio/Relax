@@ -72,7 +72,6 @@ from .score_centering import (
     build_score_centering_context,
     get_score_centering_batch,
 )
-from .selective_logits import main_head_rows
 
 
 def normalize_reduced_loss_metrics(keys: list[str], values: list[float]) -> dict[str, float]:
@@ -145,8 +144,8 @@ def get_responses(
     raw_score_centering = (
         not apply_temperature and algorithm is not None and algorithm.policy_loss_fn == "score_centering"
     )
-    deferred_projection = raw_score_centering or should_use_sft_chunked(args)
-    if deferred_projection:
+    chunked_sft = should_use_sft_chunked(args)
+    if raw_score_centering or chunked_sft:
         assert logits.dtype in (torch.float32, torch.bfloat16, torch.float16), f"{logits.dtype}"
     else:
         assert logits.dtype == torch.float32, f"{logits.dtype}"
@@ -249,7 +248,7 @@ def get_responses(
             seq_start += total_length
 
         # Chunked SFT passes hidden states here and applies temperature after projection.
-        if apply_temperature and args.rollout_temperature != 1.0 and not deferred_projection:
+        if apply_temperature and args.rollout_temperature != 1.0 and not chunked_sft:
             logits_chunk = logits_chunk / args.rollout_temperature
 
         yield logits_chunk, tokens_chunk
@@ -592,12 +591,15 @@ def get_log_probs_and_entropy(
             dynamic_cp_size=dynamic_cp_size,
             dynamic_cp_rank=dynamic_cp_rank,
         )
-    resolved_topk_k = topk_k if topk_k is not None else args.opd_log_prob_top_k
-    tp_group = mpu.get_tensor_model_parallel_group()
+    chunked_sft = lm_head_forward is not None and not is_score_centering
+    if chunked_sft:
+        assert not with_entropy and not with_topk, (
+            "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."
+        )
+    elif topk_k is None and (with_topk or is_score_centering):
+        topk_k = args.opd_log_prob_top_k
 
-    # Keep entropy metrics, but skip saving entropy-backward activations when
-    # the entropy term cannot affect the loss.
-    with_entropy_grad = with_entropy and args.entropy_coef != 0
+    tp_group = mpu.get_tensor_model_parallel_group()
     responses = get_responses(
         logits,
         args=args,
@@ -626,17 +628,16 @@ def get_log_probs_and_entropy(
             candidate_ids=gather_topk_token_ids,
             with_entropy=with_entropy,
             with_topk=with_topk,
-            topk_k=resolved_topk_k,
+            topk_k=topk_k,
             lm_head_forward=lm_head_forward,
         )
-    elif lm_head_forward is not None:
-        assert not with_entropy and not with_topk, (
-            "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."
-        )
+    elif chunked_sft:
         res = _score_sft_responses(
             responses, args, lm_head_forward, tp_group, selective_logit_rows, gather_topk_token_ids
         )
     else:
+        # Entropy used only for metrics needs no backward activations.
+        with_entropy_grad = with_entropy and args.entropy_coef != 0
         res = {"log_probs": []}
         if with_entropy:
             res["entropy"] = []
@@ -683,7 +684,7 @@ def get_log_probs_and_entropy(
             if with_entropy:
                 res["entropy"].append(entropy)
             if with_topk:
-                k = min(max(int(resolved_topk_k), 1), int(logits_chunk.size(-1)))
+                k = min(max(int(topk_k), 1), int(logits_chunk.size(-1)))
                 res["topk_token_ids"].append(torch.topk(logits_chunk, k=k, dim=-1).indices)
             if gather_topk_token_ids is not None:
                 res["topk_log_probs"].append(
@@ -1876,7 +1877,8 @@ def sft_loss_function_chunked(
     With sequence parallelism, forward_step gathers the full sequence before
     passing [B, S, H] hidden states and the original output_layer.forward.
     """
-    plans = main_head_rows(batch, lm_head_forward)
+    supports_selection = getattr(lm_head_forward, "_relax_supports_selective_rows", True)
+    plans = batch.get("selective_logit_rows") if supports_selection else None
 
     if not getattr(args, "_qwen_fused_head", False) or not getattr(
         lm_head_forward, "_relax_supports_fused_head", True
