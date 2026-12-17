@@ -4144,6 +4144,7 @@ index 6680aab..48e65e5 100644
 +        if Envs.RELAX_QWEN38_PLE_SHARDED:
 +            from relax.backends.megatron.qsa_layout_metadata import valid_physical_layout
 +
++            tp_size = parallel_state.get_tensor_model_parallel_world_size()
 +            if (
 +                use_input_halo
 +                or Envs.RELAX_QWEN38_PLE_STREAMED
@@ -4151,10 +4152,9 @@ index 6680aab..48e65e5 100644
 +                or getattr(packed_seq_params, "local_cp_size", None) is not None
 +                or getattr(packed_seq_params, "cp_partition_mode", "zigzag") != "zigzag"
 +                or cu_seqlens is None
-+                or parallel_state.get_tensor_model_parallel_world_size() != 4
-+                or not self.config.sequence_parallel
++                or (tp_size, self.config.sequence_parallel) not in ((1, False), (4, True))
 +            ):
-+                raise ValueError("Sharded PLE requires static zigzag THD and TP4 with SP")
++                raise ValueError("Sharded PLE requires static zigzag THD and either TP1 without SP or TP4 with SP")
 +            layout = valid_physical_layout(packed_seq_params)
 +            if layout is None:
 +                raise ValueError("Sharded PLE requires producer-bound physical THD boundaries")
